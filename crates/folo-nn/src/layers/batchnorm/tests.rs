@@ -310,3 +310,76 @@ fn running_stats_recapture_and_capture_training() {
     snap.restore().unwrap();
     assert_eq!(m.0.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), [2.5; 3]);
 }
+
+/// `no_bn_stats_update()` suppresses running-statistics updates while preserving bit-identical train-mode
+/// batch normalization outputs and gradients, supports nesting, and restores on drop/unwind.
+#[test]
+fn no_bn_stats_update_preserves_train_forward_and_skips_running_stats() {
+    use super::{is_bn_stats_update_enabled, no_bn_stats_update};
+
+    assert!(is_bn_stats_update_enabled());
+    {
+        let _outer = no_bn_stats_update();
+        assert!(!is_bn_stats_update_enabled());
+        {
+            let _inner = no_bn_stats_update();
+            assert!(!is_bn_stats_update_enabled());
+        }
+        assert!(!is_bn_stats_update_enabled());
+    }
+    assert!(is_bn_stats_update_enabled());
+
+    // Panic-safe restoration.
+    let res = std::panic::catch_unwind(|| {
+        let _g = no_bn_stats_update();
+        assert!(!is_bn_stats_update_enabled());
+        panic!("simulated unwind");
+    });
+    assert!(res.is_err());
+    assert!(is_bn_stats_update_enabled());
+
+    let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for act in [Activation::Identity, Activation::Silu, Activation::Relu] {
+        let mut rng = Rng::seed(42);
+        let x1 = Tensor::randn([2, 6, 5, 5], 1.3, 2.2, &mut rng).requires_grad_();
+        let x2 = x1.detach().requires_grad_();
+        let w = Tensor::randn([2, 6, 5, 5], 0.0, 1.0, &mut rng);
+
+        let bn_ref = BatchNorm2d::new(6);
+        let bn_guard = BatchNorm2d::new(6);
+        let init_rm = bits(&bn_guard.running_mean);
+        let init_rv = bits(&bn_guard.running_var);
+
+        let y_ref = bn_ref.forward_act(&x1, act).unwrap();
+        let g_ref = y_ref.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
+
+        let (y_guard, g_guard) = {
+            let _no_stats = no_bn_stats_update();
+            let y = bn_guard.forward_act(&x2, act).unwrap();
+            let g = y.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
+            (y, g)
+        };
+
+        assert_eq!(bits(&y_guard), bits(&y_ref), "{act:?} output mismatch");
+        assert_eq!(bits(g_guard.get(&x2).unwrap()), bits(g_ref.get(&x1).unwrap()), "{act:?} dx mismatch");
+        assert_eq!(
+            bits(g_guard.get(&bn_guard.weight).unwrap()),
+            bits(g_ref.get(&bn_ref.weight).unwrap()),
+            "{act:?} dw mismatch"
+        );
+        assert_eq!(
+            bits(g_guard.get(&bn_guard.bias).unwrap()),
+            bits(g_ref.get(&bn_ref.bias).unwrap()),
+            "{act:?} db mismatch"
+        );
+        // Running stats must be completely untouched under the guard, while bn_ref moved.
+        assert_eq!(bits(&bn_guard.running_mean), init_rm, "{act:?} running_mean mutated");
+        assert_eq!(bits(&bn_guard.running_var), init_rv, "{act:?} running_var mutated");
+        assert_ne!(bits(&bn_ref.running_mean), init_rm);
+
+        // Once the guard drops, subsequent forwards resume updating running stats normally.
+        bn_guard.forward_act(&x2, act).unwrap();
+        assert_eq!(bits(&bn_guard.running_mean), bits(&bn_ref.running_mean));
+        assert_eq!(bits(&bn_guard.running_var), bits(&bn_ref.running_var));
+    }
+}

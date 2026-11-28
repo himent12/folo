@@ -8,7 +8,7 @@
 //!   adaptive lateral inhibition (`Z_o2o <= Z`), sharing `BoxBranchV2` between `o2m` and `o2o`.
 
 use folo_core::{Tensor, is_grad_enabled, with_no_grad};
-use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result, RunningStats, TensorKind, init};
+use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result, TensorKind, init};
 use rayon::prelude::*;
 
 use crate::model::blocks::{Fuse, Init};
@@ -465,25 +465,12 @@ impl LazyAlignHead {
                 // Recompute on detached `feats` so `o2o` box+DFL losses train `box_branch` weights without
                 // pushing gradients into the backbone/neck, while keeping training-mode `box_branch` BN running
                 // stats updated only once per batch (from the `o2m` pass) and skipping `iou_out`.
-                // Only snapshot/restore BNs that are actively in training mode: eval-mode (frozen) BNs read
-                // `running_mean`/`running_var` inside the autograd graph, so touching them would trigger
-                // `ModifiedInPlace` during `backward()`.
+                let _no_bn = folo_nn::no_bn_stats_update();
                 let mut boxes = Vec::with_capacity(3);
                 for i in 0..3 {
                     let x = cls_feats[i];
                     let (b, _, h, w) = x.dims4()?;
-                    let bb = &self.levels[i].box_branch;
-                    let snaps: Vec<RunningStats> = [&bb.conv0.bn, &bb.conv1.bn]
-                        .into_iter()
-                        .flatten()
-                        .filter(|bn| bn.is_training())
-                        .map(RunningStats::capture)
-                        .collect::<Result<_>>()?;
-                    let res = bb.forward_box_only(x);
-                    for snap in snaps {
-                        snap.restore()?;
-                    }
-                    let bx = res?;
+                    let bx = self.levels[i].box_branch.forward_box_only(x)?;
                     boxes.push(bx.reshape([b, 4 * self.reg_max, h * w])?);
                 }
                 (Tensor::cat(&boxes, 2)?, None)

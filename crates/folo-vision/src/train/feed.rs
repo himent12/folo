@@ -27,7 +27,7 @@ impl Feeder {
                 for b in iter {
                     let item = b.map_err(Error::from).and_then(|mut b| {
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
-                        b.images_u8 = Vec::new();
+                        b.release_images();
                         Ok((b, staged))
                     });
                     let failed = item.is_err();

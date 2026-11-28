@@ -1,10 +1,86 @@
 //! Host and device letterbox batching and shared GPU image uploads for [`super::Predictor`].
 
-use folo_core::{DType, Device, LetterboxImage, Tensor};
+use std::sync::Mutex;
+
+use folo_core::{DType, Device, LetterboxImage, Tensor, no_grad};
 use folo_data::{Image, Letterbox};
+use folo_gpu::GpuContext;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+
+/// Maximum number of `(device, resize_keys)` letterbox tap tables kept cached on GPU.
+const TAPS_CACHE_CAP: usize = 32;
+
+struct CachedTaps {
+    device: Device,
+    ctx: GpuContext,
+    keys: Vec<[u32; 4]>,
+    prefilters: Vec<[usize; 2]>,
+    offsets: Vec<usize>,
+    tensor: Tensor,
+}
+
+fn build_resize_taps(keys: &[[u32; 4]]) -> (Vec<u32>, Vec<[usize; 2]>, Vec<usize>) {
+    let mut taps: Vec<u32> = Vec::new();
+    let mut prefilters = Vec::with_capacity(keys.len());
+    let mut offsets = Vec::with_capacity(keys.len());
+    for &[sw, sh, rw, rh] in keys {
+        let plan = folo_data::resize::resize_plan(sw, sh, rw, rh);
+        prefilters.push([plan.prefilter[0] as usize, plan.prefilter[1] as usize]);
+        offsets.push(taps.len());
+        for t in [&plan.x0, &plan.x1, &plan.wx, &plan.y0, &plan.y1, &plan.wy] {
+            taps.extend_from_slice(t);
+        }
+    }
+    (taps, prefilters, offsets)
+}
+
+fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize; 2]>, Vec<usize>, Tensor)> {
+    static TAPS_CACHE: Mutex<Vec<CachedTaps>> = Mutex::new(Vec::new());
+    let Some(ctx) = folo_gpu::context_for(device) else {
+        let (taps, prefilters, offsets) = build_resize_taps(&keys);
+        let n = taps.len();
+        let _g = no_grad();
+        let tensor = Tensor::from_vec(taps, [n])?.to_device(device)?;
+        return Ok((prefilters, offsets, tensor));
+    };
+    {
+        let mut cache = TAPS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|e| e.device != device || e.ctx.same_device(&ctx));
+        if let Some(pos) = cache.iter().position(|e| e.device == device && e.keys == keys) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            let e = cache.last().expect("cache non-empty");
+            return Ok((e.prefilters.clone(), e.offsets.clone(), e.tensor.clone()));
+        }
+    }
+    let (taps, prefilters, offsets) = build_resize_taps(&keys);
+    let n = taps.len();
+    let tensor = {
+        let _g = no_grad();
+        Tensor::from_vec(taps, [n])?.to_device(device)?
+    };
+    let mut cache = TAPS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.retain(|e| e.device != device || e.ctx.same_device(&ctx));
+    if !cache.iter().any(|e| e.device == device && e.keys == keys) {
+        if cache.len() >= TAPS_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(CachedTaps {
+            device,
+            ctx,
+            keys,
+            prefilters: prefilters.clone(),
+            offsets: offsets.clone(),
+            tensor: tensor.clone(),
+        });
+    }
+    Ok((prefilters, offsets, tensor))
+}
 
 /// `u8` pixel → network input. A product (not `/ 255`), so the device letterbox can match it bit for bit.
 const INV_255: f32 = 1.0 / 255.0;
@@ -101,37 +177,32 @@ pub(crate) fn letterbox_uploaded_on_device(
             imgs.len()
         )));
     }
-    let mut taps: Vec<u32> = Vec::new();
-    let mut geoms = Vec::with_capacity(imgs.len());
     // Deduplicate resize tap tables across images sharing `(src_w, src_h, resized_w, resized_h)` (e.g. uniform
-    // batches, SAHI tile chunks, and TTA original+flipped pairs).
-    let mut plan_cache: Vec<([u32; 4], [usize; 2], usize)> = Vec::new();
+    // batches, SAHI tile chunks, and TTA original+flipped pairs) and reuse cached GPU tap uploads.
+    let mut unique_keys: Vec<[u32; 4]> = Vec::new();
+    let mut key_indices = Vec::with_capacity(imgs.len());
     for (&img, lb) in imgs.iter().zip(boxes) {
-        let [rw, rh] = lb.resized;
-        let key = [img.width, img.height, rw, rh];
-        let (prefilter, taps_off) =
-            if let Some(&(_, pf, off)) = plan_cache.iter().find(|&&(k, _, _)| k == key) {
-                (pf, off)
-            } else {
-                let plan = folo_data::resize::resize_plan(img.width, img.height, rw, rh);
-                let pf = [plan.prefilter[0] as usize, plan.prefilter[1] as usize];
-                let off = taps.len();
-                for t in [&plan.x0, &plan.x1, &plan.wx, &plan.y0, &plan.y1, &plan.wy] {
-                    taps.extend_from_slice(t);
-                }
-                plan_cache.push((key, pf, off));
-                (pf, off)
-            };
+        let key = [img.width, img.height, lb.resized[0], lb.resized[1]];
+        let idx = if let Some(pos) = unique_keys.iter().position(|&k| k == key) {
+            pos
+        } else {
+            let pos = unique_keys.len();
+            unique_keys.push(key);
+            pos
+        };
+        key_indices.push(idx);
+    }
+    let (prefilters, offsets, taps) = cached_device_taps(unique_keys, device)?;
+    let mut geoms = Vec::with_capacity(imgs.len());
+    for ((&img, lb), idx) in imgs.iter().zip(boxes).zip(key_indices) {
         geoms.push(LetterboxImage {
             src: [img.width as usize, img.height as usize],
-            resized: [rw as usize, rh as usize],
+            resized: [lb.resized[0] as usize, lb.resized[1] as usize],
             pad: [lb.pad[0] as usize, lb.pad[1] as usize],
-            prefilter,
-            taps: taps_off,
+            prefilter: prefilters[idx],
+            taps: offsets[idx],
         });
     }
-    let n = taps.len();
-    let taps = Tensor::from_vec(taps, [n])?.to_device(device)?;
     let refs: Vec<&Tensor> = dev_imgs.iter().collect();
     let out = [h as usize, w as usize];
     Ok(Tensor::letterbox_rgb8(&refs, &taps, &geoms, out, folo_data::PAD_VALUE, INV_255, dtype)?)

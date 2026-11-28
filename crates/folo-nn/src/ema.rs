@@ -1,6 +1,7 @@
 //! Exponential moving average of model weights (docs/MODEL.md §8.5).
 
 use std::collections::{HashMap, HashSet};
+use std::ptr::NonNull;
 
 use folo_core::backend::OptimStep;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -185,10 +186,55 @@ pub struct ModelEma<M: Module> {
     /// Reusable scratch list of `(cached_index, source_tensor)` pairs; always cleared by [`ClearGuard`]
     /// before returning so `ModelEma` never retains handles to `source`.
     pair_scratch: Vec<(usize, Tensor)>,
+    /// Reusable pointer-slice scratch for GPU `optimizer_step_many_` calls (`es`, `ms`), avoiding per-step heap
+    /// allocations. Always cleared before `update_with_decay` returns.
+    es_scratch: RefScratch<Tensor>,
+    ms_scratch: RefScratch<Tensor>,
+    /// Reusable empty state-list slice for GPU `optimizer_step_many_` calls.
+    none_scratch: Vec<Vec<&'static Tensor>>,
     decay: f64,
     tau: f64,
     power: Option<EmaPowerConfig>,
     updates: u64,
+}
+
+/// Reusable scratch buffer for temporary `&T` slices, kept empty at rest so `Send`/`Sync` hold unconditionally.
+struct RefScratch<T>(Vec<NonNull<T>>);
+
+// SAFETY: `RefScratch` is always cleared by a `Drop` guard before `with_refs` returns, so at rest it owns
+// only an empty raw allocation with zero live pointers.
+unsafe impl<T> Send for RefScratch<T> {}
+unsafe impl<T> Sync for RefScratch<T> {}
+
+impl<T> RefScratch<T> {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn reserve(&mut self, cap: usize) {
+        self.0.clear();
+        self.0.reserve(cap);
+    }
+
+    fn with_refs<'a, R>(&mut self, iter: impl Iterator<Item = &'a T>, f: impl FnOnce(&[&'a T]) -> R) -> R
+    where
+        T: 'a,
+    {
+        struct Clear<'b, T>(&'b mut Vec<NonNull<T>>);
+        impl<T> Drop for Clear<'_, T> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let guard = Clear(&mut self.0);
+        guard.0.clear();
+        guard.0.extend(iter.map(NonNull::from));
+        // SAFETY: `NonNull<T>` has identical layout to `&'a T` for `Sized` `T`, every element was created from
+        // a valid `&'a T` living through `f`, and `guard` clears the vec before returning or unwinding.
+        let slice: &[&'a T] =
+            unsafe { std::slice::from_raw_parts(guard.0.as_ptr().cast::<&'a T>(), guard.0.len()) };
+        f(slice)
+    }
 }
 
 struct CachedTensor {
@@ -238,6 +284,9 @@ impl<M: Module> ModelEma<M> {
             cached_disjoint: true,
             prefix: String::new(),
             pair_scratch: Vec::new(),
+            es_scratch: RefScratch::new(),
+            ms_scratch: RefScratch::new(),
+            none_scratch: Vec::new(),
             decay,
             tau,
             power,
@@ -275,6 +324,9 @@ impl<M: Module> ModelEma<M> {
         self.prefix.reserve(max_name);
         self.pair_scratch.clear();
         self.pair_scratch.reserve(self.cached.len());
+        self.es_scratch.reserve(self.cached.len());
+        self.ms_scratch.reserve(self.cached.len());
+        self.none_scratch.resize_with(self.cached.len(), Vec::new);
     }
 
     /// Restart the average from `source` (`updates = 0`), as at the start of training.
@@ -342,7 +394,18 @@ impl<M: Module> ModelEma<M> {
             return Err(Error::Invalid(format!("ModelEma: invalid decay {d}")));
         }
         let (d32, w) = (d as f32, (1.0 - d) as f32);
-        let Self { cached, cached_keys, cached_disjoint, prefix, pair_scratch, updates, .. } = self;
+        let Self {
+            cached,
+            cached_keys,
+            cached_disjoint,
+            prefix,
+            pair_scratch,
+            es_scratch,
+            ms_scratch,
+            none_scratch,
+            updates,
+            ..
+        } = self;
         let guard = ClearGuard(pair_scratch);
         collect_matching_source(source, cached, prefix, guard.0)?;
         let pairs: &[(usize, Tensor)] = guard.0;
@@ -350,10 +413,16 @@ impl<M: Module> ModelEma<M> {
         // On a device, every tracked tensor in one multi-tensor update (16 per dispatch on the GPU).
         if pairs.iter().any(|&(idx, _)| !cached[idx].tensor.device().is_cpu()) {
             let _g = no_grad();
-            let es: Vec<&Tensor> = pairs.iter().map(|&(idx, _)| &cached[idx].tensor).collect();
-            let ms: Vec<&Tensor> = pairs.iter().map(|(_, m)| m).collect();
-            let none = vec![Vec::new(); es.len()];
-            if Tensor::optimizer_step_many_(&es, &ms, &none, &OptimStep::Axpby { a: d32, b: w })? {
+            if none_scratch.len() < pairs.len() {
+                none_scratch.resize_with(pairs.len(), Vec::new);
+            }
+            let none = &none_scratch[..pairs.len()];
+            let ran = es_scratch.with_refs(pairs.iter().map(|&(idx, _)| &cached[idx].tensor), |es| {
+                ms_scratch.with_refs(pairs.iter().map(|(_, m)| m), |ms| {
+                    Tensor::optimizer_step_many_(es, ms, none, &OptimStep::Axpby { a: d32, b: w })
+                })
+            })?;
+            if ran {
                 drop(guard);
                 *updates += 1;
                 return Ok(());
