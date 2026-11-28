@@ -564,7 +564,7 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     }
     s.push_str(
         "  let alpha = pf(7u); let act_alpha = pf(17u);\n\
-         \x20 let er = (lane & 31u) >> 1u; let ec = (lane & 1u) * 8u;\n",
+         \x20 let er = (lane & 31u) >> 2u; let ec = (lane & 3u) * 4u;\n",
     );
     let _ = writeln!(s, "  let cbase = sg * {FRAG}u;");
     for i in 0..fm {
@@ -574,71 +574,78 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
             s.push_str("  subgroupBarrier();\n  {\n");
             let _ = writeln!(
                 s,
-                "    let row = m0 + wm * {}u + {}u + er; let col = n0 + wn * {}u + {}u + ec;",
+                "    let row0 = m0 + wm * {}u + {}u + er; let col = n0 + wn * {}u + {}u + ec;",
                 fm * 16,
                 i * 16,
                 fnn * 16,
                 j * 16
             );
-            s.push_str(
-                "    let e = cbase + er * 16u + ec;\n\
-                 \x20   var v0 = vec4<f32>(Cs[e], Cs[e + 1u], Cs[e + 2u], Cs[e + 3u]) * alpha;\n\
-                 \x20   var v1 = vec4<f32>(Cs[e + 4u], Cs[e + 5u], Cs[e + 6u], Cs[e + 7u]) * alpha;\n",
-            );
-            if check_m {
-                s.push_str("    if (row < M) {\n");
-            } else {
-                s.push_str("    {\n");
+            s.push_str("    let e0 = cbase + er * 16u + ec;\n");
+            if bias == 2 {
+                let terms: Vec<String> = (0..4)
+                    .map(|c| {
+                        if check_n {
+                            format!("f32(MBIAS[offBias + min(col + {c}u, N - 1u)])")
+                        } else {
+                            format!("f32(MBIAS[offBias + col + {c}u])")
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(s, "    let bcol = vec4<f32>({});", terms.join(", "));
             }
-            match bias {
-                1 => s.push_str(
-                    "      let bv = vec4<f32>(f32(MBIAS[offBias + row]));\n      v0 += bv; v1 += bv;\n",
-                ),
-                2 => {
-                    for (v, base) in [("v0", 0), ("v1", 4)] {
-                        let terms: Vec<String> = (0..4)
-                            .map(|c| format!("f32(MBIAS[offBias + min(col + {}u, N - 1u)])", base + c))
-                            .collect();
-                        let _ = writeln!(s, "      {v} += vec4<f32>({});", terms.join(", "));
-                    }
-                }
-                _ => {}
-            }
-            s.push_str("      v0 = unary4(ACT, v0, act_alpha); v1 = unary4(ACT, v1, act_alpha);\n");
-            let at = "offC + row * ldc + col";
-            if vc {
-                if check_n {
-                    let _ = writeln!(s, "      if (col < N) {{ MC[({at}) / 4u] = vec4<CT>(v0); }}");
-                    let _ = writeln!(s, "      if (col + 4u < N) {{ MC[({at}) / 4u + 1u] = vec4<CT>(v1); }}");
+            for pass in 0..2u32 {
+                let row_expr = if pass == 0 { "row0" } else { "row0 + 8u" };
+                let e_expr = if pass == 0 { "e0" } else { "e0 + 128u" };
+                let _ = writeln!(
+                    s,
+                    "    {{\n      let row = {row_expr}; let e = {e_expr};\n\
+                     \x20     var v = vec4<f32>(Cs[e], Cs[e + 1u], Cs[e + 2u], Cs[e + 3u]) * alpha;"
+                );
+                if check_m {
+                    s.push_str("      if (row < M) {\n");
                 } else {
-                    let _ = writeln!(s, "      MC[({at}) / 4u] = vec4<CT>(v0);");
-                    let _ = writeln!(s, "      MC[({at}) / 4u + 1u] = vec4<CT>(v1);");
+                    s.push_str("      {\n");
                 }
-            } else {
-                if phase {
-                    s.push_str("      var pp = ppix_at(col);\n");
+                match bias {
+                    1 => s.push_str("        v += vec4<f32>(f32(MBIAS[offBias + row]));\n"),
+                    2 => s.push_str("        v += bcol;\n"),
+                    _ => {}
                 }
-                for c in 0..8 {
-                    let (v, x) = if c < 4 { ("v0", c) } else { ("v1", c - 4) };
-                    let at = if phase {
-                        "offC + row * ldc + ppix_off(pp)".to_string()
-                    } else {
-                        format!("{at} + {c}u")
-                    };
+                s.push_str("        v = unary4(ACT, v, act_alpha);\n");
+                if vc {
                     if check_n {
-                        let _ = writeln!(s, "      if (col + {c}u < N) {{ MC[{at}] = CT({v}[{x}]); }}");
+                        s.push_str(
+                            "        if (col < N) { MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v); }\n",
+                        );
                     } else {
-                        let _ = writeln!(s, "      MC[{at}] = CT({v}[{x}]);");
+                        s.push_str("        MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v);\n");
                     }
-                    if phase && c < 7 {
-                        s.push_str("      ppix_next(&pp);\n");
+                } else {
+                    if phase {
+                        s.push_str("        var pp = ppix_at(col);\n");
+                    }
+                    for c in 0..4 {
+                        let at = if phase {
+                            "offC + row * ldc + ppix_off(pp)".to_string()
+                        } else {
+                            format!("offC + row * ldc + col + {c}u")
+                        };
+                        if check_n {
+                            let _ = writeln!(s, "        if (col + {c}u < N) {{ MC[{at}] = CT(v[{c}]); }}");
+                        } else {
+                            let _ = writeln!(s, "        MC[{at}] = CT(v[{c}]);");
+                        }
+                        if phase && c < 3 {
+                            s.push_str("        ppix_next(&pp);\n");
+                        }
                     }
                 }
+                s.push_str("      }\n    }\n");
             }
             if last {
-                s.push_str("    }\n  }\n");
+                s.push_str("  }\n");
             } else {
-                s.push_str("    }\n  }\n  subgroupBarrier();\n");
+                s.push_str("  }\n  subgroupBarrier();\n");
             }
         }
     }

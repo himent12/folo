@@ -125,11 +125,10 @@ pub(crate) fn gemm_params(d: &GemmDesc) -> Result<Params> {
     Ok(p)
 }
 
-pub(crate) fn check_dtype(ctx: &GpuContext, dtype: DType, op: &'static str) -> Result<()> {
+pub(crate) fn check_dtype(ctx: &GpuContext, dtype: DType, _op: &'static str) -> Result<()> {
     if dtype == DType::F16 && !ctx.caps().shader_f16 {
         return Err(GpuError::Unsupported("shader-f16"));
     }
-    let _ = op;
     Ok(())
 }
 
@@ -223,16 +222,15 @@ fn gemm_impl(
         && d.b.aligned4()
         && if d.trans_b { d.k.is_multiple_of(4) } else { d.n.is_multiple_of(4) };
     let vec_c = d.ldc.is_multiple_of(4) && d.c.aligned4() && d.n.is_multiple_of(4);
-    let check = !d.m.is_multiple_of(cfg.bm as usize)
-        || !d.n.is_multiple_of(cfg.bn as usize)
-        || !d.k.is_multiple_of(cfg.bk as usize);
     let spec = base_spec(d, cfg)
         .bool("VEC_A", vec_a)
         .bool("VEC_B", vec_b)
         .bool("VEC_C", vec_c)
         .bool("TRANS_A", d.trans_a)
         .bool("TRANS_B", d.trans_b)
-        .bool("CHECK", check)
+        .bool("CHECK_M", !d.m.is_multiple_of(cfg.bm as usize))
+        .bool("CHECK_N", !d.n.is_multiple_of(cfg.bn as usize))
+        .bool("CHECK_K", !d.k.is_multiple_of(cfg.bk as usize) || d.k == 0)
         .u32("CONV_MODE", 0);
     let k = ctx.kernel(&GEMM, spec)?;
     let groups = [

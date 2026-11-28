@@ -27,7 +27,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
         "conv_split_finish" => super::conv::split_fits(spec),
-        "gemm" | "gemm_cat" => {
+        "gemm" | "gemm_cat" | "gemm_sites" => {
             let cfg = super::gemm::TileConfig {
                 bm: spec.get_u32("BM", 128),
                 bn: spec.get_u32("BN", 128),
@@ -37,7 +37,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             };
             cfg.valid() && cat_fits(spec) && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
         }
-        "coop_gemm" | "coop_gemm_cat" => {
+        "coop_gemm" | "coop_gemm_cat" | "coop_gemm_sites" => {
             let cfg = super::coop::CoopConfig {
                 bm: spec.get_u32("BM", 128),
                 bn: spec.get_u32("BN", 128),
@@ -261,7 +261,27 @@ mod tests {
                 "gemm_cat",
                 Spec::new().u32("BM", 64).u32("BN", 64).u32("BK", 16).u32("TM", 4).u32("TN", 4).u32("CAT", 4),
             ),
+            (
+                "gemm_sites",
+                Spec::new()
+                    .u32("BM", 64)
+                    .u32("BN", 64)
+                    .u32("BK", 16)
+                    .u32("TM", 4)
+                    .u32("TN", 4)
+                    .bool("SITES", true),
+            ),
             ("coop_gemm", Spec::new().u32("BM", 16).u32("BN", 256).u32("BK", 32).u32("WGM", 1).u32("WGN", 8)),
+            (
+                "coop_gemm_sites",
+                Spec::new()
+                    .u32("BM", 64)
+                    .u32("BN", 64)
+                    .u32("BK", 32)
+                    .u32("WGM", 2)
+                    .u32("WGN", 2)
+                    .bool("SITES", true),
+            ),
             (
                 "coop_gemm",
                 Spec::new()
@@ -469,6 +489,7 @@ mod tests {
             ("arg_reduce_rows", Spec::new().u32("MODE", 3)),
             ("reduce_var_rows", Spec::new().u32("MODE", 3)),
             ("gemm", Spec::new().u32("BM", 65536)),
+            ("gemm_sites", Spec::new().u32("BM", 65536)),
             ("gemm", Spec::new().u32("TM", 0)),
             (
                 "gemm_cat",
@@ -485,6 +506,7 @@ mod tests {
                     .u32("WG_RUN", 0),
             ),
             ("coop_gemm", Spec::new().u32("BK", 65536)),
+            ("coop_gemm_sites", Spec::new().u32("BK", 65536)),
             ("ew1", Spec::new().u32("RANK", 9)),
             ("move", Spec::new().u32("EB", 0)),
             ("move_vec4", Spec::new().u32("MODE", 2)),

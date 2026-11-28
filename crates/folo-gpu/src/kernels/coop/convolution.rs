@@ -31,7 +31,7 @@ pub fn conv2d(
     y: &wgpu::Buffer,
     cfg: Option<CoopConfig>,
 ) -> Result<(usize, usize)> {
-    check_io(ctx, d.dtype, out)?;
+    check_io(ctx, d.dtype)?;
     let (oh, ow) = d.check_buffers(x, weight, bias, y, out)?;
     if d.is_depthwise() {
         return Err(GpuError::Unsupported("tensor-core depthwise conv (use conv::conv2d)"));
@@ -86,7 +86,15 @@ pub(crate) fn encode_conv(
     // Split K when the conv has few output tiles (as the regular kernels do; `crate::kernels::conv::split`):
     // f32 partial slabs without bias and activation, then one pass sums them into `y` with both.
     let tiles = g.m.div_ceil(cfg.bm as usize) * g.n.div_ceil(cfg.bn as usize);
-    let (splits, chunk) = split::plan(cfg.bk as usize, g.k, tiles, batch, out_elems, want_splits);
+    let (splits, chunk) = split::plan_with(
+        cfg.bk as usize,
+        g.k,
+        tiles,
+        batch,
+        out_elems,
+        want_splits,
+        split::COOP_MIN_CHUNK_TILES,
+    );
     let mut g = g.clone();
     let has_bias = g.bias != GemmBias::None;
     if splits > 1 {
@@ -139,7 +147,8 @@ pub(crate) fn encode_conv_sites(
         return Ok(false);
     };
     let tiles = dense.m.div_ceil(cfg.bm as usize) * dense.n.div_ceil(cfg.bn as usize);
-    let (splits, chunk) = split::plan(cfg.bk as usize, g.k, tiles, batch, dense_elems, None);
+    let (splits, chunk) =
+        split::plan_with(cfg.bk as usize, g.k, tiles, batch, dense_elems, None, split::COOP_MIN_CHUNK_TILES);
     let mut g = g.clone();
     let has_bias = g.bias != GemmBias::None;
     if splits > 1 {
@@ -220,8 +229,15 @@ pub(crate) fn encode_conv_backward_input(
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
     let (oh, ow) = d.output()?;
+    let (batch, out_elems) = (d.n * d.groups, d.n * d.c_in * d.h * d.w);
     let Some(cfg) = resolve(ctx, None, || pick_config_conv(g.m, g.n))? else { return Ok(false) };
-    let spec = base_spec(g, DType::F16, cfg)
+    let tiles = g.m.div_ceil(cfg.bm as usize) * g.n.div_ceil(cfg.bn as usize);
+    let (splits, chunk) = if d.win.stride == (1, 1) {
+        split::plan_with(cfg.bk as usize, g.k, tiles, batch, out_elems, None, split::COOP_MIN_CHUNK_TILES)
+    } else {
+        (1, g.k)
+    };
+    let spec = base_spec(g, if splits > 1 { DType::F32 } else { DType::F16 }, cfg)
         .bool("VEC_A", g.k.is_multiple_of(4))
         .bool("VEC_B", false)
         .bool("VEC_C", g.n.is_multiple_of(4))
@@ -230,10 +246,27 @@ pub(crate) fn encode_conv_backward_input(
         .bool("CHECK_M", !g.m.is_multiple_of(cfg.bm as usize))
         .bool("CHECK_N", !g.n.is_multiple_of(cfg.bn as usize))
         .bool("CHECK_K", !g.k.is_multiple_of(cfg.bk as usize) || g.k == 0)
-        .u32("CONV_MODE", 2);
+        .u32("CONV_MODE", 2)
+        .bool("SPLIT", splits > 1);
     let Some(kernel) = build(ctx, with_window(spec, d)) else { return Ok(false) };
     let p = gemm_params(g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?;
-    ctx.dispatch(&kernel, &[wt, grad, ctx.dummy(), gx], &p, grid(g, cfg, d.n * d.groups)?)?;
+    let groups = grid(g, cfg, batch * splits)?;
+    if splits == 1 {
+        ctx.dispatch(&kernel, &[wt, grad, ctx.dummy(), gx], &p, groups)?;
+        return Ok(true);
+    }
+    let part = ctx.alloc(DType::F32.bytes(crate::kernels::prod(&[splits, out_elems])?))?;
+    let p = p.uz(splits)?.uz(chunk)?.uz(out_elems)?;
+    ctx.dispatch(&kernel, &[wt, grad, ctx.dummy(), part.raw()], &p, groups)?;
+    let f = split::Finish {
+        splits,
+        out_elems,
+        plane: d.h * d.w,
+        channels: d.c_in,
+        act: UnaryOp::Identity,
+        out: DType::F16,
+    };
+    split::finish(ctx, &f, part.raw(), None, gx)?;
     Ok(true)
 }
 
@@ -528,15 +561,16 @@ pub(crate) fn encode_conv_backward_weight(
     }
     let ks = np.div_ceil(want).next_multiple_of(bk);
     let splits = np.div_ceil(ks);
-    let tmp = if splits > 1 || out != DType::F32 {
+    let tmp = if splits > 1 {
         Some(ctx.alloc(DType::F32.bytes(crate::kernels::prod(&[splits, wn])?))?)
     } else {
         None
     };
     let target = tmp.as_ref().map_or(gw, |t| t.raw());
+    let out_dt = if splits > 1 { DType::F32 } else { out };
     let (_, b_col) = super::col_major_tiles(ctx, cfg, false, true);
     let wg_run = if b_col && (cfg == CoopConfig::C16X32 || cfg == CoopConfig::C32X64) { 16 } else { 8 };
-    let spec = base_spec(g, DType::F32, cfg)
+    let spec = base_spec(g, out_dt, cfg)
         .bool("VEC_A", ohow.is_multiple_of(4))
         .bool("VEC_B", false)
         .bool("VEC_C", g.n.is_multiple_of(4))

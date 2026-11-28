@@ -21,15 +21,18 @@ const MIN_GROUPS: usize = 320;
 /// the count, not a minimum for every chunk, since the last chunk ends short (`K = 441` at `BK = 16`: 28 tiles,
 /// 3 chunks of 160, the last 121 long).
 const MIN_CHUNK_TILES: usize = 9;
+/// Minimum `BK`-deep tiles per chunk for tensor-core implicit-GEMM convs (benchmark-verified on RTX 4080 SUPER:
+/// 9 outperforms 16 on `conv_model` f16tc because `K = 576` 20×20 layers still benefit from 2-way split-K).
+pub(crate) const COOP_MIN_CHUNK_TILES: usize = 9;
 /// Most chunks.
 const MAX_SPLITS: usize = 8;
 /// Upper bound for the partial slabs, in f32 elements (64 MiB).
 const MAX_PARTIAL_ELEMS: usize = 16 << 20;
 
-/// `(splits, chunk)`: how many `K` chunks a forward conv with `tiles` output tiles per (image, group), `batch`
-/// (image, group) pairs and `out_elems` outputs runs as, and the chunk length (a multiple of `cfg.bk`, so only
-/// the last chunk can end short; every chunk is non-empty) for a tile depth of `bk`. `want` forces the number of chunks (tests and
-/// tuning), clamped to what `K` and the dispatch limits allow; `None` picks it from the shape.
+/// `(splits, chunk)`: how many `K` chunks an implicit-GEMM conv with `tiles` output tiles per (image, group),
+/// `batch` (image, group) pairs and `out_elems` outputs runs as, and the chunk length (a multiple of `bk`, so only
+/// the last chunk can end short; every chunk is non-empty). `want` forces the number of chunks (tests and tuning),
+/// clamped to what `K` and the dispatch limits allow; `None` picks it from the shape using [`MIN_CHUNK_TILES`].
 pub(crate) fn plan(
     bk: usize,
     k: usize,
@@ -38,13 +41,26 @@ pub(crate) fn plan(
     out_elems: usize,
     want: Option<usize>,
 ) -> (usize, usize) {
+    plan_with(bk, k, tiles, batch, out_elems, want, MIN_CHUNK_TILES)
+}
+
+/// [`plan`] with an explicit automatic `min_chunk_tiles` threshold (`splits <= k_tiles / min_chunk_tiles`).
+pub(crate) fn plan_with(
+    bk: usize,
+    k: usize,
+    tiles: usize,
+    batch: usize,
+    out_elems: usize,
+    want: Option<usize>,
+    min_chunk_tiles: usize,
+) -> (usize, usize) {
     let k_tiles = k.div_ceil(bk);
     let groups = tiles.saturating_mul(batch);
     let cap = MAX_SPLITS.min(k_tiles).min(MAX_PARTIAL_ELEMS / out_elems.max(1)).min(65535 / batch.max(1));
     let splits = match want {
         Some(s) => s.min(cap),
         None if groups >= MIN_GROUPS => 1,
-        None => TARGET_GROUPS.div_ceil(groups.max(1)).min(k_tiles / MIN_CHUNK_TILES).min(cap),
+        None => TARGET_GROUPS.div_ceil(groups.max(1)).min(k_tiles / min_chunk_tiles.max(1)).min(cap),
     }
     .max(1);
     if splits == 1 {

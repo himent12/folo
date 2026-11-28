@@ -88,13 +88,21 @@ fn gemm_all_transposes_odd_sizes() {
         for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
             for cfg in [
                 TileConfig::SMALL,
+                TileConfig::SMALL_16K,
                 TileConfig::MEDIUM,
                 TileConfig::LARGE,
+                TileConfig::LARGE_BK16,
                 TileConfig::ROWS32,
                 TileConfig::ROWS16,
             ] {
                 run(&GemmDesc::new(m, n, k, ta, tb, 1), Some(cfg), seed as u64);
             }
+        }
+    }
+    // Single-axis ragged shapes (individual CHECK_M / CHECK_N / CHECK_K) across all transpose combinations.
+    for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (seed, (m, n, k)) in [(101u64, (67, 64, 32)), (102, (64, 67, 32)), (103, (64, 64, 35))] {
+            run(&GemmDesc::new(m, n, k, ta, tb, 1), Some(TileConfig::SMALL), seed);
         }
     }
 }
@@ -200,7 +208,13 @@ fn gemm_rejects_bad_configs_and_sizes() {
         assert!(!cfg.valid(), "{cfg:?}");
         assert!(gemm::gemm_with_config(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw(), cfg).is_err());
     }
-    for cfg in [TileConfig::LARGE, TileConfig::MEDIUM, TileConfig::SMALL] {
+    for cfg in [
+        TileConfig::LARGE_BK16,
+        TileConfig::LARGE,
+        TileConfig::MEDIUM,
+        TileConfig::SMALL,
+        TileConfig::SMALL_16K,
+    ] {
         assert!(cfg.valid(), "{cfg:?}");
     }
     // Sizes whose extents overflow are rejected, not wrapped.

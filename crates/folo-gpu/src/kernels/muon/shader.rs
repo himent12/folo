@@ -629,14 +629,14 @@ fn gen_grouped(spec: &Spec) -> String {
         let _ = writeln!(
             s,
             "   {{\n    let more = t + 1u < nt;\n    if (more) {{\n      let k0 = (t + 1u) * {depth}u;\n{load}    }}\n{}\
-             \x20   if (more) {{\n{}    }}\n    workgroupBarrier();\n   }}",
+             \x20   if (more) {{\n{}      workgroupBarrier();\n    }}\n   }}",
             compute(0),
             store(1)
         );
         let _ = writeln!(
             s,
             "   if (t + 1u < nt) {{\n    let more = t + 2u < nt;\n    if (more) {{\n      let k0 = (t + 2u) * {depth}u;\n{load}    }}\n{}\
-             \x20   if (more) {{\n{}    }}\n    workgroupBarrier();\n   }}",
+             \x20   if (more) {{\n{}      workgroupBarrier();\n    }}\n   }}",
             compute(1),
             store(0)
         );

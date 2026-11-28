@@ -7,13 +7,13 @@
 use std::fmt::Write as _;
 
 use super::depthwise::DEPTHWISE_GRAD;
-use super::{Conv2dDesc, check_grad_desc, conv_spec, coop_grad};
-use crate::DType;
+use super::{Conv2dDesc, check_grad_desc, conv_spec, coop_grad, split};
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::{self, BatchStrides, GEMM, GemmDesc, base_spec, gemm_params};
 use crate::kernels::{check_buf, coop, prod};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::{DType, UnaryOp};
 
 /// WGSL of the stride-1 `CONV_MODE` 2 tap mask setup (shared by `gemm` and `coop/shader`): builds `vm` (bit
 /// `kh·KW + kw` set when the tap lands inside `(OH, OW)`) and `base_var` (the top-left output-gradient element of
@@ -491,16 +491,15 @@ fn conv2d_backward_input_subpixel(
         return Ok(false);
     }
     gemm::check_config(ctx, cfg)?;
-    let check = !g.m.is_multiple_of(cfg.bm as usize)
-        || !g.n.is_multiple_of(cfg.bn as usize)
-        || !g.k.is_multiple_of(cfg.bk as usize);
     let spec = base_spec(&g, cfg)
         .bool("VEC_A", true)
         .bool("VEC_B", false)
         .bool("VEC_C", d.w.is_multiple_of(4))
         .bool("TRANS_A", false)
         .bool("TRANS_B", false)
-        .bool("CHECK", check)
+        .bool("CHECK_M", !g.m.is_multiple_of(cfg.bm as usize))
+        .bool("CHECK_N", !g.n.is_multiple_of(cfg.bn as usize))
+        .bool("CHECK_K", !g.k.is_multiple_of(cfg.bk as usize) || g.k == 0)
         .u32("CONV_MODE", 1)
         .bool("SUBPIXEL", true)
         .u32("KH", 2)
@@ -580,17 +579,15 @@ fn conv2d_backward_input_phased(
         }
         let cfg = gemm::pick_config_conv(ctx, &g);
         gemm::check_config(ctx, cfg)?;
-        let check = !g.m.is_multiple_of(cfg.bm as usize)
-            || !g.n.is_multiple_of(cfg.bn as usize)
-            || !g.k.is_multiple_of(cfg.bk as usize)
-            || k_dim == 0;
         let spec = base_spec(&g, cfg)
             .bool("VEC_A", vec_a)
             .bool("VEC_B", false)
             .bool("VEC_C", false)
             .bool("TRANS_A", false)
             .bool("TRANS_B", false)
-            .bool("CHECK", check)
+            .bool("CHECK_M", !g.m.is_multiple_of(cfg.bm as usize))
+            .bool("CHECK_N", !g.n.is_multiple_of(cfg.bn as usize))
+            .bool("CHECK_K", !g.k.is_multiple_of(cfg.bk as usize) || k_dim == 0)
             .u32("CONV_MODE", 2);
         let kernel = ctx.kernel(&GEMM, ph.spec(conv_spec(spec, d)))?;
         let p = ph.params(gemm_params(&g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?)?;
@@ -772,25 +769,43 @@ pub fn conv2d_backward_input(
     }
     let cfg = gemm::pick_config_conv(ctx, &g);
     gemm::check_config(ctx, cfg)?;
-    let check = !g.m.is_multiple_of(cfg.bm as usize)
-        || !g.n.is_multiple_of(cfg.bn as usize)
-        || !g.k.is_multiple_of(cfg.bk as usize);
+    let (gx_tiles, gy_tiles, batch) =
+        (hw_in.div_ceil(cfg.bn as usize), cin_g.div_ceil(cfg.bm as usize), d.n * d.groups);
+    let (splits, chunk) = if d.win.stride == (1, 1) {
+        split::plan(cfg.bk as usize, k_dim, gx_tiles * gy_tiles, batch, total, None)
+    } else {
+        (1, k_dim)
+    };
     let spec = base_spec(&g, cfg)
         .bool("VEC_A", k_dim.is_multiple_of(4))
         .bool("VEC_B", false)
         .bool("VEC_C", hw_in.is_multiple_of(4))
         .bool("TRANS_A", false)
         .bool("TRANS_B", false)
-        .bool("CHECK", check)
-        .u32("CONV_MODE", 2);
+        .bool("CHECK_M", !g.m.is_multiple_of(cfg.bm as usize))
+        .bool("CHECK_N", !g.n.is_multiple_of(cfg.bn as usize))
+        .bool("CHECK_K", !g.k.is_multiple_of(cfg.bk as usize) || g.k == 0)
+        .u32("CONV_MODE", 2)
+        .bool("SPLIT", splits > 1)
+        .bool("OUT_F32", splits > 1 && dt == DType::F16);
     let kernel = ctx.kernel(&GEMM, conv_spec(spec, d))?;
     let p = gemm_params(&g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?;
-    let groups = [
-        hw_in.div_ceil(cfg.bn as usize) as u32,
-        cin_g.div_ceil(cfg.bm as usize) as u32,
-        u32::try_from(d.n * d.groups).unwrap_or(u32::MAX),
-    ];
-    ctx.dispatch(&kernel, &[wt.raw(), grad, ctx.dummy(), gx], &p, groups)
+    let groups = [gx_tiles as u32, gy_tiles as u32, u32::try_from(batch * splits).unwrap_or(u32::MAX)];
+    if splits == 1 {
+        return ctx.dispatch(&kernel, &[wt.raw(), grad, ctx.dummy(), gx], &p, groups);
+    }
+    let part = ctx.alloc(DType::F32.bytes(prod(&[splits, total])?))?;
+    let p = p.uz(splits)?.uz(chunk)?.uz(total)?;
+    ctx.dispatch(&kernel, &[wt.raw(), grad, ctx.dummy(), part.raw()], &p, groups)?;
+    let f = split::Finish {
+        splits,
+        out_elems: total,
+        plane: hw_in,
+        channels: d.c_in,
+        act: UnaryOp::Identity,
+        out: dt,
+    };
+    split::finish(ctx, &f, part.raw(), None, gx)
 }
 
 #[cfg(test)]
