@@ -25,14 +25,14 @@ impl Graph {
             let mut pts: Vec<f32> = an.points.iter().map(|p| p[0]).collect();
             pts.extend(an.points.iter().map(|p| p[1]));
             let a = an.len();
-            let points = self.float_init("decode.anchors", &[2, a], &pts);
-            let strides = self.float_init("decode.strides", &[1, a], &an.strides);
+            let points = self.f32_init("decode.anchors", &[2, a], &pts);
+            let strides = self.f32_init("decode.strides", &[1, a], &an.strides);
             return (points, strides);
         }
         let (zero, one) = (self.i64_const(&[0], true), self.i64_const(&[1], true));
         let (two, four) = (self.i64_const(&[2], false), self.i64_const(&[4], false));
-        let to = AttrValue::Int(self.elem.code());
-        let half = self.float_init("decode.half", &[], &[0.5]);
+        let to = AttrValue::Int(DataType::Float.code());
+        let half = self.f32_init("decode.half", &[], &[0.5]);
         let (mut pts, mut strides_out) = (vec![], vec![]);
         for ((x, name), &s) in feats.iter().zip(LEVELS).zip(strides) {
             let p = format!("decode.{name}");
@@ -64,7 +64,7 @@ impl Graph {
             let gx = self.reshape(&format!("{p}.flat_x"), &gx, &[1, -1]);
             let gy = self.reshape(&format!("{p}.flat_y"), &gy, &[1, -1]);
             pts.push(self.concat(&format!("{p}.points"), &[&gx, &gy], 0));
-            let sv = self.float_init(&format!("{p}.stride"), &[1, 1], &[s as f32]);
+            let sv = self.f32_init(&format!("{p}.stride"), &[1, 1], &[s as f32]);
             let n = self.node("Shape", &format!("{p}.count"), &[&gx], vec![]);
             strides_out.push(self.node("Expand", &format!("{p}.strides"), &[&sv, &n], vec![]));
         }
@@ -77,11 +77,12 @@ impl Graph {
     /// When `iou_raw` (`[B, 1, A]`) is supplied (FOLO v2 with `iou_head = true`), class probabilities are fused
     /// via geometric mean `sqrt(sigmoid(cls_raw) * sigmoid(iou_raw))` (`DEFAULT_IOU_FUSION_ALPHA = 0.5`).
     ///
-    /// When `f32_output` is true (used by end-to-end `o2o` selection), an `F16` graph widens boxes and logits to
-    /// `F32` before `Sigmoid` / IoU fusion and returns `F32` directly so `TopK` never loses precision through `F16`
-    /// rounding. For dense `F16` output with `iou_raw`, logits are still widened to `F32` before `Sigmoid` so
-    /// subnormal `F16` probabilities do not flush to zero before the square root, and only the fused scores are
-    /// narrowed back to `F16`.
+    /// When `self.elem == DataType::Float16`, DFL softmax, anchor/stride arithmetic, and box coordinate decoding
+    /// always run in `F32` (never quantizing box coordinates to `F16` mid-decode). When `f32_output` is true
+    /// (used by end-to-end `o2o` selection), logits are also widened to `F32` before `Sigmoid` / IoU fusion and
+    /// `[boxes, scores]` stays `F32` so `TopK` never loses precision through `F16` rounding. When `!f32_output`,
+    /// decoded `boxes` (and `F32`-fused `iou_raw` scores, if present) are narrowed to `F16` only at the final
+    /// concatenation.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode(
         &mut self,
@@ -97,11 +98,13 @@ impl Graph {
     ) -> Result<String> {
         let half = self.elem == DataType::Float16;
         let r = reg_max;
-        let logits = self.reshape("decode.dfl_logits", box_raw, &[0, 4, r as i64, -1]); // [B, 4, R, A]
+        let box_in =
+            if half { self.cast("decode.box_f32", box_raw, DataType::Float) } else { box_raw.to_string() };
+        let logits = self.reshape("decode.dfl_logits", &box_in, &[0, 4, r as i64, -1]); // [B, 4, R, A]
         let prob =
             self.node("Softmax", "decode.dfl_softmax", &[&logits], attrs([("axis", AttrValue::Int(2))]));
         let bins: Vec<f32> = (0..r).map(|i| i as f32).collect();
-        let proj = self.float_init("decode.dfl_bins", &[1, 1, r, 1], &bins);
+        let proj = self.f32_init("decode.dfl_bins", &[1, 1, r, 1], &bins);
         let weighted = self.node("Mul", "decode.dfl_weighted", &[&prob, &proj], vec![]);
         let axis = self.i64_const(&[2], false);
         let dist = self.node(
@@ -117,7 +120,7 @@ impl Graph {
         let x2y2 = self.node("Add", "decode.x2y2_cells", &[&points, &rb], vec![]);
         let x1y1 = self.node("Mul", "decode.x1y1", &[&x1y1, &strides], vec![]);
         let x2y2 = self.node("Mul", "decode.x2y2", &[&x2y2, &strides], vec![]);
-        let mut boxes = self.concat("decode.boxes", &[&x1y1, &x2y2], 1); // [B, 4, A]
+        let mut boxes = self.concat("decode.boxes", &[&x1y1, &x2y2], 1); // [B, 4, A] in F32
         let widen_scores = half && (iou_raw.is_some() || f32_output);
         let cls_in = if widen_scores {
             self.cast("decode.cls_f32", cls_raw, DataType::Float)
@@ -135,10 +138,11 @@ impl Graph {
             let prod = self.mul("decode.iou_prod", &scores, &p_iou);
             scores = self.node("Sqrt", "decode.iou_fused", &[&prod], vec![]);
         }
-        if half && f32_output {
-            boxes = self.cast("decode.boxes_f32", &boxes, DataType::Float);
-        } else if widen_scores {
-            scores = self.cast("decode.scores_f16", &scores, DataType::Float16);
+        if half && !f32_output {
+            boxes = self.cast("decode.boxes_f16", &boxes, DataType::Float16);
+            if widen_scores {
+                scores = self.cast("decode.scores_f16", &scores, DataType::Float16);
+            }
         }
         Ok(self.concat("decode.channels", &[&boxes, &scores], 1)) // [B, 4 + nc, A]
     }

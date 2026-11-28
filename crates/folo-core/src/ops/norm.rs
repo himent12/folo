@@ -26,7 +26,10 @@ fn check_norm_args(
     }
     for param in [weight, bias].into_iter().flatten() {
         x.check_same_device(param, op)?;
-        param.check_float_like(x, op)?;
+        // Under AMP, F16 activations may be paired with F32 master weight/bias parameters.
+        if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) {
+            param.check_float_like(x, op)?;
+        }
         if param.dims() != [d] {
             return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[d]), rhs: param.shape().clone() });
         }
@@ -38,9 +41,10 @@ impl Tensor {
     /// Layer normalisation over the last dimension `d` of `self` (`[.., d]`):
     /// `y = ((x - mean) / sqrt(var + eps)) * weight + bias` with biased variance.
     ///
-    /// `weight` and `bias`, when given, have shape `[d]` and match `self`'s device and dtype. `F16` inputs (on
-    /// backends whose [`crate::backend::Backend::computes_f16`] is true, like [`Tensor::mean`]) are normalised in
-    /// `F32` and rounded back to `F16`.
+    /// `weight` and `bias`, when given, have shape `[d]` and match `self`'s device and dtype (or `F32` master
+    /// parameters when `self` is `F16` under AMP). `F16` inputs (on backends whose
+    /// [`crate::backend::Backend::computes_f16`] is true, like [`Tensor::mean`]) are normalised in `F32` and
+    /// rounded back to `F16`, so `F32` master parameters receive exact `F32` gradients without `F16` overflow.
     pub fn layer_norm(&self, weight: Option<&Tensor>, bias: Option<&Tensor>, eps: f32) -> Result<Tensor> {
         let (outer, d) = check_norm_args(self, weight, bias, eps, "layer_norm")?;
         if self.dtype() == DType::F16 {
@@ -150,9 +154,10 @@ impl Tensor {
     /// Root-mean-square normalisation over the last dimension `d` of `self` (`[.., d]`):
     /// `y = (x / sqrt(mean(x^2) + eps)) * weight`.
     ///
-    /// `weight`, when given, has shape `[d]` and matches `self`'s device and dtype. `F16` inputs (on backends
-    /// whose [`crate::backend::Backend::computes_f16`] is true, like [`Tensor::mean`]) are normalised in `F32`
-    /// and rounded back to `F16`.
+    /// `weight`, when given, has shape `[d]` and matches `self`'s device and dtype (or `F32` master weight when
+    /// `self` is `F16` under AMP). `F16` inputs (on backends whose [`crate::backend::Backend::computes_f16`] is
+    /// true, like [`Tensor::mean`]) are normalised in `F32` and rounded back to `F16`, so `F32` master weights
+    /// receive exact `F32` gradients without `F16` overflow.
     pub fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> Result<Tensor> {
         let (outer, d) = check_norm_args(self, weight, None, eps, "rms_norm")?;
         if self.dtype() == DType::F16 {
@@ -471,5 +476,17 @@ mod tests {
         // Composite scaled helper matches on extreme values too.
         assert!((super::scaled_normalize(&hi, 0.0).unwrap().item::<f32>().unwrap() - 1.0).abs() < 1e-6);
         assert!((super::scaled_normalize(&lo, 0.0).unwrap().item::<f32>().unwrap() - 1.0).abs() < 1e-6);
+
+        // 5. Mixed-dtype validation on CPU: F32 input rejects F16 params; F16 input rejected on CPU.
+        let xf32 = Tensor::ones([2, 4]);
+        let wf16 = Tensor::ones([4]).to_dtype(crate::DType::F16).unwrap();
+        let bf16 = Tensor::zeros([4]).to_dtype(crate::DType::F16).unwrap();
+        assert!(matches!(xf32.layer_norm(Some(&wf16), None, 1e-5), Err(crate::Error::DTypeMismatch { .. })));
+        assert!(matches!(xf32.layer_norm(None, Some(&bf16), 1e-5), Err(crate::Error::DTypeMismatch { .. })));
+        assert!(matches!(xf32.rms_norm(Some(&wf16), 1e-5), Err(crate::Error::DTypeMismatch { .. })));
+        let xf16 = xf32.to_dtype(crate::DType::F16).unwrap();
+        let wf32 = Tensor::ones([4]);
+        assert!(matches!(xf16.layer_norm(Some(&wf32), None, 1e-5), Err(crate::Error::DTypeMismatch { .. })));
+        assert!(matches!(xf16.rms_norm(Some(&wf32), 1e-5), Err(crate::Error::DTypeMismatch { .. })));
     }
 }

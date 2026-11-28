@@ -6,7 +6,6 @@
 use smallvec::SmallVec;
 
 use super::{with_views, with_views_dyn};
-use crate::autocast::casts;
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, OptimStep, RunningUpdate, UnaryOp};
 use crate::{DType, Error, Result, Shape, Tensor, no_grad};
@@ -51,12 +50,38 @@ fn conv_out_shape_dims(
     Some(Shape::new(&[n, o, oh, ow]))
 }
 
+/// Whether a non-recording `conv2d_act` / `conv2d_act_cat` call should cast its `F32` operands to `F16`
+/// under [`crate::autocast`] (matching [`Tensor::conv2d_with`]'s `casts(x) || casts(weight)` semantics).
+fn can_autocast_conv2d(xs: &[&Tensor], weight: &Tensor, bias: Option<&Tensor>) -> bool {
+    if crate::autocast::autocast_dtype() != Some(DType::F16) {
+        return false;
+    }
+    let Some(&first) = xs.first() else { return false };
+    let dev = first.device();
+    if dev.is_cpu() || !first.backend().is_ok_and(|b| b.computes_f16()) {
+        return false;
+    }
+    if !weight.dtype().is_float() || weight.device() != dev {
+        return false;
+    }
+    if !xs.iter().all(|x| x.device() == dev && x.dtype().is_float()) {
+        return false;
+    }
+    if !bias.is_none_or(|b| b.device() == dev && b.dtype().is_float()) {
+        return false;
+    }
+    xs.iter().any(|x| x.dtype() == DType::F32)
+        || weight.dtype() == DType::F32
+        || bias.is_some_and(|b| b.dtype() == DType::F32)
+}
+
 impl Tensor {
     /// `act(conv2d(self, weight) + bias)` (`act = None` is the identity), the inference form of a fused
     /// Conv + BN + activation block. When nothing is being recorded (grad mode off, or no operand requires
     /// grad) and the backend has a fused kernel ([`crate::backend::Backend::conv2d_act`]), this is one kernel
-    /// with bias and activation in the epilogue; otherwise it is [`Tensor::conv2d_with`] then
-    /// [`Tensor::unary`], with autograd.
+    /// with bias and activation in the epilogue (under [`crate::autocast`] on an `F16`-capable backend, `F32`
+    /// operands are cast to `F16` first so frozen/eval convs stay in `F16`); otherwise it is
+    /// [`Tensor::conv2d_with`] then [`Tensor::unary`], with autograd.
     pub fn conv2d_act(
         &self,
         weight: &Tensor,
@@ -66,7 +91,7 @@ impl Tensor {
     ) -> Result<Tensor> {
         let records = is_grad_enabled()
             && (self.requires_grad() || weight.requires_grad() || bias.is_some_and(Tensor::requires_grad));
-        if !records && (casts(self) || casts(weight) || bias.is_some_and(casts)) {
+        if !records && can_autocast_conv2d(&[self], weight, bias) {
             return self.conv2d_act_autocast(weight, bias, p, act);
         }
         let (dev, dt) = (self.device(), self.dtype());
@@ -125,8 +150,9 @@ impl Tensor {
 
     /// [`Tensor::conv2d_act`] of `Tensor::cat(xs, 1)`. When nothing is being recorded and the backend has the
     /// kernel ([`crate::backend::Backend::conv2d_act_cat`]: the CPU, and the GPU for 1×1 convs), the conv reads
-    /// each part in place and the concatenation is never written; otherwise this is `cat` then
-    /// [`Tensor::conv2d_act`], with autograd.
+    /// each part in place and the concatenation is never written (under [`crate::autocast`] on an `F16`-capable
+    /// backend, `F32` operands are cast to `F16` first so frozen/eval convs stay in `F16`); otherwise this is
+    /// `cat` then [`Tensor::conv2d_act`], with autograd.
     pub fn conv2d_act_cat(
         xs: &[&Tensor],
         weight: &Tensor,
@@ -142,7 +168,7 @@ impl Tensor {
             && (xs.iter().any(|x| x.requires_grad())
                 || weight.requires_grad()
                 || bias.is_some_and(Tensor::requires_grad));
-        if !records && (xs.iter().any(|x| casts(x)) || casts(weight) || bias.is_some_and(casts)) {
+        if !records && can_autocast_conv2d(xs, weight, bias) {
             return Self::conv2d_act_cat_autocast(xs, weight, bias, p, act);
         }
         let (dev, dt) = (first.device(), first.dtype());

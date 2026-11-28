@@ -7,8 +7,8 @@ use folo_core::{DType, Device, Grads, Tensor, TensorId, no_grad};
 use rayon::prelude::*;
 
 use super::simd::{
-    ScaledSumSq, axpby_slice, check_finite_slice, check_sum_sq_f64_slice, scale_slice, scale2_slice,
-    sum_sq_f64_slice, unscale_check_slice, unscale_check_sum_sq_slice,
+    ScaledSumSq, axpby_slice, check_finite_slice, check_sum_sq_f64_slice, scale_slice_f64, sum_sq_f64_slice,
+    unscale_check_slice, unscale_check_sum_sq_slice,
 };
 use super::{GradSource, PAR_THRESHOLD, cpu_fast, storage_key};
 use crate::Result;
@@ -451,66 +451,20 @@ impl GradAccumulator {
         Ok(stats)
     }
 
-    /// Scale every valid CPU buffer by `c64` in place (AVX2, parallelized when large). When `c64` is a positive
-    /// subnormal or underflows `f32`, uses two normal `f32` factors `f1 · f2 = c64` in one pass via
-    /// [`scale2_slice`] when both stay normal (`c64 >= f32::MIN_POSITIVE²`), and falls back to widened `f64`
-    /// scaling for tinier positive factors so finite gradients never turn into `NaN` via `0 * Inf`.
+    /// Scale every valid CPU buffer by `c64` in place via [`scale_slice_f64`] (AVX2, parallelized when large,
+    /// avoiding subnormal `f32` underflow so finite gradients never turn into `NaN` via `0 * Inf`).
     fn scale_cpu_valid_f64(&self, c64: f64) -> Result<()> {
-        #[derive(Clone, Copy)]
-        enum ScaleMode {
-            Single(f32),
-            Split(f32, f32),
-            Wide(f64),
-        }
         let _g = no_grad();
         let total: usize =
             self.slots.iter().filter(|s| s.valid).map(|s| s.buf.as_ref().expect("valid").numel()).sum();
-        let mode = if c64 > 0.0 && c64 < f32::MIN_POSITIVE as f64 {
-            let f1 = c64.sqrt() as f32;
-            let f2 = if f1 >= f32::MIN_POSITIVE { (c64 / f1 as f64) as f32 } else { 0.0 };
-            if f1 >= f32::MIN_POSITIVE && f2 >= f32::MIN_POSITIVE && f2.is_finite() {
-                ScaleMode::Split(f1, f2)
-            } else {
-                ScaleMode::Wide(c64)
-            }
-        } else {
-            ScaleMode::Single(c64 as f32)
-        };
         let scale_one = |b: &Tensor| -> Result<()> {
-            match mode {
-                ScaleMode::Single(c32) => {
-                    if cpu_fast(&[b]) {
-                        b.update_f32(|s| scale_slice(s, c32))?;
-                    } else {
-                        b.mul_scalar_assign(c32)?;
-                    }
-                }
-                ScaleMode::Split(f1, f2) => {
-                    if cpu_fast(&[b]) {
-                        b.update_f32(|s| scale2_slice(s, f1, f2))?;
-                    } else {
-                        b.mul_scalar_assign(f1)?;
-                        b.mul_scalar_assign(f2)?;
-                    }
-                }
-                ScaleMode::Wide(c) => {
-                    if cpu_fast(&[b]) {
-                        b.update_f32(|s| {
-                            for v in s {
-                                *v = (*v as f64 * c) as f32;
-                            }
-                        })?;
-                    } else {
-                        let vals: Vec<f32> = b
-                            .to_dtype(DType::F32)?
-                            .to_vec::<f32>()?
-                            .into_iter()
-                            .map(|v| (v as f64 * c) as f32)
-                            .collect();
-                        let scaled = Tensor::from_vec(vals, b.shape().clone())?.to_dtype(b.dtype())?;
-                        b.copy_from(&scaled)?;
-                    }
-                }
+            if cpu_fast(&[b]) {
+                b.update_f32(|s| scale_slice_f64(s, c64))?;
+            } else {
+                let mut vals = b.to_dtype(DType::F32)?.to_vec::<f32>()?;
+                scale_slice_f64(&mut vals, c64);
+                let scaled = Tensor::from_vec(vals, b.shape().clone())?.to_dtype(b.dtype())?;
+                b.copy_from(&scaled)?;
             }
             Ok(())
         };

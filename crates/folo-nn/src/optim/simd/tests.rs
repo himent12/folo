@@ -1,5 +1,5 @@
 use super::norm::{
-    check_finite_scalar, check_sum_sq_f64_scalar, scale2_scalar, unscale_check_scalar,
+    check_finite_scalar, check_sum_sq_f64_scalar, scale2_scalar, scale2_slice, unscale_check_scalar,
     unscale_check_sum_sq_scalar,
 };
 use super::vec_ops::{axpby_scalar, muon_momentum_nesterov_scalar};

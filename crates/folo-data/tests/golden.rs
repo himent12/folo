@@ -160,10 +160,10 @@ fn configs() -> Vec<(&'static str, LoaderConfig)> {
 const MEMORY: [[u64; 3]; 7] = [
     [0x5ce2a31e57129d69, 0xe104be4e3207f810, 0x07cf6fcb693f9bed], // mosaic
     [0x6945f9cf19b6fe78, 0xf206d88d1ad958ea, 0x6ed911a0b1f2d839], // mosaic f32
-    [0x13c3cf193f1f0b08, 0xec65bce9aec67241, 0x50a12c7c7e9844ea], // mosaic rotate shear
+    [0x919b630f88c98e95, 0xe2c2b8b0e1166e30, 0x86c7381fb5d87bd2], // mosaic rotate shear
     [0xd7377d82bd5a84c7, 0xa42a61fcd51832ba, 0xc8f3dc120459fc20], // mosaic mixup flipud
     [0x88761083e2583a4e, 0x0af8c06fb8af7a13, 0xa41849ee9dfd1ff4], // letterbox affine
-    [0x2632101e15d4ced5, 0x2b575568868497ae, 0x4231f41091d0a539], // letterbox rotate
+    [0x2632101e15d4ced5, 0x9aaf612a7f5febd4, 0x294a343405237459], // letterbox rotate
     [0xea623c3047d63d32, 0x37bb43098ebcf986, 0xfcd39d551b839d21], // validation
 ];
 
@@ -171,10 +171,10 @@ const MEMORY: [[u64; 3]; 7] = [
 const FILES: [[u64; 3]; 7] = [
     [0x769143e2f27ab3cb, 0x97d51be981ea7f47, 0xdc4387d1c26d1c43], // mosaic
     [0xd9fdb5048d2a9ff6, 0x68eb6ed52df6c114, 0xf1e9c01eb427c98f], // mosaic f32
-    [0xfd2a20e1bb1f6727, 0x8bbf505daeb6dd50, 0x94a09245c722c329], // mosaic rotate shear
+    [0xa0cc21451293cfde, 0x04cffc60561c8dc1, 0x97f56b663c51ca79], // mosaic rotate shear
     [0xcd9645145c5f1ba7, 0xca6d7316fb4d23f8, 0x55559713b8e0047d], // mosaic mixup flipud
     [0x4b090b7071e843d6, 0x2ad1b5c16a255478, 0x39323e91ed62f131], // letterbox affine
-    [0xfef88d020ae5523b, 0xd1bf16cd822f335b, 0xfc03b06dee416342], // letterbox rotate
+    [0xfef88d020ae5523b, 0x495fd4f960606b01, 0x272388b7f0109452], // letterbox rotate
     [0x16a2a94ab03abb96, 0x883c7ab7b77b851f, 0x3676ef8b3ddcaaa7], // validation
 ];
 
@@ -230,7 +230,7 @@ fn batches_from_files_are_golden() {
 /// of the larger files are pool-sized at either imgsz.
 const LARGE: [[u64; 3]; 4] = [
     [0xa4efaa43906f678b, 0xf00810c7dd3675e8, 0x80eacf6d3e6c7bd0], // mosaic
-    [0x26f1f3d83c43b64d, 0x24b33b064b006555, 0x8779b930596dfee4], // mosaic rotate shear
+    [0xf96217ea54fd8af5, 0x3b23d9d21ae11684, 0x0fc80b247dcf8273], // mosaic rotate shear
     [0xf4f4561b2004e1f1, 0x030bcfc33f154304, 0x9b82352ea4240c26], // letterbox affine
     [0x3602c5be7c80e213, 0x5334afa76a869a38, 0x4a39ce535f8dd160], // validation
 ];

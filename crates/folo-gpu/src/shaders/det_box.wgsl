@@ -265,7 +265,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         } else if (box_kind == 2u) {
             l_base = saeiou_loss_f(pd, tb, rpiou_beta, rpiou_kappa, rpiou_delta);
         } else {
-            l_base = 1.0 - ciou_eps(pd, tb);
+            // Clamp strictly negative extents/union and alpha denominator to match GPU backward and host `ciou`.
+            let eps = 1e-7;
+            let w1 = max(pd.z - pd.x, 0.0);
+            let h1 = max(pd.w - pd.y, 0.0) + eps;
+            let w2 = max(tb.z - tb.x, 0.0);
+            let h2 = max(tb.w - tb.y, 0.0) + eps;
+            let inter = max(min(pd.z, tb.z) - max(pd.x, tb.x), 0.0) * max(min(pd.w, tb.w) - max(pd.y, tb.y), 0.0);
+            let uni = max(w1 * h1 + w2 * h2 - inter, 0.0) + eps;
+            let iou = inter / uni;
+            let cw = max(max(pd.z, tb.z) - min(pd.x, tb.x), 0.0);
+            let ch = max(max(pd.w, tb.w) - min(pd.y, tb.y), 0.0);
+            let c2 = cw * cw + ch * ch + eps;
+            let dx = tb.x + tb.z - pd.x - pd.z;
+            let dy = tb.y + tb.w - pd.y - pd.w;
+            let rho2 = (dx * dx + dy * dy) * 0.25;
+            let dd = atan_wh(w2, h2) - atan_wh(w1, h1);
+            let v = V_K * dd * dd;
+            let alpha = v / max(v - iou + (1.0 + eps), eps);
+            l_base = 1.0 - (iou - (rho2 / c2 + v * alpha));
         }
         var l_box = l_base;
         if (lam > 0.0) {
@@ -386,21 +404,32 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let iou = inter * inv_uni;
         let deficit = max(area1 - inter, 0.0) + max(area2 - inter, 0.0) + eps_eff;
         let g_u = -(1.0 - rpiou_beta + 2.0 * rpiou_beta * iou);
-        let g_scale_x = g_base * g_u * inv_sx * inv_uni;
-        let g_scale_y = g_base * g_u * inv_sy * inv_uni;
+        let g_scale_x = g_u * inv_sx * inv_uni;
+        let g_scale_y = g_u * inv_sy * inv_uni;
         let h1s_act = select(0.0, h1s, pd.z > pd.x);
         let w1s_act = select(0.0, w1s, pd.w > pd.y);
         let c_x1 = select(0.0, w_max(pd.x, tb.x), ix > 0.0);
         let c_x2 = select(0.0, w_min(pd.z, tb.z), ix > 0.0);
         let c_y1 = select(0.0, w_max(pd.y, tb.y), iy > 0.0);
         let c_y2 = select(0.0, w_min(pd.w, tb.w), iy > 0.0);
+        // Keep focal-IoU and edge derivatives in `fiou_d` / `(edge_m, edge_e)` so S-AEIoU shares the
+        // dominant-bin-centered exponent-split DFL Jacobian with R-PIoU.
+        fiou_d = vec4<f32>(
+            g_scale_x * ((inter * (2.0 * c_x1 * ihs - h1s_act) + deficit * (c_x1 * ihs)) * inv_uni),
+            g_scale_y * ((inter * (2.0 * c_y1 * iws - w1s_act) + deficit * (c_y1 * iws)) * inv_uni),
+            g_scale_x * ((inter * (2.0 * c_x2 * ihs - h1s_act) + deficit * (c_x2 * ihs)) * inv_uni),
+            g_scale_y * ((inter * (2.0 * c_y2 * iws - w1s_act) + deficit * (c_y2 * iws)) * inv_uni),
+        );
         let m_d = max(max(w2, h2), rpiou_delta);
         let sc_d = select(1.0, 1e-20, m_d > 1e18);
         let sx_n = w2 * sc_d + rpiou_delta * sc_d;
         let sy_n = h2 * sc_d + rpiou_delta * sc_d;
         let inv_sum_n = 1.0 / (sx_n + sy_n);
         let rk = sqrt(rpiou_kappa);
-        let c_edge = g_base * ((0.5 * rk * sc_d) * inv_sum_n);
+        let c_edge_sp = mul_split(
+            g_base_sp,
+            mul_split(norm_f32(0.5 * rk * sc_d), norm_f32(inv_sum_n)),
+        );
         let sc_x = select(1.0, 1e-20, max(w2, rpiou_delta) > 1e18);
         let sc_y = select(1.0, 1e-20, max(h2, rpiou_delta) > 1e18);
         let sx_x = w2 * sc_x + rpiou_delta * sc_x;
@@ -409,31 +438,34 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let qt_x2 = inv_sqrt_1p_sq(rk * ((pd.z * sc_x - tb.z * sc_x) / sx_x));
         let qt_y1 = inv_sqrt_1p_sq(rk * ((pd.y * sc_y - tb.y * sc_y) / sy_y));
         let qt_y2 = inv_sqrt_1p_sq(rk * ((pd.w * sc_y - tb.w * sc_y) / sy_y));
-        gx1 = -g_scale_x * ((inter * (2.0 * c_x1 * ihs - h1s_act) + deficit * (c_x1 * ihs)) * inv_uni)
-              + c_edge * qt_x1.y * (qt_x1.x * qt_x1.x);
-        gy1 = -g_scale_y * ((inter * (2.0 * c_y1 * iws - w1s_act) + deficit * (c_y1 * iws)) * inv_uni)
-              + c_edge * qt_y1.y * (qt_y1.x * qt_y1.x);
-        gx2 =  g_scale_x * ((inter * (2.0 * c_x2 * ihs - h1s_act) + deficit * (c_x2 * ihs)) * inv_uni)
-              + c_edge * qt_x2.y * (qt_x2.x * qt_x2.x);
-        gy2 =  g_scale_y * ((inter * (2.0 * c_y2 * iws - w1s_act) + deficit * (c_y2 * iws)) * inv_uni)
-              + c_edge * qt_y2.y * (qt_y2.x * qt_y2.x);
+        let s0 = mul_split(c_edge_sp, norm_f32(-qt_x1.y * (qt_x1.x * qt_x1.x)));
+        let s1 = mul_split(c_edge_sp, norm_f32(-qt_y1.y * (qt_y1.x * qt_y1.x)));
+        let s2 = mul_split(c_edge_sp, norm_f32(qt_x2.y * (qt_x2.x * qt_x2.x)));
+        let s3 = mul_split(c_edge_sp, norm_f32(qt_y2.y * (qt_y2.x * qt_y2.x)));
+        edge_m = vec4<f32>(s0.x, s1.x, s2.x, s3.x);
+        edge_e = vec4<f32>(s0.y, s1.y, s2.y, s3.y);
     } else {
         let eps = 1e-7;
-        let w1 = pd.z - pd.x;
-        let h1 = pd.w - pd.y + eps;
-        let w2 = tb.z - tb.x;
-        let h2 = tb.w - tb.y + eps;
+        let w1_raw = pd.z - pd.x;
+        let h1_raw = pd.w - pd.y;
+        let w1 = max(w1_raw, 0.0);
+        let h1 = max(h1_raw, 0.0) + eps;
+        let w2 = max(tb.z - tb.x, 0.0);
+        let h2 = max(tb.w - tb.y, 0.0) + eps;
         let ix = min(pd.z, tb.z) - max(pd.x, tb.x);
         let iy = min(pd.w, tb.w) - max(pd.y, tb.y);
         let iw = max(ix, 0.0);
         let ih = max(iy, 0.0);
         let inter = iw * ih;
-        let uni = w1 * h1 + w2 * h2 - inter + eps;
+        let uni_raw = w1 * h1 + w2 * h2 - inter;
+        let uni = max(uni_raw, 0.0) + eps;
         let inv_uni = 1.0 / uni;
         let inv_uni2 = inv_uni * inv_uni;
         let iou = inter * inv_uni;
-        let cw = max(pd.z, tb.z) - min(pd.x, tb.x);
-        let ch = max(pd.w, tb.w) - min(pd.y, tb.y);
+        let cw_raw = max(pd.z, tb.z) - min(pd.x, tb.x);
+        let ch_raw = max(pd.w, tb.w) - min(pd.y, tb.y);
+        let cw = max(cw_raw, 0.0);
+        let ch = max(ch_raw, 0.0);
         let c2 = cw * cw + ch * ch + eps;
         let inv_c2 = 1.0 / c2;
         let dx = tb.x + tb.z - pd.x - pd.z;
@@ -443,21 +475,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let r1 = w1 * inv_h1;
         let dd = atan_wh(w2, h2) - atan_wh(w1, h1);
         let v = dd * dd * V_K;
-        let alpha = v / (v - iou + (1.0 + eps));
+        let alpha = v / max(v - iou + (1.0 + eps), eps);
 
         let gc = -g_base;
         let g_rho2 = -gc * inv_c2;
         let g_c2 = gc * rho2 * (inv_c2 * inv_c2);
         let g_v = -gc * alpha;
-        let g_inter = gc * (inv_uni + inter * inv_uni2);
-        let g_uni = -gc * inter * inv_uni2;
+        let g_uni = select(0.0, -gc * inter * inv_uni2, uni_raw >= 0.0);
+        let g_inter = gc * inv_uni - g_uni;
         let g_r1 = -g_v * V_K * 2.0 * dd / (1.0 + r1 * r1);
-        let g_w1 = g_uni * h1 + g_r1 * inv_h1;
-        let g_h1 = g_uni * w1 - g_r1 * r1 * inv_h1;
+        let g_w1 = select(0.0, g_uni * h1 + g_r1 * inv_h1, w1_raw >= 0.0);
+        let g_h1 = select(0.0, g_uni * w1 - g_r1 * r1 * inv_h1, h1_raw >= 0.0);
         let g_ix = select(0.0, g_inter * ih, ix > 0.0);
         let g_iy = select(0.0, g_inter * iw, iy > 0.0);
-        let g_cw = g_c2 * 2.0 * cw;
-        let g_ch = g_c2 * 2.0 * ch;
+        let g_cw = select(0.0, g_c2 * 2.0 * cw, cw_raw >= 0.0);
+        let g_ch = select(0.0, g_c2 * 2.0 * ch, ch_raw >= 0.0);
         let g_dx = g_rho2 * 0.5 * dx;
         let g_dy = g_rho2 * 0.5 * dy;
         gx1 = -g_w1 - g_ix * w_max(pd.x, tb.x) - g_cw * w_min(pd.x, tb.x) - g_dx;
@@ -603,8 +635,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         // form: pairing equal-distance offsets cancels symmetric neighbors first so tiny outer tails survive.
         let k_star = side_kstar[side];
         let z_sp = norm_f32(side_z[side]);
+        let use_split_jac = box_kind == 1u || box_kind == 2u;
         var delta_sp = vec2<f32>(0.0, 0.0);
-        if (box_kind == 1u) {
+        if (use_split_jac) {
             for (var m = 1u; m < R; m++) {
                 var pr = vec2<f32>(0.0, 0.0);
                 if (k_star + m < R) {
@@ -632,7 +665,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             let q = p[sb + k];
             let jac = q * (f32(k) - d[side]);
             var gk = g_d[side] * jac + sd * wsum * q;
-            if (box_kind == 1u) {
+            if (use_split_jac) {
                 var q_sp = norm_f32(q);
                 if (q < 1e-30) {
                     q_sp = div_split(exp_diff_split(x_raw[sb + k], side_m[side]), z_sp);

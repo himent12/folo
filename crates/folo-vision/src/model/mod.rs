@@ -11,9 +11,9 @@
 //!   [`FoloModel::open`] and [`FoloModel::transfer_from`] (partial loading for a new class list) go through
 //!   folo-nn's `.folo` format (docs/FORMAT.md).
 //!
-//! Files: [`blocks`] (§2), [`head`] (§6), `io.rs` (`.folo` weight IO), `predict.rs` (decode and the raw prediction
-//! path, §6.4 and §9.3), `lazy.rs` and `lazy_gpu.rs` (candidate-first prediction on the CPU and on a GPU, §9.5),
-//! [`quant`] (int8 inference, §9.6), and [`v2`] (FOLO v2-Iso clean-sheet model family).
+//! Files: [`blocks`] (§2), [`head`] (§6), `io.rs` (`.folo` weight IO), `predict/` (decode, DFL aux stats and
+//! the raw prediction path, §6.4 and §9.3), `lazy.rs` and `lazy_gpu.rs` (candidate-first prediction on the CPU
+//! and on a GPU, §9.5), [`quant`] (int8 inference, §9.6), and [`v2`] (FOLO v2-Iso clean-sheet model family).
 //! This file holds [`FoloModel`] itself: construction for a scale and class count, the forward pass, fusion and
 //! device moves.
 //!
@@ -542,7 +542,7 @@ impl FoloModel {
         if let Some(c) = &cal {
             // Every boundary the graph reads must have a usable range: one small f32 pass of the fake-quant
             // reference names the first gap.
-            let x = folo_core::Tensor::zeros([1, 3, 64, 64]);
+            let x = folo_core::Tensor::zeros([1, self.config.in_channels, 64, 64]);
             let _g = folo_core::no_grad();
             quant::FakeQuant::new(c).features(self, &x).map_err(|e| Error::Invalid(e.to_string()))?;
         }
@@ -933,5 +933,21 @@ mod tests {
         };
         assert_eq!(fused_out.box_raw.to_vec::<f32>().unwrap(), fused2_out.box_raw.to_vec::<f32>().unwrap());
         assert_eq!(fused_out.cls_raw.to_vec::<f32>().unwrap(), fused2_out.cls_raw.to_vec::<f32>().unwrap());
+    }
+
+    #[test]
+    fn set_int8_respects_config_in_channels() {
+        let mut m = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
+        let c0 = m.backbone.stem.conv.config().out_channels;
+        let mut rng = Rng::seed(55);
+        m.config.in_channels = 4;
+        m.backbone.stem = Init::new(&mut rng).conv(4, c0, 3, 2);
+        m.fuse().unwrap();
+        let x = Tensor::zeros([1, 4, 64, 64]);
+        let cal = quant::calibrate(&m, || std::iter::once(Ok(x.clone())), quant::Method::MinMax).unwrap();
+        m.set_int8(Some(cal)).unwrap();
+        let _g = folo_core::no_grad();
+        let out = m.forward(&x).unwrap();
+        assert_eq!(out.cls_raw.dims(), [1, 2, 8 * 8 + 4 * 4 + 2 * 2]);
     }
 }

@@ -688,8 +688,183 @@ fn inner_ciou_and_wiou_v3_parity_and_grad_checks() {
         LossConfig { wiou_delta: 0.0, ..LossConfig::default() },
         LossConfig { wiou_momentum: -0.01, ..LossConfig::default() },
         LossConfig { wiou_momentum: 1.1, ..LossConfig::default() },
+        LossConfig { nwd_weight: -0.1, ..LossConfig::default() },
+        LossConfig { nwd_weight: 1.1, ..LossConfig::default() },
+        LossConfig { nwd_weight: f32::NAN, ..LossConfig::default() },
+        LossConfig { tal: TalConfig { nwd_weight: -0.1, ..TalConfig::default() }, ..LossConfig::default() },
+        LossConfig { tal: TalConfig { nwd_weight: 1.1, ..TalConfig::default() }, ..LossConfig::default() },
+        LossConfig {
+            tal: TalConfig { nwd_weight: f32::NAN, ..TalConfig::default() },
+            ..LossConfig::default()
+        },
     ] {
         assert!(bad.validate_params().is_err(), "{bad:?} should be rejected");
         assert!(detection_loss(&bx, &cx, &anchors, &targets, &bad).is_err());
+    }
+}
+
+#[test]
+fn ciou_and_rpiou_guards_validation_empty_and_nan_propagation() {
+    // 1. `ciou` rejects bad shapes/dtypes, handles N == 0, and clamps inverted boxes without 0-division.
+    let bad_rank = Tensor::zeros([4]);
+    let good = Tensor::from_slice(&[0.0f32, 0.0, 2.0, 2.0], [1, 4]).unwrap();
+    assert!(ciou(&bad_rank, &good).is_err());
+    let empty = Tensor::zeros([0, 4]);
+    assert_eq!(ciou(&empty, &empty).unwrap().dims(), [0]);
+    // Inverted box whose height `y2 - y1 == -1e-7` would make `h1 = (y2 - y1) + 1e-7 == 0.0` without clamping.
+    let inv = Tensor::from_slice(&[5.0f32, 2.0, 1.0, 2.0 - 1e-7], [1, 4]).unwrap().requires_grad_();
+    let gt = Tensor::from_slice(&[0.0f32, 0.0, 4.0, 4.0], [1, 4]).unwrap();
+    let c = ciou(&inv, &gt).unwrap();
+    assert!(c.to_vec::<f32>().unwrap()[0].is_finite(), "inverted box CIoU must be finite");
+    let g_inv = c.sum_all().unwrap().backward().unwrap().get(&inv).unwrap().to_vec::<f32>().unwrap();
+    assert!(g_inv.iter().all(|v| v.is_finite()), "inverted box CIoU grad must be finite: {g_inv:?}");
+
+    // 2. `rpiou_loss` parameter validation, shape checks, N == 0, and `0.0 * NaN = NaN` backward propagation.
+    assert!(rpiou_loss(&good, &good, -0.1, 2.0, 0.5).is_err());
+    assert!(rpiou_loss(&good, &good, 1.1, 2.0, 0.5).is_err());
+    assert!(rpiou_loss(&good, &good, f32::NAN, 2.0, 0.5).is_err());
+    assert!(rpiou_loss(&good, &good, 0.5, 0.0, 0.5).is_err());
+    assert!(rpiou_loss(&good, &good, 0.5, 2.0, 0.0).is_err());
+    assert!(rpiou_loss(&bad_rank, &good, 0.5, 2.0, 0.5).is_err());
+    assert_eq!(rpiou_loss(&empty, &empty, 0.5, 2.0, 0.5).unwrap().dims(), [0]);
+
+    let b1 = Tensor::from_slice(&[0.0f32, 0.0, 2.0, 2.0, f32::NAN, 0.0, 2.0, 2.0], [2, 4])
+        .unwrap()
+        .requires_grad_();
+    let b2 = Tensor::from_slice(&[0.0f32, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0], [2, 4]).unwrap();
+    let out = rpiou_loss(&b1, &b2, 0.5, 2.0, 0.5).unwrap();
+    let ov = out.to_vec::<f32>().unwrap();
+    assert!(ov[0].is_finite() && ov[1].is_nan(), "expected [finite, NaN], got {ov:?}");
+    // Multiply row 1 by 0.0 upstream: IEEE `0.0 * NaN = NaN` must propagate into row 1's gradient.
+    let w = Tensor::from_slice(&[1.0f32, 0.0], [2]).unwrap();
+    let grads = out.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
+    let g = grads.get(&b1).unwrap().to_vec::<f32>().unwrap();
+    assert!(g[..4].iter().all(|v| v.is_finite()), "row 0 grad must stay finite: {:?}", &g[..4]);
+    assert!(g[4..].iter().all(|v| v.is_nan()), "row 1 grad must propagate 0.0 * NaN: {:?}", &g[4..]);
+}
+
+#[test]
+fn focal_gamma_one_and_two_specializations_match_composite() {
+    let anchors = make_anchors(64, 64, &[8, 16, 32], 0.5);
+    let a = anchors.len();
+    let mut rng = folo_core::rng::Rng::seed(123);
+    let bx = Tensor::rand_uniform([2, 64, a], -1.5, 1.5, &mut rng);
+    let cx = Tensor::rand_uniform([2, 3, a], -4.0, 4.0, &mut rng);
+    let targets = vec![
+        ImageTargets { boxes: vec![Xyxy::new(4.0, 4.0, 32.0, 36.0)], labels: vec![1] },
+        ImageTargets { boxes: vec![Xyxy::new(16.0, 12.0, 52.0, 48.0)], labels: vec![2] },
+    ];
+    for cfg in [
+        LossConfig { mal_gamma: 1.0, ..LossConfig::default() },
+        LossConfig { mal_gamma: 2.0, ..LossConfig::default() },
+        LossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: 1.0, ..LossConfig::default() },
+        LossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: 2.0, ..LossConfig::default() },
+        LossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.0, ..LossConfig::default() },
+        LossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 2.0, ..LossConfig::default() },
+    ] {
+        let asg = assign_batch(&bx, &cx, &anchors, &targets, &cfg).unwrap();
+        let bx1 = bx.detach().requires_grad_();
+        let cx1 = cx.detach().requires_grad_();
+        let bx2 = bx.detach().requires_grad_();
+        let cx2 = cx.detach().requires_grad_();
+        let fused = terms::loss_impl(&bx1, &cx1, &anchors, &asg, &cfg, true).unwrap();
+        let comp = terms::loss_impl(&bx2, &cx2, &anchors, &asg, &cfg, false).unwrap();
+        assert!(
+            (fused.items.cls - comp.items.cls).abs() < 1e-4,
+            "{cfg:?}: cls fused {} vs composite {}",
+            fused.items.cls,
+            comp.items.cls
+        );
+        let gf = fused.total.backward().unwrap().get(&cx1).unwrap().to_vec::<f32>().unwrap();
+        let gc = comp.total.backward().unwrap().get(&cx2).unwrap().to_vec::<f32>().unwrap();
+        let max_diff = gf.iter().zip(&gc).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "{cfg:?}: max cls grad diff {max_diff}");
+    }
+
+    // NaN negative logits must propagate NaN in forward and backward for specialized gamma == 1.0 and 2.0.
+    let empty_asg = BatchAssignment { batch: 1, num_classes: 1, num_anchors: 2, ..Default::default() };
+    let bx_nan = Tensor::zeros([1, 64, 2]);
+    let anchors2 = crate::decode::Anchors {
+        points: vec![[0.5, 0.5], [1.5, 0.5]],
+        strides: vec![8.0, 8.0],
+        ..Default::default()
+    };
+    for cfg in [
+        LossConfig { mal_gamma: 1.0, cls_gain: 1.0, box_gain: 0.0, dfl_gain: 0.0, ..LossConfig::default() },
+        LossConfig { mal_gamma: 2.0, cls_gain: 1.0, box_gain: 0.0, dfl_gain: 0.0, ..LossConfig::default() },
+        LossConfig {
+            cls_loss: ClsLossKind::Vfl,
+            vfl_gamma: 2.0,
+            cls_gain: 1.0,
+            box_gain: 0.0,
+            dfl_gain: 0.0,
+            ..LossConfig::default()
+        },
+    ] {
+        let cx_nan = Tensor::from_slice(&[-2.0f32, f32::NAN], [1, 1, 2]).unwrap().requires_grad_();
+        let out = terms::loss_impl(&bx_nan, &cx_nan, &anchors2, &empty_asg, &cfg, true).unwrap();
+        assert!(out.items.cls.is_nan(), "{cfg:?}: forward must propagate NaN, got {}", out.items.cls);
+        let g = out.total.backward().unwrap().get(&cx_nan).unwrap().to_vec::<f32>().unwrap();
+        assert!(g[1].is_nan(), "{cfg:?}: backward must propagate NaN, got {g:?}");
+    }
+
+    // Large finite upstream gradient (`g = 2e38`) with `vfl_alpha = 2.0`, `vfl_gamma = 2.0`, logit `-2.0` must stay
+    // finite (~1.95e36) instead of overflowing `g * scale` before multiplying the focal factor.
+    let vfl_cfg = LossConfig {
+        cls_loss: ClsLossKind::Vfl,
+        vfl_alpha: 2.0,
+        vfl_gamma: 2.0,
+        cls_gain: 1.0,
+        box_gain: 0.0,
+        dfl_gain: 0.0,
+        ..LossConfig::default()
+    };
+    let cx_big = Tensor::from_slice(&[-2.0f32], [1, 1, 1]).unwrap().requires_grad_();
+    let bx_big = Tensor::zeros([1, 64, 1]);
+    let anchors1 =
+        crate::decode::Anchors { points: vec![[0.5, 0.5]], strides: vec![8.0], ..Default::default() };
+    let empty1 = BatchAssignment { batch: 1, num_classes: 1, num_anchors: 1, ..Default::default() };
+    let out_big = terms::loss_impl(&bx_big, &cx_big, &anchors1, &empty1, &vfl_cfg, true).unwrap();
+    let g_big = out_big
+        .total
+        .mul_scalar(2e38)
+        .unwrap()
+        .backward()
+        .unwrap()
+        .get(&cx_big)
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    assert!(
+        g_big[0].is_finite() && g_big[0] > 1e36 && g_big[0] < 3e36,
+        "expected ~1.95e36, got {}",
+        g_big[0]
+    );
+
+    // Saturated negative logit (`-120.0`, `p == 0.0`) with non-finite upstream gradient (`Inf` / `NaN`) must yield
+    // `NaN` (`Inf * 0.0 = NaN`) for specialized `gamma == 1.0` and `2.0`, matching the general path.
+    for gamma in [1.0f32, 2.0] {
+        for upstream in [f32::INFINITY, f32::NAN] {
+            let cfg_sat = LossConfig {
+                mal_gamma: gamma,
+                cls_gain: 1.0,
+                box_gain: 0.0,
+                dfl_gain: 0.0,
+                ..LossConfig::default()
+            };
+            let cx_sat = Tensor::from_slice(&[-120.0f32], [1, 1, 1]).unwrap().requires_grad_();
+            let out_sat = terms::loss_impl(&bx_big, &cx_sat, &anchors1, &empty1, &cfg_sat, true).unwrap();
+            let g_sat = out_sat
+                .total
+                .mul_scalar(upstream)
+                .unwrap()
+                .backward()
+                .unwrap()
+                .get(&cx_sat)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(g_sat[0].is_nan(), "gamma={gamma} upstream={upstream}: expected NaN, got {}", g_sat[0]);
+        }
     }
 }

@@ -630,3 +630,91 @@ fn reduce_var_fused_paths_and_edges_match_cpu() {
     }
     assert!(fresh.kernels_without_registry().is_empty());
 }
+
+#[test]
+fn logsumexp_f16_neg_inf_large_and_autocast() {
+    use folo_core::{DType, autocast};
+
+    let dev = dev!();
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("note: skipping f16 logsumexp test, adapter has no shader-f16");
+        return;
+    }
+
+    // 1. All-`-Inf` row must return `-Inf` (never `NaN`) in F16 both with and without `autocast()`.
+    let rows =
+        Tensor::from_slice(&[f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, 1.0, 2.0, 3.0], [2, 3])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+    let want_row1 = (1.0f64.exp() + 2.0f64.exp() + 3.0f64.exp()).ln() as f32;
+
+    let y_no_ac = rows.logsumexp(1, false).unwrap();
+    assert_eq!(y_no_ac.dtype(), DType::F16);
+    let v_no_ac = y_no_ac.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(v_no_ac[0], f32::NEG_INFINITY, "all -inf F16 logsumexp gave {:?}", v_no_ac);
+    assert!((v_no_ac[1] - want_row1).abs() < 5e-3, "got {}, want {want_row1}", v_no_ac[1]);
+
+    let y_ac = {
+        let _a = autocast();
+        rows.logsumexp(1, false).unwrap()
+    };
+    assert_eq!(y_ac.dtype(), DType::F32);
+    let v_ac = y_ac.to_vec::<f32>().unwrap();
+    assert_eq!(v_ac[0], f32::NEG_INFINITY, "all -inf F16 autocast logsumexp gave {:?}", v_ac);
+    assert!((v_ac[1] - want_row1).abs() < 1e-5, "got {}, want {want_row1}", v_ac[1]);
+
+    // 2. Large-value F16 slices (including 70_000 elements where sum(exp(x-m)) = 70_000 > f16::MAX).
+    let big_n = Tensor::full([1, 70_000], 100.0f32).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+    let want_big_n = 100.0f64 + (70_000.0f64).ln();
+    let got_big_no_ac = big_n.logsumexp(1, false).unwrap();
+    assert_eq!(got_big_no_ac.dtype(), DType::F16);
+    let gn = got_big_no_ac.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()[0];
+    assert!(gn.is_finite() && (gn as f64 - want_big_n).abs() < 0.2, "got {gn}, want {want_big_n}");
+    let got_big_ac = {
+        let _a = autocast();
+        big_n.logsumexp(1, false).unwrap()
+    };
+    assert_eq!(got_big_ac.dtype(), DType::F32);
+    let ga = got_big_ac.to_vec::<f32>().unwrap()[0];
+    assert!(ga.is_finite() && (ga as f64 - want_big_n).abs() < 1e-3, "got {ga}, want {want_big_n}");
+
+    // 3. Backward parity for F16 logsumexp (with and without autocast).
+    let x_f32 = randn(&[3, 8], 920)
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(dev)
+        .unwrap();
+    let g_f32 =
+        randn(&[3], 921).to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap().to_device(dev).unwrap();
+    let x_ref = x_f32.detach().requires_grad_();
+    let dx_ref =
+        x_ref.logsumexp(1, false).unwrap().backward_with(&g_f32).unwrap().get(&x_ref).unwrap().clone();
+
+    let x1 = x_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let g1 = x1.logsumexp(1, false).unwrap().backward_with(&g_f32.to_dtype(DType::F16).unwrap()).unwrap();
+    let dx1 = g1.get(&x1).unwrap();
+    assert_eq!(dx1.dtype(), DType::F16);
+    super::fixtures::assert_close_t(&dx1.to_dtype(DType::F32).unwrap(), &dx_ref, 3e-3, 3e-3, "lse f16 bwd");
+
+    let x2 = x_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let y2 = {
+        let _a = autocast();
+        x2.logsumexp(1, false).unwrap()
+    };
+    assert_eq!(y2.dtype(), DType::F32);
+    let g2 = y2.backward_with(&g_f32).unwrap();
+    let dx2 = g2.get(&x2).unwrap();
+    assert_eq!(dx2.dtype(), DType::F16);
+    super::fixtures::assert_close_t(
+        &dx2.to_dtype(DType::F32).unwrap(),
+        &dx_ref,
+        3e-3,
+        3e-3,
+        "lse f16 ac bwd",
+    );
+}

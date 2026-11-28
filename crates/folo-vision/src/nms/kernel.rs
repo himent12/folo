@@ -193,9 +193,15 @@ fn suppress_iou_scalar(
     sup: &mut [bool],
     own: Option<&mut [u32]>,
 ) {
+    if !(bx1.is_finite() && by1.is_finite() && bx2.is_finite() && by2.is_finite()) {
+        return;
+    }
     if let Some(own) = own {
         for k in 0..sup.len() {
             if sup[k] {
+                continue;
+            }
+            if !(cx1[k].is_finite() && cy1[k].is_finite() && cx2[k].is_finite() && cy2[k].is_finite()) {
                 continue;
             }
             let w = (bx2.min(cx2[k]) - bx1.max(cx1[k])).max(0.0);
@@ -210,6 +216,9 @@ fn suppress_iou_scalar(
         }
     } else {
         for k in 0..sup.len() {
+            if !(cx1[k].is_finite() && cy1[k].is_finite() && cx2[k].is_finite() && cy2[k].is_finite()) {
+                continue;
+            }
             // Same arithmetic as `box_iou`, so results match it bit for bit.
             let w = (bx2.min(cx2[k]) - bx1.max(cx1[k])).max(0.0);
             let h = (by2.min(cy2[k]) - by1.max(cy1[k])).max(0.0);
@@ -244,6 +253,10 @@ unsafe fn suppress_iou_avx2(
 ) {
     use std::arch::x86_64::*;
 
+    if !(bx1.is_finite() && by1.is_finite() && bx2.is_finite() && by2.is_finite()) {
+        return;
+    }
+
     let n = sup.len();
     debug_assert_eq!(cx1.len(), n);
     debug_assert_eq!(cy1.len(), n);
@@ -262,7 +275,8 @@ unsafe fn suppress_iou_avx2(
     let vzero = _mm256_setzero_ps();
     let vthr = _mm256_set1_ps(iou_thr);
 
-    // Branch-free 8-lane IoU hit mask (exact `vdivps`, bit-identical to `box_iou` on finite inputs).
+    // Branch-free 8-lane IoU hit mask (exact `vdivps`, bit-identical to `box_iou` on finite inputs; non-finite
+    // candidate coordinates zero out their hit bit via `x - x == 0.0` iff `x.is_finite()`).
     macro_rules! iou_hits_8 {
         ($off:expr) => {{
             let vx1 = unsafe { _mm256_loadu_ps(cx1.as_ptr().add($off)) };
@@ -270,13 +284,19 @@ unsafe fn suppress_iou_avx2(
             let vx2 = unsafe { _mm256_loadu_ps(cx2.as_ptr().add($off)) };
             let vy2 = unsafe { _mm256_loadu_ps(cy2.as_ptr().add($off)) };
             let va = unsafe { _mm256_loadu_ps(ca.as_ptr().add($off)) };
+            let fin_chk = _mm256_add_ps(
+                _mm256_add_ps(_mm256_sub_ps(vx1, vx1), _mm256_sub_ps(vy1, vy1)),
+                _mm256_add_ps(_mm256_sub_ps(vx2, vx2), _mm256_sub_ps(vy2, vy2)),
+            );
+            let c_fin = _mm256_cmp_ps::<_CMP_EQ_OQ>(fin_chk, vzero);
             let iw = _mm256_max_ps(_mm256_sub_ps(_mm256_min_ps(vbx2, vx2), _mm256_max_ps(vbx1, vx1)), vzero);
             let ih = _mm256_max_ps(_mm256_sub_ps(_mm256_min_ps(vby2, vy2), _mm256_max_ps(vby1, vy1)), vzero);
             let inter = _mm256_mul_ps(iw, ih);
             let union = _mm256_sub_ps(_mm256_add_ps(vba, va), inter);
             let pos_u = _mm256_cmp_ps::<_CMP_GT_OQ>(union, vzero);
             let ov = _mm256_and_ps(_mm256_div_ps(inter, union), pos_u);
-            _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(ov, vthr)) as u32
+            let hit = _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(ov, vthr), c_fin);
+            _mm256_movemask_ps(hit) as u32
         }};
     }
 
@@ -795,4 +815,94 @@ pub(super) fn batched_soft_nms_with_thr(
     kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     kept.truncate(max_det);
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_nan_boxes_never_falsely_suppress_and_match_avx2() {
+        // Box 0 is partial-NaN overlapping [0, 0, 10, 10] if NaN were dropped by min/max (would yield IoU > 1.0!).
+        let mut boxes = vec![
+            Xyxy::new(1.0, 1.0, 9.0, f32::NAN),
+            Xyxy::new(0.0, 0.0, 10.0, 10.0),
+            Xyxy::new(0.5, 0.5, 10.5, 10.5), // real overlap with box 1 -> suppressed by box 1
+            Xyxy::new(f32::NAN, 0.0, 10.0, 10.0),
+            Xyxy::new(0.0, f32::INFINITY, 10.0, 10.0),
+            Xyxy::new(50.0, 50.0, 60.0, 60.0),
+        ];
+        // Pad to > 20 boxes so AVX2 16-lane, 8-lane, and scalar tail paths are all exercised.
+        for i in 0..18 {
+            let x = 100.0 + (i as f32) * 20.0;
+            if i % 5 == 0 {
+                boxes.push(Xyxy::new(1.0, 1.0, 9.0, f32::NAN));
+            } else if i % 7 == 0 {
+                boxes.push(Xyxy::new(0.0, 0.0, 9.8, 9.8)); // overlaps box 1
+            } else {
+                boxes.push(Xyxy::new(x, 0.0, x + 10.0, 10.0));
+            }
+        }
+        // Box 0 (partial-NaN) must NOT suppress box 1 (valid), and box 1 must suppress box 2 + overlapping boxes,
+        // NOT any partial-NaN boxes.
+        let keep = nms_sorted(&boxes, 0.5, 100);
+        assert!(keep.contains(&1), "partial-NaN box 0 must not suppress valid box 1: {keep:?}");
+        assert!(!keep.contains(&2), "valid box 1 must still suppress overlapping box 2: {keep:?}");
+        assert!(keep.contains(&3), "valid box 1 must not falsely suppress partial-NaN box 3: {keep:?}");
+        assert!(keep.contains(&5), "disjoint valid box 5 must survive: {keep:?}");
+
+        // Direct scalar vs AVX2 kernel parity for both a finite pivot and a partial-NaN pivot.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let x1: Vec<f32> = boxes.iter().map(|b| b.x1).collect();
+            let y1: Vec<f32> = boxes.iter().map(|b| b.y1).collect();
+            let x2: Vec<f32> = boxes.iter().map(|b| b.x2).collect();
+            let y2: Vec<f32> = boxes.iter().map(|b| b.y2).collect();
+            let area: Vec<f32> = boxes.iter().map(Xyxy::area).collect();
+            for pivot in [boxes[0], boxes[1]] {
+                for track_own in [false, true] {
+                    let mut sup_s = vec![false; boxes.len()];
+                    let mut sup_a = vec![false; boxes.len()];
+                    let mut own_s = vec![u32::MAX; boxes.len()];
+                    let mut own_a = vec![u32::MAX; boxes.len()];
+                    suppress_iou_scalar(
+                        pivot.x1,
+                        pivot.y1,
+                        pivot.x2,
+                        pivot.y2,
+                        pivot.area(),
+                        &x1,
+                        &y1,
+                        &x2,
+                        &y2,
+                        &area,
+                        0.5,
+                        7,
+                        &mut sup_s,
+                        track_own.then_some(&mut own_s[..]),
+                    );
+                    unsafe {
+                        suppress_iou_avx2(
+                            pivot.x1,
+                            pivot.y1,
+                            pivot.x2,
+                            pivot.y2,
+                            pivot.area(),
+                            &x1,
+                            &y1,
+                            &x2,
+                            &y2,
+                            &area,
+                            0.5,
+                            7,
+                            &mut sup_a,
+                            track_own.then_some(&mut own_a[..]),
+                        );
+                    }
+                    assert_eq!(sup_s, sup_a, "scalar vs AVX2 sup mismatch for pivot {pivot:?}");
+                    assert_eq!(own_s, own_a, "scalar vs AVX2 own mismatch for pivot {pivot:?}");
+                }
+            }
+        }
+    }
 }

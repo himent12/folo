@@ -170,16 +170,31 @@ impl PeakSuppress {
     /// Apply content-adaptive peak-preserving suppression to `logits [B, nc, H, W]` using `feat [B, c_cls, H, W]`.
     pub fn apply(&self, logits: &Tensor, feat: &Tensor) -> Result<Tensor> {
         let g = self.gate.forward(feat)?.sigmoid()?;
-        let g = if g.dtype() != logits.dtype() && folo_core::autocast_dtype().is_some() {
-            g.to_dtype(logits.dtype())?
+        let under_autocast = folo_core::autocast_dtype().is_some();
+        if under_autocast || self.alpha_raw.dtype() != logits.dtype() {
+            let logits_f32 = logits.to_dtype(folo_core::DType::F32)?;
+            let g_f32 = g.to_dtype(folo_core::DType::F32)?;
+            let alpha = self.alpha_raw.to_dtype(folo_core::DType::F32)?.softplus()?.reshape([
+                1,
+                self.num_classes,
+                1,
+                1,
+            ])?;
+            let z_max = logits_f32.max_pool2d(3, 1, 1)?;
+            let penalty = z_max.sub(&logits_f32)?.mul(&g_f32)?.mul(&alpha)?;
+            let out = logits_f32.sub(&penalty)?;
+            if (!under_autocast || !folo_core::is_grad_enabled()) && logits.dtype() != folo_core::DType::F32 {
+                Ok(out.to_dtype(logits.dtype())?)
+            } else {
+                Ok(out)
+            }
         } else {
-            g
-        };
-        let alpha =
-            self.alpha_raw.softplus()?.to_dtype(logits.dtype())?.reshape([1, self.num_classes, 1, 1])?;
-        let z_max = logits.max_pool2d(3, 1, 1)?;
-        let penalty = z_max.sub(logits)?.mul(&g)?.mul(&alpha)?;
-        Ok(logits.sub(&penalty)?)
+            let g = if g.dtype() != logits.dtype() { g.to_dtype(logits.dtype())? } else { g };
+            let alpha = self.alpha_raw.softplus()?.reshape([1, self.num_classes, 1, 1])?;
+            let z_max = logits.max_pool2d(3, 1, 1)?;
+            let penalty = z_max.sub(logits)?.mul(&g)?.mul(&alpha)?;
+            Ok(logits.sub(&penalty)?)
+        }
     }
 }
 
@@ -520,5 +535,45 @@ impl Fuse for LazyAlignHead {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::{DType, autocast, rng::Rng};
+
+    #[test]
+    fn peak_suppress_under_autocast_keeps_f32_alpha_grad_finite() {
+        let mut rng = Rng::seed(42);
+        let mut init_ctx = Init::new(&mut rng);
+        let ps = PeakSuppress::new(8, 2, &mut init_ctx);
+        // Large spatial map (32x32 = 1024 cells) with GradScaler-like scale 65536.0:
+        // reducing in F16 overflows 65504 to ±Inf; F32 reduction must remain finite.
+        let logits_f32 = Tensor::rand_uniform([2, 2, 32, 32], -2.0, 2.0, &mut rng).requires_grad_();
+        let feat_f32 = Tensor::rand_uniform([2, 8, 32, 32], -1.0, 1.0, &mut rng).requires_grad_();
+        let logits_f16 = logits_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+
+        let out = {
+            let _amp = autocast();
+            ps.apply(&logits_f16, &feat_f32).unwrap()
+        };
+        assert_eq!(out.dtype(), DType::F32, "PeakSuppress under autocast must keep F32 output");
+        let scaled_loss = out.sum_all().unwrap().mul_scalar(65_536.0).unwrap();
+        let grads = scaled_loss.backward().unwrap();
+        let g_alpha = grads.get(&ps.alpha_raw).expect("alpha_raw gradient");
+        assert_eq!(g_alpha.dtype(), DType::F32);
+        let vals = g_alpha.to_vec::<f32>().unwrap();
+        assert_eq!(vals.len(), 2);
+        assert!(vals.iter().all(|v| v.is_finite()), "alpha_raw grad overflowed: {vals:?}");
+        // Must have magnitude well above F16 max (65504) to confirm the test genuinely exercises overflow protection.
+        assert!(
+            vals.iter().any(|v| v.abs() > 1e5),
+            "expected scaled alpha_raw gradient > 1e5 to exercise F16 overflow regime, got {vals:?}"
+        );
+
+        // Outside autocast with explicit F16 logits and F32 alpha_raw, output casts back to F16.
+        let out_infer = ps.apply(&logits_f16.detach(), &feat_f32.detach()).unwrap();
+        assert_eq!(out_infer.dtype(), DType::F16);
     }
 }

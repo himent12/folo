@@ -347,3 +347,83 @@ fn batched_sahi_uniform_mixed_timing_and_gpu_parity() {
         }
     }
 }
+
+/// Single-tile SAHI (`predict_tiled` and `predict_batch_tiled`) respects `tile_cfg.max_det` even when it
+/// exceeds `PredictConfig::max_det` (and `merge_tiled_detections` uses strict `>` for IoU fusion gating).
+#[test]
+fn single_tile_sahi_respects_max_det_above_predict_config() {
+    let m = fused_model(2, HeadMode::O2m, 71);
+    let pred_small_cap = Predictor::new(
+        m.fused_eval_clone().unwrap(),
+        PredictConfig { imgsz: 64, conf: 0.0, iou: 0.9, max_det: 2, ..Default::default() },
+    )
+    .unwrap();
+    let pred_ref = Predictor::new(
+        m,
+        PredictConfig { imgsz: 64, conf: 0.0, iou: 0.9, max_det: 12, ..Default::default() },
+    )
+    .unwrap();
+
+    // Small image fits inside one tile (`tiles.len() == 1`).
+    let img = patterned_image(64, 64);
+    let want = pred_ref.predict(&img).unwrap();
+    assert!(want.detections.len() > 2, "test requires > 2 detections, got {}", want.detections.len());
+
+    let tile_cfg = TileConfig { tile_width: 128, tile_height: 128, max_det: 12, ..Default::default() };
+    let got_single = pred_small_cap.predict_tiled(&img, &tile_cfg).unwrap();
+    assert_eq!(got_single.detections, want.detections);
+
+    let batch = pred_small_cap.predict_batch_tiled(&[img.clone(), img.clone()], &tile_cfg).unwrap();
+    assert_eq!(batch[0].detections, want.detections);
+    assert_eq!(batch[1].detections, want.detections);
+
+    // Boundary check: exact `iou == merge_threshold` must NOT be fused into the survivor (strict `>`).
+    // Two 20x10 boxes overlapping by 10x10 -> inter = 100, union = 300, IoU = 1/3; with IoS = 100/200 = 0.5
+    // (suppressed under IoS threshold 0.4), IoU = 1/3 == threshold must NOT pull the survivor box.
+    let a =
+        folo_vision::Detection { bbox: folo_vision::Xyxy::new(0.0, 0.0, 20.0, 10.0), score: 0.9, class: 0 };
+    let b =
+        folo_vision::Detection { bbox: folo_vision::Xyxy::new(10.0, 0.0, 30.0, 10.0), score: 0.8, class: 0 };
+    let exact_iou = folo_vision::boxes::box_iou(&a.bbox, &b.bbox);
+    let merged = folo_vision::tile::merge_tiled_detections(
+        vec![a, b],
+        100,
+        100,
+        &TileConfig {
+            merge_metric: folo_vision::tile::TileMergeMetric::Ios,
+            merge_threshold: exact_iou,
+            merge_fusion: BoxFusion::Vote,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].bbox, a.bbox, "iou == merge_threshold must not fuse under strict `>`");
+
+    // Single-tile SAHI parity when `tile_cfg.max_det < PredictConfig::max_det` with score rescoring enabled:
+    // both `predict_tiled` and `predict_batch_tiled` run at `max(predictor.max_det, tile_cfg.max_det)` before
+    // Consensus rescoring and truncate afterward, returning the exact prefix of ordinary `predict`.
+    let m_score = fused_model(2, HeadMode::O2m, 73);
+    let pred_consensus = Predictor::new(
+        m_score,
+        PredictConfig {
+            imgsz: 64,
+            conf: 0.0,
+            iou: 0.7,
+            max_det: 12,
+            score: folo_vision::fusion::ScoreRule::Consensus,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lower_cap = TileConfig { tile_width: 128, tile_height: 128, max_det: 1, ..Default::default() };
+    let imgs = vec![patterned_image(64, 64), patterned_image(64, 48)];
+    let batch_res = pred_consensus.predict_batch_tiled(&imgs, &lower_cap).unwrap();
+    for (got, im) in batch_res.iter().zip(&imgs) {
+        let single_res = pred_consensus.predict_tiled(im, &lower_cap).unwrap();
+        let mut plain = pred_consensus.predict(im).unwrap().detections;
+        plain.truncate(lower_cap.max_det);
+        assert_eq!(single_res.detections, plain);
+        assert_eq!(got.detections, plain);
+    }
+}

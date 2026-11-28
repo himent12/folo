@@ -829,3 +829,69 @@ fn amp_pipelined_partial_window_flush_and_unclipped_overflow() {
     );
     assert!(folo_nn::RunningStats::all_finite(rm.model()).unwrap());
 }
+
+/// FOLO v2 with `o2o` (`PeakSuppress`, `HyperContext` `Linear::bias` + `LayerNorm`, `FullPadGate`, `WsQARepConv3x3`)
+/// keeps every parameter gradient finite in `F32` under `autocast()` with `TEST_SCALE` loss scaling, and
+/// fused/eval `WsQARepConv3x3` under `autocast()` + `no_grad()` stays in `F16`.
+#[test]
+fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+    let (dev, _g) = gpu_tc!();
+    let cfg =
+        FoloV2Config::new("n", 4).unwrap().with_head(folo_vision::model::HeadMode::O2o).with_iou_head(true);
+    let mut model = FoloV2Model::new(cfg).unwrap();
+    model.to_device(dev).unwrap();
+    let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(78)).to_device(dev).unwrap();
+
+    // 1. Train-mode AMP forward + TEST_SCALE scaled backward: every parameter (including Linear::bias, LayerNorm,
+    //    and PeakSuppress::alpha_raw) receives finite F32 gradients.
+    model.train();
+    let out = {
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    let (o2o_box, o2o_cls) = out.o2o.as_ref().expect("o2o head present");
+    let mut ys: Vec<&Tensor> = vec![&out.box_raw, &out.cls_raw, o2o_box, o2o_cls];
+    if let Some(iou) = out.iou_raw.as_ref() {
+        ys.push(iou);
+    }
+    let loss = smooth_loss(&ys, dev).mul_scalar(TEST_SCALE).unwrap();
+    let grads = loss.backward().unwrap();
+    for (name, p) in model.named_parameters() {
+        let Some(g) = grads.get(&p) else {
+            continue;
+        };
+        assert_eq!(g.dtype(), DType::F32, "{name} gradient must be F32");
+        let vals = g.to_vec::<f32>().unwrap();
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "{name} produced non-finite gradient under AMP TEST_SCALE"
+        );
+    }
+
+    // 2. Eval mode under autocast() WITH grad enabled produces mixed-dtype `(F16 box_raw, F32 PeakSuppress cls_raw)`
+    //    on the o2o head; `detections(&nms, 0.0)` exercises mixed-dtype promotion in `HeadOutput::candidates_on_device`.
+    let nms = folo_vision::nms::NmsConfig { conf: 0.0, max_det: 10, ..Default::default() };
+    model.eval();
+    let mixed_out = {
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    assert_eq!(mixed_out.box_raw.dtype(), DType::F16, "grad-enabled eval box_raw should be F16");
+    assert_eq!(mixed_out.cls_raw.dtype(), DType::F32, "grad-enabled eval PeakSuppress cls_raw should be F32");
+    let mixed_dets = mixed_out.detections(&nms, 0.0).unwrap();
+    assert_eq!(mixed_dets.len(), 2);
+
+    // 3. Fused eval WsQARepConv3x3 + PeakSuppress under autocast() + no_grad() stays uniformly F16 and decodes on
+    //    both `candidates_on_device` (`iou_alpha = 0.0`) and `iou_head` (`iou_alpha = 0.5`).
+    model.fuse().unwrap();
+    let eval_out = {
+        let _ng = no_grad();
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    assert_eq!(eval_out.box_raw.dtype(), DType::F16, "eval FoloV2 box_raw should stay F16 under autocast");
+    assert_eq!(eval_out.cls_raw.dtype(), DType::F16, "eval FoloV2 o2o cls_raw should stay F16 under no_grad");
+    assert_eq!(eval_out.detections(&nms, 0.0).unwrap().len(), 2);
+    assert_eq!(eval_out.detections(&nms, 0.5).unwrap().len(), 2);
+}

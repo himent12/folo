@@ -130,9 +130,18 @@ impl Xyxy {
         Self { x1: self.x1 + dx, y1: self.y1 + dy, x2: self.x2 + dx, y2: self.y2 + dy }
     }
 
-    /// Area of the intersection with `other` (zero when disjoint).
+    /// Whether all four coordinates are finite (neither `NaN` nor `±Inf`).
+    #[inline]
+    pub(crate) fn is_finite(&self) -> bool {
+        self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()
+    }
+
+    /// Area of the intersection with `other` (zero when disjoint or non-finite).
     #[inline]
     pub fn intersection(&self, other: &Xyxy) -> f32 {
+        if !self.is_finite() || !other.is_finite() {
+            return 0.0;
+        }
         let w = (self.x2.min(other.x2) - self.x1.max(other.x1)).max(0.0);
         let h = (self.y2.min(other.y2) - self.y1.max(other.y1)).max(0.0);
         w * h
@@ -193,9 +202,12 @@ pub enum IouKind {
     Ciou,
 }
 
-/// Plain IoU of two boxes. `0` when the union is empty.
+/// Plain IoU of two boxes. `0` when the union is empty or any coordinate is non-finite.
 #[inline]
 pub fn box_iou(a: &Xyxy, b: &Xyxy) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
     let inter = a.intersection(b);
     let union = a.area() + b.area() - inter;
     if union > 0.0 { inter / union } else { 0.0 }
@@ -203,9 +215,12 @@ pub fn box_iou(a: &Xyxy, b: &Xyxy) -> f32 {
 
 /// The overlap measure `kind` between two boxes. Symmetric in `a` and `b`, always finite and within the range
 /// documented on [`IouKind`], including on degenerate, tiny (`1e-30`) and huge (`1e25`) finite boxes. Inverted
-/// boxes are first collapsed to zero extent at their `(x1, y1)` corner.
+/// boxes are first collapsed to zero extent at their `(x1, y1)` corner. Returns `0.0` if any coordinate is non-finite.
 #[inline]
 pub fn iou(a: &Xyxy, b: &Xyxy, kind: IouKind) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
     let collapse = |b: &Xyxy| Xyxy { x1: b.x1, y1: b.y1, x2: b.x2.max(b.x1), y2: b.y2.max(b.y1) };
     let (a, b) = (&collapse(a), &collapse(b));
     let (ax1, ay1, ax2, ay2) = (a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64);
@@ -340,11 +355,19 @@ pub fn iou_matrix_into(a: &[Xyxy], b: &[Xyxy], kind: IouKind, out: &mut [f32]) {
     }
     let row = |(ra, orow): (&Xyxy, &mut [f32])| {
         if kind == IouKind::Iou {
+            if !ra.is_finite() {
+                orow.fill(0.0);
+                return;
+            }
             // Hoist collapsed f64 corners and area of `ra`; stays branch-light while matching `iou()` on extreme boxes.
             let (ax1, ay1) = (ra.x1 as f64, ra.y1 as f64);
             let (ax2, ay2) = (ra.x2.max(ra.x1) as f64, ra.y2.max(ra.y1) as f64);
             let area_a = (ax2 - ax1).max(0.0) * (ay2 - ay1).max(0.0);
             for (o, rb) in orow.iter_mut().zip(b) {
+                if !rb.is_finite() {
+                    *o = 0.0;
+                    continue;
+                }
                 let (bx1, by1) = (rb.x1 as f64, rb.y1 as f64);
                 let (bx2, by2) = (rb.x2.max(rb.x1) as f64, rb.y2.max(rb.y1) as f64);
                 let iw = (ax2.min(bx2) - ax1.max(bx1)).max(0.0);
@@ -608,5 +631,30 @@ mod tests {
         // Exact half: 853 * 0.5 = 426.5 rounds to even (426, as Python does), leftover 214 → pad 107.
         let lb = Letterbox::fit(1280, 853, 640, 640);
         assert_eq!((lb.resized_w, lb.resized_h, lb.pad_y), (640, 426, 107.0));
+    }
+
+    #[test]
+    fn partial_nan_and_inf_boxes_return_zero_overlap() {
+        let valid = Xyxy::new(0.0, 0.0, 10.0, 10.0);
+        let bads = [
+            Xyxy::new(f32::NAN, 1.0, 9.0, 9.0),
+            Xyxy::new(1.0, f32::NAN, 9.0, 9.0),
+            Xyxy::new(1.0, 1.0, f32::NAN, 9.0),
+            Xyxy::new(1.0, 1.0, 9.0, f32::NAN),
+            Xyxy::new(f32::INFINITY, 1.0, 9.0, 9.0),
+            Xyxy::new(1.0, 1.0, 9.0, f32::NEG_INFINITY),
+        ];
+        for bad in bads {
+            assert_eq!(valid.intersection(&bad), 0.0);
+            assert_eq!(bad.intersection(&valid), 0.0);
+            assert_eq!(box_iou(&valid, &bad), 0.0);
+            assert_eq!(box_iou(&bad, &valid), 0.0);
+            assert_eq!(box_iou(&bad, &bad), 0.0);
+            for kind in [IouKind::Iou, IouKind::Giou, IouKind::Diou, IouKind::Ciou] {
+                assert_eq!(iou(&valid, &bad, kind), 0.0, "{kind:?}({valid:?}, {bad:?})");
+                assert_eq!(iou(&bad, &valid, kind), 0.0, "{kind:?}({bad:?}, {valid:?})");
+                assert_eq!(iou_matrix(&[valid, bad], &[bad, valid], kind), vec![0.0, 1.0, 0.0, 0.0]);
+            }
+        }
     }
 }

@@ -287,3 +287,134 @@ fn unsupported_settings_fall_back_to_the_host() {
     assert!(got.is_finite() && got.num_fg > 0);
     assert_eq!(got.total_value, want.total_value);
 }
+
+/// GPU S-AEIoU backward uses the same dominant-bin-centered DFL Jacobian as CPU `saeiou_from_logits` so sharp late-training
+/// distributions (`[-89, 0, -1000, -1000]`) keep the non-zero dominant-bin gradient instead of cancelling to `0.0`.
+#[test]
+fn saeiou_dominant_bin_jacobian_matches_host_on_gpu() {
+    let dev = gpu!();
+    let anchors = Anchors { points: vec![[2.5, 2.5]], strides: vec![1.0], ..Anchors::default() };
+    let mut bd_v = vec![0.0f32; 16];
+    for s in 0..4 {
+        bd_v[s * 4] = -89.0;
+        bd_v[s * 4 + 2] = -1000.0;
+        bd_v[s * 4 + 3] = -1000.0;
+    }
+    let bx = Tensor::from_slice(&bd_v, [1, 16, 1]).unwrap();
+    let cx = Tensor::zeros([1, 1, 1]);
+    let tgts = vec![ImageTargets { boxes: vec![Xyxy::new(1.25, 1.25, 3.75, 3.75)], labels: vec![0] }];
+    let cfg = LossConfig {
+        reg_max: 4,
+        box_loss: folo_vision::loss::BoxLossKind::Saeiou,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        box_gain: 1e38,
+        cls_gain: 0.0,
+        dfl_gain: 0.0,
+        ..LossConfig::default()
+    };
+    let (bd, cd) = (bx.to_device(dev).unwrap().requires_grad_(), cx.to_device(dev).unwrap().requires_grad_());
+    let (bh, ch) = (bx.requires_grad_(), cx.requires_grad_());
+    let want = detection_loss_host(&bh, &ch, &anchors, &tgts, &cfg).unwrap();
+    let got = detection_loss(&bd, &cd, &anchors, &tgts, &cfg).unwrap();
+    assert!(want.is_finite() && got.is_finite());
+    let g_gpu = got.total.backward().unwrap().get(&bd).unwrap().to_vec::<f32>().unwrap();
+    let g_cpu = want.total.backward().unwrap().get(&bh).unwrap().to_vec::<f32>().unwrap();
+    for side in 0..4 {
+        let (c0, c1) = (g_cpu[side * 4], g_cpu[side * 4 + 1]);
+        let (u0, u1) = (g_gpu[side * 4], g_gpu[side * 4 + 1]);
+        assert!(c0 > 0.04 && c1 < -0.04, "CPU S-AEIoU side {side} dominant-bin grad lost: ({c0}, {c1})");
+        assert!(u0 > 0.04 && u1 < -0.04, "GPU S-AEIoU side {side} dominant-bin grad lost: ({u0}, {u1})");
+        assert!(
+            (u0 - c0).abs() <= 2e-3 * c0.abs() && (u1 - c1).abs() <= 2e-3 * c1.abs(),
+            "GPU S-AEIoU side {side} ({u0}, {u1}) vs CPU ({c0}, {c1})"
+        );
+        let u_sum: f32 = (0..4).map(|k| g_gpu[side * 4 + k]).sum();
+        assert!(u_sum.abs() < 1e-4, "GPU S-AEIoU side {side} shift invariance violated: sum {u_sum}");
+    }
+}
+
+/// Host and GPU CIoU backward agree when sharp DFL logits decode a zero-width box (`pd.x1 == pd.x2`) that still
+/// carries nonzero bin probabilities and is assigned under NWD-enabled TAL.
+#[test]
+fn ciou_zero_width_decoded_box_matches_host_on_gpu() {
+    let dev = gpu!();
+    let anchors = Anchors { points: vec![[3.5, 3.5]], strides: vec![1.0], ..Anchors::default() };
+    // Sides 0 (left) and 2 (right): bin 0 dominates (`0.0`), bin 1 at `-30.0` (prob ~9.36e-14 so `3.5 - d == 3.5`
+    // and `3.5 + d == 3.5`, giving `w1 == 0.0` while bin-1 probability is nonzero). Sides 1 & 3 decode `d = 1.0`.
+    let mut bd_v = vec![-100.0f32; 16];
+    for side in [0usize, 2] {
+        bd_v[side * 4] = 0.0;
+        bd_v[side * 4 + 1] = -30.0;
+    }
+    for side in [1usize, 3] {
+        bd_v[side * 4 + 1] = 0.0;
+    }
+    let bx = Tensor::from_slice(&bd_v, [1, 16, 1]).unwrap();
+    let cx = Tensor::zeros([1, 1, 1]);
+    let tgts = vec![ImageTargets { boxes: vec![Xyxy::new(1.5, 1.5, 5.5, 5.5)], labels: vec![0] }];
+    let mut cfg = LossConfig {
+        reg_max: 4,
+        box_loss: folo_vision::loss::BoxLossKind::Ciou,
+        box_gain: 1e12,
+        cls_gain: 0.0,
+        dfl_gain: 0.0,
+        ..LossConfig::default()
+    };
+    cfg.tal.nwd_weight = 0.5;
+    let (bd, cd) = (bx.to_device(dev).unwrap().requires_grad_(), cx.to_device(dev).unwrap().requires_grad_());
+    let (bh, ch) = (bx.requires_grad_(), cx.requires_grad_());
+    let want = detection_loss_host(&bh, &ch, &anchors, &tgts, &cfg).unwrap();
+    let got = detection_loss(&bd, &cd, &anchors, &tgts, &cfg).unwrap();
+    assert!(want.is_finite() && got.is_finite() && want.num_fg == 1 && got.num_fg == 1);
+    let g_gpu = got.total.backward().unwrap().get(&bd).unwrap().to_vec::<f32>().unwrap();
+    let g_cpu = want.total.backward().unwrap().get(&bh).unwrap().to_vec::<f32>().unwrap();
+    for i in 0..16 {
+        let diff = (g_gpu[i] - g_cpu[i]).abs();
+        assert!(
+            diff <= 1e-4 + 1e-3 * g_cpu[i].abs(),
+            "zero-width CIoU grad[{i}] mismatch: gpu {} vs cpu {}",
+            g_gpu[i],
+            g_cpu[i]
+        );
+    }
+
+    // Inverted GT box assigned via `min_box_size` enlargement + NWD must match between GPU and host in BOTH forward
+    // loss value and backward gradients (clamping strictly negative GT extents consistently).
+    let inv_tgts = vec![ImageTargets { boxes: vec![Xyxy::new(4.5, 4.5, 2.5, 2.5)], labels: vec![0] }];
+    let bx_inv = Tensor::zeros([1, 16, 1]);
+    let cx_inv = Tensor::zeros([1, 1, 1]);
+    let cfg_inv = LossConfig {
+        reg_max: 4,
+        box_loss: folo_vision::loss::BoxLossKind::Ciou,
+        box_gain: 7.5,
+        cls_gain: 0.0,
+        dfl_gain: 0.0,
+        tal: folo_vision::assign::TalConfig { nwd_weight: 0.5, ..Default::default() },
+        ..LossConfig::default()
+    };
+    let (bd2, cd2) =
+        (bx_inv.to_device(dev).unwrap().requires_grad_(), cx_inv.to_device(dev).unwrap().requires_grad_());
+    let (bh2, ch2) = (bx_inv.requires_grad_(), cx_inv.requires_grad_());
+    let want_inv = detection_loss_host(&bh2, &ch2, &anchors, &inv_tgts, &cfg_inv).unwrap();
+    let got_inv = detection_loss(&bd2, &cd2, &anchors, &inv_tgts, &cfg_inv).unwrap();
+    assert!(want_inv.is_finite() && got_inv.is_finite() && want_inv.num_fg == 1 && got_inv.num_fg == 1);
+    assert!(
+        (got_inv.items.box_ - want_inv.items.box_).abs() < 1e-5,
+        "inverted-GT CIoU forward mismatch: gpu {} vs cpu {}",
+        got_inv.items.box_,
+        want_inv.items.box_
+    );
+    let g_gpu2 = got_inv.total.backward().unwrap().get(&bd2).unwrap().to_vec::<f32>().unwrap();
+    let g_cpu2 = want_inv.total.backward().unwrap().get(&bh2).unwrap().to_vec::<f32>().unwrap();
+    for i in 0..16 {
+        let diff = (g_gpu2[i] - g_cpu2[i]).abs();
+        assert!(
+            diff <= 1e-4 + 1e-3 * g_cpu2[i].abs(),
+            "inverted-GT CIoU grad[{i}] mismatch: gpu {} vs cpu {}",
+            g_gpu2[i],
+            g_cpu2[i]
+        );
+    }
+}

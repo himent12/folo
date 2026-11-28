@@ -23,13 +23,13 @@
 
 use std::collections::HashMap;
 
-use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
+use folo_core::{ClassSites, Device, Tensor, no_grad};
 use folo_nn::{ConvBnAct, Forward, Result};
 
 use super::head::{HeadLevel, HeadMode};
 use super::predict::{
-    DflWants, bin_precision_from_moments, candidates_of_records, dfl_stats_channels, entropy_from_stats,
-    precision_from_moments,
+    DflWants, bin_precision_from_moments, candidates_of_records, dfl_stats_channels, dfl_stats_with,
+    entropy_from_stats, moment_bins, precision_from_moments,
 };
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
 use crate::decode::Anchors;
@@ -64,58 +64,6 @@ fn conv_sites(c: &ConvBnAct, x: &Tensor, sites: &Tensor, to_map: bool) -> Result
     debug_assert!(c.is_fused(), "candidate-first prediction needs a fused model");
     let p = c.conv.config().params();
     Ok(x.conv2d_act_sites(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), sites, to_map)?)
-}
-
-/// The `[2 · reg_max]` bin values [`dfl_moments`] weighs the distribution with: `i`, then `i²`.
-pub(super) fn moment_bins(rm: usize) -> Result<Tensor> {
-    let mut k = Vec::with_capacity(2 * rm);
-    k.extend((0..rm).map(|i| i as f32));
-    k.extend((0..rm).map(|i| (i * i) as f32));
-    Ok(Tensor::from_vec(k, [2 * rm])?)
-}
-
-/// [`HeadOutput::moments_on_device`] of raw box outputs `box_raw` (`[B, 4 · reg_max, A]`, on any device). For
-/// `A > 1` every op runs column by column (an anchor's values read its own logits only, in the same order for
-/// any `A`), so any such `box_raw` holding an anchor's logits gives that anchor the same bits.
-pub(super) fn dfl_moments(box_raw: &Tensor, rm: usize) -> Result<Tensor> {
-    let k = device_bins(box_raw.device(), rm)?;
-    dfl_stats_with(box_raw, rm, Some(&k), true, false)
-}
-
-/// Per-anchor DFL statistics on `box_raw`'s device (`[B, 4 · reg_max, A]` → `[B, ch, A]`): moments (`8`), mean
-/// 4-side Shannon entropy (`1`), or both (`9`), reusing one `softmax(2)` pass. For `A > 1` every op runs column by
-/// column, matching dense bits across any column subset.
-pub(super) fn dfl_stats_with(
-    box_raw: &Tensor,
-    rm: usize,
-    k: Option<&Tensor>,
-    want_moments: bool,
-    want_ent: bool,
-) -> Result<Tensor> {
-    let _g = no_grad();
-    debug_assert!(want_moments || want_ent);
-    if let Some(fused) = folo_gpu::detect::dfl_stats(box_raw, rm, want_moments, want_ent)? {
-        return Ok(fused);
-    }
-    let (b, a) = (box_raw.dims()[0], box_raw.dims()[2]);
-    let p = box_raw.to_dtype(DType::F32)?.reshape([b, 4, rm, a])?.softmax(2)?;
-    let ent = if want_ent {
-        Some(p.mul(&p.clamp(1e-12, 1.0)?.log()?)?.sum([1, 2], false)?.mul_scalar(-0.25)?.unsqueeze(1)?)
-    } else {
-        None
-    };
-    if !want_moments {
-        return Ok(ent.expect("dfl_stats_with: want_ent"));
-    }
-    let k = k.expect("dfl_stats_with: moments need moment_bins");
-    let bins = k.narrow(0, 0, rm)?.reshape([1, 1, rm, 1])?;
-    let bins2 = k.narrow(0, rm, rm)?.reshape([1, 1, rm, 1])?;
-    let mean = p.mul(&bins)?.sum(2, false)?;
-    let m2 = p.mul(&bins2)?.sum(2, false)?;
-    match ent {
-        Some(e) => Ok(Tensor::cat(&[&mean, &m2, &e], 1)?),
-        None => Ok(Tensor::cat(&[&mean, &m2], 1)?),
-    }
 }
 
 fn device_cache_key(dev: Device) -> u64 {

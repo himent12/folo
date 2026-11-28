@@ -57,6 +57,14 @@ pub(crate) struct ConfOverride {
     pub conf_inclusive: bool,
 }
 
+/// Per-call [`NmsConfig`] overrides passed internally by ByteTrack, SAHI tiling, and TTA without mutating
+/// `Predictor`.
+#[derive(Default)]
+pub(crate) struct NmsOverride {
+    pub conf: Option<ConfOverride>,
+    pub max_det: Option<usize>,
+}
+
 /// A fused, eval-mode detector ready for inference (`folo-*` or `folo2-*`). See the module docs.
 pub struct Predictor {
     model: Detector,
@@ -293,13 +301,21 @@ impl Predictor {
     }
 
     /// Build the effective [`NmsConfig`] for inference, attaching optional per-class thresholds and applying any
-    /// internal [`ConfOverride`] (e.g. ByteTrack independent per-class stage-2 floors).
-    pub(crate) fn nms_config(&self, conf_override: Option<&ConfOverride>) -> NmsConfig {
+    /// internal [`NmsOverride`] (e.g. ByteTrack stage-2 confidence floors or SAHI/TTA `max_det`).
+    pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
-        if let Some(ov) = conf_override {
-            nms.conf = ov.conf;
-            nms.per_class_conf = ov.per_class_conf.clone();
-            nms.conf_inclusive = ov.conf_inclusive;
+        if let Some(ov) = nms_override {
+            if let Some(c) = &ov.conf {
+                nms.conf = c.conf;
+                nms.per_class_conf = c.per_class_conf.clone();
+                nms.conf_inclusive = c.conf_inclusive;
+            } else {
+                nms.per_class_conf = self.per_class_conf.clone();
+                nms.conf_inclusive = self.conf_inclusive;
+            }
+            if let Some(max_det) = ov.max_det {
+                nms.max_det = max_det;
+            }
         } else {
             nms.per_class_conf = self.per_class_conf.clone();
             nms.conf_inclusive = self.conf_inclusive;
@@ -349,15 +365,15 @@ impl Predictor {
     }
 
     pub(crate) fn run_with_imgsz(&self, imgs: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
-        self.run_with_imgsz_conf(imgs, rect, imgsz, None)
+        self.run_with_imgsz_override(imgs, rect, imgsz, None)
     }
 
-    pub(crate) fn run_with_imgsz_conf(
+    pub(crate) fn run_with_imgsz_override(
         &self,
         imgs: &[&Image],
         rect: bool,
         imgsz: u32,
-        conf_override: Option<&ConfOverride>,
+        nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
         /// Images per forward when the CPU predicts a batch (see below). One, two and four measured within
         /// 5% of each other at batch 16 on 28 threads, and all about 20% faster than one batched forward.
@@ -373,14 +389,14 @@ impl Predictor {
                 return folo_core::cpu::in_pool(|| {
                     let parts: Vec<Vec<Prediction>> = imgs
                         .par_chunks(chunk)
-                        .map(|c| self.run_here_with_imgsz(c, rect, imgsz, conf_override))
+                        .map(|c| self.run_here_with_imgsz(c, rect, imgsz, nms_override))
                         .collect::<Result<_>>()?;
                     Ok(parts.into_iter().flatten().collect())
                 });
             }
-            folo_core::cpu::in_pool(|| self.run_here_with_imgsz(imgs, rect, imgsz, conf_override))
+            folo_core::cpu::in_pool(|| self.run_here_with_imgsz(imgs, rect, imgsz, nms_override))
         } else {
-            self.run_here_with_imgsz(imgs, rect, imgsz, conf_override)
+            self.run_here_with_imgsz(imgs, rect, imgsz, nms_override)
         }
     }
 
@@ -389,16 +405,16 @@ impl Predictor {
         imgs: &[&Image],
         rect: bool,
         imgsz: u32,
-        conf_override: Option<&ConfOverride>,
+        nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
         if self.model.has_int8_u8_stem() {
-            return self.run_here_rgb0_u8_with_imgsz(imgs, rect, imgsz, conf_override);
+            return self.run_here_rgb0_u8_with_imgsz(imgs, rect, imgsz, nms_override);
         }
         let t0 = Instant::now();
         let batch = self.prepare_with_imgsz(imgs, rect, imgsz)?;
         self.wait_for_device()?;
         let pre = ms(t0);
-        self.run_prepared(batch, pre, conf_override)
+        self.run_prepared(batch, pre, nms_override)
     }
 
     /// Predict already-uploaded `[H, W, 3]` `u8` device images `dev_imgs` (parallel to `imgs`) at `imgsz`,
@@ -409,6 +425,7 @@ impl Predictor {
         imgs: &[&Image],
         rect: bool,
         imgsz: u32,
+        nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
         if imgs.is_empty() {
             return Err(Error::Config("cannot predict an empty batch".into()));
@@ -444,16 +461,16 @@ impl Predictor {
         self.wait_for_device()?;
         let pre = ms(t0);
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
-        self.run_prepared(PreparedBatch { input, letterboxes, sizes }, pre, None)
+        self.run_prepared(PreparedBatch { input, letterboxes, sizes }, pre, nms_override)
     }
 
     fn run_prepared(
         &self,
         batch: PreparedBatch,
         pre: f64,
-        conf_override: Option<&ConfOverride>,
+        nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
-        let nms = self.nms_config(conf_override);
+        let nms = self.nms_config(nms_override);
         let n = batch.len() as f64;
         let (dets, inf, post) = if let Some(m) = self.model.as_v1()
             && m.candidates_first_applies(batch.input.device(), &nms)
@@ -497,7 +514,7 @@ impl Predictor {
         imgs: &[&Image],
         rect: bool,
         s: u32,
-        conf_override: Option<&ConfOverride>,
+        nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
         if imgs.is_empty() {
             return Err(Error::Config("cannot predict an empty batch".into()));
@@ -517,10 +534,10 @@ impl Predictor {
             folo_core::cpu::q8::recycle(rgb0);
             let batch = self.prepare_with_imgsz(imgs, rect, s)?;
             self.wait_for_device()?;
-            return self.run_prepared(batch, ms(t0), conf_override);
+            return self.run_prepared(batch, ms(t0), nms_override);
         };
         let pre = ms(t0);
-        let nms = self.nms_config(conf_override);
+        let nms = self.nms_config(nms_override);
         let b = imgs.len();
         let (dets, inf, post) = match &self.model {
             Detector::V1(model) => {
