@@ -40,7 +40,7 @@ pub mod detector;
 pub mod head;
 mod io;
 mod lazy;
-mod lazy_gpu;
+pub(crate) mod lazy_gpu;
 mod predict;
 pub mod quant;
 pub mod v2;

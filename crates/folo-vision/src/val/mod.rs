@@ -115,12 +115,14 @@ impl ValResult {
 
 /// Wrap a loader batch as an `[n, 3, h, w]` tensor of `dtype` (`F32`, or `F16` for a half-precision model) in
 /// `0..1` on `device`. A `u8` batch ([`LoaderConfig::u8_images`]) is uploaded as bytes and converted there
-/// (`value / 255`, computed in f32).
+/// (`u8_to_float_scale` in one pass on a GPU, or `value / 255` on the CPU).
 pub(crate) fn batch_tensor(batch: &mut Batch, device: Device, dtype: DType) -> Result<Tensor> {
     if !batch.images_u8.is_empty() {
         let t = Tensor::from_vec(std::mem::take(&mut batch.images_u8), batch.shape)?;
-        let t = if device.is_cpu() { t } else { t.to_device(device)? };
-        return Ok(t.to_dtype(dtype)?.div_scalar(255.0)?);
+        if device.is_cpu() {
+            return Ok(t.to_dtype(dtype)?.div_scalar(255.0)?);
+        }
+        return Ok(t.to_device(device)?.u8_to_float_scale(1.0 / 255.0, dtype)?);
     }
     let images = std::mem::take(&mut batch.images);
     let t = Tensor::from_vec(images, batch.shape)?;
@@ -298,12 +300,13 @@ fn validate_counted_inner(
         // forward thread only encodes a buffer copy + cast instead of blocking on `Tensor::from_vec` + `to_device`.
         let feed_rx = if let Some(ctx) = gpu_ctx.clone() {
             let iter = loader.epoch(0);
+            let recycler = iter.recycler();
             let (feed_tx, feed_rx) = std::sync::mpsc::sync_channel::<Result<(Batch, folo_gpu::Staged)>>(1);
             scope.spawn(move || {
                 for b in iter {
                     let item = b.map_err(Error::from).and_then(|mut b| {
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
-                        b.release_images();
+                        recycler.recycle_batch(&mut b);
                         Ok((b, staged))
                     });
                     let failed = item.is_err();

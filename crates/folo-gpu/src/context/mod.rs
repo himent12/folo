@@ -304,6 +304,8 @@ struct Inner {
     plans: Mutex<plan::PlanStore>,
     /// Device-resident anchor tables cached across training steps (`detect.rs`), cleared on `release_memory`.
     anchors: Mutex<AnchorCache>,
+    /// Downstream static GPU caches (e.g. letterbox taps, decode constants) cleared on `release_memory`.
+    static_cache: Mutex<StaticCache>,
     /// Bumped by changes that retire every plan (see `context/plan.rs`).
     plan_epoch: AtomicU64,
     /// Forward plans are on ([`GpuContext::set_forward_plans`]).
@@ -339,20 +341,37 @@ struct AnchorCache {
     tick: u64,
 }
 
+/// One downstream static cached value tied to this context's `release_memory` lifecycle.
+struct StaticCacheEntry {
+    namespace: u8,
+    key: Vec<u64>,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// Small per-namespace LRU cache of downstream static GPU values (cleared by [`GpuContext::release_memory`]).
+#[derive(Default)]
+struct StaticCache {
+    entries: Vec<StaticCacheEntry>,
+}
+
 /// Host data in a pooled staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device
 /// with [`GpuContext::upload_staged`]. Dropping returns the underlying buffer to the context's staging pool once
-/// any encoded copy reading it has been submitted.
+/// any encoded copy reading it has been submitted (unless a trace captured the buffer handle).
 pub struct Staged {
     buf: Option<wgpu::Buffer>,
     len: u64,
     ctx: Weak<Inner>,
     generation: u64,
     uploaded: AtomicBool,
+    traced: AtomicBool,
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
         let Some(buf) = self.buf.take() else { return };
+        if self.traced.load(Ordering::Acquire) {
+            return;
+        }
         let Some(inner) = self.ctx.upgrade() else { return };
         let ctx = GpuContext { inner };
         if ctx.is_lost() {

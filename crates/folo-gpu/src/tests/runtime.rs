@@ -565,8 +565,34 @@ fn stage_pools_and_recycles_staging_buffers() {
     drop(unused);
     ctx.sync().unwrap();
     assert_eq!(ctx.idle_staging(), 1);
-    // `release_memory` clears pooled staging buffers.
+    // Reusing a staging buffer for a shorter upload must zero trailing 4-byte copy padding.
+    let four = ctx.stage(&[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+    let _b4 = ctx.upload_staged(&four).unwrap();
+    drop(four);
+    ctx.sync().unwrap();
+    let one = ctx.stage(&[0x42]).unwrap();
+    let b1 = ctx.upload_staged(&one).unwrap();
+    drop(one);
+    assert_eq!(ctx.read(b1.raw(), 0, 4).unwrap(), vec![0x42, 0, 0, 0]);
+
+    // Traced `upload_staged` must remain replayable even after `Staged` is dropped and synchronized.
+    ctx.trace_begin();
+    let traced_staged = ctx.stage(&[1u8, 2, 3, 4]).unwrap();
+    let traced_dst = ctx.upload_staged(&traced_staged).unwrap();
+    let ops = ctx.trace_end();
+    drop(traced_staged);
+    ctx.sync().unwrap();
+    for op in &ops {
+        ctx.replay(op).unwrap();
+    }
+    assert_eq!(ctx.read(traced_dst.raw(), 0, 4).unwrap(), vec![1, 2, 3, 4]);
+
+    // `release_memory` clears pooled staging buffers and static caches.
+    let cached = ctx.cached_static_value(1, &[42], 4, || Ok::<_, crate::GpuError>(vec![1u32, 2, 3])).unwrap();
+    assert_eq!(*cached, vec![1, 2, 3]);
+    assert_eq!(ctx.static_cache_len(), 1);
     ctx.release_memory().unwrap();
     ctx.sync().unwrap();
     assert_eq!(ctx.idle_staging(), 0);
+    assert_eq!(ctx.static_cache_len(), 0);
 }

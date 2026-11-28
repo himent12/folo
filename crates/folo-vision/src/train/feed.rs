@@ -21,13 +21,14 @@ impl Feeder {
     /// Stage `iter`'s batches for `ctx`, keeping one batch ahead of the consumer (plus the one being staged).
     pub(crate) fn new(iter: EpochIter, ctx: GpuContext) -> Result<Self> {
         let (tx, rx) = sync_channel(1);
+        let recycler = iter.recycler();
         let thread = std::thread::Builder::new()
             .name("folo-feed".into())
             .spawn(move || {
                 for b in iter {
                     let item = b.map_err(Error::from).and_then(|mut b| {
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
-                        b.release_images();
+                        recycler.recycle_batch(&mut b);
                         Ok((b, staged))
                     });
                     let failed = item.is_err();

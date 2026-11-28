@@ -66,7 +66,7 @@ impl Tensor {
     ) -> Result<Tensor> {
         let records = is_grad_enabled()
             && (self.requires_grad() || weight.requires_grad() || bias.is_some_and(Tensor::requires_grad));
-        if !records && (casts(self) || casts(weight)) {
+        if !records && (casts(self) || casts(weight) || bias.is_some_and(casts)) {
             return self.conv2d_act_autocast(weight, bias, p, act);
         }
         let (dev, dt) = (self.device(), self.dtype());
@@ -142,7 +142,7 @@ impl Tensor {
             && (xs.iter().any(|x| x.requires_grad())
                 || weight.requires_grad()
                 || bias.is_some_and(Tensor::requires_grad));
-        if !records && (xs.iter().any(|x| casts(x)) || casts(weight)) {
+        if !records && (xs.iter().any(|x| casts(x)) || casts(weight) || bias.is_some_and(casts)) {
             return Self::conv2d_act_cat_autocast(xs, weight, bias, p, act);
         }
         let (dev, dt) = (first.device(), first.dtype());

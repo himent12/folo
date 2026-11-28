@@ -1,21 +1,17 @@
 //! Host and device letterbox batching and shared GPU image uploads for [`super::Predictor`].
 
-use std::sync::Mutex;
-
 use folo_core::{DType, Device, LetterboxImage, Tensor, no_grad};
 use folo_data::{Image, Letterbox};
-use folo_gpu::GpuContext;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 
-/// Maximum number of `(device, resize_keys)` letterbox tap tables kept cached on GPU.
+/// Static cache namespace inside [`folo_gpu::GpuContext`] for letterbox resize taps.
+const TAPS_NS: u8 = 2;
+/// Maximum number of resize-tap tables kept cached per GPU context.
 const TAPS_CACHE_CAP: usize = 32;
 
 struct CachedTaps {
-    device: Device,
-    ctx: GpuContext,
-    keys: Vec<[u32; 4]>,
     prefilters: Vec<[usize; 2]>,
     offsets: Vec<usize>,
     tensor: Tensor,
@@ -37,7 +33,6 @@ fn build_resize_taps(keys: &[[u32; 4]]) -> (Vec<u32>, Vec<[usize; 2]>, Vec<usize
 }
 
 fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize; 2]>, Vec<usize>, Tensor)> {
-    static TAPS_CACHE: Mutex<Vec<CachedTaps>> = Mutex::new(Vec::new());
     let Some(ctx) = folo_gpu::context_for(device) else {
         let (taps, prefilters, offsets) = build_resize_taps(&keys);
         let n = taps.len();
@@ -45,41 +40,19 @@ fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize
         let tensor = Tensor::from_vec(taps, [n])?.to_device(device)?;
         return Ok((prefilters, offsets, tensor));
     };
-    {
-        let mut cache = TAPS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        cache.retain(|e| e.device != device || e.ctx.same_device(&ctx));
-        if let Some(pos) = cache.iter().position(|e| e.device == device && e.keys == keys) {
-            let last = cache.len() - 1;
-            if pos != last {
-                let entry = cache.remove(pos);
-                cache.push(entry);
-            }
-            let e = cache.last().expect("cache non-empty");
-            return Ok((e.prefilters.clone(), e.offsets.clone(), e.tensor.clone()));
-        }
+    let mut cache_key = Vec::with_capacity(keys.len() * 2);
+    for &[sw, sh, rw, rh] in &keys {
+        cache_key.push(((sw as u64) << 32) | (sh as u64));
+        cache_key.push(((rw as u64) << 32) | (rh as u64));
     }
-    let (taps, prefilters, offsets) = build_resize_taps(&keys);
-    let n = taps.len();
-    let tensor = {
+    let cached = ctx.cached_static_value(TAPS_NS, &cache_key, TAPS_CACHE_CAP, || {
+        let (taps, prefilters, offsets) = build_resize_taps(&keys);
+        let n = taps.len();
         let _g = no_grad();
-        Tensor::from_vec(taps, [n])?.to_device(device)?
-    };
-    let mut cache = TAPS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    cache.retain(|e| e.device != device || e.ctx.same_device(&ctx));
-    if !cache.iter().any(|e| e.device == device && e.keys == keys) {
-        if cache.len() >= TAPS_CACHE_CAP {
-            cache.remove(0);
-        }
-        cache.push(CachedTaps {
-            device,
-            ctx,
-            keys,
-            prefilters: prefilters.clone(),
-            offsets: offsets.clone(),
-            tensor: tensor.clone(),
-        });
-    }
-    Ok((prefilters, offsets, tensor))
+        let tensor = Tensor::from_vec(taps, [n])?.to_device(device)?;
+        Ok::<CachedTaps, Error>(CachedTaps { prefilters, offsets, tensor })
+    })?;
+    Ok((cached.prefilters.clone(), cached.offsets.clone(), cached.tensor.clone()))
 }
 
 /// `u8` pixel → network input. A product (not `/ 255`), so the device letterbox can match it bit for bit.
@@ -177,6 +150,19 @@ pub(crate) fn letterbox_uploaded_on_device(
             imgs.len()
         )));
     }
+    let refs: Vec<&Tensor> = dev_imgs.iter().collect();
+    // Identity batch fast path: when every image already matches `[w, h]` with no resize or padding, run one
+    // packed `rgb8_hwc_to_chw_norm` dispatch directly on `folo-gpu` (skipping tap lookup and per-image dispatches).
+    if imgs
+        .iter()
+        .zip(boxes)
+        .all(|(&img, lb)| img.width == w && img.height == h && lb.resized == [w, h] && lb.pad == [0.0, 0.0])
+        && let Some(ctx) = folo_gpu::context_for(device)
+        && let Some(out) =
+            folo_gpu::rgb8_hwc_to_chw_norm_batch(&ctx, device, &refs, h as usize, w as usize, INV_255, dtype)?
+    {
+        return Ok(Some(out));
+    }
     // Deduplicate resize tap tables across images sharing `(src_w, src_h, resized_w, resized_h)` (e.g. uniform
     // batches, SAHI tile chunks, and TTA original+flipped pairs) and reuse cached GPU tap uploads.
     let mut unique_keys: Vec<[u32; 4]> = Vec::new();
@@ -203,7 +189,6 @@ pub(crate) fn letterbox_uploaded_on_device(
             taps: offsets[idx],
         });
     }
-    let refs: Vec<&Tensor> = dev_imgs.iter().collect();
     let out = [h as usize, w as usize];
     Ok(Tensor::letterbox_rgb8(&refs, &taps, &geoms, out, folo_data::PAD_VALUE, INV_255, dtype)?)
 }
@@ -299,4 +284,38 @@ fn check_letterbox(imgs: &[&Image], boxes: &[Letterbox]) -> Result<[u32; 2]> {
         }
     }
     Ok(first.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::make_anchors;
+    use crate::model::lazy_gpu::device_decode_consts;
+
+    /// Both GPU resize-tap and decode-constant caches live inside `GpuContext` and are reclaimed when
+    /// `release_memory()` runs, leaving zero live cached allocations.
+    #[test]
+    fn gpu_tap_and_decode_caches_are_reclaimed_by_release_memory() {
+        let Ok(ctx) = folo_gpu::GpuContext::new() else {
+            eprintln!("note: skipping GPU test, no adapter");
+            return;
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on a software adapter");
+            return;
+        }
+        let dev = Device::Gpu(19);
+        folo_gpu::register(ctx.clone(), dev).unwrap();
+
+        let (_, _, taps) = cached_device_taps(vec![[32, 24, 16, 12]], dev).unwrap();
+        let anchors = make_anchors(32, 32, &[8, 16], 0.5);
+        let consts = device_decode_consts(dev, &anchors, 16).unwrap();
+        assert_eq!(ctx.static_cache_len(), 2);
+        drop((taps, consts));
+        assert!(ctx.pool_stats().live_bytes > 0, "cached static tensors hold live GPU buffers");
+
+        ctx.release_memory().unwrap();
+        assert_eq!(ctx.static_cache_len(), 0);
+        assert_eq!(ctx.pool_stats().live_bytes, 0, "release_memory must reclaim cached tap & decode buffers");
+    }
 }

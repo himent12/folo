@@ -507,7 +507,9 @@ impl GpuContext {
         last: &mut [Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>],
     ) {
         let every = self.inner.flush_every.load(Ordering::Relaxed);
-        let plan_every = if every >= super::FIRST_DISPATCHES_PER_BATCH { every.max(128) } else { every };
+        // Only widen the post-head-start replay batch above `DEFAULT_FLUSH_INTERVAL` when the caller has not
+        // overridden `flush_every` with an explicit cap.
+        let plan_every = if every == super::DEFAULT_FLUSH_INTERVAL { 128 } else { every };
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {

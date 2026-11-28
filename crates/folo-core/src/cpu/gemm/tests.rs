@@ -258,16 +258,8 @@ fn packed_a_strided_b_matches_packed_kernel_bitwise() {
                     // SAFETY: panels and strided B block are sized as required.
                     unsafe {
                         kern(kc, pa.as_ptr(), b_packed.as_ptr(), want.as_mut_ptr(), NR, mr, NR, acc, None);
-                        sbkern(
-                            kc,
-                            pa.as_ptr(),
-                            b_strided.as_ptr().add(NR),
-                            ldb,
-                            got.as_mut_ptr(),
-                            NR,
-                            mr,
-                            acc,
-                        );
+                        let b_ptr = if kc == 0 { b_strided.as_ptr() } else { b_strided.as_ptr().add(NR) };
+                        sbkern(kc, pa.as_ptr(), b_ptr, ldb, got.as_mut_ptr(), NR, mr, acc);
                     }
                     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                     assert_eq!(bits(&got), bits(&want), "strided-B kernel kc={kc} mr={mr} acc={acc}");

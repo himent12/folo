@@ -716,16 +716,16 @@ fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
         dtypes.push(folo_core::DType::F16);
     }
     for dt in dtypes {
-        // 4-byte-aligned packed back-to-back batch -> single `rgb8_hwc_to_chw_norm` dispatch.
+        // Explicit identity fast path: 4-byte-aligned packed back-to-back batch -> single `rgb8_hwc_to_chw_norm`.
         let start = 4usize;
         let imgs: Vec<folo_core::Tensor> = (0..batch)
             .map(|i| packed.narrow(0, start + i * per, per).unwrap().reshape([h, w, 3]).unwrap())
             .collect();
         let refs: Vec<&folo_core::Tensor> = imgs.iter().collect();
         ctx.trace_begin();
-        let out = folo_core::Tensor::letterbox_rgb8(&refs, &taps, &geoms, [h, w], 114, scale, dt)
+        let out = crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &refs, h, w, scale, dt)
             .unwrap()
-            .expect("gpu kernel");
+            .expect("aligned packed batch takes fast path");
         let tr = ctx.trace_end();
         assert_eq!(
             tr.iter().map(|o| o.name).collect::<Vec<_>>(),
@@ -749,10 +749,53 @@ fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
         );
     }
 
-    // Unaligned start offset (1) falls back to per-image `letterbox` dispatches and still matches CPU.
+    // `Tensor::letterbox_rgb8` must always honor caller taps even on 4-byte-aligned same-size inputs
+    // (e.g., taps reversing horizontal pixel order).
+    let mut rev_taps: Vec<u32> = Vec::with_capacity(3 * (w + h));
+    rev_taps.extend((0..w as u32).rev());
+    rev_taps.extend((0..w as u32).rev());
+    rev_taps.extend(std::iter::repeat_n(0u32, w));
+    rev_taps.extend(0..h as u32);
+    rev_taps.extend(0..h as u32);
+    rev_taps.extend(std::iter::repeat_n(0u32, h));
+    let rev_taps_t = folo_core::Tensor::from_vec(rev_taps, [3 * (w + h)]).unwrap().to_device(d).unwrap();
+    let aligned_imgs: Vec<folo_core::Tensor> =
+        (0..batch).map(|i| packed.narrow(0, 4 + i * per, per).unwrap().reshape([h, w, 3]).unwrap()).collect();
+    let aligned_refs: Vec<&folo_core::Tensor> = aligned_imgs.iter().collect();
+    let out_rev = folo_core::Tensor::letterbox_rgb8(
+        &aligned_refs,
+        &rev_taps_t,
+        &geoms,
+        [h, w],
+        114,
+        scale,
+        folo_core::DType::F32,
+    )
+    .unwrap()
+    .expect("gpu kernel");
+    let got_rev = out_rev.to_vec::<f32>().unwrap();
+    for b_idx in 0..batch {
+        for y in 0..h {
+            for x in 0..w {
+                let src_px = 4 + b_idx * per + (y * w + (w - 1 - x)) * 3;
+                for c in 0..3 {
+                    let got_v = got_rev[(b_idx * 3 + c) * (h * w) + y * w + x];
+                    let want_v = raw[src_px + c] as f32 * scale;
+                    assert_eq!(got_v, want_v, "reversed tap mismatch at b={b_idx} c={c} ({x},{y})");
+                }
+            }
+        }
+    }
+
+    // Unaligned start offset (1) declines the packed fast path and falls back to `letterbox_rgb8`.
     let imgs_unaligned: Vec<folo_core::Tensor> =
         (0..batch).map(|i| packed.narrow(0, 1 + i * per, per).unwrap().reshape([h, w, 3]).unwrap()).collect();
     let refs_unaligned: Vec<&folo_core::Tensor> = imgs_unaligned.iter().collect();
+    assert!(
+        crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &refs_unaligned, h, w, scale, folo_core::DType::F32)
+            .unwrap()
+            .is_none()
+    );
     ctx.trace_begin();
     let out_u = folo_core::Tensor::letterbox_rgb8(
         &refs_unaligned,

@@ -22,10 +22,8 @@
 //! fusion/scoring also the single `[B, ch, Σ cap]` `f32` stats buffer).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
-use folo_gpu::GpuContext;
 use folo_nn::{ConvBnAct, Forward, Result};
 
 use super::head::{HeadLevel, HeadMode};
@@ -34,7 +32,7 @@ use super::predict::{
     precision_from_moments,
 };
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
-use crate::decode::{AnchorLevel, Anchors};
+use crate::decode::Anchors;
 use crate::nms::NmsConfig;
 
 /// One level's site outputs for the decode: the raw box outputs `[B, 4 · reg_max, cap]`, the site list
@@ -120,46 +118,23 @@ pub(super) fn dfl_stats_with(
     }
 }
 
-/// [`moment_bins`] on `dev`, one tensor per registered context and `reg_max` for the process: a planned call reads
-/// it (listed with the model's tensors) instead of uploading it. Keyed by the context serving `dev`, not by the
-/// ordinal: a context registered again at the same device ([`folo_gpu::register`]) gets bins of its own, and the
-/// replaced context's are dropped. Without a registered context the bins are uploaded for the call.
+/// Static cache namespace inside [`folo_gpu::GpuContext`] for DFL moment bins.
+const BINS_NS: u8 = 3;
+
+/// [`moment_bins`] on `dev`, cached per registered GPU context and `reg_max` (reclaimed on `release_memory()`):
+/// a planned call reads it (listed with the model's tensors) instead of uploading it.
 pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
-    static BINS: Mutex<Vec<(Device, GpuContext, usize, Tensor)>> = Mutex::new(Vec::new());
     let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) };
-    let mut bins = BINS.lock().unwrap_or_else(|p| p.into_inner());
-    bins.retain(|(d, c, _, _)| *d != dev || c.same_device(&ctx));
-    if let Some((.., k)) = bins.iter().find(|(d, _, r, _)| *d == dev && *r == rm) {
-        return Ok(k.clone());
-    }
-    let k = moment_bins(rm)?.to_device(dev)?;
-    bins.push((dev, ctx, rm, k.clone()));
-    Ok(k)
+    let cached = ctx.cached_static_value(BINS_NS, &[rm as u64], 8, || {
+        Ok::<Tensor, folo_nn::Error>(moment_bins(rm)?.to_device(dev)?)
+    })?;
+    Ok((*cached).clone())
 }
 
-/// Maximum number of `(device, anchors, reg_max)` decode-constant tensors kept cached on GPU.
+/// Static cache namespace inside [`folo_gpu::GpuContext`] for decode constants.
+const DECODE_CONSTS_NS: u8 = 1;
+/// Maximum number of `(anchors, reg_max)` decode-constant tensors kept cached per GPU context.
 const DECODE_CONSTS_CACHE_CAP: usize = 16;
-
-struct CachedDecodeConsts {
-    device: Device,
-    ctx: GpuContext,
-    rm: usize,
-    levels: Vec<AnchorLevel>,
-    points: Vec<[f32; 2]>,
-    strides: Vec<f32>,
-    tensor: Tensor,
-}
-
-#[inline]
-fn f32_slice_bits_eq(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
-#[inline]
-fn f32_pairs_bits_eq(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits())
-}
 
 fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
     let a = anchors.len();
@@ -171,11 +146,25 @@ fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
     consts
 }
 
+fn decode_consts_key(anchors: &Anchors, rm: usize) -> Vec<u64> {
+    let mut key = Vec::with_capacity(2 + anchors.levels.len() * 2 + anchors.points.len() * 2);
+    key.push(rm as u64);
+    key.push(anchors.len() as u64);
+    for l in &anchors.levels {
+        key.push(((l.height as u64) << 32) | (l.width as u64));
+        key.push(((l.start as u64) << 32) | (l.stride as u64));
+    }
+    for (p, &s) in anchors.points.iter().zip(&anchors.strides) {
+        key.push(((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64));
+        key.push(s.to_bits() as u64);
+    }
+    key
+}
+
 /// Cached `[3 * A + reg_max]` decode-constants tensor (`anchor_x, anchor_y, stride, 0..reg_max`) on `dev`,
-/// keyed by the registered GPU context, `reg_max`, and exact anchor values so repeated batches avoid rebuilding
-/// and uploading ~101 KB on every call.
+/// stored in the GPU context's `release_memory`-reclaimed static cache so repeated batches avoid rebuilding and
+/// uploading ~101 KB on every call without retaining GPU allocations across `release_memory()`.
 pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> {
-    static CACHE: Mutex<Vec<CachedDecodeConsts>> = Mutex::new(Vec::new());
     let a = anchors.len();
     let Some(ctx) = folo_gpu::context_for(dev) else {
         let consts = build_decode_consts(anchors, rm);
@@ -187,48 +176,13 @@ pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) ->
         let _g = no_grad();
         return Ok(Tensor::from_vec(consts, [rm])?.to_device(dev)?);
     }
-    let matches = |e: &CachedDecodeConsts| {
-        e.device == dev
-            && e.rm == rm
-            && e.points.len() == a
-            && e.levels == anchors.levels
-            && f32_pairs_bits_eq(&e.points, &anchors.points)
-            && f32_slice_bits_eq(&e.strides, &anchors.strides)
-    };
-    {
-        let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        cache.retain(|e| e.device != dev || e.ctx.same_device(&ctx));
-        if let Some(pos) = cache.iter().position(matches) {
-            let last = cache.len() - 1;
-            if pos != last {
-                let entry = cache.remove(pos);
-                cache.push(entry);
-            }
-            return Ok(cache.last().expect("cache non-empty").tensor.clone());
-        }
-    }
-    let consts = build_decode_consts(anchors, rm);
-    let tensor = {
+    let key = decode_consts_key(anchors, rm);
+    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, || {
+        let consts = build_decode_consts(anchors, rm);
         let _g = no_grad();
-        Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?
-    };
-    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    cache.retain(|e| e.device != dev || e.ctx.same_device(&ctx));
-    if !cache.iter().any(matches) {
-        if cache.len() >= DECODE_CONSTS_CACHE_CAP {
-            cache.remove(0);
-        }
-        cache.push(CachedDecodeConsts {
-            device: dev,
-            ctx,
-            rm,
-            levels: anchors.levels.clone(),
-            points: anchors.points.clone(),
-            strides: anchors.strides.clone(),
-            tensor: tensor.clone(),
-        });
-    }
-    Ok(tensor)
+        Ok::<Tensor, folo_nn::Error>(Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?)
+    })?;
+    Ok((*cached).clone())
 }
 
 /// Cached `[3, A]` anchors tensor (`anchor_x, anchor_y, stride`) on `dev`, sliced zero-copy from

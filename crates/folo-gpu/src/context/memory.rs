@@ -166,6 +166,9 @@ impl GpuContext {
         self.bump_plan_epoch();
         let planned = self.plans().clear();
         let anchors = self.clear_anchors();
+        // Drop cached static tensors before `pool.clear()` so any pooled GPU buffers they hold return to the pool
+        // and are reclaimed immediately below.
+        self.clear_static_cache();
         let released = {
             // The batch lock first (the order `alloc` inside an encode takes them in), so nothing encodes between
             // the trim and the submission below.
@@ -200,6 +203,65 @@ impl GpuContext {
     fn clear_anchors(&self) -> u64 {
         let mut cache = self.inner.anchors.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.drain(..).map(|e| e.buf.size()).sum()
+    }
+
+    /// Drops every cached downstream static value tied to this context.
+    fn clear_static_cache(&self) {
+        let old = {
+            let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut cache.entries)
+        };
+        drop(old);
+    }
+
+    /// Number of entries currently held in this context's static value cache (for tests).
+    pub fn static_cache_len(&self) -> usize {
+        self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner()).entries.len()
+    }
+
+    /// Look up or build a static GPU-backed value scoped to this context (and reclaimed on
+    /// [`GpuContext::release_memory`]), with a per-`namespace` LRU cap of `cap`.
+    pub fn cached_static_value<T, E>(
+        &self,
+        namespace: u8,
+        key: &[u64],
+        cap: usize,
+        make: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Arc<T>, E>
+    where
+        T: std::any::Any + Send + Sync,
+    {
+        {
+            let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) =
+                cache.entries.iter().position(|e| e.namespace == namespace && e.key.as_slice() == key)
+                && let Ok(val) = cache.entries[pos].value.clone().downcast::<T>()
+            {
+                let entry = cache.entries.remove(pos);
+                cache.entries.push(entry);
+                return Ok(val);
+            }
+        }
+        let val = Arc::new(make()?);
+        if cap > 0 {
+            let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) =
+                cache.entries.iter().position(|e| e.namespace == namespace && e.key.as_slice() == key)
+                && let Ok(existing) = cache.entries[pos].value.clone().downcast::<T>()
+            {
+                let entry = cache.entries.remove(pos);
+                cache.entries.push(entry);
+                return Ok(existing);
+            }
+            let ns_count = cache.entries.iter().filter(|e| e.namespace == namespace).count();
+            if ns_count >= cap
+                && let Some(evict) = cache.entries.iter().position(|e| e.namespace == namespace)
+            {
+                cache.entries.remove(evict);
+            }
+            cache.entries.push(super::StaticCacheEntry { namespace, key: key.to_vec(), value: val.clone() });
+        }
+        Ok(val)
     }
 
     /// Cached device-resident anchor tables currently held (for tests).
@@ -333,22 +395,23 @@ impl GpuContext {
         if let Some(why) = self.lost_reason() {
             return Err(GpuError::DeviceLost(why));
         }
-        let (reused, try_poll, mut generation) = {
+        let (reused, try_poll, generation) = {
             let mut free = self.inner.staging.lock().expect("staging lock");
             let reused = free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i));
             let try_poll = reused.is_none() && free.in_flight > 0;
             (reused, try_poll, free.generation)
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let reused = match reused {
-            Some(b) => Some(b),
+        let (reused, generation) = match reused {
+            Some(b) => (Some(b), generation),
             None if try_poll => {
                 self.poll_checked(wgpu::PollType::Poll)?;
                 let mut free = self.inner.staging.lock().expect("staging lock");
-                generation = free.generation;
-                free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i))
+                let next_gen = free.generation;
+                let buf = free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i));
+                (buf, next_gen)
             }
-            None => None,
+            None => (None, generation),
         };
         #[cfg(target_arch = "wasm32")]
         let _ = try_poll;
@@ -412,7 +475,12 @@ impl GpuContext {
         let copied = buf
             .slice(..size)
             .get_mapped_range_mut()
-            .map(|mut view| view.slice(..data.len()).copy_from_slice(data))
+            .map(|mut view| {
+                view.slice(..data.len()).copy_from_slice(data);
+                if (size as usize) > data.len() {
+                    view.slice(data.len()..size as usize).fill(0);
+                }
+            })
             .map_err(|e| self.or_lost(GpuError::Map(e.to_string())));
         buf.unmap();
         copied?;
@@ -422,6 +490,7 @@ impl GpuContext {
             ctx: Arc::downgrade(&self.inner),
             generation,
             uploaded: AtomicBool::new(false),
+            traced: AtomicBool::new(false),
         })
     }
 
@@ -467,9 +536,12 @@ impl GpuContext {
         let r = written?;
         let out = self.alloc(len4)?;
         self.copy(&buf, 0, out.raw(), 0, len4);
-        // A buffer may only be mapped again once the work that reads it is submitted.
+        // A buffer may only be mapped again once the work that reads it is submitted; if a trace captured the copy
+        // handle, skip recycling so trace replay never reads from a remapped staging buffer.
         self.flush();
-        self.recycle_staging(buf, generation);
+        if !self.tracing() {
+            self.recycle_staging(buf, generation);
+        }
         Ok((out, r))
     }
 
@@ -480,6 +552,9 @@ impl GpuContext {
         let out = self.alloc(staged.len.max(1))?;
         let len = staged.len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let buf = staged.buf.as_ref().expect("live Staged holds its buffer");
+        if self.tracing() {
+            staged.traced.store(true, Ordering::Release);
+        }
         staged.uploaded.store(true, Ordering::Release);
         self.copy(buf, 0, out.raw(), 0, len.min(buf.size()));
         Ok(out)

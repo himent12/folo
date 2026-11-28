@@ -409,6 +409,7 @@ impl StorageCell {
             let slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_ver, cell)) = slot.as_ref()
                 && *cached_ver == ver
+                && cell.version() == 0
             {
                 return Ok(cell.clone());
             }
@@ -417,6 +418,7 @@ impl StorageCell {
         let mut slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_ver, cell)) = slot.as_ref()
             && *cached_ver == ver
+            && cell.version() == 0
         {
             return Ok(cell.clone());
         }

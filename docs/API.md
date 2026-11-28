@@ -727,13 +727,15 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   Loaded models stay in an LRU of 4 (keyed by the weights file's path, size and modification time, and the precision,
   so retrained weights are reloaded; concurrent cache misses for the same `(file, device, precision)` share one
   single-flight load while distinct keys load in parallel, and each loaded predictor serves one request at a time);
-  `timing` is measured wall time, and on a GPU each stage ends only once the
-  device has finished the work it queued (the predictor waits for the device after the letterbox and after the
-  forward pass), so no stage is billed for another's GPU time:
-  - `preprocess_ms`: decoding the image file, the letterbox and the upload (on a GPU the letterbox runs there);
-  - `inference_ms`: the forward pass, until the device has finished it;
-  - `postprocess_ms`: decoding the head outputs into candidates (on a GPU, a small kernel), reading them back, NMS
-    and mapping the boxes to image pixels;
+  `timing` is measured wall time. On a GPU, stages run pipelined by default (no mid-pipeline device waits) so
+  `total_ms` is the end-to-end wall time including device completion; `preprocess_ms` and `inference_ms` cover host
+  encoding (and on fused single-label models, candidate-first readback) while `postprocess_ms` includes waiting for
+  queued device work to finish, NMS, and mapping boxes back to image pixels (callers that need synchronized per-stage
+  GPU attribution can opt into `Predictor::set_detailed_timing(true)`):
+  - `preprocess_ms`: decoding the image file, the letterbox and the upload (on a GPU the letterbox is encoded there);
+  - `inference_ms`: the forward pass (or with `detailed_timing`, until the device has finished it);
+  - `postprocess_ms`: decoding the head outputs into candidates (on a GPU, a small kernel), reading them back (which
+    waits for queued GPU work unless `detailed_timing` waited earlier), NMS and mapping the boxes to image pixels;
   - with a fused model, single-label, the head is evaluated candidate-first (docs/MODEL.md §9.5: the box branch
     runs only at the candidates, so it cannot run before they are known), and `inference_ms` holds the whole
     network including the candidate extraction, the candidates' box decode and, on a GPU, their readback;

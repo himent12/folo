@@ -504,7 +504,7 @@ impl Tensor {
     /// an `F32` tensor covering its full storage (contiguous or strided, e.g. `w` or `w.t()`). The cache is
     /// invalidated and released automatically on any in-place write (`copy_from`, `to_device_`, `to_dtype_`,
     /// optimizer steps) or when `self`'s storage is dropped. Callers must treat the returned tensor as read-only.
-    pub fn to_f16_cached(&self) -> Result<Tensor> {
+    pub(crate) fn to_f16_cached(&self) -> Result<Tensor> {
         if self.dtype() == DType::F16 {
             return Ok(self.detach());
         }
@@ -625,5 +625,42 @@ impl std::fmt::Debug for Tensor {
             write!(f, " {:?}{}", &v[..n], if v.len() > n { " .." } else { "" })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_f16_cached_reuses_shadow_across_views_and_invalidates_on_write() {
+        let w = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+        let h1 = w.to_f16_cached().unwrap();
+        let h2 = w.to_f16_cached().unwrap();
+        assert_eq!(h1.dtype(), DType::F16);
+        assert!(h1.same_storage(&h2), "repeated calls reuse the cached F16 shadow");
+        assert!(!h1.requires_grad());
+
+        let wt = w.t().unwrap();
+        let ht = wt.to_f16_cached().unwrap();
+        assert!(ht.same_storage(&h1), "transposed full-storage view reuses the same F16 shadow");
+        assert_eq!(ht.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
+
+        let slice = w.narrow(0, 1, 1).unwrap();
+        let hs = slice.to_f16_cached().unwrap();
+        assert_eq!(hs.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
+
+        let epoch_before = backend::storage_write_epoch();
+        {
+            let _g = crate::no_grad();
+            w.fill_assign(5.5).unwrap();
+        }
+        assert!(backend::storage_write_epoch() > epoch_before);
+        let h3 = w.to_f16_cached().unwrap();
+        assert!(!h3.same_storage(&h1), "write must invalidate the previous F16 shadow");
+        assert_eq!(h3.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![5.5; 4]);
+
+        let h4 = h3.to_f16_cached().unwrap();
+        assert!(h4.same_storage(&h3));
     }
 }

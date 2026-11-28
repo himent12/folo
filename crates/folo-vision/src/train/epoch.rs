@@ -219,7 +219,8 @@ impl Trainer {
                         let bn_probe = snapshot.prepare_live_finite_check()?;
                         let bn_batched = matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device);
                         let mut dl_fin: Vec<&folo_core::Tensor> = Vec::with_capacity(2);
-                        dl_fin.push(&l_iou);
+                        // Check the combined `total` scalar (`base + l_iou`) so an overflow in their sum is caught.
+                        dl_fin.push(&total);
                         if bn_batched && let LiveFiniteCheck::DeviceScalar(ref s) = bn_probe {
                             dl_fin.push(s);
                         }
@@ -231,7 +232,8 @@ impl Trainer {
                         drop((l_iou, total, o2m_dev, o2o_dev, out));
                         c.flush();
                         let mut dls = pending.into_iter();
-                        let iou_finite = dls.next().expect("iou scalar").finish()?.item::<f32>()?.is_finite();
+                        let total_finite =
+                            dls.next().expect("total scalar").finish()?.item::<f32>()?.is_finite();
                         let bn_finite = match bn_probe {
                             LiveFiniteCheck::Ready(ok) => ok,
                             LiveFiniteCheck::DeviceScalar(_) if bn_batched => {
@@ -239,7 +241,7 @@ impl Trainer {
                             }
                             LiveFiniteCheck::DeviceScalar(s) => s.item::<f32>()?.is_finite(),
                         };
-                        let finite = iou_finite && bn_finite;
+                        let finite = total_finite && bn_finite;
                         let grads = if finite { Some(grads_res?) } else { None };
                         (finite, items, None, None, grads)
                     }

@@ -266,14 +266,6 @@ fn decode_dynamic(dec: impl image::ImageDecoder) -> image::ImageResult<Image> {
     })
 }
 
-/// True when `bytes` contains a JPEG EOI marker (`0xFF 0xD9`) in its last 16 bytes (allowing small trailing
-/// padding), indicating a complete JPEG whose decoder overwrites every output pixel.
-#[inline]
-fn jpeg_has_trailing_eoi(bytes: &[u8]) -> bool {
-    let tail = &bytes[bytes.len().saturating_sub(16)..];
-    tail.windows(2).any(|w| w == [0xFF, 0xD9])
-}
-
 /// `image::load_from_memory(bytes)?.into_rgb8()` for an RGB or greyscale JPEG (the same decoder, limits, bytes and
 /// errors), decoding into a buffer from [`crate::buffers`]; `None` for anything else.
 fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
@@ -300,16 +292,15 @@ fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
     let Some(rgb_bytes) = n.checked_mul(3) else {
         return Some(decode_dynamic(dec));
     };
-    // Complete JPEGs overwrite every output byte; truncated JPEGs leave missing trailing rows untouched so they
-    // require a zeroed buffer to match `image::load_from_memory` byte for byte.
-    let alloc = if jpeg_has_trailing_eoi(bytes) { crate::buffers::scratch } else { crate::buffers::zeroed };
+    // `zune-jpeg` can return `Ok(())` on truncated or malformed multi-SOS streams (even with a trailing EOI)
+    // without writing remaining rows, so JPEG output stays zeroed to match `image::load_from_memory` byte for byte.
     Some(match dec.color_type() {
         ColorType::Rgb8 => {
-            let mut data = alloc(rgb_bytes);
+            let mut data = crate::buffers::zeroed(rgb_bytes);
             dec.read_image(&mut data).map(|()| Image { width, height, data })
         }
         ColorType::L8 => {
-            let mut luma = alloc(n);
+            let mut luma = crate::buffers::zeroed(n);
             dec.read_image(&mut luma).map(|()| {
                 // `into_rgb8` of a greyscale image: the level in all three channels.
                 let mut data = crate::buffers::scratch(rgb_bytes);
@@ -892,9 +883,11 @@ mod tests {
             crate::buffers::recycle(b);
         };
         crate::buffers::pooled(|| {
-            // Complete JPEGs (scratch path) and truncated JPEGs (zeroed fallback).
+            // Complete JPEGs, truncated JPEGs, and truncated JPEGs with a trailing EOI (zeroed path).
             for f in [&jpg_rgb, &jpg_luma] {
-                for bytes in [&f[..], &f[..f.len() * 2 / 3]] {
+                let mut trunc_with_eoi = f[..f.len() * 2 / 3].to_vec();
+                trunc_with_eoi.extend_from_slice(&[0xFF, 0xD9]);
+                for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_with_eoi[..]] {
                     dirty_seed(n * 3);
                     dirty_seed(n);
                     let got = decode_jpeg(bytes).unwrap().unwrap();

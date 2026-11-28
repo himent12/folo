@@ -339,48 +339,6 @@ impl GpuBackend {
         }
         let len = images.len() * per;
         let out = self.alloc(dtype, len)?;
-        // Identity batch fast path: all images are full-canvas, unpadded, unprefiltered `[oh, ow, 3]` slices
-        // packed contiguously back-to-back in one buffer from a 4-byte-aligned start offset -> 1 dispatch.
-        if let Some((first_im, first_g)) = images.first().zip(geoms.first())
-            && first_im.layout.is_contiguous()
-            && first_im.shape().dims() == [oh, ow, 3]
-            && first_g.src == [ow, oh]
-            && first_g.resized == [ow, oh]
-            && first_g.pad == [0, 0]
-            && first_g.prefilter == [1, 1]
-        {
-            let first_buf = self.buf(first_im)?;
-            let first_off = first_im.layout.offset();
-            let all_identity = first_off.is_multiple_of(4)
-                && first_off.checked_add(len).is_some_and(|e| e <= u32::MAX as usize)
-                && images.iter().zip(geoms).enumerate().skip(1).all(|(i, (im, g))| {
-                    g.src == [ow, oh]
-                        && g.resized == [ow, oh]
-                        && g.pad == [0, 0]
-                        && g.prefilter == [1, 1]
-                        && im.layout.is_contiguous()
-                        && im.shape().dims() == [oh, ow, 3]
-                        && im.layout.offset() == first_off + i * per
-                        && self.buf(im).is_ok_and(|b| b == first_buf)
-                });
-            if all_identity {
-                let _ = self.buf(&taps)?;
-                vision::rgb8_hwc_to_chw_norm(
-                    &self.ctx,
-                    first_buf,
-                    out.raw(),
-                    images.len(),
-                    oh,
-                    ow,
-                    first_off,
-                    0,
-                    scale,
-                    kdt(dtype),
-                )
-                .core()?;
-                return Ok(self.wrap(dtype, len, out));
-            }
-        }
         let td = self.dense(&taps)?;
         for (i, (im, g)) in images.iter().zip(geoms).enumerate() {
             // A contiguous view (one image of a shared upload) is read in place at its byte offset.

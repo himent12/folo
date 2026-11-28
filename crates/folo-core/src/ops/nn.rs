@@ -95,17 +95,15 @@ impl Tensor {
             Shape::from(d)
         };
         let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
-        let use_cache = |t: &Tensor, saved_for_bwd: bool| {
+        let use_cache = |t: &Tensor| {
             !crate::is_grad_enabled()
-                || saved_for_bwd
                 || t.is_leaf()
                 || t.node().is_some_and(|n| n.op == "transpose" && n.inputs[0].is_leaf())
         };
         let (x16, y16) = {
             let _g = no_grad();
-            let x16 = if use_cache(self, y_req) { self.to_f16_cached()? } else { self.to_dtype(DType::F16)? };
-            let y16 =
-                if use_cache(other, x_req) { other.to_f16_cached()? } else { other.to_dtype(DType::F16)? };
+            let x16 = if use_cache(self) { self.to_f16_cached()? } else { self.to_dtype(DType::F16)? };
+            let y16 = if use_cache(other) { other.to_f16_cached()? } else { other.to_dtype(DType::F16)? };
             (x16, y16)
         };
         let la = x16.layout().broadcast_to(&shape_of(m, k), "matmul")?;

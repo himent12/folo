@@ -172,7 +172,38 @@ impl BatchBufPool {
     }
 }
 
+/// Handle for returning consumed [`Batch`] image buffers (`images` / `images_u8`) back to a [`DataLoader`]'s
+/// bounded buffer pool so subsequent batches reuse their backing allocations without OS zero-faulting.
+#[derive(Clone)]
+pub struct BatchRecycler {
+    pool: Arc<BatchBufPool>,
+}
+
+impl BatchRecycler {
+    /// Returns a consumed `u8` batch image buffer to the loader's pool.
+    pub fn recycle_u8(&self, v: Vec<u8>) {
+        if !v.is_empty() {
+            self.pool.put_u8(v);
+        }
+    }
+
+    /// Returns a consumed `f32` batch image buffer to the loader's pool.
+    pub fn recycle_f32(&self, v: Vec<f32>) {
+        if !v.is_empty() {
+            self.pool.put_f32(v);
+        }
+    }
+
+    /// Releases `batch.images` and `batch.images_u8` into the loader's pool while keeping `shape`, `targets`,
+    /// and `meta`.
+    pub fn recycle_batch(&self, batch: &mut Batch) {
+        self.recycle_u8(std::mem::take(&mut batch.images_u8));
+        self.recycle_f32(std::mem::take(&mut batch.images));
+    }
+}
+
 /// A batch ready for the network.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
     /// `n * 3 * h * w` floats in `0..1`, `NCHW`, contiguous, channels `R G B`; empty with
     /// [`LoaderConfig::u8_images`].
@@ -186,58 +217,6 @@ pub struct Batch {
     pub targets: Vec<[f32; 6]>,
     /// Per image: dataset index, original size, letterbox ratio and pad.
     pub meta: Vec<ImageMeta>,
-    /// Optional recycle handle returning `images` / `images_u8` back to the producing [`DataLoader`].
-    pool: Option<Arc<BatchBufPool>>,
-}
-
-impl Clone for Batch {
-    fn clone(&self) -> Self {
-        Batch {
-            images: self.images.clone(),
-            images_u8: self.images_u8.clone(),
-            shape: self.shape,
-            targets: self.targets.clone(),
-            meta: self.meta.clone(),
-            pool: None,
-        }
-    }
-}
-
-impl std::fmt::Debug for Batch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Batch")
-            .field("images", &self.images)
-            .field("images_u8", &self.images_u8)
-            .field("shape", &self.shape)
-            .field("targets", &self.targets)
-            .field("meta", &self.meta)
-            .finish()
-    }
-}
-
-impl PartialEq for Batch {
-    fn eq(&self, other: &Self) -> bool {
-        self.images == other.images
-            && self.images_u8 == other.images_u8
-            && self.shape == other.shape
-            && self.targets == other.targets
-            && self.meta == other.meta
-    }
-}
-
-impl Drop for Batch {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            let u8s = std::mem::take(&mut self.images_u8);
-            if !u8s.is_empty() {
-                pool.put_u8(u8s);
-            }
-            let f32s = std::mem::take(&mut self.images);
-            if !f32s.is_empty() {
-                pool.put_f32(f32s);
-            }
-        }
-    }
 }
 
 impl Batch {
@@ -249,24 +228,6 @@ impl Batch {
     /// Whether the batch has no images.
     pub fn is_empty(&self) -> bool {
         self.shape[0] == 0
-    }
-
-    /// Releases `images` and `images_u8` early, returning their allocations to the producing [`DataLoader`]'s
-    /// buffer pool (if any) while keeping `shape`, `targets`, and `meta`.
-    pub fn release_images(&mut self) {
-        if let Some(pool) = &self.pool {
-            let u8s = std::mem::take(&mut self.images_u8);
-            if !u8s.is_empty() {
-                pool.put_u8(u8s);
-            }
-            let f32s = std::mem::take(&mut self.images);
-            if !f32s.is_empty() {
-                pool.put_f32(f32s);
-            }
-        } else {
-            self.images_u8 = Vec::new();
-            self.images = Vec::new();
-        }
     }
 }
 
@@ -437,6 +398,11 @@ impl DataLoader {
         order
     }
 
+    /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to this loader's buffer pool.
+    pub fn recycler(&self) -> BatchRecycler {
+        BatchRecycler { pool: self.shared.batch_pool.clone() }
+    }
+
     /// Starts `epoch` (0-based) and returns an iterator over its batches.
     pub fn epoch(&self, epoch: u32) -> EpochIter {
         let cfg = &self.shared.cfg;
@@ -451,6 +417,7 @@ impl DataLoader {
             images: 0,
             batches: 0,
             num_batches,
+            pool: self.shared.batch_pool.clone(),
             inner: Inner::Sync { shared: self.shared.clone(), transform, order: order.clone(), epoch },
         };
         if cfg.workers > 0 {
@@ -833,9 +800,9 @@ fn finish_batch(items: &mut Vec<DoneSample>, s: usize) -> Batch {
     }
     let alloc = Arc::into_inner(last_alloc.expect("non-empty batch"))
         .expect("all batch slots finished before finish_batch");
-    let (images, images_u8, pool) = alloc.into_vecs();
+    let (images, images_u8, _pool) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * s * s);
-    Batch { images, images_u8, shape: [n, 3, s, s], targets, meta, pool: Some(pool) }
+    Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }
 }
 
 /// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
@@ -844,10 +811,15 @@ pub struct EpochIter {
     images: usize,
     batches: usize,
     num_batches: usize,
+    pool: Arc<BatchBufPool>,
     inner: Inner,
 }
 
 impl EpochIter {
+    /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to the producing loader's pool.
+    pub fn recycler(&self) -> BatchRecycler {
+        BatchRecycler { pool: self.pool.clone() }
+    }
     /// Images per second delivered so far.
     pub fn throughput(&self) -> Throughput {
         let seconds = self.started.elapsed().as_secs_f64();
@@ -921,14 +893,7 @@ impl Iterator for EpochIter {
                         }
                         Err(e)
                     }
-                    None => Ok(Batch {
-                        images,
-                        images_u8,
-                        shape: [n, 3, s, s],
-                        targets,
-                        meta,
-                        pool: Some(shared.batch_pool.clone()),
-                    }),
+                    None => Ok(Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }),
                 }
             }
             Inner::Threads { rx, .. } => match rx.as_ref()?.recv() {
