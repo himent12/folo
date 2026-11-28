@@ -563,3 +563,127 @@ fn rms_and_layer_norm_f16_and_extreme_backward_match_cpu() {
     }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }
+
+#[test]
+fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
+    let dev = dev!();
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("note: skipping f16 norm AMP test, adapter has no shader-f16");
+        return;
+    }
+
+    // 1. Mixed AMP: x: F16 with F32 master weight & bias, plus scaled F16 upstream grad > f16::MAX (65504).
+    let x_q = randn(&[16, 12], 810).to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
+    let w_f32 = randn(&[12], 811).add_scalar(1.0).unwrap();
+    let b_f32 = randn(&[12], 812);
+    // Upstream grad 8192 across 16 rows -> dbias = 131_072 (> 65504) which would overflow F16!
+    let g_up_f32 = Tensor::full([16, 12], 8192.0f32).to_device(dev).unwrap();
+    let g_up_f16 = g_up_f32.to_dtype(DType::F16).unwrap();
+
+    // LayerNorm: F16 x + F32 w/b vs F32 reference.
+    let x16 = x_q.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let w32 = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let b32 = b_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let y16 = x16.layer_norm(Some(&w32), Some(&b32), 1e-5).unwrap();
+    assert_eq!(y16.dtype(), DType::F16);
+
+    let x32 = x_q.to_device(dev).unwrap().detach().requires_grad_();
+    let w32_ref = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let b32_ref = b_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let y32 = x32.layer_norm(Some(&w32_ref), Some(&b32_ref), 1e-5).unwrap();
+    assert_close_t(&y16.to_dtype(DType::F32).unwrap(), &y32, 3e-3, 3e-3, "ln mixed f16 y");
+
+    let g16 = y16.backward_with(&g_up_f16).unwrap();
+    let g32 = y32.backward_with(&g_up_f32).unwrap();
+    let (dx16, dw16, db16) = (g16.get(&x16).unwrap(), g16.get(&w32).unwrap(), g16.get(&b32).unwrap());
+    assert_eq!((dx16.dtype(), dw16.dtype(), db16.dtype()), (DType::F16, DType::F32, DType::F32));
+    assert!(dw16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+    assert!(db16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+    assert_close_t(dw16, g32.get(&w32_ref).unwrap(), 1e-2, 1e-4, "ln mixed f16 dw");
+    assert_close_t(db16, g32.get(&b32_ref).unwrap(), 1e-1, 1e-5, "ln mixed f16 db");
+    for v in db16.to_vec::<f32>().unwrap() {
+        assert!((v - 131_072.0).abs() < 1e-1, "ln mixed db expected 131072.0, got {v}");
+    }
+    assert_close_t(
+        &dx16.to_dtype(DType::F32).unwrap(),
+        g32.get(&x32).unwrap(),
+        10.0,
+        2e-3,
+        "ln mixed f16 dx",
+    );
+
+    // RMSNorm: F16 x + F32 w vs F32 reference with scaled grad > 65504.
+    let xr16 = x_q.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let wr32 = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let yr16 = xr16.rms_norm(Some(&wr32), 1e-5).unwrap();
+    assert_eq!(yr16.dtype(), DType::F16);
+
+    let xr32 = x_q.to_device(dev).unwrap().detach().requires_grad_();
+    let wr32_ref = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let yr32 = xr32.rms_norm(Some(&wr32_ref), 1e-5).unwrap();
+    assert_close_t(&yr16.to_dtype(DType::F32).unwrap(), &yr32, 3e-3, 3e-3, "rms mixed f16 y");
+
+    // Use positive x for RMSNorm so dw = sum(g * x_hat) > 65504 as well!
+    let xp_q = x_q
+        .abs()
+        .unwrap()
+        .add_scalar(0.5)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap();
+    let xpr16 = xp_q.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let wpr32 = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let ypr16 = xpr16.rms_norm(Some(&wpr32), 1e-5).unwrap();
+    let xpr32 = xp_q.to_device(dev).unwrap().detach().requires_grad_();
+    let wpr32_ref = w_f32.to_device(dev).unwrap().detach().requires_grad_();
+    let ypr32 = xpr32.rms_norm(Some(&wpr32_ref), 1e-5).unwrap();
+    let gr16 = ypr16.backward_with(&g_up_f16).unwrap();
+    let gr32 = ypr32.backward_with(&g_up_f32).unwrap();
+    let (dxr16, dwr16) = (gr16.get(&xpr16).unwrap(), gr16.get(&wpr32).unwrap());
+    assert_eq!((dxr16.dtype(), dwr16.dtype()), (DType::F16, DType::F32));
+    let dwr_vals = dwr16.to_vec::<f32>().unwrap();
+    assert!(dwr_vals.iter().all(|v| v.is_finite() && *v > 65_504.0), "expected F32 dw > 65504: {dwr_vals:?}");
+    assert_close_t(dwr16, gr32.get(&wpr32_ref).unwrap(), 1e-1, 1e-4, "rms mixed f16 dw");
+    assert_close_t(
+        &dxr16.to_dtype(DType::F32).unwrap(),
+        gr32.get(&xpr32).unwrap(),
+        10.0,
+        2e-3,
+        "rms mixed f16 dx",
+    );
+
+    // 2. All-F16 LayerNorm and RMSNorm forward + backward.
+    let g_small_f32 = randn(&[16, 12], 813)
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(dev)
+        .unwrap();
+    let g_small_f16 = g_small_f32.to_dtype(DType::F16).unwrap();
+    let xa16 = x_q.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let wa16 = w_f32.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let ba16 = b_f32.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let ya_ln = xa16.layer_norm(Some(&wa16), Some(&ba16), 1e-5).unwrap();
+    let ga_ln = ya_ln.backward_with(&g_small_f16).unwrap();
+    assert_eq!(
+        (
+            ga_ln.get(&xa16).unwrap().dtype(),
+            ga_ln.get(&wa16).unwrap().dtype(),
+            ga_ln.get(&ba16).unwrap().dtype()
+        ),
+        (DType::F16, DType::F16, DType::F16)
+    );
+    let ya_rms = xa16.rms_norm(Some(&wa16), 1e-5).unwrap();
+    let ga_rms = ya_rms.backward_with(&g_small_f16).unwrap();
+    assert_eq!(
+        (ga_rms.get(&xa16).unwrap().dtype(), ga_rms.get(&wa16).unwrap().dtype()),
+        (DType::F16, DType::F16)
+    );
+
+    // 3. F32 input still rejects F16 parameters.
+    assert!(matches!(x32.layer_norm(Some(&wa16), None, 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
+    assert!(matches!(x32.rms_norm(Some(&wa16), 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
+}

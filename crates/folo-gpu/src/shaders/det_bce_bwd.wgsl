@@ -31,9 +31,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (cls_kind == 0u) {
         g_x = p - t;
         if (gamma > 0.0 && t == 0.0) {
-            let q = sigmoid_f(-x);
-            let sp = softplus_f(x);
-            g_x = select(0.0, pow_pos(p, gamma) * (gamma * q * sp + p), p > 0.0);
+            if (p > 0.0) {
+                let q = sigmoid_f(-x);
+                let sp = softplus_f(x);
+                var w: f32;
+                if (gamma == 2.0) {
+                    w = p * p;
+                } else if (gamma == 1.0) {
+                    w = p;
+                } else {
+                    w = pow_pos(p, gamma);
+                }
+                g_x = w * (gamma * q * sp + p);
+            } else {
+                g_x = 0.0;
+            }
         }
     } else if (cls_kind == 1u) {
         if (t == 0.0) {
@@ -42,7 +54,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             } else if (p > 0.0) {
                 let q = sigmoid_f(-x);
                 let sp = softplus_f(x);
-                g_x = p0 * pow_pos(p, p1) * (p1 * q * sp + p);
+                var w: f32;
+                if (p1 == 2.0) {
+                    w = p * p;
+                } else if (p1 == 1.0) {
+                    w = p;
+                } else {
+                    w = pow_pos(p, p1);
+                }
+                g_x = p0 * w * (p1 * q * sp + p);
             }
         } else {
             g_x = t * (p - t);
@@ -54,7 +74,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             } else if (p > 0.0) {
                 let q = sigmoid_f(-x);
                 let sp = softplus_f(x);
-                g_x = pow_pos(p, p0) * (p0 * q * sp + p);
+                var w: f32;
+                if (p0 == 2.0) {
+                    w = p * p;
+                } else if (p0 == 1.0) {
+                    w = p;
+                } else {
+                    w = pow_pos(p, p0);
+                }
+                g_x = w * (p0 * q * sp + p);
             }
         } else if (p0 == 0.0) {
             g_x = p - t;
@@ -66,12 +94,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
                 g_x = 0.0;
             } else {
                 let q = sigmoid_f(-x);
-                let pow_b = select(select(pow_pos(d, p0), d, p0 == 1.0), d * d, p0 == 2.0);
-                let d_pow = select(
-                    select(p0 * pow_pos(d, p0 - 1.0) * sign(diff), sign(diff), p0 == 1.0),
-                    2.0 * diff,
-                    p0 == 2.0,
-                );
+                var pow_b: f32;
+                var d_pow: f32;
+                if (p0 == 2.0) {
+                    pow_b = d * d;
+                    d_pow = 2.0 * diff;
+                } else if (p0 == 1.0) {
+                    pow_b = d;
+                    d_pow = sign(diff);
+                } else {
+                    pow_b = pow_pos(d, p0);
+                    d_pow = p0 * pow_pos(d, p0 - 1.0) * sign(diff);
+                }
                 g_x = pow_b * diff + d_pow * p * q * bce;
             }
         }

@@ -12,7 +12,7 @@ mod vec_ops;
 mod tests;
 
 pub(crate) use norm::{
-    ScaledSumSq, check_finite_slice, check_sum_sq_f64_slice, scale_slice, scale2_slice, sum_sq_f64_slice,
+    ScaledSumSq, check_finite_slice, check_sum_sq_f64_slice, scale_slice_f64, sum_sq_f64_slice,
     unscale_check_slice, unscale_check_sum_sq_slice,
 };
 pub(crate) use vec_ops::{

@@ -297,3 +297,91 @@ fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
         gemm_cat(&ctx, &e, tiny.raw(), &parts, Some(tiny.raw()), tiny.raw(), None).unwrap();
     }
 }
+
+#[test]
+fn conv2d_act_and_cat_non_recording_autocast() {
+    use folo_core::autocast;
+
+    let dev = dev!();
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("note: skipping f16 conv2d_act autocast test, adapter has no shader-f16");
+        return;
+    }
+    let p = Conv2dParams::default();
+    let act = Some(UnaryOp::Silu);
+    let to = |t: Tensor| t.to_device(dev).unwrap();
+
+    let a = to(randn(&[1, 4, 6, 6], 61));
+    let b = to(randn(&[1, 4, 6, 6], 62));
+    let x = Tensor::cat(&[&a, &b], 1).unwrap();
+    let w = to(randn(&[6, 8, 1, 1], 63));
+    let bias = to(randn(&[6], 64));
+
+    let ref_y = {
+        let _ng = no_grad();
+        x.conv2d_act(&w, Some(&bias), &p, act).unwrap()
+    };
+    assert_eq!(ref_y.dtype(), DType::F32);
+
+    // 1. Non-recording F32 operands under autocast cast to F16 and run fused.
+    let (y_act, y_cat) = {
+        let _a = autocast();
+        (
+            x.conv2d_act(&w, Some(&bias), &p, act).unwrap(),
+            Tensor::conv2d_act_cat(&[&a, &b], &w, Some(&bias), &p, act).unwrap(),
+        )
+    };
+    assert_eq!(y_act.dtype(), DType::F16);
+    assert_eq!(y_cat.dtype(), DType::F16);
+    assert_close_t(&y_act.to_dtype(DType::F32).unwrap(), &ref_y, 2e-2, 2e-2, "conv2d_act !records autocast");
+    assert_close_t(
+        &y_cat.to_dtype(DType::F32).unwrap(),
+        &ref_y,
+        2e-2,
+        2e-2,
+        "conv2d_act_cat !records autocast",
+    );
+
+    // 2. Non-recording mixed F16 input + F32 master weight/bias under autocast also runs fused in F16.
+    let a16 = a.to_dtype(DType::F16).unwrap();
+    let b16 = b.to_dtype(DType::F16).unwrap();
+    let x16 = x.to_dtype(DType::F16).unwrap();
+    let (ym_act, ym_cat) = {
+        let _a = autocast();
+        (
+            x16.conv2d_act(&w, Some(&bias), &p, act).unwrap(),
+            Tensor::conv2d_act_cat(&[&a16, &b16], &w, Some(&bias), &p, act).unwrap(),
+        )
+    };
+    assert_eq!(ym_act.dtype(), DType::F16);
+    assert_eq!(ym_cat.dtype(), DType::F16);
+    assert_close_t(&ym_act.to_dtype(DType::F32).unwrap(), &ref_y, 2e-2, 2e-2, "conv2d_act mixed !records");
+    assert_close_t(
+        &ym_cat.to_dtype(DType::F32).unwrap(),
+        &ref_y,
+        2e-2,
+        2e-2,
+        "conv2d_act_cat mixed !records",
+    );
+
+    // 3. Recording path under autocast still returns F16 and keeps F32 weight/bias grads.
+    let wr = w.detach().requires_grad_();
+    let br = bias.detach().requires_grad_();
+    let yr = {
+        let _a = autocast();
+        Tensor::conv2d_act_cat(&[&a16, &b16], &wr, Some(&br), &p, act).unwrap()
+    };
+    assert_eq!(yr.dtype(), DType::F16);
+    let gr = yr.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    assert_eq!((gr.get(&wr).unwrap().dtype(), gr.get(&br).unwrap().dtype()), (DType::F32, DType::F32));
+
+    // 4. CPU stays F32 under autocast.
+    let _a = autocast();
+    let xc = randn(&[1, 4, 4, 4], 65);
+    let wc = randn(&[4, 4, 1, 1], 66);
+    assert_eq!(xc.conv2d_act(&wc, None, &p, act).unwrap().dtype(), DType::F32);
+    assert_eq!(
+        Tensor::conv2d_act_cat(&[&xc, &xc], &randn(&[4, 8, 1, 1], 67), None, &p, act).unwrap().dtype(),
+        DType::F32
+    );
+}

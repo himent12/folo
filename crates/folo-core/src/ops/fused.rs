@@ -48,12 +48,37 @@ fn conv_out_shape_dims(
     Some(Shape::new(&[n, o, oh, ow]))
 }
 
+/// Whether a non-recording `conv2d_act` / `conv2d_act_cat` call should cast its `F32` operands to `F16`
+/// under [`crate::autocast`] (matching [`Tensor::conv2d_with`]'s `casts(x) || casts(weight)` semantics).
+fn can_autocast_conv2d(xs: &[&Tensor], weight: &Tensor, bias: Option<&Tensor>) -> bool {
+    if crate::autocast::autocast_dtype() != Some(DType::F16) {
+        return false;
+    }
+    let Some(&first) = xs.first() else { return false };
+    let dev = first.device();
+    if dev.is_cpu() || !first.backend().is_ok_and(|b| b.computes_f16()) {
+        return false;
+    }
+    let x_dt = first.dtype();
+    if !x_dt.is_float() || !weight.dtype().is_float() || weight.device() != dev {
+        return false;
+    }
+    if !xs.iter().all(|x| x.device() == dev && x.dtype() == x_dt) {
+        return false;
+    }
+    if !bias.is_none_or(|b| b.device() == dev && b.dtype().is_float()) {
+        return false;
+    }
+    x_dt == DType::F32 || weight.dtype() == DType::F32
+}
+
 impl Tensor {
     /// `act(conv2d(self, weight) + bias)` (`act = None` is the identity), the inference form of a fused
     /// Conv + BN + activation block. When nothing is being recorded (grad mode off, or no operand requires
     /// grad) and the backend has a fused kernel ([`crate::backend::Backend::conv2d_act`]), this is one kernel
-    /// with bias and activation in the epilogue; otherwise it is [`Tensor::conv2d_with`] then
-    /// [`Tensor::unary`], with autograd.
+    /// with bias and activation in the epilogue (under [`crate::autocast`] on an `F16`-capable backend, `F32`
+    /// operands are cast to `F16` first so frozen/eval convs stay in `F16`); otherwise it is
+    /// [`Tensor::conv2d_with`] then [`Tensor::unary`], with autograd.
     pub fn conv2d_act(
         &self,
         weight: &Tensor,
@@ -63,6 +88,17 @@ impl Tensor {
     ) -> Result<Tensor> {
         let records = is_grad_enabled()
             && (self.requires_grad() || weight.requires_grad() || bias.is_some_and(Tensor::requires_grad));
+        if !records && can_autocast_conv2d(&[self], weight, bias) {
+            let (x16, w16, b16) = {
+                let _g = crate::no_grad();
+                (
+                    self.to_dtype(DType::F16)?,
+                    weight.to_dtype(DType::F16)?,
+                    bias.map(|b| b.to_dtype(DType::F16)).transpose()?,
+                )
+            };
+            return x16.conv2d_act(&w16, b16.as_ref(), p, act);
+        }
         let (dev, dt) = (self.device(), self.dtype());
         let uniform = weight.device() == dev
             && bias.is_none_or(|b| b.device() == dev && b.dtype() == dt)
@@ -98,8 +134,9 @@ impl Tensor {
 
     /// [`Tensor::conv2d_act`] of `Tensor::cat(xs, 1)`. When nothing is being recorded and the backend has the
     /// kernel ([`crate::backend::Backend::conv2d_act_cat`]: the CPU, and the GPU for 1×1 convs), the conv reads
-    /// each part in place and the concatenation is never written; otherwise this is `cat` then
-    /// [`Tensor::conv2d_act`], with autograd.
+    /// each part in place and the concatenation is never written (under [`crate::autocast`] on an `F16`-capable
+    /// backend, `F32` operands are cast to `F16` first so frozen/eval convs stay in `F16`); otherwise this is
+    /// `cat` then [`Tensor::conv2d_act`], with autograd.
     pub fn conv2d_act_cat(
         xs: &[&Tensor],
         weight: &Tensor,
@@ -115,6 +152,15 @@ impl Tensor {
             && (xs.iter().any(|x| x.requires_grad())
                 || weight.requires_grad()
                 || bias.is_some_and(Tensor::requires_grad));
+        if !records && can_autocast_conv2d(xs, weight, bias) {
+            let (xs16, w16, b16) = {
+                let _g = crate::no_grad();
+                let xs16: Vec<Tensor> = xs.iter().map(|x| x.to_dtype(DType::F16)).collect::<Result<_>>()?;
+                (xs16, weight.to_dtype(DType::F16)?, bias.map(|b| b.to_dtype(DType::F16)).transpose()?)
+            };
+            let refs: Vec<&Tensor> = xs16.iter().collect();
+            return Tensor::conv2d_act_cat(&refs, &w16, b16.as_ref(), p, act);
+        }
         let (dev, dt) = (first.device(), first.dtype());
         let uniform = xs.iter().all(|x| x.device() == dev && x.dtype() == dt)
             && weight.device() == dev

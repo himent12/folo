@@ -100,9 +100,9 @@ impl Sgd {
         } else {
             step_many("sgd", groups, grads, sgd, state)?
         };
-        if done.as_ref().is_none_or(|d| d.iter().any(|&v| !v)) {
+        if done.as_ref().is_none_or(|d| !d.all_done()) {
             for_each_param_planned(plan, groups, grads, |gi, pi| {
-                if done.as_ref().is_some_and(|d| d[gi]) {
+                if done.as_ref().is_some_and(|d| d.is_done(gi, pi)) {
                     return Ok(());
                 }
                 let grp = &groups[gi];

@@ -310,3 +310,70 @@ fn running_stats_recapture_and_capture_training() {
     snap.restore().unwrap();
     assert_eq!(m.0.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), [2.5; 3]);
 }
+
+#[test]
+fn f16_input_with_f32_master_params_eval_and_train() {
+    let mut rng = Rng::seed(77);
+    let x_f32 = Tensor::randn([2, 3, 2, 4], 0.4, 1.2, &mut rng)
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap();
+    // Upstream grad 8192 over 16 pixels per channel sums to 131_072 (> f16::MAX = 65504) for dbias.
+    let g_up_f32 = Tensor::full([2, 3, 2, 4], 8192.0f32);
+    let g_up_f16 = g_up_f32.to_dtype(DType::F16).unwrap();
+
+    for (training, act) in
+        [(false, Activation::Identity), (true, Activation::Identity), (true, Activation::Silu)]
+    {
+        let mk_bn = || {
+            let mut r = Rng::seed(88);
+            let bn = BatchNorm2d::new(3);
+            {
+                let _g = no_grad();
+                bn.weight.copy_from(&Tensor::rand_uniform([3], 0.5, 1.5, &mut r)).unwrap();
+                bn.bias.copy_from(&Tensor::rand_uniform([3], -0.5, 0.5, &mut r)).unwrap();
+                bn.running_mean.copy_from(&Tensor::rand_uniform([3], -0.2, 0.2, &mut r)).unwrap();
+                bn.running_var.copy_from(&Tensor::rand_uniform([3], 0.5, 1.5, &mut r)).unwrap();
+            }
+            if !training {
+                bn.eval();
+            }
+            bn
+        };
+
+        let bn16 = mk_bn();
+        let bn32 = mk_bn();
+        let x16 = x_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let x32 = x_f32.detach().requires_grad_();
+
+        let y16 = bn16.forward_act(&x16, act).unwrap();
+        let y32 = bn32.forward_act(&x32, act).unwrap();
+        assert_eq!(y16.dtype(), DType::F16, "training={training} {act:?}");
+        let y16v = y16.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let y32v = y32.to_vec::<f32>().unwrap();
+        for (i, (&a, &b)) in y16v.iter().zip(&y32v).enumerate() {
+            assert!((a - b).abs() <= 2e-3 + 2e-3 * b.abs(), "y[{i}]: {a} vs {b}");
+        }
+        assert_eq!(bn16.running_mean.dtype(), DType::F32);
+        assert_eq!(bn16.running_var.dtype(), DType::F32);
+        assert_eq!(bn16.running_mean.to_vec::<f32>().unwrap(), bn32.running_mean.to_vec::<f32>().unwrap());
+        assert_eq!(bn16.running_var.to_vec::<f32>().unwrap(), bn32.running_var.to_vec::<f32>().unwrap());
+
+        let g16 = y16.backward_with(&g_up_f16).unwrap();
+        let g32 = y32.backward_with(&g_up_f32).unwrap();
+        let dw16 = g16.get(&bn16.weight).unwrap();
+        let db16 = g16.get(&bn16.bias).unwrap();
+        let dx16 = g16.get(&x16).unwrap();
+        assert_eq!(dw16.dtype(), DType::F32);
+        assert_eq!(db16.dtype(), DType::F32);
+        assert_eq!(dx16.dtype(), DType::F16);
+        assert!(dw16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        assert!(db16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        assert_eq!(dw16.to_vec::<f32>().unwrap(), g32.get(&bn32.weight).unwrap().to_vec::<f32>().unwrap());
+        assert_eq!(db16.to_vec::<f32>().unwrap(), g32.get(&bn32.bias).unwrap().to_vec::<f32>().unwrap());
+        if act == Activation::Identity {
+            assert_eq!(db16.to_vec::<f32>().unwrap(), vec![131_072.0; 3]);
+        }
+    }
+}
