@@ -59,17 +59,18 @@ fn can_autocast_conv2d(xs: &[&Tensor], weight: &Tensor, bias: Option<&Tensor>) -
     if dev.is_cpu() || !first.backend().is_ok_and(|b| b.computes_f16()) {
         return false;
     }
-    let x_dt = first.dtype();
-    if !x_dt.is_float() || !weight.dtype().is_float() || weight.device() != dev {
+    if !weight.dtype().is_float() || weight.device() != dev {
         return false;
     }
-    if !xs.iter().all(|x| x.device() == dev && x.dtype() == x_dt) {
+    if !xs.iter().all(|x| x.device() == dev && x.dtype().is_float()) {
         return false;
     }
     if !bias.is_none_or(|b| b.device() == dev && b.dtype().is_float()) {
         return false;
     }
-    x_dt == DType::F32 || weight.dtype() == DType::F32
+    xs.iter().any(|x| x.dtype() == DType::F32)
+        || weight.dtype() == DType::F32
+        || bias.is_some_and(|b| b.dtype() == DType::F32)
 }
 
 impl Tensor {

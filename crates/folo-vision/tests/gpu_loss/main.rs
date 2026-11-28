@@ -379,4 +379,42 @@ fn ciou_zero_width_decoded_box_matches_host_on_gpu() {
             g_cpu[i]
         );
     }
+
+    // Inverted GT box assigned via `min_box_size` enlargement + NWD must match between GPU and host in BOTH forward
+    // loss value and backward gradients (clamping strictly negative GT extents consistently).
+    let inv_tgts = vec![ImageTargets { boxes: vec![Xyxy::new(4.5, 4.5, 2.5, 2.5)], labels: vec![0] }];
+    let bx_inv = Tensor::zeros([1, 16, 1]);
+    let cx_inv = Tensor::zeros([1, 1, 1]);
+    let cfg_inv = LossConfig {
+        reg_max: 4,
+        box_loss: folo_vision::loss::BoxLossKind::Ciou,
+        box_gain: 7.5,
+        cls_gain: 0.0,
+        dfl_gain: 0.0,
+        tal: folo_vision::assign::TalConfig { nwd_weight: 0.5, ..Default::default() },
+        ..LossConfig::default()
+    };
+    let (bd2, cd2) =
+        (bx_inv.to_device(dev).unwrap().requires_grad_(), cx_inv.to_device(dev).unwrap().requires_grad_());
+    let (bh2, ch2) = (bx_inv.requires_grad_(), cx_inv.requires_grad_());
+    let want_inv = detection_loss_host(&bh2, &ch2, &anchors, &inv_tgts, &cfg_inv).unwrap();
+    let got_inv = detection_loss(&bd2, &cd2, &anchors, &inv_tgts, &cfg_inv).unwrap();
+    assert!(want_inv.is_finite() && got_inv.is_finite() && want_inv.num_fg == 1 && got_inv.num_fg == 1);
+    assert!(
+        (got_inv.items.box_ - want_inv.items.box_).abs() < 1e-5,
+        "inverted-GT CIoU forward mismatch: gpu {} vs cpu {}",
+        got_inv.items.box_,
+        want_inv.items.box_
+    );
+    let g_gpu2 = got_inv.total.backward().unwrap().get(&bd2).unwrap().to_vec::<f32>().unwrap();
+    let g_cpu2 = want_inv.total.backward().unwrap().get(&bh2).unwrap().to_vec::<f32>().unwrap();
+    for i in 0..16 {
+        let diff = (g_gpu2[i] - g_cpu2[i]).abs();
+        assert!(
+            diff <= 1e-4 + 1e-3 * g_cpu2[i].abs(),
+            "inverted-GT CIoU grad[{i}] mismatch: gpu {} vs cpu {}",
+            g_gpu2[i],
+            g_cpu2[i]
+        );
+    }
 }

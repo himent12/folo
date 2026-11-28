@@ -840,4 +840,31 @@ fn focal_gamma_one_and_two_specializations_match_composite() {
         "expected ~1.95e36, got {}",
         g_big[0]
     );
+
+    // Saturated negative logit (`-120.0`, `p == 0.0`) with non-finite upstream gradient (`Inf` / `NaN`) must yield
+    // `NaN` (`Inf * 0.0 = NaN`) for specialized `gamma == 1.0` and `2.0`, matching the general path.
+    for gamma in [1.0f32, 2.0] {
+        for upstream in [f32::INFINITY, f32::NAN] {
+            let cfg_sat = LossConfig {
+                mal_gamma: gamma,
+                cls_gain: 1.0,
+                box_gain: 0.0,
+                dfl_gain: 0.0,
+                ..LossConfig::default()
+            };
+            let cx_sat = Tensor::from_slice(&[-120.0f32], [1, 1, 1]).unwrap().requires_grad_();
+            let out_sat = terms::loss_impl(&bx_big, &cx_sat, &anchors1, &empty1, &cfg_sat, true).unwrap();
+            let g_sat = out_sat
+                .total
+                .mul_scalar(upstream)
+                .unwrap()
+                .backward()
+                .unwrap()
+                .get(&cx_sat)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(g_sat[0].is_nan(), "gamma={gamma} upstream={upstream}: expected NaN, got {}", g_sat[0]);
+        }
+    }
 }

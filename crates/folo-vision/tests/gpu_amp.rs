@@ -869,14 +869,21 @@ fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
         );
     }
 
-    // 2. Calling detections() on train-mode autocast output (mixed F16 box_raw / F32 PeakSuppress cls_raw) works
-    //    cleanly via mixed-dtype promotion in `candidates_on_device`.
+    // 2. Eval mode under autocast() WITH grad enabled produces mixed-dtype `(F16 box_raw, F32 PeakSuppress cls_raw)`
+    //    on the o2o head; `detections(&nms, 0.0)` exercises mixed-dtype promotion in `HeadOutput::candidates_on_device`.
     let nms = folo_vision::nms::NmsConfig { conf: 0.0, max_det: 10, ..Default::default() };
-    let mixed_dets = out.detections(&nms, 0.5).unwrap();
+    model.eval();
+    let mixed_out = {
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    assert_eq!(mixed_out.box_raw.dtype(), DType::F16, "grad-enabled eval box_raw should be F16");
+    assert_eq!(mixed_out.cls_raw.dtype(), DType::F32, "grad-enabled eval PeakSuppress cls_raw should be F32");
+    let mixed_dets = mixed_out.detections(&nms, 0.0).unwrap();
     assert_eq!(mixed_dets.len(), 2);
 
-    // 3. Eval / frozen WsQARepConv3x3 + PeakSuppress under autocast() + no_grad() stays uniformly F16 and decodes.
-    model.eval();
+    // 3. Fused eval WsQARepConv3x3 + PeakSuppress under autocast() + no_grad() stays uniformly F16 and decodes on
+    //    both `candidates_on_device` (`iou_alpha = 0.0`) and `iou_head` (`iou_alpha = 0.5`).
     model.fuse().unwrap();
     let eval_out = {
         let _ng = no_grad();
@@ -885,6 +892,6 @@ fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
     };
     assert_eq!(eval_out.box_raw.dtype(), DType::F16, "eval FoloV2 box_raw should stay F16 under autocast");
     assert_eq!(eval_out.cls_raw.dtype(), DType::F16, "eval FoloV2 o2o cls_raw should stay F16 under no_grad");
-    let eval_dets = eval_out.detections(&nms, 0.5).unwrap();
-    assert_eq!(eval_dets.len(), 2);
+    assert_eq!(eval_out.detections(&nms, 0.0).unwrap().len(), 2);
+    assert_eq!(eval_out.detections(&nms, 0.5).unwrap().len(), 2);
 }

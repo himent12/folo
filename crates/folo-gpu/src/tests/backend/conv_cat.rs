@@ -342,19 +342,22 @@ fn conv2d_act_and_cat_non_recording_autocast() {
         "conv2d_act_cat !records autocast",
     );
 
-    // 2. Non-recording mixed F16 input + F32 master weight/bias under autocast also runs fused in F16.
+    // 2. Non-recording mixed F16/F32 inputs + F32 master weight/bias under autocast also runs fused in F16.
     let a16 = a.to_dtype(DType::F16).unwrap();
     let b16 = b.to_dtype(DType::F16).unwrap();
     let x16 = x.to_dtype(DType::F16).unwrap();
-    let (ym_act, ym_cat) = {
+    let (ym_act, ym_cat, ym_cat_mixed_parts) = {
+        let _ng = no_grad();
         let _a = autocast();
         (
             x16.conv2d_act(&w, Some(&bias), &p, act).unwrap(),
             Tensor::conv2d_act_cat(&[&a16, &b16], &w, Some(&bias), &p, act).unwrap(),
+            Tensor::conv2d_act_cat(&[&a, &b16], &w, Some(&bias), &p, act).unwrap(),
         )
     };
     assert_eq!(ym_act.dtype(), DType::F16);
     assert_eq!(ym_cat.dtype(), DType::F16);
+    assert_eq!(ym_cat_mixed_parts.dtype(), DType::F16);
     assert_close_t(&ym_act.to_dtype(DType::F32).unwrap(), &ref_y, 2e-2, 2e-2, "conv2d_act mixed !records");
     assert_close_t(
         &ym_cat.to_dtype(DType::F32).unwrap(),
@@ -362,6 +365,13 @@ fn conv2d_act_and_cat_non_recording_autocast() {
         2e-2,
         2e-2,
         "conv2d_act_cat mixed !records",
+    );
+    assert_close_t(
+        &ym_cat_mixed_parts.to_dtype(DType::F32).unwrap(),
+        &ref_y,
+        2e-2,
+        2e-2,
+        "conv2d_act_cat mixed F32+F16 parts !records",
     );
 
     // 3. Recording path under autocast still returns F16 and keeps F32 weight/bias grads.

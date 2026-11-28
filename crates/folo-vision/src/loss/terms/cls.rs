@@ -116,16 +116,15 @@ fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: 
     } else if gamma == 2.0 {
         for (o, &x) in out.iter_mut().zip(xs) {
             let p = sigmoid_fast(x);
-            *o = if p <= 0.0 {
-                0.0
-            } else {
-                g * (scale * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p))
-            };
+            let local =
+                if p <= 0.0 { 0.0 } else { scale * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p) };
+            *o = g * local;
         }
     } else if gamma == 1.0 {
         for (o, &x) in out.iter_mut().zip(xs) {
             let p = sigmoid_fast(x);
-            *o = if p <= 0.0 { 0.0 } else { g * (scale * p * (sigmoid_fast(-x) * softplus(x) + p)) };
+            let local = if p <= 0.0 { 0.0 } else { scale * p * (sigmoid_fast(-x) * softplus(x) + p) };
+            *o = g * local;
         }
     } else {
         for (o, &x) in out.iter_mut().zip(xs) {

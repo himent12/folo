@@ -265,7 +265,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         } else if (box_kind == 2u) {
             l_base = saeiou_loss_f(pd, tb, rpiou_beta, rpiou_kappa, rpiou_delta);
         } else {
-            l_base = 1.0 - ciou_eps(pd, tb);
+            // Clamp strictly negative extents/union and alpha denominator to match GPU backward and host `ciou`.
+            let eps = 1e-7;
+            let w1 = max(pd.z - pd.x, 0.0);
+            let h1 = max(pd.w - pd.y, 0.0) + eps;
+            let w2 = max(tb.z - tb.x, 0.0);
+            let h2 = max(tb.w - tb.y, 0.0) + eps;
+            let inter = max(min(pd.z, tb.z) - max(pd.x, tb.x), 0.0) * max(min(pd.w, tb.w) - max(pd.y, tb.y), 0.0);
+            let uni = max(w1 * h1 + w2 * h2 - inter, 0.0) + eps;
+            let iou = inter / uni;
+            let cw = max(max(pd.z, tb.z) - min(pd.x, tb.x), 0.0);
+            let ch = max(max(pd.w, tb.w) - min(pd.y, tb.y), 0.0);
+            let c2 = cw * cw + ch * ch + eps;
+            let dx = tb.x + tb.z - pd.x - pd.z;
+            let dy = tb.y + tb.w - pd.y - pd.w;
+            let rho2 = (dx * dx + dy * dy) * 0.25;
+            let dd = atan_wh(w2, h2) - atan_wh(w1, h1);
+            let v = V_K * dd * dd;
+            let alpha = v / max(v - iou + (1.0 + eps), eps);
+            l_base = 1.0 - (iou - (rho2 / c2 + v * alpha));
         }
         var l_box = l_base;
         if (lam > 0.0) {
