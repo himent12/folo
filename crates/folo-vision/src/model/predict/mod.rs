@@ -406,7 +406,15 @@ impl HeadOutput {
         let dev = self.box_raw.device();
         let p = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(self.mode) };
         let anchors = self.anchors_tensor(dev)?;
-        let Some(cands) = Tensor::detect_candidates(&self.box_raw, &self.cls_raw, &anchors, &p)? else {
+        let (box_in, cls_in);
+        let (box_ref, cls_ref) = if self.box_raw.dtype() != self.cls_raw.dtype() {
+            box_in = self.box_raw.to_dtype(folo_core::DType::F32)?;
+            cls_in = self.cls_raw.to_dtype(folo_core::DType::F32)?;
+            (&box_in, &cls_in)
+        } else {
+            (&self.box_raw, &self.cls_raw)
+        };
+        let Some(cands) = Tensor::detect_candidates(box_ref, cls_ref, &anchors, &p)? else {
             return Ok(None);
         };
         const W: usize = DETECT_RECORD_WORDS;

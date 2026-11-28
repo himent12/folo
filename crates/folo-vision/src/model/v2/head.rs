@@ -183,7 +183,7 @@ impl PeakSuppress {
             let z_max = logits_f32.max_pool2d(3, 1, 1)?;
             let penalty = z_max.sub(&logits_f32)?.mul(&g_f32)?.mul(&alpha)?;
             let out = logits_f32.sub(&penalty)?;
-            if !under_autocast && logits.dtype() != folo_core::DType::F32 {
+            if (!under_autocast || !folo_core::is_grad_enabled()) && logits.dtype() != folo_core::DType::F32 {
                 Ok(out.to_dtype(logits.dtype())?)
             } else {
                 Ok(out)

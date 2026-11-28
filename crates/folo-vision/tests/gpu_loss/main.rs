@@ -334,3 +334,49 @@ fn saeiou_dominant_bin_jacobian_matches_host_on_gpu() {
         assert!(u_sum.abs() < 1e-4, "GPU S-AEIoU side {side} shift invariance violated: sum {u_sum}");
     }
 }
+
+/// Host and GPU CIoU backward agree when sharp DFL logits decode a zero-width box (`pd.x1 == pd.x2`) that still
+/// carries nonzero bin probabilities and is assigned under NWD-enabled TAL.
+#[test]
+fn ciou_zero_width_decoded_box_matches_host_on_gpu() {
+    let dev = gpu!();
+    let anchors = Anchors { points: vec![[3.5, 3.5]], strides: vec![1.0], ..Anchors::default() };
+    // Sides 0 (left) and 2 (right): bin 0 dominates (`0.0`), bin 1 at `-30.0` (prob ~9.36e-14 so `3.5 - d == 3.5`
+    // and `3.5 + d == 3.5`, giving `w1 == 0.0` while bin-1 probability is nonzero). Sides 1 & 3 decode `d = 1.0`.
+    let mut bd_v = vec![-100.0f32; 16];
+    for side in [0usize, 2] {
+        bd_v[side * 4] = 0.0;
+        bd_v[side * 4 + 1] = -30.0;
+    }
+    for side in [1usize, 3] {
+        bd_v[side * 4 + 1] = 0.0;
+    }
+    let bx = Tensor::from_slice(&bd_v, [1, 16, 1]).unwrap();
+    let cx = Tensor::zeros([1, 1, 1]);
+    let tgts = vec![ImageTargets { boxes: vec![Xyxy::new(1.5, 1.5, 5.5, 5.5)], labels: vec![0] }];
+    let mut cfg = LossConfig {
+        reg_max: 4,
+        box_loss: folo_vision::loss::BoxLossKind::Ciou,
+        box_gain: 1e12,
+        cls_gain: 0.0,
+        dfl_gain: 0.0,
+        ..LossConfig::default()
+    };
+    cfg.tal.nwd_weight = 0.5;
+    let (bd, cd) = (bx.to_device(dev).unwrap().requires_grad_(), cx.to_device(dev).unwrap().requires_grad_());
+    let (bh, ch) = (bx.requires_grad_(), cx.requires_grad_());
+    let want = detection_loss_host(&bh, &ch, &anchors, &tgts, &cfg).unwrap();
+    let got = detection_loss(&bd, &cd, &anchors, &tgts, &cfg).unwrap();
+    assert!(want.is_finite() && got.is_finite() && want.num_fg == 1 && got.num_fg == 1);
+    let g_gpu = got.total.backward().unwrap().get(&bd).unwrap().to_vec::<f32>().unwrap();
+    let g_cpu = want.total.backward().unwrap().get(&bh).unwrap().to_vec::<f32>().unwrap();
+    for i in 0..16 {
+        let diff = (g_gpu[i] - g_cpu[i]).abs();
+        assert!(
+            diff <= 1e-4 + 1e-3 * g_cpu[i].abs(),
+            "zero-width CIoU grad[{i}] mismatch: gpu {} vs cpu {}",
+            g_gpu[i],
+            g_cpu[i]
+        );
+    }
+}

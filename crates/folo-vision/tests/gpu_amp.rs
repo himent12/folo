@@ -869,7 +869,13 @@ fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
         );
     }
 
-    // 2. Eval / frozen WsQARepConv3x3 under autocast() + no_grad() stays in F16 via Tensor::conv2d_act.
+    // 2. Calling detections() on train-mode autocast output (mixed F16 box_raw / F32 PeakSuppress cls_raw) works
+    //    cleanly via mixed-dtype promotion in `candidates_on_device`.
+    let nms = folo_vision::nms::NmsConfig { conf: 0.0, max_det: 10, ..Default::default() };
+    let mixed_dets = out.detections(&nms, 0.5).unwrap();
+    assert_eq!(mixed_dets.len(), 2);
+
+    // 3. Eval / frozen WsQARepConv3x3 + PeakSuppress under autocast() + no_grad() stays uniformly F16 and decodes.
     model.eval();
     model.fuse().unwrap();
     let eval_out = {
@@ -878,4 +884,7 @@ fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
         model.forward(&x).unwrap()
     };
     assert_eq!(eval_out.box_raw.dtype(), DType::F16, "eval FoloV2 box_raw should stay F16 under autocast");
+    assert_eq!(eval_out.cls_raw.dtype(), DType::F16, "eval FoloV2 o2o cls_raw should stay F16 under no_grad");
+    let eval_dets = eval_out.detections(&nms, 0.5).unwrap();
+    assert_eq!(eval_dets.len(), 2);
 }

@@ -86,16 +86,18 @@ fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
     } else if gamma == 2.0 {
         for &x in xs {
             let p = sigmoid_fast(x);
-            if p > 0.0 {
-                *s += scale * (p * p) * softplus(x);
+            if p <= 0.0 {
+                continue;
             }
+            *s += scale * (p * p) * softplus(x);
         }
     } else if gamma == 1.0 {
         for &x in xs {
             let p = sigmoid_fast(x);
-            if p > 0.0 {
-                *s += scale * p * softplus(x);
+            if p <= 0.0 {
+                continue;
             }
+            *s += scale * p * softplus(x);
         }
     } else {
         for &x in xs {
@@ -108,21 +110,22 @@ fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
 #[inline]
 fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32) {
     if gamma == 0.0 {
-        let gs = g * scale;
         for (o, &x) in out.iter_mut().zip(xs) {
-            *o = gs * sigmoid_fast(x);
+            *o = g * (scale * sigmoid_fast(x));
         }
     } else if gamma == 2.0 {
-        let gs = g * scale;
         for (o, &x) in out.iter_mut().zip(xs) {
             let p = sigmoid_fast(x);
-            *o = if p <= 0.0 { 0.0 } else { gs * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p) };
+            *o = if p <= 0.0 {
+                0.0
+            } else {
+                g * (scale * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p))
+            };
         }
     } else if gamma == 1.0 {
-        let gs = g * scale;
         for (o, &x) in out.iter_mut().zip(xs) {
             let p = sigmoid_fast(x);
-            *o = if p <= 0.0 { 0.0 } else { gs * p * (sigmoid_fast(-x) * softplus(x) + p) };
+            *o = if p <= 0.0 { 0.0 } else { g * (scale * p * (sigmoid_fast(-x) * softplus(x) + p)) };
         }
     } else {
         for (o, &x) in out.iter_mut().zip(xs) {

@@ -38,7 +38,7 @@ Conventions used throughout:
 | **Polar-FOLO / Polar3-CS9** | `musgd.ortho = polar4` (default for new MuSGD runs; `polar5`, `polar3_cs9`, legacy `ns5`) | 4-step minimax Remez orthogonalisation + step-0 Schatten-4 rescaling (12 GEMMs vs 15 for `ns5`); opt-in `polar3_cs9` runs 3-step Completed-Square degree-9 + step-0 Schatten-8 (6 wide `r×c` GEMMs, total degree 729) | §8.2 |
 | **Conv-GeoMuon** | `musgd.geo = geo` (opt-in; default `legacy`) | flattened 2-D conv aspect scaling `sqrt(max(1, c_out / (c_in · k_h · k_w)))` + zero-GEMM per-channel Polar LMO on depthwise convs | §8.2 |
 | **R-PIoU** | `loss.box_loss = rpiou` (opt-in; default `ciou`) | purely algebraic Rational-Focal Edge-Decoupled IoU (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`) | §7.2 |
-| **S-AEIoU** | `loss.box_loss = saeiou` (opt-in; default `ciou`) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`/exponent-split) | §7.2 |
+| **S-AEIoU** | `loss.box_loss = saeiou` (opt-in; default `ciou`) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`, sharing R-PIoU's exponent-split DFL Jacobian on GPU backward) | §7.2 |
 | **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in; default `ciou`) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
 | **VFL / QFL** | `loss.cls_loss = vfl \| qfl` (opt-in; default `bce`) | Varifocal Loss (`vfl_alpha = 0.75`, `vfl_gamma = 2.0`) or Quality Focal Loss (`qfl_beta = 2.0`); fused on CPU and GPU | §7.4 |
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
@@ -592,9 +592,10 @@ L_sae   = (deficit / uni) · (1 + β · u)
 ```
 On valid boxes `deficit / uni` equals `1 − u` without catastrophic cancellation near `u → 1`, and `φ(t)` is
 $C^\infty$-smooth and bounded in `[0, 1)` with shared edge gradient prefactor `C = √κ / (2 · (s_x + s_y))` and
-per-edge derivative `C · r(t_e) · q(t_e)²` (overflow-guarded in `inv_sqrt_1p_sq` for large `|t|`). Because the entire
-forward and backward use only algebraic arithmetic and `sqrt`, S-AEIoU eliminates `atan`, `exp`, and exponent-split
-(`norm_f32`) overhead on the fused GPU path and couples with `loss.nwd_weight` identically to CIoU and R-PIoU.
+per-edge derivative `C · r(t_e) · q(t_e)²` (overflow-guarded in `inv_sqrt_1p_sq` for large `|t|`). Because the box
+loss uses only algebraic arithmetic and `sqrt`, S-AEIoU eliminates `atan` and `exp` on the fused GPU path (while
+sharing R-PIoU's dominant-bin-centered exponent-split DFL Jacobian in GPU backward to prevent cancellation on sharp
+distributions) and couples with `loss.nwd_weight` identically to CIoU and R-PIoU.
 
 **Inner-CIoU (`loss.box_loss = inner_ciou`) and Wise-IoU v3 (`loss.box_loss = wiou_v3`, opt-in).**
 - *Inner-CIoU* (Zhang et al. 2023; `loss::inner_ciou_loss`, `loss.inner_ratio` in `[0.5, 1.5]`, default `0.7`): keeps

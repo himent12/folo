@@ -780,4 +780,64 @@ fn focal_gamma_one_and_two_specializations_match_composite() {
         let max_diff = gf.iter().zip(&gc).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "{cfg:?}: max cls grad diff {max_diff}");
     }
+
+    // NaN negative logits must propagate NaN in forward and backward for specialized gamma == 1.0 and 2.0.
+    let empty_asg = BatchAssignment { batch: 1, num_classes: 1, num_anchors: 2, ..Default::default() };
+    let bx_nan = Tensor::zeros([1, 64, 2]);
+    let anchors2 = crate::decode::Anchors {
+        points: vec![[0.5, 0.5], [1.5, 0.5]],
+        strides: vec![8.0, 8.0],
+        ..Default::default()
+    };
+    for cfg in [
+        LossConfig { mal_gamma: 1.0, cls_gain: 1.0, box_gain: 0.0, dfl_gain: 0.0, ..LossConfig::default() },
+        LossConfig { mal_gamma: 2.0, cls_gain: 1.0, box_gain: 0.0, dfl_gain: 0.0, ..LossConfig::default() },
+        LossConfig {
+            cls_loss: ClsLossKind::Vfl,
+            vfl_gamma: 2.0,
+            cls_gain: 1.0,
+            box_gain: 0.0,
+            dfl_gain: 0.0,
+            ..LossConfig::default()
+        },
+    ] {
+        let cx_nan = Tensor::from_slice(&[-2.0f32, f32::NAN], [1, 1, 2]).unwrap().requires_grad_();
+        let out = terms::loss_impl(&bx_nan, &cx_nan, &anchors2, &empty_asg, &cfg, true).unwrap();
+        assert!(out.items.cls.is_nan(), "{cfg:?}: forward must propagate NaN, got {}", out.items.cls);
+        let g = out.total.backward().unwrap().get(&cx_nan).unwrap().to_vec::<f32>().unwrap();
+        assert!(g[1].is_nan(), "{cfg:?}: backward must propagate NaN, got {g:?}");
+    }
+
+    // Large finite upstream gradient (`g = 2e38`) with `vfl_alpha = 2.0`, `vfl_gamma = 2.0`, logit `-2.0` must stay
+    // finite (~1.95e36) instead of overflowing `g * scale` before multiplying the focal factor.
+    let vfl_cfg = LossConfig {
+        cls_loss: ClsLossKind::Vfl,
+        vfl_alpha: 2.0,
+        vfl_gamma: 2.0,
+        cls_gain: 1.0,
+        box_gain: 0.0,
+        dfl_gain: 0.0,
+        ..LossConfig::default()
+    };
+    let cx_big = Tensor::from_slice(&[-2.0f32], [1, 1, 1]).unwrap().requires_grad_();
+    let bx_big = Tensor::zeros([1, 64, 1]);
+    let anchors1 =
+        crate::decode::Anchors { points: vec![[0.5, 0.5]], strides: vec![8.0], ..Default::default() };
+    let empty1 = BatchAssignment { batch: 1, num_classes: 1, num_anchors: 1, ..Default::default() };
+    let out_big = terms::loss_impl(&bx_big, &cx_big, &anchors1, &empty1, &vfl_cfg, true).unwrap();
+    let g_big = out_big
+        .total
+        .mul_scalar(2e38)
+        .unwrap()
+        .backward()
+        .unwrap()
+        .get(&cx_big)
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    assert!(
+        g_big[0].is_finite() && g_big[0] > 1e36 && g_big[0] < 3e36,
+        "expected ~1.95e36, got {}",
+        g_big[0]
+    );
 }

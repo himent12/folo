@@ -138,16 +138,23 @@ pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
     let (ax1, ay1, ax2, ay2) = (col(b1, 0)?, col(b1, 1)?, col(b1, 2)?, col(b1, 3)?);
     let (bx1, by1, bx2, by2) = (col(b2, 0)?, col(b2, 1)?, col(b2, 2)?, col(b2, 3)?);
     let poison = nonfinite_box_poison(b1, b2)?;
-    // Clamp negative extents so inverted boxes never hit 0-division or negative union (matching `inner_ciou_loss`).
-    let (w1, h1) = (ax2.sub(&ax1)?.relu()?, ay2.sub(&ay1)?.relu()?.add_scalar(EPS)?);
-    let (w2, h2) = (bx2.sub(&bx1)?.relu()?, by2.sub(&by1)?.relu()?.add_scalar(EPS)?);
+    // Clamp strictly negative extents so inverted boxes never hit 0-division or negative union, while keeping unit
+    // derivative at `0.0` (matching `det_box.wgsl` on collapsed zero-width DFL boxes).
+    let (w1, h1) = (
+        ax2.sub(&ax1)?.clamp(0.0, f32::INFINITY)?,
+        ay2.sub(&ay1)?.clamp(0.0, f32::INFINITY)?.add_scalar(EPS)?,
+    );
+    let (w2, h2) = (
+        bx2.sub(&bx1)?.clamp(0.0, f32::INFINITY)?,
+        by2.sub(&by1)?.clamp(0.0, f32::INFINITY)?.add_scalar(EPS)?,
+    );
     let iw = ax2.minimum(&bx2)?.sub(&ax1.maximum(&bx1)?)?.relu()?;
     let ih = ay2.minimum(&by2)?.sub(&ay1.maximum(&by1)?)?.relu()?;
     let inter = iw.mul(&ih)?;
-    let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.relu()?.add_scalar(EPS)?;
+    let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.clamp(0.0, f32::INFINITY)?.add_scalar(EPS)?;
     let iou = inter.div(&union)?;
-    let cw = ax2.maximum(&bx2)?.sub(&ax1.minimum(&bx1)?)?.relu()?;
-    let ch = ay2.maximum(&by2)?.sub(&ay1.minimum(&by1)?)?.relu()?;
+    let cw = ax2.maximum(&bx2)?.sub(&ax1.minimum(&bx1)?)?.clamp(0.0, f32::INFINITY)?;
+    let ch = ay2.maximum(&by2)?.sub(&ay1.minimum(&by1)?)?.clamp(0.0, f32::INFINITY)?;
     let c2 = cw.square()?.add(&ch.square()?)?.add_scalar(EPS)?;
     let dx = bx1.add(&bx2)?.sub(&ax1)?.sub(&ax2)?;
     let dy = by1.add(&by2)?.sub(&ay1)?.sub(&ay2)?;

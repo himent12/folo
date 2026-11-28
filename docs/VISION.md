@@ -10,7 +10,7 @@ code](../crates/folo-vision/README.md#from-modelmd-to-the-code).
 
 ```text
 model/             FoloModel & Detector: detector.rs (unified v1/v2 dispatch), blocks.rs (MODEL.md §2),
-                   head.rs (§6), io.rs (.folo through folo-nn), predict.rs (decode and the raw prediction path),
+                   head.rs (§6), io.rs (.folo through folo-nn), predict/ (decode, DFL aux stats and the raw prediction path),
                    lazy.rs / lazy_gpu.rs (candidate-first head), quant/ (int8 inference, §9.6),
                    v2/ (FOLO v2-Iso model family + io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
 loss/              the detection loss: assignment.rs (host assigner), terms/ (BCE/MAL/VFL/QFL,
@@ -148,8 +148,9 @@ A shared zero-allocation graph walk (`walk.rs`) drives calibration, sensitivity 
   - *Box & DFL terms:* `LossConfig.box_loss` selects `Ciou` (default), `Rpiou` (purely algebraic Rational-Focal
     Edge-Decoupled IoU: `rpiou_beta`, `rpiou_kappa`, `rpiou_delta`; CPU + GPU fused), `Saeiou` (Scale-Normalized
     Algebraic Edge IoU, `saeiou_loss`: scale-normalized focal-IoU + shape-weighted per-edge inverse-sqrt penalty
-    reusing `rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`, zero `atan`/`exp`/exponent-split; CPU + GPU
-    fused), `InnerCiou` (Inner-CIoU using auxiliary boxes scaled by `inner_ratio` in `[0.5, 1.5]`, default `0.7`),
+    reusing `rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`, zero `atan`/`exp`, sharing R-PIoU's
+    dominant-bin-centered exponent-split DFL Jacobian in GPU backward; CPU + GPU fused), `InnerCiou` (Inner-CIoU using
+    auxiliary boxes scaled by `inner_ratio` in `[0.5, 1.5]`, default `0.7`),
     or `WiouV3` (Wise-IoU v3 dynamic non-monotonic focusing: `wiou_alpha = 1.9`, `wiou_delta = 3.0`,
     `wiou_momentum = 0.01`, running `L_IoU_bar` persisted in checkpoints as `folo.wiou_iou_mean` and, for `head = "o2o"`,
     `folo.wiou_iou_mean_o2o`);

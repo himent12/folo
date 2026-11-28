@@ -396,7 +396,7 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
     assert_eq!(resumed.wiou_iou_mean.to_bits(), t.wiou_iou_mean.to_bits());
     assert_eq!(resumed.wiou_iou_mean_o2o.to_bits(), t.wiou_iou_mean_o2o.to_bits());
 
-    // Older checkpoint without `folo.wiou_iou_mean_o2o` restores it to 1.0 cleanly.
+    // Older checkpoint without `folo.wiou_iou_mean_o2o` seeds the o2o EMA from the restored shared EMA.
     let legacy_ckpt = dir.join("legacy-wiou.folo");
     let mut meta = f.metadata().clone();
     meta.extra.remove(WIOU_IOU_MEAN_O2O_KEY);
@@ -416,7 +416,7 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
         Trainer::resume(&legacy_ckpt, make_data(), TrainOptions::default(), ResumeOverrides::default())
             .unwrap();
     assert_eq!(legacy_res.wiou_iou_mean.to_bits(), t.wiou_iou_mean.to_bits());
-    assert_eq!(legacy_res.wiou_iou_mean_o2o, 1.0);
+    assert_eq!(legacy_res.wiou_iou_mean_o2o.to_bits(), t.wiou_iou_mean.to_bits());
 
     // An o2m-only model does not emit `folo.wiou_iou_mean_o2o`.
     let o2m_cfg = TrainConfig { head: crate::model::HeadMode::O2m, ..cfg };

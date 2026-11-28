@@ -295,7 +295,8 @@ keeps one, as the YOLO reader drops duplicate label lines.
 `TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to its
 visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale, shear,
 translate) to `s x s` → mixup → HSV (integer hexcone HSV) → flips. The mosaic and its affine run as one step
-(`mosaic_affine`, bit for bit `random_affine` of `mosaic4`): the warp reads the four tiles where they lie on the
+(`mosaic_affine`, matching `random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into
+`min_area_ratio` filtering): the warp reads the four tiles where they lie on the
 `2s x 2s` canvas instead of painting the canvas first (with rotation or shear the canvas is painted and warped as
 before). HSV uses gather-free 256-bit AVX2/FMA kernels on CPUs with AVX2/FMA (division-free `vrcpps` + 1-step FMA
 Newton-Raphson reciprocals on FMA CPUs, exact IEEE-754 reciprocals on non-FMA AVX2, linear gain scaling, byte-packed

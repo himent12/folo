@@ -27,13 +27,21 @@ impl Default for BoxFilter {
 impl BoxFilter {
     /// Whether a box of `w x h` pixels survives, given the area it would have had unclipped.
     pub fn keep(&self, w: f32, h: f32, unclipped_area: f32) -> bool {
+        self.keep_with_area(w, h, w * h, unclipped_area)
+    }
+
+    /// Whether a box with enclosing dimensions `w x h` and visible area `visible_area` survives, given the area it
+    /// would have had unclipped.
+    pub fn keep_with_area(&self, w: f32, h: f32, visible_area: f32, unclipped_area: f32) -> bool {
         w > 0.0
             && h > 0.0
             && w > self.min_px
             && h > self.min_px
+            && visible_area.is_finite()
+            && visible_area > 0.0
             && unclipped_area.is_finite()
             && unclipped_area > 0.0
-            && w * h >= self.min_area_ratio * unclipped_area
+            && visible_area >= self.min_area_ratio * unclipped_area
             && (w / h).max(h / w) < self.max_aspect
     }
 }
@@ -208,8 +216,8 @@ fn transform_box_general(
     if hx <= 0.0 || lx >= fw_d || hy <= 0.0 || ly >= fh_d {
         return None;
     }
-    let (min_x, min_y, max_x, max_y) = if lx >= 0.0 && hx <= fw_d && ly >= 0.0 && hy <= fh_d {
-        (lx, ly, hx, hy)
+    let (min_x, min_y, max_x, max_y, visible_area) = if lx >= 0.0 && hx <= fw_d && ly >= 0.0 && hy <= fh_d {
+        (lx, ly, hx, hy, (x2 - x1) * (y2 - y1) * area_scale)
     } else {
         let mut buf_a = [p0, p1, p2, p3, [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]];
         let mut buf_b = [[0.0; 2]; 8];
@@ -236,7 +244,16 @@ fn transform_box_general(
             mx1 = mx1.max(u);
             my1 = my1.max(v);
         }
-        (mx0, my0, mx1, my1)
+        // Shoelace area of the clipped convex polygon in f64 (shifted by the first vertex for precision).
+        let (ox, oy) = (buf_a[0][0], buf_a[0][1]);
+        let mut twice_area = 0.0f64;
+        for i in 1..(n - 1) {
+            let (ax, ay) = (buf_a[i][0] - ox, buf_a[i][1] - oy);
+            let (bx, by) = (buf_a[i + 1][0] - ox, buf_a[i + 1][1] - oy);
+            twice_area += ax * by - ay * bx;
+        }
+        let poly_area = (0.5 * twice_area.abs()) as f32;
+        (mx0, my0, mx1, my1, poly_area)
     };
     let (cx1, cy1, cx2, cy2) = (
         (min_x as f32).clamp(0.0, fw),
@@ -246,7 +263,7 @@ fn transform_box_general(
     );
     let unclipped = orig_area.unwrap_or((x2 - x1) * (y2 - y1)) * area_scale;
     filter
-        .keep(cx2 - cx1, cy2 - cy1, unclipped)
+        .keep_with_area(cx2 - cx1, cy2 - cy1, visible_area, unclipped)
         .then(|| BBox::from_pixel_xyxy(bx.class, [cx1, cy1, cx2, cy2], width, height))
 }
 
@@ -748,5 +765,13 @@ mod tests {
         let warped = affine_sample(&sample, &singular, 32, 32, &perm);
         assert!(warped.boxes.is_empty());
         assert!(warped.image.data.iter().all(|&b| b == PAD_VALUE));
+        // Rotated thin sliver whose clipped polygon has 4.5% visibility (area 9 / 200) must be dropped by
+        // `min_area_ratio = 0.1` even though its enclosing AABB has area 30 (15% of 200).
+        let sliver = vec![BBox::from_pixel_xyxy(0, [0.0, 0.0, 100.0, 1.0], 100, 100)];
+        let m_sliver = Affine([1.0, -1.0, -95.0, 1.0, 1.0, -75.0]);
+        assert!(
+            transform_boxes(&sliver, 100, 100, &m_sliver, 100, 100, &BoxFilter::default()).is_empty(),
+            "4.5%-visible rotated sliver must not survive 10% min_area_ratio via AABB inflation"
+        );
     }
 }

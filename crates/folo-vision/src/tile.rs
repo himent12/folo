@@ -645,6 +645,7 @@ impl Predictor {
         type TileGroup = ([u32; 2], Vec<(usize, TileRect)>);
         let mut is_single_tile = vec![false; n];
         let mut tile_groups: Vec<TileGroup> = Vec::new();
+        let mut single_groups: Vec<([u32; 2], Vec<usize>)> = Vec::new();
         let mut full_groups: Vec<([u32; 2], Vec<usize>)> = Vec::new();
 
         for (i, img) in imgs.iter().enumerate() {
@@ -652,7 +653,7 @@ impl Predictor {
             if tiles.len() == 1 {
                 is_single_tile[i] = true;
                 let canvas = rect_canvas(img.width, img.height, imgsz, rect);
-                push_grouped(&mut full_groups, canvas, i);
+                push_grouped(&mut single_groups, canvas, i);
             } else {
                 let first = tiles[0];
                 let tile_canvas = rect_canvas(first.width, first.height, imgsz, rect);
@@ -715,7 +716,20 @@ impl Predictor {
         }
         drop(scratch);
 
-        // 2. Batched full-image passes (both single-tile images and `full_image: true` multi-tile images).
+        // 2. Batched single-tile images use `tile_cfg.max_det` directly (matching `predict_tiled` before NMS rescoring);
+        //    multi-tile `full_image: true` fallback views use `view_max_det` before cross-tile merging.
+        for (_, idxs) in &single_groups {
+            for chunk in idxs.chunks(tile_cfg.tile_batch) {
+                let refs: Vec<&Image> = chunk.iter().map(|&idx| &imgs[idx]).collect();
+                let t_batch = Instant::now();
+                let preds = self.run_tile_views(&refs, rect, tile_cfg.max_det)?;
+                let batch_wall = ms(t_batch);
+                distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, batch_wall);
+                for (pred, &img_idx) in preds.into_iter().zip(chunk) {
+                    per_img_dets[img_idx] = pred.detections;
+                }
+            }
+        }
         for (_, idxs) in &full_groups {
             for chunk in idxs.chunks(tile_cfg.tile_batch) {
                 let refs: Vec<&Image> = chunk.iter().map(|&idx| &imgs[idx]).collect();
@@ -723,13 +737,8 @@ impl Predictor {
                 let preds = self.run_tile_views(&refs, rect, view_max_det)?;
                 let batch_wall = ms(t_batch);
                 distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, batch_wall);
-                for (mut pred, &img_idx) in preds.into_iter().zip(chunk) {
-                    if is_single_tile[img_idx] {
-                        pred.detections.truncate(tile_cfg.max_det);
-                        per_img_dets[img_idx] = pred.detections;
-                    } else {
-                        per_img_dets[img_idx].extend(pred.detections);
-                    }
+                for (pred, &img_idx) in preds.into_iter().zip(chunk) {
+                    per_img_dets[img_idx].extend(pred.detections);
                 }
             }
         }

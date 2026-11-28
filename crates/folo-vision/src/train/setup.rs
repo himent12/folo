@@ -235,7 +235,7 @@ impl Trainer {
         t.extra_meta.remove(AMP_KEY);
         t.extra_meta.remove(WIOU_IOU_MEAN_KEY);
         t.extra_meta.remove(WIOU_IOU_MEAN_O2O_KEY);
-        let parse_wiou_mean = |key: &str| -> Result<f32> {
+        let parse_wiou_mean = |key: &str, default: f32| -> Result<f32> {
             match file.metadata().extra.get(key) {
                 Some(v) => {
                     let parsed: f32 =
@@ -245,11 +245,12 @@ impl Trainer {
                     }
                     Ok(parsed)
                 }
-                None => Ok(1.0),
+                None => Ok(default),
             }
         };
-        t.wiou_iou_mean = parse_wiou_mean(WIOU_IOU_MEAN_KEY)?;
-        t.wiou_iou_mean_o2o = parse_wiou_mean(WIOU_IOU_MEAN_O2O_KEY)?;
+        t.wiou_iou_mean = parse_wiou_mean(WIOU_IOU_MEAN_KEY, 1.0)?;
+        // Older WIoU checkpoints stored only the shared EMA; seed the o2o EMA from it to avoid resetting the baseline.
+        t.wiou_iou_mean_o2o = parse_wiou_mean(WIOU_IOU_MEAN_O2O_KEY, t.wiou_iou_mean)?;
         t.last_saved = Some((path.to_path_buf(), t.epoch));
         t.consecutive_bad = match file.metadata().extra.get(NONFINITE_STREAK_KEY) {
             Some(v) => v
