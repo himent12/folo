@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::fusion::BoxFusion;
 use crate::nms::Detection;
 use crate::predict::{
-    Prediction, Predictor, Timing, add_scaled_timing, ms, one_canvas, upload_images_on_device,
+    NmsOverride, Prediction, Predictor, Timing, add_scaled_timing, ms, one_canvas, upload_images_on_device,
 };
 use crate::tile::{MergeOptions, TileConfig, TileMergeMetric, check_image, merge_detections};
 
@@ -285,8 +285,17 @@ fn run_scale_with_resident_fallback<T, U>(
 }
 
 impl Predictor {
-    fn run_tta_views(&self, views: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
-        run_views_with_oom_fallback(views, &mut |chunk| self.run_with_imgsz(chunk, rect, imgsz))
+    fn run_tta_views(
+        &self,
+        views: &[&Image],
+        rect: bool,
+        imgsz: u32,
+        max_det: usize,
+    ) -> Result<Vec<Prediction>> {
+        let ov = NmsOverride { conf: None, max_det: Some(max_det) };
+        run_views_with_oom_fallback(views, &mut |chunk| {
+            self.run_with_imgsz_override(chunk, rect, imgsz, Some(&ov))
+        })
     }
 
     fn run_uploaded_tta_views(
@@ -295,9 +304,11 @@ impl Predictor {
         views: &[&Image],
         rect: bool,
         imgsz: u32,
+        max_det: usize,
     ) -> Result<Vec<Prediction>> {
+        let ov = NmsOverride { conf: None, max_det: Some(max_det) };
         run_uploaded_views_with_oom_fallback(dev_imgs, views, &mut |dev_chunk, img_chunk| {
-            self.run_uploaded_with_imgsz(dev_chunk, img_chunk, rect, imgsz)
+            self.run_uploaded_with_imgsz(dev_chunk, img_chunk, rect, imgsz, Some(&ov))
         })
     }
 
@@ -340,13 +351,14 @@ impl Predictor {
         let imgszs = tta_cfg.resolve_imgszs(self.config().imgsz)?;
         check_image(img)?;
         let max_det = tta_cfg.max_det.unwrap_or(self.config().max_det);
+        let view_max_det = self.config().max_det.max(max_det);
 
         if !tta_cfg.hflip && imgszs.len() == 1 {
-            let mut p = self
-                .run_with_imgsz(&[img], self.config().rect, imgszs[0])?
+            let ov = NmsOverride { conf: None, max_det: Some(max_det) };
+            let p = self
+                .run_with_imgsz_override(&[img], self.config().rect, imgszs[0], Some(&ov))?
                 .pop()
                 .expect("one image in, one out");
-            p.detections.truncate(max_det);
             return Ok(p);
         }
 
@@ -383,13 +395,13 @@ impl Predictor {
             let t_scale = Instant::now();
             let mut preds = run_scale_with_resident_fallback(
                 &mut uploaded,
-                |dev| self.run_uploaded_tta_views(dev, views, self.config().rect, imgsz),
+                |dev| self.run_uploaded_tta_views(dev, views, self.config().rect, imgsz, view_max_det),
                 || {
                     if let Some(ctx) = folo_gpu::context_for(self.device()) {
                         let _ = ctx.release_memory();
                     }
                 },
-                || self.run_tta_views(views, self.config().rect, imgsz),
+                || self.run_tta_views(views, self.config().rect, imgsz, view_max_det),
             )?;
             let scale_wall = ms(t_scale);
             let (mut b_pre, mut b_inf, mut b_post) = (0.0f64, 0.0f64, 0.0f64);
@@ -456,14 +468,12 @@ impl Predictor {
             return self.predict_tta(&imgs[0], tta_cfg).map(|p| vec![p]);
         }
         let max_det = tta_cfg.max_det.unwrap_or(self.config().max_det);
+        let view_max_det = self.config().max_det.max(max_det);
         if !tta_cfg.hflip && imgszs.len() == 1 {
             let rect = self.config().rect && one_canvas(imgs, imgszs[0]);
             let refs: Vec<&Image> = imgs.iter().collect();
-            let mut preds = self.run_with_imgsz(&refs, rect, imgszs[0])?;
-            for p in &mut preds {
-                p.detections.truncate(max_det);
-            }
-            return Ok(preds);
+            let ov = NmsOverride { conf: None, max_det: Some(max_det) };
+            return self.run_with_imgsz_override(&refs, rect, imgszs[0], Some(&ov));
         }
 
         let n = imgs.len();
@@ -494,13 +504,13 @@ impl Predictor {
             let t_scale = Instant::now();
             let preds = run_scale_with_resident_fallback(
                 &mut uploaded,
-                |dev| self.run_uploaded_tta_views(dev, &views, rect, imgsz),
+                |dev| self.run_uploaded_tta_views(dev, &views, rect, imgsz, view_max_det),
                 || {
                     if let Some(ctx) = folo_gpu::context_for(self.device()) {
                         let _ = ctx.release_memory();
                     }
                 },
-                || self.run_tta_views(&views, rect, imgsz),
+                || self.run_tta_views(&views, rect, imgsz, view_max_det),
             )?;
             let scale_wall = ms(t_scale);
             let (mut b_pre, mut b_inf, mut b_post) = (0.0f64, 0.0f64, 0.0f64);

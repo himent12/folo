@@ -38,6 +38,18 @@ fn sigmoid_fast(x: f32) -> f32 {
     if x >= 0.0 { r } else { e * r }
 }
 
+/// `p^gamma` with fast exact specializations for `gamma == 2.0` (`p * p`) and `gamma == 1.0` (`p`).
+#[inline(always)]
+fn pow_gamma(p: f32, gamma: f32) -> f32 {
+    if gamma == 2.0 {
+        p * p
+    } else if gamma == 1.0 {
+        p
+    } else {
+        p.powf(gamma)
+    }
+}
+
 /// Negative-anchor focal BCE term `scale * p^gamma * softplus(x)`.
 #[inline(always)]
 fn focal_neg_loss(x: f32, scale: f32, gamma: f32) -> f32 {
@@ -46,7 +58,7 @@ fn focal_neg_loss(x: f32, scale: f32, gamma: f32) -> f32 {
     }
     let p = sigmoid_fast(x);
     let sp = softplus(x);
-    if p <= 0.0 { 0.0 } else { scale * p.powf(gamma) * sp }
+    if p <= 0.0 { 0.0 } else { scale * pow_gamma(p, gamma) * sp }
 }
 
 /// Derivative `d/dx [scale * p^gamma * softplus(x)] = scale * p^gamma * (gamma * (1 - p) * softplus(x) + p)`.
@@ -61,7 +73,62 @@ fn focal_neg_grad(x: f32, scale: f32, gamma: f32) -> f32 {
     }
     let q = sigmoid_fast(-x);
     let sp = softplus(x);
-    scale * p.powf(gamma) * (gamma * q * sp + p)
+    scale * pow_gamma(p, gamma) * (gamma * q * sp + p)
+}
+
+/// Accumulate negative-anchor focal losses over `xs` into `s`, dispatching `gamma == 0 / 1 / 2` outside the loop.
+#[inline]
+fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
+    if gamma == 0.0 {
+        for &x in xs {
+            *s += scale * softplus(x);
+        }
+    } else if gamma == 2.0 {
+        for &x in xs {
+            let p = sigmoid_fast(x);
+            if p > 0.0 {
+                *s += scale * (p * p) * softplus(x);
+            }
+        }
+    } else if gamma == 1.0 {
+        for &x in xs {
+            let p = sigmoid_fast(x);
+            if p > 0.0 {
+                *s += scale * p * softplus(x);
+            }
+        }
+    } else {
+        for &x in xs {
+            *s += focal_neg_loss(x, scale, gamma);
+        }
+    }
+}
+
+/// Fill `out` with `g * focal_neg_grad(x, scale, gamma)`, dispatching `gamma == 0 / 1 / 2` outside the loop.
+#[inline]
+fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32) {
+    if gamma == 0.0 {
+        let gs = g * scale;
+        for (o, &x) in out.iter_mut().zip(xs) {
+            *o = gs * sigmoid_fast(x);
+        }
+    } else if gamma == 2.0 {
+        let gs = g * scale;
+        for (o, &x) in out.iter_mut().zip(xs) {
+            let p = sigmoid_fast(x);
+            *o = if p <= 0.0 { 0.0 } else { gs * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p) };
+        }
+    } else if gamma == 1.0 {
+        let gs = g * scale;
+        for (o, &x) in out.iter_mut().zip(xs) {
+            let p = sigmoid_fast(x);
+            *o = if p <= 0.0 { 0.0 } else { gs * p * (sigmoid_fast(-x) * softplus(x) + p) };
+        }
+    } else {
+        for (o, &x) in out.iter_mut().zip(xs) {
+            *o = g * focal_neg_grad(x, scale, gamma);
+        }
+    }
 }
 
 /// Positive-anchor QFL `(loss, dL/dx)` in `f64` for `|t - p|^beta * (softplus(x) - x * t)` with `beta == 0`
@@ -204,14 +271,10 @@ fn focal_cls_sum_cpu(
                     let mut s = 0f32;
                     let mut from = 0;
                     for &p in &pos[lo..hi] {
-                        for &xv in &r[from..p - start] {
-                            s += focal_neg_loss(xv, neg_scale, neg_gamma);
-                        }
+                        focal_neg_loss_add(&mut s, &r[from..p - start], neg_scale, neg_gamma);
                         from = p - start + 1;
                     }
-                    for &xv in &r[from..] {
-                        s += focal_neg_loss(xv, neg_scale, neg_gamma);
-                    }
+                    focal_neg_loss_add(&mut s, &r[from..], neg_scale, neg_gamma);
                     s
                 })
             })
@@ -240,9 +303,7 @@ fn focal_cls_sum_cpu(
         let mut grad = xs.with_f32_slice(|v| {
             let mut out = vec![0f32; v.len()];
             out.par_chunks_mut(row * PAR_ROWS).zip(v.par_chunks(row * PAR_ROWS)).for_each(|(o, x)| {
-                for (o, &xv) in o.iter_mut().zip(x) {
-                    *o = g * focal_neg_grad(xv, neg_scale, neg_gamma);
-                }
+                focal_neg_grad_slice(o, x, g, neg_scale, neg_gamma);
             });
             out
         })?;
@@ -319,7 +380,11 @@ pub(super) fn cls_loss_sum(
     // Evaluates `scale * sigmoid(x)^gamma * softplus(x)` as `scale * exp(-gamma * softplus(-x)) * softplus(x)`
     // so fractional `0 < gamma < 1` never hits `0^(gamma - 1) = inf` in `powf` backward when `sigmoid(x)` underflows.
     let neg_composite = |x: &Tensor| -> Result<Tensor> {
-        let base = if neg_gamma > 0.0 {
+        let base = if neg_gamma == 2.0 {
+            x.sigmoid()?.square()?.mul(&x.softplus()?)?
+        } else if neg_gamma == 1.0 {
+            x.sigmoid()?.mul(&x.softplus()?)?
+        } else if neg_gamma > 0.0 {
             let log_p = x.neg()?.softplus()?;
             log_p.mul_scalar(-neg_gamma)?.exp()?.mul(&x.softplus()?)?
         } else {

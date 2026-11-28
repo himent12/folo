@@ -51,16 +51,19 @@ fn ciou_ref(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// `(CIoU, α)`; with `alpha` given, that value is used instead of the computed one.
 fn ciou_parts(a: [f64; 4], b: [f64; 4], alpha: Option<f64>) -> (f64, f64) {
     let eps = 1e-7;
-    let (w1, h1, w2, h2) = (a[2] - a[0], a[3] - a[1] + eps, b[2] - b[0], b[3] - b[1] + eps);
+    let w1 = (a[2] - a[0]).max(0.0);
+    let h1 = (a[3] - a[1]).max(0.0) + eps;
+    let w2 = (b[2] - b[0]).max(0.0);
+    let h2 = (b[3] - b[1]).max(0.0) + eps;
     let inter = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
-    let union = w1 * h1 + w2 * h2 - inter + eps;
+    let union = (w1 * h1 + w2 * h2 - inter).max(0.0) + eps;
     let iou = inter / union;
-    let cw = a[2].max(b[2]) - a[0].min(b[0]);
-    let ch = a[3].max(b[3]) - a[1].min(b[1]);
+    let cw = (a[2].max(b[2]) - a[0].min(b[0])).max(0.0);
+    let ch = (a[3].max(b[3]) - a[1].min(b[1])).max(0.0);
     let c2 = cw * cw + ch * ch + eps;
     let rho2 = ((b[0] + b[2] - a[0] - a[2]).powi(2) + (b[1] + b[3] - a[1] - a[3]).powi(2)) / 4.0;
     let v = 4.0 / std::f64::consts::PI.powi(2) * ((w2 / h2).atan() - (w1 / h1).atan()).powi(2);
-    let alpha = alpha.unwrap_or(v / (1.0 - iou + v + eps));
+    let alpha = alpha.unwrap_or(v / (1.0 - iou + v + eps).max(eps));
     (iou - (rho2 / c2 + v * alpha), alpha)
 }
 
@@ -189,6 +192,10 @@ fn tensor_ciou_gradients_with_alpha_constant() {
         let h = 1e-6;
         let kink = |x: f64, y: f64| (x - y).abs() < 1e-3;
         if (0..4).any(|k| kink(a[k], b[k]))
+            || kink(a[0], a[2])
+            || kink(a[1], a[3])
+            || kink(b[0], b[2])
+            || kink(b[1], b[3])
             || kink(a[2], b[0])
             || kink(a[0], b[2])
             || kink(a[3], b[1])

@@ -219,8 +219,8 @@ fn consensus_edge_cases() {
     let got = consensus_scores(&[0], &flat, &[0.5], &[0])[0];
     assert_eq!(got, (0.5f64 / 10f64.sqrt()) as f32);
     let boxes = [b(0.0, 0.0, 10.0, 10.0), b(f32::NAN, 0.0, 5.0, 10.0), b(0.0, 0.0, 10.0, 10.0)];
-    assert_eq!(overlap(&boxes[1], boxes[1].area(), &boxes[0]), 1.0, "the pair the guard is for");
-    assert_eq!(overlap(&boxes[0], boxes[0].area(), &boxes[1]), 1.0, "the pair the guard is for");
+    assert_eq!(overlap(&boxes[1], boxes[1].area(), &boxes[0]), 0.0, "partial-NaN box yields zero overlap");
+    assert_eq!(overlap(&boxes[0], boxes[0].area(), &boxes[1]), 0.0, "partial-NaN box yields zero overlap");
     let got = consensus_scores(&[0], &boxes, &[0.5, 0.9, 0.0], &[0, 0, 0])[0];
     assert_eq!(got, (0.5f64 / 10f64.sqrt()) as f32, "the NaN box and the zero score add nothing");
     let got = consensus_scores(&[1], &boxes, &[0.5, 0.9, 0.0], &[0, 0, 0])[0];
@@ -269,16 +269,20 @@ fn sebf_inverted_first_fit_falls_back_to_kept_box() {
     assert_eq!(got, boxes[0], "inverted b1 must fall back to kept box");
 }
 
-/// Regression: under `agnostic: true` NMS with a non-finite highest-scoring kept box that suppresses a candidate,
-/// SEBF receives actual agnostic NMS ownership and must not let the next kept box steal that suppressed candidate.
+/// Regression: under `agnostic: true` NMS, SEBF receives actual agnostic NMS ownership so a later kept box
+/// cannot steal a candidate suppressed by an earlier kept box; and a partial-`NaN` box must never falsely
+/// suppress valid boxes (nor steal their ownership from a valid survivor).
 #[test]
 fn sebf_agnostic_respects_actual_nms_ownership_with_nan_box() {
     use crate::nms::{Detection, NmsConfig, nms_detections};
-    let boxes = [b(f32::NAN, 0.0, 5.5, 10.0), b(1.2, 0.0, 11.2, 10.0), b(0.0, 0.0, 10.0, 10.0)];
-    let input = [
-        Detection { bbox: boxes[0], score: 0.9, class: 0 },
-        Detection { bbox: boxes[1], score: 0.8, class: 1 },
-        Detection { bbox: boxes[2], score: 0.7, class: 2 },
+    // 1. Finite box 0 suppresses box 2 (IoU = 9.5/10.5 = 0.905 > 0.78) while box 1 survives (IoU with 0 = 0.786?
+    // Keep box 1 at IoU <= 0.78 with box 0, > 0.78 with box 2: 0=[0,0,10,10], 1=[1.3,0,11.3,10] (IoU 8.7/11.3=0.770),
+    // 2=[0.5,0,10.5,10] (IoU with 0 = 9.5/10.5=0.905 > 0.78, IoU with 1 = 9.2/10.8=0.852 > 0.78)).
+    let owned_boxes = [b(0.0, 0.0, 10.0, 10.0), b(1.3, 0.0, 11.3, 10.0), b(0.5, 0.0, 10.5, 10.0)];
+    let owned_input = [
+        Detection { bbox: owned_boxes[0], score: 0.9, class: 0 },
+        Detection { bbox: owned_boxes[1], score: 0.8, class: 1 },
+        Detection { bbox: owned_boxes[2], score: 0.7, class: 2 },
     ];
     let cfg = NmsConfig {
         conf: 0.0,
@@ -289,20 +293,34 @@ fn sebf_agnostic_respects_actual_nms_ownership_with_nan_box() {
         agnostic: true,
         ..NmsConfig::default()
     };
-    let dets = nms_detections(&input, &cfg);
-    assert_eq!(dets.len(), 2, "box 0 (NaN) suppresses box 2, keeping boxes 0 and 1");
-    assert_eq!(dets[1].bbox, boxes[1], "box 1 must not fuse box 2 owned by box 0");
+    let dets = nms_detections(&owned_input, &cfg);
+    assert_eq!(dets.len(), 2, "box 0 suppresses box 2, keeping boxes 0 and 1");
+    assert_eq!(dets[1].bbox, owned_boxes[1], "box 1 must not fuse box 2 owned by box 0");
     let scores = [0.9f32, 0.8, 0.7];
     let classes = [0u32, 1, 2];
-    let direct = fuse_boxes_sebf(&[0, 1], &boxes, &scores, &classes, true, 0.78, None, 0.78, None);
-    assert_eq!(direct[1], boxes[1], "owner = None fallback must match NMS ownership on NaN box");
+    let direct = fuse_boxes_sebf(&[0, 1], &owned_boxes, &scores, &classes, true, 0.78, None, 0.78, None);
+    assert_eq!(direct[1], owned_boxes[1], "owner = None fallback must match NMS ownership");
+
+    // 2. Partial-NaN box 0 must NOT suppress valid candidate 2; finite box 1 suppresses & fuses candidate 2,
+    // and both NMS-owned SEBF and `owner = None` fallback agree identically.
+    let nan_boxes = [b(f32::NAN, 0.0, 5.5, 10.0), b(1.2, 0.0, 11.2, 10.0), b(0.0, 0.0, 10.0, 10.0)];
+    let nan_input = [
+        Detection { bbox: nan_boxes[0], score: 0.9, class: 0 },
+        Detection { bbox: nan_boxes[1], score: 0.8, class: 1 },
+        Detection { bbox: nan_boxes[2], score: 0.7, class: 2 },
+    ];
+    let nan_dets = nms_detections(&nan_input, &cfg);
+    assert_eq!(nan_dets.len(), 2, "box 0 (NaN) does not suppress box 2; box 1 suppresses box 2");
+    assert_ne!(nan_dets[1].bbox, nan_boxes[1], "box 1 owns and fuses box 2 when box 0 is NaN");
+    let nan_direct = fuse_boxes_sebf(&[0, 1], &nan_boxes, &scores, &classes, true, 0.78, None, 0.78, None);
+    assert_eq!(nan_direct[1], nan_dets[1].bbox, "owner = None fallback must match NMS ownership on NaN box");
 
     // Same-class agnostic NMS with `ScoreRule::Elc` must preserve class-local NaN skipping so finite survivor 1
     // still receives support from candidate 2 during calibrated scoring.
     let same_cls_input = [
-        Detection { bbox: boxes[0], score: 0.9, class: 0 },
-        Detection { bbox: boxes[1], score: 0.8, class: 0 },
-        Detection { bbox: boxes[2], score: 0.7, class: 0 },
+        Detection { bbox: nan_boxes[0], score: 0.9, class: 0 },
+        Detection { bbox: nan_boxes[1], score: 0.8, class: 0 },
+        Detection { bbox: nan_boxes[2], score: 0.7, class: 0 },
     ];
     let elc_cfg = NmsConfig {
         conf: 0.0,
@@ -313,8 +331,8 @@ fn sebf_agnostic_respects_actual_nms_ownership_with_nan_box() {
         ..NmsConfig::default()
     };
     let elc_dets = nms_detections(&same_cls_input, &elc_cfg);
-    let solo_elc = elc_scores(&[0], &[boxes[1]], &[0.8], &[0], None, 0.78)[0];
-    let finite_det = elc_dets.iter().find(|d| d.bbox == boxes[1]).expect("finite survivor kept");
+    let solo_elc = elc_scores(&[0], &[nan_boxes[1]], &[0.8], &[0], None, 0.78)[0];
+    let finite_det = elc_dets.iter().find(|d| d.bbox == nan_boxes[1]).expect("finite survivor kept");
     assert!(
         finite_det.score > solo_elc,
         "class-local ELC must retain candidate-2 support on finite survivor: {} vs solo {solo_elc}",

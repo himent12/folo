@@ -206,6 +206,9 @@ impl<'a> Buckets<'a> {
 /// IoU of `b` (of area `ba`) and `c`, in the arithmetic of `nms::nms_sorted` (and `boxes::box_iou`).
 #[inline]
 fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
+    if !b.is_finite() || !c.is_finite() {
+        return 0.0;
+    }
     let w = (b.x2.min(c.x2) - b.x1.max(c.x1)).max(0.0);
     let h = (b.y2.min(c.y2) - b.y1.max(c.y1)).max(0.0);
     let inter = w * h;

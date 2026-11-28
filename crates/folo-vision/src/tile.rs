@@ -21,7 +21,7 @@ use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, fuse_boxes_sebf};
 use crate::nms::Detection;
-use crate::predict::{Prediction, Predictor, Timing, add_scaled_timing, ms, rect_canvas};
+use crate::predict::{NmsOverride, Prediction, Predictor, Timing, add_scaled_timing, ms, rect_canvas};
 use crate::tta::run_views_with_oom_fallback;
 
 /// One axis-aligned tile crop inside an image, in original-image pixel coordinates.
@@ -416,7 +416,7 @@ pub(crate) fn merge_detections(
                 let owner = kept[slot];
                 if i != owner {
                     let iou = box_iou(&clean[owner].bbox, &d.bbox, IouKind::Iou);
-                    if iou <= 0.0 || iou < opts.threshold {
+                    if iou <= 0.0 || iou <= opts.threshold {
                         continue;
                     }
                 }
@@ -517,9 +517,12 @@ fn distribute_chunk_timing(
 }
 
 impl Predictor {
-    fn run_tile_views(&self, views: &[&Image], rect: bool) -> Result<Vec<Prediction>> {
+    fn run_tile_views(&self, views: &[&Image], rect: bool, max_det: usize) -> Result<Vec<Prediction>> {
         let imgsz = self.config().imgsz;
-        run_views_with_oom_fallback(views, &mut |chunk| self.run_with_imgsz(chunk, rect, imgsz))
+        let ov = NmsOverride { conf: None, max_det: Some(max_det) };
+        run_views_with_oom_fallback(views, &mut |chunk| {
+            self.run_with_imgsz_override(chunk, rect, imgsz, Some(&ov))
+        })
     }
 
     /// Decode an image file and predict it with SAHI tiled inference ([`Predictor::predict_tiled`]).
@@ -546,9 +549,13 @@ impl Predictor {
         tile_cfg.validate()?;
         check_image(img)?;
         let tiles = compute_tiles(img.width, img.height, tile_cfg)?;
+        let view_max_det = self.config().max_det.max(tile_cfg.max_det);
         if tiles.len() == 1 {
-            let mut p = self.predict(img)?;
-            p.detections.truncate(tile_cfg.max_det);
+            let ov = NmsOverride { conf: None, max_det: Some(tile_cfg.max_det) };
+            let p = self
+                .run_with_imgsz_override(&[img], self.config().rect, self.config().imgsz, Some(&ov))?
+                .pop()
+                .expect("one image in, one out");
             return Ok(p);
         }
 
@@ -573,7 +580,7 @@ impl Predictor {
 
             let refs: Vec<&Image> = scratch[..chunk.len()].iter().collect();
             let t_batch = Instant::now();
-            let preds = self.run_tile_views(&refs, rect)?;
+            let preds = self.run_tile_views(&refs, rect, view_max_det)?;
             let batch_wall = ms(t_batch);
             let (mut b_pre, mut b_inf, mut b_post) = (0.0f64, 0.0f64, 0.0f64);
             for (pred, tile) in preds.into_iter().zip(chunk) {
@@ -590,7 +597,11 @@ impl Predictor {
         }
 
         if tile_cfg.full_image {
-            let full = self.predict(img)?;
+            let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
+            let full = self
+                .run_with_imgsz_override(&[img], rect, self.config().imgsz, Some(&ov))?
+                .pop()
+                .expect("one image in, one out");
             pre_ms += full.timing.preprocess_ms;
             inf_ms += full.timing.inference_ms;
             post_ms += full.timing.postprocess_ms;
@@ -630,6 +641,7 @@ impl Predictor {
         let n = imgs.len();
         let imgsz = self.config().imgsz;
         let rect = self.config().rect;
+        let view_max_det = self.config().max_det.max(tile_cfg.max_det);
         type TileGroup = ([u32; 2], Vec<(usize, TileRect)>);
         let mut is_single_tile = vec![false; n];
         let mut tile_groups: Vec<TileGroup> = Vec::new();
@@ -684,7 +696,7 @@ impl Predictor {
 
                 let refs: Vec<&Image> = scratch[..chunk.len()].iter().collect();
                 let t_batch = Instant::now();
-                let preds = self.run_tile_views(&refs, rect)?;
+                let preds = self.run_tile_views(&refs, rect, view_max_det)?;
                 let batch_wall = ms(t_batch);
                 distribute_chunk_timing(
                     &mut per_img_timing,
@@ -708,7 +720,7 @@ impl Predictor {
             for chunk in idxs.chunks(tile_cfg.tile_batch) {
                 let refs: Vec<&Image> = chunk.iter().map(|&idx| &imgs[idx]).collect();
                 let t_batch = Instant::now();
-                let preds = self.run_tile_views(&refs, rect)?;
+                let preds = self.run_tile_views(&refs, rect, view_max_det)?;
                 let batch_wall = ms(t_batch);
                 distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, batch_wall);
                 for (mut pred, &img_idx) in preds.into_iter().zip(chunk) {

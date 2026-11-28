@@ -129,19 +129,25 @@ pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
 /// The same formula and `eps` placements as [`crate::boxes::ciou_eps`] (which the assigner uses); α is computed
 /// under `no_grad`, so no gradient flows through it. Gradients flow into both inputs.
 pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
+    let n = check_box_pair(b1, b2, "ciou")?;
+    if n == 0 {
+        return Tensor::zeros_with([0], DType::F32, b1.device());
+    }
     const EPS: f32 = 1e-7;
     let col = |b: &Tensor, k: usize| b.narrow(1, k, 1)?.squeeze(1);
     let (ax1, ay1, ax2, ay2) = (col(b1, 0)?, col(b1, 1)?, col(b1, 2)?, col(b1, 3)?);
     let (bx1, by1, bx2, by2) = (col(b2, 0)?, col(b2, 1)?, col(b2, 2)?, col(b2, 3)?);
-    let (w1, h1) = (ax2.sub(&ax1)?, ay2.sub(&ay1)?.add_scalar(EPS)?);
-    let (w2, h2) = (bx2.sub(&bx1)?, by2.sub(&by1)?.add_scalar(EPS)?);
+    let poison = nonfinite_box_poison(b1, b2)?;
+    // Clamp negative extents so inverted boxes never hit 0-division or negative union (matching `inner_ciou_loss`).
+    let (w1, h1) = (ax2.sub(&ax1)?.relu()?, ay2.sub(&ay1)?.relu()?.add_scalar(EPS)?);
+    let (w2, h2) = (bx2.sub(&bx1)?.relu()?, by2.sub(&by1)?.relu()?.add_scalar(EPS)?);
     let iw = ax2.minimum(&bx2)?.sub(&ax1.maximum(&bx1)?)?.relu()?;
     let ih = ay2.minimum(&by2)?.sub(&ay1.maximum(&by1)?)?.relu()?;
     let inter = iw.mul(&ih)?;
-    let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.add_scalar(EPS)?;
+    let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.relu()?.add_scalar(EPS)?;
     let iou = inter.div(&union)?;
-    let cw = ax2.maximum(&bx2)?.sub(&ax1.minimum(&bx1)?)?;
-    let ch = ay2.maximum(&by2)?.sub(&ay1.minimum(&by1)?)?;
+    let cw = ax2.maximum(&bx2)?.sub(&ax1.minimum(&bx1)?)?.relu()?;
+    let ch = ay2.maximum(&by2)?.sub(&ay1.minimum(&by1)?)?.relu()?;
     let c2 = cw.square()?.add(&ch.square()?)?.add_scalar(EPS)?;
     let dx = bx1.add(&bx2)?.sub(&ax1)?.sub(&ax2)?;
     let dy = by1.add(&by2)?.sub(&ay1)?.sub(&ay2)?;
@@ -154,7 +160,7 @@ pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
         let eps = raw.zeros_like()?.add_scalar(EPS)?;
         v.div(&raw.maximum(&eps)?)?
     };
-    iou.sub(&rho2.div(&c2)?.add(&v.mul(&alpha)?)?)
+    iou.sub(&rho2.div(&c2)?.add(&v.mul(&alpha)?)?)?.add(&poison)
 }
 
 /// Validate that `b1` and `b2` are matching `[N, 4]` `F32` tensors on the same device.
@@ -378,6 +384,9 @@ pub(super) fn wiou_v3_loss_and_mean(
 
 /// Single-box `R-PIoU` forward `(loss, dL/d(ax1, ay1, ax2, ay2))` in `f64`, matching `det_box.wgsl` tie-breaking.
 fn rpiou_box_f64(a: [f64; 4], b: [f64; 4], beta: f64, kappa: f64, delta0: f64) -> (f64, [f64; 4]) {
+    if !a.iter().chain(&b).all(|v| v.is_finite()) {
+        return (f64::NAN, [f64::NAN; 4]);
+    }
     const EPS: f64 = 1e-7;
     const KE2_MAX: f64 = 1e16;
     let w_min = |x: f64, y: f64| {
@@ -472,23 +481,20 @@ fn rpiou_box_f64(a: [f64; 4], b: [f64; 4], beta: f64, kappa: f64, delta0: f64) -
 /// Purely algebraic (no `atan` or `exp`), with zero enclosing-box expansion and a global gradient bound; `b2` is
 /// treated as constant ground truth (evaluated in `f64` on CPU; GPU training uses the fused `det_box.wgsl` kernel).
 pub fn rpiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> {
-    let (n, c1) = b1.dims2()?;
-    let (n2, c2) = b2.dims2()?;
-    if c1 != 4 || c2 != 4 || n != n2 {
-        return Err(invalid(format!(
-            "rpiou_loss expects matching [N, 4] box tensors, got {:?} and {:?}",
-            b1.dims(),
-            b2.dims()
-        )));
+    if !(beta.is_finite() && (0.0..=1.0).contains(&beta)) {
+        return Err(invalid(format!("rpiou_loss: beta must be finite and in 0..=1, got {beta}")));
     }
-    if b1.device() != b2.device() {
-        return Err(folo_core::Error::DeviceMismatch {
-            op: "rpiou_loss",
-            lhs: b1.device(),
-            rhs: b2.device(),
-        });
+    if !(kappa.is_finite() && kappa > 0.0) {
+        return Err(invalid(format!("rpiou_loss: kappa must be finite and > 0, got {kappa}")));
     }
+    if !(delta0.is_finite() && delta0 > 0.0) {
+        return Err(invalid(format!("rpiou_loss: delta0 must be finite and > 0, got {delta0}")));
+    }
+    let n = check_box_pair(b1, b2, "rpiou_loss")?;
     let dev = b1.device();
+    if n == 0 {
+        return Tensor::zeros_with([0], DType::F32, dev);
+    }
     let a = b1.to_vec::<f32>()?;
     let b = b2.to_vec::<f32>()?;
     let (b64, k64, d64) = (beta as f64, kappa as f64, delta0 as f64);
@@ -507,7 +513,7 @@ pub fn rpiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) 
         let mut grad = vec![0.0f32; 4 * n];
         for i in 0..n {
             let gi = gv[i] as f64;
-            if gi == 0.0 {
+            if gi == 0.0 && g_box[i].iter().all(|v| v.is_finite()) {
                 continue;
             }
             for s in 0..4 {

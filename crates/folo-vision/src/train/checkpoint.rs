@@ -11,7 +11,7 @@ use folo_nn::io::{CheckpointParts, FileContents, Metrics, RngState};
 
 use super::{
     AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, TRAIN_IMAGES_KEY, Trainer, WIOU_IOU_MEAN_KEY,
-    f32_decimal, rfc3339_now,
+    WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
 };
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
@@ -52,6 +52,9 @@ impl Trainer {
         }
         if self.loss_cfg.box_loss == BoxLossKind::WiouV3 {
             meta.extra.insert(WIOU_IOU_MEAN_KEY.into(), self.wiou_iou_mean.to_string());
+            if self.model.has_o2o() {
+                meta.extra.insert(WIOU_IOU_MEAN_O2O_KEY.into(), self.wiou_iou_mean_o2o.to_string());
+            }
         }
         let mut streams = BTreeMap::new();
         // Every random draw after initialisation is derived from (seed, epoch, ...), so the seed is the whole

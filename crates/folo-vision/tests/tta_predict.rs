@@ -443,3 +443,32 @@ fn gpu_multiscale_tta_zero_reupload_matches_independent_scales() {
         }
     }
 }
+
+/// Single-view TTA (`predict_tta` and `predict_batch_tta`) respects `tta_cfg.max_det` even when larger than
+/// `PredictConfig::max_det`.
+#[test]
+fn single_view_tta_respects_max_det_above_predict_config() {
+    let m = fused_model(2, HeadMode::O2m, 83);
+    let pred_small_cap = Predictor::new(
+        m.fused_eval_clone().unwrap(),
+        PredictConfig { imgsz: 64, conf: 0.0, iou: 0.9, max_det: 2, ..Default::default() },
+    )
+    .unwrap();
+    let pred_ref = Predictor::new(
+        m,
+        PredictConfig { imgsz: 64, conf: 0.0, iou: 0.9, max_det: 12, ..Default::default() },
+    )
+    .unwrap();
+
+    let img = patterned_image(64, 64);
+    let want = pred_ref.predict(&img).unwrap();
+    assert!(want.detections.len() > 2, "test requires > 2 detections, got {}", want.detections.len());
+
+    let tta_cfg = TtaConfig { hflip: false, scales: vec![1.0], max_det: Some(12), ..Default::default() };
+    let got_single = pred_small_cap.predict_tta(&img, &tta_cfg).unwrap();
+    assert_eq!(got_single.detections, want.detections);
+
+    let batch = pred_small_cap.predict_batch_tta(&[img.clone(), img], &tta_cfg).unwrap();
+    assert_eq!(batch[0].detections, want.detections);
+    assert_eq!(batch[1].detections, want.detections);
+}

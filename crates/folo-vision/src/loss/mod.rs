@@ -268,6 +268,15 @@ impl LossConfig {
                 self.wiou_momentum
             ));
         }
+        if !(self.nwd_weight.is_finite() && (0.0..=1.0).contains(&self.nwd_weight)) {
+            return Err(format!("loss.nwd_weight must be finite and in 0..=1, got {}", self.nwd_weight));
+        }
+        if !(self.tal.nwd_weight.is_finite() && (0.0..=1.0).contains(&self.tal.nwd_weight)) {
+            return Err(format!(
+                "loss.tal.nwd_weight must be finite and in 0..=1, got {}",
+                self.tal.nwd_weight
+            ));
+        }
         Ok(())
     }
 }
@@ -295,6 +304,7 @@ pub fn dual_loss(o2m: &LossOutput, o2o: &LossOutput, w_m: f32) -> Result<LossOut
         num_fg: o2m.num_fg,
         target_score_sum: o2m.target_score_sum,
         mean_iou_loss: o2m.mean_iou_loss,
+        mean_iou_loss_o2o: o2o.mean_iou_loss,
     })
 }
 
@@ -454,6 +464,9 @@ pub struct LossOutput {
     /// Mean unweighted `1 - IoU` over foreground anchors when [`BoxLossKind::WiouV3`] runs with `num_fg > 0`,
     /// used by the trainer to update the Tong et al. §III-B exponential moving average `L_IoU_bar`.
     pub mean_iou_loss: Option<f32>,
+    /// Mean unweighted `1 - IoU` over one-to-one (`o2o`) foreground anchors when [`dual_loss`] combines two
+    /// [`BoxLossKind::WiouV3`] branches, so the trainer updates the `o2o` EMA independently from `o2m`.
+    pub mean_iou_loss_o2o: Option<f32>,
 }
 
 impl LossOutput {
@@ -563,47 +576,13 @@ impl DistillAssignment {
     ) -> Result<std::borrow::Cow<'a, BatchAssignment>> {
         match self {
             DistillAssignment::Host(a) => Ok(std::borrow::Cow::Borrowed(a)),
-            DistillAssignment::Device(asg) => {
-                let (g, k) = (asg.desc.g, asg.desc.k);
-                let (picks, slots) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
-                    let mut downloaded = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
-                    let slots = downloaded.pop().expect("slots").to_vec::<u32>()?;
-                    let picks = downloaded.pop().expect("picks").to_vec::<u32>()?;
-                    (picks, slots)
-                } else {
-                    (asg.picks.to_vec::<u32>()?, asg.slots.to_vec::<u32>()?)
-                };
-                let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = Vec::new();
-                for s in 0..batch * g * k {
-                    if slots[2 * s + 1] == 1 {
-                        let (i, gi) = (s / (g * k), (s / k) % g);
-                        let a = picks[3 * s];
-                        fg.push((
-                            i as u32,
-                            a,
-                            targets[i].labels[gi],
-                            f32::from_bits(slots[2 * s]),
-                            targets[i].boxes[gi],
-                        ));
-                    }
-                }
-                fg.sort_by_key(|e| (e.0, e.1));
-                let mut out = BatchAssignment {
-                    batch,
-                    num_anchors,
-                    num_classes,
-                    inputs_finite: true,
-                    ..Default::default()
-                };
-                for (i, a, l, t, bx) in fg {
-                    out.image.push(i);
-                    out.anchor.push(a);
-                    out.label.push(l);
-                    out.score.push(t);
-                    out.target.push(bx);
-                }
-                Ok(std::borrow::Cow::Owned(out))
-            }
+            DistillAssignment::Device(asg) => Ok(std::borrow::Cow::Owned(device::unpack_device_assignment(
+                asg,
+                batch,
+                num_anchors,
+                num_classes,
+                targets,
+            )?)),
         }
     }
 }
@@ -696,5 +675,6 @@ fn nan_loss(device: folo_core::Device) -> Result<LossOutput> {
         num_fg: 0,
         target_score_sum: 0.0,
         mean_iou_loss: None,
+        mean_iou_loss_o2o: None,
     })
 }
