@@ -541,3 +541,32 @@ fn letterbox_rgb8_vec3_prefilter_matches_cpu_exact() {
         assert_eq!(got, want, "letterbox case {ci} ({src_wh:?} prefilter {prefilter:?} off {src_offset})");
     }
 }
+
+/// `stage` pools and reuses its staging buffers once dropped & submitted, handles repeated `upload_staged` on
+/// one `&Staged` and dropped-without-upload `Staged`, and drops pooled buffers cleanly on `release_memory`.
+#[test]
+fn stage_pools_and_recycles_staging_buffers() {
+    let _shared = gpu!();
+    let ctx = crate::GpuContext::new().unwrap();
+    let len = 16 * 1024 + 3;
+    for round in 0..4u8 {
+        let data: Vec<u8> = (0..len).map(|i| ((i as u8).wrapping_mul(17)).wrapping_add(round)).collect();
+        let staged = ctx.stage(&data).unwrap();
+        // Calling upload_staged twice on the same `&Staged` before dropping must remain valid.
+        let b1 = ctx.upload_staged(&staged).unwrap();
+        let b2 = ctx.upload_staged(&staged).unwrap();
+        drop(staged);
+        assert_eq!(ctx.read(b1.raw(), 0, len as u64).unwrap(), data, "round {round} b1");
+        assert_eq!(ctx.read(b2.raw(), 0, len as u64).unwrap(), data, "round {round} b2");
+        assert_eq!(ctx.idle_staging(), 1, "round {round}: recycled staging buffer must be idle for reuse");
+    }
+    // Dropping a Staged without ever uploading still recycles cleanly.
+    let unused = ctx.stage(&vec![9u8; len]).unwrap();
+    drop(unused);
+    ctx.sync().unwrap();
+    assert_eq!(ctx.idle_staging(), 1);
+    // `release_memory` clears pooled staging buffers.
+    ctx.release_memory().unwrap();
+    ctx.sync().unwrap();
+    assert_eq!(ctx.idle_staging(), 0);
+}

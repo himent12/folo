@@ -606,3 +606,169 @@ fn strided_cast_u8_to_float_vec4_and_odd_exact() {
     }
     assert!(ctx.kernels_without_registry().is_empty());
 }
+
+#[test]
+fn tensor_u8_to_float_scale_gpu_vs_cpu_parity_and_dispatch() {
+    let _shared = gpu!();
+    let ctx = crate::GpuContext::new().unwrap();
+    let d = folo_core::Device::Gpu(12);
+    crate::register(ctx.clone(), d).unwrap();
+    let scale = 1.0 / 255.0;
+    let mut dtypes = vec![folo_core::DType::F32];
+    if ctx.caps().shader_f16 {
+        dtypes.push(folo_core::DType::F16);
+    }
+
+    let bytes: Vec<u8> = (0..300usize).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+    let cpu = folo_core::Tensor::from_vec(bytes, [3, 10, 10]).unwrap();
+    let gpu_t = cpu.to_device(d).unwrap();
+
+    for dt in dtypes {
+        // Contiguous full tensor -> single fused `u8_to_float_scale` GPU dispatch.
+        ctx.trace_begin();
+        let g_out = gpu_t.u8_to_float_scale(scale, dt).unwrap();
+        let tr = ctx.trace_end();
+        assert_eq!(
+            tr.iter().map(|o| o.name).collect::<Vec<_>>(),
+            vec!["u8_to_float_scale"],
+            "contiguous {dt} should dispatch one fused kernel"
+        );
+        let c_out = cpu.u8_to_float_scale(scale, dt).unwrap();
+        assert_eq!(g_out.dtype(), dt);
+        assert_eq!(g_out.dims(), cpu.dims());
+        let gv = g_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let cv = c_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap();
+        assert_vision_parity(
+            &gv,
+            &cv,
+            if dt == folo_core::DType::F16 { DType::F16 } else { DType::F32 },
+            "u8_scale full",
+        );
+
+        // Contiguous narrow slice with non-zero odd byte offset -> still fused kernel.
+        let g_slice = gpu_t.flatten_all().unwrap().narrow(0, 3, 257).unwrap();
+        let c_slice = cpu.flatten_all().unwrap().narrow(0, 3, 257).unwrap();
+        let gs_out = g_slice.u8_to_float_scale(scale, dt).unwrap();
+        let cs_out = c_slice.u8_to_float_scale(scale, dt).unwrap();
+        assert_vision_parity(
+            &gs_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap(),
+            &cs_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap(),
+            if dt == folo_core::DType::F16 { DType::F16 } else { DType::F32 },
+            "u8_scale slice",
+        );
+
+        // Non-contiguous transposed view -> fallback path matches CPU.
+        let gt_out = gpu_t.transpose(1, 2).unwrap().u8_to_float_scale(scale, dt).unwrap();
+        let ct_out = cpu.transpose(1, 2).unwrap().u8_to_float_scale(scale, dt).unwrap();
+        assert_vision_parity(
+            &gt_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap(),
+            &ct_out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap(),
+            if dt == folo_core::DType::F16 { DType::F16 } else { DType::F32 },
+            "u8_scale non-contiguous",
+        );
+
+        // Empty tensor edge case.
+        let empty = folo_core::Tensor::from_vec(Vec::<u8>::new(), [0, 4]).unwrap().to_device(d).unwrap();
+        let e_out = empty.u8_to_float_scale(scale, dt).unwrap();
+        assert_eq!((e_out.dtype(), e_out.dims()), (dt, &[0, 4][..]));
+    }
+
+    // Invalid source or output dtypes are rejected.
+    assert!(
+        folo_core::Tensor::ones([4])
+            .to_device(d)
+            .unwrap()
+            .u8_to_float_scale(scale, folo_core::DType::F32)
+            .is_err()
+    );
+    assert!(gpu_t.u8_to_float_scale(scale, folo_core::DType::U32).is_err());
+}
+
+#[test]
+fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
+    use folo_core::backend::LetterboxImage;
+
+    let _shared = gpu!();
+    let ctx = crate::GpuContext::new().unwrap();
+    let d = folo_core::Device::Gpu(14);
+    crate::register(ctx.clone(), d).unwrap();
+    let scale = 1.0 / 255.0;
+    let (batch, h, w) = (4usize, 16usize, 16usize);
+    let per = h * w * 3;
+    let raw: Vec<u8> = (0..(batch * per + 8)).map(|i| ((i * 59 + 11) % 256) as u8).collect();
+    let packed = folo_core::Tensor::from_vec(raw.clone(), [raw.len()]).unwrap().to_device(d).unwrap();
+
+    // Build valid identity taps for [w, h].
+    let mut taps_v: Vec<u32> = Vec::with_capacity(3 * (w + h));
+    taps_v.extend(0..w as u32);
+    taps_v.extend((0..w as u32).map(|x| (x + 1).min(w as u32 - 1)));
+    taps_v.extend(std::iter::repeat_n(0u32, w));
+    taps_v.extend(0..h as u32);
+    taps_v.extend((0..h as u32).map(|y| (y + 1).min(h as u32 - 1)));
+    taps_v.extend(std::iter::repeat_n(0u32, h));
+    let taps = folo_core::Tensor::from_vec(taps_v, [3 * (w + h)]).unwrap().to_device(d).unwrap();
+
+    let geoms =
+        vec![LetterboxImage { src: [w, h], pad: [0, 0], resized: [w, h], prefilter: [1, 1], taps: 0 }; batch];
+
+    let mut dtypes = vec![folo_core::DType::F32];
+    if ctx.caps().shader_f16 {
+        dtypes.push(folo_core::DType::F16);
+    }
+    for dt in dtypes {
+        // 4-byte-aligned packed back-to-back batch -> single `rgb8_hwc_to_chw_norm` dispatch.
+        let start = 4usize;
+        let imgs: Vec<folo_core::Tensor> = (0..batch)
+            .map(|i| packed.narrow(0, start + i * per, per).unwrap().reshape([h, w, 3]).unwrap())
+            .collect();
+        let refs: Vec<&folo_core::Tensor> = imgs.iter().collect();
+        ctx.trace_begin();
+        let out = folo_core::Tensor::letterbox_rgb8(&refs, &taps, &geoms, [h, w], 114, scale, dt)
+            .unwrap()
+            .expect("gpu kernel");
+        let tr = ctx.trace_end();
+        assert_eq!(
+            tr.iter().map(|o| o.name).collect::<Vec<_>>(),
+            vec!["rgb8_hwc_to_chw_norm"],
+            "identity packed batch ({dt}) must fuse into 1 rgb8_hwc_to_chw_norm dispatch"
+        );
+        let got = out.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let want = cpu_hwc_to_chw(
+            &raw[start..start + batch * per],
+            batch,
+            h,
+            w,
+            scale,
+            if dt == folo_core::DType::F16 { DType::F16 } else { DType::F32 },
+        );
+        assert_vision_parity(
+            &got,
+            &want,
+            if dt == folo_core::DType::F16 { DType::F16 } else { DType::F32 },
+            &format!("letterbox identity batch {dt}"),
+        );
+    }
+
+    // Unaligned start offset (1) falls back to per-image `letterbox` dispatches and still matches CPU.
+    let imgs_unaligned: Vec<folo_core::Tensor> =
+        (0..batch).map(|i| packed.narrow(0, 1 + i * per, per).unwrap().reshape([h, w, 3]).unwrap()).collect();
+    let refs_unaligned: Vec<&folo_core::Tensor> = imgs_unaligned.iter().collect();
+    ctx.trace_begin();
+    let out_u = folo_core::Tensor::letterbox_rgb8(
+        &refs_unaligned,
+        &taps,
+        &geoms,
+        [h, w],
+        114,
+        scale,
+        folo_core::DType::F32,
+    )
+    .unwrap()
+    .expect("gpu kernel");
+    let tr_u = ctx.trace_end();
+    assert_eq!(tr_u.len(), batch);
+    assert!(tr_u.iter().all(|o| o.name == "letterbox"));
+    let got_u = out_u.to_vec::<f32>().unwrap();
+    let want_u = cpu_hwc_to_chw(&raw[1..1 + batch * per], batch, h, w, scale, DType::F32);
+    assert_close(&got_u, &want_u, 0.0, 0.0, "letterbox unaligned fallback");
+}

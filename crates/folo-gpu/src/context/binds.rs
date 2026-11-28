@@ -49,6 +49,14 @@ impl Hasher for Fx {
         }
     }
 
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+
+    fn write_i32(&mut self, n: i32) {
+        self.add(n as u32 as u64);
+    }
+
     fn write_u32(&mut self, n: u32) {
         self.add(n as u64);
     }
@@ -121,11 +129,12 @@ pub(crate) struct BindCache {
 }
 
 impl BindCache {
-    /// The bind group of `layout` with `uniform` (one [`crate::pipeline::UNIFORM_SLOT`] at a dynamic offset) at
-    /// `@binding(0)` and `buffers` at `@binding(1..)`, from the cache or created with `device` (`created` is set
-    /// then). A created one is cached if its key missed before (since the last clear of the recent keys) and
+    /// Calls `f` with a borrowed [`wgpu::BindGroup`] for `(layout, uniform, buffers)` from the cache or freshly
+    /// created with `device` (`created` is set then), avoiding any `wgpu::BindGroup` handle clone on hit or insert.
+    /// A created bind group is cached if its key missed before (since the last clear of the recent keys) and
     /// `cacheable` accepts `buffers` with their [`id_of`] ids.
-    pub(crate) fn get(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_get<R>(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -133,24 +142,25 @@ impl BindCache {
         buffers: &[&wgpu::Buffer],
         cacheable: impl FnOnce(&[&wgpu::Buffer], &[u64]) -> bool,
         created: &mut bool,
-    ) -> wgpu::BindGroup {
+        f: impl FnOnce(&wgpu::BindGroup) -> R,
+    ) -> R {
         if self.off {
             *created = true;
-            return create(device, layout, uniform, buffers);
+            let bind = create(device, layout, uniform, buffers);
+            return f(&bind);
         }
         let key = key(layout, uniform, buffers);
         if let Some(e) = self.cur.get(&key)
             && e.matches(layout, uniform, buffers)
         {
-            return e.bind.clone();
+            return f(&e.bind);
         }
         if self.old.get(&key).is_some_and(|e| e.matches(layout, uniform, buffers)) {
             let e = self.old.remove(&key).expect("checked");
-            let bind = e.bind.clone();
             // The key keeps its index entries: it is still cached.
             self.roll();
-            self.cur.insert(key, e);
-            return bind;
+            let slot = self.cur.entry(key).insert_entry(e);
+            return f(&slot.get().bind);
         }
         *created = true;
         let bind = create(device, layout, uniform, buffers);
@@ -158,7 +168,7 @@ impl BindCache {
             self.seen.clear();
         }
         if self.seen.insert(key) {
-            return bind;
+            return f(&bind);
         }
         // Forgotten either way, so a refused key pays the check below on every other miss only.
         self.seen.remove(&key);
@@ -169,13 +179,13 @@ impl BindCache {
             }
             let slice = &stack[..buffers.len()];
             if !cacheable(buffers, slice) {
-                return bind;
+                return f(&bind);
             }
             slice.to_vec()
         } else {
             let ids: Vec<u64> = buffers.iter().map(|b| id_of(*b)).collect();
             if !cacheable(buffers, &ids) {
-                return bind;
+                return f(&bind);
             }
             ids
         };
@@ -187,17 +197,28 @@ impl BindCache {
         for &id in &ids {
             self.users.entry(id).or_default().insert(key);
         }
-        self.cur.insert(
-            key,
-            Entry {
-                layout: layout.clone(),
-                uniform: uniform.clone(),
-                buffers: buffers.iter().map(|&b| b.clone()).collect(),
-                ids,
-                bind: bind.clone(),
-            },
-        );
-        bind
+        let slot = self.cur.entry(key).insert_entry(Entry {
+            layout: layout.clone(),
+            uniform: uniform.clone(),
+            buffers: buffers.iter().map(|&b| b.clone()).collect(),
+            ids,
+            bind,
+        });
+        f(&slot.get().bind)
+    }
+
+    /// Test helper: [`BindCache::with_get`] discarding the bind group reference.
+    #[cfg(test)]
+    pub(crate) fn get(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        buffers: &[&wgpu::Buffer],
+        cacheable: impl FnOnce(&[&wgpu::Buffer], &[u64]) -> bool,
+        created: &mut bool,
+    ) {
+        self.with_get(device, layout, uniform, buffers, cacheable, created, |_| ());
     }
 
     /// Makes room for one entry in the current generation: when it is full it becomes the old one, and the

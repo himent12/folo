@@ -2,7 +2,7 @@
 //! process-wide shared context and the tensor-core self-test at creation.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(target_arch = "wasm32")]
 use super::NO_BLOCKING;
@@ -407,7 +407,7 @@ impl GpuContext {
                 caps,
                 pool: Arc::new(Mutex::new(pool)),
                 retired,
-                kernels: Mutex::default(),
+                kernels: RwLock::default(),
                 batch: Mutex::default(),
                 errors,
                 lost,

@@ -2,6 +2,8 @@
 //! reused staging buffers) and giving cached memory back to the driver.
 
 use std::hash::Hasher as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::binds::Fx;
 use super::{AnchorEntry, GpuContext, MAX_ANCHOR_CACHE, STAGING_KEEP, Staged};
@@ -324,10 +326,76 @@ impl GpuContext {
         Ok(buf)
     }
 
-    /// Copies `data` into a new host-visible staging buffer (mapped at creation), ready for
+    /// Takes a mapped staging buffer of size `class` from the idle pool (pumping completed `map_async` callbacks
+    /// once on native targets when remaps are in flight), or allocates a new `MAP_WRITE | COPY_SRC` buffer mapped
+    /// at creation. Returns `(buffer, generation)`.
+    fn take_staging(&self, class: u64, label: &'static str) -> Result<(wgpu::Buffer, u64)> {
+        if let Some(why) = self.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
+        let (reused, try_poll, mut generation) = {
+            let mut free = self.inner.staging.lock().expect("staging lock");
+            let reused = free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i));
+            let try_poll = reused.is_none() && free.in_flight > 0;
+            (reused, try_poll, free.generation)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let reused = match reused {
+            Some(b) => Some(b),
+            None if try_poll => {
+                self.poll_checked(wgpu::PollType::Poll)?;
+                let mut free = self.inner.staging.lock().expect("staging lock");
+                generation = free.generation;
+                free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i))
+            }
+            None => None,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = try_poll;
+        let buf = reused.unwrap_or_else(|| {
+            self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: class,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+        });
+        Ok((buf, generation))
+    }
+
+    /// Re-maps an unmapped staging buffer whose GPU copies have all been submitted, returning it to the idle
+    /// staging pool once the map completes if `generation` is still current.
+    pub(super) fn recycle_staging(&self, buf: wgpu::Buffer, generation: u64) {
+        if self.is_lost() {
+            return;
+        }
+        let free = self.inner.staging.clone();
+        {
+            let mut st = free.lock().expect("staging lock");
+            if st.generation != generation {
+                return;
+            }
+            st.in_flight += 1;
+        }
+        let again = buf.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Write, move |mapped| {
+            let mut free = free.lock().expect("staging lock");
+            free.in_flight = free.in_flight.saturating_sub(1);
+            if mapped.is_ok() && free.generation == generation {
+                // The most recently used sizes stay.
+                if free.bufs.len() == STAGING_KEEP {
+                    free.bufs.remove(0);
+                }
+                free.bufs.push(again);
+            }
+        });
+    }
+
+    /// Copies `data` into a pooled host-visible staging buffer (already mapped), ready for
     /// [`GpuContext::upload_staged`]. This touches neither the command batch nor the queue, so another thread can
     /// stage the next batch of inputs while this one encodes and the GPU runs: the host-side copy leaves the
-    /// critical path, and the device copy is one transfer command in stream order.
+    /// critical path, and the device copy is one transfer command in stream order. Dropping the returned
+    /// [`Staged`] returns the buffer to the staging pool once its copy has been submitted.
     pub fn stage(&self, data: &[u8]) -> Result<Staged> {
         let len = data.len() as u64;
         let Some(size) = len
@@ -339,20 +407,22 @@ impl GpuContext {
         if size > self.inner.caps.max_buffer_size {
             return Err(GpuError::Limit(self.limit_diagnostic(len, AllocationKind::Buffer)));
         }
-        let buf = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("folo-gpu staging"),
-            size,
-            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
+        let class = aligned_within_limit(size, self.inner.caps.max_buffer_size).unwrap_or(size);
+        let (buf, generation) = self.take_staging(class, "folo-gpu staging")?;
         let copied = buf
-            .slice(..)
+            .slice(..size)
             .get_mapped_range_mut()
             .map(|mut view| view.slice(..data.len()).copy_from_slice(data))
             .map_err(|e| self.or_lost(GpuError::Map(e.to_string())));
         buf.unmap();
         copied?;
-        Ok(Staged { buf, len })
+        Ok(Staged {
+            buf: Some(buf),
+            len,
+            ctx: Arc::downgrade(&self.inner),
+            generation,
+            uploaded: AtomicBool::new(false),
+        })
     }
 
     /// Uploads `len` bytes that `fill` writes straight into host-visible staging memory, into a new pooled storage
@@ -361,10 +431,9 @@ impl GpuContext {
     /// and the open batch is submitted (no wait).
     ///
     /// Unlike [`GpuContext::upload`] (`Queue::write_buffer`, which copies into a fresh staging allocation of
-    /// wgpu's) and [`GpuContext::stage`] (a new buffer per call), the staging buffers are reused: once the GPU
-    /// has copied out of one it is mapped again and kept for the next upload of the same size class (the
-    /// last few are kept), so a stream of predictions writes its pixels once, into memory that is already mapped and
-    /// paged in.
+    /// wgpu's), the staging buffers are reused: once the GPU has copied out of one it is mapped again and kept
+    /// for the next upload of the same size class (the last few are kept), so a stream of predictions writes its
+    /// pixels once, into memory that is already mapped and paged in.
     pub fn upload_with<R>(
         &self,
         len: u64,
@@ -388,18 +457,7 @@ impl GpuContext {
         }
         let class = aligned_within_limit(len4, self.inner.caps.max_buffer_size).unwrap_or(len4);
         self.record_taint("an upload");
-        let reused = {
-            let mut free = self.inner.staging.lock().expect("staging lock");
-            free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i))
-        };
-        let buf = reused.unwrap_or_else(|| {
-            self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("folo-gpu upload staging"),
-                size: class,
-                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            })
-        });
+        let (buf, generation) = self.take_staging(class, "folo-gpu upload staging")?;
         let written = buf
             .slice(..len4)
             .get_mapped_range_mut()
@@ -411,19 +469,7 @@ impl GpuContext {
         self.copy(&buf, 0, out.raw(), 0, len4);
         // A buffer may only be mapped again once the work that reads it is submitted.
         self.flush();
-        let free = self.inner.staging.clone();
-        let generation = free.lock().expect("staging lock").generation;
-        let again = buf.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Write, move |mapped| {
-            let mut free = free.lock().expect("staging lock");
-            if mapped.is_ok() && free.generation == generation {
-                // The most recently used sizes stay.
-                if free.bufs.len() == STAGING_KEEP {
-                    free.bufs.remove(0);
-                }
-                free.bufs.push(again);
-            }
-        });
+        self.recycle_staging(buf, generation);
         Ok((out, r))
     }
 
@@ -433,7 +479,9 @@ impl GpuContext {
         self.record_taint("an upload");
         let out = self.alloc(staged.len.max(1))?;
         let len = staged.len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-        self.copy(&staged.buf, 0, out.raw(), 0, len.min(staged.buf.size()));
+        let buf = staged.buf.as_ref().expect("live Staged holds its buffer");
+        staged.uploaded.store(true, Ordering::Release);
+        self.copy(buf, 0, out.raw(), 0, len.min(buf.size()));
         Ok(out)
     }
 

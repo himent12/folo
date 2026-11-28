@@ -23,7 +23,7 @@ mod trace;
 mod wait;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 #[cfg(doc)]
 use crate::error::GpuError;
@@ -234,6 +234,8 @@ struct Batch {
     cursor: u64,
     /// Bind groups of earlier dispatches, for reuse.
     binds: binds::BindCache,
+    /// Dropped [`Staged`] buffers whose copies live in `encoder` and will be re-mapped right after submission.
+    pending_staging_remap: Vec<(wgpu::Buffer, u64)>,
 }
 
 impl Default for Batch {
@@ -248,6 +250,7 @@ impl Default for Batch {
             chunk: 0,
             cursor: 0,
             binds: binds::BindCache::default(),
+            pending_staging_remap: Vec::new(),
         }
     }
 }
@@ -261,7 +264,7 @@ struct Inner {
     pool: Arc<Mutex<BufferPool>>,
     /// The pool's [`BufferPool::retired_flag`]: set when the pool let a buffer go that cached bind groups may hold.
     retired: Arc<AtomicBool>,
-    kernels: Mutex<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
+    kernels: RwLock<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
     batch: Mutex<Batch>,
     errors: Arc<Mutex<Vec<String>>>,
     /// Set once the device is lost (by wgpu's device-lost callback, or by a poll that failed fatally).
@@ -310,10 +313,12 @@ struct Inner {
     pipeline_sets: AtomicU64,
 }
 
-/// The idle staging buffers of [`GpuContext::upload_with`].
+/// The idle staging buffers shared by [`GpuContext::upload_with`] and [`GpuContext::stage`].
 #[derive(Default)]
 struct StagingFree {
     bufs: Vec<wgpu::Buffer>,
+    /// Number of staging buffers currently awaiting a `map_async(Write)` callback.
+    in_flight: usize,
     /// Bumped by [`GpuContext::release_memory`]: a buffer whose re-map was requested before the bump is dropped
     /// when the map completes instead of joining `bufs`.
     generation: u64,
@@ -334,11 +339,37 @@ struct AnchorCache {
     tick: u64,
 }
 
-/// Host data in a staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device with
-/// [`GpuContext::upload_staged`].
+/// Host data in a pooled staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device
+/// with [`GpuContext::upload_staged`]. Dropping returns the underlying buffer to the context's staging pool once
+/// any encoded copy reading it has been submitted.
 pub struct Staged {
-    buf: wgpu::Buffer,
+    buf: Option<wgpu::Buffer>,
     len: u64,
+    ctx: Weak<Inner>,
+    generation: u64,
+    uploaded: AtomicBool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let Some(buf) = self.buf.take() else { return };
+        let Some(inner) = self.ctx.upgrade() else { return };
+        let ctx = GpuContext { inner };
+        if ctx.is_lost() {
+            return;
+        }
+        if ctx.inner.staging.lock().expect("staging lock").generation != self.generation {
+            return;
+        }
+        if self.uploaded.load(Ordering::Acquire) {
+            let mut b = ctx.inner.batch.lock().expect("batch lock");
+            if b.encoder.is_some() {
+                b.pending_staging_remap.push((buf, self.generation));
+                return;
+            }
+        }
+        ctx.recycle_staging(buf, self.generation);
+    }
 }
 
 impl Staged {
