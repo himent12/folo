@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use super::arows::arows_kernel;
-use super::blocked::{aligned, pack_lhs_panels, plan_tiles, with_scratch};
+use super::blocked::{pack_lhs_panels, plan_tiles, with_aligned_scratch};
 #[cfg(target_arch = "x86_64")]
 use super::kernel::store_block_avx2;
 use super::kernel::{kernel, store_block_generic};
@@ -532,8 +532,7 @@ pub(crate) fn gemm_rows<A: Operand>(
     let multi = k > ks;
     let mut cbuf = if multi { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
     let cbase = SendPtr(cbuf.as_mut_ptr());
-    with_scratch(a_len + 16, |abuf| {
-        let pa_all = aligned(abuf, a_len);
+    with_aligned_scratch(a_len, |pa_all| {
         let mut s0 = 0;
         while s0 < k {
             let ksz = ks.min(k - s0);
@@ -554,81 +553,86 @@ pub(crate) fn gemm_rows<A: Operand>(
                 // Whole-value uses, so the closure captures the `Sync` wrappers rather than their raw fields.
                 let (b, optr, cbase, ain) = (b, &optr, &cbase, &ain);
                 // `ct` is this tile's C block (row stride `ldc`); only this task touches it.
+                // Only borrow a scratch buffer for the ragged right edge when `tw` is not a multiple of `NR`,
+                // avoiding a 16 KiB stack zero-fill + `__chkstk` probe on every tile task.
+                let edge_len = if tw.is_multiple_of(NR) { 0 } else { KC.min(ksz) * NR };
                 let run = |ct: *mut f32, ldc: usize| {
-                    let mut edge = [0f32; KC * NR];
-                    let mut kb = 0;
-                    while kb < ksz {
-                        let kc = KC.min(ksz - kb);
-                        let acc = !first || kb != 0;
-                        let finished = last && kb + kc == ksz;
-                        let rows = &b.rows[s0 + kb..s0 + kb + kc];
-                        let mut j = j0;
-                        while j < j1 {
-                            let nr = NR.min(j1 - j);
-                            if nr < NR {
-                                // The ragged last panel: copy its rows so no load runs past them.
-                                for (p, r) in rows.iter().enumerate() {
-                                    // SAFETY: row `r` is readable for `n` floats and j + nr <= n.
-                                    let src = unsafe { std::slice::from_raw_parts(r.add(j), nr) };
-                                    edge[p * NR..p * NR + nr].copy_from_slice(src);
-                                    edge[p * NR + nr..(p + 1) * NR].fill(0.0);
-                                }
-                            }
-                            let mut i = i0;
-                            while i < i1 {
-                                let mr = MR.min(i1 - i);
-                                let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
-                                let re = re.as_ref();
-                                // SAFETY: full panels read rows[p] + j..j + NR, inside each row (j + NR <= n);
-                                // the ragged one reads `edge`; the C block [i..i + mr, j..j + NR] is inside
-                                // this task's own tile.
-                                unsafe {
-                                    let cp = ct.add((i - i0) * ldc + (j - j0));
-                                    if let Some(ar) = ain {
-                                        // The rows i..i + mr of A hold K elements s0 + kb..s0 + kb + kc.
-                                        let ap = ar.panel(i, mr, s0 + kb);
-                                        if nr == NR {
-                                            rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
-                                        } else {
-                                            akern(kc, &ap, edge.as_ptr(), cp, ldc, mr, nr, acc, re);
-                                        }
-                                    } else {
-                                        // `apanel` holds kc * MR floats.
-                                        let apanel = &pa[(i / MR) * MR * ksz + kb * MR..];
-                                        debug_assert!(apanel.len() >= kc * MR);
-                                        if nr == NR {
-                                            rkern(
-                                                kc,
-                                                apanel.as_ptr(),
-                                                rows.as_ptr(),
-                                                j,
-                                                cp,
-                                                ldc,
-                                                mr,
-                                                acc,
-                                                re,
-                                            );
-                                        } else {
-                                            kern(
-                                                kc,
-                                                apanel.as_ptr(),
-                                                edge.as_ptr(),
-                                                cp,
-                                                ldc,
-                                                mr,
-                                                nr,
-                                                acc,
-                                                re,
-                                            );
-                                        }
+                    with_aligned_scratch(edge_len, |edge| {
+                        let mut kb = 0;
+                        while kb < ksz {
+                            let kc = KC.min(ksz - kb);
+                            let acc = !first || kb != 0;
+                            let finished = last && kb + kc == ksz;
+                            let rows = &b.rows[s0 + kb..s0 + kb + kc];
+                            let mut j = j0;
+                            while j < j1 {
+                                let nr = NR.min(j1 - j);
+                                if nr < NR {
+                                    // The ragged last panel: copy its rows so no load runs past them.
+                                    debug_assert!(edge.len() >= kc * NR);
+                                    for (p, r) in rows.iter().enumerate() {
+                                        // SAFETY: row `r` is readable for `n` floats and j + nr <= n.
+                                        let src = unsafe { std::slice::from_raw_parts(r.add(j), nr) };
+                                        edge[p * NR..p * NR + nr].copy_from_slice(src);
+                                        edge[p * NR + nr..(p + 1) * NR].fill(0.0);
                                     }
                                 }
-                                i += MR;
+                                let mut i = i0;
+                                while i < i1 {
+                                    let mr = MR.min(i1 - i);
+                                    let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
+                                    let re = re.as_ref();
+                                    // SAFETY: full panels read rows[p] + j..j + NR, inside each row (j + NR <= n);
+                                    // the ragged one reads `edge`; the C block [i..i + mr, j..j + NR] is inside
+                                    // this task's own tile.
+                                    unsafe {
+                                        let cp = ct.add((i - i0) * ldc + (j - j0));
+                                        if let Some(ar) = ain {
+                                            // The rows i..i + mr of A hold K elements s0 + kb..s0 + kb + kc.
+                                            let ap = ar.panel(i, mr, s0 + kb);
+                                            if nr == NR {
+                                                rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
+                                            } else {
+                                                akern(kc, &ap, edge.as_ptr(), cp, ldc, mr, nr, acc, re);
+                                            }
+                                        } else {
+                                            // `apanel` holds kc * MR floats.
+                                            let apanel = &pa[(i / MR) * MR * ksz + kb * MR..];
+                                            debug_assert!(apanel.len() >= kc * MR);
+                                            if nr == NR {
+                                                rkern(
+                                                    kc,
+                                                    apanel.as_ptr(),
+                                                    rows.as_ptr(),
+                                                    j,
+                                                    cp,
+                                                    ldc,
+                                                    mr,
+                                                    acc,
+                                                    re,
+                                                );
+                                            } else {
+                                                kern(
+                                                    kc,
+                                                    apanel.as_ptr(),
+                                                    edge.as_ptr(),
+                                                    cp,
+                                                    ldc,
+                                                    mr,
+                                                    nr,
+                                                    acc,
+                                                    re,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    i += MR;
+                                }
+                                j += NR;
                             }
-                            j += NR;
+                            kb += KC;
                         }
-                        kb += KC;
-                    }
+                    });
                 };
                 let emit = |ct: *const f32, ldc: usize| {
                     for i in i0..i1 {
@@ -662,8 +666,8 @@ pub(crate) fn gemm_rows<A: Operand>(
                         emit(ct, n);
                     }
                 } else {
-                    with_scratch(th * tw + 16, |buf| {
-                        let ct = aligned(buf, th * tw).as_mut_ptr();
+                    with_aligned_scratch(th * tw, |buf| {
+                        let ct = buf.as_mut_ptr();
                         run(ct, tw);
                         emit(ct, tw);
                     });
@@ -678,64 +682,4 @@ pub(crate) fn gemm_rows<A: Operand>(
         }
     });
     crate::cpu::recycle(cbuf);
-}
-
-/// `C = A * B` on the calling thread, for the small GEMMs of a Winograd tile block: A is row-major `m x k` (row
-/// `i` is the `k` floats from `a[i * lda]`), B's `k` rows are read in place through `rows` (each `n` floats, `n` a
-/// multiple of `NR`), and C is row-major `m x n` with row stride `ldc`, overwritten. No epilogue. K runs in `KC`
-/// blocks; each B micro-panel (`kc x NR`) stays in L1 while every row panel of A passes it.
-///
-/// # Safety
-/// Every pointer in `rows` is readable for `n` floats.
-///
-/// # Panics
-/// If `n` is not a multiple of `NR`, `rows` is not `k` long, or `a` / `c` are too short.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn gemm_rows_serial(
-    m: usize,
-    k: usize,
-    a: &[f32],
-    lda: usize,
-    rows: &[*const f32],
-    n: usize,
-    c: &mut [f32],
-    ldc: usize,
-) {
-    assert!(n.is_multiple_of(NR) && rows.len() == k && ldc >= n, "gemm_rows_serial: bad geometry");
-    assert!(
-        m == 0 || ((m - 1) * lda + k <= a.len() && (m - 1) * ldc + n <= c.len()),
-        "gemm_rows_serial: short"
-    );
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        (0..m).for_each(|i| c[i * ldc..i * ldc + n].fill(0.0));
-        return;
-    }
-    let rakern = rows_a_kernel();
-    let (ap, cp) = (a.as_ptr(), c.as_mut_ptr());
-    let mut kb = 0;
-    while kb < k {
-        let kc = KC.min(k - kb);
-        let brows = &rows[kb..kb + kc];
-        let mut j = 0;
-        while j < n {
-            let mut i = 0;
-            while i < m {
-                let mr = MR.min(m - i);
-                // SAFETY: rows i..i + mr of A hold k floats from i * lda (asserted), rows past mr repeat row i;
-                // each B row is readable for n floats (the caller's contract), j + NR <= n; the C block
-                // [i..i + mr, j..j + NR] is inside `c` (asserted).
-                unsafe {
-                    let apan: [*const f32; MR] =
-                        std::array::from_fn(|r| ap.add((i + if r < mr { r } else { 0 }) * lda + kb));
-                    rakern(kc, &apan, brows.as_ptr(), j, cp.add(i * ldc + j), ldc, mr, kb != 0, None);
-                }
-                i += MR;
-            }
-            j += NR;
-        }
-        kb += KC;
-    }
 }

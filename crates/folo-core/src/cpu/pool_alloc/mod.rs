@@ -366,6 +366,18 @@ impl PoolState {
     }
 }
 
+/// Cache-line-padded wrapper eliminating false sharing between hot global atomics and locks across workers.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Two-level buffer cache: per-thread [`Slot`] magazines in front of a shared [`Pool`].
 ///
 /// Both levels reserve bytes against the same `total_bytes` atomic budget and honor the same `epoch` clear epoch,
@@ -374,25 +386,25 @@ impl PoolState {
 /// `set_limit`, `slots`, each `Slot`, and `pool` are always acquired and released separately (and freed buffers
 /// always drop outside all locks), so deadlock is impossible.
 struct Cache {
-    limit: AtomicUsize,
-    epoch: AtomicU64,
+    limit: CachePadded<AtomicUsize>,
+    epoch: CachePadded<AtomicU64>,
     set_limit_lock: Mutex<()>,
-    pool: Mutex<PoolState>,
     slots: Mutex<Vec<Weak<Mutex<Slot>>>>,
-    tls_bytes: AtomicUsize,
-    total_bytes: AtomicUsize,
+    pool: CachePadded<Mutex<PoolState>>,
+    tls_bytes: CachePadded<AtomicUsize>,
+    total_bytes: CachePadded<AtomicUsize>,
 }
 
 impl Cache {
     const fn new(limit: usize) -> Self {
         Cache {
-            limit: AtomicUsize::new(limit),
-            epoch: AtomicU64::new(1),
+            limit: CachePadded(AtomicUsize::new(limit)),
+            epoch: CachePadded(AtomicU64::new(1)),
             set_limit_lock: Mutex::new(()),
-            pool: Mutex::new(PoolState::new()),
             slots: Mutex::new(Vec::new()),
-            tls_bytes: AtomicUsize::new(0),
-            total_bytes: AtomicUsize::new(0),
+            pool: CachePadded(Mutex::new(PoolState::new())),
+            tls_bytes: CachePadded(AtomicUsize::new(0)),
+            total_bytes: CachePadded(AtomicUsize::new(0)),
         }
     }
 
@@ -668,6 +680,10 @@ pub(crate) fn alloc_zeroed(n: usize) -> Vec<f32> {
 pub(crate) fn alloc_filled(n: usize, v: f32) -> Vec<f32> {
     match take(n) {
         Some(mut b) => {
+            if b.len() <= (1 << 16) {
+                b.fill(v);
+                return b;
+            }
             b.par_chunks_mut(1 << 16).for_each(|c| c.fill(v));
             b
         }

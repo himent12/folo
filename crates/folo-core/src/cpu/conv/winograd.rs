@@ -28,7 +28,7 @@ use super::{ChannelEpilogue, ConvGeom, ConvInput, for_each_image};
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::gemm::{MR, NR, gemm_rows_serial, with_scratch};
+use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_scratch};
 use crate::cpu::par_for;
 
 #[cfg(target_arch = "x86_64")]
@@ -108,15 +108,24 @@ pub(super) fn count_forward() {
     count(1);
 }
 
-/// `U = G g Gᵀ` of every `(o, c)` 3x3 kernel of the OIHW weights `wt`, laid out `[16][o][c]` (element `xi` of
-/// the transform domain is the row-major `O x C` matrix `xi`), computed in f64 and rounded once.
+/// `U = G g Gᵀ` of every `(o, c)` 3x3 kernel of the OIHW weights `wt`, pre-packed into `MR`-row micro-panels
+/// `[16][o.div_ceil(MR)][c][MR]` (with trailing rows past `o` zero-padded), computed in f64 and rounded once.
 pub(crate) fn transform_weights(wt: &[f32], o: usize, c: usize) -> Vec<f32> {
     #[cfg(test)]
     count(0);
-    let oc = o * c;
-    assert_eq!(wt.len(), oc * 9, "winograd: weights are not O x C x 3 x 3");
-    let mut u = vec![0f32; 16 * oc];
+    let oc = o.checked_mul(c).expect("winograd: o * c overflow");
+    let wt_len = oc.checked_mul(9).expect("winograd: weight length overflow");
+    let pm = o.div_ceil(MR);
+    let u_len = pm
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(MR))
+        .and_then(|v| v.checked_mul(16))
+        .expect("winograd: transformed weight length overflow");
+    assert_eq!(wt.len(), wt_len, "winograd: weights are not O x C x 3 x 3");
+    let mut u = vec![0f32; u_len];
     for (k, g) in wt.as_chunks::<9>().0.iter().enumerate() {
+        let (oc_i, ci) = (k / c, k % c);
+        let (p, r_off) = (oc_i / MR, oc_i % MR);
         let g: [f64; 9] = std::array::from_fn(|i| g[i] as f64);
         // t = G g (4 x 3), then U = t Gᵀ (4 x 4).
         let mut t = [[0f64; 3]; 4];
@@ -130,7 +139,7 @@ pub(crate) fn transform_weights(wt: &[f32], o: usize, c: usize) -> Vec<f32> {
         for (i, r) in t.iter().enumerate() {
             let row = [r[0], 0.5 * (r[0] + r[1] + r[2]), 0.5 * (r[0] - r[1] + r[2]), r[2]];
             for (j, v) in row.into_iter().enumerate() {
-                u[(i * 4 + j) * oc + k] = v as f32;
+                u[(((i * 4 + j) * pm + p) * c + ci) * MR + r_off] = v as f32;
             }
         }
     }
@@ -155,7 +164,7 @@ pub(super) enum Tiles<'a> {
 }
 
 impl Tiles<'_> {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Tiles::All(n) => *n,
             Tiles::List(l) => l.len(),
@@ -256,7 +265,8 @@ fn winograd_run(
     #[cfg(test)]
     count(1);
     let (c, o) = (g.c, g.o);
-    assert_eq!(u.len(), 16 * o * c, "winograd: transformed weights are not 16 x O x C");
+    let pm = o.div_ceil(MR);
+    assert_eq!(u.len(), 16 * pm * c * MR, "winograd: transformed weights are not 16 x ceil(O/MR) x C x MR");
     let all = g.oh.div_ceil(2) * g.ow.div_ceil(2);
     let hw = g.h * g.w;
     for_each_image(out, o * g.ohw(), g.n, 0, |img, out_img, threads| {
@@ -612,13 +622,13 @@ unsafe fn gemm_output(
 ) {
     let (c, o) = (g.c, g.o);
     let mo = os.len();
-    let mut rows = Vec::with_capacity(c);
+    let pm = o.div_ceil(MR);
+    debug_assert!(os.start.is_multiple_of(MR));
+    let (p0, p1) = (os.start / MR, os.end.div_ceil(MR));
     for xi in 0..16 {
-        rows.clear();
-        rows.extend((0..c).map(|ci| v[(xi * c + ci) * tb..(xi * c + ci + 1) * tb].as_ptr()));
-        let a = &u[(xi * o + os.start) * c..(xi * o + os.end) * c];
-        // SAFETY: row ci of V[xi] holds tb floats.
-        unsafe { gemm_rows_serial(mo, c, a, c, &rows, tb, &mut m[xi * mo * tb..(xi + 1) * mo * tb], tb) };
+        let a = &u[(xi * pm + p0) * c * MR..(xi * pm + p1) * c * MR];
+        let b = &v[xi * c * tb..(xi + 1) * c * tb];
+        gemm_packed_a_strided_b_serial(mo, tb, c, a, b, tb, &mut m[xi * mo * tb..(xi + 1) * mo * tb], tb);
     }
     let (m, o0) = (&*m, os.start);
     #[cfg(target_arch = "x86_64")]

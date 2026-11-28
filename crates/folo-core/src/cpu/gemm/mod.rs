@@ -28,8 +28,9 @@ use crate::backend::UnaryOp;
 
 pub(crate) use arows::gemm_arows;
 pub(crate) use blocked::{gemm_ex, with_scratch};
+pub(crate) use kernel::gemm_packed_a_strided_b_serial;
 pub use kernel::{uses_avx2, uses_simd128};
-pub(crate) use rows::{ColumnMap, RowPtrs, gemm_rows, gemm_rows_serial};
+pub(crate) use rows::{ColumnMap, RowPtrs, gemm_rows};
 
 /// Rows of a micro-tile.
 pub const MR: usize = 6;
