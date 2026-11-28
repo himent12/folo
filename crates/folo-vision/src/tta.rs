@@ -354,11 +354,12 @@ impl Predictor {
         let view_max_det = self.config().max_det.max(max_det);
 
         if !tta_cfg.hflip && imgszs.len() == 1 {
-            let ov = NmsOverride { conf: None, max_det: Some(max_det) };
-            let p = self
+            let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
+            let mut p = self
                 .run_with_imgsz_override(&[img], self.config().rect, imgszs[0], Some(&ov))?
                 .pop()
                 .expect("one image in, one out");
+            p.detections.truncate(max_det);
             return Ok(p);
         }
 
@@ -472,8 +473,12 @@ impl Predictor {
         if !tta_cfg.hflip && imgszs.len() == 1 {
             let rect = self.config().rect && one_canvas(imgs, imgszs[0]);
             let refs: Vec<&Image> = imgs.iter().collect();
-            let ov = NmsOverride { conf: None, max_det: Some(max_det) };
-            return self.run_with_imgsz_override(&refs, rect, imgszs[0], Some(&ov));
+            let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
+            let mut preds = self.run_with_imgsz_override(&refs, rect, imgszs[0], Some(&ov))?;
+            for p in &mut preds {
+                p.detections.truncate(max_det);
+            }
+            return Ok(preds);
         }
 
         let n = imgs.len();

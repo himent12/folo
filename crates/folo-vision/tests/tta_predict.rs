@@ -468,7 +468,31 @@ fn single_view_tta_respects_max_det_above_predict_config() {
     let got_single = pred_small_cap.predict_tta(&img, &tta_cfg).unwrap();
     assert_eq!(got_single.detections, want.detections);
 
-    let batch = pred_small_cap.predict_batch_tta(&[img.clone(), img], &tta_cfg).unwrap();
+    let batch = pred_small_cap.predict_batch_tta(&[img.clone(), img.clone()], &tta_cfg).unwrap();
     assert_eq!(batch[0].detections, want.detections);
     assert_eq!(batch[1].detections, want.detections);
+
+    // Smaller single-view TTA cap with Consensus rescoring returns the exact calibrated prefix of `predict`.
+    let pred_consensus = Predictor::new(
+        fused_model(2, HeadMode::O2m, 83),
+        PredictConfig {
+            imgsz: 64,
+            conf: 0.0,
+            iou: 0.7,
+            max_det: 12,
+            score: folo_vision::fusion::ScoreRule::Consensus,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lower_tta = TtaConfig { hflip: false, scales: vec![1.0], max_det: Some(1), ..Default::default() };
+    let imgs = vec![img, patterned_image(64, 48)];
+    let batch_low = pred_consensus.predict_batch_tta(&imgs, &lower_tta).unwrap();
+    for (got, im) in batch_low.iter().zip(&imgs) {
+        let single_low = pred_consensus.predict_tta(im, &lower_tta).unwrap();
+        let mut plain = pred_consensus.predict(im).unwrap().detections;
+        plain.truncate(1);
+        assert_eq!(single_low.detections, plain);
+        assert_eq!(got.detections, plain);
+    }
 }
