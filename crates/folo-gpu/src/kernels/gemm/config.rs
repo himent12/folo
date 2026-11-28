@@ -126,24 +126,29 @@ pub struct TileConfig {
 }
 
 impl TileConfig {
-    /// 128×128 tiles, depth 8, 8×8 outputs per thread, 256 threads (16 KiB of workgroup memory).
+    /// 128×128 tiles, depth 16, 8×8 outputs per thread, 256 threads (~32.3 KiB padded workgroup memory).
+    pub const LARGE_BK16: TileConfig = TileConfig { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8 };
+    /// 128×128 tiles, depth 8, 8×8 outputs per thread, 256 threads (~16.1 KiB padded workgroup memory).
     pub const LARGE: TileConfig = TileConfig { bm: 128, bn: 128, bk: 8, tm: 8, tn: 8 };
     /// 64×128 tiles, depth 16, 4×8 per thread, 256 threads: mid-size problems and `M <= 64`.
     pub const MEDIUM: TileConfig = TileConfig { bm: 64, bn: 128, bk: 16, tm: 4, tn: 8 };
     /// 64×64 tiles, depth 16, 4×4 per thread, 256 threads: small problems that would leave SMs idle.
     pub const SMALL: TileConfig = TileConfig { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 };
-    /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40 KiB): `M <= 32` (convs with 17–32 output
+    /// 64×64 tiles, depth 8, 8×4 per thread, 128 threads (~8.1 KiB padded): fallback for 16 KiB devices.
+    pub(crate) const SMALL_16K: TileConfig = TileConfig { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 };
+    /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40.5 KiB padded): `M <= 32` (convs with 17–32 output
     /// channels), where 64-row tiles leave half the rows empty.
     pub const ROWS32: TileConfig = TileConfig { bm: 32, bn: 128, bk: 32, tm: 4, tn: 4 };
-    /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36 KiB): `M <= 16` (a 16-channel stem).
+    /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36.5 KiB padded): `M <= 16` (a 16-channel stem).
     pub const ROWS16: TileConfig = TileConfig { bm: 16, bn: 128, bk: 32, tm: 4, tn: 4 };
 
     pub(crate) fn threads(&self) -> u32 {
         (self.bm / self.tm) * (self.bn / self.tn)
     }
 
+    /// Upper bound on workgroup storage bytes including the +1 scalar bank-conflict row padding on `As` and `Bs`.
     pub(crate) fn workgroup_bytes(&self) -> u32 {
-        2 * self.bk * (self.bm + self.bn) * 4
+        2 * self.bk * (self.bm + 1 + self.bn + 1) * 4
     }
 
     /// Whether the generator supports this configuration: every dimension non-zero and at most 256, thread
@@ -188,16 +193,22 @@ pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
 /// The largest tile wins as long as it still yields enough workgroups to fill the GPU (measured on an RTX
 /// 4080 SUPER: 64+ workgroups) and does not waste more than a quarter of its rows on a short `M`.
 pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
+    let max_wg = ctx.caps().max_workgroup_storage;
     let batch = d.batch.0.saturating_mul(d.batch.1);
-    for cfg in [TileConfig::LARGE, TileConfig::MEDIUM] {
+    let large = if d.k >= 32 && TileConfig::LARGE_BK16.workgroup_bytes() <= max_wg {
+        TileConfig::LARGE_BK16
+    } else {
+        TileConfig::LARGE
+    };
+    for cfg in [large, TileConfig::MEDIUM] {
         let (bm, bn) = (cfg.bm as usize, cfg.bn as usize);
         let groups = d.m.div_ceil(bm).saturating_mul(d.n.div_ceil(bn)).saturating_mul(batch);
         let row_waste = d.m.div_ceil(bm).saturating_mul(bm) as f64 / d.m.max(1) as f64;
-        if groups >= 64 && row_waste <= 1.25 && cfg.workgroup_bytes() <= ctx.caps().max_workgroup_storage {
+        if groups >= 64 && row_waste <= 1.25 && cfg.workgroup_bytes() <= max_wg {
             return cfg;
         }
     }
-    TileConfig::SMALL
+    if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
 }
 
 /// [`pick_config`] for the forward convolutions, with the narrow [`TileConfig::ROWS16`] / [`TileConfig::ROWS32`]

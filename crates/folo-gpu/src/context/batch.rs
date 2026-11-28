@@ -13,15 +13,28 @@ use crate::pool::Retired;
 impl GpuContext {
     /// Number of compiled pipelines in the cache.
     pub fn pipeline_count(&self) -> usize {
-        self.inner.kernels.lock().expect("kernel lock").len()
+        self.inner.kernels.read().expect("kernel lock").len()
     }
 
     /// Copies `len` bytes between buffers, ordered with the other encoded work.
     pub fn copy(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) {
+        let _ = self.copy_recorded(src, src_off, dst, dst_off, len);
+    }
+
+    /// Like [`GpuContext::copy`], returning `true` when the copy (and its `src`/`dst` buffer handles) was
+    /// captured by an active trace or plan recording.
+    pub(super) fn copy_recorded(
+        &self,
+        src: &wgpu::Buffer,
+        src_off: u64,
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+        len: u64,
+    ) -> bool {
         if len == 0 {
-            return;
+            return false;
         }
-        self.record(|| TracedOp {
+        let captured = self.record(|| TracedOp {
             name: "copy",
             spec: String::new(),
             groups: [(len / 4).min(u32::MAX as u64) as u32, 1, 1],
@@ -40,6 +53,7 @@ impl GpuContext {
         }
         drop(prof);
         self.bump(&mut b);
+        captured
     }
 
     /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4), ordered with the other encoded work.
@@ -113,6 +127,12 @@ impl GpuContext {
         }
         let idx = self.inner.queue.submit([enc.finish()]);
         self.inner.submissions.fetch_add(1, Ordering::Relaxed);
+        // Any dropped `Staged` buffers whose copies were in `enc` may now be mapped for reuse.
+        if !b.pending_staging_remap.is_empty() {
+            for (buf, generation) in b.pending_staging_remap.drain(..) {
+                self.recycle_staging(buf, generation);
+            }
+        }
         if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
             // Loss-aware: wgpu panics inside the poll of a lost device, which here would poison the batch lock.
             p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
@@ -126,7 +146,7 @@ impl GpuContext {
     /// Compiles (or fetches from the cache) the pipeline for `def` specialised with `spec`.
     pub(crate) fn kernel(&self, def: &'static KernelDef, spec: Spec) -> Result<Arc<Kernel>> {
         let key = KernelKey { name: def.name, spec };
-        let hit = self.inner.kernels.lock().expect("kernel lock").get(&key).cloned();
+        let hit = self.inner.kernels.read().expect("kernel lock").get(&key).cloned();
         if let Some(k) = hit {
             // A recording opened since this kernel's last use: it joins the recordings (`GpuContext::precompile`).
             if !self.recorded(&k) {
@@ -194,20 +214,7 @@ impl GpuContext {
             });
         }
         let slot = b.cursor;
-        let chunk = &mut b.chunks[b.chunk];
-        chunk.cpu[slot as usize..(slot + UNIFORM_SLOT) as usize].copy_from_slice(params.bytes());
-        let mut created = false;
-        // Only buffers whose release the pool reports may be cached (see `binds.rs`). The batch lock is held: the
-        // order `alloc` takes them in.
-        let cacheable = |bufs: &[&wgpu::Buffer], ids: &[u64]| {
-            let pool = self.inner.pool.lock().expect("pool lock");
-            bufs.iter().zip(ids).all(|(&buf, &id)| pool.owns(id) || *buf == self.inner.dummy)
-        };
-        let bind =
-            b.binds.get(&self.inner.device, &kernel.layout, &chunk.buf, buffers, cacheable, &mut created);
-        if created {
-            self.inner.bind_groups.fetch_add(1, Ordering::Relaxed);
-        }
+        b.chunks[b.chunk].cpu[slot as usize..(slot + UNIFORM_SLOT) as usize].copy_from_slice(params.bytes());
         b.cursor += UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
         if b.pass.is_none() {
             let enc = self.encoder(b);
@@ -223,7 +230,28 @@ impl GpuContext {
             #[cfg(test)]
             self.inner.pipeline_sets.fetch_add(1, Ordering::Relaxed);
         }
-        pass.set_bind_group(0, &bind, &[slot as u32]);
+        let mut created = false;
+        // Only buffers whose release the pool reports may be cached (see `binds.rs`). The batch lock is held: the
+        // order `alloc` takes them in.
+        let cacheable = |bufs: &[&wgpu::Buffer], ids: &[u64]| {
+            let pool = self.inner.pool.lock().expect("pool lock");
+            bufs.iter().zip(ids).all(|(&buf, &id)| pool.owns(id) || *buf == self.inner.dummy)
+        };
+        let uniform = &b.chunks[b.chunk].buf;
+        b.binds.with_get(
+            &self.inner.device,
+            &kernel.layout,
+            uniform,
+            buffers,
+            cacheable,
+            &mut created,
+            |bind| {
+                pass.set_bind_group(0, bind, &[slot as u32]);
+            },
+        );
+        if created {
+            self.inner.bind_groups.fetch_add(1, Ordering::Relaxed);
+        }
         let mut prof = self.profiler();
         let q = prof.as_mut().map(|p| p.begin(kernel.name));
         if let (Some(p), Some(q)) = (&prof, q) {

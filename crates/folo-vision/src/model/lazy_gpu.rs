@@ -22,10 +22,8 @@
 //! fusion/scoring also the single `[B, ch, Σ cap]` `f32` stats buffer).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use folo_core::{ClassSites, Device, Tensor, no_grad};
-use folo_gpu::GpuContext;
 use folo_nn::{ConvBnAct, Forward, Result};
 
 use super::head::{HeadLevel, HeadMode};
@@ -34,11 +32,12 @@ use super::predict::{
     entropy_from_stats, moment_bins, precision_from_moments,
 };
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
+use crate::decode::Anchors;
 use crate::nms::NmsConfig;
 
 /// One level's site outputs for the decode: the raw box outputs `[B, 4 · reg_max, cap]`, the site list
 /// `[B, 1 + cap]`, the class records, the map width, the stride and the level's first anchor.
-type SitePart = (Tensor, Tensor, Tensor, usize, f32, usize);
+pub(crate) type SitePart = (Tensor, Tensor, Tensor, usize, f32, usize);
 
 /// Tags the planned device side's key apart from the forward's ([`FoloModel::forward`]).
 const SITES_PLAN: u64 = 1;
@@ -67,21 +66,111 @@ fn conv_sites(c: &ConvBnAct, x: &Tensor, sites: &Tensor, to_map: bool) -> Result
     Ok(x.conv2d_act_sites(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), sites, to_map)?)
 }
 
-/// [`moment_bins`] on `dev`, one tensor per registered context and `reg_max` for the process: a planned call reads
-/// it (listed with the model's tensors) instead of uploading it. Keyed by the context serving `dev`, not by the
-/// ordinal: a context registered again at the same device ([`folo_gpu::register`]) gets bins of its own, and the
-/// replaced context's are dropped. Without a registered context the bins are uploaded for the call.
-pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
-    static BINS: Mutex<Vec<(Device, GpuContext, usize, Tensor)>> = Mutex::new(Vec::new());
-    let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) };
-    let mut bins = BINS.lock().unwrap_or_else(|p| p.into_inner());
-    bins.retain(|(d, c, _, _)| *d != dev || c.same_device(&ctx));
-    if let Some((.., k)) = bins.iter().find(|(d, _, r, _)| *d == dev && *r == rm) {
-        return Ok(k.clone());
+fn device_cache_key(dev: Device) -> u64 {
+    match dev {
+        Device::Cpu => 0,
+        Device::Gpu(id) => (id as u64) + 1,
     }
-    let k = moment_bins(rm)?.to_device(dev)?;
-    bins.push((dev, ctx, rm, k.clone()));
-    Ok(k)
+}
+
+/// Static cache namespace inside [`folo_gpu::GpuContext`] for DFL moment bins.
+const BINS_NS: u8 = 3;
+
+/// [`moment_bins`] on `dev`, cached per registered GPU context, device ordinal, and `reg_max` (reclaimed on
+/// `release_memory()`): a planned call reads it (listed with the model's tensors) instead of uploading it.
+pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
+    let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) };
+    let cached = ctx.cached_static_value(BINS_NS, &[device_cache_key(dev), rm as u64], 8, || {
+        Ok::<Tensor, folo_nn::Error>(moment_bins(rm)?.to_device(dev)?)
+    })?;
+    Ok((*cached).clone())
+}
+
+/// Static cache namespace inside [`folo_gpu::GpuContext`] for decode constants.
+const DECODE_CONSTS_NS: u8 = 1;
+/// Maximum number of `(device, anchors, reg_max)` decode-constant tensors kept cached per GPU context.
+const DECODE_CONSTS_CACHE_CAP: usize = 16;
+
+fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
+    let a = anchors.len();
+    let mut consts = Vec::with_capacity(3 * a + rm);
+    consts.extend(anchors.points.iter().map(|p| p[0]));
+    consts.extend(anchors.points.iter().map(|p| p[1]));
+    consts.extend_from_slice(&anchors.strides);
+    consts.extend((0..rm).map(|i| i as f32));
+    consts
+}
+
+fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> Vec<u64> {
+    let mut key = Vec::with_capacity(3 + anchors.levels.len() * 2 + anchors.points.len() * 2);
+    key.push(device_cache_key(dev));
+    key.push(rm as u64);
+    key.push(anchors.len() as u64);
+    for l in &anchors.levels {
+        key.push(((l.height as u64) << 32) | (l.width as u64));
+        key.push(((l.start as u64) << 32) | (l.stride as u64));
+    }
+    for (p, &s) in anchors.points.iter().zip(&anchors.strides) {
+        key.push(((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64));
+        key.push(s.to_bits() as u64);
+    }
+    key
+}
+
+/// Cached `[3 * A + reg_max]` decode-constants tensor (`anchor_x, anchor_y, stride, 0..reg_max`) on `dev`,
+/// stored in the GPU context's `release_memory`-reclaimed static cache so repeated batches avoid rebuilding and
+/// uploading ~101 KB on every call without retaining GPU allocations across `release_memory()`.
+pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> {
+    let a = anchors.len();
+    let Some(ctx) = folo_gpu::context_for(dev) else {
+        let consts = build_decode_consts(anchors, rm);
+        let _g = no_grad();
+        return Ok(Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?);
+    };
+    if a == 0 {
+        let consts = build_decode_consts(anchors, rm);
+        let _g = no_grad();
+        return Ok(Tensor::from_vec(consts, [rm])?.to_device(dev)?);
+    }
+    let key = decode_consts_key(dev, anchors, rm);
+    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, || {
+        let consts = build_decode_consts(anchors, rm);
+        let _g = no_grad();
+        Ok::<Tensor, folo_nn::Error>(Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?)
+    })?;
+    Ok((*cached).clone())
+}
+
+/// Cached `[3, A]` anchors tensor (`anchor_x, anchor_y, stride`) on `dev`, sliced zero-copy from
+/// [`device_decode_consts`].
+pub(crate) fn device_anchors_tensor(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> {
+    let a = anchors.len();
+    let consts = device_decode_consts(dev, anchors, rm)?;
+    Ok(consts.narrow(0, 0, 3 * a)?.reshape([3, a])?)
+}
+
+/// Shared tail of `sites_on_device` for both `FoloModel` and [`super::v2::FoloV2Model`]: decodes site boxes
+/// into candidate records and, when DFL stats are requested, appends site lists to the `u32` buffer and
+/// computes the `[B, ch, Σ cap]` DFL stats tensor.
+pub(crate) fn finish_sites_on_device(
+    parts: Vec<SitePart>,
+    rm: usize,
+    wants: DflWants,
+    bins: Option<&Tensor>,
+) -> Result<Option<Vec<Tensor>>> {
+    let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
+    let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
+    if !wants.any_stats() {
+        return Ok(Some(vec![out]));
+    }
+    // `Σ cap ≥ 3` columns, so the column kernels the dense `A` takes.
+    let raws: Vec<&Tensor> = parts.iter().map(|p| &p.0).collect();
+    let stats = dfl_stats_with(&Tensor::cat(&raws, 2)?, rm, bins, wants.moments(), wants.ent)?;
+    let mut u32_parts: Vec<&Tensor> = Vec::with_capacity(1 + parts.len());
+    u32_parts.push(&out);
+    u32_parts.extend(parts.iter().map(|p| &p.1));
+    let packed = Tensor::cat(&u32_parts, 1)?;
+    Ok(Some(vec![packed, stats]))
 }
 
 /// Stride of global `anchor` from per-level `(cap, stride, start)` layout.
@@ -215,19 +304,7 @@ impl FoloModel {
             parts.push((raw, sites, recs, w, lv.stride as f32, start));
             start += h * w;
         }
-        let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
-        let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
-        if !wants.any_stats() {
-            return Ok(Some(vec![out]));
-        }
-        // `Σ cap ≥ 3` columns, so the column kernels the dense `A` takes.
-        let raws: Vec<&Tensor> = parts.iter().map(|p| &p.0).collect();
-        let stats = dfl_stats_with(&Tensor::cat(&raws, 2)?, rm, bins, wants.moments(), wants.ent)?;
-        let mut u32_parts: Vec<&Tensor> = Vec::with_capacity(1 + parts.len());
-        u32_parts.push(&out);
-        u32_parts.extend(parts.iter().map(|p| &p.1));
-        let packed = Tensor::cat(&u32_parts, 1)?;
-        Ok(Some(vec![packed, stats]))
+        finish_sites_on_device(parts, rm, wants, bins)
     }
 
     /// Every image's candidates in anchor order from [`FoloModel::sites_on_device`]'s results (with DFL stats
@@ -273,7 +350,19 @@ pub(crate) fn read_sites_for_strides(
     let has_stats = out.len() == 2;
     let site_words: usize = if has_stats { layout.iter().map(|l| 1 + l.0).sum() } else { 0 };
     let rec_words = total_words - site_words;
-    let v = out[0].to_vec::<u32>()?;
+    let (v, stats_host) = if has_stats
+        && wants.any_stats()
+        && out[0].device() == out[1].device()
+        && let Some(ctx) = folo_gpu::context_for(out[0].device())
+    {
+        // Batch the packed records/sites readback and DFL stats readback into one GPU round-trip.
+        let mut host = folo_gpu::download_many(&ctx, &[&out[0], &out[1]])?;
+        let stats_raw = host.pop().expect("stats").to_vec::<f32>()?;
+        let recs_raw = host.pop().expect("records").to_vec::<u32>()?;
+        (recs_raw, Some(stats_raw))
+    } else {
+        (out[0].to_vec::<u32>()?, None)
+    };
     let mut cands = Vec::with_capacity(out[0].dims()[0]);
     let mut fits = Vec::with_capacity(cands.capacity());
     for row in v.chunks_exact(total_words) {
@@ -293,17 +382,28 @@ pub(crate) fn read_sites_for_strides(
         fits.push(fit);
     }
     if has_stats && wants.any_stats() {
-        unpack_site_stats(&out[1], &v, total_words, rec_words, &layout, &mut cands, &fits, wants)?;
+        unpack_site_stats(
+            &out[1],
+            stats_host,
+            &v,
+            total_words,
+            rec_words,
+            &layout,
+            &mut cands,
+            &fits,
+            wants,
+        )?;
     }
     Ok((cands, fits))
 }
 
 /// DFL precisions and/or entropies of the fitting images' candidates from the packed `u32` buffer's site lists
-/// and the single `stats` (`[B, ch, Σ cap]`) tensor. Skips the `stats` readback when no fitting image has any
-/// candidate.
+/// and the single `stats` (`[B, ch, Σ cap]`) tensor (reusing `stats_host` when already downloaded in a batched
+/// readback).
 #[allow(clippy::too_many_arguments)]
 fn unpack_site_stats(
     stats: &Tensor,
+    stats_host: Option<Vec<f32>>,
     packed_u32: &[u32],
     total_words: usize,
     rec_words: usize,
@@ -325,7 +425,10 @@ fn unpack_site_stats(
     }
     let cols: usize = layout.iter().map(|l| l.0).sum();
     let ch = dfl_stats_channels(wants.moments(), wants.ent);
-    let m = stats.to_vec::<f32>()?;
+    let m = match stats_host {
+        Some(raw) => raw,
+        None => stats.to_vec::<f32>()?,
+    };
     for (i, (c, &fit)) in cands.iter_mut().zip(fits).enumerate() {
         if !fit {
             continue;

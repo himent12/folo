@@ -23,7 +23,7 @@ mod trace;
 mod wait;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 #[cfg(doc)]
 use crate::error::GpuError;
@@ -234,6 +234,8 @@ struct Batch {
     cursor: u64,
     /// Bind groups of earlier dispatches, for reuse.
     binds: binds::BindCache,
+    /// Dropped [`Staged`] buffers whose copies live in `encoder` and will be re-mapped right after submission.
+    pending_staging_remap: Vec<(wgpu::Buffer, u64)>,
 }
 
 impl Default for Batch {
@@ -248,6 +250,7 @@ impl Default for Batch {
             chunk: 0,
             cursor: 0,
             binds: binds::BindCache::default(),
+            pending_staging_remap: Vec::new(),
         }
     }
 }
@@ -261,7 +264,7 @@ struct Inner {
     pool: Arc<Mutex<BufferPool>>,
     /// The pool's [`BufferPool::retired_flag`]: set when the pool let a buffer go that cached bind groups may hold.
     retired: Arc<AtomicBool>,
-    kernels: Mutex<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
+    kernels: RwLock<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
     batch: Mutex<Batch>,
     errors: Arc<Mutex<Vec<String>>>,
     /// Set once the device is lost (by wgpu's device-lost callback, or by a poll that failed fatally).
@@ -286,6 +289,8 @@ struct Inner {
     staging: Arc<Mutex<StagingFree>>,
     /// Dispatches after which the open batch is submitted on its own ([`GpuContext::set_flush_interval`]).
     flush_every: AtomicU32,
+    /// Whether `flush_every` was explicitly overridden via [`ENV_FLUSH_EVERY`] or [`GpuContext::set_flush_interval`].
+    flush_every_override: AtomicBool,
     /// How long a wait polls the device before it blocks, in nanoseconds ([`GpuContext::set_wait_spin`]).
     wait_spin_ns: AtomicU64,
     /// Per-kernel timestamp queries (`FOLO_GPU_PROFILE=1`, see [`crate::profile`]).
@@ -301,6 +306,8 @@ struct Inner {
     plans: Mutex<plan::PlanStore>,
     /// Device-resident anchor tables cached across training steps (`detect.rs`), cleared on `release_memory`.
     anchors: Mutex<AnchorCache>,
+    /// Downstream static GPU caches (e.g. letterbox taps, decode constants) cleared on `release_memory`.
+    static_cache: Mutex<StaticCache>,
     /// Bumped by changes that retire every plan (see `context/plan.rs`).
     plan_epoch: AtomicU64,
     /// Forward plans are on ([`GpuContext::set_forward_plans`]).
@@ -310,10 +317,12 @@ struct Inner {
     pipeline_sets: AtomicU64,
 }
 
-/// The idle staging buffers of [`GpuContext::upload_with`].
+/// The idle staging buffers shared by [`GpuContext::upload_with`] and [`GpuContext::stage`].
 #[derive(Default)]
 struct StagingFree {
     bufs: Vec<wgpu::Buffer>,
+    /// Number of staging buffers currently awaiting a `map_async(Write)` callback.
+    in_flight: usize,
     /// Bumped by [`GpuContext::release_memory`]: a buffer whose re-map was requested before the bump is dropped
     /// when the map completes instead of joining `bufs`.
     generation: u64,
@@ -334,11 +343,57 @@ struct AnchorCache {
     tick: u64,
 }
 
-/// Host data in a staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device with
-/// [`GpuContext::upload_staged`].
+/// One downstream static cached value tied to this context's `release_memory` lifecycle.
+struct StaticCacheEntry {
+    namespace: u8,
+    key: Vec<u64>,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// Small per-namespace LRU cache of downstream static GPU values (cleared by [`GpuContext::release_memory`]).
+#[derive(Default)]
+struct StaticCache {
+    entries: Vec<StaticCacheEntry>,
+    /// Bumped by [`GpuContext::release_memory`]: a miss whose `make()` was in flight during a release skips
+    /// inserting so it cannot repopulate and pin buffers after the release.
+    generation: u64,
+}
+
+/// Host data in a pooled staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device
+/// with [`GpuContext::upload_staged`]. Dropping returns the underlying buffer to the context's staging pool once
+/// any encoded copy reading it has been submitted (unless a trace captured the buffer handle).
 pub struct Staged {
-    buf: wgpu::Buffer,
+    buf: Option<wgpu::Buffer>,
     len: u64,
+    ctx: Weak<Inner>,
+    generation: u64,
+    uploaded: AtomicBool,
+    traced: AtomicBool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let Some(buf) = self.buf.take() else { return };
+        if self.traced.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(inner) = self.ctx.upgrade() else { return };
+        let ctx = GpuContext { inner };
+        if ctx.is_lost() {
+            return;
+        }
+        if ctx.inner.staging.lock().expect("staging lock").generation != self.generation {
+            return;
+        }
+        if self.uploaded.load(Ordering::Acquire) {
+            let mut b = ctx.inner.batch.lock().expect("batch lock");
+            if b.encoder.is_some() {
+                b.pending_staging_remap.push((buf, self.generation));
+                return;
+            }
+        }
+        ctx.recycle_staging(buf, self.generation);
+    }
 }
 
 impl Staged {
@@ -522,6 +577,7 @@ impl GpuContext {
     /// `1..=`[`MAX_DISPATCHES_PER_BATCH`]; the default is [`DEFAULT_FLUSH_INTERVAL`], or [`ENV_FLUSH_EVERY`]).
     pub fn set_flush_interval(&self, dispatches: u32) {
         self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed);
+        self.inner.flush_every_override.store(true, Ordering::Relaxed);
     }
 
     /// The current flush interval ([`GpuContext::set_flush_interval`]).

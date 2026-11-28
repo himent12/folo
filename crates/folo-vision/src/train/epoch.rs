@@ -8,11 +8,12 @@ use folo_nn::{BatchNorm2d, GradScaler, LiveFiniteCheck, Module, RunningStats, Sc
 
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
+use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
 use crate::loss::{
-    BoxLossKind, LossConfig, LossItems, decode_device_loss_values, detection_loss_for_distill_with_wiou_mean,
-    detection_loss_with_wiou_mean, device_loss_supported, encode_detection_loss_device, o2m_weight,
-    step_loss, targets_from_normalized,
+    BatchAssignment, BoxLossKind, ImageTargets, LossConfig, LossItems, decode_device_loss_values,
+    detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean, device_loss_supported,
+    encode_detection_loss_device, o2m_weight, step_loss, targets_from_normalized,
 };
 use crate::val::batch_tensor;
 
@@ -96,9 +97,14 @@ impl Trainer {
             let received = Instant::now();
             let n = batch.len();
             let targets = targets_from_normalized(&batch.targets, n, s, s)?;
+            let input_dtype = if self.scaler.is_some() && folo_core::backend::computes_f16(self.device) {
+                folo_core::DType::F16
+            } else {
+                folo_core::DType::F32
+            };
             let x = match (&ctx, staged) {
-                (Some(c), Some(st)) => feed::staged_tensor(c, self.device, &st, batch.shape)?,
-                _ => batch_tensor(&mut batch, self.device, folo_core::DType::F32)?,
+                (Some(c), Some(st)) => feed::staged_tensor_as(c, self.device, &st, batch.shape, input_dtype)?,
+                _ => batch_tensor(&mut batch, self.device, input_dtype)?,
             };
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
 
@@ -125,8 +131,8 @@ impl Trainer {
             let o2o_cfg = epoch_loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
             let can_pipeline = ctx.is_some()
                 && teacher_batch.is_none()
-                && iou_raw.is_none()
                 && box_raw.device() == self.device
+                && iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
                 && device_loss_supported(&box_raw, &epoch_loss_cfg)
                 && out
                     .o2o
@@ -135,14 +141,14 @@ impl Trainer {
 
             let (finite, items, kd, wiou_batch_means, grads_ready) = if can_pipeline {
                 let c = ctx.as_ref().expect("checked");
-                let (o2m_dev, _) = encode_detection_loss_device(
+                let (o2m_dev, o2m_asg) = encode_detection_loss_device(
                     &box_raw,
                     &cls_raw,
                     &out.anchors,
                     &targets,
                     &epoch_loss_cfg,
                 )?;
-                drop((box_raw, cls_raw));
+                drop(cls_raw);
                 let has_o2o = out.o2o.is_some();
                 let o2o_dev = match &out.o2o {
                     Some((b, cl)) => {
@@ -152,63 +158,149 @@ impl Trainer {
                     None => None,
                 };
                 let w_m = o2m_weight(e, self.cfg.epochs);
-                let total = match &o2o_dev {
+                let mut total = match &o2o_dev {
                     Some(o) => o2m_dev.total.mul_scalar(w_m)?.add(&o.total.mul_scalar(1.0 - w_m)?)?,
                     None => o2m_dev.total.clone(),
                 };
-                let bn_probe = snapshot.prepare_live_finite_check()?;
-                let bn_batched =
-                    matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device);
-                let mut dl_tensors: Vec<&folo_core::Tensor> = Vec::with_capacity(3);
-                dl_tensors.push(&o2m_dev.stats);
-                if let Some(o) = &o2o_dev {
-                    dl_tensors.push(&o.stats);
-                }
-                if bn_batched && let LiveFiniteCheck::DeviceScalar(ref s) = bn_probe {
-                    dl_tensors.push(s);
-                }
-                // Submit forward + loss + BN finiteness + staging copies in one batch without blocking, then
-                // speculatively encode and flush backward so the GPU never idles waiting on host stat readbacks.
-                // Hold the backward result until the probes resolve so a confirmed non-finite batch always runs
-                // the bad-batch BN restore & skip handler instead of failing early on a speculative backward error.
-                let pending = folo_gpu::download_many_deferred(c, &dl_tensors)?;
-                let grads_res = match &self.scaler {
-                    // The scale is a power of two, so the scaled loss (and every gradient before f16 rounding) is
-                    // exact.
-                    Some(sc) => total.mul_scalar(sc.scale() as f32).and_then(|t| t.backward()),
-                    None => total.backward(),
-                };
-                drop(total);
-                drop(o2m_dev);
-                drop(o2o_dev);
-                drop(out);
-                c.flush();
-
-                let mut dls = pending.into_iter();
-                let o2m_st = dls.next().expect("o2m stats").finish()?.to_vec::<f32>()?;
-                let (mut total_value, mut items, _, _, _) = decode_device_loss_values(&o2m_st);
-                if has_o2o {
-                    let o2o_st = dls.next().expect("o2o stats").finish()?.to_vec::<f32>()?;
-                    let (o_val, o_items, _, _, _) = decode_device_loss_values(&o2o_st);
-                    let w_o = 1.0 - w_m;
-                    let mix = |a: f32, b: f32| w_m * a + w_o * b;
-                    total_value = mix(total_value, o_val);
-                    items = LossItems {
-                        box_: mix(items.box_, o_items.box_),
-                        cls: mix(items.cls, o_items.cls),
-                        dfl: mix(items.dfl, o_items.dfl),
-                    };
-                }
-                let bn_finite = match bn_probe {
-                    LiveFiniteCheck::Ready(ok) => ok,
-                    LiveFiniteCheck::DeviceScalar(_) if bn_batched => {
-                        dls.next().expect("bn scalar").finish()?.item::<f32>()?.is_finite()
+                if let Some(iou_t) = iou_raw {
+                    // Batch `o2m_dev.stats`, optional `o2o_dev.stats`, and `o2m_asg.{picks, slots}` into one
+                    // GPU round-trip, then pipeline `iou_loss` + BN finiteness readback with speculative backward.
+                    let mut dl_asg: Vec<&folo_core::Tensor> = Vec::with_capacity(4);
+                    dl_asg.push(&o2m_dev.stats);
+                    if let Some(o) = &o2o_dev {
+                        dl_asg.push(&o.stats);
                     }
-                    LiveFiniteCheck::DeviceScalar(s) => s.item::<f32>()?.is_finite(),
-                };
-                let finite = items.is_finite() && total_value.is_finite() && bn_finite;
-                let grads = if finite { Some(grads_res?) } else { None };
-                (finite, items, None, (None, None), grads)
+                    dl_asg.push(&o2m_asg.picks);
+                    dl_asg.push(&o2m_asg.slots);
+                    let mut dls = folo_gpu::download_many(c, &dl_asg)?.into_iter();
+                    let o2m_st = dls.next().expect("o2m stats").to_vec::<f32>()?;
+                    let (mut total_value, mut items, _, _, o2m_ok) = decode_device_loss_values(&o2m_st);
+                    let mut o2o_ok = true;
+                    if has_o2o {
+                        let o2o_st = dls.next().expect("o2o stats").to_vec::<f32>()?;
+                        let (o_val, o_items, _, _, ok) = decode_device_loss_values(&o2o_st);
+                        o2o_ok = ok;
+                        let w_o = 1.0 - w_m;
+                        let mix = |a: f32, b: f32| w_m * a + w_o * b;
+                        total_value = mix(total_value, o_val);
+                        items = LossItems {
+                            box_: mix(items.box_, o_items.box_),
+                            cls: mix(items.cls, o_items.cls),
+                            dfl: mix(items.dfl, o_items.dfl),
+                        };
+                    }
+                    let picks = dls.next().expect("picks").to_vec::<u32>()?;
+                    let slots = dls.next().expect("slots").to_vec::<u32>()?;
+                    let base_finite = o2m_ok && o2o_ok && items.is_finite() && total_value.is_finite();
+                    if !base_finite {
+                        drop((box_raw, iou_t, total, o2m_dev, o2m_asg, o2o_dev, out));
+                        (false, items, None, (None, None), None)
+                    } else {
+                        let host_asg = host_assignment_from_device(
+                            n,
+                            out.num_anchors(),
+                            out.num_classes,
+                            &targets,
+                            o2m_asg.desc.g,
+                            o2m_asg.desc.k,
+                            &picks,
+                            &slots,
+                        );
+                        let l_iou = crate::model::v2::iou_quality_loss(
+                            &f32_head(&iou_t)?,
+                            &box_raw,
+                            &out.anchors,
+                            &host_asg,
+                            out.reg_max,
+                            1.0,
+                        )?;
+                        drop((box_raw, iou_t, o2m_asg));
+                        total = total.add(&l_iou)?;
+                        let bn_probe = snapshot.prepare_live_finite_check()?;
+                        let bn_batched = matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device);
+                        let mut dl_fin: Vec<&folo_core::Tensor> = Vec::with_capacity(2);
+                        // Check the combined `total` scalar (`base + l_iou`) so an overflow in their sum is caught.
+                        dl_fin.push(&total);
+                        if bn_batched && let LiveFiniteCheck::DeviceScalar(ref s) = bn_probe {
+                            dl_fin.push(s);
+                        }
+                        let pending = folo_gpu::download_many_deferred(c, &dl_fin)?;
+                        let grads_res = match &self.scaler {
+                            Some(sc) => total.mul_scalar(sc.scale() as f32).and_then(|t| t.backward()),
+                            None => total.backward(),
+                        };
+                        drop((l_iou, total, o2m_dev, o2o_dev, out));
+                        c.flush();
+                        let mut dls = pending.into_iter();
+                        let total_finite =
+                            dls.next().expect("total scalar").finish()?.item::<f32>()?.is_finite();
+                        let bn_finite = match bn_probe {
+                            LiveFiniteCheck::Ready(ok) => ok,
+                            LiveFiniteCheck::DeviceScalar(_) if bn_batched => {
+                                dls.next().expect("bn scalar").finish()?.item::<f32>()?.is_finite()
+                            }
+                            LiveFiniteCheck::DeviceScalar(s) => s.item::<f32>()?.is_finite(),
+                        };
+                        let finite = total_finite && bn_finite;
+                        let grads = if finite { Some(grads_res?) } else { None };
+                        (finite, items, None, (None, None), grads)
+                    }
+                } else {
+                    drop((box_raw, o2m_asg));
+                    let bn_probe = snapshot.prepare_live_finite_check()?;
+                    let bn_batched =
+                        matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device);
+                    let mut dl_tensors: Vec<&folo_core::Tensor> = Vec::with_capacity(3);
+                    dl_tensors.push(&o2m_dev.stats);
+                    if let Some(o) = &o2o_dev {
+                        dl_tensors.push(&o.stats);
+                    }
+                    if bn_batched && let LiveFiniteCheck::DeviceScalar(ref s) = bn_probe {
+                        dl_tensors.push(s);
+                    }
+                    // Submit forward + loss + BN finiteness + staging copies in one batch without blocking, then
+                    // speculatively encode and flush backward so the GPU never idles waiting on host stat readbacks.
+                    // Hold the backward result until the probes resolve so a confirmed non-finite batch always runs
+                    // the bad-batch BN restore & skip handler instead of failing early on a speculative backward error.
+                    let pending = folo_gpu::download_many_deferred(c, &dl_tensors)?;
+                    let grads_res = match &self.scaler {
+                        // The scale is a power of two, so the scaled loss (and every gradient before f16 rounding) is
+                        // exact.
+                        Some(sc) => total.mul_scalar(sc.scale() as f32).and_then(|t| t.backward()),
+                        None => total.backward(),
+                    };
+                    drop(total);
+                    drop(o2m_dev);
+                    drop(o2o_dev);
+                    drop(out);
+                    c.flush();
+
+                    let mut dls = pending.into_iter();
+                    let o2m_st = dls.next().expect("o2m stats").finish()?.to_vec::<f32>()?;
+                    let (mut total_value, mut items, _, _, _) = decode_device_loss_values(&o2m_st);
+                    if has_o2o {
+                        let o2o_st = dls.next().expect("o2o stats").finish()?.to_vec::<f32>()?;
+                        let (o_val, o_items, _, _, _) = decode_device_loss_values(&o2o_st);
+                        let w_o = 1.0 - w_m;
+                        let mix = |a: f32, b: f32| w_m * a + w_o * b;
+                        total_value = mix(total_value, o_val);
+                        items = LossItems {
+                            box_: mix(items.box_, o_items.box_),
+                            cls: mix(items.cls, o_items.cls),
+                            dfl: mix(items.dfl, o_items.dfl),
+                        };
+                    }
+                    let bn_finite = match bn_probe {
+                        LiveFiniteCheck::Ready(ok) => ok,
+                        LiveFiniteCheck::DeviceScalar(_) if bn_batched => {
+                            dls.next().expect("bn scalar").finish()?.item::<f32>()?.is_finite()
+                        }
+                        LiveFiniteCheck::DeviceScalar(s) => s.item::<f32>()?.is_finite(),
+                    };
+                    let finite = items.is_finite() && total_value.is_finite() && bn_finite;
+                    let grads = if finite { Some(grads_res?) } else { None };
+                    (finite, items, None, (None, None), grads)
+                }
             } else {
                 let need_asg = need_kd_asg || iou_raw.is_some();
                 let (mut loss, mut kd_asg) = detection_loss_for_distill_with_wiou_mean(
@@ -622,6 +714,49 @@ impl Trainer {
 
 fn loss_json(i: &LossItems) -> folo_api::Loss {
     folo_api::Loss { box_: i.box_, cls: i.cls, dfl: i.dfl, total: i.total() }
+}
+
+/// Unpack pre-downloaded GPU assignment buffers (`picks`, `slots`) into a host [`BatchAssignment`], matching
+/// `DistillAssignment::as_host` identically without extra GPU readbacks.
+#[allow(clippy::too_many_arguments)]
+fn host_assignment_from_device(
+    batch: usize,
+    num_anchors: usize,
+    num_classes: usize,
+    targets: &[ImageTargets],
+    g: usize,
+    k: usize,
+    picks: &[u32],
+    slots: &[u32],
+) -> BatchAssignment {
+    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = Vec::new();
+    for s in 0..batch * g * k {
+        if slots[2 * s + 1] == 1 {
+            let (i, gi) = (s / (g * k), (s / k) % g);
+            let a = picks[3 * s];
+            fg.push((i as u32, a, targets[i].labels[gi], f32::from_bits(slots[2 * s]), targets[i].boxes[gi]));
+        }
+    }
+    fg.sort_by_key(|e| (e.0, e.1));
+    let mut out = BatchAssignment {
+        batch,
+        num_anchors,
+        num_classes,
+        image: Vec::with_capacity(fg.len()),
+        anchor: Vec::with_capacity(fg.len()),
+        label: Vec::with_capacity(fg.len()),
+        score: Vec::with_capacity(fg.len()),
+        target: Vec::with_capacity(fg.len()),
+        inputs_finite: true,
+    };
+    for (img, a, cls, sc, bx) in fg {
+        out.image.push(img);
+        out.anchor.push(a);
+        out.label.push(cls);
+        out.score.push(sc);
+        out.target.push(bx);
+    }
+    out
 }
 
 /// The epoch's distillation log line (docs/MODEL.md §8.9): the mean reported terms (`cls_gain · L_kc` and

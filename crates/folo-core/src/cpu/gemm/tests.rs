@@ -234,3 +234,57 @@ fn a_rows_kernels_are_bitwise_the_packed_kernel() {
         }
     }
 }
+
+/// The packed-A + strided-B micro-kernel and [`gemm_packed_a_strided_b_serial`] (both `ldb == NR` packed fast
+/// path and `ldb > NR` strided path) match [`kernel`] and [`sgemm`] bit for bit.
+#[test]
+fn packed_a_strided_b_matches_packed_kernel_bitwise() {
+    use super::kernel::{StridedBKernel, strided_b_kernel, strided_b_kernel_generic};
+    let pairs: [(Kernel, StridedBKernel); 2] =
+        [(kernel_generic, strided_b_kernel_generic), (kernel(), strided_b_kernel())];
+    for (kern, sbkern) in pairs {
+        for kc in [0, 1, 2, 3, 4, 5, 41] {
+            let pa = data(kc * MR, 21);
+            let b_packed = data(kc * NR, 22);
+            let ldb = 3 * NR;
+            let mut b_strided = vec![f32::NAN; kc * ldb];
+            for p in 0..kc {
+                b_strided[p * ldb + NR..p * ldb + 2 * NR].copy_from_slice(&b_packed[p * NR..(p + 1) * NR]);
+            }
+            for mr in 1..=MR {
+                for acc in [false, true] {
+                    let prior = data(MR * NR, 23);
+                    let (mut want, mut got) = (prior.clone(), prior);
+                    // SAFETY: panels and strided B block are sized as required.
+                    unsafe {
+                        kern(kc, pa.as_ptr(), b_packed.as_ptr(), want.as_mut_ptr(), NR, mr, NR, acc, None);
+                        let b_ptr = if kc == 0 { b_strided.as_ptr() } else { b_strided.as_ptr().add(NR) };
+                        sbkern(kc, pa.as_ptr(), b_ptr, ldb, got.as_mut_ptr(), NR, mr, acc);
+                    }
+                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&got), bits(&want), "strided-B kernel kc={kc} mr={mr} acc={acc}");
+                }
+            }
+        }
+    }
+
+    // End-to-end driver check across `ldb == NR`, `ldb > NR`, ragged `m`, and `k > KC`.
+    for &(m, n, k) in &[(1, 16, 0), (1, 16, 17), (5, 16, 300), (13, 32, 300), (18, 64, 64)] {
+        let a = data(m * k, 31);
+        let b = data(k * n, 32);
+        let pm = m.div_ceil(MR);
+        let mut a_packed = vec![0f32; pm * k * MR];
+        for i in 0..m {
+            let (p, r) = (i / MR, i % MR);
+            for kk in 0..k {
+                a_packed[(p * k + kk) * MR + r] = a[i * k + kk];
+            }
+        }
+        let mut got = vec![f32::NAN; m * n];
+        gemm_packed_a_strided_b_serial(m, n, k, &a_packed, &b, n, &mut got, n);
+        let mut want = vec![f32::NAN; m * n];
+        sgemm(m, n, k, &a, k, 1, &b, n, 1, &mut want, n);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "gemm_packed_a_strided_b_serial {m}x{n}x{k}");
+    }
+}

@@ -44,6 +44,8 @@ mod sites;
 mod storage;
 pub use storage::poison_uninit;
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(doc)]
@@ -309,6 +311,12 @@ pub async fn download_many_async(ctx: &GpuContext, tensors: &[&Tensor]) -> Resul
     Ok(out)
 }
 
+static CONTEXT_REG_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_CONTEXTS: RefCell<(u64, Vec<(Device, GpuContext)>)> = const { RefCell::new((0, Vec::new())) };
+}
+
 /// Registers a [`GpuBackend`] over `ctx` as folo-core's `device` and remembers the pair for [`context_for`], which
 /// the tensor-level kernels outside the `Backend` trait (such as [`crate::detect`]) use to find the context.
 pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
@@ -316,6 +324,7 @@ pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
     let mut m = contexts().lock().expect("context registry lock");
     m.retain(|(d, _)| *d != device);
     m.push((device, ctx));
+    CONTEXT_REG_EPOCH.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -326,12 +335,94 @@ fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> {
 
 /// The context serving `device`, if it was registered through [`init`] or [`register`].
 pub fn context_for(device: Device) -> Option<GpuContext> {
-    contexts()
-        .lock()
-        .expect("context registry lock")
-        .iter()
-        .find(|(d, _)| *d == device)
-        .map(|(_, c)| c.clone())
+    if device.is_cpu() {
+        return None;
+    }
+    let epoch = CONTEXT_REG_EPOCH.load(Ordering::Acquire);
+    let mut dropped = Vec::new();
+    let found = LOCAL_CONTEXTS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != epoch {
+            let (fresh, new_epoch) = {
+                let m = contexts().lock().expect("context registry lock");
+                (m.clone(), CONTEXT_REG_EPOCH.load(Ordering::Acquire))
+            };
+            dropped = std::mem::replace(&mut cache.1, fresh);
+            cache.0 = new_epoch;
+        }
+        cache.1.iter().find(|(d, _)| *d == device).map(|(_, c)| c.clone())
+    });
+    drop(dropped);
+    found
+}
+
+/// Fast-path conversion for a proven-identity batch of `[oh, ow, 3]` `U8` RGB tensors packed contiguously
+/// back-to-back in one GPU buffer from a 4-byte-aligned start offset into `[B, 3, oh, ow]` (`F32` or `F16`),
+/// scaled by `scale`, in a single `rgb8_hwc_to_chw_norm` dispatch. Returns `Ok(None)` when the tensors do not
+/// satisfy the contiguous packed-buffer layout so callers can fall back to [`Tensor::letterbox_rgb8`].
+pub fn rgb8_hwc_to_chw_norm_batch(
+    ctx: &GpuContext,
+    device: Device,
+    images: &[&Tensor],
+    oh: usize,
+    ow: usize,
+    scale: f32,
+    dtype: CoreDType,
+) -> Result<Option<Tensor>> {
+    if images.is_empty() || oh == 0 || ow == 0 {
+        return Ok(None);
+    }
+    let kdt = match dtype {
+        CoreDType::F32 => crate::DType::F32,
+        CoreDType::F16 if ctx.caps().shader_f16 => crate::DType::F16,
+        _ => return Ok(None),
+    };
+    let Some(per) = oh.checked_mul(ow).and_then(|p| p.checked_mul(3)) else { return Ok(None) };
+    let Some(len) = images.len().checked_mul(per) else { return Ok(None) };
+    let mut first_buf: Option<wgpu::Buffer> = None;
+    let mut first_off = 0usize;
+    for (i, &im) in images.iter().enumerate() {
+        if im.device() != device
+            || im.dtype() != CoreDType::U8
+            || !im.is_contiguous()
+            || im.dims() != [oh, ow, 3]
+        {
+            return Ok(None);
+        }
+        let Some((buf, off)) = im.with_view(|v| match v.storage {
+            Storage::Device(ds) => {
+                ds.downcast_ref::<GpuStorage>().map(|s| (s.buf.raw().clone(), v.layout.offset()))
+            }
+            Storage::Cpu(_) => None,
+        }) else {
+            return Ok(None);
+        };
+        if i == 0 {
+            if !off.is_multiple_of(4) || off.checked_add(len).is_none_or(|e| e > u32::MAX as usize) {
+                return Ok(None);
+            }
+            first_buf = Some(buf);
+            first_off = off;
+        } else if off != first_off + i * per || first_buf.as_ref() != Some(&buf) {
+            return Ok(None);
+        }
+    }
+    let first_buf = first_buf.expect("non-empty images");
+    let out = ctx.alloc(kdt.bytes(len)).core()?;
+    crate::kernels::vision::rgb8_hwc_to_chw_norm(
+        ctx,
+        &first_buf,
+        out.raw(),
+        images.len(),
+        oh,
+        ow,
+        first_off,
+        0,
+        scale,
+        kdt,
+    )
+    .core()?;
+    Ok(Some(tensor_from_buffer(device, dtype, [images.len(), 3, oh, ow], out)?))
 }
 
 /// A folo-core tensor of `shape` over a pooled buffer holding its elements of `dtype` (dense from byte 0).

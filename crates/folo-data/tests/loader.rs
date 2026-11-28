@@ -348,3 +348,67 @@ fn multi_epoch_reseeding_is_deterministic_across_workers_and_formats() {
         assert!(collect(&loader, 0).is_empty());
     }
 }
+
+#[test]
+fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
+    let ds = rect_dataset(16);
+    for (workers, u8_images) in [(0, true), (0, false), (2, true), (2, false)] {
+        let loader = DataLoader::new(
+            ds.clone(),
+            LoaderConfig {
+                batch_size: 4,
+                imgsz: 32,
+                workers,
+                u8_images,
+                shuffle: false,
+                augment: None,
+                prefetch_batches: 1,
+                ..LoaderConfig::default()
+            },
+        )
+        .unwrap();
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut reuses = 0usize;
+        let mut first_epoch = Vec::new();
+        let epoch0 = loader.epoch(0);
+        let recycler = epoch0.recycler();
+        for batch in epoch0 {
+            let mut b = batch.unwrap();
+            let ptr = if u8_images { b.images_u8.as_ptr() as usize } else { b.images.as_ptr() as usize };
+            if !seen_ptrs.insert(ptr) {
+                reuses += 1;
+            }
+            first_epoch.push(b.clone());
+            // Exercise explicit recycling (as GPU Feeder does right after staging).
+            recycler.recycle_batch(&mut b);
+            assert!(b.images_u8.is_empty() && b.images.is_empty());
+        }
+        // Second epoch reuses the exact same pooled buffers and produces bit-identical batches.
+        let mut second_epoch = Vec::new();
+        for batch in loader.epoch(1) {
+            let b = batch.unwrap();
+            let ptr = if u8_images { b.images_u8.as_ptr() as usize } else { b.images.as_ptr() as usize };
+            if !seen_ptrs.insert(ptr) {
+                reuses += 1;
+            }
+            second_epoch.push(b.clone());
+            // Verify `Batch` remains movable by field (no custom `Drop`) and constructible as a struct literal.
+            let moved_u8 = b.images_u8;
+            let moved_f32 = b.images;
+            recycler.recycle_u8(moved_u8);
+            recycler.recycle_f32(moved_f32);
+            let _literal = Batch {
+                images: Vec::new(),
+                images_u8: Vec::new(),
+                shape: b.shape,
+                targets: b.targets,
+                meta: b.meta,
+            };
+        }
+        assert_eq!(first_epoch, second_epoch, "workers={workers} u8={u8_images}");
+        assert!(
+            reuses >= 4,
+            "expected buffer reuse across 8 batches (workers={workers} u8={u8_images}), got {reuses}"
+        );
+    }
+}

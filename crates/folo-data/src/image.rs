@@ -292,6 +292,8 @@ fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
     let Some(rgb_bytes) = n.checked_mul(3) else {
         return Some(decode_dynamic(dec));
     };
+    // `zune-jpeg` can return `Ok(())` on truncated or malformed multi-SOS streams (even with a trailing EOI)
+    // without writing remaining rows, so JPEG output stays zeroed to match `image::load_from_memory` byte for byte.
     Some(match dec.color_type() {
         ColorType::Rgb8 => {
             let mut data = crate::buffers::zeroed(rgb_bytes);
@@ -340,12 +342,12 @@ fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
     };
     Some(match dec.color_type() {
         ColorType::Rgb8 => {
-            let mut data = crate::buffers::zeroed(rgb_bytes);
+            let mut data = crate::buffers::scratch(rgb_bytes);
             dec.read_image(&mut data).map(|()| Image { width, height, data })
         }
         ColorType::Rgba8 => match n.checked_mul(4) {
             Some(rgba_bytes) => {
-                let mut rgba = crate::buffers::zeroed(rgba_bytes);
+                let mut rgba = crate::buffers::scratch(rgba_bytes);
                 dec.read_image(&mut rgba).map(|()| {
                     let mut data = crate::buffers::scratch(rgb_bytes);
                     crate::simd::planar::rgba_to_rgb(&rgba, &mut data);
@@ -356,7 +358,7 @@ fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
             None => decode_dynamic(dec),
         },
         ColorType::L8 => {
-            let mut luma = crate::buffers::zeroed(n);
+            let mut luma = crate::buffers::scratch(n);
             dec.read_image(&mut luma).map(|()| {
                 let mut data = crate::buffers::scratch(rgb_bytes);
                 crate::simd::planar::luma_to_rgb(&luma, &mut data);
@@ -833,5 +835,75 @@ mod tests {
                 assert_eq!(img.pixel(x, y), want, "({x},{y})");
             }
         }
+    }
+
+    /// Under `buffers::pooled`, recycled dirty buffers (`0xAA`) never leak into decoded pixels for complete
+    /// JPEGs (scratch path), truncated JPEGs (zeroed fallback), or PNGs (scratch path).
+    #[test]
+    fn pooled_dirty_buffers_decode_identically_to_generic() {
+        use image::{ExtendedColorType, ImageEncoder};
+        let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let generic = |bytes: &[u8]| {
+            image::load_from_memory(bytes).map(|d| {
+                let rgb = d.into_rgb8();
+                (rgb.width(), rgb.height(), rgb.into_raw())
+            })
+        };
+        // Large enough (> 64 KiB `buffers::MIN_LEN`) to exercise the pooled scratch/zeroed paths.
+        let (w, h) = (200u32, 160u32);
+        let n = (w * h) as usize;
+        let mut img = Image::new(w, h, [0, 0, 0]);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(37) % 251) as u8;
+        }
+        let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
+        let rgba: Vec<u8> = img.data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 200]).collect();
+
+        let jpg_rgb = encode(&img, ImageFormat::Jpeg(90)).unwrap();
+        let mut jpg_luma = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_luma, 85)
+            .write_image(&luma, w, h, ExtendedColorType::L8)
+            .unwrap();
+        let mut png_rgb = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_rgb)
+            .write_image(&img.data, w, h, ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut png_rgba = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_rgba)
+            .write_image(&rgba, w, h, ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut png_luma = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_luma)
+            .write_image(&luma, w, h, ExtendedColorType::L8)
+            .unwrap();
+
+        let dirty_seed = |len: usize| {
+            let mut b = crate::buffers::scratch(len);
+            b.fill(0xAA);
+            crate::buffers::recycle(b);
+        };
+        crate::buffers::pooled(|| {
+            // Complete JPEGs, truncated JPEGs, and truncated JPEGs with a trailing EOI (zeroed path).
+            for f in [&jpg_rgb, &jpg_luma] {
+                let mut trunc_with_eoi = f[..f.len() * 2 / 3].to_vec();
+                trunc_with_eoi.extend_from_slice(&[0xFF, 0xD9]);
+                for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_with_eoi[..]] {
+                    dirty_seed(n * 3);
+                    dirty_seed(n);
+                    let got = decode_jpeg(bytes).unwrap().unwrap();
+                    let (gw, gh, gdata) = generic(bytes).unwrap();
+                    assert_eq!((got.width, got.height, got.data), (gw, gh, gdata));
+                }
+            }
+            // PNGs (scratch path).
+            for f in [&png_rgb, &png_rgba, &png_luma] {
+                dirty_seed(n * 4);
+                dirty_seed(n * 3);
+                dirty_seed(n);
+                let got = decode_png(f).unwrap().unwrap();
+                let (gw, gh, gdata) = generic(f).unwrap();
+                assert_eq!((got.width, got.height, got.data), (gw, gh, gdata));
+            }
+        });
     }
 }

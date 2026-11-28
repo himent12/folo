@@ -41,7 +41,9 @@ struct GenCfg {
     ta: bool,
     tb: bool,
     vc: bool,
-    check: bool,
+    check_m: bool,
+    check_n: bool,
+    check_k: bool,
     mode: u32,
     phase: bool,
     subpixel: bool,
@@ -69,6 +71,9 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
     let (va, vb, vc) = (spec.get_bool("VEC_A"), spec.get_bool("VEC_B"), spec.get_bool("VEC_C"));
     let (ta, tb) = (spec.get_bool("TRANS_A"), spec.get_bool("TRANS_B"));
     let check = spec.get_bool("CHECK");
+    let check_m = check || spec.get_bool("CHECK_M");
+    let check_n = check || spec.get_bool("CHECK_N");
+    let check_k = check || spec.get_bool("CHECK_K");
     // 0 = plain GEMM, 1 = conv forward, 2 = conv input gradient, 3 = conv weight gradient.
     let mode = spec.get_u32("CONV_MODE", 0);
     let conv_mode = mode != 0;
@@ -131,7 +136,9 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
         ta,
         tb,
         vc,
-        check,
+        check_m,
+        check_n,
+        check_k,
         mode,
         phase,
         subpixel,
@@ -166,15 +173,35 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
     if sites {
         s.push_str(conv::SITES_BINDING);
     }
-    let (at, aw) = if as_vec { ("vec4<f32>", bm4) } else { ("f32", bm) };
-    let (bt, bw) = if bs_vec { ("vec4<f32>", bn4) } else { ("f32", bn + 4 * u32::from(wg_pad)) };
+    let (at, aw) = if as_vec { ("vec4<f32>", bm4) } else { ("f32", bm + 1) };
+    let b_pad = if wg_pad {
+        4
+    } else if tb || mode == 3 {
+        1
+    } else {
+        0
+    };
+    let (bt, bw) = if bs_vec { ("vec4<f32>", bn4) } else { ("f32", bn + b_pad) };
     let _ = writeln!(s, "var<workgroup> As: array<array<{at}, {aw}>, {}>;", 2 * bk);
     let _ = writeln!(s, "var<workgroup> Bs: array<array<{bt}, {bw}>, {}>;", 2 * bk);
     let _ = writeln!(s, "@compute @workgroup_size({wgx}, {wgy}, 1)");
     s.push_str(
         "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid3: vec3<u32>) {\n",
     );
-    let _ = writeln!(s, "  let tx = lid3.x; let ty = lid3.y; let tid = ty * {wgx}u + tx;");
+    let _ = writeln!(s, "  let tid = lid3.y * {wgx}u + lid3.x;");
+    if wgx == 16 && wgy == 4 {
+        s.push_str(
+            "  let warp = tid >> 5u; let lane = tid & 31u;\n\
+             \x20 let ty = lane >> 3u; let tx = warp * 8u + (lane & 7u);\n",
+        );
+    } else if wgx == 16 && wgy >= 8 && wgy.is_multiple_of(4) {
+        s.push_str(
+            "  let warp = tid >> 5u; let lane = tid & 31u;\n\
+             \x20 let ty = (warp >> 1u) * 4u + (lane >> 3u); let tx = (warp & 1u) * 8u + (lane & 7u);\n",
+        );
+    } else {
+        s.push_str("  let tx = lid3.x; let ty = lid3.y;\n");
+    }
     // Runs of 16 pixels where the tile is that deep (two 32-byte sectors per column and load).
     let wb = (mode == 3).then(|| conv::wgrad_b_units(threads, bk, bn, spec.get_u32("WG_RUN", bk.min(16))));
     if let Some(wb) = &wb {
@@ -348,46 +375,72 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
         } else {
             (format!("ra[{}]", u / 4), format!("[{}]", u % 4))
         };
-        let (idx, cond) = match (g.pa.vec, g.ta) {
+        let (idx, m_cond, k_cond) = match (g.pa.vec, g.ta) {
             // Weight gradient: k = (n, pixel) folds the batch into K; `PER_IMG` takes the linear path below.
             (true, false) if g.mode == 3 && !g.per_img => (
                 format!(
                     "(offA + ((k0 + ai * 4u) / OHOW) * SAN + (m0 + {o}) * OHOW + (k0 + ai * 4u) % OHOW) / 4u"
                 ),
-                format!("m0 + {o} < M && k0 + ai * 4u < K"),
+                format!("m0 + {o} < M"),
+                "k0 + ai * 4u < K".to_string(),
             ),
             (false, false) if g.mode == 3 && !g.per_img => (
                 format!("offA + ((k0 + ai) / OHOW) * SAN + (m0 + {o}) * OHOW + (k0 + ai) % OHOW"),
-                format!("m0 + {o} < M && k0 + ai < K"),
+                format!("m0 + {o} < M"),
+                "k0 + ai < K".to_string(),
             ),
             (true, false) => (
                 format!("(offA / 4u) + (m0 + {o}) * (lda / 4u) + ((k0 >> 2u) + ai)"),
-                format!("m0 + {o} < M && k0 + ai * 4u < K"),
+                format!("m0 + {o} < M"),
+                "k0 + ai * 4u < K".to_string(),
             ),
             (true, true) => (
                 format!("(offA / 4u) + (k0 + {o}) * (lda / 4u) + ((m0 >> 2u) + ai)"),
-                format!("k0 + {o} < K && m0 + ai * 4u < M"),
+                "m0 + ai * 4u < M".to_string(),
+                format!("k0 + {o} < K"),
             ),
-            (false, false) => {
-                (format!("offA + (m0 + {o}) * lda + k0 + ai"), format!("m0 + {o} < M && k0 + ai < K"))
-            }
-            (false, true) => {
-                (format!("offA + (k0 + {o}) * lda + m0 + ai"), format!("k0 + {o} < K && m0 + ai < M"))
-            }
+            (false, false) => (
+                format!("offA + (m0 + {o}) * lda + k0 + ai"),
+                format!("m0 + {o} < M"),
+                "k0 + ai < K".to_string(),
+            ),
+            (false, true) => (
+                format!("offA + (k0 + {o}) * lda + m0 + ai"),
+                "m0 + ai < M".to_string(),
+                format!("k0 + {o} < K"),
+            ),
         };
         let val = if g.pa.vec { format!("vec4<f32>(A[{idx}])") } else { format!("f32(A[{idx}])") };
         let zero = if g.pa.vec { "vec4<f32>(0.0)" } else { "0.0" };
-        if g.check {
-            let _ =
-                writeln!(load, "    if ({cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}");
-        } else {
-            let _ = writeln!(load, "    {reg}{comp} = {val};");
+        match (g.check_m, g.check_k) {
+            (true, true) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({m_cond} && {k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (true, false) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({m_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (false, true) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (false, false) => {
+                let _ = writeln!(load, "    {reg}{comp} = {val};");
+            }
         }
     }
     if let Some(wb) = wb {
         let reg = |u: usize| format!("rb[{}][{}]", u / 4, u % 4);
-        load.push_str(&conv::wgrad_b_load(wb, "B", reg, "f32", "0.0", g.per_img, (g.check, g.check)));
+        load.push_str(&conv::wgrad_b_load(wb, "B", reg, "f32", "0.0", g.per_img, (g.check_k, g.check_n)));
     }
+    let kcheck = if g.check_k { "k < K && " } else { "" };
     for u in 0..g.pb.count {
         let o = format!("(bo + {}u)", u * g.pb.step);
         let (reg, comp) = if g.pb.vec {
@@ -398,7 +451,7 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
         let dst = format!("{reg}{comp}");
         match g.mode {
             1 if g.tap_mask => {
-                load.push_str(&conv::fwd_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check));
+                load.push_str(&conv::fwd_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check_k));
                 continue;
             }
             1 => {
@@ -407,14 +460,14 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
                     load,
                     "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
                      \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
-                     \x20     if (cjok && k < K && ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{\n\
+                     \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{\n\
                      \x20       {dst} = f32(B[offB + (ci * IH + u32(ih)) * IW + u32(iw)]);\n\
                      \x20     }} else {{ {dst} = 0.0; }} }}"
                 );
                 continue;
             }
             2 if g.phase_tap_mask => {
-                load.push_str(&conv::phase_tap_mask_load("B", "pbase", &dst, "f32", "0.0", &o, g.check));
+                load.push_str(&conv::phase_tap_mask_load("B", "pbase", &dst, "f32", "0.0", &o, g.check_k));
                 continue;
             }
             2 if g.phase => {
@@ -424,7 +477,7 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
                     "    {{ let k = k0 + {o}; let co = k / (PTH * PTW); let r = k % (PTH * PTW);\n\
                      \x20     let oh = ca - i32(r / PTW); let ow = cb - i32(r % PTW);\n\
                      \x20     var v = 0.0;\n\
-                     \x20     if (cjok && k < K && oh >= 0 && ow >= 0 && oh < i32(OH) && ow < i32(OW)) {{\n\
+                     \x20     if (cjok && {kcheck}oh >= 0 && ow >= 0 && oh < i32(OH) && ow < i32(OW)) {{\n\
                      \x20       v = f32(B[offB + (co * OH + u32(oh)) * OW + u32(ow)]);\n\
                      \x20     }}\n\
                      \x20     {dst} = v; }}"
@@ -432,7 +485,7 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
                 continue;
             }
             2 if g.dx_tap_mask => {
-                load.push_str(&conv::dx_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check));
+                load.push_str(&conv::dx_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check_k));
                 continue;
             }
             2 => {
@@ -442,7 +495,7 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
                     "    {{ let k = k0 + {o}; let co = k / (KH * KW); let r = k % (KH * KW);\n\
                      \x20     let th = cih - i32((r / KW) * DH); let tw = ciw - i32((r % KW) * DW);\n\
                      \x20     var v = 0.0;\n\
-                     \x20     if (cjok && k < K && th >= 0 && tw >= 0) {{\n\
+                     \x20     if (cjok && {kcheck}th >= 0 && tw >= 0) {{\n\
                      \x20       let uh = u32(th); let uw = u32(tw);\n\
                      \x20       if (uh % SH == 0u && uw % SW == 0u && uh / SH < OH && uw / SW < OW) {{\n\
                      \x20         v = f32(B[offB + (co * OH + uh / SH) * OW + uw / SW]);\n\
@@ -456,21 +509,27 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
             3 => continue,
             _ => {}
         }
-        let (idx, cond) = match (g.pb.vec, g.tb) {
+        let (idx, k_cond, n_cond) = match (g.pb.vec, g.tb) {
             (true, false) => (
                 format!("(offB / 4u) + (k0 + {o}) * (ldb / 4u) + ((n0 >> 2u) + bi)"),
-                format!("k0 + {o} < K && n0 + bi * 4u < N"),
+                format!("k0 + {o} < K"),
+                "n0 + bi * 4u < N".to_string(),
             ),
             (true, true) => (
                 format!("(offB / 4u) + (n0 + {o}) * (ldb / 4u) + ((k0 >> 2u) + bi)"),
-                format!("n0 + {o} < N && k0 + bi * 4u < K"),
+                "k0 + bi * 4u < K".to_string(),
+                format!("n0 + {o} < N"),
             ),
-            (false, false) => {
-                (format!("offB + (k0 + {o}) * ldb + n0 + bi"), format!("k0 + {o} < K && n0 + bi < N"))
-            }
-            (false, true) => {
-                (format!("offB + (n0 + {o}) * ldb + k0 + bi"), format!("n0 + {o} < N && k0 + bi < K"))
-            }
+            (false, false) => (
+                format!("offB + (k0 + {o}) * ldb + n0 + bi"),
+                format!("k0 + {o} < K"),
+                "n0 + bi < N".to_string(),
+            ),
+            (false, true) => (
+                format!("offB + (n0 + {o}) * ldb + k0 + bi"),
+                "k0 + bi < K".to_string(),
+                format!("n0 + {o} < N"),
+            ),
         };
         let fetch = match (g.cat > 1, g.pb.vec) {
             (true, true) => format!("cat_b(k0 + {o}, (n0 >> 2u) + bi, b1)"),
@@ -479,11 +538,28 @@ fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
         };
         let val = if g.pb.vec { format!("vec4<f32>({fetch})") } else { format!("f32({fetch})") };
         let zero = if g.pb.vec { "vec4<f32>(0.0)" } else { "0.0" };
-        if g.check {
-            let _ =
-                writeln!(load, "    if ({cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}");
-        } else {
-            let _ = writeln!(load, "    {reg}{comp} = {val};");
+        match (g.check_k, g.check_n) {
+            (true, true) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({k_cond} && {n_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (true, false) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (false, true) => {
+                let _ = writeln!(
+                    load,
+                    "    if ({n_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
+                );
+            }
+            (false, false) => {
+                let _ = writeln!(load, "    {reg}{comp} = {val};");
+            }
         }
     }
     load
@@ -602,23 +678,37 @@ fn emit_epilogue(s: &mut String, g: &GenCfg) {
         for r in 0..4 {
             let row_i = i * 4 + r;
             let _ = writeln!(s, "  {{\n    let row = m0 + ({}u + ty) * 4u + {r}u;", i * g.wgy);
-            s.push_str("    if (row < M) {\n");
+            if g.check_m {
+                s.push_str("    if (row < M) {\n");
+            } else {
+                s.push_str("    {\n");
+            }
             for j in 0..g.tn / 4 {
                 let _ = writeln!(s, "    {{\n      let col = n0 + ({}u + tx) * 4u;", j * g.wgx);
                 let _ = writeln!(s, "      var v = acc_{row_i}_{j} * alpha;");
                 match g.bias {
                     1 => s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n"),
-                    2 => s.push_str(
+                    2 if g.check_n => s.push_str(
                         "      v += vec4<f32>(f32(BIAS[offBias + min(col, N - 1u)]), f32(BIAS[offBias + min(col + 1u, N - 1u)]),\n\
                          \x20                f32(BIAS[offBias + min(col + 2u, N - 1u)]), f32(BIAS[offBias + min(col + 3u, N - 1u)]));\n",
+                    ),
+                    2 => s.push_str(
+                        "      v += vec4<f32>(f32(BIAS[offBias + col]), f32(BIAS[offBias + col + 1u]),\n\
+                         \x20                f32(BIAS[offBias + col + 2u]), f32(BIAS[offBias + col + 3u]));\n",
                     ),
                     _ => {}
                 }
                 s.push_str("      v = unary4(ACT, v, act_alpha);\n");
                 if g.vc {
                     let cast = if g.c_f16 { "vec4<f16>(v)" } else { "v" };
-                    let _ =
-                        writeln!(s, "      if (col < N) {{ C[(offC + row * ldc + col) / 4u] = {cast}; }}");
+                    if g.check_n {
+                        let _ = writeln!(
+                            s,
+                            "      if (col < N) {{ C[(offC + row * ldc + col) / 4u] = {cast}; }}"
+                        );
+                    } else {
+                        let _ = writeln!(s, "      C[(offC + row * ldc + col) / 4u] = {cast};");
+                    }
                 } else {
                     if g.phase {
                         s.push_str("      var pp = ppix_at(col);\n");
@@ -626,10 +716,14 @@ fn emit_epilogue(s: &mut String, g: &GenCfg) {
                     for c in 0..4 {
                         let cast = if g.c_f16 { format!("f16(v[{c}])") } else { format!("v[{c}]") };
                         let at = if g.phase { "ppix_off(pp)".to_string() } else { format!("col + {c}u") };
-                        let _ = writeln!(
-                            s,
-                            "      if (col + {c}u < N) {{ C[offC + row * ldc + {at}] = {cast}; }}"
-                        );
+                        if g.check_n {
+                            let _ = writeln!(
+                                s,
+                                "      if (col + {c}u < N) {{ C[offC + row * ldc + {at}] = {cast}; }}"
+                            );
+                        } else {
+                            let _ = writeln!(s, "      C[offC + row * ldc + {at}] = {cast};");
+                        }
                         if g.phase && c < 3 {
                             s.push_str("      ppix_next(&pp);\n");
                         }

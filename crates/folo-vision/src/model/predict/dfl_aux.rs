@@ -64,42 +64,59 @@ pub(crate) enum DflAuxOutputs {
 }
 
 impl DflAuxOutputs {
-    pub(crate) fn download(self) -> Result<DflAux> {
+    /// Device stats tensor that needs downloading, if any (`None` on CPU or when `a == 0`).
+    pub(crate) fn device_stats_tensor(&self) -> Option<&Tensor> {
         match self {
-            DflAuxOutputs::Host(aux) => Ok(aux),
-            DflAuxOutputs::Device { stats, wants, strides, keep_strides, a } => {
-                let Some(t) = stats else {
-                    return Ok(DflAux { strides: keep_strides.then_some(strides), ..DflAux::default() });
-                };
-                if a == 0 {
-                    let b = t.dims()[0];
-                    return Ok(DflAux {
-                        precision: wants.side.then(|| vec![Vec::new(); b]),
-                        bin_precision: wants.bin.then(|| vec![Vec::new(); b]),
-                        entropy: wants.ent.then(|| vec![Vec::new(); b]),
-                        strides: keep_strides.then_some(strides),
-                    });
-                }
-                let raw = t.to_vec::<f32>()?;
-                let ch = dfl_stats_channels(wants.moments(), wants.ent);
-                let precision = wants.side.then(|| {
-                    raw.chunks_exact(ch * a)
-                        .map(|img| (0..a).map(|j| precision_from_moments(img, a, j, strides[j])).collect())
-                        .collect()
-                });
-                let bin_precision = wants.bin.then(|| {
-                    raw.chunks_exact(ch * a)
-                        .map(|img| (0..a).map(|j| bin_precision_from_moments(img, a, j)).collect())
-                        .collect()
-                });
-                let entropy = wants.ent.then(|| {
-                    raw.chunks_exact(ch * a)
-                        .map(|img| (0..a).map(|j| entropy_from_stats(img, a, j, wants.moments())).collect())
-                        .collect()
-                });
-                Ok(DflAux { precision, bin_precision, entropy, strides: keep_strides.then_some(strides) })
-            }
+            DflAuxOutputs::Device { stats: Some(t), a, .. } if *a > 0 => Some(t),
+            _ => None,
         }
+    }
+
+    pub(crate) fn download(self) -> Result<DflAux> {
+        self.finish_with_stats(None)
+    }
+
+    /// Finish unpacking using a pre-downloaded `raw` stats buffer, or download on demand when `None`.
+    pub(crate) fn finish_with_stats(self, raw: Option<Vec<f32>>) -> Result<DflAux> {
+        let DflAuxOutputs::Device { stats, wants, strides, keep_strides, a } = self else {
+            return Ok(match self {
+                DflAuxOutputs::Host(aux) => aux,
+                DflAuxOutputs::Device { .. } => unreachable!(),
+            });
+        };
+        let Some(t) = stats else {
+            return Ok(DflAux { strides: keep_strides.then_some(strides), ..DflAux::default() });
+        };
+        if a == 0 {
+            let b = t.dims()[0];
+            return Ok(DflAux {
+                precision: wants.side.then(|| vec![Vec::new(); b]),
+                bin_precision: wants.bin.then(|| vec![Vec::new(); b]),
+                entropy: wants.ent.then(|| vec![Vec::new(); b]),
+                strides: keep_strides.then_some(strides),
+            });
+        }
+        let raw = match raw {
+            Some(v) => v,
+            None => t.to_vec::<f32>()?,
+        };
+        let ch = dfl_stats_channels(wants.moments(), wants.ent);
+        let precision = wants.side.then(|| {
+            raw.chunks_exact(ch * a)
+                .map(|img| (0..a).map(|j| precision_from_moments(img, a, j, strides[j])).collect())
+                .collect()
+        });
+        let bin_precision = wants.bin.then(|| {
+            raw.chunks_exact(ch * a)
+                .map(|img| (0..a).map(|j| bin_precision_from_moments(img, a, j)).collect())
+                .collect()
+        });
+        let entropy = wants.ent.then(|| {
+            raw.chunks_exact(ch * a)
+                .map(|img| (0..a).map(|j| entropy_from_stats(img, a, j, wants.moments())).collect())
+                .collect()
+        });
+        Ok(DflAux { precision, bin_precision, entropy, strides: keep_strides.then_some(strides) })
     }
 }
 

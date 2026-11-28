@@ -21,7 +21,7 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 #[cfg(test)]
 use crate::fusion::BoxFusion;
 use crate::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model};
+use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_scores};
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 
@@ -115,12 +115,14 @@ impl ValResult {
 
 /// Wrap a loader batch as an `[n, 3, h, w]` tensor of `dtype` (`F32`, or `F16` for a half-precision model) in
 /// `0..1` on `device`. A `u8` batch ([`LoaderConfig::u8_images`]) is uploaded as bytes and converted there
-/// (`value / 255`, computed in f32).
+/// (`u8_to_float_scale` in one pass on a GPU, or `value / 255` on the CPU).
 pub(crate) fn batch_tensor(batch: &mut Batch, device: Device, dtype: DType) -> Result<Tensor> {
     if !batch.images_u8.is_empty() {
         let t = Tensor::from_vec(std::mem::take(&mut batch.images_u8), batch.shape)?;
-        let t = if device.is_cpu() { t } else { t.to_device(device)? };
-        return Ok(t.to_dtype(dtype)?.div_scalar(255.0)?);
+        if device.is_cpu() {
+            return Ok(t.to_dtype(dtype)?.div_scalar(255.0)?);
+        }
+        return Ok(t.to_device(device)?.u8_to_float_scale(1.0 / 255.0, dtype)?);
     }
     let images = std::mem::take(&mut batch.images);
     let t = Tensor::from_vec(images, batch.shape)?;
@@ -283,6 +285,7 @@ fn validate_counted_inner(
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     // The most candidate pairs an image had so far, for the capacity of the next batches' candidate buffers.
     let most = AtomicUsize::new(0);
+    let gpu_ctx = folo_gpu::context_for(device);
     let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {
         // Owned here, so an early error return closes the channel and the scope can join the thread.
         let tx = tx;
@@ -293,16 +296,54 @@ fn validate_counted_inner(
             }
             Ok(post)
         });
-        for batch in loader.epoch(0) {
-            let mut batch = batch?;
+        // On a folo-gpu device, stage `u8` batch pixels into mapped staging memory on a dedicated thread so the
+        // forward thread only encodes a buffer copy + cast instead of blocking on `Tensor::from_vec` + `to_device`.
+        let feed_rx = if let Some(ctx) = gpu_ctx.clone() {
+            let iter = loader.epoch(0);
+            let recycler = iter.recycler();
+            let (feed_tx, feed_rx) = std::sync::mpsc::sync_channel::<Result<(Batch, folo_gpu::Staged)>>(1);
+            scope.spawn(move || {
+                for b in iter {
+                    let item = b.map_err(Error::from).and_then(|mut b| {
+                        let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
+                        recycler.recycle_batch(&mut b);
+                        Ok((b, staged))
+                    });
+                    let failed = item.is_err();
+                    if feed_tx.send(item).is_err() || failed {
+                        return;
+                    }
+                }
+            });
+            Some(feed_rx)
+        } else {
+            None
+        };
+        let mut sync_iter = if feed_rx.is_none() { Some(loader.epoch(0)) } else { None };
+        let dtype = model.dtype();
+        let next_batch = |feed_rx: &Option<std::sync::mpsc::Receiver<Result<(Batch, folo_gpu::Staged)>>>,
+                          sync_iter: &mut Option<folo_data::EpochIter>|
+         -> Option<Result<(Batch, Option<folo_gpu::Staged>)>> {
+            if let Some(rx) = feed_rx {
+                rx.recv().ok().map(|r| r.map(|(b, st)| (b, Some(st))))
+            } else {
+                sync_iter.as_mut()?.next().map(|r| r.map(|b| (b, None)).map_err(Error::from))
+            }
+        };
+        while let Some(item) = next_batch(&feed_rx, &mut sync_iter) {
+            let (mut batch, staged) = item?;
             let truths = batch_truths(&batch);
-            let x = batch_tensor(&mut batch, device, model.dtype())?;
+            let x = match (&gpu_ctx, staged) {
+                (Some(ctx), Some(st)) => {
+                    crate::train::feed::staged_tensor_as(ctx, device, &st, batch.shape, dtype)?
+                }
+                _ => batch_tensor(&mut batch, device, dtype)?,
+            };
             let det_out = {
                 let _g = folo_core::no_grad();
                 model.forward_head(&x, head)?
             };
             drop(x);
-            let has_iou = det_out.iou_raw.is_some();
             let output = &det_out.head;
             let (nc, mode) = (output.num_classes, output.mode);
             let a = output.num_anchors();
@@ -310,8 +351,19 @@ fn validate_counted_inner(
             // DFL fusion / scoring metadata: on a GPU this encodes the device stats without syncing; the post
             // thread downloads them alongside the decoded outputs so the forward thread never stalls.
             let aux = output.dfl_aux_outputs(&cfg.nms)?;
-            let images = if has_iou {
-                Outputs::Host(det_out.decode_images(DEFAULT_IOU_FUSION_ALPHA)?)
+            let images = if let Some(iou_raw) = &det_out.iou_raw {
+                if !output.box_raw.device().is_cpu()
+                    && a > 0
+                    && iou_raw.device() == output.box_raw.device()
+                    && iou_raw.dims() == [output.batch(), 1, a]
+                {
+                    let _g = folo_core::no_grad();
+                    let decoded = output.decoded_on_device()?;
+                    let iou_f32 = iou_raw.to_dtype(DType::F32)?;
+                    Outputs::DeviceIou { decoded, iou_raw: iou_f32, anchors: a }
+                } else {
+                    Outputs::Host(det_out.decode_images(DEFAULT_IOU_FUSION_ALPHA)?)
+                }
             } else if output.box_raw.device().is_cpu() {
                 Outputs::Host(output.decode_images()?)
             } else if let Some(cap) = cap
@@ -330,10 +382,15 @@ fn validate_counted_inner(
                 Outputs::Device(output.decoded_on_device()?, a)
             };
             drop(det_out);
-            if tx.send(Decoded { images, aux, nc, mode, truths, meta: batch.meta }).is_err() {
+            if tx
+                .send(Decoded { images, aux, nc, mode, truths, meta: std::mem::take(&mut batch.meta) })
+                .is_err()
+            {
                 break; // the post-processing thread failed; joining it below reports why
             }
         }
+        drop(feed_rx);
+        drop(sync_iter);
         drop(tx);
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs))
@@ -429,6 +486,8 @@ enum Outputs {
     Host(Vec<(Vec<Xyxy>, Vec<f32>)>),
     /// [`crate::model::HeadOutput::decoded_on_device`] (not read back yet) and the anchor count.
     Device(Tensor, usize),
+    /// Device decoded outputs plus FOLO v2 `iou_raw` (`F32`, `[B, 1, A]`), downloaded together on [`Post`].
+    DeviceIou { decoded: Tensor, iou_raw: Tensor, anchors: usize },
     /// The multi-label candidate pairs of the one-to-many branch, found on the device
     /// (`folo_gpu::detect::multi_label_candidates`, `[B, 1 + 3 · cap]`), the decoded boxes `[B, 4, A]`, and the
     /// whole decode `[B, 4 + nc, A]` for an image with more than `cap` pairs. Not read back yet.
@@ -481,14 +540,29 @@ impl Post<'_> {
     fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
         use rayon::prelude::*;
         let Decoded { images, aux, nc, mode, truths, meta } = d;
-        let aux = aux.download()?;
-        let post = |(i, (b, s)): (usize, (Vec<Xyxy>, Vec<f32>))| {
-            crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
-        };
         let dets: Vec<Vec<Detection>> = match images {
-            Outputs::Host(images) => images.into_par_iter().enumerate().map(post).collect(),
+            Outputs::Host(images) => {
+                let aux = aux.download()?;
+                images
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(i, (b, s))| {
+                        crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
+                    })
+                    .collect()
+            }
             Outputs::Device(t, a) => {
-                let all = t.to_vec::<f32>()?;
+                let (all, aux) = if let Some(ctx) = folo_gpu::context_for(t.device())
+                    && let Some(stats) = aux.device_stats_tensor().filter(|s| s.device() == t.device())
+                {
+                    let mut host = folo_gpu::download_many(&ctx, &[&t, stats])?;
+                    let stats_raw = host.pop().expect("aux stats").to_vec::<f32>()?;
+                    let all = host.pop().expect("decoded").to_vec::<f32>()?;
+                    (all, aux.finish_with_stats(Some(stats_raw))?)
+                } else {
+                    let aux = aux.download()?;
+                    (t.to_vec::<f32>()?, aux)
+                };
                 if mode == HeadMode::O2m {
                     // NMS straight from the downloaded rows, without splitting them into boxes and scores.
                     all.par_chunks_exact(a * (4 + nc))
@@ -504,11 +578,51 @@ impl Post<'_> {
                         .collect()
                 } else {
                     let images = crate::model::HeadOutput::split_decoded(&all, a, nc);
-                    images.into_par_iter().enumerate().map(post).collect()
+                    images
+                        .into_par_iter()
+                        .enumerate()
+                        .map(|(i, (b, s))| {
+                            crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
+                        })
+                        .collect()
                 }
             }
+            Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
+                let dev = decoded.device();
+                let (all, iou_vals, aux) = if let Some(ctx) = folo_gpu::context_for(dev)
+                    && iou_raw.device() == dev
+                {
+                    let stats_t = aux.device_stats_tensor().filter(|s| s.device() == dev);
+                    let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
+                    dl.push(&decoded);
+                    dl.push(&iou_raw);
+                    if let Some(s) = stats_t {
+                        dl.push(s);
+                    }
+                    let mut host = folo_gpu::download_many(&ctx, &dl)?;
+                    let stats_raw =
+                        stats_t.map(|_| host.pop().expect("aux stats").to_vec::<f32>()).transpose()?;
+                    let iou_vals = host.pop().expect("iou_raw").to_vec::<f32>()?;
+                    let all = host.pop().expect("decoded").to_vec::<f32>()?;
+                    (all, iou_vals, aux.finish_with_stats(stats_raw)?)
+                } else {
+                    let aux = aux.download()?;
+                    (decoded.to_vec::<f32>()?, iou_raw.to_vec::<f32>()?, aux)
+                };
+                let mut images = crate::model::HeadOutput::split_decoded(&all, a, nc);
+                for ((_, scores), iou_img) in images.iter_mut().zip(iou_vals.chunks_exact(a)) {
+                    fuse_cls_iou_scores(scores, iou_img, nc, DEFAULT_IOU_FUSION_ALPHA);
+                }
+                images
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(i, (b, s))| {
+                        crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
+                    })
+                    .collect()
+            }
             Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a } => {
-                self.pairs_nms(&pairs, &boxes, &decoded, cap, a, nc, &cfg.nms, &aux)?
+                self.pairs_nms_outputs(&pairs, &boxes, &decoded, cap, a, nc, &cfg.nms, aux)?
             }
         };
         for (i, dets) in dets.into_iter().enumerate() {
@@ -554,9 +668,47 @@ impl Post<'_> {
 }
 
 impl Post<'_> {
-    /// The detections of a batch from its device candidate pairs ([`Outputs::Pairs`]): exactly
-    /// [`crate::nms::non_max_suppression_rows`] of the decode, from a fraction of the readback.
+    /// The detections of a batch from its device candidate pairs ([`Outputs::Pairs`]), batching `pairs`, `boxes`,
+    /// and any device DFL stats in `aux` into a single [`folo_gpu::download_many`] round-trip.
     #[allow(clippy::too_many_arguments)]
+    fn pairs_nms_outputs(
+        &mut self,
+        pairs: &Tensor,
+        boxes: &Tensor,
+        decoded: &Tensor,
+        cap: usize,
+        a: usize,
+        nc: usize,
+        nms: &NmsConfig,
+        aux: DflAuxOutputs,
+    ) -> Result<Vec<Vec<Detection>>> {
+        let dev = pairs.device();
+        let (words, boxes, aux) = if let Some(ctx) = folo_gpu::context_for(dev)
+            && boxes.device() == dev
+        {
+            let stats_t = aux.device_stats_tensor().filter(|s| s.device() == dev);
+            let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
+            dl.push(pairs);
+            dl.push(boxes);
+            if let Some(s) = stats_t {
+                dl.push(s);
+            }
+            let mut host = folo_gpu::download_many(&ctx, &dl)?;
+            let stats_raw = stats_t.map(|_| host.pop().expect("aux stats").to_vec::<f32>()).transpose()?;
+            let boxes = host.pop().expect("boxes").to_vec::<f32>()?;
+            let words = host.pop().expect("pairs").to_vec::<u32>()?;
+            (words, boxes, aux.finish_with_stats(stats_raw)?)
+        } else {
+            let aux = aux.download()?;
+            (pairs.to_vec::<u32>()?, boxes.to_vec::<f32>()?, aux)
+        };
+        self.pairs_nms_host(&words, &boxes, decoded, cap, a, nc, nms, &aux)
+    }
+
+    /// The detections of a batch from its device candidate pairs ([`Outputs::Pairs`]) with host-side `aux`:
+    /// batches `pairs` and `boxes` into one [`folo_gpu::download_many`] round-trip.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pairs_nms(
         &mut self,
         pairs: &Tensor,
@@ -568,9 +720,33 @@ impl Post<'_> {
         nms: &NmsConfig,
         aux: &DflAux,
     ) -> Result<Vec<Vec<Detection>>> {
+        let dev = pairs.device();
+        let (words, boxes) = if let Some(ctx) = folo_gpu::context_for(dev)
+            && boxes.device() == dev
+        {
+            let mut host = folo_gpu::download_many(&ctx, &[pairs, boxes])?;
+            let boxes = host.pop().expect("boxes").to_vec::<f32>()?;
+            let words = host.pop().expect("pairs").to_vec::<u32>()?;
+            (words, boxes)
+        } else {
+            (pairs.to_vec::<u32>()?, boxes.to_vec::<f32>()?)
+        };
+        self.pairs_nms_host(&words, &boxes, decoded, cap, a, nc, nms, aux)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pairs_nms_host(
+        &mut self,
+        words: &[u32],
+        boxes: &[f32],
+        decoded: &Tensor,
+        cap: usize,
+        a: usize,
+        nc: usize,
+        nms: &NmsConfig,
+        aux: &DflAux,
+    ) -> Result<Vec<Vec<Detection>>> {
         use rayon::prelude::*;
-        let words = pairs.to_vec::<u32>()?;
-        let boxes = boxes.to_vec::<f32>()?;
         let region = folo_gpu::detect::candidate_region_words(cap);
         let b = words.len() / region;
         let counts: Vec<usize> = (0..b).map(|i| words[i * region] as usize).collect();

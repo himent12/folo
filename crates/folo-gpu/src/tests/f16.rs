@@ -360,3 +360,113 @@ fn adapter_without_f16_falls_back_to_f32_errors() {
         .unwrap_err();
     assert!(matches!(err, Error::UnsupportedDType { dtype: DType::F16, .. }), "{err}");
 }
+
+/// Verifies:
+/// 1. `Tensor::cat` on GPU allocates uninitialized buffers (no `fill_words` dispatch before scatter).
+/// 2. `autograd::accumulate` on GPU fan-in runs a single `ew` add dispatch (no `copy_into` / `scatter_strided`).
+/// 3. Autocast `conv2d`, `matmul`, `conv2d_act`, and `conv2d_act_cat` reuse the version-keyed `F16` weight shadow
+///    cache across repeats and invalidate immediately on in-place weight mutation.
+#[test]
+fn gpu_cat_uninit_accumulate_single_dispatch_and_amp_f16_cache() {
+    let _shared = dev!();
+    let ctx = crate::GpuContext::new().unwrap();
+    let d = Device::Gpu(11);
+    crate::register(ctx.clone(), d).unwrap();
+
+    // 1. `Tensor::cat` skips `fill_words` on GPU.
+    let a = randn(&[2, 4, 8, 8], 90).to_device(d).unwrap();
+    let b = randn(&[2, 3, 8, 8], 91).to_device(d).unwrap();
+    ctx.trace_begin();
+    let cat_g = Tensor::cat(&[&a, &b], 1).unwrap();
+    let tr_cat = ctx.trace_end();
+    assert!(
+        !tr_cat.iter().any(|o| o.name.contains("fill")),
+        "GPU cat should allocate uninit without fill_words: {:?}",
+        tr_cat.iter().map(|o| o.name).collect::<Vec<_>>()
+    );
+    let cat_c = Tensor::cat(&[&randn(&[2, 4, 8, 8], 90), &randn(&[2, 3, 8, 8], 91)], 1).unwrap();
+    assert_close_t(&cat_g, &cat_c, 0.0, 0.0, "gpu uninit cat");
+
+    // 2. `autograd::accumulate` on GPU fan-in runs 1 `ew` add instead of `add` + `scatter_strided`.
+    let x = randn(&[4, 16], 92).to_device(d).unwrap().requires_grad_();
+    let k1 = randn(&[4, 16], 93).to_device(d).unwrap();
+    let k2 = randn(&[4, 16], 94).to_device(d).unwrap();
+    let y = x.mul(&k1).unwrap().add(&x.mul(&k2).unwrap()).unwrap().sum_all().unwrap();
+    ctx.trace_begin();
+    let grads = y.backward().unwrap();
+    let tr_bwd = ctx.trace_end();
+    assert!(
+        !tr_bwd.iter().any(|o| o.name.contains("scatter")),
+        "GPU autograd fan-in must not run copy_from/scatter_strided: {:?}",
+        tr_bwd.iter().map(|o| o.name).collect::<Vec<_>>()
+    );
+    let want_g = randn(&[4, 16], 93).add(&randn(&[4, 16], 94)).unwrap();
+    assert_close_t(grads.get(&x).unwrap(), &want_g, 1e-5, 1e-5, "gpu fan-in grad");
+
+    if !ctx.caps().shader_f16 {
+        return;
+    }
+
+    // 3. Autocast F16 weight shadow cache: second forward skips weight cast; in-place write invalidates.
+    let x_c = randn(&[1, 8, 8, 8], 95).to_device(d).unwrap().to_dtype(DType::F16).unwrap();
+    let w_c = randn(&[16, 8, 3, 3], 96).to_device(d).unwrap().requires_grad_();
+    let b_c = randn(&[16], 97).to_device(d).unwrap().requires_grad_();
+    let p = folo_core::Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
+    let count_casts = |tr: &[crate::TracedOp]| tr.iter().filter(|o| o.name.starts_with("cast")).count();
+    {
+        let _a = folo_core::autocast();
+        // First conv2d populates F16 shadow cache for w_c and b_c.
+        ctx.trace_begin();
+        let y1 = x_c.conv2d_with(&w_c, Some(&b_c), &p).unwrap();
+        let c1 = count_casts(&ctx.trace_end());
+        assert!(c1 >= 2, "first autocast conv should cast weight and bias, got {c1}");
+
+        // Second conv2d with same weights hits F16 shadow cache (0 casts since x_c is already F16).
+        ctx.trace_begin();
+        let y2 = x_c.conv2d_with(&w_c, Some(&b_c), &p).unwrap();
+        let c2 = count_casts(&ctx.trace_end());
+        assert_eq!(c2, 0, "second autocast conv should hit cached F16 weight/bias");
+        assert_close_t(
+            &y1.to_dtype(DType::F32).unwrap(),
+            &y2.to_dtype(DType::F32).unwrap(),
+            0.0,
+            0.0,
+            "cached conv2d parity",
+        );
+
+        // Non-recording `conv2d_act` under autocast also hits the cached F16 weight/bias.
+        {
+            let _ng = no_grad();
+            ctx.trace_begin();
+            let ya = x_c.conv2d_act(&w_c, Some(&b_c), &p, Some(U::Silu)).unwrap();
+            let ca = count_casts(&ctx.trace_end());
+            assert_eq!(ca, 0, "conv2d_act under autocast should hit cached F16 weight/bias");
+            assert_eq!(ya.dtype(), DType::F16);
+        }
+
+        // In-place update invalidates the cached F16 shadow so the next forward sees the new weights.
+        {
+            let _ng = no_grad();
+            w_c.mul_scalar_assign(0.5).unwrap();
+        }
+        ctx.trace_begin();
+        let y3 = x_c.conv2d_with(&w_c, Some(&b_c), &p).unwrap();
+        let c3 = count_casts(&ctx.trace_end());
+        assert_eq!(c3, 1, "only the mutated weight (not unchanged bias) should re-cast");
+        let y3_vals = y3.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let y2_vals = y2.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        assert_ne!(y3_vals, y2_vals, "mutated weight must produce updated output");
+
+        // Transposed `Linear` weight in `matmul` hits the F16 shadow cache on repeat calls.
+        let xm = randn(&[4, 16], 98).to_device(d).unwrap().to_dtype(DType::F16).unwrap();
+        let wm = randn(&[8, 16], 99).to_device(d).unwrap().requires_grad_();
+        ctx.trace_begin();
+        let _m1 = xm.matmul(&wm.t().unwrap()).unwrap();
+        let cm1 = count_casts(&ctx.trace_end());
+        assert_eq!(cm1, 1, "first autocast matmul casts weight once");
+        ctx.trace_begin();
+        let _m2 = xm.matmul(&wm.t().unwrap()).unwrap();
+        let cm2 = count_casts(&ctx.trace_end());
+        assert_eq!(cm2, 0, "second autocast matmul reuses cached F16 shadow for transposed weight");
+    }
+}

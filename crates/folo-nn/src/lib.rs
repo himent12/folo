@@ -68,7 +68,8 @@ pub use ema::{
 pub use error::{Error, Result};
 pub use layers::{
     Activation, BN_EPS, BN_MOMENTUM, BatchNorm2d, Concat, Conv2d, Conv2dConfig, ConvBnAct, Identity, Linear,
-    LiveFiniteCheck, MaxPool2d, ModuleList, RunningStats, Sequential, Upsample, fuse_conv_bn,
+    LiveFiniteCheck, MaxPool2d, ModuleList, NoBnStatsGuard, RunningStats, Sequential, Upsample, fuse_conv_bn,
+    is_bn_stats_update_enabled, no_bn_stats_update,
 };
 pub use module::{Forward, Layer, Mode, Module, NamedTensor, TensorKind};
 pub use sched::{

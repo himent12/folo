@@ -11,8 +11,10 @@ use folo_nn::{Activation, Conv2d, ConvBnAct, Error, Forward, Result};
 use super::blocks::{FoloBlock, WsQARepConv3x3};
 use super::head::ClsBranchV2;
 use super::{FoloV2Model, HeadMode};
-use crate::model::lazy_gpu::{GPU_SITE_SLOTS, device_bins, read_sites_for_strides};
-use crate::model::predict::{DflWants, dfl_stats_with};
+use crate::model::lazy_gpu::{
+    GPU_SITE_SLOTS, SitePart, device_bins, finish_sites_on_device, read_sites_for_strides,
+};
+use crate::model::predict::DflWants;
 use crate::model::{HeadOutput, ImageCandidates, each_tensor};
 use crate::nms::NmsConfig;
 
@@ -91,10 +93,6 @@ impl Sig {
         self.conv2d(&c.out);
     }
 }
-
-/// One level's site outputs for GPU candidate decode:
-/// `(box_raw [B, 4·reg_max, cap], sites [B, 1 + cap], class_records, map_w, stride, level_anchor_offset)`.
-type SitePart = (Tensor, Tensor, Tensor, usize, f32, usize);
 
 /// Tags the GPU site-plan key apart from dense [`FoloV2Model::forward_planned`] (`0`).
 const SITES_PLAN: u64 = 1;
@@ -300,17 +298,6 @@ impl FoloV2Model {
             parts.push((raw, sites, recs, w, lv.stride as f32, start));
             start += h * w;
         }
-        let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
-        let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
-        if !wants.any_stats() {
-            return Ok(Some(vec![out]));
-        }
-        let raws: Vec<&Tensor> = parts.iter().map(|p| &p.0).collect();
-        let stats = dfl_stats_with(&Tensor::cat(&raws, 2)?, rm, bins, wants.moments(), wants.ent)?;
-        let mut u32_parts: Vec<&Tensor> = Vec::with_capacity(1 + parts.len());
-        u32_parts.push(&out);
-        u32_parts.extend(parts.iter().map(|p| &p.1));
-        let packed = Tensor::cat(&u32_parts, 1)?;
-        Ok(Some(vec![packed, stats]))
+        finish_sites_on_device(parts, rm, wants, bins)
     }
 }

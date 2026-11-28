@@ -541,3 +541,71 @@ fn letterbox_rgb8_vec3_prefilter_matches_cpu_exact() {
         assert_eq!(got, want, "letterbox case {ci} ({src_wh:?} prefilter {prefilter:?} off {src_offset})");
     }
 }
+
+/// `stage` pools and reuses its staging buffers once dropped & submitted, handles repeated `upload_staged` on
+/// one `&Staged` and dropped-without-upload `Staged`, and drops pooled buffers cleanly on `release_memory`.
+#[test]
+fn stage_pools_and_recycles_staging_buffers() {
+    let _shared = gpu!();
+    let ctx = crate::GpuContext::new().unwrap();
+    let len = 16 * 1024 + 3;
+    for round in 0..4u8 {
+        let data: Vec<u8> = (0..len).map(|i| ((i as u8).wrapping_mul(17)).wrapping_add(round)).collect();
+        let staged = ctx.stage(&data).unwrap();
+        // Calling upload_staged twice on the same `&Staged` before dropping must remain valid.
+        let b1 = ctx.upload_staged(&staged).unwrap();
+        let b2 = ctx.upload_staged(&staged).unwrap();
+        drop(staged);
+        assert_eq!(ctx.read(b1.raw(), 0, len as u64).unwrap(), data, "round {round} b1");
+        assert_eq!(ctx.read(b2.raw(), 0, len as u64).unwrap(), data, "round {round} b2");
+        assert_eq!(ctx.idle_staging(), 1, "round {round}: recycled staging buffer must be idle for reuse");
+    }
+    // Dropping a Staged without ever uploading still recycles cleanly.
+    let unused = ctx.stage(&vec![9u8; len]).unwrap();
+    drop(unused);
+    ctx.sync().unwrap();
+    assert_eq!(ctx.idle_staging(), 1);
+    // Reusing a staging buffer for a shorter upload must zero trailing 4-byte copy padding.
+    let four = ctx.stage(&[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+    let _b4 = ctx.upload_staged(&four).unwrap();
+    drop(four);
+    ctx.sync().unwrap();
+    let one = ctx.stage(&[0x42]).unwrap();
+    let b1 = ctx.upload_staged(&one).unwrap();
+    drop(one);
+    assert_eq!(ctx.read(b1.raw(), 0, 4).unwrap(), vec![0x42, 0, 0, 0]);
+
+    // Traced `upload_staged` must remain replayable even after `Staged` is dropped and synchronized.
+    ctx.trace_begin();
+    let traced_staged = ctx.stage(&[1u8, 2, 3, 4]).unwrap();
+    let traced_dst = ctx.upload_staged(&traced_staged).unwrap();
+    let ops = ctx.trace_end();
+    drop(traced_staged);
+    ctx.sync().unwrap();
+    for op in &ops {
+        ctx.replay(op).unwrap();
+    }
+    assert_eq!(ctx.read(traced_dst.raw(), 0, 4).unwrap(), vec![1, 2, 3, 4]);
+
+    // `release_memory` clears pooled staging buffers and static caches.
+    let cached = ctx.cached_static_value(1, &[42], 4, || Ok::<_, crate::GpuError>(vec![1u32, 2, 3])).unwrap();
+    assert_eq!(*cached, vec![1, 2, 3]);
+    // Different value type under the same (namespace, key) is matched by type without thrashing.
+    let cached_str = ctx.cached_static_value(1, &[42], 4, || Ok::<_, crate::GpuError>("hi")).unwrap();
+    assert_eq!(*cached_str, "hi");
+    assert_eq!(ctx.static_cache_len(), 2);
+    ctx.release_memory().unwrap();
+    ctx.sync().unwrap();
+    assert_eq!(ctx.idle_staging(), 0);
+    assert_eq!(ctx.static_cache_len(), 0);
+
+    // An in-flight cache miss must not repopulate the cache if `release_memory()` ran while `make()` executed.
+    let uncached = ctx
+        .cached_static_value(1, &[99], 4, || {
+            ctx.release_memory()?;
+            Ok::<_, crate::GpuError>(vec![7u32, 8])
+        })
+        .unwrap();
+    assert_eq!(*uncached, vec![7, 8]);
+    assert_eq!(ctx.static_cache_len(), 0);
+}

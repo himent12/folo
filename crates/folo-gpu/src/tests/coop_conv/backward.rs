@@ -561,3 +561,62 @@ fn coop_conv_pointwise_dx_uses_trans_a_directly() {
     assert_eq!(trace.iter().map(|op| op.name).collect::<Vec<_>>(), ["coop_gemm"]);
     assert!(trace[0].spec.contains("TRANS_A=1"), "expected TRANS_A=1 in {}", trace[0].spec);
 }
+
+/// Stride-1 `CONV_MODE = 2` input-gradient split-K on both tensor cores and regular kernels (`f16` and `f32`),
+/// plus direct `OUT_F16` output on single-split non-`per_img` coop weight gradients (no f32 temp buffer or cast).
+#[test]
+fn stride1_dx_split_k_and_direct_f16_wgrad() {
+    let (ctx, _g) = coop!();
+    let s1 = Window2d::square(3, 1, 1);
+    // 20×20 with C_in = 64, C_out = 128, batch 1: few output tiles and K = 1152 -> split-K triggers on both
+    // tensor cores (BK = 32 -> 4 chunks) and regular kernels (BK = 16 -> 8 chunks). Exact integers catch any
+    // dropped or mis-indexed split slab immediately.
+    let d_split = cdesc(1, 64, 20, 20, 128, 1, s1);
+    conv_grads(&ctx, &d_split, 650, true);
+    // Odd spatial plane (scalar split finish) and ragged channels/K.
+    let d_odd = cdesc(1, 35, 13, 11, 96, 1, s1);
+    conv_grads(&ctx, &d_odd, 651, true);
+    // Verify trace actually executes split-K + conv_split_finish on both coop and regular paths.
+    let gg = GpuTensor::zeros(&ctx, &[128 * 400], DType::F16).unwrap();
+    let gw = GpuTensor::zeros(&ctx, &[128 * 64 * 9], DType::F16).unwrap();
+    let dx = GpuTensor::empty(&ctx, &[64 * 400], DType::F16).unwrap();
+    for (tc, expected_gemm) in [(true, "coop_gemm"), (false, "gemm")] {
+        ctx.set_tensor_cores(tc);
+        ctx.trace_begin();
+        conv::conv2d_backward_input(&ctx, &d_split, gg.raw(), gw.raw(), dx.raw()).unwrap();
+        let ops = ctx.trace_end();
+        let names: Vec<_> = ops.iter().map(|op| op.name).collect();
+        assert_eq!(names, ["permute", expected_gemm, "conv_split_finish"], "tc={tc}: {names:?}");
+        assert!(ops[1].spec.contains("SPLIT=1"), "tc={tc}: expected SPLIT=1 in {}", ops[1].spec);
+    }
+    // Also verify f32 regular stride-1 dX split-K against CPU reference.
+    let d32 = Conv2dDesc { dtype: DType::F32, ..d_split.clone() };
+    let mut rng = Rng::new(652);
+    let x32: Vec<f32> = rng.vec(64 * 400, -1.0, 1.0).into_iter().map(|v| (v * 2.49).round()).collect();
+    let w32: Vec<f32> = rng.vec(128 * 64 * 9, -1.0, 1.0).into_iter().map(|v| (v * 2.49).round()).collect();
+    let g32: Vec<f32> = rng.vec(128 * 400, -1.0, 1.0).into_iter().map(|v| (v * 2.49).round()).collect();
+    let (want_x, _, _, _) = cpu_conv_grads(&d32, &x32, &w32, &g32);
+    let gg32 = upload(&ctx, &g32, DType::F32);
+    let gw32 = upload(&ctx, &w32, DType::F32);
+    let dx32 = GpuTensor::empty(&ctx, &[want_x.len()], DType::F32).unwrap();
+    ctx.trace_begin();
+    conv::conv2d_backward_input(&ctx, &d32, gg32.raw(), gw32.raw(), dx32.raw()).unwrap();
+    let ops32 = ctx.trace_end();
+    assert_eq!(ops32.iter().map(|op| op.name).collect::<Vec<_>>(), ["permute", "gemm", "conv_split_finish"]);
+    let got32 = dx32.to_vec().unwrap();
+    let tol32 = vec![1e-3f64; want_x.len()];
+    assert_within(&got32, &want_x, &tol32, "f32 stride-1 dX split-K");
+    // Non-per_img coop wgrad with splits == 1 and out == F16 writes OUT_F16 directly (single dispatch, no cast).
+    ctx.set_tensor_cores(true);
+    let d_w1 = cdesc(2, 16, 4, 4, 32, 1, s1);
+    run_conv_grads(&ctx, &d_w1, 653);
+    ctx.set_tensor_cores(true);
+    let gx1 = GpuTensor::zeros(&ctx, &[2 * 16 * 16], DType::F16).unwrap();
+    let gg1 = GpuTensor::zeros(&ctx, &[2 * 32 * 16], DType::F16).unwrap();
+    let dw1 = GpuTensor::empty(&ctx, &[32 * 16 * 9], DType::F16).unwrap();
+    ctx.trace_begin();
+    conv::conv2d_backward_weight_as(&ctx, &d_w1, gx1.raw(), gg1.raw(), dw1.raw(), DType::F16).unwrap();
+    let wops = ctx.trace_end();
+    assert_eq!(wops.iter().map(|op| op.name).collect::<Vec<_>>(), ["coop_gemm"]);
+    assert!(wops[0].spec.contains("OUT_F16=1"), "expected OUT_F16=1 in {}", wops[0].spec);
+}

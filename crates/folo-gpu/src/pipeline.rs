@@ -120,12 +120,39 @@ impl std::hash::Hash for SpecVals {
 }
 
 /// Specialisation constants plus the f16 (`enable f16;`), cooperative-matrix and subgroup switches.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Spec {
     vals: SpecVals,
     f16: bool,
     coop: bool,
     subgroups: bool,
+}
+
+impl std::hash::Hash for Spec {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let flags = (self.f16 as u64) | ((self.coop as u64) << 1) | ((self.subgroups as u64) << 2);
+        let slice = self.vals.as_slice();
+        state.write_u64(((slice.len() as u64) << 3) | flags);
+        for &(name, val) in slice {
+            let bytes = name.as_bytes();
+            if bytes.len() <= 8 {
+                let mut w = [0u8; 8];
+                w[..bytes.len()].copy_from_slice(bytes);
+                state.write_u64(u64::from_le_bytes(w) ^ ((bytes.len() as u64) << 56));
+            } else {
+                state.write_usize(bytes.len());
+                state.write(bytes);
+            }
+            let packed = match val {
+                SpecVal::U32(x) => x as u64,
+                SpecVal::I32(x) => (1u64 << 32) | (x as u32 as u64),
+                SpecVal::Bool(x) => (2u64 << 32) | (x as u64),
+                SpecVal::F32(b) => (3u64 << 32) | (b as u64),
+            };
+            state.write_u64(packed);
+        }
+    }
 }
 
 impl Spec {
@@ -340,10 +367,19 @@ impl Spec {
 }
 
 /// Pipeline cache key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KernelKey {
     pub name: &'static str,
     pub spec: Spec,
+}
+
+impl std::hash::Hash for KernelKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.name.len());
+        state.write(self.name.as_bytes());
+        self.spec.hash(state);
+    }
 }
 
 /// Monotonic unique id assigned to each compiled [`Kernel`], for `set_pipeline` deduplication within a pass.

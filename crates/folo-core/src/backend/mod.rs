@@ -28,6 +28,8 @@ mod types;
 
 pub use types::*;
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::{CpuStorage, DType, Device, Error, Layout, Result, Shape, Storage};
@@ -62,6 +64,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// A contiguous buffer of `len` elements of `dtype`, every element set to `value`.
     fn full(&self, device: Device, dtype: DType, len: usize, value: f64) -> Result<Storage>;
+    /// A contiguous buffer of `len` elements of `dtype` with unspecified contents, for ops that overwrite
+    /// every element before anything reads it. Defaults to [`Backend::full`] with zeros.
+    fn alloc_uninit(&self, device: Device, dtype: DType, len: usize) -> Result<Storage> {
+        self.full(device, dtype, len, 0.0)
+    }
     /// Copy host data to `device`.
     fn upload(&self, device: Device, data: &CpuStorage) -> Result<Storage>;
     /// Copy the elements of `src` (in logical row-major order) to host memory.
@@ -476,6 +483,13 @@ pub trait Backend: Send + Sync + 'static {
 
     // ----- Detector pre- and post-processing (optional; callers fall back to host code) -----
 
+    /// Convert `U8` `input` to `out_dtype` (`F32`, or `F16` when [`Backend::computes_f16`]) multiplied by
+    /// `scale` in one fused kernel (`out[i] = out_dtype(f32(input[i]) * scale)`). Reached through
+    /// `Tensor::u8_to_float_scale`, which falls back to `to_dtype(F32) * scale -> to_dtype(out_dtype)`.
+    fn u8_to_float_scale(&self, input: View<'_>, scale: f32, out_dtype: DType) -> Result<Storage> {
+        unsupported!(self, "u8_to_float_scale")
+    }
+
     /// Letterbox `U8` RGB images (`images[i]` is `[H_i, W_i, 3]`) onto one `[B, 3, OH, OW]` canvas of `dtype`
     /// (`F32`, or `F16` when [`Backend::computes_f16`]; the values are formed in `f32` and rounded once)
     /// (`out_hw = [OH, OW]`), scaled by `scale` (`1 / 255` for network input): every pixel is `pad_value`
@@ -535,6 +549,25 @@ pub trait Backend: Send + Sync + 'static {
 static GPU_BACKENDS: RwLock<Vec<Option<Arc<dyn Backend>>>> = RwLock::new(Vec::new());
 static CPU: LazyLock<Arc<dyn Backend>> = LazyLock::new(|| Arc::new(crate::cpu::CpuBackend));
 
+/// Bitmask of `Device::Gpu(0..64)` ordinals whose registered backend reports [`Backend::computes_f16`], updated
+/// in [`register_backend`] so [`computes_f16`], `check_float`, and `autocast::casts` do one relaxed load.
+static GPU_COMPUTES_F16: AtomicU64 = AtomicU64::new(0);
+/// Monotonic registration epoch bumped on every [`register_backend`] call to validate thread-local caches.
+static BACKEND_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const TLS_BACKEND_SLOTS: usize = 8;
+
+struct LocalBackendCache {
+    epoch: u64,
+    slots: [Option<Arc<dyn Backend>>; TLS_BACKEND_SLOTS],
+}
+
+thread_local! {
+    static LOCAL_GPU_BACKENDS: RefCell<LocalBackendCache> = const {
+        RefCell::new(LocalBackendCache { epoch: 0, slots: [const { None }; TLS_BACKEND_SLOTS] })
+    };
+}
+
 /// Register the backend that serves `device` (a [`Device::Gpu`] ordinal). Replaces any previous one.
 ///
 /// The CPU backend is built in and cannot be replaced.
@@ -542,11 +575,21 @@ pub fn register_backend(device: Device, backend: Arc<dyn Backend>) -> Result<()>
     match device {
         Device::Cpu => Err(Error::invalid_arg("register_backend", "the CPU backend is built in")),
         Device::Gpu(i) => {
+            let f16 = backend.computes_f16();
             let mut reg = GPU_BACKENDS.write().unwrap_or_else(|e| e.into_inner());
             if reg.len() <= i {
                 reg.resize(i + 1, None);
             }
             reg[i] = Some(backend);
+            if i < u64::BITS as usize {
+                let bit = 1u64 << i;
+                if f16 {
+                    GPU_COMPUTES_F16.fetch_or(bit, Ordering::Release);
+                } else {
+                    GPU_COMPUTES_F16.fetch_and(!bit, Ordering::Release);
+                }
+            }
+            BACKEND_EPOCH.fetch_add(1, Ordering::Release);
             Ok(())
         }
     }
@@ -556,19 +599,55 @@ pub fn register_backend(device: Device, backend: Arc<dyn Backend>) -> Result<()>
 pub fn backend(device: Device) -> Result<Arc<dyn Backend>> {
     match device {
         Device::Cpu => Ok(CPU.clone()),
-        Device::Gpu(i) => GPU_BACKENDS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(i)
-            .cloned()
-            .flatten()
-            .ok_or(Error::BackendNotRegistered(device)),
+        Device::Gpu(i) => {
+            let epoch = BACKEND_EPOCH.load(Ordering::Acquire);
+            if i < TLS_BACKEND_SLOTS {
+                let hit = LOCAL_GPU_BACKENDS.with(|c| {
+                    let c = c.borrow();
+                    if c.epoch == epoch { c.slots[i].clone() } else { None }
+                });
+                if let Some(b) = hit {
+                    return Ok(b);
+                }
+            }
+            let (found, cur_epoch) = {
+                let reg = GPU_BACKENDS.read().unwrap_or_else(|e| e.into_inner());
+                let found = reg.get(i).cloned().flatten();
+                let cur_epoch = BACKEND_EPOCH.load(Ordering::Acquire);
+                (found, cur_epoch)
+            };
+            let b = found.ok_or(Error::BackendNotRegistered(device))?;
+            if i < TLS_BACKEND_SLOTS {
+                LOCAL_GPU_BACKENDS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.epoch != cur_epoch {
+                        c.slots = [const { None }; TLS_BACKEND_SLOTS];
+                        c.epoch = cur_epoch;
+                    }
+                    c.slots[i] = Some(b.clone());
+                });
+            }
+            Ok(b)
+        }
     }
 }
 
 /// Whether `device`'s backend computes in `F16` ([`Backend::computes_f16`]); `false` for an unregistered device.
+#[inline]
 pub fn computes_f16(device: Device) -> bool {
-    backend(device).is_ok_and(|b| b.computes_f16())
+    match device {
+        Device::Cpu => false,
+        Device::Gpu(i) if i < u64::BITS as usize => {
+            (GPU_COMPUTES_F16.load(Ordering::Relaxed) & (1u64 << i)) != 0
+        }
+        Device::Gpu(_) => backend(device).is_ok_and(|b| b.computes_f16()),
+    }
+}
+
+/// Global monotonic counter bumped on every in-place storage write across all tensors.
+#[inline]
+pub fn storage_write_epoch() -> u64 {
+    crate::storage::write_epoch()
 }
 
 /// Wait for all queued work on `device` to finish (see [`Backend::synchronize`]).

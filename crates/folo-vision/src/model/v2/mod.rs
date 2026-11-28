@@ -238,14 +238,30 @@ impl HeadOutputV2 {
             return Ok(vec![(Vec::new(), Vec::new()); b]);
         }
         let head = self.clone().into_head_output();
-        let mut decoded = head.decode_images()?;
         if iou_alpha == 0.0 {
-            return Ok(decoded);
+            return head.decode_images();
         }
         let Some(iou_raw) = &self.iou_raw else {
-            return Ok(decoded);
+            return head.decode_images();
         };
         let _g = no_grad();
+        let dev = self.box_raw.device();
+        if !dev.is_cpu()
+            && iou_raw.device() == dev
+            && let Some(ctx) = folo_gpu::context_for(dev)
+        {
+            let dec_t = head.decoded_on_device()?;
+            let iou_f32 = iou_raw.to_dtype(DType::F32)?;
+            let mut host = folo_gpu::download_many(&ctx, &[&dec_t, &iou_f32])?;
+            let iou_vals = host.pop().expect("iou_raw").to_vec::<f32>()?;
+            let all = host.pop().expect("decoded").to_vec::<f32>()?;
+            let mut decoded = HeadOutput::split_decoded(&all, a, nc);
+            for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) {
+                fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha);
+            }
+            return Ok(decoded);
+        }
+        let mut decoded = head.decode_images()?;
         let iou_host = if iou_raw.device().is_cpu() {
             iou_raw.to_dtype(DType::F32)?
         } else {
@@ -272,12 +288,38 @@ impl HeadOutputV2 {
             return Ok(vec![Vec::new(); b]);
         }
         let head = self.clone().into_head_output();
-        if self.iou_raw.is_none() || iou_alpha == 0.0 {
+        let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| iou_alpha > 0.0) else {
             return head.detections(nms);
-        }
+        };
         let mode = self.mode;
-        let aux = head.dfl_aux_for(nms)?;
-        let decoded = self.decode_images(iou_alpha)?;
+        let dev = self.box_raw.device();
+        let (aux, decoded) = if !dev.is_cpu()
+            && iou_raw.device() == dev
+            && let Some(ctx) = folo_gpu::context_for(dev)
+        {
+            let _g = no_grad();
+            let aux_out = head.dfl_aux_outputs(nms)?;
+            let dec_t = head.decoded_on_device()?;
+            let iou_f32 = iou_raw.to_dtype(DType::F32)?;
+            let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);
+            let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
+            dl.push(&dec_t);
+            dl.push(&iou_f32);
+            if let Some(s) = stats_t {
+                dl.push(s);
+            }
+            let mut host = folo_gpu::download_many(&ctx, &dl)?;
+            let stats_raw = stats_t.map(|_| host.pop().expect("aux stats").to_vec::<f32>()).transpose()?;
+            let iou_vals = host.pop().expect("iou_raw").to_vec::<f32>()?;
+            let all = host.pop().expect("decoded").to_vec::<f32>()?;
+            let mut decoded = HeadOutput::split_decoded(&all, a, nc);
+            for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) {
+                fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha);
+            }
+            (aux_out.finish_with_stats(stats_raw)?, decoded)
+        } else {
+            (head.dfl_aux_for(nms)?, self.decode_images(iou_alpha)?)
+        };
         Ok(decoded
             .into_par_iter()
             .enumerate()

@@ -8,7 +8,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::check_buf;
-use crate::kernels::gemm::{BatchStrides, GemmBias, GemmDesc, gemm_params};
+use crate::kernels::gemm::{GemmBias, GemmDesc, extent, gemm_params};
 use crate::pipeline::{Kernel, KernelDef, Spec};
 
 pub(super) fn base_spec(d: &GemmDesc, out: DType, cfg: CoopConfig) -> Spec {
@@ -49,34 +49,14 @@ pub(super) fn build_def(ctx: &GpuContext, def: &'static KernelDef, spec: Spec) -
     }
 }
 
-pub(super) fn check_io(ctx: &GpuContext, input: DType, out: DType) -> Result<()> {
+pub(super) fn check_io(ctx: &GpuContext, input: DType) -> Result<()> {
     if !ctx.caps().coop_f16 {
         return Err(GpuError::Unsupported("tensor cores (cooperative matrices; see FOLO_GPU_TENSOR_CORES)"));
     }
     if input != DType::F16 {
         return Err(GpuError::DType { op: "tensor-core gemm input", dtype: input });
     }
-    let _ = out; // f16 or f32: both are supported.
     Ok(())
-}
-
-/// Highest element index (exclusive) a strided batched matrix operand touches.
-fn extent(s: &BatchStrides, batch: (usize, usize), rows: usize, cols: usize, ld: usize) -> Result<usize> {
-    if rows == 0 || cols == 0 || batch.0 == 0 || batch.1 == 0 {
-        return Ok(0);
-    }
-    (|| {
-        s.offset
-            .checked_add((batch.0 - 1).checked_mul(s.outer)?)?
-            .checked_add((batch.1 - 1).checked_mul(s.inner)?)?
-            .checked_add((rows - 1).checked_mul(ld)?)?
-            .checked_add(cols)
-    })()
-    .ok_or_else(|| GpuError::Limit(format!("gemm operand extent overflows ({s:?}, {rows}x{cols}, ld {ld})")))
-}
-
-fn aligned4(s: &BatchStrides) -> bool {
-    s.offset.is_multiple_of(4) && s.outer.is_multiple_of(4) && s.inner.is_multiple_of(4)
 }
 
 /// Tensor-core GEMM: `C = alpha · op(A) · op(B) (+ bias) → act` with f16 `A` and `B` (`d.dtype` must be
@@ -95,7 +75,7 @@ pub fn gemm(
     c: &wgpu::Buffer,
     cfg: Option<CoopConfig>,
 ) -> Result<()> {
-    check_io(ctx, d.dtype, out)?;
+    check_io(ctx, d.dtype)?;
     let (ar, ac) = if d.trans_a { (d.k, d.m) } else { (d.m, d.k) };
     let (br, bc) = if d.trans_b { (d.n, d.k) } else { (d.k, d.n) };
     if d.lda < ac || d.ldb < bc || d.ldc < d.n {
@@ -144,12 +124,12 @@ pub(crate) fn encode_gemm(
     let batch = d.batch.0.saturating_mul(d.batch.1);
     let Some(cfg) = resolve(ctx, cfg, || pick_config(d.m, d.n, batch))? else { return Ok(false) };
     let vec_a = d.lda.is_multiple_of(4)
-        && aligned4(&d.a)
+        && d.a.aligned4()
         && if d.trans_a { d.m.is_multiple_of(4) } else { d.k.is_multiple_of(4) };
     let vec_b = d.ldb.is_multiple_of(4)
-        && aligned4(&d.b)
+        && d.b.aligned4()
         && if d.trans_b { d.k.is_multiple_of(4) } else { d.n.is_multiple_of(4) };
-    let vec_c = d.ldc.is_multiple_of(4) && aligned4(&d.c) && d.n.is_multiple_of(4);
+    let vec_c = d.ldc.is_multiple_of(4) && d.c.aligned4() && d.n.is_multiple_of(4);
     let (a_col, b_col) = super::col_major_tiles(ctx, cfg, d.trans_a, d.trans_b);
     let spec = base_spec(d, out, cfg)
         .bool("VEC_A", vec_a)
@@ -194,8 +174,8 @@ pub(crate) fn encode_gemm_cat(
     let Some(cfg) = resolve(ctx, None, || super::pick_config_conv_batched(d.m, d.n, d.batch.0))? else {
         return Ok(false);
     };
-    let vec_a = d.lda.is_multiple_of(4) && aligned4(&d.a) && d.k.is_multiple_of(4);
-    let vec_c = d.ldc.is_multiple_of(4) && aligned4(&d.c) && d.n.is_multiple_of(4);
+    let vec_a = d.lda.is_multiple_of(4) && d.a.aligned4() && d.k.is_multiple_of(4);
+    let vec_c = d.ldc.is_multiple_of(4) && d.c.aligned4() && d.n.is_multiple_of(4);
     let spec = base_spec(d, DType::F16, cfg)
         .bool("VEC_A", vec_a)
         .bool("VEC_B", vec_b)

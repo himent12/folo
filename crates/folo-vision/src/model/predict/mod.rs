@@ -17,7 +17,7 @@ use folo_core::{DType, DetectDecode, Device, Tensor, no_grad};
 use folo_nn::{Error, Module, Result};
 use rayon::prelude::*;
 
-use super::lazy_gpu::device_bins;
+use super::lazy_gpu::{device_anchors_tensor, device_bins, device_decode_consts};
 use super::{FoloModel, HeadMode, HeadOutput, ImageCandidates};
 use crate::boxes::Xyxy;
 use crate::decode::{decode_head, sigmoid};
@@ -193,13 +193,7 @@ impl HeadOutput {
         }
         let dev = self.box_raw.device();
         let (box_raw, cls_raw) = (self.box_raw.to_dtype(DType::F32)?, self.cls_raw.to_dtype(DType::F32)?);
-        // One upload: anchor x, anchor y (grid units), stride, then the bin indices 0..reg_max.
-        let mut consts = Vec::with_capacity(3 * a + rm);
-        consts.extend(self.anchors.points.iter().map(|p| p[0]));
-        consts.extend(self.anchors.points.iter().map(|p| p[1]));
-        consts.extend_from_slice(&self.anchors.strides);
-        consts.extend((0..rm).map(|i| i as f32));
-        let consts = Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?;
+        let consts = device_decode_consts(dev, &self.anchors, rm)?;
         let points = consts.narrow(0, 0, 2 * a)?.reshape([1, 2, a])?;
         let stride = consts.narrow(0, 2 * a, a)?.reshape([1, 1, a])?;
         let bins = consts.narrow(0, 3 * a, rm)?.reshape([1, 1, rm, 1])?;
@@ -366,12 +360,7 @@ impl HeadOutput {
 
     /// The anchors as `[3, A]` on `dev`: point x, point y (grid units), stride.
     fn anchors_tensor(&self, dev: Device) -> Result<Tensor> {
-        let a = self.num_anchors();
-        let mut v = Vec::with_capacity(3 * a);
-        v.extend(self.anchors.points.iter().map(|p| p[0]));
-        v.extend(self.anchors.points.iter().map(|p| p[1]));
-        v.extend_from_slice(&self.anchors.strides);
-        Ok(Tensor::from_vec(v, [3, a])?.to_device(dev)?)
+        device_anchors_tensor(dev, &self.anchors, self.reg_max)
     }
 
     /// The device half of [`HeadOutput::detections`]; `None` when the device has no candidate kernel.

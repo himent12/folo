@@ -16,17 +16,14 @@ mod transform;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 
-use super::winograd::winograd_shape;
+use super::winograd::{SEG, Tiles, winograd_shape};
 use super::{ChannelEpilogue, ConvGeom, ConvInput, for_each_image};
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::gemm::{MR, NR, gemm_rows_serial, with_scratch};
+use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_scratch};
 use crate::cpu::par_for;
 use transform::{input_transform, output_transform};
 #[cfg(test)]
 use transform::{input_transform_scalar, output_transform_scalar};
-
-/// Tiles a segment of one tile row is processed in at most (stack buffers stay in L1).
-pub(super) const SEG: usize = 64;
 
 /// Floats of `V` plus `M` a block aims to keep (about 1 MiB, inside a core's L2).
 const BLOCK_FLOATS: usize = 1 << 18;
@@ -83,19 +80,27 @@ fn count4(i: usize) {
     });
 }
 
-/// `U = G g Gᵀ` of every `(o, c)` 3x3 kernel of the OIHW weights `wt`, laid out `[36][o][c]`, computed in `f64`
-/// and rounded once to `f32`. Returns `None` if any transformed weight overflows `f32` or is non-finite (e.g.,
-/// huge finite weights like `1e38` scaled by `G[0,0]² = 16`), signalling the caller to fall back to the direct
-/// conv rather than introducing `0 * inf = NaN`.
+/// `U = G g Gᵀ` of every `(o, c)` 3x3 kernel of the OIHW weights `wt`, pre-packed into `MR`-row micro-panels
+/// `[36][o.div_ceil(MR)][c][MR]` (trailing rows past `o` zero-padded), computed in `f64` and rounded once to
+/// `f32`. Returns `None` if any transformed weight overflows `f32` or is non-finite (e.g., huge finite weights
+/// like `1e38` scaled by `G[0,0]² = 16`), signalling the caller to fall back to the direct conv rather than
+/// introducing `0 * inf = NaN`.
 pub(crate) fn try_transform_weights4(wt: &[f32], o: usize, c: usize) -> Option<Vec<f32>> {
     #[cfg(test)]
     TRANSFORM4_ATTEMPTS.with(|n| n.set(n.get() + 1));
     let oc = o.checked_mul(c).expect("winograd4: o * c overflow");
     let wt_len = oc.checked_mul(9).expect("winograd4: weight length overflow");
-    let u_len = oc.checked_mul(36).expect("winograd4: transformed weight length overflow");
+    let pm = o.div_ceil(MR);
+    let u_len = pm
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(MR))
+        .and_then(|v| v.checked_mul(36))
+        .expect("winograd4: transformed weight length overflow");
     assert_eq!(wt.len(), wt_len, "winograd4: weights are not O x C x 3 x 3");
     let mut u = vec![0f32; u_len];
     for (k, g) in wt.as_chunks::<9>().0.iter().enumerate() {
+        let (oc_i, ci) = (k / c, k % c);
+        let (p, r_off) = (oc_i / MR, oc_i % MR);
         let g: [f64; 9] = std::array::from_fn(|i| g[i] as f64);
         let mut t = [[0f64; 3]; 6];
         for i in 0..6 {
@@ -112,7 +117,7 @@ pub(crate) fn try_transform_weights4(wt: &[f32], o: usize, c: usize) -> Option<V
                 if !val.is_finite() {
                     return None;
                 }
-                u[(i * 6 + j) * oc + k] = val;
+                u[(((i * 6 + j) * pm + p) * c + ci) * MR + r_off] = val;
             }
         }
     }
@@ -135,48 +140,6 @@ fn block_tiles(c: usize, o: usize, tiles: usize, threads: usize) -> usize {
     let cache = (BLOCK_FLOATS / (36 * (c + o))).max(NR) / NR * NR;
     let spread = tiles.div_ceil(threads.max(1)).div_ceil(NR).max(1) * NR;
     cache.min(spread).clamp(NR, 4 * NR)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Tiles<'a> {
-    All(usize),
-    List(&'a [u32]),
-}
-
-impl Tiles<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Tiles::All(n) => *n,
-            Tiles::List(l) => l.len(),
-        }
-    }
-
-    /// Runs of consecutive tiles within one tile row, at most [`SEG`] long: `(ty, tx0, len, pos)`.
-    pub(super) fn segments(
-        self,
-        t0: usize,
-        t1: usize,
-        tw: usize,
-    ) -> impl Iterator<Item = (usize, usize, usize, usize)> {
-        let mut t = t0;
-        std::iter::from_fn(move || {
-            if t >= t1 {
-                return None;
-            }
-            let (tile, len) = match self {
-                Tiles::All(_) => (t, (tw - t % tw).min(t1 - t).min(SEG)),
-                Tiles::List(l) => {
-                    let first = l[t] as usize;
-                    let room = (tw - first % tw).min(t1 - t).min(SEG);
-                    let len = (1..room).find(|&k| l[t + k] as usize != first + k).unwrap_or(room);
-                    (first, len)
-                }
-            };
-            let seg = (tile / tw, tile % tw, len, t - t0);
-            t += len;
-            Some(seg)
-        })
-    }
 }
 
 /// Forward conv2d via Winograd F(4x4, 3x3) into `out` (`[N, O, OH, OW]`, overwritten) with transformed weights `u`
@@ -232,9 +195,14 @@ fn winograd4_run(
     let (c, o) = (g.c, g.o);
     let oc = o.checked_mul(c).expect("winograd4: o * c overflow");
     let wt_len = oc.checked_mul(9).expect("winograd4: weight length overflow");
-    let u_len = oc.checked_mul(36).expect("winograd4: weight size overflow");
+    let pm = o.div_ceil(MR);
+    let u_len = pm
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(MR))
+        .and_then(|v| v.checked_mul(36))
+        .expect("winograd4: weight size overflow");
     assert_eq!(wt.len(), wt_len, "winograd4: weights are not O x C x 3 x 3");
-    assert_eq!(u.len(), u_len, "winograd4: transformed weights are not 36 x O x C");
+    assert_eq!(u.len(), u_len, "winograd4: transformed weights are not 36 x ceil(O/MR) x C x MR");
     let out_len =
         g.n.checked_mul(o).and_then(|v| v.checked_mul(g.ohw())).expect("winograd4: output overflow");
     assert!(out.len() >= out_len, "winograd4: output buffer too short");
@@ -281,27 +249,23 @@ fn winograd4_run(
                 let (t0, t1) = span(b);
                 let (o0, o1) = (part * ostep, ((part + 1) * ostep).min(o));
                 let on = o1 - o0;
+                let (p0, p1) = (o0 / MR, o1.div_ceil(MR));
                 let v = &vall_ref[b * vlen..(b + 1) * vlen];
                 with_scratch(36 * on * tb, |m| {
                     let m = &mut m[..36 * on * tb];
-                    let mut rows = Vec::with_capacity(c);
                     for xi in 0..36 {
-                        rows.clear();
-                        rows.extend((0..c).map(|ci| v[(xi * c + ci) * tb..].as_ptr()));
-                        let a = &u[(xi * o + o0) * c..(xi * o + o1) * c];
-                        // SAFETY: each row of `v` holds `tb` floats; `m` has `36 * on * tb` floats.
-                        unsafe {
-                            gemm_rows_serial(
-                                on,
-                                c,
-                                a,
-                                c,
-                                &rows,
-                                tb,
-                                &mut m[xi * on * tb..(xi + 1) * on * tb],
-                                tb,
-                            );
-                        }
+                        let a = &u[(xi * pm + p0) * c * MR..(xi * pm + p1) * c * MR];
+                        let bv = &v[xi * c * tb..(xi + 1) * c * tb];
+                        gemm_packed_a_strided_b_serial(
+                            on,
+                            tb,
+                            c,
+                            a,
+                            bv,
+                            tb,
+                            &mut m[xi * on * tb..(xi + 1) * on * tb],
+                            tb,
+                        );
                     }
                     // SAFETY: each `(b, o0..o1)` owns disjoint output elements.
                     unsafe {
@@ -318,15 +282,19 @@ fn winograd4_run(
                 let (v, m) = buf[..36 * (c + o) * tb].split_at_mut(36 * c * tb);
                 // SAFETY: `v` is this block's entire V.
                 unsafe { input_transform(planes_ref, 0, g, ts, t0, t1, tb, v.as_mut_ptr()) };
-                let mut rows = Vec::with_capacity(c);
                 for xi in 0..36 {
-                    rows.clear();
-                    rows.extend((0..c).map(|ci| v[(xi * c + ci) * tb..].as_ptr()));
-                    let a = &u[xi * o * c..(xi + 1) * o * c];
-                    // SAFETY: each row of `v` holds `tb` floats.
-                    unsafe {
-                        gemm_rows_serial(o, c, a, c, &rows, tb, &mut m[xi * o * tb..(xi + 1) * o * tb], tb)
-                    };
+                    let a = &u[xi * pm * c * MR..(xi + 1) * pm * c * MR];
+                    let bv = &v[xi * c * tb..(xi + 1) * c * tb];
+                    gemm_packed_a_strided_b_serial(
+                        o,
+                        tb,
+                        c,
+                        a,
+                        bv,
+                        tb,
+                        &mut m[xi * o * tb..(xi + 1) * o * tb],
+                        tb,
+                    );
                 }
                 // SAFETY: blocks own disjoint output tiles.
                 unsafe { output_transform(m, o, 0..o, g, epi, ts, t0, t1, tb, planes_ref, wt, optr.0) };
@@ -351,6 +319,7 @@ pub(crate) fn winograd4_forward_scalar(
     epi: Option<ChannelEpilogue<'_>>,
 ) {
     let (c, o, hw, all) = (g.c, g.o, g.h * g.w, g.oh.div_ceil(4) * g.ow.div_ceil(4));
+    let pm = o.div_ceil(MR);
     let ts = Tiles::All(all);
     let tb = block_tiles(c, o, all, 1);
     for (img, out_img) in out[..g.n * o * g.ohw()].chunks_exact_mut(o * g.ohw()).enumerate() {
@@ -362,12 +331,19 @@ pub(crate) fn winograd4_forward_scalar(
             // SAFETY: single-threaded exclusive buffers.
             unsafe {
                 input_transform_scalar(&planes, 0, g, ts, t0, t1, tb, v.as_mut_ptr());
-                let mut rows = Vec::with_capacity(c);
                 for xi in 0..36 {
-                    rows.clear();
-                    rows.extend((0..c).map(|ci| v[(xi * c + ci) * tb..].as_ptr()));
-                    let a = &u[xi * o * c..(xi + 1) * o * c];
-                    gemm_rows_serial(o, c, a, c, &rows, tb, &mut m[xi * o * tb..(xi + 1) * o * tb], tb);
+                    let a = &u[xi * pm * c * MR..(xi + 1) * pm * c * MR];
+                    let bv = &v[xi * c * tb..(xi + 1) * c * tb];
+                    gemm_packed_a_strided_b_serial(
+                        o,
+                        tb,
+                        c,
+                        a,
+                        bv,
+                        tb,
+                        &mut m[xi * o * tb..(xi + 1) * o * tb],
+                        tb,
+                    );
                 }
                 output_transform_scalar(
                     &m,

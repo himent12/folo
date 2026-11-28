@@ -8,7 +8,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::memory_budget::{AllocationKind, MemoryBudget};
+use crate::memory_budget::{AllocationKind, MemoryBudget, MemoryUsage};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 use crate::pool::GpuBuffer;
 
@@ -400,7 +400,8 @@ pub fn letterbox_rgb8(
     let pw = sw.div_ceil(fx);
     let ph = sh.div_ceil(fy);
     let pre_cells = if prefilter && fx.saturating_mul(fy) >= 4 {
-        letterbox_two_pass_cells(&ctx.memory_budget(), fx, fy, pw, ph, rw, rh)
+        let budget = MemoryBudget::new(ctx.memory_limits(), MemoryUsage::from_pool(ctx.pool_stats()));
+        letterbox_two_pass_cells(&budget, fx, fy, pw, ph, rw, rh)
     } else {
         None
     };

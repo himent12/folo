@@ -290,7 +290,7 @@ pub(super) fn prelude(spec: &Spec) -> &'static str {
 fn gen_stats(spec: &Spec) -> String {
     let strided = spec.get_bool("STRIDED");
     let body = include_str!("../../shaders/bn_stats.wgsl");
-    if spec.get_bool("SUBGROUPS") {
+    if spec.is_subgroups() {
         format!("{}const IS_STRIDED: bool = {strided};\n{COMMON}{body}{STATS_MAIN_SUBGROUPS}", prelude(spec))
     } else {
         format!(
@@ -450,7 +450,7 @@ fn gen_apply(spec: &Spec) -> String {
 fn gen_bwd_reduce(spec: &Spec) -> String {
     let strided = spec.get_bool("STRIDED");
     let body = include_str!("../../shaders/bn_bwd_reduce.wgsl");
-    let main = if spec.get_bool("SUBGROUPS") { BWD_REDUCE_MAIN_SUBGROUPS } else { BWD_REDUCE_MAIN_PORTABLE };
+    let main = if spec.is_subgroups() { BWD_REDUCE_MAIN_SUBGROUPS } else { BWD_REDUCE_MAIN_PORTABLE };
     format!("{}const IS_STRIDED: bool = {strided};\n{COMMON}{body}{main}", prelude(spec))
 }
 
@@ -648,8 +648,7 @@ pub fn batch_norm_forward_strided(
     let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 3])?))?;
     let coef = ctx.alloc(DType::F32.bytes(4 * d.c))?;
 
-    let mut stats_spec =
-        Spec::new().u32("ACT", 0).bool("VEC4", vec).bool("SUBGROUPS", sg).f16(half).subgroups(sg);
+    let mut stats_spec = Spec::new().u32("ACT", 0).bool("VEC4", vec).f16(half).subgroups(sg);
     if strided {
         stats_spec = stats_spec.bool("STRIDED", true);
     }
@@ -779,8 +778,7 @@ pub fn batch_norm_backward_strided(
     let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 2])?))?;
     let coef = ctx.alloc(DType::F32.bytes(6 * d.c))?;
 
-    let mut red_spec =
-        Spec::new().u32("ACT", act).bool("VEC4", vec).bool("SUBGROUPS", sg).f16(half).subgroups(sg);
+    let mut red_spec = Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg);
     if strided {
         red_spec = red_spec.bool("STRIDED", true);
     }

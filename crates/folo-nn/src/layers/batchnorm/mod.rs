@@ -11,12 +11,47 @@ mod tests;
 
 pub use stats::{LiveFiniteCheck, RunningStats};
 
+use std::cell::Cell;
+use std::marker::PhantomData;
+
 use folo_core::{DType, Tensor, UnaryOp, no_grad};
 
 use super::simple::Activation;
 use crate::module::{Forward, Mode, Module, TensorKind};
 use crate::{Error, Result};
 use cpu::{ACT_NONE, ACT_RELU, ACT_SILU, train_cpu_raw};
+
+thread_local! {
+    static BN_STATS_UPDATE_DISABLED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether [`BatchNorm2d`] updates its running statistics during training-mode forward passes on the current
+/// thread (`true` by default; `false` while any [`NoBnStatsGuard`] is live).
+#[inline]
+pub fn is_bn_stats_update_enabled() -> bool {
+    BN_STATS_UPDATE_DISABLED.with(|c| c.get() == 0)
+}
+
+/// RAII guard returned by [`no_bn_stats_update`] that suppresses [`BatchNorm2d`] running-statistics updates on
+/// the current thread while keeping training-mode batch normalization active.
+#[must_use = "the guard immediately restores BN stats updates if dropped"]
+pub struct NoBnStatsGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for NoBnStatsGuard {
+    fn drop(&mut self) {
+        BN_STATS_UPDATE_DISABLED.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// Temporarily suppress [`BatchNorm2d`] running-statistics updates on the current thread while still normalizing
+/// with batch statistics in training mode. Nesting-safe and panic-safe.
+#[inline]
+pub fn no_bn_stats_update() -> NoBnStatsGuard {
+    BN_STATS_UPDATE_DISABLED.with(|c| c.set(c.get() + 1));
+    NoBnStatsGuard { _not_send: PhantomData }
+}
 
 /// docs/MODEL.md §2.1: `eps = 1e-3`.
 pub const BN_EPS: f64 = 1e-3;
@@ -148,7 +183,8 @@ impl BatchNorm2d {
 
     /// The fused device kernels, or `None` when the backend lacks them (or this activation).
     fn train_fused(&self, x: &Tensor, act: Option<UnaryOp>) -> Result<Option<Tensor>> {
-        let running = Some((&self.running_mean, &self.running_var, self.momentum));
+        let running =
+            is_bn_stats_update_enabled().then_some((&self.running_mean, &self.running_var, self.momentum));
         let Some(out) = x.batch_norm_act_train(&self.weight, &self.bias, self.eps, act, running)? else {
             return Ok(None);
         };
@@ -193,6 +229,7 @@ impl BatchNorm2d {
         let m = self.momentum as f32;
         let keep = 1.0 - m;
         let unbias = (n as f64 / (n as f64 - 1.0)) as f32;
+        let update_stats = is_bn_stats_update_enabled();
         if fused {
             let (w, b) = (&self.weight, &self.bias);
             let (y, mean, var) = match cpu_act.unwrap_or(ACT_NONE) {
@@ -200,9 +237,11 @@ impl BatchNorm2d {
                 ACT_RELU => train_cpu_raw::<ACT_RELU>(x, w, b, self.eps)?,
                 _ => train_cpu_raw::<ACT_NONE>(x, w, b, self.eps)?,
             };
-            let _g = no_grad();
-            update_running_cpu_or_tensor(&self.running_mean, &mean, keep, m)?;
-            update_running_cpu_or_tensor(&self.running_var, &var, keep, m * unbias)?;
+            if update_stats {
+                let _g = no_grad();
+                update_running_cpu_or_tensor(&self.running_mean, &mean, keep, m)?;
+                update_running_cpu_or_tensor(&self.running_var, &var, keep, m * unbias)?;
+            }
             return Ok((y, applied));
         }
 
@@ -212,13 +251,14 @@ impl BatchNorm2d {
         let inv = var.add_scalar(self.eps as f32)?.rsqrt()?;
         let scale = inv.mul(&self.weight.reshape(bshape)?)?;
         let y = diff.mul(&scale)?.add(&self.bias.reshape(bshape)?)?;
-        let (mean, var) = (mean.detach().reshape([c])?, var.detach().reshape([c])?);
-
-        let _g = no_grad();
-        self.running_mean.mul_scalar_assign(keep)?;
-        self.running_mean.add_scaled_assign(&mean, m)?;
-        self.running_var.mul_scalar_assign(keep)?;
-        self.running_var.add_scaled_assign(&var, m * unbias)?;
+        if update_stats {
+            let (mean, var) = (mean.detach().reshape([c])?, var.detach().reshape([c])?);
+            let _g = no_grad();
+            self.running_mean.mul_scalar_assign(keep)?;
+            self.running_mean.add_scaled_assign(&mean, m)?;
+            self.running_var.mul_scalar_assign(keep)?;
+            self.running_var.add_scaled_assign(&var, m * unbias)?;
+        }
         Ok((y, applied))
     }
 }

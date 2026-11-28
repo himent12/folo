@@ -28,7 +28,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use folo_core::{DType, Shape, TensorId};
 
@@ -203,8 +203,12 @@ pub(crate) struct Plan {
     /// The sizes of the result buffers (a replay allocates them from the pool).
     pub output_sizes: Vec<u64>,
     pub results: Vec<PlanOutput>,
-    /// The external tensors and their storage versions when the call was recorded.
-    pub state: Vec<(TensorId, u64)>,
+    /// The external tensors' ids and storage versions when the call was recorded (split into parallel arrays so
+    /// the steady-state id-only check touches half as much cache and skips `StorageCell` loads).
+    pub state_ids: Vec<TensorId>,
+    pub state_versions: Vec<u64>,
+    /// Global [`folo_core::backend::storage_write_epoch`] at which `state_versions` were last verified.
+    pub verified_epoch: AtomicU64,
     /// Bytes of device memory the plan counts against `MAX_PLAN_BYTES`: intermediates, parameters, and the sizes of
     /// its input and results (the last ones it was replayed with stay referenced). The listed tensors it binds are
     /// not counted: their owner holds them.
@@ -489,6 +493,11 @@ impl GpuContext {
 
     /// Encodes the steps of `f`, binding `input` and `results` where the call bound its input and results (a frozen
     /// trace has neither), and reusing the dynamic bind groups of `last` that bind the same buffers.
+    ///
+    /// After the initial head-start submission ([`super::FIRST_DISPATCHES_PER_BATCH`]), a frozen replay jumps
+    /// straight to the steady-state plan batch size (`max(flush_every, 128)` when `flush_every >= 16`) instead of
+    /// ramping `16 -> 32 -> 64 -> 128`, cutting a batch-1 forward replay from ~4 submissions to 2 while still
+    /// starting the GPU on the head of the pass immediately.
     fn encode_steps(
         &self,
         b: &mut super::Batch,
@@ -497,6 +506,10 @@ impl GpuContext {
         results: &[&wgpu::Buffer],
         last: &mut [Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>],
     ) {
+        let every = self.inner.flush_every.load(Ordering::Relaxed);
+        // Only widen the post-head-start replay batch above `DEFAULT_FLUSH_INTERVAL` when the caller has not
+        // overridden `flush_every` via `FOLO_GPU_FLUSH_EVERY` or `set_flush_interval`.
+        let plan_every = if !self.inner.flush_every_override.load(Ordering::Relaxed) { 128 } else { every };
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {
@@ -566,8 +579,13 @@ impl GpuContext {
                     self.encoder(b).clear_buffer(resolve_buf(buf, input, results), 0, Some(*bytes))
                 }
             }
-            self.bump(b);
+            b.dispatches += 1;
+            if b.dispatches >= b.limit.min(plan_every) {
+                self.submit(b);
+                b.limit = plan_every;
+            }
         }
+        b.limit = b.limit.min(every);
     }
 
     /// Turns a recording into a plan, or says why it cannot be one. `input` is the call's input buffer, `outputs`
@@ -664,7 +682,9 @@ impl GpuContext {
             signature: Vec::new(),
             output_sizes: outputs.iter().map(wgpu::Buffer::size).collect(),
             results: Vec::new(),
-            state: Vec::new(),
+            state_ids: Vec::new(),
+            state_versions: Vec::new(),
+            verified_epoch: AtomicU64::new(0),
             bytes,
             exclusive_bytes,
             epoch: rec.epoch,

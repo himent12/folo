@@ -198,7 +198,7 @@ impl GpuContext {
             }
         };
         let jobs: Vec<(KernelKey, &'static KernelDef, Arc<Slot>)> = {
-            let compiled = self.inner.kernels.lock().expect("kernel lock");
+            let compiled = self.inner.kernels.read().expect("kernel lock");
             let mut slots = p.slots.lock().unwrap_or_else(|e| e.into_inner());
             let mut jobs = Vec::new();
             for k in list {
@@ -259,7 +259,7 @@ impl GpuContext {
             }
         };
         let kernel =
-            self.inner.kernels.lock().expect("kernel lock").entry(key.clone()).or_insert(kernel).clone();
+            self.inner.kernels.write().expect("kernel lock").entry(key.clone()).or_insert(kernel).clone();
         if !self.recorded(&kernel) {
             self.record_use(&key, &kernel);
         }
@@ -356,7 +356,7 @@ impl GpuContext {
     /// that every kernel can be precompiled.
     #[doc(hidden)]
     pub fn kernels_without_registry(&self) -> Vec<String> {
-        let map = self.inner.kernels.lock().expect("kernel lock");
+        let map = self.inner.kernels.read().expect("kernel lock");
         let mut out: Vec<String> = map
             .iter()
             .filter(|(k, kernel)| {

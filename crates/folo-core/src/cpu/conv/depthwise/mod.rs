@@ -194,8 +194,9 @@ pub(in super::super) fn depthwise_forward(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let wasm_plan = if !accumulate { wasm::plan_wasm(g) } else { wasm::WasmPlan::Fallback };
     let total = g.n * g.o;
+    let work = total.saturating_mul(ohw).saturating_mul(khw);
     let per_task = DW_TASK_OUTPUTS.div_ceil(ohw).min(total.div_ceil(4 * rayon::current_num_threads())).max(1);
-    par_chunks(out, per_task * ohw, &|t, ops| {
+    let run_task = |t: usize, ops: &mut [f32]| {
         let run_ops = |ops: &mut [f32],
                        #[cfg(any(
             target_arch = "x86_64",
@@ -250,7 +251,12 @@ pub(in super::super) fn depthwise_forward(
         with_dw_pad(|pad| run_ops(ops, pad));
         #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
         run_ops(ops);
-    });
+    };
+    if total <= per_task || work < crate::cpu::PAR_MIN {
+        run_task(0, out);
+    } else {
+        par_chunks(out, per_task * ohw, &run_task);
+    }
 }
 
 /// Scalar-only depthwise forward for direct SIMD vs scalar parity tests.
@@ -291,8 +297,9 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
     #[cfg(target_arch = "x86_64")]
     let avx2 = std::is_x86_feature_detected!("avx2");
     let total = g.n * g.c;
+    let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task = DW_TASK_OUTPUTS.div_ceil(hw).min(total.div_ceil(4 * rayon::current_num_threads())).max(1);
-    par_chunks(gx, per_task * hw, &|t, gxps| {
+    let run_task = |t: usize, gxps: &mut [f32]| {
         for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
             let plane = t * per_task + p;
             let (img, ic) = (plane / g.c, plane % g.c);
@@ -360,13 +367,19 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
                 }
             }
         }
-    });
+    };
+    if total <= per_task || work < crate::cpu::PAR_MIN {
+        run_task(0, gx);
+    } else {
+        par_chunks(gx, per_task * hw, &run_task);
+    }
 }
 
 pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mut [f32], g: &ConvGeom) {
     let mult = g.o / g.c;
     let (hw, ohw, khw) = (g.h * g.w, g.ohw(), g.kh * g.kw);
     if g.n == 0 || g.o == 0 || khw == 0 || ohw == 0 || hw == 0 {
+        gw.fill(0.0);
         return;
     }
     let (sh, sw) = (g.p.stride[0] as isize, g.p.stride[1] as isize);
@@ -374,10 +387,12 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
     let kx_cols = precompute_kx_cols(g);
     #[cfg(target_arch = "x86_64")]
     let avx2 = std::is_x86_feature_detected!("avx2");
+    let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task =
         DW_TASK_OUTPUTS.div_ceil(g.n * ohw).min(g.o.div_ceil(4 * rayon::current_num_threads())).max(1);
-    par_chunks(gw, per_task * khw, &|t, gks| {
+    let run_task = |t: usize, gks: &mut [f32]| {
         for (p, gk) in gks.chunks_mut(khw).enumerate() {
+            gk.fill(0.0);
             let oc = t * per_task + p;
             let ic = oc / mult;
             for img in 0..g.n {
@@ -452,7 +467,12 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
                 }
             }
         }
-    });
+    };
+    if g.o <= per_task || work < crate::cpu::PAR_MIN {
+        run_task(0, gw);
+    } else {
+        par_chunks(gw, per_task * khw, &run_task);
+    }
 }
 
 #[cfg(test)]

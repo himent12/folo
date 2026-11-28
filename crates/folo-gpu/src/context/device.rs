@@ -2,7 +2,7 @@
 //! process-wide shared context and the tensor-core self-test at creation.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(target_arch = "wasm32")]
 use super::NO_BLOCKING;
@@ -398,6 +398,7 @@ impl GpuContext {
         });
         let pool = BufferPool::default();
         let retired = pool.retired_flag();
+        let env_flush = std::env::var(ENV_FLUSH_EVERY).ok().and_then(|v| v.parse::<u32>().ok());
         let ctx = Self {
             inner: Arc::new(Inner {
                 adapter,
@@ -407,7 +408,7 @@ impl GpuContext {
                 caps,
                 pool: Arc::new(Mutex::new(pool)),
                 retired,
-                kernels: Mutex::default(),
+                kernels: RwLock::default(),
                 batch: Mutex::default(),
                 errors,
                 lost,
@@ -424,12 +425,9 @@ impl GpuContext {
                 trace: Mutex::default(),
                 staging: Arc::default(),
                 flush_every: AtomicU32::new(
-                    std::env::var(ENV_FLUSH_EVERY)
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(DEFAULT_FLUSH_INTERVAL)
-                        .clamp(1, MAX_DISPATCHES_PER_BATCH),
+                    env_flush.unwrap_or(DEFAULT_FLUSH_INTERVAL).clamp(1, MAX_DISPATCHES_PER_BATCH),
                 ),
+                flush_every_override: AtomicBool::new(env_flush.is_some()),
                 wait_spin_ns: AtomicU64::new(
                     std::env::var(super::ENV_WAIT_SPIN_US)
                         .ok()
@@ -443,6 +441,7 @@ impl GpuContext {
                 precompile: Default::default(),
                 plans: Mutex::default(),
                 anchors: Mutex::default(),
+                static_cache: Mutex::default(),
                 plan_epoch: AtomicU64::new(0),
                 plans_on: AtomicBool::new(
                     !std::env::var(super::ENV_NO_PLAN).is_ok_and(|v| v != "0" && !v.is_empty()),

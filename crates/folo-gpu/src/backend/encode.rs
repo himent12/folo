@@ -1,10 +1,11 @@
 //! Kernel calls several ops share: the elementwise kernel, the BatchNorm and conv problem descriptions, convs in
 //! pieces of the batch, and matmul on strided operands.
 
-use folo_core::backend::{Conv2dParams, UnaryOp, View};
+use folo_core::backend::{Conv2dParams, LetterboxImage, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
 
 use super::convert::{Core, bn_act, kdt, nchw, split3, strided_of};
+use super::storage::Dense;
 use super::{BACKEND_NAME, GpuBackend};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
@@ -14,6 +15,7 @@ use crate::kernels::gemm::{self, BatchStrides, GemmDesc};
 use crate::kernels::norm::BnDesc;
 use crate::kernels::pooling::Window2d;
 use crate::kernels::strided::{self, Elem, Indices, Strided};
+use crate::kernels::vision::{self, LetterboxDesc};
 use crate::profile;
 
 /// `(transposed, leading dimension)` of a `rows × cols` matrix with strides `(rs, cs)` as the GEMM can
@@ -272,5 +274,92 @@ impl GpuBackend {
             strided::scatter_add(&self.ctx, out.raw(), (outer, d, inner), ix, di, gd.raw()).core()?;
         }
         Ok(self.wrap(CoreDType::F32, len, out))
+    }
+
+    /// Converts a `U8` tensor to `out_dtype` (`F32` or `F16`) multiplied by `scale` in one kernel dispatch.
+    pub(super) fn run_u8_to_float_scale(
+        &self,
+        input: View<'_>,
+        scale: f32,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        self.check_fits(&input, "u8_to_float_scale")?;
+        if input.storage.dtype() != CoreDType::U8 {
+            return Err(Error::DTypeMismatch {
+                op: "u8_to_float_scale",
+                expected: CoreDType::U8,
+                got: input.storage.dtype(),
+            });
+        }
+        if !(out_dtype == CoreDType::F32 || out_dtype == CoreDType::F16 && self.ctx.caps().shader_f16) {
+            return Err(Error::UnsupportedDType { op: "u8_to_float_scale", dtype: out_dtype });
+        }
+        let n = input.layout.numel();
+        let _p = profile::scope(|| format!("u8_scale {out_dtype} {n}"));
+        let out = self.alloc(out_dtype, n)?;
+        if n > 0 {
+            let (src, src_offset) = if input.layout.is_contiguous() {
+                (Dense::Borrowed(self.buf(&input)?), input.layout.offset())
+            } else {
+                (self.dense(&input)?, 0)
+            };
+            vision::u8_to_float_scale(
+                &self.ctx,
+                src.raw(),
+                out.raw(),
+                n,
+                src_offset,
+                0,
+                scale,
+                kdt(out_dtype),
+            )
+            .core()?;
+        }
+        Ok(self.wrap(out_dtype, n, out))
+    }
+
+    /// Letterbox-resizes a batch of `U8` RGB images into `[N, 3, oh, ow]` floats using the caller's resize taps.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_letterbox_rgb8(
+        &self,
+        images: &[View<'_>],
+        taps: View<'_>,
+        geoms: &[LetterboxImage],
+        out_hw: [usize; 2],
+        pad_value: u8,
+        scale: f32,
+        dtype: CoreDType,
+    ) -> Result<Storage> {
+        let [oh, ow] = out_hw;
+        let per = 3 * oh * ow;
+        // Prefilter blocks the kernel cannot sum in u32: let the caller's host path handle them.
+        if geoms.iter().any(|g| !vision::prefilter_fits(g.prefilter[0], g.prefilter[1])) {
+            return Err(Error::NotSupported { op: "letterbox_rgb8", backend: BACKEND_NAME });
+        }
+        let len = images.len() * per;
+        let out = self.alloc(dtype, len)?;
+        let td = self.dense(&taps)?;
+        for (i, (im, g)) in images.iter().zip(geoms).enumerate() {
+            // A contiguous view (one image of a shared upload) is read in place at its byte offset.
+            let (src, src_offset) = if im.layout.is_contiguous() {
+                (Dense::Borrowed(self.buf(im)?), im.layout.offset() * im.storage.dtype().size_in_bytes())
+            } else {
+                (self.dense(im)?, 0)
+            };
+            let d = LetterboxDesc {
+                out: [ow, oh],
+                src: g.src,
+                src_offset,
+                pad: g.pad,
+                resized: g.resized,
+                prefilter: g.prefilter,
+                pad_value,
+                scale,
+                out_offset: i * per,
+                taps: g.taps,
+            };
+            vision::letterbox_rgb8(&self.ctx, src.raw(), td.raw(), out.raw(), &d, kdt(dtype)).core()?;
+        }
+        Ok(self.wrap(dtype, len, out))
     }
 }

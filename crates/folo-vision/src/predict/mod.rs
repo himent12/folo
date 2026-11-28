@@ -9,10 +9,11 @@
 //! On a GPU the whole pipeline stays on the device: the decoded `u8` images are uploaded as they are and
 //! letterboxed there (`Tensor::letterbox_rgb8`, bit-exact with the CPU letterbox), and the head is decoded
 //! there into above-threshold candidates, so only those come back ([`crate::model::HeadOutput::detections`]).
-//! GPU work is queued asynchronously, so [`Predictor::predict`] and [`Predictor::predict_batch`] wait for the
-//! device after the letterbox and after the forward pass: each stage of [`Timing`] holds its own GPU work, and
-//! the wait for the forward pass counts as inference, not postprocess (the two waits cost a few tens of
-//! microseconds of pipelining between stages).
+//! GPU work is queued asynchronously; by default [`Predictor::predict`] and [`Predictor::predict_batch`] do not
+//! force device drains between stages so preprocessing, forward, and candidate extraction pipeline smoothly
+//! (`Timing::total_ms` is still the full end-to-end wall time). Call [`Predictor::set_detailed_timing`] (or
+//! [`Predictor::with_detailed_timing`]) to wait for the device after the letterbox and after the forward pass so
+//! each stage of [`Timing`] holds its own GPU work.
 //!
 //! **Half precision.** [`Predictor::new_f16`] / [`Predictor::open_on`] with [`Precision::F16`] run the whole
 //! model in f16 on a GPU that computes in it (`shader-f16`): f16 weights and activations, f32 accumulation in
@@ -70,6 +71,7 @@ pub struct Predictor {
     cfg: PredictConfig,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
+    detailed_timing: bool,
     fallback: Option<String>,
 }
 
@@ -127,7 +129,14 @@ impl Predictor {
         }
         model.fuse()?;
         model.set_forward_plans(true);
-        Ok(Predictor { model, cfg, per_class_conf: None, conf_inclusive: false, fallback: None })
+        Ok(Predictor {
+            model,
+            cfg,
+            per_class_conf: None,
+            conf_inclusive: false,
+            detailed_timing: false,
+            fallback: None,
+        })
     }
 
     /// [`Predictor::new`] in half precision: the model is fused (in f32) and converted to f16 on its device. On
@@ -247,6 +256,23 @@ impl Predictor {
     /// ([`NmsConfig::conf_inclusive`]).
     pub fn set_conf_inclusive(&mut self, inclusive: bool) {
         self.conf_inclusive = inclusive;
+    }
+
+    /// Whether GPU stages synchronize after preprocess and forward to attribute device time to each stage of
+    /// [`Timing`] (default `false` so GPU work pipelines without forced drains).
+    pub fn detailed_timing(&self) -> bool {
+        self.detailed_timing
+    }
+
+    /// Enable or disable per-stage GPU device synchronization for [`Timing`] breakdown (default `false`).
+    pub fn set_detailed_timing(&mut self, on: bool) {
+        self.detailed_timing = on;
+    }
+
+    /// Builder enabling or disabling per-stage GPU device synchronization for [`Timing`] breakdown.
+    pub fn with_detailed_timing(mut self, on: bool) -> Self {
+        self.detailed_timing = on;
+        self
     }
 
     /// Apply a [`ThresholdCalibration`] (from [`crate::EvalReport::thresholds`] or [`crate::val::ValResult::thresholds`])
@@ -579,9 +605,13 @@ impl Predictor {
             .collect())
     }
 
-    /// Waits for the work queued on the model's device (a no-op on the CPU), so a stage's timer covers its
-    /// GPU work instead of the next stage's first readback.
+    /// Waits for the work queued on the model's device when [`Predictor::detailed_timing`] is enabled (a no-op
+    /// on the CPU or when detailed timing is off), so a stage's timer covers its GPU work instead of the next
+    /// stage's first readback.
     fn wait_for_device(&self) -> Result<()> {
+        if !self.detailed_timing {
+            return Ok(());
+        }
         let device = self.model.device();
         if !device.is_cpu() {
             folo_core::backend::synchronize(device)?;
@@ -770,4 +800,27 @@ pub(crate) fn add_scaled_timing(
 
 pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelConfig;
+
+    #[test]
+    fn detailed_timing_defaults_false_and_toggles() {
+        let model = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
+        let mut pred =
+            Predictor::new(model, PredictConfig { imgsz: 64, ..PredictConfig::default() }).unwrap();
+        assert!(!pred.detailed_timing());
+        let img = Image::new(64, 48, [120, 80, 40]);
+        let p0 = pred.predict(&img).unwrap();
+        pred.set_detailed_timing(true);
+        assert!(pred.detailed_timing());
+        let p1 = pred.predict(&img).unwrap();
+        let pred2 = pred.with_detailed_timing(false);
+        assert!(!pred2.detailed_timing());
+        assert_eq!(p0.detections, p1.detections);
+        assert!(p0.timing.total_ms >= 0.0 && p1.timing.total_ms >= 0.0);
+    }
 }

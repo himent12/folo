@@ -68,6 +68,9 @@ impl Tensor {
     pub fn sum(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
         let dims = dims.to_indices(self.rank(), "sum")?;
         let kept = self.reduce_keepdim(ReduceOp::Sum, &dims, "sum")?;
+        if !Tensor::needs_track(&[self]) {
+            return Self::finish_reduce(kept, &dims, keepdim);
+        }
         let keep_shape = kept.shape().clone();
         let out = Self::finish_reduce(kept, &dims, keepdim)?;
         let in_shape = self.shape().clone();
@@ -141,6 +144,9 @@ impl Tensor {
                         let keep_shape = Shape::from(keep_shape);
                         let kept = Tensor::wrap(s, keep_shape.clone(), "var")?;
                         let out = Self::finish_reduce(kept, &d, keepdim)?;
+                        if !Tensor::needs_track(&[self]) {
+                            return Ok(out);
+                        }
                         let x_saved = self.detach();
                         let scale = 2.0 / denom as f32;
                         return Ok(out.track("var", &[self], move |g| {
@@ -167,9 +173,15 @@ impl Tensor {
             return Err(Error::invalid_shape(name, self.shape(), "cannot reduce an empty tensor"));
         }
         let kept = self.reduce_keepdim(op, &dims, name)?;
-        let (x, y) = (self.clone(), kept.clone());
+        if !Tensor::needs_track(&[self]) {
+            return Self::finish_reduce(kept, &dims, keepdim);
+        }
+        let keep_shape = kept.shape().clone();
         let out = Self::finish_reduce(kept, &dims, keepdim)?;
-        Ok(out.track_saved(name, &[self], &[&y.clone()], move |g| {
+        let x = self.clone();
+        let y = out.with_layout(Layout::contiguous(keep_shape));
+        let saved = smallvec::smallvec![y.saved_cell()];
+        Ok(out.track_saved_cells(name, &[self], saved, move |g| {
             // The gradient goes to the extreme elements, split evenly between ties.
             let mask = x.eq(&y)?;
             let count = mask.sum(&dims, true)?;
@@ -241,8 +253,12 @@ impl Tensor {
         let b = self.backend()?;
         let s = self.with_view(|v| b.softmax(v, d, log))?;
         let out = Tensor::wrap(s, self.shape().clone(), name)?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let y = out.detach();
-        Ok(out.track_saved(name, &[self], &[&y.clone()], move |g| {
+        let saved = smallvec::smallvec![y.saved_cell()];
+        Ok(out.track_saved_cells(name, &[self], saved, move |g| {
             y.check_same_device(g, name)?;
             g.check_float_like(&y, name)?;
             let b = y.backend()?;
@@ -296,6 +312,9 @@ impl Tensor {
         let shape = self.shape().with_dim(self.rank() - 1, k);
         let values = Tensor::wrap(vs, shape.clone(), "topk")?;
         let indices = Tensor::wrap(is, shape, "topk")?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok((values, indices));
+        }
         let (idx, in_shape) = (indices.clone(), self.shape().clone());
         let last = in_shape.rank() - 1;
         let values = values.track_saved("topk", &[self], &[&indices], move |g| {

@@ -210,7 +210,7 @@ fn wgrad_split(m: usize, n: usize, k: usize) -> (usize, usize) {
     (parts, tiles)
 }
 
-/// Gradient with respect to the weight, written into `gw` (`[O, C/groups, KH, KW]`, zeroed).
+/// Gradient with respect to the weight, written into `gw` (`[O, C/groups, KH, KW]`, overwritten).
 ///
 /// Where [`wgrad_in_place`] holds, per group, `dWᵀ = X_unfolded · gyᵀ`: a `kdim x og` GEMM over every output
 /// pixel of every image, whose A rows are the input's shifted rows (the forward's B operand, read in place, so
@@ -269,8 +269,8 @@ fn backward_weight_group(x: &[f32], gy: &[f32], gw: &mut [f32], g: &ConvGeom, gr
         if g.is_pointwise() {
             ImageRows { sr: None, rows: planes(img).iter().map(|p| p.as_ptr()).collect(), grad }
         } else {
-            let sr = ShiftedRows::new(&planes(img), g, wave == 1);
-            let rows = sr.rows.clone();
+            let mut sr = ShiftedRows::new(&planes(img), g, wave == 1);
+            let rows = std::mem::take(&mut sr.rows);
             ImageRows { sr: Some(sr), rows, grad }
         }
     };

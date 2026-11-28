@@ -352,8 +352,10 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
   implements them, the CPU backend implements `conv2d_act` and `conv2d_act_cat`, other backends fall back.
 
 ## Detector pre- and post-processing hooks
-`ops/vision.rs` holds four hooks that return `Ok(None)` without a kernel, so callers keep their host code; folo-gpu
-implements all four:
+`ops/vision.rs` holds five hooks (four returning `Ok(None)` without a kernel so callers keep their host code, plus
+`Tensor::u8_to_float_scale` which falls back to `to_dtype(F32) * scale -> to_dtype(out_dtype)`); folo-gpu implements
+all five:
+- `Tensor::u8_to_float_scale`: contiguous `u8` tensor → scaled `f32` or `f16` tensor in a single pass.
 - `Tensor::letterbox_rgb8`: raw `u8` images → letterboxed `f32` NCHW input, sampled with folo-data's exact resize
   taps.
 - `Tensor::detect_candidates`: head → per-anchor best class above `conf` with its decoded box, as a compact list.
@@ -387,7 +389,8 @@ This is the contract for folo-gpu and any other device.
   calling; binary and `where_cond` operands arrive already broadcast to the output shape, and `matmul` operands have
   identical, already broadcast batch dims.
 - **Required methods:** `name`, `full`, `upload`, `download` (to host, logical order), `copy_strided`, `copy_into`
-  (strided write used by `cat`, `pad`, view gradients and `copy_from`), `cast`.
+  (strided write used by `cat`, `pad`, view gradients and `copy_from`), `cast`. Optional `alloc_uninit` (default
+  `full(..., 0.0)`) allocates an uninitialised buffer for callers such as `cat` that overwrite every element.
 - **Compute methods** (unary + `unary_backward`, binary, `where_cond`, `reduce`, `softmax`, `matmul`, conv2d forward /
   backward-input / backward-weight, pooling and upsampling with their backwards,
   `index_select`/`index_add`/`gather`/`scatter_add`, `topk`) default to `Error::NotSupported { op, backend }`, so a

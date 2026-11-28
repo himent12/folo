@@ -135,15 +135,42 @@ fn f32s<'a>(v: &View<'a>, op: &'static str) -> Result<&'a [f32]> {
     cpu(v, op)?.as_f32(op)
 }
 
-/// The elements of an `F32` view as a contiguous slice (borrowed when already contiguous).
-pub(crate) fn contiguous_f32<'a>(v: &View<'a>, op: &'static str) -> Result<Cow<'a, [f32]>> {
+/// A contiguous `f32` slice that either borrows existing storage or owns a temporary buffer from the CPU buffer
+/// cache that is recycled automatically on drop.
+pub(crate) enum PooledSlice<'a> {
+    Borrowed(&'a [f32]),
+    Owned(Vec<f32>),
+}
+
+impl std::ops::Deref for PooledSlice<'_> {
+    type Target = [f32];
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        match self {
+            PooledSlice::Borrowed(s) => s,
+            PooledSlice::Owned(v) => v,
+        }
+    }
+}
+
+impl Drop for PooledSlice<'_> {
+    fn drop(&mut self) {
+        if let PooledSlice::Owned(v) = self {
+            recycle(std::mem::take(v));
+        }
+    }
+}
+
+/// The elements of an `F32` view as a contiguous slice (borrowed when already contiguous; pooled & recycled on
+/// drop when materialized from a strided view).
+pub(crate) fn contiguous_f32<'a>(v: &View<'a>, op: &'static str) -> Result<PooledSlice<'a>> {
     let data = f32s(v, op)?;
     if v.layout.numel() == 0 {
-        return Ok(Cow::Borrowed(&[]));
+        return Ok(PooledSlice::Borrowed(&[]));
     }
     Ok(match v.layout.contiguous_range() {
-        Some(r) => Cow::Borrowed(&data[r]),
-        None => Cow::Owned(elementwise::copy_strided_f32(data, v.layout)),
+        Some(r) => PooledSlice::Borrowed(&data[r]),
+        None => PooledSlice::Owned(elementwise::copy_strided_f32(data, v.layout)),
     })
 }
 
@@ -541,21 +568,22 @@ impl Backend for CpuBackend {
                 return Ok(f32_storage(out));
             }
         }
-        let (oa, ob) = (batch_offsets(la), batch_offsets(lb));
-        let one = |(i, c): (usize, &mut [f32]), threads: usize| {
-            let lhs = gemm::Strided::lhs(ad, oa[i], rsa, csa);
-            let rhs = gemm::Strided::rhs(bd, ob[i], rsb, csb);
-            gemm::gemm_ex(m, n, k, &lhs, &rhs, c, n, false, threads, None);
-        };
         // The matrices side by side, the pool split between them (an attention block's two heads: two
         // single-thread GEMMs of 10 MFLOP otherwise). Results do not depend on the split.
         let threads = rayon::current_num_threads();
-        if batch > 1 {
-            let share = (threads / batch).max(1);
-            par_chunks(&mut out, m * n, &|i, c| one((i, c), share));
-        } else {
-            one((0, &mut out), threads);
+        if batch == 1 {
+            let lhs = gemm::Strided::lhs(ad, la.offset(), rsa, csa);
+            let rhs = gemm::Strided::rhs(bd, lb.offset(), rsb, csb);
+            gemm::gemm_ex(m, n, k, &lhs, &rhs, &mut out, n, false, threads, None);
+            return Ok(f32_storage(out));
         }
+        let (oa, ob) = (batch_offsets(la), batch_offsets(lb));
+        let share = threads.div_ceil(batch).max(1);
+        par_chunks(&mut out, m * n, &|i, c| {
+            let lhs = gemm::Strided::lhs(ad, oa[i], rsa, csa);
+            let rhs = gemm::Strided::rhs(bd, ob[i], rsb, csb);
+            gemm::gemm_ex(m, n, k, &lhs, &rhs, c, n, false, share, None);
+        });
         Ok(f32_storage(out))
     }
 
@@ -654,8 +682,10 @@ impl Backend for CpuBackend {
         let (o, _, kh, kw) = nchw(weight_shape);
         let (_, _, oh, ow) = nchw(grad.shape());
         let g = conv::ConvGeom { n, c, h, w: wi, o, kh, kw, oh, ow, p: *p };
-        let mut gw = alloc_zeroed(weight_shape.numel());
-        if !gw.is_empty() && !gd.is_empty() {
+        let nonempty = !gd.is_empty() && !xd.is_empty();
+        let mut gw =
+            if nonempty { alloc_uninit(weight_shape.numel()) } else { alloc_zeroed(weight_shape.numel()) };
+        if !gw.is_empty() && nonempty {
             conv::conv2d_backward_weight(&xd, &gd, &mut gw, &g);
         }
         Ok(f32_storage(gw))
@@ -685,7 +715,7 @@ impl Backend for CpuBackend {
     ) -> Result<Storage> {
         let gd = contiguous_f32(&grad, "max_pool2d_backward")?;
         let idx = match cpu(&indices, "max_pool2d_backward")? {
-            CpuStorage::I64(v) => elementwise::copy_strided(v, indices.layout),
+            CpuStorage::I64(v) => contiguous(v, indices.layout),
             s => {
                 return Err(Error::DTypeMismatch {
                     op: "max_pool2d_backward",
@@ -744,11 +774,7 @@ impl Backend for CpuBackend {
         let s = cpu(&x, "index_select")?;
         if matches!(s, CpuStorage::F32(_)) {
             let xd = contiguous_f32(&x, "index_select")?;
-            let out = index::index_select_f32(&xd, s3, &ix);
-            if let Cow::Owned(buf) = xd {
-                recycle(buf);
-            }
-            return Ok(f32_storage(out));
+            return Ok(f32_storage(index::index_select_f32(&xd, s3, &ix)));
         }
         Ok(Storage::Cpu(with_cpu_storage!(s, v => {
             Element::into_storage(index::index_select(&contiguous(v, x.layout), s3, &ix))
@@ -769,11 +795,7 @@ impl Backend for CpuBackend {
         let s = cpu(&x, "gather")?;
         if matches!(s, CpuStorage::F32(_)) {
             let xd = contiguous_f32(&x, "gather")?;
-            let out = index::gather_f32(&xd, s3, &ix, di);
-            if let Cow::Owned(buf) = xd {
-                recycle(buf);
-            }
-            return Ok(f32_storage(out));
+            return Ok(f32_storage(index::gather_f32(&xd, s3, &ix, di)));
         }
         Ok(Storage::Cpu(with_cpu_storage!(s, v => {
             Element::into_storage(index::gather(&contiguous(v, x.layout), s3, &ix, di))
@@ -853,7 +875,7 @@ fn conv_forward(
         .iter()
         .map(|x| match conv_part(x)? {
             Some(_) => Ok(None),
-            None => contiguous_f32(x, "conv2d").map(|d| Some(d.into_owned())),
+            None => contiguous_f32(x, "conv2d").map(Some),
         })
         .collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
     let (n, _, h, wi) = nchw(xs[0].shape());

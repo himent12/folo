@@ -89,8 +89,8 @@ impl PredictConfig {
     }
 }
 
-/// Wall time of a prediction in milliseconds (docs/API.md `timing`). On a GPU every stage includes the device
-/// work it queued: the predictor waits for the device at the end of each stage.
+/// Wall time of a prediction in milliseconds (docs/API.md `timing`). On a GPU, `total_ms` is always the full
+/// end-to-end wall time; per-stage GPU drains are opt-in via [`super::Predictor::set_detailed_timing`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timing {
     /// Letterbox and conversion to the input tensor (on a GPU: the upload and the letterbox kernel).

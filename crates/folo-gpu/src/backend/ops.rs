@@ -24,7 +24,7 @@ use crate::kernels::pool_grad;
 use crate::kernels::pooling;
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::strided::{self, Indices};
-use crate::kernels::vision::{self, LetterboxDesc};
+use crate::kernels::vision;
 use crate::profile;
 
 impl GpuBackend {
@@ -75,6 +75,11 @@ impl Backend for GpuBackend {
         };
         let words = (elem(dtype).buffer_bytes(len).core()? / 4) as usize;
         strided::fill_words(&self.ctx, buf.raw(), words, p0, p1).core()?;
+        Ok(self.wrap(dtype, len, buf))
+    }
+
+    fn alloc_uninit(&self, _device: Device, dtype: CoreDType, len: usize) -> Result<Storage> {
+        let buf = self.alloc(dtype, len)?;
         Ok(self.wrap(dtype, len, buf))
     }
 
@@ -837,6 +842,10 @@ impl Backend for GpuBackend {
         optim::unscale_check(&self.ctx, xb, n, factor, fb).core()
     }
 
+    fn u8_to_float_scale(&self, input: View<'_>, scale: f32, out_dtype: CoreDType) -> Result<Storage> {
+        self.run_u8_to_float_scale(input, scale, out_dtype)
+    }
+
     fn letterbox_rgb8(
         &self,
         images: &[View<'_>],
@@ -847,37 +856,7 @@ impl Backend for GpuBackend {
         scale: f32,
         dtype: CoreDType,
     ) -> Result<Storage> {
-        let [oh, ow] = out_hw;
-        let per = 3 * oh * ow;
-        // Prefilter blocks the kernel cannot sum in u32: let the caller's host path handle them.
-        if geoms.iter().any(|g| !vision::prefilter_fits(g.prefilter[0], g.prefilter[1])) {
-            return Err(Error::NotSupported { op: "letterbox_rgb8", backend: BACKEND_NAME });
-        }
-        let len = images.len() * per;
-        let out = self.alloc(dtype, len)?;
-        let td = self.dense(&taps)?;
-        for (i, (im, g)) in images.iter().zip(geoms).enumerate() {
-            // A contiguous view (one image of a shared upload) is read in place at its byte offset.
-            let (src, src_offset) = if im.layout.is_contiguous() {
-                (Dense::Borrowed(self.buf(im)?), im.layout.offset() * im.storage.dtype().size_in_bytes())
-            } else {
-                (self.dense(im)?, 0)
-            };
-            let d = LetterboxDesc {
-                out: [ow, oh],
-                src: g.src,
-                src_offset,
-                pad: g.pad,
-                resized: g.resized,
-                prefilter: g.prefilter,
-                pad_value,
-                scale,
-                out_offset: i * per,
-                taps: g.taps,
-            };
-            vision::letterbox_rgb8(&self.ctx, src.raw(), td.raw(), out.raw(), &d, kdt(dtype)).core()?;
-        }
-        Ok(self.wrap(dtype, len, out))
+        self.run_letterbox_rgb8(images, taps, geoms, out_hw, pad_value, scale, dtype)
     }
 
     fn detect_candidates(

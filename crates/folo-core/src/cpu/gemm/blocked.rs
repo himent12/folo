@@ -3,8 +3,6 @@
 
 use std::cell::RefCell;
 
-use rayon::prelude::*;
-
 use super::arows::arows_kernel;
 use super::kernel::kernel;
 use super::{ARows, BiasAct, KC, MR, NR, Operand, PACK_BUDGET, PAR_FLOPS};
@@ -167,34 +165,44 @@ pub(crate) fn gemm_ex(
     }
     let parts = k_split_parts(m, n, k);
     if parts > 1 {
-        // Split K: private accumulators, summed in part order. The split depends only on (m, n, k), never on
-        // the thread budget, so the result is bitwise the same however it is scheduled.
+        // Split K: private accumulators in one contiguous pooled buffer, summed in part order. The split depends
+        // only on (m, n, k), never on the thread budget, so the result is bitwise the same however it is scheduled.
         let step = k.div_ceil(parts).div_ceil(KC) * KC;
-        let part = |p: usize| {
-            let k0 = p * step;
-            let mut buf = crate::cpu::alloc_uninit(m * n);
-            gemm_blocked(m, n, k0..(k0 + step).min(k), a, b, &mut buf, n, false, 1, None);
-            buf
-        };
         let parts = k.div_ceil(step);
-        let partials: Vec<Vec<f32>> = if threads > 1 {
-            (0..parts).into_par_iter().map(part).collect()
-        } else {
-            (0..parts).map(part).collect()
+        let mn = m * n;
+        let mut partials = crate::cpu::alloc_uninit(parts * mn);
+        let run_part = |p: usize, buf: &mut [f32]| {
+            let k0 = p * step;
+            gemm_blocked(m, n, k0..(k0 + step).min(k), a, b, buf, n, false, 1, None);
         };
-        for i in 0..m {
-            let row = &mut c[i * ldc..i * ldc + n];
+        if threads > 1 {
+            par_chunks(&mut partials, mn, &run_part);
+        } else {
+            partials.chunks_mut(mn).enumerate().for_each(|(p, buf)| run_part(p, buf));
+        }
+        let partials_ref = &partials;
+        let reduce_row = |i: usize, row: &mut [f32]| {
+            let row = &mut row[..n];
             if !accumulate {
                 row.fill(0.0);
             }
-            for p in &partials {
-                for (r, &v) in row.iter_mut().zip(&p[i * n..i * n + n]) {
+            for p in 0..parts {
+                for (r, &v) in row.iter_mut().zip(&partials_ref[p * mn + i * n..][..n]) {
                     *r += v;
                 }
             }
+            if let Some(e) = epi {
+                e.apply(i, row);
+            }
+        };
+        if threads > 1 && m > 1 && parts * mn >= crate::cpu::PAR_MIN {
+            par_chunks(&mut c[..(m - 1) * ldc + n], ldc, &reduce_row);
+        } else {
+            for i in 0..m {
+                reduce_row(i, &mut c[i * ldc..i * ldc + n]);
+            }
         }
-        partials.into_iter().for_each(crate::cpu::recycle);
-        finish_rows(c);
+        crate::cpu::recycle(partials);
         return;
     }
     let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
@@ -221,6 +229,14 @@ const K_SPLIT_THREADS: usize = 32;
 pub(super) fn aligned(buf: &mut [f32], len: usize) -> &mut [f32] {
     let off = buf.as_ptr().align_offset(64).min(16);
     &mut buf[off..off + len]
+}
+
+/// Like [`with_scratch`], yielding a 64-byte-aligned `len`-float slice and skipping TLS lookup when `len == 0`.
+pub(super) fn with_aligned_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    if len == 0 {
+        return f(&mut []);
+    }
+    with_scratch(len + 16, |buf| f(aligned(buf, len)))
 }
 
 /// The blocked GEMM over `krange`. A is packed once per K super-block (as much K as fits [`PACK_BUDGET`]) and
@@ -255,8 +271,7 @@ fn gemm_blocked(
     let parallel = threads > 1 && tm * tn > 1;
     let cptr = SendPtr(c.as_mut_ptr());
     let a_len = if ain.is_some() { 0 } else { pm * MR * ks };
-    with_scratch(a_len + 16, |abuf| {
-        let pa_all = aligned(abuf, a_len);
+    with_aligned_scratch(a_len, |pa_all| {
         let mut s0 = krange.start;
         while s0 < krange.end {
             let ksz = ks.min(krange.end - s0);
@@ -277,8 +292,7 @@ fn gemm_blocked(
                 let (cp, ain) = (&cptr, &ain);
                 let panels = (j1 - j0).div_ceil(NR);
                 let b_len = panels * NR * KC.min(ksz);
-                with_scratch(b_len + 16, |bbuf| {
-                    let pb = aligned(bbuf, b_len);
+                with_aligned_scratch(b_len, |pb| {
                     let mut kb = 0;
                     while kb < ksz {
                         let kc = KC.min(ksz - kb);

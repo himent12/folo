@@ -230,9 +230,6 @@ fn conv2d_at(
         g.bias = GemmBias::None;
         g.act = UnaryOp::Identity;
     }
-    let check = !g.m.is_multiple_of(cfg.bm as usize)
-        || !g.n.is_multiple_of(cfg.bn as usize)
-        || !g.k.is_multiple_of(cfg.bk as usize);
     let vec_a = k_dim.is_multiple_of(4);
     let vec_c = hw_out % 4 == 0;
     let spec = base_spec(&g, cfg)
@@ -241,7 +238,9 @@ fn conv2d_at(
         .bool("VEC_C", vec_c)
         .bool("TRANS_A", false)
         .bool("TRANS_B", false)
-        .bool("CHECK", check)
+        .bool("CHECK_M", !g.m.is_multiple_of(cfg.bm as usize))
+        .bool("CHECK_N", !g.n.is_multiple_of(cfg.bn as usize))
+        .bool("CHECK_K", !g.k.is_multiple_of(cfg.bk as usize) || g.k == 0)
         .u32("CONV_MODE", 1)
         .bool("SPLIT", splits > 1)
         .bool("OUT_F32", splits > 1 && d.dtype == DType::F16);

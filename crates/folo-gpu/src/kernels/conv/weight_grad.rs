@@ -199,14 +199,19 @@ const PW32X64: TileConfig = TileConfig { bm: 32, bn: 64, bk: 16, tm: 4, tn: 4 };
 /// 64×32 tiles, depth 16, 4×4 per thread, 128 threads (12 KiB).
 const PW64X32: TileConfig = TileConfig { bm: 64, bn: 32, bk: 16, tm: 4, tn: 4 };
 
+fn fallback_small(limit: u32) -> TileConfig {
+    if TileConfig::SMALL.workgroup_bytes() <= limit { TileConfig::SMALL } else { TileConfig::SMALL_16K }
+}
+
 fn pick_config_pointwise_wgrad(ctx: &GpuContext, m: usize, n: usize) -> TileConfig {
+    let limit = ctx.caps().max_workgroup_storage;
     let cfg = match (m, n) {
         (0..=32, 0..=32) => PW32,
         (0..=32, 33..=64) => PW32X64,
         (33..=64, 0..=32) => PW64X32,
         _ => return pick_config_weight_grad(ctx, m, n),
     };
-    if cfg.workgroup_bytes() <= ctx.caps().max_workgroup_storage { cfg } else { TileConfig::SMALL }
+    if cfg.workgroup_bytes() <= limit { cfg } else { fallback_small(limit) }
 }
 
 /// Tile configuration of a regular (not tensor-core) weight gradient with `m = C_out/groups` rows and
@@ -214,6 +219,7 @@ fn pick_config_pointwise_wgrad(ctx: &GpuContext, m: usize, n: usize) -> TileConf
 /// arithmetic intensity (as [`coop`]'s weight gradients) rather than by [`gemm::pick_config`]'s occupancy rule,
 /// which always ended at the 64×64 tile with 4×4 outputs per thread here.
 pub(crate) fn pick_config_weight_grad(ctx: &GpuContext, m: usize, n: usize) -> TileConfig {
+    let limit = ctx.caps().max_workgroup_storage;
     let cfg = match m {
         0..=16 if n <= 32 => STEM,
         _ if n < 128 => TileConfig::SMALL,
@@ -222,23 +228,23 @@ pub(crate) fn pick_config_weight_grad(ctx: &GpuContext, m: usize, n: usize) -> T
         _ if m.div_ceil(128) * 128 * 4 <= m * 5 => TileConfig::LARGE,
         _ => TileConfig::MEDIUM,
     };
-    if cfg.workgroup_bytes() <= ctx.caps().max_workgroup_storage { cfg } else { TileConfig::SMALL }
+    if cfg.workgroup_bytes() <= limit { cfg } else { fallback_small(limit) }
 }
 
-/// 16×32 tiles, depth 32, 4×4 per thread, 32 threads (13.3 KiB padded): the regular (non-tensor-core) stem
+/// 16×32 tiles, depth 32, 4×4 per thread, 32 threads (12.5 KiB padded): the regular (non-tensor-core) stem
 /// (3→16, `N = 27`), whose 1.6 M-deep reduction split-K spreads over a thousand workgroups.
 const STEM: TileConfig = TileConfig { bm: 16, bn: 32, bk: 32, tm: 4, tn: 4 };
 
-/// Whether the regular weight-gradient kernel with tile `cfg` pads its `B` tile rows by one vec4 (`WG_PAD`, against
-/// bank conflicts in its stores): only when the padded tile still fits `limit` bytes of workgroup memory. The
-/// tile choice and [`gemm::check_config`] count the unpadded tile, which stays the fallback.
+/// Whether the regular weight-gradient kernel with tile `cfg` pads its `B` tile rows to `+4` floats (`WG_PAD`,
+/// against bank conflicts in its stores): only when the extra padding still fits `limit` bytes of workgroup
+/// memory. The tile choice and [`gemm::check_config`] count the `+1` bank-padded tile, which stays the fallback.
 pub(crate) fn wgrad_pad(cfg: TileConfig, limit: u32) -> bool {
     cfg.workgroup_bytes() + wgrad_pad_bytes(cfg) <= limit
 }
 
-/// Workgroup memory the `WG_PAD` row padding adds: one vec4 of f32 per row of both `B` tiles.
+/// Extra workgroup memory `WG_PAD` adds on top of the default `+1` bank padding: 3 floats per row of both `B` tiles.
 fn wgrad_pad_bytes(cfg: TileConfig) -> u32 {
-    2 * cfg.bk * 16
+    2 * cfg.bk * 12
 }
 
 /// A GEMM weight gradient's route, for tests: tensor cores, the tile's `(BM, BN)` and the split-K chunk count.
@@ -558,16 +564,15 @@ pub fn conv2d_backward_weight_as(
             None
         };
         let target = tmp.as_ref().map_or(gw, |t| t.raw());
-        let check = !cout_g.is_multiple_of(pw_cfg.bm as usize)
-            || !cin_g.is_multiple_of(pw_cfg.bn as usize)
-            || !hw.is_multiple_of(pw_cfg.bk as usize);
         let spec = base_spec(&gp, pw_cfg)
             .bool("VEC_A", hw.is_multiple_of(4))
             .bool("VEC_B", hw.is_multiple_of(4))
             .bool("VEC_C", cin_g.is_multiple_of(4))
             .bool("TRANS_A", false)
             .bool("TRANS_B", true)
-            .bool("CHECK", check)
+            .bool("CHECK_M", !cout_g.is_multiple_of(pw_cfg.bm as usize))
+            .bool("CHECK_N", !cin_g.is_multiple_of(pw_cfg.bn as usize))
+            .bool("CHECK_K", !hw.is_multiple_of(pw_cfg.bk as usize) || hw == 0)
             .u32("CONV_MODE", 0)
             .bool("SPLIT", sp > 1)
             .bool("OUT_F32", c_f32 && dt == DType::F16);
@@ -626,16 +631,15 @@ pub fn conv2d_backward_weight_as(
             None
         };
         let target = tmp.as_ref().map_or(gw, |t| t.raw());
-        let check = !cout_g.is_multiple_of(cfg.bm as usize)
-            || !ncols.is_multiple_of(cfg.bn as usize)
-            || !ohow.is_multiple_of(bk);
         let spec = base_spec(&gp, cfg)
             .bool("VEC_A", ohow.is_multiple_of(4))
             .bool("VEC_B", false)
             .bool("VEC_C", ncols.is_multiple_of(4))
             .bool("TRANS_A", false)
             .bool("TRANS_B", false)
-            .bool("CHECK", check)
+            .bool("CHECK_M", !cout_g.is_multiple_of(cfg.bm as usize))
+            .bool("CHECK_N", !ncols.is_multiple_of(cfg.bn as usize))
+            .bool("CHECK_K", !ohow.is_multiple_of(bk) || ohow == 0)
             .u32("CONV_MODE", 3)
             .bool("PER_IMG", true)
             .bool("WG_PAD", pad)
@@ -671,16 +675,15 @@ pub fn conv2d_backward_weight_as(
     let c_f32 = splits > 1 || out == DType::F32;
     let tmp = if splits > 1 { Some(ctx.alloc(DType::F32.bytes(prod(&[splits, wn])?))?) } else { None };
     let target = tmp.as_ref().map_or(gw, |t| t.raw());
-    let check = !cout_g.is_multiple_of(cfg.bm as usize)
-        || !ncols.is_multiple_of(cfg.bn as usize)
-        || !np.is_multiple_of(bk);
     let spec = base_spec(&g, cfg)
         .bool("VEC_A", ohow.is_multiple_of(4))
         .bool("VEC_B", false)
         .bool("VEC_C", ncols.is_multiple_of(4))
         .bool("TRANS_A", false)
         .bool("TRANS_B", false)
-        .bool("CHECK", check)
+        .bool("CHECK_M", !cout_g.is_multiple_of(cfg.bm as usize))
+        .bool("CHECK_N", !ncols.is_multiple_of(cfg.bn as usize))
+        .bool("CHECK_K", !np.is_multiple_of(bk) || np == 0)
         .u32("CONV_MODE", 3)
         .bool("WG_PAD", pad)
         .bool("SPLIT", splits > 1)
@@ -736,7 +739,15 @@ mod tests {
     /// `WG_PAD` is on only where the padded tile fits, and the generator adds exactly [`wgrad_pad_bytes`].
     #[test]
     fn weight_grad_pad_fits_the_validated_limit() {
-        let tiles = [TileConfig::LARGE, TileConfig::MEDIUM, TileConfig::SMALL, TileConfig::ROWS32, STEM];
+        let tiles = [
+            TileConfig::LARGE_BK16,
+            TileConfig::LARGE,
+            TileConfig::MEDIUM,
+            TileConfig::SMALL,
+            TileConfig::SMALL_16K,
+            TileConfig::ROWS32,
+            STEM,
+        ];
         for limit in [16384, 32768, 49152] {
             for cfg in tiles.into_iter().filter(|c| c.workgroup_bytes() <= limit) {
                 let pad = wgrad_pad(cfg, limit);
@@ -747,9 +758,10 @@ mod tests {
                 assert!(bytes <= limit, "{cfg:?}: {bytes} B of workgroup memory over {limit}");
             }
         }
-        // f32 x [1, 8, 8, 8], w [32, 8, 3, 3] on a 16 KiB device: SMALL is exactly 16 KiB unpadded.
-        assert_eq!(TileConfig::SMALL.workgroup_bytes(), 16384);
-        assert!(!wgrad_pad(TileConfig::SMALL, 16384));
+        // SMALL carries +1 bank padding on As/Bs (16640 B > 16 KiB); 16 KiB devices fall back to SMALL_16K.
+        assert_eq!(TileConfig::SMALL.workgroup_bytes(), 16640);
+        assert!(TileConfig::SMALL_16K.workgroup_bytes() <= 16384);
+        assert!(wgrad_pad(TileConfig::SMALL_16K, 16384));
         assert!(wgrad_pad(TileConfig::SMALL, 32768));
     }
 

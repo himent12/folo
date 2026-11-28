@@ -190,11 +190,17 @@ fn topo_order(root: &Tensor) -> Graph {
     Graph { nodes, child_slots, order }
 }
 
-/// `acc + g`, in place when nothing else can observe `acc` (a fresh, contiguous gradient that no node saved and
-/// no other gradient shares), which saves an allocation and a pass over memory per fan-in.
+/// `acc + g`, in place on the CPU when nothing else can observe `acc` (a fresh, contiguous gradient that no node
+/// saved and no other gradient shares), which saves an allocation and a pass over memory per fan-in. On device
+/// backends `add_assign` is not in place (it runs `add` + `copy_from`), so GPU fan-ins take `acc.add(g)` directly.
 fn accumulate(acc: Tensor, g: &Tensor) -> Result<Tensor> {
-    let dense = acc.is_contiguous() && acc.cell().read().len() == acc.numel();
-    if acc.is_exclusive() && dense && acc.dtype() == crate::DType::F32 && !acc.same_storage(g) {
+    if acc.device().is_cpu()
+        && acc.dtype() == crate::DType::F32
+        && acc.is_exclusive()
+        && acc.is_contiguous()
+        && !acc.same_storage(g)
+        && acc.cell().read().len() == acc.numel()
+    {
         acc.add_assign(g)?;
         return Ok(acc);
     }

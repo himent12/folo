@@ -143,6 +143,20 @@ impl ForwardPlans {
         }
     }
 
+    /// The context and input buffer of a call that may use a plan.
+    fn eligible(&self, x: &Tensor) -> Option<(GpuContext, wgpu::Buffer)> {
+        let dev = x.device();
+        if dev.is_cpu() || is_grad_enabled() || autocast_dtype().is_some() {
+            return None;
+        }
+        let ctx = context_for(dev)?;
+        if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() {
+            return None;
+        }
+        let input = dense_buffer(x)?;
+        Some((ctx, input))
+    }
+
     /// Turns this owner's plans on or off; off drops them.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
@@ -185,7 +199,7 @@ impl ForwardPlans {
         if !self.enabled.load(Ordering::Relaxed) {
             return f(x);
         }
-        let Some((ctx, input)) = eligible(x) else { return f(x) };
+        let Some((ctx, input)) = self.eligible(x) else { return f(x) };
         if ctx.recording() {
             // Inside another call's recording: run, so the outer recording sees this call's work.
             return f(x);
@@ -203,7 +217,7 @@ impl ForwardPlans {
         if let Some(plan) = found {
             if plan.signature.as_slice() == sig_slice
                 && plan.epoch == ctx.plan_epoch()
-                && unchanged(&plan.state, tensors)
+                && unchanged(&plan, tensors)
             {
                 self.replays.fetch_add(1, Ordering::Relaxed);
                 return Ok(replay(&ctx, &plan, x, &input)?);
@@ -228,16 +242,21 @@ impl ForwardPlans {
             if (1..outputs.len()).any(|i| outputs[..i].contains(&outputs[i])) {
                 return Err("two results share a buffer".to_string());
             }
-            let mut state = Vec::new();
+            let verified_epoch = folo_core::backend::storage_write_epoch();
+            let mut state_ids = Vec::new();
+            let mut state_versions = Vec::new();
             let mut externals = Vec::new();
             tensors(&mut |t| {
-                state.push((t.id(), t.storage_version()));
+                state_ids.push(t.id());
+                state_versions.push(t.storage_version());
                 externals.extend(storage_buffer(t));
             });
             let mut plan = ctx.build_plan(rec, &input, &outputs, &externals)?;
             plan.results =
                 out.iter().map(|t| PlanOutput { dtype: t.dtype(), shape: t.shape().clone() }).collect();
-            plan.state = state;
+            plan.state_ids = state_ids;
+            plan.state_versions = state_versions;
+            plan.verified_epoch = AtomicU64::new(verified_epoch);
             plan.signature = signature.into_vec();
             Ok::<Plan, String>(plan)
         })();
@@ -264,28 +283,34 @@ impl ForwardPlans {
     }
 }
 
-/// The context and input buffer of a call that may use a plan.
-fn eligible(x: &Tensor) -> Option<(GpuContext, wgpu::Buffer)> {
-    if x.device().is_cpu() || is_grad_enabled() || autocast_dtype().is_some() {
-        return None;
+/// Whether `tensors` are the tensors recorded in `plan` at the same storage versions.
+///
+/// When the global storage-write epoch has not advanced since `plan` was last verified, no `StorageCell` in the
+/// process has been written in place, so checking tensor identities alone is exact and avoids per-tensor
+/// `StorageCell` dereferences and atomic version loads.
+fn unchanged(plan: &Plan, tensors: &Tensors<'_>) -> bool {
+    let cur_epoch = folo_core::backend::storage_write_epoch();
+    if cur_epoch == plan.verified_epoch.load(Ordering::Acquire) {
+        let mut i = 0;
+        let mut same = true;
+        tensors(&mut |t| {
+            same &= plan.state_ids.get(i).is_some_and(|&id| id == t.id());
+            i += 1;
+        });
+        return same && i == plan.state_ids.len();
     }
-    let ctx = context_for(x.device())?;
-    if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() {
-        return None;
-    }
-    let input = dense_buffer(x)?;
-    Some((ctx, input))
-}
-
-/// Whether `tensors` are the tensors of `state` at the same storage versions.
-fn unchanged(state: &[(folo_core::TensorId, u64)], tensors: &Tensors<'_>) -> bool {
     let mut i = 0;
     let mut same = true;
     tensors(&mut |t| {
-        same &= state.get(i).is_some_and(|&(id, v)| id == t.id() && v == t.storage_version());
+        same &= plan.state_ids.get(i).is_some_and(|&id| id == t.id())
+            && plan.state_versions.get(i).is_some_and(|&v| v == t.storage_version());
         i += 1;
     });
-    same && i == state.len()
+    let ok = same && i == plan.state_ids.len();
+    if ok {
+        plan.verified_epoch.store(cur_epoch, Ordering::Release);
+    }
+    ok
 }
 
 fn replay(ctx: &GpuContext, plan: &Plan, x: &Tensor, input: &wgpu::Buffer) -> Result<Vec<Tensor>> {
