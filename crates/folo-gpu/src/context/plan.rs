@@ -508,8 +508,8 @@ impl GpuContext {
     ) {
         let every = self.inner.flush_every.load(Ordering::Relaxed);
         // Only widen the post-head-start replay batch above `DEFAULT_FLUSH_INTERVAL` when the caller has not
-        // overridden `flush_every` with an explicit cap.
-        let plan_every = if every == super::DEFAULT_FLUSH_INTERVAL { 128 } else { every };
+        // overridden `flush_every` via `FOLO_GPU_FLUSH_EVERY` or `set_flush_interval`.
+        let plan_every = if !self.inner.flush_every_override.load(Ordering::Relaxed) { 128 } else { every };
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {

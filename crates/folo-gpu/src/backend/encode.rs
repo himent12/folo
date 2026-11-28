@@ -318,8 +318,7 @@ impl GpuBackend {
         Ok(self.wrap(out_dtype, n, out))
     }
 
-    /// Letterbox-resizes a batch of `U8` RGB images into `[N, 3, oh, ow]` floats, using a single
-    /// `rgb8_hwc_to_chw_norm` dispatch when the batch is a contiguous identity pack.
+    /// Letterbox-resizes a batch of `U8` RGB images into `[N, 3, oh, ow]` floats using the caller's resize taps.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_letterbox_rgb8(
         &self,

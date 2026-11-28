@@ -209,6 +209,7 @@ impl GpuContext {
     fn clear_static_cache(&self) {
         let old = {
             let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.generation = cache.generation.wrapping_add(1);
             std::mem::take(&mut cache.entries)
         };
         drop(old);
@@ -231,35 +232,52 @@ impl GpuContext {
     where
         T: std::any::Any + Send + Sync,
     {
-        {
+        let generation = {
             let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pos) =
-                cache.entries.iter().position(|e| e.namespace == namespace && e.key.as_slice() == key)
+            if let Some(pos) = cache
+                .entries
+                .iter()
+                .position(|e| e.namespace == namespace && e.key.as_slice() == key && e.value.is::<T>())
                 && let Ok(val) = cache.entries[pos].value.clone().downcast::<T>()
             {
                 let entry = cache.entries.remove(pos);
                 cache.entries.push(entry);
                 return Ok(val);
             }
-        }
+            cache.generation
+        };
         let val = Arc::new(make()?);
         if cap > 0 {
-            let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pos) =
-                cache.entries.iter().position(|e| e.namespace == namespace && e.key.as_slice() == key)
-                && let Ok(existing) = cache.entries[pos].value.clone().downcast::<T>()
+            let mut evicted = None;
             {
-                let entry = cache.entries.remove(pos);
-                cache.entries.push(entry);
-                return Ok(existing);
+                let mut cache = self.inner.static_cache.lock().unwrap_or_else(|p| p.into_inner());
+                // Skip inserting if `release_memory()` cleared the cache while `make()` was in flight.
+                if cache.generation != generation {
+                    return Ok(val);
+                }
+                if let Some(pos) = cache
+                    .entries
+                    .iter()
+                    .position(|e| e.namespace == namespace && e.key.as_slice() == key && e.value.is::<T>())
+                    && let Ok(existing) = cache.entries[pos].value.clone().downcast::<T>()
+                {
+                    let entry = cache.entries.remove(pos);
+                    cache.entries.push(entry);
+                    return Ok(existing);
+                }
+                let ns_count = cache.entries.iter().filter(|e| e.namespace == namespace).count();
+                if ns_count >= cap
+                    && let Some(evict) = cache.entries.iter().position(|e| e.namespace == namespace)
+                {
+                    evicted = Some(cache.entries.remove(evict));
+                }
+                cache.entries.push(super::StaticCacheEntry {
+                    namespace,
+                    key: key.to_vec(),
+                    value: val.clone(),
+                });
             }
-            let ns_count = cache.entries.iter().filter(|e| e.namespace == namespace).count();
-            if ns_count >= cap
-                && let Some(evict) = cache.entries.iter().position(|e| e.namespace == namespace)
-            {
-                cache.entries.remove(evict);
-            }
-            cache.entries.push(super::StaticCacheEntry { namespace, key: key.to_vec(), value: val.clone() });
+            drop(evicted);
         }
         Ok(val)
     }
@@ -535,11 +553,11 @@ impl GpuContext {
         buf.unmap();
         let r = written?;
         let out = self.alloc(len4)?;
-        self.copy(&buf, 0, out.raw(), 0, len4);
-        // A buffer may only be mapped again once the work that reads it is submitted; if a trace captured the copy
-        // handle, skip recycling so trace replay never reads from a remapped staging buffer.
+        let captured = self.copy_recorded(&buf, 0, out.raw(), 0, len4);
+        // A buffer may only be mapped again once the work that reads it is submitted; if this exact copy was
+        // captured by a trace or plan recording, skip recycling so replay never reads a remapped staging buffer.
         self.flush();
-        if !self.tracing() {
+        if !captured {
             self.recycle_staging(buf, generation);
         }
         Ok((out, r))
@@ -552,11 +570,11 @@ impl GpuContext {
         let out = self.alloc(staged.len.max(1))?;
         let len = staged.len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let buf = staged.buf.as_ref().expect("live Staged holds its buffer");
-        if self.tracing() {
+        let captured = self.copy_recorded(buf, 0, out.raw(), 0, len.min(buf.size()));
+        if captured {
             staged.traced.store(true, Ordering::Release);
         }
         staged.uploaded.store(true, Ordering::Release);
-        self.copy(buf, 0, out.raw(), 0, len.min(buf.size()));
         Ok(out)
     }
 

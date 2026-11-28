@@ -18,10 +18,23 @@ impl GpuContext {
 
     /// Copies `len` bytes between buffers, ordered with the other encoded work.
     pub fn copy(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) {
+        let _ = self.copy_recorded(src, src_off, dst, dst_off, len);
+    }
+
+    /// Like [`GpuContext::copy`], returning `true` when the copy (and its `src`/`dst` buffer handles) was
+    /// captured by an active trace or plan recording.
+    pub(super) fn copy_recorded(
+        &self,
+        src: &wgpu::Buffer,
+        src_off: u64,
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+        len: u64,
+    ) -> bool {
         if len == 0 {
-            return;
+            return false;
         }
-        self.record(|| TracedOp {
+        let captured = self.record(|| TracedOp {
             name: "copy",
             spec: String::new(),
             groups: [(len / 4).min(u32::MAX as u64) as u32, 1, 1],
@@ -40,6 +53,7 @@ impl GpuContext {
         }
         drop(prof);
         self.bump(&mut b);
+        captured
     }
 
     /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4), ordered with the other encoded work.

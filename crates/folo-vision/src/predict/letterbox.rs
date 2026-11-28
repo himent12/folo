@@ -32,6 +32,13 @@ fn build_resize_taps(keys: &[[u32; 4]]) -> (Vec<u32>, Vec<[usize; 2]>, Vec<usize
     (taps, prefilters, offsets)
 }
 
+fn device_cache_key(dev: Device) -> u64 {
+    match dev {
+        Device::Cpu => 0,
+        Device::Gpu(id) => (id as u64) + 1,
+    }
+}
+
 fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize; 2]>, Vec<usize>, Tensor)> {
     let Some(ctx) = folo_gpu::context_for(device) else {
         let (taps, prefilters, offsets) = build_resize_taps(&keys);
@@ -40,7 +47,8 @@ fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize
         let tensor = Tensor::from_vec(taps, [n])?.to_device(device)?;
         return Ok((prefilters, offsets, tensor));
     };
-    let mut cache_key = Vec::with_capacity(keys.len() * 2);
+    let mut cache_key = Vec::with_capacity(1 + keys.len() * 2);
+    cache_key.push(device_cache_key(device));
     for &[sw, sh, rw, rh] in &keys {
         cache_key.push(((sw as u64) << 32) | (sh as u64));
         cache_key.push(((rw as u64) << 32) | (rh as u64));
@@ -290,10 +298,11 @@ fn check_letterbox(imgs: &[&Image], boxes: &[Letterbox]) -> Result<[u32; 2]> {
 mod tests {
     use super::*;
     use crate::decode::make_anchors;
-    use crate::model::lazy_gpu::device_decode_consts;
+    use crate::model::lazy_gpu::{device_bins, device_decode_consts};
 
-    /// Both GPU resize-tap and decode-constant caches live inside `GpuContext` and are reclaimed when
-    /// `release_memory()` runs, leaving zero live cached allocations.
+    /// GPU resize-tap, decode-constant, and DFL-bin caches live inside `GpuContext`, are keyed by device
+    /// ordinal (so sharing one context across two GPU ordinals never returns a tensor tagged with the wrong
+    /// `Device`), and are reclaimed when `release_memory()` runs.
     #[test]
     fn gpu_tap_and_decode_caches_are_reclaimed_by_release_memory() {
         let Ok(ctx) = folo_gpu::GpuContext::new() else {
@@ -304,14 +313,29 @@ mod tests {
             eprintln!("note: skipping GPU test on a software adapter");
             return;
         }
-        let dev = Device::Gpu(19);
-        folo_gpu::register(ctx.clone(), dev).unwrap();
+        let dev0 = Device::Gpu(19);
+        let dev1 = Device::Gpu(20);
+        folo_gpu::register(ctx.clone(), dev0).unwrap();
+        folo_gpu::register(ctx.clone(), dev1).unwrap();
 
-        let (_, _, taps) = cached_device_taps(vec![[32, 24, 16, 12]], dev).unwrap();
+        let (_, _, taps0) = cached_device_taps(vec![[32, 24, 16, 12]], dev0).unwrap();
+        let (_, _, taps1) = cached_device_taps(vec![[32, 24, 16, 12]], dev1).unwrap();
+        assert_eq!(taps0.device(), dev0);
+        assert_eq!(taps1.device(), dev1);
+
         let anchors = make_anchors(32, 32, &[8, 16], 0.5);
-        let consts = device_decode_consts(dev, &anchors, 16).unwrap();
-        assert_eq!(ctx.static_cache_len(), 2);
-        drop((taps, consts));
+        let consts0 = device_decode_consts(dev0, &anchors, 16).unwrap();
+        let consts1 = device_decode_consts(dev1, &anchors, 16).unwrap();
+        assert_eq!(consts0.device(), dev0);
+        assert_eq!(consts1.device(), dev1);
+
+        let bins0 = device_bins(dev0, 16).unwrap();
+        let bins1 = device_bins(dev1, 16).unwrap();
+        assert_eq!(bins0.device(), dev0);
+        assert_eq!(bins1.device(), dev1);
+
+        assert_eq!(ctx.static_cache_len(), 6);
+        drop((taps0, taps1, consts0, consts1, bins0, bins1));
         assert!(ctx.pool_stats().live_bytes > 0, "cached static tensors hold live GPU buffers");
 
         ctx.release_memory().unwrap();

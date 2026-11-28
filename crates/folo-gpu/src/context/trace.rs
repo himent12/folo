@@ -57,11 +57,13 @@ impl GpuContext {
         self.inner.tracing.load(Ordering::Relaxed)
     }
 
-    pub(super) fn record(&self, op: impl FnOnce() -> TracedOp) {
+    /// Records `op` if a trace or plan recording is active. Returns `true` when `op` (and its buffer handles)
+    /// was captured by either recorder.
+    pub(super) fn record(&self, op: impl FnOnce() -> TracedOp) -> bool {
         let tracing = self.inner.tracing.load(Ordering::Relaxed);
         let recording = self.recording();
         if !tracing && !recording {
-            return;
+            return false;
         }
         let op = op();
         if recording {
@@ -70,6 +72,7 @@ impl GpuContext {
         if tracing {
             self.inner.trace.lock().expect("trace lock").push(op);
         }
+        true
     }
 
     pub(super) fn profiler(&self) -> Option<std::sync::MutexGuard<'_, Profiler>> {

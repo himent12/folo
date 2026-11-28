@@ -118,14 +118,21 @@ pub(super) fn dfl_stats_with(
     }
 }
 
+fn device_cache_key(dev: Device) -> u64 {
+    match dev {
+        Device::Cpu => 0,
+        Device::Gpu(id) => (id as u64) + 1,
+    }
+}
+
 /// Static cache namespace inside [`folo_gpu::GpuContext`] for DFL moment bins.
 const BINS_NS: u8 = 3;
 
-/// [`moment_bins`] on `dev`, cached per registered GPU context and `reg_max` (reclaimed on `release_memory()`):
-/// a planned call reads it (listed with the model's tensors) instead of uploading it.
+/// [`moment_bins`] on `dev`, cached per registered GPU context, device ordinal, and `reg_max` (reclaimed on
+/// `release_memory()`): a planned call reads it (listed with the model's tensors) instead of uploading it.
 pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
     let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) };
-    let cached = ctx.cached_static_value(BINS_NS, &[rm as u64], 8, || {
+    let cached = ctx.cached_static_value(BINS_NS, &[device_cache_key(dev), rm as u64], 8, || {
         Ok::<Tensor, folo_nn::Error>(moment_bins(rm)?.to_device(dev)?)
     })?;
     Ok((*cached).clone())
@@ -133,7 +140,7 @@ pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
 
 /// Static cache namespace inside [`folo_gpu::GpuContext`] for decode constants.
 const DECODE_CONSTS_NS: u8 = 1;
-/// Maximum number of `(anchors, reg_max)` decode-constant tensors kept cached per GPU context.
+/// Maximum number of `(device, anchors, reg_max)` decode-constant tensors kept cached per GPU context.
 const DECODE_CONSTS_CACHE_CAP: usize = 16;
 
 fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
@@ -146,8 +153,9 @@ fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
     consts
 }
 
-fn decode_consts_key(anchors: &Anchors, rm: usize) -> Vec<u64> {
-    let mut key = Vec::with_capacity(2 + anchors.levels.len() * 2 + anchors.points.len() * 2);
+fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> Vec<u64> {
+    let mut key = Vec::with_capacity(3 + anchors.levels.len() * 2 + anchors.points.len() * 2);
+    key.push(device_cache_key(dev));
     key.push(rm as u64);
     key.push(anchors.len() as u64);
     for l in &anchors.levels {
@@ -176,7 +184,7 @@ pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) ->
         let _g = no_grad();
         return Ok(Tensor::from_vec(consts, [rm])?.to_device(dev)?);
     }
-    let key = decode_consts_key(anchors, rm);
+    let key = decode_consts_key(dev, anchors, rm);
     let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, || {
         let consts = build_decode_consts(anchors, rm);
         let _g = no_grad();

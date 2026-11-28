@@ -266,8 +266,9 @@ fn plan_replays_long_keys_many_outputs_and_reuses_dynamic_binds() {
 }
 
 /// After the first 16-dispatch head-start submission from idle, `replay_plan` jumps straight to `plan_every`
-/// (>= 128) instead of ramping `16 -> 32 -> 64 -> 128`, cutting a 60-dispatch replay + readback to 2 submissions.
-/// Also verifies both in-place weight mutations and tensor replacement invalidate the plan.
+/// (128 by default) instead of ramping `16 -> 32 -> 64 -> 128`, cutting a 90-dispatch replay + readback to 2
+/// submissions, while an explicit `set_flush_interval(64)` caps replay to 64 (3 submissions). Also verifies both
+/// in-place weight mutations and tensor replacement invalidate the plan.
 #[test]
 fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     let _shared = gpu!();
@@ -282,7 +283,7 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     let plans = ForwardPlans::new();
     let chain = |x: &Tensor, weight: &Tensor| -> folo_core::Result<Vec<Tensor>> {
         let mut t = x.mul(weight)?;
-        for _ in 0..59 {
+        for _ in 0..89 {
             t = t.add_scalar(1.0)?;
         }
         Ok(vec![t])
@@ -291,19 +292,31 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     // Warm up and record (calls 1 and 2) + first replay (call 3).
     for _ in 0..3 {
         let out = plans.run(&[1], &x, &tensors_w, |x| chain(x, &w)).unwrap();
-        assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![60.0, 61.0, 62.0, 63.0]);
+        assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![90.0, 91.0, 92.0, 93.0]);
     }
     assert_eq!(plans.replays(), 1, "{:?}", plans.refusal());
 
-    // From idle (`limit == 16`), replaying 60 dispatches + reading back must take only 2 submissions (16 + 44).
+    // From idle (`limit == 16`), replaying 90 dispatches + reading back must take only 2 submissions (16 + 74).
     ctx.sync().unwrap();
     let subs_before = ctx.work_stats().submissions;
     let out = plans.run(&[1], &x, &tensors_w, |x| chain(x, &w)).unwrap();
-    assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![60.0, 61.0, 62.0, 63.0]);
+    assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![90.0, 91.0, 92.0, 93.0]);
     let subs = ctx.work_stats().submissions - subs_before;
     assert_eq!(
         subs, 2,
-        "60-dispatch replay from idle should take 2 submissions (16 head + 44 tail), got {subs}"
+        "90-dispatch replay from idle should take 2 submissions (16 head + 74 tail), got {subs}"
+    );
+
+    // An explicit `set_flush_interval(64)` must be honored during replay: 16 head + 64 middle + 10 tail = 3.
+    ctx.set_flush_interval(64);
+    ctx.sync().unwrap();
+    let subs_before = ctx.work_stats().submissions;
+    let out = plans.run(&[1], &x, &tensors_w, |x| chain(x, &w)).unwrap();
+    assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![90.0, 91.0, 92.0, 93.0]);
+    let subs_capped = ctx.work_stats().submissions - subs_before;
+    assert_eq!(
+        subs_capped, 3,
+        "explicit set_flush_interval(64) must cap replay batch to 64 (16 + 64 + 10 = 3 submits), got {subs_capped}"
     );
 
     // Replacing `w` with an existing tensor `w2` (no StorageCell::write!) must NOT replay stale plan.
@@ -311,7 +324,7 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     let tensors_w2 = |f: &mut dyn FnMut(&Tensor)| f(&w2);
     let out2 = plans.run(&[1], &x, &tensors_w2, |x| chain(x, &w2)).unwrap();
     assert_eq!(plans.replays(), before, "replaced tensor must retire plan");
-    assert_eq!(out2[0].to_vec::<f32>().unwrap(), vec![61.0, 63.0, 65.0, 67.0]);
+    assert_eq!(out2[0].to_vec::<f32>().unwrap(), vec![91.0, 93.0, 95.0, 97.0]);
 
     // Re-record on `w`, then mutate `w` in-place -> must retire plan.
     for _ in 0..3 {
@@ -321,5 +334,5 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     w.fill_assign(3.0).unwrap();
     let out3 = plans.run(&[2], &x, &tensors_w, |x| chain(x, &w)).unwrap();
     assert_eq!(plans.replays(), before, "in-place weight mutation must retire plan");
-    assert_eq!(out3[0].to_vec::<f32>().unwrap(), vec![62.0, 65.0, 68.0, 71.0]);
+    assert_eq!(out3[0].to_vec::<f32>().unwrap(), vec![92.0, 95.0, 98.0, 101.0]);
 }

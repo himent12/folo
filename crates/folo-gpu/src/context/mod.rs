@@ -289,6 +289,8 @@ struct Inner {
     staging: Arc<Mutex<StagingFree>>,
     /// Dispatches after which the open batch is submitted on its own ([`GpuContext::set_flush_interval`]).
     flush_every: AtomicU32,
+    /// Whether `flush_every` was explicitly overridden via [`ENV_FLUSH_EVERY`] or [`GpuContext::set_flush_interval`].
+    flush_every_override: AtomicBool,
     /// How long a wait polls the device before it blocks, in nanoseconds ([`GpuContext::set_wait_spin`]).
     wait_spin_ns: AtomicU64,
     /// Per-kernel timestamp queries (`FOLO_GPU_PROFILE=1`, see [`crate::profile`]).
@@ -352,6 +354,9 @@ struct StaticCacheEntry {
 #[derive(Default)]
 struct StaticCache {
     entries: Vec<StaticCacheEntry>,
+    /// Bumped by [`GpuContext::release_memory`]: a miss whose `make()` was in flight during a release skips
+    /// inserting so it cannot repopulate and pin buffers after the release.
+    generation: u64,
 }
 
 /// Host data in a pooled staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device
@@ -572,6 +577,7 @@ impl GpuContext {
     /// `1..=`[`MAX_DISPATCHES_PER_BATCH`]; the default is [`DEFAULT_FLUSH_INTERVAL`], or [`ENV_FLUSH_EVERY`]).
     pub fn set_flush_interval(&self, dispatches: u32) {
         self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed);
+        self.inner.flush_every_override.store(true, Ordering::Relaxed);
     }
 
     /// The current flush interval ([`GpuContext::set_flush_interval`]).

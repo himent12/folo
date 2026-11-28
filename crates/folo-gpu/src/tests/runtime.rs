@@ -590,9 +590,22 @@ fn stage_pools_and_recycles_staging_buffers() {
     // `release_memory` clears pooled staging buffers and static caches.
     let cached = ctx.cached_static_value(1, &[42], 4, || Ok::<_, crate::GpuError>(vec![1u32, 2, 3])).unwrap();
     assert_eq!(*cached, vec![1, 2, 3]);
-    assert_eq!(ctx.static_cache_len(), 1);
+    // Different value type under the same (namespace, key) is matched by type without thrashing.
+    let cached_str = ctx.cached_static_value(1, &[42], 4, || Ok::<_, crate::GpuError>("hi")).unwrap();
+    assert_eq!(*cached_str, "hi");
+    assert_eq!(ctx.static_cache_len(), 2);
     ctx.release_memory().unwrap();
     ctx.sync().unwrap();
     assert_eq!(ctx.idle_staging(), 0);
+    assert_eq!(ctx.static_cache_len(), 0);
+
+    // An in-flight cache miss must not repopulate the cache if `release_memory()` ran while `make()` executed.
+    let uncached = ctx
+        .cached_static_value(1, &[99], 4, || {
+            ctx.release_memory()?;
+            Ok::<_, crate::GpuError>(vec![7u32, 8])
+        })
+        .unwrap();
+    assert_eq!(*uncached, vec![7, 8]);
     assert_eq!(ctx.static_cache_len(), 0);
 }

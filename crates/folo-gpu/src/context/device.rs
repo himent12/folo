@@ -398,6 +398,7 @@ impl GpuContext {
         });
         let pool = BufferPool::default();
         let retired = pool.retired_flag();
+        let env_flush = std::env::var(ENV_FLUSH_EVERY).ok().and_then(|v| v.parse::<u32>().ok());
         let ctx = Self {
             inner: Arc::new(Inner {
                 adapter,
@@ -424,12 +425,9 @@ impl GpuContext {
                 trace: Mutex::default(),
                 staging: Arc::default(),
                 flush_every: AtomicU32::new(
-                    std::env::var(ENV_FLUSH_EVERY)
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(DEFAULT_FLUSH_INTERVAL)
-                        .clamp(1, MAX_DISPATCHES_PER_BATCH),
+                    env_flush.unwrap_or(DEFAULT_FLUSH_INTERVAL).clamp(1, MAX_DISPATCHES_PER_BATCH),
                 ),
+                flush_every_override: AtomicBool::new(env_flush.is_some()),
                 wait_spin_ns: AtomicU64::new(
                     std::env::var(super::ENV_WAIT_SPIN_US)
                         .ok()
