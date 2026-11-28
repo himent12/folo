@@ -829,3 +829,53 @@ fn amp_pipelined_partial_window_flush_and_unclipped_overflow() {
     );
     assert!(folo_nn::RunningStats::all_finite(rm.model()).unwrap());
 }
+
+/// FOLO v2 with `o2o` (`PeakSuppress`, `HyperContext` `Linear::bias` + `LayerNorm`, `FullPadGate`, `WsQARepConv3x3`)
+/// keeps every parameter gradient finite in `F32` under `autocast()` with `TEST_SCALE` loss scaling, and
+/// fused/eval `WsQARepConv3x3` under `autocast()` + `no_grad()` stays in `F16`.
+#[test]
+fn folo2_o2o_and_frozen_repconv_stay_f16_and_finite_under_amp() {
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+    let (dev, _g) = gpu_tc!();
+    let cfg =
+        FoloV2Config::new("n", 4).unwrap().with_head(folo_vision::model::HeadMode::O2o).with_iou_head(true);
+    let mut model = FoloV2Model::new(cfg).unwrap();
+    model.to_device(dev).unwrap();
+    let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(78)).to_device(dev).unwrap();
+
+    // 1. Train-mode AMP forward + TEST_SCALE scaled backward: every parameter (including Linear::bias, LayerNorm,
+    //    and PeakSuppress::alpha_raw) receives finite F32 gradients.
+    model.train();
+    let out = {
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    let (o2o_box, o2o_cls) = out.o2o.as_ref().expect("o2o head present");
+    let mut ys: Vec<&Tensor> = vec![&out.box_raw, &out.cls_raw, o2o_box, o2o_cls];
+    if let Some(iou) = out.iou_raw.as_ref() {
+        ys.push(iou);
+    }
+    let loss = smooth_loss(&ys, dev).mul_scalar(TEST_SCALE).unwrap();
+    let grads = loss.backward().unwrap();
+    for (name, p) in model.named_parameters() {
+        let Some(g) = grads.get(&p) else {
+            continue;
+        };
+        assert_eq!(g.dtype(), DType::F32, "{name} gradient must be F32");
+        let vals = g.to_vec::<f32>().unwrap();
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "{name} produced non-finite gradient under AMP TEST_SCALE"
+        );
+    }
+
+    // 2. Eval / frozen WsQARepConv3x3 under autocast() + no_grad() stays in F16 via Tensor::conv2d_act.
+    model.eval();
+    model.fuse().unwrap();
+    let eval_out = {
+        let _ng = no_grad();
+        let _a = autocast();
+        model.forward(&x).unwrap()
+    };
+    assert_eq!(eval_out.box_raw.dtype(), DType::F16, "eval FoloV2 box_raw should stay F16 under autocast");
+}

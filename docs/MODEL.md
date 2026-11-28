@@ -39,7 +39,7 @@ Conventions used throughout:
 | **Conv-GeoMuon** | `musgd.geo = geo` (opt-in; default `legacy`) | flattened 2-D conv aspect scaling `sqrt(max(1, c_out / (c_in · k_h · k_w)))` + zero-GEMM per-channel Polar LMO on depthwise convs | §8.2 |
 | **R-PIoU** | `loss.box_loss = rpiou` (opt-in; default `ciou`) | purely algebraic Rational-Focal Edge-Decoupled IoU (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`) | §7.2 |
 | **S-AEIoU** | `loss.box_loss = saeiou` (opt-in; default `ciou`) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`/exponent-split) | §7.2 |
-| **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in; default `ciou`) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMA in `folo.wiou_iou_mean`) | §7.2 |
+| **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in; default `ciou`) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
 | **VFL / QFL** | `loss.cls_loss = vfl \| qfl` (opt-in; default `bce`) | Varifocal Loss (`vfl_alpha = 0.75`, `vfl_gamma = 2.0`) or Quality Focal Loss (`qfl_beta = 2.0`); fused on CPU and GPU | §7.4 |
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
 | **OT-DFL** | `loss.dfl_ot_weight > 0` (opt-in; default `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4 |
@@ -607,7 +607,9 @@ forward and backward use only algebraic arithmetic and `sqrt`, S-AEIoU eliminate
   `β = L_IoU* / max(L̄_IoU, 1e-4)`, and non-monotonic focusing gain `r = β / (δ · exp(clamp((β − δ) · ln(α), −80, 80)))`
   where both `c²*` and `r` are detached under `no_grad()`. The trainer updates the running EMA `L̄_IoU` (initialised to
   `1.0`, floored at `1e-4`) on each finite batch that has foreground boxes (leaving `L̄_IoU` unchanged on
-  background-only batches) and persists it in checkpoints as `folo.wiou_iou_mean`. Both `inner_ciou` and `wiou_v3` run
+  background-only batches) and persists it in checkpoints as `folo.wiou_iou_mean` (and, when `head = "o2o"`, tracks an
+  independent running EMA for the one-to-one branch persisted as `folo.wiou_iou_mean_o2o`). Both `inner_ciou` and
+  `wiou_v3` run
   through `loss_with_assignment` (device-generic tensor composites, with host assignment and foreground `atan` host
   readbacks for `inner_ciou`).
 

@@ -151,7 +151,8 @@ A shared zero-allocation graph walk (`walk.rs`) drives calibration, sensitivity 
     reusing `rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`, zero `atan`/`exp`/exponent-split; CPU + GPU
     fused), `InnerCiou` (Inner-CIoU using auxiliary boxes scaled by `inner_ratio` in `[0.5, 1.5]`, default `0.7`),
     or `WiouV3` (Wise-IoU v3 dynamic non-monotonic focusing: `wiou_alpha = 1.9`, `wiou_delta = 3.0`,
-    `wiou_momentum = 0.01`, running `L_IoU_bar` persisted in checkpoints as `folo.wiou_iou_mean`);
+    `wiou_momentum = 0.01`, running `L_IoU_bar` persisted in checkpoints as `folo.wiou_iou_mean` and, for `head = "o2o"`,
+    `folo.wiou_iou_mean_o2o`);
     `LossConfig.nwd_weight` adds the scale-adaptive NWD box blend (using the `sqrt(W_2² + 1e-6)` smoothed form
     matching `det_box.wgsl` for CPU/GPU parity); `LossConfig.dfl_ot_weight > 0` adds an exact `O(R)`
     log-space 1D optimal-transport cumulative tail barrier to DFL (when `reg_max > 2`: host `f64` custom op
@@ -278,7 +279,7 @@ preprocess / inference / postprocess timing split.
   fixed-capacity site lists, `conv0` on the listed windows (scattered back into a map), `conv1` and `out` at the
   candidates, then one decode of every level and one readback of the records. The dispatches do not depend on the
   candidates, and an image whose candidates overflow a list takes the dense head on the same features.
-- With DFL box fusion / DFL scoring, `dfl_stats_with` (`model/predict.rs`) dispatches the fused single-pass GPU kernel
+- With DFL box fusion / DFL scoring, `dfl_stats_with` (`model/predict/dfl_aux.rs`) dispatches the fused single-pass GPU kernel
   `folo_gpu::detect::dfl_stats` (`det_dfl_stats` / `dfl_stats.wgsl`, `reg_max <= 32`) on the candidates' box-logit
   columns (all site lists are packed with the records into one `u32` buffer, so the whole readback is at most two
   transfers: one `u32` buffer and one combined `f32` stats buffer).
