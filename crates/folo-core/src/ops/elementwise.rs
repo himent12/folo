@@ -76,6 +76,9 @@ impl Tensor {
         let b = self.backend()?;
         let s = self.with_view(|v| b.unary(op, v))?;
         let out = Tensor::wrap(s, self.shape().clone(), op.name())?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let x = self.clone();
         Ok(out.track(op.name(), &[self], move |g| Ok(grads![Some(x.unary_grad(op, g)?)])))
     }
@@ -157,7 +160,7 @@ impl Tensor {
         let (shape, s) =
             self.with_broadcast(other, name, |shape, va, vb| Ok((shape.clone(), b.binary(op, va, vb)?)))?;
         let out = Tensor::wrap(s, shape, name)?;
-        if op.is_comparison() {
+        if op.is_comparison() || !Tensor::needs_track(&[self, other]) {
             return Ok(out);
         }
         let (x, y) = (self.clone(), other.clone());

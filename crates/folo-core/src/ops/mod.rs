@@ -48,6 +48,23 @@ pub(crate) fn with_views<R, const N: usize>(
     layouts: [&Layout; N],
     f: impl FnOnce([View<'_>; N]) -> R,
 ) -> R {
+    if N == 2
+        && let [t0, t1] = ts.as_slice()
+        && let [l0, l1] = layouts.as_slice()
+    {
+        let (c0, c1) = (t0.cell(), t1.cell());
+        if Arc::ptr_eq(c0, c1) {
+            let g0 = c0.read();
+            let views =
+                std::array::from_fn(|i| View::of_cell(&g0, if i == 0 { l0 } else { l1 }, c0.derived()));
+            return f(views);
+        }
+        let (g0, g1) = (c0.read(), c1.read());
+        let views = std::array::from_fn(|i| {
+            if i == 0 { View::of_cell(&g0, l0, c0.derived()) } else { View::of_cell(&g1, l1, c1.derived()) }
+        });
+        return f(views);
+    }
     let mut cells: SmallVec<[&Arc<StorageCell>; 4]> = SmallVec::new();
     let mut idx = [0usize; N];
     for (i, t) in ts.iter().enumerate() {
@@ -137,10 +154,11 @@ impl Tensor {
 
     /// The dtype check of compute ops: `F32` on every backend, `F16` on backends that compute in it
     /// ([`crate::backend::Backend::computes_f16`], the GPU with `shader-f16`).
+    #[inline]
     pub(crate) fn check_float(&self, op: &'static str) -> Result<()> {
         match self.dtype() {
             DType::F32 => Ok(()),
-            DType::F16 if self.backend()?.computes_f16() => Ok(()),
+            DType::F16 if crate::backend::computes_f16(self.device()) => Ok(()),
             got => Err(Error::DTypeMismatch { op, expected: DType::F32, got }),
         }
     }

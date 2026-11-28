@@ -66,3 +66,41 @@ fn a_write_queued_behind_a_build_drops_the_value() {
     assert!(queued.load(Ordering::Relaxed), "the writer never queued behind the build");
     assert_eq!(*t.derived_f32(7, |v| v.to_vec()).unwrap(), [2.0; 4]);
 }
+
+#[test]
+fn to_f16_cached_reuses_shadow_across_views_and_invalidates_on_write() {
+    use folo_core::{DType, no_grad};
+
+    let w = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2]).unwrap();
+    let h1 = w.to_f16_cached().unwrap();
+    let h2 = w.to_f16_cached().unwrap();
+    assert_eq!(h1.dtype(), DType::F16);
+    assert!(h1.same_storage(&h2), "repeated calls reuse the cached F16 shadow");
+    assert!(!h1.requires_grad());
+
+    // Transposed view shares the same whole-storage F16 shadow without re-casting.
+    let wt = w.t().unwrap();
+    let ht = wt.to_f16_cached().unwrap();
+    assert!(ht.same_storage(&h1), "transposed full-storage view reuses the same F16 shadow");
+    assert_eq!(ht.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
+
+    // Partial slice falls back cleanly without panicking or over-sharing.
+    let slice = w.narrow(0, 1, 1).unwrap();
+    let hs = slice.to_f16_cached().unwrap();
+    assert_eq!(hs.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
+
+    // In-place write invalidates the cached F16 shadow and bumps the global storage write epoch.
+    let epoch_before = folo_core::backend::storage_write_epoch();
+    {
+        let _g = no_grad();
+        w.fill_assign(5.5).unwrap();
+    }
+    assert!(folo_core::backend::storage_write_epoch() > epoch_before);
+    let h3 = w.to_f16_cached().unwrap();
+    assert!(!h3.same_storage(&h1), "write must invalidate the previous F16 shadow");
+    assert_eq!(h3.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), vec![5.5; 4]);
+
+    // Already-F16 tensor returns a detached view without re-casting.
+    let h4 = h3.to_f16_cached().unwrap();
+    assert!(h4.same_storage(&h3));
+}

@@ -1,7 +1,7 @@
 //! Raw element buffers behind tensors.
 
 use std::any::{Any, TypeId};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use half::f16;
@@ -222,7 +222,11 @@ impl Storage {
 /// lock and cleared whenever its write lock is taken, so a value never outlives the data it was made from: a
 /// fused model's weights are transformed on their first forward and reused until they are written.
 #[derive(Default)]
-pub(crate) struct Derived(Mutex<Vec<DerivedEntry>>);
+pub(crate) struct Derived {
+    entries: Mutex<Vec<DerivedEntry>>,
+    /// Set whenever `entries` becomes non-empty; lets [`Derived::clear`] skip locking on the common case.
+    non_empty: AtomicBool,
+}
 
 /// One derived value: its type, its key and the value.
 type DerivedEntry = (TypeId, u64, Arc<dyn Any + Send + Sync>);
@@ -234,12 +238,14 @@ impl Derived {
     /// The value under `key`, made by `make` (and kept) if there is none. Two threads that miss at once both
     /// make it; the first one kept wins.
     pub(crate) fn get_or_make<T: Any + Send + Sync>(&self, key: u64, make: impl FnOnce() -> T) -> Arc<T> {
-        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = || self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let id = TypeId::of::<T>();
         let find = |l: &[DerivedEntry]| {
             l.iter().find(|e| e.0 == id && e.1 == key).and_then(|e| e.2.clone().downcast::<T>().ok())
         };
-        if let Some(v) = find(&lock()) {
+        if self.non_empty.load(Ordering::Acquire)
+            && let Some(v) = find(&lock())
+        {
             return v;
         }
         let v = Arc::new(make());
@@ -251,20 +257,39 @@ impl Derived {
             l.remove(0);
         }
         l.push((id, key, v.clone()));
+        self.non_empty.store(true, Ordering::Release);
         v
     }
 
-    /// Drop every value (the data is about to change).
+    /// Drop every value (the data is about to change). Must be called while holding the storage's write lock.
     fn clear(&self) {
-        let old = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if !self.non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        let old = {
+            let mut l = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            self.non_empty.store(false, Ordering::Release);
+            std::mem::take(&mut *l)
+        };
         drop(old);
     }
 }
 
 impl std::fmt::Debug for Derived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Derived({})", self.0.lock().map_or(0, |l| l.len()))
+        write!(f, "Derived({})", self.entries.lock().map_or(0, |l| l.len()))
     }
+}
+
+/// Global monotonic counter bumped on every [`StorageCell::write`], [`StorageCell::write_unversioned`], and
+/// [`StorageCell::mark_modified`]. Backends such as `folo-gpu`'s `ForwardPlans` use it to skip per-tensor
+/// storage-version atomic loads when no storage has been mutated in place since the plan was last verified.
+static STORAGE_WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Current global storage mutation epoch.
+#[inline]
+pub(crate) fn write_epoch() -> u64 {
+    STORAGE_WRITE_EPOCH.load(Ordering::Acquire)
 }
 
 /// Shared, lockable storage with a version counter bumped on every in-place write. Autograd records the
@@ -277,6 +302,10 @@ pub(crate) struct StorageCell {
     data: RwLock<Storage>,
     /// Cleared whenever `data`'s write lock is taken.
     derived: Derived,
+    /// Whole-storage `F16` shadow cache for AMP weights (made under `data.read()`, cleared under `data.write()`).
+    f16_cache: Mutex<Option<(u64, Arc<StorageCell>)>>,
+    /// Set whenever `f16_cache` holds a value; lets `write()` / `write_unversioned()` skip locking it.
+    has_f16: AtomicBool,
     version: AtomicU64,
     device: AtomicU64,
     dtype: AtomicU8,
@@ -310,6 +339,8 @@ impl StorageCell {
         StorageCell {
             data: RwLock::new(s),
             derived: Derived::default(),
+            f16_cache: Mutex::new(None),
+            has_f16: AtomicBool::new(false),
             version: AtomicU64::new(0),
             device,
             dtype,
@@ -352,11 +383,55 @@ impl StorageCell {
         }
     }
 
-    /// Write access; bumps the version and drops the derived values.
+    /// Drop the cached `F16` shadow (called while holding `data`'s write lock).
+    fn clear_f16(&self) {
+        if !self.has_f16.load(Ordering::Acquire) {
+            return;
+        }
+        let old = {
+            let mut slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_f16.store(false, Ordering::Release);
+            slot.take()
+        };
+        drop(old);
+    }
+
+    /// Return the cached whole-storage `F16` conversion for the currently read-locked `storage`, or build and
+    /// cache it via `make`. Callers must hold `self.read()` for the duration so concurrent writers cannot race
+    /// with cache population or invalidation.
+    pub(crate) fn get_or_make_f16(
+        &self,
+        _guard: &RwLockReadGuard<'_, Storage>,
+        make: impl FnOnce() -> Result<Storage>,
+    ) -> Result<Arc<StorageCell>> {
+        let ver = self.version();
+        if self.has_f16.load(Ordering::Acquire) {
+            let slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_ver, cell)) = slot.as_ref()
+                && *cached_ver == ver
+            {
+                return Ok(cell.clone());
+            }
+        }
+        let f16_cell = Arc::new(StorageCell::new(make()?));
+        let mut slot = self.f16_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_ver, cell)) = slot.as_ref()
+            && *cached_ver == ver
+        {
+            return Ok(cell.clone());
+        }
+        *slot = Some((ver, f16_cell.clone()));
+        self.has_f16.store(true, Ordering::Release);
+        Ok(f16_cell)
+    }
+
+    /// Write access; bumps the version and drops the derived values and cached `F16` shadow.
     pub fn write(&self) -> RwLockWriteGuard<'_, Storage> {
         self.version.fetch_add(1, Ordering::Relaxed);
+        STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
         let g = self.data.write().unwrap_or_else(|e| e.into_inner());
         self.derived.clear();
+        self.clear_f16();
         g
     }
 
@@ -368,14 +443,17 @@ impl StorageCell {
     /// Write access without a version bump, for callers that may not write after all (a fused backend hook that
     /// can answer `NotSupported`); they call [`StorageCell::mark_modified`] once the data did change.
     pub fn write_unversioned(&self) -> RwLockWriteGuard<'_, Storage> {
+        STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
         let g = self.data.write().unwrap_or_else(|e| e.into_inner());
         self.derived.clear();
+        self.clear_f16();
         g
     }
 
     /// Bump the version after a write through [`StorageCell::write_unversioned`].
     pub fn mark_modified(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+        STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
     }
 
     pub fn version(&self) -> u64 {

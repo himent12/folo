@@ -64,9 +64,7 @@ impl Drop for AutocastGuard {
 
 /// Whether an op on `t` casts it under autocast: a guard is alive, `t` is `F32` and its backend computes in
 /// `F16`.
+#[inline]
 pub(crate) fn casts(t: &crate::Tensor) -> bool {
-    autocast_dtype().is_some()
-        && t.dtype() == DType::F32
-        && !t.device().is_cpu()
-        && t.backend().is_ok_and(|b| b.computes_f16())
+    autocast_dtype().is_some() && t.dtype() == DType::F32 && crate::backend::computes_f16(t.device())
 }

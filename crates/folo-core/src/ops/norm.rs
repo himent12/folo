@@ -68,12 +68,16 @@ impl Tensor {
         match fused {
             Ok((ys, ms, rs)) => {
                 let out = Tensor::wrap(ys, self.shape().clone(), "layer_norm")?;
+                if !Tensor::needs_track(&ts) {
+                    return Ok(out);
+                }
                 let mean = Tensor::wrap(ms, Shape::new(&[outer]), "layer_norm")?;
                 let rstd = Tensor::wrap(rs, Shape::new(&[outer]), "layer_norm")?;
+                let saved = smallvec::smallvec![mean.saved_cell(), rstd.saved_cell()];
                 let x = self.detach();
                 let w_inp = weight.cloned();
                 let b_inp = bias.cloned();
-                Ok(out.track_saved("layer_norm", &ts, &[&mean.clone(), &rstd.clone()], move |g| {
+                Ok(out.track_saved_cells("layer_norm", &ts, saved, move |g| {
                     x.check_same_device(g, "layer_norm")?;
                     g.check_float_like(&x, "layer_norm")?;
                     let has_w = w_inp.is_some();
@@ -169,10 +173,14 @@ impl Tensor {
         match fused {
             Ok((ys, rs)) => {
                 let out = Tensor::wrap(ys, self.shape().clone(), "rms_norm")?;
+                if !Tensor::needs_track(&ts) {
+                    return Ok(out);
+                }
                 let rstd = Tensor::wrap(rs, Shape::new(&[outer]), "rms_norm")?;
+                let saved = smallvec::smallvec![rstd.saved_cell()];
                 let x = self.detach();
                 let w_inp = weight.cloned();
-                Ok(out.track_saved("rms_norm", &ts, &[&rstd.clone()], move |g| {
+                Ok(out.track_saved_cells("rms_norm", &ts, saved, move |g| {
                     x.check_same_device(g, "rms_norm")?;
                     g.check_float_like(&x, "rms_norm")?;
                     let has_w = w_inp.is_some();

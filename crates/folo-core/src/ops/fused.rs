@@ -3,10 +3,13 @@
 //! returns `NotSupported`; [`Tensor::conv2d_act`] then composes ordinary ops, and the other entry points
 //! return `Ok(None)` / `Ok(false)` so the caller (folo-nn) can use its own path.
 
+use smallvec::SmallVec;
+
 use super::{with_views, with_views_dyn};
+use crate::autocast::casts;
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, OptimStep, RunningUpdate, UnaryOp};
-use crate::{DType, Error, Result, Shape, Tensor};
+use crate::{DType, Error, Result, Shape, Tensor, no_grad};
 
 /// What [`Tensor::batch_norm_act_train`] returns: the output and the per-channel statistics its backward needs.
 #[derive(Debug, Clone)]
@@ -63,6 +66,9 @@ impl Tensor {
     ) -> Result<Tensor> {
         let records = is_grad_enabled()
             && (self.requires_grad() || weight.requires_grad() || bias.is_some_and(Tensor::requires_grad));
+        if !records && (casts(self) || casts(weight)) {
+            return self.conv2d_act_autocast(weight, bias, p, act);
+        }
         let (dev, dt) = (self.device(), self.dtype());
         let uniform = weight.device() == dev
             && bias.is_none_or(|b| b.device() == dev && b.dtype() == dt)
@@ -96,6 +102,27 @@ impl Tensor {
         }
     }
 
+    /// Non-recording autocast `conv2d_act`: casts the input to `F16`, uses the version-keyed `F16` shadow cache
+    /// for `weight` and `bias`, and runs the fused `F16` `conv2d_act` kernel.
+    fn conv2d_act_autocast(
+        &self,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        p: &Conv2dParams,
+        act: Option<UnaryOp>,
+    ) -> Result<Tensor> {
+        self.check_float("conv2d_act")?;
+        weight.check_float("conv2d_act")?;
+        if let Some(b) = bias {
+            b.check_float("conv2d_act")?;
+        }
+        let _g = no_grad();
+        let x16 = self.to_dtype(DType::F16)?;
+        let w16 = weight.to_f16_cached()?;
+        let b16 = bias.map(Tensor::to_f16_cached).transpose()?;
+        x16.conv2d_act(&w16, b16.as_ref(), p, act)
+    }
+
     /// [`Tensor::conv2d_act`] of `Tensor::cat(xs, 1)`. When nothing is being recorded and the backend has the
     /// kernel ([`crate::backend::Backend::conv2d_act_cat`]: the CPU, and the GPU for 1×1 convs), the conv reads
     /// each part in place and the concatenation is never written; otherwise this is `cat` then
@@ -115,6 +142,9 @@ impl Tensor {
             && (xs.iter().any(|x| x.requires_grad())
                 || weight.requires_grad()
                 || bias.is_some_and(Tensor::requires_grad));
+        if !records && (xs.iter().any(|x| casts(x)) || casts(weight)) {
+            return Self::conv2d_act_cat_autocast(xs, weight, bias, p, act);
+        }
         let (dev, dt) = (first.device(), first.dtype());
         let uniform = xs.iter().all(|x| x.device() == dev && x.dtype() == dt)
             && weight.device() == dev
@@ -122,18 +152,23 @@ impl Tensor {
             && bias.is_none_or(|b| b.device() == dev && b.dtype() == dt)
             && first.check_float("conv2d_act_cat").is_ok();
         // Every part NCHW with the first one's N, H, W; the channel counts add up.
-        let dims = xs.iter().map(|x| x.dims4().ok()).collect::<Option<Vec<_>>>();
-        let cat_dims = dims.and_then(|d| {
-            let (n, _, h, w) = d[0];
-            let same = d.iter().all(|&(n2, _, h2, w2)| (n2, h2, w2) == (n, h, w));
-            same.then(|| (n, d.iter().map(|x| x.1).sum(), h, w))
+        let cat_dims = first.dims4().ok().and_then(|(n, mut c, h, w)| {
+            for &x in &xs[1..] {
+                let (n2, c2, h2, w2) = x.dims4().ok()?;
+                if (n2, h2, w2) != (n, h, w) {
+                    return None;
+                }
+                c = c.checked_add(c2)?;
+            }
+            Some((n, c, h, w))
         });
         if !records
             && uniform
             && let Some(shape) = cat_dims.and_then(|d| conv_out_shape_dims(d, weight, bias, p))
         {
             let b = first.backend()?;
-            let mut ts: Vec<&Tensor> = xs.to_vec();
+            let mut ts: SmallVec<[&Tensor; 8]> = SmallVec::with_capacity(xs.len() + 2);
+            ts.extend_from_slice(xs);
             ts.push(weight);
             ts.extend(bias);
             let r = with_views_dyn(&ts, |v| {
@@ -147,6 +182,30 @@ impl Tensor {
             }
         }
         Tensor::cat(xs, 1)?.conv2d_act(weight, bias, p, act)
+    }
+
+    /// Non-recording autocast `conv2d_act_cat`: casts inputs to `F16`, uses the version-keyed `F16` shadow cache
+    /// for `weight` and `bias`, and runs the fused `F16` `conv2d_act_cat` kernel.
+    fn conv2d_act_cat_autocast(
+        xs: &[&Tensor],
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        p: &Conv2dParams,
+        act: Option<UnaryOp>,
+    ) -> Result<Tensor> {
+        for &x in xs {
+            x.check_float("conv2d_act_cat")?;
+        }
+        weight.check_float("conv2d_act_cat")?;
+        if let Some(b) = bias {
+            b.check_float("conv2d_act_cat")?;
+        }
+        let _g = no_grad();
+        let xs16: SmallVec<[Tensor; 8]> = xs.iter().map(|x| x.to_dtype(DType::F16)).collect::<Result<_>>()?;
+        let refs: SmallVec<[&Tensor; 8]> = xs16.iter().collect();
+        let w16 = weight.to_f16_cached()?;
+        let b16 = bias.map(Tensor::to_f16_cached).transpose()?;
+        Self::conv2d_act_cat(&refs, &w16, b16.as_ref(), p, act)
     }
 
     /// [`Tensor::conv2d_act`] where only the output sites `at` are needed: `at` is a `U32` vector on the same
@@ -228,7 +287,7 @@ impl Tensor {
             && self.check_float(op).is_ok();
         if uniform && let Some(shape) = conv_out_shape(self, weight, bias, p) {
             let b = self.backend()?;
-            let mut ts = vec![self, weight, at];
+            let mut ts: SmallVec<[&Tensor; 4]> = smallvec::smallvec![self, weight, at];
             ts.extend(bias);
             let r = with_views_dyn(&ts, |v| {
                 if tiled {
@@ -284,7 +343,7 @@ impl Tensor {
         let Some(shape) = conv_out_shape(self, weight, bias, p).filter(|_| uniform) else { return Ok(None) };
         let shape = if to_map { shape } else { Shape::new(&[n, shape.dims()[1], w - 1]) };
         let b = self.backend()?;
-        let mut ts = vec![self, weight, sites];
+        let mut ts: SmallVec<[&Tensor; 4]> = smallvec::smallvec![self, weight, sites];
         ts.extend(bias);
         let r =
             with_views_dyn(&ts, |v| b.conv2d_act_sites(v[0], v[1], v.get(3).copied(), p, act, v[2], to_map));
@@ -322,7 +381,7 @@ impl Tensor {
         // The data may be `F16` where the backend computes in it (mixed precision); parameters and statistics are
         // always `F32`.
         self.check_float(OP)?;
-        let mut params = vec![weight, bias];
+        let mut params: SmallVec<[&Tensor; 4]> = smallvec::smallvec![weight, bias];
         if let Some((rm, rv, _)) = running {
             params.extend([rm, rv]);
         }
@@ -472,7 +531,7 @@ impl Tensor {
         {
             return Ok(false);
         }
-        let mut all: Vec<&Tensor> = vec![self, grad];
+        let mut all: SmallVec<[&Tensor; 4]> = smallvec::smallvec![self, grad];
         all.extend_from_slice(state);
         for (i, a) in all.iter().enumerate() {
             if all[..i].iter().any(|b| a.same_storage(b)) {
@@ -483,8 +542,8 @@ impl Tensor {
         let r = {
             let gr = grad.cell().read();
             let mut pw = self.cell().write_unversioned();
-            let mut sw: Vec<_> = state.iter().map(|t| t.cell().write_unversioned()).collect();
-            let mut sm: Vec<&mut crate::Storage> = sw.iter_mut().map(|g| &mut **g).collect();
+            let mut sw: SmallVec<[_; 2]> = state.iter().map(|t| t.cell().write_unversioned()).collect();
+            let mut sm: SmallVec<[&mut crate::Storage; 2]> = sw.iter_mut().map(|g| &mut **g).collect();
             let r = b.optimizer_step(&mut pw, crate::backend::View::new(&gr, grad.layout()), &mut sm, step);
             // Bump versions only if the backend may have written, so a fallback keeps existing graphs valid.
             if !matches!(&r, Err(e) if unsupported(e)) {

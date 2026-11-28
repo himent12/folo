@@ -19,6 +19,9 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.copy_contiguous()?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         Ok(out.track("contiguous", &[self], |g| Ok(grads![Some(g.clone())])))
     }
 
@@ -32,6 +35,9 @@ impl Tensor {
             Some(l) => self.with_layout(l),
             None => self.copy_contiguous()?.with_layout(Layout::contiguous(shape)),
         };
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track("reshape", &[self], move |g| Ok(grads![Some(g.reshape(&in_shape)?)])))
     }
@@ -43,6 +49,9 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.with_layout(self.layout().transpose(a, b));
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         Ok(out.track("transpose", &[self], move |g| Ok(grads![Some(g.transpose(a, b)?)])))
     }
 
@@ -69,6 +78,9 @@ impl Tensor {
             }
         }
         let out = self.with_layout(self.layout().permute(&perm));
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let mut inv = DimVec::from_elem(0, r);
         for (i, &p) in perm.iter().enumerate() {
             inv[p] = i;
@@ -112,6 +124,9 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.with_layout(self.layout().slice(d, start, len, step));
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track(op, &[self], move |g| {
             Ok(grads![Some(g.scatter_into_zeros(&in_shape, |l| l.slice(d, start, len, step))?)])
@@ -141,6 +156,9 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.with_layout(self.layout().squeeze(d));
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track("squeeze", &[self], move |g| Ok(grads![Some(g.reshape(&in_shape)?)])))
     }
@@ -149,6 +167,9 @@ impl Tensor {
     pub fn unsqueeze(&self, dim: impl Dim) -> Result<Tensor> {
         let d = dim.to_index(self.rank() + 1, "unsqueeze")?;
         let out = self.with_layout(self.layout().unsqueeze(d));
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track("unsqueeze", &[self], move |g| Ok(grads![Some(g.reshape(&in_shape)?)])))
     }
@@ -181,6 +202,9 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = self.with_layout(self.layout().broadcast_to(&shape, "broadcast_to")?);
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track("broadcast_to", &[self], move |g| Ok(grads![Some(g.sum_to(&in_shape)?)])))
     }
@@ -197,6 +221,11 @@ impl Tensor {
         op: &'static str,
         f: impl FnOnce(&Shape, View<'_>, View<'_>) -> Result<R>,
     ) -> Result<R> {
+        if self.shape() == other.shape() {
+            return super::with_views([self, other], [self.layout(), other.layout()], |[a, b]| {
+                f(self.shape(), a, b)
+            });
+        }
         let shape = self.shape().broadcast(other.shape(), op)?;
         let la = self.layout().broadcast_to(&shape, op)?;
         let lb = other.layout().broadcast_to(&shape, op)?;

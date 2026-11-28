@@ -46,6 +46,9 @@ impl Tensor {
         let b = self.backend()?;
         let s = super::with_views([self, other], [&la, &lb], |[a, bv]| b.matmul(a, bv))?;
         let out = Tensor::wrap(s, shape_of(m, n), "matmul")?;
+        if !Tensor::needs_track(&[self, other]) {
+            return Ok(out);
+        }
         let (x, y) = (self.clone(), other.clone());
         Ok(out.track("matmul", &[self, other], move |g| {
             let ga = if x.requires_grad() { Some(g.matmul_raw(&y.t()?)?.sum_to(x.shape())?) } else { None };
@@ -91,19 +94,30 @@ impl Tensor {
             d.extend([r, c]);
             Shape::from(d)
         };
+        let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
+        let use_cache = |t: &Tensor, saved_for_bwd: bool| {
+            !crate::is_grad_enabled()
+                || saved_for_bwd
+                || t.is_leaf()
+                || t.node().is_some_and(|n| n.op == "transpose" && n.inputs[0].is_leaf())
+        };
         let (x16, y16) = {
             let _g = no_grad();
-            (self.to_dtype(DType::F16)?, other.to_dtype(DType::F16)?)
+            let x16 = if use_cache(self, y_req) { self.to_f16_cached()? } else { self.to_dtype(DType::F16)? };
+            let y16 =
+                if use_cache(other, x_req) { other.to_f16_cached()? } else { other.to_dtype(DType::F16)? };
+            (x16, y16)
         };
         let la = x16.layout().broadcast_to(&shape_of(m, k), "matmul")?;
         let lb = y16.layout().broadcast_to(&shape_of(k, n), "matmul")?;
         let b = x16.backend()?;
         let s = super::with_views([&x16, &y16], [&la, &lb], |[a, bv]| b.matmul(a, bv))?;
         let out = Tensor::wrap(s, shape_of(m, n), "matmul")?;
-        let (x_req, x_dt, x_shape, x_rank) =
-            (self.requires_grad(), self.dtype(), self.shape().clone(), self.rank());
-        let (y_req, y_dt, y_shape, y_rank) =
-            (other.requires_grad(), other.dtype(), other.shape().clone(), other.rank());
+        if !Tensor::needs_track(&[self, other]) {
+            return Ok(out);
+        }
+        let (x_dt, x_shape, x_rank) = (self.dtype(), self.shape().clone(), self.rank());
+        let (y_dt, y_shape, y_rank) = (other.dtype(), other.shape().clone(), other.rank());
         // Save only the F16 forward operands needed by backward so gradients match the actual F16-rounded forward
         // graph (matching `conv2d_autocast`) without retaining the original F32 input buffers.
         let saved_x16 = y_req.then_some(x16);
@@ -237,11 +251,14 @@ impl Tensor {
         let shape = self.check_conv2d(weight, bias, p)?;
         let s = self.conv2d_kernel(weight, bias, p)?;
         let out = Tensor::wrap(s, shape, OP)?;
-        let (x, wt, has_bias, p) = (self.clone(), weight.clone(), bias.is_some(), *p);
         let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![self, weight];
         if let Some(b) = bias {
             inputs.push(b);
         }
+        if !Tensor::needs_track(&inputs) {
+            return Ok(out);
+        }
+        let (x, wt, has_bias, p) = (self.clone(), weight.clone(), bias.is_some(), *p);
         Ok(out.track(OP, &inputs, move |g| {
             // Both kernels read the gradient densely; materialise a broadcast/strided one once.
             let g = &g.contiguous()?;
@@ -276,19 +293,27 @@ impl Tensor {
     /// or overflow in between), the bias gradient summed in `F32`.
     fn conv2d_autocast(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Tensor> {
         const OP: &str = "conv2d";
+        self.check_float(OP)?;
+        weight.check_float(OP)?;
+        if let Some(b) = bias {
+            b.check_float(OP)?;
+        }
         let x = self.to_dtype(DType::F16)?;
         let (w16, b16) = {
             let _g = no_grad();
-            (weight.to_dtype(DType::F16)?, bias.map(|b| b.to_dtype(DType::F16)).transpose()?)
+            (weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)
         };
         let shape = x.check_conv2d(&w16, b16.as_ref(), p)?;
         let s = x.conv2d_kernel(&w16, b16.as_ref(), p)?;
         let out = Tensor::wrap(s, shape, OP)?;
-        let (wt, bias_dtype, p) = (weight.clone(), bias.map(Tensor::dtype), *p);
         let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![&x, weight];
         if let Some(b) = bias {
             inputs.push(b);
         }
+        if !Tensor::needs_track(&inputs) {
+            return Ok(out);
+        }
+        let (wt, bias_dtype, p) = (weight.clone(), bias.map(Tensor::dtype), *p);
         let xs = x.clone();
         Ok(out.track(OP, &inputs, move |g| {
             let g = &g.contiguous()?;
@@ -352,7 +377,7 @@ impl Tensor {
         let [oh, ow] = self.check_pool("max_pool2d", p)?;
         let b = self.backend()?;
         let (n, c) = (self.dims()[0], self.dims()[1]);
-        if !crate::is_grad_enabled() || !self.requires_grad() {
+        if !Tensor::needs_track(&[self]) {
             // Nothing is recorded: the values alone (the same values, no index tensor).
             let vs = self.with_view(|v| b.max_pool2d_values(v, p))?;
             return Tensor::wrap(vs, Shape::new(&[n, c, oh, ow]), "max_pool2d");
@@ -361,7 +386,8 @@ impl Tensor {
         let out = Tensor::wrap(vs, Shape::new(&[n, c, oh, ow]), "max_pool2d")?;
         let idx = Tensor::wrap(is, Shape::new(&[n, c, oh, ow]), "max_pool2d")?;
         let (in_shape, p) = (self.shape().clone(), *p);
-        Ok(out.track_saved("max_pool2d", &[self], &[&idx.clone()], move |g| {
+        let saved = smallvec::smallvec![idx.saved_cell()];
+        Ok(out.track_saved_cells("max_pool2d", &[self], saved, move |g| {
             let b = g.backend()?;
             let s = super::with_views([g, &idx], [g.layout(), idx.layout()], |[gv, iv]| {
                 b.max_pool2d_backward(gv, iv, &in_shape, &p)
@@ -386,6 +412,9 @@ impl Tensor {
         let s = self.with_view(|v| b.avg_pool2d(v, p))?;
         let (n, c) = (self.dims()[0], self.dims()[1]);
         let out = Tensor::wrap(s, Shape::new(&[n, c, oh, ow]), "avg_pool2d")?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let (in_shape, p) = (self.shape().clone(), *p);
         Ok(out.track("avg_pool2d", &[self], move |g| {
             let b = g.backend()?;
@@ -406,6 +435,9 @@ impl Tensor {
         let b = self.backend()?;
         let s = self.with_view(|v| b.adaptive_avg_pool2d(v, out_hw))?;
         let out = Tensor::wrap(s, Shape::new(&[n, c, out_hw[0], out_hw[1]]), OP)?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track(OP, &[self], move |g| {
             let b = g.backend()?;
@@ -437,6 +469,9 @@ impl Tensor {
         let b = self.backend()?;
         let s = self.with_view(|v| b.upsample_nearest2d(v, scale))?;
         let out = Tensor::wrap(s, Shape::new(&[n, c, oh, ow]), OP)?;
+        if !Tensor::needs_track(&[self]) {
+            return Ok(out);
+        }
         let in_shape = self.shape().clone();
         Ok(out.track(OP, &[self], move |g| {
             let b = g.backend()?;

@@ -143,15 +143,16 @@ impl Tensor {
         Self::full_with(shape, 0.0, dtype, device)
     }
 
-    /// A tensor whose contents are unspecified (zeros, or stale data from the CPU buffer cache), for ops that
-    /// write every element before anything reads it.
+    /// A tensor whose contents are unspecified (zeros, or stale data from a buffer pool), for ops that write
+    /// every element before anything reads it.
     pub(crate) fn uninit_with(shape: impl Into<Shape>, dtype: DType, device: Device) -> Result<Tensor> {
         let shape = shape.into();
         if device.is_cpu() && dtype == DType::F32 {
             let data = crate::cpu::alloc_uninit(shape.numel());
             return Ok(Self::make(Storage::Cpu(CpuStorage::F32(data)), shape));
         }
-        Self::zeros_with(shape, dtype, device)
+        let s = backend::backend(device)?.alloc_uninit(device, dtype, shape.numel())?;
+        Ok(Self::make(s, shape))
     }
 
     /// Zeros with this tensor's shape, dtype and device.
@@ -380,12 +381,24 @@ impl Tensor {
         self.0.storage.version()
     }
 
+    /// True if autograd will record an op taking `inputs` (grad mode is on and at least one input requires grad).
+    #[inline]
+    pub(crate) fn needs_track(inputs: &[&Tensor]) -> bool {
+        autograd::is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
+    }
+
+    /// Snapshot `(storage cell, version)` for [`Tensor::track_saved_cells`].
+    #[inline]
+    pub(crate) fn saved_cell(&self) -> (Arc<StorageCell>, u64) {
+        (self.0.storage.clone(), self.storage_version())
+    }
+
     /// Attach a backward node if grad mode is on and any input requires grad. `self` must be a fresh result.
     pub(crate) fn track<F>(self, op: &'static str, inputs: &[&Tensor], backward: F) -> Tensor
     where
         F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
     {
-        self.track_saved(op, inputs, &[], backward)
+        self.track_saved_cells(op, inputs, SmallVec::new(), backward)
     }
 
     /// Record a custom differentiable op (a fused kernel, a hand-written loss, ...) built outside folo-core.
@@ -430,7 +443,7 @@ impl Tensor {
     /// [`Tensor::track`] for a backward closure that also reads `saved` tensors that are not differentiable
     /// inputs (indices, masks, the op's own output). Their storage versions are checked like the inputs'.
     pub(crate) fn track_saved<F>(
-        mut self,
+        self,
         op: &'static str,
         inputs: &[&Tensor],
         saved: &[&Tensor],
@@ -439,14 +452,33 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
     {
-        if !autograd::is_grad_enabled() || !inputs.iter().any(|t| t.requires_grad()) {
+        if !Self::needs_track(inputs) {
+            return self;
+        }
+        let saved_cells = saved.iter().map(|t| t.saved_cell()).collect();
+        self.track_saved_cells(op, inputs, saved_cells, backward)
+    }
+
+    /// [`Tensor::track_saved`] with pre-captured `(cell, version)` pairs, avoiding extra `Tensor::clone()`s when
+    /// the saved tensor is moved into `backward`.
+    pub(crate) fn track_saved_cells<F>(
+        mut self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        saved: SmallVec<[(Arc<StorageCell>, u64); 1]>,
+        backward: F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+    {
+        if !Self::needs_track(inputs) {
             return self;
         }
         let node = Node {
             op,
             inputs: inputs.iter().map(|&t| t.clone()).collect(),
             versions: inputs.iter().map(|t| t.storage_version()).collect(),
-            saved: saved.iter().map(|t| (t.cell().clone(), t.storage_version())).collect(),
+            saved,
             backward: Box::new(backward) as BackwardFn,
         };
         // Fast path: `self` is a freshly constructed, unshared tensor (the common case for every op's output), so
@@ -466,6 +498,29 @@ impl Tensor {
             requires_grad: AtomicBool::new(false),
             node: Some(node),
         }))
+    }
+
+    /// A detached `F16` view of `self` backed by a version-keyed shadow cache on `self`'s storage when `self` is
+    /// an `F32` tensor covering its full storage (contiguous or strided, e.g. `w` or `w.t()`). The cache is
+    /// invalidated and released automatically on any in-place write (`copy_from`, `to_device_`, `to_dtype_`,
+    /// optimizer steps) or when `self`'s storage is dropped. Callers must treat the returned tensor as read-only.
+    pub fn to_f16_cached(&self) -> Result<Tensor> {
+        if self.dtype() == DType::F16 {
+            return Ok(self.detach());
+        }
+        if self.dtype() == DType::F32 {
+            let guard = self.0.storage.read();
+            if guard.dtype() == DType::F32 && guard.len() == self.numel() && self.0.layout.fits(guard.len()) {
+                let f16_cell = self.0.storage.get_or_make_f16(&guard, || {
+                    let b = backend::backend(guard.device())?;
+                    let whole = Layout::contiguous(Shape::new(&[guard.len()]));
+                    b.cast(View::new(&guard, &whole), DType::F16)
+                })?;
+                return Ok(Self::from_cell(f16_cell, self.0.layout.clone()));
+            }
+        }
+        let _g = crate::no_grad();
+        self.to_dtype(DType::F16)
     }
 
     // ----- storage access -----

@@ -3,6 +3,8 @@
 //! candidate-first prediction. All four return `Ok(None)` on backends without the kernels (the CPU), so callers
 //! keep their host implementations as the fallback and reference.
 
+use smallvec::SmallVec;
+
 use super::with_views_dyn;
 use crate::backend::{ClassSites, DETECT_RECORD_WORDS, DetectDecode, LetterboxImage, SiteLevel};
 use crate::{DType, Error, Result, Shape, Tensor};
@@ -12,6 +14,31 @@ fn unsupported(e: &Error) -> bool {
 }
 
 impl Tensor {
+    /// Convert a `U8` tensor to `out_dtype` (`F32` or `F16`) multiplied by `scale` (`out[i] = out_dtype(f32(x[i]) * scale)`).
+    ///
+    /// Uses the backend's fused [`crate::backend::Backend::u8_to_float_scale`] kernel when `self` is contiguous
+    /// and the backend supports it, falling back to `to_dtype(F32) * scale -> to_dtype(out_dtype)` otherwise.
+    /// Not recorded by autograd.
+    pub fn u8_to_float_scale(&self, scale: f32, out_dtype: DType) -> Result<Tensor> {
+        const OP: &str = "u8_to_float_scale";
+        if self.dtype() != DType::U8 {
+            return Err(Error::DTypeMismatch { op: OP, expected: DType::U8, got: self.dtype() });
+        }
+        if !matches!(out_dtype, DType::F32 | DType::F16) {
+            return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
+        }
+        if self.is_contiguous() {
+            let b = self.backend()?;
+            match self.with_view(|v| b.u8_to_float_scale(v, scale, out_dtype)) {
+                Ok(s) => return Tensor::wrap(s, self.shape().clone(), OP),
+                Err(e) if unsupported(&e) => {}
+                Err(Error::UnsupportedDType { .. }) if out_dtype == DType::F16 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let _g = crate::no_grad();
+        self.to_dtype(DType::F32)?.mul_scalar(scale)?.to_dtype(out_dtype)
+    }
     /// Letterbox `U8` RGB images (`images[i]` is `[H_i, W_i, 3]`, all on one device) into a `[B, 3, OH, OW]`
     /// network input of `dtype` (`F32`, or `F16` on backends that compute in it; see
     /// [`crate::backend::Backend::letterbox_rgb8`] for the exact sampling). `taps` (`U32`, same device) holds
@@ -67,7 +94,8 @@ impl Tensor {
         if !(dtype == DType::F32 || dtype == DType::F16 && b.computes_f16()) {
             return Err(Error::UnsupportedDType { op: OP, dtype });
         }
-        let mut ts: Vec<&Tensor> = images.to_vec();
+        let mut ts: SmallVec<[&Tensor; 16]> = SmallVec::with_capacity(images.len() + 1);
+        ts.extend_from_slice(images);
         ts.push(taps);
         let k = images.len();
         match with_views_dyn(&ts, |v| b.letterbox_rgb8(&v[..k], v[k], geoms, out_hw, pad_value, scale, dtype))
