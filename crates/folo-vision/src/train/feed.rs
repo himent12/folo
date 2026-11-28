@@ -59,13 +59,14 @@ impl Drop for Feeder {
     }
 }
 
-/// The `[n, 3, h, w]` f32 input in `0..1` of a staged `u8` batch: one copy to the device, then a cast and the
-/// division by 255 there (the loader's `i / 255.0`).
-pub(crate) fn staged_tensor(
+/// The `[n, 3, h, w]` `dtype` (`F32` or `F16`) input in `0..1` of a staged `u8` batch: one copy to the device,
+/// then a single fused `u8 → dtype * (1/255)` pass on the device.
+pub(crate) fn staged_tensor_as(
     ctx: &GpuContext,
     device: Device,
     staged: &Staged,
     shape: [usize; 4],
+    dtype: DType,
 ) -> Result<Tensor> {
     let n: usize = shape.iter().product();
     if staged.len() != n as u64 {
@@ -73,7 +74,7 @@ pub(crate) fn staged_tensor(
     }
     let buf = ctx.upload_staged(staged).map_err(|e| Error::Core(e.into()))?;
     let x = folo_gpu::tensor_from_buffer(device, DType::U8, shape, buf)?;
-    Ok(x.to_dtype(DType::F32)?.div_scalar(255.0)?)
+    Ok(x.u8_to_float_scale(1.0 / 255.0, dtype)?)
 }
 
 #[cfg(test)]

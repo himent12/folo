@@ -54,7 +54,7 @@ mod config;
 mod device;
 mod epoch;
 mod events;
-mod feed;
+pub(crate) mod feed;
 pub mod gauge;
 mod run;
 mod setup;

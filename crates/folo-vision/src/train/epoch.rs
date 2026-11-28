@@ -97,9 +97,14 @@ impl Trainer {
             let received = Instant::now();
             let n = batch.len();
             let targets = targets_from_normalized(&batch.targets, n, s, s)?;
+            let input_dtype = if self.scaler.is_some() && folo_core::backend::computes_f16(self.device) {
+                folo_core::DType::F16
+            } else {
+                folo_core::DType::F32
+            };
             let x = match (&ctx, staged) {
-                (Some(c), Some(st)) => feed::staged_tensor(c, self.device, &st, batch.shape)?,
-                _ => batch_tensor(&mut batch, self.device, folo_core::DType::F32)?,
+                (Some(c), Some(st)) => feed::staged_tensor_as(c, self.device, &st, batch.shape, input_dtype)?,
+                _ => batch_tensor(&mut batch, self.device, input_dtype)?,
             };
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
 

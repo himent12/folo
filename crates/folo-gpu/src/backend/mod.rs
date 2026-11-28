@@ -44,6 +44,8 @@ mod sites;
 mod storage;
 pub use storage::poison_uninit;
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(doc)]
@@ -309,6 +311,12 @@ pub async fn download_many_async(ctx: &GpuContext, tensors: &[&Tensor]) -> Resul
     Ok(out)
 }
 
+static CONTEXT_REG_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_CONTEXTS: RefCell<(u64, Vec<(Device, GpuContext)>)> = const { RefCell::new((0, Vec::new())) };
+}
+
 /// Registers a [`GpuBackend`] over `ctx` as folo-core's `device` and remembers the pair for [`context_for`], which
 /// the tensor-level kernels outside the `Backend` trait (such as [`crate::detect`]) use to find the context.
 pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
@@ -316,6 +324,7 @@ pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
     let mut m = contexts().lock().expect("context registry lock");
     m.retain(|(d, _)| *d != device);
     m.push((device, ctx));
+    CONTEXT_REG_EPOCH.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -326,12 +335,20 @@ fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> {
 
 /// The context serving `device`, if it was registered through [`init`] or [`register`].
 pub fn context_for(device: Device) -> Option<GpuContext> {
-    contexts()
-        .lock()
-        .expect("context registry lock")
-        .iter()
-        .find(|(d, _)| *d == device)
-        .map(|(_, c)| c.clone())
+    if device.is_cpu() {
+        return None;
+    }
+    let epoch = CONTEXT_REG_EPOCH.load(Ordering::Acquire);
+    LOCAL_CONTEXTS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != epoch {
+            let m = contexts().lock().expect("context registry lock");
+            cache.1.clear();
+            cache.1.extend(m.iter().cloned());
+            cache.0 = epoch;
+        }
+        cache.1.iter().find(|(d, _)| *d == device).map(|(_, c)| c.clone())
+    })
 }
 
 /// A folo-core tensor of `shape` over a pooled buffer holding its elements of `dtype` (dense from byte 0).

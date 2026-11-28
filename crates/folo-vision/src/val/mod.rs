@@ -331,7 +331,9 @@ fn validate_counted_inner(
             let (mut batch, staged) = item?;
             let truths = batch_truths(&batch);
             let x = match (&gpu_ctx, staged) {
-                (Some(ctx), Some(st)) => staged_val_tensor(ctx, device, dtype, &st, batch.shape)?,
+                (Some(ctx), Some(st)) => {
+                    crate::train::feed::staged_tensor_as(ctx, device, &st, batch.shape, dtype)?
+                }
                 _ => batch_tensor(&mut batch, device, dtype)?,
             };
             let det_out = {
@@ -473,23 +475,6 @@ struct Decoded {
     mode: HeadMode,
     truths: Vec<Vec<Truth>>,
     meta: Vec<folo_data::ImageMeta>,
-}
-
-/// Upload a pre-staged `u8` batch onto `device`, cast to `dtype`, and scale to `0..1`.
-fn staged_val_tensor(
-    ctx: &folo_gpu::GpuContext,
-    device: Device,
-    dtype: DType,
-    staged: &folo_gpu::Staged,
-    shape: [usize; 4],
-) -> Result<Tensor> {
-    let n: usize = shape.iter().product();
-    if staged.len() != n as u64 {
-        return Err(Error::Failed(format!("staged val batch holds {} bytes, expected {n}", staged.len())));
-    }
-    let buf = ctx.upload_staged(staged).map_err(|e| Error::Core(e.into()))?;
-    let x = folo_gpu::tensor_from_buffer(device, DType::U8, shape, buf)?;
-    Ok(x.to_dtype(dtype)?.div_scalar(255.0)?)
 }
 
 /// A batch's decoded outputs ([`crate::model::HeadOutput::decode_images`]).

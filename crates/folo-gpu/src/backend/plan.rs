@@ -1,10 +1,10 @@
 //! [`ForwardPlans`]: a GPU call of one input tensor over a fixed set of tensors (a model's inference forward),
 //! recorded on its second call per key and replayed from then on (see `context/plan.rs`).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
-use folo_core::{Device, Result, Storage, Tensor, autocast_dtype, is_grad_enabled};
+use folo_core::{Result, Storage, Tensor, autocast_dtype, is_grad_enabled};
 
 use super::convert::Core;
 use super::{GpuStorage, context_for, contexts, dense_buffer, tensor_from_buffer};
@@ -41,8 +41,6 @@ pub struct ForwardPlans {
     enabled: AtomicBool,
     replays: AtomicU64,
     refusal: Mutex<Option<String>>,
-    /// Cached `(device, context)` populated on first eligible call so steady-state replays skip locking `CONTEXTS`.
-    cached_ctx: OnceLock<(Device, GpuContext)>,
 }
 
 impl Default for ForwardPlans {
@@ -142,20 +140,7 @@ impl ForwardPlans {
             enabled: AtomicBool::new(on),
             replays: AtomicU64::new(0),
             refusal: Mutex::new(None),
-            cached_ctx: OnceLock::new(),
         }
-    }
-
-    fn context(&self, dev: Device) -> Option<GpuContext> {
-        if let Some((cached_dev, ctx)) = self.cached_ctx.get() {
-            if *cached_dev == dev {
-                return Some(ctx.clone());
-            }
-            return context_for(dev);
-        }
-        let ctx = context_for(dev)?;
-        let _ = self.cached_ctx.set((dev, ctx.clone()));
-        Some(ctx)
     }
 
     /// The context and input buffer of a call that may use a plan.
@@ -164,7 +149,7 @@ impl ForwardPlans {
         if dev.is_cpu() || is_grad_enabled() || autocast_dtype().is_some() {
             return None;
         }
-        let ctx = self.context(dev)?;
+        let ctx = context_for(dev)?;
         if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() {
             return None;
         }
