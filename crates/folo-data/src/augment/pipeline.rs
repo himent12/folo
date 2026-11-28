@@ -9,7 +9,7 @@ use crate::buffers::{self, scratch_u8};
 use crate::dataset::Dataset;
 use crate::error::Result;
 use crate::image::{Image, Sample};
-use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox_sample};
+use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox};
 use crate::ram_cache::Entry as RamEntry;
 use crate::rng::Rng;
 use crate::simd::hsv::rgb_row_to_planar_fused;
@@ -108,21 +108,35 @@ impl FetchedSample {
     }
 }
 
+/// Maps `src`'s boxes with the letterbox geometry of `orig_size` (identical to `lb_img` unless `src` came
+/// pre-resized, in which case `orig_size` preserves the exact original letterbox ratio and metadata).
+fn map_letterbox_boxes(
+    src: &Sample,
+    orig_size: [u32; 2],
+    lb_img: Letterbox,
+    s: u32,
+    opts: &LetterboxOptions,
+) -> (Vec<BBox>, Letterbox) {
+    let lb = if [src.image.width, src.image.height] == orig_size {
+        lb_img
+    } else {
+        let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, opts);
+        debug_assert_eq!((orig.resized, orig.out, orig.pad), (lb_img.resized, lb_img.out, lb_img.pad));
+        orig
+    };
+    let boxes = src.boxes.iter().map(|b| lb.map_box(b)).collect();
+    (boxes, lb)
+}
+
 /// Letterboxes `f` to `s x s` exactly as its original image would be: the pixels of a pre-resized sample are those
 /// of its original (the resize to the same size is a copy), and its boxes (normalised, so unchanged by the resize)
 /// are mapped with the geometry of the original size, as the letterbox of the original maps them.
 fn letterbox_fetched(f: &FetchedSample, s: u32) -> (Sample, Letterbox) {
     let opts = LetterboxOptions::default();
     let src = f.sample();
-    let (mut sample, lb) = letterbox_sample(src, s, s, &opts);
-    if [src.image.width, src.image.height] == f.orig_size() {
-        return (sample, lb);
-    }
-    let [w, h] = f.orig_size();
-    let orig = Letterbox::compute(w, h, s, s, &opts);
-    debug_assert_eq!((orig.resized, orig.out, orig.pad), (lb.resized, lb.out, lb.pad));
-    sample.boxes = src.boxes.iter().map(|b| orig.map_box(b)).collect();
-    (sample, orig)
+    let (image, lb_img) = letterbox(&src.image, s, s, &opts);
+    let (boxes, lb) = map_letterbox_boxes(src, f.orig_size(), lb_img, s, &opts);
+    (Sample { image, boxes }, lb)
 }
 
 /// Metadata and transformed boxes of a sample written straight into a planar batch buffer by
@@ -278,16 +292,7 @@ impl TrainTransform {
             let lb_img = Letterbox::compute(src.image.width, src.image.height, s, s, &opts);
             lb_img.apply_planar_dst(&src.image, PAD_VALUE, dst);
             let orig_size = f.orig_size();
-            let (boxes, letterbox) = if [src.image.width, src.image.height] == orig_size {
-                (src.boxes.iter().map(|b| lb_img.map_box(b)).collect(), lb_img)
-            } else {
-                let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, &opts);
-                debug_assert_eq!(
-                    (orig.resized, orig.out, orig.pad),
-                    (lb_img.resized, lb_img.out, lb_img.pad)
-                );
-                (src.boxes.iter().map(|b| orig.map_box(b)).collect(), orig)
-            };
+            let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, s, &opts);
             let out_index = f.index();
             f.recycle();
             return Ok(ProducedMeta { index: out_index, orig_size, letterbox, boxes });
@@ -303,7 +308,7 @@ impl TrainTransform {
                 fetch(ids[2])?.into_resized_long_side(s),
                 fetch(ids[3])?.into_resized_long_side(s),
             ];
-            let (plane, mut boxes) = mosaic_plane(
+            let (plane, mut boxes, orig_areas) = mosaic_plane(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
                 s,
                 rng,
@@ -311,7 +316,16 @@ impl TrainTransform {
             let m = random_affine_matrix(plane.width, plane.height, s, s, cfg, rng);
             let is_id = m.is_identity() && (plane.width, plane.height) == (s, s);
             if !is_id {
-                transform_boxes_in_place(&mut boxes, plane.width, plane.height, &m, s, s, &cfg.box_filter());
+                transform_boxes_in_place(
+                    &mut boxes,
+                    Some(&orig_areas),
+                    plane.width,
+                    plane.height,
+                    &m,
+                    s,
+                    s,
+                    &cfg.box_filter(),
+                );
             }
             let letterbox = Letterbox::identity(s, s);
             if self.mosaic && rng.chance(cfg.mixup) {
@@ -339,16 +353,7 @@ impl TrainTransform {
             let orig_size = f.orig_size();
             let out_index = f.index();
             let lb_img = Letterbox::compute(src.image.width, src.image.height, s, s, &opts);
-            let (mut boxes, letterbox): (Vec<BBox>, _) = if [src.image.width, src.image.height] == orig_size {
-                (src.boxes.iter().map(|b| lb_img.map_box(b)).collect(), lb_img)
-            } else {
-                let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, &opts);
-                debug_assert_eq!(
-                    (orig.resized, orig.out, orig.pad),
-                    (lb_img.resized, lb_img.out, lb_img.pad)
-                );
-                (src.boxes.iter().map(|b| orig.map_box(b)).collect(), orig)
-            };
+            let (mut boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, s, &opts);
             let [rw, rh] = lb_img.resized;
             let [left, top] = lb_img.pad.map(|v| v as i64);
             let resized_opt = if (src.image.width, src.image.height) == (rw, rh) {
@@ -363,7 +368,7 @@ impl TrainTransform {
             let m = random_affine_matrix(s, s, s, s, cfg, rng);
             let is_id = m.is_identity();
             if !is_id {
-                transform_boxes_in_place(&mut boxes, s, s, &m, s, s, &cfg.box_filter());
+                transform_boxes_in_place(&mut boxes, None, s, s, &m, s, s, &cfg.box_filter());
             }
             if self.mosaic && rng.chance(cfg.mixup) {
                 let img = if is_id { plane.render() } else { warp_plane(&plane, &m, s, s) };
@@ -464,16 +469,7 @@ impl TrainTransform {
             let orig_size = f.orig_size();
             let out_index = f.index();
             let lb_img = Letterbox::compute(src.image.width, src.image.height, s, s, &opts);
-            let (mut boxes, letterbox): (Vec<BBox>, _) = if [src.image.width, src.image.height] == orig_size {
-                (src.boxes.iter().map(|b| lb_img.map_box(b)).collect(), lb_img)
-            } else {
-                let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, &opts);
-                debug_assert_eq!(
-                    (orig.resized, orig.out, orig.pad),
-                    (lb_img.resized, lb_img.out, lb_img.pad)
-                );
-                (src.boxes.iter().map(|b| orig.map_box(b)).collect(), orig)
-            };
+            let (mut boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, s, &opts);
             let [rw, rh] = lb_img.resized;
             let [left, top] = lb_img.pad.map(|v| v as i64);
             let resized_opt = if (src.image.width, src.image.height) == (rw, rh) {
@@ -489,7 +485,7 @@ impl TrainTransform {
             let image = if m.is_identity() {
                 plane.render()
             } else {
-                transform_boxes_in_place(&mut boxes, s, s, &m, s, s, &cfg.box_filter());
+                transform_boxes_in_place(&mut boxes, None, s, s, &m, s, s, &cfg.box_filter());
                 warp_plane(&plane, &m, s, s)
             };
             if let Some(r) = resized_opt {
@@ -497,6 +493,159 @@ impl TrainTransform {
             }
             f.recycle();
             Ok(Transformed { index: out_index, sample: Sample { image, boxes }, orig_size, letterbox })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{InMemoryDataset, Split};
+
+    /// Regression test: a ~3% sliver cropped at a mosaic outer edge is dropped by both `mosaic_affine` and
+    /// `TrainTransform` even when affine scale `< 0.7` pulls the `2s x 2s` canvas outer edge inside `[0, s]`,
+    /// while a normal box inside the tile survives, and `apply_into_planar` matches `apply` bit-exact.
+    #[test]
+    fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
+        let s = 400u32;
+        let cfg = AugmentConfig {
+            mosaic: 1.0,
+            mixup: 0.0,
+            hsv: [0.0; 3],
+            fliplr: 0.0,
+            flipud: 0.0,
+            scale: 0.5,
+            translate: 0.0,
+            degrees: 0.0,
+            shear: 0.0,
+            ..AugmentConfig::default()
+        };
+        // Find a deterministic seed where quadrant 0 crops the left edge (`xc < s`) and affine scales down (`< 0.6`)
+        // so the canvas left edge `x = 0` lands strictly inside `[0, s]`.
+        let (seed, xc, yc) = (0u64..10_000)
+            .find_map(|seed| {
+                let mut r = Rng::new(seed);
+                let xc = r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+                let yc = r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+                let _angle = r.uniform(-cfg.degrees, cfg.degrees);
+                let scale = r.uniform(1.0 - cfg.scale, 1.0 + cfg.scale);
+                (xc <= 240 && yc <= 240 && scale <= 0.55).then_some((seed, xc, yc))
+            })
+            .expect("seed with outer crop and scale <= 0.55");
+
+        let x1b = (s as i64 - xc) as f32;
+        let y1b = (s as i64 - yc) as f32;
+        // Box 0 (class 0): ~3% sliver survives on the canvas (6 px out of x1b+6 >= 166 px, so <= 3.6%),
+        // wide enough after scaling (>= 3 px > min_box_px = 2.0) that only `min_area_ratio` drops it.
+        let sliver = BBox::from_pixel_xyxy(0, [0.0, y1b + 20.0, x1b + 6.0, y1b + 160.0], s, s);
+        // Box 1 (class 1): normal interior box completely inside tile 0's visible region.
+        let normal = BBox::from_pixel_xyxy(1, [x1b + 40.0, y1b + 40.0, x1b + 140.0, y1b + 140.0], s, s);
+
+        let img0 = Image::new(s, s, [200, 40, 40]);
+        let empty = |c: [u8; 3]| Sample { image: Image::new(s, s, c), boxes: vec![] };
+        let parts = [
+            Sample { image: img0, boxes: vec![sliver, normal] },
+            empty([40, 200, 40]),
+            empty([40, 40, 200]),
+            empty([180, 180, 40]),
+        ];
+
+        // 1. `mosaic_affine` directly: drops sliver (class 0), keeps normal (class 1).
+        let direct =
+            mosaic_affine([&parts[0], &parts[1], &parts[2], &parts[3]], s, &cfg, &mut Rng::new(seed));
+        assert_eq!(direct.boxes.len(), 1, "expected sliver dropped and normal kept: {:?}", direct.boxes);
+        assert_eq!(direct.boxes[0].class, 1);
+
+        // 2. `TrainTransform::apply` vs `TrainTransform::apply_into_planar` on a dataset with the sliver box.
+        let ds = InMemoryDataset {
+            samples: parts.to_vec(),
+            classes: vec!["sliver".into(), "normal".into()],
+            split: Split::Train,
+        };
+        let t = TrainTransform::train(s, cfg, 0, 0);
+        // Find a `TrainTransform` seed whose mosaic draws `xc <= 240`, `yc <= 240`, `scale <= 0.55` for primary 0.
+        let tt_seed = (0u64..10_000)
+            .find(|&sd| {
+                let mut r = Rng::new(sd);
+                let _ = r.chance(cfg.mosaic);
+                let _ = [r.below(4), r.below(4), r.below(4)];
+                let mxc = r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+                let myc = r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+                let _angle = r.uniform(-cfg.degrees, cfg.degrees);
+                let scale = r.uniform(1.0 - cfg.scale, 1.0 + cfg.scale);
+                mxc <= 240 && myc <= 240 && scale <= 0.55 && mxc >= (s as i64 - x1b as i64)
+            })
+            .unwrap_or(seed);
+        // Re-check exact sliver visibility for `tt_seed` using a fresh sample built for `tt_seed`'s `xc, yc`.
+        let mut peek = Rng::new(tt_seed);
+        let _ = peek.chance(cfg.mosaic);
+        let _ = [peek.below(4), peek.below(4), peek.below(4)];
+        let mxc = peek.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+        let myc = peek.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+        let mx1b = (s as i64 - mxc) as f32;
+        let my1b = (s as i64 - myc) as f32;
+        let ds_exact = InMemoryDataset {
+            samples: vec![
+                Sample {
+                    image: Image::new(s, s, [200, 40, 40]),
+                    boxes: vec![
+                        BBox::from_pixel_xyxy(0, [0.0, my1b + 20.0, mx1b + 6.0, my1b + 160.0], s, s),
+                        BBox::from_pixel_xyxy(
+                            1,
+                            [mx1b + 40.0, my1b + 40.0, mx1b + 140.0, my1b + 140.0],
+                            s,
+                            s,
+                        ),
+                    ],
+                },
+                empty([40, 200, 40]),
+                empty([40, 40, 200]),
+                empty([180, 180, 40]),
+            ],
+            classes: vec!["sliver".into(), "normal".into()],
+            split: Split::Train,
+        };
+        let applied = t.apply_dataset(&ds_exact, 0, &mut Rng::new(tt_seed)).unwrap();
+        assert!(
+            applied.sample.boxes.iter().all(|b| b.class != 0)
+                && applied.sample.boxes.iter().any(|b| b.class == 1),
+            "TrainTransform should drop outer sliver and keep normal box: {:?}",
+            applied.sample.boxes
+        );
+
+        // 3. Bit-exact parity between `apply` (`one`) and `apply_into_planar` across mosaic, rotate+shear, and mixup.
+        let plane = (s * s) as usize;
+        for aug in [
+            cfg,
+            AugmentConfig { degrees: 12.0, shear: 4.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig { mixup: 1.0, degrees: 8.0, fliplr: 0.5, ..cfg },
+            AugmentConfig { mosaic: 0.0, degrees: 10.0, shear: 3.0, ..cfg },
+        ] {
+            let tf = TrainTransform::train(s, aug, 0, 0);
+            let want = tf.apply_dataset(&ds, 0, &mut Rng::new(42)).unwrap();
+            let mut r = vec![0u8; plane];
+            let mut g = vec![0u8; plane];
+            let mut b = vec![0u8; plane];
+            let meta = tf
+                .apply_into_planar(
+                    0,
+                    ds.len(),
+                    &|i| ds.get(i).map(|sm| FetchedSample::decoded(i, sm)),
+                    &mut Rng::new(42),
+                    &mut PlanarDst::U8 { r: &mut r, g: &mut g, b: &mut b },
+                )
+                .unwrap();
+            assert_eq!(meta.boxes.len(), want.sample.boxes.len());
+            for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
+                assert_eq!(gb.class, wb.class);
+                assert_eq!(
+                    [gb.cx.to_bits(), gb.cy.to_bits(), gb.w.to_bits(), gb.h.to_bits()],
+                    [wb.cx.to_bits(), wb.cy.to_bits(), wb.w.to_bits(), wb.h.to_bits()],
+                );
+            }
+            for (i, px) in want.sample.image.data.as_chunks::<3>().0.iter().enumerate() {
+                assert_eq!([r[i], g[i], b[i]], *px);
+            }
         }
     }
 }

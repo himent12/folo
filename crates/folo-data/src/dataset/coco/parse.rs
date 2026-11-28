@@ -60,18 +60,22 @@ impl Sections {
         let res = TopSeed { read_full: true }.deserialize(&mut de).and_then(|out| de.end().map(|()| out));
         match res {
             Ok(out) => Ok(out),
-            Err(err) => parse_tolerant(text).or(Err(err)),
+            Err(err) => parse_tolerant(text, true).or(Err(err)),
         }
     }
 
     /// Parses a COCO file of an unwanted split: validates UTF-8, checks whether `images` is an array, and reads
-    /// `categories`, skipping every image entry and all `annotations` without building them.
+    /// `categories`, skipping every image entry and all `annotations` without building them. Falls back to
+    /// [`parse_tolerant`] on overflowing numbers (e.g. `1e400`) in skipped splits so categories still match
+    /// [`Sections::parse`].
     pub(super) fn parse_categories(bytes: &[u8]) -> serde_json::Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
         let mut de = serde_json::Deserializer::from_str(text);
-        let out = TopSeed { read_full: false }.deserialize(&mut de)?;
-        de.end()?;
-        Ok(out)
+        let res = TopSeed { read_full: false }.deserialize(&mut de).and_then(|out| de.end().map(|()| out));
+        match res {
+            Ok(out) => Ok(out),
+            Err(err) => parse_tolerant(text, false).or(Err(err)),
+        }
     }
 
     #[cfg(test)]
@@ -114,10 +118,17 @@ impl Sections {
 /// Fault-tolerant fallback invoked only when the single-pass streaming parser fails (e.g. a single annotation
 /// contains an overflowing number like `1e400`). Isolates each `images` and `annotations` element via `&RawValue`
 /// so one bad entry reports a row issue instead of discarding the whole split.
-fn parse_tolerant(text: &str) -> serde_json::Result<Sections> {
+fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
     let mut de = serde_json::Deserializer::from_str(text);
     let raw = TolerantTop.deserialize(&mut de)?;
     de.end()?;
+    if !read_full {
+        return Ok(Sections {
+            images: raw.images.map(|_| Vec::new()),
+            categories: raw.categories,
+            annotations: Vec::new(),
+        });
+    }
     let images = raw.images.map(|arr| {
         arr.into_iter()
             .map(|r| {

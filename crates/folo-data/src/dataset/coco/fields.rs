@@ -305,6 +305,7 @@ impl<'de> Deserialize<'de> for OptWholeNumber {
     }
 }
 
+#[derive(Default)]
 pub(super) struct IsCrowd(pub(super) bool);
 
 impl<'de> Deserialize<'de> for IsCrowd {
