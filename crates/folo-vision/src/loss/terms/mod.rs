@@ -188,19 +188,26 @@ fn loss_impl_wiou(
         let logits = logits.reshape([n, 4, r])?;
 
         // Box: DFL expectation → grid-unit xyxy → CIoU / Inner-CIoU / WIoU v3 / R-PIoU (+ optional NWD blend).
-        let proj = on_dev(Tensor::arange(0.0, r as f32, 1.0)?)?;
-        let probs = logits.softmax(2)?;
-        let dist = probs.mul(&proj)?.sum(2, false)?;
-        let sign = on_dev(Tensor::from_slice(&[-1.0f32, -1.0, 1.0, 1.0], [4])?)?;
-        let pd = on_dev(Tensor::from_vec(anchor4, [n, 4])?)?.add(&dist.mul(&sign)?)?;
-        let tb = on_dev(Tensor::from_slice(&tbox, [n, 4])?)?;
+        // `rpiou_from_logits` / `saeiou_from_logits` read `pd` as detached values and attach their custom backward
+        // straight to `logits`, so skip building an unused autograd graph for `probs -> dist -> pd` when NWD is off.
+        let need_pd_grad =
+            !(matches!(cfg.box_loss, BoxLossKind::Rpiou | BoxLossKind::Saeiou) && cfg.nwd_weight == 0.0);
+        let pd = {
+            let _g = (!need_pd_grad).then(folo_core::no_grad);
+            let proj = on_dev(Tensor::arange(0.0, r as f32, 1.0)?)?;
+            let probs = logits.softmax(2)?;
+            let dist = probs.mul(&proj)?.sum(2, false)?;
+            let sign = on_dev(Tensor::from_slice(&[-1.0f32, -1.0, 1.0, 1.0], [4])?)?;
+            on_dev(Tensor::from_vec(anchor4, [n, 4])?)?.add(&dist.mul(&sign)?)?
+        };
+        let tb = need_pd_grad.then(|| on_dev(Tensor::from_slice(&tbox, [n, 4])?)).transpose()?;
         let blend_nwd = |l_base: Tensor| -> Result<Tensor> {
             let box_per = if cfg.nwd_weight > 0.0 {
                 let lams: Vec<f32> = (0..n).map(|k| nwd_lambda(&asg.target[k], cfg.nwd_weight)).collect();
                 let cs: Vec<f32> = (0..n).map(|k| 12.8 / anchors.strides[asg.anchor[k] as usize]).collect();
                 let lam_t = on_dev(Tensor::from_vec(lams, [n])?)?;
                 let c_t = on_dev(Tensor::from_vec(cs, [n])?)?;
-                let l_nwd = nwd_blend_loss_eps(&pd, &tb, &c_t)?;
+                let l_nwd = nwd_blend_loss_eps(&pd, tb.as_ref().expect("tb when need_pd_grad"), &c_t)?;
                 lam_t.rsub_scalar(1.0)?.mul(&l_base)?.add(&lam_t.mul(&l_nwd)?)?
             } else {
                 l_base
@@ -209,11 +216,18 @@ fn loss_impl_wiou(
         };
         let mut mean_iou_loss = None;
         let wb = match cfg.box_loss {
-            BoxLossKind::Ciou => blend_nwd(ciou(&pd, &tb)?.rsub_scalar(1.0)?)?,
-            BoxLossKind::InnerCiou => blend_nwd(inner_ciou_loss(&pd, &tb, cfg.inner_ratio)?)?,
+            BoxLossKind::Ciou => blend_nwd(ciou(&pd, tb.as_ref().expect("tb"))?.rsub_scalar(1.0)?)?,
+            BoxLossKind::InnerCiou => {
+                blend_nwd(inner_ciou_loss(&pd, tb.as_ref().expect("tb"), cfg.inner_ratio)?)?
+            }
             BoxLossKind::WiouV3 => {
-                let (w_per, batch_mean) =
-                    wiou_v3_loss_and_mean(&pd, &tb, cfg.wiou_alpha, cfg.wiou_delta, wiou_iou_mean)?;
+                let (w_per, batch_mean) = wiou_v3_loss_and_mean(
+                    &pd,
+                    tb.as_ref().expect("tb"),
+                    cfg.wiou_alpha,
+                    cfg.wiou_delta,
+                    wiou_iou_mean,
+                )?;
                 mean_iou_loss = batch_mean;
                 blend_nwd(w_per)?
             }
@@ -254,7 +268,7 @@ fn loss_impl_wiou(
                         (0..n).map(|k| 12.8 / anchors.strides[asg.anchor[k] as usize]).collect();
                     let lam_t = on_dev(Tensor::from_vec(lams, [n])?)?;
                     let c_t = on_dev(Tensor::from_vec(cs, [n])?)?;
-                    let l_nwd = nwd_blend_loss_eps(&pd, &tb, &c_t)?;
+                    let l_nwd = nwd_blend_loss_eps(&pd, tb.as_ref().expect("tb"), &c_t)?;
                     let wb_nwd = sum_fixed_order(&lam_t.mul(&l_nwd)?.mul(&t)?)?
                         .div_scalar(tss)?
                         .mul_scalar(cfg.box_gain)?;
@@ -293,5 +307,13 @@ fn loss_impl_wiou(
     let items = LossItems { box_: wb.item::<f32>()?, cls: wc.item::<f32>()?, dfl: wd.item::<f32>()? };
     let total = wb.add(&wc)?.add(&wd)?.mul_scalar(b as f32)?;
     let total_value = total.item::<f32>()?;
-    Ok(LossOutput { total, total_value, items, num_fg: n, target_score_sum: tss_raw as f32, mean_iou_loss })
+    Ok(LossOutput {
+        total,
+        total_value,
+        items,
+        num_fg: n,
+        target_score_sum: tss_raw as f32,
+        mean_iou_loss,
+        mean_iou_loss_o2o: None,
+    })
 }

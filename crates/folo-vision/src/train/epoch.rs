@@ -133,7 +133,7 @@ impl Trainer {
                     .as_ref()
                     .is_none_or(|(b, _)| b.device() == self.device && device_loss_supported(b, &o2o_cfg));
 
-            let (finite, items, kd, wiou_batch_mean, grads_ready) = if can_pipeline {
+            let (finite, items, kd, wiou_batch_means, grads_ready) = if can_pipeline {
                 let c = ctx.as_ref().expect("checked");
                 let (o2m_dev, _) = encode_detection_loss_device(
                     &box_raw,
@@ -208,7 +208,7 @@ impl Trainer {
                 };
                 let finite = items.is_finite() && total_value.is_finite() && bn_finite;
                 let grads = if finite { Some(grads_res?) } else { None };
-                (finite, items, None, None, grads)
+                (finite, items, None, (None, None), grads)
             } else {
                 let need_asg = need_kd_asg || iou_raw.is_some();
                 let (mut loss, mut kd_asg) = detection_loss_for_distill_with_wiou_mean(
@@ -290,7 +290,7 @@ impl Trainer {
                             &out.anchors,
                             &targets,
                             &o2o_cfg,
-                            self.wiou_iou_mean,
+                            self.wiou_iou_mean_o2o,
                         )?)
                     }
                     None => None,
@@ -334,7 +334,7 @@ impl Trainer {
                 let kd_finite = kd.is_none_or(|v| v.iter().all(|x| x.is_finite()));
                 let finite = loss.is_finite() && kd_finite && iou_finite && bn_finite;
                 let items = loss.items;
-                let wiou_batch_mean = loss.mean_iou_loss;
+                let wiou_batch_means = (loss.mean_iou_loss, loss.mean_iou_loss_o2o);
                 let grads = if finite {
                     let g = match &self.scaler {
                         // The scale is a power of two, so the scaled loss (and every gradient before f16 rounding) is
@@ -348,17 +348,23 @@ impl Trainer {
                 };
                 drop(loss);
                 drop(out);
-                (finite, items, kd, wiou_batch_mean, grads)
+                (finite, items, kd, wiou_batch_means, grads)
             };
 
             if finite {
                 snapshot_dirty = !snapshot.is_empty();
-                if epoch_loss_cfg.box_loss == BoxLossKind::WiouV3
-                    && let Some(m) = wiou_batch_mean
-                    && m.is_finite()
-                {
+                if epoch_loss_cfg.box_loss == BoxLossKind::WiouV3 {
                     let mom = epoch_loss_cfg.wiou_momentum;
-                    self.wiou_iou_mean = ((1.0 - mom) * self.wiou_iou_mean + mom * m).max(1e-4);
+                    if let Some(m) = wiou_batch_means.0
+                        && m.is_finite()
+                    {
+                        self.wiou_iou_mean = ((1.0 - mom) * self.wiou_iou_mean + mom * m).max(1e-4);
+                    }
+                    if let Some(m) = wiou_batch_means.1
+                        && m.is_finite()
+                    {
+                        self.wiou_iou_mean_o2o = ((1.0 - mom) * self.wiou_iou_mean_o2o + mom * m).max(1e-4);
+                    }
                 }
                 if let Some(v) = kd {
                     kd_items.push(v);

@@ -108,10 +108,12 @@ fn log_ge1(z: f32) -> f32 {
     return f32(k) * 0.6931471805599453 + log1p_unit(f - 1.0);
 }
 
-// x^y for x >= 0, y >= 0, safe at x = 0 (WGSL leaves pow(0, y) undefined).
+// x^y for x >= 0, y >= 0, safe at x = 0 (WGSL leaves pow(0, y) undefined) and specialized for y = 0, 1, 2.
 fn pow_pos(x: f32, y: f32) -> f32 {
     if (y == 0.0) { return 1.0; }
     if (x <= 0.0) { return 0.0; }
+    if (y == 2.0) { return x * x; }
+    if (y == 1.0) { return x; }
     return pow(x, y);
 }
 
@@ -143,7 +145,8 @@ fn nwd_lambda(gt_w_px: f32, gt_h_px: f32, weight: f32) -> f32 {
     return weight * fexp(-area / (24.0 * 24.0));
 }
 
-// Split finite `x` into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` (`0` maps to `(0, 0)`).
+// Split finite `x` into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` (`0` maps to `(0, 0)`,
+// non-finite `NaN` / `±Inf` maps to `(x, 0)`).
 // Uses pure integer bit manipulation (no float arithmetic on subnormals) so it is exact even on FTZ GPUs.
 fn norm_f32(x: f32) -> vec2<f32> {
     let bits = bitcast<u32>(x);
@@ -156,6 +159,9 @@ fn norm_f32(x: f32) -> vec2<f32> {
         let m = bitcast<f32>(sign_bit | 0x3f800000u | ((mant_bits << shift) & 0x007fffffu));
         return vec2<f32>(m, f32(-126 - i32(shift)));
     }
+    if (exp_bits == 255u) {
+        return vec2<f32>(x, 0.0);
+    }
     let m = bitcast<f32>(sign_bit | 0x3f800000u | mant_bits);
     return vec2<f32>(m, f32(i32(exp_bits) - 127));
 }
@@ -163,6 +169,7 @@ fn norm_f32(x: f32) -> vec2<f32> {
 // Exact power-of-two scaling `x * 2^e` across the full exponent range without intermediate overflow/underflow.
 fn mul_pow2(x: f32, e: i32) -> f32 {
     if (x == 0.0) { return 0.0; }
+    if (!is_finite_f(x)) { return x; }
     var v = x;
     var r = e;
     if (r > 127) { v = v * bitcast<f32>(0x7f000000u); r = r - 127; }
@@ -192,6 +199,9 @@ fn exp_split_neg(x: f32) -> vec2<f32> {
 
 // Add two normalized exponent-split values `a = a.x * 2^a.y` and `b = b.x * 2^b.y` (`x == 0` encodes `0`).
 fn add_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    if (!is_finite_f(a.x) || !is_finite_f(b.x)) {
+        return vec2<f32>(a.x + b.x, 0.0);
+    }
     if (a.x == 0.0) { return b; }
     if (b.x == 0.0) { return a; }
     var hi = a;
@@ -210,6 +220,9 @@ fn add_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 
 // Multiply two normalized exponent-split values.
 fn mul_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    if (!is_finite_f(a.x) || !is_finite_f(b.x)) {
+        return vec2<f32>(a.x * b.x, 0.0);
+    }
     if (a.x == 0.0 || b.x == 0.0) { return vec2<f32>(0.0, 0.0); }
     let pn = norm_f32(a.x * b.x);
     return vec2<f32>(pn.x, pn.y + a.y + b.y);
@@ -217,6 +230,9 @@ fn mul_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 
 // Divide normalized exponent-split `a` by non-zero `b`.
 fn div_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    if (!is_finite_f(a.x) || !is_finite_f(b.x) || b.x == 0.0) {
+        return vec2<f32>(a.x / b.x, 0.0);
+    }
     if (a.x == 0.0) { return vec2<f32>(0.0, 0.0); }
     let qn = norm_f32(a.x / b.x);
     return vec2<f32>(qn.x, qn.y + a.y - b.y);
@@ -224,6 +240,7 @@ fn div_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 
 // Materialize a normalized exponent-split value back to `f32`.
 fn split_to_f32(a: vec2<f32>) -> f32 {
+    if (!is_finite_f(a.x)) { return a.x; }
     if (a.x == 0.0 || a.y < -160.0) { return 0.0; }
     if (a.y > 160.0) { return mul_pow2(a.x, 200); }
     return mul_pow2(a.x, i32(a.y));

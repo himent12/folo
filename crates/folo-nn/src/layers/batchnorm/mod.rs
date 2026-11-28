@@ -167,6 +167,14 @@ impl BatchNorm2d {
     /// the identity, SiLU and ReLU).
     fn forward_plain(&self, x: &Tensor, act: Activation) -> Result<(Tensor, bool)> {
         let (c, n) = self.check_input(x)?;
+        if x.dtype() == DType::F16 && self.weight.dtype() == DType::F32 {
+            if self.mode.is_training() {
+                check_train_count(n, x)?;
+            }
+            let x32 = x.to_dtype(DType::F32)?;
+            let (y32, applied) = self.forward_plain(&x32, act)?;
+            return Ok((y32.to_dtype(DType::F16)?, applied));
+        }
         let bshape = [1, c, 1, 1];
         if !self.mode.is_training() {
             let (scale, shift) = self.eval_scale_shift()?;

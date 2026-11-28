@@ -37,19 +37,52 @@ fn det_bce_thread(wid: vec3<u32>, lid: u32) -> vec2<f32> {
             if (cls_kind == 0u) {
                 elem = sp - x * t;
                 if (gamma > 0.0 && t == 0.0) {
-                    elem = pow_pos(sigmoid_f(x), gamma) * sp;
+                    let p = sigmoid_f(x);
+                    var w: f32;
+                    if (gamma == 2.0) {
+                        w = p * p;
+                    } else if (gamma == 1.0) {
+                        w = p;
+                    } else {
+                        w = pow_pos(p, gamma);
+                    }
+                    elem = w * sp;
                 }
             } else if (cls_kind == 1u) {
                 if (t == 0.0) {
-                    let p = sigmoid_f(x);
-                    elem = select(p0 * pow_pos(p, p1) * sp, p0 * sp, p1 == 0.0);
+                    if (p1 == 0.0) {
+                        elem = p0 * sp;
+                    } else {
+                        let p = sigmoid_f(x);
+                        var w: f32;
+                        if (p1 == 2.0) {
+                            w = p * p;
+                        } else if (p1 == 1.0) {
+                            w = p;
+                        } else {
+                            w = pow_pos(p, p1);
+                        }
+                        elem = p0 * w * sp;
+                    }
                 } else {
                     elem = t * (sp - x * t);
                 }
             } else {
                 if (t == 0.0) {
-                    let p = sigmoid_f(x);
-                    elem = select(pow_pos(p, p0) * sp, sp, p0 == 0.0);
+                    if (p0 == 0.0) {
+                        elem = sp;
+                    } else {
+                        let p = sigmoid_f(x);
+                        var w: f32;
+                        if (p0 == 2.0) {
+                            w = p * p;
+                        } else if (p0 == 1.0) {
+                            w = p;
+                        } else {
+                            w = pow_pos(p, p0);
+                        }
+                        elem = w * sp;
+                    }
                 } else {
                     let bce = sp - x * t;
                     if (p0 == 0.0) {
@@ -59,7 +92,14 @@ fn det_bce_thread(wid: vec3<u32>, lid: u32) -> vec2<f32> {
                         if (d == 0.0 && is_finite_f(bce)) {
                             elem = 0.0;
                         } else {
-                            let w = select(select(pow_pos(d, p0), d, p0 == 1.0), d * d, p0 == 2.0);
+                            var w: f32;
+                            if (p0 == 2.0) {
+                                w = d * d;
+                            } else if (p0 == 1.0) {
+                                w = d;
+                            } else {
+                                w = pow_pos(d, p0);
+                            }
                             elem = w * bce;
                         }
                     }

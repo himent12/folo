@@ -514,6 +514,7 @@ impl<'a> Int8<'a> {
         let proj_runs_int8 = !out_f32
             && cg.is_multiple_of(4)
             && int8_able(&h_ctx.out_proj, [b, cg, h, w], Some(res_dims)).is_some();
+        let mut cached_bg = None;
         if proj_runs_int8 {
             let (bg, _) = self.boundary_for(pin_name, cg)?;
             let mut out = self.pool.borrow_mut().take_buf(b, cg, h * w);
@@ -521,6 +522,7 @@ impl<'a> Int8<'a> {
                 Ok(Some(g_scene)) => return Ok((QAct::new(&self.pool, out, [b, cg, h, w], bg), g_scene)),
                 Ok(None) => {
                     self.pool.borrow_mut().return_buf(out);
+                    cached_bg = Some(bg);
                 }
                 Err(e) => {
                     self.pool.borrow_mut().return_buf(out);
@@ -529,7 +531,10 @@ impl<'a> Int8<'a> {
             }
         }
         let (y_ctx, g_scene) = self.hyper_attend_and_scene(h_ctx, av, b, h, w)?;
-        let pin = self.quantize(pin_name, &y_ctx)?;
+        let pin = match cached_bg {
+            Some(bg) => Self::quantize_with_grid(&y_ctx, bg)?,
+            None => self.quantize(pin_name, &y_ctx)?,
+        };
         Ok((pin, g_scene))
     }
 

@@ -511,7 +511,7 @@ mod gt {
         pub bbox: [f64; 4],
         pub area: Option<f64>,
         #[serde(default)]
-        pub iscrowd: u8,
+        pub iscrowd: super::fields::IsCrowd,
         // Unknown fields, `segmentation` (the bulk of an instances file) included, are skipped without being built.
     }
     #[derive(Deserialize)]
@@ -550,12 +550,14 @@ pub fn read_coco_ground_truth(path: impl AsRef<Path>) -> Result<CocoGroundTruth>
             category_id: a.category_id,
             bbox: a.bbox,
             area: a.area.unwrap_or(a.bbox[2] * a.bbox[3]),
-            iscrowd: a.iscrowd == 1,
+            iscrowd: a.iscrowd.0,
         });
     }
-    let mut categories: Vec<(u64, String)> = f.categories.into_iter().map(|c| (c.id, c.name)).collect();
-    categories.sort_by_key(|c| c.0);
-    categories.dedup_by_key(|c| c.0);
+    let mut cat_map: BTreeMap<u64, String> = BTreeMap::new();
+    for c in f.categories {
+        cat_map.insert(c.id, c.name);
+    }
+    let categories: Vec<(u64, String)> = cat_map.into_iter().collect();
     Ok(CocoGroundTruth { path: path.to_path_buf(), images, categories })
 }
 
@@ -710,5 +712,68 @@ mod tests {
         bad_utf8.extend_from_slice(br#""}]}"#);
         assert!(Sections::parse(&bad_utf8).is_err());
         assert!(Sections::parse_categories(&bad_utf8).is_err());
+    }
+
+    #[test]
+    fn read_coco_ground_truth_iscrowd_and_duplicate_category_parity() {
+        let dir = folo_test_support::TestDir::new("coco-gt-parity");
+        let path = dir.join("instances_val.json");
+        let json = r#"{
+            "images": [{"id": 1, "file_name": "a.png", "width": 20, "height": 20}],
+            "annotations": [
+                {"image_id": 1, "category_id": 5, "bbox": [0, 0, 5, 5], "iscrowd": false},
+                {"image_id": 1, "category_id": 5, "bbox": [1, 0, 5, 5], "iscrowd": true},
+                {"image_id": 1, "category_id": 5, "bbox": [2, 0, 5, 5], "iscrowd": 0},
+                {"image_id": 1, "category_id": 5, "bbox": [3, 0, 5, 5], "iscrowd": 1},
+                {"image_id": 1, "category_id": 5, "bbox": [4, 0, 5, 5], "iscrowd": 0.0},
+                {"image_id": 1, "category_id": 5, "bbox": [5, 0, 5, 5], "iscrowd": 1.0},
+                {"image_id": 1, "category_id": 5, "bbox": [6, 0, 5, 5], "iscrowd": null},
+                {"image_id": 1, "category_id": 5, "bbox": [7, 0, 5, 5]}
+            ],
+            "categories": [
+                {"id": 5, "name": "old_five"},
+                {"id": 2, "name": "two"},
+                {"id": 5, "name": "new_five"}
+            ]
+        }"#;
+        std::fs::write(&path, json).unwrap();
+
+        let gt = read_coco_ground_truth(&path).unwrap();
+        let flags: Vec<bool> = gt.images[0].annotations.iter().map(|a| a.iscrowd).collect();
+        assert_eq!(flags, [false, true, false, true, false, true, false, false]);
+        assert_eq!(gt.categories, vec![(2, "two".to_string()), (5, "new_five".to_string())]);
+
+        // Matches `read_annotations` (`open()`): last duplicate category name wins.
+        let ann = read_annotations(dir.path(), &[(Split::Val, path)], &[Split::Val]).unwrap();
+        assert_eq!(ann.classes, vec!["two".to_string(), "new_five".to_string()]);
+        assert_eq!(ann.splits[0].images[0].boxes.len(), 5, "three crowd annotations skipped");
+    }
+
+    #[test]
+    fn parse_categories_tolerates_overflowing_float_in_skipped_split() {
+        let train_json = br#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20,"extra":1e400}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[0,0,1e400,5]}],"categories":[{"id":1,"name":"zebra"},{"id":7,"name":"dog"}]}"#;
+        let full = Sections::parse(train_json).expect("full parse tolerates 1e400");
+        let cats = Sections::parse_categories(train_json).expect("parse_categories tolerates 1e400");
+        assert_eq!(cats.images.is_some(), full.images.is_some());
+        assert!(cats.images.as_ref().is_some_and(Vec::is_empty));
+        assert!(cats.annotations.is_empty());
+        assert_eq!(cats.categories, full.categories);
+
+        // End-to-end: opening only `Val` keeps `Train`'s categories so class IDs do not shift.
+        let dir = folo_test_support::TestDir::new("coco-overflow-skip");
+        let train_path = dir.join("instances_train.json");
+        let val_path = dir.join("instances_val.json");
+        std::fs::write(&train_path, train_json).unwrap();
+        std::fs::write(
+            &val_path,
+            br#"{"images":[{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":2,"image_id":2,"category_id":7,"bbox":[1,1,5,5]}],"categories":[{"id":7,"name":"dog"}]}"#,
+        )
+        .unwrap();
+        let jsons = vec![(Split::Train, train_path), (Split::Val, val_path)];
+        let both = read_annotations(dir.path(), &jsons, &[Split::Train, Split::Val]).unwrap();
+        let only_val = read_annotations(dir.path(), &jsons, &[Split::Val]).unwrap();
+        assert_eq!(only_val.classes, vec!["zebra".to_string(), "dog".to_string()]);
+        assert_eq!(only_val.classes, both.classes);
+        assert_eq!(only_val.splits[0].images[0].boxes[0].0, 1, "dog stays class 1, not shifted to 0");
     }
 }

@@ -320,3 +320,23 @@ fn random_perfect_and_shuffled_predictions() {
     assert!(r.map50 >= r.map50_95);
     assert!(r.map50 > 0.3, "jittered boxes should mostly match at 0.5: {}", r.map50);
 }
+
+#[test]
+fn partial_nan_boxes_never_match_in_evaluator_or_confusion_matrix() {
+    let mut ev = Evaluator::new(2);
+    let gt0 = gt(0.0, 0.0, 10.0, 10.0, 0);
+    // Partial-NaN predictions whose finite coordinates overlap gt0 (un-guarded min/max would yield IoU > 0.9!).
+    let preds = [
+        det(1.0, 1.0, 9.0, f32::NAN, 0.99, 0),
+        det(f32::NAN, 0.0, 10.0, 10.0, 0.95, 0),
+        det(0.0, f32::INFINITY, 10.0, 10.0, 0.90, 0),
+    ];
+    ev.add_image(&preds, &[gt0]);
+    let r = ev.compute();
+    assert_eq!(r.map50, 0.0, "partial-NaN predictions must never match ground truth");
+    assert_eq!(r.map50_95, 0.0);
+    // All 3 predictions are background FP for class 0 (`[0][bg] == 3`), and gt0 is missed (`[bg][0] == 1`).
+    assert_eq!(r.confusion.matrix[0][0], 0);
+    assert_eq!(r.confusion.matrix[0][2], 3);
+    assert_eq!(r.confusion.matrix[2][0], 1);
+}

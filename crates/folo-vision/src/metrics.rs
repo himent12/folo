@@ -661,9 +661,12 @@ fn conf_grid(i: usize) -> f32 {
     i as f32 / (NUM_CONF_POINTS - 1) as f32
 }
 
-/// IoU in f64, as pycocotools computes it (`bbIou`).
+/// IoU in f64, as pycocotools computes it (`bbIou`). Returns `0.0` if any coordinate is non-finite.
 #[inline]
 fn iou_f64(a: &Xyxy, b: &Xyxy) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
     let (ax1, ay1, ax2, ay2) = (a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64);
     let (bx1, by1, bx2, by2) = (b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64);
     let w = ax2.min(bx2) - ax1.max(bx1);

@@ -198,178 +198,19 @@ fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
 /// bitwise-identical [`OptimStep`], device, and state arity (such as `bn` and `bias` after warmup) are coalesced
 /// into a single batched call when their storage buffers do not alias across groups.
 ///
-/// Returns `None` without allocating when every parameter is on the CPU, else per-group completion flags; the
-/// caller updates any remaining groups one parameter at a time. `what` names the optimizer in errors.
+/// Returns `None` without allocating when every parameter is on the CPU, else per-parameter completion flags; the
+/// caller updates any remaining parameters one at a time. `what` names the optimizer in errors.
 pub(crate) fn step_many<'a>(
     what: &str,
     groups: &'a [ParamGroup],
     grads: &'a dyn GradSource,
     step: impl Fn(usize) -> OptimStep,
     state: impl Fn(usize, usize) -> Vec<&'a Tensor>,
-) -> Result<Option<Vec<bool>>> {
-    if groups.iter().all(|grp| grp.params.iter().all(|(_, p)| p.device().is_cpu())) {
-        return Ok(None);
-    }
-    let _g = folo_core::no_grad();
-    struct GroupBatch<'a> {
-        gi: usize,
-        op: OptimStep,
-        uniform_dev: Option<Device>,
-        uniform_states: Option<usize>,
-        ps: Vec<&'a Tensor>,
-        gs: Vec<GradRef<'a>>,
-        ss: Vec<Vec<&'a Tensor>>,
-    }
-
-    let mut done = vec![false; groups.len()];
-    let mut batches: Vec<GroupBatch<'a>> = Vec::new();
-    for (gi, grp) in groups.iter().enumerate() {
-        if grp.params.iter().all(|(_, p)| p.device().is_cpu()) {
-            continue;
-        }
-        let (mut ps, mut gs, mut ss) = (Vec::new(), Vec::new(), Vec::new());
-        let mut uniform_dev: Option<Device> = None;
-        let mut mixed_dev = false;
-        let mut uniform_states: Option<usize> = None;
-        let mut mixed_states = false;
-        for (pi, (name, p)) in grp.params.iter().enumerate() {
-            let Some(g) = grads.grad(p) else { continue };
-            if g.shape() != p.shape() {
-                return Err(crate::Error::Invalid(format!(
-                    "{what}: gradient of `{name}` is {:?}, parameter is {:?}",
-                    g.dims(),
-                    p.dims()
-                )));
-            }
-            let dev = p.device();
-            if dev.is_cpu() {
-                mixed_dev = true;
-            } else {
-                match uniform_dev {
-                    None => uniform_dev = Some(dev),
-                    Some(d) if d != dev => mixed_dev = true,
-                    Some(_) => {}
-                }
-            }
-            let st = state(gi, pi);
-            match uniform_states {
-                None => uniform_states = Some(st.len()),
-                Some(n) if n != st.len() => mixed_states = true,
-                Some(_) => {}
-            }
-            ps.push(p);
-            gs.push(GradRef::as_f32(g)?);
-            ss.push(st);
-        }
-        if ps.is_empty() {
-            done[gi] = true;
-            continue;
-        }
-        batches.push(GroupBatch {
-            gi,
-            op: step(gi),
-            uniform_dev: if mixed_dev { None } else { uniform_dev },
-            uniform_states: if mixed_states { None } else { uniform_states },
-            ps,
-            gs,
-            ss,
-        });
-    }
-
-    // Check in O(N) whether all non-CPU batches have pairwise-distinct mutated storages (params + states),
-    // no incoming gradient aliases any mutated storage across batches, and every gradient is contiguous (so a
-    // later group cannot be updated before an earlier non-contiguous group fails during strided copy). When
-    // true, group order is unobservable and batches with identical (OptimStep, Device, state arity) can be
-    // coalesced safely; otherwise preserve strict canonical group order.
-    let mut batches_disjoint =
-        batches.len() >= 2 && batches.iter().all(|b| b.gs.iter().all(|g| g.as_tensor().is_contiguous()));
-    if batches_disjoint {
-        let total_items: usize = batches.iter().map(|b| b.ps.len()).sum();
-        let mut all_written: HashSet<usize> = HashSet::with_capacity(total_items * 3);
-        'check: for b in &batches {
-            for (p, st) in b.ps.iter().zip(&b.ss) {
-                if !all_written.insert(storage_key(p)) {
-                    batches_disjoint = false;
-                    break 'check;
-                }
-                for s in st {
-                    if !all_written.insert(storage_key(s)) {
-                        batches_disjoint = false;
-                        break 'check;
-                    }
-                }
-            }
-        }
-        if batches_disjoint {
-            'gcheck: for b in &batches {
-                for g in &b.gs {
-                    if all_written.contains(&storage_key(g.as_tensor())) {
-                        batches_disjoint = false;
-                        break 'gcheck;
-                    }
-                }
-            }
-        }
-    }
-
-    if !batches_disjoint {
-        for b in &batches {
-            let gr: Vec<&Tensor> = b.gs.iter().map(GradRef::as_tensor).collect();
-            done[b.gi] = Tensor::optimizer_step_many_(&b.ps, &gr, &b.ss, &b.op)?;
-        }
-        return Ok(Some(done));
-    }
-
-    // Group non-CPU batches with identical (OptimStep, Device, state arity) into coalesced buckets.
-    let mut visited = vec![false; batches.len()];
-    for i in 0..batches.len() {
-        if visited[i] {
-            continue;
-        }
-        visited[i] = true;
-        let mut bucket = vec![i];
-        if let (Some(dev_i), Some(st_i)) = (batches[i].uniform_dev, batches[i].uniform_states) {
-            for j in (i + 1)..batches.len() {
-                if !visited[j]
-                    && batches[j].uniform_dev == Some(dev_i)
-                    && batches[j].uniform_states == Some(st_i)
-                    && optim_step_bits_eq(&batches[i].op, &batches[j].op)
-                {
-                    visited[j] = true;
-                    bucket.push(j);
-                }
-            }
-        }
-        let mut merged_ok = false;
-        if bucket.len() >= 2 {
-            let bucket_items: usize = bucket.iter().map(|&bi| batches[bi].ps.len()).sum();
-            let mut ps = Vec::with_capacity(bucket_items);
-            let mut gr = Vec::with_capacity(bucket_items);
-            let mut ss = Vec::with_capacity(bucket_items);
-            for &bi in &bucket {
-                ps.extend_from_slice(&batches[bi].ps);
-                gr.extend(batches[bi].gs.iter().map(GradRef::as_tensor));
-                ss.extend(batches[bi].ss.iter().cloned());
-            }
-            if Tensor::optimizer_step_many_(&ps, &gr, &ss, &batches[i].op)? {
-                for &bi in &bucket {
-                    done[batches[bi].gi] = true;
-                }
-                merged_ok = true;
-            }
-        }
-        if !merged_ok {
-            for &bi in &bucket {
-                let b = &batches[bi];
-                let gr: Vec<&Tensor> = b.gs.iter().map(GradRef::as_tensor).collect();
-                done[b.gi] = Tensor::optimizer_step_many_(&b.ps, &gr, &b.ss, &b.op)?;
-            }
-        }
-    }
-    Ok(Some(done))
+) -> Result<Option<StepDone>> {
+    step_many_per_param(what, groups, grads, |gi, _| step(gi), state)
 }
 
-/// Per-parameter completion flags returned by [`step_many_per_param`].
+/// Per-parameter completion flags returned by [`step_many`] and [`step_many_per_param`].
 pub(crate) struct StepDone {
     params: Vec<Vec<bool>>,
 }

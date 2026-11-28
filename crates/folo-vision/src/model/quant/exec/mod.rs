@@ -329,6 +329,10 @@ impl<'a> Int8<'a> {
         }
     }
 
+    pub(super) fn quantize_with_grid(x: &Tensor, bg: GridOwner<'a>) -> Result<QAct<'a>> {
+        QAct::from_f32_lazy(x.clone(), bg)
+    }
+
     pub(super) fn rgb0_to_f32_tensor(rgb0: &[u32], [n, h, w]: [usize; 3]) -> Result<Tensor> {
         let hw = h * w;
         let mut planar = folo_core::cpu::take_buffer(n * 3 * hw);
@@ -567,6 +571,7 @@ impl<'a> Exec for Int8<'a> {
         let c = a.heads * a.head_dim;
         let proj_runs_int8 =
             !out_f32 && c.is_multiple_of(4) && int8_able(&a.proj, [b, c, h, w], Some(res_dims)).is_some();
+        let mut cached_bg = None;
         if proj_runs_int8 {
             let (bg, _) = self.boundary_for(pin_name, c)?;
             let mut out = self.pool.borrow_mut().take_buf(b, c, h * w);
@@ -574,6 +579,7 @@ impl<'a> Exec for Int8<'a> {
                 Ok(true) => return Ok(QAct::new(&self.pool, out, [b, c, h, w], bg)),
                 Ok(false) => {
                     self.pool.borrow_mut().return_buf(out);
+                    cached_bg = Some(bg);
                 }
                 Err(e) => {
                     self.pool.borrow_mut().return_buf(out);
@@ -582,7 +588,10 @@ impl<'a> Exec for Int8<'a> {
             }
         }
         let attn_out = self.attend_and_pe(a, qkv, b, h, w)?;
-        self.quantize(pin_name, &attn_out)
+        match cached_bg {
+            Some(bg) => Self::quantize_with_grid(&attn_out, bg),
+            None => self.quantize(pin_name, &attn_out),
+        }
     }
 
     fn hyper_attend_and_scene_q(
@@ -630,7 +639,7 @@ impl<'a> Exec for Int8<'a> {
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<QAct<'a>> {
         let c = x.dims4()?.1;
         let (bg, _) = self.boundary_for(name, c)?;
-        QAct::from_f32_lazy(x.clone(), bg)
+        Self::quantize_with_grid(x, bg)
     }
 
     fn dequantize(&mut self, x: &QAct<'a>) -> Result<Tensor> {

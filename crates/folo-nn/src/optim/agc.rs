@@ -18,7 +18,7 @@
 use folo_core::{DType, Tensor, no_grad};
 
 use super::cpu_fast;
-use super::simd::{scale_slice, scale2_slice, sum_sq_f64_slice};
+use super::simd::{scale_slice_f64, sum_sq_f64_slice};
 use crate::{Error, Result};
 
 /// Default AGC clipping factor `lambda` from Brock et al. 2021 (`0.01`).
@@ -68,26 +68,6 @@ pub(crate) fn validate_agc_params(clip_factor: f64, eps: f64) -> Result<()> {
     Ok(())
 }
 
-/// Scale one contiguous unit slice by `scale` in `[0, 1)` without subnormal `f32` underflow.
-#[inline]
-fn scale_unit_f64(unit: &mut [f32], scale: f64) {
-    if scale == 0.0 {
-        unit.fill(0.0);
-    } else if scale < f32::MIN_POSITIVE as f64 {
-        let f1 = scale.sqrt() as f32;
-        let f2 = if f1 >= f32::MIN_POSITIVE { (scale / f1 as f64) as f32 } else { 0.0 };
-        if f1 >= f32::MIN_POSITIVE && f2 >= f32::MIN_POSITIVE && f2.is_finite() {
-            scale2_slice(unit, f1, f2);
-        } else {
-            for v in unit {
-                *v = (*v as f64 * scale) as f32;
-            }
-        }
-    } else {
-        scale_slice(unit, scale as f32);
-    }
-}
-
 /// Core per-unit AGC pass over contiguous `F32` slices `w` and `g` partitioned into `num_units` equal chunks.
 fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps: f64) -> AgcStats {
     debug_assert_eq!(w.len(), g.len());
@@ -121,7 +101,7 @@ fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps:
         let max_norm = clip_factor * w_star;
         if g_norm > max_norm {
             let scale = max_norm / g_norm;
-            scale_unit_f64(gu, scale);
+            scale_slice_f64(gu, scale);
             clipped += 1;
         }
     }

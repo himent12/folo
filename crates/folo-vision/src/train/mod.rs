@@ -41,7 +41,7 @@
 //! ([`Trainer::save_checkpoint`]), `writer/` (the epoch's files, off the training thread), `events.rs`
 //! ([`EventSink`]), `feed.rs` (staging batches for a GPU), `device.rs` ([`place_model`], [`amp_support`]),
 //! `teacher.rs` (the distillation teacher, [`resolve_teacher`]), `gauge.rs` (Floor Conv+BN Gauge Normalization)
-//! and `tests.rs`. This file: [`Trainer`], [`TrainData`], [`TrainOptions`] and the trainer's constants.
+//! and `tests/` (`mod.rs`, `freeze_and_lr.rs`, `optim_and_loss.rs`). This file: [`Trainer`], [`TrainData`], [`TrainOptions`] and the trainer's constants.
 //!
 //! [`distill_loss`]: crate::loss::distill_loss
 //! [`step_loss`]: crate::loss::step_loss
@@ -125,6 +125,10 @@ pub const AMP_KEY: &str = "folo.amp";
 
 /// Checkpoint metadata key holding the WIoU v3 running EMA `L_IoU_bar` (written only when `box_loss == wiou_v3`).
 pub const WIOU_IOU_MEAN_KEY: &str = "folo.wiou_iou_mean";
+
+/// Checkpoint metadata key holding the WIoU v3 running EMA `L_IoU_bar` of the one-to-one (`o2o`) branch
+/// (written only when `box_loss == wiou_v3` and the model has an `o2o` head).
+pub const WIOU_IOU_MEAN_O2O_KEY: &str = "folo.wiou_iou_mean_o2o";
 
 /// Consecutive optimizer steps skipped for non-finite gradients that fail a mixed-precision run (§8.8): by then the
 /// loss scale has backed off by `2^50`, so the gradients are not finite at any scale.
@@ -261,6 +265,9 @@ pub struct Trainer {
     consecutive_bad: usize,
     /// Running exponential moving average `L_IoU_bar` for [`crate::loss::BoxLossKind::WiouV3`] (Tong et al. §III-B).
     wiou_iou_mean: f32,
+    /// Separate WIoU v3 running EMA `L_IoU_bar` for the one-to-one (`o2o`) branch (its top-1 assignment has a
+    /// smaller `L_IoU` distribution than `o2m`).
+    wiou_iou_mean_o2o: f32,
     /// Unknown `folo.*` metadata of the checkpoint a run resumed from, written back into its checkpoints
     /// (FORMAT.md: tools that rewrite a file preserve them).
     extra_meta: BTreeMap<String, String>,

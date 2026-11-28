@@ -3,17 +3,18 @@
 //! While an [`autocast`] guard is alive on this thread, the matrix ops of tensors on a device whose backend
 //! computes in `F16` ([`crate::backend::Backend::computes_f16`], folo-gpu with `shader-f16`) run in `F16`:
 //!
-//! - [`Tensor::conv2d_with`](crate::Tensor::conv2d_with) (so [`Tensor::conv2d`](crate::Tensor::conv2d) and the
-//!   recording path of [`Tensor::conv2d_act`](crate::Tensor::conv2d_act)) casts an `F32` input to `F16` (a
-//!   recorded cast) and uses `F16` copies of the weight and bias, but records the op against the `F32` weight
-//!   and bias themselves: its backward computes the input gradient in `F16` and writes the weight gradient
-//!   straight to `F32` ([`crate::backend::Backend::conv2d_backward_weight_as`]), so master weights never see an
-//!   `F16` gradient;
+//! - [`Tensor::conv2d_with`](crate::Tensor::conv2d_with), [`Tensor::conv2d_act`](crate::Tensor::conv2d_act),
+//!   and [`Tensor::conv2d_act_cat`](crate::Tensor::conv2d_act_cat) cast `F32` inputs to `F16` and use `F16`
+//!   copies of the weight and bias (recording against the `F32` weight and bias when autograd is active so
+//!   backward writes the weight gradient straight to `F32` via
+//!   [`crate::backend::Backend::conv2d_backward_weight_as`] and sums the bias gradient in `F32`, and staying
+//!   fused in `F16` on the non-recording path);
 //! - [`Tensor::matmul`](crate::Tensor::matmul) runs the forward product in `F16` on non-recording `F16` copies
 //!   and records the op against the original operands: its backward computes gradients for any `F32` operand (such
 //!   as `Linear` master weights) in `F32` and keeps `F16` operands in `F16`;
-//! - [`Tensor::softmax`](crate::Tensor::softmax) and [`Tensor::log_softmax`](crate::Tensor::log_softmax) run an
-//!   `F16` input in `F32` (a recorded cast; the result is `F32`), as `torch.autocast` does: their backward cancels.
+//! - [`Tensor::softmax`](crate::Tensor::softmax), [`Tensor::log_softmax`](crate::Tensor::log_softmax), and
+//!   [`Tensor::logsumexp`](crate::Tensor::logsumexp) run an `F16` input in `F32` (a recorded cast; the result is
+//!   `F32`), as `torch.autocast` does: their backward cancels.
 //!
 //! The matrix ops' results are `F16`; everything downstream runs in the dtype it receives (elementwise ops, pooling,
 //! concatenation, the fused BatchNorm, which takes `F16` data with `F32` parameters and statistics). Other ops

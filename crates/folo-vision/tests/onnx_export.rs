@@ -221,14 +221,13 @@ fn v2_export_covers_all_scales_and_variants() {
         .unwrap();
     assert_eq!(custom_e2e.outputs[0].shape, [1, 84, 6].map(Dim::Value));
     assert_eq!(custom_e2e.outputs[0].dtype, "float");
-    // In F16 e2e with iou_head, logits are cast to F32 before Sigmoid and stay F32 straight into TopK (no Cast
-    // between Sqrt and TopK).
+    // In F16 e2e with iou_head, box decoding and logits are already F32 before Sigmoid and stay F32 straight
+    // into TopK (zero Casts between Sqrt and TopK: no F16 narrowing or redundant widening).
     let sqrt_pos = custom_e2e.ops.iter().position(|op| op == "Sqrt").expect("Sqrt op");
     let topk_pos = custom_e2e.ops.iter().position(|op| op == "TopK").expect("TopK op");
     assert!(sqrt_pos < topk_pos);
-    // Only `boxes_f32` is cast after Sqrt (1 Cast between Sqrt and TopK, not a narrow+widen pair).
     let casts_between = custom_e2e.ops[sqrt_pos..topk_pos].iter().filter(|op| *op == "Cast").count();
-    assert_eq!(casts_between, 1, "only boxes should be widened between Sqrt and TopK, no F16 narrowing");
+    assert_eq!(casts_between, 0, "boxes and scores are already F32 between Sqrt and TopK");
 }
 
 #[test]

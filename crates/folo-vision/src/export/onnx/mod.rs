@@ -598,4 +598,104 @@ mod tests {
         let e = m.to_onnx(&OnnxOptions::new(64)).err().unwrap().to_string();
         assert!(e.contains("backbone.down2") && e.contains("BatchNorm"), "{e}");
     }
+
+    /// Minimal protobuf walker extracting `(name, data_type)` for every initializer (`GraphProto` field 5)
+    /// from an encoded ONNX `ModelProto`.
+    fn initializer_dtypes(model_bytes: &[u8]) -> BTreeMap<String, i64> {
+        fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+            let mut val = 0u64;
+            let mut shift = 0;
+            loop {
+                let b = buf[*pos];
+                *pos += 1;
+                val |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return val;
+                }
+                shift += 7;
+            }
+        }
+        fn skip_field(buf: &[u8], pos: &mut usize, wire: u64) {
+            match wire {
+                0 => {
+                    let _ = read_varint(buf, pos);
+                }
+                1 => *pos += 8,
+                2 => {
+                    let len = read_varint(buf, pos) as usize;
+                    *pos += len;
+                }
+                5 => *pos += 4,
+                _ => panic!("unexpected wire type {wire}"),
+            }
+        }
+        let mut graph_slice: Option<&[u8]> = None;
+        let mut pos = 0;
+        while pos < model_bytes.len() {
+            let tag = read_varint(model_bytes, &mut pos);
+            let (field, wire) = (tag >> 3, tag & 7);
+            if field == 7 && wire == 2 {
+                let len = read_varint(model_bytes, &mut pos) as usize;
+                graph_slice = Some(&model_bytes[pos..pos + len]);
+                pos += len;
+            } else {
+                skip_field(model_bytes, &mut pos, wire);
+            }
+        }
+        let graph = graph_slice.expect("ModelProto graph field");
+        let mut out = BTreeMap::new();
+        let mut gpos = 0;
+        while gpos < graph.len() {
+            let tag = read_varint(graph, &mut gpos);
+            let (field, wire) = (tag >> 3, tag & 7);
+            if field == 5 && wire == 2 {
+                let len = read_varint(graph, &mut gpos) as usize;
+                let tensor = &graph[gpos..gpos + len];
+                gpos += len;
+                let (mut tpos, mut dtype, mut name) = (0usize, 0i64, String::new());
+                while tpos < tensor.len() {
+                    let ttag = read_varint(tensor, &mut tpos);
+                    let (tf, tw) = (ttag >> 3, ttag & 7);
+                    match (tf, tw) {
+                        (2, 0) => dtype = read_varint(tensor, &mut tpos) as i64,
+                        (8, 2) => {
+                            let nlen = read_varint(tensor, &mut tpos) as usize;
+                            name = std::str::from_utf8(&tensor[tpos..tpos + nlen]).unwrap().to_string();
+                            tpos += nlen;
+                        }
+                        _ => skip_field(tensor, &mut tpos, tw),
+                    }
+                }
+                out.insert(name, dtype);
+            } else {
+                skip_field(graph, &mut gpos, wire);
+            }
+        }
+        out
+    }
+
+    /// `--decode --half` keeps DFL bins, anchor grids, strides, and dynamic range constants in `DataType::Float`
+    /// (never quantising box decoding to `Float16`), while keeping model weights in `Float16`.
+    #[test]
+    fn half_decode_keeps_dfl_anchors_and_strides_in_f32() {
+        let m = fused("n", 3);
+        let static_f16 =
+            m.to_onnx(&OnnxOptions { decode: true, half: true, ..OnnxOptions::new(64) }).unwrap();
+        let dtypes = initializer_dtypes(&static_f16.bytes);
+        assert_eq!(dtypes.get("decode.dfl_bins"), Some(&DataType::Float.code()));
+        assert_eq!(dtypes.get("decode.anchors"), Some(&DataType::Float.code()));
+        assert_eq!(dtypes.get("decode.strides"), Some(&DataType::Float.code()));
+        assert_eq!(dtypes.get("backbone.stem.conv.weight"), Some(&DataType::Float16.code()));
+        assert!(static_f16.ops.iter().filter(|op| *op == "Cast").count() >= 2);
+
+        let dyn_f16 = m
+            .to_onnx(&OnnxOptions { decode: true, half: true, dynamic: true, ..OnnxOptions::new(64) })
+            .unwrap();
+        let dtypes_dyn = initializer_dtypes(&dyn_f16.bytes);
+        assert_eq!(dtypes_dyn.get("decode.dfl_bins"), Some(&DataType::Float.code()));
+        assert_eq!(dtypes_dyn.get("decode.half"), Some(&DataType::Float.code()));
+        for lvl in ["p3", "p4", "p5"] {
+            assert_eq!(dtypes_dyn.get(&format!("decode.{lvl}.stride")), Some(&DataType::Float.code()));
+        }
+    }
 }

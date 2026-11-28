@@ -16,8 +16,8 @@ use super::events::Emitter;
 use super::teacher::Teacher;
 use super::{
     AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY,
-    TrainConfig, TrainData, TrainOptions, Trainer, WIOU_IOU_MEAN_KEY, amp_support, can_place, place_detector,
-    resolve_device,
+    TrainConfig, TrainData, TrainOptions, Trainer, WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, amp_support,
+    can_place, place_detector, resolve_device,
 };
 use crate::error::{Error, Result};
 use crate::loss::LossConfig;
@@ -234,18 +234,23 @@ impl Trainer {
         // Written afresh by `save_checkpoint` when the run has a scaler or uses WIoU v3.
         t.extra_meta.remove(AMP_KEY);
         t.extra_meta.remove(WIOU_IOU_MEAN_KEY);
-        t.wiou_iou_mean = match file.metadata().extra.get(WIOU_IOU_MEAN_KEY) {
-            Some(v) => {
-                let parsed: f32 = v
-                    .parse()
-                    .map_err(|_| Error::Config(format!("{WIOU_IOU_MEAN_KEY} `{v}` is not a number")))?;
-                if !(parsed.is_finite() && parsed > 0.0) {
-                    return Err(Error::Config(format!("{WIOU_IOU_MEAN_KEY} `{v}` must be finite and > 0")));
+        t.extra_meta.remove(WIOU_IOU_MEAN_O2O_KEY);
+        let parse_wiou_mean = |key: &str, default: f32| -> Result<f32> {
+            match file.metadata().extra.get(key) {
+                Some(v) => {
+                    let parsed: f32 =
+                        v.parse().map_err(|_| Error::Config(format!("{key} `{v}` is not a number")))?;
+                    if !(parsed.is_finite() && parsed > 0.0) {
+                        return Err(Error::Config(format!("{key} `{v}` must be finite and > 0")));
+                    }
+                    Ok(parsed)
                 }
-                parsed
+                None => Ok(default),
             }
-            None => 1.0,
         };
+        t.wiou_iou_mean = parse_wiou_mean(WIOU_IOU_MEAN_KEY, 1.0)?;
+        // Older WIoU checkpoints stored only the shared EMA; seed the o2o EMA from it to avoid resetting the baseline.
+        t.wiou_iou_mean_o2o = parse_wiou_mean(WIOU_IOU_MEAN_O2O_KEY, t.wiou_iou_mean)?;
         t.last_saved = Some((path.to_path_buf(), t.epoch));
         t.consecutive_bad = match file.metadata().extra.get(NONFINITE_STREAK_KEY) {
             Some(v) => v
@@ -590,6 +595,7 @@ impl Trainer {
             at_boundary: true,
             consecutive_bad: 0,
             wiou_iou_mean: 1.0,
+            wiou_iou_mean_o2o: 1.0,
             extra_meta: BTreeMap::new(),
             last_saved: None,
             scaler,

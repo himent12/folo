@@ -102,15 +102,23 @@ impl Forward for Linear {
         }
         let mut y = x.reshape([rows, i])?.matmul(&self.weight.t()?)?;
         if let Some(b) = &self.bias {
-            let b = if b.dtype() == DType::F32
+            if b.dtype() == DType::F32
                 && y.dtype() == DType::F16
                 && folo_core::autocast_dtype() == Some(DType::F16)
             {
-                b.to_dtype(DType::F16)?
+                let out = {
+                    let _g = folo_core::no_grad();
+                    y.add(&b.to_dtype(DType::F16)?)?
+                };
+                let (y_req, b_req) = (y.requires_grad(), b.requires_grad());
+                y = Tensor::custom_op("linear_bias_autocast", &[&y, b], out, move |g| {
+                    let gy = y_req.then(|| g.clone());
+                    let gb = if b_req { Some(g.to_dtype(DType::F32)?.sum([0], false)?) } else { None };
+                    Ok(vec![gy, gb])
+                })?;
             } else {
-                b.clone()
-            };
-            y = y.add(&b)?;
+                y = y.add(b)?;
+            }
         }
         Ok(y.reshape(out_shape)?)
     }
@@ -248,3 +256,31 @@ impl Concat {
 }
 
 impl Module for Concat {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_bias_scaled_grad_exact_f32_on_cpu() {
+        let lin = Linear::from_tensors(
+            Tensor::full([4, 4], 0.25f32).requires_grad_(),
+            Some(Tensor::zeros([4]).requires_grad_()),
+        )
+        .unwrap();
+        let x = Tensor::ones([16, 4]).requires_grad_();
+        let g_up = Tensor::full([16, 4], 8192.0f32);
+        for amp in [false, true] {
+            let _a = amp.then(folo_core::autocast);
+            let y = lin.forward(&x).unwrap();
+            assert_eq!(y.dtype(), DType::F32);
+            let grads = y.backward_with(&g_up).unwrap();
+            let gb = grads.get(lin.bias.as_ref().unwrap()).unwrap();
+            assert_eq!(gb.dtype(), DType::F32);
+            assert_eq!(gb.to_vec::<f32>().unwrap(), vec![131_072.0; 4]);
+            let gw = grads.get(&lin.weight).unwrap();
+            assert_eq!(gw.dtype(), DType::F32);
+            assert_eq!(gw.to_vec::<f32>().unwrap(), vec![131_072.0; 16]);
+        }
+    }
+}

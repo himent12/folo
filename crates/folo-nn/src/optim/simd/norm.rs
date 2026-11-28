@@ -74,6 +74,31 @@ impl ScaledSumSq {
     }
 }
 
+/// In-place `buf[i] *= scale` without subnormal `f32` underflow:
+/// - For `scale == 0.0`, zeroes `buf` directly (callers only pass `0.0` on finite slices).
+/// - For positive subnormal `f32` scales (`0 < scale < f32::MIN_POSITIVE`), splits into two normal `f32`
+///   factors `f1 · f2 = scale` via [`scale2_slice`] when both stay normal, falling back to widened `f64`
+///   multiplication for tinier positive scales so finite inputs never turn into `NaN` via `0 * Inf`.
+/// - Otherwise multiplies by `scale as f32` via [`scale_slice`].
+#[inline]
+pub(crate) fn scale_slice_f64(buf: &mut [f32], scale: f64) {
+    if scale == 0.0 {
+        buf.fill(0.0);
+    } else if scale > 0.0 && scale < f32::MIN_POSITIVE as f64 {
+        let f1 = scale.sqrt() as f32;
+        let f2 = if f1 >= f32::MIN_POSITIVE { (scale / f1 as f64) as f32 } else { 0.0 };
+        if f1 >= f32::MIN_POSITIVE && f2 >= f32::MIN_POSITIVE && f2.is_finite() {
+            scale2_slice(buf, f1, f2);
+        } else {
+            for v in buf {
+                *v = (*v as f64 * scale) as f32;
+            }
+        }
+    } else {
+        scale_slice(buf, scale as f32);
+    }
+}
+
 /// In-place `buf[i] *= factor`.
 pub(crate) fn scale_slice(buf: &mut [f32], factor: f32) {
     #[cfg(target_arch = "x86_64")]

@@ -59,7 +59,15 @@ pub(super) fn detection_loss_device_with_assignment(
         return Ok((nan_loss(cls_raw.device())?, None));
     }
     Ok((
-        LossOutput { total: out.total, total_value, items, num_fg, target_score_sum, mean_iou_loss: None },
+        LossOutput {
+            total: out.total,
+            total_value,
+            items,
+            num_fg,
+            target_score_sum,
+            mean_iou_loss: None,
+            mean_iou_loss_o2o: None,
+        },
         Some(asg),
     ))
 }
@@ -119,6 +127,45 @@ pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f
     (st[0], LossItems { box_: st[1], cls: st[2], dfl: st[3] }, st[4] as usize, st[5], true)
 }
 
+/// Download and unpack a device [`folo_gpu::detect::Assignment`] into a host [`BatchAssignment`] in
+/// `(image, anchor)` order (shared by [`assign_batch_device`] and [`super::DistillAssignment::as_host`]).
+pub(super) fn unpack_device_assignment(
+    asg: &folo_gpu::detect::Assignment,
+    batch: usize,
+    num_anchors: usize,
+    num_classes: usize,
+    targets: &[ImageTargets],
+) -> Result<BatchAssignment> {
+    let (g, k) = (asg.desc.g, asg.desc.k);
+    let (picks, slots) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
+        let mut downloaded = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
+        let slots = downloaded.pop().expect("slots").to_vec::<u32>()?;
+        let picks = downloaded.pop().expect("picks").to_vec::<u32>()?;
+        (picks, slots)
+    } else {
+        (asg.picks.to_vec::<u32>()?, asg.slots.to_vec::<u32>()?)
+    };
+    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = Vec::new();
+    for s in 0..batch * g * k {
+        if slots[2 * s + 1] == 1 {
+            let (i, gi) = (s / (g * k), (s / k) % g);
+            let a = picks[3 * s];
+            fg.push((i as u32, a, targets[i].labels[gi], f32::from_bits(slots[2 * s]), targets[i].boxes[gi]));
+        }
+    }
+    fg.sort_by_key(|e| (e.0, e.1));
+    let mut out =
+        BatchAssignment { batch, num_anchors, num_classes, inputs_finite: true, ..Default::default() };
+    for (i, a, l, t, bx) in fg {
+        out.image.push(i);
+        out.anchor.push(a);
+        out.label.push(l);
+        out.score.push(t);
+        out.target.push(bx);
+    }
+    Ok(out)
+}
+
 /// [`assign_batch`] on a folo-gpu device (the kernels [`detection_loss`] uses there), downloaded into the same
 /// [`BatchAssignment`] form (image, then anchor order). For tests and tools: training never downloads it.
 ///
@@ -136,18 +183,6 @@ pub fn assign_batch_device(
     let gts: Vec<_> = tables.iter().map(|(b, l)| folo_gpu::detect::ImageGt { boxes: b, labels: l }).collect();
     let at = folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides };
     let asg = folo_gpu::detect::assign(box_raw, cls_raw, &at, &gts, cfg.reg_max, &gpu_tal(cfg))?;
-    let (g, k) = (asg.desc.g, asg.desc.k);
-    let picks = asg.picks.to_vec::<u32>()?;
-    let slots = asg.slots.to_vec::<u32>()?;
-    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = Vec::new();
-    for s in 0..b * g * k {
-        if slots[2 * s + 1] == 1 {
-            let (i, gi) = (s / (g * k), (s / k) % g);
-            let a = picks[3 * s];
-            fg.push((i as u32, a, targets[i].labels[gi], f32::from_bits(slots[2 * s]), targets[i].boxes[gi]));
-        }
-    }
-    fg.sort_by_key(|e| (e.0, e.1));
     // The loss kernels flag non-finite head values themselves; this test helper checks on the host like
     // `assign_batch`.
     let finite = [box_raw, cls_raw]
@@ -156,21 +191,14 @@ pub fn assign_batch_device(
         .collect::<Result<Vec<bool>>>()?
         .into_iter()
         .all(|f| f);
-    let mut out = BatchAssignment {
-        batch: b,
-        num_anchors: n_a,
-        num_classes: nc,
-        inputs_finite: finite,
-        ..Default::default()
-    };
-    if finite {
-        for (i, a, l, t, bx) in fg {
-            out.image.push(i);
-            out.anchor.push(a);
-            out.label.push(l);
-            out.score.push(t);
-            out.target.push(bx);
-        }
+    if !finite {
+        return Ok(BatchAssignment {
+            batch: b,
+            num_anchors: n_a,
+            num_classes: nc,
+            inputs_finite: false,
+            ..Default::default()
+        });
     }
-    Ok(out)
+    unpack_device_assignment(&asg, b, n_a, nc, targets)
 }

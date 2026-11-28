@@ -264,9 +264,17 @@ impl Tensor {
         }))
     }
 
-    /// `log(sum(exp(x)))` over `dims`, numerically stable.
+    /// `log(sum(exp(x)))` over `dims`, numerically stable. Under [`crate::autocast`], an `F16` input runs in
+    /// `F32` and returns `F32` (matching [`Tensor::softmax`]); outside autocast, an `F16` input is computed in
+    /// `F32` and rounded back to `F16` (like [`Tensor::mean`]) so `sum(exp(x - m))` and `-inf` clamping stay
+    /// accurate.
     pub fn logsumexp(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
         let d = dims.to_indices(self.rank(), "logsumexp")?;
+        if self.dtype() == DType::F16 {
+            self.check_float("logsumexp")?;
+            let y = self.to_dtype(DType::F32)?.logsumexp(&d, keepdim)?;
+            return if crate::autocast::autocast_dtype().is_some() { Ok(y) } else { y.to_dtype(DType::F16) };
+        }
         let m = self.max(&d, true)?.detach().clamp(f32::MIN, f32::MAX)?;
         let s = self.sub(&m)?.exp()?.sum(&d, true)?.log()?.add(&m)?;
         Self::finish_reduce(s, &d, keepdim)
@@ -368,5 +376,23 @@ mod tests {
         assert_eq!(x.topk(1, false).unwrap().1.to_vec::<i64>().unwrap(), vec![0]);
         assert_eq!(x.topk(4, true).unwrap().1.to_vec::<i64>().unwrap(), vec![0, 1, 2, 3]);
         assert_eq!(x.argmax(0, false).unwrap().item::<i64>().unwrap(), 0);
+    }
+
+    #[test]
+    fn logsumexp_neg_inf_large_and_f16_cpu() {
+        let neg_inf = Tensor::from_slice(&[f32::NEG_INFINITY; 4], [2, 2]).unwrap();
+        let out = neg_inf.logsumexp(1, false).unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(out, vec![f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        let large = Tensor::full([2, 16], 60_000.0f32);
+        let lse = large.logsumexp(1, false).unwrap().to_vec::<f32>().unwrap();
+        let want = 60_000.0f32 + (16.0f32).ln();
+        for v in lse {
+            assert!((v - want).abs() < 1e-2, "got {v}, want {want}");
+        }
+        // CPU does not compute in F16, so F16 logsumexp errors cleanly both with and without autocast.
+        let h = large.to_dtype(crate::DType::F16).unwrap();
+        assert!(matches!(h.logsumexp(1, false), Err(crate::Error::DTypeMismatch { .. })));
+        let _a = crate::autocast();
+        assert!(matches!(h.logsumexp(1, false), Err(crate::Error::DTypeMismatch { .. })));
     }
 }

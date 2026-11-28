@@ -457,3 +457,131 @@ fn mixed_step_adamw_gpu_coalescing_alias_and_preflight() {
     close(&a1_g, &a1_c, 1e-5, 1e-5, "mixed-step alias p1");
     close(&a2_g, &a2_c, 1e-5, 1e-5, "mixed-step alias p2");
 }
+
+#[test]
+fn amp_linear_bias_batchnorm_eval_and_conv_bn_act_gpu() {
+    use folo_core::{DType, autocast};
+
+    let dev = gpu!();
+    if !folo_core::backend::computes_f16(dev) {
+        eprintln!("note: skipping GPU AMP test, adapter has no shader-f16");
+        return;
+    }
+
+    // 1. `Linear::bias` under AMP: scaled F16 upstream grad 8192 across 16 rows sums to 131_072 (> f16::MAX).
+    let w = Tensor::full([4, 4], 0.25f32).to_device(dev).unwrap().detach().requires_grad_();
+    let b = Tensor::zeros_with([4], DType::F32, dev).unwrap().requires_grad_();
+    let lin = Linear::from_tensors(w, Some(b)).unwrap();
+    let x =
+        Tensor::ones([16, 4]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let g_up = Tensor::full([16, 4], 8192.0f32).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+    let y = {
+        let _a = autocast();
+        lin.forward(&x).unwrap()
+    };
+    assert_eq!(y.dtype(), DType::F16);
+    let grads = y.backward_with(&g_up).unwrap();
+    let gb = grads.get(lin.bias.as_ref().unwrap()).unwrap();
+    assert_eq!(gb.dtype(), DType::F32);
+    for v in gb.to_vec::<f32>().unwrap() {
+        assert!(v.is_finite() && (v - 131_072.0).abs() < 1e-1, "expected 131072.0, got {v}");
+    }
+    let gw = grads.get(&lin.weight).unwrap();
+    assert_eq!(gw.dtype(), DType::F32);
+    for v in gw.to_vec::<f32>().unwrap() {
+        assert!(v.is_finite() && (v - 131_072.0).abs() < 1e-1, "expected 131072.0, got {v}");
+    }
+    let gx = grads.get(&x).unwrap();
+    assert_eq!(gx.dtype(), DType::F16);
+    for v in gx.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap() {
+        assert!((v - 8192.0).abs() < 1.0, "expected 8192.0, got {v}");
+    }
+
+    // Selective requires_grad on `Linear::bias`: frozen bias produces no bias grad; frozen x/weight produces exact F32 bias grad.
+    let lin_no_b_grad = Linear::from_tensors(
+        Tensor::full([4, 4], 0.25f32).to_device(dev).unwrap().detach().requires_grad_(),
+        Some(Tensor::zeros_with([4], DType::F32, dev).unwrap()),
+    )
+    .unwrap();
+    let y2 = {
+        let _a = autocast();
+        lin_no_b_grad.forward(&x).unwrap()
+    };
+    let g2 = y2.backward_with(&g_up).unwrap();
+    assert!(g2.get(lin_no_b_grad.bias.as_ref().unwrap()).is_none());
+    assert!(g2.get(&x).is_some());
+
+    let lin_only_b = Linear::from_tensors(
+        Tensor::full([4, 4], 0.25f32).to_device(dev).unwrap(),
+        Some(Tensor::zeros_with([4], DType::F32, dev).unwrap().requires_grad_()),
+    )
+    .unwrap();
+    let x_ng = x.detach();
+    let y3 = {
+        let _a = autocast();
+        lin_only_b.forward(&x_ng).unwrap()
+    };
+    let g3 = y3.backward_with(&g_up).unwrap();
+    assert!(g3.get(&x_ng).is_none());
+    assert_eq!(
+        g3.get(lin_only_b.bias.as_ref().unwrap()).unwrap().to_vec::<f32>().unwrap(),
+        vec![131_072.0; 4]
+    );
+
+    // 2. `BatchNorm2d` eval mode on GPU with F16 input + F32 master params & scaled grad > 65504.
+    let mut rng = Rng::seed(2029);
+    let mut bn = BatchNorm2d::new(3);
+    {
+        let _g = no_grad();
+        bn.weight.copy_from(&Tensor::rand_uniform([3], 0.5, 1.5, &mut rng)).unwrap();
+        bn.bias.copy_from(&Tensor::rand_uniform([3], -0.5, 0.5, &mut rng)).unwrap();
+        bn.running_mean.copy_from(&Tensor::rand_uniform([3], -0.2, 0.2, &mut rng)).unwrap();
+        bn.running_var.copy_from(&Tensor::rand_uniform([3], 0.5, 1.5, &mut rng)).unwrap();
+    }
+    bn.eval();
+    bn.to_device(dev).unwrap();
+    let xb_f32 = Tensor::randn([2, 3, 2, 4], 0.3, 1.0, &mut rng)
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(dev)
+        .unwrap();
+    let xb16 = xb_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+    let yb16 = bn.forward(&xb16).unwrap();
+    let yb32 = bn.forward(&xb_f32).unwrap();
+    assert_eq!(yb16.dtype(), DType::F16);
+    close(&yb16.to_dtype(DType::F32).unwrap(), &yb32, 2e-3, 2e-3, "bn eval f16");
+    let gb_up = Tensor::full([2, 3, 2, 4], 8192.0f32).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+    let bgrads = yb16.backward_with(&gb_up).unwrap();
+    let b_db = bgrads.get(&bn.bias).unwrap();
+    let b_dw = bgrads.get(&bn.weight).unwrap();
+    assert_eq!(
+        (b_db.dtype(), b_dw.dtype(), bgrads.get(&xb16).unwrap().dtype()),
+        (DType::F32, DType::F32, DType::F16)
+    );
+    assert!(b_dw.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+    for v in b_db.to_vec::<f32>().unwrap() {
+        assert!((v - 131_072.0).abs() < 1e-1, "bn eval dbias expected 131072.0, got {v}");
+    }
+
+    // 3. Frozen / eval `ConvBnAct` (`forward` and `forward_cat`) under `autocast()` natively produces F16.
+    let mut cba = ConvBnAct::new(8, 6, 1, 1, 1, Activation::Silu, &mut rng);
+    cba.eval();
+    cba.to_device(dev).unwrap();
+    for p in cba.parameters() {
+        p.set_requires_grad(false);
+    }
+    let xa = Tensor::randn([1, 4, 6, 6], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+    let xb = Tensor::randn([1, 4, 6, 6], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+    let xcat = Tensor::cat(&[&xa, &xb], 1).unwrap();
+    let want_f32 = cba.forward(&xcat).unwrap();
+    let (got_fwd, got_cat) = {
+        let _a = autocast();
+        (cba.forward(&xcat).unwrap(), cba.forward_cat(&[&xa, &xb]).unwrap())
+    };
+    assert_eq!(got_fwd.dtype(), DType::F16);
+    assert_eq!(got_cat.dtype(), DType::F16);
+    close(&got_fwd.to_dtype(DType::F32).unwrap(), &want_f32, 2e-2, 2e-2, "conv_bn_act eval autocast");
+    close(&got_cat.to_dtype(DType::F32).unwrap(), &want_f32, 2e-2, 2e-2, "conv_bn_act cat eval autocast");
+}

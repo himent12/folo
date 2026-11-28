@@ -186,3 +186,63 @@ fn scratch_pool_step_cache_invalidates_on_in_place_weight_mutation() {
         assert_ne!(y3, y4, "in-place bias mutation must invalidate per-step QConv cache");
     }
 }
+
+/// When `attend_and_pe_q` or `hyper_attend_and_scene_q_impl` falls back from the fused C4 path to the tensor
+/// path, `boundary_step` must increment strictly once (reusing the fetched `GridOwner` instead of calling
+/// `boundary_for` a second time).
+#[test]
+fn boundary_step_increments_once_on_attend_and_hyper_fallback() {
+    use crate::model::blocks::{Attention, Fuse};
+    use crate::model::v2::HyperContext;
+
+    let mut rng = Rng::seed(77);
+    let mut ranges = BTreeMap::new();
+    ranges.insert("attn.pin".to_string(), [-1.0, 1.0]);
+    ranges.insert("hyper.pin".to_string(), [-1.0, 1.0]);
+    let mut channel_ranges = BTreeMap::new();
+    channel_ranges.insert("attn.pin".to_string(), vec![[-1.0, 1.0]; 16]);
+    channel_ranges.insert("hyper.pin".to_string(), vec![[-1.0, 1.0]; 16]);
+    let cal = Calibration {
+        version: VERSION_V2,
+        method: Method::MinMax,
+        images: 1,
+        ranges,
+        channel_ranges,
+        u8_stem: true,
+        f32_convs: Vec::new(),
+        weights: None,
+    };
+    let plan = Int8Plan::new(cal);
+    let pool = Rc::new(RefCell::new(ScratchPool::default()));
+    let mut exec = Int8 {
+        plan: &plan,
+        rgb0_input: None,
+        pool: Rc::clone(&pool),
+        conv_step: Cell::new(0),
+        boundary_step: Cell::new(0),
+    };
+
+    // Autograd is enabled here (`is_grad_enabled() == true`), which forces `cpu_fast_eligible` to return `None`
+    // while `proj_runs_int8` is `true` — exercising the fallback path in both methods.
+    let mut attn = Attention::new(16, 1, &mut Init::new(&mut rng)).unwrap();
+    attn.fuse_().unwrap();
+    let qkv_c = attn.heads * (2 * attn.key_dim + attn.head_dim);
+    let qkv = Tensor::rand_uniform([1, qkv_c, 4, 4], -0.5, 0.5, &mut rng);
+    assert_eq!(exec.boundary_step.get(), 0);
+    let _ = exec.attend_and_pe_q(&attn, &qkv, [1, 16, 4, 4], "attn.pin", false).unwrap();
+    assert_eq!(
+        exec.boundary_step.get(),
+        1,
+        "attend_and_pe_q fallback must increment boundary_step strictly once"
+    );
+
+    let mut h_ctx = HyperContext::new(32, 4, &mut Init::new(&mut rng));
+    h_ctx.fuse_().unwrap();
+    let av = Tensor::rand_uniform([1, h_ctx.m_edges + h_ctx.c_g, 4, 4], -0.5, 0.5, &mut rng);
+    let _ = exec.hyper_attend_and_scene_q_impl(&h_ctx, &av, [1, 32, 4, 4], "hyper.pin", false).unwrap();
+    assert_eq!(
+        exec.boundary_step.get(),
+        2,
+        "hyper_attend_and_scene_q_impl fallback must increment boundary_step strictly once"
+    );
+}
