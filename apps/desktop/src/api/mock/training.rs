@@ -205,7 +205,7 @@ pub(super) fn initial_logs(f: &RunFixture, model_arch: crate::arch::ModelArch, c
         resolve(c, f.run.steps_per_epoch * c.batch.max(1) as u64, classes)
     });
     let params_str = {
-        let m = model_arch.params_f64() / 1e6;
+        let m = model_arch.train_params_f64() / 1e6;
         if m < 10.0 { format!("{m:.2} M") } else { format!("{m:.1} M") }
     };
     let mut logs = vec![

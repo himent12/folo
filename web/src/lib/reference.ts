@@ -113,9 +113,23 @@ const AMP_ACT: Record<Arch, number> = {
   'folo2-x': 0.56,
 };
 
-/** Peak GPU memory of a training run: 16 bytes per parameter plus the activations of the batch. */
+/** Trainable (unfused) parameter counts used for resident training VRAM estimates (v2 WS-QARep branches fold at export). */
+const TRAIN_PARAMS: Record<Arch, number> = {
+  'folo-n': archSpec['folo-n'].params,
+  'folo-s': archSpec['folo-s'].params,
+  'folo-m': archSpec['folo-m'].params,
+  'folo-l': archSpec['folo-l'].params,
+  'folo-x': archSpec['folo-x'].params,
+  'folo2-n': 2_576_032,
+  'folo2-s': 9_052_912,
+  'folo2-m': 23_870_560,
+  'folo2-l': 33_252_432,
+  'folo2-x': 63_416_576,
+};
+
+/** Peak GPU memory of a training run: 16 bytes per trainable parameter plus the activations of the batch. */
 export function referenceVram(arch: Arch, imgsz: number, batch: number, amp: boolean): number {
-  return archSpec[arch].params * 16 + batch * (imgsz / 640) ** 2 * ACT_MIB[arch] * MiB * (amp ? AMP_ACT[arch] : 1);
+  return TRAIN_PARAMS[arch] * 16 + batch * (imgsz / 640) ** 2 * ACT_MIB[arch] * MiB * (amp ? AMP_ACT[arch] : 1);
 }
 
 /**

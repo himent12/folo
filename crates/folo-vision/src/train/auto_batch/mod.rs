@@ -77,6 +77,13 @@ pub struct AutoBatchRequest {
     pub teacher_head: HeadMode,
     /// Optional exact frozen teacher parameter count (overrides the analytic count for `teacher_arch` when set).
     pub teacher_params: Option<usize>,
+    /// Optional resolved student [`folo_nn::io::ModelConfig`] (carries `folo2` architectural flags such as
+    /// `plus`, `iou_head`, `spd_stem`, `fullpad`, and `spec` when fine-tuning or loading checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config: Option<folo_nn::io::ModelConfig>,
+    /// Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_config: Option<folo_nn::io::ModelConfig>,
 }
 
 impl AutoBatchRequest {
@@ -109,9 +116,24 @@ impl AutoBatchRequest {
             teacher_arch,
             teacher_head: teacher_head.unwrap_or(HeadMode::O2m),
             teacher_params,
+            model_config: None,
+            teacher_config: None,
         };
         req.validate()?;
         Ok(req)
+    }
+
+    /// Attach the resolved student [`folo_nn::io::ModelConfig`] so optional architectural flags (`plus`,
+    /// `iou_head`, `spd_stem`, `fullpad`, `spec`) are included in the footprint estimate.
+    pub fn with_model_config(mut self, model_config: folo_nn::io::ModelConfig) -> Self {
+        self.model_config = Some(model_config);
+        self
+    }
+
+    /// Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].
+    pub fn with_teacher_config(mut self, teacher_config: folo_nn::io::ModelConfig) -> Self {
+        self.teacher_config = Some(teacher_config);
+        self
     }
 
     /// Validate every request field before estimating memory or planning batch sizes.
@@ -155,6 +177,12 @@ impl AutoBatchRequest {
         }
         if let Some(t) = &self.teacher_arch {
             parse_scale(t)?;
+        }
+        if let Some(mc) = &self.model_config {
+            mc.validate().map_err(|e| Error::Config(format!("auto_batch: invalid model_config: {e}")))?;
+        }
+        if let Some(tc) = &self.teacher_config {
+            tc.validate().map_err(|e| Error::Config(format!("auto_batch: invalid teacher_config: {e}")))?;
         }
         Ok(())
     }

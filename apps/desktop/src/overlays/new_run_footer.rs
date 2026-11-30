@@ -78,7 +78,7 @@ pub fn estimate_arch(
     const ACT_MB_V1: [f32; 5] = [45., 80., 140., 210., 300.];
     let idx = crate::app::ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(1);
     let (gf, act_mb) = if arch.is_v2() {
-        // FOLO v2-Iso has ~5-8% higher FLOPs and activation footprint than v1 at the same scale.
+        // Scale v1 reference by v2/v1 FLOP and activation ratios from ModelArch (compact folo2 is lower than v1).
         let v1_ref = crate::arch::ModelArch::v1(arch.scale);
         let gf_ratio = (arch.gflops_640() / v1_ref.gflops_640()) as f32;
         let act_ratio = (arch.act_mib_640() / v1_ref.act_mib_640()) as f32;

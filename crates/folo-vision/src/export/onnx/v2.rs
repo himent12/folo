@@ -266,7 +266,16 @@ impl Graph {
         let (b, n) = (&m.backbone, &m.neck);
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
-        let p2 = self.folo_block("backbone.stage2", &b.stage2, &[&y])?;
+        let p2 = match &b.stage2 {
+            crate::model::v2::Stage2V2::Folo(fb) => self.folo_block("backbone.stage2", fb, &[&y])?,
+            crate::model::v2::Stage2V2::RepList(list) => {
+                let mut p2 = y;
+                for (j, rep) in list.iter().enumerate() {
+                    p2 = self.ws_qarep(&format!("backbone.stage2.rep{j}"), rep, &p2)?;
+                }
+                p2
+            }
+        };
         let y = self.conv("backbone.down3", &b.down3, &p2)?;
         let p3 = self.folo_block("backbone.stage3", &b.stage3, &[&y])?;
         let y = self.conv("backbone.down4", &b.down4, &p3)?;

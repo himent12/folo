@@ -1725,8 +1725,9 @@ AGPL-3.0: never commit them, any derived file, or the conversion script; gate th
 FOLO v2-Iso (`crates/folo-vision/src/model/v2/`) is a clean-sheet, hardware-co-designed detector family built on
 standard CPU/GPU autograd primitives and ONNX opset-17-expressible ops. `FoloV2Model::forward` returns
 `HeadOutputV2 { box_raw, cls_raw, iou_raw, mode, o2o, anchors, reg_max, num_classes }`, which converts into v1's
-`HeadOutput` via `HeadOutputV2::into_head_output()` (`FoloV2Model::to_onnx` / `export::onnx::export_v2` export fused
-v2 models to ONNX opset 17; `model::quant` and the v1 `Trainer`/`Predictor` CLI paths currently target v1 `FoloModel`).
+`HeadOutput` via `HeadOutputV2::into_head_output()`. `folo2-*` models are first-class across `Trainer`, `Predictor`,
+`folo val`, CPU int8 (`model::quant`), ONNX opset-17 export (`export::onnx::export_v2`), and `folo-wasm`. Newly
+built models write `family: "folo2", spec: 3` (pre-compaction `spec: 2` files remain loadable and resumable).
 
 ### 11.1 Scaling and `FoloV2Config`
 
@@ -1751,9 +1752,10 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 | `l` | 1.00 | 512 | 64, 128, 256, 512, 512 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 2 (3) | 48 | 64 | 128 | 25,059,616 | 83.32 |
 | `x` | 1.25 | 640 | 80, 160, 320, 640, 800 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 3 (4) | 64 | 64 | 160 | 47,235,760 | 135.57 |
 
-`c_box = 32` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD, keeping
-every `folo2-*` scale smaller and lower-FLOP than both v1 `folo-*` and `yolo26*` (e.g. `folo2-n` 1.98M fused params /
-5.43 GFLOPs, 4.84 lazy GFLOPs vs fused `yolo26n` 2.41M / 5.48 GFLOPs).
+`c_box = 32` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD. Every
+`folo2-*` scale is smaller and lower-FLOP than v1 `folo-*`, and `folo2-n/s/m/x` are smaller and lower-FLOP than
+`yolo26n/s/m/x` (e.g. `folo2-n` 1.98M fused params / 5.43 GFLOPs, 4.84 lazy GFLOPs vs fused `yolo26n` 2.41M /
+5.48 GFLOPs; `folo2-l` is 25.06M / 83.32 GFLOPs vs `folo-l` 25.37M / 87.15 GFLOPs and `yolo26l` 24.8M).
 
 ### 11.2 Building blocks (`model/v2/blocks.rs`)
 

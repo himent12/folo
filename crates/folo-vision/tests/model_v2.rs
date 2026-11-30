@@ -58,12 +58,21 @@ fn scaling_alignment_and_crosskd_lock() {
     for scale in ["n", "s", "m", "l", "x"] {
         let cfg = FoloV2Config::new(scale, 80).unwrap();
         let s = ScalingV2::of(&cfg);
+        assert_eq!(folo_nn::io::scale_row_v2(scale), Some((1.0, s.width, s.max_channels as u32)));
         for base in [64, 128, 256, 512, 1024] {
             let c = s.ch(base);
             assert!(c >= 16 && c.is_multiple_of(16), "{scale} ch({base}) = {c} not %16");
+            if base >= 128 {
+                assert!((c / 2).is_multiple_of(16), "{scale} c_mid({base}) = {} not %16", c / 2);
+            }
         }
         assert!(s.c_box.is_multiple_of(16), "{scale} c_box={} not %16", s.c_box);
         assert!(s.c_cls.is_multiple_of(16), "{scale} c_cls={} not %16", s.c_cls);
+        let sp = ScalingV2::of(&cfg.with_plus(true));
+        assert_eq!(
+            (sp.bb_m, sp.stage5_m, sp.out3_m, sp.out5_m),
+            (s.bb_m + 1, s.stage5_m + 1, s.out3_m + 1, s.out5_m + 1)
+        );
     }
     // Locked shared head widths across folo2-n and folo2-s for zero-adapter Box + Cls CrossKD.
     let sn = ScalingV2::of(&FoloV2Config::new("n", 80).unwrap());
@@ -93,7 +102,8 @@ fn all_scales_shapes_and_fused_param_counts() {
         );
         prev_fused_params = fused_params;
 
-        // Verify compact fused parameter budgets across every scale (strictly smaller than v1 and YOLO26).
+        // Verify compact fused parameter budgets across every scale (smaller than v1 at all scales, and
+        // smaller than YOLO26 at n/s/m/x; folo2-l is 25.06M vs YOLO26l's 24.8M).
         if scale == "n" {
             // Exact fused count: 1,980,992 (26.8% smaller than legacy v2-Iso, 17.8% smaller than fused yolo26n 2.41M).
             assert!(
@@ -217,9 +227,7 @@ fn full_model_fuse_parity_o2m_iou_and_o2o() {
     assert!(m.is_fused());
     // Idempotent second fuse().
     m.fuse().unwrap();
-    assert!(
-        m.backbone.stage2.reps.items().iter().all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none())
-    );
+    assert!(m.backbone.stage2.reps().iter().all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none()));
 
     let (o2m_after, o2o_after) = {
         let _g = no_grad();

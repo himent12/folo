@@ -139,7 +139,7 @@ impl ModelArch {
         }
     }
 
-    /// Approximate parameter count (for logs, tests & VRAM estimation).
+    /// Approximate fused inference parameter count (for model specs & tests).
     pub const fn params_f64(self) -> f64 {
         match (self.family, self.scale) {
             (ArchFamily::Folo, Arch::N) => 2.62e6,
@@ -152,6 +152,19 @@ impl ModelArch {
             (ArchFamily::Folo2, Arch::M) => 18.2e6,
             (ArchFamily::Folo2, Arch::L) => 25.1e6,
             (ArchFamily::Folo2, Arch::X) => 47.2e6,
+        }
+    }
+
+    /// Approximate unfused trainable parameter count (for training logs & resident weight estimates;
+    /// v2 `WS-QARepConv3x3` multi-branch weights fold at export).
+    pub const fn train_params_f64(self) -> f64 {
+        match (self.family, self.scale) {
+            (ArchFamily::Folo2, Arch::N) => 2.58e6,
+            (ArchFamily::Folo2, Arch::S) => 9.05e6,
+            (ArchFamily::Folo2, Arch::M) => 23.9e6,
+            (ArchFamily::Folo2, Arch::L) => 33.3e6,
+            (ArchFamily::Folo2, Arch::X) => 63.4e6,
+            _ => self.params_f64(),
         }
     }
 

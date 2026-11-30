@@ -30,7 +30,8 @@ pub use file::{
     LoadOptions, LoadReport, ModelFile, Namespace, Purpose, SkipReason, Skipped, Source, is_class_output,
 };
 pub use meta::{
-    FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig, scale_row, scale_row_v2,
+    FOLO2_SPEC, FOLO2_SPEC_LEGACY, FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig,
+    scale_row, scale_row_v2, scale_row_v2_spec,
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};

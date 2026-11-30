@@ -116,7 +116,19 @@ impl FoloV2Model {
         s.u64(b.stem.spd as u64);
         s.conv_bn_act(&b.stem.conv);
         s.conv_bn_act(&b.down2);
-        s.folo_block(&b.stage2);
+        match &b.stage2 {
+            super::Stage2V2::Folo(fb) => {
+                s.u64(1);
+                s.folo_block(fb);
+            }
+            super::Stage2V2::RepList(list) => {
+                s.u64(0);
+                s.u64(list.len() as u64);
+                for r in list.iter() {
+                    s.ws_qarep(r);
+                }
+            }
+        }
         s.conv_bn_act(&b.down3);
         s.folo_block(&b.stage3);
         s.conv_bn_act(&b.down4);

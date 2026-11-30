@@ -1,5 +1,6 @@
 //! Configuration and `ceil16`-aligned channel scaling for the FOLO v2 detector family (`folo2-n/s/m/l/x`).
 
+use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
 use folo_nn::{BN_EPS, BN_MOMENTUM, Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,10 @@ pub const MAL_CLS_BIAS_PRIOR: f32 = -4.595_12;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_v2_spec() -> u32 {
+    FOLO2_SPEC
 }
 
 /// Configuration of a [`super::FoloV2Model`].
@@ -24,6 +29,10 @@ fn default_true() -> bool {
 pub struct FoloV2Config {
     /// Scale name: `"n"`, `"s"`, `"m"`, `"l"`, or `"x"`.
     pub scale: String,
+    /// Architecture spec (`3` = current compact layout, `2` = legacy pre-compaction layout for loading existing
+    /// `.folo` checkpoints/weights).
+    #[serde(default = "default_v2_spec")]
+    pub spec: u32,
     /// Number of detection classes.
     pub num_classes: usize,
     /// Input image channels (default `3`).
@@ -42,7 +51,8 @@ pub struct FoloV2Config {
     /// stem (`false`, pairing with CPU `u8-stem`).
     #[serde(default = "default_true")]
     pub spd_stem: bool,
-    /// High-capacity `v2-Plus` tier (`+1` `WS-QARepConv3x3` in `stage3/4/5` and `neck.out3` for `n`/`s`).
+    /// High-capacity `v2-Plus` tier (`+1` `WS-QARepConv3x3` in `stage3/4`, `stage5`, `neck.out3`, and
+    /// `neck.out5` on spec 3; `stage3/4/5` and `neck.out3` on legacy spec 2).
     #[serde(default)]
     pub plus: bool,
     /// Enable relocated `FullPAD-Lite` global-context FiLM gates on `P3` and `P4` head inputs only
@@ -64,6 +74,7 @@ impl FoloV2Config {
     pub fn new(scale: &str, num_classes: usize) -> Result<Self> {
         let cfg = FoloV2Config {
             scale: scale.to_ascii_lowercase(),
+            spec: FOLO2_SPEC,
             num_classes,
             in_channels: 3,
             reg_max: 16,
@@ -79,6 +90,17 @@ impl FoloV2Config {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Select an explicit architecture spec (`2` = legacy pre-compaction layout, `3` = current compact layout).
+    pub fn with_spec(mut self, spec: u32) -> Self {
+        self.spec = spec;
+        self
+    }
+
+    /// Whether this config selects the legacy pre-compaction `spec: 2` layout.
+    pub fn is_legacy_spec(&self) -> bool {
+        self.spec == FOLO2_SPEC_LEGACY
     }
 
     /// Enable or disable the one-to-one (`PeakSuppress`) head branch.
@@ -123,10 +145,10 @@ impl FoloV2Config {
     }
 
     /// Convert this v2 config into a serialisable `.folo` [`folo_nn::io::ModelConfig`] (`family: "folo2"`,
-    /// `spec: 2`).
+    /// `spec: self.spec`).
     pub fn to_model_config(&self) -> Result<folo_nn::io::ModelConfig> {
         self.validate()?;
-        let mut mc = folo_nn::io::ModelConfig::new_v2(&self.scale, self.num_classes)?;
+        let mut mc = folo_nn::io::ModelConfig::new_v2_spec(&self.scale, self.num_classes, self.spec)?;
         mc.in_channels = self.in_channels;
         mc.strides = self.strides.to_vec();
         mc.reg_max = self.reg_max as u32;
@@ -160,6 +182,7 @@ impl FoloV2Config {
             .map_err(|_| Error::Metadata(format!("expected 3 strides, got {:?}", mc.strides)))?;
         let cfg = FoloV2Config {
             scale: mc.scale.clone(),
+            spec: mc.spec,
             num_classes: mc.num_classes,
             in_channels: mc.in_channels,
             reg_max: mc.reg_max as usize,
@@ -183,6 +206,12 @@ impl FoloV2Config {
             return Err(Error::Invalid(format!(
                 "FoloV2Config: unknown scale `{}` (expected n, s, m, l or x)",
                 self.scale
+            )));
+        }
+        if !matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) {
+            return Err(Error::Invalid(format!(
+                "FoloV2Config: unsupported spec {} (expected {FOLO2_SPEC_LEGACY} or {FOLO2_SPEC})",
+                self.spec
             )));
         }
         if self.num_classes == 0 {
@@ -250,6 +279,76 @@ impl ScalingV2 {
     /// Resolve scale parameters for a validated [`FoloV2Config`].
     pub fn of(cfg: &FoloV2Config) -> Self {
         let plus = usize::from(cfg.plus);
+        if cfg.is_legacy_spec() {
+            return match cfg.scale.as_str() {
+                "n" => ScalingV2 {
+                    width: 0.25,
+                    max_channels: 1024,
+                    stage2_m: 1,
+                    bb_m: 2 + plus,
+                    stage5_m: 2 + plus,
+                    neck_m: 1,
+                    out3_m: 1 + plus,
+                    out5_m: 2,
+                    hyper_edges: 16,
+                    c_box: 48,
+                    c_cls: 64,
+                },
+                "s" => ScalingV2 {
+                    width: 0.50,
+                    max_channels: 1024,
+                    stage2_m: 1,
+                    bb_m: 2 + plus,
+                    stage5_m: 2 + plus,
+                    neck_m: 1,
+                    out3_m: 1 + plus,
+                    out5_m: 2,
+                    hyper_edges: 32,
+                    c_box: 48,
+                    c_cls: 64,
+                },
+                "m" => ScalingV2 {
+                    width: 0.75,
+                    max_channels: 768,
+                    stage2_m: 2,
+                    bb_m: 3 + plus,
+                    stage5_m: 3 + plus,
+                    neck_m: 2,
+                    out3_m: 2 + plus,
+                    out5_m: 3,
+                    hyper_edges: 32,
+                    c_box: 64,
+                    c_cls: 128,
+                },
+                "l" => ScalingV2 {
+                    width: 1.00,
+                    max_channels: 768,
+                    stage2_m: 2,
+                    bb_m: 4 + plus,
+                    stage5_m: 4 + plus,
+                    neck_m: 2,
+                    out3_m: 2 + plus,
+                    out5_m: 3,
+                    hyper_edges: 48,
+                    c_box: 64,
+                    c_cls: 160,
+                },
+                "x" => ScalingV2 {
+                    width: 1.25,
+                    max_channels: 1024,
+                    stage2_m: 2,
+                    bb_m: 4 + plus,
+                    stage5_m: 4 + plus,
+                    neck_m: 2,
+                    out3_m: 2 + plus,
+                    out5_m: 4,
+                    hyper_edges: 64,
+                    c_box: 80,
+                    c_cls: 192,
+                },
+                other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
+            };
+        }
         match cfg.scale.as_str() {
             "n" => ScalingV2 {
                 width: 0.25,

@@ -283,20 +283,20 @@ fn playtest_r17_fixes_short_run_clone_mock_v2_metadata_and_estimate_basis() {
         assert!(this.new_run.is_none(), "short-run clone submitted cleanly");
         let created = this.store.runs.ready().unwrap().first().unwrap().clone();
         assert_eq!(this.store.run_arch(&created), ModelArch::v2(Arch::N));
-        // 3. Startup logs for a demo folo2-n run identify `folo2-n` and `1.98 M` params.
+        // 3. Startup logs for a demo folo2-n run identify `folo2-n` and `2.58 M` unfused trainable params.
         let logs = this.store.api.logs(&created.id).unwrap();
         assert!(logs.lines.iter().any(|l| l.message.contains("folo train folo2-n")));
-        assert!(logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 1.98 M params")));
+        assert!(logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 2.58 M params")));
     });
 
-    // 3b & 4. Seeded demo v2 model (`m_7c12`) has consistent 1.98M params, and demo v2 estimates
-    // use Reference basis instead of inheriting v1 Measured rows.
+    // 3b & 4. Seeded demo v2 model (`m_7c12`) has consistent 1.98M fused params, training logs show 2.58M
+    // unfused trainable params, and demo v2 estimates use Reference basis instead of v1 Measured rows.
     let mock = MockBackend::new(4200, true);
     let m_v2 = mock.models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
     assert_eq!(m_v2.params, 1_980_992);
     let d204_logs = mock.logs("run_d204").unwrap();
     assert!(d204_logs.lines.iter().any(|l| l.message.contains("folo train folo2-n")));
-    assert!(d204_logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 1.98 M params")));
+    assert!(d204_logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 2.58 M params")));
 
     let mut est_cfg = mock.runs().unwrap()[0].config.clone();
     est_cfg.arch = Arch::S;
