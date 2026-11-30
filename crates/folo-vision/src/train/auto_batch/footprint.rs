@@ -77,10 +77,15 @@ pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootp
 pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
     req.validate()?;
     let (is_v2, scale) = parse_arch(&req.arch)?;
-    let mut mconf = if is_v2 {
-        ModelConfig::new_v2(scale, req.num_classes)?
-    } else {
-        ModelConfig::new(scale, req.num_classes)?
+    let mut mconf = match &req.model_config {
+        Some(mc) => mc.clone(),
+        None => {
+            if is_v2 {
+                ModelConfig::new_v2(scale, req.num_classes)?
+            } else {
+                ModelConfig::new(scale, req.num_classes)?
+            }
+        }
     };
     mconf.head = req.head.as_str().into();
     let student = analyze_model(&mconf, req.imgsz as usize, req.amp, true)?;
@@ -106,10 +111,11 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let mut max_single = student.max_single_tensor;
     let mut max_fixed_tensor = student.max_weight_elems.saturating_mul(4);
 
-    if req.teacher_arch.is_some() || req.teacher_params.is_some() {
+    if req.teacher_arch.is_some() || req.teacher_params.is_some() || req.teacher_config.is_some() {
         let teacher_elem: u64 = if req.amp { 2 } else { 4 };
-        let t_stats = match &req.teacher_arch {
-            Some(t_arch) => {
+        let t_stats = match (&req.teacher_config, &req.teacher_arch) {
+            (Some(tc), _) => Some(analyze_model(tc, req.imgsz as usize, req.amp, false)?),
+            (None, Some(t_arch)) => {
                 let (t_v2, ts) = parse_arch(t_arch)?;
                 let mut tconf = if t_v2 {
                     ModelConfig::new_v2(ts, req.num_classes)?
@@ -119,7 +125,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
                 tconf.head = req.teacher_head.as_str().into();
                 Some(analyze_model(&tconf, req.imgsz as usize, req.amp, false)?)
             }
-            None => None,
+            (None, None) => None,
         };
         let teacher_params = match (req.teacher_params, &t_stats) {
             (Some(p), _) => p as u64,
@@ -149,15 +155,10 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let fixed_bytes = pool_round(fixed).saturating_add(FIXED_WORKSPACE_BYTES);
     let per_sample_bytes = pool_round(per_sample).max(max_single);
 
-    // Epoch validation (`Trainer::validate_epoch`) runs a temporary `F32` `fused_eval_clone()` while live model,
-    // optimizer, EMA, and any teacher remain resident.
-    let mut eval_mconf = if is_v2 {
-        ModelConfig::new_v2(scale, req.num_classes)?
-    } else {
-        ModelConfig::new(scale, req.num_classes)?
-    };
-    eval_mconf.head = "o2m".into();
-    let eval_stats = analyze_model(&eval_mconf, req.imgsz as usize, false, false)?;
+    // Epoch validation (`Trainer::validate_epoch`) runs a temporary `F32` `fused_eval_clone()` with the model's
+    // active head (`o2m` or `o2o` with `PeakSuppress`) while live model, optimizer, EMA, and any teacher remain
+    // resident.
+    let eval_stats = analyze_model(&mconf, req.imgsz as usize, false, false)?;
     let eval_fixed_bytes = fixed_bytes.saturating_add(pool_round(params_bytes));
     let eval_per_sample_bytes =
         pool_round((eval_stats.eval_forward_bytes / 2).max(eval_stats.max_single_tensor));
@@ -701,15 +702,19 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.conv_bn_act(cfg.in_channels, c0, 3, 1, h2, h2);
     }
     st.conv_bn_act(c0, c1, 3, 1, h4, h4);
-    for _ in 0..s.stage2_m {
-        st.ws_qarep_3x3(c1, c1, h4, h4);
+    if cfg.is_legacy_spec() {
+        for _ in 0..s.stage2_m {
+            st.ws_qarep_3x3(c1, c1, h4, h4);
+        }
+    } else {
+        st.folo_block(c1, c1, s.stage2_m, c1 / 2, h4, h4);
     }
     st.conv_bn_act(c1, c3, 3, 1, h8, h8);
     st.folo_block(c3, c4, s.bb_m, c3 / 2, h8, h8);
     st.conv_bn_act(c4, c5, 3, 1, h16, h16);
     st.folo_block(c5, c6, s.bb_m, c6 / 2, h16, h16);
     st.conv_bn_act(c6, c7, 3, 1, h32, h32);
-    st.folo_block(c7, c8, s.bb_m, c8 / 2, h32, h32);
+    st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32, h32);
     st.sppf(c8, c9, h32, h32);
     st.hyper_context(c9, s.hyper_edges, h32, h32);
 
@@ -748,17 +753,25 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, hw);
     }
     if cfg.has_o2o() {
-        let saved_eval = st.eval_forward_bytes;
         for (&cin, &stride) in chs.iter().zip(&strides) {
             let hw = imgsz / stride;
             st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, hw);
             st.conv2d_bias(s.c_cls, 1, 1, hw, hw); // PeakSuppress::gate
+            // PeakSuppress spatial competition intermediates (`maxpool`, `diff`, `pen`, `out`: 4× `[C, H, W]`).
+            let logit_bytes = (cfg.num_classes as u64)
+                .saturating_mul(hw as u64)
+                .saturating_mul(hw as u64)
+                .saturating_mul(elem);
+            st.eval_forward_bytes = st.eval_forward_bytes.saturating_add(logit_bytes.saturating_mul(4));
+            st.per_sample_bytes = st.per_sample_bytes.saturating_add(logit_bytes.saturating_mul(4));
+            st.record_single(logit_bytes);
             st.params = st.params.saturating_add(cfg.num_classes as u64); // PeakSuppress::alpha_raw
             st.max_weight_elems = st.max_weight_elems.max(cfg.num_classes as u64);
         }
         // Under default `o2o_detach == true`, `LazyAlignHead::forward_o2o` re-runs the shared box branch
         // (`forward_box_only`) on detached features during training: zero extra parameters or eval memory,
         // but a second set of box-branch autograd activations.
+        let saved_eval = st.eval_forward_bytes;
         let saved_params = st.params;
         let saved_conv_weights = st.conv_weight_params;
         let saved_bn_buffers = st.bn_buffers;

@@ -47,6 +47,18 @@ pub fn arch_spec(arch: Arch) -> (u64, f64, f32, f64) {
     }
 }
 
+/// Per-architecture constants for a canonical architecture name (`folo-*` or compact `folo2-*`).
+pub fn arch_spec_name(arch_name: &str, fallback: Arch) -> (u64, f64, f32, f64) {
+    match arch_name {
+        "folo2-n" => (1_980_992, 5.43, 440.0, 2.7),
+        "folo2-s" => (7_179_024, 18.20, 290.0, 4.7),
+        "folo2-m" => (18_159_872, 48.46, 155.0, 8.9),
+        "folo2-l" => (25_059_616, 83.32, 92.0, 15.6),
+        "folo2-x" => (47_235_760, 135.57, 56.0, 21.5),
+        _ => arch_spec(fallback),
+    }
+}
+
 /// Rounds to 3 decimals (the confidence grid of docs/METRICS.md).
 pub(super) fn r3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0

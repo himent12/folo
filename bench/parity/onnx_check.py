@@ -75,13 +75,14 @@ def rel_err(a, b):
     return np.abs(a - b) / np.maximum(np.maximum(np.abs(a), np.abs(b)), 1.0)
 
 
-def match_rows(rows, pool, tol):
-    """Greedily pairs each of `rows` with an unused row of `pool` of the same class whose score and box agree within
-    `tol`. Returns (pairs, unmatched row indices, worst box error of the pairs)."""
+def match_rows(rows, pool, tol, score_tol=None):
+    """Greedily pairs each of `rows` with an unused row of `pool` of the same class whose score (within `score_tol`,
+    defaulting to `tol`) and box (within `tol`) agree. Returns (pairs, unmatched row indices, worst box error)."""
+    s_tol = tol if score_tol is None else score_tol
     used = np.zeros(len(pool), dtype=bool)
     pairs, missing, worst = [], [], 0.0
     for i, row in enumerate(rows):
-        cand = np.flatnonzero((~used) & (pool[:, 5] == row[5]) & (rel_err(pool[:, 4], row[4]) <= tol))
+        cand = np.flatnonzero((~used) & (pool[:, 5] == row[5]) & (rel_err(pool[:, 4], row[4]) <= s_tol))
         good = [(float(np.max(rel_err(pool[j, :4], row[:4]))), j) for j in cand]
         good = [(e, j) for e, j in good if e <= tol]
         if good:
@@ -94,10 +95,11 @@ def match_rows(rows, pool, tol):
     return pairs, missing, worst
 
 
-def compare_rows(got, want, tol, pool=None):
+def compare_rows(got, want, tol, pool=None, score_tol=None):
     """End-to-end rows (see the module docs). `pool` is FOLO's longer list (the top K + extra rows, same order): every
     ONNX row must be one of its rows, and every FOLO row of the top K must be in the ONNX output unless its score is
-    within `tol` of the K-th (it may have swapped with a row just past the cutoff, which the pool then holds)."""
+    within `score_tol` (defaulting to `tol`) of the K-th (it may have swapped with a row just past the cutoff)."""
+    s_tol = tol if score_tol is None else score_tol
     got = got.astype(np.float64)
     want = want.astype(np.float64)
     pool = want if pool is None else pool.astype(np.float64)
@@ -110,19 +112,19 @@ def compare_rows(got, want, tol, pool=None):
     for b in range(want.shape[0]):
         g, w, p = got[b], want[b], pool[b]
         # Every ONNX row is a FOLO row (class, score and box), from the top K or just past it.
-        _, foreign, e1 = match_rows(g, p, tol)
+        _, foreign, e1 = match_rows(g, p, tol, s_tol)
         problems += [["onnx row not in the FOLO pool", b, int(i), g[i].tolist()] for i in foreign]
         # Every FOLO row of the top K is in the ONNX output, unless it sits at the cutoff.
-        _, missing, e2 = match_rows(w, g, tol)
+        _, missing, e2 = match_rows(w, g, tol, s_tol)
         last = w[-1, 4] if len(w) else 0.0
         for i in missing:
-            if rel_err(w[i, 4], last) <= tol and len(p) > len(w):
+            if rel_err(w[i, 4], last) <= s_tol and len(p) > len(w):
                 boundary += 1
             else:
                 problems.append(["folo row missing from the onnx output", b, int(i), w[i].tolist()])
         worst_box = max(worst_box, e1, e2)
     return {
-        "ok": bool(worst_score <= tol and not problems),
+        "ok": bool(worst_score <= s_tol and not problems),
         "max_rel_err_score": worst_score,
         "max_rel_err_box": worst_box,
         "boundary_rows": boundary,
@@ -153,7 +155,7 @@ def check_case(base, case, bench):
         for name, spec in expected.items():
             if spec.get("match") == "rows":
                 pool = load(base, spec["pool"]) if "pool" in spec else None
-                c = compare_rows(outs[name], load(base, spec), case["tolerance"], pool)
+                c = compare_rows(outs[name], load(base, spec), case["tolerance"], pool, case.get("score_tolerance"))
             else:
                 c = compare(outs[name], load(base, spec), case["tolerance"], case.get("mean_tolerance"))
             run[name] = c

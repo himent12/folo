@@ -30,11 +30,11 @@ export const MS_PER_PASS: Record<string, number> = {
   'folo-m': 6.5,
   'folo-l': 9,
   'folo-x': 13,
-  'folo2-n': 3.2,
-  'folo2-s': 4.4,
-  'folo2-m': 6.8,
-  'folo2-l': 9.4,
-  'folo2-x': 13.5,
+  'folo2-n': 2.6,
+  'folo2-s': 3.6,
+  'folo2-m': 5.6,
+  'folo2-l': 8.4,
+  'folo2-x': 11.0,
 };
 /** The speed a model entry reports: milliseconds per image on the server's GPU, by architecture. */
 export const MS_PER_IMAGE: Record<string, number> = {
@@ -43,11 +43,11 @@ export const MS_PER_IMAGE: Record<string, number> = {
   'folo-m': 7.8,
   'folo-l': 11.9,
   'folo-x': 18.6,
-  'folo2-n': 2.5,
-  'folo2-s': 4.3,
-  'folo2-m': 8.1,
-  'folo2-l': 12.3,
-  'folo2-x': 19.2,
+  'folo2-n': 1.95,
+  'folo2-s': 3.5,
+  'folo2-m': 6.6,
+  'folo2-l': 11.0,
+  'folo2-x': 15.8,
 };
 /** Parameters by architecture, as a model reports them. */
 export const PARAMS: Record<string, number> = {
@@ -56,11 +56,11 @@ export const PARAMS: Record<string, number> = {
   'folo-m': 20_100_000,
   'folo-l': 25_400_000,
   'folo-x': 57_000_000,
-  'folo2-n': 2_850_000,
-  'folo2-s': 9_850_000,
-  'folo2-m': 20_800_000,
-  'folo2-l': 26_200_000,
-  'folo2-x': 58_800_000,
+  'folo2-n': 1_980_992,
+  'folo2-s': 7_179_024,
+  'folo2-m': 18_159_872,
+  'folo2-l': 25_059_616,
+  'folo2-x': 47_235_760,
 };
 /** An agent answers this many images per call (as agent labeling batches them), a call every 1.5 s. */
 export const PER_CALL: Record<LabelAgentId, number> = { claude: 4, codex: 8, antigravity: 8 };

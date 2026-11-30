@@ -71,16 +71,38 @@ pub fn scale_row(scale: &str) -> Option<(f64, f64, u32)> {
     })
 }
 
-/// `(depth, width, max_channels)` of a v2-Iso scale (`folo2-n/s/m/l/x`, docs/MODEL.md §11).
-pub fn scale_row_v2(scale: &str) -> Option<(f64, f64, u32)> {
-    Some(match scale {
-        "n" => (1.00, 0.25, 1024),
-        "s" => (1.00, 0.50, 1024),
-        "m" => (1.00, 0.75, 768),
-        "l" => (1.00, 1.00, 768),
-        "x" => (1.00, 1.25, 1024),
+/// Legacy FOLO v2 architecture spec (`folo2` pre-compaction layout, kept for loading existing `.folo` files).
+pub const FOLO2_SPEC_LEGACY: u32 = 2;
+
+/// Current compact FOLO v2 architecture spec (`folo2`, docs/MODEL.md §11).
+pub const FOLO2_SPEC: u32 = 3;
+
+/// `(depth, width, max_channels)` of a v2 scale for a specific `spec` (`2` legacy or `3` compact).
+pub fn scale_row_v2_spec(scale: &str, spec: u32) -> Option<(f64, f64, u32)> {
+    Some(match spec {
+        FOLO2_SPEC_LEGACY => match scale {
+            "n" => (1.00, 0.25, 1024),
+            "s" => (1.00, 0.50, 1024),
+            "m" => (1.00, 0.75, 768),
+            "l" => (1.00, 1.00, 768),
+            "x" => (1.00, 1.25, 1024),
+            _ => return None,
+        },
+        FOLO2_SPEC => match scale {
+            "n" => (1.00, 0.25, 768),
+            "s" => (1.00, 0.50, 768),
+            "m" => (1.00, 0.75, 768),
+            "l" => (1.00, 1.00, 512),
+            "x" => (1.00, 1.25, 640),
+            _ => return None,
+        },
         _ => return None,
     })
+}
+
+/// `(depth, width, max_channels)` of the current compact v2-Iso scale (`folo2-n/s/m/l/x`, spec 3, docs/MODEL.md §11).
+pub fn scale_row_v2(scale: &str) -> Option<(f64, f64, u32)> {
+    scale_row_v2_spec(scale, FOLO2_SPEC)
 }
 
 fn default_bn_eps() -> f64 {
@@ -95,9 +117,9 @@ fn default_bn_momentum() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-    /// `"folo"` (v1, spec 1) or `"folo2"` (v2-Iso, spec 2).
+    /// `"folo"` (v1, spec 1) or `"folo2"` (v2-Iso, legacy spec 2 or compact spec 3).
     pub family: String,
-    /// Spec version: `1` for `"folo"`, `2` for `"folo2"`.
+    /// Spec version: `1` for `"folo"`, `2` (legacy) or `3` (compact) for `"folo2"`.
     pub spec: u32,
     /// `n s m l x`.
     pub scale: String,
@@ -170,13 +192,24 @@ impl ModelConfig {
         Ok(c)
     }
 
-    /// The v2-Iso (`folo2-<scale>`) config of a scale with `num_classes` classes.
+    /// The v2-Iso (`folo2-<scale>`) config of a scale with `num_classes` classes using the current compact spec.
     pub fn new_v2(scale: &str, num_classes: usize) -> Result<Self> {
-        let (depth, width, max_channels) = scale_row_v2(scale)
+        Self::new_v2_spec(scale, num_classes, FOLO2_SPEC)
+    }
+
+    /// The v2-Iso (`folo2-<scale>`) config of a scale with `num_classes` classes for an explicit `spec`
+    /// (`2` legacy or `3` compact).
+    pub fn new_v2_spec(scale: &str, num_classes: usize, spec: u32) -> Result<Self> {
+        if !matches!(spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) {
+            return Err(Error::Metadata(format!(
+                "spec {spec} is not supported for family `folo2` (expected {FOLO2_SPEC_LEGACY} or {FOLO2_SPEC})"
+            )));
+        }
+        let (depth, width, max_channels) = scale_row_v2_spec(scale, spec)
             .ok_or_else(|| Error::Metadata(format!("unknown scale `{scale}` (expected n, s, m, l or x)")))?;
         let c = ModelConfig {
             family: "folo2".into(),
-            spec: 2,
+            spec,
             scale: scale.into(),
             depth,
             width,
@@ -227,17 +260,24 @@ impl ModelConfig {
                 scale_row(&self.scale)
             }
             "folo2" => {
-                if self.spec != 2 {
-                    bad.push(format!("spec {} is not supported for family `folo2` (expected 2)", self.spec));
+                if !matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) {
+                    bad.push(format!(
+                        "spec {} is not supported for family `folo2` (expected {FOLO2_SPEC_LEGACY} or {FOLO2_SPEC})",
+                        self.spec
+                    ));
+                    None
+                } else {
+                    scale_row_v2_spec(&self.scale, self.spec)
                 }
-                scale_row_v2(&self.scale)
             }
             other => {
                 bad.push(format!("family is `{other}`, expected `folo` or `folo2`"));
                 None
             }
         };
-        if matches!(self.family.as_str(), "folo" | "folo2") {
+        let check_row = self.family == "folo"
+            || (self.family == "folo2" && matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC));
+        if check_row {
             match row {
                 None => bad.push(format!("unknown scale `{}`", self.scale)),
                 Some((d, w, m)) => {
@@ -531,7 +571,7 @@ mod tests {
             let mut v2 = ModelConfig::new_v2(scale, 10).unwrap();
             assert!(v2.is_v2());
             assert_eq!(v2.family, "folo2");
-            assert_eq!(v2.spec, 2);
+            assert_eq!(v2.spec, FOLO2_SPEC);
             v2.head = "o2o".into();
             v2.iou_head = Some(true);
             v2.plus = Some(false);
@@ -548,11 +588,22 @@ mod tests {
             assert_eq!(meta.arch, format!("folo2-{scale}"));
             let map = meta.to_map();
             assert_eq!(Metadata::from_map(&map).unwrap(), meta);
+
+            // Legacy spec 2 files still validate with their original max_channels table.
+            let legacy = ModelConfig::new_v2_spec(scale, 10, FOLO2_SPEC_LEGACY).unwrap();
+            assert_eq!(legacy.spec, FOLO2_SPEC_LEGACY);
+            legacy.validate().unwrap();
         }
 
         let mut bad_v2 = ModelConfig::new_v2("n", 4).unwrap();
         bad_v2.spec = 1;
         assert!(bad_v2.validate().is_err());
+        bad_v2.spec = 4;
+        assert!(bad_v2.validate().is_err());
+        // Cross-spec max_channels mismatch is rejected.
+        let mut mixed = ModelConfig::new_v2("n", 4).unwrap();
+        mixed.spec = FOLO2_SPEC_LEGACY;
+        assert!(mixed.validate().is_err());
     }
 
     #[test]

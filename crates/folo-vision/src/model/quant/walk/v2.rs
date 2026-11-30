@@ -142,30 +142,38 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
 
     let mut y = e.stem_v2("backbone.stem.conv", &bb.stem, x)?;
 
-    let down2_out_f32 = match bb.stage2.items().first() {
-        Some(first) => e.wants_f32_rep("backbone.stage2.rep0", first),
-        None => e.wants_f32("backbone.down3", &bb.down3) && e.wants_f32("neck.p2_proj", &nk.p2_proj),
+    let down2_out_f32 = match &bb.stage2 {
+        crate::model::v2::Stage2V2::Folo(fb) => e.wants_f32("backbone.stage2.cv1", &fb.cv1),
+        crate::model::v2::Stage2V2::RepList(list) => match list.items().first() {
+            Some(first) => e.wants_f32_rep("backbone.stage2.rep0", first),
+            None => e.wants_f32("backbone.down3", &bb.down3) && e.wants_f32("neck.p2_proj", &nk.p2_proj),
+        },
     };
     y = run_conv(e, "backbone.down2", &bb.down2, &[&y], None, down2_out_f32)?;
 
     let down3_f32 = e.wants_f32("backbone.down3", &bb.down3);
     let p2_proj_f32 = e.wants_f32("neck.p2_proj", &nk.p2_proj);
-    let n_s2 = bb.stage2.len();
     nb.set("backbone.stage2");
-    for (j, rep) in bb.stage2.iter().enumerate() {
-        let next_f32 = if j + 1 < n_s2 {
-            let lr = nb.push_rep(j + 1);
-            let ok = e.wants_f32_rep(nb.as_str(), &bb.stage2.items()[j + 1]);
-            nb.restore(lr);
-            ok
-        } else {
-            down3_f32 && p2_proj_f32
-        };
-        let lr = nb.push_rep(j);
-        y = e.rep_conv(nb.as_str(), rep, &y, next_f32)?;
-        nb.restore(lr);
-    }
-    let p2 = y;
+    let p2 = match &bb.stage2 {
+        crate::model::v2::Stage2V2::Folo(fb) => folo_block(e, &mut nb, fb, &[&y], down3_f32 && p2_proj_f32)?,
+        crate::model::v2::Stage2V2::RepList(list) => {
+            let n_s2 = list.len();
+            for (j, rep) in list.iter().enumerate() {
+                let next_f32 = if j + 1 < n_s2 {
+                    let lr = nb.push_rep(j + 1);
+                    let ok = e.wants_f32_rep(nb.as_str(), &list.items()[j + 1]);
+                    nb.restore(lr);
+                    ok
+                } else {
+                    down3_f32 && p2_proj_f32
+                };
+                let lr = nb.push_rep(j);
+                y = e.rep_conv(nb.as_str(), rep, &y, next_f32)?;
+                nb.restore(lr);
+            }
+            y
+        }
+    };
 
     y = run_conv(
         e,

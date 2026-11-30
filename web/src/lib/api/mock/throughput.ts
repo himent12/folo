@@ -37,11 +37,11 @@ const REF_E2E_640: Record<Arch, number> = {
   'folo-m': 11.4,
   'folo-l': 12.4,
   'folo-x': 16.0,
-  'folo2-n': 5.28,
-  'folo2-s': 7.97,
-  'folo2-m': 11.55,
-  'folo2-l': 12.55,
-  'folo2-x': 16.2,
+  'folo2-n': 4.85,
+  'folo2-s': 7.42,
+  'folo2-m': 10.15,
+  'folo2-l': 12.2,
+  'folo2-x': 14.1,
 };
 
 const area = (imgsz: number) => (imgsz / 640) ** 2;

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use folo_server::api::*;
 use folo_server::store::{FEATURE_FOLO2_ARCH, TileConfig, TtaConfig};
-use folo_server::{Options, RealStore, Server};
+use folo_server::{Options, RealStore, Server, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
@@ -78,6 +78,8 @@ async fn folo2_capability_estimate_cli_and_cloud_refusal_on_mock() {
     assert_eq!(hdrs.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some("folo2-n"));
     let model_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(model_json["arch_name"], "folo2-n", "{model_json}");
+    assert_eq!(model_json["params"], 1_980_992, "{model_json}");
+    assert_eq!(model_json["flops_g"], 5.43, "{model_json}");
     let list_json: Value = ok(&app, get("/api/models")).await;
     let listed = list_json["models"]
         .as_array()
@@ -171,6 +173,8 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     assert_eq!(headers.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some("folo2-n"));
     let model_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(model_json["arch_name"], "folo2-n", "{model_json}");
+    // Compact folo2-n at imgsz=64: 5.43 * (64/640)^2 = 0.0543 -> rounded to 0.05 (vs v1's 0.07).
+    assert_eq!(model_json["flops_g"], 0.05, "{model_json}");
 
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -467,10 +471,11 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     }
     loop {
         let r: Run = ok(&app, get(&format!("/api/runs/{}", long_run.id))).await;
-        if !matches!(r.status, RunStatus::Queued | RunStatus::Running) {
+        if !matches!(r.status, RunStatus::Queued | RunStatus::Running | RunStatus::Stopping) {
             break;
         }
         assert!(Instant::now() < deadline, "resumed folo2 run did not stop cleanly: {r:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    store.shutdown();
 }

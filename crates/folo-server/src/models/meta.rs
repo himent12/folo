@@ -21,6 +21,8 @@ pub struct FileMeta {
     pub arch: Arch,
     /// Exact `folo.arch` string from the header (e.g. `"folo-n"` or `"folo2-n"`).
     pub arch_name: String,
+    /// `folo.config.spec` (`1` for v1, `2` legacy v2, `3` compact v2).
+    pub spec: u32,
     /// `folo.imgsz`.
     pub imgsz: u32,
     /// `folo.classes`.
@@ -80,7 +82,7 @@ pub(super) fn trained_with(train: Option<&String>) -> Option<TrainedWith> {
     Some(TrainedWith { amp: t.amp, imgsz: t.imgsz, epochs: t.epochs })
 }
 
-/// GFLOPs per image at 640 px (docs/MODEL.md §3, 80 classes); the class count changes them by well under 1%.
+/// GFLOPs per image at 640 px (docs/MODEL.md §3 for v1, §11 for v2); the class count changes them by well under 1%.
 pub(crate) fn gflops_640(arch: Arch) -> f64 {
     match arch {
         Arch::N => 6.54,
@@ -91,9 +93,26 @@ pub(crate) fn gflops_640(arch: Arch) -> f64 {
     }
 }
 
-/// GFLOPs per image at `imgsz` (the 640 px figure scaled by the pixel count).
-pub fn flops_g(arch: Arch, imgsz: u32) -> f64 {
-    let g = gflops_640(arch) * (imgsz as f64 / 640.0).powi(2);
+/// GFLOPs per image at 640 px for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
+pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
+    match arch_name {
+        "folo2-n" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 6.57,
+        "folo2-s" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 21.67,
+        "folo2-m" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 56.52,
+        "folo2-l" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 103.00,
+        "folo2-x" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 180.32,
+        "folo2-n" => 5.43,
+        "folo2-s" => 18.20,
+        "folo2-m" => 48.46,
+        "folo2-l" => 83.32,
+        "folo2-x" => 135.57,
+        _ => gflops_640(fallback),
+    }
+}
+
+/// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
+pub fn flops_g_for(arch_name: &str, spec: u32, fallback: Arch, imgsz: u32) -> f64 {
+    let g = gflops_640_for(arch_name, spec, fallback) * (imgsz as f64 / 640.0).powi(2);
     (g * 100.0).round() / 100.0
 }
 
@@ -144,6 +163,7 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
     Ok(FileMeta {
         arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),
         arch_name: canonical_arch,
+        spec: m.config.spec,
         imgsz: m.imgsz,
         classes: m.classes.clone(),
         params,
@@ -211,7 +231,7 @@ pub fn model_of(
         imgsz: meta.imgsz,
         classes: meta.classes.clone(),
         params: meta.params,
-        flops_g: flops_g(meta.arch, meta.imgsz),
+        flops_g: flops_g_for(&meta.arch_name, meta.spec, meta.arch, meta.imgsz),
         bytes: meta.bytes,
         created: meta.created.clone(),
         run_id,
@@ -228,4 +248,25 @@ pub fn model_of(
 pub fn file_model_id(path: &Path) -> String {
     let h = fnv1a(path.to_string_lossy().as_bytes());
     format!("m_{:08x}", (h >> 32) as u32 ^ h as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
+
+    #[test]
+    fn flops_g_for_matches_640_specs_across_v1_legacy_v2_and_compact_v2() {
+        for (name, arch, legacy_gf, compact_gf) in [
+            ("folo2-n", Arch::N, 6.57, 5.43),
+            ("folo2-s", Arch::S, 21.67, 18.20),
+            ("folo2-m", Arch::M, 56.52, 48.46),
+            ("folo2-l", Arch::L, 103.00, 83.32),
+            ("folo2-x", Arch::X, 180.32, 135.57),
+        ] {
+            assert_eq!(flops_g_for(name, FOLO2_SPEC_LEGACY, arch, 640), legacy_gf);
+            assert_eq!(flops_g_for(name, FOLO2_SPEC, arch, 640), compact_gf);
+        }
+        assert_eq!(flops_g_for("folo-n", 1, Arch::N, 640), 6.54);
+    }
 }

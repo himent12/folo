@@ -34,7 +34,7 @@ use crate::store::Store;
 use crate::util::rfc3339;
 use datasets::DatasetEntry;
 use models::StaticModel;
-use runs::{SimRun, arch_spec};
+use runs::{SimRun, arch_spec_name};
 
 pub use cloud::{ENV_MOCK_CLOUD, MockCloud, PHASE_S};
 pub use runs::TICK;
@@ -244,8 +244,9 @@ impl MockStore {
             let Some(id) = run.current_model(&snap) else { continue };
             let best = run.curve.best(run.epochs_done(&snap)).map_or(1, |b| b.epoch);
             let val = run.curve.val(best);
-            let (params, flops_g, ..) = arch_spec(run.config.arch);
             let arch_name = run.arch_override.clone().unwrap_or_else(|| run.config.arch.as_str().to_string());
+            let (params, flops_640, ..) = arch_spec_name(&arch_name, run.config.arch);
+            let flops_g = ((flops_640 * (run.config.imgsz as f64 / 640.0).powi(2)) * 100.0).round() / 100.0;
             out.push((
                 Model {
                     id,

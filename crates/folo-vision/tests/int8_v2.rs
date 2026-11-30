@@ -483,12 +483,12 @@ fn folo2_int8_predictor_and_validator_end_to_end() {
     assert_eq!(r1.report.map50, r2.report.map50);
 }
 
-/// Regression: isolated interior candidate on a `folo2-m` P5 level (`20×20`, `64→64` `conv1` eligible for
+/// Regression: isolated interior candidate on a `folo2-l` P5 level (`20×20`, `64→64` `conv1` eligible for
 /// Winograd F(2×2)) with poisoned uninitialized CPU buffers must match dense box logits bit-for-bit.
 #[test]
 fn folo2_candidate_first_f2x2_tile_patch_matches_dense_with_poison() {
     folo_core::cpu::poison_uninit(true);
-    let mut m = FoloV2Model::with_rng(FoloV2Config::new("m", 2).unwrap(), &mut Rng::seed(81)).unwrap();
+    let mut m = FoloV2Model::with_rng(FoloV2Config::new("l", 2).unwrap(), &mut Rng::seed(81)).unwrap();
     m.fuse().unwrap();
 
     // Silence P3/P4 completely and make P5 (`20×20`, `< 24` -> Winograd F(2×2)) fire only on its top peak

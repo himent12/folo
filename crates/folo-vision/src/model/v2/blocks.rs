@@ -358,7 +358,7 @@ impl Fuse for WsQARepConv3x3 {
 /// Hardware-aligned QARep-CSP / Rep-ELAN block (`FoloBlock`).
 ///
 /// Enforces two hardware invariants:
-/// 1. Every `c_mid` is a multiple of 16 (`≥ 32` on `n`, `≥ 64` on `s`) — zero narrow `< 32` convs.
+/// 1. Every `c_mid` is a multiple of 16 (`≥ 16` on `n`, `≥ 32` on `s`).
 /// 2. `cv2` reads at most 3 concat parts (`[cv1_out, (y_mid), y_last]`), staying inside `MAX_CAT_PARTS = 4`
 ///    for zero-copy `forward_cat`.
 pub struct FoloBlock {

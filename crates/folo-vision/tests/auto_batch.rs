@@ -38,6 +38,8 @@ fn base_req(arch: &str) -> AutoBatchRequest {
         teacher_arch: None,
         teacher_head: HeadMode::O2m,
         teacher_params: None,
+        model_config: None,
+        teacher_config: None,
     }
 }
 

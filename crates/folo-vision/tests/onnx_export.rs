@@ -430,27 +430,47 @@ fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &st
     if decode && out.mode == HeadMode::O2o {
         let nc = out.num_classes;
         let k = max_det.min(out.num_anchors());
-        let pool_k = (k + 16).min(out.num_anchors());
-        let select = |lim: usize| -> Tensor {
-            let nms = NmsConfig {
-                conf: f32::NEG_INFINITY,
-                max_det: lim,
-                multi_label: true,
-                ..NmsConfig::default()
-            };
-            let mut rows = Vec::new();
-            for (boxes, scores) in out.decode_images(alpha).unwrap() {
-                let d = topk_detections(&boxes, &scores, nc, &nms);
-                assert_eq!(d.len(), lim, "{tag}: {lim} rows");
-                for d in d {
-                    rows.extend([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2, d.score, d.class as f32]);
+        let pool_k = (k + 16).min(out.num_anchors() * nc);
+        let decoded = out.decode_images(alpha).unwrap();
+        let nms =
+            NmsConfig { conf: f32::NEG_INFINITY, max_det: k, multi_label: true, ..NmsConfig::default() };
+        let mut want_rows = Vec::with_capacity(out.batch() * k * 6);
+        let mut pool_rows = Vec::with_capacity(out.batch() * pool_k * 6);
+        for (boxes, scores) in &decoded {
+            let d = topk_detections(boxes, scores, nc, &nms);
+            assert_eq!(d.len(), k, "{tag}: {k} rows");
+            for d in d {
+                want_rows.extend([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2, d.score, d.class as f32]);
+            }
+            // Pool holds the top `pool_k` (anchor, class) pairs among the top `min(pool_k, A)` anchors so
+            // near-cutoff ties (including when `k == A` and `A * nc > k`) still find their runner-up row.
+            let anchor_lim = pool_k.min(boxes.len());
+            let mut anchors: Vec<(f32, usize)> = scores
+                .chunks_exact(nc)
+                .enumerate()
+                .map(|(a, row)| (row.iter().copied().fold(f32::NEG_INFINITY, f32::max), a))
+                .collect();
+            anchors.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            anchors.truncate(anchor_lim);
+            let mut pairs: Vec<(f32, usize, usize)> = Vec::with_capacity(anchor_lim * nc);
+            for &(_, a) in &anchors {
+                for (c, &s) in scores[a * nc..(a + 1) * nc].iter().enumerate() {
+                    pairs.push((s, a, c));
                 }
             }
-            Tensor::from_vec(rows, [out.batch(), lim, 6]).unwrap()
-        };
-        let mut spec = dump(dir, &format!("{tag}-detections.f32"), &select(k));
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            pairs.truncate(pool_k);
+            assert_eq!(pairs.len(), pool_k, "{tag}: {pool_k} pool rows");
+            for (s, a, c) in pairs {
+                let b = boxes[a];
+                pool_rows.extend([b.x1, b.y1, b.x2, b.y2, s, c as f32]);
+            }
+        }
+        let want_t = Tensor::from_vec(want_rows, [out.batch(), k, 6]).unwrap();
+        let pool_t = Tensor::from_vec(pool_rows, [out.batch(), pool_k, 6]).unwrap();
+        let mut spec = dump(dir, &format!("{tag}-detections.f32"), &want_t);
         spec["match"] = json!("rows");
-        spec["pool"] = dump(dir, &format!("{tag}-pool.f32"), &select(pool_k));
+        spec["pool"] = dump(dir, &format!("{tag}-pool.f32"), &pool_t);
         json!({ "detections": spec })
     } else if decode {
         let nc = out.num_classes;
@@ -609,7 +629,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             (false, true) => TOL_F32_DEC,
             (false, false) => TOL_F32_RAW,
         };
-        cases.push(json!({
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if opts.half { "float16" } else { "float32" },
@@ -617,7 +637,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if opts.half && opts.decode {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // FOLO v2 with `o2o` (`PeakSuppress`), `iou_head`, `plus=true`, `spd_stem=false`, `fullpad=false`.
@@ -664,14 +688,13 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
                 ref_v2(&out, opts.decode, opts.max_det, &dir, &format!("{name}-{i}"))
             })
             .collect();
-        let tol = if opts.half {
-            TOL_F16_RAW
-        } else if opts.decode {
-            TOL_F32_DEC
-        } else {
-            TOL_F32_RAW
+        let tol = match (opts.half, opts.decode) {
+            (true, true) => TOL_F16_DEC,
+            (true, false) => TOL_F16_RAW,
+            (false, true) => TOL_F32_DEC,
+            (false, false) => TOL_F32_RAW,
         };
-        cases.push(json!({
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if opts.half { "float16" } else { "float32" },
@@ -679,7 +702,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if opts.half && opts.decode {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // Also test `folo2-s` with `iou_head=true` in `o2m` decoded mode + `DynamicAxes::HW`.
@@ -739,8 +766,8 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
                 ref_v2(&out, true, opts.max_det, &dir, &format!("{name}-{i}"))
             })
             .collect();
-        let tol = if half { TOL_F16_RAW } else { TOL_F32_DEC };
-        cases.push(json!({
+        let tol = if half { TOL_F16_DEC } else { TOL_F32_DEC };
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if half { "float16" } else { "float32" },
@@ -748,7 +775,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if half {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // End-to-end `export_file_with_axes` on a saved `folo2-n` `.folo` checkpoint (`o2o` + `iou_head`,

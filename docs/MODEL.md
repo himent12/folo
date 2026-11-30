@@ -1725,8 +1725,9 @@ AGPL-3.0: never commit them, any derived file, or the conversion script; gate th
 FOLO v2-Iso (`crates/folo-vision/src/model/v2/`) is a clean-sheet, hardware-co-designed detector family built on
 standard CPU/GPU autograd primitives and ONNX opset-17-expressible ops. `FoloV2Model::forward` returns
 `HeadOutputV2 { box_raw, cls_raw, iou_raw, mode, o2o, anchors, reg_max, num_classes }`, which converts into v1's
-`HeadOutput` via `HeadOutputV2::into_head_output()` (`FoloV2Model::to_onnx` / `export::onnx::export_v2` export fused
-v2 models to ONNX opset 17; `model::quant` and the v1 `Trainer`/`Predictor` CLI paths currently target v1 `FoloModel`).
+`HeadOutput` via `HeadOutputV2::into_head_output()`. `folo2-*` models are first-class across `Trainer`, `Predictor`,
+`folo val`, CPU int8 (`model::quant`), ONNX opset-17 export (`export::onnx::export_v2`), and `folo-wasm`. Newly
+built models write `family: "folo2", spec: 3` (pre-compaction `spec: 2` files remain loadable and resumable).
 
 ### 11.1 Scaling and `FoloV2Config`
 
@@ -1741,17 +1742,20 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `FoloV2Config::new(scale, num_classes)` defaults to `in_channels = 3`, `reg_max = 16` (`≥ 2`), `strides = [8, 16, 32]`,
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1` `WsQARepConv3x3` layer to
-`bb_m` (`stage3`/`stage4`/`stage5`) and `out3_m` (`neck.out3`).
+`bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m` (`neck.out5`).
 
-| scale | `width` | `max_ch` | `ch(64,128,256,512,1024)` | `stage2_m` | `bb_m` (`+plus`) | `neck_m` | `out3_m` (`+plus`) | `out5_m` | `hyper_edges` `M` | `c_box` | `c_cls` |
-|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n` | 0.25 | 1024 | 16, 32, 64, 128, 256 | 1 | 2 (3) | 1 | 1 (2) | 2 | 16 | 48 | 64 |
-| `s` | 0.50 | 1024 | 32, 64, 128, 256, 512 | 1 | 2 (3) | 1 | 1 (2) | 2 | 32 | 48 | 64 |
-| `m` | 0.75 | 768 | 48, 96, 192, 384, 576 | 2 | 3 (4) | 2 | 2 (3) | 3 | 32 | 64 | 128 |
-| `l` | 1.00 | 768 | 64, 128, 256, 512, 768 | 2 | 4 (5) | 2 | 2 (3) | 3 | 48 | 64 | 160 |
-| `x` | 1.25 | 1024 | 80, 160, 320, 640, 1280 | 2 | 4 (5) | 2 | 2 (3) | 4 | 64 | 80 | 192 |
+| scale | `width` | `max_ch` | `ch(64,128,256,512,1024)` | `stage2_m` | `bb_m` (`+plus`) | `stage5_m` (`+plus`) | `neck_m` | `out3_m` (`+plus`) | `out5_m` (`+plus`) | `hyper_edges` `M` | `c_box` | `c_cls` | fused params (nc=80) | GFLOPs @640 |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n` | 0.25 | 768 | 16, 32, 64, 128, 192 | 1 | 2 (3) | 3 (4) | 1 | 1 (2) | 1 (2) | 16 | 32 | 64 | 1,980,992 | 5.43 |
+| `s` | 0.50 | 768 | 32, 64, 128, 256, 384 | 1 | 2 (3) | 3 (4) | 1 | 1 (2) | 1 (2) | 32 | 32 | 64 | 7,179,024 | 18.20 |
+| `m` | 0.75 | 768 | 48, 96, 192, 384, 576 | 2 | 3 (4) | 3 (4) | 2 | 2 (3) | 2 (3) | 32 | 48 | 96 | 18,159,872 | 48.46 |
+| `l` | 1.00 | 512 | 64, 128, 256, 512, 512 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 2 (3) | 48 | 64 | 128 | 25,059,616 | 83.32 |
+| `x` | 1.25 | 640 | 80, 160, 320, 640, 800 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 3 (4) | 64 | 64 | 160 | 47,235,760 | 135.57 |
 
-`c_box = 48` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD.
+`c_box = 32` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD. Every
+`folo2-*` scale is smaller and lower-FLOP than v1 `folo-*`, and `folo2-n/s/m/x` are smaller and lower-FLOP than
+`yolo26n/s/m/x` (e.g. `folo2-n` 1.98M fused params / 5.43 GFLOPs, 4.84 lazy GFLOPs vs fused `yolo26n` 2.41M /
+5.48 GFLOPs; `folo2-l` is 25.06M / 83.32 GFLOPs vs `folo-l` 25.37M / 87.15 GFLOPs and `yolo26l` 24.8M).
 
 ### 11.2 Building blocks (`model/v2/blocks.rs`)
 
@@ -1792,10 +1796,10 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 With `(c0, c1, c3, c4) = ch(64, 128, 256, 512)`, `(c5, c6, c7, c8) = ch(512, 512, 1024, 1024)`, `c9 = c8`, and
 `(c13, c16, c19, c22) = ch(512, 256, 512, 1024)`:
 
-- **Backbone (`backbone.*`):** `stem` (`P1/2, c0`) → `down2` (`Conv c0→c1, 3×3 s2`) → `stage2` (`stage2_m × WsQARepConv3x3`,
+- **Backbone (`backbone.*`):** `stem` (`P1/2, c0`) → `down2` (`Conv c0→c1, 3×3 s2`) → `stage2` (`FoloBlock c1→c1, stage2_m, c_mid = c1/2`,
   `P2` tap) → `down3` (`Conv c1→c3, 3×3 s2`) → `stage3` (`FoloBlock c3→c4, bb_m, c_mid = c3/2`, `P3` tap) → `down4`
   (`Conv c4→c5, 3×3 s2`) → `stage4` (`FoloBlock c5→c6, bb_m, c_mid = c6/2`, `P4` tap) → `down5` (`Conv c6→c7, 3×3 s2`) →
-  `stage5` (`FoloBlock c7→c8, bb_m, c_mid = c8/2`) → `sppf` (`Sppf c8→c9, k=5`) → `hyper` (`HyperContext(c9, M)` →
+  `stage5` (`FoloBlock c7→c8, stage5_m, c_mid = c8/2`) → `sppf` (`Sppf c8→c9, k=5`) → `hyper` (`HyperContext(c9, M)` →
   `(P5, g_scene)`).
 - **SPD-PAN neck (`neck.*`):**
   1. `td4 = FoloBlock(cat[up2(P5), P4] → c13, neck_m, c13/2)`

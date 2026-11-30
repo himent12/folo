@@ -94,7 +94,7 @@ impl Trainer {
             if !src.is_v2() || src.scale != want_scale {
                 return None;
             }
-            let mut mc = ModelConfig::new_v2(want_scale, data.classes.len()).ok()?;
+            let mut mc = ModelConfig::new_v2_spec(want_scale, data.classes.len(), src.spec).ok()?;
             mc.head = cfg.head.as_str().into();
             mc.iou_head = src.iou_head;
             mc.spd_stem = src.spd_stem;
@@ -325,33 +325,53 @@ impl Trainer {
             amp_support(device)?;
         }
 
+        let mconf = match resume_mconf {
+            Some(mc) => mc.clone(),
+            None => {
+                let mut mc = if cfg.is_v2() {
+                    ModelConfig::new_v2(cfg.scale()?, nc)?
+                } else {
+                    ModelConfig::new(cfg.scale()?, nc)?
+                };
+                mc.head = cfg.head.as_str().into();
+                if cfg.is_v2() && cfg.loss.uses_focal_bias_prior() {
+                    mc.mal_bias_prior = Some(true);
+                }
+                mc
+            }
+        };
+
         // Wired GPU auto-batch sizing (opt-in on new runs; resumed runs keep their checkpointed batch/schedule).
         let auto_batch_plan = if !is_resume && cfg.auto_batch {
             if let Some(ctx) = folo_gpu::context_for(device) {
-                let (teacher_arch, teacher_head) = match &cfg.distill {
+                let (teacher_arch, teacher_head, teacher_config) = match &cfg.distill {
                     Some(d) => {
                         let path = super::resolve_teacher(&d.teacher)?;
                         let file = ModelFile::open(&path)?;
-                        let mconf = &file.metadata().config;
-                        let head = if mconf.has_o2o() {
+                        let tmconf = file.metadata().config.clone();
+                        let head = if tmconf.has_o2o() {
                             crate::model::HeadMode::O2o
                         } else {
                             crate::model::HeadMode::O2m
                         };
-                        let t_arch = format!("{}-{}", mconf.family, mconf.scale);
-                        (Some(t_arch), Some(head))
+                        let t_arch = format!("{}-{}", tmconf.family, tmconf.scale);
+                        (Some(t_arch), Some(head), Some(tmconf))
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
                 let orig_eff_wd = cfg.effective_wd(cfg.accumulate());
-                let req = super::AutoBatchRequest::from_train_config(
+                let mut req = super::AutoBatchRequest::from_train_config(
                     &cfg,
                     nc,
                     n_train,
                     teacher_arch,
                     teacher_head,
                     None,
-                )?;
+                )?
+                .with_model_config(mconf.clone());
+                if let Some(tc) = teacher_config {
+                    req = req.with_teacher_config(tc);
+                }
                 let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
                 if !plan.fits {
                     return Err(Error::Config(format!(
@@ -400,21 +420,6 @@ impl Trainer {
             ),
             &format!("imgsz {} batch {}", cfg.imgsz, cfg.batch),
         );
-        let mconf = match resume_mconf {
-            Some(mc) => mc.clone(),
-            None => {
-                let mut mc = if cfg.is_v2() {
-                    ModelConfig::new_v2(cfg.scale()?, nc)?
-                } else {
-                    ModelConfig::new(cfg.scale()?, nc)?
-                };
-                mc.head = cfg.head.as_str().into();
-                if cfg.is_v2() && cfg.loss.uses_focal_bias_prior() {
-                    mc.mal_bias_prior = Some(true);
-                }
-                mc
-            }
-        };
         let mut init = Rng::seed(cfg.seed);
         let mut model = Detector::from_model_config(&mconf, &mut init)?;
         // Safeguard #38: focal classification losses (MAL, VFL with vfl_gamma > 0, QFL with qfl_beta > 0) require
