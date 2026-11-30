@@ -3,6 +3,7 @@
 // the state at "now" as time passes.
 
 import type { ClassMetrics, Epoch, LogLine, Loss, ResolvedTrain, Run, RunStatus, Step, TrainConfig } from '../types';
+import { TRAIN_PARAMS } from '$lib/reference';
 import { closeMosaicEpochs } from '../progress';
 import { COLLECT_MS, RELEASE_MS, releasedAt, runCloudAt, trainAt, type CloudTimeline } from './cloud';
 import { gauss, hash, rng, smoothNoise } from './rng';
@@ -396,7 +397,7 @@ export function startLogs(p: RunProfile, startedAt: number, datasetName: string,
         ]
       : []),
     { t: t(40), level: 'info', message: `dataset ${datasetName}: ${images} train images, ${p.classes} classes, imgsz ${c.imgsz}` },
-    { t: t(90), level: 'debug', message: `model ${c.arch}: params ${archInfo[c.arch].params.toLocaleString('en-US')}, ${archInfo[c.arch].flops} GFLOPs` },
+    { t: t(90), level: 'debug', message: `model ${c.arch}: params ${TRAIN_PARAMS[c.arch].toLocaleString('en-US')}, ${archInfo[c.arch].flops} GFLOPs` },
     ...(p.resolved
       ? [
           {

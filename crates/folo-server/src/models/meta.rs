@@ -97,10 +97,10 @@ pub(crate) fn gflops_640(arch: Arch) -> f64 {
 pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
     match arch_name {
         "folo2-n" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 6.57,
-        "folo2-s" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 22.40,
-        "folo2-m" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 70.50,
-        "folo2-l" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 90.00,
-        "folo2-x" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 201.50,
+        "folo2-s" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 21.67,
+        "folo2-m" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 56.52,
+        "folo2-l" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 103.00,
+        "folo2-x" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 180.32,
         "folo2-n" => 5.43,
         "folo2-s" => 18.20,
         "folo2-m" => 48.46,
@@ -248,4 +248,25 @@ pub fn model_of(
 pub fn file_model_id(path: &Path) -> String {
     let h = fnv1a(path.to_string_lossy().as_bytes());
     format!("m_{:08x}", (h >> 32) as u32 ^ h as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
+
+    #[test]
+    fn flops_g_for_matches_640_specs_across_v1_legacy_v2_and_compact_v2() {
+        for (name, arch, legacy_gf, compact_gf) in [
+            ("folo2-n", Arch::N, 6.57, 5.43),
+            ("folo2-s", Arch::S, 21.67, 18.20),
+            ("folo2-m", Arch::M, 56.52, 48.46),
+            ("folo2-l", Arch::L, 103.00, 83.32),
+            ("folo2-x", Arch::X, 180.32, 135.57),
+        ] {
+            assert_eq!(flops_g_for(name, FOLO2_SPEC_LEGACY, arch, 640), legacy_gf);
+            assert_eq!(flops_g_for(name, FOLO2_SPEC, arch, 640), compact_gf);
+        }
+        assert_eq!(flops_g_for("folo-n", 1, Arch::N, 640), 6.54);
+    }
 }

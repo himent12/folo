@@ -114,7 +114,7 @@ const AMP_ACT: Record<Arch, number> = {
 };
 
 /** Trainable (unfused) parameter counts used for resident training VRAM estimates (v2 WS-QARep branches fold at export). */
-const TRAIN_PARAMS: Record<Arch, number> = {
+export const TRAIN_PARAMS: Record<Arch, number> = {
   'folo-n': archSpec['folo-n'].params,
   'folo-s': archSpec['folo-s'].params,
   'folo-m': archSpec['folo-m'].params,

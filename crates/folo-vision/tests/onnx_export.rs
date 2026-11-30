@@ -629,7 +629,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             (false, true) => TOL_F32_DEC,
             (false, false) => TOL_F32_RAW,
         };
-        cases.push(json!({
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if opts.half { "float16" } else { "float32" },
@@ -637,7 +637,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if opts.half && opts.decode {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // FOLO v2 with `o2o` (`PeakSuppress`), `iou_head`, `plus=true`, `spd_stem=false`, `fullpad=false`.
@@ -690,7 +694,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             (false, true) => TOL_F32_DEC,
             (false, false) => TOL_F32_RAW,
         };
-        cases.push(json!({
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if opts.half { "float16" } else { "float32" },
@@ -698,7 +702,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if opts.half && opts.decode {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // Also test `folo2-s` with `iou_head=true` in `o2m` decoded mode + `DynamicAxes::HW`.
@@ -759,7 +767,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             })
             .collect();
         let tol = if half { TOL_F16_DEC } else { TOL_F32_DEC };
-        cases.push(json!({
+        let mut case = json!({
             "name": name,
             "model": format!("{name}.onnx"),
             "dtype": if half { "float16" } else { "float32" },
@@ -767,7 +775,11 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
             "mean_tolerance": tol.1,
             "inputs": inputs,
             "expected": expected,
-        }));
+        });
+        if half {
+            case["score_tolerance"] = json!(0.02);
+        }
+        cases.push(case);
     }
 
     // End-to-end `export_file_with_axes` on a saved `folo2-n` `.folo` checkpoint (`o2o` + `iou_head`,

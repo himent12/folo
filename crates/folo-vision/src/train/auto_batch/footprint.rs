@@ -155,11 +155,10 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let fixed_bytes = pool_round(fixed).saturating_add(FIXED_WORKSPACE_BYTES);
     let per_sample_bytes = pool_round(per_sample).max(max_single);
 
-    // Epoch validation (`Trainer::validate_epoch`) runs a temporary `F32` `fused_eval_clone()` while live model,
-    // optimizer, EMA, and any teacher remain resident.
-    let mut eval_mconf = mconf.clone();
-    eval_mconf.head = "o2m".into();
-    let eval_stats = analyze_model(&eval_mconf, req.imgsz as usize, false, false)?;
+    // Epoch validation (`Trainer::validate_epoch`) runs a temporary `F32` `fused_eval_clone()` with the model's
+    // active head (`o2m` or `o2o` with `PeakSuppress`) while live model, optimizer, EMA, and any teacher remain
+    // resident.
+    let eval_stats = analyze_model(&mconf, req.imgsz as usize, false, false)?;
     let eval_fixed_bytes = fixed_bytes.saturating_add(pool_round(params_bytes));
     let eval_per_sample_bytes =
         pool_round((eval_stats.eval_forward_bytes / 2).max(eval_stats.max_single_tensor));
@@ -754,17 +753,25 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, hw);
     }
     if cfg.has_o2o() {
-        let saved_eval = st.eval_forward_bytes;
         for (&cin, &stride) in chs.iter().zip(&strides) {
             let hw = imgsz / stride;
             st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, hw);
             st.conv2d_bias(s.c_cls, 1, 1, hw, hw); // PeakSuppress::gate
+            // PeakSuppress spatial competition intermediates (`maxpool`, `diff`, `pen`, `out`: 4× `[C, H, W]`).
+            let logit_bytes = (cfg.num_classes as u64)
+                .saturating_mul(hw as u64)
+                .saturating_mul(hw as u64)
+                .saturating_mul(elem);
+            st.eval_forward_bytes = st.eval_forward_bytes.saturating_add(logit_bytes.saturating_mul(4));
+            st.per_sample_bytes = st.per_sample_bytes.saturating_add(logit_bytes.saturating_mul(4));
+            st.record_single(logit_bytes);
             st.params = st.params.saturating_add(cfg.num_classes as u64); // PeakSuppress::alpha_raw
             st.max_weight_elems = st.max_weight_elems.max(cfg.num_classes as u64);
         }
         // Under default `o2o_detach == true`, `LazyAlignHead::forward_o2o` re-runs the shared box branch
         // (`forward_box_only`) on detached features during training: zero extra parameters or eval memory,
         // but a second set of box-branch autograd activations.
+        let saved_eval = st.eval_forward_bytes;
         let saved_params = st.params;
         let saved_conv_weights = st.conv_weight_params;
         let saved_bn_buffers = st.bn_buffers;

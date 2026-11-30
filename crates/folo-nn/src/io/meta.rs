@@ -117,9 +117,9 @@ fn default_bn_momentum() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-    /// `"folo"` (v1, spec 1) or `"folo2"` (v2-Iso, spec 2).
+    /// `"folo"` (v1, spec 1) or `"folo2"` (v2-Iso, legacy spec 2 or compact spec 3).
     pub family: String,
-    /// Spec version: `1` for `"folo"`, `2` for `"folo2"`.
+    /// Spec version: `1` for `"folo"`, `2` (legacy) or `3` (compact) for `"folo2"`.
     pub spec: u32,
     /// `n s m l x`.
     pub scale: String,

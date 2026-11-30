@@ -551,6 +551,31 @@ fn auto_batch_folo2_param_count_and_plan_parity_across_all_scales() {
     assert!(tight_plan.fits && gen_plan.fits);
     assert!(tight_plan.chosen_batch < gen_plan.chosen_batch);
 
+    // O2o epoch validation runs `PeakSuppress`, increasing eval memory vs O2m on tight VRAM budgets.
+    let o2m_eval = AutoBatchRequest {
+        head: HeadMode::O2m,
+        num_classes: 80,
+        amp: true,
+        requested_batch: 8,
+        nominal_batch: 64,
+        ..base_auto_batch_req("folo2-n")
+    };
+    let o2o_eval = AutoBatchRequest { head: HeadMode::O2o, ..o2m_eval.clone() };
+    let val_tight =
+        MemoryBudget::new(MemoryLimits::new(Some(3 * GIB), 512 * MIB, 512 * MIB), MemoryUsage::default());
+    let p_o2m = auto_batch_plan(&o2m_eval, &val_tight).unwrap();
+    let p_o2o = auto_batch_plan(&o2o_eval, &val_tight).unwrap();
+    assert!(p_o2m.fits && p_o2o.fits);
+    assert!(
+        p_o2o.chosen_val_batch <= p_o2m.chosen_val_batch,
+        "o2o eval PeakSuppress should not get a larger val_batch than o2m ({} vs {})",
+        p_o2o.chosen_val_batch,
+        p_o2m.chosen_val_batch
+    );
+    let fp_o2m = estimate_training_footprint(&o2m_eval).unwrap();
+    let fp_o2o = estimate_training_footprint(&o2o_eval).unwrap();
+    assert!(fp_o2o.per_sample_bytes > fp_o2m.per_sample_bytes);
+
     // Trainer::new accepts `arch: "folo2-n"` with `auto_batch: true` (CPU graceful fallback path).
     let ds = shapes(4, 2, 64);
     let cfg = TrainConfig { auto_batch: true, ..folo2_config(1, HeadMode::O2m) };
@@ -645,12 +670,30 @@ fn legacy_spec2_weights_and_checkpoint_round_trip() {
         let _ = opened.forward(&x).unwrap();
     }
 
-    // 3. Fine-tuning from a legacy spec-2 `folo2-n` checkpoint preserves `spec: 2` so tensors transfer cleanly.
+    // 3. Fine-tuning from a legacy spec-2 `folo2-n` checkpoint preserves `spec: 2`, saves a spec-2 training
+    //    checkpoint with optimizer/EMA state, and resumes cleanly through `Trainer::resume`.
     let ds = shapes(4, 2, 64);
+    let run_dir = TestDir::new("folo2-legacy-spec2-resume");
     let legacy_ckpt = dir.join("legacy-n-unfused.folo");
-    let (mut opts, _) = options(None);
-    opts.weights = Some(legacy_ckpt);
-    let trainer = Trainer::new(folo2_config(1, HeadMode::O2m), data(&ds), opts).unwrap();
-    let Detector::V2(v2) = trainer.detector() else { panic!("expected v2 detector") };
+    let (mut opts1, _) = options(Some(&run_dir));
+    opts1.weights = Some(legacy_ckpt);
+    opts1.after_epoch = Some(Box::new(StopAfter(1)));
+    let mut trainer1 = Trainer::new(folo2_config(2, HeadMode::O2m), data(&ds), opts1).unwrap();
+    let Detector::V2(v2) = trainer1.detector() else { panic!("expected v2 detector") };
     assert_eq!(v2.config().spec, FOLO2_SPEC_LEGACY);
+    let sum1 = trainer1.run().unwrap();
+    assert_eq!(sum1.status, RunStatus::Stopped);
+    assert_eq!(sum1.epochs_completed, 1);
+
+    let last_ckpt = run_dir.join("weights/last.folo");
+    let ckpt_file = ModelFile::open(&last_ckpt).unwrap();
+    assert_eq!(ckpt_file.metadata().config.spec, FOLO2_SPEC_LEGACY);
+
+    let (opts2, _) = options(Some(&run_dir));
+    let mut trainer2 = Trainer::resume(&last_ckpt, data(&ds), opts2, ResumeOverrides::default()).unwrap();
+    let Detector::V2(v2_res) = trainer2.detector() else { panic!("expected resumed v2 detector") };
+    assert_eq!(v2_res.config().spec, FOLO2_SPEC_LEGACY);
+    let sum2 = trainer2.run().unwrap();
+    assert_eq!(sum2.status, RunStatus::Completed);
+    assert_eq!(sum2.epochs_completed, 2);
 }
