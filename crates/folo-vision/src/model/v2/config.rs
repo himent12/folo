@@ -14,12 +14,12 @@ fn default_true() -> bool {
 
 /// Configuration of a [`super::FoloV2Model`].
 ///
-/// Defaults build the locked `FOLO v2-Iso` architecture:
+/// Defaults build the locked compact `FOLO v2-Iso` architecture:
 /// - `ceil16`-aligned widths across every scale (`n`, `s`, `m`, `l`, `x`),
-/// - shared `c_box = 48, c_cls = 64` across `n` and `s` for zero-adapter Box + Cls CrossKD,
+/// - shared `c_box = 32, c_cls = 64` across `n` and `s` for zero-adapter Box + Cls CrossKD,
 /// - lossless `SPD-P2→P3` cross-scale neck injection (keeping 8,400 anchors at 640×640),
 /// - `HyperContext` (`HyperACE-Lite`) at P5 + relocated `FullPAD-Lite` FiLM on `f32` head inputs only,
-/// - `WS-QARepConv3x3` inside `FoloBlock` and `LazyAlignHead`.
+/// - uniform `FoloBlock` (`WS-QARepConv3x3`) across stages 2–5 and neck, with `LazyAlignHead`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoloV2Config {
     /// Scale name: `"n"`, `"s"`, `"m"`, `"l"`, or `"x"`.
@@ -228,8 +228,10 @@ pub struct ScalingV2 {
     pub max_channels: usize,
     /// Number of `WS-QARepConv3x3` layers in `backbone.stage2` (P2/4).
     pub stage2_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `backbone.stage3/4/5`.
+    /// Number of `WS-QARepConv3x3` layers in `backbone.stage3/4`.
     pub bb_m: usize,
+    /// Number of `WS-QARepConv3x3` layers in `backbone.stage5` (enables multi-tap ELAN at P5 when `>= 3`).
+    pub stage5_m: usize,
     /// Number of `WS-QARepConv3x3` layers in `neck.td4` and `neck.out4`.
     pub neck_m: usize,
     /// Number of `WS-QARepConv3x3` layers in `neck.out3`.
@@ -238,7 +240,7 @@ pub struct ScalingV2 {
     pub out5_m: usize,
     /// Hyperedges `M` in `HyperContext` at P5.
     pub hyper_edges: usize,
-    /// Box branch hidden width (`% 16 == 0`; locked to `48` on both `n` and `s`).
+    /// Box branch hidden width (`% 16 == 0`; locked to `32` on both `n` and `s`).
     pub c_box: usize,
     /// Class branch hidden width (`% 16 == 0`; locked to `64` on both `n` and `s`).
     pub c_cls: usize,
@@ -251,26 +253,28 @@ impl ScalingV2 {
         match cfg.scale.as_str() {
             "n" => ScalingV2 {
                 width: 0.25,
-                max_channels: 1024,
+                max_channels: 768,
                 stage2_m: 1,
                 bb_m: 2 + plus,
+                stage5_m: 3 + plus,
                 neck_m: 1,
                 out3_m: 1 + plus,
-                out5_m: 2,
+                out5_m: 1 + plus,
                 hyper_edges: 16,
-                c_box: 48,
+                c_box: 32,
                 c_cls: 64,
             },
             "s" => ScalingV2 {
                 width: 0.50,
-                max_channels: 1024,
+                max_channels: 768,
                 stage2_m: 1,
                 bb_m: 2 + plus,
+                stage5_m: 3 + plus,
                 neck_m: 1,
                 out3_m: 1 + plus,
-                out5_m: 2,
+                out5_m: 1 + plus,
                 hyper_edges: 32,
-                c_box: 48,
+                c_box: 32,
                 c_cls: 64,
             },
             "m" => ScalingV2 {
@@ -278,36 +282,39 @@ impl ScalingV2 {
                 max_channels: 768,
                 stage2_m: 2,
                 bb_m: 3 + plus,
+                stage5_m: 3 + plus,
                 neck_m: 2,
                 out3_m: 2 + plus,
-                out5_m: 3,
+                out5_m: 2 + plus,
                 hyper_edges: 32,
-                c_box: 64,
-                c_cls: 128,
+                c_box: 48,
+                c_cls: 96,
             },
             "l" => ScalingV2 {
                 width: 1.00,
-                max_channels: 768,
+                max_channels: 512,
                 stage2_m: 2,
                 bb_m: 4 + plus,
+                stage5_m: 4 + plus,
                 neck_m: 2,
                 out3_m: 2 + plus,
-                out5_m: 3,
+                out5_m: 2 + plus,
                 hyper_edges: 48,
                 c_box: 64,
-                c_cls: 160,
+                c_cls: 128,
             },
             "x" => ScalingV2 {
                 width: 1.25,
-                max_channels: 1024,
+                max_channels: 640,
                 stage2_m: 2,
                 bb_m: 4 + plus,
+                stage5_m: 4 + plus,
                 neck_m: 2,
                 out3_m: 2 + plus,
-                out5_m: 4,
+                out5_m: 3 + plus,
                 hyper_edges: 64,
-                c_box: 80,
-                c_cls: 192,
+                c_box: 64,
+                c_cls: 160,
             },
             other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
         }

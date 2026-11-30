@@ -1,5 +1,5 @@
 //! Comprehensive tests for the FOLO v2 detector family (`folo2-n/s/m/l/x`):
-//! - `ceil16` channel alignment and shared `c_box = 48, c_cls = 64` CrossKD lock (`n`/`s`),
+//! - `ceil16` channel alignment and shared `c_box = 32, c_cls = 64` CrossKD lock (`n`/`s`),
 //! - exact parameter counts and output shapes (8,400 anchors at 640×640),
 //! - algebraic training equivalence of `WS-QARepConv3x3` weight-space merge vs explicit 5-branch sum,
 //! - `fuse()` inference parity (`< 1e-4`),
@@ -68,8 +68,8 @@ fn scaling_alignment_and_crosskd_lock() {
     // Locked shared head widths across folo2-n and folo2-s for zero-adapter Box + Cls CrossKD.
     let sn = ScalingV2::of(&FoloV2Config::new("n", 80).unwrap());
     let ss = ScalingV2::of(&FoloV2Config::new("s", 80).unwrap());
-    assert_eq!((sn.c_box, sn.c_cls), (48, 64));
-    assert_eq!((ss.c_box, ss.c_cls), (48, 64));
+    assert_eq!((sn.c_box, sn.c_cls), (32, 64));
+    assert_eq!((ss.c_box, ss.c_cls), (32, 64));
 }
 
 #[test]
@@ -93,17 +93,34 @@ fn all_scales_shapes_and_fused_param_counts() {
         );
         prev_fused_params = fused_params;
 
-        // Verify locked exact fused parameter budgets for folo2-n and folo2-s (nc = 80, shared c_box=48, c_cls=64).
+        // Verify compact fused parameter budgets across every scale (strictly smaller than v1 and YOLO26).
         if scale == "n" {
-            // Exact analytical fused count: 2,713,568 (differs from unfused BN 2*c accounting by exactly -sum(c_bn)).
+            // Exact fused count: 1,980,992 (26.8% smaller than legacy v2-Iso, 17.8% smaller than fused yolo26n 2.41M).
             assert!(
-                (2_680_000..=2_730_000).contains(&fused_params),
-                "folo2-n fused params out of iso-FLOP budget: {fused_params}"
+                (1_970_000..=2_000_000).contains(&fused_params),
+                "folo2-n fused params out of compact budget: {fused_params}"
             );
         } else if scale == "s" {
+            // Exact fused count: 7,179,024 (24.4% smaller than fused yolo26s 9.50M).
             assert!(
-                (9_750_000..=9_850_000).contains(&fused_params),
-                "folo2-s fused params out of iso-FLOP budget: {fused_params}"
+                (7_150_000..=7_220_000).contains(&fused_params),
+                "folo2-s fused params out of compact budget: {fused_params}"
+            );
+        } else if scale == "m" {
+            // Exact fused count: 18,159,872 (11.0% smaller than fused yolo26m 20.41M).
+            assert!(
+                (18_100_000..=18_250_000).contains(&fused_params),
+                "folo2-m fused params out of compact budget: {fused_params}"
+            );
+        } else if scale == "l" {
+            assert!(
+                (24_950_000..=25_200_000).contains(&fused_params),
+                "folo2-l fused params out of compact budget: {fused_params}"
+            );
+        } else if scale == "x" {
+            assert!(
+                (47_100_000..=47_400_000).contains(&fused_params),
+                "folo2-x fused params out of compact budget: {fused_params}"
             );
         }
 
@@ -200,7 +217,9 @@ fn full_model_fuse_parity_o2m_iou_and_o2o() {
     assert!(m.is_fused());
     // Idempotent second fuse().
     m.fuse().unwrap();
-    assert!(m.backbone.stage2.items().iter().all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none()));
+    assert!(
+        m.backbone.stage2.reps.items().iter().all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none())
+    );
 
     let (o2m_after, o2o_after) = {
         let _g = no_grad();
@@ -577,10 +596,11 @@ fn v2_config_validation_o2o_detach_and_hypercontext_invariance() {
     .unwrap();
     m_nodet.head.o2o_detach = false;
     assert!(m_det.head.o2o_detach);
+    let s = ScalingV2::of(m_det.config());
     let mut rng = Rng::seed(74);
-    let p3_a = Tensor::randn([2, 64, 8, 8], 0.0, 0.5, &mut rng).requires_grad_();
-    let p4_a = Tensor::randn([2, 128, 4, 4], 0.0, 0.5, &mut rng).requires_grad_();
-    let p5_a = Tensor::randn([2, 256, 2, 2], 0.0, 0.5, &mut rng).requires_grad_();
+    let p3_a = Tensor::randn([2, s.ch(256), 8, 8], 0.0, 0.5, &mut rng).requires_grad_();
+    let p4_a = Tensor::randn([2, s.ch(512), 4, 4], 0.0, 0.5, &mut rng).requires_grad_();
+    let p5_a = Tensor::randn([2, s.ch(1024), 2, 2], 0.0, 0.5, &mut rng).requires_grad_();
     let p3_b = p3_a.detach().requires_grad_();
     let p4_b = p4_a.detach().requires_grad_();
     let p5_b = p5_a.detach().requires_grad_();

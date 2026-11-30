@@ -116,10 +116,7 @@ impl FoloV2Model {
         s.u64(b.stem.spd as u64);
         s.conv_bn_act(&b.stem.conv);
         s.conv_bn_act(&b.down2);
-        s.u64(b.stage2.len() as u64);
-        for r in b.stage2.iter() {
-            s.ws_qarep(r);
-        }
+        s.folo_block(&b.stage2);
         s.conv_bn_act(&b.down3);
         s.folo_block(&b.stage3);
         s.conv_bn_act(&b.down4);

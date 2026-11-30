@@ -855,7 +855,7 @@ impl FoloApp {
 fn arch_caption(arch: crate::arch::ModelArch, imgsz: u32) -> String {
     const SIZE_NAMES: [&str; 5] = ["nano", "small", "medium", "large", "extra large"];
     const PARAMS_V1: [&str; 5] = ["2.62 M", "9.46 M", "20.1 M", "25.4 M", "57.0 M"];
-    const PARAMS_V2: [&str; 5] = ["2.85 M", "9.85 M", "20.8 M", "26.2 M", "58.8 M"];
+    const PARAMS_V2: [&str; 5] = ["1.98 M", "7.18 M", "18.2 M", "25.1 M", "47.2 M"];
     let idx = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(0);
     let size_name = SIZE_NAMES[idx];
     let params = if arch.is_v2() { PARAMS_V2[idx] } else { PARAMS_V1[idx] };
@@ -903,11 +903,11 @@ mod tests {
         );
         assert_eq!(
             arch_caption(ModelArch::v2(Arch::S), 640),
-            "folo2-s, small · 9.85 M params · 22.4 GFLOPs at 640 px"
+            "folo2-s, small · 7.18 M params · 18.2 GFLOPs at 640 px"
         );
         assert_eq!(
             arch_caption(ModelArch::v2(Arch::N), 640),
-            "folo2-n, nano · 2.85 M params · 6.9 GFLOPs at 640 px"
+            "folo2-n, nano · 1.98 M params · 5.4 GFLOPs at 640 px"
         );
     }
 }

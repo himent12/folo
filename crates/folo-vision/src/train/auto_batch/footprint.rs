@@ -701,15 +701,13 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.conv_bn_act(cfg.in_channels, c0, 3, 1, h2, h2);
     }
     st.conv_bn_act(c0, c1, 3, 1, h4, h4);
-    for _ in 0..s.stage2_m {
-        st.ws_qarep_3x3(c1, c1, h4, h4);
-    }
+    st.folo_block(c1, c1, s.stage2_m, c1 / 2, h4, h4);
     st.conv_bn_act(c1, c3, 3, 1, h8, h8);
     st.folo_block(c3, c4, s.bb_m, c3 / 2, h8, h8);
     st.conv_bn_act(c4, c5, 3, 1, h16, h16);
     st.folo_block(c5, c6, s.bb_m, c6 / 2, h16, h16);
     st.conv_bn_act(c6, c7, 3, 1, h32, h32);
-    st.folo_block(c7, c8, s.bb_m, c8 / 2, h32, h32);
+    st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32, h32);
     st.sppf(c8, c9, h32, h32);
     st.hyper_context(c9, s.hyper_edges, h32, h32);
 

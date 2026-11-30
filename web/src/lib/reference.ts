@@ -13,11 +13,11 @@ export const archSpec: Record<Arch, { params: number; gflops: number }> = {
   'folo-m': { params: 20_050_000, gflops: 68.0 },
   'folo-l': { params: 25_310_000, gflops: 86.9 },
   'folo-x': { params: 56_880_000, gflops: 195.3 },
-  'folo2-n': { params: 2_850_000, gflops: 6.9 },
-  'folo2-s': { params: 9_850_000, gflops: 22.4 },
-  'folo2-m': { params: 20_800_000, gflops: 70.5 },
-  'folo2-l': { params: 26_200_000, gflops: 90.0 },
-  'folo2-x': { params: 58_800_000, gflops: 201.5 },
+  'folo2-n': { params: 1_980_992, gflops: 5.43 },
+  'folo2-s': { params: 7_179_024, gflops: 18.20 },
+  'folo2-m': { params: 18_159_872, gflops: 48.46 },
+  'folo2-l': { params: 25_059_616, gflops: 83.32 },
+  'folo2-x': { params: 47_235_760, gflops: 135.57 },
 };
 
 /** Images per second of a training phase: with mosaic, without (close mosaic), and validation. */
@@ -94,11 +94,11 @@ const ACT_MIB: Record<Arch, number> = {
   'folo-m': 757.5,
   'folo-l': 989.0,
   'folo-x': 1683.4,
-  'folo2-n': 228.0,
-  'folo2-s': 420.0,
-  'folo2-m': 790.0,
-  'folo2-l': 1030.0,
-  'folo2-x': 1750.0,
+  'folo2-n': 180.0,
+  'folo2-s': 330.0,
+  'folo2-m': 620.0,
+  'folo2-l': 840.0,
+  'folo2-x': 1350.0,
 };
 const AMP_ACT: Record<Arch, number> = {
   'folo-n': 0.58,

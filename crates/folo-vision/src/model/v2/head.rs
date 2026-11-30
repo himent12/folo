@@ -283,7 +283,7 @@ pub struct LazyAlignHead {
     pub levels: Vec<HeadLevelV2>,
     /// Optional `o2o` classification branches with [`PeakSuppress`] (sharing `box_branch` with `o2m`).
     pub o2o_cls: Option<Vec<O2oClsLevel>>,
-    /// Box branch hidden width (`48` on `n`/`s`).
+    /// Box branch hidden width (`32` on `n`/`s`).
     pub c_box: usize,
     /// Class branch hidden width (`64` on `n`/`s`).
     pub c_cls: usize,

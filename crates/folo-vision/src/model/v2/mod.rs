@@ -2,7 +2,7 @@
 //!
 //! Co-designed for FOLO's custom Rust/WGSL/AVX-VNNI kernels while keeping 100% standard CPU+GPU autograd
 //! and ONNX opset-17 compatibility:
-//! - [`config`]: [`FoloV2Config`] and `ceil16`-aligned [`ScalingV2`] (shared `c_box=48, c_cls=64` on `n/s`).
+//! - [`config`]: [`FoloV2Config`] and `ceil16`-aligned [`ScalingV2`] (shared `c_box=32, c_cls=64` on `n/s`).
 //! - [`blocks`]: [`StemV2`], [`WsQARepConv3x3`], [`FoloBlock`], [`space_to_depth_2x2`], [`HyperContext`],
 //!   and relocated [`FullPadGate`].
 //! - [`head`]: [`LazyAlignHead`] with DW-free dense `cls`, aligned `box.out = 64`, separate opt-in
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
+use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, Result};
 use rayon::prelude::*;
 
 use crate::boxes::Xyxy;
@@ -36,15 +36,15 @@ pub use config::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
 pub use head::{BoxBranchV2, ClsBranchV2, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress};
 pub use iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_cls_iou_scores, iou_quality_loss};
 
-/// FOLO v2 backbone: `StemV2`, wide `QARep` `stage2` (P2 tap), `FoloBlock` stages 3–5, `SPPF`, and
+/// FOLO v2 backbone: `StemV2`, `FoloBlock` stages 2–5 (P2–P4 taps), `SPPF`, and
 /// `HyperContext` (`HyperACE-Lite` at P5).
 pub struct BackboneV2 {
     /// Layer 0: `SPD(2×2) + Conv1×1(12 → c0)` (or `Conv3×3 s=2` when `spd_stem == false`), P1/2.
     pub stem: StemV2,
     /// Layer 1: `Conv(c0 → c1, 3×3, s=2)`, P2/4.
     pub down2: ConvBnAct,
-    /// Layer 2: `stage2_m` wide `WS-QARepConv3x3(c1 → c1)` layers (P2 tap for `SPD-P2→P3`).
-    pub stage2: ModuleList<WsQARepConv3x3>,
+    /// Layer 2: `FoloBlock(c1 → c1, stage2_m, c_mid = c1 / 2)` (P2 tap for `SPD-P2→P3`).
+    pub stage2: FoloBlock,
     /// Layer 3: `Conv(c1 → c3, 3×3, s=2)`, P3/8.
     pub down3: ConvBnAct,
     /// Layer 4: `FoloBlock(c3 → c4, bb_m, c_mid = c3 / 2)` (P3 tap).
@@ -368,18 +368,16 @@ impl FoloV2Model {
         let (c13, c16, c19, c22) = (s.ch(512), s.ch(256), s.ch(512), s.ch(1024));
         let c_p2 = c1;
         let c_g = c9 / 2;
-
-        let stage2_layers = (0..s.stage2_m).map(|_| WsQARepConv3x3::new(c1, c1, i)).collect();
         let backbone = BackboneV2 {
             stem: StemV2::new(config.in_channels, c0, config.spd_stem, i),
             down2: i.conv(c0, c1, 3, 2),
-            stage2: ModuleList::with_prefix("rep", stage2_layers),
+            stage2: FoloBlock::new(c1, c1, s.stage2_m, c1 / 2, i),
             down3: i.conv(c1, c3, 3, 2),
             stage3: FoloBlock::new(c3, c4, s.bb_m, c3 / 2, i),
             down4: i.conv(c4, c5, 3, 2),
             stage4: FoloBlock::new(c5, c6, s.bb_m, c6 / 2, i),
             down5: i.conv(c6, c7, 3, 2),
-            stage5: FoloBlock::new(c7, c8, s.bb_m, c8 / 2, i),
+            stage5: FoloBlock::new(c7, c8, s.stage5_m, c8 / 2, i),
             sppf: Sppf::new(c8, c9, 5, i),
             hyper: HyperContext::new(c9, s.hyper_edges, i),
         };

@@ -74,11 +74,11 @@ pub fn scale_row(scale: &str) -> Option<(f64, f64, u32)> {
 /// `(depth, width, max_channels)` of a v2-Iso scale (`folo2-n/s/m/l/x`, docs/MODEL.md §11).
 pub fn scale_row_v2(scale: &str) -> Option<(f64, f64, u32)> {
     Some(match scale {
-        "n" => (1.00, 0.25, 1024),
-        "s" => (1.00, 0.50, 1024),
+        "n" => (1.00, 0.25, 768),
+        "s" => (1.00, 0.50, 768),
         "m" => (1.00, 0.75, 768),
-        "l" => (1.00, 1.00, 768),
-        "x" => (1.00, 1.25, 1024),
+        "l" => (1.00, 1.00, 512),
+        "x" => (1.00, 1.25, 640),
         _ => return None,
     })
 }

@@ -147,11 +147,11 @@ impl ModelArch {
             (ArchFamily::Folo, Arch::M) => 20.1e6,
             (ArchFamily::Folo, Arch::L) => 25.4e6,
             (ArchFamily::Folo, Arch::X) => 57.0e6,
-            (ArchFamily::Folo2, Arch::N) => 2.85e6,
-            (ArchFamily::Folo2, Arch::S) => 9.85e6,
-            (ArchFamily::Folo2, Arch::M) => 20.8e6,
-            (ArchFamily::Folo2, Arch::L) => 26.2e6,
-            (ArchFamily::Folo2, Arch::X) => 58.8e6,
+            (ArchFamily::Folo2, Arch::N) => 1.98e6,
+            (ArchFamily::Folo2, Arch::S) => 7.18e6,
+            (ArchFamily::Folo2, Arch::M) => 18.2e6,
+            (ArchFamily::Folo2, Arch::L) => 25.1e6,
+            (ArchFamily::Folo2, Arch::X) => 47.2e6,
         }
     }
 
@@ -163,11 +163,11 @@ impl ModelArch {
             (ArchFamily::Folo, Arch::M) => 68.10,
             (ArchFamily::Folo, Arch::L) => 87.15,
             (ArchFamily::Folo, Arch::X) => 195.27,
-            (ArchFamily::Folo2, Arch::N) => 6.9,
-            (ArchFamily::Folo2, Arch::S) => 22.4,
-            (ArchFamily::Folo2, Arch::M) => 70.5,
-            (ArchFamily::Folo2, Arch::L) => 90.0,
-            (ArchFamily::Folo2, Arch::X) => 201.5,
+            (ArchFamily::Folo2, Arch::N) => 5.43,
+            (ArchFamily::Folo2, Arch::S) => 18.20,
+            (ArchFamily::Folo2, Arch::M) => 48.46,
+            (ArchFamily::Folo2, Arch::L) => 83.32,
+            (ArchFamily::Folo2, Arch::X) => 135.57,
         }
     }
 
@@ -179,11 +179,11 @@ impl ModelArch {
             (ArchFamily::Folo, Arch::M) => 740.0,
             (ArchFamily::Folo, Arch::L) => 960.0,
             (ArchFamily::Folo, Arch::X) => 1650.0,
-            (ArchFamily::Folo2, Arch::N) => 228.0,
-            (ArchFamily::Folo2, Arch::S) => 420.0,
-            (ArchFamily::Folo2, Arch::M) => 790.0,
-            (ArchFamily::Folo2, Arch::L) => 1030.0,
-            (ArchFamily::Folo2, Arch::X) => 1750.0,
+            (ArchFamily::Folo2, Arch::N) => 180.0,
+            (ArchFamily::Folo2, Arch::S) => 330.0,
+            (ArchFamily::Folo2, Arch::M) => 620.0,
+            (ArchFamily::Folo2, Arch::L) => 840.0,
+            (ArchFamily::Folo2, Arch::X) => 1350.0,
         }
     }
 
@@ -242,11 +242,16 @@ mod tests {
     }
 
     #[test]
-    fn v2_specs_scale_monotonically_and_exceed_v1_baseline() {
+    fn v2_specs_scale_monotonically_and_are_more_compact_than_v1() {
+        let mut prev = (0.0, 0.0, 0.0);
         for (v1, v2) in ModelArch::ALL_V1.into_iter().zip(ModelArch::ALL_V2) {
-            assert!(v2.params_f64() > v1.params_f64(), "{v2:?} > {v1:?}");
-            assert!(v2.gflops_640() > v1.gflops_640(), "{v2:?} > {v1:?}");
-            assert!(v2.act_mib_640() > v1.act_mib_640(), "{v2:?} > {v1:?}");
+            assert!(v2.params_f64() > prev.0, "{v2:?} monotonic params");
+            assert!(v2.gflops_640() > prev.1, "{v2:?} monotonic gflops");
+            assert!(v2.act_mib_640() > prev.2, "{v2:?} monotonic act_mib");
+            prev = (v2.params_f64(), v2.gflops_640(), v2.act_mib_640());
+            assert!(v2.params_f64() < v1.params_f64(), "{v2:?} < {v1:?}");
+            assert!(v2.gflops_640() < v1.gflops_640(), "{v2:?} < {v1:?}");
+            assert!(v2.act_mib_640() < v1.act_mib_640(), "{v2:?} < {v1:?}");
         }
     }
 }

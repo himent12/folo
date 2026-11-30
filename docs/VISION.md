@@ -54,8 +54,8 @@ Clean-sheet, hardware-co-designed detector family (`folo2-n/s/m/l/x`) built on s
 ONNX opset-17-expressible ops (exported via `FoloV2Model::to_onnx`, `Detector::to_onnx`, and `export::onnx::export_file`;
 CPU int8 inference is also supported in `model::quant`):
 - **Config & scaling (`config.rs`):** `FoloV2Config` and `ScalingV2` enforce `ceil16`-aligned widths at every stage
-  and lock shared head widths (`c_box = 48`, `c_cls = 64`) across `n` and `s` for zero-adapter CrossKD; `plus = true`
-  selects the deeper `v2-Plus` tier.
+  and lock shared head widths (`c_box = 32`, `c_cls = 64`) across `n` and `s` for zero-adapter CrossKD (`folo2-n`:
+  1.98M fused params, 5.43 GFLOPs at 640 px); `plus = true` selects the deeper `v2-Plus` tier.
 - **Blocks (`blocks.rs`):** `StemV2` (`space_to_depth_2x2` + `Conv1×1`, or `Conv3×3 s=2` when `spd_stem = false`),
   `WsQARepConv3x3` (sums `3×3 + 1×3 + 3×1 + 1×1`, plus per-channel `γ_id·I` when `c_in == c_out`, in weight space
   before one post-BN + SiLU during training, and collapses into a single dense `3×3` conv on `fuse()`), `FoloBlock`
