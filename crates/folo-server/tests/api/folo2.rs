@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use folo_server::api::*;
 use folo_server::store::{FEATURE_FOLO2_ARCH, TileConfig, TtaConfig};
-use folo_server::{Options, RealStore, Server};
+use folo_server::{Options, RealStore, Server, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
@@ -471,10 +471,11 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     }
     loop {
         let r: Run = ok(&app, get(&format!("/api/runs/{}", long_run.id))).await;
-        if !matches!(r.status, RunStatus::Queued | RunStatus::Running) {
+        if !matches!(r.status, RunStatus::Queued | RunStatus::Running | RunStatus::Stopping) {
             break;
         }
         assert!(Instant::now() < deadline, "resumed folo2 run did not stop cleanly: {r:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    store.shutdown();
 }
