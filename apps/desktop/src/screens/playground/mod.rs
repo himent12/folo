@@ -190,8 +190,7 @@ impl FoloApp {
         filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, class)
     }
 
-    pub(super) fn play_res_is_fresh(&self, res: &BatchItemResult) -> bool {
-        let e2e = self.play_e2e();
+    pub(super) fn play_res_is_fresh(&self, res: &BatchItemResult, e2e: bool) -> bool {
         self.play_model.as_deref().is_some_and(|m| {
             res.matches_current(
                 m,
@@ -204,7 +203,7 @@ impl FoloApp {
         })
     }
 
-    pub(super) fn play_batch_summary(&self) -> batch::BatchSummary {
+    pub(super) fn play_batch_summary(&self, e2e: bool) -> batch::BatchSummary {
         self.play_batch.summary(
             self.play_model.as_deref(),
             self.play_iou,
@@ -212,11 +211,11 @@ impl FoloApp {
             self.play_conf,
             &self.play_thresholds.per_class,
             self.play_batch.effective_class(self.play_class),
-            self.play_e2e(),
+            e2e,
         )
     }
 
-    pub(super) fn play_batch_qa_counts(&self) -> batch_qa::BatchQaCounts {
+    pub(super) fn play_batch_qa_counts(&self, e2e: bool) -> batch_qa::BatchQaCounts {
         let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
         self.play_batch.qa_counts(
             self.play_model.as_deref(),
@@ -225,7 +224,7 @@ impl FoloApp {
             self.play_conf,
             &self.play_thresholds.per_class,
             self.play_class,
-            self.play_e2e(),
+            e2e,
             classes,
         )
     }
@@ -258,7 +257,7 @@ impl FoloApp {
     pub(super) fn play_btn(
         &self,
         key: &str,
-        label: &str,
+        label: impl Into<SharedString>,
         kind: Btn,
         icon_path: &'static str,
         state: BtnState,
@@ -269,15 +268,13 @@ impl FoloApp {
         let ic = (!icon_path.is_empty()).then_some(icon_path);
         match state {
             BtnState::Off(why) => {
-                self.button_disabled(key, label.to_string(), kind, ic, why, window, cx).into_any_element()
+                self.button_disabled(key, label, kind, ic, why, window, cx).into_any_element()
             }
             BtnState::Tip(msg, kbd) => self
-                .button(key, label.to_string(), kind, ic, window, cx, action)
+                .button(key, label, kind, ic, window, cx, action)
                 .tooltip(tip(msg, kbd))
                 .into_any_element(),
-            BtnState::Plain => {
-                self.button(key, label.to_string(), kind, ic, window, cx, action).into_any_element()
-            }
+            BtnState::Plain => self.button(key, label, kind, ic, window, cx, action).into_any_element(),
         }
     }
 
@@ -285,7 +282,7 @@ impl FoloApp {
     pub(super) fn sec_btn(
         &self,
         key: &str,
-        label: &str,
+        label: impl Into<SharedString>,
         ic: &'static str,
         state: BtnState,
         w: &Window,

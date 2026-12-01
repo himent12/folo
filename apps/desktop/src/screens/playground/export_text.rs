@@ -212,19 +212,18 @@ impl ExportText {
                     scale_factor: 1.0,
                     is_emoji: glyph.is_emoji,
                 };
-                let (Ok(bounds), Ok((sz, bytes))) =
-                    (wts.raster_bounds(&params), wts.rasterize_glyph(&params))
-                else {
+                let Ok(bounds) = wts.raster_bounds(&params) else {
+                    continue;
+                };
+                if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+                    continue;
+                }
+                let Ok((sz, bytes)) = wts.rasterize_glyph(&params) else {
                     continue;
                 };
                 let (bw, bh) = (sz.width.0 as i64, sz.height.0 as i64);
                 let bpp = if glyph.is_emoji { 4 } else { 1 };
-                if bounds.size.width.0 <= 0
-                    || bounds.size.height.0 <= 0
-                    || bw <= 0
-                    || bh <= 0
-                    || bytes.len() < (bw * bh * bpp) as usize
-                {
+                if bw <= 0 || bh <= 0 || bytes.len() < (bw * bh * bpp) as usize {
                     continue;
                 }
                 let (dx0, dy0) = (

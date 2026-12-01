@@ -9,7 +9,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{BtnState, CanvasPaneArgs, between, row, rule_v, stage_frame, surface};
+use super::{BtnState, CanvasPaneArgs, row, rule_v, stage_frame, surface};
 use crate::api::PredictResponse;
 use crate::app::{FoloApp, act};
 use crate::store::Load;
@@ -223,12 +223,13 @@ impl FoloApp {
                 .right(px(8.))
                 .px(px(10.))
                 .py(px(6.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
                 .on_mouse_down(folo_ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    between(8.)
-                        .child(text(ty::SM, t.danger_text).flex_1().min_w_0().ellipsis().child(msg))
-                        .child(retry),
-                )
+                .child(text(ty::SM, t.danger_text).flex_1().min_w_0().ellipsis().child(msg))
+                .child(retry)
                 .into_any_element()
         });
         let (dim, bounds_cell) = if is_b {

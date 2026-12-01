@@ -356,20 +356,18 @@ impl FoloApp {
                 .flex_none()
                 .px(px(12.))
                 .py(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
                 .child(
-                    between(10.)
-                        .child(
-                            col(2.)
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    text(ty::SM, t.danger_text)
-                                        .child(format!("Could not load {}", item.name)),
-                                )
-                                .child(text(ty::XS, t.text_secondary).whitespace_normal().child(detail)),
-                        )
-                        .child(row(6.).flex_none().child(retry).child(next)),
+                    col(2.)
+                        .min_w_0()
+                        .flex_1()
+                        .child(text(ty::SM, t.danger_text).child(format!("Could not load {}", item.name)))
+                        .child(text(ty::XS, t.text_secondary).whitespace_normal().child(detail)),
                 )
+                .child(row(6.).flex_none().child(retry).child(next))
                 .into_any_element(),
         )
     }
@@ -387,7 +385,8 @@ impl FoloApp {
         let running = self.play_batch.running;
         let has_model = self.play_model.is_some();
         let eff_class = self.play_batch.effective_class(self.play_class);
-        let summary = self.play_batch_summary();
+        let e2e = self.play_e2e();
+        let summary = self.play_batch_summary(e2e);
 
         let prev_btn = self.icon_button(
             "play-batch-prev",
@@ -486,7 +485,7 @@ impl FoloApp {
             format!("{total} images ready")
         };
 
-        let qa_counts = self.play_batch_qa_counts();
+        let qa_counts = self.play_batch_qa_counts(e2e);
         let filtered = self.play_batch_filtered_indices();
         let qa_filter_row = self.play_batch_qa_filter_row(t, &qa_counts, window, cx);
         let counter_label = if self.play_batch.qa_filter != super::batch_qa::BatchQaFilter::All {
@@ -539,7 +538,7 @@ impl FoloApp {
                         BatchItemStatus::Failed(err) => {
                             (t.danger_solid, "!".into(), format!("Failed: {err}"))
                         }
-                        BatchItemStatus::Done(res) if self.play_res_is_fresh(res) => {
+                        BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => {
                             let n = self.play_filter_a(&res.pred.boxes, eff_class).len();
                             (t.success_solid, n.to_string(), plural(n, "detection"))
                         }

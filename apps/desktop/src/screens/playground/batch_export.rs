@@ -199,12 +199,14 @@ pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
 impl FoloApp {
     /// True when at least one fresh completed batch image is ready for Batch JSON / Batch CSV export.
     pub(crate) fn has_play_batch_export(&self) -> bool {
-        self.play_batch.is_active()
-            && self
-                .play_batch
-                .items
-                .iter()
-                .any(|it| matches!(&it.status, BatchItemStatus::Done(res) if self.play_res_is_fresh(res)))
+        if !self.play_batch.is_active() {
+            return false;
+        }
+        let e2e = self.play_e2e();
+        self.play_batch
+            .items
+            .iter()
+            .any(|it| matches!(&it.status, BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e)))
     }
 
     fn collect_batch_export_rows(&self) -> Option<BatchExportRows<'_>> {
@@ -214,12 +216,13 @@ impl FoloApp {
         let model_id = self.play_model.as_deref()?;
         let model_name = self.play_shown_model().map(|m| m.name.as_str()).unwrap_or(model_id);
         let eff_class = self.play_batch.effective_class(self.play_class);
+        let e2e = self.play_e2e();
         let owned: Vec<_> = self
             .play_batch
             .items
             .iter()
             .filter_map(|item| match &item.status {
-                BatchItemStatus::Done(res) if self.play_res_is_fresh(res) => Some((
+                BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => Some((
                     batch_tile_label(item.name.as_ref()).to_string(),
                     res,
                     self.play_filter_a(&res.pred.boxes, eff_class),
@@ -227,7 +230,7 @@ impl FoloApp {
                 _ => None,
             })
             .collect();
-        (!owned.is_empty()).then_some((model_name, model_id, self.play_e2e(), owned))
+        (!owned.is_empty()).then_some((model_name, model_id, e2e, owned))
     }
 
     fn with_batch_entries<T>(
@@ -297,13 +300,14 @@ impl FoloApp {
             .or(self.play_model.as_deref())
             .unwrap_or("model");
         let eff_class = self.play_batch.effective_class(self.play_class);
+        let e2e = self.play_e2e();
         let rows: Vec<BatchSummaryRow> = filtered
             .into_iter()
             .map(|idx| {
                 let item = &self.play_batch.items[idx];
                 let filename = batch_tile_label(item.name.as_ref()).to_string();
                 match &item.status {
-                    BatchItemStatus::Done(res) if self.play_res_is_fresh(res) => {
+                    BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => {
                         let vis = self.play_filter_a(&res.pred.boxes, eff_class);
                         let (mut names, mut top) = (BTreeSet::new(), None::<f32>);
                         for b in &vis {

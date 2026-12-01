@@ -127,19 +127,12 @@ fn cold_start_prediction_suppresses_speedup_claim_and_serializes_cold_flags() {
     );
     let (mut pa_warm, mut pb_cold) = (pa.clone(), pb.clone());
     (pa_warm.cold, pb_cold.cold) = (false, true);
-    assert_eq!(
-        format_latency_comparison(&summarize_comparison(Some(&ra), Some(&rb), Some(&pa), Some(&pb_cold))),
-        "Warm-up (A & B)"
-    );
-    assert_eq!(
-        format_latency_comparison(&summarize_comparison(
-            Some(&ra),
-            Some(&rb),
-            Some(&pa_warm),
-            Some(&pb_cold)
-        )),
-        "Warm-up (B)"
-    );
+    let s_both = summarize_comparison(Some(&ra), Some(&rb), Some(&pa), Some(&pb_cold));
+    assert_eq!(s_both.speedup_ratio, None);
+    assert_eq!(format_latency_comparison(&s_both), "Warm-up (A & B)");
+    let s_b = summarize_comparison(Some(&ra), Some(&rb), Some(&pa_warm), Some(&pb_cold));
+    assert_eq!(s_b.speedup_ratio, None);
+    assert_eq!(format_latency_comparison(&s_b), "Warm-up (B)");
 
     let cap = compare_pane_caption_parts("A", "shapes-n", Some(1), Some(2.0), true);
     assert_eq!((cap.title.as_str(), cap.meta.as_str()), ("A · shapes-n", "1 det · 2.0 ms (cold)"));
