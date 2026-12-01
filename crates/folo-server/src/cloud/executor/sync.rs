@@ -1,19 +1,16 @@
-//! Syncing the dataset and the starting weights to the worker, and starting the run there.
+//! Uploading dataset and starting weights/checkpoint to the worker, and starting the remote run.
 
 use std::io::Write;
 use std::time::Instant;
 
 use folo_api::{
-    CloudPhase, CreateUpload, DatasetFormat, LogLevel, Run, RunList, TransferProgress, UploadKind, Uploaded,
+    CloudPhase, CreateUpload, DatasetFormat, Run, RunList, TransferProgress, UploadKind, Uploaded,
 };
 use folo_client::Client;
 use folo_client::transfer::{self, Control, TransferError};
-use folo_data::Dataset as _;
-use folo_data::LoadedDataset;
+use folo_data::{Dataset as _, LoadedDataset};
 
-use super::{
-    ATTEMPTS, Exec, Halt, PROGRESS_EVERY, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, size,
-};
+use super::{ATTEMPTS, Exec, Halt, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, size};
 
 impl Exec {
     pub(super) fn sync(&mut self, client: &Client, ds: &LoadedDataset) -> std::result::Result<Synced, Halt> {
@@ -32,15 +29,14 @@ impl Exec {
             fingerprint: self.fingerprint.clone(),
             bytes: Some(total),
         };
-        let write = |w: &mut dyn Write| {
+        let (uploaded, sent) = self.upload("the dataset", client, &req, |w| {
             folo_data::pack::pack(ds, w).map(drop).map_err(|e| std::io::Error::other(e.to_string()))
-        };
-        let (uploaded, sent) = self.upload("the dataset", client, &req, write)?;
+        })?;
         let dataset = uploaded.dataset.ok_or_else(|| {
             failed("cloud_sync_failed", "the worker's answer to the dataset upload has no dataset")
         })?;
         if sent == 0 {
-            self.entry.log(LogLevel::Info, "the worker already has this dataset; nothing to send");
+            self.info("the worker already has this dataset; nothing to send");
         }
         let last = self.dir.join("weights").join("last.folo");
         let start = if last.is_file() {
@@ -57,7 +53,7 @@ impl Exec {
                 let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let what =
                     if checkpoint { "the checkpoint weights/last.folo" } else { "the weights to start from" };
-                self.entry.log(LogLevel::Info, format!("uploading {what} ({})", size(bytes)));
+                self.info(format!("uploading {what} ({})", size(bytes)));
                 let req = CreateUpload {
                     kind: UploadKind::Model,
                     name,
@@ -65,10 +61,9 @@ impl Exec {
                     fingerprint: file_fingerprint(&path),
                     bytes: Some(bytes),
                 };
-                let write = |w: &mut dyn Write| {
+                let (uploaded, _) = self.upload(what, client, &req, |w| {
                     std::fs::File::open(&path).and_then(|mut f| std::io::copy(&mut f, w)).map(drop)
-                };
-                let (uploaded, _) = self.upload(what, client, &req, write)?;
+                })?;
                 let m = uploaded.model.ok_or_else(|| {
                     failed("cloud_sync_failed", "the worker's answer to the weights upload has no model")
                 })?;
@@ -79,7 +74,6 @@ impl Exec {
         Ok(Synced { dataset_id: dataset.id, model })
     }
 
-    /// Sends what `write` produces as upload `req` to the worker, with progress in `Run.cloud`; the bytes sent.
     fn upload(
         &self,
         what: &str,
@@ -87,38 +81,29 @@ impl Exec {
         req: &CreateUpload,
         write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> std::result::Result<(Uploaded, u64), Halt> {
-        let total = req.bytes.unwrap_or(0);
-        let mut sent = 0;
-        let (mut shown, mut logged) = (None::<Instant>, Instant::now());
-        let entry = &self.entry;
+        let (total, mut sent, mut shown, mut logged) =
+            (req.bytes.unwrap_or(0), 0, None::<Instant>, Instant::now());
         let mut progress = |p: TransferProgress| {
             sent = p.done_bytes;
-            if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || p.done_bytes >= total {
-                entry.update_cloud(|c| c.progress = Some(p));
-                shown = Some(Instant::now());
-            }
+            self.emit_progress(&mut shown, p, total);
             if logged.elapsed() >= TRANSFER_LOG_EVERY {
-                entry.log(
-                    LogLevel::Info,
-                    format!("uploading {what}: {} of {}", size(p.done_bytes), size(total)),
-                );
+                self.info(format!("uploading {what}: {} of {}", size(p.done_bytes), size(total)));
                 logged = Instant::now();
             }
         };
         let stop = || self.interrupted().is_err();
-        let backoff = transfer::FIRST_BACKOFF.min(self.core.tuning.poll);
-        let mut ctl = Control { progress: &mut progress, stop: &stop, backoff };
-        let up = transfer::upload(client, req, write, &mut ctl);
-        match up {
+        let mut ctl = Control {
+            progress: &mut progress,
+            stop: &stop,
+            backoff: transfer::FIRST_BACKOFF.min(self.core.tuning.poll),
+        };
+        match transfer::upload(client, req, write, &mut ctl) {
             Ok(u) => Ok((u, sent)),
             Err(TransferError::Stopped) => Err(self.interrupted().err().unwrap_or(Halt::LetGo)),
             Err(e) => Err(self.sync_or_preempted(format!("uploading {what}: {e}"))),
         }
     }
 
-    /// Classifies a sync/start failure: local shutdown, manual termination, user stop, and deadline expiry take
-    /// precedence independently of provider reachability; otherwise, when a provisioned instance disappeared
-    /// mid-sync, escalate to [`Halt::Preempted`] so runs with a synced checkpoint auto-resume cleanly.
     fn sync_or_preempted(&self, why: String) -> Halt {
         if let Err(halt) = self.interrupted() {
             return halt;
@@ -128,20 +113,15 @@ impl Exec {
             return halt;
         }
         if state.is_some_and(|s| s.is_lost()) {
-            if self.c.provider.info().provisions {
-                return Halt::Preempted(format!("{why}; its instance disappeared before training started"));
-            }
-            return failed(
-                "cloud_instance_lost",
-                format!("{why}; its instance is gone before training started"),
-            );
+            return if self.c.provider.info().provisions {
+                Halt::Preempted(format!("{why}; its instance disappeared before training started"))
+            } else {
+                failed("cloud_instance_lost", format!("{why}; its instance is gone before training started"))
+            };
         }
         failed("cloud_sync_failed", why)
     }
 
-    /// Starts the run on the worker: the run's config without `compute`, on the worker's device and with the ids the
-    /// worker gave the dataset and the starting weights. A request whose answer was lost is found again by the run's
-    /// name there (`<name> (<run id>)`), so the worker never trains it twice.
     pub(super) fn start_worker_run(
         &mut self,
         client: &Client,
@@ -156,44 +136,17 @@ impl Exec {
         fields.insert("device".into(), "auto".into());
         fields.insert("dataset_id".into(), synced.dataset_id.into());
         fields.insert("weights".into(), serde_json::Value::Null);
-        match synced.model {
-            Some((id, true)) => fields.insert("checkpoint".into(), id.into()),
-            Some((id, false)) => fields.insert("weights".into(), id.into()),
-            None => None,
-        };
-        // A `remote` server keeps the runs of the run's earlier attempts under the same name: those are not this
-        // attempt's. After a request whose answer was lost, a run of the name that is not one of them is the one it
-        // created, however it went since (it may have ended already).
+        if let Some((id, ckpt)) = synced.model {
+            fields.insert(if ckpt { "checkpoint" } else { "weights" }.into(), id.into());
+        }
         self.interrupted()?;
         let earlier: Vec<String> = self.named(client, &name)?.into_iter().map(|r| r.id).collect();
-        let mut attempt = 1;
-        let created = loop {
-            // Check cancellation before issuing a fresh POST, never before reconciling an ambiguous POST whose
-            // response was lost (a remote worker may already have started training and needs `/stop` delivered).
-            self.interrupted()?;
-            match client.post::<_, Run>("/runs", &body) {
-                Ok(r) => break r,
-                Err(e) if e.is_transient() && attempt < ATTEMPTS => {
-                    if let Some(r) = self.named(client, &name)?.into_iter().find(|r| !earlier.contains(&r.id))
-                    {
-                        break r;
-                    }
-                    self.interrupted()?;
-                    attempt += 1;
-                    self.wait(self.core.tuning.poll)?;
-                }
-                Err(e) if e.is_transient() => {
-                    if let Some(r) = self.named(client, &name)?.into_iter().find(|r| !earlier.contains(&r.id))
-                    {
-                        break r;
-                    }
-                    return Err(self.sync_or_preempted(format!("starting the run on the worker: {e}")));
-                }
-                Err(e) => {
-                    return Err(failed(e.code(), format!("starting the run on the worker: {e}")));
-                }
-            }
-        };
+        let created = self.retry_worker(
+            "starting the run on the worker",
+            true,
+            || client.post::<_, Run>("/runs", &body),
+            || Ok(self.named(client, &name)?.into_iter().find(|r| !earlier.contains(&r.id))),
+        )?;
         self.private.run_id = Some(created.id.clone());
         (self.private.after_step, self.private.after_epoch, self.private.after_log) = (0, 0, 0);
         self.save();
@@ -201,30 +154,49 @@ impl Exec {
         Ok(())
     }
 
-    /// The worker's runs named `name`, asked for again while it fails for a reason of the moment. When it does not
-    /// answer, the run fails: without the list, a run started now could be one the worker already trains.
     fn named(&self, client: &Client, name: &str) -> std::result::Result<Vec<Run>, Halt> {
+        let list = self.retry_worker(
+            "listing the worker's runs",
+            false,
+            || client.get::<RunList>("/runs"),
+            || Ok(None),
+        )?;
+        Ok(list.runs.into_iter().filter(|r| r.name == name).collect())
+    }
+
+    fn retry_worker<T>(
+        &self,
+        what: &str,
+        check_interrupted: bool,
+        mut call: impl FnMut() -> folo_client::Result<T>,
+        mut recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
+    ) -> std::result::Result<T, Halt> {
         let mut attempt = 1;
         loop {
-            match client.get::<RunList>("/runs") {
-                Ok(list) => return Ok(list.runs.into_iter().filter(|r| r.name == name).collect()),
-                Err(e) if e.is_transient() && attempt < ATTEMPTS => {
+            if check_interrupted {
+                self.interrupted()?;
+            }
+            match call() {
+                Ok(v) => return Ok(v),
+                Err(e) if e.is_transient() => {
+                    if let Some(v) = recover()? {
+                        return Ok(v);
+                    }
+                    if attempt >= ATTEMPTS {
+                        return Err(self.sync_or_preempted(format!("{what}: {e}")));
+                    }
+                    if check_interrupted {
+                        self.interrupted()?;
+                    }
                     attempt += 1;
                     self.wait(self.core.tuning.poll)?;
                 }
-                Err(e) if e.is_transient() => {
-                    return Err(self.sync_or_preempted(format!("listing the worker's runs: {e}")));
-                }
-                Err(e) => {
-                    return Err(failed(e.code(), format!("listing the worker's runs: {e}")));
-                }
+                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
             }
         }
     }
 }
 
-/// Builds the worker-side run name (`<name> (<run id>)`) capped to [`crate::store::MAX_RUN_NAME_CHARS`]
-/// while preserving the `(<run id>)` suffix so lost-answer recovery uniquely identifies the run.
 fn worker_run_name(run_name: &str, run_id: &str) -> String {
     let max = crate::store::MAX_RUN_NAME_CHARS;
     let suffix = format!(" ({run_id})");
@@ -232,8 +204,7 @@ fn worker_run_name(run_name: &str, run_id: &str) -> String {
     if suffix_chars >= max {
         return run_id.chars().take(max).collect();
     }
-    let room = max - suffix_chars;
-    let prefix: String = run_name.chars().take(room).collect();
+    let prefix: String = run_name.chars().take(max - suffix_chars).collect();
     let trimmed = prefix.trim_end();
     if trimmed.is_empty() { run_id.chars().take(max).collect() } else { format!("{trimmed}{suffix}") }
 }
@@ -246,25 +217,19 @@ mod tests {
     #[test]
     fn worker_run_name_respects_limit_and_preserves_run_id() {
         assert_eq!(worker_run_name("shapes-n", "run_123456"), "shapes-n (run_123456)");
-
-        // 53-, 54-, and 64-character names (ASCII and multi-byte UTF-8) all stay within MAX_RUN_NAME_CHARS
-        // while keeping the exact ` (<run_id>)` suffix for lost-answer deduplication.
         for name in ["x".repeat(53), "x".repeat(54), "x".repeat(64), "é".repeat(64)] {
             let out = worker_run_name(&name, "run_12345678");
-            assert!(out.chars().count() <= MAX_RUN_NAME_CHARS, "{out} len={}", out.chars().count());
-            assert!(out.ends_with(" (run_12345678)"), "must preserve run id suffix: {out}");
+            assert!(out.chars().count() <= MAX_RUN_NAME_CHARS && out.ends_with(" (run_12345678)"), "{out}");
         }
-
-        // Trailing space at the truncation boundary is trimmed cleanly without leaving double spaces.
-        let spaced = format!("{} {}", "a".repeat(48), "b".repeat(15));
-        let out = worker_run_name(&spaced, "run_12345678");
-        assert!(out.chars().count() <= MAX_RUN_NAME_CHARS);
-        assert!(!out.contains("  ("), "must not leave double spaces before suffix: {out}");
-        assert!(out.ends_with(" (run_12345678)"));
-
-        // Pathologically long run id still never exceeds MAX_RUN_NAME_CHARS.
-        let long_id = "r".repeat(MAX_RUN_NAME_CHARS + 10);
-        let out = worker_run_name("run", &long_id);
-        assert_eq!(out.chars().count(), MAX_RUN_NAME_CHARS);
+        let out = worker_run_name(&format!("{} {}", "a".repeat(48), "b".repeat(15)), "run_12345678");
+        assert!(
+            out.chars().count() <= MAX_RUN_NAME_CHARS
+                && !out.contains("  (")
+                && out.ends_with(" (run_12345678)")
+        );
+        assert_eq!(
+            worker_run_name("run", &"r".repeat(MAX_RUN_NAME_CHARS + 10)).chars().count(),
+            MAX_RUN_NAME_CHARS
+        );
     }
 }
