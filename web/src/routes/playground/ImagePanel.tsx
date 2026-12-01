@@ -159,7 +159,7 @@ export default function ImagePanel(props: ImagePanelProps) {
     moreOpen.set(false);
   }
 
-  const dropHint = () => (props.dragging ? <div class="drop-hint"><span>Drop to replace</span></div> : null);
+  const dropHint = () => <>{props.dragging ? <div class="drop-hint"><span>Drop to replace</span></div> : null}</>;
 
   return (
     <div class="viewer" class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
@@ -401,24 +401,26 @@ export default function ImagePanel(props: ImagePanelProps) {
                 </Button>
               </span>
             </div>
-            {props.sheetShown ? (
-              <div class={props.tablet ? 'pop' : 'sheet'} id="pg-more" role="dialog" aria-modal="false" aria-labelledby="pg-more-title" tabindex={-1} ref={sheetEl} onfocusout={onSheetFocusOut}>
-                {props.tablet ? (
-                  <div class="pop-head">
-                    <h2 id="pg-more-title">{props.sheetTitle}</h2>
-                    {props.resetButton}
-                  </div>
-                ) : (
-                  <div class="sheet-head" use:sheetDrag={{ sheet: () => sheetEl.get(), close: props.closeSheet }}>
-                    <SheetHandle />
-                    <h2 id="pg-more-title">{props.sheetTitle}</h2>
-                    {props.resetButton}
-                    <Button size="sm" variant="ghost" icon={X} aria-label={`Close ${props.sheetTitle.toLowerCase()}`} onclick={props.closeSheet} />
-                  </div>
-                )}
-                {props.moreBody}
-              </div>
-            ) : null}
+            <Show when={props.sheetShown ? (props.tablet ? 'pop' : 'sheet') : null} keyed>
+              {(mode) => (
+                <div class={mode()} id="pg-more" role="dialog" aria-modal="false" aria-labelledby="pg-more-title" tabindex={-1} ref={sheetEl} onfocusout={onSheetFocusOut}>
+                  {mode() === 'pop' ? (
+                    <div class="pop-head">
+                      <h2 id="pg-more-title">{props.sheetTitle}</h2>
+                      {props.resetButton}
+                    </div>
+                  ) : (
+                    <div class="sheet-head" use:sheetDrag={{ sheet: () => sheetEl.get(), close: props.closeSheet }}>
+                      <SheetHandle />
+                      <h2 id="pg-more-title">{props.sheetTitle}</h2>
+                      {props.resetButton}
+                      <Button size="sm" variant="ghost" icon={X} aria-label={`Close ${props.sheetTitle.toLowerCase()}`} onclick={props.closeSheet} />
+                    </div>
+                  )}
+                  {props.moreBody}
+                </div>
+              )}
+            </Show>
           </>
         ) : null}
       </Panel>
