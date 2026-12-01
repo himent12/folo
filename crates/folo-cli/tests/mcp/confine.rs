@@ -181,8 +181,12 @@ fn confine_checks_what_a_dataset_reads() {
         let e = c.tool_error("get_dataset", json!({"dataset_id": probe}), "dataset_not_found").to_string();
         assert!(!e.contains(&mapped_id) && !e.contains("did you mean"), "{e}");
     }
-    let rt = c.read_err(&format!("folo://datasets/{mapped_typo}")).to_string();
-    assert!(!rt.contains(&mapped_id) && !rt.contains("did you mean"));
+    let res = c.request("resources/read", json!({"uri": format!("folo://datasets/{mapped_typo}")}));
+    let rt = res.to_string();
+    assert!(
+        res["error"]["code"].is_i64() && !rt.contains(&mapped_id) && !rt.contains("did you mean"),
+        "{rt}"
+    );
 
     let id = vstr(&c.ok("register_dataset", json!({"path": "honest"}))["id"]);
     let img_id = vstr(&c.ok("list_dataset_images", json!({"dataset_id": id}))["items"][0]["image_id"]);
@@ -357,7 +361,7 @@ fn confined_proxy_refuses_synthetic_dataset_outside_data_dir() {
     let mut srv = folo_cmd();
     srv.args(["serve", "--device", "cpu", "--port", "0", "--json", "--data-dir", s(&server_dir)])
         .env("RUST_LOG", "warn");
-    let (served, _) = spawn_serve(srv, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve(srv, DEFAULT_TIMEOUT, false);
 
     let mut c = spawn_old(&["--server", &served.url, "--confine", "--data-dir", s(&other_dir)]);
     let a = json!({"name": "blocked", "images": 4, "imgsz": 64});

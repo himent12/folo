@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::{
     DEFAULT_TIMEOUT, Served, assert_match, assert_mcp_mode, cmd_err, cmd_ok, folo, folo_cmd, folo_err,
-    folo_ok, json_lines, mcp_folo_info, read_line_within, run_cmd, run_cmd_json, s, spawn_serve, varr, vs,
+    json_lines, mcp_folo_info, read_line_within, run_cmd, run_cmd_json, s, spawn_serve, varr, vs,
     wait_exit_within,
 };
 use folo_test_support::{ChildGuard, TestDir};
@@ -23,13 +23,14 @@ fn serve_bg(args: &[&str], cwd: Option<&std::path::Path>, clear_token: bool) -> 
     if clear_token {
         cmd.env_remove("FOLO_TOKEN");
     }
-    spawn_serve(cmd, DEFAULT_TIMEOUT, false).0
+    spawn_serve(cmd, DEFAULT_TIMEOUT, false)
 }
 
 #[test]
 fn describe_json_is_one_object() {
-    let v = folo_ok(&["describe", "--json"]);
-    assert!(v["name"] == "folo" && varr(&v["commands"]).len() >= 10);
+    let (code, lines, stderr) = run_cmd_json(folo_cmd().args(["describe", "--json"]));
+    assert_eq!((code, lines.len()), (0, 1), "{stderr}");
+    assert!(lines[0]["name"] == "folo" && varr(&lines[0]["commands"]).len() >= 10);
 
     let ((ch, sh, _), (cj, sj, _)) = (folo(&["describe", "train"]), folo(&["describe", "train", "--json"]));
     assert!(ch == 0 && cj == 0 && sh.lines().count() > 10 && sj.lines().count() == 1);

@@ -3,14 +3,14 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 
 use common::{
     DEFAULT_TIMEOUT, assert_match, folo_cmd, json_lines, run_cmd, s, spawn_serve, vs, vstr, write_files,
 };
-use folo_test_support::TestDir;
+use folo_test_support::{ChildGuard, TestDir};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "cli-remote-token-0123456789";
@@ -18,11 +18,21 @@ const TOKEN: &str = "cli-remote-token-0123456789";
 fn cloud(home: &Path, args: &[&str], env: &[(&str, &str)], stdin: &str) -> (i32, Vec<Value>, String) {
     let mut c = folo_cmd();
     c.arg("cloud").args(args).args(["--json", "--data-dir", s(home)]).envs(env.iter().copied());
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child: ChildGuard =
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap().into();
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            r.read_to_string(&mut buf).unwrap();
+            buf
+        })
+    };
+    let out_t = drain(Box::new(child.stdout.take().unwrap()));
+    let err_t = drain(Box::new(child.stderr.take().unwrap()));
     child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    (out.status.code().unwrap(), json_lines(&stdout), String::from_utf8(out.stderr).unwrap())
+    let status = child.wait().unwrap();
+    let (stdout, stderr) = (out_t.join().unwrap(), err_t.join().unwrap());
+    (status.code().unwrap(), json_lines(&stdout), stderr)
 }
 
 fn failure(home: &Path, args: &[&str], exit: i32) -> String {
@@ -53,7 +63,7 @@ fn connections_offers_and_instances_from_the_command_line() {
     let mut srv = folo_cmd();
     srv.args(["serve", "--port", "0", "--json", "--token", TOKEN, "--data-dir", s(&root.join("server"))]);
     srv.env("RUST_LOG", "warn").env("FOLO_GPU_ADAPTER", "folo-cli-tests-no-such-adapter");
-    let (served, _) = spawn_serve(srv, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve(srv, DEFAULT_TIMEOUT, false);
 
     let set_url = format!("url={}", served.url);
     let a = [

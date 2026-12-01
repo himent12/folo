@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{
-    DEFAULT_TIMEOUT, assert_match, assert_mcp_mode, find_line_within, folo_cmd_clean, mcp_folo_info, run_cmd,
-    s, spawn_serve, varr, vs,
+    DEFAULT_TIMEOUT, assert_match, assert_mcp_mode, folo_cmd_clean, mcp_folo_info, run_cmd, s, spawn_serve,
+    varr, vs,
 };
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
@@ -53,13 +53,15 @@ fn serve_tls_serves_https_with_token_and_mcp_proxy() {
     let mut cmd = tls_cmd();
     cmd.args(["serve", "--mock", "--port", "0", "--json"]);
     cmd.env("FOLO_TLS_CERT", &cert_p).env("FOLO_TLS_KEY", &key_p).env("FOLO_TOKEN", SECRET);
-    let (served, stderr) = spawn_serve(cmd, DEFAULT_TIMEOUT, true);
+    let served = spawn_serve(cmd, DEFAULT_TIMEOUT, true);
     let api = format!("{}/api", served.url);
     assert_match(&served.listening, json!({"tls": true, "token": true, "api": api}));
     assert!(served.url.starts_with("https://127.0.0.1:"));
-    let line = find_line_within(stderr.unwrap(), Duration::from_secs(10), |l| {
-        l.contains("TLS:") && l.contains("enabled")
-    });
+    let line = served
+        .stderr
+        .as_ref()
+        .unwrap()
+        .find_line_within(Duration::from_secs(10), |l| l.contains("TLS:") && l.contains("enabled"));
     assert!(line.contains("enabled"));
 
     let (t5, t15) = (Duration::from_secs(5), Duration::from_secs(15));
@@ -158,7 +160,7 @@ fn serve_tls_preserves_dns_host_for_dns_only_cert_and_mcp_auto_proxy() {
     let mut cmd = tls_cmd();
     cmd.args(["serve", "--host", "localhost", "--port", "0", "--json", "--data-dir", s(&data)]);
     cmd.args(["--tls-cert", s(&cert_p), "--tls-key", s(&key_p)]);
-    let (served, _) = spawn_serve(cmd, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve(cmd, DEFAULT_TIMEOUT, false);
     assert!(served.url.starts_with("https://localhost:"));
     let sj: Value = serde_json::from_slice(&std::fs::read(data.join("serve.json")).unwrap()).unwrap();
     assert_eq!(sj["url"], served.url);
@@ -201,15 +203,20 @@ fn serve_tls_works_with_bench_label_and_cloud_remote() {
     let mut cmd = tls_cmd();
     cmd.args(["serve", "--data-dir", ws, "--port", "0", "--device", "cpu", "--token", SECRET, "--json"]);
     cmd.args(["--tls-cert", cs, "--tls-key", s(&key_p)]);
-    let (served, _) = spawn_serve(cmd, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve(cmd, DEFAULT_TIMEOUT, false);
     assert!(served.url.starts_with("https://127.0.0.1:"));
     let (https_url, http_url) = (served.url.as_str(), served.url.replacen("https://", "http://", 1));
+    let run_ok = |args: &[&str], env: &[(&str, &str)]| -> Value {
+        let (code, v) = run_json(args, env);
+        assert_eq!(code, 0, "{args:?}: {v}");
+        v
+    };
 
     for (sub, field) in [(&["bench", "list"][..], "benchmarks"), (&["label", "jobs"], "jobs")] {
         let a = [sub[0], sub[1], "--server", https_url, "--token", SECRET, "--tls-ca", cs, "--json"];
-        assert_eq!(run_json(&a, &[]).1[field], json!([]));
+        assert_eq!(run_ok(&a, &[])[field], json!([]));
         let env = [("FOLO_TOKEN", SECRET), ("FOLO_TLS_CA", cs)];
-        assert_eq!(run_json(&[sub[0], sub[1], "--data-dir", ws, "--json"], &env).1[field], json!([]));
+        assert_eq!(run_ok(&[sub[0], sub[1], "--data-dir", ws, "--json"], &env)[field], json!([]));
         for (ca, exit, want) in [(bs, 2, "usage"), (ms, 3, "path_not_found")] {
             let (code, v) = run_json(&[sub[0], sub[1], "--data-dir", ws, "--tls-ca", ca, "--json"], &[]);
             assert_eq!((code, v["error"]["code"].as_str()), (exit, Some(want)));
@@ -256,6 +263,6 @@ fn serve_tls_works_with_bench_label_and_cloud_remote() {
     assert!(code == 0 && conn["status"] == "ok", "{conn}");
     let id = vs(&conn["id"]);
     let ca_env = [("FOLO_TLS_CA", cs)];
-    assert_eq!(run_json(&["cloud", "check", id, "--data-dir", ctrl, "--json"], &ca_env).1["status"], "ok");
-    assert_eq!(run_json(&["cloud", "offers", id, "--data-dir", ctrl, "--json"], &ca_env).1["id"], "cpu");
+    assert_eq!(run_ok(&["cloud", "check", id, "--data-dir", ctrl, "--json"], &ca_env)["status"], "ok");
+    assert_eq!(run_ok(&["cloud", "offers", id, "--data-dir", ctrl, "--json"], &ca_env)["id"], "cpu");
 }

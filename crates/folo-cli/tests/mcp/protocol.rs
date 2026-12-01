@@ -203,10 +203,9 @@ fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
     let item = |id: &str| varr(&models["items"]).iter().find(|m| m["id"] == id).unwrap().clone();
     assert_match(&item("m_31ab"), json!({"head": "o2o"}));
     assert_match(&item("m_31aa"), json!({"head": "o2m"}));
-    assert_match(
-        &item("m_53d1"),
-        json!({"trained_with": {"amp": true, "imgsz": 640, "epochs": 80}, "precision": "f32", "fused": false}),
-    );
+    let m1 = item("m_53d1");
+    assert_eq!(m1["trained_with"], json!({"amp": true, "imgsz": 640, "epochs": 80}));
+    assert_match(&m1, json!({"precision": "f32", "fused": false}));
     assert_match(&item("m_53d2"), json!({"trained_with": null, "precision": "f16", "fused": true}));
 
     let comp = c.chk("list_runs", json!({"status": "completed"}));

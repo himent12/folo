@@ -229,7 +229,7 @@ fn label_through_a_folo_serve() {
     let (home, dir) = (t.join("home"), photos(&t.join("photos")));
     let mut cmd = env.cmd();
     cmd.args(["serve", "--port", "0", "--json", "--data-dir", ps(&home)]).env("RUST_LOG", "warn");
-    let (served, _) = spawn_serve(cmd, DEADLINE, false);
+    let served = spawn_serve(cmd, DEADLINE, false);
     let warm = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), DEADLINE);
     warm.get::<Value>("/system").expect("folo serve answers /api/system");
 

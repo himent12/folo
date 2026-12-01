@@ -58,7 +58,7 @@ fn serve(home: &Path, extra: &[&str]) -> (Served, folo_client::Client) {
     let mut c = folo();
     c.args(["serve", "--port", "0", "--json", "--device", "cpu", "--data-dir", ps(home)]);
     c.args(extra).env("RUST_LOG", "warn");
-    let (served, _) = spawn_serve(c, DEADLINE, false);
+    let served = spawn_serve(c, DEADLINE, false);
     let client = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), DEADLINE);
     client.get::<Value>("/system").expect("folo serve answers /api/system");
     (served, client)
@@ -284,6 +284,7 @@ fn bench_compare_formats_out_and_regression_gate() {
     use folo_server::Store as _;
     let store = folo_server::RealStore::open(home.clone());
     let imgs = store.benches().unwrap().images(bench_id, 0, 10, None).unwrap().images;
+    drop(store);
     let (mut base_recs, mut cand_recs) = (Vec::new(), Vec::new());
     for img in &imgs {
         base_recs.push(json!({"image": img.id, "boxes": []}));

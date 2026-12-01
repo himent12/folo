@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -91,11 +91,7 @@ pub fn folo(args: &[&str]) -> (i32, String, String) {
 }
 
 pub fn json_lines(stdout: &str) -> Vec<Value> {
-    stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}")))
-        .collect()
+    stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}"))).collect()
 }
 
 pub fn run_cmd_json(cmd: &mut Command) -> (i32, Vec<Value>, String) {
@@ -225,29 +221,65 @@ pub fn wait_exit_within(child: &mut ChildGuard, timeout: Duration) -> Option<Exi
     }
 }
 
+/// Background stderr drainer for [`Served`], started before waiting on stdout so verbose logs cannot
+/// fill the OS pipe buffer during startup.
+pub struct StderrLog {
+    rx: mpsc::Receiver<String>,
+    handle: std::thread::JoinHandle<String>,
+}
+
+impl StderrLog {
+    pub fn find_line_within(&self, timeout: Duration, pred: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let line = self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("child answered before the deadline");
+            if pred(&line) {
+                return line;
+            }
+        }
+    }
+
+    pub fn join(self) -> String {
+        drop(self.rx);
+        self.handle.join().unwrap()
+    }
+}
+
 /// Running `folo serve` child + parsed `listening` JSON record. Bind AFTER `TestDir`.
 pub struct Served {
     pub child: ChildGuard,
     pub listening: Value,
     pub url: String,
     pub first_line: String,
+    pub stderr: Option<StderrLog>,
 }
 
-pub fn spawn_serve(
-    mut cmd: Command,
-    timeout: Duration,
-    capture_stderr: bool,
-) -> (Served, Option<ChildStderr>) {
+pub fn spawn_serve(mut cmd: Command, timeout: Duration, capture_stderr: bool) -> Served {
     let err_io = if capture_stderr { Stdio::piped() } else { Stdio::null() };
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(err_io);
     let mut child: ChildGuard = cmd.spawn().unwrap().into();
-    let stderr = if capture_stderr { child.stderr.take() } else { None };
+    let stderr = capture_stderr.then(|| {
+        let err = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut reader, mut all, mut line) = (BufReader::new(err), String::new(), String::new());
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                all.push_str(&line);
+                let _ = tx.send(std::mem::take(&mut line));
+            }
+            all
+        });
+        StderrLog { rx, handle }
+    });
     let first_line = read_line_within(child.stdout.take().unwrap(), timeout);
     let listening: Value =
         serde_json::from_str(&first_line).unwrap_or_else(|e| panic!("{e}: {first_line:?}"));
     assert_eq!(listening["event"], "listening", "{listening}");
     let url = vstr(&listening["url"]);
-    (Served { child, listening, url, first_line }, stderr)
+    Served { child, listening, url, first_line, stderr }
 }
 
 pub fn mcp_folo_info(mut cmd: Command, timeout: Duration) -> String {

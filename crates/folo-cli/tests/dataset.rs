@@ -152,7 +152,7 @@ fn check_reports_each_issue_and_exits_1() {
     let (code, lines, _) = ds_json("check", &dir, "--min-severity error");
     let (only, listed) = (&lines[0], varr(&lines[0]["issues"]));
     assert!(code == 1 && !listed.is_empty() && listed.iter().all(|i| i["severity"] == "error"));
-    assert_match(only, json!({"counts": r["counts"], "min_severity": "error"}));
+    assert_eq!((&only["counts"], &only["min_severity"]), (&r["counts"], &json!("error")));
     assert_eq!(
         only["filtered_out"].as_u64().unwrap() + listed.len() as u64,
         only["counts"]["total"].as_u64().unwrap()
@@ -188,7 +188,10 @@ fn check_min_severity_filters_human_and_json_with_per_severity_counts() {
         let (code, lines, _) = ds_json("check", &dir, flags);
         let (r, listed) = (&lines[0], varr(&lines[0]["issues"]));
         assert_eq!((code, listed.len() as u64), (1, len));
-        assert_match(r, json!({"min_severity": sev, "counts": counts, "filtered_out": filt}));
+        assert_eq!(
+            (&r["counts"], &r["min_severity"], &r["filtered_out"]),
+            (&counts, &json!(sev), &json!(filt))
+        );
         if let Some(b) = bad {
             assert!(
                 listed.iter().all(|i| i["severity"] != b && (sev != "error" || i["severity"] == "error"))

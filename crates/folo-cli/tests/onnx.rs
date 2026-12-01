@@ -144,39 +144,56 @@ fn case_entry(name: &str, half: bool, inputs: Vec<Value>, expected: Vec<Value>) 
     })
 }
 
-fn export(model: &Path, out: &Path, flags: &[&str]) -> JoinHandle<Value> {
+struct JoinAll<T>(Vec<JoinHandle<T>>);
+
+impl<T> JoinAll<T> {
+    fn finish(mut self) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.0.len());
+        let mut panic = None;
+        for h in self.0.drain(..) {
+            match h.join() {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    panic.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = panic {
+            std::panic::resume_unwind(e);
+        }
+        out
+    }
+}
+
+impl<T> Drop for JoinAll<T> {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn export(model: &Path, out: &Path, flags: &[&str], want: Value) -> JoinHandle<()> {
     let mut cmd = folo_cmd();
     cmd.args(["export", "--json", "--format", "onnx", "--model", s(model), "--output", s(out)]).args(flags);
     let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
     std::thread::spawn(move || {
         let o = cmd.output().unwrap();
         assert!(o.status.success(), "export {flags:?}: {}", String::from_utf8_lossy(&o.stderr));
-        serde_json::from_slice(&o.stdout).unwrap()
+        let rec: Value = serde_json::from_slice(&o.stdout).unwrap();
+        for (k, v) in want.as_object().unwrap() {
+            assert_eq!(&rec[k], v, "{k} of {rec}");
+        }
     })
 }
 
-fn joined<T>(handle: JoinHandle<T>) -> T {
-    handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-}
-
-fn check(
-    py: &Path,
-    dir: &Path,
-    part: &str,
-    cases: Vec<Value>,
-    exports: Vec<(JoinHandle<Value>, Value)>,
-) -> JoinHandle<usize> {
+fn check(py: &Path, dir: &Path, part: &str, cases: Vec<Value>, exports: JoinAll<()>) -> JoinHandle<usize> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/parity/onnx_check.py");
     let manifest = dir.join(format!("manifest-{part}.json"));
     let mut cmd = Command::new(py);
     cmd.arg(&script).arg(&manifest);
     std::thread::spawn(move || {
-        for (handle, want) in exports {
-            let rec = joined(handle);
-            for (k, v) in want.as_object().unwrap() {
-                assert_eq!(&rec[k], v, "{k} of {rec}");
-            }
-        }
+        exports.finish();
         std::fs::write(&manifest, serde_json::to_vec_pretty(&json!({"cases": cases})).unwrap()).unwrap();
         let o = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&o.stdout);
@@ -199,9 +216,10 @@ fn onnx_matches_folo_in_onnxruntime() {
     };
     let dir = TestDir::new("cli-onnx");
     let classes: Vec<String> = ["circle", "square", "triangle", "star", "ring"].map(String::from).into();
-    let (mut cases, mut exports, mut checkers) = (vec![], vec![], vec![]);
-    let mut flush = |part: &str, cases: &mut Vec<Value>, exports: &mut Vec<(JoinHandle<Value>, Value)>| {
-        checkers.push(check(&py, &dir, part, std::mem::take(cases), std::mem::take(exports)));
+    let (mut cases, mut exports, mut checkers) = (vec![], JoinAll(vec![]), JoinAll(vec![]));
+    let mut flush = |part: &str, cases: &mut Vec<Value>, exports: &mut JoinAll<()>| {
+        let batch = JoinAll(std::mem::take(&mut exports.0));
+        checkers.0.push(check(&py, &dir, part, std::mem::take(cases), batch));
     };
     let tag_hd =
         |half: bool, dec: bool| (if half { "f16" } else { "f32" }, if dec { "decoded" } else { "raw" });
@@ -217,8 +235,12 @@ fn onnx_matches_folo_in_onnxruntime() {
             let name = format!("folo-{scale}-{dt}-{mode}");
             let flags: Vec<&str> =
                 half.then_some("--half").into_iter().chain(dec.then_some("--decode")).collect();
-            exports
-                .push((export(&weights, &dir.join(format!("{name}.onnx")), &flags), json!({"imgsz": 128})));
+            exports.0.push(export(
+                &weights,
+                &dir.join(format!("{name}.onnx")),
+                &flags,
+                json!({"imgsz": 128}),
+            ));
             let exp = reference_k(&fwd, r.head_mode(), dec, &dir, &name, 300);
             cases.push(case_entry(&name, half, vec![input.clone()], vec![exp]));
         }
@@ -237,7 +259,7 @@ fn onnx_matches_folo_in_onnxruntime() {
                 let mut flags = vec!["--dynamic"];
                 flags.extend(half.then_some("--half"));
                 flags.extend(dec.then_some("--decode"));
-                exports.push((export(&weights, &dir.join(format!("{name}.onnx")), &flags), json!({})));
+                exports.0.push(export(&weights, &dir.join(format!("{name}.onnx")), &flags, json!({})));
                 let ins =
                     xs.iter().enumerate().map(|(i, x)| dump(&dir, &format!("{name}-in{i}.f32"), x)).collect();
                 let exp = fwds
@@ -266,7 +288,7 @@ fn onnx_matches_folo_in_onnxruntime() {
         ("folo-n-o2o-f32-dynamic-e2e", vec!["--dynamic", "--decode"], 300, &xs[..]),
     ] {
         let (half, dec) = (flags.contains(&"--half"), flags.contains(&"--decode"));
-        exports.push((export(&weights, &dir.join(format!("{name}.onnx")), &flags), json!({"head": "o2o"})));
+        exports.0.push(export(&weights, &dir.join(format!("{name}.onnx")), &flags, json!({"head": "o2o"})));
         let ins =
             inputs.iter().enumerate().map(|(i, x)| dump(&dir, &format!("{name}-in{i}.f32"), x)).collect();
         let exp = fwds[..inputs.len()]
@@ -277,7 +299,7 @@ fn onnx_matches_folo_in_onnxruntime() {
         cases.push(case_entry(name, half, ins, exp));
     }
     let o2m_p = dir.join("folo-n-o2o-as-o2m.onnx");
-    exports.push((export(&weights, &o2m_p, &["--batch", "2", "--head", "o2m"]), json!({"head": "o2m"})));
+    exports.0.push(export(&weights, &o2m_p, &["--batch", "2", "--head", "o2m"], json!({"head": "o2m"})));
     r.set_head_mode(HeadMode::O2m).unwrap();
     let o2m = forward(&r, &x, "folo-n-o2o-as-o2m");
     let exp = reference_k(&o2m, HeadMode::O2m, false, &dir, "folo-n-o2o-as-o2m", 300);
@@ -287,5 +309,5 @@ fn onnx_matches_folo_in_onnxruntime() {
     cases.push(o2m_case);
 
     flush("o2o", &mut cases, &mut exports);
-    assert_eq!(checkers.into_iter().map(joined).sum::<usize>(), 17);
+    assert_eq!(checkers.finish().into_iter().sum::<usize>(), 17);
 }

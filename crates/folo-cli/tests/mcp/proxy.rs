@@ -11,7 +11,7 @@ use super::harness::{ALL_TOOLS, assert_match, folo_cmd, spawn_old, spawn_serve, 
 fn proxy_mode_forwards_to_folo_serve() {
     let mut srv = folo_cmd();
     srv.args(["serve", "--mock", "--port", "0", "--json"]).env("RUST_LOG", "warn");
-    let (served, _) = spawn_serve(srv, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve(srv, DEFAULT_TIMEOUT, false);
     let url = served.url.as_str();
 
     let mut c = spawn_old(&["--server", url]);
@@ -83,13 +83,7 @@ fn proxy_mode_sends_the_token() {
     let mut srv = folo_cmd();
     srv.args(["serve", "--mock", "--port", "0", "--json"]).env("FOLO_TOKEN", SECRET);
     srv.env("RUST_LOG", "folo_server=debug,tower_http=trace");
-    let (mut served, stderr) = spawn_serve(srv, DEFAULT_TIMEOUT, true);
-    let mut stderr = stderr.unwrap();
-    let log = std::thread::spawn(move || {
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut stderr, &mut s).unwrap();
-        s
-    });
+    let mut served = spawn_serve(srv, DEFAULT_TIMEOUT, true);
     assert!(served.listening["token"] == true && !served.first_line.contains(SECRET));
 
     let mut c = spawn_old(&["--server", &served.url, "--token", SECRET]);
@@ -101,7 +95,7 @@ fn proxy_mode_sends_the_token() {
 
     let _ = served.child.kill();
     let _ = served.child.wait();
-    let log = log.join().unwrap();
+    let log = served.stderr.take().unwrap().join();
     assert!(log.contains("/api/datasets") && !log.contains(SECRET), "{log}");
 
     let mut cmd = folo_cmd();
