@@ -1,7 +1,4 @@
-/**
- * Phones: the image toolbar's "Display" button. It opens a small popover with the boxes switch and the thumbnail
- * size, so the toolbar stays one row; wider screens show both controls inline.
- */
+/** Phone image toolbar "Display" popover for box visibility and thumbnail density. */
 import SlidersHorizontal from '$icons/sliders-horizontal';
 import { createUniqueId, css, effect, signal, tick } from 'fw';
 import Segmented from '$lib/ui/Segmented';
@@ -36,13 +33,11 @@ export default function DisplayMenu(props: DisplayMenuProps) {
     open.set(false);
     if (refocus) root.get()?.querySelector<HTMLElement>('.trigger')?.focus();
   }
-
   function onkeydown(e: KeyboardEvent) {
-    if (open.peek() && e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      hide();
-    }
+    if (!open.peek() || e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    hide();
   }
 
   effect(() => {
@@ -55,8 +50,6 @@ export default function DisplayMenu(props: DisplayMenuProps) {
     return () => document.removeEventListener('pointerdown', away);
   });
 
-  // Focus leaving the control (Tab past its last field) closes the popover; moving between its fields does not.
-  // Escape on the whole control (including after Shift+Tab back to the trigger) closes it and returns focus to the trigger.
   return (
     <div
       class="display"
@@ -68,13 +61,8 @@ export default function DisplayMenu(props: DisplayMenuProps) {
       }}
     >
       <button
-        type="button"
-        class="trigger"
-        aria-label="Display options"
-        title="Display options"
-        aria-haspopup="dialog"
-        aria-expanded={open.get()}
-        aria-controls={`${uid}-pop`}
+        type="button" class="trigger" aria-label="Display options" title="Display options"
+        aria-haspopup="dialog" aria-expanded={open.get()} aria-controls={`${uid}-pop`}
         onclick={() => (open.get() ? hide() : show())}
       >
         <SlidersHorizontal size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -93,11 +81,7 @@ export default function DisplayMenu(props: DisplayMenuProps) {
 }
 
 css`
-  .display {
-    position: relative;
-    display: inline-flex;
-    flex-shrink: 0;
-  }
+  .display { position: relative; display: inline-flex; flex-shrink: 0; }
   .trigger {
     display: grid;
     place-items: center;
@@ -106,20 +90,11 @@ css`
     border-radius: var(--radius-sm);
     border: 1px solid var(--line-default);
     color: var(--text-secondary);
-    transition:
-      border-color var(--dur-fast) var(--ease-standard),
-      color var(--dur-fast) var(--ease-standard);
+    transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
   }
-  .trigger:hover,
-  .trigger[aria-expanded='true'] {
-    color: var(--text-primary);
-    border-color: var(--line-strong);
-  }
+  .trigger:hover, .trigger[aria-expanded='true'] { color: var(--text-primary); border-color: var(--line-strong); }
   @media (pointer: coarse) {
-    .trigger {
-      width: 44px;
-      height: 44px;
-    }
+    .trigger { width: 44px; height: 44px; }
   }
   .pop {
     position: absolute;
@@ -136,19 +111,9 @@ css`
     gap: var(--space-3);
     animation: in var(--dur-fast) var(--ease-out);
   }
-  .row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-  }
-  .label {
-    color: var(--text-primary);
-  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+  .label { color: var(--text-primary); }
   @keyframes in {
-    from {
-      opacity: 0;
-      transform: translateY(-2px);
-    }
+    from { opacity: 0; transform: translateY(-2px); }
   }
 `;

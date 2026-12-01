@@ -1,20 +1,15 @@
-/**
- * Interactive class-balance filter strip for the Dataset Images tab.
- * Renders classes ranked by box count as compact toggleable chips with inline proportional distribution bars so
- * users can inspect class balance and filter images in one click without opening a menu.
- */
+/** Interactive class-balance filter strip for the Dataset Images tab. */
 import { computed, css, For, signal } from 'fw';
 import { classStroke } from '$lib/design/classInk';
 import { compact } from '$lib/format';
 import { fadeScroll } from '$lib/ui/fadeScroll';
-import { swatchStyle } from './swatch';
+import { swatchStyle } from './health';
 
 export interface ClassFilterStripProps {
   classes: readonly string[];
   counts: readonly number[];
   value: number | undefined;
   onchange: (cls: number | undefined) => void;
-  /** Maximum chips shown before collapsing behind a "+N more" toggle (default 8). */
   limit?: number;
 }
 
@@ -26,7 +21,7 @@ export interface RankedClassChip {
   sharePct: number;
 }
 
-/** Sorts classes by descending box count (tie-breaking by class index) and slices for the strip, pinning any active class. */
+/** Sorts classes by descending box count (tie-broken by index) and slices for the strip, pinning any active class. */
 export function rankedClassChips(
   classes: readonly string[],
   counts: readonly number[],
@@ -39,14 +34,12 @@ export function rankedClassChips(
 
   let totalBoxes = 0;
   let maxCount = 0;
-  const all: { cls: number; name: string; count: number }[] = [];
-  for (let i = 0; i < n; i++) {
-    const c = Math.max(0, counts[i] ?? 0);
-    totalBoxes += c;
-    if (c > maxCount) maxCount = c;
-    all.push({ cls: i, name: classes[i] ?? `class ${i}`, count: c });
-  }
-  all.sort((a, b) => b.count - a.count || a.cls - b.cls);
+  const all = Array.from({ length: n }, (_, cls) => {
+    const count = Math.max(0, counts[cls] ?? 0);
+    totalBoxes += count;
+    if (count > maxCount) maxCount = count;
+    return { cls, name: classes[cls] ?? `class ${cls}`, count };
+  }).sort((a, b) => b.count - a.count || a.cls - b.cls);
 
   const denom = Math.max(1, maxCount);
   const mapped: RankedClassChip[] = all.map((item) => ({
@@ -54,10 +47,7 @@ export function rankedClassChips(
     pctOfMax: item.count > 0 ? Math.max(4, (item.count / denom) * 100) : 0,
     sharePct: totalBoxes > 0 ? (item.count / totalBoxes) * 100 : 0,
   }));
-
-  if (expanded || mapped.length <= limit) {
-    return { visible: mapped, hiddenCount: 0, totalBoxes };
-  }
+  if (expanded || mapped.length <= limit) return { visible: mapped, hiddenCount: 0, totalBoxes };
 
   const head = mapped.slice(0, limit);
   if (active !== undefined && !head.some((x) => x.cls === active)) {
@@ -80,22 +70,15 @@ export default function ClassFilterStrip(props: ClassFilterStripProps) {
           const absent = () => item().count === 0;
           return (
             <button
-              type="button"
-              class="chip"
-              class:absent={absent()}
-              class:active={active()}
-              aria-pressed={active()}
-              onclick={() => props.onchange(active() ? undefined : item().cls)}
+              type="button" class="chip" class:absent={absent()} class:active={active()}
+              aria-pressed={active()} onclick={() => props.onchange(active() ? undefined : item().cls)}
             >
               <span class="chip-top">
                 <span class="sw" style={swatchStyle(item().cls, absent())} aria-hidden="true"></span>
                 <span class="cname truncate">{item().name}</span>
                 <span class="ccount num">
                   {compact(item().count)}
-                  <span class="sr-only">
-                    {' '}
-                    {item().count === 1 ? 'box' : 'boxes'}, {item().sharePct.toFixed(1)}%
-                  </span>
+                  <span class="sr-only"> {item().count === 1 ? 'box' : 'boxes'}, {item().sharePct.toFixed(1)}%</span>
                 </span>
               </span>
               <span class="bar-track" aria-hidden="true">
@@ -106,12 +89,7 @@ export default function ClassFilterStrip(props: ClassFilterStripProps) {
         }}
       </For>
       {ranked.get().hiddenCount > 0 || (expanded.get() && Math.min(props.classes.length, props.counts.length) > limit()) ? (
-        <button
-          type="button"
-          class="more-btn"
-          aria-expanded={expanded.get()}
-          onclick={() => expanded.set((v) => !v)}
-        >
+        <button type="button" class="more-btn" aria-expanded={expanded.get()} onclick={() => expanded.set((v) => !v)}>
           {expanded.get() ? 'Show fewer' : `+${ranked.get().hiddenCount} more`}
         </button>
       ) : null}
@@ -120,16 +98,8 @@ export default function ClassFilterStrip(props: ClassFilterStripProps) {
 }
 
 css`
-  .class-strip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  .class-strip:focus-visible {
-    outline-offset: -2px;
-  }
+  .class-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .class-strip:focus-visible, .chip:focus-visible, .more-btn:focus-visible { outline-offset: -2px; }
   .chip {
     position: relative;
     display: inline-flex;
@@ -147,76 +117,22 @@ css`
     line-height: var(--type-sm-line);
     text-align: left;
     overflow: hidden;
-    transition:
-      border-color var(--dur-fast) var(--ease-standard),
-      background-color var(--dur-fast) var(--ease-standard),
-      color var(--dur-fast) var(--ease-standard);
-  }
-  .chip:focus-visible,
-  .more-btn:focus-visible {
-    outline-offset: -2px;
+    transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
   }
   @media (hover: hover) {
-    .chip:hover {
-      border-color: var(--line-strong);
-      background: var(--bg-hover);
-      color: var(--text-primary);
-    }
-    .more-btn:hover {
-      border-color: var(--line-strong);
-      color: var(--text-primary);
-    }
+    .chip:hover { border-color: var(--line-strong); background: var(--bg-hover); color: var(--text-primary); }
+    .more-btn:hover { border-color: var(--line-strong); color: var(--text-primary); }
   }
-  .chip.absent {
-    color: var(--text-tertiary);
-  }
-  /* Selection is neutral ink (DESIGN_DIRECTION §2.6–§2.7), placed after .absent so selected zero-count chips keep primary ink. */
-  .chip.active {
-    border-color: var(--text-tertiary);
-    background: var(--bg-active);
-    color: var(--text-primary);
-  }
-  .chip-top {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    width: 100%;
-  }
-  .sw {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    flex-shrink: 0;
-  }
-  .cname {
-    min-width: 0;
-    font-weight: var(--weight-medium);
-  }
-  .ccount {
-    flex-shrink: 0;
-    margin-left: auto;
-    color: var(--text-tertiary);
-  }
-  .chip.active .ccount {
-    color: var(--text-secondary);
-  }
-  .bar-track {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 2px;
-    background: var(--bg-active);
-  }
-  .bar-fill {
-    display: block;
-    height: 100%;
-    opacity: 0.9;
-  }
-  .chip.active .bar-fill {
-    opacity: 1;
-  }
+  .chip.absent { color: var(--text-tertiary); }
+  .chip.active { border-color: var(--text-tertiary); background: var(--bg-active); color: var(--text-primary); }
+  .chip-top { display: inline-flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+  .cname { min-width: 0; font-weight: var(--weight-medium); }
+  .ccount { flex-shrink: 0; margin-left: auto; color: var(--text-tertiary); }
+  .chip.active .ccount { color: var(--text-secondary); }
+  .bar-track { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--bg-active); }
+  .bar-fill { display: block; height: 100%; opacity: 0.9; }
+  .chip.active .bar-fill { opacity: 1; }
   .more-btn {
     display: inline-flex;
     align-items: center;
@@ -231,13 +147,9 @@ css`
     transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
   }
   @media (pointer: coarse) {
-    .chip,
-    .more-btn {
-      min-height: 44px;
-    }
+    .chip, .more-btn { min-height: 44px; }
   }
   @media (max-width: 767px) {
-    /* Bleed edge-to-edge under the mobile toolbar so scrolled chips glide across the full viewport width. */
     .class-strip {
       flex-wrap: nowrap;
       overflow-x: auto;
@@ -245,17 +157,9 @@ css`
       margin-inline: calc(var(--space-4) * -1);
       padding: 2px var(--space-4);
     }
-    .class-strip:global([data-fade='end']) {
-      mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent);
-    }
-    .class-strip:global([data-fade='start']) {
-      mask-image: linear-gradient(90deg, transparent, #000 48px);
-    }
-    .class-strip:global([data-fade='both']) {
-      mask-image: linear-gradient(90deg, transparent, #000 48px, #000 calc(100% - 48px), transparent);
-    }
-    .chip {
-      flex-shrink: 0;
-    }
+    .class-strip:global([data-fade='end']) { mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent); }
+    .class-strip:global([data-fade='start']) { mask-image: linear-gradient(90deg, transparent, #000 48px); }
+    .class-strip:global([data-fade='both']) { mask-image: linear-gradient(90deg, transparent, #000 48px, #000 calc(100% - 48px), transparent); }
+    .chip { flex-shrink: 0; }
   }
 `;

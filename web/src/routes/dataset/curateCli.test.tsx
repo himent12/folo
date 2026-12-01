@@ -1,257 +1,111 @@
 // @vitest-environment happy-dom
-// Shell-safe `folo dataset` curation CLI helper paired with DatasetInsights (`check --perceptual`, `split`, `filter`, `merge`).
 import { flush as flushSync, signal } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Dataset, DatasetStats } from '$lib/api/types';
+import { describe, expect, it } from 'vitest';
 import { toast } from '$lib/ui/toast';
-import { render, type Rendered } from '../../../framework/testing';
+import { buildDatasetCurateCli, curateCliCopiedMessage, type CurateCliMode } from './DatasetCurateCli';
 import DatasetInsights from './DatasetInsights';
-import { buildDatasetCurateCli, curateCliCopiedMessage } from './curateCli';
+import { click, makeDataset, makeStats, q, radio, stubClipboard, useDatasetDom } from './testHelpers';
 
-const BASE_DATASET: Dataset = {
-  id: 'ds_fasteners',
-  name: 'fasteners',
-  path: 'D:/datasets/fasteners',
-  format: 'yolo',
-  classes: ['bolt', 'hex nut', '-washer'],
-  created: '2026-11-01T00:00:00Z',
-  splits: { train: 800, val: 160, test: 40 },
-};
-
-const BASE_STATS: DatasetStats = {
-  boxes: 1450,
-  empty_images: 140,
-  broken_labels: 0,
-  class_counts: [900, 400, 150],
-  box_size_hist: { edges: [0, 0.05, 1], counts: [50, 1400] },
-  boxes_per_image_hist: { edges: [0, 1, 2, 4], counts: [140, 400, 460] },
-};
-
-let target: HTMLElement;
-let mounted: Rendered | undefined;
-
-afterEach(() => {
-  mounted?.unmount();
-  mounted = undefined;
-  target?.remove();
-  for (const t of toast.items) toast.dismiss(t.id);
-  vi.restoreAllMocks();
-});
+const BASE_DS = makeDataset({ id: 'ds_fasteners', name: 'fasteners', path: 'D:/datasets/fasteners', classes: ['bolt', 'hex nut', '-washer'], splits: { train: 800, val: 160, test: 40 } });
+const BASE_ST = makeStats({ boxes: 1450, empty_images: 140, class_counts: [900, 400, 150], box_size_hist: { edges: [0, 0.05, 1], counts: [50, 1400] }, boxes_per_image_hist: { edges: [0, 1, 2, 4], counts: [140, 400, 460] } });
+const NO_EMPTY = { ...BASE_ST, empty_images: 0 };
 
 describe('buildDatasetCurateCli', () => {
-  it('generates exact docs/CLI.md commands for check, split, filter (with split), merge, and convert', () => {
-    expect(buildDatasetCurateCli(BASE_DATASET, 'check').command).toBe(
-      'folo dataset check D:/datasets/fasteners --perceptual --fix-dry-run',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'split').command).toBe(
-      'folo dataset split D:/datasets/fasteners --out <out_dir>/fasteners-split --val 0.2 --seed 0',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'filter', { stats: BASE_STATS }).command).toBe(
-      'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --drop-empty-images',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeSplit: 'val' }).command).toBe(
-      'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --split val',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'merge').command).toBe(
-      'folo dataset merge D:/datasets/fasteners <other_dataset> --out <out_dir>/fasteners-merged --splits stratified --val 0.2',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'convert').command).toBe(
-      'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-coco --to coco',
-    );
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, format: 'coco' }, 'convert').command).toBe(
-      'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-yolo --to yolo',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'convert', { targetFormat: 'voc' }).command).toBe(
-      'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-voc --to voc',
-    );
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: '-leading-dash' }, 'convert', { targetFormat: 'coco' }).command).toBe(
-      'folo dataset convert --to coco -- -leading-dash <out_dir>/fasteners-coco',
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'export').command).toBe(
-      'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images copy',
-    );
-    expect(
-      buildDatasetCurateCli(BASE_DATASET, 'export', {
-        activeSplit: 'val',
-        cocoImageMode: 'reference',
-        cocoPretty: true,
-      }).command,
-    ).toBe(
-      'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --split val --images reference --pretty',
-    );
-    expect(
-      buildDatasetCurateCli({ ...BASE_DATASET, path: '-leading-dash' }, 'export', { cocoImageMode: 'link' }).command,
-    ).toBe(
-      'folo dataset export --out <out_dir> --format coco --images link -- -leading-dash',
-    );
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(BASE_DATASET, 'export'))).toBe(
-      'Replace <out_dir> before running this export coco command.',
-    );
+  it('generates exact docs/CLI.md commands and quotes tricky paths/class names safely', () => {
+    const cases: Array<[ReturnType<typeof makeDataset>, CurateCliMode, Parameters<typeof buildDatasetCurateCli>[2], string]> = [
+      [BASE_DS, 'check', {}, 'folo dataset check D:/datasets/fasteners --perceptual --fix-dry-run'],
+      [BASE_DS, 'split', {}, 'folo dataset split D:/datasets/fasteners --out <out_dir>/fasteners-split --val 0.2 --seed 0'],
+      [BASE_DS, 'filter', { stats: BASE_ST }, 'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --drop-empty-images'],
+      [BASE_DS, 'filter', { stats: NO_EMPTY, activeSplit: 'val' }, 'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --split val'],
+      [BASE_DS, 'merge', {}, 'folo dataset merge D:/datasets/fasteners <other_dataset> --out <out_dir>/fasteners-merged --splits stratified --val 0.2'],
+      [BASE_DS, 'convert', {}, 'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-coco --to coco'],
+      [{ ...BASE_DS, format: 'coco' }, 'convert', {}, 'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-yolo --to yolo'],
+      [BASE_DS, 'convert', { targetFormat: 'voc' }, 'folo dataset convert D:/datasets/fasteners <out_dir>/fasteners-voc --to voc'],
+      [{ ...BASE_DS, path: '-leading-dash' }, 'convert', { targetFormat: 'coco' }, 'folo dataset convert --to coco -- -leading-dash <out_dir>/fasteners-coco'],
+      [BASE_DS, 'export', {}, 'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images copy'],
+      [BASE_DS, 'export', { activeSplit: 'val', cocoImageMode: 'reference', cocoPretty: true }, 'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --split val --images reference --pretty'],
+      [{ ...BASE_DS, path: '-leading-dash' }, 'export', { cocoImageMode: 'link' }, 'folo dataset export --out <out_dir> --format coco --images link -- -leading-dash'],
+      [{ ...BASE_DS, path: "-O'Brien's data" }, 'check', {}, "folo dataset check --perceptual --fix-dry-run -- '-O''Brien''s data'"],
+      [{ ...BASE_DS, path: "-O'Brien's data" }, 'filter', { stats: NO_EMPTY, activeClass: 1 }, "folo dataset filter --out <out_dir>/fasteners-filtered --include-class 'hex nut' -- '-O''Brien''s data'"],
+      [BASE_DS, 'filter', { stats: NO_EMPTY, activeClass: 2 }, 'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --include-class=-washer'],
+      [{ ...BASE_DS, path: 'D:\\my datasets\\fasteners\\' }, 'export', {}, "folo dataset export 'D:\\my datasets\\fasteners' --out <out_dir> --format coco --images copy"],
+      [{ ...BASE_DS, path: 'D:\\' }, 'export', {}, 'folo dataset export D:/ --out <out_dir> --format coco --images copy'],
+      [{ ...BASE_DS, path: '--%' }, 'export', {}, 'folo dataset export ./--% --out <out_dir> --format coco --images copy'],
+      [{ ...BASE_DS, path: 'D:\\my datasets\\fasteners\\' }, 'convert', {}, "folo dataset convert 'D:\\my datasets\\fasteners' <out_dir>/fasteners-coco --to coco"],
+      [{ ...BASE_DS, path: '--%' }, 'merge', {}, 'folo dataset merge ./--% <other_dataset> --out <out_dir>/fasteners-merged --splits stratified --val 0.2'],
+    ];
+    for (const [ds, mode, opts, want] of cases) expect(buildDatasetCurateCli(ds, mode, opts).command).toBe(want);
   });
 
-  it('quotes spaces, apostrophes, and leading-dash paths and class names safely', () => {
-    const tricky: Dataset = {
-      ...BASE_DATASET,
-      path: "-O'Brien's data",
-    };
-    expect(buildDatasetCurateCli(tricky, 'check').command).toBe(
-      "folo dataset check --perceptual --fix-dry-run -- '-O''Brien''s data'",
-    );
-    expect(buildDatasetCurateCli(tricky, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeClass: 1 }).command).toBe(
-      "folo dataset filter --out <out_dir>/fasteners-filtered --include-class 'hex nut' -- '-O''Brien''s data'",
-    );
-    expect(buildDatasetCurateCli(BASE_DATASET, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeClass: 2 }).command).toBe(
-      'folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --include-class=-washer',
-    );
-  });
+  it('warns on unsafe class/path characters and reports exact placeholders in copy guidance', () => {
+    const edgeDs = { ...BASE_DS, classes: ['nut, washer', 'kid"s class', 'back`tick'] };
+    const comma = buildDatasetCurateCli(edgeDs, 'filter', { stats: NO_EMPTY, activeClass: 0 });
+    expect([comma.command.includes('--include-class'), comma.warning]).toEqual([false, expect.stringContaining('comma')]);
 
-  it('omits --include-class with an explicit warning for comma or double-quote class names, and preserves backticks in descriptions', () => {
-    const edgeDs: Dataset = {
-      ...BASE_DATASET,
-      classes: ['nut, washer', 'kid"s class', 'back`tick'],
-    };
+    const dquote = buildDatasetCurateCli(edgeDs, 'filter', { stats: NO_EMPTY, activeClass: 1 });
+    expect([dquote.command.includes('--include-class'), dquote.warning]).toEqual([false, expect.stringContaining('double quote')]);
 
-    // Comma in class name: clap splits --include-class on commas
-    const comma = buildDatasetCurateCli(edgeDs, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeClass: 0 });
-    expect(comma.command).not.toContain('--include-class');
-    expect(comma.warning).toContain('comma');
+    const backtick = buildDatasetCurateCli(edgeDs, 'filter', { stats: NO_EMPTY, activeClass: 2 });
+    expect([backtick.warning, backtick.command.includes("--include-class 'back`tick'"), backtick.description.includes('back`tick')]).toEqual([null, true, true]);
 
-    // Double quote in class name: PowerShell 5.1 strips literal double quotes on native arguments
-    const dquote = buildDatasetCurateCli(edgeDs, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeClass: 1 });
-    expect(dquote.command).not.toContain('--include-class');
-    expect(dquote.warning).toContain('double quote');
+    const badPath = buildDatasetCurateCli({ ...BASE_DS, name: 'bad; rm -rf /', path: '/data/bad"dir' }, 'convert');
+    expect([badPath.command.includes('<dataset_path>'), badPath.command.includes('rm -rf'), badPath.warning]).toEqual([true, false, expect.stringContaining('Windows PowerShell')]);
 
-    // Backtick in class name: stays quoted safely and preserved verbatim in description
-    const backtick = buildDatasetCurateCli(edgeDs, 'filter', { stats: { ...BASE_STATS, empty_images: 0 }, activeClass: 2 });
-    expect(backtick.warning).toBeNull();
-    expect(backtick.command).toContain("--include-class 'back`tick'");
-    expect(backtick.description).toContain('back`tick');
-
-    // Unsafe dataset path with literal double quote falls back to fixed placeholder + warning (never interpolating name)
-    const badPath = buildDatasetCurateCli({ ...BASE_DATASET, name: 'bad; rm -rf /', path: '/data/bad"dir' }, 'convert');
-    expect(badPath.command).toContain('<dataset_path>');
-    expect(badPath.command).not.toContain('rm -rf');
-    expect(badPath.warning).toContain('Windows PowerShell');
-    // Copy guidance warns about angle-bracket placeholders so users replace them before running in PowerShell (Playtest R24 P3-3)
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(BASE_DATASET, 'check'))).toBe(
-      'Run this audit & dedup command from your terminal.',
-    );
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(BASE_DATASET, 'filter', { stats: BASE_STATS }))).toBe(
-      'Replace <out_dir> before running this filter command.',
-    );
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(BASE_DATASET, 'merge'))).toBe(
-      'Replace <other_dataset> and <out_dir> before running this merge command.',
-    );
-    expect(curateCliCopiedMessage(badPath)).toBe(
-      'Replace <dataset_path> and <out_dir> before running this convert command.',
-    );
-    expect(curateCliCopiedMessage(buildDatasetCurateCli({ ...BASE_DATASET, path: '/data/bad"dir' }, 'merge'))).toBe(
-      'Replace <dataset_path>, <other_dataset> and <out_dir> before running this merge command.',
-    );
-    // Literal `<...>` inside quoted dataset paths or class names must NOT be reported as placeholders.
-    const literalAngle: Dataset = {
-      ...BASE_DATASET,
-      path: '/data/road/<archive>',
-      classes: ['<unknown>', 'bolt'],
-    };
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(literalAngle, 'check'))).toBe(
-      'Run this audit & dedup command from your terminal.',
-    );
-    expect(curateCliCopiedMessage(buildDatasetCurateCli(literalAngle, 'filter', { stats: BASE_STATS, activeClass: 0 }))).toBe(
-      'Replace <out_dir> before running this filter command.',
-    );
-    // Trailing backslashes in spaced Windows paths are stripped to avoid CRT `\"` quoting bugs; drive roots use forward slash.
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: 'D:\\my datasets\\fasteners\\' }, 'export').command).toBe(
-      "folo dataset export 'D:\\my datasets\\fasteners' --out <out_dir> --format coco --images copy",
-    );
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: 'D:\\' }, 'export').command).toBe(
-      'folo dataset export D:/ --out <out_dir> --format coco --images copy',
-    );
-    // Literal `--%` is PowerShell's stop-parsing token; prefix with `./` so it passes as a plain path across all modes.
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: '--%' }, 'export').command).toBe(
-      'folo dataset export ./--% --out <out_dir> --format coco --images copy',
-    );
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: 'D:\\my datasets\\fasteners\\' }, 'convert').command).toBe(
-      "folo dataset convert 'D:\\my datasets\\fasteners' <out_dir>/fasteners-coco --to coco",
-    );
-    expect(buildDatasetCurateCli({ ...BASE_DATASET, path: '--%' }, 'merge').command).toBe(
-      'folo dataset merge ./--% <other_dataset> --out <out_dir>/fasteners-merged --splits stratified --val 0.2',
-    );
+    const literalAngle = { ...BASE_DS, path: '/data/road/<archive>', classes: ['<unknown>', 'bolt'] };
+    for (const [snippet, want] of [
+      [buildDatasetCurateCli(BASE_DS, 'check'), 'Run this audit & dedup command from your terminal.'],
+      [buildDatasetCurateCli(BASE_DS, 'export'), 'Replace <out_dir> before running this export coco command.'],
+      [buildDatasetCurateCli(BASE_DS, 'filter', { stats: BASE_ST }), 'Replace <out_dir> before running this filter command.'],
+      [buildDatasetCurateCli(BASE_DS, 'merge'), 'Replace <other_dataset> and <out_dir> before running this merge command.'],
+      [badPath, 'Replace <dataset_path> and <out_dir> before running this convert command.'],
+      [buildDatasetCurateCli({ ...BASE_DS, path: '/data/bad"dir' }, 'merge'), 'Replace <dataset_path>, <other_dataset> and <out_dir> before running this merge command.'],
+      [buildDatasetCurateCli(literalAngle, 'check'), 'Run this audit & dedup command from your terminal.'],
+      [buildDatasetCurateCli(literalAngle, 'filter', { stats: BASE_ST, activeClass: 0 }), 'Replace <out_dir> before running this filter command.'],
+    ] as const) {
+      expect(curateCliCopiedMessage(snippet)).toBe(want);
+    }
   });
 });
 
 describe('DatasetInsights CLI curation integration', () => {
-  it('keeps curation CLI closed by default, opens on click, switches modes, and adapts to activeClass and dataset switch', async () => {
-    const ds = signal(BASE_DATASET);
+  const env = useDatasetDom();
+
+  it('toggles CLI curation panel, switches modes/options, copies with guidance, and collapses on dataset switch', async () => {
+    const ds = signal(BASE_DS);
     const activeClass = signal<number | undefined>(undefined);
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    mounted = render(
-      () => (
-        <DatasetInsights
-          dataset={ds.get()}
-          stats={BASE_STATS}
-          activeClass={activeClass.get()}
-          activeSplit="all"
-          onSelectClass={() => {}}
-          onSelectSplit={() => {}}
-          onOpenStats={() => {}}
-        />
-      ),
-      target,
-    );
-    flushSync();
+    env.mount(() => (
+      <DatasetInsights dataset={ds.get()} stats={BASE_ST} activeClass={activeClass.get()} activeSplit="all" onSelectClass={() => {}} onSelectSplit={() => {}} onOpenStats={() => {}} />
+    ));
 
-    const toggle = target.querySelector<HTMLButtonElement>('[data-curate-toggle]')!;
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(target.querySelector('[data-dataset-curate-cli]')).toBeNull();
+    const toggle = q<HTMLButtonElement>('[data-curate-toggle]', env.target);
+    expect([toggle.getAttribute('aria-expanded'), q('[data-dataset-curate-cli]', env.target)]).toEqual(['false', null]);
 
-    toggle.click();
-    flushSync();
+    click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(target.querySelector('[data-dataset-curate-cli] pre.line')?.textContent).toBe(
-      'folo dataset check D:/datasets/fasteners --perceptual --fix-dry-run',
-    );
+    const cliLine = () => q('[data-dataset-curate-cli] pre.line', env.target)?.textContent;
+    expect(cliLine()).toBe('folo dataset check D:/datasets/fasteners --perceptual --fix-dry-run');
 
-    // Switch to Filter and activate class filter 1 ('hex nut')
-    const filterBtn = [...target.querySelectorAll<HTMLButtonElement>('[data-dataset-curate-cli] [role="radio"]')].find(
-      (b) => b.textContent?.trim() === 'Filter',
-    )!;
-    filterBtn.click();
+    click(radio('Filter', q('[data-dataset-curate-cli]', env.target))!);
     activeClass.set(1);
     flushSync();
     const expectedFilter = "folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --include-class 'hex nut' --drop-empty-images";
-    expect(target.querySelector('[data-dataset-curate-cli] pre.line')?.textContent).toBe(expectedFilter);
+    expect(cliLine()).toBe(expectedFilter);
 
-    const write = vi.fn(async () => {});
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true });
-    target.querySelector<HTMLButtonElement>('[data-dataset-curate-cli] button[aria-label="Copy command"]')!.click();
+    const write = stubClipboard(env);
+    click(q<HTMLButtonElement>('[data-dataset-curate-cli] button[aria-label="Copy command"]', env.target));
     await Promise.resolve();
     expect(write).toHaveBeenCalledWith(expectedFilter);
     expect(toast.items.at(-1)?.detail).toBe('Replace <out_dir> before running this filter command.');
 
-    // Switch to Export COCO and toggle image mode & Pretty JSON
-    const exportBtn = [...target.querySelectorAll<HTMLButtonElement>('[data-dataset-curate-cli] [role="radio"]')].find(
-      (b) => b.textContent?.trim() === 'Export COCO',
-    )!;
-    exportBtn.click();
-    flushSync();
-    expect(target.querySelector('[data-dataset-curate-cli] pre.line')?.textContent).toBe(
-      'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images copy',
-    );
-    const refBtn = [...target.querySelectorAll<HTMLButtonElement>('[data-coco-export-options] [role="radio"]')].find(
-      (b) => b.textContent?.trim() === 'Reference',
-    )!;
-    refBtn.click();
-    target.querySelector<HTMLButtonElement>('[data-coco-export-options] [role="switch"]')!.click();
-    flushSync();
-    expect(target.querySelector('[data-dataset-curate-cli] pre.line')?.textContent).toBe(
-      'folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images reference --pretty',
-    );
+    click(radio('Export COCO', q('[data-dataset-curate-cli]', env.target))!);
+    expect(cliLine()).toBe('folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images copy');
+    const exportOpts = q('[data-coco-export-options]', env.target);
+    click(radio('Reference', exportOpts)!);
+    click(q<HTMLButtonElement>('[role="switch"]', exportOpts));
+    expect(cliLine()).toBe('folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images reference --pretty');
 
-    // Switching dataset collapses the helper cleanly
-    ds.set({ ...BASE_DATASET, id: 'ds_other', name: 'other', splits: { train: 50, val: 0, test: 0 } });
+    ds.set({ ...BASE_DS, id: 'ds_other', name: 'other', splits: { train: 50, val: 0, test: 0 } });
     flushSync();
-    expect(target.querySelector('[data-dataset-curate-cli]')).toBeNull();
+    expect(q('[data-dataset-curate-cli]', env.target)).toBeNull();
   });
 });

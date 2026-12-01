@@ -1,12 +1,10 @@
-/**
- * A dataset's thumbnails in a virtualised grid (ui/TileGrid): image pages load as their rows come into view. The
- * cells take the dataset's dominant image shape.
- */
+/** Virtualised dataset thumbnail grid with visible-over-overscan warm-up and dominant-aspect cells. */
 import { computed, css, effect, onCleanup, signal, untrack } from 'fw';
-import DatasetImage from '$lib/detect/DatasetImage';
-import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
 import type { DatasetImage as ImageInfo } from '$lib/api/types';
+import DatasetImage from '$lib/detect/DatasetImage';
 import { count } from '$lib/format';
+import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
+import { stem } from './health';
 import type { ImagePager } from './pager';
 
 export interface ImageGridProps {
@@ -16,16 +14,12 @@ export interface ImageGridProps {
   boxes: boolean;
   only: ReadonlySet<number> | null;
   onopen: (index: number, id: string) => void;
-  /** An image to scroll to and focus, each time a new one is given (the one the inspector closed on). */
   reveal?: { i: number } | null;
 }
 
 const NO_BOXES: never[] = [];
 
-const stem = (file: string) => file.split('/').pop() ?? file;
-
 export default function ImageGrid(props: ImageGridProps) {
-  /** The cells take the shape of the dataset's first 64 images (4:3 until they load; latched across page-0 eviction). */
   let lastAspect = 4 / 3;
   const aspect = computed(() => {
     const sample = props.pager.sampleFirstPage(64);
@@ -33,15 +27,13 @@ export default function ImageGrid(props: ImageGridProps) {
     return lastAspect;
   });
 
-  function label(i: number) {
+  const label = (i: number) => {
     const img = props.pager.get(i);
     return img ? `${stem(img.file)}, ${img.split}, ${count(img.boxes.length, 'box')}` : 'Loading image';
-  }
+  };
 
   let openSeq = 0;
-  onCleanup(() => {
-    openSeq++;
-  });
+  onCleanup(() => openSeq++);
   function open(i: number) {
     const seq = ++openSeq;
     const img = props.pager.get(i);
@@ -49,10 +41,6 @@ export default function ImageGrid(props: ImageGridProps) {
     else void props.pager.at(i).then((loaded) => loaded && seq === openSeq && props.onopen(i, loaded.id));
   }
 
-  // A tile reads its image through one computed subscribed only to its own page's signal, so a page landing elsewhere
-  // never wakes this tile or re-runs its bindings. Visible tiles mount their thumbnail immediately (`fetchpriority="high"`)
-  // once metadata is available; off-screen overscan tiles wait one animation frame after scrolling pauses (`scrollSeq`)
-  // so rapid scrolling never wastes fetches or decodes on transient overscan rows.
   const tile = (i: () => number, inView: () => boolean, scrollSeq: () => number) => {
     const img = computed(() => props.pager.get(i()));
     const initImg = untrack(() => img.get());
@@ -72,8 +60,6 @@ export default function ImageGrid(props: ImageGridProps) {
         ready.set(true);
         return;
       }
-      // Track scroll movement only for unready overscan tiles so continuous rapid scrolling cancels & reschedules
-      // their warm-up rAF until scrolling pauses, without waking already-mounted or visible tiles.
       if (readyKey === key && ready.peek()) return;
       const seq = scrollSeq();
       ready.set(false);
@@ -84,8 +70,6 @@ export default function ImageGrid(props: ImageGridProps) {
       });
       return () => cancelAnimationFrame(id);
     });
-    // The image's bindings may re-run once more as it goes (before the branch that shows it is taken down: a link to an
-    // image opened from the Stats tab did): they read the last image there was, never undefined.
     let last: ImageInfo | undefined;
     const im = () => (last = img.get() ?? last)!;
     return (
@@ -93,19 +77,10 @@ export default function ImageGrid(props: ImageGridProps) {
         {img.get() && ready.get() ? (
           <span class="tile" class:bare={im().boxes.length === 0}>
             <DatasetImage
-              datasetId={props.pager.datasetId}
-              imageId={im().id}
-              rev={props.pager.revisionOf(i())}
-              width={im().width}
-              height={im().height}
-              thumb={256}
-              priority={inView() ? 'high' : 'low'}
-              boxes={props.boxes ? im().boxes : NO_BOXES}
-              classes={props.classes}
-              only={props.only}
-              compact
-              fit="contain"
-              alt=""
+              datasetId={props.pager.datasetId} imageId={im().id} rev={props.pager.revisionOf(i())}
+              width={im().width} height={im().height} thumb={256} priority={inView() ? 'high' : 'low'}
+              boxes={props.boxes ? im().boxes : NO_BOXES} classes={props.classes} only={props.only}
+              compact fit="contain" alt=""
             />
             {props.density !== 's' ? (
               <span class="meta">
@@ -138,10 +113,7 @@ export default function ImageGrid(props: ImageGridProps) {
 }
 
 css`
-  .tile {
-    position: absolute;
-    inset: 0;
-  }
+  .tile, .ph { position: absolute; inset: 0; }
   .meta {
     position: absolute;
     left: 4px;
@@ -154,9 +126,7 @@ css`
     pointer-events: none;
     opacity: 0;
     transform: translateY(2px);
-    transition:
-      opacity var(--dur-fast) var(--ease-standard),
-      transform var(--dur-fast) var(--ease-standard);
+    transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
   }
   .meta > span {
     height: 18px;
@@ -169,42 +139,17 @@ css`
     font-size: var(--type-micro-size); /* small: image chip (the thumbnail's box count) */
     backdrop-filter: blur(4px);
   }
-  :global([data-theme='light']) .meta > span {
-    background: color-mix(in srgb, var(--bg-overlay) 88%, transparent);
-    color: var(--text-primary);
-  }
-  :global(.cell:hover) .meta,
-  :global(.cell:focus-visible) .meta {
-    opacity: 1;
-    transform: none;
-  }
-  /* An image with no boxes (a background example) keeps its "0" at rest, so a plain surface never reads as a tile that
-     failed to load; its name still waits for hover or focus. */
-  .tile.bare .meta {
-    opacity: 1;
-    transform: none;
-  }
-  :global(.cell:not(:hover, :focus-visible)) .tile.bare .meta .file {
-    visibility: hidden;
-  }
+  :global([data-theme='light']) .meta > span { background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); color: var(--text-primary); }
+  :global(.cell:hover) .meta, :global(.cell:focus-visible) .meta, .tile.bare .meta { opacity: 1; transform: none; }
+  :global(.cell:not(:hover, :focus-visible)) .tile.bare .meta .file { visibility: hidden; }
   .ph {
-    position: absolute;
-    inset: 0;
     background: linear-gradient(90deg, transparent, var(--bg-hover), transparent);
     background-size: 200% 100%;
-    /* Loading motion is bounded (DESIGN_DIRECTION §2.9): a few sweeps while the page of images is requested, none once
-       a request has failed (the grid says so), so a cell that never fills never shimmers forever. */
     animation: shimmer 1.4s linear 6;
   }
-  .ph.still {
-    animation: none;
-  }
+  .ph.still { animation: none; }
   @keyframes shimmer {
-    from {
-      background-position: 100% 0;
-    }
-    to {
-      background-position: -100% 0;
-    }
+    from { background-position: 100% 0; }
+    to { background-position: -100% 0; }
   }
 `;

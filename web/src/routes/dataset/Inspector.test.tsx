@@ -1,127 +1,87 @@
 // @vitest-environment happy-dom
 import { flush as flushSync, signal } from 'fw';
-import { render } from '../../../framework/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
+import { describe, expect, it, vi } from 'vitest';
 import Inspector from './Inspector';
 import { ImagePager } from './pager';
+import { click, pressKey, q, qa, stubClientSize, until, useDatasetDom } from './testHelpers';
 
-/** Port of `mount(C, { target, props })`: renders into `target`; `unmount(c)` is `c.unmount()`. */
-const mount = <P extends object>(C: (p: P) => JSX.Element, o: { target: HTMLElement; props: P }) => render(() => C(o.props), o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
+describe('Inspector', () => {
+  const env = useDatasetDom();
 
-let target: HTMLElement;
-let c: ReturnType<typeof mount> | undefined;
-
-beforeEach(() => {
-  hub.api = new MockApi('normal', 0);
-  hub.mode = 'mock';
-  // happy-dom has no modal dialogs: opening is enough for the content to render.
-  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
-    this.open = true;
-  };
-  window.matchMedia ??= (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
-  target = document.createElement('div');
-  document.body.appendChild(target);
-});
-
-afterEach(() => {
-  if (c) unmount(c);
-  c = undefined;
-  target.remove();
-});
-
-describe('Inspector labels', () => {
-  it("lists only the image's classes in the legend of a dataset with many (studio-data F3: COCO has 80)", async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
+  async function setup(opts: { index?: number; classes?: string[]; onnavigate?: (id: string) => void; withStageImg?: boolean } = {}) {
+    if (opts.withStageImg) {
+      stubClientSize(800, 600);
+      env.api.imageUrl = () => Promise.resolve('data:image/png;base64,');
+    }
+    const dataset = await env.api.dataset('ds_fasteners');
     const pager = new ImagePager(dataset.id, undefined, undefined);
-    const first = await pager.at(0);
-    const many = [...dataset.classes, ...Array.from({ length: 80 - dataset.classes.length }, (_, i) => `extra ${i}`)];
-    const here = new Set(first!.boxes.map((b) => b.class));
-    c = mount(Inspector, {
-      target,
-      props: { pager, classes: many, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
+    env.onCleanup(() => pager.dispose());
+    const img = (await pager.at(opts.index ?? 0))!;
+    env.open(Inspector, {
+      pager,
+      classes: opts.classes ?? dataset.classes,
+      imageId: img.id,
+      only: null,
+      onnavigate: opts.onnavigate ?? (() => {}),
+      onclose: () => {},
+      onmissing: () => {},
     });
-    await vi.waitFor(() => {
+    if (opts.withStageImg) {
+      const el = await until(() => q<HTMLImageElement>('.stage img', env.target), 'stage img');
+      el.dispatchEvent(new Event('load'));
       flushSync();
-      if (!target.querySelector('.legend li')) throw new Error('legend not rendered yet');
-    });
-    const legend = [...target.querySelectorAll('.legend li')].map((l) => l.textContent?.trim());
-    expect(legend).toHaveLength(here.size);
-    expect(target.querySelector('.others')?.textContent).toBe(`${80 - here.size} other classes, none in this image`);
-  });
+    } else {
+      await until(() => q('.viewport', env.target), 'inspector viewport');
+    }
+    return { dataset, pager, img };
+  }
 
-  it('keeps hover and selection apart: a clicked label is selected (aria-current) until clicked again', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
-    const pager = new ImagePager(dataset.id, undefined, undefined);
-    const first = await pager.at(0);
-    expect(first?.boxes.length).toBeGreaterThan(1);
-    c = mount(Inspector, {
-      target,
-      props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-    });
-    const labels = () => [...target.querySelectorAll<HTMLButtonElement>('.labels button')];
-    await vi.waitFor(() => {
-      flushSync();
-      if (labels().length < 2) throw new Error('labels not rendered yet');
-    });
+  it('trims 80-class legends to present classes, fades key hint, and separates hover/selection/touch/Shift+pan', async () => {
+    const ds = await env.api.dataset('ds_fasteners');
+    const many = [...ds.classes, ...Array.from({ length: 80 - ds.classes.length }, (_, i) => `extra ${i}`)];
+    const { img } = await setup({ classes: many });
+    await until(() => q('.legend li', env.target), 'legend');
+    const here = new Set(img.boxes.map((b) => b.class));
+    expect(qa('.legend li', env.target)).toHaveLength(here.size);
+    expect(q('.others', env.target)?.textContent).toBe(`${80 - here.size} other classes, none in this image`);
+
+    // Hover vs selection, touch tap ignores hover, Shift+Arrow pans instead of stepping, copyable path, hint fades.
+    const onnavigate = vi.fn();
+    const s2 = await setup({ onnavigate });
+    expect(s2.img.boxes.length).toBeGreaterThan(1);
+    const labels = () => qa<HTMLButtonElement>('.labels button', env.target);
+    await until(() => labels().length >= 2, 'labels');
     const [a, b] = labels();
+
     b!.dispatchEvent(new PointerEvent('pointerenter'));
     flushSync();
-    expect(b!.classList.contains('hot')).toBe(true);
-    expect(b!.classList.contains('on')).toBe(false);
-    expect(b!.getAttribute('aria-current')).toBeNull();
-
-    a!.click();
-    flushSync();
-    expect(a!.classList.contains('on')).toBe(true);
-    expect(a!.getAttribute('aria-current')).toBe('true');
-    expect(target.querySelectorAll('.labels [aria-current]')).toHaveLength(1);
-
-    a!.click();
-    flushSync();
+    expect([b!.classList.contains('hot'), b!.classList.contains('on'), b!.getAttribute('aria-current')]).toEqual([true, false, null]);
+    click(a!);
+    expect([a!.classList.contains('on'), a!.getAttribute('aria-current'), qa('.labels [aria-current]', env.target).length]).toEqual([true, 'true', 1]);
+    click(a!);
     expect(a!.getAttribute('aria-current')).toBeNull();
-    pager.dispose();
-  });
 
-  it('never leaves a hover behind a tap, and keeps Shift + arrows for panning', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
-    const pager = new ImagePager(dataset.id, undefined, undefined);
-    const first = await pager.at(0);
-    const onnavigate = vi.fn();
-    c = mount(Inspector, {
-      target,
-      props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate, onclose: () => {}, onmissing: () => {} },
-    });
-    const labels = () => [...target.querySelectorAll<HTMLButtonElement>('.labels button')];
-    await vi.waitFor(() => {
-      flushSync();
-      if (labels().length < 2) throw new Error('labels not rendered yet');
-    });
-    labels()[1]!.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'touch' }));
+    b!.dispatchEvent(new PointerEvent('pointerleave'));
+    b!.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'touch' }));
     flushSync();
-    expect(labels()[1]!.classList.contains('hot')).toBe(false);
+    expect(b!.classList.contains('hot')).toBe(false);
 
-    // The canvas is focusable and described by its keys; Shift + arrows pan it and never change the image.
-    const canvas = target.querySelector<HTMLElement>('.viewport')!;
-    expect(canvas.tabIndex).toBe(0);
+    const canvas = q<HTMLElement>('.viewport', env.target);
+    expect([canvas.tabIndex, q('.hint', env.target).classList.contains('touched'), q('.split .split-word', env.target)?.textContent]).toEqual([0, false, ' split']);
     expect(document.getElementById(canvas.getAttribute('aria-describedby')!)?.textContent).toMatch(/Shift and arrows: pan/);
-    canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true }));
+    pressKey(canvas, 'ArrowRight', { shiftKey: true });
     await new Promise((r) => setTimeout(r, 20));
     expect(onnavigate).not.toHaveBeenCalled();
-    canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    pressKey(canvas, '+');
+    expect(q('.hint', env.target).classList.contains('touched')).toBe(true);
+    pressKey(canvas, 'ArrowRight');
     await vi.waitFor(() => expect(onnavigate).toHaveBeenCalled());
-
-    // The full path is copyable.
-    expect(target.querySelector('dd.path button.copy')?.getAttribute('aria-label')).toBe(`Copy the path ${first!.file}`);
-    pager.dispose();
+    expect(q('dd.path button.copy', env.target)?.getAttribute('aria-label')).toBe(`Copy the path ${s2.img.file}`);
   });
 
-  it('drops the neighbour prefetches still loading when it closes (stress s1-datasets-2)', async () => {
+  it('drops unfinished neighbour prefetches on unmount', async () => {
     const Original = globalThis.Image;
     const made: HTMLImageElement[] = [];
-    // A full-size image the browser is still fetching.
     globalThis.Image = class extends Original {
       constructor() {
         super();
@@ -131,391 +91,175 @@ describe('Inspector labels', () => {
         return false;
       }
     } as typeof Image;
-    try {
-      hub.api.imageUrl = (_ds: string, id: string) => Promise.resolve(`/api/datasets/ds_fasteners/images/${id}`);
-      const dataset = await hub.api.dataset('ds_fasteners');
-      const pager = new ImagePager(dataset.id, undefined, undefined);
-      const second = await pager.at(1);
-      await pager.at(2);
-      c = mount(Inspector, {
-        target,
-        props: { pager, classes: dataset.classes, imageId: second!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-      });
-      await vi.waitFor(() => {
-        flushSync();
-        if (made.filter((im) => im.getAttribute('src')).length < 2) throw new Error('neighbours not prefetched yet');
-      });
-      unmount(c);
-      c = undefined;
-      expect(made.filter((im) => im.hasAttribute('src'))).toHaveLength(0);
-      pager.dispose();
-    } finally {
-      globalThis.Image = Original;
-    }
-  });
+    env.onCleanup(() => void (globalThis.Image = Original));
 
-  it('fades its key hint off the image once the viewer is used, and keeps the split on one line', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
+    env.api.imageUrl = (_ds, id) => Promise.resolve(`/api/datasets/ds_fasteners/images/${id}`);
+    const dataset = await env.api.dataset('ds_fasteners');
     const pager = new ImagePager(dataset.id, undefined, undefined);
-    const first = await pager.at(0);
-    c = mount(Inspector, {
-      target,
-      props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-    });
-    await vi.waitFor(() => {
-      flushSync();
-      if (!target.querySelector('.split')) throw new Error('not rendered yet');
-    });
-    const hint = target.querySelector('.hint')!;
-    expect(hint.classList.contains('touched')).toBe(false);
-    target.querySelector<HTMLElement>('.viewport')!.dispatchEvent(new KeyboardEvent('keydown', { key: '+', bubbles: true }));
-    flushSync();
-    expect(hint.classList.contains('touched')).toBe(true);
-    // "train" and, beside it (hidden on phones), " split".
-    expect(target.querySelector('.split .split-word')?.textContent).toBe(' split');
-    pager.dispose();
+    env.onCleanup(() => pager.dispose());
+    const second = (await pager.at(1))!;
+    await pager.at(2);
+    env.open(Inspector, { pager, classes: dataset.classes, imageId: second.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} });
+    await until(() => made.filter((im) => im.getAttribute('src')).length >= 2, 'neighbour prefetches');
+    env.unmount();
+    expect(made.filter((im) => im.hasAttribute('src'))).toHaveLength(0);
   });
 
-  it('draws the selected label as the selected box (the others recede) and the hovered one apart from it', async () => {
-    // The boxes are placed in screen pixels: give every element a size, since this DOM does no layout.
-    const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-    const chh = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
-    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
-    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
-    try {
-      // The mock renders its images on a canvas, which this DOM lacks: any URL will do.
-      hub.api.imageUrl = () => Promise.resolve('data:image/png;base64,');
-      const dataset = await hub.api.dataset('ds_fasteners');
-      const pager = new ImagePager(dataset.id, undefined, undefined);
-      const first = await pager.at(0);
-      expect(first?.boxes.length).toBeGreaterThan(2);
-      c = mount(Inspector, {
-        target,
-        props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-      });
-      // The boxes draw once the image has loaded.
-      const img = await vi.waitFor(() => {
-        flushSync();
-        const el = target.querySelector<HTMLImageElement>('.stage img');
-        if (!el) throw new Error('image not rendered yet');
-        return el;
-      });
-      img.dispatchEvent(new Event('load'));
-      flushSync();
-      const box = (i: number) => target.querySelector<HTMLElement>(`.stage .box[data-box="${i}"]`)!;
-      const labels = [...target.querySelectorAll<HTMLButtonElement>('.labels button')];
-      expect(box(0)).not.toBeNull();
+  it('draws selected/hovered boxes, toggles boxes with B and toolbar button, and restores them when picking a label', async () => {
+    const { img } = await setup({ withStageImg: true });
+    expect(img.boxes.length).toBeGreaterThan(2);
+    const box = (i: number) => q<HTMLElement>(`.stage .box[data-box="${i}"]`, env.target);
+    const labels = qa<HTMLButtonElement>('.labels button', env.target);
+    expect(box(0)).not.toBeNull();
 
-      labels[0]!.click();
-      flushSync();
-      expect(box(0).classList.contains('selected')).toBe(true);
-      for (let i = 1; i < first!.boxes.length; i++) expect(box(i).classList.contains('recede')).toBe(true);
+    click(labels[0]!);
+    expect(box(0).classList.contains('selected')).toBe(true);
+    for (let i = 1; i < img.boxes.length; i++) expect(box(i).classList.contains('recede')).toBe(true);
 
-      // Hovering another label: that box takes its hover fill and steps forward; the selection keeps its stroke.
-      labels[0]!.dispatchEvent(new FocusEvent('blur'));
-      labels[2]!.dispatchEvent(new PointerEvent('pointerenter'));
-      flushSync();
-      expect(box(2).classList.contains('active')).toBe(true);
-      expect(box(2).classList.contains('selected')).toBe(false);
-      expect(box(2).classList.contains('recede')).toBe(false);
-      expect(box(0).classList.contains('selected')).toBe(true);
-      expect(box(0).classList.contains('dim')).toBe(false);
-      expect(box(1).classList.contains('recede')).toBe(true);
+    labels[0]!.dispatchEvent(new FocusEvent('blur'));
+    labels[2]!.dispatchEvent(new PointerEvent('pointerenter'));
+    flushSync();
+    expect([box(2).classList.contains('active'), box(2).classList.contains('selected'), box(2).classList.contains('recede'), box(0).classList.contains('selected'), box(0).classList.contains('dim'), box(1).classList.contains('recede')]).toEqual([true, false, false, true, false, true]);
 
-      // Let go of the selection: nothing recedes.
-      labels[0]!.click();
-      labels[0]!.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
-      target.querySelector('.labels')!.dispatchEvent(new PointerEvent('pointerleave'));
-      flushSync();
-      expect(target.querySelectorAll('.stage .box.selected, .stage .box.recede')).toHaveLength(0);
-      pager.dispose();
-    } finally {
-      if (cw) Object.defineProperty(HTMLElement.prototype, 'clientWidth', cw);
-      if (chh) Object.defineProperty(HTMLElement.prototype, 'clientHeight', chh);
-    }
+    click(labels[0]!);
+    labels[0]!.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
+    q('.labels', env.target).dispatchEvent(new PointerEvent('pointerleave'));
+    flushSync();
+    expect(qa('.stage .box.selected, .stage .box.recede', env.target)).toHaveLength(0);
+
+    // Box toggle via B key, toolbar button, and re-picking selected label while hidden.
+    const btn = () => q<HTMLButtonElement>('.head-zoom button[aria-keyshortcuts="B"]', env.target);
+    expect([btn().getAttribute('aria-pressed'), btn().getAttribute('aria-label'), qa('.stage .box', env.target).length > 0]).toEqual(['true', 'Show boxes', true]);
+    pressKey(q('.viewport', env.target), 'b');
+    expect([btn().getAttribute('aria-pressed'), btn().getAttribute('aria-label'), qa('.stage .box', env.target).length, q('.viewport', env.target).getAttribute('aria-label')?.includes('(boxes hidden)')]).toEqual(['false', 'Show boxes', 0, true]);
+    click(btn());
+    expect([btn().getAttribute('aria-pressed'), qa('.stage .box', env.target).length > 0]).toEqual(['true', true]);
+
+    click(labels[0]!);
+    expect(labels[0]!.getAttribute('aria-current')).toBe('true');
+    click(btn());
+    expect(qa('.stage .box', env.target)).toHaveLength(0);
+    click(labels[0]!);
+    expect([btn().getAttribute('aria-pressed'), labels[0]!.getAttribute('aria-current'), qa('.stage .box', env.target).length > 0]).toEqual(['true', 'true', true]);
   });
 
-  it('toggles bounding boxes with B and its toolbar button, and restores them when picking a label', async () => {
-    const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-    const chh = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
-    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
-    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
-    try {
-      hub.api.imageUrl = () => Promise.resolve('data:image/png;base64,');
-      const dataset = await hub.api.dataset('ds_fasteners');
-      const pager = new ImagePager(dataset.id, undefined, undefined);
-      const first = await pager.at(0);
-      c = mount(Inspector, {
-        target,
-        props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-      });
-      const img = await vi.waitFor(() => {
-        flushSync();
-        const el = target.querySelector<HTMLImageElement>('.stage img');
-        if (!el) throw new Error('image not rendered yet');
-        return el;
-      });
-      img.dispatchEvent(new Event('load'));
-      flushSync();
+  it('zooms on a clean single click at Fit without breaking drags, touch taps, or deliberate double-clicks', async () => {
+    await setup();
+    await until(() => q('.stage', env.target), 'stage');
+    const vp = q<HTMLElement>('.viewport', env.target);
+    const zoomBtn = () => q<HTMLButtonElement>('.head-zoom button.zoom', env.target);
+    const ptr = (type: string, pointerId: number, x: number, y: number, pointerType = 'mouse') =>
+      vp.dispatchEvent(new PointerEvent(type, { pointerId, button: 0, pointerType, clientX: x, clientY: y, bubbles: true }));
+    const mouse = (type: string, detail: number, x = 121, y = 81) =>
+      vp.dispatchEvent(new MouseEvent(type, { detail, clientX: x, clientY: y, bubbles: true }));
 
-      const btn = () => target.querySelector<HTMLButtonElement>('.head-zoom button[aria-keyshortcuts="B"]')!;
-      expect(btn().getAttribute('aria-pressed')).toBe('true');
-      expect(btn().getAttribute('aria-label')).toBe('Show boxes');
-      expect(target.querySelectorAll('.stage .box').length).toBeGreaterThan(0);
-
-      // Press B: boxes hide, button keeps stable accessible name and flips aria-pressed, viewport notes boxes hidden.
-      target.querySelector<HTMLElement>('.viewport')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
-      flushSync();
-      expect(btn().getAttribute('aria-pressed')).toBe('false');
-      expect(btn().getAttribute('aria-label')).toBe('Show boxes');
-      expect(target.querySelectorAll('.stage .box')).toHaveLength(0);
-      expect(target.querySelector('.viewport')?.getAttribute('aria-label')).toContain('(boxes hidden)');
-
-      // Clicking the toolbar button restores boxes.
-      btn().click();
-      flushSync();
-      expect(btn().getAttribute('aria-pressed')).toBe('true');
-      expect(target.querySelectorAll('.stage .box').length).toBeGreaterThan(0);
-
-      // Selecting a label, hiding boxes with B, then picking the SAME label again restores boxes instead of leaving them hidden.
-      const firstLabel = target.querySelector<HTMLButtonElement>('.labels button')!;
-      firstLabel.click();
-      flushSync();
-      expect(firstLabel.getAttribute('aria-current')).toBe('true');
-      btn().click();
-      flushSync();
-      expect(target.querySelectorAll('.stage .box')).toHaveLength(0);
-      firstLabel.click();
-      flushSync();
-      expect(btn().getAttribute('aria-pressed')).toBe('true');
-      expect(firstLabel.getAttribute('aria-current')).toBe('true');
-      expect(target.querySelectorAll('.stage .box').length).toBeGreaterThan(0);
-      pager.dispose();
-    } finally {
-      if (cw) Object.defineProperty(HTMLElement.prototype, 'clientWidth', cw);
-      if (chh) Object.defineProperty(HTMLElement.prototype, 'clientHeight', chh);
-    }
-  });
-
-  it('zooms in on a clean single click at Fit without breaking drag or double-click', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
-    const pager = new ImagePager(dataset.id, undefined, undefined);
-    const first = await pager.at(0);
-    c = mount(Inspector, {
-      target,
-      props: { pager, classes: dataset.classes, imageId: first!.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} },
-    });
-    await vi.waitFor(() => {
-      flushSync();
-      if (!target.querySelector('.stage')) throw new Error('stage not rendered');
-    });
-    const vp = target.querySelector<HTMLElement>('.viewport')!;
-    const zoomBtn = () => target.querySelector<HTMLButtonElement>('.head-zoom button.zoom')!;
+    expect(zoomBtn().textContent).toBe('Fit');
+    // Drag > 4px, teleport pointerup > 4px, and touch tap all stay at Fit.
+    ptr('pointerdown', 1, 100, 100); ptr('pointermove', 1, 120, 100); ptr('pointerup', 1, 120, 100); flushSync();
+    expect(zoomBtn().textContent).toBe('Fit');
+    ptr('pointerdown', 2, 100, 100); ptr('pointerup', 2, 112, 100); flushSync();
+    expect(zoomBtn().textContent).toBe('Fit');
+    ptr('pointerdown', 3, 100, 100, 'touch'); ptr('pointerup', 3, 100, 100, 'touch'); flushSync();
     expect(zoomBtn().textContent).toBe('Fit');
 
-    // A drag (> 4px movement) at Fit does not trigger click-to-zoom.
-    vp.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0, pointerType: 'mouse', clientX: 100, clientY: 100, bubbles: true }));
-    vp.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, button: 0, pointerType: 'mouse', clientX: 120, clientY: 100, bubbles: true }));
-    vp.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, button: 0, pointerType: 'mouse', clientX: 120, clientY: 100, bubbles: true }));
-    flushSync();
-    expect(zoomBtn().textContent).toBe('Fit');
-
-    // A pointerup > 4px away without any intervening pointermove does not trigger click-to-zoom.
-    vp.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, button: 0, pointerType: 'mouse', clientX: 100, clientY: 100, bubbles: true }));
-    vp.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, button: 0, pointerType: 'mouse', clientX: 112, clientY: 100, bubbles: true }));
-    flushSync();
-    expect(zoomBtn().textContent).toBe('Fit');
-
-    // A touch tap does not trigger mouse click-to-zoom (touch uses pinch / double-tap).
-    vp.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, button: 0, pointerType: 'touch', clientX: 100, clientY: 100, bubbles: true }));
-    vp.dispatchEvent(new PointerEvent('pointerup', { pointerId: 3, button: 0, pointerType: 'touch', clientX: 100, clientY: 100, bubbles: true }));
-    flushSync();
-    expect(zoomBtn().textContent).toBe('Fit');
-
-    // A clean mouse click at Fit zooms in immediately.
-    vp.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 4, button: 0, pointerType: 'mouse', clientX: 120, clientY: 80, bubbles: true }));
-    vp.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, button: 0, pointerType: 'mouse', clientX: 121, clientY: 81, bubbles: true }));
-    vp.dispatchEvent(new MouseEvent('click', { detail: 1, clientX: 121, clientY: 81, bubbles: true }));
-    flushSync();
-    expect(vp.classList.contains('zoomed')).toBe(true);
+    // Clean click zooms in immediately; native dblclick on same sequence does not double-zoom.
+    ptr('pointerdown', 4, 120, 80); ptr('pointerup', 4, 121, 81); mouse('click', 1); flushSync();
     const zoomedOnce = zoomBtn().textContent;
-    expect(zoomedOnce).not.toBe('Fit');
-
-    // A native dblclick completing that same click sequence (even after > 350ms) does not double-zoom past 2.5x.
-    vp.dispatchEvent(new MouseEvent('click', { detail: 2, clientX: 121, clientY: 81, bubbles: true }));
-    vp.dispatchEvent(new MouseEvent('dblclick', { detail: 2, clientX: 121, clientY: 81, bubbles: true }));
-    flushSync();
+    expect([vp.classList.contains('zoomed'), zoomedOnce !== 'Fit']).toEqual([true, true]);
+    mouse('click', 2); mouse('dblclick', 2); flushSync();
     expect(zoomBtn().textContent).toBe(zoomedOnce);
 
-    // A subsequent deliberate double-click while zoomed (starting with a fresh click detail=1) zooms further.
-    vp.dispatchEvent(new MouseEvent('click', { detail: 1, clientX: 121, clientY: 81, bubbles: true }));
-    vp.dispatchEvent(new MouseEvent('click', { detail: 2, clientX: 121, clientY: 81, bubbles: true }));
-    vp.dispatchEvent(new MouseEvent('dblclick', { detail: 2, clientX: 121, clientY: 81, bubbles: true }));
-    flushSync();
-    expect(zoomBtn().textContent).not.toBe(zoomedOnce);
-    expect(zoomBtn().textContent).not.toBe('Fit');
-
-    // Pressing 0 returns cleanly to Fit.
-    vp.dispatchEvent(new KeyboardEvent('keydown', { key: '0', bubbles: true }));
-    flushSync();
-    expect(zoomBtn().textContent).toBe('Fit');
-    expect(vp.classList.contains('zoomed')).toBe(false);
-    pager.dispose();
+    // Subsequent deliberate double-click zooms further; 0 resets to Fit.
+    mouse('click', 1); mouse('click', 2); mouse('dblclick', 2); flushSync();
+    expect([zoomBtn().textContent !== zoomedOnce, zoomBtn().textContent !== 'Fit']).toEqual([true, true]);
+    pressKey(vp, '0');
+    expect([zoomBtn().textContent, vp.classList.contains('zoomed')]).toEqual(['Fit', false]);
   });
 
-  it('accumulates rapid J/K presses across uncached async pages and discards stale or post-close resolutions', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
+  it('accumulates rapid J/K steps, discards stale/post-close resolutions, announces steps, and restores focus on close', async () => {
+    const dataset = await env.api.dataset('ds_fasteners');
     const pager = new ImagePager(dataset.id, undefined, undefined);
+    env.onCleanup(() => pager.dispose());
     const img0 = (await pager.at(0))!;
     const img1 = (await pager.at(1))!;
     const img2 = (await pager.at(2))!;
 
     const resolvers = new Map<number, (v: typeof img0) => void>();
-    vi.spyOn(pager, 'at').mockImplementation((i: number) => {
-      return new Promise((resolve) => {
-        resolvers.set(i, resolve);
-      });
-    });
+    const atSpy = vi.spyOn(pager, 'at').mockImplementation((i: number) => new Promise((r) => void resolvers.set(i, r)));
 
     const imageId = signal<string | null>(img0.id);
     const onnavigate = vi.fn((nextId: string) => imageId.set(nextId));
     const onclose = vi.fn();
-    c = render(
-      () => (
-        <Inspector
-          pager={pager}
-          classes={dataset.classes}
-          imageId={imageId.get()}
-          only={null}
-          onnavigate={onnavigate}
-          onclose={onclose}
-          onmissing={() => {}}
-        />
-      ),
-      target,
-    );
-    await vi.waitFor(() => {
-      flushSync();
-      if (!target.querySelector('.viewport')) throw new Error('waiting for inspector');
-    });
-    const dialog = target.querySelector<HTMLDialogElement>('dialog')!;
+    env.mount(() => <Inspector pager={pager} classes={dataset.classes} imageId={imageId.get()} only={null} onnavigate={onnavigate} onclose={onclose} onmissing={() => {}} />);
+    await until(() => q('.viewport', env.target), 'inspector');
+    const dialog = q<HTMLDialogElement>('dialog', env.target);
 
-    // Two rapid J presses before any page responds accumulate 0 -> 1 -> 2.
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
-    expect(resolvers.has(1)).toBe(true);
-    expect(resolvers.has(2)).toBe(true);
-
-    // Resolve the newer target (2) first, then the stale earlier one (1): only img2 navigates.
+    // Rapid J+J accumulates 0->1->2; resolving 2 first ignores stale 1.
+    pressKey(dialog, 'j');
+    pressKey(dialog, 'j');
+    expect([resolvers.has(1), resolvers.has(2)]).toEqual([true, true]);
     resolvers.get(2)!(img2);
     await Promise.resolve();
     flushSync();
-    expect(onnavigate).toHaveBeenCalledTimes(1);
-    expect(onnavigate).toHaveBeenLastCalledWith(img2.id);
-
+    expect([onnavigate.mock.calls.length, onnavigate.mock.calls.at(-1)?.[0]]).toEqual([1, img2.id]);
     resolvers.get(1)!(img1);
     await Promise.resolve();
     flushSync();
     expect(onnavigate).toHaveBeenCalledTimes(1);
 
-    // Stepping K then immediately J back to img2 cancels the pending fetch for img1.
+    // K then J back to img2 cancels pending img1; native close and imageId->null discard late resolutions.
     onnavigate.mockClear();
     resolvers.clear();
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    pressKey(dialog, 'k');
+    pressKey(dialog, 'j');
     expect(resolvers.has(1)).toBe(true);
     resolvers.get(1)!(img1);
     await Promise.resolve();
     flushSync();
     expect(onnavigate).not.toHaveBeenCalled();
 
-    // Closing via native dialog.close() (while imageId has not yet cleared from async history.back()) also discards late resolutions.
     resolvers.clear();
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
-    expect(resolvers.has(1)).toBe(true);
+    pressKey(dialog, 'k');
     dialog.open = false;
     dialog.dispatchEvent(new Event('close'));
     flushSync();
-    expect(onclose).toHaveBeenCalledTimes(1);
-    expect(imageId.peek()).toBe(img2.id);
+    expect([onclose.mock.calls.length, imageId.peek()]).toEqual([1, img2.id]);
     resolvers.get(1)!(img1);
     await Promise.resolve();
     flushSync();
     expect(onnavigate).not.toHaveBeenCalled();
 
-    // Closing via imageId -> null while a step is in flight also discards the late resolution.
     dialog.open = true;
     resolvers.clear();
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
-    expect(resolvers.has(1)).toBe(true);
+    pressKey(dialog, 'k');
     imageId.set(null);
     flushSync();
     resolvers.get(1)!(img1);
     await Promise.resolve();
     flushSync();
     expect(onnavigate).not.toHaveBeenCalled();
-    pager.dispose();
-  });
 
-  it('restores focus to the opener on close and announces image steps and box toggles via its live region', async () => {
-    const dataset = await hub.api.dataset('ds_fasteners');
-    const pager = new ImagePager(dataset.id, undefined, undefined);
-    const img0 = (await pager.at(0))!;
-    const img1 = (await pager.at(1))!;
-
-    const opener = document.createElement('button');
-    opener.textContent = 'Tile 0';
-    document.body.appendChild(opener);
+    // Live region announcements & focus return to opener.
+    atSpy.mockRestore();
+    const opener = document.body.appendChild(document.createElement('button'));
+    env.onCleanup(() => opener.remove());
     opener.focus();
-    expect(document.activeElement).toBe(opener);
+    const liveId = signal<string | null>(img0.id);
+    env.mount(() => <Inspector pager={pager} classes={dataset.classes} imageId={liveId.get()} only={null} onnavigate={(n) => liveId.set(n)} onclose={() => liveId.set(null)} onmissing={() => {}} />);
+    await until(() => q('.viewport', env.target), 'live inspector');
+    const dlg = q<HTMLDialogElement>('dialog', env.target);
+    const status = () => q('[data-inspector-status]', env.target);
+    expect([status().getAttribute('role'), status().getAttribute('aria-live'), status().textContent?.trim()]).toEqual(['status', 'polite', '']);
 
-    const imageId = signal<string | null>(img0.id);
-    c = render(
-      () => (
-        <Inspector
-          pager={pager}
-          classes={dataset.classes}
-          imageId={imageId.get()}
-          only={null}
-          onnavigate={(nextId) => imageId.set(nextId)}
-          onclose={() => imageId.set(null)}
-          onmissing={() => {}}
-        />
-      ),
-      target,
-    );
-    await vi.waitFor(() => {
-      flushSync();
-      if (!target.querySelector('.viewport')) throw new Error('waiting for inspector');
-    });
-
-    const dialog = target.querySelector<HTMLDialogElement>('dialog')!;
-    const status = () => target.querySelector<HTMLElement>('[data-inspector-status]')!;
-    expect(status().getAttribute('role')).toBe('status');
-    expect(status().getAttribute('aria-live')).toBe('polite');
-    // Quiet on initial open (the dialog aria-label speaks first).
-    expect(status().textContent?.trim()).toBe('');
-
-    // Toggling boxes announces state.
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
-    flushSync();
+    pressKey(dlg, 'b');
     expect(status().textContent).toBe('Boxes hidden.');
-
-    // Stepping to next image via J key announces file, position, boxes, and hidden state.
-    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
-    await vi.waitFor(() => {
-      flushSync();
-      expect(imageId.peek()).toBe(img1.id);
-      expect(status().textContent).toContain('image 2 of');
-    });
+    pressKey(dlg, 'j');
+    await until(() => liveId.peek() === img1.id && status().textContent?.includes('image 2 of'), 'stepped announcement');
     expect(status().textContent).toContain('boxes hidden');
 
-    // Closing restores focus to the opener.
-    dialog.open = false;
-    dialog.dispatchEvent(new Event('close'));
+    dlg.open = false;
+    dlg.dispatchEvent(new Event('close'));
     flushSync();
     expect(document.activeElement).toBe(opener);
-    opener.remove();
-    pager.dispose();
   });
 });
