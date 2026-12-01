@@ -1,5 +1,4 @@
-// View-state and DOM helpers extracted from Playground.tsx: detection filtering/grouping, source metadata,
-// smaller-model fallback lookup, keyboard row navigation, row scrolling, and JSON export formatting.
+// View-state, DOM focus/scroll, filter-export, and detection grouping helpers for Playground.
 import type { Model, Prediction } from '$lib/api/types';
 import { archFamily, archScaleRank } from '$lib/arch';
 import { inferenceShortTag } from '$lib/inference/browser';
@@ -9,10 +8,21 @@ import type { Source } from './source';
 
 export type Det = Prediction['boxes'][number];
 
+export interface ConfidenceSummary {
+  count: number;
+  min: number;
+  median: number;
+  max: number;
+  mean: number;
+  high: number;
+  mid: number;
+  low: number;
+}
+
 /** Model sizes, smallest first: a smaller model of the same classes may fit where this one does not. */
 export const ARCH_ORDER = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
 
-/** Finds a smaller model with the same class list when the current model runs out of GPU memory (preferring the same architecture family). */
+/** Finds a smaller model with the same class list when the current model runs out of GPU memory. */
 export function smallerModelOf(model: Model | null, ranked: readonly Model[]): Model | null {
   if (!model) return null;
   const wantRank = archScaleRank(model.arch);
@@ -43,60 +53,41 @@ export function deviceLabel(pred: Prediction | null, adapter?: string | null): s
 export function sourceDims(pred: Prediction | null, source: Source | null): { width: number; height: number } | null {
   if (pred) return pred.image;
   if (source?.kind === 'file') return { width: source.width, height: source.height };
-  if (source?.kind === 'dataset') return { width: source.img.width, height: source.img.height };
-  return null;
+  return source?.kind === 'dataset' ? { width: source.img.width, height: source.img.height } : null;
 }
 
-/** Full display name of the active image source (for tooltips and alt text). */
-export function sourceFullName(source: Source | null): string {
-  if (!source) return '';
-  return source.kind === 'file' ? source.name : `${source.ds.name} / ${source.img.file}`;
-}
+export const sourceFullName = (source: Source | null): string =>
+  !source ? '' : source.kind === 'file' ? source.name : `${source.ds.name} / ${source.img.file}`;
 
-/** Short filename of the active image source (for the viewer toolbar). */
-export function sourceShortName(source: Source | null): string {
-  if (!source) return '';
-  return source.kind === 'file' ? source.name : (source.img.file.split('/').pop() ?? source.img.file);
-}
+export const sourceShortName = (source: Source | null): string =>
+  !source ? '' : source.kind === 'file' ? source.name : (source.img.file.split('/').pop() ?? source.img.file);
 
-/** Set of visible class indices when any class is hidden, or null when all classes are shown. */
-export function visibleClasses(classes: readonly string[], hidden: ReadonlySet<number>): Set<number> | null {
-  return hidden.size ? new Set(classes.map((_, i) => i).filter((i) => !hidden.has(i))) : null;
-}
+export const visibleClasses = (classes: readonly string[], hidden: ReadonlySet<number>): Set<number> | null =>
+  hidden.size ? new Set(classes.map((_, i) => i).filter((i) => !hidden.has(i))) : null;
 
-/** Filtered detection rows paired with their index in `kept`. */
-export function visibleRows(kept: readonly Det[], hidden: ReadonlySet<number>): { b: Det; i: number }[] {
-  return kept.map((b, i) => ({ b, i })).filter((r) => !hidden.has(r.b.class));
-}
+export const visibleRows = (kept: readonly Det[], hidden: ReadonlySet<number>): { b: Det; i: number }[] =>
+  kept.map((b, i) => ({ b, i })).filter((r) => !hidden.has(r.b.class));
 
-/** Per-class detection counts sorted descending by count, then ascending by class index. */
 export function classCounts(kept: readonly Det[]): [number, number][] {
   const m = new Map<number, number>();
   for (const b of kept) m.set(b.class, (m.get(b.class) ?? 0) + 1);
   return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
 }
 
-/** Index of `det` in `kept` when visible, or null when absent or hidden. */
 export function detectionIndex(det: Det | null, kept: readonly Det[], hidden: ReadonlySet<number>): number | null {
   const i = det && !hidden.has(det.class) ? kept.indexOf(det) : -1;
   return i < 0 ? null : i;
 }
 
-/** Target row index for Arrow/Home/End navigation inside the detections table, or null for other keys. */
 export function nextRowIndex(key: string, current: number, length: number): number | null {
   if (length <= 0) return null;
   const to = key === 'ArrowDown' ? current + 1 : key === 'ArrowUp' ? current - 1 : key === 'Home' ? 0 : key === 'End' ? length - 1 : null;
-  if (to === null) return null;
-  return Math.max(0, Math.min(length - 1, to));
+  return to === null ? null : Math.max(0, Math.min(length - 1, to));
 }
 
-/** Brings a picked detection row into view inside either the desktop rail or the narrow table scroller. */
 export function scrollRowIntoView(row: HTMLTableRowElement | null, narrow: boolean): void {
   if (!row) return;
-  if (!narrow) {
-    row.scrollIntoView({ block: 'nearest' });
-    return;
-  }
+  if (!narrow) return row.scrollIntoView({ block: 'nearest' });
   const box = row.closest<HTMLElement>('.scroll');
   if (!box) return;
   const head = box.querySelector('thead')?.offsetHeight ?? 0;
@@ -104,36 +95,18 @@ export function scrollRowIntoView(row: HTMLTableRowElement | null, narrow: boole
   else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight;
 }
 
-/** Whether active threshold controls are at their default values (ignoring IoU for end-to-end o2o models). */
-export function areDefaultThresholds(
+export const areDefaultThresholds = (
   conf: number,
   iou: number,
   maxDet: number,
   o2o: boolean,
   perClassConf?: Readonly<Record<number, number>> | null,
-): boolean {
-  return conf === DEFAULTS.conf && (o2o || iou === DEFAULTS.iou) && maxDet === DEFAULTS.maxDet && !hasPerClassConf(perClassConf);
-}
-
-/** Summary of visible detection confidence scores for the live distribution badge. */
-export interface ConfidenceSummary {
-  count: number;
-  min: number;
-  median: number;
-  max: number;
-  mean: number;
-  /** High confidence detections (score >= 0.75). */
-  high: number;
-  /** Medium confidence detections (0.50 <= score < 0.75). */
-  mid: number;
-  /** Low confidence detections (score < 0.50). */
-  low: number;
-}
+): boolean => conf === DEFAULTS.conf && (o2o || iou === DEFAULTS.iou) && maxDet === DEFAULTS.maxDet && !hasPerClassConf(perClassConf);
 
 /** Computes live confidence distribution stats for currently visible detections, or null when empty. */
 export function confidenceSummary(rows: readonly { b: Pick<Det, 'score'> }[]): ConfidenceSummary | null {
   const count = rows.length;
-  if (count === 0) return null;
+  if (!count) return null;
   const scores = rows.map((r) => r.b.score).sort((a, b) => a - b);
   let sum = 0;
   let high = 0;
@@ -146,11 +119,10 @@ export function confidenceSummary(rows: readonly { b: Pick<Det, 'score'> }[]): C
     else low++;
   }
   const midIdx = Math.floor(count / 2);
-  const median = count % 2 === 1 ? scores[midIdx]! : (scores[midIdx - 1]! + scores[midIdx]!) / 2;
   return {
     count,
     min: scores[0]!,
-    median,
+    median: count % 2 === 1 ? scores[midIdx]! : (scores[midIdx - 1]! + scores[midIdx]!) / 2,
     max: scores[count - 1]!,
     mean: sum / count,
     high,
@@ -159,23 +131,31 @@ export function confidenceSummary(rows: readonly { b: Pick<Det, 'score'> }[]): C
   };
 }
 
-/** Structured payload shown in the Playground's JSON tab and copied via Copy JSON (matches visible detections). */
+/** Shared serialized filter object for single, compare, and batch JSON exports. */
+export function exportFilterJson(filter: {
+  conf: number;
+  iou: number;
+  maxDet: number;
+  o2o: boolean;
+  hiddenClasses?: readonly string[];
+  perClassConf?: Readonly<Record<number, number>> | null;
+}) {
+  const perClass = perClassConfForExport(filter.perClassConf);
+  return {
+    ...(filter.o2o ? { conf: filter.conf, max_det: filter.maxDet } : { conf: filter.conf, iou: filter.iou, max_det: filter.maxDet }),
+    ...(perClass ? { per_class_conf: perClass } : {}),
+    ...(filter.hiddenClasses?.length ? { hidden_classes: [...filter.hiddenClasses] } : {}),
+  };
+}
+
+/** Structured payload shown in the Playground's JSON tab and copied via Copy JSON. */
 export function predictionJson(
   pred: Prediction | null,
   hasResult: boolean,
   kept: readonly Det[],
-  filter: {
-    conf: number;
-    iou: number;
-    maxDet: number;
-    o2o: boolean;
-    hiddenClasses?: readonly string[];
-    perClassConf?: Readonly<Record<number, number>> | null;
-  },
+  filter: Parameters<typeof exportFilterJson>[0],
 ) {
   if (!pred || !hasResult) return null;
-  const perClass = perClassConfForExport(filter.perClassConf);
-  const baseFilter = filter.o2o ? { conf: filter.conf, max_det: filter.maxDet } : { conf: filter.conf, iou: filter.iou, max_det: filter.maxDet };
   return {
     model_id: pred.model_id,
     image: pred.image,
@@ -192,10 +172,42 @@ export function predictionJson(
     timing: pred.timing,
     device: pred.device,
     ...(pred.inference ? { inference: pred.inference } : {}),
-    filter: {
-      ...baseFilter,
-      ...(perClass ? { per_class_conf: perClass } : {}),
-      ...(filter.hiddenClasses?.length ? { hidden_classes: [...filter.hiddenClasses] } : {}),
-    },
+    filter: exportFilterJson(filter),
   };
+}
+
+/** The notice strip's heading (`.n-title` or ErrorState's `.title`). */
+export const noticeHeading = (strip: HTMLElement): HTMLElement | null => strip.querySelector<HTMLElement>('.n-title, .title');
+
+/** Focuses the notice heading without scrolling; scrolls into view only when fully off screen. */
+export function focusNotice(strip: HTMLElement): HTMLElement | null {
+  const h = noticeHeading(strip);
+  if (!h) return null;
+  h.tabIndex = -1;
+  h.focus({ preventScroll: true });
+  const r = h.getBoundingClientRect();
+  if (r.height > 0 && (r.top >= window.innerHeight || r.bottom <= 0)) h.scrollIntoView?.({ block: 'nearest' });
+  return h;
+}
+
+/** Focuses and holds focus on the notice heading while the strip stays mounted. Returns cleanup. */
+export function holdNoticeFocus(strip: HTMLElement): () => void {
+  let target = focusNotice(strip);
+  const observer = new MutationObserver(() => {
+    const a = document.activeElement;
+    if (!strip.isConnected || (a !== null && a !== document.body && a.isConnected)) return;
+    const h = noticeHeading(strip);
+    if (!h) return;
+    target = h;
+    h.tabIndex = -1;
+    h.focus({ preventScroll: true });
+  });
+  observer.observe(strip, { childList: true, subtree: true });
+  const onFocus = (e: FocusEvent) => { if (e.target !== target) stop(); };
+  document.addEventListener('focusin', onFocus);
+  function stop() {
+    observer.disconnect();
+    document.removeEventListener('focusin', onFocus);
+  }
+  return stop;
 }

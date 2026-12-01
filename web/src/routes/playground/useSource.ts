@@ -1,8 +1,7 @@
-// Image, video, and webcam source lifecycle for Playground: URL resolution, retries, file intake,
-// drag-and-drop (routing local video files into the inline frame scrubber), clipboard paste, live
-// frame updates without wiping hidden classes/zoom, and object-URL cleanup.
+// Image, video, and webcam source lifecycle for Playground: URL resolution, file/drag/paste intake, and object-URL cleanup.
 import { effect, onCleanup, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
+import type { Prediction } from '$lib/api/types';
 import type { BrowserEngine } from '$lib/inference/browser';
 import { toast } from '$lib/ui/toast';
 import { droppedImages, takeImage } from './intake';
@@ -22,7 +21,7 @@ export interface UseSourceInput {
   onSwitchAwayFromMedia: () => void;
   onClearBatch?: () => void;
   onLoadBatch?: (files: File[]) => void;
-  onResetForBatchFrame?: (cached: import('$lib/api/types').Prediction | null, frameKey: string | null) => void;
+  onResetForBatchFrame?: (cached: Prediction | null, frameKey: string | null) => void;
   openFilePicker: () => void;
   pickerOpen: Signal<boolean>;
 }
@@ -34,62 +33,46 @@ export function usePlaygroundSource(input: UseSourceInput) {
   const dragging = signal(false);
   const imageError = signal(false);
   const imageRetry = signal(0);
-  const retryImage = () => imageRetry.set((n) => n + 1);
 
   effect(() => {
     const s = source.get();
     const retry = imageRetry.get();
     untrack(() => imageError.set(false));
-    if (!s) {
-      src.set(null);
-      return;
-    }
-    if (s.kind === 'file') {
-      src.set(s.url);
-      return;
-    }
+    if (!s) return src.set(null);
+    if (s.kind === 'file') return src.set(s.url);
     let live = true;
     src.set(null);
     hub.api.imageUrl(s.ds.id, s.img.id).then(
-      (u) => {
-        if (!live) return;
-        src.set(retry > 0 && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}retry=${retry}` : u);
-      },
-      () => {
-        if (live) imageError.set(true);
-      },
+      (u) => { if (live) src.set(retry > 0 && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}retry=${retry}` : u); },
+      () => { if (live) imageError.set(true); },
     );
-    return () => {
-      live = false;
-    };
+    return () => { live = false; };
   });
 
   let decodeSeq = 0;
   let destroyed = false;
-  function choose() {
-    const seq = ++decodeSeq;
-    return () => seq === decodeSeq && !destroyed;
-  }
+  const choose = () => { const seq = ++decodeSeq; return () => seq === decodeSeq && !destroyed; };
+  const revokeOwned = (s: Source | null) => { if (s?.kind === 'file' && !s.sharedUrl) URL.revokeObjectURL(s.url); };
 
-  function revokeOwned(s: Source | null) {
-    if (s?.kind === 'file' && !s.sharedUrl) URL.revokeObjectURL(s.url);
-  }
-
-  function setSource(s: Source) {
+  function replaceSource(next: Source | null, nextSeg: Seg, opts: { leaveMedia?: boolean; clearExtra?: boolean } = {}) {
     decodeSeq++;
     toast.clear('image');
     input.onClearBatch?.();
-    input.onSwitchAwayFromMedia();
+    if (opts.leaveMedia) input.onSwitchAwayFromMedia();
     revokeOwned(source.peek());
     input.engine.clearImageCache();
-    source.set(s);
+    source.set(next);
     imageRetry.set(0);
-    seg.set(s.kind);
+    seg.set(nextSeg);
     input.onResetState();
+    if (opts.clearExtra) input.onClearExtra();
   }
 
-  /** Activates one image from the active multi-image batch without revoking batch-owned URLs or resetting hidden classes. */
-  function setBatchFrame(s: Extract<Source, { kind: 'file' }>, cached: import('$lib/api/types').Prediction | null, bumpChoice = true) {
+  const setSource = (s: Source) => replaceSource(s, s.kind, { leaveMedia: true });
+  const prepareMediaSource = (segKind: 'video' | 'webcam') => replaceSource(null, segKind);
+  const clear = () => replaceSource(null, 'file', { leaveMedia: true, clearExtra: true });
+
+  function setBatchFrame(s: Extract<Source, { kind: 'file' }>, cached: Prediction | null, bumpChoice = true) {
     if (bumpChoice) decodeSeq++;
     toast.clear('image');
     revokeOwned(source.peek());
@@ -99,26 +82,6 @@ export function usePlaygroundSource(input: UseSourceInput) {
     input.onResetForBatchFrame?.(cached, cached ? sourceImageKey(s) : null);
   }
 
-  /**
-   * Clears any previous still/dataset image and invalidates pending image decodes or URL lookups before
-   * entering local video or live webcam mode so stale frames/metadata never leak onto the new media stage.
-   */
-  function prepareMediaSource(segKind: 'video' | 'webcam') {
-    decodeSeq++;
-    toast.clear('image');
-    input.onClearBatch?.();
-    revokeOwned(source.peek());
-    input.engine.clearImageCache();
-    source.set(null);
-    imageRetry.set(0);
-    seg.set(segKind);
-    input.onResetState();
-  }
-
-  /**
-   * Updates Playground's active frame from a local video or live webcam without invalidating an explicit
-   * user still-image pick/drop (`decodeSeq`), resetting hidden classes/zoom, or tearing down the decode canvas.
-   */
   function setLiveFrame(blob: Blob, name: string, width: number, height: number, segKind: 'video' | 'webcam') {
     toast.clear('image');
     revokeOwned(source.peek());
@@ -128,108 +91,30 @@ export function usePlaygroundSource(input: UseSourceInput) {
   }
 
   async function setFile(file: File | Blob, name = file instanceof File ? file.name : 'pasted image') {
-    if (file instanceof File && isVideoFile(file)) {
-      input.onDropVideo(file);
-      return;
-    }
+    if (file instanceof File && isVideoFile(file)) return input.onDropVideo(file);
     const live = choose();
     const t = await takeImage(file, name);
     if (!live()) return;
-    if ('error' in t) {
-      toast.error(new Error(t.error), 'Unsupported image', { key: 'image' });
-      return;
-    }
+    if ('error' in t) return void toast.error(new Error(t.error), 'Unsupported image', { key: 'image' });
     setSource({ kind: 'file', file: t.file, name, url: URL.createObjectURL(t.file), width: t.width, height: t.height });
   }
 
-  /** Routes 1 file into single-image/video intake and 2+ image files into the batch filmstrip. */
   function setFiles(files: readonly File[]) {
     if (!files.length) return;
-    if (files.length === 1) {
-      void setFile(files[0]!);
-      return;
-    }
-    const nonVideos = files.filter((f) => !isVideoFile(f));
-    const imageCandidates = nonVideos.filter((f) => !f.type || f.type.startsWith('image/'));
-    if (imageCandidates.length === 0) {
-      const videoFile = files.find((f) => isVideoFile(f));
-      if (videoFile) {
-        input.onDropVideo(videoFile);
-        return;
-      }
+    if (files.length === 1) return void setFile(files[0]!);
+    const imageCandidates = files.filter((f) => !isVideoFile(f) && (!f.type || f.type.startsWith('image/')));
+    if (!imageCandidates.length) {
+      const videoFile = files.find(isVideoFile);
+      if (videoFile) return input.onDropVideo(videoFile);
       const [first] = droppedImages(files);
       if (first) void setFile(first);
       return;
     }
-    if (imageCandidates.length >= 2 && input.onLoadBatch) {
-      input.onLoadBatch(imageCandidates);
-      return;
-    }
+    if (imageCandidates.length >= 2 && input.onLoadBatch) return input.onLoadBatch(imageCandidates);
     void setFile(imageCandidates[0]!);
   }
 
-  function clear() {
-    decodeSeq++;
-    toast.clear('image');
-    input.onClearBatch?.();
-    input.onSwitchAwayFromMedia();
-    revokeOwned(source.peek());
-    input.engine.clearImageCache();
-    source.set(null);
-    imageRetry.set(0);
-    seg.set('file');
-    input.onResetState();
-    input.onClearExtra();
-  }
-
-  onCleanup(() => {
-    destroyed = true;
-    decodeSeq++;
-    revokeOwned(source.peek());
-  });
-
-  function onSeg(v: Seg, activeMedia: 'none' | 'video' | 'webcam' = 'none') {
-    if (v === 'file') {
-      input.openFilePicker();
-      seg.set(activeMedia !== 'none' ? activeMedia : (source.peek()?.kind ?? 'file'));
-    } else if (v === 'dataset') {
-      input.pickerOpen.set(true);
-      seg.set(activeMedia !== 'none' ? activeMedia : (source.peek()?.kind ?? 'file'));
-    } else if (v === 'video') {
-      input.onOpenVideo();
-      seg.set(activeMedia !== 'none' ? activeMedia : (source.peek()?.kind ?? 'file'));
-    } else if (v === 'webcam') {
-      seg.set('webcam');
-      input.onStartWebcam();
-    }
-  }
-
-  function onpaste(e: ClipboardEvent) {
-    if (document.querySelector('dialog[open]') || !input.hasModels()) return;
-    const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
-    const file = item?.getAsFile() ?? [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
-    if (!file) return;
-    e.preventDefault();
-    void setFile(file, 'pasted image');
-  }
-
-  function ondrop(e: DragEvent) {
-    e.preventDefault();
-    dragging.set(false);
-    setFiles([...(e.dataTransfer?.files ?? [])]);
-  }
-
-  function ondragover(e: DragEvent) {
-    if (!e.dataTransfer?.types.includes('Files')) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    dragging.set(true);
-  }
-
-  function ondragleave(e: DragEvent) {
-    const next = e.relatedTarget as Node | null;
-    if (!next || !(e.currentTarget as HTMLElement).contains(next)) dragging.set(false);
-  }
+  onCleanup(() => { destroyed = true; decodeSeq++; revokeOwned(source.peek()); });
 
   return {
     source,
@@ -237,7 +122,7 @@ export function usePlaygroundSource(input: UseSourceInput) {
     seg,
     dragging,
     imageError,
-    retryImage,
+    retryImage: () => imageRetry.set((n) => n + 1),
     choose,
     setSource,
     setBatchFrame,
@@ -246,11 +131,32 @@ export function usePlaygroundSource(input: UseSourceInput) {
     setFile,
     setFiles,
     clear,
-    onSeg,
-    onpaste,
-    ondrop,
-    ondragover,
-    ondragleave,
+    onSeg: (v: Seg, activeMedia: 'none' | 'video' | 'webcam' = 'none') => {
+      if (v === 'webcam') { seg.set('webcam'); return input.onStartWebcam(); }
+      if (v === 'file') input.openFilePicker();
+      else if (v === 'dataset') input.pickerOpen.set(true);
+      else input.onOpenVideo();
+      seg.set(activeMedia !== 'none' ? activeMedia : (source.peek()?.kind ?? 'file'));
+    },
+    onpaste: (e: ClipboardEvent) => {
+      if (document.querySelector('dialog[open]') || !input.hasModels()) return;
+      const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
+      const file = item?.getAsFile() ?? [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+      if (!file) return;
+      e.preventDefault();
+      void setFile(file, 'pasted image');
+    },
+    ondrop: (e: DragEvent) => { e.preventDefault(); dragging.set(false); setFiles([...(e.dataTransfer?.files ?? [])]); },
+    ondragover: (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      dragging.set(true);
+    },
+    ondragleave: (e: DragEvent) => {
+      const next = e.relatedTarget as Node | null;
+      if (!next || !(e.currentTarget as HTMLElement).contains(next)) dragging.set(false);
+    },
     isDestroyed: () => destroyed,
   };
 }

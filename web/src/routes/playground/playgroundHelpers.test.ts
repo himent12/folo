@@ -5,12 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub } from '$lib/api/index';
 import type { Dataset, DatasetImage, Model } from '$lib/api/types';
 import { toast } from '$lib/ui/toast';
-import { buildWasmDetectOptions, hasFoloQuantMetadata, looksLikeFolo } from './folo';
 import { jsonLines, jsonText, jsonTokens } from './json';
-import { focusNotice, holdNoticeFocus } from './noticeFocus';
+import { buildWasmDetectOptions, hasFoloQuantMetadata, looksLikeFolo } from './predict';
 import { fromUrl, playgroundPath, session, type Session } from './session';
 import { cleanupPlayground, clearToasts, makeFileSource, onTestCleanup, sleep } from './testHelpers';
-import { followVanished, missing, vanished } from './vanished';
+import { followVanished, missing, vanished } from './useModelCatalog';
+import { focusNotice, holdNoticeFocus } from './viewState';
 
 afterEach(() => {
   cleanupPlayground();

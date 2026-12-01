@@ -28,7 +28,6 @@ import PlaygroundActions from './playground/PlaygroundActions';
 import PlaygroundPickers from './playground/PlaygroundPickers';
 import PlaygroundTiming from './playground/PlaygroundTiming';
 import { formatCompareTimingMeta, formatSignedDelta } from './playground/compare';
-import { holdNoticeFocus } from './playground/noticeFocus';
 import ImagePanel from './playground/ImagePanel';
 import ResultsPanel from './playground/ResultsPanel';
 import ClassList from './playground/ClassList';
@@ -41,26 +40,24 @@ import { MoreBody, RailThresholds, SecondarySliders } from './playground/Thresho
 import { hasPerClassConf, mapPerClassConfToClasses, normalizePerClassConf, type PerClassConfMap } from './playground/perClassConf';
 import { DEFAULTS, type RunOn } from './playground/predict';
 import { keepSession } from './playground/keepSession';
-import { sampleImages } from './playground/samples';
 import { playgroundPath } from './playground/session';
 import { sourceImageKey } from './playground/source';
 import { createCompareController } from './playground/useCompare';
 import { useBatchSession } from './playground/useBatchSession';
 import { usePlaygroundExport } from './playground/useExport';
 import { useInferenceOptions } from './playground/useInferenceOptions';
-import { useLocalWeights } from './playground/useLocalWeights';
 import { useMediaSession } from './playground/useMediaSession';
-import { useModelCatalog } from './playground/useModelCatalog';
-import { usePlaygroundSelection } from './playground/useSelection';
-import { usePlaygroundSheet } from './playground/useSheetState';
+import { sampleImages, useModelCatalog } from './playground/useModelCatalog';
+import { usePlaygroundSelection, usePlaygroundSheet } from './playground/useSelection';
 import { useSinglePredict } from './playground/useSinglePredict';
 import { usePlaygroundSource } from './playground/useSource';
 import { useTracking, type TrackingController } from './playground/useTracking';
-import { useWasmAvailability } from './playground/useWasmProbe';
+import { useLocalWeights, useWasmAvailability } from './playground/useWasmProbe';
 import {
   areDefaultThresholds,
   classCounts,
   detectionIndex,
+  holdNoticeFocus,
   predictionJson,
   smallerModelOf,
   sourceDims,

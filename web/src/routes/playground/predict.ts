@@ -1,129 +1,145 @@
-// Server predictions for the Playground: asked once with loose settings (`FETCH`), then filtered in the browser.
+// Server and browser WASM predictions for Playground, plus `.folo` safetensors header checks and error classification.
+import { computed, type Signal } from 'fw';
 import { ApiError, type Api, type WeightsFormat } from '$lib/api/client';
 import type { MockApi } from '$lib/api/mock';
 import type { PredictInput, PredictOptions, Prediction } from '$lib/api/types';
 import {
   inferenceMetaOf,
+  isDetectorLoadError,
   normalizeBrowserPrecision,
+  sanitizeWasmPerClassConf,
   toServerTilePayload,
   toServerTtaPayload,
   type Backend,
   type BrowserEngine,
   type BrowserPrecision,
   type InferenceConfig,
+  type WasmDetectOptions,
 } from '$lib/inference/browser';
-import { buildWasmDetectOptions } from './folo';
 import { imageBlob, sourceImageKey, type Source } from './source';
 
-// The server is asked once with loose settings and no suppression (IoU 1 keeps every candidate); the controls below
-// re-filter and run NMS in the browser. Suppressing on the server first would lose boxes a looser IoU should keep.
 export const FETCH = { conf: 0.01, iou: 1, max_det: 1000 };
-/**
- * Every candidate: the server's own cap before NMS (folo-vision's `NmsConfig::max_candidates`), more than a model has
- * anchors at 1280 px. Asked for only when FETCH's cut matters (`candidateFloor`).
- */
 export const ALL = { ...FETCH, max_det: 30_000 };
 export const DEFAULTS = { conf: 0.25, iou: 0.7, maxDet: 300 };
-
 export const BACKEND_NAME: Record<Backend, string> = { webgpu: 'WebGPU', cpu: 'CPU' };
-
 export type RunOn = 'server' | Backend;
+export type PredictErrorKind = 'drop-local' | 'weights-missing' | 'error';
 
-/** The demo has no real networks: the browser path is simulated with the documented speeds (docs/WASM.md). */
+/** Whether `file` starts like a .folo (safetensors) file. Reads its first 9 bytes only. */
+export async function looksLikeFolo(file: Blob): Promise<boolean> {
+  if (file.size < 10) return false;
+  const head = new DataView(await file.slice(0, 9).arrayBuffer());
+  const n = head.getBigUint64(0, true);
+  return n >= 2n && n <= 100_000_000n && 8n + n <= BigInt(file.size) && head.getUint8(8) === 0x7b;
+}
+
+/** Inspects a local `.folo` file's safetensors JSON header for embedded `folo.quant` INT8 metadata. */
+export async function hasFoloQuantMetadata(file: Blob): Promise<boolean> {
+  if (file.size < 10) return false;
+  try {
+    const n = new DataView(await file.slice(0, 8).arrayBuffer()).getBigUint64(0, true);
+    if (n < 2n || n > 2_000_000n || 8n + n > BigInt(file.size)) return false;
+    const parsed = JSON.parse(new TextDecoder().decode(await file.slice(8, 8 + Number(n)).arrayBuffer())) as { __metadata__?: Record<string, unknown> };
+    return typeof parsed.__metadata__?.['folo.quant'] === 'string' && parsed.__metadata__['folo.quant'].length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Builds `folo-wasm` per-call detect options (`conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`). */
+export function buildWasmDetectOptions(opts: {
+  conf: number;
+  iou: number;
+  maxDet: number;
+  perClassConf?: Readonly<Record<number, number>> | null;
+  confInclusive?: boolean;
+}): WasmDetectOptions {
+  const perClassConf = sanitizeWasmPerClassConf(opts.perClassConf);
+  return {
+    conf: opts.conf,
+    iou: opts.iou,
+    maxDet: opts.maxDet,
+    ...(perClassConf ? { perClassConf } : {}),
+    ...(perClassConf || opts.confInclusive !== undefined ? { confInclusive: opts.confInclusive ?? true } : {}),
+  };
+}
+
+/** The demo simulates the browser path with documented speeds (docs/WASM.md). */
 export function simulate(p: Prediction, backend: Backend): Prediction {
   const t = backend === 'webgpu' ? { preprocess_ms: 2.5, inference_ms: 11.1, postprocess_ms: 0.2 } : { preprocess_ms: 6, inference_ms: 477, postprocess_ms: 8 };
   return { ...p, backend, device: backend === 'webgpu' ? 'gpu:0' : 'cpu', timing: { ...t, total_ms: t.preprocess_ms + t.inference_ms + t.postprocess_ms } };
 }
 
-/**
- * On a busy image FETCH's answer is full: its `max_det` highest-scoring candidates are not all of them. Filtering
- * them is still exact for a confidence above the lowest score among them (greedy NMS only ever looks at higher
- * scores), but not at or below it. That score, or null when the answer holds every candidate.
- */
-export function candidateFloor(p: Prediction, cap = FETCH.max_det): number | null {
-  if (p.boxes.length < cap) return null;
-  return p.boxes.reduce((m, b) => Math.min(m, b.score), Infinity);
-}
+export const candidateFloor = (p: Prediction, cap = FETCH.max_det): number | null =>
+  p.boxes.length < cap ? null : p.boxes.reduce((m, b) => Math.min(m, b.score), Infinity);
 
-/** The server cannot send this model's file (no weights route, or it cannot read it): the user can pick it. */
-export function noServerWeights(e: unknown): boolean {
-  return e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501) && e.code !== 'model_not_found';
-}
+export const noServerWeights = (e: unknown): boolean =>
+  e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501) && e.code !== 'model_not_found';
 
-/**
- * Computes the server `conf` query value that retains every candidate down to `minWantedConf` (inclusively, even
- * though the server applies strict `score > conf` when `minWantedConf < FETCH.conf`).
- */
 export function serverFetchConf(minWantedConf: number): number {
   if (!Number.isFinite(minWantedConf) || minWantedConf >= FETCH.conf) return FETCH.conf;
-  if (minWantedConf <= 1e-4) return 0;
-  return Math.max(0, Math.floor((minWantedConf - 1e-4) * 1_000_000) / 1_000_000);
+  return minWantedConf <= 1e-4 ? 0 : Math.max(0, Math.floor((minWantedConf - 1e-4) * 1_000_000) / 1_000_000);
 }
 
-/**
- * Selects which server weights representation to download for browser WASM inference:
- * CPU `auto` and explicit `int8` fetch the untouched stored `.folo` so embedded `folo.quant` calibration matches
- * the exact weights; WebGPU and explicit `f32`/`f16` use the compact `?format=f16` export.
- */
 export function browserWeightsFormat(backend: Backend, precision?: BrowserPrecision): WeightsFormat {
   const p = normalizeBrowserPrecision(precision);
   return backend === 'cpu' && (p === 'auto' || p === 'int8') ? 'stored' : 'f16';
 }
 
-/** One prediction of the Playground's image with `options`, wherever it runs: the server, or this browser. */
+export const activeLocalWeightsFile = (runOn: () => RunOn, modelId: () => string | null, localWeights: Signal<Map<string, File>>) =>
+  computed(() => {
+    const on = runOn();
+    const id = modelId();
+    return on === 'server' || !id ? null : (localWeights.get().get(id) ?? null);
+  });
+
+/** Synchronous fast-path error classification; returns `'check-folo'` only when an int8 detector load error needs header inspection. */
+export function classifyPredictErrorSync(
+  e: unknown,
+  on: RunOn,
+  file: File | null,
+  precision: BrowserPrecision,
+): PredictErrorKind | 'check-folo' {
+  if (file && on !== 'server' && isDetectorLoadError(e)) return precision === 'int8' ? 'check-folo' : 'drop-local';
+  return on !== 'server' && !file && noServerWeights(e) ? 'weights-missing' : 'error';
+}
+
+export async function classifyPredictError(e: unknown, on: RunOn, file: File | null, precision: BrowserPrecision): Promise<PredictErrorKind> {
+  const sync = classifyPredictErrorSync(e, on, file, precision);
+  return sync === 'check-folo' ? ((await looksLikeFolo(file!)) ? 'error' : 'drop-local') : sync;
+}
+
+/** One prediction of the Playground's image with `options`, on server or in browser WASM. */
 export function ask(r: {
   api: Api;
   engine: BrowserEngine;
   model: string;
   source: Source;
   on: RunOn;
-  /** A .folo the user picked for this model (the browser runs it instead of the server's weights). */
   file: File | null;
   options: typeof FETCH;
-  /** Optional per-class confidence overrides forwarded directly to `folo-wasm` on browser runs. */
   perClassConf?: Readonly<Record<number, number>> | null;
-  /** Optional inclusive thresholding flag (`score >= conf`) forwarded to `folo-wasm`. */
   confInclusive?: boolean;
-  /** Optional browser WASM compute precision override (`auto` | `f32` | `f16` | `int8`). */
   precision?: BrowserPrecision;
-  /** Optional SAHI tiled or TTA multi-view inference settings (standard single-pass when omitted). */
   inference?: InferenceConfig;
   signal: AbortSignal;
 }): Promise<Prediction> {
   const { api, model, source: s, on, options, inference, signal } = r;
   const input: PredictInput = s.kind === 'file' ? { kind: 'file', file: s.file } : { kind: 'dataset', dataset_id: s.ds.id, image_id: s.img.id };
-  // SAHI and TTA apply `max_det` per tile/view BEFORE cross-tile/cross-view fusion, so a 1,000 cap can drop valid
-  // boxes even when the merged output has < 1,000 boxes. Use the full candidate budget (`ALL.max_det`) on enhanced
-  // runs; fusion merges overlapping duplicates before returning, keeping the payload small and avoiding silent truncation.
-  const enhanced = inference?.mode === 'sahi' || inference?.mode === 'tta';
-  const effectiveMaxDet = enhanced ? Math.max(options.max_det, ALL.max_det) : options.max_det;
+  const effectiveMaxDet = inference?.mode === 'sahi' || inference?.mode === 'tta' ? Math.max(options.max_det, ALL.max_det) : options.max_det;
   if (on === 'server') {
     const opts: PredictOptions = { model_id: model, ...options, max_det: effectiveMaxDet };
-    if (inference?.mode === 'sahi') {
-      opts.tile = toServerTilePayload(inference.tile, effectiveMaxDet);
-    } else if (inference?.mode === 'tta') {
-      opts.tta = toServerTtaPayload(inference.tta, effectiveMaxDet, options.iou);
-    }
+    if (inference?.mode === 'sahi') opts.tile = toServerTilePayload(inference.tile, effectiveMaxDet);
+    else if (inference?.mode === 'tta') opts.tta = toServerTtaPayload(inference.tta, effectiveMaxDet, options.iou);
     const meta = inferenceMetaOf(inference);
     return api.predict(input, opts, signal).then((p) => (meta ? { ...p, inference: meta } : p));
   }
   if (api.mock) return (api as unknown as MockApi).predictInPage(input, { model_id: model, ...options }).then((p) => simulate(p, on));
   const effPrec = normalizeBrowserPrecision(r.precision ?? inference?.precision);
   const weightsFormat = browserWeightsFormat(on, effPrec);
-  const wasmOpts = buildWasmDetectOptions({
-    conf: options.conf,
-    iou: options.iou,
-    maxDet: effectiveMaxDet,
-    perClassConf: r.perClassConf,
-    confInclusive: r.confInclusive,
-  });
-  const tagPromise = r.file
-    ? Promise.resolve(null)
-    : weightsFormat === 'stored'
-      ? api.modelWeightsTag(model, signal, 'stored')
-      : api.modelWeightsTag(model, signal);
+  const wasmOpts = buildWasmDetectOptions({ conf: options.conf, iou: options.iou, maxDet: effectiveMaxDet, perClassConf: r.perClassConf, confInclusive: r.confInclusive });
+  const tagPromise = r.file ? Promise.resolve(null) : weightsFormat === 'stored' ? api.modelWeightsTag(model, signal, 'stored') : api.modelWeightsTag(model, signal);
   return tagPromise.then((tag) => {
-    // Superseded while asking for the ETag: do not start loading or running a model nobody waits for.
     if (signal.aborted) throw new DOMException('Superseded', 'AbortError');
     return r.engine.predict({
       modelId: model,
@@ -149,5 +165,4 @@ export function ask(r: {
 }
 
 export const px = (v: number) => Math.round(v);
-/** Scores read the same everywhere here (table, the picked box's line, the label chips on the image): 2 decimals. */
 export const score = (v: number) => v.toFixed(2);
