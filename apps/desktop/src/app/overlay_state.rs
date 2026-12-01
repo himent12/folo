@@ -353,7 +353,7 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use crate::api::RunStatus;
-    use crate::app::select_driving::{click_at, press};
+    use crate::app::select_driving::press;
     use crate::app::tests::{drive, open};
     use crate::app::{FoloApp, Route};
 
@@ -490,10 +490,11 @@ mod tests {
             this.navigate(Route::Datasets, w, cx);
         });
         app.frame(window.into());
+        let btn_pos = folo_ui::point(folo_ui::px(1050.), folo_ui::px(73.));
         app.simulate_input(
             window.into(),
             folo_ui::PlatformInput::MouseMove(folo_ui::MouseMoveEvent {
-                position: folo_ui::point(folo_ui::px(1050.), folo_ui::px(73.)),
+                position: btn_pos,
                 pressed_button: None,
                 modifiers: Default::default(),
             }),
@@ -502,11 +503,32 @@ mod tests {
             this.store.images.insert("ds_empty_auto".into(), crate::store::Load::Ready(Vec::new()));
             this.open_inspector("ds_empty_auto".into(), 0, w, cx);
         });
+        // One single frame triggers `inspector_waiting` auto-close; dispatch down/up directly
+        // against that exact frame with no intermediate hover frame.
         app.frame(window.into());
         drive(&mut app, window, |this, w, _| {
             assert!(this.inspector.is_none() && !this.any_overlay() && this.root_focus.is_focused(w));
         });
-        click_at(&mut app, window, 1050., 73.);
+        app.simulate_input(
+            window.into(),
+            folo_ui::PlatformInput::MouseDown(folo_ui::MouseDownEvent {
+                button: folo_ui::MouseButton::Left,
+                position: btn_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        app.simulate_input(
+            window.into(),
+            folo_ui::PlatformInput::MouseUp(folo_ui::MouseUpEvent {
+                button: folo_ui::MouseButton::Left,
+                position: btn_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+        );
+        app.frame(window.into());
         assert!(drive(&mut app, window, |this, _, _| this.synth.is_some()));
     }
 }

@@ -221,9 +221,10 @@ impl FoloApp {
     }
 
     pub(super) fn reconcile_play_model_b(&mut self, cx: &mut Context<Self>) {
-        let missing_id = self.store.models.ready().and_then(|models| {
+        let missing_id = {
+            let Some(models) = self.store.models.ready() else { return };
             self.play_compare.model_b.clone().filter(|id| !models.iter().any(|m| m.id == *id))
-        });
+        };
         if let Some(id) = missing_id {
             let name = self.deleted.get(&id).cloned().unwrap_or(id);
             self.drop_play_model_b(Some(name));

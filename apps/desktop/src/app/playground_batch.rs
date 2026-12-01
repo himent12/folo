@@ -204,8 +204,16 @@ impl FoloApp {
         if paths.len() == 1 {
             return self.open_play_file(paths.into_iter().next().unwrap(), req, window, cx);
         }
-        let (mut supported, unsupported): (Vec<_>, Vec<_>) =
-            paths.into_iter().partition(|p| is_supported_image_ext(p));
+        let mut supported = paths;
+        let mut rejected = 0usize;
+        supported.retain(|p| {
+            if is_supported_image_ext(p) {
+                true
+            } else {
+                rejected += 1;
+                false
+            }
+        });
         if supported.is_empty() {
             return self.toast(
                 Tone::Neutral,
@@ -218,13 +226,10 @@ impl FoloApp {
         if !self.check_open_request(&req, single, cx) {
             return;
         }
-        if !unsupported.is_empty() {
+        if rejected > 0 {
             self.toast(
                 Tone::Info,
-                format!(
-                    "Skipped {}",
-                    counted(unsupported.len() as u64, "unsupported file", "unsupported files")
-                ),
+                format!("Skipped {}", counted(rejected as u64, "unsupported file", "unsupported files")),
                 Some(format!("Supported: {}.", super::IMAGE_FORMATS).into()),
                 cx,
             );
