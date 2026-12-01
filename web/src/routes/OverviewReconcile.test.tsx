@@ -13,7 +13,7 @@ import RunWatch from '$lib/shell/RunWatch.tsx';
 import SidebarLive from '$lib/shell/SidebarLive';
 import { activeRuns, effectiveRuns, noteRunEnded, watched } from '$lib/shell/runList';
 import Overview from './Overview';
-import { idleRuns, onTeardown, openRoute, q, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
+import { idleRuns, onTeardown, openRoute, q, resetSubcase, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
 import RunPage from './Run';
 
 afterEach(teardownRoute);
@@ -194,6 +194,7 @@ describe('Overview & shell live reconciliation', () => {
     expect(ctx.runsCalls).toBe(2);
 
     // Overview fallback Resource retires stale terminal override when shell stays stale.
+    resetSubcase();
     vi.useFakeTimers();
     let failShell = false;
     const fb = await setupLiveCase({

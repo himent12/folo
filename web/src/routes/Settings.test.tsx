@@ -20,6 +20,7 @@ import {
   paletteItems,
   q,
   qa,
+  resetSubcase,
   stubDescriptor,
   stubResizeObserver,
   teardownRoute,
@@ -108,11 +109,13 @@ describe('Settings', () => {
     ]);
     const scroll = vi.fn();
     q<HTMLElement>('#system', target)!.scrollIntoView = scroll;
-    const heading = q<HTMLElement>('#system-title', target)!;
-    const focus = vi.spyOn(heading, 'focus');
+    const heading = q<HTMLElement>('#system-title', target);
+    expect(heading).not.toBeNull();
+    const focus = vi.spyOn(heading!, 'focus');
     clickJump(jump, 'System', 1);
     expect(scroll).toHaveBeenCalledWith({ block: 'start' });
-    expect([document.activeElement, heading.getAttribute('tabindex')]).toEqual([heading, '-1']);
+    expect(document.activeElement).toBe(heading);
+    expect(heading!.getAttribute('tabindex')).toBe('-1');
     expect(focus).toHaveBeenLastCalledWith({ preventScroll: true, focusVisible: false });
     clickJump(jump, 'System', 0);
     expect(focus).toHaveBeenLastCalledWith({ preventScroll: true });
@@ -128,14 +131,17 @@ describe('Settings', () => {
     await until(() => j2.textContent?.includes('Cloud'), 'the Cloud section');
     const aboutScroll = vi.fn();
     q<HTMLElement>('#about', t2)!.scrollIntoView = aboutScroll;
-    const aboutHead = q<HTMLElement>('#about-title', t2)!;
-    const aboutFocus = vi.spyOn(aboutHead, 'focus');
+    const aboutHead = q<HTMLElement>('#about-title', t2);
+    expect(aboutHead).not.toBeNull();
+    const aboutFocus = vi.spyOn(aboutHead!, 'focus');
     clickJump(j2, 'About', 1);
     await nextFrame();
-    expect([location.hash, router.route.query.get('section'), router.entry, go.mock.calls.length, document.activeElement]).toEqual([
-      '#/settings?section=about', 'about', entryBefore, 1, aboutHead,
+    expect([location.hash, router.route.query.get('section'), router.entry, go.mock.calls.length]).toEqual([
+      '#/settings?section=about', 'about', entryBefore, 1,
     ]);
+    expect(document.activeElement).toBe(aboutHead);
     expect(go).toHaveBeenCalledWith('/settings?section=about', { replace: true });
+    expect(aboutScroll).toHaveBeenCalledTimes(1);
     expect(aboutScroll).toHaveBeenCalledWith({ block: 'start' });
     expect(aboutFocus).toHaveBeenLastCalledWith({ preventScroll: true, focusVisible: false });
 
@@ -143,19 +149,22 @@ describe('Settings', () => {
     await nextFrame();
     expect([go.mock.calls.length, location.hash]).toEqual([1, '#/settings?section=about']);
 
-    const unitsHead = q<HTMLElement>('#units-title', t2)!;
+    const unitsHead = q<HTMLElement>('#units-title', t2);
+    expect(unitsHead).not.toBeNull();
     const unitsScroll = vi.fn();
     q<HTMLElement>('#units', t2)!.scrollIntoView = unitsScroll;
-    const unitsFocus = vi.spyOn(unitsHead, 'focus');
+    const unitsFocus = vi.spyOn(unitsHead!, 'focus');
     clickJump(j2, 'Units', 0);
     await nextFrame();
-    expect([location.hash, document.activeElement, unitsFocus.mock.calls.length]).toEqual(['#/settings?section=units', unitsHead, 1]);
+    expect([location.hash, unitsFocus.mock.calls.length]).toEqual(['#/settings?section=units', 1]);
+    expect(document.activeElement).toBe(unitsHead);
     expect(unitsFocus).toHaveBeenLastCalledWith({ preventScroll: true });
     window.dispatchEvent(new Event('wheel'));
-    unitsHead.blur();
+    unitsHead!.blur();
     paletteItems({ cloud: true }).find((item) => item.id === 'settings-units')!.run();
     await nextFrame();
-    expect([unitsScroll.mock.calls.length, document.activeElement]).toEqual([2, unitsHead]);
+    expect(unitsScroll).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(unitsHead);
 
     // Does not overwrite pending held navigation.
     const unhold = router.holdWhile((to) => to.name !== 'settings');
@@ -182,20 +191,28 @@ describe('Settings', () => {
     const protoFocus = vi.spyOn(HTMLElement.prototype, 'focus');
     const { target: tRe } = openSettings({ path: '/settings?section=system' });
     await until(() => jumps.length === 1, 'the first jump');
-    const reHead = q<HTMLElement>('#system-title', tRe)!;
-    expect([jumps, document.activeElement, protoFocus.mock.contexts.at(-1)]).toEqual([['system'], reHead, reHead]);
+    const reHead = q<HTMLElement>('#system-title', tRe);
+    expect(reHead).not.toBeNull();
+    expect(jumps).toEqual(['system']);
+    expect(document.activeElement).toBe(reHead);
+    expect(protoFocus.mock.contexts.at(-1)).toBe(reHead);
     expect(protoFocus).toHaveBeenLastCalledWith({ preventScroll: true, focusVisible: false });
-    reHead.blur();
+    reHead!.blur();
     router.route = parse('#/settings'); flushSync(); await nextFrame();
     expect(jumps).toHaveLength(1);
     router.route = parse('#/settings?section=system');
     await until(() => jumps.length === 2, 'the second jump');
-    expect([jumps, document.activeElement]).toEqual([['system', 'system'], reHead]);
+    expect(jumps).toEqual(['system', 'system']);
+    expect(document.activeElement).toBe(reHead);
 
     const top = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     const { target: tLand } = openSettings({ path: '/settings?section=units' });
-    const uHead = q<HTMLElement>('#units-title', tLand)!;
-    expect([uHead.hasAttribute('data-route-landing'), focusRoute(tLand), document.activeElement, top.mock.calls.length]).toEqual([true, uHead, uHead, 0]);
+    const uHead = q<HTMLElement>('#units-title', tLand);
+    expect(uHead).not.toBeNull();
+    expect(uHead!.hasAttribute('data-route-landing')).toBe(true);
+    expect(focusRoute(tLand)).toBe(uHead);
+    expect(document.activeElement).toBe(uHead);
+    expect(top).not.toHaveBeenCalled();
   });
 
   it('gives Back scroll restoration precedence over ?section= even when late content resizes above', async () => {
@@ -267,6 +284,7 @@ describe("Settings › System: FOLO's GPU memory (gpu_pool) and Throughput", () 
     expect(cells('Latency')).toEqual([expect.any(String), '2.50 ms']);
 
     // Switching to a token-refused server clears System, GPU pool, Throughput, and Cloud panels.
+    resetSubcase();
     vi.useFakeTimers();
     const mockA = new MockApi('normal', 0);
     const [sysA, tpA] = await Promise.all([mockA.system(), mockA.throughput()]);

@@ -16,12 +16,13 @@ import { pickNearest } from '$lib/charts/lineHover';
 import { parse, router } from '$lib/router';
 import { clampPan, zoomToward } from './playground/ZoomStage';
 import { queueState } from './run/queueState';
-import { deferred, fireKey, mountRoot, mountView, onTeardown, q, qa, setupHub, teardownRoute, until } from './routeTestHarness.testing';
+import { deferred, fireKey, mountRoot, mountView, onTeardown, q, qa, resetSubcase, saveRouteState, setupHub, teardownRoute, until } from './routeTestHarness.testing';
 
 afterEach(teardownRoute);
 
 describe('Sprint 13 router, charts/ZoomStage non-finite guards, and queueState rollback safety', () => {
   it('handles go("/")/no-op replace without guard churn or subscription leaks, and completes sync-proceed hashchange', () => {
+    saveRouteState();
     history.replaceState(null, '', '/');
     router.route = parse('');
     const seen: string[] = [];
@@ -156,6 +157,7 @@ describe('Sprint 13 router, charts/ZoomStage non-finite guards, and queueState r
     expect(h.others.data).not.toBe(h.initial);
     expect([h.others.data?.length, h.live.run?.queue_position]).toEqual([3, 4]);
 
+    resetSubcase();
     const h2 = await setupQueueHarness({ runsPoll: (mk) => [mk('r2', 1), mk('r1', 2)], onSecondRun: (id, mk) => Promise.resolve(mk(id, 1)) });
     const pending2 = h2.state.move({ action: 'up' });
     expect(h2.live.run?.queue_position).toBe(1);

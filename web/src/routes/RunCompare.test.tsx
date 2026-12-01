@@ -468,6 +468,7 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
     expect(q('.chips-head .at', tProg)!.textContent).toContain('Latest');
 
     resetSubcase();
+    stubDialogEnv();
     const { target: tSheet } = openCompare([a!.id, b!.id], 768);
     await until(() => q('.c-head', tSheet), 'tablet layout');
     setViewportWidth(390);

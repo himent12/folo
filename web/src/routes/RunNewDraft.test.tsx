@@ -15,6 +15,7 @@ import {
   openRunNew,
   q,
   qa,
+  resetSubcase,
   submitForm,
   teardownRoute,
   tickFake,
@@ -136,6 +137,7 @@ describe('New run: unavailable datasets, keyboard, naming, queue, and edge state
     expect(q('.card .badge', t3)).toBeNull();
 
     // Removed dataset reports reason rather than silently picking another.
+    resetSubcase();
     const a2 = new MockApi('gpu-unplugged', 0);
     const [imgs2, est2] = [vi.spyOn(a2, 'datasetImages'), vi.spyOn(a2, 'estimateRun')];
     vi.spyOn(a2, 'runs').mockImplementation(async () => {
@@ -304,6 +306,7 @@ describe('New run: unavailable datasets, keyboard, naming, queue, and edge state
     expect(errorDetail(new ApiError(409, 'busy', 'a run is active', 'stop it first'))).toBe('A run is active. Stop it first.');
 
     // Remote dataset removal detected on poll.
+    resetSubcase();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const rApi = new MockApi('gpu-unplugged', 0);
     const { target: tRem } = await open('', { api: rApi });

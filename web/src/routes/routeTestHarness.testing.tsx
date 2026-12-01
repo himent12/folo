@@ -20,7 +20,7 @@ import { render, type Rendered } from '../../framework/testing';
 import RunNew from './RunNew';
 
 const HUB_KEYS = ['api', 'mode', 'reason', 'version', 'features', 'serverMock', 'demoError', 'demoSlow', 'epoch'] as const;
-const PREF_KEYS = ['theme', 'serverUrl', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
+const PREF_KEYS = ['darkTheme', 'lightTheme', 'theme', 'serverUrl', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
 
 interface SavedState {
   hub: Record<(typeof HUB_KEYS)[number], unknown>;
@@ -61,72 +61,92 @@ export function saveRouteState(): void {
 /** Registers a cleanup callback executed in strict LIFO order during `teardownRoute()`. */
 export const onTeardown = (fn: () => void): void => void cleanups.push(fn);
 
-/** Unmounts all currently mounted views without resetting timers or mocks. */
-export function unmountViews(): void {
+function createRunner() {
   let firstErr: unknown;
   let hasErr = false;
-  while (viewUnmounts.length) {
-    try { viewUnmounts.pop()!(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } }
-  }
-  if (hasErr) throw firstErr;
+  return {
+    run(fn: () => void) {
+      try { fn(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } }
+    },
+    rethrow() {
+      if (hasErr) throw firstErr;
+    },
+  };
 }
 
-/** Between sub-cases inside one test: unmounts active views first, then revokes blobs and resets timers/mocks. */
+/** Unmounts all currently mounted views (and removes harness-created hosts) without resetting timers or mocks. */
+export function unmountViews(): void {
+  const { run, rethrow } = createRunner();
+  while (viewUnmounts.length) run(viewUnmounts.pop()!);
+  rethrow();
+}
+
+/** Between sub-cases inside one test: drains cleanups, restores mocks/globals, revokes blobs, resets timers, and clears toasts. */
 export function resetSubcase(): void {
-  try {
-    unmountViews();
-  } finally {
-    revokePendingBlobUrls();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-  }
+  const { run, rethrow } = createRunner();
+  viewUnmounts.length = 0;
+  while (cleanups.length) run(cleanups.pop()!);
+  run(() => vi.restoreAllMocks());
+  run(() => vi.unstubAllGlobals());
+  run(revokePendingBlobUrls);
+  run(() => vi.useRealTimers());
+  for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
+  run(() => toast.hold(false));
+  rethrow();
 }
 
 /**
  * Throw-safe LIFO teardown:
  * 1-2. Drain registered cleanups (unmount views before host removal, restore descriptors/listeners).
- * 3. Revoke pending blob URLs BEFORE restoring mocks/globals/timers.
- * 4. `vi.restoreAllMocks()` -> `vi.unstubAllGlobals()` -> `vi.useRealTimers()`.
- * 5. Dismiss all toasts BEFORE `toast.hold(false)`.
- * 6. `hub.disconnect()` and restore saved `hub`, `prefs`, `router`, `location.hash`, storage, and shell singletons.
+ * 3. `vi.restoreAllMocks()` -> `vi.unstubAllGlobals()` -> `revokePendingBlobUrls()` -> `vi.useRealTimers()`.
+ * 4. Dismiss all toasts BEFORE `toast.hold(false)`.
+ * 5. `hub.disconnect()` and independently restore saved `hub`, `prefs`, storage, `location.hash`, happyDOM async tasks, `router.route`, and shell singletons.
  */
 export function teardownRoute(): void {
-  let firstErr: unknown;
-  let hasErr = false;
-  const run = (fn: () => void) => {
-    try { fn(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } }
-  };
+  const { run, rethrow } = createRunner();
   viewUnmounts.length = 0;
   while (cleanups.length) run(cleanups.pop()!);
-  run(revokePendingBlobUrls);
   run(() => vi.restoreAllMocks());
   run(() => vi.unstubAllGlobals());
+  run(revokePendingBlobUrls);
   run(() => vi.useRealTimers());
   for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
   run(() => toast.hold(false));
+  const s = saved;
+  saved = null;
   run(() => hub.disconnect());
-  run(() => {
-    if (saved) {
-      const s = saved;
-      saved = null;
-      for (const k of HUB_KEYS) (hub as unknown as Record<string, unknown>)[k] = s.hub[k];
-      for (const k of PREF_KEYS) (prefs as unknown as Record<string, unknown>)[k] = s.prefs[k];
-      restoreStorage(typeof localStorage !== 'undefined' ? localStorage : undefined, s.local);
-      restoreStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, s.session);
+  if (s) {
+    run(() => { for (const k of HUB_KEYS) (hub as unknown as Record<string, unknown>)[k] = s.hub[k]; });
+    run(() => {
+      for (const k of PREF_KEYS) {
+        if (k === 'darkTheme' || k === 'lightTheme') {
+          if (prefs[k] !== s.prefs[k]) prefs.useTheme(s.prefs[k] as string);
+        } else {
+          (prefs as unknown as Record<string, unknown>)[k] = s.prefs[k];
+        }
+      }
+    });
+    run(() => restoreStorage(typeof localStorage !== 'undefined' ? localStorage : undefined, s.local));
+    run(() => restoreStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, s.session));
+    run(() => {
       if (location.hash !== s.hash) {
         history.replaceState(history.state, '', s.hash || `${location.pathname}${location.search}`);
       }
-      void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.();
-      router.route = s.route;
-    }
+    });
+  }
+  run(() => void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.());
+  if (s) {
+    run(() => { router.route = s.route; });
+  }
+  run(() => {
     watched.runs = undefined;
     watched.since = null;
     watched.source = undefined;
-    pageCommandList.items = [];
-    gChord.set(false);
-    forgetRows();
   });
-  if (hasErr) throw firstErr;
+  run(() => { pageCommandList.items = []; });
+  run(() => { gChord.set(false); });
+  run(() => { forgetRows(); });
+  rethrow();
 }
 
 /** Replaces an own property descriptor on `obj` and restores the exact original descriptor in LIFO teardown. */
@@ -231,13 +251,22 @@ export function hostEl<K extends keyof HTMLElementTagNameMap = 'div'>(tag: K = '
   return el;
 }
 
-/** Mounts a view into a fresh host (host removal registered BEFORE `render()`; view unmounted independently on teardown). */
+/** Mounts a view into a fresh host (host removal registered BEFORE `render()`; view unmounted and owned host removed on unmount/teardown). */
 export function mountView(code: () => JSX.Element, opts: { flush?: boolean; target?: HTMLElement } = {}): { target: HTMLElement; view: Rendered; unmount(): void } {
   saveRouteState();
+  const owned = !opts.target;
   const host = opts.target ?? hostEl('div');
   const view = render(code, host);
   let alive = true;
-  const unmount = () => { if (alive) { alive = false; view.unmount(); } };
+  const unmount = () => {
+    if (!alive) return;
+    alive = false;
+    try {
+      view.unmount();
+    } finally {
+      if (owned) host.remove();
+    }
+  };
   viewUnmounts.push(unmount);
   onTeardown(unmount);
   if (opts.flush !== false) flush();
@@ -274,7 +303,15 @@ export function openRoute(
 ) {
   saveRouteState();
   if (opts.replace !== false) unmountViews();
-  const api = opts.api !== undefined ? setupHub(opts.api, { mode: opts.mode, features: opts.features, bumpEpoch: opts.bumpEpoch }) : (hub.api as MockApi);
+  let api: MockApi;
+  if (opts.api !== undefined) {
+    api = setupHub(opts.api, { mode: opts.mode, features: opts.features, bumpEpoch: opts.bumpEpoch });
+  } else {
+    if (opts.mode !== undefined) hub.mode = opts.mode;
+    if (opts.features !== undefined) hub.features = opts.features;
+    if (opts.bumpEpoch) hub.epoch++;
+    api = hub.api as MockApi;
+  }
   const hash = path.startsWith('#') ? path : `#${path}`;
   if (opts.syncHistory !== false) history.replaceState(history.state, '', hash);
   router.route = parse(hash);

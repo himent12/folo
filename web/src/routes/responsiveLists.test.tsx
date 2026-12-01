@@ -15,6 +15,7 @@ import {
   openRoute,
   q,
   qa,
+  resetSubcase,
   stubMatchMedia,
   teardownRoute,
   until,
@@ -64,6 +65,8 @@ describe('single-DOM responsive lists', () => {
     expect(q('.lt-filter .seg', tMod)).toBeNull();
 
     // Datasets on phone avoids mosaic datasetImages calls.
+    resetSubcase();
+    stubMatchMedia(true);
     vi.stubGlobal('IntersectionObserver', undefined);
     const api = new MockApi('normal', 0);
     const imagesSpy = vi.spyOn(api, 'datasetImages');
@@ -73,12 +76,13 @@ describe('single-DOM responsive lists', () => {
     expect(imagesSpy).not.toHaveBeenCalled();
 
     // Benchmarks phone-only sort select + direction toggle.
-    media.setPhone(false);
+    resetSubcase();
+    const bMedia = stubMatchMedia(false);
     const { target: tB } = openRoute('/benchmarks', () => <Benchmarks />, { api: 'normal', syncHistory: false });
     await until(() => q('table.benches tbody tr[data-row]', tB), 'benchmarks desktop');
     expect(q('#benches-sort', tB)).toBeNull();
 
-    media.setPhone(true);
+    bMedia.setPhone(true);
     const select = await until(() => q<HTMLSelectElement>('#benches-sort', tB), 'phone sort');
     const dirBtn = q<HTMLButtonElement>('.lt-sort button', tB)!;
     const rowNames = () => qa('ul.rows li .name', tB).map((el) => el.textContent?.trim());

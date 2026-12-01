@@ -7,7 +7,7 @@ import { MockApi } from '$lib/api/mock';
 import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import Dataset from './Dataset';
-import { btn, deferred, onTeardown, openRoute, q, qa, settle, setupHub, stubDialogEnv, teardownRoute, textOf, until } from './routeTestHarness.testing';
+import { btn, deferred, onTeardown, openRoute, q, qa, resetSubcase, settle, setupHub, stubDialogEnv, teardownRoute, textOf, until } from './routeTestHarness.testing';
 
 let api: MockApi;
 beforeEach(() => { stubDialogEnv(); api = setupHub('normal'); });
@@ -214,15 +214,22 @@ describe('Dataset page history, class chips, focus, and navigation guard', () =>
     const clearBtn = await until(() => qa<HTMLButtonElement>('.empty button', tCh).find((b) => b.textContent?.includes('Clear filters')), 'empty Clear');
     clearBtn.focus(); clearBtn.click();
     await until(() => router.route.query.get('class') === null, 'empty cleared');
-    expect(document.activeElement).toBe(q('.ds-toolbar .picker .trigger', tCh));
+    const chTrigger = q('.ds-toolbar .picker .trigger', tCh);
+    expect(chTrigger).not.toBeNull();
+    expect(document.activeElement).toBe(chTrigger);
 
+    resetSubcase();
+    stubDialogEnv();
     const { target: tTb } = open('/datasets/ds_shapes?class=0');
     const tbClear = await until(() => q<HTMLButtonElement>('button[aria-label="Clear filters"]', tTb), 'toolbar Clear');
     tbClear.focus();
     expect(document.activeElement).toBe(tbClear);
     tbClear.click();
     await until(() => router.route.query.get('class') === null, 'toolbar cleared');
-    expect([q('button[aria-label="Clear filters"]', tTb), document.activeElement]).toEqual([null, q('.ds-toolbar .picker .trigger', tTb)]);
+    const tbTrigger = q('.ds-toolbar .picker .trigger', tTb);
+    expect(tbTrigger).not.toBeNull();
+    expect(q('button[aria-label="Clear filters"]', tTb)).toBeNull();
+    expect(document.activeElement).toBe(tbTrigger);
 
     const { target: tStats } = open('/datasets/ds_shapes_hard');
     const statsBtn = await until(() => q<HTMLButtonElement>('[data-dataset-insights] .stats-link', tStats), 'Stats button');

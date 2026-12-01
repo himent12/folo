@@ -13,6 +13,7 @@ import {
   openRoute,
   q,
   qa,
+  resetSubcase,
   setupHub,
   setViewportWidth,
   stubDialogEnv,
@@ -143,7 +144,8 @@ describe('Model: evaluation provenance, live dataset links, and trained duration
       expect(dsSpy).not.toHaveBeenCalled();
     }
 
-    vi.useRealTimers();
+    resetSubcase();
+    stubDialogEnv();
     const runAt = (a: MockApi, status: 'stopped' | 'failed', epoch: number, epochs: number | null) => {
       const [realRun, realMetrics] = [a.run.bind(a), a.runMetrics.bind(a)];
       a.run = async (id: string) => ({ ...(await realRun(id)), status, epoch });
@@ -200,8 +202,11 @@ describe('Model: errors, phone/desktop UNIFIED layout, provenance, and Fine-tune
     setViewportWidth(390);
     const { target: tP } = await open('m_fast_n', api, false);
     await until(() => q('.phone-pick [role="tab"]', tP), 'section picker');
-    const [secPanel, kpi] = [q('#model-sec-panel', tP)!, q('section.kpi-grid', tP)!];
-    expect([secPanel.contains(kpi), secPanel.firstElementChild, q('section.kpis', tP), qa('.kg-cell', kpi).length, Boolean(q('.kpi-line', kpi))]).toEqual([true, kpi, null, 0, true]);
+    const [secPanel, kpi] = [q('#model-sec-panel', tP), q('section.kpi-grid', tP)];
+    expect(secPanel).not.toBeNull();
+    expect(kpi).not.toBeNull();
+    expect([secPanel!.contains(kpi!), q('section.kpis', tP), qa('.kg-cell', kpi!).length, Boolean(q('.kpi-line', kpi!))]).toEqual([true, null, 0, true]);
+    expect(secPanel!.firstElementChild).toBe(kpi);
     click(q<HTMLButtonElement>('#model-sec-classes', tP)!);
     const line = q<HTMLButtonElement>('section.kpi-grid .kpi-line', tP)!;
     expect([line.getAttribute('aria-expanded'), qa('section.kpi-grid .kg-cell', tP).length]).toEqual(['false', 0]);
@@ -273,6 +278,7 @@ describe('Model: errors, phone/desktop UNIFIED layout, provenance, and Fine-tune
     const errBox = await until(() => q('[data-provenance-error]', t503), 'provenance error');
     const retry = q<HTMLButtonElement>('button', errBox)!;
     expect([errBox.textContent?.includes('Could not load source dataset.'), retry.textContent?.trim()]).toEqual([true, 'Retry']);
+    expect(kv(t503, 'Source')?.querySelector('a[href^="#/datasets/"]')).toBeNull();
     fail = false; click(retry);
     const dsLink = await until(() => !q('[data-provenance-error]', t503) && q<HTMLAnchorElement>('a[href^="#/datasets/"]', kv(t503, 'Source')!), 'recovered link');
     expect([dsLink.getAttribute('href'), qa<HTMLAnchorElement>('a', t503).find((a) => a.textContent?.trim() === 'Fine-tune')?.getAttribute('href')]).toEqual([

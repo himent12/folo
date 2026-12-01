@@ -34,7 +34,7 @@ import {
   waitUrlSettled,
   type MountOpts,
 } from './playground/testHelpers';
-import { q, qa, saveRouteState, teardownRoute } from './routeTestHarness.testing';
+import { q, qa, resetSubcase, saveRouteState, teardownRoute } from './routeTestHarness.testing';
 
 const pg = () => <Playground />;
 const mountPg = (opts: MountOpts = {}) => mountPlaygroundView(pg, opts);
@@ -45,24 +45,31 @@ const setConf = (root: ParentNode, v: number) => setInput(q<HTMLInputElement>('.
 const drop = (v: { unmount(): void }, clear = true) => { v.unmount(); if (clear) session.set(null); };
 
 beforeEach(saveRouteState);
-afterEach(() => { cleanupPlayground(); teardownRoute(); });
+afterEach(() => {
+  try {
+    cleanupPlayground();
+  } finally {
+    teardownRoute();
+  }
+});
 
 describe('Playground: errors, responsive sheets, selection, runtime probe, and o2o vs o2m', () => {
   it('shows a failed prediction notice once above the stage, focuses its title, and opens phone/tablet threshold controls', async () => {
     const { target, view } = await runSample('oom', 'm_shapes_s', false);
     const notice = await until(() => q('.notice', target), 'the notice');
-    const title = q<HTMLElement>('.title', notice)!;
+    const title = q<HTMLElement>('.title', notice);
+    expect(title).not.toBeNull();
     const foot = textOf(q('.vfoot, .vb-facts', target));
     expect([
       q('.stage .notice, .stage [role="alert"]', target),
       notice.nextElementSibling?.classList.contains('stage'),
       notice.previousElementSibling?.classList.contains('vbar'),
-      title.textContent,
-      document.activeElement,
+      title!.textContent,
       foot.includes('shapes-s-best on the server'),
       Boolean(q('#pg-panel .placeholder', target)),
       qa('button', notice).map((b) => b.textContent?.trim()).filter((t) => t !== 'Technical details'),
-    ]).toEqual([null, true, true, 'Prediction failed', title, true, true, ['Run in this browser', 'Use shapes-n-best', 'Retry']]);
+    ]).toEqual([null, true, true, 'Prediction failed', true, true, ['Run in this browser', 'Use shapes-n-best', 'Retry']]);
+    expect(document.activeElement).toBe(title);
     for (const s of ['Prediction failed', 'out of GPU memory', 'Waiting']) expect(foot).not.toContain(s);
     drop(view);
 
@@ -91,7 +98,8 @@ describe('Playground: errors, responsive sheets, selection, runtime probe, and o
     await until(() => document.activeElement === pop, 'focus in popover');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     flushSync();
-    expect([q('#pg-more', t3), document.activeElement]).toEqual([null, moreBtn]);
+    expect(q('#pg-more', t3)).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
     drop(v3);
 
     const { target: t4 } = await runSample('normal', 'm_shapes_s');
@@ -127,6 +135,7 @@ describe('Playground: errors, responsive sheets, selection, runtime probe, and o
     expect(q('#runon-note', tCpu)?.textContent ?? '').not.toContain('runtime');
     drop(vCpu, false);
 
+    const prevServerUrl = prefs.serverUrl;
     prefs.serverUrl = 'http://gpu-box:7878';
     resetWasmProbe();
     const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
@@ -138,6 +147,9 @@ describe('Playground: errors, responsive sheets, selection, runtime probe, and o
     expect((await liveApi.system()).features).toContain('web_wasm');
     expect(fetchSpy).toHaveBeenCalledWith(expect.stringContaining('folo-wasm/folo_wasm_bg.wasm'), { method: 'HEAD' });
     drop(vRem, false);
+    prefs.serverUrl = prevServerUrl;
+    resetWasmProbe();
+    resetSubcase();
 
     for (const [model, head, expectedRows] of [['m_shapes_s', 'o2o', 2], ['m_shapes_n', 'o2m', 1]] as const) {
       session.set(null);
@@ -281,6 +293,7 @@ describe('Playground: session, URL/history sync, cold note, and initial model se
     await until(() => (last()?.[0] as { image_id?: string } | undefined)?.image_id === b!.id && last()?.[1].model_id === 'm_hard_s' && session.get()?.pred?.model_id === 'm_hard_s', "B's detections");
     expect([session.get()?.source, q<HTMLInputElement>('.slider input[type="range"]', t4)!.value]).toEqual([expect.objectContaining({ img: expect.objectContaining({ id: b!.id }) }), '0.8']);
     await waitUrlSettled();
+    expect(session.get()?.source).toMatchObject({ img: { id: b!.id } });
     expect(Object.fromEntries(router.route.query)).toMatchObject({ model: 'm_hard_s', image: b!.id, conf: '0.8' });
     drop(v4);
 
@@ -474,10 +487,14 @@ describe('Playground: rail, mid-flight clear, and hidden-class / maxDet focus tr
     lb.focus();
     expect(document.activeElement).toBe(lb);
     click(lb);
-    expect([textOf(q('#pg-panel p.placeholder', t3)).includes('0.40'), lowerBtn(), document.activeElement]).toEqual([true, lb, lb]);
+    expect(textOf(q('#pg-panel p.placeholder', t3))).toContain('0.40');
+    expect(lowerBtn()).toBe(lb);
+    expect(document.activeElement).toBe(lb);
     click(lb);
     const ph3 = textOf(q('#pg-panel p.placeholder', t3));
-    expect([ph3.includes('1 detection is hidden by the class filter'), ph3.includes('Show all classes'), lowerBtn(), document.activeElement]).toEqual([true, true, lb, lb]);
+    expect([ph3.includes('1 detection is hidden by the class filter'), ph3.includes('Show all classes')]).toEqual([true, true]);
+    expect(lowerBtn()).toBe(lb);
+    expect(document.activeElement).toBe(lb);
     click(lb);
     expect(rowsOf(t3)).toHaveLength(1);
   });

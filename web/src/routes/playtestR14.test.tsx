@@ -20,7 +20,7 @@ import LabelJob from './LabelJob';
 import LabelJobs from './LabelJobs';
 import NewBenchDialog from './bench/NewBenchDialog';
 import {
-  btn, fireKey, flushMicro, hostEl, mountRoot, mountView, onTeardown, openRoute, qa, readSource,
+  btn, fireKey, flushMicro, hostEl, mountRoot, mountView, onTeardown, openRoute, qa, readSource, resetSubcase,
   setupHub, stubAnimationFrames, stubDialogEnv, stubMatchMedia, stubResizeObserver, teardownRoute, tickFake, unmountViews, until,
 } from './routeTestHarness.testing';
 
@@ -79,7 +79,9 @@ describe('Round 14 playtest: capability gating, Live* outage/501 handling, rowNa
     expect([legacy.calls.labelJobs.mock.calls.length, tLeg.textContent?.includes('cannot label')]).toEqual([1, true]);
 
     // Bench routes issue zero 501 calls when lacking vision_bench; NewBenchDialog defers fetch until open.
-    vi.useRealTimers();
+    resetSubcase();
+    stubDialogEnv();
+    stubMatchMedia(false);
     const b = spyMockServerApi();
     setupHub(b.api, { mode: 'live', features: ['queue_control'], bumpEpoch: true });
     for (const [path, renderPage] of [
@@ -95,6 +97,7 @@ describe('Round 14 playtest: capability gating, Live* outage/501 handling, rowNa
       expect(fn).not.toHaveBeenCalled();
     }
 
+    unmountViews();
     const d = spyMockServerApi();
     setupHub(d.api, { mode: 'live', features: ['queue_control', 'vision_bench'], bumpEpoch: true });
     const open = signal(false);

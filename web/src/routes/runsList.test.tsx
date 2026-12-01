@@ -207,9 +207,12 @@ describe('Runs: deep links, URL sync, selection cap, row menus, duration, toolti
     const clear = q<HTMLButtonElement>('header button[aria-label="Clear selection"]', tSel)!;
     expect(clear.textContent?.trim()).toBe('Clear');
     clear.focus(); click(clear);
-    expect([qa('td.check input:checked', tbl).length, boxes[4]!.disabled, q('header button[aria-label="Clear selection"]', tSel), document.activeElement]).toEqual([
-      0, false, null, q('.lt-search input', tSel),
+    const searchInput = q('.lt-search input', tSel);
+    expect(searchInput).not.toBeNull();
+    expect([qa('td.check input:checked', tbl).length, boxes[4]!.disabled, q('header button[aria-label="Clear selection"]', tSel)]).toEqual([
+      0, false, null,
     ]);
+    expect(document.activeElement).toBe(searchInput);
 
     // Escape return from /runs/:id restores ?sel=.
     const first = open(`/runs?sel=${firstId},${secondId}`, api);

@@ -13,6 +13,7 @@ import {
   openRoute,
   q,
   qa,
+  resetSubcase,
   settle,
   stubMatchMedia,
   teardownRoute,
@@ -107,6 +108,7 @@ describe('a cloud run in its hand-over', () => {
     const phone = await until(() => q('ul.rows a[href$="/runs/run_c9e4"] .r-meta', tPhone), 'phone row');
     expect(phone.textContent).toMatch(/^Uploading data/);
 
+    resetSubcase();
     const { target: tPage } = openRoute('/runs/run_c9e4', () => <Run />, { api: 'cloud-upload' });
     expect((await until(() => q('.badge', tPage), 'page badge')).textContent?.trim()).toBe('Uploading data');
   });

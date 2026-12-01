@@ -20,6 +20,7 @@ import {
   openRoute,
   q,
   qa,
+  resetSubcase,
   setupHub,
   stubDialogEnv,
   stubMatchMedia,
@@ -239,7 +240,7 @@ describe('the Datasets list: refresh, sort, gating, ?add= dialogs, generation po
 
     // Hidden tab pauses polling until visible; foreign server marker stays untouched.
     const hApi = setupHub('normal');
-    trackGen({ server: hub.server, name: 'hidden-synth', since: Date.now(), ids: (await hApi.datasets()).map((d) => d.id) });
+    const hGen = trackGen({ server: hub.server, name: 'hidden-synth', since: Date.now(), ids: (await hApi.datasets()).map((d) => d.id) });
     const hList = vi.spyOn(hApi, 'datasets');
     const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     const { target: tH } = openDatasets('/datasets', hApi);
@@ -251,6 +252,10 @@ describe('the Datasets list: refresh, sort, gating, ?add= dialogs, generation po
     await tickFake(3000);
     expect(hList.mock.calls.length).toBe(hCalls + 1);
 
+    generationEnded(hGen);
+    resetSubcase();
+    stubDialogEnv();
+    vi.useFakeTimers(FAKE);
     const oApi = setupHub('normal');
     const g = trackGen({ server: 'http://127.0.0.1:7915', name: 'shapes-synth', since: Date.now(), ids: (await oApi.datasets()).map((d) => d.id) });
     await oApi.createSyntheticDataset({ name: 'shapes-synth', images: 10, classes: ['circle'], imgsz: 64, seed: 0 });

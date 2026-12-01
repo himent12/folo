@@ -24,6 +24,7 @@ import {
   q,
   qa,
   readSource,
+  resetSubcase,
   setupHub,
   teardownRoute,
   tickFake,
@@ -114,6 +115,7 @@ describe('Overview', () => {
     expect([tB.textContent?.includes(run.name), shell.textContent?.includes(run.name)]).toEqual([false, false]);
 
     // Cold-load dedup (#309): one runs call and one system call across RunWatch + Overview.
+    resetSubcase();
     vi.useFakeTimers();
     const cApi = new MockApi('normal', 0);
     const held = deferred();
@@ -337,6 +339,7 @@ describe('Overview', () => {
     await until(() => document.activeElement === q('h1[data-route-focus]', target), 'focus on route heading');
 
     // Cold-loaded --token refusal with Retry recovery.
+    resetSubcase();
     vi.useFakeTimers();
     let needsToken = true;
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {

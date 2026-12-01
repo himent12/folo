@@ -24,17 +24,19 @@ describe('URL filter/sort sync and empty-state recovery', () => {
     const [push, go] = [vi.spyOn(history, 'pushState'), vi.spyOn(router, 'go')];
     const { target, unmount } = openRoute('/datasets?format=yolo&sort=images&q=fast', () => <Datasets />);
     await settle(14);
-    const search = q<HTMLInputElement>('input[aria-label="Filter datasets"]', target)!;
-    expect([search.value, q<HTMLSelectElement>('#datasets-sort', target)!.value, q('[role="radio"][aria-checked="true"]', target)?.textContent?.includes('YOLO')]).toEqual(['fast', 'images', true]);
+    const search = q<HTMLInputElement>('input[aria-label="Filter datasets"]', target);
+    expect(search).not.toBeNull();
+    expect([search!.value, q<HTMLSelectElement>('#datasets-sort', target)!.value, q('[role="radio"][aria-checked="true"]', target)?.textContent?.includes('YOLO')]).toEqual(['fast', 'images', true]);
 
-    typeIn(search, 'zebra');
+    typeIn(search!, 'zebra');
     expect([go.mock.calls.at(-1), location.hash, push.mock.calls.length, q('.empty', target)?.textContent?.includes('No YOLO datasets match "zebra".')]).toEqual([
       ['/datasets?format=yolo&sort=images&q=zebra', { replace: true }], '#/datasets?format=yolo&sort=images&q=zebra', 0, true,
     ]);
     const { filterStatus, liveNote } = expectPoliteStatus(target);
     const clear = btn(target, 'Clear filters');
     clear.focus(); click(clear); await Promise.resolve();
-    expect([search.value, location.hash, liveNote.textContent, document.activeElement]).toEqual(['', '#/datasets?sort=images', 'Cleared dataset filters.', search]);
+    expect([search!.value, location.hash, liveNote.textContent]).toEqual(['', '#/datasets?sort=images', 'Cleared dataset filters.']);
+    expect(document.activeElement).toBe(search);
     expect(filterStatus.textContent).toMatch(/^Showing all \d+ datasets\.$/);
 
     router.go('/datasets/ds_fasteners'); unmount(); router.go('/datasets');
@@ -80,16 +82,18 @@ describe('URL filter/sort sync and empty-state recovery', () => {
 
     const { target, unmount } = openRoute('/models?group=~published&sort=bytes&dir=asc&q=coco', () => <Models />, { api: 'normal' });
     await settle(18); push.mockClear();
-    const search = q<HTMLInputElement>('input[aria-label="Filter models"]', target)!;
+    const search = q<HTMLInputElement>('input[aria-label="Filter models"]', target);
+    expect(search).not.toBeNull();
     const sizeHead = qa('table.models thead th', target).find((th) => th.textContent?.trim() === 'Size')!;
-    expect([search.value, sizeHead.getAttribute('aria-sort'), qa('table.models tbody tr[data-row]', target).length]).toEqual(['coco', 'ascending', 1]);
-    typeIn(search, 'no-match-xyz');
+    expect([search!.value, sizeHead.getAttribute('aria-sort'), qa('table.models tbody tr[data-row]', target).length]).toEqual(['coco', 'ascending', 1]);
+    typeIn(search!, 'no-match-xyz');
     expect([location.hash, push.mock.calls.length, q('.empty', target)?.textContent?.includes('No models in Published weights match "no-match-xyz".')]).toEqual([
       '#/models?group=%7Epublished&q=no-match-xyz&sort=bytes&dir=asc', 0, true,
     ]);
     const clear = btn(target, 'Clear filters');
     clear.focus(); click(clear); await Promise.resolve();
-    expect([search.value, location.hash, document.activeElement]).toEqual(['', '#/models?sort=bytes&dir=asc', search]);
+    expect([search!.value, location.hash]).toEqual(['', '#/models?sort=bytes&dir=asc']);
+    expect(document.activeElement).toBe(search);
 
     router.go('/models?group=ds_deleted:val', { replace: true }); flushSync();
     expect([q('.empty', target)?.textContent?.includes('No models match the selected group filter.'), q<HTMLButtonElement>('[role="radiogroup"] button[role="radio"][tabindex="0"]', target)?.textContent?.includes('Unknown group')]).toEqual([
@@ -111,12 +115,14 @@ describe('URL filter/sort sync and empty-state recovery', () => {
 
     const { target: tRuns } = openRoute('/runs?status=failed&q=no-such-run', () => <Runs />, { api: 'normal' });
     await settle(16); push.mockClear();
-    const rSearch = q<HTMLInputElement>('input[aria-label="Filter runs"]', tRuns)!;
+    const rSearch = q<HTMLInputElement>('input[aria-label="Filter runs"]', tRuns);
+    expect(rSearch).not.toBeNull();
     const { filterStatus, liveNote } = expectPoliteStatus(tRuns);
-    expect([rSearch.value, q('.empty', tRuns)?.textContent?.includes('No failed runs match "no-such-run".')]).toEqual(['no-such-run', true]);
+    expect([rSearch!.value, q('.empty', tRuns)?.textContent?.includes('No failed runs match "no-such-run".')]).toEqual(['no-such-run', true]);
     const rClear = btn(tRuns, 'Clear filters');
     rClear.focus(); click(rClear); await Promise.resolve();
-    expect([rSearch.value, location.hash, push.mock.calls.length, liveNote.textContent, document.activeElement]).toEqual(['', '#/runs', 0, 'Cleared run filters.', rSearch]);
+    expect([rSearch!.value, location.hash, push.mock.calls.length, liveNote.textContent]).toEqual(['', '#/runs', 0, 'Cleared run filters.']);
+    expect(document.activeElement).toBe(rSearch);
     expect(filterStatus.textContent).toMatch(/^Showing all \d+ runs\.$/);
   });
 });

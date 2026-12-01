@@ -19,7 +19,7 @@ import * as labelListState from './label/listState';
 import ZoomStage from './playground/ZoomStage';
 import {
   btn, click, deferred, fireKey, hostEl, mountRoot, mountView, onTeardown, openRoute,
-  paletteItems, q, qa, setupHub, stubDialogEnv, stubMatchMedia, teardownRoute, typeIn, until,
+  paletteItems, q, qa, setupHub, stubDialogEnv, stubMatchMedia, teardownRoute, typeIn, unmountViews, until,
 } from './routeTestHarness.testing';
 
 beforeEach(() => { setupHub('normal', { bumpEpoch: true }); stubDialogEnv(); stubMatchMedia(false); });
@@ -46,6 +46,7 @@ describe('Sprint 14: Live* hygiene, Benchmarks/LabelJobs URL sync, ZoomStage, Co
     ]).toEqual([[undefined, [], 'idle', false], [undefined, [], 'idle', false], [undefined, [], 'idle', false]]);
 
     // LiveBench clears #heard on switch and rejects stale act() answers.
+    unmountViews();
     let handlers: BenchEventHandlers = {};
     const mkBench = (id: string, name: string) => ({ id, name, entries: 0 }) as unknown as Bench;
     const mkEntry = (id: string, status: BenchEntry['status']) =>
@@ -111,6 +112,7 @@ describe('Sprint 14: Live* hygiene, Benchmarks/LabelJobs URL sync, ZoomStage, Co
     await until(() => tL.textContent?.includes('No idle labeling jobs match "no-match-xyz".'), 'label empty');
     expect([router.location.query.get('new'), router.location.query.get('status'), router.location.query.get('q')]).toEqual([null, 'idle', 'no-match-xyz']);
 
+    unmountViews();
     const items = paletteItems();
     router.route = parse('#/benchmarks?source=dataset&q=coco&sort=leader&dir=desc');
     history.replaceState(history.state, '', '#/benchmarks?source=dataset&q=coco&sort=leader&dir=desc');
@@ -149,7 +151,9 @@ describe('Sprint 14: Live* hygiene, Benchmarks/LabelJobs URL sync, ZoomStage, Co
     ));
     const [stage, box] = [q<HTMLDivElement>('.zoom-stage', target)!, q<HTMLDivElement>('.det-box', target)!];
     stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0, toJSON() {} });
-    const [zoomIn, zoomOut] = [q<HTMLButtonElement>('button[aria-label="Zoom in"]', target)!, q<HTMLButtonElement>('button[aria-label="Zoom out"]', target)!];
+    const [zoomIn, zoomOut] = [q<HTMLButtonElement>('button[aria-label="Zoom in"]', target), q<HTMLButtonElement>('button[aria-label="Zoom out"]', target)];
+    expect(zoomIn).not.toBeNull();
+    expect(zoomOut).not.toBeNull();
     const startDrag = (id: number, dx = 30) => {
       box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: id, clientX: 100, clientY: 100 }));
       stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, buttons: 1, pointerId: id, clientX: 100 + dx, clientY: 120 }));
@@ -160,7 +164,7 @@ describe('Sprint 14: Live* hygiene, Benchmarks/LabelJobs URL sync, ZoomStage, Co
       box.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     };
 
-    click(zoomIn);
+    click(zoomIn!);
     expect(stage.classList.contains('zoomed')).toBe(true);
     startDrag(1); expect(stage.classList.contains('panning')).toBe(true);
     window.dispatchEvent(new Event('blur')); flush();
@@ -184,10 +188,11 @@ describe('Sprint 14: Live* hygiene, Benchmarks/LabelJobs URL sync, ZoomStage, Co
     releaseClick(4, 100, 100);
     expect(onBoxClick).toHaveBeenCalledTimes(1);
 
-    zoomOut.focus(); expect(document.activeElement).toBe(zoomOut);
-    while (!zoomOut.disabled) click(zoomOut);
+    zoomOut!.focus(); expect(document.activeElement).toBe(zoomOut);
+    while (!zoomOut!.disabled) click(zoomOut!);
     await Promise.resolve(); flush();
-    expect([zoomOut.disabled, document.activeElement]).toEqual([true, zoomIn]);
+    expect(zoomOut!.disabled).toBe(true);
+    expect(document.activeElement).toBe(zoomIn);
     unmountZoom();
 
     // CommandPalette same-tick reopen + rowNav overlay guards.

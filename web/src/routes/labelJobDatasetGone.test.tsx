@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
 import LabelJob from './LabelJob';
-import { deferred, openRoute, q, setupHub, stubDialogEnv, teardownRoute, tickFake } from './routeTestHarness.testing';
+import { deferred, openRoute, q, resetSubcase, setupHub, stubDialogEnv, teardownRoute, tickFake, unmountViews } from './routeTestHarness.testing';
 
 let api: MockApi;
 const realTimeout = globalThis.setTimeout.bind(globalThis);
@@ -32,7 +32,10 @@ async function waitUntil(holds: () => boolean, step = 10): Promise<void> {
 }
 
 const made = (t: HTMLElement) => q('[data-made]', t);
-const link = (t: HTMLElement) => q('a[href^="#/datasets/"]', made(t) ?? t);
+const link = (t: HTMLElement) => {
+  const m = made(t);
+  return m ? q('a[href^="#/datasets/"]', m) : null;
+};
 const loaded = (t: HTMLElement) => !!q('h1', t) && !q('[aria-busy="true"]', t);
 
 async function open(ready: (t: HTMLElement) => boolean, job = 'lb_51d0') {
@@ -62,6 +65,8 @@ describe('a labeling job whose dataset was removed', () => {
     dsSpy.mockRestore();
 
     // Removed after open: unlinks on next poll and stays unlinked across subsequent 503 failures.
+    resetSubcase();
+    stubDialogEnv();
     vi.useFakeTimers();
     const real = api.datasets.bind(api);
     let good = Infinity;
@@ -112,6 +117,7 @@ describe('a labeling job whose dataset was removed', () => {
     ]);
 
     // Failed re-read keeps "made a dataset" (never "removed") and recovers once server returns.
+    unmountViews();
     let count = 0;
     let failing = true;
     reads.mockImplementation(async () => {
