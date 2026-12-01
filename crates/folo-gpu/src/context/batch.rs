@@ -1,6 +1,4 @@
-//! The open command batch: kernels and copies encode into one command encoder (dispatches into one compute pass),
-//! which is submitted when it grows large, before uploads and readbacks, and on [`GpuContext::flush`]. Also the
-//! pipeline cache and the uniform arena that holds every dispatch's parameters.
+//! Open command batch, pipeline lookup, uniform arena, and compute dispatch encoding.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,13 +14,41 @@ impl GpuContext {
         self.inner.kernels.read().expect("kernel lock").len()
     }
 
-    /// Copies `len` bytes between buffers, ordered with the other encoded work.
+    /// Copies `len` bytes between buffers in stream order.
     pub fn copy(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) {
         let _ = self.copy_recorded(src, src_off, dst, dst_off, len);
     }
 
-    /// Like [`GpuContext::copy`], returning `true` when the copy (and its `src`/`dst` buffer handles) was
-    /// captured by an active trace or plan recording.
+    fn encode_bytes_op(
+        &self,
+        name: &'static str,
+        bytes: u64,
+        kind: impl FnOnce() -> TracedKind,
+        f: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> bool {
+        let captured = self.record(|| TracedOp {
+            name,
+            spec: String::new(),
+            groups: [(bytes / 4).min(u32::MAX as u64) as u32, 1, 1],
+            kind: kind(),
+        });
+        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut prof = self.profiler();
+        let q = prof.as_mut().map(|p| p.begin(name));
+        let enc = self.encoder(&mut b);
+        if let (Some(p), Some(q)) = (&prof, q) {
+            enc.write_timestamp(&p.set, q);
+        }
+        f(enc);
+        if let (Some(p), Some(q)) = (&prof, q) {
+            enc.write_timestamp(&p.set, q + 1);
+        }
+        drop(prof);
+        self.bump(&mut b);
+        captured
+    }
+
+    /// Like [`GpuContext::copy`], returning whether an active trace or plan recording captured it.
     pub(super) fn copy_recorded(
         &self,
         src: &wgpu::Buffer,
@@ -34,53 +60,25 @@ impl GpuContext {
         if len == 0 {
             return false;
         }
-        let captured = self.record(|| TracedOp {
-            name: "copy",
-            spec: String::new(),
-            groups: [(len / 4).min(u32::MAX as u64) as u32, 1, 1],
-            kind: TracedKind::Copy { src: src.clone(), src_off, dst: dst.clone(), dst_off, len },
-        });
-        let mut b = self.inner.batch.lock().expect("batch lock");
-        let mut prof = self.profiler();
-        let q = prof.as_mut().map(|p| p.begin("copy"));
-        let enc = self.encoder(&mut b);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q);
-        }
-        enc.copy_buffer_to_buffer(src, src_off, dst, dst_off, len);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q + 1);
-        }
-        drop(prof);
-        self.bump(&mut b);
-        captured
+        self.encode_bytes_op(
+            "copy",
+            len,
+            || TracedKind::Copy { src: src.clone(), src_off, dst: dst.clone(), dst_off, len },
+            |enc| enc.copy_buffer_to_buffer(src, src_off, dst, dst_off, len),
+        )
     }
 
-    /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4), ordered with the other encoded work.
+    /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4) in stream order.
     pub fn clear(&self, buf: &wgpu::Buffer, bytes: u64) {
         let bytes = bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(buf.size());
-        if bytes == 0 {
-            return;
+        if bytes > 0 {
+            self.encode_bytes_op(
+                "clear",
+                bytes,
+                || TracedKind::Clear { buf: buf.clone(), bytes },
+                |enc| enc.clear_buffer(buf, 0, Some(bytes)),
+            );
         }
-        self.record(|| TracedOp {
-            name: "clear",
-            spec: String::new(),
-            groups: [(bytes / 4).min(u32::MAX as u64) as u32, 1, 1],
-            kind: TracedKind::Clear { buf: buf.clone(), bytes },
-        });
-        let mut b = self.inner.batch.lock().expect("batch lock");
-        let mut prof = self.profiler();
-        let q = prof.as_mut().map(|p| p.begin("clear"));
-        let enc = self.encoder(&mut b);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q);
-        }
-        enc.clear_buffer(buf, 0, Some(bytes));
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q + 1);
-        }
-        drop(prof);
-        self.bump(&mut b);
     }
 
     /// Submits the open batch without waiting.
@@ -99,6 +97,22 @@ impl GpuContext {
         })
     }
 
+    pub(super) fn prepare_pass(&self, b: &mut Batch, pipeline_id: u64, pipeline: &wgpu::ComputePipeline) {
+        if b.pass.is_none() {
+            let pass = self
+                .encoder(b)
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None })
+                .forget_lifetime();
+            b.pass = Some(pass);
+        }
+        if b.last_pipeline != Some(pipeline_id) {
+            b.pass.as_mut().expect("pass").set_pipeline(pipeline);
+            b.last_pipeline = Some(pipeline_id);
+            #[cfg(test)]
+            self.inner.pipeline_sets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn bump(&self, b: &mut Batch) {
         b.dispatches += 1;
         let every = self.inner.flush_every.load(Ordering::Relaxed);
@@ -111,7 +125,6 @@ impl GpuContext {
     pub(super) fn submit(&self, b: &mut Batch) -> Option<wgpu::SubmissionIndex> {
         b.pass = None;
         b.last_pipeline = None;
-        // Here too, so `flush()` and `sync()` release retired buffers when no dispatch follows.
         if self.inner.retired.load(Ordering::Relaxed) {
             self.sweep_binds(b);
         }
@@ -126,15 +139,11 @@ impl GpuContext {
             }
         }
         let idx = self.inner.queue.submit([enc.finish()]);
-        self.inner.submissions.fetch_add(1, Ordering::Relaxed);
-        // Any dropped `Staged` buffers whose copies were in `enc` may now be mapped for reuse.
-        if !b.pending_staging_remap.is_empty() {
-            for (buf, generation) in b.pending_staging_remap.drain(..) {
-                self.recycle_staging(buf, generation);
-            }
+        self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);
+        for (buf, generation) in b.pending_staging_remap.drain(..) {
+            self.recycle_staging(buf, generation);
         }
         if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
-            // Loss-aware: wgpu panics inside the poll of a lost device, which here would poison the batch lock.
             p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
         }
         b.dispatches = 0;
@@ -143,22 +152,20 @@ impl GpuContext {
         Some(idx)
     }
 
-    /// Compiles (or fetches from the cache) the pipeline for `def` specialised with `spec`.
+    /// Compiles or fetches from the cache the pipeline for `def` specialised with `spec`.
     pub(crate) fn kernel(&self, def: &'static KernelDef, spec: Spec) -> Result<Arc<Kernel>> {
         let key = KernelKey { name: def.name, spec };
         let hit = self.inner.kernels.read().expect("kernel lock").get(&key).cloned();
         if let Some(k) = hit {
-            // A recording opened since this kernel's last use: it joins the recordings (`GpuContext::precompile`).
             if !self.recorded(&k) {
                 self.record_use(&key, &k);
             }
             return Ok(k);
         }
-        // Precompiled, or compiled here outside the lock (pipeline creation can take tens of milliseconds).
         self.first_use(def, key)
     }
 
-    /// Encodes one dispatch of `kernel` with `buffers` bound at `@binding(1..)` and `params` at `@binding(0)`.
+    /// Encodes one dispatch of `kernel` with `buffers` at `@binding(1..)` and `params` at `@binding(0)`.
     pub(crate) fn dispatch(
         &self,
         kernel: &Kernel,
@@ -204,35 +211,21 @@ impl GpuContext {
         }
         if b.chunk == b.chunks.len() {
             b.chunks.push(UniformChunk {
-                buf: self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("folo-gpu params"),
-                    size: UNIFORM_CHUNK,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
+                buf: self.create_buf(
+                    "folo-gpu params",
+                    UNIFORM_CHUNK,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    false,
+                ),
                 cpu: vec![0; UNIFORM_CHUNK as usize],
             });
         }
         let slot = b.cursor;
         b.chunks[b.chunk].cpu[slot as usize..(slot + UNIFORM_SLOT) as usize].copy_from_slice(params.bytes());
         b.cursor += UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
-        if b.pass.is_none() {
-            let enc = self.encoder(b);
-            let pass = enc
-                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None })
-                .forget_lifetime();
-            b.pass = Some(pass);
-        }
+        self.prepare_pass(b, kernel.pipeline_id, &kernel.pipeline);
         let pass = b.pass.as_mut().expect("pass");
-        if b.last_pipeline != Some(kernel.pipeline_id) {
-            pass.set_pipeline(&kernel.pipeline);
-            b.last_pipeline = Some(kernel.pipeline_id);
-            #[cfg(test)]
-            self.inner.pipeline_sets.fetch_add(1, Ordering::Relaxed);
-        }
         let mut created = false;
-        // Only buffers whose release the pool reports may be cached (see `binds.rs`). The batch lock is held: the
-        // order `alloc` takes them in.
         let cacheable = |bufs: &[&wgpu::Buffer], ids: &[u64]| {
             let pool = self.inner.pool.lock().expect("pool lock");
             bufs.iter().zip(ids).all(|(&buf, &id)| pool.owns(id) || *buf == self.inner.dummy)
@@ -250,7 +243,7 @@ impl GpuContext {
             },
         );
         if created {
-            self.inner.bind_groups.fetch_add(1, Ordering::Relaxed);
+            self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
         }
         let mut prof = self.profiler();
         let q = prof.as_mut().map(|p| p.begin(kernel.name));
@@ -262,12 +255,11 @@ impl GpuContext {
             pass.write_timestamp(&p.set, q + 1);
         }
         drop(prof);
-        self.inner.dispatches.fetch_add(1, Ordering::Relaxed);
+        self.inner.stats.dispatches.fetch_add(1, Ordering::Relaxed);
         self.bump(b);
         Ok(())
     }
 
-    /// Drops the cached bind groups that hold buffers the pool has let go of, so the driver can free them.
     pub(super) fn sweep_binds(&self, b: &mut Batch) {
         let retired = self.inner.pool.lock().expect("pool lock").take_retired();
         match retired {
@@ -277,8 +269,7 @@ impl GpuContext {
         }
     }
 
-    /// Turns the bind-group cache off (every dispatch creates its bind group, as before the cache) or back on, for
-    /// A/B comparisons in one process. Turning it off empties it.
+    /// Toggles the bind-group cache on or off (turning it off clears existing entries).
     pub fn set_bind_cache(&self, on: bool) {
         let mut b = self.inner.batch.lock().expect("batch lock");
         b.binds.off = !on;
@@ -287,19 +278,17 @@ impl GpuContext {
         }
     }
 
-    /// Bind groups in the cache (for tests and benchmarks).
+    /// Number of cached bind groups.
     pub fn bind_cache_len(&self) -> usize {
         self.inner.batch.lock().expect("batch lock").binds.len()
     }
 
-    /// The bind cache's reverse index: buffers listed and keys in all (for tests).
     #[cfg(test)]
     pub(crate) fn bind_index_size(&self) -> (usize, usize) {
         self.inner.batch.lock().expect("batch lock").binds.index_size()
     }
 
-    /// A 1-D launch of `threads` invocations with `wg` threads per workgroup, folded into x/y when it exceeds
-    /// the per-dimension limit. Shaders recover the linear id with `linear_id` from the prelude.
+    /// 1-D launch grid folded into x/y when exceeding `max_workgroups_per_dim`.
     pub(crate) fn grid_1d(&self, threads: u64, wg: u32) -> Result<[u32; 3]> {
         let groups = threads.div_ceil(wg as u64);
         let max = self.inner.caps.max_workgroups_per_dim as u64;

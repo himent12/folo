@@ -1,4 +1,4 @@
-//! [`GpuTensor`]: a dense row-major buffer + shape + dtype, with methods that call the kernel layer.
+//! [`GpuTensor`]: dense row-major GPU tensor handle over pooled buffers and kernel entry points.
 
 use std::sync::Arc;
 
@@ -14,10 +14,7 @@ use crate::kernels::reduce::{self, ReduceOp};
 use crate::kernels::{prod, shape_numel};
 use crate::pool::GpuBuffer;
 
-/// A dense, row-major tensor in GPU memory.
-///
-/// Cloning is cheap (the buffer is shared). Operations allocate their output from the context's pool and are
-/// encoded into the open batch; nothing waits for the GPU until [`GpuTensor::to_vec`] or [`GpuContext::sync`].
+/// A dense, row-major tensor in GPU memory (cheap to clone via `Arc<GpuBuffer>`).
 #[derive(Clone)]
 pub struct GpuTensor {
     ctx: GpuContext,
@@ -36,8 +33,12 @@ pub(crate) fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
+fn decode_f16(bytes: &[u8]) -> impl Iterator<Item = half::f16> + '_ {
+    bytes.as_chunks::<2>().0.iter().map(|&c| half::f16::from_le_bytes(c))
+}
+
 impl GpuTensor {
-    /// Wraps an existing buffer. Fails if it is too small for `shape` and `dtype`.
+    /// Wraps an existing buffer, failing if it is too small for `shape` and `dtype`.
     pub fn from_buffer(ctx: &GpuContext, buf: Arc<GpuBuffer>, shape: &[usize], dtype: DType) -> Result<Self> {
         let need = dtype.bytes(shape_numel(shape)?);
         if buf.size() < need {
@@ -49,48 +50,48 @@ impl GpuTensor {
         Ok(Self { ctx: ctx.clone(), buf, shape: shape.to_vec(), dtype })
     }
 
-    /// A tensor with unspecified contents.
+    /// Allocates a tensor with unspecified contents.
     pub fn empty(ctx: &GpuContext, shape: &[usize], dtype: DType) -> Result<Self> {
         let buf = ctx.alloc(dtype.bytes(shape_numel(shape)?))?;
         Ok(Self { ctx: ctx.clone(), buf: Arc::new(buf), shape: shape.to_vec(), dtype })
     }
 
-    /// A tensor of zeros.
+    /// Allocates a zero-filled tensor.
     pub fn zeros(ctx: &GpuContext, shape: &[usize], dtype: DType) -> Result<Self> {
         let t = Self::empty(ctx, shape, dtype)?;
         ctx.clear(t.raw(), dtype.bytes(t.numel()));
         Ok(t)
     }
 
-    /// Uploads f32 data.
-    pub fn from_slice(ctx: &GpuContext, data: &[f32], shape: &[usize]) -> Result<Self> {
+    fn upload_typed<T: bytemuck::Pod>(
+        ctx: &GpuContext,
+        data: &[T],
+        shape: &[usize],
+        dtype: DType,
+    ) -> Result<Self> {
         if data.len() != shape_numel(shape)? {
             return Err(shape_err(format!("{} values for shape {shape:?}", data.len())));
         }
         let buf = ctx.upload(bytemuck::cast_slice(data))?;
-        Ok(Self { ctx: ctx.clone(), buf: Arc::new(buf), shape: shape.to_vec(), dtype: DType::F32 })
+        Ok(Self { ctx: ctx.clone(), buf: Arc::new(buf), shape: shape.to_vec(), dtype })
+    }
+
+    /// Uploads f32 data.
+    pub fn from_slice(ctx: &GpuContext, data: &[f32], shape: &[usize]) -> Result<Self> {
+        Self::upload_typed(ctx, data, shape, DType::F32)
     }
 
     /// Uploads f16 data.
     pub fn from_f16(ctx: &GpuContext, data: &[half::f16], shape: &[usize]) -> Result<Self> {
-        if data.len() != shape_numel(shape)? {
-            return Err(shape_err(format!("{} values for shape {shape:?}", data.len())));
-        }
-        let buf = ctx.upload(bytemuck::cast_slice(data))?;
-        Ok(Self { ctx: ctx.clone(), buf: Arc::new(buf), shape: shape.to_vec(), dtype: DType::F16 })
+        Self::upload_typed(ctx, data, shape, DType::F16)
     }
 
-    /// Downloads as f32 (f16 tensors are widened on the host). Waits for pending work.
+    /// Downloads as f32 (f16 tensors are widened on the host).
     pub fn to_vec(&self) -> Result<Vec<f32>> {
         let bytes = self.ctx.read(self.raw(), 0, (self.numel() * self.dtype.size()) as u64)?;
         Ok(match self.dtype {
             DType::F32 => bytemuck::pod_collect_to_vec(&bytes),
-            DType::F16 => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect(),
+            DType::F16 => decode_f16(&bytes).map(half::f16::to_f32).collect(),
         })
     }
 
@@ -98,15 +99,15 @@ impl GpuTensor {
     pub fn to_f16_vec(&self) -> Result<Vec<half::f16>> {
         self.require(DType::F16, "to_f16_vec")?;
         let bytes = self.ctx.read(self.raw(), 0, (self.numel() * 2) as u64)?;
-        Ok(bytes.as_chunks::<2>().0.iter().map(|c| half::f16::from_le_bytes([c[0], c[1]])).collect())
+        Ok(decode_f16(&bytes).collect())
     }
 
-    /// The context this tensor lives on.
+    /// Context this tensor lives on.
     pub fn context(&self) -> &GpuContext {
         &self.ctx
     }
 
-    /// Shape.
+    /// Tensor shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -126,17 +127,17 @@ impl GpuTensor {
         numel(&self.shape)
     }
 
-    /// The pooled buffer.
+    /// Pooled buffer handle.
     pub fn buffer(&self) -> &Arc<GpuBuffer> {
         &self.buf
     }
 
-    /// The raw wgpu buffer (dense row-major data from byte 0).
+    /// Raw wgpu buffer (dense row-major from byte 0).
     pub fn raw(&self) -> &wgpu::Buffer {
         self.buf.raw()
     }
 
-    /// Same data, new shape (no copy). One dimension may be `usize::MAX` to infer it.
+    /// Same data with a new shape (no copy; at most one dimension may be `usize::MAX` to infer).
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         let mut shape = shape.to_vec();
         let known = prod(&shape.iter().copied().filter(|&d| d != usize::MAX).collect::<Vec<_>>())?;
@@ -171,14 +172,23 @@ impl GpuTensor {
         Ok(())
     }
 
-    // ---- elementwise --------------------------------------------------------------------------------------
+    fn with_out<T>(
+        &self,
+        shape: &[usize],
+        dtype: DType,
+        f: impl FnOnce(&wgpu::Buffer) -> Result<T>,
+    ) -> Result<Self> {
+        let out = Self::empty(&self.ctx, shape, dtype)?;
+        f(out.raw())?;
+        Ok(out)
+    }
 
     /// Elementwise unary op (f32).
     pub fn unary(&self, op: UnaryOp) -> Result<Self> {
         self.require(DType::F32, "unary")?;
-        let out = Self::empty(&self.ctx, &self.shape, DType::F32)?;
-        elementwise::unary(&self.ctx, op, self.raw(), out.raw(), self.numel())?;
-        Ok(out)
+        self.with_out(&self.shape, DType::F32, |out| {
+            elementwise::unary(&self.ctx, op, self.raw(), out, self.numel())
+        })
     }
 
     /// Elementwise binary op with NumPy broadcasting (f32).
@@ -187,9 +197,9 @@ impl GpuTensor {
         rhs.require(DType::F32, "binary")?;
         self.same_ctx(rhs)?;
         let shape = elementwise::broadcast_shape(&self.shape, &rhs.shape)?;
-        let out = Self::empty(&self.ctx, &shape, DType::F32)?;
-        elementwise::binary(&self.ctx, op, self.raw(), &self.shape, rhs.raw(), &rhs.shape, out.raw())?;
-        Ok(out)
+        self.with_out(&shape, DType::F32, |out| {
+            elementwise::binary(&self.ctx, op, self.raw(), &self.shape, rhs.raw(), &rhs.shape, out)
+        })
     }
 
     /// `self + rhs` (broadcasting).
@@ -212,8 +222,7 @@ impl GpuTensor {
         self.binary(BinaryOp::Div, rhs)
     }
 
-    /// Fused `act(self + bias)` with `bias` of shape `[C]` broadcast along dim `dim` (1 for NCHW, the last dim
-    /// for `[rows, features]`). `bias = None` applies only the activation.
+    /// Fused `act(self + bias)` with optional `[C]` bias broadcast along `dim`.
     pub fn bias_act(&self, bias: Option<&GpuTensor>, dim: usize, act: UnaryOp) -> Result<Self> {
         self.require(DType::F32, "bias_act")?;
         let (channels, inner) = if let Some(b) = bias {
@@ -229,30 +238,26 @@ impl GpuTensor {
         } else {
             (1, 1)
         };
-        let out = Self::empty(&self.ctx, &self.shape, DType::F32)?;
-        elementwise::bias_act(
-            &self.ctx,
-            self.raw(),
-            bias.map(|b| b.raw()),
-            out.raw(),
-            self.numel(),
-            channels,
-            inner,
-            act,
-        )?;
-        Ok(out)
+        self.with_out(&self.shape, DType::F32, |out| {
+            elementwise::bias_act(
+                &self.ctx,
+                self.raw(),
+                bias.map(GpuTensor::raw),
+                out,
+                self.numel(),
+                channels,
+                inner,
+                act,
+            )
+        })
     }
 
-    // ---- GEMM ---------------------------------------------------------------------------------------------
-
-    /// Matrix product over the last two dims: `[.., M, K] · [.., K, N] -> [.., M, N]`. Batch dims must match,
-    /// or one side may be a plain matrix that broadcasts over the other's batch. f32 or f16 (both the same).
+    /// Matrix product over the last two dims: `[.., M, K] · [.., K, N] -> [.., M, N]`.
     pub fn matmul(&self, rhs: &GpuTensor) -> Result<Self> {
         self.matmul_t(rhs, false, false)
     }
 
-    /// [`GpuTensor::matmul`] with either operand stored transposed in its last two dims
-    /// (`trans_a`: `self` is `[.., K, M]`; `trans_b`: `rhs` is `[.., N, K]`).
+    /// [`GpuTensor::matmul`] with optional transposition of either operand's last two dims.
     pub fn matmul_t(&self, rhs: &GpuTensor, trans_a: bool, trans_b: bool) -> Result<Self> {
         self.gemm_impl(rhs, trans_a, trans_b, None, GemmBias::None, UnaryOp::Identity)
     }
@@ -312,7 +317,7 @@ impl GpuTensor {
         }
         let (bat_a, bat_b) = (&self.shape[..ra - 2], &rhs.shape[..rb - 2]);
         let (na, nb) = (numel(bat_a), numel(bat_b));
-        let batch_shape: Vec<usize> = if bat_a == bat_b || nb == 1 {
+        let mut shape: Vec<usize> = if bat_a == bat_b || nb == 1 {
             bat_a.to_vec()
         } else if na == 1 {
             bat_b.to_vec()
@@ -326,23 +331,19 @@ impl GpuTensor {
                 return Err(shape_err(format!("matmul bias {:?} {:?} does not match", b.shape, b.dtype)));
             }
         }
-        let batch = numel(&batch_shape);
-        let mut d = GemmDesc::new(m, n, ka, trans_a, trans_b, batch);
+        let mut d = GemmDesc::new(m, n, ka, trans_a, trans_b, numel(&shape));
         d.a = if na == 1 { BatchStrides::default() } else { BatchStrides::packed(m * ka) };
         d.b = if nb == 1 { BatchStrides::default() } else { BatchStrides::packed(ka * n) };
         d.dtype = self.dtype;
         d.bias = bias_kind;
         d.act = act;
-        let mut shape = batch_shape;
         shape.extend([m, n]);
-        let out = Self::empty(&self.ctx, &shape, self.dtype)?;
-        gemm::gemm(&self.ctx, &d, self.raw(), rhs.raw(), bias.map(|b| b.raw()), out.raw())?;
-        Ok(out)
+        self.with_out(&shape, self.dtype, |out| {
+            gemm::gemm(&self.ctx, &d, self.raw(), rhs.raw(), bias.map(GpuTensor::raw), out)
+        })
     }
 
-    // ---- reductions ---------------------------------------------------------------------------------------
-
-    /// Reduces dim `dim` (f32). With `keepdim` the reduced dim stays as size 1.
+    /// Reduces `dim` (f32); with `keepdim`, `dim` stays size 1.
     pub fn reduce(&self, op: ReduceOp, dim: usize, keepdim: bool) -> Result<Self> {
         self.require(DType::F32, "reduce")?;
         let (outer, r, inner) = reduce::split_dim(&self.shape, dim)?;
@@ -352,9 +353,9 @@ impl GpuTensor {
         } else {
             shape.remove(dim);
         }
-        let out = Self::empty(&self.ctx, &shape, DType::F32)?;
-        reduce::reduce_split(&self.ctx, op, self.raw(), out.raw(), outer, r, inner, DType::F32)?;
-        Ok(out)
+        self.with_out(&shape, DType::F32, |out| {
+            reduce::reduce_split(&self.ctx, op, self.raw(), out, outer, r, inner, DType::F32)
+        })
     }
 
     /// Sum over `dim`.
@@ -386,12 +387,10 @@ impl GpuTensor {
         self.require(DType::F32, "softmax")?;
         let n = *self.shape.last().ok_or_else(|| shape_err("softmax of a scalar"))?;
         let rows = self.numel().checked_div(n).unwrap_or(0);
-        let out = Self::empty(&self.ctx, &self.shape, DType::F32)?;
-        reduce::softmax(&self.ctx, self.raw(), out.raw(), rows, n, log)?;
-        Ok(out)
+        self.with_out(&self.shape, DType::F32, |out| {
+            reduce::softmax(&self.ctx, self.raw(), out, rows, n, log)
+        })
     }
-
-    // ---- convolution and pooling --------------------------------------------------------------------------
 
     /// `act(conv2d(self, weight) + bias)` for NCHW `self` and `[C_out, C_in/groups, KH, KW]` weights.
     #[allow(clippy::too_many_arguments)]
@@ -406,14 +405,10 @@ impl GpuTensor {
         act: UnaryOp,
     ) -> Result<Self> {
         self.same_ctx(weight)?;
-        if self.rank() != 4 || weight.rank() != 4 {
-            return Err(shape_err(format!("conv2d: input {:?}, weight {:?}", self.shape, weight.shape)));
-        }
         if weight.dtype != self.dtype || bias.is_some_and(|b| b.dtype != self.dtype) {
             return Err(GpuError::DType { op: "conv2d (mixed dtypes)", dtype: weight.dtype });
         }
-        let [n, c_in, h, w] = [self.shape[0], self.shape[1], self.shape[2], self.shape[3]];
-        let [c_out, cin_g, kh, kw] = [weight.shape[0], weight.shape[1], weight.shape[2], weight.shape[3]];
+        let ([n, c_in, h, w], [c_out, cin_g, kh, kw]) = (self.nchw("conv2d")?, weight.nchw("conv2d")?);
         if groups == 0 || cin_g * groups != c_in {
             return Err(shape_err(format!(
                 "conv2d: weight {:?} with {groups} groups for {c_in} input channels",
@@ -438,26 +433,26 @@ impl GpuTensor {
             dtype: self.dtype,
         };
         let (oh, ow) = d.output()?;
-        let out = Self::empty(&self.ctx, &[n, c_out, oh, ow], self.dtype)?;
-        conv::conv2d(&self.ctx, &d, self.raw(), weight.raw(), bias.map(|b| b.raw()), out.raw())?;
-        Ok(out)
+        self.with_out(&[n, c_out, oh, ow], self.dtype, |out| {
+            conv::conv2d(&self.ctx, &d, self.raw(), weight.raw(), bias.map(GpuTensor::raw), out)
+        })
     }
 
-    /// `max_pool2d` on NCHW (floor mode; padded positions never win, as with -inf padding).
+    /// `max_pool2d` on NCHW (floor mode, -inf padding).
     pub fn max_pool2d(&self, win: Window2d) -> Result<Self> {
         let [n, c, h, w] = self.nchw("max_pool2d")?;
         let (oh, ow) = win.output(h, w)?;
-        let out = Self::empty(&self.ctx, &[n, c, oh, ow], self.dtype)?;
-        pooling::max_pool2d(&self.ctx, self.raw(), out.raw(), n * c, h, w, &win, self.dtype)?;
-        Ok(out)
+        self.with_out(&[n, c, oh, ow], self.dtype, |out| {
+            pooling::max_pool2d(&self.ctx, self.raw(), out, n * c, h, w, &win, self.dtype)
+        })
     }
 
-    /// Nearest-neighbour upsampling of NCHW to `(oh, ow)` (`src = dst * in / out`, as PyTorch `nearest`).
+    /// Nearest-neighbour upsampling of NCHW to `(oh, ow)`.
     pub fn upsample_nearest2d(&self, oh: usize, ow: usize) -> Result<Self> {
         let [n, c, h, w] = self.nchw("upsample_nearest2d")?;
-        let out = Self::empty(&self.ctx, &[n, c, oh, ow], self.dtype)?;
-        layout::upsample_nearest2d(&self.ctx, self.raw(), out.raw(), n * c, h, w, oh, ow, self.dtype)?;
-        Ok(out)
+        self.with_out(&[n, c, oh, ow], self.dtype, |out| {
+            layout::upsample_nearest2d(&self.ctx, self.raw(), out, n * c, h, w, oh, ow, self.dtype)
+        })
     }
 
     fn nchw(&self, op: &str) -> Result<[usize; 4]> {
@@ -467,9 +462,7 @@ impl GpuTensor {
         Ok([self.shape[0], self.shape[1], self.shape[2], self.shape[3]])
     }
 
-    // ---- layout -------------------------------------------------------------------------------------------
-
-    /// Concatenates along `dim` (all other dims equal, same dtype).
+    /// Concatenates along `dim` (matching shapes outside `dim` and matching dtypes).
     pub fn concat(parts: &[&GpuTensor], dim: usize) -> Result<Self> {
         let first = parts.first().ok_or_else(|| shape_err("concat of nothing"))?;
         if dim >= first.rank() {
@@ -489,8 +482,7 @@ impl GpuTensor {
             }
             shape[dim] += p.shape[dim];
         }
-        let outer = numel(&shape[..dim]);
-        let inner = numel(&shape[dim + 1..]);
+        let (outer, inner) = (numel(&shape[..dim]), numel(&shape[dim + 1..]));
         let out = Self::empty(&first.ctx, &shape, first.dtype)?;
         let mut off = 0;
         for p in parts {
@@ -514,9 +506,9 @@ impl GpuTensor {
     pub fn permute(&self, perm: &[usize]) -> Result<Self> {
         layout::coalesce_permute(&self.shape, perm)?;
         let shape: Vec<usize> = perm.iter().map(|&p| self.shape[p]).collect();
-        let out = Self::empty(&self.ctx, &shape, self.dtype)?;
-        layout::permute(&self.ctx, self.raw(), out.raw(), &self.shape, perm, self.dtype)?;
-        Ok(out)
+        self.with_out(&shape, self.dtype, |out| {
+            layout::permute(&self.ctx, self.raw(), out, &self.shape, perm, self.dtype)
+        })
     }
 
     /// Swaps two dims (materialised).
@@ -529,13 +521,13 @@ impl GpuTensor {
         self.permute(&perm)
     }
 
-    /// Converts to `dtype` (f32 <-> f16; a cheap clone when already `dtype`).
+    /// Converts to `dtype` (f32 <-> f16; cheap clone if already `dtype`).
     pub fn to_dtype(&self, dtype: DType) -> Result<Self> {
         if dtype == self.dtype {
             return Ok(self.clone());
         }
-        let out = Self::empty(&self.ctx, &self.shape, dtype)?;
-        layout::cast(&self.ctx, self.raw(), out.raw(), self.numel(), dtype == DType::F16)?;
-        Ok(out)
+        self.with_out(&self.shape, dtype, |out| {
+            layout::cast(&self.ctx, self.raw(), out, self.numel(), dtype == DType::F16)
+        })
     }
 }

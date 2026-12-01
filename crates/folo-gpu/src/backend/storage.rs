@@ -1,5 +1,4 @@
-//! Storages and views on wgpu buffers: a view's buffer, new result storages, dense copies of strided views and
-//! index operands.
+//! Storages and views on wgpu buffers: buffer extraction, allocation, dense copies and index operands.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,14 +13,11 @@ use crate::pool::GpuBuffer;
 
 static POISON: AtomicBool = AtomicBool::new(false);
 
-/// Test aid (as `folo_core::cpu::poison_uninit`): while on, every buffer the GPU backend allocates for a result is
-/// filled with NaN first, so an element a kernel never wrote (that would otherwise hold whatever a recycled
-/// buffer held, such as a dense result of the same size) shows up as NaN.
+/// Test aid: fills newly allocated backend result buffers with NaN to catch unwritten elements.
 pub fn poison_uninit(on: bool) {
     POISON.store(on, Ordering::Relaxed);
 }
 
-/// A dense (contiguous, offset 0) f32-or-other buffer for a view: borrowed when it already is, else a copy.
 pub(super) enum Dense<'a> {
     Borrowed(&'a wgpu::Buffer),
     Owned(GpuBuffer),
@@ -38,16 +34,9 @@ impl Dense<'_> {
 
 impl GpuBackend {
     pub(super) fn buf<'a>(&self, v: &View<'a>) -> Result<&'a wgpu::Buffer> {
-        match v.storage {
-            Storage::Device(ds) if ds.device() == self.device => ds
-                .downcast_ref::<GpuStorage>()
-                .map(|s| s.buf.raw())
-                .ok_or_else(|| core_err(GpuError::Shape("device storage is not a wgpu buffer".into()))),
-            s => Err(Error::DeviceMismatch { op: "wgpu", lhs: self.device, rhs: s.device() }),
-        }
+        self.storage_buf(v.storage)
     }
 
-    /// The wgpu buffer of a whole storage on this device.
     pub(super) fn storage_buf<'a>(&self, s: &'a Storage) -> Result<&'a wgpu::Buffer> {
         match s {
             Storage::Device(ds) if ds.device() == self.device => ds
@@ -62,7 +51,6 @@ impl GpuBackend {
         let bytes = elem(dtype).buffer_bytes(len).core()?;
         let b = self.ctx.alloc(bytes).core()?;
         if POISON.load(Ordering::Relaxed) {
-            // A quiet NaN in every f32 word and in both halves of every f16 pair.
             let nan = if elem(dtype).bytes() == 2 { 0x7e00_7e00 } else { 0x7fc0_0000 };
             strided::fill_words(&self.ctx, b.raw(), bytes as usize / 4, nan, nan).core()?;
         }
@@ -71,6 +59,26 @@ impl GpuBackend {
 
     pub(super) fn wrap(&self, dtype: CoreDType, len: usize, buf: GpuBuffer) -> Storage {
         Storage::Device(DeviceStorage::new(self.device, dtype, len, GpuStorage { buf }))
+    }
+
+    pub(super) fn alloc_wrap(
+        &self,
+        dtype: CoreDType,
+        len: usize,
+        f: impl FnOnce(&wgpu::Buffer) -> Result<()>,
+    ) -> Result<Storage> {
+        let out = self.alloc(dtype, len)?;
+        f(out.raw())?;
+        Ok(self.wrap(dtype, len, out))
+    }
+
+    pub(super) fn alloc_wrap_nonempty(
+        &self,
+        dtype: CoreDType,
+        len: usize,
+        f: impl FnOnce(&wgpu::Buffer) -> Result<()>,
+    ) -> Result<Storage> {
+        self.alloc_wrap(dtype, len, |b| if len > 0 { f(b) } else { Ok(()) })
     }
 
     pub(super) fn dense<'a>(&self, v: &View<'a>) -> Result<Dense<'a>> {
@@ -82,6 +90,36 @@ impl GpuBackend {
         let out = self.alloc(dtype, v.layout.numel())?;
         strided::gather_strided(&self.ctx, elem(dtype), b, &strided_of(v.layout), out.raw()).core()?;
         Ok(Dense::Owned(out))
+    }
+
+    pub(super) fn dense_opt<'a>(&self, v: &Option<View<'a>>) -> Result<Option<Dense<'a>>> {
+        v.as_ref().map(|v| self.dense(v)).transpose()
+    }
+
+    pub(super) fn contiguous_or_dense<'a>(&self, v: &View<'a>) -> Result<(Dense<'a>, usize)> {
+        if v.layout.is_contiguous() {
+            Ok((Dense::Borrowed(self.buf(v)?), v.layout.offset()))
+        } else {
+            Ok((self.dense(v)?, 0))
+        }
+    }
+
+    pub(super) fn storage_bufs<'a>(
+        &self,
+        xs: &'a [&mut Storage],
+        ns: &[usize],
+    ) -> Result<Vec<(&'a wgpu::Buffer, usize)>> {
+        xs.iter().zip(ns).map(|(x, &n)| Ok((self.storage_buf(x)?, n))).collect()
+    }
+
+    pub(super) fn state_pair<'a>(
+        &self,
+        state: &'a [&mut Storage],
+    ) -> Result<(Option<&'a wgpu::Buffer>, Option<&'a wgpu::Buffer>)> {
+        Ok((
+            state.first().map(|s| self.storage_buf(s)).transpose()?,
+            state.get(1).map(|s| self.storage_buf(s)).transpose()?,
+        ))
     }
 
     pub(super) fn check_fits(&self, v: &View<'_>, op: &'static str) -> Result<()> {

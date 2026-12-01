@@ -1,5 +1,4 @@
-//! folo-core's op descriptions in the kernels' terms: dtypes, layouts, pooling windows, fused activations and
-//! optimizer steps, and folo-gpu errors as folo-core errors.
+//! Translates folo-core op descriptions and folo-gpu errors into kernel/core types.
 
 use folo_core::backend::{OptimStep, Pool2dParams, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape};
@@ -33,16 +32,24 @@ pub(super) fn elem(d: CoreDType) -> Elem {
     }
 }
 
-/// The kernels' storage type of a float dtype (f16 stays f16, everything else is f32).
+/// Kernel float storage type (`F16` stays `F16`, everything else is `F32`).
 pub(super) fn kdt(d: CoreDType) -> crate::DType {
     if d == CoreDType::F16 { crate::DType::F16 } else { crate::DType::F32 }
 }
 
-/// Refuses f16 data in ops with f32 kernels only (the gradients mixed-precision training does not use).
+/// Refuses `F16` in ops with f32-only kernels.
 pub(super) fn f32_only(v: &View<'_>, op: &'static str) -> Result<()> {
     match v.storage.dtype() {
         CoreDType::F16 => Err(Error::UnsupportedDType { op, dtype: CoreDType::F16 }),
         _ => Ok(()),
+    }
+}
+
+/// Requires `v` to hold `F32` storage.
+pub(super) fn require_f32(v: &View<'_>, op: &'static str) -> Result<()> {
+    match v.storage.dtype() {
+        CoreDType::F32 => Ok(()),
+        dtype => Err(Error::UnsupportedDType { op, dtype }),
     }
 }
 
@@ -67,7 +74,6 @@ pub(super) fn pool2d(p: &Pool2dParams) -> Pool2d {
     }
 }
 
-/// A conv problem as a profile label: channels, kernel, stride, groups, input size, dtype.
 pub(super) fn conv_label(d: &Conv2dDesc) -> String {
     format!(
         "{}->{} k{} s{} g{} {}x{}x{} {:?}",
@@ -75,7 +81,6 @@ pub(super) fn conv_label(d: &Conv2dDesc) -> String {
     )
 }
 
-/// The fused update kernel's form of an optimizer step, if it has one.
 pub(super) fn optim_update(step: &OptimStep) -> Option<OptimUpdate> {
     Some(match *step {
         OptimStep::Sgd { lr, momentum, weight_decay, nesterov } => {
@@ -108,7 +113,6 @@ pub(super) fn optim_update(step: &OptimStep) -> Option<OptimUpdate> {
     })
 }
 
-/// The conv epilogue's form of a fused activation, if it has one.
 pub(super) fn conv_act(act: Option<UnaryOp>) -> Option<GpuUnary> {
     Some(match act {
         None => GpuUnary::Identity,
@@ -122,7 +126,6 @@ pub(super) fn conv_act(act: Option<UnaryOp>) -> Option<GpuUnary> {
     })
 }
 
-/// The BatchNorm kernels' form of a fused activation, if they have one.
 pub(super) fn bn_act(act: Option<UnaryOp>) -> Option<BnAct> {
     Some(match act {
         None => BnAct::Identity,

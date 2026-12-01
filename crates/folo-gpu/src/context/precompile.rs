@@ -1,9 +1,4 @@
-//! Parallel precompile ([`GpuContext::precompile`]): the kernels an earlier run of the same kind recorded
-//! (`crate::kernel_list`) are compiled on worker threads, in the order that run first used them, while the caller
-//! goes on (opening a dataset, building the model, filling the loader). A thread that needs a kernel takes it
-//! ready, waits for the worker compiling it, or compiles it itself when no worker has started it yet, so a
-//! missing, stale or corrupt list only ever means compiling lazily, as without it.
-// Precompile and kernel lists are native only (no threads in the browser); in wasm32 builds most of this is unused.
+//! Parallel background kernel precompilation ([`GpuContext::precompile`]) from recorded kernel lists.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables))]
 
 use std::collections::HashMap;
@@ -14,29 +9,20 @@ use super::{GpuContext, Inner};
 use crate::error::Result;
 use crate::kernel_list::{self, Recording};
 use crate::kernels::bounds::precompilable;
+use crate::lock_unpoison;
 use crate::pipeline::{Kernel, KernelDef, KernelKey};
 
-/// Recordings a context keeps (the most recently asked for; an older one is written and dropped). A training run
-/// has one; `folo serve` one per model, precision and class count.
 const MAX_RECORDINGS: usize = 16;
 
-/// A context's precompile state: the kernels workers were asked to compile that no thread has taken yet, and the
-/// recordings of the tags [`GpuContext::precompile`] started.
 #[derive(Default)]
 pub(crate) struct Precompile {
     slots: Mutex<HashMap<KernelKey, Arc<Slot>>>,
-    /// The live recordings, least recently asked for first.
     recordings: Mutex<Vec<Arc<Recording>>>,
-    /// Bumped (under the `recordings` lock) whenever a recording opens: a kernel whose `Kernel::recorded` is not
-    /// this was not yet offered to every live recording, so its next use is ([`GpuContext::record_use`]).
     generation: AtomicU64,
-    /// First uses served by a worker's pipeline.
     taken: AtomicU64,
 }
 
 impl Drop for Precompile {
-    /// The context is gone: its recordings are written one last time and retired here, so the saver thread, which
-    /// may hold the last reference to one, never writes it later (into a folder that may be gone by then).
     fn drop(&mut self) {
         let recs = self.recordings.get_mut().unwrap_or_else(|e| e.into_inner());
         for r in recs.drain(..) {
@@ -45,34 +31,26 @@ impl Drop for Precompile {
     }
 }
 
-/// One kernel handed to the workers.
 #[derive(Default)]
 struct Slot {
     state: Mutex<SlotState>,
-    /// Signalled on every change of `state` that ends a wait (to `Claimed` or `Done`).
     done: Condvar,
-    /// Threads waiting on `done` (tests).
     #[cfg(test)]
     waiters: AtomicUsize,
 }
 
 #[derive(Default)]
 enum SlotState {
-    /// No worker has started it.
     #[default]
     Queued,
-    /// A worker is compiling it.
     Running,
-    /// A requesting thread took it before any worker started it (and compiles it itself).
     Claimed,
-    /// Compiled (`None`: it failed; the requesting thread compiles it again and reports the error).
     Done(Option<Arc<Kernel>>),
 }
 
 impl Slot {
-    /// For a worker: whether it may compile the kernel (no requesting thread claimed it).
     fn start(&self) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock_unpoison(&self.state);
         if matches!(*s, SlotState::Queued) {
             *s = SlotState::Running;
             true
@@ -82,21 +60,18 @@ impl Slot {
     }
 
     fn finish(&self, k: Option<Arc<Kernel>>) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = SlotState::Done(k);
+        *lock_unpoison(&self.state) = SlotState::Done(k);
         self.done.notify_all();
     }
 
-    /// For the requesting thread: the kernel once the worker has it (waiting while it compiles), `None` when it
-    /// failed or no worker had started it (then nobody will). The second value says whether it waited.
     fn take(&self) -> (Option<Arc<Kernel>>, bool) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock_unpoison(&self.state);
         let mut waited = false;
         loop {
             match &*s {
                 SlotState::Queued => {
                     *s = SlotState::Claimed;
                     drop(s);
-                    // Ends a `wait_settled` too: no worker will touch the slot now.
                     self.done.notify_all();
                     return (None, false);
                 }
@@ -110,9 +85,8 @@ impl Slot {
         }
     }
 
-    /// Waits until no worker will touch the slot any more: it is done, or a requesting thread claimed it.
     fn wait_settled(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock_unpoison(&self.state);
         while matches!(*s, SlotState::Queued | SlotState::Running) {
             s = self.wait(s);
         }
@@ -127,32 +101,14 @@ impl Slot {
         s
     }
 
-    /// Whether a worker finished it.
     fn is_done(&self) -> bool {
-        matches!(*self.state.lock().unwrap_or_else(|p| p.into_inner()), SlotState::Done(_))
+        matches!(*lock_unpoison(&self.state), SlotState::Done(_))
     }
 }
 
 impl GpuContext {
-    /// Starts recording the kernels this context uses from now on as a run of `kind` at `shape`, and compiles on
-    /// worker threads (half the cores, at most [`DEFAULT_MAX_PRECOMPILE_THREADS`]; [`ENV_PRECOMPILE_THREADS`]) the kernels an earlier process recorded for the same kind and shape on this
-    /// adapter, in the order that process first used them, so the first steps of a run find their pipelines ready.
-    /// With no list for `shape`, the most recently written list of `kind` is compiled instead (most kernels are
-    /// shared). `kind` names what decides most kernels (`folo train` passes the command, model, precision, head,
-    /// optimizer and class count), `shape` what decides the rest (image size and batch); `folo serve` passes an
-    /// empty shape, so one list per kind serves every image size, batch and head it is asked for. Returns how many
-    /// kernels went to the workers.
-    ///
-    /// A recording holds every kernel the context uses while it is open, in order of first use in it, also
-    /// kernels the context compiled before it opened (a dispatch pays one relaxed load and compare for that). A
-    /// context keeps the 16 most recently asked for recordings; an older one is written and dropped (asking for it
-    /// again starts it again from its file).
-    ///
-    /// Needs the pipeline cache folder ([`crate::set_pipeline_cache_dir`]): without one nothing is recorded or
-    /// compiled ahead. A list is a hint: a kernel no worker has started when it is needed is compiled by the
-    /// thread that needs it, and one a worker failed to build is compiled again there (which reports the error).
-    /// A list entry whose constants no call site sets is skipped (`kernels::bounds`). A second call with the same
-    /// kind and shape (while its recording is kept) does nothing. Not available in the browser (no threads).
+    /// Starts recording kernels for `(kind, shape)` and compiles previously recorded kernels on worker threads
+    /// (native only; requires [`crate::set_pipeline_cache_dir`]). Returns how many kernels were queued.
     pub fn precompile(&self, kind: &str, shape: &str) -> usize {
         #[cfg(target_arch = "wasm32")]
         {
@@ -172,7 +128,7 @@ impl GpuContext {
         let identity = kernel_list::identity_for(&info, kind);
         let p = &self.inner.precompile;
         let list = {
-            let mut recs = p.recordings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut recs = lock_unpoison(&p.recordings);
             if let Some(i) = recs.iter().position(|r| r.tag == tag) {
                 let r = recs.remove(i);
                 recs.push(r);
@@ -181,8 +137,6 @@ impl GpuContext {
             let own = kernel_list::read(&path, &identity);
             recs.push(Recording::open(&tag, path.clone(), identity.clone(), &own));
             p.generation.fetch_add(1, Ordering::Relaxed);
-            // Recordings beyond `MAX_RECORDINGS` are written one last time and retired under this lock, so a
-            // reopening of the same list (which takes it) reads their file and is never overwritten by them.
             let over = recs.len().saturating_sub(MAX_RECORDINGS);
             for r in recs.drain(..over) {
                 r.retire();
@@ -199,7 +153,7 @@ impl GpuContext {
         };
         let jobs: Vec<(KernelKey, &'static KernelDef, Arc<Slot>)> = {
             let compiled = self.inner.kernels.read().expect("kernel lock");
-            let mut slots = p.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = lock_unpoison(&p.slots);
             let mut jobs = Vec::new();
             for k in list {
                 if !self.can_build(&k) || compiled.contains_key(&k) || slots.contains_key(&k) {
@@ -222,7 +176,6 @@ impl GpuContext {
         n
     }
 
-    /// Whether this context can build `key` at all (f16, tensor-core and 32-wide subgroup kernels need their device features).
     fn can_build(&self, key: &KernelKey) -> bool {
         (!key.spec.is_f16() || self.inner.caps.shader_f16)
             && (!key.spec.is_coop() || self.inner.experimental)
@@ -230,14 +183,11 @@ impl GpuContext {
                 || (self.inner.caps.subgroups && self.inner.caps.subgroup_size == (32, 32)))
     }
 
-    /// The first use of `key` in this context (its pipeline was not in the context's map): the precompiled
-    /// pipeline, else one compiled here; then it joins the map and the live recordings.
     pub(super) fn first_use(&self, def: &'static KernelDef, key: KernelKey) -> Result<Arc<Kernel>> {
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = crate::pipeline::trace::start();
-        let slot = self.inner.precompile.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let slot = lock_unpoison(&self.inner.precompile.slots).remove(&key);
         let (ready, waited) = match slot.map(|s| s.take()) {
-            // The same layout as `def` (a kernel found by name is the same definition; this only guards that).
             Some((Some(k), w)) if k.storage == def.storage => (Some(k), w),
             Some((_, w)) => (None, w),
             None => (None, false),
@@ -248,15 +198,7 @@ impl GpuContext {
         }
         let kernel = match ready {
             Some(k) => k,
-            None => {
-                let disk = self.inner.pipeline_cache.as_deref();
-                let k =
-                    Arc::new(Kernel::compile(&self.inner.device, def, &key.spec, disk.map(|d| &d.cache))?);
-                if let Some(d) = disk {
-                    d.compiled();
-                }
-                k
-            }
+            None => Arc::new(compile_cached(&self.inner, def, &key.spec)?),
         };
         let kernel =
             self.inner.kernels.write().expect("kernel lock").entry(key.clone()).or_insert(kernel).clone();
@@ -276,84 +218,69 @@ impl GpuContext {
         Ok(kernel)
     }
 
-    /// Whether `kernel` was offered to the recordings at the current generation (the dispatch fast path: two
-    /// relaxed loads).
     #[inline]
     pub(super) fn recorded(&self, kernel: &Kernel) -> bool {
         kernel.recorded.load(Ordering::Relaxed) == self.inner.precompile.generation.load(Ordering::Relaxed)
     }
 
-    /// A use of `kernel` (as `key`) at another recording generation than the one it was last offered to the
-    /// recordings at: every live recording adds it (one that holds it already skips it), and the kernel takes the
-    /// generation, so its next uses stay on the fast path until another recording opens.
     pub(super) fn record_use(&self, key: &KernelKey, kernel: &Kernel) {
         let p = &self.inner.precompile;
-        let recs = p.recordings.lock().unwrap_or_else(|e| e.into_inner());
-        for r in recs.iter() {
+        for r in lock_unpoison(&p.recordings).iter() {
             r.used(key);
         }
         kernel.recorded.store(p.generation.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// Drops the pipelines precompile workers finished that no thread has taken (a list of another shape names
-    /// kernels this run never uses); kernels still queued or compiling stay, and whoever needs one later
-    /// compiles it ([`GpuContext::release_memory`]).
     pub(super) fn drop_finished_precompiles(&self) {
-        self.inner.precompile.slots.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| !s.is_done());
+        lock_unpoison(&self.inner.precompile.slots).retain(|_, s| !s.is_done());
     }
 
-    /// The kernels the live recording for `kind` and `shape` holds, by name, in order (tests).
+    fn find_recording(&self, kind: &str, shape: &str) -> Option<Arc<Recording>> {
+        let tag = format!("{kind} | {shape}");
+        lock_unpoison(&self.inner.precompile.recordings).iter().find(|r| r.tag == tag).cloned()
+    }
+
     #[cfg(test)]
     pub(crate) fn recorded_kernels(&self, kind: &str, shape: &str) -> Vec<&'static str> {
-        let tag = format!("{kind} | {shape}");
-        let recs = self.inner.precompile.recordings.lock().unwrap_or_else(|e| e.into_inner());
-        recs.iter()
-            .find(|r| r.tag == tag)
-            .map_or_else(Vec::new, |r| r.keys().iter().map(|k| k.name).collect())
+        self.find_recording(kind, shape).map_or_else(Vec::new, |r| r.keys().iter().map(|k| k.name).collect())
     }
 
-    /// Precompiled pipelines no thread has taken yet, finished or not (tests).
     #[cfg(test)]
     pub(crate) fn precompile_slots(&self) -> usize {
-        self.inner.precompile.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock_unpoison(&self.inner.precompile.slots).len()
     }
 
-    /// The list file of the recording for `kind` and `shape`, once [`GpuContext::precompile`] started one (tests).
+    /// List file for `(kind, shape)` once [`GpuContext::precompile`] started one (tests).
     #[doc(hidden)]
     pub fn kernel_list_file(&self, kind: &str, shape: &str) -> Option<std::path::PathBuf> {
-        let tag = format!("{kind} | {shape}");
-        let recs = self.inner.precompile.recordings.lock().unwrap_or_else(|e| e.into_inner());
-        recs.iter().find(|r| r.tag == tag).map(|r| r.path().to_path_buf())
+        self.find_recording(kind, shape).map(|r| r.path().to_path_buf())
     }
 
-    /// Waits until the precompile workers have finished every kernel no thread has taken yet (tests).
+    /// Waits for all queued precompile worker slots to settle (tests).
     #[doc(hidden)]
     pub fn precompile_wait(&self) {
-        let slots: Vec<Arc<Slot>> =
-            self.inner.precompile.slots.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let slots: Vec<_> = lock_unpoison(&self.inner.precompile.slots).values().cloned().collect();
         for slot in slots {
             slot.wait_settled();
         }
     }
 
-    /// How many first uses of a kernel in this context took a precompile worker's pipeline (tests).
+    /// Number of first uses satisfied by a precompiled pipeline (tests).
     #[doc(hidden)]
     pub fn precompiled_taken(&self) -> u64 {
         self.inner.precompile.taken.load(Ordering::Relaxed)
     }
 
-    /// Writes the recordings that hold kernels their files do not have, now (tests; `folo` calls
-    /// [`crate::save_pipeline_caches`]).
+    /// Writes dirty recordings to disk now (tests).
     #[doc(hidden)]
     pub fn save_kernel_lists(&self) {
-        for r in self.inner.precompile.recordings.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let recs = lock_unpoison(&self.inner.precompile.recordings).clone();
+        for r in recs {
             r.save();
         }
     }
 
-    /// The names of kernels first used in this context that a list could not name again (no entry in
-    /// `kernels::find_def`, another definition under that name, or constants outside `kernels::bounds`), for tests
-    /// that every kernel can be precompiled.
+    /// Kernels compiled in this context that are missing from the precompile registry or bounds (tests).
     #[doc(hidden)]
     pub fn kernels_without_registry(&self) -> Vec<String> {
         let map = self.inner.kernels.read().expect("kernel lock");
@@ -372,17 +299,11 @@ impl GpuContext {
     }
 }
 
-/// Environment variable that sets how many precompile workers a list gets (`FOLO_GPU_PRECOMPILE_THREADS=8`; at
-/// least 1). Unset: [`DEFAULT_MAX_PRECOMPILE_THREADS`] or half the cores, whichever is fewer.
+/// Environment variable setting precompile worker count (`FOLO_GPU_PRECOMPILE_THREADS=8`).
 pub const ENV_PRECOMPILE_THREADS: &str = "FOLO_GPU_PRECOMPILE_THREADS";
-
-/// The most precompile workers by default. On the dev machine (28 threads, shared) a warm start's training thread
-/// waited 0.013-0.015 s with 12 workers in every round, but up to 0.77 s with 28 (pipeline creation contends in the
-/// driver: the workers' summed compile time grew from 2 s to 31 s), and 0.12-0.36 s with 6 or 3; with the driver's
-/// cache cold, 12 workers left 4.4-4.8 s on the training thread against 3.4-4.1 s with 28 (docs/notes/hill/r2-trainer.md).
+/// Maximum default precompile worker threads.
 pub const DEFAULT_MAX_PRECOMPILE_THREADS: usize = 12;
 
-/// Workers per list: [`ENV_PRECOMPILE_THREADS`], else half the cores up to [`DEFAULT_MAX_PRECOMPILE_THREADS`].
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_count() -> usize {
     std::env::var(ENV_PRECOMPILE_THREADS)
@@ -395,72 +316,60 @@ fn worker_count() -> usize {
         .max(1)
 }
 
-/// Compiles `jobs` in order on [`worker_count`] threads (fewer for a short list). A worker stops when the context is
-/// gone; a kernel that panics while it is built (a list from another build asking for constants the generator
-/// does not expect) counts as failed.
+#[cfg(not(target_arch = "wasm32"))]
+fn abort_slots(jobs: &[(KernelKey, &'static KernelDef, Arc<Slot>)]) {
+    for (_, _, s) in jobs {
+        if s.start() {
+            s.finish(None);
+        }
+    }
+}
+
+fn compile_cached(inner: &Inner, def: &'static KernelDef, spec: &crate::pipeline::Spec) -> Result<Kernel> {
+    let disk = inner.pipeline_cache.as_deref();
+    let k = Kernel::compile(&inner.device, def, spec, disk.map(|d| &d.cache))?;
+    if let Some(d) = disk {
+        d.compiled();
+    }
+    Ok(k)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<(KernelKey, &'static KernelDef, Arc<Slot>)>>) {
     let threads = worker_count().min(jobs.len());
     let next = Arc::new(AtomicUsize::new(0));
     for i in 0..threads {
         let (inner, jobs2, next) = (inner.clone(), jobs.clone(), next.clone());
-        let work = move || {
-            let jobs = jobs2;
-            loop {
-                let j = next.fetch_add(1, Ordering::Relaxed);
-                let Some((key, def, slot)) = jobs.get(j) else { return };
-                if !slot.start() {
-                    continue;
-                }
-                let Some(inner) = inner.upgrade() else {
-                    slot.finish(None);
-                    // Release the slots no worker will reach.
-                    for (_, _, s) in &jobs[j + 1..] {
-                        if s.start() {
-                            s.finish(None);
-                        }
-                    }
-                    return;
-                };
-                let disk = inner.pipeline_cache.as_deref();
-                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Kernel::compile(&inner.device, def, &key.spec, disk.map(|d| &d.cache))
-                }));
-                let k = match built {
-                    Ok(Ok(k)) => {
-                        if let Some(d) = disk {
-                            d.compiled();
-                        }
-                        Some(Arc::new(k))
-                    }
-                    _ => None,
-                };
-                slot.finish(k);
+        let work = move || loop {
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            let Some((key, def, slot)) = jobs2.get(j) else { return };
+            if !slot.start() {
+                continue;
             }
+            let Some(inner) = inner.upgrade() else {
+                slot.finish(None);
+                abort_slots(&jobs2[j + 1..]);
+                return;
+            };
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_cached(&inner, def, &key.spec)
+            }));
+            slot.finish(built.ok().and_then(Result::ok).map(Arc::new));
         };
-        let spawned = std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work);
-        if spawned.is_err() && i == 0 {
-            // No thread at all: nothing will compile ahead, so release every slot.
-            for (_, _, s) in jobs.iter() {
-                if s.start() {
-                    s.finish(None);
-                }
-            }
+        if std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work).is_err() && i == 0
+        {
+            abort_slots(&jobs);
             return;
         }
     }
 }
 
-/// The slot hand-off between a worker, the thread that needs the kernel and `precompile_wait`, step by step: each
-/// test parks a thread in a wait, then makes the transition that must wake it.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Runs `f` on a new thread once it is parked on `slot`'s condition variable, then `wake`, and returns what
-    /// `f` returned (failing instead of hanging when `wake` does not wake it).
     fn parked<T: Send + 'static>(
         slot: &Arc<Slot>,
         f: impl FnOnce(&Slot) -> T + Send + 'static,
