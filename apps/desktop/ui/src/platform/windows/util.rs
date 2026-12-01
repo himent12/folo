@@ -1,14 +1,24 @@
-// Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/util.rs
-//! Small Win32 helpers: message parameter words, window longs, wide strings, the Windows version,
-//! the system appearance, DWM dark mode, cursors, and the `FOLO_UI_*` developer switches.
+// Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/{util.rs, display.rs}
+//! Win32 helpers and `WindowsDisplay`: message word crackers, window longs, Windows version, system
+//! appearance / DWM dark mode, cursors, process timing, `FOLO_UI_OFFSCREEN`, and connected monitors.
 
-use crate::{CursorStyle, Pixels, Point, WindowAppearance, px};
-use ::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use crate::platform::services::{process_age, process_times};
+use crate::{
+    Bounds, CursorStyle, DevicePixels, DisplayId, Pixels, PlatformDisplay, Point, WindowAppearance, point,
+    px, size,
+};
+use ::windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use ::windows::Win32::Graphics::Gdi::*;
 use ::windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use ::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 use ::windows::core::{BOOL, w};
+use anyhow::{Result, anyhow};
+use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 /// The low and high 16-bit words of a message parameter.
 pub(crate) trait HiLoWord {
@@ -22,43 +32,74 @@ pub(crate) trait HiLoWord {
     }
 }
 
-impl HiLoWord for WPARAM {
-    fn hiword(&self) -> u16 {
-        ((self.0 >> 16) & 0xFFFF) as u16
-    }
-    fn loword(&self) -> u16 {
-        (self.0 & 0xFFFF) as u16
-    }
+macro_rules! impl_hilo {
+    ($($t:ty),*) => {$(
+        impl HiLoWord for $t {
+            fn hiword(&self) -> u16 { ((self.0 >> 16) & 0xFFFF) as u16 }
+            fn loword(&self) -> u16 { (self.0 & 0xFFFF) as u16 }
+        }
+    )*};
 }
+impl_hilo!(WPARAM, LPARAM);
 
-impl HiLoWord for LPARAM {
-    fn hiword(&self) -> u16 {
-        ((self.0 >> 16) & 0xFFFF) as u16
-    }
-    fn loword(&self) -> u16 {
-        (self.0 & 0xFFFF) as u16
-    }
-}
-
-/// `GetWindowLongPtrW`.
 pub(crate) fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize {
-    // SAFETY: reading a window long has no memory-safety requirements; an invalid window gives 0.
+    // SAFETY: reading a window long has no memory-safety preconditions; an invalid window gives 0.
     unsafe { GetWindowLongPtrW(hwnd, index) }
 }
 
-/// `SetWindowLongPtrW`; returns the previous value.
 pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize {
-    // SAFETY: as above; the callers own what the value means.
+    // SAFETY: callers own the meaning and lifetime of the stored window-long value.
     unsafe { SetWindowLongPtrW(hwnd, index, value) }
 }
 
-/// A device-pixel position as window logical pixels (GPUI's `logical_point`).
+pub(crate) fn window_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    // SAFETY: valid out pointer.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    r
+}
+
+pub(crate) fn client_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    // SAFETY: valid out pointer.
+    let _ = unsafe { GetClientRect(hwnd, &mut r) };
+    r
+}
+
+pub(crate) fn set_pos_noactivate(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    extra: SET_WINDOW_POS_FLAGS,
+) -> bool {
+    // SAFETY: repositioning our own window without activating or changing z-order.
+    unsafe { SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER | extra) }.is_ok()
+}
+
 #[inline]
 pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> {
     Point { x: px(x / scale_factor), y: px(y / scale_factor) }
 }
 
-/// Windows 10 or 11 (the custom title bar's top inset differs).
+#[inline]
+pub(crate) fn lparam_logical(lparam: LPARAM, scale_factor: f32) -> Point<Pixels> {
+    logical_point(lparam.signed_loword() as f32, lparam.signed_hiword() as f32, scale_factor)
+}
+
+pub(crate) fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT {
+    let mut p = POINT { x: lparam.signed_loword() as i32, y: lparam.signed_hiword() as i32 };
+    // SAFETY: valid in/out pointer.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    p
+}
+
+pub(crate) fn screen_to_logical(hwnd: HWND, lparam: LPARAM, scale_factor: f32) -> Point<Pixels> {
+    let p = screen_to_client(hwnd, lparam);
+    logical_point(p.x as f32, p.y as f32, scale_factor)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsVersion {
     Win10,
@@ -66,7 +107,6 @@ pub(crate) enum WindowsVersion {
 }
 
 impl WindowsVersion {
-    /// The running version (`RtlGetVersion`, which does not lie without a manifest).
     pub(crate) fn current() -> Self {
         static VERSION: OnceLock<WindowsVersion> = OnceLock::new();
         *VERSION.get_or_init(|| {
@@ -77,17 +117,15 @@ impl WindowsVersion {
                 ..Default::default()
             };
             // SAFETY: `info` is a valid, sized OSVERSIONINFOW.
-            let status = unsafe { ::windows::Wdk::System::SystemServices::RtlGetVersion(&mut info) };
-            if status.is_ok() && info.dwBuildNumber >= 22000 { Self::Win11 } else { Self::Win10 }
+            let ok = unsafe { ::windows::Wdk::System::SystemServices::RtlGetVersion(&mut info) }.is_ok();
+            if ok && info.dwBuildNumber >= 22000 { Self::Win11 } else { Self::Win10 }
         })
     }
 }
 
-/// The apps' light / dark setting (what GPUI reads through `UISettings`' foreground colour).
 pub(crate) fn system_appearance() -> WindowAppearance {
-    let mut value: u32 = 1;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: the output buffer is a u32 and `size` says so.
+    let (mut value, mut size) = (1u32, std::mem::size_of::<u32>() as u32);
+    // SAFETY: `value` is a u32 and `size` gives its byte length.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -102,10 +140,9 @@ pub(crate) fn system_appearance() -> WindowAppearance {
     if status.is_ok() && value == 0 { WindowAppearance::Dark } else { WindowAppearance::Light }
 }
 
-/// The dark frame DWM draws around the window in dark mode (GPUI's `configure_dwm_dark_mode`).
 pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) {
     let dark: BOOL = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark).into();
-    // SAFETY: the attribute takes a BOOL of the given size.
+    // SAFETY: `DWMWA_USE_IMMERSIVE_DARK_MODE` takes a `BOOL` of the passed byte size.
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -116,31 +153,24 @@ pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) 
     };
 }
 
-/// A shared system cursor handle (never destroyed, so it may cross threads).
 #[derive(Clone, Copy)]
 struct SharedCursor(isize);
 
-/// The system cursor for a style (`None`: hidden), GPUI's mapping.
 pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     static CURSORS: [OnceLock<SharedCursor>; 7] = [const { OnceLock::new() }; 7];
+    #[rustfmt::skip]
     let (slot, name) = match style {
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (0, IDC_IBEAM),
         CursorStyle::Crosshair => (1, IDC_CROSS),
         CursorStyle::PointingHand | CursorStyle::DragLink => (2, IDC_HAND),
-        CursorStyle::ResizeLeft
-        | CursorStyle::ResizeRight
-        | CursorStyle::ResizeLeftRight
-        | CursorStyle::ResizeColumn => (3, IDC_SIZEWE),
-        CursorStyle::ResizeUp
-        | CursorStyle::ResizeDown
-        | CursorStyle::ResizeUpDown
-        | CursorStyle::ResizeRow => (4, IDC_SIZENS),
+        CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight | CursorStyle::ResizeColumn => (3, IDC_SIZEWE),
+        CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown | CursorStyle::ResizeRow => (4, IDC_SIZENS),
         CursorStyle::OperationNotAllowed => (5, IDC_NO),
         CursorStyle::None => return None,
         _ => (6, IDC_ARROW),
     };
     let cursor = CURSORS[slot].get_or_init(|| {
-        // SAFETY: loading a shared system cursor; LR_SHARED handles are never freed.
+        // SAFETY: LR_SHARED system cursors are owned by Windows and never destroyed.
         let handle = unsafe { LoadImageW(None, name, IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED) };
         SharedCursor(handle.map(|h| h.0 as isize).unwrap_or(0))
     });
@@ -153,42 +183,139 @@ pub fn offscreen() -> bool {
     *ON.get_or_init(|| std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1"))
 }
 
-/// `FOLO_UI_TRACE=1`: print `first-present <ms since process creation>` to stderr once.
-pub(crate) fn trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FOLO_UI_TRACE").is_some_and(|v| v == "1"))
-}
-
 /// Milliseconds since this process was created (`GetProcessTimes`).
 pub fn ms_since_process_start() -> f64 {
-    use ::windows::Win32::Foundation::FILETIME;
-    use ::windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-    use ::windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let (mut created, mut exited, mut kernel, mut user) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: the pseudo handle of the current process and four valid out pointers.
-    let ok =
-        unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
-    if ok.is_err() {
-        return f64::NAN;
-    }
-    // SAFETY: no arguments besides the return value.
-    let now = unsafe { GetSystemTimePreciseAsFileTime() };
-    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-    ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0
+    process_age().map_or(f64::NAN, |d| d.as_secs_f64() * 1e3)
 }
 
 /// Process CPU time (kernel + user) so far.
 pub fn process_cpu_time() -> std::time::Duration {
-    use ::windows::Win32::Foundation::FILETIME;
-    use ::windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let (mut created, mut exited, mut kernel, mut user) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: as in `ms_since_process_start`.
-    let _ =
-        unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
-    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-    std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    let (_, kernel, user) = process_times().unwrap_or_default();
+    std::time::Duration::from_nanos((kernel + user) * 100)
+}
+
+/// A connected monitor.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsDisplay {
+    pub(crate) handle: HMONITOR,
+    display_id: DisplayId,
+    pub(crate) scale_factor: f32,
+    bounds: Bounds<Pixels>,
+    physical_bounds: Bounds<DevicePixels>,
+    uuid: Uuid,
+}
+
+// SAFETY: HMONITOR is an immutable handle identifier valid across threads.
+unsafe impl Send for WindowsDisplay {}
+// SAFETY: as above; all fields are immutable.
+unsafe impl Sync for WindowsDisplay {}
+
+impl WindowsDisplay {
+    pub(crate) fn new(display_id: DisplayId) -> Option<Self> {
+        let handle = *available_monitors().get(display_id.0 as usize)?;
+        Self::with_handle_and_id(handle, display_id).ok()
+    }
+
+    pub(crate) fn with_handle(handle: HMONITOR) -> Result<Self> {
+        let id = available_monitors()
+            .iter()
+            .position(|m| m.0 == handle.0)
+            .ok_or_else(|| anyhow!("monitor {handle:?} is not connected"))?;
+        Self::with_handle_and_id(handle, DisplayId(id as u32))
+    }
+
+    fn with_handle_and_id(handle: HMONITOR, display_id: DisplayId) -> Result<Self> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: sized MONITORINFOEXW passed through its base MONITORINFO pointer.
+        if !unsafe { GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool()
+        {
+            return Err(anyhow!(std::io::Error::last_os_error()));
+        }
+        let r = info.monitorInfo.rcMonitor;
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        // SAFETY: valid out pointers.
+        unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
+        let scale_factor = dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32;
+        let physical_size = size(DevicePixels(r.right - r.left), DevicePixels(r.bottom - r.top));
+        Ok(Self {
+            handle,
+            display_id,
+            scale_factor,
+            bounds: Bounds {
+                origin: logical_point(r.left as f32, r.top as f32, scale_factor),
+                size: physical_size.to_pixels(scale_factor),
+            },
+            physical_bounds: Bounds {
+                origin: point(DevicePixels(r.left), DevicePixels(r.top)),
+                size: physical_size,
+            },
+            uuid: generate_uuid(&info.szDevice),
+        })
+    }
+
+    pub(crate) fn primary() -> Option<Self> {
+        // SAFETY: plain query.
+        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        (!monitor.is_invalid()).then(|| Self::with_handle(monitor).ok()).flatten()
+    }
+
+    pub(crate) fn all() -> Vec<Rc<dyn PlatformDisplay>> {
+        available_monitors()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, h)| Self::with_handle_and_id(h, DisplayId(i as u32)).ok())
+            .map(|d| Rc::new(d) as Rc<dyn PlatformDisplay>)
+            .collect()
+    }
+
+    pub(crate) fn contains_center_of(&self, bounds: Bounds<Pixels>) -> bool {
+        let c = bounds.center();
+        let center = POINT { x: (c.x.0 * self.scale_factor) as i32, y: (c.y.0 * self.scale_factor) as i32 };
+        // SAFETY: plain query.
+        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) };
+        !monitor.is_invalid() && Self::with_handle(monitor).is_ok_and(|d| d.uuid == self.uuid)
+    }
+
+    pub(crate) fn is_connected(handle: HMONITOR) -> bool {
+        available_monitors().contains(&handle)
+    }
+
+    pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
+        self.physical_bounds
+    }
+}
+
+impl PlatformDisplay for WindowsDisplay {
+    fn id(&self) -> DisplayId {
+        self.display_id
+    }
+    fn uuid(&self) -> Result<Uuid> {
+        Ok(self.uuid)
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+}
+
+fn available_monitors() -> SmallVec<[HMONITOR; 4]> {
+    let mut monitors: SmallVec<[HMONITOR; 4]> = SmallVec::new();
+    // SAFETY: callback pushes into `monitors`, which lives for the entire call.
+    let _ = unsafe {
+        EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(&mut monitors as *mut _ as isize))
+    };
+    monitors
+}
+
+unsafe extern "system" fn monitor_enum_proc(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+    // SAFETY: `data` points to `available_monitors`'s SmallVec for the duration of the enumeration.
+    unsafe { (*(data.0 as *mut SmallVec<[HMONITOR; 4]>)).push(monitor) };
+    BOOL(1)
+}
+
+pub(crate) fn generate_uuid(device_name: &[u16]) -> Uuid {
+    let name: Vec<u8> = device_name.iter().flat_map(|u| u.to_be_bytes()).collect();
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
 #[cfg(test)]
@@ -196,27 +323,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn words_are_split_and_signed() {
+    fn words_points_cursors_and_displays() {
         let l = LPARAM(((-5i16 as u16 as isize) << 16) | (-3i16 as u16 as isize));
         assert_eq!((l.signed_loword(), l.signed_hiword()), (-3, -5));
         let w = WPARAM(0x0078_0001);
         assert_eq!((w.loword(), w.hiword()), (1, 0x78));
-    }
-
-    #[test]
-    fn logical_point_divides_by_the_scale() {
-        let p = logical_point(150., 75., 1.5);
-        assert_eq!((p.x, p.y), (px(100.), px(50.)));
-    }
-
-    #[test]
-    fn cursors_load_and_none_hides() {
+        assert_eq!(logical_point(150., 75., 1.5), point(px(100.), px(50.)));
         assert!(load_cursor(CursorStyle::None).is_none());
-        let arrow = load_cursor(CursorStyle::Arrow).unwrap();
-        assert!(!arrow.is_invalid());
-        assert_eq!(
-            load_cursor(CursorStyle::ResizeColumn).unwrap(),
-            load_cursor(CursorStyle::ResizeLeft).unwrap()
-        );
+        assert!(!load_cursor(CursorStyle::Arrow).unwrap().is_invalid());
+        assert_eq!(load_cursor(CursorStyle::ResizeColumn), load_cursor(CursorStyle::ResizeLeft));
+
+        let mut name = [0u16; 32];
+        for (i, u) in r"\\.\DISPLAY1".encode_utf16().enumerate() {
+            name[i] = u;
+        }
+        let bytes: Vec<u8> = name.iter().flat_map(|u| u.to_be_bytes()).collect();
+        assert_eq!(generate_uuid(&name), Uuid::new_v5(&Uuid::NAMESPACE_DNS, &bytes));
+        assert_eq!(generate_uuid(&name).get_version_num(), 5);
+
+        let all = WindowsDisplay::all();
+        for (i, d) in all.iter().enumerate() {
+            assert_eq!(u32::from(d.id()), i as u32);
+            assert!(d.bounds().size.width.0 > 0.);
+        }
+        if let Some(primary) = WindowsDisplay::primary() {
+            assert!(all.iter().any(|d| d.uuid().unwrap() == primary.uuid));
+        }
     }
 }

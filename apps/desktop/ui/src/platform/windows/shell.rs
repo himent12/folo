@@ -1,34 +1,47 @@
-// Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/platform.rs (open_target, file dialogs, reveal)
-//! The shell: `open_url` (`ShellExecuteW`), `reveal_path` (Explorer with the file selected) and the
-//! file dialogs (`IFileOpenDialog` / `IFileSaveDialog`), as GPUI does them.
+// Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/{platform.rs, clipboard.rs, window.rs}
+//! Win32 shell & data exchange: `open_target`, `reveal_in_explorer`, common file dialogs
+//! (`IFileOpenDialog`/`IFileSaveDialog`), clipboard (`CF_UNICODETEXT` + metadata), and OLE file drops.
 
-use crate::PathPromptOptions;
-use ::windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
-use ::windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use super::util::logical_point;
+use super::window::WindowInner;
+use crate::{
+    ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, PathPromptOptions, Pixels, PlatformInput,
+    Point,
+};
+use ::windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND, POINT, POINTL, S_OK,
+};
+use ::windows::Win32::Graphics::Gdi::ScreenToClient;
+use ::windows::Win32::System::Com::{
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
+};
+use ::windows::Win32::System::DataExchange::*;
+use ::windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use ::windows::Win32::System::Ole::*;
+use ::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use ::windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use ::windows::Win32::UI::Shell::*;
 use ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
-use ::windows::core::{HSTRING, w};
+use ::windows::core::{HSTRING, PCWSTR, Ref, implement, w};
 use anyhow::{Result, anyhow};
+use smallvec::SmallVec;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 
 const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
 fn is_verbatim_prefix(path: &Path) -> bool {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.starts_with(&VERBATIM_PREFIX)
+    path.as_os_str().encode_wide().take(4).eq(VERBATIM_PREFIX)
 }
 
-/// Whether a single UTF-16 path segment names a reserved DOS device (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`..=`COM9`, `LPT1`..=`LPT9`), either bare or before the first `.` (e.g. `NUL.txt`).
 fn is_dos_device_name(seg: &[u16]) -> bool {
     let stem = seg.split(|&u| u == b'.' as u16).next().unwrap_or(seg);
-    let stem = match stem.len() {
-        3 | 4 => stem,
-        _ => return false,
-    };
+    if !matches!(stem.len(), 3 | 4) {
+        return false;
+    }
     let mut buf = [0u8; 4];
     for (dst, &u) in buf.iter_mut().zip(stem) {
         if u > 0x7F {
@@ -43,97 +56,52 @@ fn is_dos_device_name(seg: &[u16]) -> bool {
     }
 }
 
-/// Whether `units` contains any component whose meaning would change under Win32 DOS normalization
-/// (forward slashes, `.`/`..`, trailing dots/spaces, or reserved DOS device names).
 fn has_dos_unsafe_component(units: &[u16]) -> bool {
-    const DOT: u16 = b'.' as u16;
-    const SPACE: u16 = b' ' as u16;
-    const SLASH: u16 = b'/' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
-    if units.contains(&SLASH) {
-        return true;
-    }
-    units.split(|&u| u == BACKSLASH).any(|seg| {
-        !seg.is_empty() && (matches!(seg.last().copied(), Some(DOT | SPACE)) || is_dos_device_name(seg))
-    })
+    units.contains(&(b'/' as u16))
+        || units.split(|&u| u == b'\\' as u16).any(|seg| {
+            !seg.is_empty()
+                && (matches!(seg.last().copied(), Some(u) if u == b'.' as u16 || u == b' ' as u16)
+                    || is_dos_device_name(seg))
+        })
 }
 
-/// Strips Windows' `\\?\` extended-length prefix only when the path is a DOS drive (`\\?\C:\...`)
-/// or UNC (`\\?\UNC\server\share...`) path whose meaning survives DOS normalization. Non-drive
-/// verbatim paths (such as `\\?\Volume{GUID}\...`) and paths with DOS-unsafe components (trailing
-/// dots/spaces, `.`/`..`, `/`) are kept verbatim rather than silently redirected.
+/// Strips `\\?\` only for DOS drive or UNC paths whose meaning survives DOS normalization.
 fn normalize_shell_path(path: &Path) -> PathBuf {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let Some(after_prefix) = wide.strip_prefix(&VERBATIM_PREFIX) else {
+    let Some(after) = wide.strip_prefix(&VERBATIM_PREFIX) else {
         return path.to_path_buf();
     };
-    let eq_ascii = |u: u16, upper: u8| u == upper as u16 || u == upper.to_ascii_lowercase() as u16;
-    if after_prefix.len() > 4
-        && eq_ascii(after_prefix[0], b'U')
-        && eq_ascii(after_prefix[1], b'N')
-        && eq_ascii(after_prefix[2], b'C')
-        && after_prefix[3] == b'\\' as u16
+    let eq_ci = |u: u16, upper: u8| u == upper as u16 || u == upper.to_ascii_lowercase() as u16;
+    if after.len() > 4
+        && eq_ci(after[0], b'U')
+        && eq_ci(after[1], b'N')
+        && eq_ci(after[2], b'C')
+        && after[3] == b'\\' as u16
+        && !has_dos_unsafe_component(&after[4..])
     {
-        let rest = &after_prefix[4..];
-        if !has_dos_unsafe_component(rest) {
-            let mut out = Vec::with_capacity(2 + rest.len());
-            out.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
-            out.extend_from_slice(rest);
-            return PathBuf::from(OsString::from_wide(&out));
-        }
-    } else if after_prefix.len() >= 3
-        && matches!(after_prefix[0], 0x41..=0x5A | 0x61..=0x7A)
-        && after_prefix[1] == b':' as u16
-        && after_prefix[2] == b'\\' as u16
-        && !has_dos_unsafe_component(&after_prefix[3..])
+        let mut out = Vec::with_capacity(after.len() - 2);
+        out.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
+        out.extend_from_slice(&after[4..]);
+        return PathBuf::from(OsString::from_wide(&out));
+    }
+    if after.len() >= 3
+        && matches!(after[0], 0x41..=0x5A | 0x61..=0x7A)
+        && after[1] == b':' as u16
+        && after[2] == b'\\' as u16
+        && !has_dos_unsafe_component(&after[3..])
     {
-        return PathBuf::from(OsString::from_wide(after_prefix));
+        return PathBuf::from(OsString::from_wide(after));
     }
     path.to_path_buf()
 }
 
-/// Replaces `/` with `\` losslessly in UTF-16 so shell display-name parsing accepts mixed-slash paths.
 fn to_backslashes(path: &Path) -> PathBuf {
     let wide: Vec<u16> =
         path.as_os_str().encode_wide().map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u }).collect();
     PathBuf::from(OsString::from_wide(&wide))
 }
 
-/// Lexically collapses `.` and `..` components without touching the filesystem.
-fn collapse_dots(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut depth = 0usize;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if depth > 0 {
-                    out.pop();
-                    depth -= 1;
-                }
-            }
-            Component::Normal(part) => {
-                out.push(part);
-                depth += 1;
-            }
-        }
-    }
-    out
-}
-
-/// How Explorer should reveal a target path.
-#[derive(Debug, PartialEq, Eq)]
-enum RevealPlan {
-    /// Open `dir` with `target` selected (falling back to opening `dir` if `target` cannot be parsed).
-    SelectInParent { dir: PathBuf, target: PathBuf },
-    /// The path is a filesystem root (such as `C:\` or `\\server\share`): open it directly.
-    OpenDirectly(PathBuf),
-}
-
-/// Plans how `reveal_in_explorer` should open `target`, resolving relative paths against `cwd`.
-fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan> {
+fn validate_and_slash(target: &Path) -> Result<(PathBuf, bool)> {
     if target.as_os_str().is_empty() {
         return Err(anyhow!("cannot reveal an empty path"));
     }
@@ -142,8 +110,7 @@ fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan>
         return Err(anyhow!("cannot reveal unsupported verbatim path {}", target.display()));
     }
     let slashed = to_backslashes(&normalized);
-    let mut has_prefix = false;
-    let mut has_root = false;
+    let (mut has_prefix, mut has_root) = (false, false);
     for comp in slashed.components() {
         match comp {
             Component::Prefix(_) => has_prefix = true,
@@ -154,6 +121,38 @@ fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan>
     if has_prefix && !has_root {
         return Err(anyhow!("cannot reveal drive-relative path {}", target.display()));
     }
+    Ok((slashed, has_prefix))
+}
+
+fn collapse_dots(path: &Path) -> PathBuf {
+    let (mut out, mut depth) = (PathBuf::new(), 0usize);
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir | Component::ParentDir if depth == 0 => {}
+            Component::ParentDir => {
+                out.pop();
+                depth -= 1;
+            }
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                depth += 1;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RevealPlan {
+    SelectInParent { dir: PathBuf, target: PathBuf },
+    OpenDirectly(PathBuf),
+}
+
+fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan> {
+    let (slashed, has_prefix) = validate_and_slash(target)?;
     let resolved = if !has_prefix {
         let base =
             cwd.ok_or_else(|| anyhow!("no working directory for relative path {}", target.display()))?;
@@ -175,74 +174,32 @@ fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan>
     }
 }
 
-/// Opens a URL or file with its default handler.
-pub(crate) fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
-    // SAFETY: all strings outlive the call.
-    let ret = unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(target.as_ref()), None, None, SW_SHOWDEFAULT)
-    };
+fn prepare_reveal(target: &Path) -> Result<RevealPlan> {
+    let (slashed, _) = validate_and_slash(target)?;
+    plan_reveal_with_cwd(&std::path::absolute(&slashed)?, None)
+}
+
+fn shell_execute(verb: PCWSTR, target: &OsStr) -> Result<()> {
+    // SAFETY: verb is a static wide literal and HSTRING outlives ShellExecuteW.
+    let ret = unsafe { ShellExecuteW(None, verb, &HSTRING::from(target), None, None, SW_SHOWDEFAULT) };
     if ret.0 as isize <= 32 {
-        Err(anyhow!("unable to open target: {}", std::io::Error::last_os_error()))
+        Err(anyhow!("ShellExecuteW failed (code {}): {}", ret.0 as isize, std::io::Error::last_os_error()))
     } else {
         Ok(())
     }
 }
 
-/// Opens an existing directory in Explorer without risking executing a file.
+pub(crate) fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
+    shell_execute(w!("open"), target.as_ref())
+}
+
 fn open_folder(dir: &Path) -> Result<()> {
     if !dir.is_dir() {
         return Err(anyhow!("not a directory: {}", dir.display()));
     }
-    // SAFETY: all strings outlive the call.
-    let ret = unsafe { ShellExecuteW(None, w!("explore"), &HSTRING::from(dir), None, None, SW_SHOWDEFAULT) };
-    if ret.0 as isize <= 32 {
-        Err(anyhow!(
-            "unable to open folder {} (ShellExecuteW code {}): {}",
-            dir.display(),
-            ret.0 as isize,
-            std::io::Error::last_os_error()
-        ))
-    } else {
-        Ok(())
-    }
+    shell_execute(w!("explore"), dir.as_os_str())
 }
 
-/// Whether `path` has a Windows drive prefix without a root slash (e.g. `C:foo`), whose target
-/// depends on per-drive ambient state rather than an explicit root or the process working directory.
-fn is_drive_relative(path: &Path) -> bool {
-    let mut has_prefix = false;
-    let mut has_root = false;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(_) => has_prefix = true,
-            Component::RootDir => has_root = true,
-            _ => break,
-        }
-    }
-    has_prefix && !has_root
-}
-
-/// Production preparation path shared by `reveal_in_explorer` and tests: rejects empty,
-/// unsupported verbatim, and drive-relative paths before resolving relative paths against the
-/// process working directory.
-fn prepare_reveal(target: &Path) -> Result<RevealPlan> {
-    if target.as_os_str().is_empty() {
-        return Err(anyhow!("cannot reveal an empty path"));
-    }
-    let stripped = normalize_shell_path(target);
-    if is_verbatim_prefix(&stripped) {
-        return Err(anyhow!("cannot reveal unsupported verbatim path {}", target.display()));
-    }
-    let slashed = to_backslashes(&stripped);
-    if is_drive_relative(&slashed) {
-        return Err(anyhow!("cannot reveal drive-relative path {}", target.display()));
-    }
-    let abs = std::path::absolute(&slashed)?;
-    plan_reveal_with_cwd(&abs, None)
-}
-
-/// Opens Explorer on the file's folder with the file selected (its folder alone if that fails as
-/// GPUI's fallback does), or opens the folder directly when `target` is a filesystem root.
 pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
     let (dir, target) = match prepare_reveal(target)? {
         RevealPlan::OpenDirectly(path) => return open_folder(&path),
@@ -251,7 +208,7 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
     if !dir.is_dir() {
         return Err(anyhow!("parent is not a directory: {}", dir.display()));
     }
-    // SAFETY: COM calls on the shell's desktop folder; every PIDL it returns is freed below.
+    // SAFETY: COM calls on the shell desktop folder; every allocated PIDL is freed below.
     unsafe {
         let desktop = SHGetDesktopFolder()?;
         let parse = |path: &Path| -> Result<*mut ITEMIDLIST> {
@@ -274,10 +231,7 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
                 return open_folder(&dir);
             }
         };
-        // `SHOpenFolderAndSelectItems` expects child PIDLs relative to `dir_item`; `ILFindLastID`
-        // points to the final item ID within `file_item` (owned by `file_item`, freed with it).
-        let child_item = ILFindLastID(file_item as *const ITEMIDLIST);
-        let highlight = [child_item as *const ITEMIDLIST];
+        let highlight = [ILFindLastID(file_item as *const ITEMIDLIST) as *const ITEMIDLIST];
         let result = SHOpenFolderAndSelectItems(dir_item, Some(&highlight), 0);
         CoTaskMemFree(Some(dir_item as _));
         CoTaskMemFree(Some(file_item as _));
@@ -294,12 +248,21 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
     }
 }
 
-/// The open dialog, modal over `owner`. `Ok(None)`: cancelled.
+unsafe fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
+    // SAFETY: caller owns a valid IShellItem; PWSTR returned by GetDisplayName is freed via CoTaskMemFree.
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as _));
+        Ok(PathBuf::from(path?))
+    }
+}
+
 pub(crate) fn file_open_dialog(
     options: &PathPromptOptions,
     owner: Option<HWND>,
 ) -> Result<Option<Vec<PathBuf>>> {
-    // SAFETY: COM calls on a dialog object this function owns; strings outlive the calls.
+    // SAFETY: COM calls on a dialog owned by this function; strings outlive each call.
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         let mut flags = FOS_FILEMUSTEXIST;
@@ -311,8 +274,7 @@ pub(crate) fn file_open_dialog(
         }
         dialog.SetOptions(flags)?;
         if let Some(prompt) = &options.prompt {
-            let prompt: &str = prompt;
-            dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+            dialog.SetOkButtonLabel(&HSTRING::from(prompt.as_ref()))?;
         }
         if dialog.Show(owner).is_err() {
             return Ok(None);
@@ -324,17 +286,12 @@ pub(crate) fn file_open_dialog(
         }
         let mut paths = Vec::with_capacity(count as usize);
         for i in 0..count {
-            let item = results.GetItemAt(i)?;
-            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let path = name.to_string();
-            CoTaskMemFree(Some(name.0 as _));
-            paths.push(PathBuf::from(path?));
+            paths.push(shell_item_path(&results.GetItemAt(i)?)?);
         }
         Ok(Some(paths))
     }
 }
 
-/// The save dialog in `directory` with `suggested_name`, modal over `owner`. `Ok(None)`: cancelled.
 pub(crate) fn file_save_dialog(
     directory: &Path,
     suggested_name: Option<&str>,
@@ -345,14 +302,12 @@ pub(crate) fn file_save_dialog(
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
         if !directory.as_os_str().is_empty()
             && let Ok(full) = directory.canonicalize()
+            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                &HSTRING::from(normalize_shell_path(&full).as_path()),
+                None,
+            )
         {
-            // `canonicalize` gives a `\\?\` path, which the shell does not parse.
-            let full = normalize_shell_path(&full);
-            if let Ok(folder) =
-                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(full.as_path()), None)
-            {
-                let _ = dialog.SetFolder(&folder);
-            }
+            let _ = dialog.SetFolder(&folder);
         }
         if let Some(name) = suggested_name {
             let _ = dialog.SetFileName(&HSTRING::from(name));
@@ -361,124 +316,343 @@ pub(crate) fn file_save_dialog(
         if dialog.Show(owner).is_err() {
             return Ok(None);
         }
-        let item = dialog.GetResult()?;
-        let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = name.to_string();
-        CoTaskMemFree(Some(name.0 as _));
-        Ok(Some(PathBuf::from(path?)))
+        Ok(Some(shell_item_path(&dialog.GetResult()?)?))
+    }
+}
+
+// --- Clipboard (CF_UNICODETEXT + GPUI private metadata format) ---
+
+fn hash_format() -> u32 {
+    static F: OnceLock<u32> = OnceLock::new();
+    // SAFETY: registering a constant wide format name.
+    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("GPUI internal text hash")) })
+}
+
+fn metadata_format() -> u32 {
+    static F: OnceLock<u32> = OnceLock::new();
+    // SAFETY: registering a constant wide format name.
+    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("GPUI internal metadata")) })
+}
+
+fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn with_clipboard<T>(owner: HWND, f: impl FnOnce() -> T) -> Option<T> {
+    for attempt in 0..5 {
+        // SAFETY: our own window as clipboard owner; paired with CloseClipboard below.
+        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+            let result = f();
+            // SAFETY: we opened the clipboard above.
+            let _ = unsafe { CloseClipboard() };
+            return Some(result);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+    }
+    None
+}
+
+pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
+    let _ = with_clipboard(owner, || -> Result<()> {
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() }?;
+        let Some(ClipboardEntry::String(string)) = item.entries().first() else { return Ok(()) };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        set_clipboard_data(&wide(&string.text), CF_UNICODETEXT.0 as u32)?;
+        if let Some(metadata) = &string.metadata {
+            set_clipboard_data(&text_hash(&string.text).to_ne_bytes(), hash_format())?;
+            set_clipboard_data(&wide(metadata), metadata_format())?;
+        }
+        Ok(())
+    });
+}
+
+pub(crate) fn read_from_clipboard(owner: HWND) -> Option<ClipboardItem> {
+    with_clipboard(owner, || {
+        let text = read_clipboard_wide(CF_UNICODETEXT.0 as u32)?;
+        let metadata = read_clipboard_bytes(hash_format())
+            .filter(|h| h.len() >= 8 && h[..8] == text_hash(&text).to_ne_bytes())
+            .and_then(|_| read_clipboard_wide(metadata_format()));
+        Some(match metadata {
+            Some(metadata) => ClipboardItem::new_string_with_metadata(text, metadata),
+            None => ClipboardItem::new_string(text),
+        })
+    })
+    .flatten()
+}
+
+struct Global(HGLOBAL);
+impl Drop for Global {
+    fn drop(&mut self) {
+        // SAFETY: block allocated by us and not transferred to the clipboard.
+        let _ = unsafe { GlobalFree(Some(self.0)) };
+    }
+}
+
+fn set_clipboard_data<T: Copy>(data: &[T], format: u32) -> Result<()> {
+    let bytes = std::mem::size_of_val(data);
+    // SAFETY: moveable allocation locked, filled, unlocked; guard frees on error, forget transfers ownership.
+    unsafe {
+        let global = Global(GlobalAlloc(GMEM_MOVEABLE, bytes)?);
+        let ptr = GlobalLock(global.0);
+        if ptr.is_null() {
+            return Err(anyhow!("GlobalLock failed"));
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        let _ = GlobalUnlock(global.0);
+        SetClipboardData(format, Some(HANDLE(global.0.0)))?;
+        std::mem::forget(global);
+    }
+    Ok(())
+}
+
+fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: clipboard is open; handle is owned by the clipboard and locked only during copy.
+    unsafe {
+        IsClipboardFormatAvailable(format).ok()?;
+        let global = HGLOBAL(GetClipboardData(format).ok()?.0);
+        let (size, ptr) = (GlobalSize(global), GlobalLock(global));
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+        let _ = GlobalUnlock(global);
+        Some(bytes)
+    }
+}
+
+fn read_clipboard_wide(format: u32) -> Option<String> {
+    let bytes = read_clipboard_bytes(format)?;
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_ne_bytes(*c)).collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    Some(String::from_utf16_lossy(&units[..end]))
+}
+
+// --- OLE file drag and drop (CF_HDROP + IDropTargetHelper) ---
+
+pub(crate) fn register_drop_target(window: &Rc<WindowInner>) {
+    let target: IDropTarget = DropTarget(Rc::downgrade(window)).into();
+    // SAFETY: our window on its creating thread; OLE holds its own COM reference.
+    let _ = unsafe { RegisterDragDrop(window.hwnd, &target) };
+}
+
+pub(crate) fn revoke_drop_target(window: &WindowInner) {
+    // SAFETY: revoking our window's drop target (idempotent if already revoked).
+    let _ = unsafe { RevokeDragDrop(window.hwnd) };
+}
+
+fn hdrop_format() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+#[implement(IDropTarget)]
+struct DropTarget(Weak<WindowInner>);
+
+impl DropTarget {
+    fn send(&self, input: PlatformInput) {
+        if let Some(w) = self.0.upgrade() {
+            w.dispatch_input(input);
+        }
+    }
+    fn position(&self, pt: &POINTL) -> Point<Pixels> {
+        let Some(w) = self.0.upgrade() else { return Point::default() };
+        let mut p = POINT { x: pt.x, y: pt.y };
+        // SAFETY: valid in/out pointer.
+        let _ = unsafe { ScreenToClient(w.hwnd, &mut p) };
+        logical_point(p.x as f32, p.y as f32, w.state.borrow().scale_factor)
+    }
+    fn helper(&self) -> Option<IDropTargetHelper> {
+        self.0.upgrade().and_then(|w| w.shared.drop_helper())
+    }
+}
+
+fn set_effect(effect: *mut DROPEFFECT, value: DROPEFFECT) {
+    if !effect.is_null() {
+        // SAFETY: OLE provides a valid out pointer for the duration of the call; non-null checked.
+        unsafe { *effect = value };
+    }
+}
+
+fn dropped_paths(data: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
+    let format = hdrop_format();
+    // SAFETY: COM calls on the shell's IDataObject; `medium` is released via ReleaseStgMedium below.
+    unsafe {
+        if data.QueryGetData(&format) != S_OK {
+            return None;
+        }
+        let mut medium = data.GetData(&format).ok()?;
+        let mut paths = SmallVec::new();
+        if !medium.u.hGlobal.is_invalid() {
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            for i in 0..DragQueryFileW(hdrop, u32::MAX, None) {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                if DragQueryFileW(hdrop, i, Some(&mut buf)) > 0 {
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        Some(paths)
+    }
+}
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for DropTarget_Impl {
+    fn DragEnter(
+        &self,
+        data: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> ::windows::core::Result<()> {
+        let data = data.ok()?;
+        let paths = dropped_paths(data);
+        let accepted = if paths.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        set_effect(effect, accepted);
+        if let Some(paths) = paths {
+            self.send(PlatformInput::FileDrop(FileDropEvent::Entered {
+                position: self.position(pt),
+                paths: ExternalPaths(paths),
+            }));
+        }
+        if let (Some(helper), Some(w)) = (self.helper(), self.0.upgrade()) {
+            // SAFETY: draws the shell drag image over our live window.
+            let _ = unsafe { helper.DragEnter(w.hwnd, data, &POINT { x: pt.x, y: pt.y }, accepted) };
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> ::windows::core::Result<()> {
+        set_effect(effect, DROPEFFECT_COPY);
+        if let Some(helper) = self.helper() {
+            // SAFETY: updates the shell drag image position.
+            let _ = unsafe { helper.DragOver(&POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY) };
+        }
+        self.send(PlatformInput::FileDrop(FileDropEvent::Pending { position: self.position(pt) }));
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> ::windows::core::Result<()> {
+        if let Some(helper) = self.helper() {
+            // SAFETY: ends the shell drag image.
+            let _ = unsafe { helper.DragLeave() };
+        }
+        self.send(PlatformInput::FileDrop(FileDropEvent::Exited));
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        data: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> ::windows::core::Result<()> {
+        let data = data.ok()?;
+        set_effect(effect, DROPEFFECT_COPY);
+        if let Some(helper) = self.helper() {
+            // SAFETY: completes the shell drag image drop.
+            let _ = unsafe { helper.Drop(data, &POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY) };
+        }
+        self.send(PlatformInput::FileDrop(FileDropEvent::Submit { position: self.position(pt) }));
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::windows::Win32::Foundation::TRUE;
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, STGMEDIUM, STGMEDIUM_0,
+    };
+    use std::mem::ManuallyDrop;
 
     #[test]
-    fn normalize_shell_path_strips_verbatim_and_unc_prefixes() {
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\D:\folo\models\best.folo")),
-            PathBuf::from(r"D:\folo\models\best.folo")
-        );
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\UNC\server\share\runs\best.folo")),
-            PathBuf::from(r"\\server\share\runs\best.folo")
-        );
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\unc\server\share\dir")),
-            PathBuf::from(r"\\server\share\dir")
-        );
-        assert_eq!(
-            normalize_shell_path(Path::new(r"C:\plain\path.txt")),
-            PathBuf::from(r"C:\plain\path.txt")
-        );
-        // Non-drive verbatim paths and paths with DOS-unsafe components must NOT be stripped.
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\Volume{1234}\dir\file")),
-            PathBuf::from(r"\\?\Volume{1234}\dir\file")
-        );
-        assert_eq!(normalize_shell_path(Path::new(r"\\?\C:\dir\file.")), PathBuf::from(r"\\?\C:\dir\file."));
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\C:\dir\trailing ")),
-            PathBuf::from(r"\\?\C:\dir\trailing ")
-        );
-        // Reserved DOS device names (and their extension forms) keep the verbatim prefix.
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\C:\runs\NUL.txt")),
-            PathBuf::from(r"\\?\C:\runs\NUL.txt")
-        );
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\C:\runs\com1.log")),
-            PathBuf::from(r"\\?\C:\runs\com1.log")
-        );
-        assert_eq!(normalize_shell_path(Path::new(r"\\?\C:\runs\CON")), PathBuf::from(r"\\?\C:\runs\CON"));
-        // Non-device names sharing a prefix still normalize normally.
-        assert_eq!(
-            normalize_shell_path(Path::new(r"\\?\C:\runs\null.txt")),
-            PathBuf::from(r"C:\runs\null.txt")
-        );
-    }
+    fn shell_paths_reveal_hash_and_file_drop() {
+        #[rustfmt::skip]
+        let norm_cases = [
+            (r"\\?\D:\folo\models\best.folo", r"D:\folo\models\best.folo"),
+            (r"\\?\UNC\server\share\runs\best.folo", r"\\server\share\runs\best.folo"),
+            (r"\\?\unc\server\share\dir", r"\\server\share\dir"), (r"C:\plain\path.txt", r"C:\plain\path.txt"),
+            (r"\\?\Volume{1234}\dir\file", r"\\?\Volume{1234}\dir\file"),
+            (r"\\?\C:\dir\file.", r"\\?\C:\dir\file."), (r"\\?\C:\dir\trailing ", r"\\?\C:\dir\trailing "),
+            (r"\\?\C:\runs\NUL.txt", r"\\?\C:\runs\NUL.txt"), (r"\\?\C:\runs\com1.log", r"\\?\C:\runs\com1.log"),
+            (r"\\?\C:\runs\CON", r"\\?\C:\runs\CON"), (r"\\?\C:\runs\null.txt", r"C:\runs\null.txt"),
+        ];
+        for (input, want) in norm_cases {
+            assert_eq!(normalize_shell_path(Path::new(input)), PathBuf::from(want), "{input}");
+        }
+        assert_eq!(text_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_ne!(text_hash("a"), text_hash("b"));
 
-    #[test]
-    fn plan_reveal_handles_files_roots_relative_slashes_dots_and_unsupported_paths() {
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"\\?\C:\folo\models\best.folo"), None).unwrap(),
-            RevealPlan::SelectInParent {
-                dir: PathBuf::from(r"C:\folo\models"),
-                target: PathBuf::from(r"C:\folo\models\best.folo"),
-            }
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new("D:/folo/models/m.onnx"), None).unwrap(),
-            RevealPlan::SelectInParent {
-                dir: PathBuf::from(r"D:\folo\models"),
-                target: PathBuf::from(r"D:\folo\models\m.onnx"),
-            }
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"D:\work\sub\..\best.folo"), None).unwrap(),
-            RevealPlan::SelectInParent {
-                dir: PathBuf::from(r"D:\work"),
-                target: PathBuf::from(r"D:\work\best.folo"),
-            }
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"D:\work\.."), None).unwrap(),
-            RevealPlan::OpenDirectly(PathBuf::from(r"D:\"))
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"\\?\C:\"), None).unwrap(),
-            RevealPlan::OpenDirectly(PathBuf::from(r"C:\"))
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"\\?\UNC\server\share"), None).unwrap(),
-            RevealPlan::OpenDirectly(PathBuf::from(r"\\server\share"))
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new("runs/exp1/best.folo"), Some(Path::new(r"D:\work"))).unwrap(),
-            RevealPlan::SelectInParent {
-                dir: PathBuf::from(r"D:\work\runs\exp1"),
-                target: PathBuf::from(r"D:\work\runs\exp1\best.folo"),
-            }
-        );
-        assert_eq!(
-            plan_reveal_with_cwd(Path::new(r"\models\best.folo"), Some(Path::new(r"D:\work"))).unwrap(),
-            RevealPlan::SelectInParent {
-                dir: PathBuf::from(r"D:\models"),
-                target: PathBuf::from(r"D:\models\best.folo"),
-            }
-        );
-        // Non-drive verbatim, trailing-dot verbatim, drive-relative, missing cwd, and empty paths fail cleanly.
-        assert!(
-            plan_reveal_with_cwd(Path::new(r"\\?\Volume{1234}\dir\file"), Some(Path::new(r"D:\work")))
-                .is_err()
-        );
-        assert!(plan_reveal_with_cwd(Path::new(r"\\?\C:\dir\file."), Some(Path::new(r"D:\work"))).is_err());
-        assert!(plan_reveal_with_cwd(Path::new(r"C:best.folo"), Some(Path::new(r"D:\work"))).is_err());
-        assert!(plan_reveal_with_cwd(Path::new("best.folo"), None).is_err());
-        assert!(plan_reveal_with_cwd(Path::new(""), Some(Path::new(r"D:\work"))).is_err());
-        // Production `prepare_reveal` rejects drive-relative and DOS-device verbatim paths too.
-        assert!(prepare_reveal(Path::new(r"C:best.folo")).is_err());
-        assert!(prepare_reveal(Path::new(r"\\?\C:\runs\NUL.txt")).is_err());
-        assert!(prepare_reveal(Path::new(r"\\?\Volume{1234}\dir\file")).is_err());
+        let sel = |d: &str, t: &str| RevealPlan::SelectInParent { dir: d.into(), target: t.into() };
+        let open = |p: &str| RevealPlan::OpenDirectly(p.into());
+        #[rustfmt::skip]
+        let reveal_cases = [
+            (r"\\?\C:\folo\models\best.folo", None, sel(r"C:\folo\models", r"C:\folo\models\best.folo")),
+            ("D:/folo/models/m.onnx", None, sel(r"D:\folo\models", r"D:\folo\models\m.onnx")),
+            (r"D:\work\sub\..\best.folo", None, sel(r"D:\work", r"D:\work\best.folo")),
+            (r"D:\work\..", None, open(r"D:\")), (r"\\?\C:\", None, open(r"C:\")),
+            (r"\\?\UNC\server\share", None, open(r"\\server\share")),
+            ("runs/exp1/best.folo", Some(r"D:\work"), sel(r"D:\work\runs\exp1", r"D:\work\runs\exp1\best.folo")),
+            (r"\models\best.folo", Some(r"D:\work"), sel(r"D:\models", r"D:\models\best.folo")),
+        ];
+        for (input, cwd, want) in reveal_cases {
+            assert_eq!(plan_reveal_with_cwd(Path::new(input), cwd.map(Path::new)).unwrap(), want, "{input}");
+        }
+        #[rustfmt::skip]
+        let bad_cases = [
+            (r"\\?\Volume{1234}\dir\file", Some(r"D:\work")), (r"\\?\C:\dir\file.", Some(r"D:\work")),
+            (r"C:best.folo", Some(r"D:\work")), ("best.folo", None), ("", Some(r"D:\work")),
+        ];
+        for (input, cwd) in bad_cases {
+            assert!(plan_reveal_with_cwd(Path::new(input), cwd.map(Path::new)).is_err(), "{input}");
+        }
+        for bad in [r"C:best.folo", r"\\?\C:\runs\NUL.txt", r"\\?\Volume{1234}\dir\file"] {
+            assert!(prepare_reveal(Path::new(bad)).is_err(), "{bad}");
+        }
+
+        // SAFETY: thread-local COM init paired with CoUninitialize below; allocates DROPFILES + UTF-16 list.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let paths = [r"C:\images\a.png", r"D:\data\ünïcødé bild.jpg"];
+            let mut wide: Vec<u16> = paths.iter().flat_map(|p| p.encode_utf16().chain(Some(0))).collect();
+            wide.push(0);
+            let header = std::mem::size_of::<DROPFILES>();
+            let block = GlobalAlloc(GMEM_MOVEABLE, header + wide.len() * 2).unwrap();
+            let at = GlobalLock(block) as *mut u8;
+            at.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: header as u32,
+                fWide: TRUE,
+                ..Default::default()
+            });
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), at.add(header).cast::<u16>(), wide.len());
+            let _ = GlobalUnlock(block);
+            let data: IDataObject = SHCreateDataObject(None, None, None).unwrap();
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: HGLOBAL(block.0) },
+                pUnkForRelease: ManuallyDrop::new(None),
+            };
+            data.SetData(&hdrop_format(), &medium, true).unwrap();
+            let got = dropped_paths(&data).expect("CF_HDROP is there");
+            assert_eq!(got.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(), paths);
+            let empty: IDataObject = SHCreateDataObject(None, None, None).unwrap();
+            assert!(dropped_paths(&empty).is_none());
+            CoUninitialize();
+        }
     }
 }

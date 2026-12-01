@@ -20,6 +20,11 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     (Sender { state: state.clone() }, Receiver { state })
 }
 
+/// Returns a receiver already holding `value`.
+pub(crate) fn resolved<T>(value: T) -> Receiver<T> {
+    Receiver { state: Arc::new(Mutex::new(State { value: Some(value), waker: None, sender_gone: true })) }
+}
+
 /// The sending half: send once, or drop to cancel.
 pub struct Sender<T> {
     state: Arc<Mutex<State<T>>>,
@@ -31,28 +36,25 @@ impl<T> Sender<T> {
         if Arc::strong_count(&self.state) == 1 {
             return Err(value);
         }
+        self.update_and_wake(|s| s.value = Some(value));
+        Ok(())
+    }
+
+    fn update_and_wake(&self, f: impl FnOnce(&mut State<T>)) {
         let waker = {
             let mut state = self.state.lock();
-            state.value = Some(value);
+            f(&mut state);
             state.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
         }
-        Ok(())
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let waker = {
-            let mut state = self.state.lock();
-            state.sender_gone = true;
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        self.update_and_wake(|s| s.sender_gone = true);
     }
 }
 
@@ -79,13 +81,13 @@ impl<T> Future for Receiver<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut state = self.state.lock();
         if let Some(value) = state.value.take() {
-            return Poll::Ready(Ok(value));
+            Poll::Ready(Ok(value))
+        } else if state.sender_gone {
+            Poll::Ready(Err(Canceled))
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
         }
-        if state.sender_gone {
-            return Poll::Ready(Err(Canceled));
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 }
 
