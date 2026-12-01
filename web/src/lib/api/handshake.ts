@@ -1,55 +1,39 @@
-// The first handshake with a server: its `GET /api/health` must answer with FOLO's health payload (docs/API.md,
-// Health) before Studio uses it. An address that answers with something else is not "no answer": what came back is
-// said in plain words (the footer, the offline notice, Settings › Connection) while Studio keeps asking.
-
+// Server handshake checks: validates FOLO's `/api/health`, probes auth via `HEAD /api/runs`, and formats refusals.
 import { ApiError } from './client';
 import type { Health } from './types';
 
-/** Whether a health answer is FOLO's: `status: "ok"`, a version, whether it is the mock (and the API, when sent). */
+/** Validates a FOLO `/api/health` payload. */
 export function isHealth(h: unknown): h is Health {
   if (typeof h !== 'object' || h === null) return false;
   const o = h as Record<string, unknown>;
-  return (
-    o.status === 'ok' &&
-    typeof o.version === 'string' &&
-    typeof o.mock === 'boolean' &&
-    (o.api === undefined || typeof o.api === 'string')
-  );
+  return o.status === 'ok' && typeof o.version === 'string' && typeof o.mock === 'boolean' && (o.api === undefined || typeof o.api === 'string');
 }
 
-/** The features a health answer lists (`hub.features`); null from a server too old to list them. */
+/** Optional feature list from a health payload, or null for older servers. */
 export const featuresOf = (h: Health): readonly string[] | null => (Array.isArray(h.features) ? h.features : null);
 
+/** Message shown when an address answers but not as a FOLO server. */
 export const NOT_FOLO = 'This address answered, but not as a FOLO server.';
-
-/** A FOLO server started with `--token`: Studio has no token to send (docs/CLOUD.md, Securing a server). */
+/** Message shown for `folo serve --token` (Studio has no token to send). */
 export const TOKEN_WALL = "This server needs a token (folo serve --token), which Studio can't send.";
+/** HTTP status returned by `HEAD /api/runs` when no token is required. */
+export const NO_WALL = 200;
+/** Message shown when a server or proxy answers 403. */
+export const REFUSES_ACCESS = 'This server refuses access (403).';
 
-/**
- * Probes `HEAD /api/runs` with `cache: 'no-store'` so browsers and proxies cannot serve stale auth responses across
- * token changes or server restarts. If a reverse proxy rejects `HEAD` (`405`/`501`), falls back to a no-store `GET`
- * and cancels the response body immediately.
- */
+/** Result of `accessCheck`: `'in'` (2xx), `401` / `403` (refused), or `null` (inconclusive). */
+export type AccessAnswer = 'in' | 401 | 403 | null;
+
+/** Probes `HEAD /api/runs` (`no-store`), falling back to body-cancelled `GET` if a proxy rejects HEAD (405/501). */
 async function probeRuns(base: string, signal: AbortSignal): Promise<number> {
   const res = await fetch(`${base}/api/runs`, { method: 'HEAD', cache: 'no-store', signal });
   if (res.status !== 405 && res.status !== 501) return res.status;
-  const get = await fetch(`${base}/api/runs`, {
-    method: 'GET',
-    cache: 'no-store',
-    headers: { accept: 'application/json' },
-    signal,
-  });
+  const get = await fetch(`${base}/api/runs`, { method: 'GET', cache: 'no-store', headers: { accept: 'application/json' }, signal });
   void get.body?.cancel?.().catch(() => {});
   return get.status;
 }
 
-/**
- * Whether the FOLO server at `base` refuses Studio's requests (a token wall or a proxy refusing access).
- * `GET /api/health` is the one path `folo serve --token` (and many auth proxies) leave open, so its answer cannot
- * tell; a `HEAD` of the runs list (what Studio polls anyway, without the body, falling back to `GET` on `405`/`501`)
- * can: `401` is the token wall, `403` is a refusal. No answer is not a wall: the requests that follow will find the
- * server gone.
- */
+/** Returns 401/403 if `/api/runs` refuses Studio, or null otherwise (rethrows on abort). */
 export async function tokenWall(base: string, signal: AbortSignal): Promise<401 | 403 | null> {
   try {
     const status = await probeRuns(base, signal);
@@ -60,19 +44,7 @@ export async function tokenWall(base: string, signal: AbortSignal): Promise<401 
   }
 }
 
-/** What `HEAD /api/runs` answers on a FOLO server that wants no token (axum answers HEAD as GET, without the body). */
-export const NO_WALL = 200;
-
-/** A server (or what is in front of it) that answers 403 to Studio's requests. */
-export const REFUSES_ACCESS = 'This server refuses access (403).';
-
-/**
- * What the token check (`HEAD /api/runs`, falling back to `GET` on `405`/`501`, as `tokenWall`) says about the server
- * in use letting Studio in: `'in'` for a 2xx, the status for a 401 or 403 (refused), null when it cannot tell (no
- * answer, a timeout, any other status).
- */
-export type AccessAnswer = 'in' | 401 | 403 | null;
-
+/** Checks whether the server lets Studio in (`'in'`, `401`, `403`, or `null` when inconclusive). */
 export async function accessCheck(base: string, signal: AbortSignal): Promise<AccessAnswer> {
   try {
     const status = await probeRuns(base, signal);
@@ -82,48 +54,25 @@ export async function accessCheck(base: string, signal: AbortSignal): Promise<Ac
   }
 }
 
-/** A refusal `accessCheck` found, in the words a connect uses: a 401 is the token wall. */
-export function refusedWords(status: 401 | 403): string {
-  return status === 401 ? TOKEN_WALL : REFUSES_ACCESS;
-}
+/** User-facing refusal text for a 401 or 403 from `accessCheck`. */
+export const refusedWords = (status: 401 | 403): string => (status === 401 ? TOKEN_WALL : REFUSES_ACCESS);
 
-/**
- * The token check sent together with the health check (see `Hub`'s connect for when its answer is used). `answer`:
- * true for `401` (the token wall), false for `NO_WALL`, null for anything else: any other status, no HTTP answer, or
- * cancelled. `cancel` aborts the request while it is still waiting for its answer, and does nothing once it has one
- * (or failed): aborting a request that has answered only shows it as cancelled in the browser's network log.
- */
+/** Speculative `HEAD /api/runs` sent alongside `/api/health`; `cancel()` aborts only while still in flight. */
 export function earlyTokenWall(base: string, signal: AbortSignal): { answer: Promise<boolean | null>; cancel: () => void } {
   const mine = new AbortController();
   let out = true;
   const answer = fetch(`${base}/api/runs`, { method: 'HEAD', cache: 'no-store', signal: AbortSignal.any([signal, mine.signal]) }).then(
-    (r) => {
-      out = false;
-      return r.status === 401 ? true : r.status === NO_WALL ? false : null;
-    },
-    () => {
-      out = false;
-      return null;
-    },
+    (r) => ((out = false), r.status === 401 ? true : r.status === NO_WALL ? false : null),
+    () => ((out = false), null),
   );
-  return {
-    answer,
-    cancel: () => {
-      if (out) mine.abort();
-    },
-  };
+  return { answer, cancel: () => { if (out) mine.abort(); } };
 }
 
-/**
- * What a failed health check got back from an address that answered but cannot be used, in words for the user; null
- * when nothing answered: no connection, a timeout, or a proxy with nothing behind it (Vite's dev proxy answers 500
- * with an empty body, a gateway 502 to 504).
- */
+/** User-facing refusal text for a failed health check, or null when nothing usable answered (network/proxy 5xx). */
 export function refusal(e: unknown): string | null {
   if (!(e instanceof ApiError) || e.status === 0) return null;
   if ((e.status === 500 && e.code === 'http_500') || (e.status >= 502 && e.status <= 504)) return null;
-  if (e.status === 401 && e.code === 'token_wall') return TOKEN_WALL;
-  if (e.status === 401) return 'This server asks for sign-in (401).';
+  if (e.status === 401) return e.code === 'token_wall' ? TOKEN_WALL : 'This server asks for sign-in (401).';
   if (e.status === 403) return REFUSES_ACCESS;
   return NOT_FOLO;
 }

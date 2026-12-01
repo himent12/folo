@@ -1,17 +1,18 @@
-// Uploading many images to a labeling job (docs/API.md, POST /api/label/jobs/{id}/images): the server takes at most
-// 64 MiB per request, so a large selection goes in several requests, each well under the cap, and their answers are
-// merged into one.
-
+// Chunked multipart uploads for labeling jobs (under the server's 64 MiB request cap).
 import type { LabelImagesAdded } from './types';
 
-/** What one request carries at most: bytes (well under the server's 64 MiB) and files. */
+/** Max bytes per upload chunk (under the server's 64 MiB cap). */
 export const UPLOAD_CHUNK_BYTES = 48 * 2 ** 20;
+/** Max files per upload chunk. */
 export const UPLOAD_CHUNK_FILES = 50;
 
-/**
- * `files` in order, split into requests of at most `maxBytes` and `maxFiles` each. A file larger than `maxBytes` goes
- * alone (the server then says whether it takes it), so no file is ever dropped here.
- */
+/** Upload progress: files sent so far out of total. */
+export interface UploadProgress {
+  sent: number;
+  total: number;
+}
+
+/** Splits `files` in order into chunks bounded by `maxBytes` and `maxFiles` (oversized single files go alone). */
 export function chunkFiles<F extends { size: number }>(files: readonly F[], maxBytes = UPLOAD_CHUNK_BYTES, maxFiles = UPLOAD_CHUNK_FILES): F[][] {
   const out: F[][] = [];
   let cur: F[] = [];
@@ -29,17 +30,13 @@ export function chunkFiles<F extends { size: number }>(files: readonly F[], maxB
   return out;
 }
 
-/** The answers of several requests as one: every image added and skipped, in order, and the job after the last. */
+/** Merges chunked upload answers in order, taking the latest job snapshot. */
 export function mergeAdded(parts: readonly LabelImagesAdded[]): LabelImagesAdded | null {
   const last = parts.at(-1);
-  if (!last) return null;
-  return { added: parts.flatMap((p) => p.added), skipped: parts.flatMap((p) => p.skipped), job: last.job };
+  return last ? { added: parts.flatMap((p) => p.added), skipped: parts.flatMap((p) => p.skipped), job: last.job } : null;
 }
 
-/**
- * An upload that stopped part way: a request failed (`cause`) after earlier ones had added images. Those stay in the
- * job, so the answer so far (`added`) is kept, with how many files were not sent.
- */
+/** Error thrown when an upload fails after one or more earlier chunks already added images. */
 export class UploadIncomplete extends Error {
   constructor(
     readonly added: LabelImagesAdded,
@@ -51,10 +48,7 @@ export class UploadIncomplete extends Error {
   }
 }
 
-/**
- * Sends `files` in chunks (`chunkFiles`) one request at a time and merges the answers; null when there were no files.
- * A request that fails after one that succeeded throws `UploadIncomplete`; the first one's failure is thrown as is.
- */
+/** Sends `files` sequentially in chunks, merging responses or throwing `UploadIncomplete` on partial failure. */
 export async function uploadInChunks<F extends { size: number }>(
   files: readonly F[],
   send: (chunk: F[]) => Promise<LabelImagesAdded>,
@@ -73,10 +67,4 @@ export async function uploadInChunks<F extends { size: number }>(
     onprogress?.({ sent, total: files.length });
   }
   return mergeAdded(parts);
-}
-
-/** How far an upload has got: files sent so far of all of them. */
-export interface UploadProgress {
-  sent: number;
-  total: number;
 }

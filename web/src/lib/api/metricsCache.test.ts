@@ -19,16 +19,11 @@ describe('mapHistory', () => {
 
   it('keeps one entry for an active run as it advances, not one per epoch', async () => {
     const { api, runMetrics } = fakeApi();
-    // A list one run short of the bound, then a live run that crosses ten epochs and finishes.
     await Promise.all(Array.from({ length: MAX_RUNS - 1 }, (_, i) => mapHistory(api, run(i))));
-    for (let e = 1; e <= 10; e++) {
-      await mapHistory(api, run(-1, 'running', e));
-      await mapHistory(api, run(-1, 'running', e));
-    }
+    for (let e = 1; e <= 10; e++) { await mapHistory(api, run(-1, 'running', e)); await mapHistory(api, run(-1, 'running', e)); }
     await mapHistory(api, run(-1, 'completed', 10));
     await mapHistory(api, run(-1, 'completed', 10));
     expect(runMetrics).toHaveBeenCalledTimes(MAX_RUNS - 1 + 11);
-    // The live run took one place, not eleven: the oldest finished run is still cached.
     runMetrics.mockClear();
     await mapHistory(api, run(0));
     expect(runMetrics).not.toHaveBeenCalled();
@@ -38,8 +33,8 @@ describe('mapHistory', () => {
     const { api, runMetrics } = fakeApi();
     await mapHistory(api, run(0));
     for (let i = 1; i < MAX_RUNS; i++) void mapHistory(api, run(i));
-    await mapHistory(api, run(0)); // used again: now the most recent
-    await mapHistory(api, run(MAX_RUNS)); // evicts run_1, not run_0
+    await mapHistory(api, run(0));
+    await mapHistory(api, run(MAX_RUNS));
     runMetrics.mockClear();
     await mapHistory(api, run(0));
     expect(runMetrics).not.toHaveBeenCalled();
