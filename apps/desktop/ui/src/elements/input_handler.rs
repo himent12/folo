@@ -1,13 +1,11 @@
-//! Text input for custom elements: the `InputHandler` trait the window calls, `EntityInputHandler` (what
-//! `src/input.rs` implements on its view) and `ElementInputHandler` (adapts the one to the other).
-//! Owner tag: `"elements"`. Ranges are UTF-16 code units, as GPUI's.
+//! Text input for custom elements: `InputHandler` (window side), `EntityInputHandler` (view side)
+//! and `ElementInputHandler` (adapter). Owner tag: `"elements"`. Ranges are UTF-16 code units.
 
 use std::ops::Range;
 
 use crate::{App, Bounds, Context, Entity, Pixels, Point, UTF16Selection, Window};
 
-/// The window-side text input protocol (GPUI's `InputHandler`): `PlatformInputHandler` with the window and
-/// the app passed in.
+/// The window-side text input protocol (GPUI's `InputHandler`): `PlatformInputHandler` with window and app.
 pub trait InputHandler: 'static {
     /// The selection (`None`: no editable text).
     fn selected_text_range(
@@ -71,7 +69,6 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String>;
-
     /// The selection.
     fn selected_text_range(
         &mut self,
@@ -79,13 +76,10 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection>;
-
     /// The IME composition range.
     fn marked_text_range(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>>;
-
     /// Ends the composition.
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>);
-
     /// Replaces a range with `text`.
     fn replace_text_in_range(
         &mut self,
@@ -94,7 +88,6 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
-
     /// Replaces a range and marks it.
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -104,7 +97,6 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
-
     /// Window bounds of the text in `range_utf16`, given the element's bounds.
     fn bounds_for_range(
         &mut self,
@@ -113,7 +105,6 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>>;
-
     /// The character index at `point`.
     fn character_index_for_point(
         &mut self,
@@ -125,9 +116,7 @@ pub trait EntityInputHandler: 'static + Sized {
 
 /// The `InputHandler` an element paints for its view (`window.handle_input(&fh, ElementInputHandler::new(..))`).
 pub struct ElementInputHandler<V> {
-    /// The view.
     view: Entity<V>,
-    /// The element's bounds this frame.
     element_bounds: Bounds<Pixels>,
 }
 
@@ -138,55 +127,25 @@ impl<V: 'static> ElementInputHandler<V> {
     }
 }
 
+macro_rules! forward_input {
+    ($(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(
+            fn $name(&mut self, $($arg: $ty,)* window: &mut Window, cx: &mut App) $(-> $ret)? {
+                self.view.update(cx, |view, cx| view.$name($($arg,)* window, cx))
+            }
+        )*
+    };
+}
+
 impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
-    fn selected_text_range(
-        &mut self,
-        ignore_disabled_input: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<UTF16Selection> {
-        self.view.update(cx, |view, cx| view.selected_text_range(ignore_disabled_input, window, cx))
-    }
-
-    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        self.view.update(cx, |view, cx| view.marked_text_range(window, cx))
-    }
-
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        adjusted_range: &mut Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<String> {
-        self.view.update(cx, |view, cx| view.text_for_range(range_utf16, adjusted_range, window, cx))
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        replacement_range: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.view.update(cx, |view, cx| view.replace_text_in_range(replacement_range, text, window, cx))
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.view.update(cx, |view, cx| {
-            view.replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range, window, cx)
-        })
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
-        self.view.update(cx, |view, cx| view.unmark_text(window, cx))
+    forward_input! {
+        fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection>;
+        fn marked_text_range(&mut self) -> Option<Range<usize>>;
+        fn text_for_range(&mut self, range_utf16: Range<usize>, adjusted_range: &mut Option<Range<usize>>) -> Option<String>;
+        fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str);
+        fn replace_and_mark_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str, new_selected_range: Option<Range<usize>>);
+        fn unmark_text(&mut self);
+        fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize>;
     }
 
     fn bounds_for_range(
@@ -196,14 +155,5 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
         cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
         self.view.update(cx, |view, cx| view.bounds_for_range(range_utf16, self.element_bounds, window, cx))
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        point: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<usize> {
-        self.view.update(cx, |view, cx| view.character_index_for_point(point, window, cx))
     }
 }

@@ -1,27 +1,194 @@
-// Adapted from GPUI (Apache-2.0): crates/gpui/src/text_system.rs (WindowTextSystem)
-//! `WindowTextSystem`: a window's view of the text system, with the line layout cache that keeps what
-//! the previous frame used.
+// Adapted from GPUI (Apache-2.0): crates/gpui/src/text_system.rs (WindowTextSystem),
+// crates/gpui/src/text_system/line_layout.rs (LineLayoutCache)
+//! `WindowTextSystem` and its per-window frame cache: layouts used in the previous frame are kept and
+//! reused, and `finish_frame` drops anything unused so steady frames shape nothing.
 
-use super::layout_cache::{LineLayoutCache, LineLayoutIndex};
+use super::fx_hash::FxHashMap;
 use crate::{
     DecorationRun, FontId, FontRun, LineLayout, Pixels, ShapedLine, SharedString, TextRun, TextSystem,
-    WrappedLine,
+    WrappedLine, WrappedLineLayout, px,
 };
 use anyhow::Result;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::cmp;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A position in the current frame's list of used layouts (for reusing a cached element's layouts).
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct LineLayoutIndex {
+    lines_index: usize,
+    wrapped_lines_index: usize,
+}
+
+struct CacheEntry<T> {
+    key: Arc<CacheKey>,
+    layout: Arc<T>,
+    last_used_frame: u64,
+}
+
+struct FrameCache<T> {
+    entries: FxHashMap<Arc<CacheKey>, CacheEntry<T>>,
+    used_this_frame: usize,
+    previous_used: Vec<Arc<CacheKey>>,
+    current_used: Vec<Arc<CacheKey>>,
+}
+
+impl<T> Default for FrameCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            used_this_frame: 0,
+            previous_used: Vec::new(),
+            current_used: Vec::new(),
+        }
+    }
+}
+
+impl<T> FrameCache<T> {
+    fn get_or_touch(&mut self, key: &dyn AsCacheKeyRef, frame: u64) -> Option<Arc<T>> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.last_used_frame != frame {
+            entry.last_used_frame = frame;
+            self.used_this_frame += 1;
+            self.current_used.push(entry.key.clone());
+        }
+        Some(entry.layout.clone())
+    }
+
+    fn insert_or_get(&mut self, key: Arc<CacheKey>, layout: Arc<T>, frame: u64) -> Arc<T> {
+        if let Some(existing) = self.get_or_touch(key.as_ref() as &dyn AsCacheKeyRef, frame) {
+            return existing;
+        }
+        self.entries.insert(
+            key.clone(),
+            CacheEntry { key: key.clone(), layout: layout.clone(), last_used_frame: frame },
+        );
+        self.used_this_frame += 1;
+        self.current_used.push(key);
+        layout
+    }
+
+    fn reuse(&mut self, range: Range<usize>, frame: u64) {
+        for key in &self.previous_used[range] {
+            if let Some(entry) = self.entries.get_mut(key)
+                && entry.last_used_frame != frame
+            {
+                entry.last_used_frame = frame;
+                self.used_this_frame += 1;
+            }
+            self.current_used.push(key.clone());
+        }
+    }
+
+    fn finish_frame(&mut self, frame: u64) {
+        debug_assert_eq!(
+            self.used_this_frame,
+            self.entries.values().filter(|e| e.last_used_frame == frame).count()
+        );
+        if self.used_this_frame < self.entries.len() {
+            self.entries.retain(|_, e| e.last_used_frame == frame);
+        }
+        self.used_this_frame = 0;
+        std::mem::swap(&mut self.previous_used, &mut self.current_used);
+        self.current_used.clear();
+    }
+}
+
+#[derive(Default)]
+struct CacheState {
+    frame: u64,
+    lines: FrameCache<LineLayout>,
+    wrapped_lines: FrameCache<WrappedLineLayout>,
+}
+
+#[derive(Clone, Debug, Eq)]
+struct CacheKey {
+    text: SharedString,
+    font_size: Pixels,
+    runs: SmallVec<[FontRun; 1]>,
+    wrap_width: Option<Pixels>,
+    max_lines: Option<usize>,
+    force_width: Option<Pixels>,
+    font_generation: u64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+struct CacheKeyRef<'a> {
+    text: &'a str,
+    font_size: Pixels,
+    runs: &'a [FontRun],
+    wrap_width: Option<Pixels>,
+    max_lines: Option<usize>,
+    force_width: Option<Pixels>,
+    font_generation: u64,
+}
+
+impl_borrowed_key!(
+    trait AsCacheKeyRef,
+    as_cache_key_ref,
+    CacheKey,
+    CacheKeyRef<'_>,
+    borrow Arc<CacheKey> => |this| this.as_ref() as &dyn AsCacheKeyRef
+);
+
+impl AsCacheKeyRef for CacheKey {
+    fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
+        CacheKeyRef {
+            text: &self.text,
+            font_size: self.font_size,
+            runs: self.runs.as_slice(),
+            wrap_width: self.wrap_width,
+            max_lines: self.max_lines,
+            force_width: self.force_width,
+            font_generation: self.font_generation,
+        }
+    }
+}
+
+fn push_decoration(runs: &mut SmallVec<[DecorationRun; 2]>, len: u32, run: &TextRun) -> bool {
+    if let Some(last) = runs.last_mut()
+        && last.color == run.color
+        && last.underline == run.underline
+        && last.strikethrough == run.strikethrough
+        && last.background_color == run.background_color
+    {
+        last.len += len;
+        false
+    } else {
+        runs.push(DecorationRun {
+            len,
+            color: run.color,
+            background_color: run.background_color,
+            underline: run.underline,
+            strikethrough: run.strikethrough,
+        });
+        true
+    }
+}
+
+fn push_font_run(font_runs: &mut SmallVec<[FontRun; 4]>, len: usize, font_id: FontId, dec_changed: bool) {
+    if let Some(fr) = font_runs.last_mut()
+        && fr.font_id == font_id
+        && !dec_changed
+    {
+        fr.len += len;
+    } else {
+        font_runs.push(FontRun { len, font_id });
+    }
+}
 
 /// A window's text system: shapes lines through the per-window layout cache (derefs to `TextSystem`).
 pub struct WindowTextSystem {
-    line_layout_cache: LineLayoutCache,
+    cache: Mutex<CacheState>,
+    shaped_lines: AtomicUsize,
     text_system: Arc<TextSystem>,
 }
 
 impl Deref for WindowTextSystem {
     type Target = Arc<TextSystem>;
-
     fn deref(&self) -> &Self::Target {
         &self.text_system
     }
@@ -30,30 +197,116 @@ impl Deref for WindowTextSystem {
 impl WindowTextSystem {
     /// A window text system over the app's text system, with an empty layout cache.
     pub fn new(text_system: Arc<TextSystem>) -> Self {
-        Self {
-            line_layout_cache: LineLayoutCache::new(text_system.platform_text_system.clone()),
-            text_system,
-        }
+        Self { cache: Mutex::default(), shaped_lines: AtomicUsize::new(0), text_system }
     }
 
     /// The position in the current frame's used layouts (the window marks a cached element's range).
     pub fn layout_index(&self) -> LineLayoutIndex {
-        self.line_layout_cache.layout_index()
+        let s = self.cache.lock();
+        LineLayoutIndex {
+            lines_index: s.lines.current_used.len(),
+            wrapped_lines_index: s.wrapped_lines.current_used.len(),
+        }
     }
 
     /// Carries the previous frame's layouts in `index` over to this frame (a reused element).
     pub fn reuse_layouts(&self, index: Range<LineLayoutIndex>) {
-        self.line_layout_cache.reuse_layouts(index)
+        let mut s = self.cache.lock();
+        let frame = s.frame;
+        s.lines.reuse(index.start.lines_index..index.end.lines_index, frame);
+        s.wrapped_lines.reuse(index.start.wrapped_lines_index..index.end.wrapped_lines_index, frame);
     }
 
     /// Forgets the layouts this frame used after `index`.
     pub fn truncate_layouts(&self, index: LineLayoutIndex) {
-        self.line_layout_cache.truncate_layouts(index)
+        let mut s = self.cache.lock();
+        s.lines.current_used.truncate(index.lines_index);
+        s.wrapped_lines.current_used.truncate(index.wrapped_lines_index);
     }
 
     /// How many lines this window has asked the platform to shape (cache misses).
     pub fn shaped_line_count(&self) -> usize {
-        self.line_layout_cache.shaped_lines()
+        self.shaped_lines.load(Ordering::Relaxed)
+    }
+
+    /// Ends the frame: layouts used this frame become the "previous frame" the next one reuses.
+    pub fn finish_frame(&self) {
+        let mut s = self.cache.lock();
+        let frame = s.frame;
+        s.lines.finish_frame(frame);
+        s.wrapped_lines.finish_frame(frame);
+        s.frame = frame.wrapping_add(1);
+    }
+
+    fn cached<T>(
+        &self,
+        key_ref: CacheKeyRef<'_>,
+        into_shared: impl FnOnce() -> SharedString,
+        pick: impl Fn(&mut CacheState) -> &mut FrameCache<T>,
+        build: impl FnOnce(&SharedString) -> T,
+    ) -> Arc<T> {
+        {
+            let mut s = self.cache.lock();
+            let frame = s.frame;
+            if let Some(hit) = pick(&mut s).get_or_touch(&key_ref as &dyn AsCacheKeyRef, frame) {
+                return hit;
+            }
+        }
+        let text = into_shared();
+        let layout = Arc::new(build(&text));
+        let key = Arc::new(CacheKey {
+            text,
+            font_size: key_ref.font_size,
+            runs: SmallVec::from(key_ref.runs),
+            wrap_width: key_ref.wrap_width,
+            max_lines: key_ref.max_lines,
+            force_width: key_ref.force_width,
+            font_generation: key_ref.font_generation,
+        });
+        let mut s = self.cache.lock();
+        let frame = s.frame;
+        pick(&mut s).insert_or_get(key, layout, frame)
+    }
+
+    fn layout_line_cached(
+        &self,
+        text: &str,
+        into_shared: impl FnOnce() -> SharedString,
+        font_size: Pixels,
+        runs: &[FontRun],
+        force_width: Option<Pixels>,
+        font_generation: u64,
+    ) -> Arc<LineLayout> {
+        let key = CacheKeyRef {
+            text,
+            font_size,
+            runs,
+            wrap_width: None,
+            max_lines: None,
+            force_width,
+            font_generation,
+        };
+        self.cached(
+            key,
+            into_shared,
+            |s| &mut s.lines,
+            |text| {
+                self.shaped_lines.fetch_add(1, Ordering::Relaxed);
+                let mut layout = self.text_system.platform_text_system.layout_line(text, font_size, runs);
+                if let Some(fw) = force_width {
+                    let mut pos = 0;
+                    for run in &mut layout.runs {
+                        for glyph in &mut run.glyphs {
+                            if (glyph.position.x - pos * fw).abs() > px(1.) {
+                                glyph.position.x = pos * fw;
+                            }
+                            pos += 1;
+                        }
+                    }
+                }
+                layout
+            },
+        )
     }
 
     /// Shapes one line (no newlines) at `font_size`, styled by `runs`, ready to paint.
@@ -65,34 +318,80 @@ impl WindowTextSystem {
         force_width: Option<Pixels>,
     ) -> ShapedLine {
         debug_assert!(text.find('\n').is_none(), "text argument should not contain newlines");
-
-        let mut decoration_runs = SmallVec::<[DecorationRun; 2]>::new();
+        let mut decoration_runs = SmallVec::new();
         for run in runs {
-            if let Some(last_run) = decoration_runs.last_mut()
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
-            {
-                last_run.len += run.len as u32;
-                continue;
-            }
-            decoration_runs.push(DecorationRun {
-                len: run.len as u32,
-                color: run.color,
-                background_color: run.background_color,
-                underline: run.underline,
-                strikethrough: run.strikethrough,
-            });
+            push_decoration(&mut decoration_runs, run.len as u32, run);
         }
-
         let layout = self.layout_line_with(&text, || text.clone(), font_size, runs, force_width);
-
         ShapedLine { layout, text, decoration_runs }
     }
 
-    /// Shapes text with newlines into one `WrappedLine` per line, wrapped at `wrap_width` and limited
-    /// to `line_clamp` visual lines.
+    fn shape_lines(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        mut build_runs: impl FnMut(&str, &mut SmallVec<[FontRun; 4]>) -> SmallVec<[DecorationRun; 2]>,
+    ) -> SmallVec<[WrappedLine; 1]> {
+        let font_generation = self.text_system.font_generation();
+        let mut font_runs = SmallVec::<[FontRun; 4]>::new();
+        let mut lines = SmallVec::new();
+        let mut wrapped_lines = 0;
+
+        let mut process = |line_text: SharedString| {
+            if line_clamp.is_some_and(|max| wrapped_lines >= max) {
+                return;
+            }
+            font_runs.clear();
+            let decoration_runs = build_runs(&line_text, &mut font_runs);
+            let max_lines = wrap_width.and(line_clamp.map(|max| max.saturating_sub(wrapped_lines)));
+            let key = CacheKeyRef {
+                text: &line_text,
+                font_size,
+                runs: &font_runs,
+                wrap_width,
+                max_lines,
+                force_width: None,
+                font_generation,
+            };
+            let layout = self.cached(
+                key,
+                || line_text.clone(),
+                |s| &mut s.wrapped_lines,
+                |t| {
+                    let unwrapped = self.layout_line_cached(
+                        t,
+                        || t.clone(),
+                        font_size,
+                        &font_runs,
+                        None,
+                        font_generation,
+                    );
+                    let wrap_boundaries = wrap_width
+                        .map(|w| unwrapped.compute_wrap_boundaries(t.as_ref(), w, max_lines))
+                        .unwrap_or_default();
+                    WrappedLineLayout { unwrapped_layout: unwrapped, wrap_boundaries, wrap_width }
+                },
+            );
+            wrapped_lines += layout.wrap_boundaries.len() + 1;
+            lines.push(WrappedLine { layout, decoration_runs, text: line_text });
+        };
+
+        let mut split = text.split('\n');
+        if let (Some(first), Some(second)) = (split.next(), split.next()) {
+            process(first.to_string().into());
+            process(second.to_string().into());
+            for line in split {
+                process(line.to_string().into());
+            }
+        } else {
+            process(text);
+        }
+        lines
+    }
+
+    /// Shapes text with newlines into one `WrappedLine` per line, wrapped at `wrap_width` and limited to `line_clamp`.
     pub fn shape_text(
         &self,
         text: SharedString,
@@ -101,85 +400,31 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        struct RunCursor<'a> {
-            runs: &'a [TextRun],
-            index: usize,
-            remaining: usize,
-        }
-        impl<'a> RunCursor<'a> {
-            fn new(runs: &'a [TextRun]) -> Self {
-                let mut cursor = Self { runs, index: 0, remaining: 0 };
-                cursor.advance_to_nonempty();
-                cursor
-            }
-            fn advance_to_nonempty(&mut self) {
-                while self.index < self.runs.len() {
-                    let len = self.runs[self.index].len;
-                    if len > 0 {
-                        self.remaining = len;
-                        return;
-                    }
-                    self.index += 1;
+        let (mut run_ix, mut remaining) = (0, 0);
+        let consume = |ix: &mut usize, rem: &mut usize, amount: usize| {
+            *rem -= amount;
+            if *rem == 0 {
+                if amount > 0 {
+                    *ix += 1;
                 }
-                self.remaining = 0;
-            }
-            fn current(&self) -> Option<(usize, &'a TextRun, usize)> {
-                (self.remaining > 0).then(|| (self.index, &self.runs[self.index], self.remaining))
-            }
-            fn consume(&mut self, amount: usize) {
-                debug_assert!(amount <= self.remaining);
-                self.remaining -= amount;
-                if self.remaining == 0 {
-                    self.index += 1;
-                    self.advance_to_nonempty();
+                while *ix < runs.len() && runs[*ix].len == 0 {
+                    *ix += 1;
+                }
+                if let Some(r) = runs.get(*ix) {
+                    *rem = r.len;
                 }
             }
-        }
-
-        let mut cursor = RunCursor::new(runs);
+        };
+        consume(&mut run_ix, &mut remaining, 0);
         let mut last_resolved: Option<(usize, FontId)> = None;
-        let mut font_runs = SmallVec::<[FontRun; 4]>::new();
-        let font_generation = self.text_system.font_generation();
 
-        let mut lines = SmallVec::new();
-        let mut line_start = 0;
-        let mut wrapped_lines = 0;
-
-        let mut process_line = |line_text: SharedString| {
-            if line_clamp.is_some_and(|max_lines| wrapped_lines >= max_lines) {
-                return;
-            }
-            font_runs.clear();
-            let line_end = line_start + line_text.len();
-
-            let mut decoration_runs = SmallVec::<[DecorationRun; 2]>::new();
-            let mut run_start = line_start;
-            while run_start < line_end {
-                let Some((run_ix, run, remaining)) = cursor.current() else {
-                    break;
-                };
-
-                let run_len_within_line = cmp::min(line_end - run_start, remaining);
-
-                let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.color == run.color
-                    && last_run.underline == run.underline
-                    && last_run.strikethrough == run.strikethrough
-                    && last_run.background_color == run.background_color
-                {
-                    last_run.len += run_len_within_line as u32;
-                    false
-                } else {
-                    decoration_runs.push(DecorationRun {
-                        len: run_len_within_line as u32,
-                        color: run.color,
-                        background_color: run.background_color,
-                        underline: run.underline,
-                        strikethrough: run.strikethrough,
-                    });
-                    true
-                };
-
+        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, |line_text, font_runs| {
+            let mut decoration_runs = SmallVec::new();
+            let mut left = line_text.len();
+            while left > 0 && remaining > 0 {
+                let run = &runs[run_ix];
+                let take = cmp::min(left, remaining);
+                let dec_changed = push_decoration(&mut decoration_runs, take as u32, run);
                 let font_id = match last_resolved {
                     Some((idx, id)) if idx == run_ix => id,
                     _ => {
@@ -188,64 +433,18 @@ impl WindowTextSystem {
                         id
                     }
                 };
-                if let Some(font_run) = font_runs.last_mut()
-                    && font_id == font_run.font_id
-                    && !decoration_changed
-                {
-                    font_run.len += run_len_within_line;
-                } else {
-                    font_runs.push(FontRun { len: run_len_within_line, font_id });
-                }
-
-                cursor.consume(run_len_within_line);
-                run_start += run_len_within_line;
+                push_font_run(font_runs, take, font_id, dec_changed);
+                consume(&mut run_ix, &mut remaining, take);
+                left -= take;
             }
-
-            let layout = self.line_layout_cache.layout_wrapped_line(
-                &line_text,
-                || line_text.clone(),
-                font_size,
-                &font_runs,
-                wrap_width,
-                // The lines this one may still use (GPUI passes `usize::MAX` less the lines so far
-                // when there is no clamp, which limits nothing).
-                line_clamp.map(|max_lines| max_lines.saturating_sub(wrapped_lines)),
-                font_generation,
-            );
-            wrapped_lines += layout.wrap_boundaries.len() + 1;
-
-            lines.push(WrappedLine { layout, decoration_runs, text: line_text });
-
-            // Skip the `\n`.
-            line_start = line_end + 1;
-            if cursor.current().is_some() {
-                cursor.consume(1);
+            if remaining > 0 {
+                consume(&mut run_ix, &mut remaining, 1);
             }
-        };
-
-        let mut split_lines = text.split('\n');
-        let mut processed = false;
-
-        if let Some(first_line) = split_lines.next()
-            && let Some(second_line) = split_lines.next()
-        {
-            processed = true;
-            process_line(first_line.to_string().into());
-            process_line(second_line.to_string().into());
-            for line_text in split_lines {
-                process_line(line_text.to_string().into());
-            }
-        }
-
-        if !processed {
-            process_line(text);
-        }
-
-        Ok(lines)
+            decoration_runs
+        }))
     }
 
-    /// Single-style fast path for plain text elements: avoids allocating a `Vec<TextRun>` or cloning
-    /// `Font` while producing the exact same `WrappedLine`s as `shape_text` with `[style.to_run(text.len())]`.
+    /// Single-style fast path for plain text elements.
     pub(crate) fn shape_text_with_style(
         &self,
         text: SharedString,
@@ -254,20 +453,11 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        let font_generation = self.text_system.font_generation();
-        let mut font_id: Option<FontId> = None;
-
-        let mut lines = SmallVec::new();
-        let mut wrapped_lines = 0;
-
-        let mut process_line = |line_text: SharedString| {
-            if line_clamp.is_some_and(|max_lines| wrapped_lines >= max_lines) {
-                return;
-            }
-            let mut decoration_runs = SmallVec::<[DecorationRun; 2]>::new();
-            let mut font_runs = SmallVec::<[FontRun; 1]>::new();
+        let mut font_id = None;
+        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, |line_text, font_runs| {
+            let mut decoration_runs = SmallVec::new();
             if !line_text.is_empty() {
-                let font_id = *font_id.get_or_insert_with(|| self.resolve_font_key(style.font_key_ref()));
+                let id = *font_id.get_or_insert_with(|| self.resolve_font_key(style.font_key_ref()));
                 decoration_runs.push(DecorationRun {
                     len: line_text.len() as u32,
                     color: style.color,
@@ -275,47 +465,10 @@ impl WindowTextSystem {
                     underline: style.underline,
                     strikethrough: style.strikethrough,
                 });
-                font_runs.push(FontRun { len: line_text.len(), font_id });
+                font_runs.push(FontRun { len: line_text.len(), font_id: id });
             }
-
-            let layout = self.line_layout_cache.layout_wrapped_line(
-                &line_text,
-                || line_text.clone(),
-                font_size,
-                &font_runs,
-                wrap_width,
-                line_clamp.map(|max_lines| max_lines.saturating_sub(wrapped_lines)),
-                font_generation,
-            );
-            wrapped_lines += layout.wrap_boundaries.len() + 1;
-
-            lines.push(WrappedLine { layout, decoration_runs, text: line_text });
-        };
-
-        let mut split_lines = text.split('\n');
-        let mut processed = false;
-
-        if let Some(first_line) = split_lines.next()
-            && let Some(second_line) = split_lines.next()
-        {
-            processed = true;
-            process_line(first_line.to_string().into());
-            process_line(second_line.to_string().into());
-            for line_text in split_lines {
-                process_line(line_text.to_string().into());
-            }
-        }
-
-        if !processed {
-            process_line(text);
-        }
-
-        Ok(lines)
-    }
-
-    /// Ends the frame: layouts used this frame become the "previous frame" the next one reuses.
-    pub fn finish_frame(&self) {
-        self.line_layout_cache.finish_frame()
+            decoration_runs
+        }))
     }
 
     /// Lays out one line at `font_size`, styled by `runs` (prefer `shape_line`, which can be painted).
@@ -338,42 +491,32 @@ impl WindowTextSystem {
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout> {
         let mut last_run = None::<&TextRun>;
-        let mut last_font: Option<FontId> = None;
+        let mut last_font = None;
         let mut font_runs = SmallVec::<[FontRun; 4]>::new();
-        let font_generation = self.text_system.font_generation();
-
-        for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // GPUI ignores the background colour here: it does not affect glyphs.
-            {
-                false
-            } else {
+        for run in runs {
+            let dec_changed = !last_run.is_some_and(|p| {
+                p.color == run.color && p.underline == run.underline && p.strikethrough == run.strikethrough
+            });
+            if dec_changed {
                 last_run = Some(run);
-                true
-            };
-
-            if let Some(font_run) = font_runs.last_mut()
-                && Some(font_run.font_id) == last_font
-                && !decoration_changed
-            {
-                font_run.len += run.len;
-            } else {
-                let font_id = self.resolve_font(&run.font);
-                last_font = Some(font_id);
-                font_runs.push(FontRun { len: run.len, font_id });
             }
+            let font_id = match last_font {
+                Some(id) if !dec_changed => id,
+                _ => {
+                    let id = self.resolve_font(&run.font);
+                    last_font = Some(id);
+                    id
+                }
+            };
+            push_font_run(&mut font_runs, run.len, font_id, dec_changed);
         }
-
-        self.line_layout_cache.layout_line(
+        self.layout_line_cached(
             text,
             into_shared,
             font_size,
             &font_runs,
             force_width,
-            font_generation,
+            self.text_system.font_generation(),
         )
     }
 }

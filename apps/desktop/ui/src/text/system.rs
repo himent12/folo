@@ -2,20 +2,14 @@
 //! `TextSystem`: the app-wide text front (font ids with GPUI's fallback stack, cached metrics and raster
 //! bounds, the line wrapper pool) over a `PlatformTextSystem`.
 //!
-//! Adding fonts can change what a family resolves to and which face a character falls back to. So
-//! `add_fonts` forgets the resolutions and moves the font generation on, and everything that keeps a
-//! result of resolution or fallback carries the generation it was made under: the line layout caches
-//! (in their keys), the line wrappers (a wrapper from an older generation is not pooled again) and the
-//! windows' layout reuse (`window/layout_tree.rs`). A `FontId` always names the same face, so ids
-//! handed out stay valid (scenes already made paint as they were), and what is keyed by id alone stays
-//! right: metrics, raster bounds and glyph masks. (GPUI 0.2.2 kept the old resolutions: a family drawn
-//! before its font was added stayed on its fallback.)
+//! Adding fonts clears cached font resolutions and increments `font_generation` so caches and pooled
+//! wrappers never reuse stale resolutions/fallbacks while keeping existing `FontId`s valid.
 
 use super::fx_hash::FxHashMap;
 use super::types::{AsFontKeyRef, FontKeyRef};
 use crate::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, GlyphBlend, LineWrapper, Pixels, PlatformTextSystem,
-    RenderGlyphParams, Size, font, px,
+    Bounds, DevicePixels, Font, FontId, FontMetrics, GlyphBlend, GlyphId, LineWrapper, Pixels,
+    PlatformTextSystem, RenderGlyphParams, Size, font, px,
 };
 use anyhow::{Context as _, Result, anyhow};
 use parking_lot::{Mutex, RwLock};
@@ -25,6 +19,28 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+macro_rules! metric_forwarders {
+    ($(#[doc = $doc:literal] $name:ident),* $(,)?) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+                self.read_metrics(font_id, |m| m.$name(font_size))
+            }
+        )*
+    };
+}
+
+macro_rules! char_metric_forwarders {
+    ($(#[doc = $doc:literal] $name:ident => $method:ident($ch:literal).$($field:ident).+),* $(,)?) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
+                Ok(self.$method(font_id, font_size, $ch)?.$($field).+)
+            }
+        )*
+    };
+}
+
 /// The app-wide text system: resolves fonts, caches metrics and glyph raster bounds, and pools line
 /// wrappers. Each window adds a line layout cache on top (`WindowTextSystem`).
 pub struct TextSystem {
@@ -32,10 +48,9 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
+    wrapper_pool: Mutex<FxHashMap<(FontId, Pixels), Vec<LineWrapper>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     glyph_blend: OnceLock<GlyphBlend>,
-    /// How many times fonts were added (see the module docs).
     font_generation: AtomicU64,
 }
 
@@ -69,7 +84,7 @@ impl TextSystem {
     /// All font family names: the backend's, the fallback stack's and ".SystemUIFont", sorted.
     pub fn all_font_names(&self) -> Vec<String> {
         let mut names = self.platform_text_system.all_font_names();
-        names.extend(self.fallback_font_stack.iter().map(|font| font.family.to_string()));
+        names.extend(self.fallback_font_stack.iter().map(|f| f.family.to_string()));
         names.push(".SystemUIFont".to_string());
         names.sort();
         names.dedup();
@@ -77,11 +92,10 @@ impl TextSystem {
     }
 
     /// Adds font files (the app's bundled fonts). Families are resolved again from now on, and the font
-    /// generation moves on (see the module docs); font ids already handed out stay valid.
+    /// generation moves on; font ids already handed out stay valid.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
-        // Cleared and moved on under both locks (the pool's first, as `line_wrapper` takes them), so a
-        // resolution or a wrapper from before the add cannot be published after it.
+        // Take wrapper_pool before font_ids (matching `line_wrapper_for_key`) so stale results cannot publish.
         let mut wrapper_pool = self.wrapper_pool.lock();
         let mut font_ids = self.font_ids_by_font.write();
         font_ids.clear();
@@ -102,39 +116,29 @@ impl TextSystem {
     }
 
     fn font_id_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> Result<FontId> {
-        fn clone_font_id_result(font_id: &Result<FontId>) -> Result<FontId> {
-            match font_id {
-                Ok(font_id) => Ok(*font_id),
-                Err(err) => Err(anyhow!("{err}")),
-            }
+        let clone_res = |r: &Result<FontId>| match r {
+            Ok(id) => Ok(*id),
+            Err(err) => Err(anyhow!("{err}")),
+        };
+        if let Some(font_id) = self.font_ids_by_font.read().get(&key as &dyn AsFontKeyRef).map(clone_res) {
+            return font_id;
         }
-
-        let lookup: &dyn AsFontKeyRef = &key;
-        let font_id = self.font_ids_by_font.read().get(lookup).map(clone_font_id_result);
-        if let Some(font_id) = font_id {
-            font_id
-        } else {
-            let generation = self.font_generation();
-            let owned = to_owned();
-            let font_id = self.platform_text_system.font_id(&owned);
-            // Not cached if fonts were added meanwhile (on another thread): the answer may be the old one.
-            let mut font_ids = self.font_ids_by_font.write();
-            if self.font_generation() == generation {
-                font_ids.insert(owned, clone_font_id_result(&font_id));
-            }
-            font_id
+        let generation = self.font_generation();
+        let owned = to_owned();
+        let font_id = self.platform_text_system.font_id(&owned);
+        let mut font_ids = self.font_ids_by_font.write();
+        if self.font_generation() == generation {
+            font_ids.insert(owned, clone_res(&font_id));
         }
+        font_id
     }
 
     /// The font a font id was resolved from, if any.
     pub fn get_font_for_id(&self, id: FontId) -> Option<Font> {
-        let lock = self.font_ids_by_font.read();
-        lock.iter()
-            .filter_map(|(font, result)| match result {
-                Ok(font_id) if *font_id == id => Some(font.clone()),
-                _ => None,
-            })
-            .next()
+        self.font_ids_by_font
+            .read()
+            .iter()
+            .find_map(|(font, result)| matches!(result, Ok(font_id) if *font_id == id).then(|| font.clone()))
     }
 
     /// Resolves `font`, falling back to the default font stack if it fails to load.
@@ -151,103 +155,22 @@ impl TextSystem {
     }
 
     fn resolve_font_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> FontId {
-        if let Ok(font_id) = self.font_id_by_key(key, to_owned) {
-            return font_id;
+        if let Ok(id) = self.font_id_by_key(key, to_owned) {
+            return id;
         }
         for fallback in &self.fallback_font_stack {
-            if let Ok(font_id) = self.font_id(fallback) {
-                return font_id;
+            if let Ok(id) = self.font_id(fallback) {
+                return id;
             }
         }
         let stack: Vec<&str> = self.fallback_font_stack.iter().map(|f| f.family.as_ref()).collect();
         panic!("failed to resolve font '{}' or any of the fallbacks: {}", key.family, stack.join(", "));
     }
 
-    /// The font's bounding box (every glyph superimposed) at `font_size`.
-    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
-        self.read_metrics(font_id, |metrics| metrics.bounding_box(font_size))
-    }
-
-    /// The typographic bounds of `character` in the font at `font_size`.
-    pub fn typographic_bounds(
-        &self,
-        font_id: FontId,
-        font_size: Pixels,
-        character: char,
-    ) -> Result<Bounds<Pixels>> {
-        let glyph_id = self
-            .platform_text_system
-            .glyph_for_char(font_id, character)
-            .with_context(|| format!("glyph not found for character '{character}'"))?;
-        let bounds = self.platform_text_system.typographic_bounds(font_id, glyph_id)?;
-        Ok(self.read_metrics(font_id, |metrics| (bounds / metrics.units_per_em as f32 * font_size.0).map(px)))
-    }
-
-    /// The advance of `ch` in the font at `font_size`.
-    pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> {
-        let glyph_id = self
-            .platform_text_system
+    fn require_glyph(&self, font_id: FontId, ch: char) -> Result<GlyphId> {
+        self.platform_text_system
             .glyph_for_char(font_id, ch)
-            .with_context(|| format!("glyph not found for character '{ch}'"))?;
-        let result =
-            self.platform_text_system.advance(font_id, glyph_id)? / self.units_per_em(font_id) as f32;
-        Ok(result * font_size)
-    }
-
-    /// The width of an em (the typographic width of `m`).
-    pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
-    }
-
-    /// The advance of an em (the advance of `m`).
-    pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, 'm')?.width)
-    }
-
-    /// The width of a ch (the typographic width of `0`).
-    pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, '0')?.size.width)
-    }
-
-    /// The advance of a ch (the advance of `0`).
-    pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, '0')?.width)
-    }
-
-    /// Font units per em.
-    pub fn units_per_em(&self, font_id: FontId) -> u32 {
-        self.read_metrics(font_id, |metrics| metrics.units_per_em)
-    }
-
-    /// The height of a capital letter at `font_size`.
-    pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.cap_height(font_size))
-    }
-
-    /// The height of a lowercase x at `font_size`.
-    pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.x_height(font_size))
-    }
-
-    /// The distance from the baseline to the top of the glyphs at `font_size`.
-    pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
-    }
-
-    /// The font's descent at `font_size` (negative: below the baseline, as GPUI).
-    pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.descent(font_size))
-    }
-
-    /// The baseline's distance from the top of a line of `line_height` (GPUI's formula, with its signed
-    /// descent).
-    pub fn baseline_offset(&self, font_id: FontId, font_size: Pixels, line_height: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| {
-            let ascent = metrics.ascent(font_size);
-            let descent = metrics.descent(font_size);
-            let padding_top = (line_height - ascent - descent) / 2.;
-            padding_top + ascent
-        })
+            .with_context(|| format!("glyph not found for character '{ch}'"))
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
@@ -257,6 +180,55 @@ impl TextSystem {
         let mut lock = self.font_metrics.write();
         let metrics = lock.entry(font_id).or_insert_with(|| self.platform_text_system.font_metrics(font_id));
         read(metrics)
+    }
+
+    /// The font's bounding box (every glyph superimposed) at `font_size`.
+    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
+        self.read_metrics(font_id, |m| m.bounding_box(font_size))
+    }
+    /// Font units per em.
+    pub fn units_per_em(&self, font_id: FontId) -> u32 {
+        self.read_metrics(font_id, |m| m.units_per_em)
+    }
+    /// The typographic bounds of `character` in the font at `font_size`.
+    pub fn typographic_bounds(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Bounds<Pixels>> {
+        let bounds =
+            self.platform_text_system.typographic_bounds(font_id, self.require_glyph(font_id, ch)?)?;
+        Ok(self.read_metrics(font_id, |m| (bounds / m.units_per_em as f32 * font_size.0).map(px)))
+    }
+    /// The advance of `ch` in the font at `font_size`.
+    pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> {
+        let adv = self.platform_text_system.advance(font_id, self.require_glyph(font_id, ch)?)?;
+        Ok((adv / self.units_per_em(font_id) as f32) * font_size)
+    }
+    /// The baseline's distance from the top of a line of `line_height` (GPUI's formula, with its signed descent).
+    pub fn baseline_offset(&self, font_id: FontId, font_size: Pixels, line_height: Pixels) -> Pixels {
+        self.read_metrics(font_id, |m| {
+            let ascent = m.ascent(font_size);
+            (line_height - ascent - m.descent(font_size)) / 2. + ascent
+        })
+    }
+
+    metric_forwarders! {
+        /// The height of a capital letter at `font_size`.
+        cap_height,
+        /// The height of a lowercase x at `font_size`.
+        x_height,
+        /// The distance from the baseline to the top of the glyphs at `font_size`.
+        ascent,
+        /// The font's descent at `font_size` (negative: below the baseline, as GPUI).
+        descent,
+    }
+
+    char_metric_forwarders! {
+        /// The width of an em (the typographic width of `m`).
+        em_width => typographic_bounds('m').size.width,
+        /// The advance of an em (the advance of `m`).
+        em_advance => advance('m').width,
+        /// The width of a ch (the typographic width of `0`).
+        ch_width => typographic_bounds('0').size.width,
+        /// The advance of a ch (the advance of `0`).
+        ch_advance => advance('0').width,
     }
 
     /// A line wrapper for `font` at `font_size`, from the pool (it returns to the pool when dropped).
@@ -269,11 +241,12 @@ impl TextSystem {
         font: FontKeyRef<'_>,
         font_size: Pixels,
     ) -> LineWrapperHandle {
-        let lock = &mut self.wrapper_pool.lock();
+        let mut pool = self.wrapper_pool.lock();
         let font_generation = self.font_generation();
         let font_id = self.resolve_font_key(font);
-        let wrappers = lock.entry(FontIdWithSize { font_id, font_size }).or_default();
-        let wrapper = wrappers
+        let wrapper = pool
+            .entry((font_id, font_size))
+            .or_default()
             .pop()
             .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.platform_text_system.clone()));
         LineWrapperHandle { wrapper: Some(wrapper), text_system: self.clone(), font_generation }
@@ -281,8 +254,8 @@ impl TextSystem {
 
     /// The device-pixel bounds of a glyph's raster, relative to its (floored) origin; cached.
     pub fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        if let Some(bounds) = self.raster_bounds.read().get(params) {
-            return Ok(*bounds);
+        if let Some(&bounds) = self.raster_bounds.read().get(params) {
+            return Ok(bounds);
         }
         let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
         self.raster_bounds.write().insert(params.clone(), bounds);
@@ -291,8 +264,8 @@ impl TextSystem {
 
     /// Rasterizes a glyph into its raster bounds: an alpha mask, or BGRA premultiplied for an emoji.
     pub fn rasterize_glyph(&self, params: &RenderGlyphParams) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let raster_bounds = self.raster_bounds(params)?;
-        self.platform_text_system.rasterize_glyph(params, raster_bounds)
+        let bounds = self.raster_bounds(params)?;
+        self.platform_text_system.rasterize_glyph(params, bounds)
     }
 
     /// The contrast / gamma correction the renderer applies to glyph masks (asked once).
@@ -301,38 +274,25 @@ impl TextSystem {
     }
 }
 
-#[derive(Hash, Eq, PartialEq)]
-struct FontIdWithSize {
-    font_id: FontId,
-    font_size: Pixels,
-}
-
 /// A line wrapper borrowed from the text system's pool; it goes back when dropped.
 pub struct LineWrapperHandle {
     wrapper: Option<LineWrapper>,
     text_system: Arc<TextSystem>,
-    /// The font generation the wrapper was taken under (its cached widths are of those fonts).
     font_generation: u64,
 }
 
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
-        let mut state = self.text_system.wrapper_pool.lock();
+        let mut pool = self.text_system.wrapper_pool.lock();
         let wrapper = self.wrapper.take().expect("a handle holds its wrapper until dropped");
-        if self.font_generation != self.text_system.font_generation() {
-            // Fonts were added meanwhile: its character widths may be stale.
-            return;
+        if self.font_generation == self.text_system.font_generation() {
+            pool.entry((wrapper.font_id, wrapper.font_size)).or_default().push(wrapper);
         }
-        state
-            .entry(FontIdWithSize { font_id: wrapper.font_id, font_size: wrapper.font_size })
-            .or_default()
-            .push(wrapper);
     }
 }
 
 impl Deref for LineWrapperHandle {
     type Target = LineWrapper;
-
     fn deref(&self) -> &Self::Target {
         self.wrapper.as_ref().expect("a handle holds its wrapper until dropped")
     }
