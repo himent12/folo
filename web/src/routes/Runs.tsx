@@ -1,4 +1,4 @@
-// Runs list (`#/runs`): URL-synced filter/search/sort/compare selection, queue controls, Stop, and Delete.
+// Runs list (`#/runs`): URL-synced filter/search/sort/compare selection, phone stacked rows, queue controls, Stop, and Delete.
 import Activity from '$icons/activity';
 import Box from '$icons/box';
 import CircleStop from '$icons/circle-stop';
@@ -42,39 +42,30 @@ import { rowNav } from '$lib/ui/rowNav';
 import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import SortHeader from '$lib/ui/SortHeader';
-import StatusBadge from '$lib/ui/StatusBadge';
+import StatusBadge, { statusWord } from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
-import DeleteRun from './run/DeleteRun';
 import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueActions';
 import { ACTIVE } from './run/runModel';
-import StopRun, { RemoveQueuedDialog } from './run/StopRun';
-import { COMPARE_CAP_TIP, COMPARE_MAX, compareHint, compareReason } from './runs/compareHint';
-import { emptyFilterSummary, groups, leftForRun, readState, returnQuery, sortRuns, writeState, type Filter, type SortKey } from './runs/listState';
-import RunRows from './runs/RunRows';
+import StopRun, { DeleteRun, RemoveQueuedDialog } from './run/StopRun';
+import {
+  COMPARE_CAP_TIP, COMPARE_MAX, compareHint, compareReason, emptyFilterSummary, groups,
+  leftForRun, readState, returnQuery, sortRuns, writeState, type Filter, type SortKey,
+} from './runs/listState';
 import { exactTime, tickingNow } from './runs/when';
 
 const COLS = 11;
+const SKELETON_ROWS = [0, 1, 2, 3, 4];
 const FILTERS: Array<{ value: Filter; label: string }> = [
-  { value: 'all', label: 'All' },
-  { value: 'active', label: 'Active' },
-  { value: 'completed', label: 'Finished' },
-  { value: 'failed', label: 'Failed' },
+  { value: 'all', label: 'All' }, { value: 'active', label: 'Active' },
+  { value: 'completed', label: 'Finished' }, { value: 'failed', label: 'Failed' },
 ];
 const SKELETON_CELLS: Array<{ cls?: string; w?: string; prog?: boolean }> = [
-  { cls: 'check' },
-  { cls: 'lead', w: '112px' },
-  { cls: 'cq-ctx', w: '48px' },
-  { cls: 'cq-ctx', w: '72px' },
-  { w: '72px' },
-  { prog: true },
-  { cls: 'r', w: '48px' },
-  { cls: 'cq-trend', w: '96px' },
-  { cls: 'r cq-dur', w: '48px' },
-  { cls: 'r cq-created', w: '56px' },
-  { cls: 'act' },
+  { cls: 'check' }, { cls: 'lead', w: '112px' }, { cls: 'cq-ctx', w: '48px' }, { cls: 'cq-ctx', w: '72px' },
+  { w: '72px' }, { prog: true }, { cls: 'r', w: '48px' }, { cls: 'cq-trend', w: '96px' },
+  { cls: 'r cq-dur', w: '48px' }, { cls: 'r cq-created', w: '56px' }, { cls: 'act' },
 ];
 
 export default function Runs() {
@@ -104,27 +95,18 @@ export default function Runs() {
   function move(r: Run, req: QueueRequest) {
     const epoch = hub.epoch;
     void moveQueued(
-      r,
-      req,
+      r, req,
       () => {
-        const list = runs.data;
-        const optimistic = list ? withQueueMove(list, r.id, req) : null;
+        const list = runs.data, optimistic = list ? withQueueMove(list, r.id, req) : null;
         if (optimistic) runs.set(optimistic);
-        return () => {
-          if (!mounted || hub.epoch !== epoch) return;
-          if (list && runs.data === optimistic) runs.set(list);
-          else void runs.refresh();
-        };
+        return () => { if (mounted && hub.epoch === epoch) list && runs.data === optimistic ? runs.set(list) : void runs.refresh(); };
       },
       () => mounted && hub.epoch === epoch && void runs.refresh(),
       training.get(),
     ).then((done) => done && mounted && hub.epoch === epoch && void runs.refresh());
   }
 
-  const deleting = signal<Run | null>(null);
-  const stopping = signal<Run | null>(null);
-  const removing = signal<Run | null>(null);
-
+  const deleting = signal<Run | null>(null), stopping = signal<Run | null>(null), removing = signal<Run | null>(null);
   const rowItems = (r: Run): MenuItem[] => {
     const at = placeOf(r);
     if (at !== null) return queueItems(at, waiting.get(), training.get(), (req) => move(r, req), () => removing.set(r));
@@ -135,10 +117,7 @@ export default function Runs() {
       return out;
     }
     const out: MenuItem[] = r.model_id
-      ? [
-          { label: 'Open model', icon: Box, href: href(`/models/${r.model_id}`) },
-          { label: 'Try in Playground', icon: ScanSearch, href: href(`/playground?model=${r.model_id}`) },
-        ]
+      ? [{ label: 'Open model', icon: Box, href: href(`/models/${r.model_id}`) }, { label: 'Try in Playground', icon: ScanSearch, href: href(`/playground?model=${r.model_id}`) }]
       : [];
     out.push({ label: 'Delete run', icon: Trash, danger: true, onclick: () => deleting.set(r) });
     return out;
@@ -149,17 +128,11 @@ export default function Runs() {
   if (back !== null) router.go(`/runs?${back}`, { replace: true });
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
   const start = readState(startQuery);
-  const filter = signal<Filter>(start.filter);
-  const query = signal(start.q);
-  const sortKey = signal<SortKey>(start.sort);
-  const sortDir = signal(start.dir);
-  const selected = signal<string[]>(start.sel);
+  const filter = signal<Filter>(start.filter), query = signal(start.q), sortKey = signal<SortKey>(start.sort), sortDir = signal(start.dir), selected = signal<string[]>(start.sel);
   const norm = (q: URLSearchParams) => writeState(readState(q));
   let written = norm(startQuery);
 
-  onCleanup(() => {
-    if (router.location.name === 'run') leftForRun(router.entry, written);
-  });
+  onCleanup(() => { if (router.location.name === 'run') leftForRun(router.entry, written); });
   effect(() => {
     const next = writeState({ filter: filter.get(), q: query.get(), sort: sortKey.get(), dir: sortDir.get(), sel: selected.get() });
     if (next === written || untrack(() => router.route.name) !== 'runs' || untrack(() => router.location.name) !== 'runs') return;
@@ -171,11 +144,7 @@ export default function Runs() {
     if (r.name !== 'runs' || norm(r.query) === written) return;
     const st = readState(r.query);
     written = norm(r.query);
-    filter.set(st.filter);
-    query.set(st.q);
-    sortKey.set(st.sort);
-    sortDir.set(st.dir);
-    selected.set(st.sel);
+    filter.set(st.filter); query.set(st.q); sortKey.set(st.sort); sortDir.set(st.dir); selected.set(st.sel);
   });
   effect(() => {
     const ids = runs.data?.map((r) => r.id);
@@ -184,42 +153,25 @@ export default function Runs() {
     if (sel.some((id) => !ids.includes(id))) selected.set(sel.filter((id) => ids.includes(id)));
   });
 
-  function sortBy(k: SortKey) {
-    if (sortKey.peek() === k) sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc');
-    else (sortKey.set(k), sortDir.set('desc'));
-  }
+  const sortBy = (k: SortKey) => (sortKey.peek() === k ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(k), sortDir.set('desc')));
   const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
   const now = tickingNow();
-  const picking = signal(false);
-  const choosing = computed(() => picking.get() || selected.get().length > 0);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const liveNote = signal('');
+  const picking = signal(false), choosing = computed(() => picking.get() || selected.get().length > 0);
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), liveNote = signal(''), hasFiltered = signal(false);
   let noteSeq = 0;
   onCleanup(() => noteSeq++);
   function announce(message: string) {
     const seq = ++noteSeq;
-    if (liveNote.peek() === message) {
-      liveNote.set('');
-      queueMicrotask(() => mounted && seq === noteSeq && liveNote.set(message));
-    } else liveNote.set(message);
+    if (liveNote.peek() === message) (liveNote.set(''), queueMicrotask(() => mounted && seq === noteSeq && liveNote.set(message)));
+    else liveNote.set(message);
   }
-  const hasFiltered = signal(false);
-  effect(() => {
-    if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true);
-  });
+  effect(() => { if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   function clearFilters() {
-    filter.set('all');
-    query.set('');
-    announce('Cleared run filters.');
-    queueMicrotask(() => {
-      if (!mounted) return;
-      const input = searchEl.peek();
-      if (input && input.isConnected && !input.disabled) input.focus();
-    });
+    filter.set('all'); query.set(''); announce('Cleared run filters.');
+    queueMicrotask(() => { const input = searchEl.peek(); if (mounted && input?.isConnected && !input.disabled) input.focus(); });
   }
   function clearSelection() {
-    picking.set(false);
-    selected.set([]);
+    picking.set(false); selected.set([]);
     const input = searchEl.peek();
     if (input && !input.disabled) input.focus();
   }
@@ -240,38 +192,26 @@ export default function Runs() {
   const count = (f: Filter) => counts.get()[f];
   const liveDurationRuns = computed(() => (runs.data ?? []).filter((r) => !!r.started && !r.finished));
   const filtered = computed(() => {
-    const allowed = groups[filter.get()];
-    const q = query.get().trim().toLowerCase();
+    const allowed = groups[filter.get()], q = query.get().trim().toLowerCase();
     return (runs.data ?? []).filter((r) => allowed.includes(r.status) && (!q || `${r.name} ${r.config.arch} ${datasetName(r)} ${r.id}`.toLowerCase().includes(q)));
   });
   const shown = computed(() => {
-    const list = filtered.get();
-    const key = sortKey.get();
-    const t = key === 'duration' && list.some((r) => !!r.started && !r.finished) ? now.get() : 0;
-    return sortRuns(list, key, sortDir.get(), t);
+    const list = filtered.get(), key = sortKey.get();
+    return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? now.get() : 0);
   });
-
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
   const filterStatus = computed(() => {
     const all = runs.data;
     if (!all?.length || !hasFiltered.get()) return '';
-    const n = shown.get().length;
-    const noun = all.length === 1 ? 'run' : 'runs';
+    const n = shown.get().length, noun = all.length === 1 ? 'run' : 'runs';
     return n < all.length ? `Showing ${n} of ${all.length} ${noun}.` : `Showing all ${all.length} ${noun}.`;
   });
   const comparing = computed(() => selected.get().length >= 2);
   const menuSlot = computed(() => shown.get().some((r) => rowItems(r).length > 0));
-  const staticTrained = computed(() => {
-    let total = 0;
-    for (const r of runs.data ?? []) if (r.started && r.finished) total += trainingSeconds(r, 0) ?? 0;
-    return total;
-  });
+  const staticTrained = computed(() => (runs.data ?? []).reduce((s, r) => s + (r.started && r.finished ? (trainingSeconds(r, 0) ?? 0) : 0), 0));
   const trained = computed(() => {
-    const base = staticTrained.get();
     const live = liveDurationRuns.get();
-    if (!live.length) return base;
-    const t = now.get();
-    return live.reduce((sum, r) => sum + (trainingSeconds(r, t) ?? 0), base);
+    return live.length ? live.reduce((s, r) => s + (trainingSeconds(r, now.get()) ?? 0), staticTrained.get()) : staticTrained.get();
   });
   const facts = computed<string[] | null>(() => {
     const all = runs.data;
@@ -280,29 +220,33 @@ export default function Runs() {
     return [n(all.length, 'run'), count('active') ? `${count('active')} active` : '', count('failed') ? `${count('failed')} failed` : '', trained.get() > 0 ? `${duration(trained.get())} of training` : ''].filter(Boolean);
   });
 
-  function toggle(id: string) {
+  const toggle = (id: string) => {
     if (!id) return;
     const cur = selected.get();
     selected.set(cur.includes(id) ? cur.filter((x) => x !== id) : cur.length >= COMPARE_MAX ? cur : [...cur, id]);
-  }
-
+  };
   const startedFrom = (f: Origin) => (f.kind === 'scratch' ? FROM_SCRATCH : `From ${f.kind === 'file' ? f.path : f.label}`);
-  const tone = (r: Run) => (r.status === 'running' ? 'accent' : 'neutral');
   const offline = computed(() => !runs.data && isDisconnected(runs.error));
   const filterable = computed(() => (runs.data ? runs.data.length > 0 : !runs.error));
   const rowsOrLoading = computed(() => (runs.data ? shown.get().length > 0 : !runs.error));
   const phone = new MediaQuery(media.phone, false);
-
-  const compareButton = (why: () => string | undefined) => (
-    <Button
-      variant={comparing.get() ? 'primary' : 'secondary'}
-      icon={GitCompare}
-      disabled={!!why()}
-      aria-describedby={why()}
-      href={href(`/runs/compare?ids=${selected.get().join(',')}`)}
-    >
-      Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}
-    </Button>
+  const menuLabel = (r: Run) => `${placeOf(r) !== null ? 'Queue actions' : 'Actions'} for ${r.name}`;
+  const rowCheck = (r: () => Run, cls: string) => {
+    const on = () => selected.get().includes(r().id), capped = () => !on() && selected.get().length >= COMPARE_MAX;
+    return (
+      <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
+        <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${r().name} for comparison`} onchange={() => toggle(r().id)} />
+      </label>
+    );
+  };
+  const compareGate = () => (
+    <Gate reason={offline.get() ? OFFLINE_REASON : compareReason(selected.get().length)}>
+      {(why) => (
+        <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={href(`/runs/compare?ids=${selected.get().join(',')}`)}>
+          Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}
+        </Button>
+      )}
+    </Gate>
   );
 
   return (
@@ -318,14 +262,10 @@ export default function Runs() {
                 <span class="compare">
                   {runs.data && !offline.get() ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
                   {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
-                  <Gate reason={offline.get() ? OFFLINE_REASON : compareReason(selected.get().length)}>{compareButton}</Gate>
+                  {compareGate()}
                 </span>
                 <Gate reason={offline.get() ? OFFLINE_REASON : null}>
-                  {(why) => (
-                    <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>
-                      {firstStepLabel(noDatasets.get())}
-                    </Button>
-                  )}
+                  {(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>{firstStepLabel(noDatasets.get())}</Button>}
                 </Gate>
               </>
             ) : null}
@@ -334,12 +274,7 @@ export default function Runs() {
       >
         <div class="list-toolbar">
           <div class="lt-filter">
-            <Segmented
-              label="Filter runs by status"
-              bind:value={filter}
-              disabled={!filterable.get()}
-              options={FILTERS.map((f) => ({ ...f, meta: runs.data?.length ? String(count(f.value)) : undefined }))}
-            />
+            <Segmented label="Filter runs by status" bind:value={filter} disabled={!filterable.get()} options={FILTERS.map((f) => ({ ...f, meta: runs.data?.length ? String(count(f.value)) : undefined }))} />
           </div>{' '}
           {runs.data?.length && !offline.get() ? <span class="tool-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}{' '}
           <div class="lt-search">
@@ -348,31 +283,59 @@ export default function Runs() {
         </div>{' '}
         <Panel pad="none">
           {phone.current && rowsOrLoading.get() ? (
-            <RunRows
-              runs={shown.get()}
-              loading={!runs.data && !runs.error}
-              selected={selected.get()}
-              toggle={toggle}
-              choosing={choosing.get()}
-              onpick={() => picking.set(true)}
-              oncancel={() => (picking.set(false), selected.set([]))}
-              compare={() => <Gate reason={offline.get() ? OFFLINE_REASON : compareReason(selected.get().length)}>{compareButton}</Gate>}
-              hint={!offline.get() ? compareHint(selected.get().length) : null}
-              menuSlot={menuSlot.get()}
-              items={rowItems}
-              placeOf={placeOf}
-              datasetName={datasetName}
-              now={now.get()}
-            />
+            shown.get().length ? (
+              <>
+                <div class="rows-head" class:slot={menuSlot.get() && !choosing.get()}>
+                  {choosing.get() ? (
+                    <><Button variant="ghost" onclick={() => (picking.set(false), selected.set([]))}>Cancel</Button>{' '}{compareGate()}</>
+                  ) : (
+                    <Button variant="ghost" icon={GitCompare} onclick={() => picking.set(true)}>Select to compare</Button>
+                  )}{' '}
+                  <span class="col" aria-hidden="true">Best mAP50-95</span>
+                </div>{' '}
+                {choosing.get() && !offline.get() ? <p class="rows-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</p> : null}{' '}
+                <ul class="rows" class:choosing={choosing.get()}>
+                  <For each={shown.get()} key={(r) => r.id}>
+                    {(r) => {
+                      const on = () => selected.get().includes(r().id), cause = () => failureCause(r()), items = computed(() => rowItems(r()));
+                      return (
+                        <li class:on={on()}>
+                          {rowCheck(r, 'r-check')}{' '}
+                          <a class="r-main" href={href(`/runs/${r().id}`)}>
+                            <span class="r-text">
+                              <span class="r-name"><StatusBadge run={r()} plain dotOnly /><span class="name truncate" title={r().name}>{r().name}</span></span>{' '}
+                              {cause() ? <span class="r-cause" data-fact>{cause()}</span> : null}{' '}
+                              <span class="r-meta num">
+                                <Meta>
+                                  {!cause() ? <span>{placeOf(r()) !== null ? queuePlace(placeOf(r()) ?? 0) : statusWord(r())}</span> : null}
+                                  <span>{r().epoch} / {r().epochs}</span>
+                                  {!choosing.get() ? <span class="truncate" title={datasetName(r())}>{datasetName(r())}</span> : null}
+                                </Meta>
+                              </span>
+                            </span>{' '}
+                            <span class="r-end">
+                              <span class="r-val num">{r().best ? metric(r().best!.map50_95) : <NoValue />}</span>
+                              <time class="r-age" datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time>
+                            </span>
+                          </a>{' '}
+                          {!choosing.get() && menuSlot.get() ? <span class="r-menu">{items.get().length ? <Menu label={menuLabel(r())} items={items.get()} variant="ghost" fixed /> : null}</span> : null}{' '}
+                          {r().status === 'running' ? <span class="r-prog" aria-hidden="true" style:transform={`scaleX(${runProgress(r())})`}></span> : null}
+                        </li>
+                      );
+                    }}
+                  </For>
+                </ul>
+              </>
+            ) : !runs.data && !runs.error ? (
+              <ul class="rows sk" aria-hidden="true">
+                <For each={SKELETON_ROWS} key={(i) => i}>
+                  {() => <li><span class="r-main"><span class="r-text"><Skeleton w="55%" h="14px" /><Skeleton w="75%" h="10px" /></span>{' '}<span class="r-end"><Skeleton w="40px" h="14px" /></span></span></li>}
+                </For>
+              </ul>
+            ) : null
           ) : (
             <div class="scroll" class:state={!rowsOrLoading.get()}>
-              <table
-                class="table runs"
-                class:picking={selected.get().length > 0}
-                aria-label="Runs"
-                aria-busy={!runs.data && !runs.error}
-                use:rowNav={{ toggle: (row: HTMLElement) => toggle(row.dataset.id ?? '') }}
-              >
+              <table class="table runs" class:picking={selected.get().length > 0} aria-label="Runs" aria-busy={!runs.data && !runs.error} use:rowNav={{ toggle: (row: HTMLElement) => toggle(row.dataset.id ?? '') }}>
                 {rowsOrLoading.get() ? (
                   <thead>
                     <tr>
@@ -394,57 +357,32 @@ export default function Runs() {
                   {runs.error && !runs.data ? (
                     <TableState cols={COLS}><ErrorState error={runs.error} retry={() => runs.refresh()} title="Could not load runs" /></TableState>
                   ) : !runs.data ? (
-                    <For each={[0, 1, 2, 3, 4]} key={(i) => i}>
+                    <For each={SKELETON_ROWS} key={(i) => i}>
                       {() => (
                         <tr aria-hidden="true">
-                          {SKELETON_CELLS.map((cell) => (
-                            <td class={cell.cls}>
-                              {cell.prog ? (
-                                <div class="prog"><Skeleton h="2px" /><span><Skeleton w="48px" h="10px" /></span></div>
-                              ) : cell.w ? (
-                                <Skeleton w={cell.w} h="12px" />
-                              ) : null}
-                            </td>
-                          ))}
+                          {SKELETON_CELLS.map((c) => <td class={c.cls}>{c.prog ? <div class="prog"><Skeleton h="2px" /><span><Skeleton w="48px" h="10px" /></span></div> : c.w ? <Skeleton w={c.w} h="12px" /> : null}</td>)}
                         </tr>
                       )}
                     </For>
                   ) : runs.data.length === 0 ? (
                     <TableState cols={COLS}>
                       <EmptyState
-                        icon={Activity}
-                        title="No runs yet"
-                        description={
-                          noDatasets.get()
-                            ? 'Training needs a dataset first: add a YOLO or COCO folder, or generate a sample set.'
-                            : 'Start one to watch its loss, mAP and samples stream in live.'
-                        }
+                        icon={Activity} title="No runs yet"
+                        description={noDatasets.get() ? 'Training needs a dataset first: add a YOLO or COCO folder, or generate a sample set.' : 'Start one to watch its loss, mAP and samples stream in live.'}
                         actions={() => <FirstStepAction noDatasets={noDatasets.get()} primary />}
                       />
                     </TableState>
                   ) : shown.get().length === 0 ? (
                     <TableState cols={COLS}>
-                      <EmptyState
-                        icon={Search}
-                        title="No runs match"
-                        description={emptySummary.get()}
-                        actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>}
-                      />
+                      <EmptyState icon={Search} title="No runs match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
                     </TableState>
                   ) : (
                     <For each={shown.get()} key={(r) => r.id}>
                       {(r) => {
-                        const on = () => selected.get().includes(r().id);
-                        const capped = () => !on() && selected.get().length >= COMPARE_MAX;
-                        const from = computed(() => origin(r().config.weights, modelById.get()));
-                        const items = computed(() => rowItems(r()));
+                        const on = () => selected.get().includes(r().id), from = computed(() => origin(r().config.weights, modelById.get())), items = computed(() => rowItems(r()));
                         return (
                           <tr class="link" class:on={on()} data-row data-id={r().id} aria-label={r().name} onclick={() => router.go(`/runs/${r().id}`)}>
-                            <td class="check" onclick={(e) => e.stopPropagation()}>
-                              <label class="hit" use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
-                                <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${r().name} for comparison`} onchange={() => toggle(r().id)} />
-                              </label>
-                            </td>
+                            <td class="check" onclick={(e) => e.stopPropagation()}>{rowCheck(r, 'hit')}</td>
                             <td class="lead">
                               <a class="name" href={href(`/runs/${r().id}`)} title={r().name} onclick={(e) => e.stopPropagation()}>{r().name}</a>{' '}
                               <span class="sub ctx">
@@ -463,22 +401,16 @@ export default function Runs() {
                                 <span class="prog place">{queuePlace(placeOf(r()) ?? 0)}</span>
                               ) : (
                                 <div class="prog">
-                                  <Progress value={runProgress(r())} size="xs" tone={tone(r())} label={`${r().name} progress`} />{' '}
+                                  <Progress value={runProgress(r())} size="xs" tone={r().status === 'running' ? 'accent' : 'neutral'} label={`${r().name} progress`} />{' '}
                                   <span class="num muted">{`${r().epoch} / ${r().epochs}`}</span>
                                 </div>
                               )}
                             </td>
-                            <td class="r num best" title={r().best ? `Best at epoch ${r().best!.epoch}` : undefined}>
-                              {r().best ? metric(r().best!.map50_95) : <NoValue />}
-                            </td>
+                            <td class="r num best" title={r().best ? `Best at epoch ${r().best!.epoch}` : undefined}>{r().best ? metric(r().best!.map50_95) : <NoValue />}</td>
                             <td class="cq-trend"><RunSpark run={r()} width={96} /></td>
                             <td class="r num muted cq-dur">{trainingSeconds(r(), now.get()) === null ? <NoValue /> : duration(trainingSeconds(r(), now.get()))}</td>
-                            <td class="r muted cq-created">
-                              <time datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time>
-                            </td>
-                            <td class="act" onclick={(e) => e.stopPropagation()}>
-                              {items.get().length ? <Menu label={`${placeOf(r()) !== null ? 'Queue actions' : 'Actions'} for ${r().name}`} items={items.get()} variant="ghost" fixed /> : null}
-                            </td>
+                            <td class="r muted cq-created"><time datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time></td>
+                            <td class="act" onclick={(e) => e.stopPropagation()}>{items.get().length ? <Menu label={menuLabel(r())} items={items.get()} variant="ghost" fixed /> : null}</td>
                           </tr>
                         );
                       }}
@@ -489,22 +421,13 @@ export default function Runs() {
             </div>
           )}
         </Panel>{' '}
-        {runs.data && shown.get().length < runs.data.length ? (
-          <p class="list-foot num">{shown.get().length} of {runs.data.length} {runs.data.length === 1 ? 'run' : 'runs'}</p>
-        ) : null}
+        {runs.data && shown.get().length < runs.data.length ? <p class="list-foot num">{shown.get().length} of {runs.data.length} {runs.data.length === 1 ? 'run' : 'runs'}</p> : null}
         <p class="sr-only" role="status" aria-live="polite" data-filter-status>{filterStatus.get()}</p>
         <p class="sr-only" role="status" aria-live="polite" data-live-note>{liveNote.get()}</p>
       </Page>{' '}
       <RemoveQueuedDialog run={removing.get()} onclose={() => removing.set(null)} onremoved={() => void runs.refresh()} />{' '}
       <StopRun run={stopping.get()} onclose={() => stopping.set(null)} onstopped={() => void runs.refresh()} />
-      <DeleteRun
-        run={deleting.get()}
-        onclose={() => deleting.set(null)}
-        ondeleted={(r) => {
-          selected.set(selected.peek().filter((id) => id !== r.id));
-          void runs.refresh();
-        }}
-      />
+      <DeleteRun run={deleting.get()} onclose={() => deleting.set(null)} ondeleted={(r) => { selected.set(selected.peek().filter((id) => id !== r.id)); void runs.refresh(); }} />
     </>
   );
 }
@@ -512,40 +435,33 @@ export default function Runs() {
 css`
   .count { font-weight: var(--weight-regular); }
   .compare { display: contents; }
-  .cmp-hint, .tool-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .cmp-hint, .tool-hint, .rows-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .cmp-hint { align-self: center; white-space: nowrap; }
-  .tool-hint { display: none; }
-  @media (min-width: 768px) and (max-width: 1023px) {
-    .cmp-hint { display: none; }
-    .tool-hint { display: block; margin-left: auto; white-space: nowrap; }
-  }
+  .tool-hint, .rows, .rows-head, .rows-hint, .ctx { display: none; }
+  @media (min-width: 768px) and (max-width: 1023px) { .cmp-hint { display: none; } .tool-hint { display: block; margin-left: auto; white-space: nowrap; } }
   .scroll { overflow-x: auto; container-type: inline-size; }
+  .runs { table-layout: fixed; }
   .runs .check { position: relative; width: 32px; min-width: 32px; padding: 0; }
   .runs :is(th, td):nth-child(2) { padding-left: var(--space-2); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
-  .hit:has(> input:disabled) { cursor: not-allowed; }
-  input[type='checkbox'] { width: 14px; height: 14px; margin: 0; accent-color: var(--text-primary); cursor: pointer; }
-  input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
+  .hit:has(> input:disabled), .r-check:has(> input:disabled) { cursor: not-allowed; }
+  .runs input[type='checkbox'] { width: 14px; height: 14px; margin: 0; accent-color: var(--text-primary); cursor: pointer; }
+  .runs input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
   .runs .check input { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
   .runs tbody tr:is(:hover, :focus-within, .on) .check input,
   .runs.picking .check input,
   .runs .check input:focus-visible { opacity: 1; }
   @media (pointer: coarse) {
-    .runs .check { width: 44px; }
-    .runs .check input { opacity: 1; }
-    .hit { position: static; min-height: 48px; }
-    input[type='checkbox'] { width: 20px; height: 20px; }
-    .runs td { height: 48px; }
+    .runs .check { width: 44px; } .runs .check input { opacity: 1; }
+    .hit { position: static; min-height: 48px; } .runs input[type='checkbox'] { width: 20px; height: 20px; } .runs td { height: 48px; }
   }
-  .runs { table-layout: fixed; }
-  .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .runs .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell-cut { display: block; overflow: hidden; text-overflow: ellipsis; }
   .prog { display: flex; align-items: center; gap: var(--space-3); width: 120px; }
   .prog span { flex-shrink: 0; min-width: 56px; text-align: right; }
   .best { color: var(--text-primary); font-weight: var(--weight-medium); }
   .place { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .runs .act { width: 40px; padding: 0 var(--space-2) 0 0; text-align: right; }
-  .ctx { display: none; }
   @container (max-width: 1139px) { .runs :global(.cq-trend) { display: none; } }
   @container (max-width: 1023px) { .runs :global(.cq-dur) { display: none; } }
   @container (max-width: 927px) { .runs :global(.cq-created) { display: none; } }
@@ -556,5 +472,35 @@ css`
   }
   @media (max-width: 767px) {
     .scroll:not(.state), .compare { display: none; }
+    .rows { display: block; }
+    .rows-head { display: flex; justify-content: space-between; gap: var(--space-2); height: 48px; align-items: center; padding: 0 var(--space-4) 0 var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); border-bottom: 1px solid var(--line-subtle); }
+    .rows-head:has(+ .rows-hint) { border-bottom: 0; }
+    .rows-head.slot { padding-right: calc(var(--space-4) + 40px); }
+    .rows-hint { display: block; padding: 0 var(--space-4) var(--space-3); border-bottom: 1px solid var(--line-subtle); }
+    .col { margin-left: auto; }
+    .rows li { position: relative; display: flex; align-items: center; min-height: 56px; padding-right: var(--space-4); border-bottom: 1px solid var(--line-subtle); }
+    .rows li:last-child { border-bottom: 0; }
+    .rows li.on { background: var(--bg-active); box-shadow: var(--select-bar); }
+    .rows:not(.choosing) .r-check { display: none; }
+    .rows:not(.choosing) li { padding-left: var(--space-4); }
+    .r-menu { flex-shrink: 0; display: flex; justify-content: flex-end; width: 32px; margin-left: var(--space-2); }
+    .r-check { display: grid; place-items: center; flex-shrink: 0; width: 44px; height: 56px; }
+    .r-check input[type='checkbox'] { -webkit-appearance: none; appearance: none; position: relative; width: 44px; height: 44px; margin: 0; border-radius: var(--radius-sm); cursor: pointer; }
+    .r-check input[type='checkbox']::before { content: ''; position: absolute; inset: 12px; border-radius: 4px; background: var(--bg-raised); box-shadow: inset 0 0 0 1.5px var(--line-control); }
+    .r-check input[type='checkbox']:checked::before { background: var(--text-primary); box-shadow: none; }
+    .r-check input[type='checkbox']:checked::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 12px; border: solid var(--text-inverse); border-width: 0 2px 2px 0; transform: translate(-50%, -60%) rotate(45deg); }
+    .r-check input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
+    .r-check input[type='checkbox']:disabled::before { background: transparent; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--line-control) 50%, transparent); }
+    .r-check input[type='checkbox']:focus-visible { outline: none; }
+    .r-check input[type='checkbox']:focus-visible::before { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); }
+    .r-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding-block: var(--space-2); }
+    .r-text { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .r-name { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+    .r-name .name, .r-val { min-width: 0; font-weight: var(--weight-medium); }
+    .r-meta, .r-cause, .r-age { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+    .r-cause { color: var(--text-secondary); }
+    .sk .r-text { gap: var(--space-2); }
+    .r-end { flex-shrink: 0; display: grid; justify-items: end; gap: 2px; }
+    .r-prog { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; transform-origin: left; background: var(--accent-line); }
   }
 `;

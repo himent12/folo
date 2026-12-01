@@ -7,14 +7,9 @@ import CommandLine from '$lib/ui/CommandLine';
 import Segmented from '$lib/ui/Segmented';
 import type { CheckpointCliBundle, CheckpointCliMode } from './runExport';
 
-export interface CheckpointCliProps {
-  bundle: CheckpointCliBundle;
-}
+export interface CheckpointCliProps { bundle: CheckpointCliBundle; }
 
-const MODES: { value: CheckpointCliMode; label: string }[] = [
-  { value: 'val', label: 'Validate' },
-  { value: 'predict', label: 'Predict' },
-];
+const MODES: { value: CheckpointCliMode; label: string }[] = [{ value: 'val', label: 'Validate' }, { value: 'predict', label: 'Predict' }];
 
 export default function CheckpointCli(props: CheckpointCliProps) {
   const open = signal(false);
@@ -22,18 +17,12 @@ export default function CheckpointCli(props: CheckpointCliProps) {
   const calibrated = signal(false);
   const isVal = () => mode.get() === 'val';
   const command = computed(() =>
-    isVal()
-      ? calibrated.get() ? props.bundle.valThresholds : props.bundle.val
-      : calibrated.get() ? props.bundle.predictThresholds : props.bundle.predict,
+    isVal() ? (calibrated.get() ? props.bundle.valThresholds : props.bundle.val) : (calibrated.get() ? props.bundle.predictThresholds : props.bundle.predict),
   );
   const copied = computed(() =>
     isVal()
-      ? calibrated.get()
-        ? 'Run this command to evaluate the checkpoint and write calibrated thresholds JSON.'
-        : 'Run this command in a terminal to evaluate the run checkpoint.'
-      : calibrated.get()
-        ? 'Run this command to predict with calibrated per-class thresholds.'
-        : 'Run this command in a terminal to predict with the run checkpoint.',
+      ? (calibrated.get() ? 'Run this command to evaluate the checkpoint and write calibrated thresholds JSON.' : 'Run this command in a terminal to evaluate the run checkpoint.')
+      : (calibrated.get() ? 'Run this command to predict with calibrated per-class thresholds.' : 'Run this command in a terminal to predict with the run checkpoint.'),
   );
   const placeholders = computed(() => [
     ...(props.bundle.modelPlaceholder ? [`<path to ${props.bundle.modelPlaceholder}>`] : []),
@@ -57,20 +46,13 @@ export default function CheckpointCli(props: CheckpointCliProps) {
           <label class="ckpt-check">
             <input type="checkbox" checked={calibrated.get()} onchange={(e) => calibrated.set((e.currentTarget as HTMLInputElement).checked)} />
             <span class="cbox" aria-hidden="true"><Check size={11} strokeWidth={2.5} /></span>
-            <span>
-              {isVal() ? <>Save calibrated thresholds (<span class="mono">--save-thresholds</span>)</> : <>Use calibrated thresholds (<span class="mono">--thresholds</span>)</>}
-            </span>
+            <span>{isVal() ? <>Save calibrated thresholds (<span class="mono">--save-thresholds</span>)</> : <>Use calibrated thresholds (<span class="mono">--thresholds</span>)</>}</span>
           </label>
           <CommandLine command={command.get()} label={isVal() ? 'Validate checkpoint CLI command' : 'Predict checkpoint CLI command'} copied={copied.get()} />
           {placeholders.get().length > 0 ? (
             <p class="ckpt-hint">
               Replace{' '}
-              {placeholders.get().map((ph, i) => (
-                <>
-                  {i > 0 ? ' and ' : null}
-                  <span class="mono">{ph}</span>
-                </>
-              ))}{' '}
+              {placeholders.get().map((ph, i) => <>{i > 0 ? ' and ' : null}<span class="mono">{ph}</span></>)}{' '}
               with local paths{!isVal() && !props.bundle.modelPlaceholder ? ' (an image file or folder)' : ' on the server'}.
             </p>
           ) : null}
@@ -90,29 +72,9 @@ css`
   .ckpt-body { display: grid; gap: var(--space-2); padding-top: var(--space-1); min-width: 0; }
   .ckpt-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
   .ckpt-shell, .ckpt-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-  .ckpt-check {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-    cursor: pointer;
-    width: fit-content;
-  }
+  .ckpt-check { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); cursor: pointer; width: fit-content; }
   .ckpt-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  .cbox {
-    display: grid;
-    place-items: center;
-    width: 14px;
-    height: 14px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--line-control);
-    background: var(--bg-inset);
-    color: transparent;
-    flex-shrink: 0;
-  }
+  .cbox { display: grid; place-items: center; width: 14px; height: 14px; border-radius: var(--radius-xs); border: 1px solid var(--line-control); background: var(--bg-inset); color: transparent; flex-shrink: 0; }
   .ckpt-check input:checked + .cbox { border-color: var(--text-primary); background: var(--text-primary); color: var(--bg-panel); }
   .ckpt-check input:focus-visible + .cbox { outline: var(--size-focus-ring) solid var(--focus); outline-offset: 2px; }
   .ckpt-hint .mono, .ckpt-check .mono { color: var(--text-secondary); }

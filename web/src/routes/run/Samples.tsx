@@ -1,4 +1,4 @@
-// Evaluation sample grid and full-size SampleInspector modal with keyboard navigation and confidence/box filters.
+// Evaluation sample grid (`Samples`) and full-size `SampleInspector` modal with keyboard navigation and box filters.
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import ImageOff from '$icons/image-off';
@@ -19,26 +19,14 @@ import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
 
 export interface SamplesProps {
-  runId: string;
-  classes: string[];
-  epochsDone: number;
-  title?: string;
-  unavailable?: boolean;
-  datasetGone?: boolean;
-  ended?: boolean;
-  pending?: boolean;
+  runId: string; classes: string[]; epochsDone: number; title?: string;
+  unavailable?: boolean; datasetGone?: boolean; ended?: boolean; pending?: boolean;
 }
 
 export interface SampleInspectorProps {
-  samples: Sample[];
-  index: number | null;
-  onindex: (i: number | null) => void;
-  epoch: number | undefined;
-  classes: string[];
-  preds: (s: Sample) => ScoredBox[];
-  truth: (s: Sample) => Box[];
-  describe: (s: Sample) => string;
-  datasetGone?: boolean;
+  samples: Sample[]; index: number | null; onindex: (i: number | null) => void;
+  epoch: number | undefined; classes: string[]; preds: (s: Sample) => ScoredBox[];
+  truth: (s: Sample) => Box[]; describe: (s: Sample) => string; datasetGone?: boolean;
 }
 
 const fileCaches = new WeakMap<object, Map<string, Promise<string | null>>>();
@@ -56,10 +44,7 @@ export function imageFileName(datasetId: string, imageId: string): Promise<strin
     const cache = names;
     p = Number.isFinite(at)
       ? api.datasetImages(datasetId, { offset: at, limit: 1 }).then(
-          (r) => {
-            const img = r.images[0];
-            return img && img.id === imageId ? (img.file.split(/[\\/]/).pop() ?? img.file) : null;
-          },
+          (r) => { const img = r.images[0]; return img && img.id === imageId ? (img.file.split(/[\\/]/).pop() ?? img.file) : null; },
           () => null,
         )
       : Promise.resolve(null);
@@ -73,16 +58,13 @@ export function imageFileName(datasetId: string, imageId: string): Promise<strin
 export function SampleInspector(props: SampleInspectorProps) {
   const sample = computed(() => (props.index === null ? null : (props.samples[props.index] ?? null)));
   const file = signal<string | null>(null);
-
   effect(() => {
     const s = sample.get();
     file.set(null);
     if (!s || props.datasetGone) return;
     let live = true;
     void imageFileName(s.dataset_id, s.image_id).then((n) => live && file.set(n));
-    return () => {
-      live = false;
-    };
+    return () => { live = false; };
   });
 
   const count = () => props.samples.length;
@@ -138,13 +120,9 @@ export function SampleInspector(props: SampleInspectorProps) {
           style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}
         >
           <DatasetImage
-            datasetId={sample.get()!.dataset_id}
-            imageId={sample.get()!.image_id}
-            width={sample.get()!.width}
-            height={sample.get()!.height}
-            boxes={props.preds(sample.get()!)}
-            truth={props.truth(sample.get()!)}
-            classes={props.classes}
+            datasetId={sample.get()!.dataset_id} imageId={sample.get()!.image_id}
+            width={sample.get()!.width} height={sample.get()!.height}
+            boxes={props.preds(sample.get()!)} truth={props.truth(sample.get()!)} classes={props.classes}
           />
         </div>
       ) : null}
@@ -176,45 +154,25 @@ export default function Samples(props: SamplesProps) {
   const wide = new MediaQuery(media.desktop, false);
   const rid = computed(() => props.runId);
   const done = computed(() => props.epochsDone);
-  const epoch = computed(() => {
-    const n = done.get();
-    const p = pick.get();
-    return p === 'latest' || Number(p) > n ? n : Number(p);
-  });
+  const epoch = computed(() => { const n = done.get(), p = pick.get(); return p === 'latest' || Number(p) > n ? n : Number(p); });
   const samples = new Resource((s) => (done.get() > 0 ? hub.api.runSamples(rid.get(), epoch.get(), s) : Promise.resolve(null)));
 
-  effect(() => {
-    const n = done.get();
-    const p = pick.peek();
-    if (p !== 'latest' && Number(p) > n) pick.set('latest');
-  });
-  effect(() => {
-    const cur = open.get();
-    if (cur !== null && cur >= (samples.data?.samples.length ?? 0)) open.set(null);
-  });
+  effect(() => { const n = done.get(), p = pick.peek(); if (p !== 'latest' && Number(p) > n) pick.set('latest'); });
+  effect(() => { const cur = open.get(); if (cur !== null && cur >= (samples.data?.samples.length ?? 0)) open.set(null); });
 
   const options = computed(() => {
     const n = props.epochsDone;
     return [
       { value: 'latest', label: `Latest (epoch ${Math.max(1, n)})` },
-      ...Array.from({ length: n }, (_, i) => n - i)
-        .filter((e) => e === 1 || e % 5 === 0)
-        .map((e) => ({ value: String(e), label: `Epoch ${e}` })),
+      ...Array.from({ length: n }, (_, i) => n - i).filter((e) => e === 1 || e % 5 === 0).map((e) => ({ value: String(e), label: `Epoch ${e}` })),
     ];
   });
 
   const preds = (s: Sample) => (show.get() === 'truth' ? [] : s.pred.filter((p) => p.score >= conf.get()));
   const truth = (s: Sample) => (show.get() === 'pred' ? [] : s.truth);
   const hits = (s: Sample) => s.pred.filter((p) => p.score >= conf.get()).length;
-  const shown = computed(() => {
-    const all = samples.data?.samples ?? [];
-    return showAll.get() ? all : all.slice(0, FIRST.get());
-  });
-  const confSlider = () => (
-    <div class="conf">
-      <Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline />
-    </div>
-  );
+  const shown = computed(() => { const all = samples.data?.samples ?? []; return showAll.get() ? all : all.slice(0, FIRST.get()); });
+  const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline /></div>;
 
   return (
     <>
@@ -226,16 +184,7 @@ export default function Samples(props: SamplesProps) {
           <>
             {props.epochsDone > 0 ? (
               <div class="ctl">
-                <Segmented
-                  size="sm"
-                  label="Show boxes"
-                  bind:value={show}
-                  options={[
-                    { value: 'both', label: 'Both' },
-                    { value: 'pred', label: 'Predicted' },
-                    { value: 'truth', label: 'Truth' },
-                  ]}
-                />
+                <Segmented size="sm" label="Show boxes" bind:value={show} options={[{ value: 'both', label: 'Both' }, { value: 'pred', label: 'Predicted' }, { value: 'truth', label: 'Truth' }]} />
                 <Select size="sm" label="Epoch" bind:value={pick} options={options.get()} />
                 {wide.current ? confSlider() : null}
               </div>
@@ -248,15 +197,8 @@ export default function Samples(props: SamplesProps) {
             <div class="bar">
               <div class="legend" aria-hidden="true">
                 <span><i class="solid"></i>prediction</span>
-                <span>
-                  <i class="dashed"></i>
-                  <span class="long">ground truth</span>
-                  <span class="short">truth</span>
-                </span>
-                <span class="count-key">
-                  <span class="long">n/m = predictions / true boxes</span>
-                  <span class="short">n/m = predicted / true</span>
-                </span>
+                <span><i class="dashed"></i><span class="long">ground truth</span><span class="short">truth</span></span>
+                <span class="count-key"><span class="long">n/m = predictions / true boxes</span><span class="short">n/m = predicted / true</span></span>
               </div>
               {!wide.current ? confSlider() : null}
             </div>
@@ -271,9 +213,7 @@ export default function Samples(props: SamplesProps) {
         ) : samples.error && !samples.data ? (
           <ErrorState error={samples.error} retry={() => samples.refresh()} compact />
         ) : !samples.data || props.pending ? (
-          <div class="grid" ref={gridEl}>
-            <Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index>
-          </div>
+          <div class="grid" ref={gridEl}><Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index></div>
         ) : (
           <>
             <div class="grid" ref={gridEl}>
@@ -286,17 +226,11 @@ export default function Samples(props: SamplesProps) {
                     aria-label={`Open sample ${s().image_id}: ${hits(s())} predictions, ${s().truth.length} ground-truth boxes`}
                   >
                     {props.datasetGone ? (
-                      <span class="gone">
-                        <ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />
-                        The dataset was removed
-                      </span>
+                      <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
                     ) : (
                       <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />
                     )}
-                    <span class="count num">
-                      {hits(s())}
-                      <span class="faint">/{s().truth.length}</span>
-                    </span>
+                    <span class="count num">{hits(s())}<span class="faint">/{s().truth.length}</span></span>
                   </button>
                 )}
               </For>
@@ -329,14 +263,8 @@ css`
   .bar-c { container-type: inline-size; margin-bottom: var(--space-3); }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); min-height: var(--control-sm); }
   .legend .short { display: none; }
-  @container (max-width: 640px) {
-    .legend .long { display: none; }
-    .legend .short { display: inline; }
-  }
-  @container (max-width: 560px) {
-    .bar { flex-direction: column; align-items: stretch; }
-    .bar .conf { flex: none; width: 100%; min-width: 0; }
-  }
+  @container (max-width: 640px) { .legend .long { display: none; } .legend .short { display: inline; } }
+  @container (max-width: 560px) { .bar { flex-direction: column; align-items: stretch; } .bar .conf { flex: none; width: 100%; min-width: 0; } }
   .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .legend > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .legend i { width: 14px; height: 10px; border-radius: 1px; }
@@ -348,47 +276,14 @@ css`
   .more:hover { color: var(--text-primary); }
   @media (pointer: coarse) { .more { height: 44px; } }
   .grid :global(.cell-sk) { aspect-ratio: 4 / 3; }
-  .cell {
-    position: relative;
-    display: block;
-    border-radius: var(--radius-md);
-    overflow: hidden;
-    box-shadow: 0 0 0 1px var(--line-subtle);
-    transition: box-shadow var(--dur-fast) var(--ease-standard);
-  }
+  .cell { position: relative; display: block; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
   .cell:hover { box-shadow: 0 0 0 1px var(--line-strong); }
   .cell:focus-visible { outline-offset: 2px; }
-  .count {
-    position: absolute;
-    right: 4px;
-    bottom: 4px;
-    padding: 1px 6px;
-    border-radius: var(--radius-xs);
-    background: #000000b3;
-    color: #fff;
-    font-size: var(--type-micro-size); /* small: image chip (the thumbnail's box count) */
-    line-height: 14px;
-  }
+  .count { position: absolute; right: 4px; bottom: 4px; padding: 1px 6px; border-radius: var(--radius-xs); background: #000000b3; color: #fff; font-size: var(--type-micro-size); /* small: image chip */ line-height: 14px; }
   .count .faint { color: #ffffff99; }
   .none { color: var(--text-tertiary); }
-  .gone {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-1);
-    width: 100%;
-    height: 100%;
-    padding: var(--space-2);
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-    text-align: center;
-    background: var(--bg-inset);
-  }
+  .gone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); width: 100%; height: 100%; padding: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: center; background: var(--bg-inset); }
   .big { margin-inline: auto; border-radius: var(--radius-md); overflow: hidden; }
   .pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  @media (max-width: 767px) {
-    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .ctl :global(.seg) { display: none; }
-  }
+  @media (max-width: 767px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ctl :global(.seg) { display: none; } }
 `;

@@ -10,20 +10,13 @@ import type { QueueRequest, Run } from '$lib/api/types';
 import type { MenuItem } from '$lib/ui/Menu';
 import { toast } from '$lib/ui/toast';
 
-/** Label for promoting a queued run to the front (`Start next` or `Start now`). */
 export const startLabel = (training: Pick<Run, 'name'> | null | undefined) => (training ? 'Start next' : 'Start now');
-
-/** Tooltip/description for promoting a queued run. */
 export const startHint = (training: Pick<Run, 'name'> | null | undefined) =>
   training ? `Moves it to the front. It starts when ${training.name} finishes: FOLO never interrupts a run.` : 'Starts it now: nothing else is training.';
 
 /** Applies an optimistic queue move, reverts on failure, and toasts the outcome. */
 export async function moveQueued(
-  run: Pick<Run, 'id' | 'name'>,
-  req: QueueRequest,
-  apply: () => () => void,
-  refresh: () => void,
-  training?: Pick<Run, 'name'> | null,
+  run: Pick<Run, 'id' | 'name'>, req: QueueRequest, apply: () => () => void, refresh: () => void, training?: Pick<Run, 'name'> | null,
 ): Promise<Run | null> {
   const undo = apply();
   try {
@@ -46,40 +39,24 @@ export async function moveQueued(
 
 export const REMOVE_LABEL = 'Remove from queue';
 export const removeTitle = (name: string) => `Remove ${name} from the queue?`;
-
-/** Confirm dialog description explaining whether removing deletes or stops the queued run. */
 export const removeDescription = (run: Pick<Run, 'started'>) =>
   run.started
     ? 'It stops waiting and keeps what it trained so far. You can resume it later.'
     : 'It has not started yet, so nothing is lost: it leaves the queue and the runs list. You can start it again from New run.';
-
-/** Toast deduplication key for a run's queue status notifications. */
 export const queueToastKey = (id: string) => `run-queue:${id}`;
-
-/** Shows the removal confirmation toast replacing any prior queued toast for `run`. */
-export function removedToast(run: Pick<Run, 'id' | 'name'>): void {
-  toast.success(`Removed ${run.name} from the queue`, undefined, undefined, { key: queueToastKey(run.id) });
-}
+export const removedToast = (run: Pick<Run, 'id' | 'name'>): void =>
+  void toast.success(`Removed ${run.name} from the queue`, undefined, undefined, { key: queueToastKey(run.id) });
 
 /** Removes a queued run (deletes if never started, stops if resumed). */
 export async function removeQueued(run: Pick<Run, 'id' | 'started'>): Promise<Run | null> {
-  if (run.started) {
-    const r = await hub.api.stopRun(run.id);
-    runsChanged();
-    return r;
-  }
-  await hub.api.deleteRun(run.id);
+  const r = run.started ? await hub.api.stopRun(run.id) : (await hub.api.deleteRun(run.id), null);
   runsChanged();
-  return null;
+  return r;
 }
 
-/** Builds the canonical queue action menu items in order (`Start next`, `Move up`, `Move down`, `Remove from queue`). */
+/** Builds canonical queue action menu items (`Start next`, `Move up`, `Move down`, `Remove from queue`). */
 export function queueItems(
-  position: number,
-  waiting: number,
-  training: Pick<Run, 'name'> | null | undefined,
-  move: (req: QueueRequest) => void,
-  remove: () => void,
+  position: number, waiting: number, training: Pick<Run, 'name'> | null | undefined, move: (req: QueueRequest) => void, remove: () => void,
 ): MenuItem[] {
   const out: MenuItem[] = [];
   if (position > 1 || !training) out.push({ label: startLabel(training), icon: ChevronsUp, onclick: () => move({ action: 'start' }) });
@@ -89,7 +66,6 @@ export function queueItems(
   return out;
 }
 
-/** Estimated run length range in seconds, or null if unknown. */
 export type Length = { lo: number; hi: number } | null;
 
 /** Sums remaining time of the active run (`left`) and queued runs ahead (`lengths`), flagging unknown parts as a floor. */

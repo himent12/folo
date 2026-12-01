@@ -10,7 +10,6 @@ import { withoutInexactSeed } from '$lib/seed';
 import { timeRange } from '$lib/throughput';
 import { moveQueued, queueWait, type Length } from './queueActions';
 
-/** Inputs read by `queueState`. */
 export interface QueueSource {
   run: () => Run | undefined;
   live: LiveRun;
@@ -40,16 +39,10 @@ export function queueState({ run, live, others, system }: QueueSource) {
   });
   const frontKey = computed(() => inFront.get().map((r) => r.id).join(' '));
   const frontLengths = new Resource(async (s) => {
-    const key = frontKey.get();
-    const rs = untrack(() => inFront.get());
+    const key = frontKey.get(), rs = untrack(() => inFront.get());
     if (!key || !hasFeature(system.data, 'run_estimate')) return { key, lengths: rs.map((): Length => null) };
     const lengths = await Promise.all(
-      rs.map((r) =>
-        hub.api.estimateRun(withoutInexactSeed({ ...r.config, name: r.name }), s).then(
-          (e): Length => ({ lo: e.est_total_s_low, hi: e.est_total_s_high }),
-          (): Length => null,
-        ),
-      ),
+      rs.map((r) => hub.api.estimateRun(withoutInexactSeed({ ...r.config, name: r.name }), s).then((e): Length => ({ lo: e.est_total_s_low, hi: e.est_total_s_high }), (): Length => null)),
     );
     return { key, lengths };
   });
@@ -74,23 +67,19 @@ export function queueState({ run, live, others, system }: QueueSource) {
       if (!mounted || hub.epoch !== epoch) return;
       void others.refresh();
       const tok = live.queueToken?.();
-      hub.api.run(id).then(
-        (r) => {
-          if (!mounted || hub.epoch !== epoch) return;
-          if (tok && live.applyQueueSnapshot) return live.applyQueueSnapshot(id, r, tok);
-          if (r.status === 'queued' && live.run?.status !== 'queued') return;
-          if (live.run?.id === id) live.run = { ...live.run, status: r.status, started: r.started, queue_position: r.queue_position ?? null, resolved: r.resolved ?? live.run.resolved };
-        },
-        () => {},
-      );
+      hub.api.run(id).then((r) => {
+        if (!mounted || hub.epoch !== epoch) return;
+        if (tok && live.applyQueueSnapshot) return live.applyQueueSnapshot(id, r, tok);
+        if (r.status === 'queued' && live.run?.status !== 'queued') return;
+        if (live.run?.id === id) live.run = { ...live.run, status: r.status, started: r.started, queue_position: r.queue_position ?? null, resolved: r.resolved ?? live.run.resolved };
+      }, () => {});
     };
     const moveTok = live.queueToken?.();
     const r = await moveQueued(
       cur,
       req,
       () => {
-        const list = others.data;
-        const prev = live.run?.queue_position ?? null;
+        const list = others.data, prev = live.run?.queue_position ?? null;
         const optimisticList = list ? withQueueMove(list, id, req) : null;
         if (optimisticList) others.set(optimisticList);
         const next = optimisticList?.find((x) => x.id === id)?.queue_position ?? null;
