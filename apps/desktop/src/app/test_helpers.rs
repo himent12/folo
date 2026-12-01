@@ -1,23 +1,85 @@
 //! Shared headless driving, input, scene-inspection, and fixture helpers for `app/*_tests.rs`.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use folo_ui::{
-    AppContext, Bounds, Context, HeadlessApp, HeadlessOptions, KeyDownEvent, Keystroke, MonoSprite,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Primitive, Quad, Render,
-    ScaledPixels, Scene, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, WindowBounds, WindowHandle,
-    WindowOptions, point, px, size,
+    AppContext, Bounds, Context, Entity, ExternalPaths, FileDropEvent, HeadlessApp, HeadlessOptions,
+    KeyDownEvent, Keystroke, MonoSprite, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PlatformInput, Primitive, Quad, Render, ScaledPixels, Scene, ScrollDelta, ScrollWheelEvent, TouchPhase,
+    Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 
-use super::select_driving::{click_n_at, press};
-use super::tests::{drive, open, open_with, wait_for_held};
-use super::{FoloApp, Route};
+use super::select_driving::{click_n_at, click_option, press};
+use super::{DeleteTarget, FoloApp, Route};
 use crate::api::mock::{Held, MockBackend};
-use crate::api::{ApiError, BBox, Backend, ImageSize, PredictResponse, Sample, ScoredBox, Timing};
+use crate::api::{
+    ApiError, BBox, Backend, BenchEntryStatus, ImageSize, PredictResponse, Sample, ScoredBox, Timing,
+};
+use crate::input::TextInput;
 use crate::screens::playground::{BatchItemResult, BatchItemStatus, PlayBatchItem, PlayBatchSource};
 use crate::theme::{Mode, Theme};
+
+/// The app on the demo data (frozen: no live clock), its lists loaded.
+pub(crate) fn open() -> (HeadlessApp, WindowHandle<FoloApp>) {
+    open_with(Arc::new(MockBackend::new(4200, true)))
+}
+/// [`open`] on a demo backend the test keeps a hand on.
+pub(crate) fn open_with(api: Arc<MockBackend>) -> (HeadlessApp, WindowHandle<FoloApp>) {
+    let h = AppHarness::open_ext(api, 1280., 800., 1.0, Mode::Dark, false, false);
+    (h.app, h.window)
+}
+/// Runs `f` on the app, then lets every fetch it started answer.
+pub(crate) fn drive<R>(
+    app: &mut HeadlessApp,
+    window: WindowHandle<FoloApp>,
+    f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R,
+) -> R {
+    let r = app.update(|cx| window.update(cx, f).expect("the window is open"));
+    app.run_until_idle();
+    r
+}
+/// Pumps foreground work (and draws frames when `draw` is true) until `held` reaches its hold point.
+pub(crate) fn wait_for_held(
+    app: &mut HeadlessApp,
+    window: WindowHandle<FoloApp>,
+    held: &Held,
+    draw: bool,
+    label: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut first_frame, mut drew_idle) = (draw, false);
+    loop {
+        if held.is_held() {
+            return;
+        }
+        if draw && (first_frame || app.wants_frame(window.into())) {
+            (first_frame, drew_idle) = (false, false);
+            app.frame(window.into());
+            if held.is_held() {
+                return;
+            }
+        }
+        if app.pump_progress(Duration::from_millis(5)) {
+            drew_idle = false;
+            continue;
+        }
+        if held.is_held() {
+            return;
+        }
+        if app.dispatcher().is_idle() {
+            if draw && !drew_idle {
+                drew_idle = true;
+                app.frame(window.into());
+                continue;
+            }
+            panic!("held request '{label}' was never dispatched (dispatcher is idle)");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for held request '{label}'");
+    }
+}
 
 /// Headless `FoloApp` test driver pairing a `HeadlessApp` with its `WindowHandle`.
 pub(crate) struct AppHarness {
@@ -28,8 +90,11 @@ pub(crate) struct AppHarness {
 impl AppHarness {
     /// Opens the frozen demo app at 1280×800 dark mode with core lists loaded.
     pub(crate) fn open() -> Self {
-        let (app, window) = open();
-        Self { app, window }
+        Self::open_ext(Arc::new(MockBackend::new(4200, true)), 1280., 800., 1.0, Mode::Dark, false, false)
+    }
+    /// Opens the frozen demo app with an empty server (no datasets, runs, or models).
+    pub(crate) fn open_empty() -> Self {
+        Self::open_with(Arc::new(MockBackend::new(4200, true).empty()))
     }
     /// Opens the frozen demo app at `(w, h)` dark mode with core lists loaded.
     pub(crate) fn open_at(w: f32, h: f32) -> Self {
@@ -37,8 +102,7 @@ impl AppHarness {
     }
     /// Opens the app over a caller-held [`MockBackend`] at 1280×800 dark mode.
     pub(crate) fn open_with(api: Arc<MockBackend>) -> Self {
-        let (app, window) = open_with(api);
-        Self { app, window }
+        Self::open_ext(api, 1280., 800., 1.0, Mode::Dark, false, false)
     }
     /// Opens the app over any [`Backend`] at `(w, h)` and `scale_factor`, settled.
     pub(crate) fn open_scaled(api: Arc<dyn Backend>, w: f32, h: f32, scale_factor: f32) -> Self {
@@ -48,7 +112,11 @@ impl AppHarness {
     }
     /// Opens the frozen demo app at `(w, h)` in `mode` with app & text-input keybindings bound.
     pub(crate) fn open_keys(w: f32, h: f32, mode: Mode) -> Self {
-        let mut h = Self::open_ext(Arc::new(MockBackend::new(4200, true)), w, h, 1.0, mode, true, false);
+        Self::open_api_keys(Arc::new(MockBackend::new(4200, true)), w, h, mode)
+    }
+    /// Opens the app over `api` at `(w, h)` in `mode` with keybindings bound, settled.
+    pub(crate) fn open_api_keys(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self {
+        let mut h = Self::open_ext(api, w, h, 1.0, mode, true, false);
         h.settle();
         h
     }
@@ -91,12 +159,40 @@ impl AppHarness {
     ) -> R {
         drive(&mut self.app, self.window, f)
     }
+    /// Runs `f` on the app, pumps idle, and draws one frame.
+    pub(crate) fn drive_frame<R>(
+        &mut self,
+        f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R,
+    ) -> R {
+        let r = self.drive(f);
+        self.frame();
+        r
+    }
+    /// Runs `f` on the app, pumps idle, and settles frames/fetches.
+    pub(crate) fn drive_settle<R>(
+        &mut self,
+        f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R,
+    ) -> R {
+        let r = self.drive(f);
+        self.settle();
+        r
+    }
     /// Runs `f` on the app without pumping background work (safe while requests are held).
     pub(crate) fn update<R>(
         &mut self,
         f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R,
     ) -> R {
         self.app.update(|cx| self.window.update(cx, f).expect("the window is open"))
+    }
+    /// Runs `f` and pumps background work until at most `held` tasks remain held.
+    pub(crate) fn step_held<R>(
+        &mut self,
+        held: usize,
+        f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R,
+    ) -> R {
+        let r = self.update(f);
+        self.app.run_until_held(held);
+        r
     }
     /// Reads immutable app state after pumping idle.
     pub(crate) fn read<R>(&mut self, f: impl FnOnce(&FoloApp) -> R) -> R {
@@ -109,7 +205,38 @@ impl AppHarness {
             cx.notify();
         });
     }
-    /// First loaded dataset, run, or model id.
+    /// Mutates app state, marks dirty, and draws one frame.
+    pub(crate) fn notify_frame(&mut self, f: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>)) {
+        self.notify(f);
+        self.frame();
+    }
+    /// Mutates app state, marks dirty, and settles frames/fetches.
+    pub(crate) fn notify_settle(&mut self, f: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>)) {
+        self.notify(f);
+        self.settle();
+    }
+    /// Sets text on a `TextInput` entity obtained from `which`.
+    pub(crate) fn set_input(&mut self, which: impl FnOnce(&FoloApp) -> Entity<TextInput>, text: &str) {
+        let text = text.to_string();
+        self.drive(move |t, _, cx| which(t).update(cx, |i, cx| i.set_text(text, cx)));
+    }
+    /// Asks and confirms deletion of run `id`.
+    pub(crate) fn delete_run(&mut self, id: &str) {
+        let id = id.to_string();
+        self.drive(move |t, w, cx| {
+            t.ask_delete(DeleteTarget::Run(id), w, cx);
+            t.delete_confirmed(cx);
+        });
+    }
+    /// Asks and confirms deletion of dataset `id`.
+    pub(crate) fn delete_dataset(&mut self, id: &str) {
+        let id = id.to_string();
+        self.drive(move |t, w, cx| {
+            t.ask_delete(DeleteTarget::Dataset(id), w, cx);
+            t.delete_confirmed(cx);
+        });
+    }
+    /// First loaded dataset id.
     pub(crate) fn first_ds(&mut self) -> String {
         self.read(|t| t.store.datasets.ready().unwrap()[0].id.clone())
     }
@@ -120,6 +247,78 @@ impl AppHarness {
     /// First loaded model id.
     pub(crate) fn first_model(&mut self) -> String {
         self.read(|t| t.store.models.ready().unwrap()[0].id.clone())
+    }
+    /// First loaded model id different from `other`.
+    pub(crate) fn other_model(&mut self, other: &str) -> String {
+        self.read(|t| t.store.models.ready().unwrap().iter().find(|m| m.id != other).unwrap().id.clone())
+    }
+    /// Stages a demo dataset image on Playground and returns `(current_model, other_model)`.
+    pub(crate) fn stage_play_image(&mut self) -> (String, String) {
+        let ids = self.drive(|t, w, cx| {
+            t.navigate(Route::Playground, w, cx);
+            t.play_dataset_image("ds_3b91", "img_03417", cx);
+            let cur = t.play_model.clone().expect("best model picked");
+            let other = t.store.models.ready().unwrap().iter().find(|m| m.id != cur).unwrap().id.clone();
+            (cur, other)
+        });
+        assert!(self.read(|t| t.play_pred.ready().is_some()), "predicted");
+        ids
+    }
+    /// Navigates to the first completed entry of benchmark `bid` and settles.
+    pub(crate) fn open_done_bench_entry(&mut self, bid: &str) -> String {
+        self.nav(Route::Bench(bid.into()));
+        self.drive_settle(|t, w, cx| {
+            let eid = t
+                .bench
+                .entries
+                .get(bid)
+                .and_then(|l| l.ready())
+                .unwrap()
+                .iter()
+                .find(|e| e.status == BenchEntryStatus::Done)
+                .expect("done bench entry")
+                .id
+                .clone();
+            t.navigate(Route::BenchEntry(bid.into(), eid.clone()), w, cx);
+            eid
+        })
+    }
+    /// Pre-programs the headless file prompt response.
+    pub(crate) fn answer_prompts(&mut self, paths: Option<Vec<PathBuf>>) {
+        self.app.platform().answer_prompts(paths);
+    }
+    /// Picks image path(s) via Playground's file picker and settles.
+    pub(crate) fn pick_paths(&mut self, paths: Vec<PathBuf>) {
+        self.answer_prompts(Some(paths));
+        self.drive_settle(|t, w, cx| t.pick_image(w, cx));
+    }
+    /// Picks a folder via Playground's folder picker and settles.
+    pub(crate) fn pick_folder(&mut self, dir: &Path) {
+        self.answer_prompts(Some(vec![dir.to_path_buf()]));
+        self.drive_settle(|t, w, cx| t.pick_play_folder(w, cx));
+    }
+    /// Pre-programs a save-file prompt for `path`, runs `f`, and settles.
+    pub(crate) fn save_prompt(&mut self, path: &Path, f: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>)) {
+        self.answer_prompts(Some(vec![path.to_path_buf()]));
+        self.drive_settle(|t, _, cx| f(t, cx));
+    }
+    /// Drops `paths` at `(x, y)` and pumps background work.
+    pub(crate) fn drop_files(&mut self, paths: Vec<PathBuf>, x: f32, y: f32) {
+        let (at, ext) = (point(px(x), px(y)), ExternalPaths::new(paths));
+        self.sim(PlatformInput::FileDrop(FileDropEvent::Entered { position: at, paths: ext }));
+        self.sim(PlatformInput::FileDrop(FileDropEvent::Submit { position: at }));
+    }
+    /// Moves the pointer to `(x, y)` without pressing and draws a frame.
+    pub(crate) fn hover(&mut self, x: f32, y: f32) {
+        self.mouse_move(x, y, false);
+        self.frame();
+    }
+    /// Title and body of the most recent toast.
+    pub(crate) fn last_toast_pair(&mut self) -> (String, String) {
+        self.read(|t| {
+            let toast = t.toasts.last().expect("a toast");
+            (toast.title.to_string(), toast.body.as_ref().map(|b| b.to_string()).unwrap_or_default())
+        })
     }
     /// Draws one frame.
     pub(crate) fn frame(&mut self) {
@@ -145,27 +344,30 @@ impl AppHarness {
     }
     /// Navigates to `route` and settles frames and fetches.
     pub(crate) fn nav(&mut self, route: Route) {
-        self.drive(|this, w, cx| this.navigate(route, w, cx));
-        self.settle();
+        self.drive_settle(|this, w, cx| this.navigate(route, w, cx));
     }
     /// Focuses `key` via `FoloApp::focus_key` and draws a frame.
     pub(crate) fn focus(&mut self, key: &str) {
-        self.drive(|this, w, cx| {
+        self.drive_frame(|this, w, cx| {
             this.focus_key(key, w, cx);
             cx.notify();
         });
-        self.frame();
     }
-    /// Focuses `key` and presses Enter.
+    /// Focuses `key` and presses Enter (full down+up).
     pub(crate) fn activate(&mut self, key: &str) {
         self.focus(key);
         self.press("enter");
+    }
+    /// Focuses `key` and sends `KeyDown("enter")`.
+    pub(crate) fn activate_enter(&mut self, key: &str) {
+        self.focus(key);
+        self.key_down("enter");
     }
     /// Whether `key`'s focus handle is currently focused (`false` if unregistered).
     pub(crate) fn is_focused(&mut self, key: &str) -> bool {
         self.drive(|this, w, _| this.focus.borrow().get(key).is_some_and(|fh| fh.is_focused(w)))
     }
-    /// Whether `key`'s focus handle is currently mounted in the window's Tab tree (`false` if unregistered).
+    /// Whether `key`'s focus handle is currently mounted in the window's Tab tree.
     pub(crate) fn is_mounted(&mut self, key: &str) -> bool {
         self.drive(|this, w, _| this.focus.borrow().get(key).is_some_and(|fh| w.is_focus_mounted(fh)))
     }
@@ -178,6 +380,13 @@ impl AppHarness {
         let keys = self.focus_keys();
         for k in expected {
             assert!(keys.iter().any(|x| x == k), "missing focus key {k:?} in {keys:?}");
+        }
+    }
+    /// Asserts that none of the keys in `absent` are registered on `this.focus`.
+    pub(crate) fn assert_no_keys(&mut self, absent: &[&str]) {
+        let keys = self.focus_keys();
+        for k in absent {
+            assert!(!keys.iter().any(|x| x == k), "unexpected focus key {k:?} in {keys:?}");
         }
     }
     /// Current clipboard text, or empty string.
@@ -214,36 +423,37 @@ impl AppHarness {
     }
     /// Sends a left `MouseDown` with `click_count` and pumps idle.
     pub(crate) fn mouse_down(&mut self, x: f32, y: f32, click_count: usize) {
-        let ev = MouseDownEvent {
+        self.sim(PlatformInput::MouseDown(MouseDownEvent {
             button: MouseButton::Left,
             position: point(px(x), px(y)),
             click_count,
             ..Default::default()
-        };
-        self.sim(PlatformInput::MouseDown(ev));
+        }));
     }
     /// Sends a left `MouseUp` with `click_count` and pumps idle.
     pub(crate) fn mouse_up(&mut self, x: f32, y: f32, click_count: usize) {
-        let ev = MouseUpEvent {
+        self.sim(PlatformInput::MouseUp(MouseUpEvent {
             button: MouseButton::Left,
             position: point(px(x), px(y)),
             click_count,
             ..Default::default()
-        };
-        self.sim(PlatformInput::MouseUp(ev));
+        }));
     }
     /// Sends a `MouseMove` with optional left button held and pumps idle.
     pub(crate) fn mouse_move(&mut self, x: f32, y: f32, pressed: bool) {
-        let ev = MouseMoveEvent {
+        self.sim(PlatformInput::MouseMove(MouseMoveEvent {
             position: point(px(x), px(y)),
             pressed_button: pressed.then_some(MouseButton::Left),
             ..Default::default()
-        };
-        self.sim(PlatformInput::MouseMove(ev));
+        }));
     }
     /// Hover-moves to `(x, y)` then left-clicks with `click_count`.
     pub(crate) fn click_n(&mut self, x: f32, y: f32, click_count: usize) {
         click_n_at(&mut self.app, self.window, x, y, click_count);
+    }
+    /// Opens select menu `key` and clicks option `option`.
+    pub(crate) fn click_option(&mut self, key: &'static str, option: usize) {
+        click_option(&mut self.app, self.window, key, option);
     }
     /// Left-clicks at `(x, y)` without a separate pre-hover frame, then draws a frame.
     pub(crate) fn tap(&mut self, x: f32, y: f32) {
@@ -253,14 +463,15 @@ impl AppHarness {
     }
     /// Sends a pixel scroll-wheel event at `(x, y)` with vertical delta `dy`, draws and pumps.
     pub(crate) fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
-        let ev = ScrollWheelEvent {
-            position: point(px(x), px(y)),
-            delta,
-            touch_phase: TouchPhase::Moved,
-            ..Default::default()
-        };
-        self.app.simulate_input(self.window.into(), PlatformInput::ScrollWheel(ev));
+        self.app.simulate_input(
+            self.window.into(),
+            PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: point(px(x), px(y)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }),
+        );
         self.frame();
         self.app.run_until_idle();
     }
@@ -317,6 +528,12 @@ pub(crate) fn assert_sprites_unclipped<'a>(
             s.clip
         );
     }
+}
+/// Writes a solid-colour PNG of `(w, h)` to `path`.
+pub(crate) fn write_png(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
+    image::RgbaImage::from_pixel(w, h, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+        .save(path)
+        .expect("write test png");
 }
 /// Standard `server_unreachable` error fixture.
 pub(crate) fn down_err() -> ApiError {
