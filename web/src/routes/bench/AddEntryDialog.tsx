@@ -29,7 +29,6 @@ import { agentMissingWhy, DialogFooter, useDialogForm, wholeInRange } from './di
 import { imagesText, noModelHelp } from './words';
 
 export type EntryKind = 'model' | 'agent' | 'external';
-
 export interface AddEntryDialogProps {
   open?: boolean;
   kind?: EntryKind;
@@ -48,80 +47,36 @@ export interface AddEntryDialogProps {
 }
 
 const PER_CALL: Record<string, number> = { claude: 4, codex: 8, antigravity: 8 };
-const KIND_OPTIONS = [
-  { value: 'model' as const, label: 'Model' },
-  { value: 'agent' as const, label: 'Agent' },
-  { value: 'external' as const, label: 'External' },
-];
+const KIND_OPTIONS = [{ value: 'model' as const, label: 'Model' }, { value: 'agent' as const, label: 'Agent' }, { value: 'external' as const, label: 'External' }];
 const EMPTY_SUMMARY: PredictionSummary = { images: 0, conditions: [], missing: [], boxes: 0, scores: false };
 
 export default function AddEntryDialog(props: AddEntryDialogProps) {
-  const open = bindable(props, 'open', false);
-  const kind = bindable(props, 'kind', 'model' as EntryKind);
-  const uid = createUniqueId();
-  const form = useDialogForm();
+  const open = bindable(props, 'open', false), kind = bindable(props, 'kind', 'model' as EntryKind);
+  const uid = createUniqueId(), form = useDialogForm();
+  const modelId = signal(''), modelImages = signal(''), modelConditions = signal(true);
+  const agentImages = signal(String(AGENT_IMAGES)), agentConditions = signal(false);
+  const extName = signal(''), scored = signal(true), file = signal<File | null>(null);
+  const reading = signal(false), check = signal<ExternalParseResult | null>(null), imageIds = signal<string[] | null>(null);
+  const sending = signal<{ sent: number; total: number } | null>(null), left = signal<string | null>(null), confirmStop = signal(false);
+  let fileInput: HTMLInputElement | undefined, pickSeq = 0, parseAbort: AbortController | null = null, nameEdited = false, abort: AbortController | null = null;
+  let imageIdsTask: Promise<string[] | null> | null = null, imageIdsBenchId: string | null = null, pendingNav: (() => void) | null = null;
 
-  const modelId = signal('');
-  const modelImages = signal('');
-  const modelConditions = signal(true);
-  const agentImages = signal(String(AGENT_IMAGES));
-  const agentConditions = signal(false);
-  const extName = signal('');
-  const scored = signal(true);
-  const file = signal<File | null>(null);
-  const reading = signal(false);
-  const check = signal<ExternalParseResult | null>(null);
-  const imageIds = signal<string[] | null>(null);
-  const sending = signal<{ sent: number; total: number } | null>(null);
-  const left = signal<string | null>(null);
-  const confirmStop = signal(false);
-  let fileInput: HTMLInputElement | undefined;
-  let pickSeq = 0;
-  let parseAbort: AbortController | null = null;
-  let nameEdited = false;
-  let abort: AbortController | null = null;
-
-  const disposeCheck = () => {
-    const prev = check.peek();
-    if (prev?.ok) prev.session.dispose();
-  };
-  const cancelParse = () => {
-    pickSeq++;
-    parseAbort?.abort(new DOMException('Cancelled', 'AbortError'));
-    parseAbort = null;
-  };
-  onCleanup(() => {
-    cancelParse();
-    disposeCheck();
-  });
+  const disposeCheck = () => { const prev = check.peek(); if (prev?.ok) prev.session.dispose(); };
+  const cancelParse = () => { pickSeq++; parseAbort?.abort(new DOMException('Cancelled', 'AbortError')); parseAbort = null; };
+  onCleanup(() => { cancelParse(); disposeCheck(); });
 
   effect(() => {
     cancelParse();
     if (!open.get()) {
-      untrack(() => {
-        disposeCheck();
-        check.set(null);
-        reading.set(false);
-      });
+      untrack(() => { disposeCheck(); check.set(null); reading.set(false); });
       return;
     }
     nameEdited = false;
     untrack(() => {
-      disposeCheck();
-      form.reset();
-      modelImages.set('');
-      modelConditions.set(true);
-      agentImages.set(String(Math.min(AGENT_IMAGES, props.bench.images)));
-      agentConditions.set(false);
-      extName.set('');
-      scored.set(true);
-      file.set(null);
-      reading.set(false);
-      check.set(null);
-      modelId.set('');
-      sending.set(null);
-      left.set(null);
-      confirmStop.set(false);
+      disposeCheck(); form.reset(); modelId.set(''); modelImages.set(''); modelConditions.set(true);
+      agentImages.set(String(Math.min(AGENT_IMAGES, props.bench.images))); agentConditions.set(false);
+      extName.set(''); scored.set(true); file.set(null); reading.set(false); check.set(null);
+      sending.set(null); left.set(null); confirmStop.set(false);
     });
   });
 
@@ -140,38 +95,22 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     const all = props.bench.classes.length;
     return ranked.get().map((m) => {
       const n = shared(m);
-      return {
-        value: m.id,
-        label: `${m.name} · ${n === all ? 'every class' : `${n} of ${all} classes`}`,
-        short: m.name,
-        group: n === all ? 'Every class of the benchmark' : n > 0 ? 'Some of its classes' : 'None of its classes',
-        disabled: n === 0,
-      };
+      return { value: m.id, label: `${m.name} · ${n === all ? 'every class' : `${n} of ${all} classes`}`, short: m.name, group: n === all ? 'Every class of the benchmark' : n > 0 ? 'Some of its classes' : 'None of its classes', disabled: n === 0 };
     });
   });
   const noModel = computed(() => (props.models?.length && !props.models.some((m) => shared(m) > 0) ? noModelHelp(props.bench) : null));
   const ahead = computed(() => props.entries.find((e) => e.contestant.kind === 'model' && isEntryActive(e)));
   const passes = computed(() => planPasses(props.bench.plan));
 
-  const agent = computed(() => props.choice.agent);
-  const agentN = computed(() => Number(agentImages.get()));
-  const agentCalls = computed(() =>
-    agent.get() && Number.isInteger(agentN.get()) && agentN.get() > 0
-      ? Math.ceil((agentN.get() * (1 + (agentConditions.get() ? passes.get() : 0))) / (PER_CALL[agent.get()!.id] ?? 4))
-      : 0,
-  );
-  const agentPartialReasons = computed(() =>
-    [
-      Number.isInteger(agentN.get()) && agentN.get() >= 1 && agentN.get() < props.bench.images ? 'fewer images' : null,
-      props.bench.plan.conditions.length > 0 && !agentConditions.get() ? 'unchanged images only' : null,
-    ].filter(Boolean) as string[],
-  );
+  const agent = computed(() => props.choice.agent), agentN = computed(() => Number(agentImages.get()));
+  const agentCalls = computed(() => (agent.get() && Number.isInteger(agentN.get()) && agentN.get() > 0 ? Math.ceil((agentN.get() * (1 + (agentConditions.get() ? passes.get() : 0))) / (PER_CALL[agent.get()!.id] ?? 4)) : 0));
+  const agentPartialReasons = computed(() => [
+    Number.isInteger(agentN.get()) && agentN.get() >= 1 && agentN.get() < props.bench.images ? 'fewer images' : null,
+    props.bench.plan.conditions.length > 0 && !agentConditions.get() ? 'unchanged images only' : null,
+  ].filter(Boolean) as string[]);
 
-  let imageIdsTask: Promise<string[] | null> | null = null;
-  let imageIdsBenchId: string | null = null;
   function loadImageIds(): Promise<string[] | null> {
-    const id = props.bench.id;
-    const loaded = imageIds.peek();
+    const id = props.bench.id, loaded = imageIds.peek();
     if (loaded && imageIdsBenchId === id) return Promise.resolve(loaded);
     if (imageIdsTask && imageIdsBenchId === id) return imageIdsTask;
     imageIdsBenchId = id;
@@ -194,57 +133,44 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     })();
     return (imageIdsTask = task);
   }
-
-  effect(() => {
-    if (open.get() && kind.get() === 'external') untrack(() => void loadImageIds());
-  });
-  const suggestedName = (name: string) => name.replace(/\.json$/i, '').replace(/[-_ ]?predictions?$/i, '') || 'external';
+  effect(() => { if (open.get() && kind.get() === 'external') untrack(() => void loadImageIds()); });
 
   async function pick(e: Event & { currentTarget: HTMLInputElement }) {
     const f = e.currentTarget.files?.[0];
     e.currentTarget.value = '';
     if (!f || form.busy.peek() || sending.peek()) return;
-    cancelParse();
-    disposeCheck();
-    const seq = pickSeq;
-    const ctl = new AbortController();
+    cancelParse(); disposeCheck();
+    const seq = pickSeq, ctl = new AbortController();
     parseAbort = ctl;
-    const stale = () => seq !== pickSeq || !open.peek() || ctl.signal.aborted;
-    file.set(f);
-    reading.set(true);
-    check.set(null);
+    const isStale = () => seq !== pickSeq || !open.peek() || ctl.signal.aborted;
+    file.set(f); reading.set(true); check.set(null);
     try {
       await tick();
-      if (stale()) return;
-      const resolvedImageIds =
-        imageIds.peek() && imageIdsBenchId === props.bench.id ? imageIds.peek() : await raceAbort(loadImageIds(), ctl.signal);
-      if (stale()) return;
+      if (isStale()) return;
+      const resolvedImageIds = imageIds.peek() && imageIdsBenchId === props.bench.id ? imageIds.peek() : await raceAbort(loadImageIds(), ctl.signal);
+      if (isStale()) return;
       const catalog = props.catalog;
       const c = await parseExternalPredictionsFile(
         f,
         {
-          imageIds: resolvedImageIds,
-          classes: props.bench.classes.length,
+          imageIds: resolvedImageIds, classes: props.bench.classes.length,
           plan: { conditions: props.bench.plan.conditions.map((x) => ({ condition: x.condition, severities: [...x.severities], weight: x.weight })) },
           catalog: catalog?.conditions.map((x) => x.id) ?? props.bench.plan.conditions.map((x) => x.condition),
           names: Object.fromEntries((catalog?.conditions ?? []).map((x) => [x.id, x.name])),
         },
         { signal: ctl.signal },
       );
-      if (stale()) {
-        if (c.ok) c.session.dispose();
-        return;
-      }
+      if (isStale()) { if (c.ok) c.session.dispose(); return; }
       check.set(c);
       if (c.ok) {
         scored.set(c.session.summary.scores);
         if (!nameEdited || !extName.peek().trim()) {
-          extName.set(suggestedName(f.name));
+          extName.set(f.name.replace(/\.json$/i, '').replace(/[-_ ]?predictions?$/i, '') || 'external');
           nameEdited = false;
         }
       }
     } catch {
-      if (!stale()) check.set({ ok: false, error: 'The file could not be read.' });
+      if (!isStale()) check.set({ ok: false, error: 'The file could not be read.' });
     } finally {
       if (parseAbort === ctl) parseAbort = null;
       if (seq === pickSeq) reading.set(false);
@@ -260,11 +186,9 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     return `${imagesText(s.images)} answered · ${s.conditions.length ? `${s.conditions.length} of ${props.bench.plan.conditions.length} conditions` : 'unchanged only'} · ${num(s.boxes)} boxes${s.scores ? ' with confidences' : ', no confidences'}`;
   };
 
-  const imagesError = (text: string, allowEmpty: boolean) =>
-    !text.trim() ? (allowEmpty ? null : 'Required.') : wholeInRange(text, 1, props.bench.images) ? null : `A whole number from 1 to ${num(props.bench.images)}.`;
+  const imagesError = (text: string, allowEmpty: boolean) => (!text.trim() ? (allowEmpty ? null : 'Required.') : wholeInRange(text, 1, props.bench.images) ? null : `A whole number from 1 to ${num(props.bench.images)}.`);
   const errs = computed(() => {
-    const k = kind.get();
-    const name = extName.get().trim();
+    const k = kind.get(), name = extName.get().trim();
     return {
       images: k === 'model' ? imagesError(modelImages.get(), true) : k === 'agent' ? imagesError(agentImages.get(), false) : null,
       name: k === 'external' ? (!name ? 'An external entry needs a name.' : name.length > BENCH_NAME_MAX ? `At most ${BENCH_NAME_MAX} characters.` : null) : null,
@@ -275,139 +199,68 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     const k = kind.get();
     if (k === 'model') {
       const m = model.get();
-      return props.modelsError && !props.models
-        ? 'Could not load the models'
-        : !props.models
-          ? 'Loading models'
-          : !props.models.length
-            ? 'Train or import a model first'
-            : noModel.get()
-              ? 'No model knows these classes'
-              : !m
-                ? 'Pick a model'
-                : missing.get().length === props.bench.classes.length
-                  ? `None of ${m.name}'s classes is a class of this benchmark`
-                  : null;
+      return props.modelsError && !props.models ? 'Could not load the models' : !props.models ? 'Loading models' : !props.models.length ? 'Train or import a model first' : noModel.get() ? 'No model knows these classes' : !m ? 'Pick a model' : missing.get().length === props.bench.classes.length ? `None of ${m.name}'s classes is a class of this benchmark` : null;
     }
     if (k === 'agent') return agentMissingWhy(agent.get(), props.agents);
     const c = check.get();
-    return reading.get()
-      ? 'Reading the file'
-      : !file.get()
-        ? 'Choose a predictions file'
-        : !c
-          ? 'Checking the file'
-          : !c.ok
-            ? 'Fix the predictions file first'
-            : !extName.get().trim()
-              ? 'Enter a name'
-              : null;
+    return reading.get() ? 'Reading the file' : !file.get() ? 'Choose a predictions file' : !c ? 'Checking the file' : !c.ok ? 'Fix the predictions file first' : !extName.get().trim() ? 'Enter a name' : null;
   });
   const shownErr = computed(() => (form.touched.get() ? Object.values(errs.get()).find(Boolean) : (imagesShown.get() ?? undefined)));
   const whyText = computed(() => props.blockedReason ?? missingWhy.get());
   const reason = computed(() => whyText.get() ?? (shownErr.get() ? 'Fix the fields first' : null));
 
-  let pendingNav: (() => void) | null = null;
   effect(() => {
     if (!sending.get()) return;
-    const off = router.guard((_to, proceed) => {
-      if (!sending.peek()) return true;
-      pendingNav = proceed;
-      confirmStop.set(true);
-      return false;
-    });
+    const off = router.guard((_to, proceed) => (!sending.peek() ? true : ((pendingNav = proceed), confirmStop.set(true), false)));
     return () => void off();
   });
 
   async function sendFile() {
     const c = check.peek();
     if (!c?.ok) return;
-    abort = new AbortController();
-    left.set(null);
-    sending.set({ sent: 0, total: c.session.total });
+    abort = new AbortController(); left.set(null); sending.set({ sent: 0, total: c.session.total });
     const benchId = props.bench.id;
     let resumeNav: (() => void) | null = null;
     try {
       const entry = await sendExternal(
         {
-          start: (b) => hub.api.startBenchEntry(benchId, b),
-          send: (id, ps) => hub.api.sendBenchPredictions(benchId, id, ps),
-          finish: (id) => hub.api.finishBenchEntry(benchId, id),
-          get: (id) => hub.api.benchEntry(benchId, id),
-          stop: (id) => hub.api.stopBenchEntry(benchId, id),
-          remove: (id) => hub.api.deleteBenchEntry(benchId, id),
+          start: (b) => hub.api.startBenchEntry(benchId, b), send: (id, ps) => hub.api.sendBenchPredictions(benchId, id, ps),
+          finish: (id) => hub.api.finishBenchEntry(benchId, id), get: (id) => hub.api.benchEntry(benchId, id),
+          stop: (id) => hub.api.stopBenchEntry(benchId, id), remove: (id) => hub.api.deleteBenchEntry(benchId, id),
         },
         { name: extName.peek().trim(), scored: scored.peek(), source: c.session, plan: props.bench.plan },
         (p) => sending.set({ sent: p.sent, total: p.total }),
         abort.signal,
       );
-      sending.set(null);
-      confirmStop.set(false);
-      abort = null;
-      pendingNav = null;
-      open.set(false);
-      props.onstarted(entry);
+      sending.set(null); confirmStop.set(false); abort = null; pendingNav = null;
+      open.set(false); props.onstarted(entry);
     } catch (err) {
       left.set(err instanceof ExternalSendError ? err.left : null);
-      if (abort?.signal.aborted && !left.peek()) {
-        resumeNav = pendingNav;
-        pendingNav = null;
-        open.set(false);
-      } else {
-        pendingNav = null;
-        form.error.set(err instanceof ExternalSendError ? err.cause : err);
-      }
+      if (abort?.signal.aborted && !left.peek()) { resumeNav = pendingNav; pendingNav = null; open.set(false); }
+      else { pendingNav = null; form.error.set(err instanceof ExternalSendError ? err.cause : err); }
     } finally {
-      sending.set(null);
-      confirmStop.set(false);
-      abort = null;
+      sending.set(null); confirmStop.set(false); abort = null;
       if (resumeNav) queueMicrotask(resumeNav);
     }
   }
 
-  const beforeClose = () => {
-    if (!sending.peek()) return true;
-    confirmStop.set(true);
-    return false;
-  };
+  const beforeClose = () => (!sending.peek() ? true : (confirmStop.set(true), false));
   untrack(() => props.registerClose?.(beforeClose));
   onCleanup(() => props.registerClose?.(() => true));
 
-  function body(): StartBenchEntry | null {
-    if (kind.peek() === 'model') {
-      const m = model.peek();
-      if (!m) return null;
-      const images = modelImages.peek();
-      return { contestant: { kind: 'model', model_id: m.id }, ...(images.trim() ? { max_images: Number(images) } : {}), conditions: modelConditions.peek() };
-    }
-    if (kind.peek() === 'agent') {
-      const a = props.choice.request();
-      return a ? { contestant: { kind: 'agent', agent: a.agent, model: a.model, effort: a.effort }, max_images: Number(agentImages.peek()), conditions: agentConditions.peek() } : null;
-    }
-    return null;
-  }
-
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    form.touched.set(true);
-    form.error.set(undefined);
+    form.touched.set(true); form.error.set(undefined);
     if (Object.values(errs.peek()).some(Boolean) || reason.peek() || form.busy.peek()) return;
-    if (kind.peek() === 'external') {
-      form.busy.set(true);
-      try {
-        await sendFile();
-      } finally {
-        form.busy.set(false);
-      }
-      return;
-    }
-    const b = body();
-    if (!b) return;
     form.busy.set(true);
     try {
+      if (kind.peek() === 'external') { await sendFile(); return; }
+      const b: StartBenchEntry | null = kind.peek() === 'model'
+        ? (model.peek() ? { contestant: { kind: 'model', model_id: model.peek()!.id }, ...(modelImages.peek().trim() ? { max_images: Number(modelImages.peek()) } : {}), conditions: modelConditions.peek() } : null)
+        : (props.choice.request() ? { contestant: { kind: 'agent', ...props.choice.request()! }, max_images: Number(agentImages.peek()), conditions: agentConditions.peek() } : null);
+      if (!b) return;
       const entry = await hub.api.startBenchEntry(props.bench.id, b);
-      open.set(false);
-      props.onstarted(entry);
+      open.set(false); props.onstarted(entry);
     } catch (err) {
       form.error.set(err);
     } finally {
@@ -417,9 +270,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
 
   return (
     <Dialog
-      bind:open={open}
-      onbeforeclose={beforeClose}
-      title="Add entry"
+      bind:open={open} onbeforeclose={beforeClose} title="Add entry"
       description={`Run a contestant on ${props.bench.name}: a model of this server, a coding agent looking at the images, or the predictions of any other model.`}
       footer={() => (
         <>
@@ -431,12 +282,8 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
             </>
           ) : (
             <DialogFooter
-              why={whyText.get()}
-              reason={reason.get()}
-              busy={form.busy.get()}
-              onCancel={() => beforeClose() && open.set(false)}
-              form={`${uid}-form`}
-              icon={Plus}
+              why={whyText.get()} reason={reason.get()} busy={form.busy.get()}
+              onCancel={() => beforeClose() && open.set(false)} form={`${uid}-form`} icon={Plus}
               submitLabel={kind.get() === 'external' ? 'Score and add' : 'Add entry'}
             />
           )}
@@ -445,7 +292,6 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
         <Segmented label="Contestant" bind:value={kind} options={KIND_OPTIONS} />
-
         {kind.get() === 'model' ? (
           <>
             <p class="note lead-note">FOLO runs a model of this server on the images, unchanged and under the plan's conditions, and reports its speed.</p>
@@ -467,11 +313,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
             {model.get() ? (
               <div class="classes">
                 <p class="cl-head">
-                  {!missing.get().length
-                    ? 'It knows every class of the benchmark.'
-                    : missing.get().length === props.bench.classes.length
-                      ? "It knows none of the benchmark's classes: the server refuses it."
-                      : `It knows ${props.bench.classes.length - missing.get().length} of the ${props.bench.classes.length} classes; on the ${missing.get().length} it lacks it scores 0.`}
+                  {!missing.get().length ? 'It knows every class of the benchmark.' : missing.get().length === props.bench.classes.length ? "It knows none of the benchmark's classes: the server refuses it." : `It knows ${props.bench.classes.length - missing.get().length} of the ${props.bench.classes.length} classes; on the ${missing.get().length} it lacks it scores 0.`}
                 </p>
                 <ul class="chips" aria-label="The benchmark's classes">
                   <For each={props.bench.classes} key={(c) => c}>
@@ -490,16 +332,10 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
               </div>
             ) : null}
             <Field label="Images" for={`${uid}-mimages`} error={imagesShown.get()} hint="Empty runs all of them. Fewer runs the first of the benchmark's seeded order, a fair sample, but the entry is partial.">
-              <div class="narrow">
-                <Input id={`${uid}-mimages`} bind:value={modelImages} inputmode="numeric" placeholder={`All ${num(props.bench.images)}`} invalid={!!imagesShown.get()} />
-              </div>
+              <div class="narrow"><Input id={`${uid}-mimages`} bind:value={modelImages} inputmode="numeric" placeholder={`All ${num(props.bench.images)}`} invalid={!!imagesShown.get()} /></div>
             </Field>
             {props.bench.plan.conditions.length ? (
-              <Switch
-                label="Run the plan's conditions"
-                bind:checked={modelConditions}
-                hint={modelConditions.get() ? `${passes.get()} more passes over each image: ${props.bench.plan.conditions.length} conditions at their severities.` : 'Off: the unchanged images only. There is no robustness axis, and the entry is partial.'}
-              />
+              <Switch label="Run the plan's conditions" bind:checked={modelConditions} hint={modelConditions.get() ? `${passes.get()} more passes over each image: ${props.bench.plan.conditions.length} conditions at their severities.` : 'Off: the unchanged images only. There is no robustness axis, and the entry is partial.'} />
             ) : null}
             {ahead.get() ? <p class="note">Model entries run one at a time: it waits for {ahead.get()!.name}.</p> : null}
           </>
@@ -510,28 +346,13 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
               {agentPartialReasons.get().length ? ` With ${agentPartialReasons.get().join(' and ')}, its score is partial.` : ''}
             </p>
             <div class="agent">
-              <AgentFields
-                agents={props.agents}
-                agentsError={props.agentsError}
-                retryAgents={props.retryAgents}
-                choice={props.choice}
-                effortHint={(a) => `More effort means more reasoning tokens per image and a slower entry. The default, ${a.default_effort}, is the best value for ${a.name}.`}
-              />
+              <AgentFields agents={props.agents} agentsError={props.agentsError} retryAgents={props.retryAgents} choice={props.choice} effortHint={(a) => `More effort means more reasoning tokens per image and a slower entry. The default, ${a.default_effort}, is the best value for ${a.name}.`} />
             </div>
-            <Field
-              label="Images"
-              for={`${uid}-aimages`}
-              error={imagesShown.get()}
-              hint={agent.get() && agentCalls.get() ? `The first of the benchmark's seeded order, a fair sample: about ${num(agentCalls.get())} calls to ${agent.get()!.name} (${modelLabel(props.choice.model || null, agent.get())}).` : "The first of the benchmark's seeded order, a fair sample."}
-            >
+            <Field label="Images" for={`${uid}-aimages`} error={imagesShown.get()} hint={agent.get() && agentCalls.get() ? `The first of the benchmark's seeded order, a fair sample: about ${num(agentCalls.get())} calls to ${agent.get()!.name} (${modelLabel(props.choice.model || null, agent.get())}).` : "The first of the benchmark's seeded order, a fair sample."}>
               <div class="narrow"><Input id={`${uid}-aimages`} bind:value={agentImages} inputmode="numeric" invalid={!!imagesShown.get()} /></div>
             </Field>
             {props.bench.plan.conditions.length ? (
-              <Switch
-                label="Also run the plan's conditions"
-                bind:checked={agentConditions}
-                hint={agentConditions.get() ? `Each image again under ${passes.get()} conditions and severities: ${1 + passes.get()} times the calls.` : 'Off by default: every condition is another call per image.'}
-              />
+              <Switch label="Also run the plan's conditions" bind:checked={agentConditions} hint={agentConditions.get() ? `Each image again under ${passes.get()} conditions and severities: ${1 + passes.get()} times the calls.` : 'Off by default: every condition is another call per image.'} />
             ) : null}
           </>
         ) : (
@@ -540,20 +361,11 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
             <div class="file">
               <input ref={(e) => (fileInput = e)} type="file" accept="application/json,.json" hidden onchange={pick} />
               <div class="f-row">
-                <Button icon={FileJson} disabled={form.busy.get() || !!sending.get()} onclick={() => fileInput?.click()}>
-                  {file.get() ? 'Choose another file' : 'Choose predictions file'}
-                </Button>
-                {file.get() ? (
-                  <span class="f-name">
-                    <span class="truncate" title={file.get()!.name}>{file.get()!.name}</span>
-                    <span class="faint num">{bytes(file.get()!.size)}</span>
-                  </span>
-                ) : null}
+                <Button icon={FileJson} disabled={form.busy.get() || !!sending.get()} onclick={() => fileInput?.click()}>{file.get() ? 'Choose another file' : 'Choose predictions file'}</Button>
+                {file.get() ? <span class="f-name"><span class="truncate" title={file.get()!.name}>{file.get()!.name}</span><span class="faint num">{bytes(file.get()!.size)}</span></span> : null}
               </div>
               {reading.get() ? (
-                <p class="f-state busy" role="status">
-                  <Spinner size={12} /> Reading the file{file.get() && file.get()!.size > 8 * 2 ** 20 ? ` (${bytes(file.get()!.size)})` : ''}…
-                </p>
+                <p class="f-state busy" role="status"><Spinner size={12} /> Reading the file{file.get() && file.get()!.size > 8 * 2 ** 20 ? ` (${bytes(file.get()!.size)})` : ''}…</p>
               ) : sending.get() ? (
                 <div class="f-send" role="status">
                   <Progress value={sending.get()!.total ? sending.get()!.sent / sending.get()!.total : 0} size="sm" tone="accent" label="Predictions sent" />
@@ -568,19 +380,13 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
               ) : check.get() ? (
                 <p class="f-state bad" role="alert">{(check.get() as { error: string }).error}</p>
               ) : (
-                <p class="f-state">
-                  A JSON file of <span class="mono">{'{ "predictions": [...] }'}</span> or a bare array: one record per image and condition, boxes in pixels. Checked here before it is sent.
-                </p>
+                <p class="f-state">A JSON file of <span class="mono">{'{ "predictions": [...] }'}</span> or a bare array: one record per image and condition, boxes in pixels. Checked here before it is sent.</p>
               )}
             </div>
             <Field label="Name on the leaderboard" for={`${uid}-name`} error={form.show(errs.get().name)}>
               <Input id={`${uid}-name`} bind:value={extName} oninput={(e) => (nameEdited = !!e.currentTarget.value.trim())} placeholder="e.g. yolo26n" autocomplete="off" invalid={!!form.show(errs.get().name)} />
             </Field>
-            <Switch
-              label="The model gives confidences"
-              bind:checked={scored}
-              hint={scored.get() ? 'Every box’s score is read; boxes without one count as 1.' : 'Every score is taken as 1: calibration is not measured, and self-labeling has one operating point.'}
-            />
+            <Switch label="The model gives confidences" bind:checked={scored} hint={scored.get() ? 'Every box’s score is read; boxes without one count as 1.' : 'Every score is taken as 1: calibration is not measured, and self-labeling has one operating point.'} />
             <details class="how">
               <summary><span class="chev" aria-hidden="true" />How to make the file</summary>
               <div class="how-body">
@@ -600,11 +406,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
           <p class="note first">The first entry fixes the plan ({props.bench.plan.conditions.length} conditions) so that every entry is graded on the same test.</p>
         ) : null}
         {form.error.get() ? (
-          <ErrorState
-            error={form.error.get()}
-            title={kind.get() === 'external' && parts.get() ? (left.get() ? 'Could not add the entry' : 'Could not add the entry: nothing was kept') : 'Could not add the entry'}
-            compact
-          />
+          <ErrorState error={form.error.get()} title={kind.get() === 'external' && parts.get() ? (left.get() ? 'Could not add the entry' : 'Could not add the entry: nothing was kept') : 'Could not add the entry'} compact />
         ) : null}
         {left.get() ? <p class="note warn-left" role="alert">{left.get()!.charAt(0).toUpperCase() + left.get()!.slice(1)}</p> : null}
       </form>
@@ -613,11 +415,10 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
 }
 
 css`
-  .form { display: grid; gap: var(--space-4); }
+  .form, .agent { display: grid; gap: var(--space-4); }
   .form :global(.seg) { justify-self: start; }
-  .agent { display: grid; gap: var(--space-4); }
   .narrow { max-width: 200px; }
-  .classes, .no-model { display: grid; gap: var(--space-2); }
+  .classes, .no-model, .file, .f-send, .how-body { display: grid; gap: var(--space-2); }
   .nm-title { font-weight: var(--weight-medium); }
   .nm-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .cl-head { color: var(--text-secondary); }
@@ -626,11 +427,9 @@ css`
   .chip.miss { background: none; border: 1px dashed var(--line-strong); color: var(--text-tertiary); text-decoration: line-through; }
   .sw { width: 8px; height: 8px; border-radius: 2px; }
   .note, .f-state { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .file { display: grid; gap: var(--space-2); }
   .f-row { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
   .f-name { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
   .warn-left { color: var(--warning-text); }
-  .f-send { display: grid; gap: var(--space-2); }
   .f-state.busy { display: flex; align-items: center; gap: var(--space-2); }
   .f-state.ok { color: var(--text-primary); }
   .f-state.bad { color: var(--danger-text); }
@@ -638,7 +437,7 @@ css`
   .how summary::-webkit-details-marker { display: none; }
   .chev { flex-shrink: 0; width: 6px; height: 6px; margin: 0 var(--space-1) 0 2px; border-right: 1.5px solid var(--text-tertiary); border-bottom: 1.5px solid var(--text-tertiary); transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .how[open] .chev { transform: rotate(45deg); }
-  .how-body { display: grid; gap: var(--space-2); margin-top: var(--space-2); color: var(--text-secondary); }
+  .how-body { margin-top: var(--space-2); color: var(--text-secondary); }
   .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
   @media (max-width: 767px) {
     .why { flex-basis: 100%; }

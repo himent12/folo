@@ -1,14 +1,15 @@
-// Side-by-side comparison table (desktop/tablet) and stacked entry list (phones) for BenchCompare.
+// Side-by-side comparison table/stacked list and aligned dot-plot rows for BenchCompare.
 import Check from '$icons/check';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
-import { computed, createUniqueId, css, For, Index } from 'fw';
+import { computed, createUniqueId, css, For, Index, signal } from 'fw';
 import type { BenchEntry } from '$lib/api/types';
+import { capTicks } from '$lib/charts/domain';
 import Button from '$lib/ui/Button';
 import NoValue from '$lib/ui/NoValue';
 import Panel from '$lib/ui/Panel';
 import Select from '$lib/ui/Select';
-import { diffAsPrinted } from '../charts';
+import { along, diffAsPrinted } from '../charts';
 import CompareCli from './CompareCli';
 import type { Row } from './state';
 
@@ -41,32 +42,17 @@ export default function SideBySide(props: SideBySideProps) {
       (tableEl?.querySelector<HTMLButtonElement>('button.swap') ?? tableEl)?.focus();
     });
   }
-
   const showExport = computed(() => props.shown.length >= 2 && !!(props.onCopyMarkdown || props.onDownloadCsv));
 
   return (
     <Panel
-      title="Side by side"
-      meta="against the first, the baseline"
-      pad="none"
-      actions={
-        showExport.get()
-          ? () => (
-              <span class="sbs-export-actions" data-compare-export-actions>
-                {props.onCopyMarkdown ? (
-                  <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>
-                    {props.copiedMd ? 'Copied' : 'Copy Markdown'}
-                  </Button>
-                ) : null}
-                {props.onDownloadCsv ? (
-                  <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv}>
-                    Download CSV
-                  </Button>
-                ) : null}
-              </span>
-            )
-          : undefined
-      }
+      title="Side by side" meta="against the first, the baseline" pad="none"
+      actions={showExport.get() ? () => (
+        <span class="sbs-export-actions" data-compare-export-actions>
+          {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
+          {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv}>Download CSV</Button> : null}
+        </span>
+      ) : undefined}
     >
       <div class="scroll">
         <table ref={(el) => (tableEl = el)} tabindex={-1} class="table cmp" aria-label="Scores and axes side by side">
@@ -77,13 +63,7 @@ export default function SideBySide(props: SideBySideProps) {
                 {(e, i) => (
                   <th scope="col" class="r e-col">
                     <span class="eh">{props.keyMark(e().id)}<span class="eh-n">{e().name}</span></span>{' '}
-                    <span class="role">
-                      {i() === 0 ? 'Baseline' : (
-                        <button type="button" class="swap" aria-label={`Make baseline: ${props.labelOf(e())}`} onclick={() => swapBaseline(e().id)}>
-                          Make baseline
-                        </button>
-                      )}
-                    </span>
+                    <span class="role">{i() === 0 ? 'Baseline' : <button type="button" class="swap" aria-label={`Make baseline: ${props.labelOf(e())}`} onclick={() => swapBaseline(e().id)}>Make baseline</button>}</span>
                   </th>
                 )}
               </For>
@@ -140,9 +120,7 @@ export default function SideBySide(props: SideBySideProps) {
                             {v() === null ? <NoValue label="not measured" /> : (
                               <>
                                 {row().fmt(v()!)}
-                                {i() > 0
-                                  ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null)
-                                  : <span class="dd">baseline</span>}
+                                {i() > 0 ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null) : <span class="dd">baseline</span>}
                                 {b.get().has(i()) ? <span class="dd">best</span> : null}
                               </>
                             )}
@@ -162,6 +140,96 @@ export default function SideBySide(props: SideBySideProps) {
   );
 }
 
+export interface DotKey { id: string; name: string; color: string; shape: 'circle' | 'square' | 'diamond' | 'triangle'; }
+export interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; }
+export interface DotRowsProps {
+  rows: DotRow[];
+  keys: DotKey[];
+  domain: [number, number];
+  format: (v: number) => string;
+  tickFormat?: (v: number) => string;
+  label: string;
+  highlight?: string | null;
+  sub?: (key: string) => string;
+}
+
+const dotShape = (k: () => DotKey) => (
+  <>
+    {k().shape === 'circle' ? <circle r="4.5" style:fill={k().color} />
+      : k().shape === 'square' ? <rect x="-4" y="-4" width="8" height="8" style:fill={k().color} />
+      : k().shape === 'diamond' ? <path d="M0 -5.5 L5.5 0 L0 5.5 L-5.5 0 Z" style:fill={k().color} />
+      : <path d="M0 -5 L5 4.5 L-5 4.5 Z" style:fill={k().color} />}
+  </>
+);
+
+/** Aligned dot plot: one row per condition or class, one shaped mark per compared entry on a shared scale. */
+export function DotRows(props: DotRowsProps) {
+  const highlight = () => props.highlight ?? null;
+  const pointed = signal<string | null>(null), spoken = signal('');
+  const ticks = computed(() => capTicks(props.domain[0], props.domain[1], 5));
+  const pos = (v: number) => `${(along(props.domain, v) * 100).toFixed(2)}%`;
+  const read = computed(() => props.rows.find((r) => r.key === pointed.get()));
+  let listEl: HTMLUListElement | undefined;
+
+  function onkeydown(e: KeyboardEvent) {
+    const rows = props.rows;
+    if (!rows.length) return;
+    const i = rows.findIndex((r) => r.key === pointed.peek());
+    let j = i;
+    if (e.key === 'ArrowDown') j = Math.min(rows.length - 1, i + 1);
+    else if (e.key === 'ArrowUp') j = i < 0 ? 0 : Math.max(0, i - 1);
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = rows.length - 1;
+    else if (e.key === 'Escape') { if (i >= 0) e.preventDefault(); pointed.set(null); spoken.set(''); return; }
+    else return;
+    e.preventDefault();
+    const row = rows[j]!;
+    pointed.set(row.key);
+    spoken.set(`${row.name}: ${props.keys.map((k, idx) => `${k.name} ${row.values[idx] == null ? 'not run' : props.format(row.values[idx]!)}`).join(', ')}`);
+    listEl?.children[j]?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  const order = computed(() => { const h = highlight(); return props.keys.map((k, i) => ({ k, i })).sort((a, b) => Number(a.k.id === h) - Number(b.k.id === h)); });
+  const readText = (i: number) => (!read.get() ? '' : read.get()!.values[i] === null ? 'not run' : props.format(read.get()!.values[i]!));
+  const tickText = (t: number) => (props.tickFormat ?? props.format)(t);
+
+  return (
+    <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
+      <div class="row axis" aria-hidden="true">
+        <span />
+        <span class="scale"><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
+      </div>
+      <ul ref={(el) => (listEl = el)}>
+        <For each={props.rows} key={(r) => r.key}>
+          {(r) => (
+            <li class="row" class:on={pointed.get() === r().key} onpointerenter={() => pointed.set(r().key)} onpointerleave={() => pointed.set(null)}>
+              <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
+              <span class="track">
+                <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
+                <For each={order.get()} key={(o) => o.k.id}>
+                  {(o) => {
+                    const v = () => r().values[o().i] ?? null;
+                    return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
+                  }}
+                </For>
+              </span>
+            </li>
+          )}
+        </For>
+      </ul>
+      <p class="sr-only" aria-live="polite">{spoken.get()}</p>
+      <p class="readout num" aria-hidden="true">
+        {read.get() ? (
+          <>
+            <span class="t">{read.get()?.name}</span>
+            <For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>{readText(i())}</span>}</For>
+          </>
+        ) : <span class="t">Point at a row to read it.</span>}
+      </p>
+    </div>
+  );
+}
+
 css`
   .scroll { overflow-x: auto; }
   .cmp { table-layout: fixed; }
@@ -173,15 +241,32 @@ css`
   .swap { color: var(--text-secondary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .cmp tbody th.lead { font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); }
   .cmp tbody tr:last-child th { border-bottom: 0; }
-  .cmp tr.total :is(th, td) { font-weight: var(--weight-semibold); }
-  .top { font-weight: var(--weight-semibold); }
+  .cmp tr.total :is(th, td), .top { font-weight: var(--weight-semibold); }
   .best { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .dd { display: inline-block; min-width: 4.5em; margin-left: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); text-align: right; }
   .sbs-export-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .sbs, .sbs-base { display: none; }
-  @media (max-width: 1279px) {
-    .cmp .dd { display: block; min-width: 0; margin-left: 0; }
-  }
+  .dots { display: grid; min-width: 0; }
+  .dots .row { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); align-items: center; gap: var(--space-4); min-height: 32px; padding: 0 var(--space-2); border-radius: var(--radius-sm); }
+  .dots li.row { border-top: 1px solid var(--line-subtle); border-radius: 0; }
+  .dots li.row.on { background: var(--bg-hover); }
+  .dots .row.axis { min-height: 20px; }
+  .dots .name { display: grid; min-width: 0; }
+  .dots .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dots .sub { font-size: var(--type-sm-size); line-height: 14px; color: var(--text-tertiary); }
+  .dots .scale, .dots .track { position: relative; display: block; margin: 0 8px; }
+  .dots .scale { height: 16px; }
+  .dots .track { height: 28px; }
+  .dots .tk { position: absolute; top: 0; transform: translateX(-50%); color: var(--chart-label); /* small: chart tick */ font-size: var(--type-xs-size); }
+  .dots .grid { position: absolute; top: 2px; bottom: 2px; width: 1px; background: var(--chart-grid); }
+  .dots .m { position: absolute; top: 50%; margin: -6px 0 0 -6px; overflow: visible; }
+  .dots .m :global(:is(circle, rect, path)) { stroke: var(--bg-panel); stroke-width: 1.5; }
+  .dots .m.dim { opacity: 0.35; }
+  .dots .readout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); min-height: 32px; padding: var(--space-2) var(--space-2) 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); border-top: 1px solid var(--line-subtle); }
+  .dots .t { color: var(--text-secondary); }
+  .dots .rv { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); }
+  .dots .g { flex-shrink: 0; }
+  @media (max-width: 1279px) { .cmp .dd { display: block; min-width: 0; margin-left: 0; } }
   @media (max-width: 767px) {
     .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-3); }
     .scroll:has(.cmp) { display: none; }
@@ -196,5 +281,6 @@ css`
     .sbs-v { display: grid; min-width: 0; }
     .sbs-n { display: flex; align-items: center; gap: var(--space-2); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .sbs-v .dd { min-width: 0; }
+    .dots .row { grid-template-columns: minmax(84px, 112px) minmax(0, 1fr); gap: var(--space-2); }
   }
 `;

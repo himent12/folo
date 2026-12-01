@@ -1,11 +1,25 @@
-// Shared dialog form lifecycle, confirm dialog, live-region announcements, and gated footer for benchmark routes.
-import { css, onCleanup, signal } from 'fw';
-import { hub } from '$lib/api/index';
+// Shared dialog form lifecycle, confirm/action guards, live bench shell/loaders, announcements, query sync, and interval plot.
+import ArrowLeft from '$icons/arrow-left';
+import { computed, css, defaults, effect, onCleanup, signal, untrack } from 'fw';
+import { ApiError, hub } from '$lib/api/index';
+import { LiveBench } from '$lib/api/liveBench';
+import { Resource } from '$lib/api/resource';
 import type { LabelAgent } from '$lib/api/types';
+import { metric } from '$lib/format';
+import { href, router } from '$lib/router';
+import Page from '$lib/shell/Page';
+import { gChord } from '$lib/shell/shortcuts';
 import Button, { type ButtonProps } from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
-import type { DialogStatus } from '$lib/ui/feedback';
+import ErrorState from '$lib/ui/ErrorState';
+import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
+import { toast } from '$lib/ui/toast';
+import { labelUnavailable } from '../label/support';
+import type { EntryKind } from './AddEntryDialog';
+import { along } from './charts';
+import { benchUnavailable } from './support';
+import Unsupported from './Unsupported';
 
 /** True when `t` parses as an integer in `[lo, hi]`. */
 export const wholeInRange = (t: string, lo: number, hi: number): boolean => {
@@ -17,26 +31,26 @@ export const wholeInRange = (t: string, lo: number, hi: number): boolean => {
 export const agentMissingWhy = (agent: LabelAgent | undefined, agents: readonly LabelAgent[] | undefined): string | null =>
   agent ? null : agents ? 'Install Claude Code, Codex or Antigravity on the server’s machine' : 'Checking which agents are installed';
 
+/** Formats 0..1 chart ticks cleanly as `0`, `1`, or two decimals. */
+export const unitTick = (v: number) => (v === 0 || v === 1 ? String(v) : v.toFixed(2));
+
+/** True when an open popover, modal, menu, tooltip, or G-chord should own Escape. */
+export function isBenchEscapeBlocked(): boolean {
+  let popoverOpen = false;
+  try { popoverOpen = !!document.querySelector('[popover]:popover-open'); } catch { /* happy-dom */ }
+  return gChord.peek() || popoverOpen || !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open');
+}
+
 /** Managed submit/touched/error/busy state with stale-response and unmount guards. */
 export function useDialogForm() {
-  const busy = signal(false);
-  const error = signal<unknown>(undefined);
-  const touched = signal(false);
-  let alive = true;
-  let seq = 0;
-
+  const busy = signal(false), error = signal<unknown>(undefined), touched = signal(false);
+  let alive = true, seq = 0;
   onCleanup(() => { alive = false; seq++; });
   const reset = () => { seq++; busy.set(false); error.set(undefined); touched.set(false); };
   const show = (e: string | null) => (touched.get() ? e : null);
   const showNow = (text: string, e: string | null) => (touched.get() || text.trim() ? e : null);
-  const isAlive = () => alive;
-
-  async function run<T>(
-    task: () => Promise<T>,
-    opts?: { onSuccess?: (result: T, current: boolean) => void; onError?: (err: unknown) => void; guard?: () => boolean },
-  ): Promise<void> {
-    const mySeq = ++seq;
-    const epoch = hub.epoch;
+  async function run<T>(task: () => Promise<T>, opts?: { onSuccess?: (result: T, current: boolean) => void; onError?: (err: unknown) => void; guard?: () => boolean }): Promise<void> {
+    const mySeq = ++seq, epoch = hub.epoch;
     busy.set(true);
     try {
       const res = await task();
@@ -50,15 +64,85 @@ export function useDialogForm() {
       if (alive && mySeq === seq) busy.set(false);
     }
   }
+  return { busy, error, touched, show, showNow, reset, isAlive: () => alive, run };
+}
 
-  return { busy, error, touched, show, showNow, reset, isAlive, run };
+/** Guarded confirmation action state (`open`/`busy`/`status`) with stale-epoch, context-change, and unmount safety. */
+export function useConfirmAction<T = boolean>(initial: T, contextKey: () => string) {
+  const open = signal<T>(initial), busy = signal(false), status = new DialogStatus();
+  let alive = true, seq = 0;
+  onCleanup(() => { alive = false; seq++; });
+  const reset = () => { seq++; open.set(initial); busy.set(false); status.clear(); };
+  async function run(opts: {
+    errTitle: string;
+    checkPath?: boolean;
+    isOpen: () => boolean;
+    task: (epoch: number) => Promise<void | ((same: boolean, startPath: string) => void)>;
+  }) {
+    if (busy.peek() || (opts.checkPath && router.location.path !== router.route.path)) return;
+    const epoch = hub.epoch, my = ++seq, startPath = router.location.path, startCtx = contextKey();
+    const isSame = () => alive && contextKey() === startCtx && hub.epoch === epoch && hub.mode !== 'connecting';
+    busy.set(true);
+    try {
+      const after = await opts.task(epoch);
+      const same = isSame();
+      if (hub.epoch === epoch && hub.mode !== 'connecting') after?.(same, startPath);
+    } catch (err) {
+      if (isSame() && opts.isOpen()) status.error(err, opts.errTitle);
+      // page-level: confirm dialog is already closed, unmounted, or on another item.
+      else if (hub.epoch === epoch && hub.mode !== 'connecting') toast.error(err, opts.errTitle);
+    } finally {
+      if (my === seq) busy.set(false);
+    }
+  }
+  return { open, busy, status, reset, run, isAlive: () => alive };
+}
+
+/** Shared live benchmark connection + feature-gated resource factory for Bench detail/compare/entry/loop routes. */
+export function useBenchLive(benchId: () => string) {
+  const system = new Resource((s) => hub.api.system(s));
+  const noBench = computed(() => benchUnavailable(system.data));
+  const noLabel = computed(() => labelUnavailable(system.data));
+  const live = new LiveBench(() => (noBench.get() ? null : benchId() || null));
+  const unsupported = computed(() => benchUnavailable(system.data, live.error));
+  const whenBench = <T,>(fn: (s: AbortSignal) => Promise<T>, opts?: { labelOnly?: boolean; empty?: T; startFrom?: () => Resource<T> | null | undefined }): Resource<T> =>
+    new Resource<T>((s) => (noBench.get() ? Promise.resolve(opts?.empty as T) : opts?.labelOnly && noLabel.get() ? Promise.resolve([] as unknown as T) : fn(s)), opts?.startFrom ? { startFrom: opts.startFrom } : undefined);
+  return { system, noBench, noLabel, live, unsupported, whenBench };
+}
+
+/** Syncs a benchmark page's Add Entry dialog open/kind state with `?add=model|agent|external`. */
+export function useAddQuery(clearAdd: () => void, canClose: () => boolean = () => true) {
+  const parseKind = (p: string | null): EntryKind => (p === 'agent' || p === 'external' ? p : 'model');
+  const addParam = computed(() => (router.route.name === 'benchmark' ? router.route.query.get('add') : null));
+  const first = untrack(() => addParam.get());
+  const addOpen = signal(first !== null), addKind = signal<EntryKind>(parseKind(first));
+  let openedFromUrl = first !== null;
+  function openAdd(kind: EntryKind = 'model', fromUrl = false) {
+    openedFromUrl = fromUrl;
+    addKind.set(kind);
+    addOpen.set(true);
+  }
+  effect(() => {
+    const p = addParam.get();
+    if (p !== null) untrack(() => openAdd(parseKind(p), true));
+    else if (openedFromUrl && untrack(() => addOpen.get()) && untrack(canClose)) {
+      openedFromUrl = false;
+      untrack(() => addOpen.set(false));
+    }
+  });
+  effect(() => {
+    if (addOpen.get()) return;
+    openedFromUrl = false;
+    const r = untrack(() => router.route), loc = untrack(() => router.location);
+    if (r.name === 'benchmark' && loc.name === 'benchmark' && r.query.has('add')) untrack(clearAdd);
+  });
+  return { addOpen, addKind, openAdd };
 }
 
 /** Polite live-region announcement helper that re-triggers repeated messages cleanly. */
 export function useAnnounce() {
   const liveNote = signal('');
-  let alive = true;
-  let seq = 0;
+  let alive = true, seq = 0;
   onCleanup(() => { alive = false; seq++; });
   function announce(message: string) {
     const mySeq = ++seq;
@@ -68,6 +152,35 @@ export function useAnnounce() {
     } else liveNote.set(message);
   }
   return { liveNote, announce, isAlive: () => alive };
+}
+
+export interface BenchPageShellProps {
+  unsupported: boolean;
+  live: LiveBench;
+  title: string;
+  errorTitle: string;
+  loadingLabel: string;
+  skeleton: () => JSX.Element;
+  children: () => JSX.Element;
+}
+
+/** Shared outer shell for Benchmark, BenchEntry, BenchLoop, and BenchCompare: unsupported, 404/error, loading skeleton, or ready view. */
+export function BenchPageShell(props: BenchPageShellProps) {
+  return (
+    <>
+      {props.unsupported ? (
+        <Page title="Benchmarks"><Unsupported /></Page>
+      ) : props.live.error && !props.live.bench ? (
+        <Page title={props.title} actions={() => <Button icon={ArrowLeft} href={href('/benchmarks')}>All benchmarks</Button>}>
+          {props.live.error instanceof ApiError && props.live.error.status === 404
+            ? <ErrorState error={props.live.error} title="Benchmark not found" />
+            : <ErrorState error={props.live.error} title={props.errorTitle} retry={() => props.live.retry()} />}
+        </Page>
+      ) : !props.live.bench || props.live.loading ? (
+        <div class="sk-page" aria-busy="true" aria-label={props.loadingLabel}>{props.skeleton()}</div>
+      ) : props.children()}
+    </>
+  );
 }
 
 export interface DialogFooterProps {
@@ -91,16 +204,7 @@ export function DialogFooter(props: DialogFooterProps) {
       <Button variant="ghost" disabled={props.cancelDisabled} onclick={props.onCancel}>Cancel</Button>
       <Gate reason={props.reason}>
         {(why) => (
-          <Button
-            variant="primary"
-            type={props.form ? 'submit' : 'button'}
-            form={props.form}
-            icon={props.icon}
-            loading={props.busy}
-            disabled={!!why()}
-            aria-describedby={why()}
-            onclick={props.onSubmit}
-          >
+          <Button variant="primary" type={props.form ? 'submit' : 'button'} form={props.form} icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onSubmit}>
             {props.submitLabel}
           </Button>
         )}
@@ -140,16 +244,10 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
           <Button disabled={props.busy} onclick={() => !props.busy && props.onClose()}>{props.cancelLabel ?? 'Cancel'}</Button>
           {props.reason !== undefined ? (
             <Gate reason={props.reason}>
-              {(why) => (
-                <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onConfirm}>
-                  {props.confirmLabel}
-                </Button>
-              )}
+              {(why) => <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onConfirm}>{props.confirmLabel}</Button>}
             </Gate>
           ) : (
-            <Button variant="destructive" icon={props.icon} loading={props.busy} onclick={props.onConfirm}>
-              {props.confirmLabel}
-            </Button>
+            <Button variant="destructive" icon={props.icon} loading={props.busy} onclick={props.onConfirm}>{props.confirmLabel}</Button>
           )}
         </>
       )}
@@ -157,9 +255,49 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   );
 }
 
+export interface IntervalPlotProps {
+  value: number;
+  ci: readonly [number, number];
+  domain: readonly [number, number];
+  band?: readonly [number, number] | null;
+  height?: number;
+  label?: string;
+  below?: boolean;
+  color?: string | null;
+}
+
+/** Dot-and-whisker 95% confidence interval plot on a shared domain scale, with optional leader band. */
+export function IntervalPlot(props: IntervalPlotProps) {
+  const p = defaults(props, { band: null, height: 20, label: 'mAP50-95', below: false, color: null });
+  const pct = (v: number) => `${(along(p.domain, v) * 100).toFixed(2)}%`;
+  const mid = () => p.height / 2;
+  return (
+    <svg class="iv-plot-svg" height={p.height} style={{ '--ink': p.color ?? undefined }} role="img" aria-label={`${p.label} ${metric(p.value)}, 95% interval ${metric(p.ci[0])} to ${metric(p.ci[1])}`}>
+      {p.band ? <rect class="band" x={pct(p.band[0])} width={`${((along(p.domain, p.band[1]) - along(p.domain, p.band[0])) * 100).toFixed(2)}%`} y="0" height={p.height} /> : null}
+      <line class="axis" x1="0" x2="100%" y1={mid()} y2={mid()} />
+      {p.below ? <path class="off" d={`M0 ${mid()} l7 -4.5 v9 z`} /> : (
+        <>
+          <line class="whisker" x1={pct(p.ci[0])} x2={pct(p.ci[1])} y1={mid()} y2={mid()} />
+          <line class="cap" x1={pct(p.ci[0])} x2={pct(p.ci[0])} y1={mid() - 4} y2={mid() + 4} />
+          <line class="cap" x1={pct(p.ci[1])} x2={pct(p.ci[1])} y1={mid() - 4} y2={mid() + 4} />
+          <circle class="dot" cx={pct(p.value)} cy={mid()} r="3.5" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 css`
   .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .sk-page { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
+  .iv-plot-svg { display: block; width: 100%; overflow: visible; }
+  .iv-plot-svg .band { fill: var(--bg-active); }
+  .iv-plot-svg .axis { stroke: var(--chart-grid); stroke-width: 1; }
+  .iv-plot-svg .whisker, .iv-plot-svg .cap { stroke: var(--ink, var(--text-tertiary)); stroke-width: 1.5; stroke-linecap: round; }
+  .iv-plot-svg .dot { fill: var(--ink, var(--text-primary)); stroke: var(--bg-panel); stroke-width: 1.5; }
+  .iv-plot-svg .off { fill: var(--text-tertiary); }
   @media (max-width: 767px) {
     .why { flex-basis: 100%; }
+    .sk-page { padding: var(--space-4); }
   }
 `;

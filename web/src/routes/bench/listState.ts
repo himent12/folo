@@ -2,31 +2,18 @@
 export type BenchFilter = 'all' | 'dataset' | 'label_job' | 'generated' | 'active';
 export type BenchSortKey = 'name' | 'source' | 'images' | 'classes' | 'conditions' | 'entries' | 'leader' | 'created';
 export type Dir = 'asc' | 'desc';
-
-export interface BenchListState {
-  filter: BenchFilter;
-  sort: BenchSortKey;
-  dir: Dir;
-  q: string;
-}
+export interface BenchListState { filter: BenchFilter; sort: BenchSortKey; dir: Dir; q: string; }
 
 const FILTERS: readonly BenchFilter[] = ['all', 'dataset', 'label_job', 'generated', 'active'];
 const SORTS: readonly BenchSortKey[] = ['name', 'source', 'images', 'classes', 'conditions', 'entries', 'leader', 'created'];
-const TEXT_SORTS: ReadonlySet<BenchSortKey> = new Set(['name', 'source']);
-const FILTER_LABELS: Record<Exclude<BenchFilter, 'all'>, string> = {
-  dataset: 'dataset',
-  label_job: 'labeling-job',
-  generated: 'generated',
-  active: 'running',
-};
+const TEXT_SORTS = new Set<BenchSortKey>(['name', 'source']);
+const FILTER_LABELS: Record<Exclude<BenchFilter, 'all'>, string> = { dataset: 'dataset', label_job: 'labeling-job', generated: 'generated', active: 'running' };
 const OWN_KEYS = new Set(['source', 'sort', 'dir', 'q']);
 
 export const DEFAULT_STATE: BenchListState = { filter: 'all', sort: 'created', dir: 'desc', q: '' };
 
 export function readState(query: URLSearchParams): BenchListState {
-  const rawFilter = query.get('source');
-  const rawSort = query.get('sort');
-  const rawDir = query.get('dir');
+  const rawFilter = query.get('source'), rawSort = query.get('sort'), rawDir = query.get('dir');
   const sort: BenchSortKey = rawSort && SORTS.includes(rawSort as BenchSortKey) ? (rawSort as BenchSortKey) : 'created';
   return {
     filter: rawFilter && FILTERS.includes(rawFilter as BenchFilter) ? (rawFilter as BenchFilter) : 'all',
@@ -41,20 +28,13 @@ export function writeState(s: BenchListState, preserve?: URLSearchParams): strin
   if (preserve) for (const [k, v] of preserve.entries()) if (!OWN_KEYS.has(k)) q.append(k, v);
   if (s.filter !== 'all') q.set('source', s.filter);
   if (s.q) q.set('q', s.q);
-  if (s.sort !== 'created' || s.dir !== 'desc') {
-    q.set('sort', s.sort);
-    q.set('dir', s.dir);
-  }
+  if (s.sort !== 'created' || s.dir !== 'desc') (q.set('sort', s.sort), q.set('dir', s.dir));
   return q.toString();
 }
 
 export function emptyFilterSummary(s: Pick<BenchListState, 'filter' | 'q'>): string {
-  const term = s.q.trim();
-  const kind = s.filter === 'all' ? null : FILTER_LABELS[s.filter];
-  if (kind && term) return `No ${kind} benchmarks match "${term}".`;
-  if (kind) return `No ${kind} benchmarks right now.`;
-  if (term) return `No benchmarks match "${term}".`;
-  return 'Try another source or search term.';
+  const term = s.q.trim(), kind = s.filter === 'all' ? null : FILTER_LABELS[s.filter];
+  return kind && term ? `No ${kind} benchmarks match "${term}".` : kind ? `No ${kind} benchmarks right now.` : term ? `No benchmarks match "${term}".` : 'Try another source or search term.';
 }
 
 let leftFor: { entry: number; query: string } | null = null;

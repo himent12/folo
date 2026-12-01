@@ -14,9 +14,7 @@ vi.mock('$lib/detect/DetectionView', async () => {
     default: (p: { truth?: unknown[] }) => {
       const el = document.createElement('div');
       el.className = 'dv';
-      effect(() => {
-        el.dataset.truth = JSON.stringify(p.truth ?? []);
-      });
+      effect(() => { el.dataset.truth = JSON.stringify(p.truth ?? []); });
       return el;
     },
   };
@@ -36,7 +34,7 @@ async function setupPreview(shouldFail: (q?: BenchImagesQuery) => boolean) {
   return { bench, catalog, real, list };
 }
 
-it('never leaves another condition’s boxes over the distance image, and retries its truth', async () => {
+it('recovers from distance truth failure and initial image list failure without stale boxes', async () => {
   let failTruth = false;
   const { bench, catalog, real, list } = await setupPreview((q) => failTruth && q?.condition === 'distance');
   const cond = signal('haze');
@@ -46,9 +44,7 @@ it('never leaves another condition’s boxes over the distance image, and retrie
   expect(JSON.parse(plain!).length).toBeGreaterThan(0);
   expect(truth('changed')).toBe(plain);
 
-  failTruth = true;
-  cond.set('distance');
-  await settle();
+  failTruth = true; cond.set('distance'); await settle();
   expect(truth('changed')).toBe('[]');
   expect(text(env.target)).toMatch(/Could not load the boxes under/);
   const retry = button(/Retry|Try again/, env.target)!;
@@ -56,29 +52,25 @@ it('never leaves another condition’s boxes over the distance image, and retrie
 
   failTruth = false;
   const calls = list.mock.calls.length;
-  retry.click();
-  await settle();
+  retry.click(); await settle();
   expect(list.mock.calls.length).toBe(calls + 1);
   expect(text(env.target)).not.toMatch(/Could not load the boxes under/);
   const far = (await real(bench.id, { offset: 0, limit: 1, condition: 'distance', severity: 3 })).images[0]!.boxes;
   expect(truth('changed')).toBe(JSON.stringify(far));
   expect(truth('changed')).not.toBe(plain);
-});
 
-it('retries the first images after they failed to load', async () => {
-  let fail = true;
-  const { bench, catalog, list } = await setupPreview(() => fail);
-  env.mount(() => <Preview bench={bench} catalog={catalog} condition="haze" />);
+  env.resetSubcase();
+  let failInit = true;
+  const init = await setupPreview(() => failInit);
+  env.mount(() => <Preview bench={init.bench} catalog={init.catalog} condition="haze" />);
   await settle();
   expect(text(env.target)).toMatch(/Could not load the images/);
-  const retry = button(/Retry|Try again/, env.target)!;
-  expect(retry).toBeDefined();
-
-  fail = false;
-  const calls = list.mock.calls.length;
-  retry.click();
-  await settle();
-  expect(list.mock.calls.length).toBeGreaterThan(calls);
+  const retryInit = button(/Retry|Try again/, env.target)!;
+  expect(retryInit).toBeDefined();
+  failInit = false;
+  const initCalls = init.list.mock.calls.length;
+  retryInit.click(); await settle();
+  expect(init.list.mock.calls.length).toBeGreaterThan(initCalls);
   expect(text(env.target)).not.toMatch(/Could not load the images/);
   expect(JSON.parse(truth('plain')!).length).toBeGreaterThan(0);
 });

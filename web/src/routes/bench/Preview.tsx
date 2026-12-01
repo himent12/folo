@@ -17,48 +17,27 @@ import Skeleton from '$lib/ui/Skeleton';
 import { dominantAspect } from '$lib/ui/TileGrid';
 import ToggleButton from '$lib/ui/ToggleButton';
 
-export interface PreviewProps {
-  bench: Bench;
-  catalog: BenchCatalog;
-  condition?: string;
-  severity?: number;
-}
+export interface PreviewProps { bench: Bench; catalog: BenchCatalog; condition?: string; severity?: number; }
 
 const PAGE = 24;
 const SEVERITY_OPTIONS = SEVERITIES.map((s) => ({ value: String(s), label: String(s) }));
 
 export default function Preview(props: PreviewProps) {
-  const condition = bindable(props, 'condition', '');
-  const severity = bindable(props, 'severity', 3);
-  const uid = createUniqueId();
-  const index = signal(0);
-  const images = signal<BenchImage[]>([]);
-  const total = signal(0);
-  const changedBoxes = signal<BenchImage['boxes'] | null>([]);
-  const truthError = signal<unknown>(undefined);
-  const truthTry = signal(0);
-  const plainUrl = signal<string | null>(null);
-  const changedUrl = signal<string | null>(null);
-  const error = signal<unknown>(undefined);
-  const imagesTry = signal(0);
-  const boxes = signal(true);
-  const split = signal(50);
+  const condition = bindable(props, 'condition', ''), severity = bindable(props, 'severity', 3);
+  const uid = createUniqueId(), index = signal(0), images = signal<BenchImage[]>([]), total = signal(0);
+  const changedBoxes = signal<BenchImage['boxes'] | null>([]), truthError = signal<unknown>(undefined), truthTry = signal(0);
+  const plainUrl = signal<string | null>(null), changedUrl = signal<string | null>(null), error = signal<unknown>(undefined), imagesTry = signal(0);
+  const boxes = signal(true), split = signal(50);
 
   const benchId = computed(() => props.bench.id);
   effect(() => {
     const id = benchId.get();
     if (hub.mode === 'connecting') return;
-    void hub.epoch;
-    void imagesTry.get();
+    void hub.epoch; void imagesTry.get();
     let gone = false;
     error.set(undefined);
     hub.api.benchImages(id, { limit: PAGE }).then(
-      (p) => {
-        if (gone) return;
-        images.set(p.images);
-        total.set(p.total);
-        index.set((i) => Math.min(i, Math.max(0, p.images.length - 1)));
-      },
+      (p) => { if (!gone) (images.set(p.images), total.set(p.total), index.set((i) => Math.min(i, Math.max(0, p.images.length - 1)))); },
       (e) => !gone && error.set(e),
     );
     return () => (gone = true);
@@ -74,9 +53,7 @@ export default function Preview(props: PreviewProps) {
     return () => (gone = true);
   });
   effect(() => {
-    const im = image.get();
-    const c = condition.get();
-    const s = severity.get();
+    const im = image.get(), c = condition.get(), s = severity.get();
     if (!im) return;
     let gone = false;
     changedUrl.set(null);
@@ -84,9 +61,7 @@ export default function Preview(props: PreviewProps) {
     return () => (gone = true);
   });
   effect(() => {
-    const im = image.get();
-    const c = condition.get();
-    const s = severity.get();
+    const im = image.get(), c = condition.get(), s = severity.get();
     void truthTry.get();
     truthError.set(undefined);
     if (!im) return;
@@ -107,12 +82,7 @@ export default function Preview(props: PreviewProps) {
   const severityText = { get: () => String(severity.get()), set: (v: string) => severity.set(Number(v)) };
 
   return (
-    <Panel
-      title="Preview"
-      meta={image.get() ? `image ${num(index.get() + 1)} of ${num(total.get())}` : undefined}
-      pad="none"
-      actions={() => <ToggleButton pressed={boxes.get()} label="Boxes" icon={Scan} onchange={(v) => boxes.set(v)} />}
-    >
+    <Panel title="Preview" meta={image.get() ? `image ${num(index.get() + 1)} of ${num(total.get())}` : undefined} pad="none" actions={() => <ToggleButton pressed={boxes.get()} label="Boxes" icon={Scan} onchange={(v) => boxes.set(v)} />}>
       <div class="pv">
         <div class="controls">
           <div class="cond">
@@ -136,25 +106,12 @@ export default function Preview(props: PreviewProps) {
                 <span class="divider" style:left={`${split.get()}%`} aria-hidden="true"><span class="knob" /></span>
                 <span class="tag l" aria-hidden="true">Unchanged</span>
                 <span class="tag r" aria-hidden="true">{name.get()} {severity.get()}</span>
-                <input
-                  class="drag"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="1"
-                  bind:value={split}
-                  aria-label={`Divider between the unchanged image and ${name.get()}, severity ${severity.get()}`}
-                  aria-valuetext={`${split.get()}% unchanged`}
-                />
+                <input class="drag" type="range" min="0" max="100" step="1" bind:value={split} aria-label={`Divider between the unchanged image and ${name.get()}, severity ${severity.get()}`} aria-valuetext={`${split.get()}% unchanged`} />
               </>
-            ) : (
-              <Skeleton h="100%" r="0" image />
-            )}
+            ) : <Skeleton h="100%" r="0" image />}
           </div>
         )}
-        {truthError.get() && image.get() ? (
-          <ErrorState error={truthError.get()} title={`Could not load the boxes under ${name.get()}`} retry={() => truthTry.set((n) => n + 1)} compact />
-        ) : null}
+        {truthError.get() && image.get() ? <ErrorState error={truthError.get()} title={`Could not load the boxes under ${name.get()}`} retry={() => truthTry.set((n) => n + 1)} compact /> : null}
         <div class="foot">
           <p class="what">{cond.get()?.description ?? ''}</p>
           <div class="step">
@@ -173,9 +130,7 @@ css`
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .cond { flex: 1 1 176px; min-width: 0; }
   .stage { position: relative; width: 100%; border-radius: var(--radius-md); overflow: hidden; background: var(--bg-inset); }
-  @media (max-width: 1023px) {
-    .stage { width: min(100%, calc(50dvh * var(--ar))); margin-inline: auto; }
-  }
+  @media (max-width: 1023px) { .stage { width: min(100%, calc(50dvh * var(--ar))); margin-inline: auto; } }
   .side { position: absolute; inset: 0; display: grid; }
   .side :global(.view) { width: 100%; height: 100%; }
   .divider { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ffffffd9; box-shadow: 0 0 0 1px #00000040; pointer-events: none; }

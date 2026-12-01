@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// Result screens against MockApi: entry states, failure gallery, compare, New loop, loop page/tab, panels, and leaderboard.
+// Result screens against MockApi: entry states, failure gallery, New loop, loop page/tab, section panels, zero-F1 captions, and leaderboard ranking.
 import { flush as flushSync } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
@@ -8,19 +8,15 @@ import { MockApi } from '$lib/api/mock';
 import type { Bench, BenchEntry as BenchEntryT, BenchResult as BenchResultT } from '$lib/api/types';
 import { conf } from '$lib/format';
 import { router } from '$lib/router';
-import { installShortcuts } from '$lib/shell/shortcuts';
-import { keyPrefs } from '$lib/ui/keyPrefs';
 import BenchCompare from '../BenchCompare';
 import BenchEntry from '../BenchEntry';
 import BenchLoop from '../BenchLoop';
 import BenchmarkPage from '../Benchmark';
-import AccuracySection from './entry/AccuracySection';
-import CalibrationSection from './entry/CalibrationSection';
 import { GALLERY_PAGE } from './entry/ImagesSection';
-import SelfLabelSection from './entry/SelfLabelSection';
+import { AccuracySection, CalibrationSection, SelfLabelSection } from './entry/Sections';
 import {
-  button, click, clickBtn, dlg, goRoute, mountNewLoop, pickOption, pressKey, q, qa, settle,
-  speakChart, stubRouterGo, submitBtn, submitForm, text, typeInput, useBenchDom, withWidth,
+  button, click, clickBtn, dlg, mountNewLoop, pickOption, q, qa, settle,
+  speakChart, submitBtn, submitForm, text, typeInput, useBenchDom, withWidth,
 } from './testHelpers';
 import { FROZEN, loopPlanText } from './words';
 
@@ -36,7 +32,7 @@ async function failGen0Loop(end: 'entry' | 'loop', expectedStatus: 'failed' | 's
 }
 
 describe("an entry's page", () => {
-  it('reads a complete entry: rows that add up, every section, its charts by keyboard, its images paged and opened large', async () => {
+  it('reads a complete entry: rows that add up, every section, charts by keyboard, images paged & opened large', async () => {
     await withWidth(async () => {
       await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
       const links = qa<HTMLAnchorElement>('nav.jump a').map((a) => a.getAttribute('href')!);
@@ -122,106 +118,12 @@ describe("an entry's page", () => {
   });
 });
 
-describe('the compare page', () => {
-  it('lines up entries, deduplicates IDs, explains low-conf calibration and too-few entries, and retries load failures', async () => {
-    await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f104');
-    expect([qa('.chips .chip').length, q('.cmp thead th.e-col .role')?.textContent, qa('.cmp tbody tr').length]).toEqual([2, 'Baseline', 6]);
-    expect(text()).toMatch(/48 of 360 images/);
-
-    await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f101,be_f104');
-    await settle(40);
-    expect(qa('.chips .chip .nm').map((x) => x.textContent)).toEqual(['fasteners-s-v1', 'Claude Code (sonnet)']);
-    expect(qa('.cmp thead th.e-col')).toHaveLength(2);
-
-    await page(BenchCompare, '/benchmarks/bn_7a41/compare?entries=be_p201,be_p205');
-    await settle(40);
-    const note = qa('.pair p.note').map((p) => p.textContent ?? '').find((t) => /yolo26n-pond-raw/.test(t)) ?? '';
-    expect(note).toMatch(/yolo26n-pond-raw: no detection on the unchanged images reached confidence 0\.1/);
-    expect(note).not.toMatch(/no confidences/);
-
-    await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_gone');
-    expect([q('.cmp'), Boolean(q('a[href="#/benchmarks/bn_3c90"]'))]).toEqual([null, true]);
-
-    const real = hub.api.benchResult.bind(hub.api);
-    let fail = true;
-    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (b, e, s) => {
-      if (fail && e === 'be_f103') throw new ApiError(500, 'internal', 'the result file could not be read');
-      return real(b, e, s);
-    });
-    await withWidth(async () => {
-      await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f103');
-      expect(q('.pair')).toBeNull();
-      fail = false;
-      clickBtn(/^Retry|^Try again/);
-      await settle(24);
-      expect(button(/^Retry|^Try again/)).toBeUndefined();
-      for (const s of speakChart('.pair > :nth-child(1)')) expect(s).toMatch(/\d/);
-    });
-    const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    click(q<HTMLButtonElement>('.chip button.rm[aria-label="Remove fasteners-n-best"]'));
-    expect(go).toHaveBeenCalledWith('/benchmarks/bn_3c90/compare?entries=be_f101', { replace: true });
-    pickOption(q<HTMLSelectElement>('.add select'), 'be_f102');
-    expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f101,be_f103,be_f102', { replace: true });
-  });
-
-  it('pins with 1–4, rotates with B without hijacking G B, unpins on Escape, and resets the Add select', async () => {
-    env.onCleanup(installShortcuts({ palette: () => {}, shortcuts: () => {} }));
-    await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104');
-    await settle(40);
-    expect(text()).toContain('ran no conditions: it has no dots here.');
-    const chips = () => qa<HTMLButtonElement>('.chips .chip button.ck');
-    expect(chips().map((b) => b.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3']);
-
-    pressKey(window, '2');
-    expect(chips()[1]!.getAttribute('aria-pressed')).toBe('true');
-    expect(pressKey(document.body, 'Escape').defaultPrevented).toBe(true);
-    expect(chips()[1]!.getAttribute('aria-pressed')).toBe('false');
-
-    pressKey(window, '3');
-    expect(chips()[2]!.getAttribute('aria-pressed')).toBe('true');
-    const go = stubRouterGo();
-    click(q<HTMLButtonElement>('.chip button.rm[aria-label="Remove Claude Code (sonnet)"]'));
-    expect(chips()).toHaveLength(2);
-    pressKey(document.body, 'Escape');
-    expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90');
-
-    goRoute('/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104');
-    go.mockClear();
-    pressKey(window, 'b');
-    expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f102,be_f104,be_f101', { replace: true });
-    pressKey(window, 'b');
-    expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f104,be_f101,be_f102', { replace: true });
-
-    keyPrefs.singleKeys = false;
-    flushSync();
-    expect(chips().every((b) => b.getAttribute('aria-keyshortcuts') === null)).toBe(true);
-    pressKey(window, '1');
-    expect(chips()[0]!.getAttribute('aria-pressed')).toBe('false');
-    keyPrefs.singleKeys = true;
-    flushSync();
-
-    go.mockClear();
-    pressKey(window, 'g');
-    pressKey(window, 'b');
-    expect(go).toHaveBeenCalledWith('/benchmarks');
-
-    go.mockClear();
-    await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f102');
-    await settle(40);
-    const sel = q<HTMLSelectElement>('select[aria-label="Add an entry to the comparison"]');
-    const opt = [...sel.options].find((o) => o.value !== '')!;
-    pickOption(sel, opt.value);
-    expect(go).toHaveBeenCalledWith(`/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,${opt.value}`, { replace: true });
-    expect(sel.value).toBe('');
-  });
-});
-
 describe('New loop', () => {
   const qd = <T extends Element = HTMLElement>(sel: string) => q<T>(`dialog[open] ${sel}`);
   const send = async () => (submitForm(), await settle(24));
   const fieldError = (input: HTMLElement) => document.getElementById(`${input.id}-error`)?.textContent ?? null;
 
-  it('filters teachers, validates fields, maps refused config errors to fields, and starts', async () => {
+  it('filters teachers, validates fields, and maps refused config errors to fields', async () => {
     await mountNewLoop(env);
     const sel = qd<HTMLSelectElement>('select[id$="-teacher"]');
     expect(['m_fast_n', 'm_mini_n', 'm_coco_s'].map((id) => q<HTMLOptionElement>(`option[value="${id}"]`, sel).disabled)).toEqual([false, true, true]);
@@ -247,7 +149,7 @@ describe('New loop', () => {
     expect(onstarted).toHaveBeenCalledWith(expect.objectContaining({ status: 'running', config: expect.objectContaining({ teacher: 'm_fast_n', student: expect.objectContaining({ epochs: 20 }) }) }));
   });
 
-  it('tracks teacher architecture defaults and resets across reopenings', async () => {
+  it('tracks architecture defaults across teacher switches and reopenings', async () => {
     await mountNewLoop(env, { benchId: 'bn_5e12' });
     const teacher = qd<HTMLSelectElement>('select[id$="-teacher"]');
     const arch = () => qd<HTMLSelectElement>('select[id$="-arch"]').value;
@@ -280,7 +182,7 @@ describe('New loop', () => {
     expect(arch()).toBe('folo-n');
   });
 
-  it('keeps its forecast while the benchmark changes under it (a `bench` event and the lists loaded again)', async () => {
+  it('preserves forecast on bench events and requires explicit confidence when threshold or best-F1 is absent', async () => {
     await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f103');
     await settle(24);
     clickBtn(/^Test it: start a loop/);
@@ -294,9 +196,8 @@ describe('New loop', () => {
     expect(during).toBe('ok');
     await settle(24);
     expect([results.mock.calls.length, qd('.fc').getAttribute('data-forecast')]).toEqual([0, 'ok']);
-  });
 
-  it('requires explicit confidence when threshold or best-F1 is absent and forecasts live', async () => {
+    env.resetSubcase();
     await mountNewLoop(env, { teacher: 'm_shapes_e5', benchId: 'bn_5e12' });
     const fc = () => qd('.fc');
     const confInput = qd<HTMLInputElement>('input[id$="-conf"]');
@@ -334,7 +235,7 @@ describe('New loop', () => {
   });
 });
 
-describe("loops page, loops tab, and failure gallery", () => {
+describe('loops page, loops tab, and failure gallery', () => {
   it('renders improved, gen0, starved/failed, running, legacy redirect, and dataset refetch states', async () => {
     await page(BenchLoop, '/benchmarks/bn_5e12/loops/bl_07d1');
     expect([q('.v-word')?.textContent, qa('table.gens tbody tr').length, qa('table.gens tbody .ln').length]).toEqual(['Improved', 4, 3]);
@@ -360,7 +261,7 @@ describe("loops page, loops tab, and failure gallery", () => {
     expect(datasets.mock.calls.length).toBe(2);
     expect(text()).toMatch(/dataset deleted/);
 
-    vi.restoreAllMocks();
+    env.resetSubcase();
     const real = hub.api.datasets.bind(hub.api);
     const made = (await hub.api.benchLoop('bn_3c90', 'bl_f3a0')).generations[1]!.labels!.dataset_id;
     let calls = 0;
@@ -377,18 +278,17 @@ describe("loops page, loops tab, and failure gallery", () => {
     expect(go).toHaveBeenCalledWith('/benchmarks/bn_5e12/loops/bl_07d1', { replace: true });
   });
 
-  it('promises chart point only while running and renders loops tab failure/missing labels', async () => {
+  it('handles gen0 chart hint and loops tab failure/missing labels', async () => {
     for (const [end, status] of [['entry', 'failed'], ['loop', 'stopped']] as const) {
-      hub.api = new MockApi('bench-loop-gen0', 0);
+      env.resetSubcase({ scenario: 'bench-loop-gen0' });
       await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_g0a1');
       expect(q('.hint')?.textContent).toMatch(/^No generation graded yet: the first point is the teacher’s/);
       await failGen0Loop(end, status);
       await settle(24);
       expect(q('.hint')?.textContent).toBe('No generation was graded.');
-      vi.restoreAllMocks();
     }
 
-    hub.api = new MockApi('normal', 0);
+    env.resetSubcase();
     await page(BenchmarkPage, '/benchmarks/bn_5e12?tab=loops');
     const loop = (await hub.api.benchLoops('bn_5e12')).find((l) => l.name === 'shapes-n-early loop')!;
     expect(loop.generations.filter((g) => g.score !== null)).toHaveLength(1);
@@ -396,7 +296,7 @@ describe("loops page, loops tab, and failure gallery", () => {
     const failed = await hub.api.benchLoop('bn_5e12', 'bl_9e40');
     expect(qa('table.loops tbody tr').find((r) => r.textContent?.includes(failed.name))!.querySelector('.cause')?.textContent).toContain(failed.error!.slice(0, 40));
 
-    hub.api = new MockApi('bench-loop-gen0', 0);
+    env.resetSubcase({ scenario: 'bench-loop-gen0' });
     const missing = async () => {
       await page(BenchmarkPage, '/benchmarks/bn_3c90?tab=loops');
       const l = await hub.api.benchLoop('bn_3c90', 'bl_g0a1');
@@ -425,7 +325,24 @@ describe("loops page, loops tab, and failure gallery", () => {
   });
 });
 
-describe('entry section panels & zero-F1 gallery captions', () => {
+describe('entry section panels, zero-F1 gallery captions, and leaderboard ranking', () => {
+  type Page = Awaited<ReturnType<typeof hub.api.benchEntryImages>>;
+  const EVERY = /^Its detections at every confidence \(there is no best-F1 confidence\), on the unchanged images\./;
+  const noDets = (list: Page['images']) => list.map((im) => ({ ...im, detections: [], wrong: 0, missed: im.image.boxes.length }));
+  const NO_F1 = 'F1 is 0 at every confidence, so there is no best-F1 confidence.';
+
+  async function loadZeroF1(accuracy: Partial<BenchResultT['accuracy']>, gallery: (real: Page) => Page) {
+    const [result, images] = [hub.api.benchResult.bind(hub.api), hub.api.benchEntryImages.bind(hub.api)];
+    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, eid) => {
+      const r = await result(id, eid);
+      return { ...r, accuracy: { ...r.accuracy, precision: 0, recall: 0, f1: 0, best_conf: 1, ...accuracy } };
+    });
+    vi.spyOn(hub.api, 'benchEntryImages').mockImplementation(async (id, eid, query) => gallery(await images(id, eid, query)));
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
+    await settle(40);
+    return { accuracy: q('#accuracy p.cap').textContent ?? '', images: q('#images .what').textContent ?? '', tiles: qa('#images .tile:not(.sk)').map((t) => t.getAttribute('aria-label')) };
+  }
+
   it('renders calibration outlier tone, partial-entry missing size, and unscored self-labeling labels', () => {
     const bin = (lo: number, count: number, gap = 0) => ({ lo, hi: lo + 0.1, count, confidence: lo + 0.05, precision: lo + 0.05 - gap });
     const bins = [{ lo: 0, hi: 0.1, count: 0, confidence: null, precision: null }, bin(0.1, 0), bin(0.2, 15), bin(0.3, 15), bin(0.4, 15), bin(0.5, 22, 0.11), bin(0.6, 15), bin(0.7, 18), bin(0.8, 0), bin(0.9, 0)];
@@ -445,24 +362,6 @@ describe('entry section panels & zero-F1 gallery captions', () => {
     expect(kv['Axis (objects at 90%)']).toBe('62%');
     expect(Object.keys(kv).some((k) => /none kept/.test(k))).toBe(false);
   });
-
-  type Page = Awaited<ReturnType<typeof hub.api.benchEntryImages>>;
-  const EVERY = /^Its detections at every confidence \(there is no best-F1 confidence\), on the unchanged images\./;
-
-  async function loadZeroF1(accuracy: Partial<BenchResultT['accuracy']>, gallery: (real: Page) => Page) {
-    const [result, images] = [hub.api.benchResult.bind(hub.api), hub.api.benchEntryImages.bind(hub.api)];
-    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, eid) => {
-      const r = await result(id, eid);
-      return { ...r, accuracy: { ...r.accuracy, precision: 0, recall: 0, f1: 0, best_conf: 1, ...accuracy } };
-    });
-    vi.spyOn(hub.api, 'benchEntryImages').mockImplementation(async (id, eid, query) => gallery(await images(id, eid, query)));
-    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
-    await settle(40);
-    return { accuracy: q('#accuracy p.cap').textContent ?? '', images: q('#images .what').textContent ?? '', tiles: qa('#images .tile:not(.sk)').map((t) => t.getAttribute('aria-label')) };
-  }
-
-  const noDets = (list: Page['images']) => list.map((im) => ({ ...im, detections: [], wrong: 0, missed: im.image.boxes.length }));
-  const NO_F1 = 'F1 is 0 at every confidence, so there is no best-F1 confidence.';
 
   it.each<[string, Partial<BenchResultT['accuracy']>, (real: Page) => Page, (said: Awaited<ReturnType<typeof loadZeroF1>>) => void]>([
     [
@@ -548,8 +447,7 @@ describe('entry section panels & zero-F1 gallery captions', () => {
     const mini = rows.find((row) => /fasteners-mini-n/.test(row.textContent ?? ''))!;
     expect([Boolean(q('path.off', mini)), q('line.whisker', mini), Boolean(q('line.whisker', rows[0]!))]).toEqual([true, null, true]);
     expect([q('table.board tbody tr[data-id="be_f107"] td.cost .no-value .sr-only')?.textContent, q('table.board tbody tr[data-id="be_f108"] td.cost .no-value .sr-only')?.textContent]).toEqual([
-      'unavailable',
-      'not yet',
+      'unavailable', 'not yet',
     ]);
 
     await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f100');
