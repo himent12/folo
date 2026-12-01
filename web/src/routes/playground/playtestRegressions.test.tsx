@@ -18,12 +18,12 @@ import BenchCompare from '../BenchCompare';
 import DatasetCurateCli from '../dataset/DatasetCurateCli';
 import ModelPage from '../Model';
 import Playground from '../Playground';
-import ClassList from './ClassList';
+import { ClassList } from './ResultsPanel';
 import PerClassThresholds from './PerClassThresholds';
 import { formatConfThreshold, type PerClassConfMap } from './perClassConf';
 import type { RunOn } from './predict';
 import { session } from './session';
-import SidePanels from './SidePanels';
+import { SidePanels } from './Rail';
 import {
   btn,
   cleanupPlayground,

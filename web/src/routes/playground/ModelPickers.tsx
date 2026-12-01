@@ -1,199 +1,213 @@
 /**
- * The model to run (its score and what it is on under the select) and where it runs: the rail's first section from
- * 1024 px (`rail`: each label over its control, full width), or (`toolbar`) a toolbar row of their own under the
- * title below that.
+ * Model and backend pickers for Playground: single-model selector + Run on switch, or Model A / Model B selectors
+ * with per-side backend switches, Swap A/B, and Side-by-side / Split layout toggle. Renders in both the 320 px
+ * desktop rail (`inRail`) and the full-width toolbar row below 1024 px.
  */
+import ArrowLeftRight from '$icons/arrow-left-right';
 import ArrowUpRight from '$icons/arrow-up-right';
-import { bindable, css } from 'fw';
+import { computed, css, type Signal } from 'fw';
 import type { Model } from '$lib/api/types';
-import type { Backend } from '$lib/inference/browser';
-import type { ModelChoice } from '$lib/scoreSummary';
 import { href } from '$lib/router';
+import type { ModelChoice } from '$lib/scoreSummary';
 import Button from '$lib/ui/Button';
 import Segmented from '$lib/ui/Segmented';
-import Select from '$lib/ui/Select';
+import Select, { type SelectOption } from '$lib/ui/Select';
+import { tooltip } from '$lib/ui/tooltip';
+import type { CompareViewMode } from './compare';
+import type { RunOn } from './predict';
 
 export interface ModelPickersProps {
-  toolbar?: boolean;
-  rail?: boolean;
+  compare: boolean;
+  inRail: boolean;
   ranked: Model[];
-  modelId: string | null;
   choices: ModelChoice<Model>[];
-  chooseModel: (id: string) => void;
-  model: Model | null;
-  pickedMeta: string | null;
-  runOn?: 'server' | Backend;
+  modelAId: string | null;
+  modelBId: string | null;
+  modelA: Model | null;
+  modelB: Model | null;
+  metaA: string | null;
+  metaB: string | null;
+  chooseModelA: (id: string) => void;
+  chooseModelB: (id: string) => void;
+  swapModels: () => void;
+  runOnA: Signal<RunOn>;
+  runOnB: Signal<RunOn>;
+  compareView: Signal<CompareViewMode>;
   webgpu: boolean;
   browserOff: string | null;
   runOnNote: string | null;
 }
 
-export default function ModelPickers(props: ModelPickersProps) {
-  const runOn = bindable(props, 'runOn', 'server');
+const VIEW_MODES: { value: CompareViewMode; label: string }[] = [
+  { value: 'side-by-side', label: 'Side by side' },
+  { value: 'split', label: 'Split' },
+];
 
-  // The model and where it runs: the rail's first section from 1024 px up, a toolbar row under the title below that.
-  const pickers = () => (
+interface CompareSideProps {
+  badge: 'A' | 'B';
+  label: string;
+  id: string | null;
+  model: Model | null;
+  meta: string | null;
+  options: SelectOption<string>[];
+  backendOptions: { value: RunOn; label: string; disabled?: boolean; tip?: string }[];
+  choose: (v: string) => void;
+  runOn: Signal<RunOn>;
+  browserOff: string | null;
+  swapDisabled?: boolean;
+  swapModels?: () => void;
+}
+
+// Separate component so reactive model/meta props update the existing <Select> in place without dropping focus.
+function CompareSide(p: CompareSideProps) {
+  return (
+    <div class="ab-side">
+      <div class="ab-head">
+        <span class="ab-tag" class:b={p.badge === 'B'}>{p.badge}</span>
+        <span class="ab-label">{p.label}</span>
+        {p.badge === 'A' ? (
+          <span class="ab-swap" use:tooltip={'Swap Model A and Model B'}>
+            <Button size="sm" variant="ghost" icon={ArrowLeftRight} aria-label="Swap Model A and Model B" disabled={p.swapDisabled} onclick={p.swapModels}>
+              Swap
+            </Button>
+          </span>
+        ) : null}
+      </div>
+      <div class="ab-row">
+        <Select label={p.label} value={p.id ?? ''} options={p.options} onchange={p.choose} describedby={p.model ? `compare-meta-${p.badge}` : undefined} />
+        {p.model ? <Button icon={ArrowUpRight} href={href(`/models/${p.model.id}`)} aria-label={`Open ${p.model.name}`} /> : null}
+      </div>
+      {p.model ? <p class="pick-meta num" id={`compare-meta-${p.badge}`}>{p.meta ?? 'Not evaluated'}</p> : null}
+      {p.browserOff ? null : (
+        <div class="ab-runon" role="group" aria-label={`${p.label} run on`}>
+          <Segmented label={`Run ${p.label} on`} size="sm" bind:value={p.runOn} options={p.backendOptions} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function ModelPickers(props: ModelPickersProps) {
+  const options = computed(() => props.choices.map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })));
+  const backendOptions = computed(() => [
+    { value: 'server' as const, label: 'Server' },
+    { value: 'webgpu' as const, label: 'WebGPU', disabled: !props.webgpu, tip: 'No WebGPU in this browser' },
+    { value: 'cpu' as const, label: 'CPU' },
+  ]);
+
+  return (
     <>
-      {props.ranked.length ? (
-        <>
-          {/* Closed, the select shows the model's name alone; its score and everything the score is on wrap in the meta
-              line under it (never cut at the select's edge), which is also its description. The open list keeps the
-              groups and each option's context. */}
-          <div class="model-pick">
-            <span class="pick-label">Model</span>
-            <Select
-              label="Model"
-              value={props.modelId ?? ''}
-              options={props.choices.map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short }))}
-              onchange={props.chooseModel}
-              describedby={props.model ? 'model-meta' : undefined}
+      {props.compare ? (
+        <div class={props.inRail ? 'ab-rail' : 'ab-tools'}>
+          <div class="ab-sides">
+            <CompareSide
+              badge="A"
+              label="Model A"
+              id={props.modelAId}
+              model={props.modelA}
+              meta={props.metaA}
+              options={options.get()}
+              backendOptions={backendOptions.get()}
+              choose={props.chooseModelA}
+              runOn={props.runOnA}
+              browserOff={props.browserOff}
+              swapDisabled={props.modelAId === props.modelBId && props.runOnA.get() === props.runOnB.get()}
+              swapModels={props.swapModels}
             />
-            {props.model ? <Button icon={ArrowUpRight} href={href(`/models/${props.model.id}`)} aria-label={`Open ${props.model.name}`} /> : null}
-            {/* Always a line ("Not evaluated" for a model without a score), so switching models never moves the page. */}
-            {props.model ? (
-              <p class="pick-meta num" id="model-meta">
-                {props.pickedMeta ?? 'Not evaluated'}
-              </p>
-            ) : null}
+            <CompareSide
+              badge="B"
+              label="Model B"
+              id={props.modelBId}
+              model={props.modelB}
+              meta={props.metaB}
+              options={options.get()}
+              backendOptions={backendOptions.get()}
+              choose={props.chooseModelB}
+              runOn={props.runOnB}
+              browserOff={props.browserOff}
+            />
           </div>
-          {/* A build of Studio without the in-browser runtime runs on the server only: no choice to show. */}
-          {props.browserOff ? null : (
-            <div class="runon" role="group" aria-label="Run on" aria-describedby={props.runOnNote ? 'runon-note' : undefined}>
-              <span class="pick-label" aria-hidden="true">
-                Run on
-              </span>
-              {/* A choice that is off says why in its own tip, and the image panel's status line says it once ("No WebGPU
-                  in this browser"), so the toolbar stays one row at every tier: never a note wrapping under the group
-                  (round 24's tablet). The group's description is the same words, for assistive technology. */}
-              <span class="runon-seg">
-                <Segmented
-                  label="Run the model on"
-                  size="sm"
-                  bind:value={runOn}
-                  options={[
-                    { value: 'server', label: 'Server' },
-                    { value: 'webgpu', label: 'WebGPU', disabled: !props.webgpu, tip: 'No WebGPU in this browser' },
-                    { value: 'cpu', label: 'CPU' },
-                  ]}
+          <div class="ab-view" role="group" aria-label="Compare layout">
+            <span class="ab-label">Layout</span>
+            <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={VIEW_MODES} />
+          </div>
+        </div>
+      ) : (
+        <div class={props.inRail ? 'pg-rail' : 'pg-tools'}>
+          {props.ranked.length ? (
+            <>
+              <div class="model-pick">
+                <span class="pick-label">Model</span>
+                <Select
+                  label="Model"
+                  value={props.modelAId ?? ''}
+                  options={options.get()}
+                  onchange={props.chooseModelA}
+                  describedby={props.modelA ? 'model-meta' : undefined}
                 />
-                {props.runOnNote ? (
-                  <span class="sr-only" id="runon-note">
-                    {props.runOnNote}
+                {props.modelA ? <Button icon={ArrowUpRight} href={href(`/models/${props.modelA.id}`)} aria-label={`Open ${props.modelA.name}`} /> : null}
+                {props.modelA ? <p class="pick-meta num" id="model-meta">{props.metaA ?? 'Not evaluated'}</p> : null}
+              </div>
+              {props.browserOff ? null : (
+                <div class="runon" role="group" aria-label="Run on" aria-describedby={props.runOnNote ? 'runon-note' : undefined}>
+                  <span class="pick-label" aria-hidden="true">Run on</span>
+                  <span class="runon-seg">
+                    <Segmented label="Run the model on" size="sm" bind:value={props.runOnA} options={backendOptions.get()} />
+                    {props.runOnNote ? <span class="sr-only" id="runon-note">{props.runOnNote}</span> : null}
                   </span>
-                ) : null}
-              </span>
-            </div>
-          )}
-        </>
-      ) : null}
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
     </>
   );
-
-  return <div class={props.rail ? 'pg-rail' : 'pg-tools'}>{pickers()}</div>;
 }
 
 css`
-  /* Label, select and open button on one row; the score's meta line under the select, wrapping, never cut. */
-  .model-pick {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    gap: var(--space-1) var(--space-2);
-    width: 400px;
+  .model-pick { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-1) var(--space-2); width: 400px; }
+  .pick-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); text-wrap: pretty; }
+  .model-pick .pick-meta { grid-column: 2 / -1; }
+  .pg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-6); }
+  .pg-tools .model-pick { flex: 1 1 320px; width: auto; min-width: 0; }
+  .pg-tools .runon { flex-wrap: wrap; row-gap: var(--space-1); }
+  .pg-tools .runon-seg { display: contents; }
+  .model-pick :global(.select), .ab-row :global(.select) { min-width: 0; }
+  .pg-rail { display: grid; gap: var(--space-4); }
+  .pg-rail .model-pick { grid-template-columns: minmax(0, 1fr) auto; width: auto; }
+  .pg-rail .model-pick .pick-label, .pg-rail .model-pick .pick-meta { grid-column: 1 / -1; }
+  .pg-rail .runon { flex-direction: column; align-items: stretch; gap: var(--space-1); }
+  .pg-rail .runon-seg { display: grid; }
+  .pg-rail .pick-label { color: var(--text-secondary); }
+  .runon { display: flex; align-items: center; gap: var(--space-2); }
+  .model-pick + .runon { align-self: flex-start; min-height: var(--control-md); }
+  .pick-label { color: var(--text-tertiary); font-size: var(--type-sm-size); }
+  .runon-seg { display: flex; }
+  .ab-rail { display: grid; gap: var(--space-4); }
+  .ab-sides { display: grid; gap: var(--space-3); }
+  .ab-side { display: grid; gap: var(--space-1); min-width: 0; }
+  .ab-head { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
+  .ab-tag {
+    display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius-xs);
+    background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); flex-shrink: 0;
   }
-  .pick-meta {
-    grid-column: 2 / -1;
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-tertiary);
-    text-wrap: pretty;
-  }
-  /* Below 1024 px: one full-width toolbar row under the title; the model select takes what Run on leaves (a choice
-     that is off says why in its tip and on the image panel's status line, never in a note that wraps the row). */
-  .pg-tools {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2) var(--space-6);
-  }
-  .pg-tools .model-pick {
-    flex: 1 1 320px;
-    width: auto;
-    min-width: 0;
-  }
-  .pg-tools .runon {
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-  .pg-tools .runon-seg {
-    display: contents;
-  }
-  .model-pick :global(.select) {
-    min-width: 0;
-  }
-  /* The rail (320 px): each label over its control, the select and its open button taking the width, the score under
-     them; Run on the same way under the model (Desktop's arrangement). */
-  .pg-rail {
-    display: grid;
-    gap: var(--space-4);
-  }
-  .pg-rail .model-pick {
-    grid-template-columns: minmax(0, 1fr) auto;
-    width: auto;
-  }
-  .pg-rail .model-pick .pick-label {
-    grid-column: 1 / -1;
-  }
-  .pg-rail .pick-meta {
-    grid-column: 1 / -1;
-  }
-  .pg-rail .runon {
-    flex-direction: column;
-    align-items: stretch;
-    gap: var(--space-1);
-  }
-  .pg-rail .runon-seg {
-    display: grid;
-  }
-  .pg-rail .pick-label {
-    color: var(--text-secondary);
-  }
-  .runon {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-  /* On the title row, Run on sits on the model select's row, not centred on the select and its meta line together. */
-  .model-pick + .runon {
-    align-self: flex-start;
-    min-height: var(--control-md);
-  }
-  .pick-label {
-    color: var(--text-tertiary);
-    font-size: var(--type-sm-size);
-  }
-  .runon-seg {
-    display: flex;
-  }
+  .ab-tag.b { background: var(--info-muted); color: var(--info-text); }
+  .ab-label { color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
+  .ab-swap { margin-left: auto; display: inline-flex; }
+  .ab-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
+  .ab-runon { display: flex; margin-top: 2px; }
+  .ab-view { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
+  .ab-tools { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
+  .ab-tools .ab-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   @media (max-width: 1023px) {
-    /* The toolbar row takes the title row's place for the controls; no extra gap under the title. */
-    .pg-tools {
-      margin-top: calc(-1 * var(--space-1));
-    }
+    .pg-tools { margin-top: calc(-1 * var(--space-1)); }
   }
   @media (max-width: 767px) {
-    /* Phones: two rows, the model, then Run on with its control on the right; the note a row of its own under them. */
-    .pg-tools {
-      flex-direction: column;
-      align-items: stretch;
-      gap: var(--space-2);
-      margin-top: 0;
-    }
-    .pg-tools .model-pick {
-      flex: none;
-    }
-    .pg-tools .runon {
-      justify-content: space-between;
-    }
+    .pg-tools { flex-direction: column; align-items: stretch; gap: var(--space-2); margin-top: 0; }
+    .pg-tools .model-pick { flex: none; }
+    .pg-tools .runon { justify-content: space-between; }
+    .ab-tools { padding: var(--space-3); }
+    .ab-tools .ab-sides { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
   }
 `;

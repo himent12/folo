@@ -13,7 +13,7 @@ import { askAllWhenCut, loosePerClassFloor, needsCandidateRefresh, needsPerClass
 import { batchQaCounts, buildBatchCsvRows, buildBatchJson, filterBatchBoxes } from './batch';
 import { comparePredictionJson, summarizeComparison } from './compare';
 import { exportThresholdsJson, mapPerClassConfToClasses, parseThresholdsJson, type PerClassConfMap } from './perClassConf';
-import PlaygroundTiming from './PlaygroundTiming';
+import { PlaygroundTiming } from './TimingBar';
 import { ask, browserWeightsFormat, FETCH, serverFetchConf } from './predict';
 import ResultsPanel from './ResultsPanel';
 import { session } from './session';

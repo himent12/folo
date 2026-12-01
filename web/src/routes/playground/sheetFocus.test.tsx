@@ -155,4 +155,29 @@ describe('Playground backend switch and viewport cleanup', () => {
     await until(() => !target.querySelector('aside.rail'), 'phone layout again');
     expect(target.querySelector('#pg-more')).toBeNull();
   });
+
+  it('remounts and refocuses #pg-more when transitioning between phone sheet and tablet popover while open', async () => {
+    const { target } = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s' });
+    await until(() => target.querySelector('aside.rail'), 'initial desktop rail');
+    setViewportWidth(390);
+    await until(() => !target.querySelector('aside.rail'), 'phone layout');
+
+    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'sample')).click();
+    await until(() => target.querySelector('#pg-panel tbody tr'), 'detections');
+    btn(target, 'Thresholds', '.more-btn button').click();
+    const sheet = await until(() => target.querySelector<HTMLElement>('#pg-more.sheet'), 'phone sheet open');
+    const closeBtn = sheet.querySelector<HTMLButtonElement>('button[aria-label="Close thresholds"]')!;
+    closeBtn.focus();
+    expect(document.activeElement).toBe(closeBtn);
+
+    setViewportWidth(800);
+    const pop = await until(() => target.querySelector<HTMLElement>('#pg-more.pop'), 'tablet popover');
+    expect(pop).not.toBe(sheet);
+    expect(document.activeElement).toBe(pop);
+
+    setViewportWidth(390);
+    const sheetAgain = await until(() => target.querySelector<HTMLElement>('#pg-more.sheet'), 'phone sheet again');
+    expect(sheetAgain).not.toBe(pop);
+    expect(document.activeElement).toBe(sheetAgain);
+  });
 });

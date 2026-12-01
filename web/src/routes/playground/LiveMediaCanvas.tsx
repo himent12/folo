@@ -1,8 +1,6 @@
 /**
- * Live canvas renderer for Playground's real-time webcam stream and playing local videos.
- * Paints decoded <video> frames and FOLO detection boxes/chips smoothly via requestAnimationFrame (zero
- * opacity flicker between inference ticks) while rendering a crisp LIVE / FPS / latency HUD and inline
- * error fallback when camera permissions are denied or no camera hardware is available.
+ * Live canvas renderer for Playground's real-time webcam stream and playing local videos: paints decoded `<video>`
+ * frames and detection boxes/trails via requestAnimationFrame with a LIVE/FPS/latency HUD and inline error fallback.
  */
 import RefreshCw from '$icons/refresh-cw';
 import TriangleAlert from '$icons/triangle-alert';
@@ -13,32 +11,20 @@ import { drawAnnotations } from './export';
 import type { TrackTrail } from './tracking';
 
 export interface LiveMediaCanvasProps {
-  /** Backing <video> element playing the webcam MediaStream or local video file. */
   video: HTMLVideoElement | undefined;
-  /** 'webcam' or 'video'. */
   mode: 'webcam' | 'video';
-  /** True when the live stream/playback is actively advancing frames. */
   active: boolean;
-  /** True while requesting camera permission / initializing stream. */
   starting?: boolean;
-  /** True when live webcam is frozen on one frame. */
   paused?: boolean;
-  /** True when showing a scrubbed/paused video preview whose detections have not run yet (Auto off). */
   preview?: boolean;
-  /** Monotonic tick bumped on video seeked/loadeddata so paused previews repaint immediately. */
   renderTick?: number;
-  /** Inline camera or video decode error message. */
   error?: string | null;
-  /** Filtered visible detection boxes in native video pixel coordinates. */
   boxes: readonly ViewBox[];
-  /** Optional per-track motion trails rendered beneath tracked boxes. */
   trails?: readonly TrackTrail[];
   classes: readonly string[];
   labels: boolean;
   scores: boolean;
-  /** Live rolling inference FPS (0 until first frame completes). */
   fps: number;
-  /** Live rolling inference latency in ms. */
   latencyMs: number;
   onRetry?: () => void;
   onDismiss?: () => void;
@@ -53,44 +39,20 @@ export default function LiveMediaCanvas(props: LiveMediaCanvasProps) {
     if (!canvas || !video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
     const w = video.videoWidth;
     const h = video.videoHeight;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, w, h);
-    drawAnnotations(
-      ctx,
-      {
-        boxes: props.boxes,
-        trails: props.trails,
-        classes: props.classes,
-        labels: props.labels,
-        scores: props.scores,
-      },
-      { ox: 0, oy: 0, width: w, height: h },
-    );
+    drawAnnotations(ctx, { boxes: props.boxes, trails: props.trails, classes: props.classes, labels: props.labels, scores: props.scores }, { ox: 0, oy: 0, width: w, height: h });
   }
 
-  // Repaint whenever canvas, boxes, trails, labels, scores, renderTick, or active state change; animate smoothly at rAF while streaming.
   effect(() => {
-    void canvasEl.get();
-    void props.video;
-    void props.boxes;
-    void props.trails;
-    void props.classes;
-    void props.labels;
-    void props.scores;
-    void props.renderTick;
+    void [canvasEl.get(), props.video, props.boxes, props.trails, props.classes, props.labels, props.scores, props.renderTick];
     const running = props.active && !props.paused && !props.error;
     paintOnce();
     if (!running) return;
     let raf = 0;
-    const loop = () => {
-      paintOnce();
-      raf = requestAnimationFrame(loop);
-    };
+    const loop = () => { paintOnce(); raf = requestAnimationFrame(loop); };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
   });
@@ -104,29 +66,19 @@ export default function LiveMediaCanvas(props: LiveMediaCanvasProps) {
           <p class="err-msg">{props.error}</p>
           <div class="err-actions">
             {props.mode === 'webcam' && props.onRetry ? (
-              <Button size="sm" variant="primary" icon={RefreshCw} onclick={props.onRetry}>
-                Try again
-              </Button>
+              <Button size="sm" variant="primary" icon={RefreshCw} onclick={props.onRetry}>Try again</Button>
             ) : null}
-            {props.onDismiss ? (
-              <Button size="sm" variant="secondary" onclick={props.onDismiss}>
-                Back to Playground
-              </Button>
-            ) : null}
+            {props.onDismiss ? <Button size="sm" variant="secondary" onclick={props.onDismiss}>Back to Playground</Button> : null}
           </div>
         </div>
       ) : props.starting ? (
-        <div class="live-status" role="status">
-          <span>Starting camera…</span>
-        </div>
+        <div class="live-status" role="status"><span>Starting camera…</span></div>
       ) : (
         <>
           <canvas ref={canvasEl} class="live-canvas" aria-label={props.mode === 'webcam' ? 'Live webcam detection feed' : 'Playing video detection feed'}></canvas>
           <div class="live-hud num" aria-live="off">
             <span class="dot" class:paused={!!props.paused || !!props.preview} aria-hidden="true"></span>
-            <span class="badge-label">
-              {props.mode === 'webcam' ? (props.paused ? 'PAUSED' : 'LIVE') : props.preview ? 'PREVIEW' : 'PLAYING'}
-            </span>
+            <span class="badge-label">{props.mode === 'webcam' ? (props.paused ? 'PAUSED' : 'LIVE') : props.preview ? 'PREVIEW' : 'PLAYING'}</span>
             {props.fps > 0 && !props.preview ? <span class="metric">{props.fps.toFixed(1)} FPS</span> : null}
             {props.latencyMs > 0 && !props.preview ? <span class="metric">{Math.round(props.latencyMs)} ms</span> : null}
           </div>
@@ -137,87 +89,23 @@ export default function LiveMediaCanvas(props: LiveMediaCanvasProps) {
 }
 
 css`
-  .live-wrap {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    display: grid;
-    place-items: center;
-    background: var(--bg-inset);
-    overflow: hidden;
-  }
-  .live-canvas {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    display: block;
-  }
+  .live-wrap { position: relative; width: 100%; height: 100%; display: grid; place-items: center; background: var(--bg-inset); overflow: hidden; }
+  .live-canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
   .live-hud {
-    position: absolute;
-    top: var(--space-3);
-    left: var(--space-3);
-    z-index: 2;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 4px var(--space-2);
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--bg-overlay) 88%, transparent);
-    border: 1px solid var(--line-default);
-    box-shadow: var(--shadow-sm);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-primary);
-    pointer-events: none;
+    position: absolute; top: var(--space-3); left: var(--space-3); z-index: 2;
+    display: inline-flex; align-items: center; gap: var(--space-2); padding: 4px var(--space-2);
+    border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bg-overlay) 88%, transparent);
+    border: 1px solid var(--line-default); box-shadow: var(--shadow-sm);
+    font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); pointer-events: none;
   }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--danger-solid);
-  }
-  .dot.paused {
-    background: var(--warning-solid);
-  }
-  .badge-label {
-    font-weight: var(--weight-semibold);
-    letter-spacing: 0.04em;
-  }
-  .metric {
-    color: var(--text-secondary);
-  }
-  .live-status,
-  .live-error {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-2);
-    max-width: 420px;
-    padding: var(--space-6);
-    text-align: center;
-    color: var(--text-secondary);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-  }
-  .live-error {
-    color: var(--text-primary);
-  }
-  .live-error :global(svg) {
-    color: var(--danger-text);
-  }
-  .err-title {
-    font-size: var(--type-base-size);
-    font-weight: var(--weight-medium);
-  }
-  .err-msg {
-    color: var(--text-secondary);
-  }
-  .err-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-  }
+  .dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--danger-solid); }
+  .dot.paused { background: var(--warning-solid); }
+  .badge-label { font-weight: var(--weight-semibold); letter-spacing: 0.04em; }
+  .metric { color: var(--text-secondary); }
+  .live-status, .live-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); max-width: 420px; padding: var(--space-6); text-align: center; color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .live-error { color: var(--text-primary); }
+  .live-error :global(svg) { color: var(--danger-text); }
+  .err-title { font-size: var(--type-base-size); font-weight: var(--weight-medium); }
+  .err-msg { color: var(--text-secondary); }
+  .err-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-top: var(--space-2); }
 `;
