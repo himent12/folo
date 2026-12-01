@@ -54,6 +54,11 @@ fn assert_req(rx: &Receiver<String>, prefix: &str) {
     assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}");
 }
 
+fn assert_req_line(rx: &Receiver<String>, expected: &str) {
+    let got = rx.recv().unwrap();
+    assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}");
+}
+
 #[test]
 fn weights_revalidate_by_etag_and_a_cut_download_is_unreachable() {
     let (url, requests) = canned_server(vec![
@@ -101,27 +106,27 @@ fn cloud_calls_hit_their_paths_and_decode() {
     let api = HttpBackend::new(&url);
     let providers = api.cloud_providers().unwrap();
     assert!(providers[0].fields[0].secret && providers[0].provisions);
-    assert_req(&reqs, "GET /api/cloud/providers HTTP/1.1");
+    assert_req_line(&reqs, "GET /api/cloud/providers HTTP/1.1");
     assert_eq!(api.cloud_connections().unwrap()[0].balance_usd, Some(42.17));
-    assert_req(&reqs, "GET /api/cloud/connections HTTP/1.1");
+    assert_req_line(&reqs, "GET /api/cloud/connections HTTP/1.1");
     let req = ConnectCloud {
         provider: "runpod".into(),
         name: String::new(),
         values: [("api_key".into(), "rpa_x".into())].into(),
     };
     assert_eq!(api.connect_cloud(&req).unwrap().id, "cc_1");
-    assert_req(&reqs, "POST /api/cloud/connections HTTP/1.1");
+    assert_req_line(&reqs, "POST /api/cloud/connections HTTP/1.1");
     assert_eq!(api.check_cloud("cc_1").unwrap().status, CloudConnectionStatus::Ok);
-    assert_req(&reqs, "POST /api/cloud/connections/cc_1/check HTTP/1.1");
+    assert_req_line(&reqs, "POST /api/cloud/connections/cc_1/check HTTP/1.1");
     api.disconnect_cloud("cc_1").unwrap();
-    assert_req(&reqs, "DELETE /api/cloud/connections/cc_1 HTTP/1.1");
+    assert_req_line(&reqs, "DELETE /api/cloud/connections/cc_1 HTTP/1.1");
     let offers = api.cloud_offers("cc_1", true).unwrap();
     assert_eq!((offers.offers[0].gpu_count, offers.offers[0].availability), (1, CloudAvailability::High));
-    assert_req(&reqs, "GET /api/cloud/connections/cc_1/offers?refresh=true HTTP/1.1");
+    assert_req_line(&reqs, "GET /api/cloud/connections/cc_1/offers?refresh=true HTTP/1.1");
     assert_eq!(api.cloud_instances().unwrap()[0].status, CloudInstanceStatus::Terminating);
-    assert_req(&reqs, "GET /api/cloud/instances HTTP/1.1");
+    assert_req_line(&reqs, "GET /api/cloud/instances HTTP/1.1");
     assert_eq!(api.terminate_instance("ci_1").unwrap().cost_usd, Some(0.42));
-    assert_req(&reqs, "DELETE /api/cloud/instances/ci_1 HTTP/1.1");
+    assert_req_line(&reqs, "DELETE /api/cloud/instances/ci_1 HTTP/1.1");
     let busy = api.disconnect_cloud("cc_1").unwrap_err();
     assert_eq!(
         (busy.code.as_str(), busy.message.as_str(), busy.hint.as_deref()),

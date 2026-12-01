@@ -127,7 +127,9 @@ fn local_offset_at(t: i64) -> i64 {
     unsafe extern "C" {
         fn localtime_r(t: *const TimeT, out: *mut Tm) -> *mut Tm;
     }
-    let Ok(tt) = TimeT::try_from(t) else { return 0 };
+    let Some(tt) = TimeT::try_from(t).ok() else {
+        return 0;
+    };
     let mut tm = Tm { fields: [0; 9], gmtoff: 0, zone: std::ptr::null() };
     // SAFETY: live C-compatible pointers; only nullness of return value is checked.
     if unsafe { localtime_r(&tt, &mut tm) }.is_null() {

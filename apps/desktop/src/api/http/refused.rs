@@ -109,7 +109,7 @@ fn connect_all(addrs: &[SocketAddr], deadline: Instant, now: &dyn Fn() -> Instan
             win::Started::Connected(s) => {
                 if states.iter().all(|st| matches!(st, AddrState::Refused)) {
                     drop(states);
-                    return Found::Listener(into_connected(s, wsa));
+                    return Found::Listener(into_connected(wsa, s));
                 }
                 states.push(AddrState::Connected(s));
                 break;
@@ -120,13 +120,15 @@ fn connect_all(addrs: &[SocketAddr], deadline: Instant, now: &dyn Fn() -> Instan
     wait(wsa, states, deadline, now)
 }
 
+/// Switches a connected Winsock socket to blocking mode; `wsa` precedes `s` so the socket closes first.
 #[cfg(windows)]
-fn into_connected(s: win::Socket, wsa: win::Wsa) -> Option<ConnectedStream> {
+fn into_connected(wsa: win::Wsa, s: win::Socket) -> Option<ConnectedStream> {
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FIONBIO, ioctlsocket};
     let mut non_blocking = 0u32;
     // SAFETY: `s` is our live connected socket; `non_blocking` outlives the call.
     if unsafe { ioctlsocket(s.0, FIONBIO, &mut non_blocking) } != 0 {
+        drop(s);
         return None;
     }
     // SAFETY: live blocking TCP socket transferred to TcpStream (dropped before `_wsa`).
@@ -156,7 +158,7 @@ fn wait(wsa: win::Wsa, mut states: Vec<AddrState>, deadline: Instant, now: &dyn 
                     unreachable!()
                 };
                 drop(states);
-                return Found::Listener(into_connected(s, wsa));
+                return Found::Listener(into_connected(wsa, s));
             }
             Some(_) => {}
         }
