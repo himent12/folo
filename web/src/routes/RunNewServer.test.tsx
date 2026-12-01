@@ -1,676 +1,407 @@
 // @vitest-environment happy-dom
-// New run with what the server can do: mixed precision, the end-to-end head, its estimate, its weights and its
-// refusals (the form itself is RunNew.svelte.test.ts, Run on is RunNewCloud.svelte.test.ts).
-import { flush as flushSync, tick } from 'fw';
-import { render } from '../../framework/testing';
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { ApiError, hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
+// New run with what the server can do: mixed precision, the end-to-end head, its estimate, its weights and its refusals.
+import { flush as flushSync } from 'fw';
+import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { ApiError } from '$lib/api/index';
+import { MockApi, type Scenario } from '$lib/api/mock';
 import type { RunEstimate } from '$lib/api/types';
-import { parse, router } from '$lib/router';
-import RunNew from './RunNew';
+import { router } from '$lib/router';
+import { toast } from '$lib/ui/toast';
+import {
+  chooseOpt,
+  click,
+  deferred,
+  fireKey,
+  hostEl,
+  openRunNew,
+  q,
+  qa,
+  resetSubcase,
+  stubClipboard,
+  submitForm,
+  teardownRoute,
+  tickFake,
+  typeIn,
+  until,
+} from './routeTestHarness.testing';
 
-/** Port of `mount(RunNew, { target })`: renders into `target`; `unmount(c)` is `c.unmount()`. */
-const mount = (_: typeof RunNew, o: { target: HTMLElement }) => render(() => <RunNew />, o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
+afterEach(teardownRoute);
 
-
-let api: MockApi;
-let target: HTMLElement;
-let c: ReturnType<typeof mount> | undefined;
-
-async function until<T>(get: () => T | null | undefined | false, what = 'the condition'): Promise<T> {
-  let v: T | null | undefined | false = undefined;
-  await vi.waitFor(
-    () => {
-      flushSync();
-      v = get();
-      if (!v) throw new Error(`still waiting for ${what}`);
-    },
-    { timeout: 3000, interval: 10 },
-  );
-  return v as T;
-}
-
-/** Mounts New run (optionally `?from=` a run) and waits for its form to load. */
-async function open(query = '') {
-  router.route = parse(`#/runs/new${query}`);
-  c = mount(RunNew, { target });
-  await until(() => target.querySelector('select#device option[value="gpu:0"]'), 'the device list');
-  await until(() => (target.querySelector<HTMLInputElement>('input#name')?.value ? true : null), 'the run name');
-}
-
-// Svelte's select binding reads the chosen option with `:checked`, which happy-dom does not match on <option>.
-const qs = HTMLSelectElement.prototype.querySelector;
-HTMLSelectElement.prototype.querySelector = function (this: HTMLSelectElement, sel: string) {
-  return sel === ':checked' ? (this.options[this.selectedIndex] ?? null) : qs.call(this, sel);
-} as typeof qs;
-
-function pick(device: string) {
-  const sel = target.querySelector<HTMLSelectElement>('select#device')!;
-  sel.querySelector<HTMLOptionElement>(`option[value="${device}"]`)!.selected = true;
-  sel.dispatchEvent(new Event('change', { bubbles: true }));
-  flushSync();
-}
-
-async function start() {
-  target.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
-  await tick();
-}
-
-beforeEach(() => {
-  // New run keeps a draft for the tab (runnew/draft): every test starts from a fresh tab.
-  sessionStorage.clear();
-  api = new MockApi('gpu-unplugged', 0);
-  // The augmentation preview's images are drawn on a canvas, which this DOM does not have.
-  api.imageUrl = async () => 'data:,';
-  hub.api = api;
-  hub.mode = 'mock';
-  target = document.createElement('div');
-  document.body.appendChild(target);
-  Element.prototype.scrollIntoView ??= () => {};
-});
-
-afterEach(() => {
-  if (c) unmount(c);
-  c = undefined;
-  target.remove();
-});
+const open = (query = '', scenario: Scenario = 'normal', api?: MockApi) =>
+  openRunNew({ query, scenario, api, clearSession: true });
+const cli = (t: HTMLElement) => q('.cli code', t)!.textContent!;
+const rvRow = (t: HTMLElement, key: string) => qa('.summary .rv', t).find((r) => q('.rv-k', r)?.textContent === key);
+const rvVal = (t: HTMLElement, key: string) => rvRow(t, key)?.querySelector('.rv-v')?.textContent;
+const estDd = (t: HTMLElement, label: string) => qa('.summary .est dt', t).find((d) => d.textContent === label)?.nextElementSibling;
+const basis = (t: HTMLElement) => q('.summary .est-how > summary', t)?.textContent ?? '';
+const sel = (t: HTMLElement, id: string) => q<HTMLSelectElement>(`select#${id}`, t)!;
+const inp = (t: HTMLElement, s: string) => q<HTMLInputElement>(s, t)!;
+const archVal = (t: HTMLElement) => q<HTMLInputElement>('input[name="arch"]:checked', t)?.value;
 
 describe('New run: mixed precision', () => {
-  const sw = () => target.querySelector<HTMLInputElement>('input#amp');
-  const cli = () => target.querySelector('.cli code')!.textContent!;
-  const row = () => [...target.querySelectorAll('.summary .rv')].find((r) => r.querySelector('.rv-k')?.textContent === 'Mixed precision');
-  const time = () => [...target.querySelectorAll('.summary .est dt')].find((d) => d.textContent === 'Est. time')!.nextElementSibling!.textContent;
-  const basis = () => target.querySelector('.summary .est-how > summary')?.textContent;
+  const sw = (t: HTMLElement) => q<HTMLInputElement>('input#amp', t);
 
-  it('is off by default; on, the run, the Summary and the command say so; off on the CPU and back on with the GPU', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    const s = await until(sw, 'the switch');
-    expect(s.checked).toBe(false);
-    expect(s.disabled).toBe(false);
-    expect(s.getAttribute('role')).toBe('switch');
-    expect(s.getAttribute('aria-describedby')).toBe('amp-hint');
-    expect(row()?.querySelector('.rv-v')?.textContent).toBe('Off');
-    expect(cli()).not.toContain('--amp');
-    await until(() => basis()?.startsWith('Measured'), "the server's estimate");
-    const f32 = time();
-    s.click();
-    flushSync();
-    expect(row()?.querySelector('.rv-v')?.textContent).toBe('On');
-    expect(cli()).toContain('--amp');
-    // The server's estimate follows once the settings settle (folo-s amp was never measured: carried over).
-    await until(() => time() !== f32, 'the new estimate');
-    // Off on the CPU, and back on with the GPU.
-    pick('cpu');
-    expect(sw()!.disabled).toBe(true);
-    expect(sw()!.checked).toBe(false);
-    expect(cli()).not.toContain('--amp');
-    pick('auto');
-    expect(sw()!.checked).toBe(true);
+  it('defaults off, toggles into Summary/CLI/estimate, disables on CPU, and restores on GPU', async () => {
+    const { api, target } = await open();
+    const s = await until(() => sw(target), 'the switch');
+    expect([s.checked, s.disabled, s.getAttribute('role'), s.getAttribute('aria-describedby'), rvVal(target, 'Mixed precision')]).toEqual([
+      false, false, 'switch', 'amp-hint', 'Off',
+    ]);
+    expect(cli(target)).not.toContain('--amp');
+    await until(() => basis(target).startsWith('Measured'), "the server's estimate");
+    const f32 = estDd(target, 'Est. time')!.textContent;
+    click(s);
+    expect([rvVal(target, 'Mixed precision'), cli(target).includes('--amp')]).toEqual(['On', true]);
+    await until(() => estDd(target, 'Est. time')!.textContent !== f32, 'the new estimate');
+    chooseOpt(sel(target, 'device'), 'cpu');
+    expect([sw(target)!.disabled, sw(target)!.checked, cli(target).includes('--amp')]).toEqual([true, false, false]);
+    chooseOpt(sel(target, 'device'), 'auto');
+    expect(sw(target)!.checked).toBe(true);
     const create = vi.spyOn(api, 'createRun');
-    await start();
+    await submitForm(target);
     expect(create.mock.calls[0]![0].amp).toBe(true);
   });
 
-  it("is off where the GPU has no tensor cores through DX12, with the way to Vulkan and the server's own words", async () => {
-    hub.api = api = new MockApi('no-tensor-cores', 0);
-    await open();
-    const s = await until(sw, 'the switch');
-    expect(s.disabled).toBe(true);
-    expect(s.checked).toBe(false);
-    expect(s.getAttribute('aria-describedby')).toBe('amp-why');
-    // One action docs/GPU.md confirms (an RTX 4080 SUPER has cooperative matrices on Vulkan), the command whole.
-    const remedy = target.querySelector('.amp .remedy')!;
-    expect(remedy.querySelector('pre.line')?.textContent).toBe("$env:FOLO_GPU_BACKEND='vulkan'; folo serve --tensor-cores");
-    const write = vi.fn(async () => {});
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true });
-    remedy.querySelector<HTMLButtonElement>('button[aria-label="Copy command"]')!.click();
-    expect(write).toHaveBeenCalledWith("$env:FOLO_GPU_BACKEND='vulkan'; folo serve --tensor-cores");
-    // The server's reason, verbatim and copyable, folded behind "Driver report".
-    const report = remedy.querySelector<HTMLDetailsElement>('details.report')!;
-    expect(report.open).toBe(false);
-    expect(report.querySelector('pre')?.textContent).toBe((await api.system()).capabilities!.amp.reason);
-    report.querySelector<HTMLButtonElement>('button[aria-label="Copy driver report"]')!.click();
-    expect(write).toHaveBeenCalledWith((await api.system()).capabilities!.amp.reason);
+  it('shows Vulkan remedy on DX12-no-TC, omits it on AMD, shows --tensor-cores when off, and hides without capabilities', async () => {
+    const { api, target } = await open('', 'no-tensor-cores');
+    const s = await until(() => sw(target), 'the switch');
+    expect([s.disabled, s.checked, s.getAttribute('aria-describedby')]).toEqual([true, false, 'amp-why']);
+    const remedy = q('.amp .remedy', target)!;
+    const vkCmd = "$env:FOLO_GPU_BACKEND='vulkan'; folo serve --tensor-cores";
+    expect(q('pre.line', remedy)?.textContent).toBe(vkCmd);
+    const write = stubClipboard();
+    q<HTMLButtonElement>('button[aria-label="Copy command"]', remedy)!.click();
+    expect(write).toHaveBeenCalledWith(vkCmd);
+    const report = q<HTMLDetailsElement>('details.report', remedy)!;
+    const reason = (await api.system()).capabilities!.amp.reason;
+    expect([report.open, q('pre', report)?.textContent]).toEqual([false, reason]);
+    q<HTMLButtonElement>('button[aria-label="Copy driver report"]', report)!.click();
+    expect(write).toHaveBeenCalledWith(reason);
     const create = vi.spyOn(api, 'createRun');
-    await start();
+    await submitForm(target);
     expect(create.mock.calls[0]![0].amp).toBe(false);
-  });
 
-  it('offers no Vulkan command where no backend gives this GPU tensor cores', async () => {
-    hub.api = api = new MockApi('no-tensor-cores', 0);
-    const sys = api.system.bind(api);
-    api.system = async () => {
-      const r = await sys();
-      return { ...r, gpus: r.gpus.map((g) => ({ ...g, name: 'AMD Radeon RX 7900 XTX' })) };
-    };
-    await open();
-    await until(sw, 'the switch');
-    expect(target.querySelector('#amp-why')).not.toBeNull();
-    expect(target.querySelector('.amp')?.textContent).not.toContain('FOLO_GPU_BACKEND');
-  });
+    // Non-NVIDIA GPU gets no Vulkan command.
+    const amdApi = new MockApi('no-tensor-cores', 0);
+    const amdSys = amdApi.system.bind(amdApi);
+    amdApi.system = async () => ({ ...(await amdSys()), gpus: (await amdSys()).gpus.map((g) => ({ ...g, name: 'AMD Radeon RX 7900 XTX' })) });
+    const { target: tAmd } = await open('', 'no-tensor-cores', amdApi);
+    await until(() => sw(tAmd), 'the switch');
+    expect([Boolean(q('#amp-why', tAmd)), q('.amp', tAmd)?.textContent?.includes('FOLO_GPU_BACKEND')]).toEqual([true, false]);
 
-  it('gives the command that turns tensor cores on when the server has them off', async () => {
-    hub.api = api = new MockApi('tensor-cores-off', 0);
-    await open();
-    await until(sw, 'the switch');
-    expect(target.querySelector('.amp pre.line')?.textContent).toBe('folo serve --tensor-cores');
-  });
+    // Server with tensor cores off gives plain --tensor-cores command.
+    const { target: tOff } = await open('', 'tensor-cores-off');
+    await until(() => sw(tOff), 'the switch');
+    expect(q('.amp pre.line', tOff)?.textContent).toBe('folo serve --tensor-cores');
 
-  it('is hidden for servers that do not report capabilities, and the run leaves amp out', async () => {
-    const sys = api.system.bind(api);
-    api.system = async () => ({ ...(await sys()), capabilities: undefined });
-    await open();
-    expect(sw()).toBeNull();
-    expect(row()).toBeUndefined();
-    const create = vi.spyOn(api, 'createRun');
-    await start();
-    expect('amp' in create.mock.calls[0]![0]).toBe(false);
+    // Older server without capabilities hides the switch and leaves amp out of createRun.
+    const oldApi = new MockApi('gpu-unplugged', 0);
+    const oldSys = oldApi.system.bind(oldApi);
+    oldApi.system = async () => ({ ...(await oldSys()), capabilities: undefined });
+    const { target: tOld } = await open('', 'gpu-unplugged', oldApi);
+    expect([sw(tOld), rvRow(tOld, 'Mixed precision')]).toEqual([null, undefined]);
+    const cOld = vi.spyOn(oldApi, 'createRun');
+    await submitForm(tOld);
+    expect('amp' in cOld.mock.calls[0]![0]).toBe(false);
   });
 });
 
 describe('New run: the end-to-end head', () => {
-  const sw = () => target.querySelector<HTMLInputElement>('input#head');
-  const cli = () => target.querySelector('.cli code')!.textContent!;
-  const row = () => [...target.querySelectorAll('.summary .rv')].find((r) => r.querySelector('.rv-k')?.textContent === 'Head');
+  const sw = (t: HTMLElement) => inp(t, 'input#head');
 
-  it('is an Advanced switch, off by default: the run leaves head out (o2m) and the Summary and command say nothing', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    const s = sw()!;
-    expect(s.closest('details.advanced')).not.toBeNull();
-    expect(s.checked).toBe(false);
-    expect(s.getAttribute('aria-describedby')).toBe('head-hint');
-    expect(row()).toBeUndefined();
-    expect(cli()).not.toContain('--head');
-    const create = vi.spyOn(api, 'createRun');
-    await start();
-    expect('head' in create.mock.calls[0]![0]).toBe(false);
-  });
+  it('defaults off (o2m), sends/logs o2o when on, handles fine-tune CLI & row focus, copies from ?from=, and rejects invalid head', async () => {
+    const { api, target } = await open();
+    const s = sw(target);
+    expect([Boolean(s.closest('details.advanced')), s.checked, s.getAttribute('aria-describedby'), rvRow(target, 'Head'), cli(target).includes('--head')]).toEqual([
+      true, false, 'head-hint', undefined, false,
+    ]);
+    const cDef = vi.spyOn(api, 'createRun');
+    await submitForm(target);
+    expect('head' in cDef.mock.calls[0]![0]).toBe(false);
 
-  it('on, sends head o2o, shows it in the Summary and as --head o2o, and the run logs the dual head', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    sw()!.click();
-    flushSync();
-    expect(row()?.querySelector('.rv-v')?.textContent).toBe('End-to-end (no NMS)');
-    expect(cli()).toContain('--head o2o');
-    const create = vi.spyOn(api, 'createRun');
-    await start();
-    expect(create.mock.calls[0]![0].head).toBe('o2o');
-    const run = await create.mock.results[0]!.value;
-    expect(run.config.head).toBe('o2o');
-    // Runs train one at a time: free the slot (the live run and the two waiting ones), then let the worker take it.
-    for (const id of ['run_7d1e', 'run_q4n2', 'run_q7c5']) await api.stopRun(id);
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(Date.now() + 5000);
-      await api.runs();
-      vi.setSystemTime(Date.now() + 5000);
-      const { lines } = await api.runLogs(run.id, 50);
-      expect(lines.some((l) => l.message.startsWith('head o2o: dual assignment'))).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("names o2m in the command when fine-tuning, since the CLI's default is the weights file's head; its row opens Advanced", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    const sel = target.querySelector<HTMLSelectElement>('select#weights')!;
-    const opt = await until(() => sel.querySelector<HTMLOptionElement>('option:not([value="none"])'), 'trained weights');
-    opt.selected = true;
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
-    flushSync();
-    expect(cli()).toContain('--head o2m');
-    sw()!.click();
-    flushSync();
-    expect(cli()).toContain('--head o2o');
-    expect(cli()).not.toContain('--head o2m');
-    // Its Summary row opens Advanced, where the switch is.
-    const adv = target.querySelector<HTMLDetailsElement>('details.advanced')!;
+    // Fine-tune names --head o2m until switched to o2o, and clicking Head row opens Advanced.
+    const { target: tFt } = await open();
+    const wSel = sel(tFt, 'weights');
+    const opt = await until(() => q<HTMLOptionElement>('option:not([value="none"])', wSel), 'trained weights');
+    chooseOpt(wSel, opt.value);
+    expect(cli(tFt)).toContain('--head o2m');
+    click(sw(tFt));
+    expect([cli(tFt).includes('--head o2o'), cli(tFt).includes('--head o2m')]).toEqual([true, false]);
+    const adv = q<HTMLDetailsElement>('details.advanced', tFt)!;
     expect(adv.open).toBe(false);
-    (row() as HTMLButtonElement).click();
+    (rvRow(tFt, 'Head') as HTMLButtonElement).click();
     await until(() => adv.open, 'Advanced open');
-  });
 
-  it('comes back on in a copy of an o2o run', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const base = (await api.runs())[0]!.config;
-    const run = await api.createRun({ ...base, name: 'e2e-src', head: 'o2o' });
-    await open(`?from=${run.id}`);
-    await until(() => sw()?.checked, 'the switch on');
-    expect(row()).toBeDefined();
-  });
+    // On: sends head o2o, logs dual assignment, copies back on via ?from=, and mock refuses invalid head.
+    const { api: a2, target: t2 } = await open();
+    click(sw(t2));
+    expect([rvVal(t2, 'Head'), cli(t2).includes('--head o2o')]).toEqual(['End-to-end (no NMS)', true]);
+    const c2 = vi.spyOn(a2, 'createRun');
+    await submitForm(t2);
+    expect(c2.mock.calls[0]![0].head).toBe('o2o');
+    const run = await c2.mock.results[0]!.value;
+    expect(run.config.head).toBe('o2o');
+    for (const id of ['run_7d1e', 'run_q4n2', 'run_q7c5']) await a2.stopRun(id);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 5000);
+    await a2.runs();
+    vi.setSystemTime(Date.now() + 5000);
+    expect((await a2.runLogs(run.id, 50)).lines.some((l) => l.message.startsWith('head o2o: dual assignment'))).toBe(true);
 
-  it('is refused by the mock as by the server when the head is not o2m or o2o', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const base = (await api.runs())[0]!.config;
-    await expect(api.createRun({ ...base, name: 'bad-head', head: 'nms' as 'o2o' })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
+    resetSubcase();
+    const a3 = new MockApi('normal', 0);
+    const base = (await a3.runs())[0]!.config;
+    const src = await a3.createRun({ ...base, name: 'e2e-src', head: 'o2o' });
+    const { target: t3 } = await open(`?from=${src.id}`, 'normal', a3);
+    await until(() => sw(t3).checked, 'the switch on');
+    expect(rvRow(t3, 'Head')).toBeDefined();
+    await expect(a3.createRun({ ...base, name: 'bad-head', head: 'nms' as 'o2o' })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
   });
 });
 
 describe('New run: the estimate', () => {
-  const timeDd = () => [...target.querySelectorAll('.summary .est dt')].find((d) => d.textContent === 'Est. time')?.nextElementSibling;
-  const time = () => timeDd()?.textContent ?? '';
-  const basis = () => target.querySelector('.summary .est-how > summary')?.textContent ?? '';
-  const rough = () => timeDd()?.classList.contains('rough');
+  const time = (t: HTMLElement) => estDd(t, 'Est. time')?.textContent ?? '';
+  const rough = (t: HTMLElement) => estDd(t, 'Est. time')?.classList.contains('rough');
 
-  it("shows the server's estimate as a range, measured on this GPU, and asks again when the settings change", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const ask = vi.spyOn(api, 'estimateRun');
-    await open();
-    await until(() => basis().startsWith('Measured'), "the server's estimate");
-    // folo-s at 640, batch 16, f32 is a measured row of the mock: the narrow range of a high confidence.
-    expect(basis()).toBe('Measured on this GPU · 226 samples');
-    expect(time()).toMatch(/^\d+–\d+ min$/);
-    expect(rough()).toBe(false);
+  it('shows measured range & latency badges, marks stale while updating, omits blank/invalid seed, and falls back without run_estimate', async () => {
+    const api = new MockApi('normal', 0);
+    const real = api.estimateRun.bind(api);
+    const held = deferred();
+    let hold = false;
+    const ask = vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => (hold && (await held.promise), real(b)));
+    const { target } = await open('', 'normal', api);
+    await until(() => basis(target).startsWith('Measured'), "the server's estimate");
+    expect([basis(target), rough(target)]).toEqual(['Measured on this GPU · 226 samples', false]);
+    expect(time(target)).toMatch(/^\d+–\d+ min$/);
     const body = ask.mock.calls.at(-1)![0];
     expect([body.arch, body.imgsz, body.batch, body.amp]).toEqual(['folo-s', 640, 16, false]);
-    // The phases: the mosaic epochs and the close-mosaic ones apart.
-    expect([...target.querySelectorAll('.summary .how-list dt')].map((d) => d.textContent).slice(0, 2)).toEqual(['90 epochs, mosaic', '10 epochs, no mosaic']);
-    // The dock says the same range.
-    expect(target.querySelector('.dock-est')?.textContent).toContain(time());
-    // It asks again when the settings change, and calls a size it never measured rough.
-    const radio = target.querySelector<HTMLInputElement>('input[name="arch"][value="folo-x"]')!;
-    radio.click();
-    flushSync();
-    await until(() => basis().includes('caled'), 'the folo-x estimate');
-    // folo-x is 9x folo-s's compute: low confidence, the value one step quieter.
-    expect(rough()).toBe(true);
-  });
+    expect(qa('.summary .how-list dt', target).map((d) => d.textContent).slice(0, 2)).toEqual(['90 epochs, mosaic', '10 epochs, no mosaic']);
+    expect(q('.dock-est', target)?.textContent).toContain(time(target));
 
-  it("marks the last answer as not current while the new settings' estimate is out, and the memory row states its figure", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const real = api.estimateRun.bind(api);
-    let release: () => void = () => {};
-    const held = new Promise<void>((r) => (release = r));
-    let hold = false;
-    vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => {
-      if (hold) await held;
-      return real(b);
-    });
-    await open();
-    await until(() => basis().startsWith('Measured'), "the server's estimate");
-    const memDd = () => [...target.querySelectorAll('.summary .est dt')].find((d) => d.textContent === 'Est. GPU memory')?.nextElementSibling;
+    // Measured latency badge on folo-n vs reference on folo-s.
+    const here = await until(() => q('.lat .here', target), 'the measured latency');
+    expect(here.textContent).toBe('5.90 ms');
+    const nRow = here.closest('label')!;
+    expect([inp(nRow, 'input').value, q('.a-src', nRow)?.textContent]).toEqual(['folo-n', 'measured']);
+    expect(q('.a-src', inp(target, 'input[name="arch"][value="folo-s"]').closest('label')!)?.textContent).toBe('reference');
+
+    // Memory figure + stale mark while in-flight, cleared when settled.
+    const memDd = () => estDd(target, 'Est. GPU memory');
     const memory = memDd()!.textContent!.split(' / ')[0]!;
-    // The breakdown's memory row is the Summary's figure with its source, never a source alone.
-    const peak = [...target.querySelectorAll('.summary .how-list dt')].find((d) => d.textContent === 'Peak GPU memory')?.nextElementSibling;
-    expect(peak?.textContent).toBe(`${memory} measured`);
-    expect(timeDd()?.classList.contains('stale')).toBe(false);
-
+    const peak = qa('.summary .how-list dt', target).find((d) => d.textContent === 'Peak GPU memory')?.nextElementSibling;
+    expect([peak?.textContent, estDd(target, 'Est. time')?.classList.contains('stale')]).toEqual([`${memory} measured`, false]);
     hold = true;
-    target.querySelector<HTMLInputElement>('input[name="arch"][value="folo-n"]')!.click();
-    flushSync();
-    // The old figures stay, dimmed, and the basis line says the answer is on its way.
-    await until(() => basis() === 'Updating…', 'the updating line');
-    expect(timeDd()?.classList.contains('stale')).toBe(true);
-    expect(memDd()?.classList.contains('stale')).toBe(true);
-    expect(target.querySelector('.dock-est .stale')).not.toBeNull();
+    click(inp(target, 'input[name="arch"][value="folo-n"]'));
+    await until(() => basis(target) === 'Updating…', 'the updating line');
+    expect([estDd(target, 'Est. time')?.classList.contains('stale'), memDd()?.classList.contains('stale'), Boolean(q('.dock-est .stale', target))]).toEqual([true, true, true]);
+    held.resolve();
+    await until(() => basis(target).startsWith('Measured') || basis(target).includes('caled'), 'the new estimate');
+    expect([estDd(target, 'Est. time')?.classList.contains('stale'), memDd()?.classList.contains('stale'), q('.dock-est .stale', target)]).toEqual([false, false, null]);
 
-    release();
-    await until(() => basis().startsWith('Measured') || basis().includes('caled'), 'the new estimate');
-    expect(timeDd()?.classList.contains('stale')).toBe(false);
-    expect(memDd()?.classList.contains('stale')).toBe(false);
-    expect(target.querySelector('.dock-est .stale')).toBeNull();
-  });
+    // Switching to folo-x scales estimate (rough).
+    click(inp(target, 'input[name="arch"][value="folo-x"]'));
+    await until(() => basis(target).includes('caled'), 'the folo-x estimate');
+    expect(rough(target)).toBe(true);
 
-  // #354 review: a Seed field with no seed in it (refused, or empty) was asked about as seed 0, another seed.
-  it('leaves the seed out of the estimate while the Seed field holds none, never 0', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const ask = vi.spyOn(api, 'estimateRun');
-    await open();
-    const seed = target.querySelector<HTMLInputElement>('input#seed')!;
-    /** Types `v` and returns the next estimate request's body. */
+    // Seed omitted when empty or non-integer (never 0).
+    const seed = inp(target, 'input#seed');
     const asked = async (v: string) => {
       const n = ask.mock.calls.length;
-      seed.value = v;
-      seed.dispatchEvent(new Event('input', { bubbles: true }));
-      flushSync();
-      await until(() => ask.mock.calls.length > n, `the estimate for ${JSON.stringify(v)}`);
+      typeIn(seed, v);
+      await until(() => ask.mock.calls.length > n, `estimate for ${JSON.stringify(v)}`);
       return ask.mock.calls.at(-1)![0];
     };
     expect((await asked('7')).seed).toBe(7);
     expect(await asked('9007199254740990.5')).not.toHaveProperty('seed');
     expect((await asked('7')).seed).toBe(7);
     expect(await asked('')).not.toHaveProperty('seed');
+
+    // Fallback to reference figures without run_estimate.
+    const ntApi = new MockApi('no-throughput', 0);
+    const ntAsk = vi.spyOn(ntApi, 'estimateRun');
+    const { target: tNt } = await open('', 'no-throughput', ntApi);
+    await until(() => basis(tNt), 'the estimate');
+    expect([basis(tNt), rough(tNt), q('.lat .here', tNt)]).toEqual(['Reference benchmarks · not run here yet', true, null]);
+    expect(time(tNt)).toMatch(/^\d+–\d+ min$/);
+    expect(q('.summary .how-note', tNt)?.textContent).toContain('does not estimate runs');
+    expect(ntAsk).not.toHaveBeenCalled();
+    expect(qa('.a-src', tNt).map((s) => s.textContent).filter(Boolean)).toEqual(['reference', 'reference']);
   });
 
-  it('falls back to the reference figures on a server without run_estimate, and says so', async () => {
-    hub.api = api = new MockApi('no-throughput', 0);
-    const ask = vi.spyOn(api, 'estimateRun');
-    await open();
-    await until(() => basis(), 'the estimate');
-    expect(basis()).toBe('Reference benchmarks · not run here yet');
-    expect(time()).toMatch(/^\d+–\d+ min$/);
-    expect(rough()).toBe(true);
-    expect(target.querySelector('.summary .how-note')?.textContent).toContain('does not estimate runs');
-    expect(ask).not.toHaveBeenCalled();
-    // The latency column is the reference throughout.
-    expect(target.querySelector('.lat .here')).toBeNull();
-    expect([...target.querySelectorAll('.a-src')].map((s) => s.textContent).filter(Boolean)).toEqual(['reference', 'reference']);
-  });
-
-  describe('asks again 300 ms after the settings settle, whether or not the last one was answered', () => {
-    afterEach(() => vi.useRealTimers());
-
-    function type(...values: string[]) {
-      const el = target.querySelector<HTMLInputElement>('input#epochs')!;
-      for (const v of values) {
-        el.value = v;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        flushSync();
-      }
-    }
-
-    /** Opens the form with the server's estimate answered by `answer`, then waits for the first ask (sent at once). */
-    async function firstAsk(answer: () => Promise<RunEstimate>) {
-      hub.api = api = new MockApi('normal', 0);
-      const ask = vi.spyOn(api, 'estimateRun').mockImplementation(answer);
-      await open();
-      await until(() => ask.mock.calls.length === 1, 'the first estimate');
-      return ask;
-    }
-
-    async function debounced(ask: MockInstance<MockApi['estimateRun']>) {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      type('1', '12', '120');
-      expect(ask).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(299);
-      expect(ask).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(ask).toHaveBeenCalledTimes(2);
-      expect(ask.mock.calls[1]![0].epochs).toBe(120);
-    }
-
-    it('while the first one is still out', async () => {
-      const ask = await firstAsk(() => new Promise(() => {}));
-      await debounced(ask);
-    });
-
-    it('after the server refused the first one', async () => {
-      const ask = await firstAsk(() => Promise.reject(new ApiError(500, 'internal', 'estimator crashed')));
-      await until(() => target.querySelector('.summary .how-note')?.textContent?.includes('could not estimate'), 'the reference figures');
-      await debounced(ask);
-    });
-  });
-
-  it("marks folo-n's latency as measured on this GPU in its own cell, the others as the reference", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    const here = await until(() => target.querySelector('.lat .here'), 'the measured latency');
-    expect(here.textContent).toBe('5.90 ms');
-    const row = here.closest('label')!;
-    expect(row.querySelector('input')?.value).toBe('folo-n');
-    expect(row.querySelector('.a-src')?.textContent).toBe('measured');
-    const s = target.querySelector<HTMLInputElement>('input[name="arch"][value="folo-s"]')!.closest('label')!;
-    expect(s.querySelector('.a-src')?.textContent).toBe('reference');
+  it.each([
+    ['while the first one is still out', () => new Promise<RunEstimate>(() => {}), false],
+    ['after the server refused the first one', () => Promise.reject(new ApiError(500, 'internal', 'estimator crashed')), true],
+  ])('asks again 300 ms after the settings settle %s', async (_label, answer, waitRefusal) => {
+    const api = new MockApi('normal', 0);
+    const ask: MockInstance<MockApi['estimateRun']> = vi.spyOn(api, 'estimateRun').mockImplementation(answer);
+    const { target } = await open('', 'normal', api);
+    await until(() => ask.mock.calls.length === 1, 'the first estimate');
+    if (waitRefusal) await until(() => q('.summary .how-note', target)?.textContent?.includes('could not estimate'), 'reference figures');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ep = inp(target, 'input#epochs');
+    for (const v of ['1', '12', '120']) typeIn(ep, v);
+    expect(ask).toHaveBeenCalledTimes(1);
+    await tickFake(299);
+    expect(ask).toHaveBeenCalledTimes(1);
+    await tickFake(1);
+    expect([ask.mock.calls.length, ask.mock.calls[1]![0].epochs]).toEqual([2, 120]);
   });
 });
 
-describe('New run: DOGFOOD-3', () => {
-  const cli = () => target.querySelector('.cli code')!.textContent!;
-  async function fineTune() {
-    target.querySelector<HTMLInputElement>('input[name="arch"][value="folo-n"]')!.click();
-    flushSync();
-    const sel = target.querySelector<HTMLSelectElement>('select#weights')!;
-    const opt = await until(() => sel.querySelector<HTMLOptionElement>('option[value="m_fast_n"]'), 'fasteners-n-best');
-    opt.selected = true;
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
-    flushSync();
+describe('New run: DOGFOOD-3, published weights, and MuSGD', () => {
+  async function fineTune(t: HTMLElement) {
+    click(inp(t, 'input[name="arch"][value="folo-n"]'));
+    const s = sel(t, 'weights');
+    await until(() => q('option[value="m_fast_n"]', s), 'fasteners-n-best');
+    chooseOpt(s, 'm_fast_n');
   }
 
-  it("fine-tunes from the weights file in the CLI command: no --model, and the file's path, not the model id (S1)", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    await fineTune();
-    expect(cli()).not.toContain('--model');
-    expect(cli()).not.toContain('m_fast_n');
-    // This server does not report the file's path: a placeholder, and one line that says what to put there.
-    expect(cli()).toContain('--weights <path to fasteners-n-best.folo>');
-    expect(target.querySelector('.summary .cli-note')).not.toBeNull();
-    expect(target.querySelector('.summary .cli code')?.getAttribute('aria-describedby')).toBe('cli-note');
+  it('formats CLI weights placeholder/path/server command, shows Estimating while devices load, and handles memory_bytes 0', async () => {
+    const { target } = await open();
+    await fineTune(target);
+    expect([cli(target).includes('--model'), cli(target).includes('m_fast_n'), cli(target).includes('--weights <path to fasteners-n-best.folo>')]).toEqual([false, false, true]);
+    expect([Boolean(q('.summary .cli-note', target)), q('.summary .cli code', target)?.getAttribute('aria-describedby')]).toEqual([true, 'cli-note']);
+
+    const pathApi = new MockApi('normal', 0);
+    const realModels = pathApi.models.bind(pathApi);
+    vi.spyOn(pathApi, 'models').mockImplementation(async () => (await realModels()).map((m) => ({ ...m, path: `D:/folo data/models/${m.name}.folo` })));
+    const { target: tPath } = await open('', 'normal', pathApi);
+    await fineTune(tPath);
+    expect([cli(tPath).includes("--weights 'D:/folo data/models/fasteners-n-best.folo'"), q('.summary .cli-note', tPath)]).toEqual([true, null]);
+
+    const cliApi = new MockApi('normal', 0);
+    const realEst = cliApi.estimateRun.bind(cliApi);
+    vi.spyOn(cliApi, 'estimateRun').mockImplementation(async (b) => ({ ...(await realEst(b)), cli: `folo train --data D:/x --weights D:/w.folo --name ${b.name}` }));
+    const { target: tCli } = await open('', 'normal', cliApi);
+    await fineTune(tCli);
+    await until(() => cli(tCli).includes('D:/w.folo'), "the server's command");
+    expect([cli(tCli).includes(`--name ${inp(tCli, 'input#name').value}`), q('.summary .cli-note', tCli)]).toEqual([true, null]);
+
+    const hangApi = new MockApi('normal', 0);
+    vi.spyOn(hangApi, 'system').mockReturnValue(new Promise(() => {}));
+    const { target: tHang } = await openRunNew({ api: hangApi, clearSession: true, waitFor: 'none' });
+    await until(() => q('.dock-est', tHang), 'the dataset');
+    const sum = q('.summary', tHang)!.textContent!;
+    expect([sum.includes('Estimating…'), q('.dock-est', tHang)?.textContent?.includes('Estimating…')]).toEqual([true, true]);
+    for (const bad of ['CPU is roughly', 'steps / epoch', 'img/s']) expect(sum).not.toContain(bad);
+
+    const zeroApi = new MockApi('normal', 0);
+    const zSys = zeroApi.system.bind(zeroApi);
+    vi.spyOn(zeroApi, 'system').mockImplementation(async () => ({ ...(await zSys()), gpus: (await zSys()).gpus.map((g) => ({ ...g, memory_bytes: 0 })) }));
+    const { target: tZero } = await open('', 'normal', zeroApi);
+    expect(estDd(tZero, 'Est. GPU memory')!.textContent).toMatch(/^~[\d.]+ GiB$/);
+    const zSum = q('.summary', tZero)!.textContent!;
+    expect([zSum.includes('unknown'), zSum.includes('reported'), q('.summary .vram', tZero)]).toEqual([false, false, null]);
   });
 
-  it('names the file where the server reports its path (Model.path)', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const models = api.models.bind(api);
-    vi.spyOn(api, 'models').mockImplementation(async () => (await models()).map((m) => ({ ...m, path: `D:/folo data/models/${m.name}.folo` })));
-    await open();
-    await fineTune();
-    expect(cli()).toContain("--weights 'D:/folo data/models/fasteners-n-best.folo'");
-    expect(target.querySelector('.summary .cli-note')).toBeNull();
-  });
-
-  it("shows the server's own command where its estimate carries one", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const est = api.estimateRun.bind(api);
-    vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => ({ ...(await est(b)), cli: `folo train --data D:/x --weights D:/w.folo --name ${b.name}` }));
-    await open();
-    await fineTune();
-    await until(() => cli().includes('D:/w.folo'), "the server's command");
-    expect(cli()).toContain(`--name ${target.querySelector<HTMLInputElement>('input#name')!.value}`);
-    expect(target.querySelector('.summary .cli-note')).toBeNull();
-  });
-
-  it('says "Estimating…" until the server\'s devices load, never a CPU guess or 0 steps (S3)', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    vi.spyOn(api, 'system').mockReturnValue(new Promise(() => {}));
-    router.route = parse('#/runs/new');
-    c = mount(RunNew, { target });
-    // The dataset loaded, the server's devices still not.
-    await until(() => target.querySelector('.dock-est'), 'the dataset');
-    const summary = target.querySelector('.summary')!.textContent!;
-    expect(summary).toContain('Estimating…');
-    expect(summary).not.toContain('CPU is roughly');
-    expect(summary).not.toContain('steps / epoch');
-    expect(summary).not.toContain('img/s');
-    expect(target.querySelector('.dock-est')?.textContent).toContain('Estimating…');
-  });
-
-  it("states the GPU memory estimate alone where the adapter's size is not reported (memory_bytes 0), with no fault", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const sys = api.system.bind(api);
-    vi.spyOn(api, 'system').mockImplementation(async () => {
-      const r = await sys();
-      return { ...r, gpus: r.gpus.map((g) => ({ ...g, memory_bytes: 0 })) };
-    });
-    await open();
-    const dd = [...target.querySelectorAll('.summary .est dt')].find((d) => d.textContent === 'Est. GPU memory')!.nextElementSibling!;
-    expect(dd.textContent).toMatch(/^~[\d.]+ GiB$/);
-    const summary = target.querySelector('.summary')!.textContent!;
-    expect(summary).not.toContain('unknown');
-    expect(summary).not.toContain('reported');
-    expect(target.querySelector('.summary .vram')).toBeNull();
-  });
-});
-
-describe('New run: published weights (server PR #140)', () => {
-  const sel = () => target.querySelector<HTMLSelectElement>('select#weights')!;
-  function choose(value: string) {
-    sel().querySelector<HTMLOptionElement>(`option[value="${value}"]`)!.selected = true;
-    sel().dispatchEvent(new Event('change', { bubbles: true }));
-    flushSync();
-  }
-  const arch = () => target.querySelector<HTMLInputElement>('input[name="arch"]:checked')?.value;
-
-  it('are listed in a group of their own whatever the size, take their size when picked, and drop out with another size', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open();
-    expect(arch()).toBe('folo-s');
-    const group = await until(() => sel().querySelector('optgroup[label="Published weights"]'), 'the published group');
-    expect(group.querySelector('option[value="folo-n-coco"]')).not.toBeNull();
-    // The run models of the chosen size are grouped by what their scores are on, outside the published group.
-    const own = await until(() => sel().querySelector('option[value="m_shapes_s"]'), 'the run models');
-    expect(own.parentElement).not.toBe(group);
-    choose('folo-n-coco');
-    expect(arch()).toBe('folo-n');
-    expect(sel().value).toBe('folo-n-coco');
-    expect(target.querySelector('.a-from')).not.toBeNull();
-    // Where they come from (the server's own description) one tap away.
-    expect(target.querySelector('#weights-about')).toBeNull();
-    target.querySelector<HTMLButtonElement>('button[aria-controls="weights-about"]')!.click();
-    flushSync();
-    expect(target.querySelector('#weights-about')).not.toBeNull();
-    const rv = (k: string) => [...target.querySelectorAll('.summary .rv')].find((r) => r.querySelector('.rv-k')?.textContent === k)?.querySelector('.rv-v')?.textContent;
-    expect(rv('Model')).toBe('folo-n');
-    expect(rv('Start from')).toBe('folo-n-coco');
-    // The command names them as the server does, by their published name.
-    await until(() => target.querySelector('.cli code')?.textContent?.includes('--weights folo-n-coco'), 'the command');
+  it('lists published weights in their own optgroup, switches size, drops on arch change, and preserves MuSGD from ?from=', async () => {
+    const { api, target } = await open();
+    expect(archVal(target)).toBe('folo-s');
+    const group = await until(() => q('optgroup[label="Published weights"]', sel(target, 'weights')), 'the published group');
+    expect(q('option[value="folo-n-coco"]', group)).not.toBeNull();
+    expect((await until(() => q('option[value="m_shapes_s"]', sel(target, 'weights')), 'the run models')).parentElement).not.toBe(group);
+    chooseOpt(sel(target, 'weights'), 'folo-n-coco');
+    expect([archVal(target), sel(target, 'weights').value, Boolean(q('.a-from', target)), q('#weights-about', target)]).toEqual(['folo-n', 'folo-n-coco', true, null]);
+    click(q<HTMLButtonElement>('button[aria-controls="weights-about"]', target)!);
+    expect([Boolean(q('#weights-about', target)), rvVal(target, 'Model'), rvVal(target, 'Start from')]).toEqual([true, 'folo-n', 'folo-n-coco']);
+    await until(() => cli(target).includes('--weights folo-n-coco'), 'the command');
     const create = vi.spyOn(api, 'createRun');
-    await start();
+    await submitForm(target);
     expect(create.mock.calls[0]![0]).toMatchObject({ arch: 'folo-n', weights: 'folo-n-coco' });
-    if (c) unmount(c);
-    c = undefined;
 
-    await open();
-    await until(() => sel().querySelector('option[value="folo-n-coco"]'), 'the published weights');
-    choose('folo-n-coco');
-    target.querySelector<HTMLInputElement>('input[name="arch"][value="folo-m"]')!.click();
-    flushSync();
-    expect(sel().value).toBe('none');
-    expect(target.querySelector('.a-from')).toBeNull();
+    const { target: t2 } = await open();
+    await until(() => q('option[value="folo-n-coco"]', sel(t2, 'weights')), 'the published weights');
+    chooseOpt(sel(t2, 'weights'), 'folo-n-coco');
+    click(inp(t2, 'input[name="arch"][value="folo-m"]'));
+    expect([sel(t2, 'weights').value, q('.a-from', t2)]).toEqual(['none', null]);
+
+    const muApi = new MockApi('gpu-unplugged', 0);
+    const made = await muApi.createRun({ ...(await muApi.run('run_a2f0')).config, name: 'shapes-musgd', device: 'cpu', optimizer: 'musgd' });
+    const { target: tMu } = await open(`?from=${made.id}`, 'gpu-unplugged', muApi);
+    const optSel = sel(tMu, 'opt');
+    expect([...optSel.options].map((o) => o.value)).toEqual(['auto', 'sgd', 'adamw', 'musgd']);
+    expect([optSel.value, optSel.options[optSel.selectedIndex]?.textContent?.trim()]).toEqual(['musgd', 'MuSGD']);
   });
 });
 
-describe('New run: the server’s figures and refusals (server PR #140)', () => {
-  it("says the server's close-mosaic count for these settings where it sends one", async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const real = api.estimateRun.bind(api);
-    vi.spyOn(api, 'estimateRun').mockImplementation(async (body) => ({ ...(await real(body)), close_mosaic: 3 }));
-    await open();
-    await until(() => target.querySelector('#close-hint')?.textContent?.includes('last 3 epochs'), "the server's count");
-  });
+describe('New run: server figures, refusals, ?weights=, name-only estimate skip, and Escape cancel', () => {
+  it('shows server close_mosaic, routes amp 501 refusals (submit & estimate) to the field, and clears when switched off', async () => {
+    const cmApi = new MockApi('normal', 0);
+    const realCm = cmApi.estimateRun.bind(cmApi);
+    vi.spyOn(cmApi, 'estimateRun').mockImplementation(async (b) => ({ ...(await realCm(b)), close_mosaic: 3 }));
+    const { target: tCm } = await open('', 'normal', cmApi);
+    await until(() => q('#close-hint', tCm)?.textContent?.includes('last 3 epochs'), "the server's count");
 
-  it('shows a 501 for mixed precision at its field, not as a toast; once the switch is off, only a quiet note stays', async () => {
-    hub.api = api = new MockApi('amp-refused', 0);
-    const { toast } = await import('$lib/ui/toast');
+    // 501 on submit in amp-refused scenario -> disables switch, shows remedy without toast.
     const err = vi.spyOn(toast, 'error');
-    await open();
-    const sw = await until(() => target.querySelector<HTMLInputElement>('input#amp'), 'the switch');
-    sw.click();
-    flushSync();
-    await start();
+    const { target: tRef } = await open('', 'amp-refused');
+    click(await until(() => inp(tRef, 'input#amp'), 'the switch'));
+    await submitForm(tRef);
     expect(err).not.toHaveBeenCalled();
-    // The capabilities read again: the switch is off and held off, so the refusal is answered. No alert, no danger
-    // line and no button that repeats Start: the field's one sentence and the way back to tensor cores.
-    await until(() => target.querySelector('#amp-why'), 'the remedy');
-    expect(target.querySelector<HTMLInputElement>('input#amp')!.disabled).toBe(true);
-    expect(target.querySelector<HTMLInputElement>('input#amp')!.checked).toBe(false);
-    expect(target.querySelector('#amp-error')).toBeNull();
-    expect(target.querySelector('.amp [role="alert"]')).toBeNull();
-    expect([...target.querySelectorAll('.amp button')].some((b) => /full precision/i.test(b.textContent ?? ''))).toBe(false);
-    expect(target.querySelector('.amp pre.line')?.textContent).toBe('folo serve --tensor-cores');
-    // The server's whole message, folded and copyable, never inline.
-    const report = target.querySelector<HTMLDetailsElement>('.amp details.report')!;
-    expect(report.open).toBe(false);
-    expect(report.querySelector('pre')?.textContent).toMatch(/^Mixed-precision training \(amp\) needs a GPU with tensor cores/i);
-    expect(target.querySelector('#start-why')).toBeNull();
-  });
+    await until(() => q('#amp-why', tRef), 'the remedy');
+    const swRef = inp(tRef, 'input#amp');
+    expect([swRef.disabled, swRef.checked, q('#amp-error', tRef), q('.amp [role="alert"]', tRef), q('#start-why', tRef)]).toEqual([true, false, null, null, null]);
+    expect(qa('.amp button', tRef).some((b) => /full precision/i.test(b.textContent ?? ''))).toBe(false);
+    expect(q('.amp pre.line', tRef)?.textContent).toBe('folo serve --tensor-cores');
+    const rep = q<HTMLDetailsElement>('.amp details.report', tRef)!;
+    expect(rep.open).toBe(false);
+    expect(q('pre', rep)?.textContent).toMatch(/^Mixed-precision training \(amp\) needs a GPU with tensor cores/i);
 
-  it('says an estimate refused for mixed precision at the field, before Start', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const real = api.estimateRun.bind(api);
-    let refuse = true;
-    let down = false;
-    vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => {
+    // 501 from estimateRun shown before Start, cleared by toggle, recovery, or network failure.
+    const estApi = new MockApi('normal', 0);
+    const realEst = estApi.estimateRun.bind(estApi);
+    let [refuse, down] = [true, false];
+    vi.spyOn(estApi, 'estimateRun').mockImplementation(async (b) => {
       if (down) throw new TypeError('Failed to fetch');
       if (b.amp && refuse) throw new ApiError(501, 'not_supported', 'mixed-precision training (amp) needs a GPU with tensor cores');
-      return real(b);
+      return realEst(b);
     });
-    await open();
-    const sw = await until(() => target.querySelector<HTMLInputElement>('input#amp'), 'the switch');
-    sw.click();
-    flushSync();
-    await until(() => target.querySelector('#amp-error'), 'the refusal at the field');
-    expect(target.querySelector('#start-why')?.textContent).toMatch(/^Mixed precision: /);
-    sw.click();
-    flushSync();
-    expect(target.querySelector('#amp-error')).toBeNull();
-    expect(target.querySelector('#start-why')).toBeNull();
-    // On again, and the server can now: the next estimate's answer lets Start go.
-    sw.click();
-    flushSync();
-    await until(() => target.querySelector('#amp-error'), 'the refusal again');
+    const { target: tEst } = await open('', 'normal', estApi);
+    const swEst = await until(() => inp(tEst, 'input#amp'), 'the switch');
+    click(swEst);
+    await until(() => q('#amp-error', tEst), 'the refusal at the field');
+    expect(q('#start-why', tEst)?.textContent).toMatch(/^Mixed precision: /);
+    click(swEst);
+    expect([q('#amp-error', tEst), q('#start-why', tEst)]).toEqual([null, null]);
+    click(swEst);
+    await until(() => q('#amp-error', tEst), 'the refusal again');
     refuse = false;
-    const seed = target.querySelector<HTMLInputElement>('input#seed')!;
-    const reask = (v: string) => {
-      seed.value = v;
-      seed.dispatchEvent(new Event('input', { bubbles: true }));
-      flushSync();
-    };
-    reask('5');
-    await until(() => !target.querySelector('#amp-error'), 'the refusal answered');
-    expect(target.querySelector('#start-why')).toBeNull();
-    // A failed connection says nothing about mixed precision, so it does not keep an old refusal holding Start.
+    typeIn(inp(tEst, 'input#seed'), '5');
+    await until(() => !q('#amp-error', tEst), 'the refusal answered');
+    expect(q('#start-why', tEst)).toBeNull();
     refuse = true;
-    reask('6');
-    await until(() => target.querySelector('#amp-error'), 'refused once more');
+    typeIn(inp(tEst, 'input#seed'), '6');
+    await until(() => q('#amp-error', tEst), 'refused once more');
     down = true;
-    reask('7');
-    await until(() => !target.querySelector('#amp-error'), 'the refusal let go');
-    expect(target.querySelector('#start-why')).toBeNull();
+    typeIn(inp(tEst, 'input#seed'), '7');
+    await until(() => !q('#amp-error', tEst), 'the refusal let go');
+    expect(q('#start-why', tEst)).toBeNull();
+
+    // 501 from createRun holds Start while switch stays on, releases once toggled off.
+    const crApi = new MockApi('normal', 0);
+    vi.spyOn(crApi, 'createRun').mockRejectedValue(new ApiError(501, 'not_supported', 'mixed-precision training (amp) needs a GPU with tensor cores'));
+    const { target: tCr } = await open('', 'normal', crApi);
+    const swCr = await until(() => inp(tCr, 'input#amp'), 'the switch');
+    click(swCr);
+    await submitForm(tCr);
+    await until(() => q('#amp-error', tCr), 'the refusal');
+    expect(q('#start-why', tCr)?.textContent).toMatch(/^Mixed precision: /);
+    expect(qa('.amp button', tCr).some((b) => /full precision/i.test(b.textContent ?? ''))).toBe(false);
+    click(swCr);
+    expect([q('#amp-error', tCr), q('.amp [role="alert"]', tCr), q('#start-why', tCr)]).toEqual([null, null, null]);
   });
 
-  it('holds Start while the switch is still on after a refusal, and lets go once it is off', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    vi.spyOn(api, 'createRun').mockRejectedValue(new ApiError(501, 'not_supported', 'mixed-precision training (amp) needs a GPU with tensor cores'));
-    await open();
-    const sw = await until(() => target.querySelector<HTMLInputElement>('input#amp'), 'the switch');
-    sw.click();
-    flushSync();
-    await start();
-    await until(() => target.querySelector('#amp-error'), 'the refusal');
-    expect(target.querySelector('#start-why')?.textContent).toMatch(/^Mixed precision: /);
-    // The way out is the switch beside it; no button repeats what Start does once it is off.
-    expect([...target.querySelectorAll('.amp button')].some((b) => /full precision/i.test(b.textContent ?? ''))).toBe(false);
-    sw.click();
-    flushSync();
-    // Off: the refusal steps down to a quiet note, and Start lets go.
-    expect(target.querySelector('#amp-error')).toBeNull();
-    expect(target.querySelector('.amp [role="alert"]')).toBeNull();
-    expect(target.querySelector('#start-why')).toBeNull();
-  });
-});
+  it('handles ?weights= prefill, missing/fused/failed catalog + Retry, and ?from=&weights=none override', async () => {
+    const { target } = await open('?weights=m_fast_n');
+    await until(() => sel(target, 'weights').value === 'm_fast_n', 'weights prefilled');
+    expect(archVal(target)).toBe('folo-n');
 
-describe('New run from a MuSGD run', () => {
-  it('offers MuSGD and keeps it when prefilled from a run that trained with it', async () => {
-    const base = (await api.run('run_a2f0')).config;
-    const made = await api.createRun({ ...base, name: 'shapes-musgd', device: 'cpu', optimizer: 'musgd' });
-    await open(`?from=${made.id}`);
-    const sel = target.querySelector<HTMLSelectElement>('select#opt')!;
-    expect([...sel.options].map((o) => o.value)).toEqual(['auto', 'sgd', 'adamw', 'musgd']);
-    expect(sel.value).toBe('musgd');
-    expect(sel.options[sel.selectedIndex]?.textContent?.trim()).toBe('MuSGD');
-  });
-});
-
-describe('New run: ?weights= prefill, name-only estimate skip, and Escape cancel', () => {
-  it('prefills weights and switches arch from ?weights=<id>, and falls back cleanly when missing', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    await open('?weights=m_fast_n');
-    const sel = target.querySelector<HTMLSelectElement>('select#weights')!;
-    await until(() => sel.value === 'm_fast_n', 'weights prefilled');
-    expect(target.querySelector<HTMLInputElement>('input[name="arch"]:checked')?.value).toBe('folo-n');
-
-    // Reopening with an unknown weights id resets to none and notifies once.
-    unmount(c!);
-    c = undefined;
-    sessionStorage.clear();
-    const { toast } = await import('$lib/ui/toast');
-    toast.items = [];
-    await open('?weights=m_missing');
+    const { target: tMiss } = await open('?weights=m_missing');
     await until(() => toast.items.some((t) => t.title === 'Linked weights not found'), 'missing weights toast');
-    expect(target.querySelector<HTMLSelectElement>('select#weights')!.value).toBe('none');
-  });
+    expect(sel(tMiss, 'weights').value).toBe('none');
 
-  it('holds Start, draft writes, estimates, and CLI when /api/models fails on ?weights=, and recovers on Retry (and rejects fused)', async () => {
-    const { toast } = await import('$lib/ui/toast');
-    toast.items = [];
-    sessionStorage.clear();
-    hub.api = api = new MockApi('normal', 0);
+    // Catalog 503 holds Start/draft/estimate/CLI, recovers on Retry, and rejects fused weights.
+    const api = new MockApi('normal', 0);
     const realModels = api.models.bind(api);
     const estSpy = vi.spyOn(api, 'estimateRun');
     let mode: 'fail' | 'ok' | 'fused' = 'fail';
@@ -679,123 +410,68 @@ describe('New run: ?weights= prefill, name-only estimate skip, and Escape cancel
       const list = await realModels();
       return mode === 'fused' ? list.map((m) => (m.id === 'm_fast_n' ? { ...m, fused: true } : m)) : list;
     });
-    await open('?weights=m_fast_n');
+    const { target: tFail } = await open('?weights=m_fast_n', 'normal', api);
     const errToast = await until(() => toast.items.find((t) => t.title === 'Could not load linked weights'), 'load error toast');
-    expect(errToast.action?.label).toBe('Retry');
-    expect(errToast.timeout).toBe(0);
-    // Pending weights stay unresolved: Start is disabled, no draft is written, no estimate or runnable CLI is emitted.
-    expect(target.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
-    expect(sessionStorage.length).toBe(0);
+    expect([errToast.action?.label, errToast.timeout, q<HTMLButtonElement>('button[type="submit"]', tFail)!.disabled, sessionStorage.length, q('.cli code', tFail)]).toEqual([
+      'Retry', 0, true, 0, null,
+    ]);
     expect(estSpy).not.toHaveBeenCalled();
-    expect(target.querySelector('.cli code')).toBeNull();
-    expect(target.querySelector('.cli .cli-note')?.textContent).toMatch(/linked weights/i);
+    expect(q('.cli .cli-note', tFail)?.textContent).toMatch(/linked weights/i);
 
-    // Retrying after recovery selects the linked checkpoint, switches arch, clears the error toast, and unlocks Start.
     mode = 'ok';
     errToast.action!.run();
-    await until(() => target.querySelector<HTMLSelectElement>('select#weights')!.value === 'm_fast_n', 'recovered weights');
-    expect(target.querySelector<HTMLInputElement>('input[name="arch"]:checked')?.value).toBe('folo-n');
-    expect(toast.items.some((t) => t.title === 'Could not load linked weights')).toBe(false);
-    expect(target.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false);
+    await until(() => sel(tFail, 'weights').value === 'm_fast_n', 'recovered weights');
+    expect([archVal(tFail), toast.items.some((t) => t.title === 'Could not load linked weights'), q<HTMLButtonElement>('button[type="submit"]', tFail)!.disabled]).toEqual([
+      'folo-n', false, false,
+    ]);
 
-    // Reopening against fused weights explains why they cannot be fine-tuned and falls back to scratch.
-    unmount(c!);
-    c = undefined;
-    sessionStorage.clear();
-    toast.items = [];
+    for (const t of [...toast.items]) toast.dismiss(t.id);
     mode = 'fused';
-    await open('?weights=m_fast_n');
+    const { target: tFused } = await open('?weights=m_fast_n', 'normal', api);
     await until(() => toast.items.some((t) => t.title === 'Cannot fine-tune from fused weights'), 'fused weights toast');
-    expect(target.querySelector<HTMLSelectElement>('select#weights')!.value).toBe('none');
+    expect(sel(tFused, 'weights').value).toBe('none');
+
+    // Explicit ?weights=none overrides source run weights on ?from=.
+    const fApi = new MockApi('normal', 0);
+    const made = await fApi.createRun({ ...(await fApi.run('run_a2f0')).config, name: 'shapes-ft', arch: 'folo-n', weights: 'm_fast_n', device: 'cpu' });
+    const { target: tNone } = await open(`?from=${made.id}&weights=none`, 'normal', fApi);
+    await until(() => inp(tNone, 'input#name').value.includes('shapes-ft'), 'copied run');
+    expect(sel(tNone, 'weights').value).toBe('none');
   });
 
-  it('honors explicit ?weights=none over the source run weights when copying with ?from=', async () => {
-    hub.api = api = new MockApi('normal', 0);
-    const base = (await api.run('run_a2f0')).config;
-    const made = await api.createRun({ ...base, name: 'shapes-ft', arch: 'folo-n', weights: 'm_fast_n', device: 'cpu' });
-    await open(`?from=${made.id}&weights=none`);
-    await until(() => target.querySelector<HTMLInputElement>('input#name')!.value.includes('shapes-ft'), 'copied run');
-    expect(target.querySelector<HTMLSelectElement>('select#weights')!.value).toBe('none');
-  });
-
-  it('skips redundant /api/runs/estimate calls when only the run name changes, while updating server CLI --name', async () => {
-    hub.api = api = new MockApi('normal', 0);
+  it('skips redundant estimate calls on name-only edits and handles page-level Escape guardrails', async () => {
+    const api = new MockApi('normal', 0);
     const real = api.estimateRun.bind(api);
-    const ask = vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => ({
-      ...(await real(b)),
-      cli: `folo train --data D:/x --name ${b.name}`,
-    }));
-    await open();
-    await until(() => target.querySelector('.cli code')?.textContent?.includes('D:/x'), "the server's command");
+    const ask = vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => ({ ...(await real(b)), cli: `folo train --data D:/x --name ${b.name}` }));
+    const { target } = await open('', 'normal', api);
+    await until(() => cli(target).includes('D:/x'), "the server's command");
     const callsBefore = ask.mock.calls.length;
-
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const nameInput = target.querySelector<HTMLInputElement>('input#name')!;
-      nameInput.value = 'renamed-only';
-      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
-      flushSync();
+    typeIn(inp(target, 'input#name'), 'renamed-only');
+    await tickFake(400);
+    expect([ask.mock.calls.length, cli(target).includes('--name renamed-only')]).toEqual([callsBefore, true]);
 
-      await vi.advanceTimersByTimeAsync(400);
-      flushSync();
-      expect(ask.mock.calls.length).toBe(callsBefore);
-      expect(target.querySelector('.cli code')?.textContent).toContain('--name renamed-only');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('returns to /runs on page-level Escape when no field, dialog, tooltip, or popover is active, and stays put otherwise', async () => {
-    hub.api = api = new MockApi('normal', 0);
+    resetSubcase();
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    try {
-      await open();
-      const pageEl = target.querySelector('form')!;
-      // Escape while a text input or native <select> has focus must not leave the page.
-      target.querySelector<HTMLInputElement>('input#name')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const { target: tEsc } = await open();
+    const form = q('form', tEsc)!;
+    for (const s of ['input#name', 'select#device']) {
+      fireKey(q(s, tEsc)!, 'Escape');
       expect(go).not.toHaveBeenCalled();
-
-      target.querySelector<HTMLSelectElement>('select#device')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      expect(go).not.toHaveBeenCalled();
-
-      // Escape while an open <dialog> is present must not leave the page.
-      const dlg = document.createElement('dialog');
-      dlg.setAttribute('open', '');
-      document.body.appendChild(dlg);
-      try {
-        pageEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-        expect(go).not.toHaveBeenCalled();
-      } finally {
-        dlg.remove();
-      }
-
-      // Escape while a visible tooltip or info popover is open must not leave the page.
-      const tip = document.createElement('div');
-      tip.id = 'folo-tooltip';
-      tip.dataset.show = '';
-      document.body.appendChild(tip);
-      try {
-        pageEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-        expect(go).not.toHaveBeenCalled();
-      } finally {
-        tip.remove();
-      }
-
-      const pop = document.createElement('span');
-      pop.className = 'info-pop open';
-      document.body.appendChild(pop);
-      try {
-        pageEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-        expect(go).not.toHaveBeenCalled();
-      } finally {
-        pop.remove();
-      }
-
-      // Otherwise page-level Escape returns cleanly to /runs.
-      pageEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      expect(go).toHaveBeenCalledWith('/runs');
-    } finally {
-      go.mockRestore();
     }
+    const overlays: (() => HTMLElement)[] = [
+      () => Object.assign(hostEl('dialog'), { open: true }),
+      () => { const d = hostEl('div'); d.id = 'folo-tooltip'; d.dataset.show = ''; return d; },
+      () => Object.assign(hostEl('span'), { className: 'info-pop open' }),
+    ];
+    for (const make of overlays) {
+      const el = make();
+      fireKey(form, 'Escape');
+      expect(go).not.toHaveBeenCalled();
+      el.remove();
+    }
+    fireKey(form, 'Escape');
+    flushSync();
+    expect(go).toHaveBeenCalledWith('/runs');
   });
 });

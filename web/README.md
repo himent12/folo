@@ -113,7 +113,7 @@ Screens (`src/routes/`):
 | Settings | `#/settings` | `Settings.tsx` | `settings/` (including `hubReset.ts` connection-reset observer, `capabilities.ts` & `DiagnosticsPanel.tsx` surfacing `/api/system` GPU capabilities and `cpu_simd` int8 SIMD kernel tier) |
 | (any other) | | `NotFound.tsx`, rendered by `App` | |
 
-Tests sit next to what they test (`*.test.ts`, `*.test.tsx`); tests of a whole screen are `src/routes/*.test.tsx`.
+Tests sit next to what they test (`*.test.ts`, `*.test.tsx`); tests of a whole screen are `src/routes/*.test.tsx` (sharing `src/routes/routeTestHarness.testing.tsx`).
 
 ## Routing
 

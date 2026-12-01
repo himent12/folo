@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 // SSE-to-run-list reconciliation across Overview, SidebarLive, RunWatch, and Run detail (playtest R15 + R1/R2 review).
 import { flush } from 'fw';
-import { render } from '../../framework/testing';
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type RunEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { streamedStatus } from '$lib/api/live';
@@ -14,535 +13,203 @@ import RunWatch from '$lib/shell/RunWatch.tsx';
 import SidebarLive from '$lib/shell/SidebarLive';
 import { activeRuns, effectiveRuns, noteRunEnded, watched } from '$lib/shell/runList';
 import Overview from './Overview';
+import { idleRuns, onTeardown, openRoute, q, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
 import RunPage from './Run';
 
-let target: HTMLElement;
-let c: { unmount(): void } | undefined;
+afterEach(teardownRoute);
 
-afterEach(() => {
-  vi.useRealTimers();
-  c?.unmount();
-  c = undefined;
-  target?.remove();
-  watched.runs = undefined;
-  watched.since = null;
-});
+const txt = (sel: string, t: HTMLElement) => q(sel, t)?.textContent ?? '';
+const isIdle = (t: HTMLElement) => [txt('.facts', t).includes('nothing training'), txt('.live', t).includes('Nothing is training')];
 
-function open(api: MockApi) {
-  hub.api = api;
-  hub.mode = 'mock';
-  router.route = parse('#/');
-  target = document.createElement('div');
-  document.body.appendChild(target);
-  c = render(() => <Overview />, target);
-  flush();
-}
+async function setupLiveCase(opts: {
+  runsImpl?: (call: number, list: Run[], signal?: AbortSignal) => Promise<Run[]>;
+  withShell?: boolean;
+  path?: string;
+  page?: () => JSX.Element;
+  seedWatched?: boolean;
+  prep?: (ctx: { api: MockApi; liveRun: Run; runs: Run[]; initialList: Run[] }) => void;
+} = {}) {
+  const api = new MockApi('normal', 0);
+  const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
+  const runs = await idleRuns();
+  const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
+  const byId = new Map<string, RunEventHandlers>();
+  let [eventOpens, runsCalls] = [0, 0];
+  api.runEvents = (id, h) => (eventOpens++, byId.set(id, h), () => {});
+  api.run = async () => liveRun;
+  if (opts.runsImpl) api.runs = (sig?: AbortSignal) => opts.runsImpl!(++runsCalls, initialList, sig);
+  if (opts.seedWatched) watched.runs = initialList;
+  opts.prep?.({ api, liveRun, runs, initialList });
 
-async function idleRuns(): Promise<Run[]> {
-  const list = await new MockApi('normal', 0).runs();
-  return list.map((r) => (r.status === 'running' || r.status === 'stopping' || r.status === 'queued' ? { ...r, status: 'completed', queue_position: null } : r));
+  const renderPage = opts.page ?? (() => <Overview />);
+  const code = opts.withShell === false ? renderPage : () => (<><SidebarLive collapsed={false} />{renderPage()}<RunWatch /></>);
+  const { target } = openRoute(opts.path ?? '/', code, { api });
+  return {
+    api, target, liveRun, runs, initialList, byId,
+    handlers: () => byId.get(liveRun.id) ?? {},
+    emitStatus: (status: 'completed' | 'stopped') => { byId.get(liveRun.id)?.status?.({ status, error: null }); flush(); },
+    waitLive: () => until(() => txt('.facts', target).includes('1 run training') && streamedStatus(liveRun.id) === 'running', 'live'),
+    get eventOpens() { return eventOpens; },
+    get runsCalls() { return runsCalls; },
+  };
 }
 
 describe('Overview & shell live reconciliation', () => {
-  it('reconciles Overview, sidebar, and aria-live without remount oscillation when RunWatch commits after SSE completion (playtest R15 + R2 P1)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    let eventOpens = 0;
-    api.runEvents = (_id, h) => {
-      eventOpens++;
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
-    let resolveNextList: ((v: Run[]) => void) | null = null;
-    let runsCalls = 0;
-    api.runs = () => {
-      runsCalls++;
-      if (runsCalls === 1) return Promise.resolve(initialList);
-      return new Promise<Run[]>((res) => (resolveNextList = res));
-    };
-
-    // Mount SidebarLive and Overview BEFORE RunWatch (matching App.tsx tree order) so any renderQueue/userQueue torn
-    // read when RunWatch's Resource commits would immediately trigger a LiveRunCard remount and a false announcement.
-    hub.api = api;
-    hub.mode = 'mock';
-    router.route = parse('#/');
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(
-      () => (
-        <>
-          <SidebarLive collapsed={false} />
-          <Overview />
-          <RunWatch />
-        </>
-      ),
-      target,
+  it('reconciles SSE completion without oscillation, advances queued runs on stop, and preserves terminal state on refresh failure/epoch switch', async () => {
+    let resolveNext: ((v: Run[]) => void) | null = null;
+    const ctx = await setupLiveCase({ runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : new Promise<Run[]>((res) => (resolveNext = res))) });
+    await until(
+      () => txt('.facts', ctx.target).includes('1 run training') && txt('.live .card h2', ctx.target) === ctx.liveRun.name && q('a.live-run', ctx.target) && activeRuns().training === 1 && streamedStatus(ctx.liveRun.id) === 'running',
+      'live state',
     );
-    flush();
+    expect(ctx.eventOpens).toBe(1);
+    const seqBefore = watched.source!.committedSeq;
 
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(target.querySelector('.live .card h2')?.textContent).toBe(liveRun.name);
-      expect(target.querySelector('a.live-run')).not.toBeNull();
-      expect(activeRuns().training).toBe(1);
-      expect(streamedStatus(liveRun.id)).toBe('running');
-    });
-    expect(eventOpens).toBe(1);
-    const seqBeforeEnd = watched.source!.committedSeq;
-
-    // Observe every mutation to SidebarLive's polite aria-live region after completion.
-    const liveRegion = target.querySelector('[aria-live="polite"]')!;
+    const liveRegion = q('[aria-live="polite"]', ctx.target)!;
     const announcements: string[] = [];
-    const obs = new MutationObserver(() => {
-      const text = liveRegion.textContent?.trim();
-      if (text) announcements.push(text);
-    });
+    const obs = new MutationObserver(() => { const s = liveRegion.textContent?.trim(); if (s) announcements.push(s); });
     obs.observe(liveRegion, { childList: true, characterData: true, subtree: true });
-    onTestFinished(() => obs.disconnect());
+    onTeardown(() => obs.disconnect());
 
-    // SSE delivers completion while the refreshed GET /api/runs is still in flight.
-    handlers.status?.({ status: 'completed', error: null });
-    flush();
-
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain(liveRun.name);
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain('Completed');
-    expect(target.querySelector('a.live-run')).toBeNull();
+    ctx.emitStatus('completed');
+    expect([...isIdle(ctx.target), txt('#recent-runs tbody', ctx.target).includes(ctx.liveRun.name), txt('#recent-runs tbody', ctx.target).includes('Completed'), q('a.live-run', ctx.target), ctx.eventOpens, ctx.runsCalls, Boolean(resolveNext)]).toEqual([
+      true, true, true, true, null, 1, 2, true,
+    ]);
     expect(activeRuns()).toMatchObject({ training: 0, live: false });
-    expect(eventOpens).toBe(1);
-    expect(runsCalls).toBe(2);
-    expect(resolveNextList).not.toBeNull();
 
-    // Authoritative list lands: wait until Resource actually commits AND RunWatch flushes, then verify zero remounts
-    // and zero false "started training" announcements.
-    resolveNextList!(initialList.map((r) => (r.id === liveRun.id ? { ...r, status: 'completed' } : r)));
-    await vi.waitFor(() => {
-      flush();
-      expect(watched.source!.committedSeq).toBeGreaterThan(seqBeforeEnd);
-    });
+    resolveNext!(ctx.initialList.map((r) => (r.id === ctx.liveRun.id ? { ...r, status: 'completed' } : r)));
+    await until(() => watched.source!.committedSeq > seqBefore, 'committed list');
     flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain('Completed');
-    expect(target.querySelector('a.live-run')).toBeNull();
-    expect(eventOpens).toBe(1);
-    expect(announcements.some((a) => a.includes('started training'))).toBe(false);
-  });
+    expect([txt('.facts', ctx.target).includes('nothing training'), txt('#recent-runs tbody', ctx.target).includes('Completed'), q('a.live-run', ctx.target), ctx.eventOpens, announcements.some((a) => a.includes('started training'))]).toEqual([
+      true, true, null, 1, false,
+    ]);
 
-  it('advances the live slot to a queued run and moves the stopped run to Recent runs on SSE stop (playtest R15)', async () => {
-    const api = new MockApi('normal', 0);
-    const first = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const nextBase = runs.find((r) => r.id !== first.id)!;
-    const next = { ...nextBase, status: 'queued' as const, queue_position: 1, epoch: 0, step: 0, best: null, cloud: undefined };
-    const list = runs.map((r) => (r.id === first.id ? first : r.id === next.id ? next : r));
-    const byId = new Map<string, RunEventHandlers>();
-    api.runEvents = (id, h) => {
-      byId.set(id, h);
-      return () => {};
-    };
-    api.run = async (id) => list.find((r) => r.id === id)!;
-    api.runs = () => new Promise<Run[]>(() => {});
-    watched.runs = list;
-    open(api);
-
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(streamedStatus(first.id)).toBe('running');
+    // Advances live slot to queued run on SSE stop.
+    let nextRun!: Run;
+    const qCtx = await setupLiveCase({
+      withShell: false,
+      prep: ({ api, liveRun, runs }) => {
+        const nextBase = runs.find((r) => r.id !== liveRun.id)!;
+        nextRun = { ...nextBase, status: 'queued' as const, queue_position: 1, epoch: 0, step: 0, best: null, cloud: undefined };
+        const list = runs.map((r) => (r.id === liveRun.id ? liveRun : r.id === nextRun.id ? nextRun : r));
+        api.run = async (id) => list.find((r) => r.id === id)!;
+        api.runs = () => new Promise<Run[]>(() => {});
+        watched.runs = list;
+      },
     });
-
-    byId.get(first.id)?.status?.({ status: 'stopped', error: null });
-    flush();
-
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live .card h2')?.textContent).toBe(next.name);
-    expect(target.querySelector('.live .card')?.textContent).toContain('Starting');
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain(first.name);
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain('Stopped');
+    await qCtx.waitLive();
+    qCtx.emitStatus('stopped');
+    expect([
+      txt('.facts', qCtx.target).includes('nothing training'),
+      txt('.live .card h2', qCtx.target),
+      txt('.live .card', qCtx.target).includes('Starting'),
+      txt('#recent-runs tbody', qCtx.target).includes(qCtx.liveRun.name),
+      txt('#recent-runs tbody', qCtx.target).includes('Stopped'),
+    ]).toEqual([true, nextRun.name, true, true, true]);
     expect(activeRuns()).toMatchObject({ training: 0, queued: 1, live: false });
-  });
 
-  it('keeps the streamed terminal state if the post-end refresh fails, and clears it on server epoch switch (playtest R15)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    api.runEvents = (_id, h) => {
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
-    let calls = 0;
-    api.runs = () => (++calls === 1 ? Promise.resolve(initialList) : Promise.reject(new ApiError(0, 'offline', 'down')));
-
-    hub.api = api;
-    hub.mode = 'mock';
-    const shell = document.body.appendChild(document.createElement('div'));
-    const shellView = render(() => <RunWatch />, shell);
-    onTestFinished(() => {
-      shellView.unmount();
-      shell.remove();
-    });
-    open(api);
-
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(streamedStatus(liveRun.id)).toBe('running');
-    });
-
-    handlers.status?.({ status: 'completed', error: null });
-    flush();
-    await vi.waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
-    await Promise.resolve();
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-
-    hub.epoch++;
-    flush();
-    watched.runs = initialList;
-    flush();
+    // Keeps streamed terminal state across failed refresh, clears on server epoch switch.
+    const fCtx = await setupLiveCase({ runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : Promise.reject(new ApiError(0, 'offline', 'down'))) });
+    await fCtx.waitLive();
+    fCtx.emitStatus('completed');
+    await until(() => fCtx.runsCalls >= 2, 'refresh attempt');
+    await Promise.resolve(); flush();
+    expect(isIdle(fCtx.target)).toEqual([true, true]);
+    hub.epoch++; flush();
+    watched.runs = fCtx.initialList; flush();
     expect(activeRuns().training).toBe(1);
   });
 
-  it('retires a stale terminal override once a later healthy poll commits a resumed run, and never lets a stale override beat a live stream (R1 review)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const runningList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    api.runEvents = (_id, h) => {
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
-    let calls = 0;
-    api.runs = () => {
-      calls++;
-      if (calls === 1) return Promise.resolve(runningList);
-      if (calls === 2) return Promise.reject(new ApiError(0, 'offline', 'down'));
-      return Promise.resolve(runningList);
-    };
+  it('retires stale overrides on healthy resume, holds across aborted invalidate(), and prevents stale SSE overriding terminal poll (R1/R2)', async () => {
+    const rCtx = await setupLiveCase({ runsImpl: (call, list) => (call === 2 ? Promise.reject(new ApiError(0, 'offline', 'down')) : Promise.resolve(list)) });
+    await rCtx.waitLive();
+    rCtx.emitStatus('stopped');
+    await until(() => rCtx.runsCalls === 2, 'failed refresh');
+    await Promise.resolve(); flush();
+    expect([txt('.facts', rCtx.target).includes('nothing training'), q('a.live-run', rCtx.target)]).toEqual([true, null]);
 
-    hub.api = api;
-    hub.mode = 'mock';
-    const shell = document.body.appendChild(document.createElement('div'));
-    const shellView = render(
-      () => (
-        <>
-          <SidebarLive collapsed={false} />
-          <RunWatch />
-        </>
-      ),
-      shell,
-    );
-    onTestFinished(() => {
-      shellView.unmount();
-      shell.remove();
-    });
-    open(api);
+    await watched.source!.refresh(); flush();
+    await until(() => txt('.facts', rCtx.target).includes('1 run training') && txt('.live .card h2', rCtx.target) === rCtx.liveRun.name && q('a.live-run', rCtx.target) && streamedStatus(rCtx.liveRun.id) === 'running', 'resumed live run');
+    rCtx.api.runs = () => Promise.reject(new ApiError(0, 'offline', 'down'));
+    noteRunEnded({ ...rCtx.liveRun, status: 'stopped' }); flush();
+    expect(effectiveRuns(rCtx.initialList)?.find((r) => r.id === rCtx.liveRun.id)?.status).toBe('running');
 
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(streamedStatus(liveRun.id)).toBe('running');
-    });
-
-    handlers.status?.({ status: 'stopped', error: null });
-    flush();
-    await vi.waitFor(() => expect(calls).toBe(2));
-    await Promise.resolve();
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(shell.querySelector('a.live-run')).toBeNull();
-
-    // Subsequent healthy poll succeeds after recovery with the run resumed to `running`: override must retire.
-    await watched.source!.refresh();
-    flush();
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(target.querySelector('.live .card h2')?.textContent).toBe(liveRun.name);
-      expect(shell.querySelector('a.live-run')).not.toBeNull();
-      expect(streamedStatus(liveRun.id)).toBe('running');
-    });
-    // Even if a stale terminal note exists while the live stream is actively `running`, effectiveRuns prefers the stream.
-    api.runs = () => Promise.reject(new ApiError(0, 'offline', 'down'));
-    noteRunEnded({ ...liveRun, status: 'stopped' });
-    flush();
-    expect(effectiveRuns(runningList)?.find((r) => r.id === liveRun.id)?.status).toBe('running');
-  });
-
-  it('keeps the terminal override when a superseded invalidate() aborts before the replacement refresh commits (R1/R2 review)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    let eventOpens = 0;
-    api.runEvents = (_id, h) => {
-      eventOpens++;
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
+    // Keeps terminal override across aborted invalidate() until replacement refresh commits.
     let resolveThird: ((v: Run[]) => void) | null = null;
-    let calls = 0;
-    api.runs = (signal?: AbortSignal) => {
-      calls++;
-      if (calls === 1) return Promise.resolve(initialList);
-      if (calls === 2) {
-        return new Promise<Run[]>((_, reject) => {
-          signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
-        });
-      }
-      return new Promise<Run[]>((res) => (resolveThird = res));
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    router.route = parse('#/');
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(
-      () => (
-        <>
-          <SidebarLive collapsed={false} />
-          <Overview />
-          <RunWatch />
-        </>
-      ),
-      target,
-    );
-    flush();
-
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(streamedStatus(liveRun.id)).toBe('running');
+    const aCtx = await setupLiveCase({
+      runsImpl: (call, list, sig) =>
+        call === 1 ? Promise.resolve(list) : call === 2 ? new Promise<Run[]>((_, rej) => sig?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true })) : new Promise<Run[]>((res) => (resolveThird = res)),
     });
-    expect(eventOpens).toBe(1);
-
-    // SSE completion starts Request #2, then a concurrent runsChanged() aborts Request #2 and starts Request #3.
-    handlers.status?.({ status: 'completed', error: null });
-    flush();
-    expect(calls).toBe(2);
+    await aCtx.waitLive();
+    expect(aCtx.eventOpens).toBe(1);
+    aCtx.emitStatus('completed');
+    expect(aCtx.runsCalls).toBe(2);
     await Promise.resolve();
     runsChanged();
     const thirdSeq = watched.source!.requestSeq;
-    expect(calls).toBe(3);
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(aCtx.runsCalls).toBe(3);
+    await Promise.resolve(); await Promise.resolve(); flush();
+    expect([...isIdle(aCtx.target), q('a.live-run', aCtx.target), aCtx.eventOpens]).toEqual([true, true, null, 1]);
+    resolveThird!(aCtx.initialList.map((r) => (r.id === aCtx.liveRun.id ? { ...r, status: 'completed' } : r)));
+    await until(() => watched.source!.committedSeq >= thirdSeq, 'third commit');
     flush();
+    expect([txt('.facts', aCtx.target).includes('nothing training'), aCtx.eventOpens]).toEqual([true, 1]);
 
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-    expect(target.querySelector('a.live-run')).toBeNull();
-    expect(eventOpens).toBe(1);
-
-    // Request #3 commits the completed list: wait until Resource commits + RunWatch flushes and confirm zero remounts.
-    resolveThird!(initialList.map((r) => (r.id === liveRun.id ? { ...r, status: 'completed' } : r)));
-    await vi.waitFor(() => {
-      flush();
-      expect(watched.source!.committedSeq).toBeGreaterThanOrEqual(thirdSeq);
+    // Terminal SSE during initial load reconciles; older running SSE cannot beat fresh terminal poll.
+    const iCtx = await setupLiveCase({
+      withShell: false, seedWatched: true,
+      prep: ({ api }) => { api.runMetrics = () => new Promise(() => {}); api.runs = () => new Promise<Run[]>(() => {}); },
     });
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(eventOpens).toBe(1);
+    await until(() => txt('.facts', iCtx.target).includes('1 run training') && txt('.live .card h2', iCtx.target) === iCtx.liveRun.name, 'initial live');
+    iCtx.emitStatus('completed');
+    expect([...isIdle(iCtx.target), txt('#recent-runs tbody', iCtx.target).includes('Completed')]).toEqual([true, true, true]);
+
+    unmountViews(); watched.runs = undefined;
+    const pCtx = await setupLiveCase({ withShell: false, seedWatched: true });
+    await pCtx.waitLive();
+    watched.runs = pCtx.initialList.map((r) => (r.id === pCtx.liveRun.id ? { ...r, status: 'completed' } : r)); flush();
+    expect(isIdle(pCtx.target)).toEqual([true, true]);
   });
 
-  it('does not let an older running SSE stream override a fresh terminal poll, and reconciles terminal SSE during initial load (R1 review)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    api.runEvents = (_id, h) => {
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
-    api.runMetrics = () => new Promise(() => {});
-    api.runs = () => new Promise<Run[]>(() => {});
-    watched.runs = initialList;
-    open(api);
-
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(target.querySelector('.live .card h2')?.textContent).toBe(liveRun.name);
+  it('reconciles Run detail SSE during initial load (ignoring historical runs) and retires stale override via Overview fallback poll (R2 Sol P2)', async () => {
+    let doneRun!: Run;
+    const liveRunId = (await new MockApi('normal', 0).runs()).find((r) => r.status === 'running')!.id;
+    const ctx = await setupLiveCase({
+      path: `/runs/${liveRunId}`,
+      page: () => <RunPage />,
+      runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : new Promise<Run[]>(() => {})),
+      prep: ({ api, liveRun, runs }) => {
+        doneRun = runs.find((r) => r.id !== liveRun.id)!;
+        api.run = (id) => (id === liveRun.id ? new Promise<Run>(() => {}) : Promise.resolve(doneRun));
+        api.runMetrics = (id) => (id === liveRun.id ? new Promise(() => {}) : Promise.resolve({ steps: [], epochs: [] }));
+      },
     });
-
-    handlers.status?.({ status: 'completed', error: null });
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-    expect(target.querySelector('#recent-runs tbody')?.textContent).toContain('Completed');
-
-    // Fresh terminal poll beats a stale running SSE stream.
-    c!.unmount();
-    target.remove();
-    watched.runs = undefined;
-    const api2 = new MockApi('normal', 0);
-    api2.runEvents = () => () => {};
-    api2.run = async () => liveRun;
-    watched.runs = initialList;
-    open(api2);
-    await vi.waitFor(() => {
-      flush();
-      expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-      expect(streamedStatus(liveRun.id)).toBe('running');
-    });
-    watched.runs = initialList.map((r) => (r.id === liveRun.id ? { ...r, status: 'completed' } : r));
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-  });
-
-  it('reconciles shell badge and triggers refresh when Run detail receives terminal SSE during initial load, without firing on historical runs (R2 Sol P2 #1)', async () => {
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const doneRun = runs.find((r) => r.id !== liveRun.id)!;
-    const initialList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    const byId = new Map<string, RunEventHandlers>();
-    api.runEvents = (id, h) => {
-      byId.set(id, h);
-      return () => {};
-    };
-    // Hold `/run` and `/metrics` open indefinitely for the live run so initial load stays pending.
-    api.run = (id) => (id === liveRun.id ? new Promise<Run>(() => {}) : Promise.resolve(doneRun));
-    api.runMetrics = (id) => (id === liveRun.id ? new Promise(() => {}) : Promise.resolve({ steps: [], epochs: [] }));
-    let runsCalls = 0;
-    api.runs = () => {
-      runsCalls++;
-      if (runsCalls === 1) return Promise.resolve(initialList);
-      return new Promise<Run[]>(() => {});
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    router.route = parse(`#/runs/${liveRun.id}`);
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(
-      () => (
-        <>
-          <SidebarLive collapsed={false} />
-          <RunPage />
-          <RunWatch />
-        </>
-      ),
-      target,
-    );
-    flush();
-
-    await vi.waitFor(() => {
-      flush();
-      expect(activeRuns().training).toBe(1);
-      expect(target.querySelector('a.live-run')).not.toBeNull();
-      expect(byId.has(liveRun.id)).toBe(true);
-    });
-    expect(runsCalls).toBe(1);
-
-    // Terminal SSE arrives while Run detail's `/run` + `/metrics` GETs are still pending.
-    byId.get(liveRun.id)?.status?.({ status: 'completed', error: null });
-    flush();
-
+    await until(() => activeRuns().training === 1 && q('a.live-run', ctx.target) && ctx.byId.has(ctx.liveRun.id), 'live run page');
+    expect(ctx.runsCalls).toBe(1);
+    ctx.emitStatus('completed');
     expect(activeRuns()).toMatchObject({ training: 0, live: false });
-    expect(target.querySelector('a.live-run')).toBeNull();
-    expect(runsCalls).toBe(2);
+    expect([q('a.live-run', ctx.target), ctx.runsCalls]).toEqual([null, 2]);
+    router.route = parse(`#/runs/${doneRun.id}`); flush();
+    await until(() => streamedStatus(doneRun.id) === 'completed', 'historical run');
+    expect(ctx.runsCalls).toBe(2);
 
-    // Navigating to an already-completed historical run must NOT trigger an extra run-list refresh.
-    router.route = parse(`#/runs/${doneRun.id}`);
-    flush();
-    await vi.waitFor(() => {
-      flush();
-      expect(streamedStatus(doneRun.id)).toBe('completed');
-    });
-    flush();
-    expect(runsCalls).toBe(2);
-  });
-
-  it('retires a stale terminal override on Overview when Overview falls back to its own runs Resource and gets a fresh resumed list (R2 Sol P2 #2)', async () => {
+    // Overview fallback Resource retires stale terminal override when shell stays stale.
     vi.useFakeTimers();
-    const api = new MockApi('normal', 0);
-    const liveRun = (await api.runs()).find((r) => r.status === 'running')!;
-    const runs = await idleRuns();
-    const runningList = runs.map((r) => (r.id === liveRun.id ? liveRun : r));
-    let handlers: RunEventHandlers = {};
-    api.runEvents = (_id, h) => {
-      handlers = h;
-      return () => {};
-    };
-    api.run = async () => liveRun;
-    let calls = 0;
     let failShell = false;
-    api.runs = () => {
-      calls++;
-      if (calls === 1) return Promise.resolve(runningList);
-      // Shell's post-terminal refresh (call 2) fails offline, leaving `watched.since !== null` so Overview switches to
-      // its own `runs` Resource; the next 2 s shell poll stays pending while Overview's 5 s poll returns the resumed run.
-      if (calls === 2) return Promise.reject(new ApiError(0, 'offline', 'down'));
-      if (failShell) return new Promise<Run[]>(() => {});
-      return Promise.resolve(runningList);
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    router.route = parse('#/');
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(
-      () => (
-        <>
-          <SidebarLive collapsed={false} />
-          <Overview />
-          <RunWatch />
-        </>
-      ),
-      target,
-    );
-    flush();
-
-    await vi.advanceTimersByTimeAsync(10);
-    flush();
-    expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-    expect(streamedStatus(liveRun.id)).toBe('running');
-
-    // SSE reports `stopped`; shell's immediate refresh (call 2) fails offline -> `watched.since !== null`.
-    handlers.status?.({ status: 'stopped', error: null });
-    flush();
-    await vi.advanceTimersByTimeAsync(10);
-    flush();
-    expect(calls).toBe(2);
-    expect(watched.since).not.toBeNull();
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-    expect(target.querySelector('.live')?.textContent).toContain('Nothing is training');
-
-    // Keep the shell's 2 s poll pending (`failShell = true`) so only Overview's 5 s poll commits fresh data.
+    const fb = await setupLiveCase({
+      runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : call === 2 ? Promise.reject(new ApiError(0, 'offline', 'down')) : failShell ? new Promise<Run[]>(() => {}) : Promise.resolve(list)),
+    });
+    await tickFake(10);
+    expect([txt('.facts', fb.target).includes('1 run training'), streamedStatus(fb.liveRun.id)]).toEqual([true, 'running']);
+    fb.emitStatus('stopped');
+    await tickFake(10);
+    expect([fb.runsCalls, watched.since !== null, ...isIdle(fb.target)]).toEqual([2, true, true, true]);
     failShell = true;
-    await vi.advanceTimersByTimeAsync(2000);
-    flush();
-    // Shell's 2 s poll is in flight and uncommitted: override still holds.
-    expect(target.querySelector('.facts')?.textContent).toContain('nothing training');
-
-    // Now allow Overview's 5 s poll to succeed with the resumed `running` run while the shell's poll is still pending.
+    await tickFake(2000);
+    expect(txt('.facts', fb.target)).toContain('nothing training');
     failShell = false;
-    await vi.advanceTimersByTimeAsync(3000);
-    flush();
-    await vi.advanceTimersByTimeAsync(10);
-    flush();
-    expect(watched.since).not.toBeNull();
-    expect(target.querySelector('.facts')?.textContent).toContain('1 run training');
-    expect(target.querySelector('.live .card h2')?.textContent).toBe(liveRun.name);
+    await tickFake(3000);
+    await tickFake(10);
+    expect([watched.since !== null, txt('.facts', fb.target).includes('1 run training'), txt('.live .card h2', fb.target)]).toEqual([true, true, fb.liveRun.name]);
   });
 });

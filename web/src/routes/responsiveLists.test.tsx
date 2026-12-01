@@ -1,193 +1,94 @@
 // @vitest-environment happy-dom
-// Verifies that list screens (Runs, Models, Datasets, Benchmarks, LabelJobs) mount only ONE responsive DOM tree
-// (desktop table/cards OR phone rows) based on the reactive phone media query, swap cleanly on live resize,
-// preserve empty/error state frames on phones, and avoid hidden mosaic fetches on phone Datasets.
-import { flush as flushSync, type Component } from 'fw';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, type Rendered } from '../../framework/testing';
-import { hub } from '$lib/api/index';
+// Verifies that list screens mount only ONE responsive DOM tree (desktop table/cards OR phone rows),
+// swap cleanly on live resize, keep empty states on phones, avoid phone mosaic fetches, and support phone sort.
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockApi } from '$lib/api/mock';
-import { parse, router } from '$lib/router';
+import { router } from '$lib/router';
 import Benchmarks from './Benchmarks';
 import Datasets from './Datasets';
 import LabelJobs from './LabelJobs';
 import Models from './Models';
 import Runs from './Runs';
+import {
+  chooseOpt,
+  click,
+  openRoute,
+  q,
+  qa,
+  stubMatchMedia,
+  teardownRoute,
+  until,
+} from './routeTestHarness.testing';
 
-interface ControlledMedia {
-  setPhone: (isPhone: boolean) => void;
-  restore: () => void;
-}
+afterEach(teardownRoute);
 
-/** Stubs `window.matchMedia` with a live controllable `(max-width: 767px)` query that notifies listeners on change. */
-function installMediaControl(initialPhone = false): ControlledMedia {
-  const real = window.matchMedia;
-  let phone = initialPhone;
-  const listeners = new Set<() => void>();
-  window.matchMedia = ((query: string) => {
-    const isPhoneQuery = query.includes('max-width: 767px');
-    return {
-      get matches() {
-        return isPhoneQuery ? phone : false;
-      },
-      media: query,
-      addEventListener(_type: string, fn: () => void) {
-        if (isPhoneQuery) listeners.add(fn);
-      },
-      removeEventListener(_type: string, fn: () => void) {
-        if (isPhoneQuery) listeners.delete(fn);
-      },
-    };
-  }) as unknown as typeof window.matchMedia;
-  return {
-    setPhone(next: boolean) {
-      if (phone === next) return;
-      phone = next;
-      for (const fn of [...listeners]) fn();
-      flushSync();
-    },
-    restore() {
-      window.matchMedia = real;
-    },
-  };
-}
-
-let target: HTMLElement;
-let c: Rendered | undefined;
-let mediaCtl: ControlledMedia | undefined;
-
-beforeEach(() => {
-  hub.api = new MockApi('normal', 0);
-  hub.mode = 'mock';
-  target = document.createElement('div');
-  document.body.appendChild(target);
-});
-
-afterEach(() => {
-  c?.unmount();
-  c = undefined;
-  target.remove();
-  mediaCtl?.restore();
-  mediaCtl = undefined;
-  vi.restoreAllMocks();
-});
-
-function mountScreen(Comp: Component<Record<string, never>>, path: string) {
-  router.route = parse(`#${path}`);
-  c = render(() => <Comp />, target);
-  flushSync();
-}
-
-const until = <T,>(get: () => T | null | undefined | false, what: string) =>
-  vi.waitFor(() => {
-    flushSync();
-    const v = get();
-    if (!v) throw new Error(`still waiting for ${what}`);
-    return v;
-  });
-
-const SCREENS: {
-  name: string;
-  Comp: Component<Record<string, never>>;
-  path: string;
-  desktopSel: string;
-  phoneSel: string;
-}[] = [
-  { name: 'Runs', Comp: Runs, path: '/runs', desktopSel: 'table.runs tbody tr[data-row]', phoneSel: 'ul.rows li' },
-  { name: 'Models', Comp: Models, path: '/models', desktopSel: 'table.models tbody tr[data-row]', phoneSel: 'div.rows section li' },
-  { name: 'Datasets', Comp: Datasets, path: '/datasets', desktopSel: 'ul.cards > li.card', phoneSel: '.phone-list ul.rows li.m-row' },
-  { name: 'Benchmarks', Comp: Benchmarks, path: '/benchmarks', desktopSel: 'table.benches tbody tr[data-row]', phoneSel: 'ul.rows li' },
-  { name: 'LabelJobs', Comp: LabelJobs, path: '/datasets/label', desktopSel: 'table.jobs tbody tr[data-row]', phoneSel: 'ul.rows li.m-row' },
+const SCREENS: [string, () => JSX.Element, string, string, string][] = [
+  ['Runs', () => <Runs />, '/runs', 'table.runs tbody tr[data-row]', 'ul.rows li'],
+  ['Models', () => <Models />, '/models', 'table.models tbody tr[data-row]', 'div.rows section li'],
+  ['Datasets', () => <Datasets />, '/datasets', 'ul.cards > li.card', '.phone-list ul.rows li.m-row'],
+  ['Benchmarks', () => <Benchmarks />, '/benchmarks', 'table.benches tbody tr[data-row]', 'ul.rows li'],
+  ['LabelJobs', () => <LabelJobs />, '/datasets/label', 'table.jobs tbody tr[data-row]', 'ul.rows li.m-row'],
 ];
 
 describe('single-DOM responsive lists', () => {
-  for (const s of SCREENS) {
-    it(`${s.name}: mounts only desktop OR phone list DOM and swaps cleanly on live resize`, async () => {
-      mediaCtl = installMediaControl(false);
-      mountScreen(s.Comp, s.path);
+  it.each(SCREENS)('%s mounts only desktop OR phone DOM, swaps on resize, and preserves empty state on phone', async (name, renderPage, path, desktopSel, phoneSel) => {
+    const media = stubMatchMedia(false);
+    const { target } = openRoute(path, renderPage, { api: 'normal', syncHistory: false });
+    await until(() => q(desktopSel, target), `${name} desktop`);
+    expect(qa(desktopSel, target).length).toBeGreaterThan(0);
+    expect(q(phoneSel, target)).toBeNull();
 
-      await until(() => target.querySelector(s.desktopSel), `${s.name} desktop rows`);
-      expect(target.querySelectorAll(s.desktopSel).length).toBeGreaterThan(0);
-      expect(target.querySelector(s.phoneSel)).toBeNull();
+    media.setPhone(true);
+    await until(() => q(phoneSel, target), `${name} phone`);
+    expect(q(desktopSel, target)).toBeNull();
+    expect(qa(phoneSel, target).length).toBeGreaterThan(0);
 
-      // Resize down to phone: desktop DOM unmounts and phone DOM mounts with the same items.
-      mediaCtl.setPhone(true);
-      await until(() => target.querySelector(s.phoneSel), `${s.name} phone rows`);
-      expect(target.querySelector(s.desktopSel)).toBeNull();
-      expect(target.querySelectorAll(s.phoneSel).length).toBeGreaterThan(0);
+    media.setPhone(false);
+    await until(() => q(desktopSel, target), `${name} desktop restored`);
+    expect(q(phoneSel, target)).toBeNull();
 
-      // Resize back to desktop: phone DOM unmounts and desktop DOM returns.
-      mediaCtl.setPhone(false);
-      await until(() => target.querySelector(s.desktopSel), `${s.name} desktop rows restored`);
-      expect(target.querySelector(s.phoneSel)).toBeNull();
-    });
-
-    it(`${s.name}: keeps its empty state visible on phones without mounting duplicate rows`, async () => {
-      hub.api = new MockApi('empty', 0);
-      mediaCtl = installMediaControl(true);
-      mountScreen(s.Comp, s.path);
-
-      await until(() => target.querySelector('.empty, .state'), `${s.name} empty state on phone`);
-      expect(target.querySelector(s.phoneSel)).toBeNull();
-      expect(target.querySelector(s.desktopSel)).toBeNull();
-    });
-  }
-
-  it('Models: mounts only Segmented on desktop and only the Group Select picker on phone', async () => {
-    mediaCtl = installMediaControl(false);
-    mountScreen(Models, '/models');
-    await until(() => target.querySelector('table.models tbody tr[data-row]'), 'models desktop');
-    expect(target.querySelector('.lt-filter .seg')).not.toBeNull();
-    expect(target.querySelector('.lt-filter .ds-pick')).toBeNull();
-
-    mediaCtl.setPhone(true);
-    await until(() => target.querySelector('.lt-filter .ds-pick select'), 'models phone picker');
-    expect(target.querySelector('.lt-filter .seg')).toBeNull();
+    media.setPhone(true);
+    const { target: tEmpty } = openRoute(path, renderPage, { api: 'empty', syncHistory: false });
+    await until(() => q('.empty, .state', tEmpty), `${name} phone empty`);
+    expect([q(phoneSel, tEmpty), q(desktopSel, tEmpty)]).toEqual([null, null]);
   });
 
-  it('Datasets: avoids mounting desktop DatasetCard mosaics on phones (zero datasetImages calls)', async () => {
-    const realIO = globalThis.IntersectionObserver;
+  it('Models swaps Segmented vs Group Select, Datasets skips phone mosaics, and Benchmarks supports phone sort + dir toggle', async () => {
+    // Models desktop Segmented vs phone select.
+    const media = stubMatchMedia(false);
+    const { target: tMod } = openRoute('/models', () => <Models />, { api: 'normal', syncHistory: false });
+    await until(() => q('table.models tbody tr[data-row]', tMod), 'models desktop');
+    expect([Boolean(q('.lt-filter .seg', tMod)), q('.lt-filter .ds-pick', tMod)]).toEqual([true, null]);
+    media.setPhone(true);
+    await until(() => q('.lt-filter .ds-pick select', tMod), 'models phone picker');
+    expect(q('.lt-filter .seg', tMod)).toBeNull();
+
+    // Datasets on phone avoids mosaic datasetImages calls.
     vi.stubGlobal('IntersectionObserver', undefined);
-    try {
-      const api = new MockApi('normal', 0);
-      const imagesSpy = vi.spyOn(api, 'datasetImages');
-      hub.api = api;
-      mediaCtl = installMediaControl(true);
-      mountScreen(Datasets, '/datasets');
+    const api = new MockApi('normal', 0);
+    const imagesSpy = vi.spyOn(api, 'datasetImages');
+    const { target: tDs } = openRoute('/datasets', () => <Datasets />, { api, syncHistory: false });
+    await until(() => qa('.phone-list ul.rows li.m-row', tDs).length > 0, 'phone dataset rows');
+    expect(q('ul.cards', tDs)).toBeNull();
+    expect(imagesSpy).not.toHaveBeenCalled();
 
-      await until(() => target.querySelectorAll('.phone-list ul.rows li.m-row').length > 0, 'phone dataset rows');
-      expect(target.querySelector('ul.cards')).toBeNull();
-      expect(imagesSpy).not.toHaveBeenCalled();
-    } finally {
-      vi.stubGlobal('IntersectionObserver', realIO);
-    }
-  });
+    // Benchmarks phone-only sort select + direction toggle.
+    media.setPhone(false);
+    const { target: tB } = openRoute('/benchmarks', () => <Benchmarks />, { api: 'normal', syncHistory: false });
+    await until(() => q('table.benches tbody tr[data-row]', tB), 'benchmarks desktop');
+    expect(q('#benches-sort', tB)).toBeNull();
 
-  it('Benchmarks: exposes a phone-only sort control with direction toggle that reorders rows and syncs URL', async () => {
-    mediaCtl = installMediaControl(false);
-    mountScreen(Benchmarks, '/benchmarks');
-    await until(() => target.querySelector('table.benches tbody tr[data-row]'), 'benchmarks desktop');
-    expect(target.querySelector('#benches-sort')).toBeNull();
+    media.setPhone(true);
+    const select = await until(() => q<HTMLSelectElement>('#benches-sort', tB), 'phone sort');
+    const dirBtn = q<HTMLButtonElement>('.lt-sort button', tB)!;
+    const rowNames = () => qa('ul.rows li .name', tB).map((el) => el.textContent?.trim());
 
-    mediaCtl.setPhone(true);
-    const select = await until(() => target.querySelector<HTMLSelectElement>('#benches-sort'), 'benchmarks phone sort select');
-    const dirBtn = target.querySelector<HTMLButtonElement>('.lt-sort button')!;
-    expect(dirBtn).not.toBeNull();
-
-    const rowNames = () => [...target.querySelectorAll('ul.rows li .name')].map((el) => el.textContent?.trim());
-
-    // Switch sort key to Images -> defaults to descending (most images first) and updates URL.
-    select.value = 'images';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    flushSync();
-    expect(router.route.query.get('sort')).toBe('images');
-    expect(router.route.query.get('dir')).toBe('desc');
+    chooseOpt(select, 'images');
+    expect([router.route.query.get('sort'), router.route.query.get('dir')]).toEqual(['images', 'desc']);
     const descOrder = rowNames();
     expect(descOrder.length).toBeGreaterThan(1);
 
-    // Toggle direction button -> flips to ascending (fewest images first) and moves the largest benchmark to the end.
-    dirBtn.click();
-    flushSync();
+    click(dirBtn);
     expect(router.route.query.get('dir')).toBe('asc');
     const ascOrder = rowNames();
     expect(ascOrder).not.toEqual(descOrder);

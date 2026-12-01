@@ -1,387 +1,296 @@
 // @vitest-environment happy-dom
 import { flush as flushSync } from 'fw';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
-import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { ModelEval } from '$lib/api/types';
 import { metric } from '$lib/format';
-import { parse, router } from '$lib/router';
 import Model from './Model';
-import { click, deferred, kvDd, q, qa, radio, setViewportWidth, stubMatchMedia, textOf, until, useModelDom } from './model/testHelpers';
+import {
+  btn,
+  click,
+  deferred,
+  openRoute,
+  q,
+  qa,
+  setupHub,
+  setViewportWidth,
+  stubDialogEnv,
+  stubMatchMedia,
+  teardownRoute,
+  textOf,
+  tickFake,
+  until,
+} from './routeTestHarness.testing';
 
-const env = useModelDom();
-const text = (sel: string) => textOf(sel, env.target);
-const kv = (label: string) => kvDd(label, env.target);
+let api: MockApi;
 
-async function open(id: string) {
-  router.route = parse(`#/models/${id}`);
-  env.mount(() => <Model />);
-  await until(() => env.target.querySelector('#pr .foot') && env.target.querySelector('#cm .cm-notes'), 'the evaluation');
+beforeEach(() => { stubDialogEnv(); api = setupHub('normal'); });
+afterEach(teardownRoute);
+
+const kv = (t: HTMLElement, label: string) => qa('dt', t).find((d) => textOf(d) === label)?.nextElementSibling ?? null;
+async function open(id: string, customApi?: MockApi, waitEval = true) {
+  const res = openRoute(`/models/${id}`, () => <Model />, { api: customApi ?? api, syncHistory: false });
+  if (waitEval) await until(() => q('#pr .foot', res.target) && q('#cm .cm-notes', res.target), 'the evaluation');
+  return res;
 }
 
-describe('Model: what was evaluated', () => {
-  it('names the dataset and the validation split, and the matrix its own thresholds apart from precision and recall', async () => {
-    await open('m_fast_n');
-    await until(() => text('#pr-title').includes('fasteners'), "the run's dataset");
-    expect(env.target.querySelector('[role="note"][aria-label="Evaluation split"]')).toBeNull();
-    expect(text('#pr-title .meta')).toBe('fasteners · validation split · IoU 0.5');
+describe('Model: evaluation provenance, live dataset links, and trained duration', () => {
+  it('names dataset/split/thresholds across val, train-only, imported, older-server, and removed datasets', async () => {
+    const { target } = await open('m_fast_n');
+    await until(() => textOf(q('#pr-title', target)).includes('fasteners'), "run's dataset");
+    const runDs = (await api.run((await api.model('m_fast_n')).run_id!)).config.dataset_id;
+    const cmNotes = textOf(q('#cm .cm-notes', target));
+    expect([
+      q('[role="note"][aria-label="Evaluation split"]', target),
+      textOf(q('#pr-title .meta', target)),
+      (await until(() => q('a', kv(target, 'Evaluated on')!), 'link')).getAttribute('href'),
+      textOf(q('#cm-title .meta', target)).includes('conf 0.25 · IoU 0.45'),
+      cmNotes.includes('conf 0.25, IoU 0.45'),
+      cmNotes.includes('IoU 0.5,'),
+      textOf(q('#cm .how-body', target)).includes(`conf ${(await api.modelEval('m_fast_n')).best_f1_conf!.toFixed(2)} (best F1), IoU 0.50`),
+    ]).toEqual([null, 'fasteners · validation split · IoU 0.5', `#/datasets/${runDs}`, true, true, false, true]);
 
-    const runDs = (await env.api.run((await env.api.model('m_fast_n')).run_id!)).config.dataset_id;
-    const link = await until(() => kv('Evaluated on')?.querySelector('a'), 'the link');
-    expect(link.getAttribute('href')).toBe(`#/datasets/${runDs}`);
-    expect(text('#cm-title .meta')).toContain('conf 0.25 · IoU 0.45');
-    expect(text('#cm .cm-notes')).toContain('conf 0.25, IoU 0.45');
-    expect(text('#cm .cm-notes')).not.toContain('IoU 0.5,');
-    const conf = (await env.api.modelEval('m_fast_n')).best_f1_conf!;
-    expect(text('#cm .how-body')).toContain(`conf ${conf.toFixed(2)} (best F1), IoU 0.50`);
-  });
+    // Train-only dataset & imported stored-metrics help.
+    const { target: tMini } = await open('m_mini_n');
+    const strip = q('section.kpis', tMini)!;
+    const labels = qa('#details .kv dt', tMini).map((d) => d.textContent);
+    expect([
+      qa('[role="note"][aria-label="Evaluation split"]', tMini).length,
+      strip.getAttribute('aria-label'),
+      textOf(q('#pr-title .meta', tMini)),
+      textOf(q('#pr .foot', tMini)).includes('24 training images of fasteners-mini'),
+      q('a', kv(tMini, 'Evaluated on')!)?.getAttribute('href')?.includes('/datasets/ds_fasteners_mini'),
+      qa('#details .col', tMini).length,
+      labels.includes('Reference latency'),
+      labels.includes('Architecture latency'),
+      /validation (images of|split of|metrics)/i.test(tMini.textContent ?? ''),
+    ]).toEqual([1, 'Metrics stored with the file', 'fasteners-mini · training split · IoU 0.5', true, true, 3, true, false, false]);
+    click(q<HTMLButtonElement>('.k-help button, button.k-help, .k-help', strip)!);
+    const help = await until(() => q('#metric-help', tMini), 'metric help');
+    expect([help.textContent?.includes('Not recorded: these numbers came with the file'), help.textContent?.includes("this server's own evaluation, on fasteners-mini · training split")]).toEqual([true, true]);
 
-  it('says once that a train-only dataset was evaluated on its training split, and never calls it validation', async () => {
-    await open('m_mini_n');
-    expect(qa('[role="note"][aria-label="Evaluation split"]', env.target)).toHaveLength(1);
-    expect(q('section.kpis', env.target).getAttribute('aria-label')).toBe('Metrics stored with the file');
-    expect(text('#pr-title .meta')).toBe('fasteners-mini · training split · IoU 0.5');
-    expect(text('#pr .foot')).toContain('24 training images of fasteners-mini');
-    expect(kv('Evaluated on')?.querySelector('a')?.getAttribute('href')).toContain('/datasets/ds_fasteners_mini');
-    expect(qa('#details .col', env.target)).toHaveLength(3);
-    const labels = qa('#details .kv dt', env.target).map((d) => d.textContent);
-    expect(labels).toContain('Reference latency');
-    expect(labels).not.toContain('Architecture latency');
-    expect(env.target.textContent).not.toMatch(/validation (images of|split of|metrics)/i);
-  });
-
-  it("never labels an imported file's curves with the AP50 stored in the file", async () => {
-    const real = env.api.modelEval.bind(env.api);
-    env.api.modelEval = async (id: string) => {
-      const e = await real(id);
+    // Imported file curves never borrow stored AP50.
+    const apiZero = new MockApi('normal', 0);
+    const realEv = apiZero.modelEval.bind(apiZero);
+    apiZero.modelEval = async (id: string) => {
+      const e = await realEv(id);
       return { ...e, pr: e.pr.map((c) => ({ ...c, ap50: 0 })), per_class: e.per_class.map((c) => ({ ...c, map50: 0 })) };
     };
-    await open('m_mini_n');
-    expect((await env.api.model('m_mini_n')).metrics!.map50).toBeGreaterThan(0);
-    const all = qa('#pr .item', env.target).find((i) => i.textContent?.includes('All classes'));
-    expect(all?.querySelector('.num')?.textContent).toBe(metric(0));
-  });
+    const { target: tZero } = await open('m_mini_n', apiZero);
+    expect([(await apiZero.model('m_mini_n')).metrics!.map50 > 0, qa('#pr .item', tZero).find((i) => i.textContent?.includes('All classes'))?.querySelector('.num')?.textContent]).toEqual([true, metric(0)]);
 
-  it("keeps an older server's evaluation honest: the run's dataset, the split and the matrix's thresholds not reported", async () => {
-    const real = env.api.modelEval.bind(env.api);
-    env.api.modelEval = async (id: string) => {
-      const { dataset_id, dataset_name, split, split_fallback, confusion_conf, confusion_iou, ...old } = await real(id);
+    // Older server omitting split/thresholds + removed evaluated dataset named without linking.
+    const apiOld = new MockApi('normal', 0);
+    const realOld = apiOld.modelEval.bind(apiOld);
+    apiOld.modelEval = async (id: string) => {
+      const { dataset_id, dataset_name, split, split_fallback, confusion_conf, confusion_iou, ...old } = await realOld(id);
       void [dataset_id, dataset_name, split, split_fallback, confusion_conf, confusion_iou];
       return old as ModelEval;
     };
-    await open('m_fast_n');
-    await until(() => text('#pr-title .meta') === 'fasteners · IoU 0.5', "the run's dataset");
-    expect(env.target.querySelector('[role="note"][aria-label="Evaluation split"]')).toBeNull();
-    expect(text('#pr .foot')).not.toContain('validation');
-    expect(text('#cm .cm-notes')).toContain('does not report');
-    expect(text('#cm .cm-notes')).not.toContain('conf 0.25');
+    const { target: tOld } = await open('m_fast_n', apiOld);
+    await until(() => textOf(q('#pr-title .meta', tOld)) === 'fasteners · IoU 0.5', "run's dataset");
+    expect([
+      q('[role="note"][aria-label="Evaluation split"]', tOld),
+      textOf(q('#pr .foot', tOld)).includes('validation'),
+      textOf(q('#cm .cm-notes', tOld)).includes('does not report'),
+      textOf(q('#cm .cm-notes', tOld)).includes('conf 0.25'),
+    ]).toEqual([null, false, true, false]);
+
+    const apiGone = new MockApi('normal', 0);
+    const realGone = apiGone.modelEval.bind(apiGone);
+    apiGone.modelEval = async (id: string) => ({ ...(await realGone(id)), dataset_id: 'ds_gone', dataset_name: 'fasteners-old' });
+    apiGone.dataset = async () => { throw new ApiError(404, 'dataset_not_found', 'No dataset with id ds_gone.'); };
+    const { target: tGone } = await open('m_fast_n', apiGone);
+    const dd = await until(() => (kv(tGone, 'Evaluated on')?.textContent?.includes('fasteners-old') ? kv(tGone, 'Evaluated on') : null), 'Evaluated on');
+    expect(q('a', dd)).toBeNull();
   });
 
-  it("names a run's removed dataset without linking to it", async () => {
-    const real = env.api.modelEval.bind(env.api);
-    env.api.modelEval = async (id: string) => ({ ...(await real(id)), dataset_id: 'ds_gone', dataset_name: 'fasteners-old' });
-    env.api.dataset = async () => { throw new ApiError(404, 'dataset_not_found', 'No dataset with id ds_gone.'); };
-    await open('m_fast_n');
-    const dd = await until(() => kv('Evaluated on'), 'Evaluated on');
-    await until(() => dd.textContent?.includes('fasteners-old'), 'the evaluated dataset');
-    expect(dd.querySelector('a')).toBeNull();
-  });
-
-  it('stops linking the evaluated dataset when it is removed while the page is open', async () => {
+  it('unlinks removed datasets live, survives transient 503 polls, skips datasets reads when unnamed, and distinguishes stopped vs failed epochs', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    await open('m_fast_n');
-    const evald = await until(() => kv('Evaluated on')?.querySelector('a[href^="#/datasets/"]'), 'the link');
-    const name = evald.textContent;
-    await until(() => kv('Source')?.querySelector('a[href^="#/datasets/"]'), "the run's dataset link");
-    const dsId = (await env.api.run((await env.api.model('m_fast_n')).run_id!)).config.dataset_id;
-    await env.api.deleteDataset(dsId);
-    await vi.advanceTimersByTimeAsync(5000);
-    await until(() => !kv('Evaluated on')?.querySelector('a') && !kv('Source')?.querySelector('a[href^="#/datasets/"]'), 'no dataset link');
-    expect(kv('Evaluated on')?.textContent).toContain(name);
-  });
+    const { target } = await open('m_fast_n');
+    const name = (await until(() => q('a[href^="#/datasets/"]', kv(target, 'Evaluated on')!), 'eval link')).textContent;
+    await until(() => q('a[href^="#/datasets/"]', kv(target, 'Source')!), 'source link');
+    await api.deleteDataset((await api.run((await api.model('m_fast_n')).run_id!)).config.dataset_id);
+    await tickFake(5000);
+    await until(() => !q('a', kv(target, 'Evaluated on')!) && !q('a[href^="#/datasets/"]', kv(target, 'Source')!), 'unlinked');
+    expect(kv(target, 'Evaluated on')?.textContent).toContain(name);
 
-  it('keeps both dataset links through a datasets read that fails', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const real = env.api.datasets.bind(env.api);
-    let failing = false;
-    let reads = 0;
-    env.api.datasets = async () => {
-      reads++;
-      if (failing) throw new ApiError(503, 'unavailable', 'The server is busy.');
-      return real();
-    };
-    await open('m_fast_n');
-    const links = () => !!kv('Evaluated on')?.querySelector('a[href^="#/datasets/"]') && !!kv('Source')?.querySelector('a[href^="#/datasets/"]');
-    await until(links, 'both links');
+    const api503 = new MockApi('normal', 0);
+    const realDs = api503.datasets.bind(api503);
+    let [failing, reads] = [false, 0];
+    api503.datasets = async () => (reads++, failing ? Promise.reject(new ApiError(503, 'unavailable', 'The server is busy.')) : realDs());
+    const { target: t503 } = await open('m_fast_n', api503);
+    const bothLinks = () => !!q('a[href^="#/datasets/"]', kv(t503, 'Evaluated on')!) && !!q('a[href^="#/datasets/"]', kv(t503, 'Source')!);
+    await until(bothLinks, 'both links');
     failing = true;
     const before = reads;
-    await vi.advanceTimersByTimeAsync(5000);
-    await until(() => reads > before, 'the failing poll');
-    await vi.advanceTimersByTimeAsync(0);
-    flushSync();
-    expect(links()).toBe(true);
-  });
-});
+    await tickFake(5000);
+    await until(() => reads > before, 'failing poll');
+    await tickFake();
+    expect(bothLinks()).toBe(true);
 
-describe('Model: no dataset named', () => {
-  it.each([
-    ['unmatched imported model', 'm_coco_s', true, () => !!env.target.querySelector('.empty')],
-    ['not-found model', 'm_gone', false, () => !!env.target.textContent?.includes('Model not found')],
-  ] as const)('reads no datasets list for %s', async (_, modelId, failEval, ready) => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    if (failEval) {
-      env.api.modelEval = async () => { throw new ApiError(404, 'no_matching_dataset', "no registered dataset has this model's 80 classes", 'register a dataset'); };
+    for (const [modelId, failEval, ready] of [
+      ['m_coco_s', true, (t: HTMLElement) => !!q('.empty', t)],
+      ['m_gone', false, (t: HTMLElement) => !!t.textContent?.includes('Model not found')],
+    ] as const) {
+      const a2 = new MockApi('normal', 0);
+      if (failEval) a2.modelEval = async () => { throw new ApiError(404, 'no_matching_dataset', "no registered dataset has this model's 80 classes", 'register a dataset'); };
+      const dsSpy = vi.spyOn(a2, 'datasets');
+      const { target: tSkip } = await open(modelId, a2, false);
+      await until(() => ready(tSkip), modelId);
+      await tickFake(15_000);
+      expect(dsSpy).not.toHaveBeenCalled();
     }
-    const reads = vi.spyOn(env.api, 'datasets');
-    router.route = parse(`#/models/${modelId}`);
-    env.mount(() => <Model />);
-    await until(ready, 'settled state');
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(reads).not.toHaveBeenCalled();
-  });
-});
 
-describe('Model: how long it trained', () => {
-  function runAt(api: MockApi, status: 'stopped' | 'failed', epoch: number, epochs: number | null) {
-    const realRun = api.run.bind(api);
-    api.run = async (id: string) => ({ ...(await realRun(id)), status, epoch });
-    const realMetrics = api.runMetrics.bind(api);
-    api.runMetrics = async (id, s, every) => {
-      if (epochs === null) throw new ApiError(500, 'internal', 'boom');
-      const h = await realMetrics(id, s, every);
-      return { ...h, epochs: h.epochs.slice(0, epochs) };
+    vi.useRealTimers();
+    const runAt = (a: MockApi, status: 'stopped' | 'failed', epoch: number, epochs: number | null) => {
+      const [realRun, realMetrics] = [a.run.bind(a), a.runMetrics.bind(a)];
+      a.run = async (id: string) => ({ ...(await realRun(id)), status, epoch });
+      a.runMetrics = async (id, s, every) => {
+        if (epochs === null) throw new ApiError(500, 'internal', 'boom');
+        const h = await realMetrics(id, s, every);
+        return { ...h, epochs: h.epochs.slice(0, epochs) };
+      };
     };
-  }
-
-  it('says how many of the planned epochs a stopped run finished, from its checkpoint-backed epoch over a lagging history', async () => {
-    const tw = (await env.api.model('m_fast_n')).trained_with!;
-    runAt(env.api, 'stopped', 3, 2);
-    await open('m_fast_n');
-    const shown = await until(() => text('#model-trained-for dd').includes(' of ') && text('#model-trained-for dd'), 'the epochs trained');
-    expect(shown).toBe(`3 of ${tw.epochs.toLocaleString('en-US')} epochs at ${tw.imgsz} px`);
-  });
-
-  it('labels the plan as planned when a failed run’s history does not load, or its epoch is past the history', async () => {
-    const tw = (await env.api.model('m_fast_n')).trained_with!;
+    const tw = (await api.model('m_fast_n')).trained_with!;
+    const aStop = new MockApi('normal', 0);
+    runAt(aStop, 'stopped', 3, 2);
+    const { target: tStop } = await open('m_fast_n', aStop);
+    expect(await until(() => textOf(q('#model-trained-for dd', tStop)).includes(' of ') && textOf(q('#model-trained-for dd', tStop)), 'epochs trained')).toBe(
+      `3 of ${tw.epochs.toLocaleString('en-US')} epochs at ${tw.imgsz} px`,
+    );
     const planned = `${tw.epochs.toLocaleString('en-US')} epochs planned at ${tw.imgsz} px`;
     for (const [epoch, epochs] of [[2, null], [3, 2]] as const) {
       const fresh = new MockApi('normal', 0);
-      hub.api = fresh;
       runAt(fresh, 'failed', epoch, epochs);
-      await open('m_fast_n');
-      await until(() => text('#pr-title').includes('fasteners'), "the run's dataset");
-      expect(text('#model-trained-for dd')).toBe(planned);
-      env.unmount();
+      const { target: tFail } = await open('m_fast_n', fresh);
+      await until(() => textOf(q('#pr-title', tFail)).includes('fasteners'), "run's dataset");
+      expect(textOf(q('#model-trained-for dd', tFail))).toBe(planned);
     }
   });
 });
 
-describe('Model: evaluation errors, phone layout, and imported files', () => {
-  it('shows recovery guidance with Retry when the dataset folder is gone', async () => {
-    env.api.modelEval = () =>
-      Promise.reject(new ApiError(
-        404,
-        'path_not_found',
-        "the folder of dataset 'fasteners' this model trained on is gone: 'D:/data/fasteners' does not exist",
-        'move the folder back (the model page evaluates it again), or validate it on another registered dataset with POST /api/val',
-        'GET /api/models/m_fast_n/eval',
-      ));
-    router.route = parse('#/models/m_fast_n');
-    env.mount(() => <Model />);
-    const box = await until(() => qa('#pr *', env.target).find((n) => n.textContent?.includes('Retry')) && env.target.querySelector('#pr'), 'the error');
-    const shown = box.textContent?.replace(/\s+/g, ' ') ?? '';
-    expect(shown).toContain('is gone');
-    expect(shown).toContain('Move the dataset’s folder back where it was, then Retry.');
-  });
+describe('Model: errors, phone/desktop UNIFIED layout, provenance, and Fine-tune', () => {
+  it('handles missing folder & unmatched 80-class eval, phone folded KPIs, desktop 5-KPI + matrix share/counts, provenance, and Fine-tune', async () => {
+    const apiMiss = new MockApi('normal', 0);
+    apiMiss.modelEval = () => Promise.reject(new ApiError(404, 'path_not_found', "the folder of dataset 'fasteners' this model trained on is gone: 'D:/data/fasteners' does not exist", 'move the folder back', 'GET /api/models/m_fast_n/eval'));
+    const { target: tMiss } = await open('m_fast_n', apiMiss, false);
+    const box = await until(() => qa('#pr *', tMiss).find((n) => n.textContent?.includes('Retry')) && q('#pr', tMiss), 'error');
+    expect([textOf(box).includes('is gone'), textOf(box).includes('Move the dataset’s folder back where it was, then Retry.')]).toEqual([true, true]);
 
-  it('puts the section picker first on a phone and opens every section on one folded line', async () => {
-    setViewportWidth(env, 390);
-    router.route = parse('#/models/m_fast_n');
-    env.mount(() => <Model />);
-    await until(() => env.target.querySelector('.phone-pick [role="tab"]'), 'the section picker');
-    const panel = q('#model-sec-panel', env.target);
-    const kpi = q('section.kpi-grid', env.target);
-    expect(panel.contains(kpi)).toBe(true);
-    expect(panel.firstElementChild).toBe(kpi);
-    expect(env.target.querySelector('section.kpis')).toBeNull();
-    expect(qa('.kg-cell', kpi)).toHaveLength(0);
-    expect(kpi.querySelector('.kpi-line')).not.toBeNull();
+    const apiCoco = new MockApi('normal', 0);
+    apiCoco.modelEval = async () => { throw new ApiError(404, 'no_matching_dataset', "no registered dataset has this model's 80 classes (person, bicycle, car, motorcycle, …)", 'register a dataset'); };
+    const { target: tCoco } = await open('m_coco_s', apiCoco, false);
+    const moreBtn = await until(() => textOf(q('#pr-title', tCoco)).length > 0 && q('.empty', tCoco) && q<HTMLButtonElement>('#model-classes button.more-classes', tCoco), 'coco empty');
+    const panel = q('.empty', tCoco)!.textContent!;
+    expect([
+      panel.includes('Not evaluated'), panel.includes('80 classes'), panel.includes('person'),
+      qa('button', tCoco).some((b) => b.textContent?.trim() === 'Retry'),
+      tCoco.textContent?.includes('Not evaluated: no registered dataset has its classes'),
+      tCoco.textContent?.includes('split not reported'),
+      qa('#model-classes .chip', tCoco).length, moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded'), moreBtn.getAttribute('aria-controls'),
+    ]).toEqual([true, true, false, false, true, false, 10, '+70 more', 'false', 'model-classes-more']);
+    click(moreBtn);
+    expect([qa('#model-classes .chip', tCoco).length, qa('#model-classes-more .chip', tCoco).length, moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded')]).toEqual([80, 70, 'Show fewer', 'true']);
+    click(moreBtn);
+    expect([qa('#model-classes .chip', tCoco).length, q('#model-classes-more', tCoco), moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded')]).toEqual([10, null, '+70 more', 'false']);
 
-    click(q<HTMLButtonElement>('#model-sec-classes', env.target));
-    const line = q<HTMLButtonElement>('section.kpi-grid .kpi-line', env.target);
-    expect(line.getAttribute('aria-expanded')).toBe('false');
-    expect(qa('section.kpi-grid .kg-cell', env.target)).toHaveLength(0);
+    // Phone folded KPI line.
+    setViewportWidth(390);
+    const { target: tP } = await open('m_fast_n', api, false);
+    await until(() => q('.phone-pick [role="tab"]', tP), 'section picker');
+    const [secPanel, kpi] = [q('#model-sec-panel', tP)!, q('section.kpi-grid', tP)!];
+    expect([secPanel.contains(kpi), secPanel.firstElementChild, q('section.kpis', tP), qa('.kg-cell', kpi).length, Boolean(q('.kpi-line', kpi))]).toEqual([true, kpi, null, 0, true]);
+    click(q<HTMLButtonElement>('#model-sec-classes', tP)!);
+    const line = q<HTMLButtonElement>('section.kpi-grid .kpi-line', tP)!;
+    expect([line.getAttribute('aria-expanded'), qa('section.kpi-grid .kg-cell', tP).length]).toEqual(['false', 0]);
     click(line);
-    expect(line.getAttribute('aria-expanded')).toBe('true');
-    expect(qa('section.kpi-grid .kg-cell', env.target)).toHaveLength(4);
-  });
+    expect([line.getAttribute('aria-expanded'), qa('section.kpi-grid .kg-cell', tP).length]).toEqual(['true', 4]);
 
-  it('says a model with no matching dataset is not evaluated, with no Retry and no class dump', async () => {
-    env.api.modelEval = async () => {
-      throw new ApiError(404, 'no_matching_dataset', "no registered dataset has this model's 80 classes (person, bicycle, car, motorcycle, …)", 'register a dataset');
-    };
-    router.route = parse('#/models/m_coco_s');
-    env.mount(() => <Model />);
-    await until(() => text('#pr-title').length && env.target.querySelector('.empty'), 'the empty state');
-    const panel = q('.empty', env.target).textContent!;
-    expect(panel).toContain('Not evaluated');
-    expect(panel).toContain('80 classes');
-    expect(panel).not.toContain('person');
-    expect(qa('button', env.target).some((b) => b.textContent?.trim() === 'Retry')).toBe(false);
-    expect(env.target.textContent).toContain('Not evaluated: no registered dataset has its classes');
-    expect(env.target.textContent).not.toContain('split not reported');
-  });
-
-  it("does not give an imported file's stored metrics the curves' dataset and split", async () => {
-    await open('m_mini_n');
-    const strip = q('section.kpis', env.target);
-    expect(strip.getAttribute('aria-label')).toBe('Metrics stored with the file');
-    click(q<HTMLButtonElement>('.k-help button, button.k-help, .k-help', strip));
-    const help = await until(() => env.target.querySelector('#metric-help'), 'the help');
-    expect(help.textContent).toContain('Not recorded: these numbers came with the file');
-    expect(help.textContent).toContain("this server's own evaluation, on fasteners-mini · training split");
-  });
-});
-
-describe('Model: one look (design/UNIFIED.md §4 Model)', () => {
-  it('opens on a strip of five tiles, embeds the per-class table in Curves, and toggles matrix share/counts', async () => {
-    await open('m_fast_n');
-    const tiles = qa('section.kpis .kpi', env.target);
-    expect(tiles.map((t) => t.querySelector('.k-label')?.textContent?.trim())).toEqual(['mAP50-95', 'mAP50', 'Precision / Recall', 'Parameters', 'File size']);
-    expect(tiles[0]!.classList.contains('hero')).toBe(true);
-    const m = await env.api.model('m_fast_n');
-    expect(tiles[2]!.querySelector('.k-value')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(`${metric(m.metrics!.precision)} / ${metric(m.metrics!.recall)}`);
-    expect(tiles[3]!.querySelector('.k-value .unit')?.textContent?.trim()).toBe('M');
-    expect(tiles[3]!.querySelector('.k-sub')?.textContent).toContain('GFLOPs');
-    expect(tiles[4]!.querySelector('.k-value .unit')?.textContent?.trim()).toBe('MiB');
-    expect(tiles[4]!.querySelector('.k-sub')?.textContent).toContain('.folo');
-    await until(() => tiles[0]!.querySelector('.k-sub')?.textContent?.includes('fasteners · val'), 'the headline caption');
-
-    expect(env.target.querySelector('#per-class')).toBeNull();
-    expect(qa('#pr tbody button.cls', env.target)).toHaveLength(8);
-    expect(env.target.querySelector('#pr button.trace')).not.toBeNull();
-    expect(env.target.querySelector('.d-line')).toBeNull();
-    expect(text('#details-title')).toBe('Details');
-    const terms = qa('#details dt', env.target).map((d) => d.textContent?.trim());
-    for (const t of ['Architecture', 'Input size', 'Parameters', 'Head', 'File size', 'Classes', 'Source', 'Evaluated on', 'Model id', 'Created']) expect(terms).toContain(t);
-    const [pr, cm, details] = ['#pr', '#cm', '#details'].map((s) => q(s, env.target));
+    // Desktop UNIFIED §4 layout, 5 KPI tiles, embedded per-class table, and matrix share/counts toggle.
+    setViewportWidth(1440);
+    const { target: tD } = await open('m_fast_n');
+    const tiles = qa('section.kpis .kpi', tD);
+    const m = await api.model('m_fast_n');
+    expect([
+      tiles.map((t) => q('.k-label', t)?.textContent?.trim()),
+      tiles[0]!.classList.contains('hero'),
+      textOf(q('.k-value', tiles[2]!)),
+      q('.k-value .unit', tiles[3]!)?.textContent?.trim(),
+      q('.k-value .unit', tiles[4]!)?.textContent?.trim(),
+      q('.k-sub', tiles[3]!)?.textContent?.includes('GFLOPs'),
+      q('.k-sub', tiles[4]!)?.textContent?.includes('.folo'),
+    ]).toEqual([['mAP50-95', 'mAP50', 'Precision / Recall', 'Parameters', 'File size'], true, `${metric(m.metrics!.precision)} / ${metric(m.metrics!.recall)}`, 'M', 'MiB', true, true]);
+    await until(() => q('.k-sub', tiles[0]!)?.textContent?.includes('fasteners · val'), 'headline caption');
+    expect([q('#per-class', tD), qa('#pr tbody button.cls', tD).length, Boolean(q('#pr button.trace', tD)), q('.d-line', tD), textOf(q('#details-title', tD))]).toEqual([null, 8, true, null, 'Details']);
+    const terms = qa('#details dt', tD).map((d) => d.textContent?.trim());
+    for (const term of ['Architecture', 'Input size', 'Parameters', 'Head', 'File size', 'Classes', 'Source', 'Evaluated on', 'Model id', 'Created']) expect(terms).toContain(term);
+    const [pr, cm, details] = ['#pr', '#cm', '#details'].map((s) => q(s, tD)!);
     expect(pr!.compareDocumentPosition(cm!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(cm!.compareDocumentPosition(details!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    const ev = await env.api.modelEval('m_fast_n');
-    const cell = () => q<HTMLElement>('#cm .cell[data-r="0"][data-c="0"]', env.target);
+    const ev = await api.modelEval('m_fast_n');
+    const cell = () => q<HTMLElement>('#cm .cell[data-r="0"][data-c="0"]', tD)!;
     const shade = cell().style.getPropertyValue('--s');
     const row = ev.confusion[0]!;
-    expect(cell().querySelector('.v')?.textContent?.trim()).toBe(String(Math.round((row[0]! / row.reduce((a, b) => a + b, 0)) * 100)));
-    expect(text('#cm-title .meta')).toContain('share of each true class');
-    const counts = radio('Counts', q('#cm [role="radiogroup"][aria-label="Cell values"]', env.target));
+    expect([q('.v', cell())?.textContent?.trim(), textOf(q('#cm-title .meta', tD)).includes('share of each true class')]).toEqual([
+      String(Math.round((row[0]! / row.reduce((a, b) => a + b, 0)) * 100)), true,
+    ]);
+    const counts = btn(q('#cm [role="radiogroup"][aria-label="Cell values"]', tD)!, 'Counts', '[role="radio"]');
     click(counts);
-    expect(counts.getAttribute('aria-checked')).toBe('true');
-    expect(cell().querySelector('.v')?.textContent?.trim()).toBe(String(row[0]));
-    expect(cell().style.getPropertyValue('--s')).toBe(shade);
-    expect(text('#cm-title .meta')).toContain('objects per true class');
-  });
-});
+    expect([counts.getAttribute('aria-checked'), q('.v', cell())?.textContent?.trim(), cell().style.getPropertyValue('--s'), textOf(q('#cm-title .meta', tD)).includes('objects per true class')]).toEqual([
+      'true', String(row[0]), shade, true,
+    ]);
 
-describe('Model: parallel provenance, transient errors, class list, and Fine-tune action', () => {
-  it('fetches runMetrics, dataset, and parent model in parallel after resolving the run', async () => {
-    const realRun = env.api.run.bind(env.api);
-    const realMetrics = env.api.runMetrics.bind(env.api);
-    const realDataset = env.api.dataset.bind(env.api);
-    const realModel = env.api.model.bind(env.api);
-    const parentId = 'm_mini_n';
-    env.api.run = async (id: string) => ({ ...(await realRun(id)), config: { ...(await realRun(id)).config, weights: parentId } });
-
+    // Parallel provenance, 404 vs 503 Retry, and Fine-tune desktop/phone/fused gating.
+    const pApi = new MockApi('normal', 0);
+    const [rRun, rMetrics, rDs, rMod] = [pApi.run.bind(pApi), pApi.runMetrics.bind(pApi), pApi.dataset.bind(pApi), pApi.model.bind(pApi)];
+    pApi.run = async (id: string) => ({ ...(await rRun(id)), config: { ...(await rRun(id)).config, weights: 'm_mini_n' } });
     const started: string[] = [];
-    const holdMetrics = deferred();
-    const holdDataset = deferred();
-    const holdParent = deferred();
-    env.api.runMetrics = async (id, s, every) => (started.push('metrics'), await holdMetrics.promise, realMetrics(id, s, every));
-    env.api.dataset = async (id: string) => (started.push('dataset'), await holdDataset.promise, realDataset(id));
-    env.api.model = async (id: string) => {
-      if (id === parentId) { started.push('parent'); await holdParent.promise; }
-      return realModel(id);
-    };
-
-    router.route = parse('#/models/m_fast_n');
-    env.mount(() => <Model />);
-    await until(() => started.length === 3, 'all three provenance calls started in parallel');
+    const [hM, hD, hP] = [deferred(), deferred(), deferred()];
+    pApi.runMetrics = async (id, s, every) => (started.push('metrics'), await hM.promise, rMetrics(id, s, every));
+    pApi.dataset = async (id: string) => (started.push('dataset'), await hD.promise, rDs(id));
+    pApi.model = async (id: string) => { if (id === 'm_mini_n') { started.push('parent'); await hP.promise; } return rMod(id); };
+    const { target: tPar } = await open('m_fast_n', pApi, false);
+    await until(() => started.length === 3, 'parallel provenance');
     expect(new Set(started)).toEqual(new Set(['metrics', 'dataset', 'parent']));
+    hM.resolve(); hD.resolve(); hP.resolve();
+    await until(() => q('a[href^="#/datasets/"]', kv(tPar, 'Source')!), 'source dataset link');
+    expect(textOf(q('#details', tPar))).toContain('fasteners-mini-n');
 
-    holdMetrics.resolve();
-    holdDataset.resolve();
-    holdParent.resolve();
-    await until(() => kv('Source')?.querySelector('a[href^="#/datasets/"]'), 'source dataset link populated');
-    expect(text('#details')).toContain('fasteners-mini-n');
-  });
+    const a404 = new MockApi('normal', 0);
+    a404.dataset = async () => { throw new ApiError(404, 'dataset_not_found', 'deleted'); };
+    const { target: t404 } = await open('m_fast_n', a404);
+    await until(() => kv(t404, 'Source')?.textContent?.includes('fasteners-n'), 'source run');
+    expect([q('a[href^="#/datasets/"]', kv(t404, 'Source')!), q('[data-provenance-error]', t404)]).toEqual([null, null]);
 
-  it('distinguishes 404 missing provenance from transient failures and exposes Retry on transient failures', async () => {
-    const realDataset = env.api.dataset.bind(env.api);
-    env.api.dataset = async () => { throw new ApiError(404, 'dataset_not_found', 'deleted'); };
-    await open('m_fast_n');
-    await until(() => kv('Source')?.textContent?.includes('fasteners-n'), 'source run resolved');
-    expect(kv('Source')?.querySelector('a[href^="#/datasets/"]')).toBeNull();
-    expect(env.target.querySelector('[data-provenance-error]')).toBeNull();
-
-    env.unmount();
+    const a503 = new MockApi('normal', 0);
+    const real503Ds = a503.dataset.bind(a503);
     let fail = true;
-    env.api.dataset = async (id: string) => {
-      if (fail) throw new ApiError(503, 'unavailable', 'busy');
-      return realDataset(id);
-    };
-    await open('m_fast_n');
-    const errBox = await until(() => env.target.querySelector('[data-provenance-error]'), 'transient provenance error');
-    expect(errBox.textContent).toContain('Could not load source dataset.');
-    expect(kv('Source')?.querySelector('a[href^="#/datasets/"]')).toBeNull();
-    const retry = q<HTMLButtonElement>('button', errBox);
-    expect(retry.textContent?.trim()).toBe('Retry');
+    a503.dataset = async (id: string) => (fail ? Promise.reject(new ApiError(503, 'unavailable', 'busy')) : real503Ds(id));
+    const { target: t503 } = await open('m_fast_n', a503);
+    const errBox = await until(() => q('[data-provenance-error]', t503), 'provenance error');
+    const retry = q<HTMLButtonElement>('button', errBox)!;
+    expect([errBox.textContent?.includes('Could not load source dataset.'), retry.textContent?.trim()]).toEqual([true, 'Retry']);
+    fail = false; click(retry);
+    const dsLink = await until(() => !q('[data-provenance-error]', t503) && q<HTMLAnchorElement>('a[href^="#/datasets/"]', kv(t503, 'Source')!), 'recovered link');
+    expect([dsLink.getAttribute('href'), qa<HTMLAnchorElement>('a', t503).find((a) => a.textContent?.trim() === 'Fine-tune')?.getAttribute('href')]).toEqual([
+      '#/datasets/ds_fasteners', '#/runs/new?weights=m_fast_n',
+    ]);
 
-    fail = false;
-    click(retry);
-    const dsLink = await until(() => !env.target.querySelector('[data-provenance-error]') && kv('Source')?.querySelector<HTMLAnchorElement>('a[href^="#/datasets/"]'), 'source dataset link recovered');
-    expect(dsLink.getAttribute('href')).toBe('#/datasets/ds_fasteners');
-  });
-
-  it('turns +N more on >10-class models into a disclosure button while keeping the compact default', async () => {
-    env.api.modelEval = async () => { throw new ApiError(404, 'no_matching_dataset', 'no match'); };
-    router.route = parse('#/models/m_coco_s');
-    env.mount(() => <Model />);
-    const btn = await until(() => env.target.querySelector<HTMLButtonElement>('#model-classes button.more-classes'), 'classes disclosure');
-
-    expect(qa('#model-classes .chip', env.target)).toHaveLength(10);
-    expect([btn.textContent?.trim(), btn.getAttribute('aria-expanded'), btn.getAttribute('aria-controls')]).toEqual(['+70 more', 'false', 'model-classes-more']);
-
-    click(btn);
-    expect(qa('#model-classes .chip', env.target)).toHaveLength(80);
-    expect(qa('#model-classes-more .chip', env.target)).toHaveLength(70);
-    expect([btn.textContent?.trim(), btn.getAttribute('aria-expanded')]).toEqual(['Show fewer', 'true']);
-
-    click(btn);
-    expect(qa('#model-classes .chip', env.target)).toHaveLength(10);
-    expect(env.target.querySelector('#model-classes-more')).toBeNull();
-    expect([btn.textContent?.trim(), btn.getAttribute('aria-expanded')]).toEqual(['+70 more', 'false']);
-  });
-
-  it('offers Fine-tune for startable models (desktop and phone menu) and hides it for fused exports', async () => {
-    await open('m_fast_n');
-    expect(qa<HTMLAnchorElement>('a', env.target).find((a) => a.textContent?.trim() === 'Fine-tune')?.getAttribute('href')).toBe('#/runs/new?weights=m_fast_n');
-
-    env.unmount();
-    stubMatchMedia(env, (mq) => mq.includes('max-width'));
-    router.route = parse('#/models/m_fast_n');
-    env.mount(() => <Model />);
-    const moreBtn = await until(() => env.target.querySelector<HTMLButtonElement>('button[aria-label="More model actions"]'), 'phone model actions menu');
-    click(moreBtn);
+    const media = stubMatchMedia((mq) => mq.includes('max-width'));
+    const { target: tPhone } = await open('m_fast_n', api, false);
+    click(await until(() => q<HTMLButtonElement>('button[aria-label="More model actions"]', tPhone), 'phone actions'));
     const menuLabels = qa('[role="menuitem"]').map((el) => el.textContent?.trim());
-    expect(menuLabels).toContain('Fine-tune');
-    expect(menuLabels).toContain('Export');
+    expect([menuLabels.includes('Fine-tune'), menuLabels.includes('Export')]).toEqual([true, true]);
 
-    env.unmount();
-    stubMatchMedia(env, () => false);
-    const origModel = env.api.model.bind(env.api);
-    env.api.model = async (id: string) => ({ ...(await origModel(id)), fused: true });
-    await open('m_fast_n');
-    expect(qa<HTMLAnchorElement>('a', env.target).find((a) => a.textContent?.trim() === 'Fine-tune')).toBeUndefined();
+    media.setMatcher(() => false);
+    const aFused = new MockApi('normal', 0);
+    const origM = aFused.model.bind(aFused);
+    aFused.model = async (id: string) => ({ ...(await origM(id)), fused: true });
+    const { target: tFused } = await open('m_fast_n', aFused);
+    expect(qa<HTMLAnchorElement>('a', tFused).find((a) => a.textContent?.trim() === 'Fine-tune')).toBeUndefined();
+    flushSync();
   });
 });
