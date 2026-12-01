@@ -36,19 +36,13 @@ import Skeleton from '$lib/ui/Skeleton';
 import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
 import ConfusionPanel from './model/ConfusionPanel';
-import DetailsList, { type ModelContext, type ProvenanceErrors } from './model/DetailsList';
 import ExportDialog from './model/ExportDialog';
-import KpiSummary from './model/KpiSummary';
-import PrCurves from './model/PrCurves';
 import {
-  buildModelOperatingPoint,
-  downloadModelThresholds,
-  formatServerCalibration,
-  THRESHOLD_CALIBRATION_FEATURE,
-  type ServerModelCalibration,
-} from './model/thresholds';
-import ThresholdsBar from './model/ThresholdsBar';
-import { finishedEpochs, weightsEpoch } from './model/weightsEpoch';
+  buildModelOperatingPoint, downloadModelThresholds, finishedEpochs, formatServerCalibration,
+  THRESHOLD_CALIBRATION_FEATURE, weightsEpoch, type ServerModelCalibration,
+} from './model/helpers';
+import PrCurves from './model/PrCurves';
+import { DetailsList, KpiSummary, ThresholdsBar, type ModelContext, type ProvenanceErrors } from './model/SummaryPanels';
 import { datasetPresence, datasetsFor } from './overview/newDatasets';
 import { formatConfThreshold } from './playground/perClassConf';
 import { DEFAULTS as PLAYGROUND_DEFAULTS } from './playground/predict';
@@ -56,17 +50,12 @@ import { playgroundPath, stageThresholdHandoff } from './playground/session';
 import Callout from './run/Callout';
 
 export type ModelSection = 'curves' | 'classes' | 'confusion' | 'details';
-
 export const MODEL_SECTIONS: { value: ModelSection; label: string }[] = [
-  { value: 'curves', label: 'Curves' },
-  { value: 'classes', label: 'Classes' },
-  { value: 'confusion', label: 'Confusion' },
-  { value: 'details', label: 'Details' },
+  { value: 'curves', label: 'Curves' }, { value: 'classes', label: 'Classes' },
+  { value: 'confusion', label: 'Confusion' }, { value: 'details', label: 'Details' },
 ];
-
 /** Whether a section is visible: always on wider screens, only the active tab on phones. */
 export const sectionShown = (phone: boolean, section: ModelSection, part: ModelSection) => !phone || section === part;
-
 const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
 
 export default function Model() {
@@ -74,27 +63,24 @@ export default function Model() {
   const model = new Resource((s) => hub.api.model(id.get(), s));
   refreshOnModelsChange(model);
   const gone = computed(() => (model.stale instanceof ApiError && model.stale.status === 404 ? model.stale : null));
-
-  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: model.data?.name ?? id.get() }));
+  const crumbLabel = computed(() => model.data?.name ?? id.get());
+  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: crumbLabel.get() }));
 
   const runId = computed(() => model.data?.run_id ?? null);
+  const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;
+  const tryPath = (mid: string) => `/playground?model=${encodeURIComponent(mid)}`;
+
   pageCommands((): PageCommand[] => {
     const m = model.data;
     if (!m) return [];
     return [
-      ...(m.fused !== true
-        ? [{ id: 'model-finetune', label: `Fine-tune from ${m.name}`, match: ['Fine-tune', 'New run', 'Train'], icon: Play, run: () => router.go(`/runs/new?weights=${encodeURIComponent(m.id)}`) }]
-        : []),
+      ...(m.fused !== true ? [{ id: 'model-finetune', label: `Fine-tune from ${m.name}`, match: ['Fine-tune', 'New run', 'Train'], icon: Play, run: () => router.go(finetunePath(m.id)) }] : []),
       { id: 'model-export', label: `Export ${m.name}`, match: ['Export model', 'ONNX'], icon: Download, run: () => exportOpen.set(true) },
-      ...(operatingPoint.get()
-        ? [
-            ...(serverCal.get() || canCalibrate.get()
-              ? [{ id: 'model-download-thresholds', label: 'Download calibrated thresholds (JSON)', match: ['thresholds.json', 'per-class'], icon: Download, run: () => void downloadThresholds() }]
-              : []),
-            { id: 'model-apply-playground', label: 'Apply calibrated thresholds in Playground', match: ['Playground', 'thresholds'], icon: ScanSearch, run: () => applyThresholdsInPlayground() },
-          ]
-        : []),
-      { id: 'model-try', label: `Try ${m.name} in Playground`, match: ['Try model'], icon: ScanSearch, run: () => router.go(`/playground?model=${encodeURIComponent(m.id)}`) },
+      ...(operatingPoint.get() ? [
+        ...(serverCal.get() || canCalibrate.get() ? [{ id: 'model-download-thresholds', label: 'Download calibrated thresholds (JSON)', match: ['thresholds.json', 'per-class'], icon: Download, run: () => void downloadThresholds() }] : []),
+        { id: 'model-apply-playground', label: 'Apply calibrated thresholds in Playground', match: ['Playground', 'thresholds'], icon: ScanSearch, run: () => applyThresholdsInPlayground() },
+      ] : []),
+      { id: 'model-try', label: `Try ${m.name} in Playground`, match: ['Try model'], icon: ScanSearch, run: () => router.go(tryPath(m.id)) },
       { id: 'model-copy-id', label: 'Copy model id', match: [m.id], icon: Copy, run: () => void copyText(m.id, 'model id') },
     ];
   });
@@ -103,9 +89,8 @@ export default function Model() {
     const rid = runId.get();
     if (!rid) return { runId: null, run: null, dataset: null, parent: null, epochs: null, errors: {} };
     let run: Run | null = null;
-    try {
-      run = await hub.api.run(rid, s);
-    } catch (e) {
+    try { run = await hub.api.run(rid, s); }
+    catch (e) {
       if (s.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
       return { runId: rid, run: null, dataset: null, parent: null, epochs: null, errors: isNotFound(e) ? {} : { run: e } };
     }
@@ -127,26 +112,15 @@ export default function Model() {
     return { runId: rid, run, dataset, parent, epochs, errors };
   });
   refreshOnModelsChange(context);
-  const lineage = computed(() => {
-    const c = context.data;
-    return c?.run ? origin(c.run.config.weights, c.parent ? [c.parent] : []) : null;
-  });
+  const lineage = computed(() => (context.data?.run ? origin(context.data.run.config.weights, context.data.parent ? [context.data.parent] : []) : null));
 
   const evaluation = new Resource((s) => hub.api.modelEval(id.get(), s));
   const sys = new Resource((s) => hub.api.system(s));
   const tp = new Resource((s) => loadThroughput(hub.api, s));
   const unevaluable = computed(() => evaluation.error instanceof ApiError && evaluation.error.code === 'no_matching_dataset');
-  const evalHint = computed(() => {
-    const e = evaluation.error;
-    return e instanceof ApiError && e.code === 'path_not_found' && /\bis gone\b/.test(e.message)
-      ? 'Move the dataset’s folder back where it was, then Retry.'
-      : undefined;
-  });
-  const notEvaluated = () => (
-    <EmptyState
-      title="Not evaluated"
-      description={`No registered dataset has this model's ${m().classes.length === 1 ? 'class' : `${num(m().classes.length)} classes`}. Register one with the same classes, in the same order, to see its curves and per-class figures.`}
-    />
+  const evalHint = computed(() =>
+    evaluation.error instanceof ApiError && evaluation.error.code === 'path_not_found' && /\bis gone\b/.test(evaluation.error.message)
+      ? 'Move the dataset’s folder back where it was, then Retry.' : undefined,
   );
   const ev = computed(() => {
     if (!evaluation.data) return null;
@@ -157,20 +131,10 @@ export default function Model() {
   });
 
   const operatingPoint = computed(() => (ev.get() ? buildModelOperatingPoint(ev.get()!) : null));
-  const serverCal = signal<ServerModelCalibration | null>(null);
-  const calibrating = signal(false);
+  const [serverCal, calibrating] = [signal<ServerModelCalibration | null>(null), signal(false)];
   let calAbort: AbortController | null = null;
   let calSeq = 0;
-
-  effect(() => {
-    void id.get();
-    void hub.epoch;
-    calAbort?.abort();
-    calAbort = null;
-    calSeq++;
-    serverCal.set(null);
-    calibrating.set(false);
-  });
+  effect(() => { void id.get(); void hub.epoch; calAbort?.abort(); calAbort = null; calSeq++; serverCal.set(null); calibrating.set(false); });
   onCleanup(() => calAbort?.abort());
 
   const canCalibrate = computed(() => {
@@ -179,10 +143,8 @@ export default function Model() {
   });
 
   async function fetchServerCalibration(): Promise<ServerModelCalibration | null> {
-    const existing = serverCal.peek();
-    if (existing) return existing;
-    const mData = model.data;
-    const e = ev.peek();
+    if (serverCal.peek()) return serverCal.peek();
+    const [mData, e] = [model.data, ev.peek()];
     if (!mData || !e?.source.datasetId || !e.source.split || !hub.api.valModel) return null;
     calAbort?.abort();
     const ctrl = (calAbort = new AbortController());
@@ -192,54 +154,44 @@ export default function Model() {
       const res = await hub.api.valModel({ model_id: mData.id, dataset_id: e.source.datasetId, split: e.source.split }, ctrl.signal);
       if (ctrl.signal.aborted || seq !== calSeq) return null;
       const formatted = formatServerCalibration(res.thresholds, mData.classes);
-      if (!formatted) {
-        toast.error(new Error('Validation did not return calibrated per-class thresholds.'), 'Calibration unavailable', { key: 'model-thresholds' });
-        return null;
-      }
+      if (!formatted) { toast.error(new Error('Validation did not return calibrated per-class thresholds.'), 'Calibration unavailable', { key: 'model-thresholds' }); return null; }
       serverCal.set(formatted);
       return formatted;
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== calSeq) return null;
-      toast.error(err, 'Could not calibrate thresholds', { key: 'model-thresholds' });
+      if (!ctrl.signal.aborted && seq === calSeq) toast.error(err, 'Could not calibrate thresholds', { key: 'model-thresholds' });
       return null;
     } finally {
-      if (seq === calSeq) {
-        calAbort = null;
-        calibrating.set(false);
-      }
+      if (seq === calSeq) { calAbort = null; calibrating.set(false); }
     }
   }
 
+  const calSummary = (cal: ServerModelCalibration) => {
+    const n = cal.payload.per_class.length;
+    return `global ${formatConfThreshold(cal.payload.global.best_conf)} and ${n} ${n === 1 ? 'class threshold' : 'class thresholds'}`;
+  };
   async function calibrateThresholds() {
     const cal = await fetchServerCalibration();
-    if (!cal) return;
-    const n = cal.payload.per_class.length;
-    toast.success('Thresholds calibrated', `Global ${formatConfThreshold(cal.payload.global.best_conf)} and ${n} ${n === 1 ? 'class threshold' : 'class thresholds'} ready for download or Playground.`, undefined, { key: 'model-thresholds' });
+    if (cal) toast.success('Thresholds calibrated', `G${calSummary(cal).slice(1)} ready for download or Playground.`, undefined, { key: 'model-thresholds' });
   }
-
   async function downloadThresholds() {
     const mData = model.data;
     if (!mData) return;
     const cal = await fetchServerCalibration();
-    if (!cal || !downloadModelThresholds(mData.name, cal)) return;
-    const n = cal.payload.per_class.length;
-    toast.success('Thresholds downloaded', `Saved global ${formatConfThreshold(cal.payload.global.best_conf)} and ${n} ${n === 1 ? 'class threshold' : 'class thresholds'} (ready for folo predict --thresholds or Playground).`, undefined, { key: 'model-thresholds' });
+    if (cal && downloadModelThresholds(mData.name, cal)) {
+      toast.success('Thresholds downloaded', `Saved ${calSummary(cal)} (ready for folo predict --thresholds or Playground).`, undefined, { key: 'model-thresholds' });
+    }
   }
-
   function applyThresholdsInPlayground() {
-    const mData = model.data;
-    const op = operatingPoint.peek();
+    const [mData, op] = [model.data, operatingPoint.peek()];
     if (!mData || !op) return;
     const cal = serverCal.peek();
-    const globalConf = cal?.payload.global.best_conf ?? op.globalConf;
-    const perClassConf = cal?.perClassConf ?? {};
+    const [globalConf, perClassConf] = [cal?.payload.global.best_conf ?? op.globalConf, cal?.perClassConf ?? {}];
     stageThresholdHandoff({ modelId: mData.id, modelName: mData.name, globalConf, perClassConf, classes: mData.classes });
     router.go(playgroundPath({ model: mData.id, source: null, conf: globalConf, iou: PLAYGROUND_DEFAULTS.iou, maxDet: PLAYGROUND_DEFAULTS.maxDet, perClassConf, explicitConf: true, explicitPerClass: true }));
   }
 
   const source = computed((): EvalSource => {
-    const e = ev.get();
-    if (e) return e.source;
+    if (ev.get()) return ev.get()!.source;
     const ds = context.data?.dataset ?? null;
     if (!ds) return { datasetId: null, datasetName: null, split: null, fallback: null };
     const empty = ds.splits.val === 0;
@@ -251,78 +203,62 @@ export default function Model() {
   const notice = computed(() => fallbackNotice(source.get()));
   const prMeta = computed(() => {
     const src = source.get();
-    const where = phone.current ? (src.split ? `${splitWord(src.split)} split` : null) : sourceShort(src);
-    return `${where ?? 'precision by recall'} · IoU 0.5`;
+    return `${(phone.current ? (src.split ? `${splitWord(src.split)} split` : null) : sourceShort(src)) ?? 'precision by recall'} · IoU 0.5`;
   });
 
-  const allCurves = signal(false);
-  const exportOpen = signal(false);
   const phone = new MediaQuery(media.phone, false);
-  const section = signal<ModelSection>('curves');
-  const pickH = signal(0);
+  const [allCurves, exportOpen, section, pickH, backTo, prSelected, prHovered, kpiOpen, helpOpen, aboutOpen, metaOpen] = [
+    signal(false), signal(false), signal<ModelSection>('curves'), signal(0), signal<number | null>(null),
+    signal<number[]>([]), signal<number | null>(null), signal(false), signal(false), signal(false), signal(false),
+  ];
   const showing = (part: ModelSection) => sectionShown(phone.current, section.get(), part);
   const smooth = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
-  const backTo = signal<number | null>(null);
-  const prSelected = signal<number[]>([]);
-  const prHovered = signal<number | null>(null);
   effect(() => { if (section.get() !== 'curves') backTo.set(null); });
 
   async function viewCurve(cls: number) {
-    section.set('curves');
-    backTo.set(cls);
-    await tick();
+    section.set('curves'); backTo.set(cls); await tick();
     document.getElementById('pr')?.scrollIntoView({ block: 'start', behavior: smooth() });
     document.querySelector<HTMLElement>('#pr .back')?.focus({ preventScroll: true });
   }
   async function backToClasses() {
     const cls = backTo.peek();
-    section.set('classes');
-    await tick();
+    section.set('classes'); await tick();
     const row = document.querySelector<HTMLElement>(`#per-class .disc[data-cls="${cls}"]`);
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView({ block: 'center', behavior: smooth() });
+    row?.focus({ preventScroll: true }); row?.scrollIntoView({ block: 'center', behavior: smooth() });
   }
 
-  const kpiOpen = signal(false);
   const stored = computed(() => {
     const md = model.data;
     const p = md?.precision === 'f32' || md?.precision === 'f16' ? md.precision : null;
-    const fused = md?.fused === true;
-    return !p && !fused ? null : [p, fused ? 'fused, inference only' : null].filter(Boolean).join(' · ');
+    return !p && md?.fused !== true ? null : [p, md?.fused === true ? 'fused, inference only' : null].filter(Boolean).join(' · ');
   });
-  const helpOpen = signal(false);
-  const aboutOpen = signal(false);
-  const metaOpen = signal(false);
   const curvesMode = { get: () => (allCurves.get() ? 'all' : 'band') as 'all' | 'band', set: (v: 'all' | 'band') => allCurves.set(v === 'all') };
+  const [m, run, done, head, map50] = [
+    () => model.data!, () => context.data?.run, () => context.data?.epochs ?? null,
+    () => model.data!.head ?? 'o2m', () => (model.data!.run_id ? (model.data!.metrics?.map50 ?? null) : null),
+  ];
 
-  const m = () => model.data!;
-  const run = () => context.data?.run;
-  const done = () => context.data?.epochs ?? null;
-  const head = () => m().head ?? 'o2m';
-
-  const provenance = () => (
-    <>
-      {m().run_id ? (
-        <>
-          <span>trained by <a class="link" href={href(`/runs/${m().run_id}`)}>{run()?.name ?? m().run_id}</a></span>
-          {weightsEpoch(m(), run(), done()) ? <span>{weightsEpoch(m(), run(), done())}</span> : null}
-          {lineage.get() && lineage.get()!.kind !== 'scratch' ? (
-            <span>fine-tuned from <Lineage origin={lineage.get()!} /></span>
-          ) : lineage.get()?.kind === 'scratch' ? (
-            <span>{FROM_SCRATCH_META}</span>
-          ) : null}
-        </>
-      ) : m().source === 'published' ? (
-        <span title={m().about}>published weights</span>
-      ) : (
-        <span>imported</span>
-      )}
-      <span class="faint" title={date(m().created)}>created {ago(m().created)}</span>
-    </>
-  );
+  const provenance = () => {
+    const ep = weightsEpoch(m(), run(), done());
+    return (
+      <>
+        {m().run_id ? (
+          <>
+            <span>trained by <a class="link" href={href(`/runs/${m().run_id}`)}>{run()?.name ?? m().run_id}</a></span>
+            {ep ? <span>{ep}</span> : null}
+            {lineage.get() && lineage.get()!.kind !== 'scratch' ? <span>fine-tuned from <Lineage origin={lineage.get()!} /></span>
+              : lineage.get()?.kind === 'scratch' ? <span>{FROM_SCRATCH_META}</span> : null}
+          </>
+        ) : m().source === 'published' ? <span title={m().about}>published weights</span> : <span>imported</span>}
+        <span class="faint" title={date(m().created)}>created {ago(m().created)}</span>
+      </>
+    );
+  };
 
   const evalFallback = (skeleton: () => JSX.Element) =>
-    unevaluable.get() ? notEvaluated() : evaluation.error ? (
+    unevaluable.get() ? (
+      <EmptyState title="Not evaluated" description={`No registered dataset has this model's ${m().classes.length === 1 ? 'class' : `${num(m().classes.length)} classes`}. Register one with the same classes, in the same order, to see its curves and per-class figures.`} />
+    ) : evaluation.error ? (
       <ErrorState error={evaluation.error} retry={() => evaluation.refresh()} compact title="Could not load the evaluation" hint={evalHint.get()} />
     ) : skeleton();
 
@@ -333,10 +269,7 @@ export default function Model() {
           <ErrorState error={gone.get() ?? model.error} retry={() => model.refresh()} title="Could not load this model" />
         </Page>
       ) : !model.data ? (
-        <Page title="Model" sub={() => <Skeleton w="320px" h="14px" />}>
-          <Skeleton h="106px" r="var(--radius-lg)" />
-          <Skeleton h="480px" r="var(--radius-lg)" />
-        </Page>
+        <Page title="Model" sub={() => <Skeleton w="320px" h="14px" />}><Skeleton h="106px" r="var(--radius-lg)" /><Skeleton h="480px" r="var(--radius-lg)" /></Page>
       ) : (
         <>
           <Page
@@ -350,95 +283,42 @@ export default function Model() {
                       <Meta line><Ident value={m().arch} /><span>{m().classes.length} classes</span><span>{m().imgsz} px</span></Meta>
                       <ChevronDown size={14} aria-hidden="true" />
                     </button>{' '}
-                    {metaOpen.get() ? (
-                      <div class="meta-more" id="model-meta"><Meta><span class="num">{bytes(m().bytes, prefs.units)}</span>{provenance()}</Meta></div>
-                    ) : null}
+                    {metaOpen.get() ? <div class="meta-more" id="model-meta"><Meta><span class="num">{bytes(m().bytes, prefs.units)}</span>{provenance()}</Meta></div> : null}
                   </>
-                ) : (
-                  <Meta><Ident value={m().arch} /><span class="num">{m().classes.length} classes</span><span class="num">{m().imgsz} px</span>{provenance()}</Meta>
-                )}
+                ) : <Meta><Ident value={m().arch} /><span class="num">{m().classes.length} classes</span><span class="num">{m().imgsz} px</span>{provenance()}</Meta>}
               </>
             )}
             actions={() => (
               <>
                 {phone.current ? (
                   <>
-                    <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(`/playground?model=${encodeURIComponent(m().id)}`)}>Try</Button>
-                    <Menu
-                      label="More model actions"
-                      items={[
-                        ...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(`/runs/new?weights=${encodeURIComponent(m().id)}`) }] : []),
-                        { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) },
-                      ]}
-                    />
+                    <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
+                    <Menu label="More model actions" items={[...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
                   </>
                 ) : (
                   <>
-                    {m().fused !== true ? <Button icon={Play} href={href(`/runs/new?weights=${encodeURIComponent(m().id)}`)}>Fine-tune</Button> : null}
+                    {m().fused !== true ? <Button icon={Play} href={href(finetunePath(m().id))}>Fine-tune</Button> : null}
                     <Button icon={Download} onclick={() => exportOpen.set(true)}>Export</Button>
-                    <Button variant="primary" icon={ScanSearch} href={href(`/playground?model=${encodeURIComponent(m().id)}`)}>Try in Playground</Button>
+                    <Button variant="primary" icon={ScanSearch} href={href(tryPath(m().id))}>Try in Playground</Button>
                   </>
                 )}
               </>
             )}
           >
             {!phone.current ? <KpiSummary m={m()} source={source.get()} ev={ev.get()} head={head()} bind:helpOpen={helpOpen} /> : null}
-            {notice.get() ? (
-              <Callout tone="warning" icon={TriangleAlert} title={notice.get()!.title} role="note" label="Evaluation split">{notice.get()!.why}</Callout>
-            ) : null}
-            {phone.current ? (
-              <div class="phone-pick" bind:offsetHeight={pickH}>
-                <Tabs label="Model sections" idPrefix="model-sec" bind:value={section} tabs={MODEL_SECTIONS} />
-              </div>
-            ) : null}
-            <div
-              class="parts"
-              id="model-sec-panel"
-              role={phone.current ? 'tabpanel' : undefined}
-              aria-labelledby={phone.current ? `model-sec-${section.get()}` : undefined}
-              style={{ '--pick-bottom': phone.current ? `calc(var(--size-topbar) + var(--space-2) + ${pickH.get()}px)` : undefined }}
-            >
-              {phone.current ? (
-                <KpiSummary m={m()} source={source.get()} ev={ev.get()} head={head()} grid kpiFolded={phone.current} bind:kpiOpen={kpiOpen} bind:helpOpen={helpOpen} />
-              ) : null}
+            {notice.get() ? <Callout tone="warning" icon={TriangleAlert} title={notice.get()!.title} role="note" label="Evaluation split">{notice.get()!.why}</Callout> : null}
+            {phone.current ? <div class="phone-pick" bind:offsetHeight={pickH}><Tabs label="Model sections" idPrefix="model-sec" bind:value={section} tabs={MODEL_SECTIONS} /></div> : null}
+            <div class="parts" id="model-sec-panel" role={phone.current ? 'tabpanel' : undefined} aria-labelledby={phone.current ? `model-sec-${section.get()}` : undefined} style={{ '--pick-bottom': phone.current ? `calc(var(--size-topbar) + var(--space-2) + ${pickH.get()}px)` : undefined }}>
+              {phone.current ? <KpiSummary m={m()} source={source.get()} ev={ev.get()} head={head()} grid kpiFolded={phone.current} bind:kpiOpen={kpiOpen} bind:helpOpen={helpOpen} /> : null}
               <div class="part" class:off={!showing('curves')}>
                 <Panel
-                  title="Precision–recall"
-                  meta={prMeta.get()}
-                  pad="none"
-                  id="pr"
-                  actions={() => (
-                    <>
-                      {ev.get() && m().classes.length > 10 && !phone.current ? (
-                        <Segmented size="sm" label="Curves shown" bind:value={curvesMode} options={[{ value: 'band', label: 'Band' }, { value: 'all', label: 'All curves' }]} />
-                      ) : null}
-                    </>
-                  )}
+                  title="Precision–recall" meta={prMeta.get()} pad="none" id="pr"
+                  actions={() => <>{ev.get() && m().classes.length > 10 && !phone.current ? <Segmented size="sm" label="Curves shown" bind:value={curvesMode} options={[{ value: 'band', label: 'Band' }, { value: 'all', label: 'All curves' }]} /> : null}</>}
                 >
                   {ev.get() ? (
                     <>
-                      <PrCurves
-                        classes={m().classes}
-                        ev={ev.get()!}
-                        map50={m().run_id ? (m().metrics?.map50 ?? null) : null}
-                        view={phone.current ? 'curves' : 'all'}
-                        bind:allCurves={allCurves}
-                        modeInHeader
-                        bind:selected={prSelected}
-                        bind:hovered={prHovered}
-                        onback={backTo.get() !== null ? backToClasses : undefined}
-                      />
-                      {operatingPoint.get() ? (
-                        <ThresholdsBar
-                          operatingPoint={operatingPoint.get()!}
-                          calibrated={serverCal.get()}
-                          canCalibrate={canCalibrate.get()}
-                          calibrating={calibrating.get()}
-                          onCalibrate={() => void calibrateThresholds()}
-                          onDownload={() => void downloadThresholds()}
-                          onApplyPlayground={applyThresholdsInPlayground}
-                        />
-                      ) : null}
+                      <PrCurves classes={m().classes} ev={ev.get()!} map50={map50()} view={phone.current ? 'curves' : 'all'} bind:allCurves={allCurves} modeInHeader bind:selected={prSelected} bind:hovered={prHovered} onback={backTo.get() !== null ? backToClasses : undefined} />
+                      {operatingPoint.get() ? <ThresholdsBar operatingPoint={operatingPoint.get()!} calibrated={serverCal.get()} canCalibrate={canCalibrate.get()} calibrating={calibrating.get()} onCalibrate={() => void calibrateThresholds()} onDownload={() => void downloadThresholds()} onApplyPlayground={applyThresholdsInPlayground} /> : null}
                     </>
                   ) : evalFallback(() => <div class="sk"><Skeleton h="24px" w="200px" /><Skeleton h="360px" /></div>)}
                 </Panel>
@@ -446,17 +326,8 @@ export default function Model() {
               {phone.current ? (
                 <div class="part" class:off={!showing('classes')}>
                   <Panel title="Per class" meta={`${m().classes.length} classes · IoU 0.5`} pad="none" id="per-class">
-                    {ev.get() ? (
-                      <PrCurves
-                        classes={m().classes}
-                        ev={ev.get()!}
-                        map50={m().run_id ? (m().metrics?.map50 ?? null) : null}
-                        view="classes"
-                        bind:selected={prSelected}
-                        bind:hovered={prHovered}
-                        onviewcurve={viewCurve}
-                      />
-                    ) : evalFallback(() => <div class="sk">{[0, 1, 2, 3, 4, 5].map(() => <Skeleton h="16px" />)}</div>)}
+                    {ev.get() ? <PrCurves classes={m().classes} ev={ev.get()!} map50={map50()} view="classes" bind:selected={prSelected} bind:hovered={prHovered} onviewcurve={viewCurve} />
+                      : evalFallback(() => <div class="sk">{[0, 1, 2, 3, 4, 5].map(() => <Skeleton h="16px" />)}</div>)}
                   </Panel>
                 </div>
               ) : null}
@@ -465,20 +336,7 @@ export default function Model() {
               </div>
               <div class="part" class:off={!showing('details')}>
                 <Panel title={phone.current ? undefined : 'Details'} id="details">
-                  <DetailsList
-                    m={m()}
-                    tp={tp}
-                    run={run()}
-                    context={context}
-                    source={source.get()}
-                    ev={ev.get()}
-                    lineage={lineage.get()}
-                    unevaluated={unevaluable.get()}
-                    stored={stored.get()}
-                    head={head()}
-                    removed={removed}
-                    bind:aboutOpen={aboutOpen}
-                  />
+                  <DetailsList m={m()} tp={tp} run={run()} context={context} source={source.get()} ev={ev.get()} lineage={lineage.get()} unevaluated={unevaluable.get()} stored={stored.get()} head={head()} removed={removed} bind:aboutOpen={aboutOpen} />
                 </Panel>
               </div>
             </div>
@@ -493,36 +351,16 @@ export default function Model() {
 css`
   .link, :global(a.ident.link) { color: var(--text-primary); }
   .link:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
-  .meta-line {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    min-height: var(--control-md);
-    color: var(--text-secondary);
-    text-align: left;
-  }
-  @media (pointer: coarse) {
-    .meta-line { min-height: 44px; }
-  }
+  .meta-line { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; min-height: var(--control-md); color: var(--text-secondary); text-align: left; }
+  @media (pointer: coarse) { .meta-line { min-height: 44px; } }
   .meta-line :global(svg) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .meta-line[aria-expanded='true'] :global(svg) { transform: rotate(180deg); }
-  .meta-more {
-    flex-basis: 100%;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1) var(--space-3);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-  }
+  .meta-more { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .part { display: grid; min-width: 0; }
   .off { display: none; }
   .phone-pick { position: sticky; top: var(--size-topbar); z-index: var(--z-sticky); margin-top: calc(-1 * var(--space-2)); background: var(--bg-app); }
   .phone-pick :global([role='tab']) { flex: 1; justify-content: center; }
   .parts { display: flex; flex-direction: column; gap: inherit; min-width: 0; }
   .sk { display: grid; gap: var(--space-2); padding: 0 var(--space-4) var(--space-4); }
-  @media (max-width: 767px) {
-    .part :global(#pr) { scroll-margin-top: calc(var(--space-16) - var(--space-3)); }
-  }
+  @media (max-width: 767px) { .part :global(#pr) { scroll-margin-top: calc(var(--space-16) - var(--space-3)); } }
 `;

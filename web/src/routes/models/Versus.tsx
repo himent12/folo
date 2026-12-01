@@ -1,21 +1,110 @@
-// Engine speed comparison (`folo-n` vs `YOLO26n`) with live server measurements and Markdown/CSV export.
+// Engine speed comparison (`folo-n` vs `YOLO26n`) with live server measurements and Markdown/CSV report export.
 import Check from '$icons/check';
 import ChevronDown from '$icons/chevron-down';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import { computed, css, For, onCleanup, signal, tick } from 'fw';
 import type { ThroughputTable } from '$lib/api/types';
-import { advantage, BENCH_SOURCE, comparable, unlike, unlikeCondition, versusYolo26n } from '$lib/benchmarks';
-import { deviceName } from '$lib/format';
-import { exportTableCsv } from '$lib/tableExport';
+import { advantage, BENCH_SOURCE, comparable, unlike, unlikeCondition, versusYolo26n, type Versus as VersusRow } from '$lib/benchmarks';
+import { deviceName, num } from '$lib/format';
+import { exportTableCsv, type CsvCell } from '$lib/tableExport';
+import { latencyMs, latencyRange, measuredLatency, measuredTraining } from '$lib/throughput';
 import Button from '$lib/ui/Button';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
-import { fmtVersusVal, serverVersusRows, versusCsv, versusLead, versusMarkdown } from './versusExport';
+
+export interface VersusReportRow {
+  source: 'reference' | 'server';
+  id?: string;
+  metric: string;
+  unit: string;
+  folo: string;
+  yolo: string;
+  foloCsv: number;
+  yoloCsv: number | string;
+  comparison: string;
+  note: string;
+}
+
+export interface VersusProps { table?: ThroughputTable | null; }
+
+const fmtVersusVal = (v: VersusRow, x: number) => num(x, v.unit === 'ms' ? (x < 10 ? 2 : 1) : 0);
+const versusLead = (v: VersusRow): string => {
+  const a = advantage(v);
+  if (v.unit === 'MiB') return `${Math.round(Math.abs(1 - v.folo / v.yolo) * 100)}% ${a >= 1 ? 'less' : 'more'} memory`;
+  return a >= 1 ? `${a.toFixed(2)}× faster` : `${(1 / a).toFixed(2)}× slower`;
+};
+const latencyMetricLabel = (device: string) => (device === 'cpu' ? 'CPU end to end, batch 1' : 'GPU end to end, batch 1');
+const escMd = (s: string) => s.replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
+
+/** Builds this server's live folo-n rows from `GET /api/system/throughput`. */
+export function serverVersusRows(table?: ThroughputTable | null): VersusReportRow[] {
+  const lat = measuredLatency(table ?? null, 'folo-n');
+  const train = measuredTraining(table ?? null, 'folo-n');
+  const rows: VersusReportRow[] = [];
+  if (lat) {
+    rows.push({
+      source: 'server', id: 'lat', metric: latencyMetricLabel(lat.device), unit: 'ms',
+      folo: latencyMs(lat.latency_ms), yolo: 'not run here', foloCsv: lat.latency_ms, yoloCsv: 'not run here', comparison: 'Measured here',
+      note: `${latencyRange(lat.latency_ms_low, lat.latency_ms_high)} · ${num(lat.samples)} predictions${lat.precision === 'f32' ? '' : ` · ${lat.precision}`}`,
+    });
+  }
+  if (train) {
+    rows.push({
+      source: 'server', id: 'train', metric: `Training, batch ${train.batch}`, unit: 'img/s',
+      folo: `${num(train.imgs_per_s)} img/s`, yolo: 'not run here', foloCsv: train.imgs_per_s, yoloCsv: 'not run here', comparison: 'Measured here',
+      note: `${train.mosaic ? `${num(train.mosaic.low)}–${num(train.mosaic.high)} img/s · ` : ''}${num(train.samples)} samples · whole trainer`,
+    });
+  }
+  return rows;
+}
+
+/** Builds the flat list of `Versus` rows (reference + optional live server rows). */
+export function buildVersusReport(table?: ThroughputTable | null): { rows: VersusReportRow[]; serverDevice: string | null } {
+  const refRows: VersusReportRow[] = versusYolo26n.map((v) => {
+    const diff = unlike[v.metric];
+    return {
+      source: 'reference', metric: v.metric, unit: v.unit, folo: fmtVersusVal(v, v.folo), yolo: fmtVersusVal(v, v.yolo),
+      foloCsv: v.folo, yoloCsv: v.yolo, comparison: diff ? `— (${unlikeCondition(diff)})` : versusLead(v), note: v.note ?? '',
+    };
+  });
+  const serverRows = serverVersusRows(table);
+  return { rows: [...refRows, ...serverRows], serverDevice: table && serverRows.length ? deviceName(table.device_name) : null };
+}
+
+/** Renders a GitHub-Flavored Markdown table for pasting into PRs, issues, or notebooks. */
+export function versusMarkdown(table?: ThroughputTable | null): string {
+  const { rows, serverDevice } = buildVersusReport(table);
+  const [refRows, serverRows] = [rows.filter((r) => r.source === 'reference'), rows.filter((r) => r.source === 'server')];
+  const lines = [
+    `# Engine speed (${BENCH_SOURCE})`, '',
+    '| Measured | folo-n | YOLO26n | folo-n vs YOLO26n | Notes |',
+    '| --- | ---: | ---: | --- | --- |',
+    ...refRows.map((r) => `| ${escMd(`${r.metric} (${r.unit})`)} | ${escMd(r.folo)} | ${escMd(r.yolo)} | ${escMd(r.comparison)} | ${escMd(r.note)} |`),
+  ];
+  if (serverRows.length) {
+    lines.push(
+      '', `## Measured on this server (${escMd(serverDevice ?? 'local')})`, '',
+      '| Measured | folo-n | YOLO26n | Status | Notes |',
+      '| --- | ---: | ---: | --- | --- |',
+      ...serverRows.map((r) => `| ${escMd(r.metric)} | ${escMd(r.folo)} | ${escMd(r.yolo)} | ${escMd(r.comparison)} | ${escMd(r.note)} |`),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Builds CSV headers and rows for `exportTableCsv`. */
+export function versusCsv(table?: ThroughputTable | null): { filenameBase: string; headers: string[]; rows: CsvCell[][] } {
+  const { rows, serverDevice } = buildVersusReport(table);
+  return {
+    filenameBase: 'folo-engine-speed-versus',
+    headers: ['source', 'device', 'metric', 'unit', 'folo_n', 'yolo26n', 'comparison', 'note'],
+    rows: rows.map((r) => [r.source, r.source === 'server' ? (serverDevice ?? '') : 'RTX 4080 SUPER / i7-14700KF', r.metric, r.unit, r.foloCsv, r.yoloCsv, r.comparison, r.note]),
+  };
+}
 
 const caveats = versusYolo26n.filter((v) => v.caveat);
 const mixed = versusYolo26n.filter((v) => !comparable(v)).length;
-
 const HOW_FACTS: readonly { dt: string; dd: string; num?: boolean }[] = [
   { dt: 'Hardware', dd: 'RTX 4080 SUPER; an i7-14700KF for the CPU rows' },
   { dt: 'Input', dd: '640 × 640 px', num: true },
@@ -27,23 +116,14 @@ const HOW_FACTS: readonly { dt: string; dd: string; num?: boolean }[] = [
   { dt: 'Reading', dd: 'Times and memory: lower is better. Images per second: higher is better.' },
 ];
 
-export interface VersusProps {
-  table?: ThroughputTable | null;
-}
-
 export default function Versus(props: VersusProps) {
   const table = () => props.table ?? null;
   const hereRows = computed(() => serverVersusRows(table()));
-
   let how: HTMLDetailsElement | undefined;
   let alive = true;
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   const copiedMd = signal(false);
-  onCleanup(() => {
-    alive = false;
-    clearTimeout(copiedTimer);
-    copiedTimer = undefined;
-  });
+  onCleanup(() => { alive = false; clearTimeout(copiedTimer); copiedTimer = undefined; });
 
   async function showHow() {
     if (!how) return;
@@ -60,10 +140,7 @@ export default function Versus(props: VersusProps) {
       if (!alive) return;
       copiedMd.set(true);
       clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => {
-        copiedTimer = undefined;
-        if (alive) copiedMd.set(false);
-      }, 1600);
+      copiedTimer = setTimeout(() => { copiedTimer = undefined; if (alive) copiedMd.set(false); }, 1600);
       toast.success('Markdown copied', 'Engine speed comparison table copied to clipboard.', undefined, { key: 'versus-export' });
     } catch {
       if (alive) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' });
@@ -131,9 +208,7 @@ export default function Versus(props: VersusProps) {
                         <span class="why">{diff()!.differs}</span>
                         <span class="cond" data-fact><span aria-hidden="true">—&nbsp;</span>{unlikeCondition(diff()!)}</span>
                       </>
-                    ) : (
-                      versusLead(v())
-                    )}
+                    ) : versusLead(v())}
                   </td>
                 </tr>
               );
@@ -167,20 +242,12 @@ export default function Versus(props: VersusProps) {
         <summary><ChevronDown size={14} aria-hidden="true" />How this was measured</summary>{' '}
         <div class="how-body">
           <dl class="facts">
-            <For each={HOW_FACTS} key={(f) => f.dt}>
-              {(f) => <div><dt>{f().dt}</dt><dd class:num={!!f().num}>{f().dd}</dd></div>}
-            </For>
+            <For each={HOW_FACTS} key={(f) => f.dt}>{(f) => <div><dt>{f().dt}</dt><dd class:num={!!f().num}>{f().dd}</dd></div>}</For>
           </dl>{' '}
           <div class="caveats">
-            <p>
-              <span class="cv-m">Untrained weights:</span> almost no FOLO candidates pass the confidence threshold, so its end-to-end times include less NMS work than a trained model's (about 0.1–0.3 ms per image).
-            </p>{' '}
-            <p>
-              <span class="cv-m">Rows marked —:</span> the engines ran at different numeric precision (f32, TensorFloat-32, f16), did different work, or ran under different load. Those rows keep both measurements and name the difference, but no winner: the ratio would mix the engine with its conditions.
-            </p>{' '}
-            <For each={caveats} key={(v) => v.metric}>
-              {(v) => <p><span class="cv-m">{v().metric}:</span> {v().caveat}</p>}
-            </For>
+            <p><span class="cv-m">Untrained weights:</span> almost no FOLO candidates pass the confidence threshold, so its end-to-end times include less NMS work than a trained model's (about 0.1–0.3 ms per image).</p>{' '}
+            <p><span class="cv-m">Rows marked —:</span> the engines ran at different numeric precision (f32, TensorFloat-32, f16), did different work, or ran under different load. Those rows keep both measurements and name the difference, but no winner: the ratio would mix the engine with its conditions.</p>{' '}
+            <For each={caveats} key={(v) => v.metric}>{(v) => <p><span class="cv-m">{v().metric}:</span> {v().caveat}</p>}</For>
           </div>{' '}
           <p class="src">Source: {BENCH_SOURCE.split(' · ')[0]}.</p>
         </div>
@@ -191,17 +258,7 @@ export default function Versus(props: VersusProps) {
 
 css`
   .vs tbody :is(td, th) { vertical-align: top; padding-block: var(--space-2); }
-  .vs tbody th {
-    height: auto;
-    max-width: 0;
-    width: 50%;
-    text-align: left;
-    font-size: var(--type-base-size);
-    line-height: var(--type-base-line);
-    color: var(--text-primary);
-    white-space: normal;
-    border-bottom: 1px solid var(--line-subtle);
-  }
+  .vs tbody th { height: auto; max-width: 0; width: 50%; text-align: left; font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); white-space: normal; border-bottom: 1px solid var(--line-subtle); }
   .vs tbody tr:last-child th { border-bottom: 0; }
   .m { display: block; font-weight: var(--weight-medium); }
   .lede { padding: 0 var(--space-4) var(--space-3); color: var(--text-secondary); }
@@ -209,19 +266,8 @@ css`
   .unit { font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .see { color: var(--text-secondary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .see:hover { color: var(--text-primary); text-decoration-color: currentColor; }
-  @media (pointer: coarse) {
-    .see { display: inline-block; padding-block: var(--space-3); margin-block: calc(var(--space-3) * -1); }
-  }
-  .note {
-    display: block;
-    font-weight: var(--weight-regular);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  @media (pointer: coarse) { .see { display: inline-block; padding-block: var(--space-3); margin-block: calc(var(--space-3) * -1); } }
+  .note { display: block; font-weight: var(--weight-regular); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .r { text-align: right; }
   .v { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .yolo, .dc { color: var(--text-secondary); }
@@ -230,28 +276,12 @@ css`
   .unlike .lead { font-weight: var(--weight-regular); }
   .why { margin-left: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .cond { display: none; }
-  .vs tbody.here tr.here-h th {
-    max-width: none;
-    padding-top: var(--space-3);
-    padding-bottom: var(--space-1);
-    border-top: 1px solid var(--line-subtle);
-    border-bottom: 0;
-  }
+  .vs tbody.here tr.here-h th { max-width: none; padding-top: var(--space-3); padding-bottom: var(--space-1); border-top: 1px solid var(--line-subtle); border-bottom: 0; }
   .vs tbody.here tr:last-child th { border-bottom: 0; }
   .here-dev { margin-left: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .nr { color: var(--text-tertiary); white-space: nowrap; }
   .how { border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .how summary {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-height: 40px;
-    padding: 0 var(--space-4);
-    list-style: none;
-    cursor: pointer;
-    color: var(--text-secondary);
-    border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
-  }
+  .how summary { display: flex; align-items: center; gap: var(--space-1); min-height: 40px; padding: 0 var(--space-4); list-style: none; cursor: pointer; color: var(--text-secondary); border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px); }
   .how summary::-webkit-details-marker { display: none; }
   .how summary:hover { color: var(--text-primary); background: var(--bg-hover); }
   .how summary:focus-visible { outline-offset: -2px; }
@@ -264,17 +294,9 @@ css`
   .facts dd, .cv-m { color: var(--text-primary); }
   .caveats { display: grid; grid-template-columns: repeat(auto-fill, minmax(36ch, 1fr)); gap: var(--space-3) var(--space-6); align-items: start; }
   .caveats p { max-inline-size: var(--measure); }
-  @media (pointer: coarse) {
-    .how summary { min-height: 44px; }
-  }
+  @media (pointer: coarse) { .how summary { min-height: 44px; } }
   @media (max-width: 767px) {
-    .vs thead tr, .vs tbody tr {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
-      gap: var(--space-1) var(--space-3);
-      padding: var(--space-3) var(--space-4);
-      border-bottom: 1px solid var(--line-subtle);
-    }
+    .vs thead tr, .vs tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: var(--space-1) var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .vs tbody tr:last-child { border-bottom: 0; }
     .vs thead tr { padding: 0 var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .vs thead th { height: 32px; padding: 0; border: 0; text-align: left; }

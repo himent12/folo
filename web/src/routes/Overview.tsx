@@ -29,11 +29,9 @@ import Skeleton from '$lib/ui/Skeleton';
 import DatasetCard, { DatasetCardSkeleton } from './datasets/DatasetCard';
 import type { ListedDataset } from './datasets/problem';
 import FirstStepAction, { refreshOnDatasetChange } from './firstStep';
-import AlsoRunning from './overview/AlsoRunning';
 import BestModels from './overview/BestModels';
-import { bestNote, slotRun, unrankedKinds } from './overview/helpers';
-import LiveRunCard from './overview/LiveRunCard';
-import { followNewDatasets } from './overview/newDatasets';
+import LiveRunCard, { AlsoRunning } from './overview/LiveRunCard';
+import { bestNote, followNewDatasets, slotRun, unrankedKinds } from './overview/newDatasets';
 import RecentRuns from './overview/RecentRuns';
 import Callout from './run/Callout';
 
@@ -45,37 +43,23 @@ const LATER_STEPS = [
 function Onboard(props: { system: SystemInfo | undefined; systemError: unknown }) {
   return (
     <section class="onboard" aria-labelledby="onboard-title">
-      <div class="ob-head">
-        <h2 id="onboard-title">Train your first detector</h2> <p>Three steps from a folder of images to boxes on new ones.</p>
-      </div>{' '}
+      <div class="ob-head"><h2 id="onboard-title">Train your first detector</h2> <p>Three steps from a folder of images to boxes on new ones.</p></div>{' '}
       <ol class="steps">
         <li class="on">
           <span class="n">1</span>{' '}
-          <div>
-            <b>Add a dataset</b>
-            <span>Register a YOLO or COCO folder, or generate a sample set of shapes in seconds.</span>
-          </div>{' '}
+          <div><b>Add a dataset</b><span>Register a YOLO or COCO folder, or generate a sample set of shapes in seconds.</span></div>{' '}
           <div class="ob-actions">
             <Button variant="primary" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>{' '}
             <Button href={href('/datasets?add=synthetic')}>Generate sample set</Button>
           </div>
           {hasFeature(props.system, LABEL_FEATURE) ? (
-            <p class="ob-alt">
-              Have images but no labels? <a class="ob-link" href={href('/datasets/label')}>Label them with an agent</a>
-            </p>
+            <p class="ob-alt">Have images but no labels? <a class="ob-link" href={href('/datasets/label')}>Label them with an agent</a></p>
           ) : !props.system && !props.systemError ? (
-            <p class="ob-alt held" aria-hidden="true">
-              Have images but no labels? <span class="ob-link">Label them with an agent</span>
-            </p>
+            <p class="ob-alt held" aria-hidden="true">Have images but no labels? <span class="ob-link">Label them with an agent</span></p>
           ) : null}
         </li>{' '}
         {LATER_STEPS.map(([n, title, desc]) => (
-          <>
-            <li>
-              <span class="n">{n}</span>{' '}
-              <div><b>{title}</b><span>{desc}</span></div>
-            </li>{' '}
-          </>
+          <><li><span class="n">{n}</span>{' '}<div><b>{title}</b><span>{desc}</span></div></li>{' '}</>
         ))}
       </ol>
     </section>
@@ -85,30 +69,15 @@ function Onboard(props: { system: SystemInfo | undefined; systemError: unknown }
 function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
   const ds = props.datasets;
   return (
-    <Panel
-      title="Datasets"
-      meta={ds.data ? String(ds.data.length) : undefined}
-      pad="none"
-      id="datasets"
-      actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/datasets')}>All datasets</Button>}
-    >
+    <Panel title="Datasets" meta={ds.data ? String(ds.data.length) : undefined} pad="none" id="datasets" actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/datasets')}>All datasets</Button>}>
       {ds.error && !ds.data ? (
         <ErrorState error={ds.error} retry={() => ds.refresh()} title="Could not load datasets" compact />
       ) : !ds.data ? (
-        <ul class="cards" aria-busy="true" aria-label="Loading datasets">
-          <For each={[0, 1, 2, 3]} key={(i) => i}>{() => <DatasetCardSkeleton compact />}</For>
-        </ul>
+        <ul class="cards" aria-busy="true" aria-label="Loading datasets"><For each={[0, 1, 2, 3]} key={(i) => i}>{() => <DatasetCardSkeleton compact />}</For></ul>
       ) : ds.data.length === 0 ? (
-        <EmptyState
-          icon={Images}
-          title="No datasets registered"
-          description="Register a YOLO or COCO folder, or generate a sample set of shapes."
-          actions={() => <Button size="sm" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>}
-        />
+        <EmptyState icon={Images} title="No datasets registered" description="Register a YOLO or COCO folder, or generate a sample set of shapes." actions={() => <Button size="sm" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>} />
       ) : (
-        <ul class="cards" aria-label="Datasets">
-          <For each={ds.data.slice(0, 4)} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} compact />}</For>
-        </ul>
+        <ul class="cards" aria-label="Datasets"><For each={ds.data.slice(0, 4)} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} compact />}</For></ul>
       )}
     </Panel>
   );
@@ -146,13 +115,11 @@ export default function Overview() {
 
   const dsById = computed(() => new Map<string, Dataset>((datasets.data ?? []).map((d) => [d.id, d])));
   const lookingUp = followNewDatasets(datasets, () => runList.get());
-  const dsLabel = (r: Run) =>
-    lookingUp(r.config.dataset_id) ? (r.dataset?.name ?? undefined) : runDatasetLabel(r, datasets.data ? dsById.get() : undefined, !!datasets.error);
+  const dsLabel = (r: Run) => (lookingUp(r.config.dataset_id) ? (r.dataset?.name ?? undefined) : runDatasetLabel(r, datasets.data ? dsById.get() : undefined, !!datasets.error));
   const runById = computed(() => new Map<string, Run>((runList.get() ?? []).map((r) => [r.id, r])));
 
   const ranking = computed(() => {
-    const runMap = runById.get();
-    const dsMap = dsById.get();
+    const [runMap, dsMap] = [runById.get(), dsById.get()];
     return rankByContext(models.data ?? [], (m) => scoreContext(m, runMap, dsMap), (m) => m.metrics?.map50_95, (m) => m.created, (m) => m.name);
   });
   const topModels = computed(() => ranking.get().groups.slice(0, 6).map((g) => ({ m: g.items[0]!, ctx: g.ctx })));
@@ -162,10 +129,8 @@ export default function Overview() {
     return failed.length ? `could not load ${failed.join(' and ')}` : 'evaluation split unknown';
   });
   const note = computed(() => {
-    const runMap = runById.get();
-    const dsMap = dsById.get();
-    const kinds = unrankedKinds(ranking.get().unranked.map((m) => scoreContext(m, runMap, dsMap)));
-    return bestNote({ more: Math.max(0, ranking.get().groups.length - 6), ...kinds, why: unrankedWhy.get() });
+    const [runMap, dsMap] = [runById.get(), dsById.get()];
+    return bestNote({ more: Math.max(0, ranking.get().groups.length - 6), ...unrankedKinds(ranking.get().unranked.map((m) => scoreContext(m, runMap, dsMap))), why: unrankedWhy.get() });
   });
   const facts = computed(() => {
     if (runsFailed.get() && !datasets.data && !models.data) return 'Not connected';
@@ -173,7 +138,6 @@ export default function Overview() {
     const n = runList.get()!.filter((r) => r.status === 'running' || r.status === 'stopping').length;
     return `${count(datasets.data.length, 'dataset')} · ${count(models.data.length, 'model')} · ${n ? `${count(n, 'run')} training` : 'nothing training'}`;
   });
-
   const retry = () => <Button size="sm" onclick={retryAll}>Retry</Button>;
 
   // Preserve keyboard focus across live-slot swaps (run -> next run / idle / error).
@@ -189,16 +153,11 @@ export default function Overview() {
   };
   const onLiveFocusOut = (e: FocusEvent) => {
     if (e.relatedTarget instanceof Node) {
-      if (!liveEl?.contains(e.relatedTarget)) {
-        focusOutGen++;
-        focusInLive = null;
-      }
+      if (!liveEl?.contains(e.relatedTarget)) { focusOutGen++; focusInLive = null; }
       return;
     }
     const gen = ++focusOutGen;
-    queueMicrotask(() => {
-      if (alive && gen === focusOutGen && !liveEl?.contains(document.activeElement)) focusInLive = null;
-    });
+    queueMicrotask(() => { if (alive && gen === focusOutGen && !liveEl?.contains(document.activeElement)) focusInLive = null; });
   };
   const liveSlotKey = computed(() => (down.get() ? 'down' : runsFailed.get() ? 'err' : !runList.get() ? 'loading' : live.get() ? `run:${live.get()!.id}` : 'idle'));
   let prevLiveSlot: string | undefined;
@@ -220,10 +179,8 @@ export default function Overview() {
         (kind === 'title' ? host.querySelector<HTMLElement>('h2 a[href]') : null) ??
         host.querySelector<HTMLElement>('.cta a[href], h2 a[href], a[href], button:not(:disabled)') ??
         document.querySelector<HTMLElement>('h1[data-route-focus]');
-      if (pick) {
-        pick.focus({ preventScroll: true });
-        if (!host.contains(pick)) focusInLive = null;
-      } else focusInLive = null;
+      if (pick) { pick.focus({ preventScroll: true }); if (!host.contains(pick)) focusInLive = null; }
+      else focusInLive = null;
     });
   });
 
@@ -234,9 +191,7 @@ export default function Overview() {
       actions={fresh.get() ? undefined : () => <FirstStepAction noDatasets={noDatasets.get()} primary />}
     >
       {fresh.get() ? (
-        <>
-          <Onboard system={system.data} systemError={system.error} /> <AlsoRunning system={system.data} />
-        </>
+        <><Onboard system={system.data} systemError={system.error} /> <AlsoRunning system={system.data} /></>
       ) : down.get() ? (
         <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}>
           <Panel title="Training"><ErrorState error={runs.error} retry={retryAll} title="Could not load the overview" compact /></Panel>
@@ -245,12 +200,7 @@ export default function Overview() {
         <>
           {stale.get() ? (
             <div class="stale">
-              <Callout
-                tone="warning"
-                icon={streaming.get() ? RefreshCwOff : WifiOff}
-                title={streaming.get() ? 'Lists not refreshing' : 'Server not answering'}
-                actions={retry}
-              >
+              <Callout tone="warning" icon={streaming.get() ? RefreshCwOff : WifiOff} title={streaming.get() ? 'Lists not refreshing' : 'Server not answering'} actions={retry}>
                 {streaming.get()
                   ? `The lists below show what loaded ${asOf(staleSince.get(), now.current)}; the run training now is still live.`
                   : `Showing what loaded ${asOf(staleSince.get(), now.current)}.`}
@@ -274,11 +224,7 @@ export default function Overview() {
               <Key when={live.get()?.id}>
                 <LiveRunCard
                   run={live.get()!}
-                  dataset={
-                    datasets.data && live.get() && !lookingUp(live.get()!.config.dataset_id)
-                      ? (dsById.get().get(live.get()!.config.dataset_id) ?? null)
-                      : datasets.error ? null : undefined
-                  }
+                  dataset={datasets.data && live.get() && !lookingUp(live.get()!.config.dataset_id) ? (dsById.get().get(live.get()!.config.dataset_id) ?? null) : datasets.error ? null : undefined}
                   datasetName={live.get() ? dsLabel(live.get()!) : null}
                   system={system}
                   bind:lost={streamLost}
@@ -290,13 +236,7 @@ export default function Overview() {
                 <EmptyState
                   icon={Activity}
                   title="Nothing is training"
-                  description={
-                    noDatasets.get()
-                      ? 'Add a dataset to train on, then start a run to watch it here.'
-                      : runList.get()!.length
-                        ? 'Start a run to watch its loss, mAP and samples update live here.'
-                        : 'Train your first detector: pick a dataset, a model size and go.'
-                  }
+                  description={noDatasets.get() ? 'Add a dataset to train on, then start a run to watch it here.' : runList.get()!.length ? 'Start a run to watch its loss, mAP and samples update live here.' : 'Train your first detector: pick a dataset, a model size and go.'}
                   actions={noDatasets.get() ? () => <Button icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button> : undefined}
                 />
               </Panel>
@@ -304,12 +244,8 @@ export default function Overview() {
           </div>{' '}
           <AlsoRunning system={system.data} />{' '}
           <div class="cols">
-            <div class="col-main">
-              <RecentRuns all={runList.get()} recent={recent.get()} failed={runsFailed.get()} error={runs.error} retry={() => runs.refresh()} dsLabel={dsLabel} />
-            </div>{' '}
-            <div class="col-side">
-              <BestModels models={models} ready={rankReady.get()} top={topModels.get()} note={note.get()} /> <DatasetsPanel datasets={datasets} />
-            </div>
+            <div class="col-main"><RecentRuns all={runList.get()} recent={recent.get()} failed={runsFailed.get()} error={runs.error} retry={() => runs.refresh()} dsLabel={dsLabel} /></div>{' '}
+            <div class="col-side"><BestModels models={models} ready={rankReady.get()} top={topModels.get()} note={note.get()} /> <DatasetsPanel datasets={datasets} /></div>
           </div>
         </>
       )}
@@ -330,18 +266,10 @@ css`
     .col-main, .col-side { display: contents; }
     .cols > .col-side > :global(#datasets) { grid-column: 1 / -1; }
   }
-  @media (max-width: 1279px) {
-    .cols { grid-template-columns: minmax(0, 1fr); }
-  }
-  /* Datasets panel */
+  @media (max-width: 1279px) { .cols { grid-template-columns: minmax(0, 1fr); } }
   .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); }
-  @media (max-width: 1023px) {
-    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  @media (max-width: 767px) {
-    .cards { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3); }
-  }
-  /* First-run onboarding */
+  @media (max-width: 1023px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 767px) { .cards { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3); } }
   .onboard { container-type: inline-size; display: grid; gap: var(--space-5); padding: var(--space-4); border-radius: var(--radius-lg); background: var(--bg-panel); border: 1px solid var(--line-panel); }
   .ob-head h2 { font-size: var(--type-lg-size); line-height: var(--type-lg-line); }
   .ob-head p { color: var(--text-secondary); }

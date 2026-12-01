@@ -44,14 +44,7 @@ import Unsupported from './bench/Unsupported';
 import { entriesText, entryStatus, imagesText, scoreText, sourceKind } from './bench/words';
 import { tickingNow } from './runs/when';
 
-interface Col {
-  key: Key;
-  label: string;
-  num?: boolean;
-  get: (b: Bench) => number | string | null;
-  hide?: 'md' | 'lg';
-  w?: string;
-}
+interface Col { key: Key; label: string; num?: boolean; get: (b: Bench) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
 
 const finite = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const cols: Col[] = [
@@ -66,7 +59,6 @@ const cols: Col[] = [
 ];
 const SORT_OPTIONS = cols.map((c) => ({ value: c.key, label: c.label }));
 const hideCls = (c: Col) => (c.hide ? `hide-${c.hide}` : '');
-
 const keep = (b: Bench, f: Filter) =>
   f === 'all' || (f === 'active' ? b.active : f === 'generated' ? isGeneratedBenchSource(b.source) : f === 'dataset' ? b.source.kind === 'dataset' && !isGeneratedBenchSource(b.source) : b.source.kind === f);
 
@@ -90,28 +82,17 @@ export default function Benchmarks() {
       router.go(`/benchmarks${q.toString() ? `?${q.toString()}` : ''}`, { replace: true });
     });
   });
-  effect(() => {
-    if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false);
-  });
+  effect(() => { if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false); });
 
   const back = untrack(() => returnQuery(router.entry, router.route.query));
   if (back !== null) router.go(`/benchmarks?${back}`, { replace: true });
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
   const start = readState(startQuery);
-  const sortKey = signal<Key>(start.sort);
-  const sortDir = signal<'asc' | 'desc'>(start.dir);
-  const query = signal(start.q);
-  const filter = signal<Filter>(start.filter);
+  const [sortKey, sortDir, query, filter] = [signal<Key>(start.sort), signal<'asc' | 'desc'>(start.dir), signal(start.q), signal<Filter>(start.filter)];
 
   const defaultDir = (c: Col) => (c.num || c.key === 'leader' ? 'desc' : 'asc');
-  function sortBy(c: Col) {
-    if (sortKey.peek() === c.key) sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc'));
-    else { sortKey.set(c.key); sortDir.set(defaultDir(c)); }
-  }
-  function pickSortKey(key: Key) {
-    const c = cols.find((x) => x.key === key);
-    if (c && sortKey.peek() !== key) { sortKey.set(key); sortDir.set(defaultDir(c)); }
-  }
+  const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc')) : (sortKey.set(c.key), sortDir.set(defaultDir(c))));
+  const pickSortKey = (key: Key) => { const c = cols.find((x) => x.key === key); if (c && sortKey.peek() !== key) { sortKey.set(key); sortDir.set(defaultDir(c)); } };
 
   const norm = (q: URLSearchParams) => writeState(readState(q));
   let written = norm(startQuery);
@@ -129,10 +110,7 @@ export default function Benchmarks() {
     if (urlState === written && urlState === writeState({ filter: filter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() })) return;
     const st = readState(router.location.query);
     written = urlState;
-    filter.set(st.filter);
-    sortKey.set(st.sort);
-    sortDir.set(st.dir);
-    query.set(st.q);
+    filter.set(st.filter); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q);
   });
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
@@ -152,21 +130,15 @@ export default function Benchmarks() {
   );
   const count = (f: Filter) => counts.get()[f];
   const filtered = computed(() => {
-    const q = query.get().trim().toLowerCase();
-    const f = filter.get();
+    const [q, f] = [query.get().trim().toLowerCase(), filter.get()];
     return (benches.data ?? []).filter((b) => keep(b, f) && (!q || `${b.name} ${b.source_name} ${b.classes.join(' ')} ${b.best?.name ?? ''}`.toLowerCase().includes(q)));
   });
   const shown = computed(() => {
-    const col = cols.find((c) => c.key === sortKey.get()) ?? cols[0]!;
-    const sign = sortDir.get() === 'asc' ? 1 : -1;
-    return filtered.get()
-      .map((b) => ({ b, k: col.get(b) }))
-      .sort((a, b) => {
-        if (a.k === null || b.k === null) return a.k === b.k ? a.b.name.localeCompare(b.b.name) : a.k === null ? 1 : -1;
-        const d = typeof a.k === 'number' && typeof b.k === 'number' ? a.k - b.k : String(a.k).localeCompare(String(b.k));
-        return d * sign || a.b.name.localeCompare(b.b.name);
-      })
-      .map((x) => x.b);
+    const [col, sign] = [cols.find((c) => c.key === sortKey.get()) ?? cols[0]!, sortDir.get() === 'asc' ? 1 : -1];
+    return filtered.get().map((b) => ({ b, k: col.get(b) })).sort((a, b) => {
+      if (a.k === null || b.k === null) return a.k === b.k ? a.b.name.localeCompare(b.b.name) : a.k === null ? 1 : -1;
+      return (typeof a.k === 'number' && typeof b.k === 'number' ? a.k - b.k : String(a.k).localeCompare(String(b.k))) * sign || a.b.name.localeCompare(b.b.name);
+    }).map((x) => x.b);
   });
 
   const facts = computed<string[] | null>(() => {
@@ -176,18 +148,16 @@ export default function Benchmarks() {
     return [`${num(all.length)} ${all.length === 1 ? 'benchmark' : 'benchmarks'}`, imagesText(all.reduce((a, b) => a + b.images, 0)), entriesText(all.reduce((a, b) => a + b.entries, 0)), active ? `${active} running` : ''].filter(Boolean);
   });
 
-  const offline = computed(() => !benches.data && isDisconnected(benches.error));
-  const hasData = computed(() => (benches.data ? benches.data.length > 0 : !benches.error));
-  const hasRows = computed(() => (benches.data ? shown.get().length > 0 : !benches.error));
-  const canExport = computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0);
+  const [offline, hasData, hasRows, canExport] = [
+    computed(() => !benches.data && isDisconnected(benches.error)),
+    computed(() => (benches.data ? benches.data.length > 0 : !benches.error)),
+    computed(() => (benches.data ? shown.get().length > 0 : !benches.error)),
+    computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0),
+  ];
   const phone = new MediaQuery(media.phone, false);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
+  const [searchEl, hasFiltered] = [signal<HTMLInputElement | undefined>(undefined), signal(false)];
   const { liveNote, announce, isAlive } = useAnnounce();
-
-  const hasFiltered = signal(false);
-  effect(() => {
-    if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true);
-  });
+  effect(() => { if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   const filterStatus = computed(() => {
     const all = benches.data;
     if (!all || !hasFiltered.get()) return '';
@@ -207,14 +177,10 @@ export default function Benchmarks() {
     { label: 'Export JSON', icon: Download, onclick: () => exportList('json') },
   ];
   function clearFilters() {
-    query.set('');
-    filter.set('all');
-    announce('Cleared benchmark filters.');
-    queueMicrotask(() => {
-      const input = isAlive() ? searchEl.peek() : undefined;
-      if (input?.isConnected && !input.disabled) input.focus();
-    });
+    query.set(''); filter.set('all'); announce('Cleared benchmark filters.');
+    queueMicrotask(() => { const input = isAlive() ? searchEl.peek() : undefined; if (input?.isConnected && !input.disabled) input.focus(); });
   }
+  const filterMeta = (f: Filter) => (benches.data?.length ? String(count(f)) : undefined);
 
   return (
     <>
@@ -227,20 +193,14 @@ export default function Benchmarks() {
             {canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export benchmarks" items={exportItems} /> : null}
             {!unsupported.get() ? (
               <Gate reason={offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null}>
-                {(why) => (
-                  <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>
-                    {phone.current ? 'New' : 'New benchmark'}
-                  </Button>
-                )}
+                {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>{phone.current ? 'New' : 'New benchmark'}</Button>}
               </Gate>
             ) : null}
           </>
         )}
       >
         <PhoneSections label="Models and benchmarks" items={[{ label: 'Models', path: '/models', current: false }, { label: 'Benchmarks', path: '/benchmarks', current: true }]} />{' '}
-        {unsupported.get() ? (
-          <Unsupported />
-        ) : (
+        {unsupported.get() ? <Unsupported /> : (
           <>
             <div class="list-toolbar">
               <div class="lt-filter">
@@ -249,11 +209,11 @@ export default function Benchmarks() {
                   bind:value={filter}
                   disabled={!hasData.get()}
                   options={[
-                    { value: 'all', label: 'All', meta: benches.data?.length ? String(count('all')) : undefined },
-                    { value: 'dataset', label: 'Datasets', meta: benches.data?.length ? String(count('dataset')) : undefined },
-                    { value: 'label_job', label: 'Labeling jobs', meta: benches.data?.length ? String(count('label_job')) : undefined },
-                    ...(count('generated') > 0 || filter.get() === 'generated' ? [{ value: 'generated' as const, label: 'Generated', meta: benches.data?.length ? String(count('generated')) : undefined }] : []),
-                    { value: 'active', label: 'Running', meta: benches.data?.length ? String(count('active')) : undefined },
+                    { value: 'all', label: 'All', meta: filterMeta('all') },
+                    { value: 'dataset', label: 'Datasets', meta: filterMeta('dataset') },
+                    { value: 'label_job', label: 'Labeling jobs', meta: filterMeta('label_job') },
+                    ...(count('generated') > 0 || filter.get() === 'generated' ? [{ value: 'generated' as const, label: 'Generated', meta: filterMeta('generated') }] : []),
+                    { value: 'active', label: 'Running', meta: filterMeta('active') },
                   ]}
                 />
               </div>{' '}
@@ -261,13 +221,7 @@ export default function Benchmarks() {
                 <div class="lt-sort">
                   <label for="benches-sort">Sort</label>
                   <Select id="benches-sort" label="Sort benchmarks" value={sortKey.get()} onchange={pickSortKey} disabled={!hasData.get()} options={SORT_OPTIONS} />
-                  <Button
-                    variant="secondary"
-                    icon={sortDir.get() === 'asc' ? ChevronUp : ChevronDown}
-                    aria-label={sortDir.get() === 'asc' ? 'Sort ascending; click for descending' : 'Sort descending; click for ascending'}
-                    disabled={!hasData.get()}
-                    onclick={() => sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc'))}
-                  />
+                  <Button variant="secondary" icon={sortDir.get() === 'asc' ? ChevronUp : ChevronDown} aria-label={sortDir.get() === 'asc' ? 'Sort ascending; click for descending' : 'Sort descending; click for ascending'} disabled={!hasData.get()} onclick={() => sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc'))} />
                 </div>
               ) : null}{' '}
               <div class="lt-search">
@@ -283,24 +237,12 @@ export default function Benchmarks() {
                         <li>
                           <a href={href(`/benchmarks/${b().id}`)}>
                             <span class="m-main">
-                              <span class="nm-row">
-                                <span class="name truncate">{b().name}</span>
-                                {b().active ? <StatusBadge plain dotOnly state={entryStatus({ status: 'running' })} /> : null}
-                              </span>{' '}
-                              <span class="m-meta num">
-                                <Meta><span>{b().source_name}</span><span>{imagesText(b().images)}</span><span>{entriesText(b().entries)}</span></Meta>
-                              </span>
+                              <span class="nm-row"><span class="name truncate">{b().name}</span>{b().active ? <StatusBadge plain dotOnly state={entryStatus({ status: 'running' })} /> : null}</span>{' '}
+                              <span class="m-meta num"><Meta><span>{b().source_name}</span><span>{imagesText(b().images)}</span><span>{entriesText(b().entries)}</span></Meta></span>
                             </span>{' '}
                             <span class="m-side">
                               {b().best ? (
-                                <>
-                                  <span class="num m-score">
-                                    <span class="sr-only">Leader's score</span>
-                                    {b().best!.partial ? <span class="partial">partial</span> : null}
-                                    {scoreText(b().best!.score)}
-                                  </span>
-                                  <span class="m-who truncate">{b().best!.name}</span>
-                                </>
+                                <><span class="num m-score"><span class="sr-only">Leader's score</span>{b().best!.partial ? <span class="partial">partial</span> : null}{scoreText(b().best!.score)}</span><span class="m-who truncate">{b().best!.name}</span></>
                               ) : <NoValue label="no entries yet" />}
                             </span>
                           </a>
@@ -310,52 +252,25 @@ export default function Benchmarks() {
                   </ul>
                 ) : (
                   <ul class="rows" aria-hidden="true">
-                    <For each={[0, 1, 2]} key={(i) => i}>
-                      {() => (
-                        <li><span class="row-sk"><span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="70%" h="10px" /></span><Skeleton w="40px" h="14px" /></span></li>
-                      )}
-                    </For>
+                    <For each={[0, 1, 2]} key={(i) => i}>{() => <li><span class="row-sk"><span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="70%" h="10px" /></span><Skeleton w="40px" h="14px" /></span></li>}</For>
                   </ul>
                 )
               ) : (
                 <div class="scroll" class:state={!hasRows.get()}>
                   <table class="table benches" aria-busy={!benches.data && !benches.error} aria-label="Benchmarks" use:rowNav>
-                    {hasRows.get() ? (
-                      <thead>
-                        <tr>
-                          <For each={cols} key={(c) => c.key}>
-                            {(c) => (
-                              <SortHeader label={c().label} class={hideCls(c())} align={c().num ? 'right' : 'left'} width={c().w} dir={sortKey.get() === c().key ? sortDir.get() : null} disabled={!benches.data} onsort={() => sortBy(c())} />
-                            )}
-                          </For>
-                        </tr>
-                      </thead>
-                    ) : null}
+                    {hasRows.get() ? <thead><tr><For each={cols} key={(c) => c.key}>{(c) => <SortHeader label={c().label} class={hideCls(c())} align={c().num ? 'right' : 'left'} width={c().w} dir={sortKey.get() === c().key ? sortDir.get() : null} disabled={!benches.data} onsort={() => sortBy(c())} />}</For></tr></thead> : null}
                     <tbody>
                       {benches.error && !benches.data ? (
                         <TableState cols={cols.length}><ErrorState error={benches.error} title="Could not load benchmarks" retry={() => benches.refresh()} /></TableState>
                       ) : benches.data?.length === 0 ? (
                         <TableState cols={cols.length}>
-                          <EmptyState
-                            icon={Target}
-                            title="No benchmarks yet"
-                            description="A benchmark freezes a set of your labeled images and grades any model on them: unchanged, and under haze, low light, blur or whatever your camera meets. Make one to see how a model holds up before you rely on it."
-                            actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New benchmark</Button>}
-                          />
+                          <EmptyState icon={Target} title="No benchmarks yet" description="A benchmark freezes a set of your labeled images and grades any model on them: unchanged, and under haze, low light, blur or whatever your camera meets. Make one to see how a model holds up before you rely on it." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New benchmark</Button>} />
                         </TableState>
                       ) : benches.data && shown.get().length === 0 ? (
-                        <TableState cols={cols.length}>
-                          <EmptyState icon={Search} title="No benchmarks match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
-                        </TableState>
+                        <TableState cols={cols.length}><EmptyState icon={Search} title="No benchmarks match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} /></TableState>
                       ) : !benches.data ? (
                         <For each={[0, 1, 2]} key={(i) => i}>
-                          {() => (
-                            <tr aria-hidden="true">
-                              <For each={cols} key={(c) => c.key}>
-                                {(c) => <td class={hideCls(c())} class:r={!!c().num}><Skeleton h="12px" w={c().key === 'name' ? '140px' : c().key === 'leader' || c().key === 'source' ? '120px' : '32px'} /></td>}
-                              </For>
-                            </tr>
-                          )}
+                          {() => <tr aria-hidden="true"><For each={cols} key={(c) => c.key}>{(c) => <td class={hideCls(c())} class:r={!!c().num}><Skeleton h="12px" w={c().key === 'name' ? '140px' : c().key === 'leader' || c().key === 'source' ? '120px' : '32px'} /></td>}</For></tr>}
                         </For>
                       ) : (
                         <For each={shown.get()} key={(b) => b.id}>
@@ -380,10 +295,7 @@ export default function Benchmarks() {
                               <td class="leader">
                                 {b().best ? (
                                   <span class="lead-row">
-                                    <span class="l-score num">
-                                      {b().best!.partial ? <span class="partial" use:tooltip={'The leader’s score is partial: it compares only loosely with complete entries'}>partial</span> : null}
-                                      {scoreText(b().best!.score)}
-                                    </span>
+                                    <span class="l-score num">{b().best!.partial ? <span class="partial" use:tooltip={'The leader’s score is partial: it compares only loosely with complete entries'}>partial</span> : null}{scoreText(b().best!.score)}</span>
                                     <span class="l-name truncate" title={b().best!.name}>{b().best!.name}</span>
                                   </span>
                                 ) : <NoValue label={b().entries ? 'no finished entry yet' : 'no entries yet'} />}
@@ -398,9 +310,7 @@ export default function Benchmarks() {
                 </div>
               )}
             </Panel>{' '}
-            {benches.data && shown.get().length < benches.data.length ? (
-              <p class="list-foot num">{shown.get().length} of {benches.data.length} {benches.data.length === 1 ? 'benchmark' : 'benchmarks'}</p>
-            ) : null}
+            {benches.data && shown.get().length < benches.data.length ? <p class="list-foot num">{shown.get().length} of {benches.data.length} {benches.data.length === 1 ? 'benchmark' : 'benchmarks'}</p> : null}
             <p class="sr-only" role="status" aria-live="polite" data-filter-status>{filterStatus.get()}</p>
             <p class="sr-only" role="status" aria-live="polite" data-live-note>{liveNote.get()}</p>
           </>
