@@ -1,5 +1,4 @@
-//! A tool call from the request to its handler: the read-only and argument checks, progress notifications and
-//! the error codes a tool reports.
+//! A tool call from the request to its handler: read-only/argument checks, progress notifications, and errors.
 
 use std::time::{Duration, Instant};
 
@@ -13,21 +12,17 @@ use super::results::{Output, short};
 use crate::errors::{Error, read_only};
 use crate::server::Inner;
 
-/// Maximum `run_ids` array length handled by `compare_runs` (matches `CompareArgs`).
 const MAX_COMPARE_RUNS: usize = 8;
 
-/// Candidate identifier(s) supplied by a tool call or resource read for fuzzy `"did you mean ...?"`
-/// enrichment on `*_not_found` errors.
+/// Candidate identifier(s) for fuzzy `"did you mean ...?"` enrichment on `*_not_found` errors.
 pub(crate) enum NotFoundTarget {
     Dataset(String),
     Model(String),
     Run(String),
-    /// Positional slots of `compare_runs.run_ids`; `None` marks an empty/overlong/non-string slot
-    /// so suggestions only target the slot whose lookup actually failed.
+    /// Positional slots of `compare_runs.run_ids`; `None` marks an empty/overlong/non-string slot.
     Runs(Vec<Option<String>>),
 }
 
-/// Entity IDs captured from tool arguments before dispatch so `*_not_found` errors can suggest close IDs.
 struct CallIds {
     dataset_id: Option<String>,
     model_id: Option<String>,
@@ -37,23 +32,22 @@ struct CallIds {
 
 impl CallIds {
     fn from_args(tool: &str, args: &JsonObject) -> Self {
-        let take = |key: &str| {
-            args.get(key).and_then(Value::as_str).filter(|s| within_suggest_limit(s)).map(str::to_string)
-        };
-        let dataset_id = take("dataset_id");
-        let model_id = take("model_id").or_else(|| (tool == "train").then(|| take("weights")).flatten());
-        let run_id = take("run_id").or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten());
+        let take =
+            |k| args.get(k).and_then(Value::as_str).filter(|s| within_suggest_limit(s)).map(str::to_string);
         let run_ids = args
             .get("run_ids")
             .and_then(Value::as_array)
-            .filter(|arr| arr.len() <= MAX_COMPARE_RUNS)
-            .map(|arr| {
-                arr.iter()
-                    .map(|v| v.as_str().filter(|s| within_suggest_limit(s)).map(str::to_string))
-                    .collect()
+            .filter(|a| a.len() <= MAX_COMPARE_RUNS)
+            .map(|a| {
+                a.iter().map(|v| v.as_str().filter(|s| within_suggest_limit(s)).map(str::to_string)).collect()
             })
             .unwrap_or_default();
-        Self { dataset_id, model_id, run_id, run_ids }
+        Self {
+            dataset_id: take("dataset_id"),
+            model_id: take("model_id").or_else(|| (tool == "train").then(|| take("weights")).flatten()),
+            run_id: take("run_id").or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten()),
+            run_ids,
+        }
     }
 
     fn target_for(&self, code: &str) -> Option<NotFoundTarget> {
@@ -61,13 +55,9 @@ impl CallIds {
             "dataset_not_found" => self.dataset_id.clone().map(NotFoundTarget::Dataset),
             "model_not_found" => self.model_id.clone().map(NotFoundTarget::Model),
             "run_not_found" => {
-                if let Some(id) = &self.run_id {
-                    Some(NotFoundTarget::Run(id.clone()))
-                } else if !self.run_ids.is_empty() {
-                    Some(NotFoundTarget::Runs(self.run_ids.clone()))
-                } else {
-                    None
-                }
+                self.run_id.clone().map(NotFoundTarget::Run).or_else(|| {
+                    (!self.run_ids.is_empty()).then(|| NotFoundTarget::Runs(self.run_ids.clone()))
+                })
             }
             _ => None,
         }
@@ -82,18 +72,7 @@ fn format_suggestion(id: &str, name: &str) -> String {
     }
 }
 
-fn append_hint(e: &mut Error, extra: String) {
-    match &mut e.body.hint {
-        Some(h) if !h.is_empty() => {
-            h.push_str("; ");
-            h.push_str(&extra);
-        }
-        slot => *slot = Some(extra),
-    }
-}
-
-/// Sends `notifications/progress` for one request, if it asked for progress: monotonically increasing values, at
-/// most ~4 per second (the final value is always sent).
+/// Sends `notifications/progress` for one request at most ~4/s (the final value is always sent).
 pub struct Progress {
     target: Option<(Peer<RoleServer>, ProgressToken)>,
     last_sent: Option<Instant>,
@@ -112,13 +91,12 @@ impl Progress {
         Progress { target: None, last_sent: None, last_value: f64::NEG_INFINITY }
     }
 
-    /// Reports `done` of `total`. `last` forces the send (the final update before the result).
+    /// Reports `done` of `total`. `last` forces the send.
     pub async fn report(&mut self, done: f64, total: Option<f64>, last: bool) {
         let Some((peer, token)) = &self.target else { return };
-        if done <= self.last_value {
-            return;
-        }
-        if !last && self.last_sent.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+        if done <= self.last_value
+            || (!last && self.last_sent.is_some_and(|t| t.elapsed() < Duration::from_millis(250)))
+        {
             return;
         }
         let mut p = ProgressNotificationParam::new(token.clone(), done);
@@ -126,10 +104,23 @@ impl Progress {
             p = p.with_total(t);
         }
         if peer.notify_progress(p).await.is_ok() {
-            self.last_sent = Some(Instant::now());
-            self.last_value = done;
+            (self.last_sent, self.last_value) = (Some(Instant::now()), done);
         }
     }
+}
+
+macro_rules! dispatch_tools {
+    ($self:expr, $name:expr, $args:expr, $progress:expr;
+     plain { $($plain:ident),* $(,)? }
+     progress { $($p_name:literal => $p_fn:ident),* $(,)? }
+     raw { $($r_name:literal => $r_fn:ident),* $(,)? }) => {
+        match $name {
+            $(stringify!($plain) => $self.$plain(parse_args($args)?).await,)*
+            $($p_name => $self.$p_fn(parse_args($args)?, $progress).await,)*
+            $($r_name => $self.$r_fn($args).await,)*
+            other => Err(Error::internal(format!("tool `{other}` has no handler"))),
+        }
+    };
 }
 
 impl Inner {
@@ -148,147 +139,77 @@ impl Inner {
         }
         super::bench::refuse_confined(def.name, self.opts.confine)?;
         let call_ids = CallIds::from_args(def.name, &args);
-        let res = match def.name {
-            "folo_info" => self.folo_info(parse_args(args)?).await,
-            "list_datasets" => self.list_datasets(parse_args(args)?).await,
-            "get_dataset" => self.get_dataset(parse_args(args)?).await,
-            "list_dataset_issues" => self.list_dataset_issues(parse_args(args)?).await,
-            "list_dataset_images" => self.list_dataset_images(parse_args(args)?).await,
-            "register_dataset" => self.register_dataset(parse_args(args)?).await,
-            "create_synthetic_dataset" => self.create_synthetic(parse_args(args)?, progress).await,
-            "audit_dataset" => self.audit_dataset(parse_args(args)?).await,
-            "merge_datasets" => self.merge_datasets(parse_args(args)?).await,
-            "filter_dataset" => self.filter_dataset(parse_args(args)?).await,
-            "dataset_export" => self.dataset_export(parse_args(args)?).await,
-            "list_models" => self.list_models(parse_args(args)?).await,
-            "train" => self.train(args).await,
-            "run_status" => self.run_status(parse_args(args)?).await,
-            "list_runs" => self.list_runs(parse_args(args)?).await,
-            "stop_run" => self.stop_run(parse_args(args)?).await,
-            "reorder_run" => self.reorder_run(parse_args(args)?).await,
-            "val" => self.val(parse_args(args)?, progress).await,
-            "predict" => self.predict(parse_args(args)?).await,
-            "predict_batch" => self.predict_batch(parse_args(args)?, progress).await,
-            "export" => self.export(parse_args(args)?).await,
-            "compare_runs" => self.compare_runs(parse_args(args)?).await,
-            "cloud_connections" => self.cloud_connections(parse_args(args)?).await,
-            "cloud_offers" => self.cloud_offers(parse_args(args)?).await,
-            "cloud_instances" => self.cloud_instances(parse_args(args)?).await,
-            "cloud_terminate" => self.cloud_terminate(parse_args(args)?).await,
-            "list_label_jobs" => self.list_label_jobs(parse_args(args)?).await,
-            "create_label_job" => self.create_label_job(parse_args(args)?).await,
-            "start_labeling" => self.start_labeling(parse_args(args)?).await,
-            "stop_labeling" => self.stop_labeling(parse_args(args)?).await,
-            "label_status" => self.label_status(parse_args(args)?).await,
-            "list_label_images" => self.list_label_images(parse_args(args)?).await,
-            "view_label_image" => self.view_label_image(parse_args(args)?).await,
-            "set_label_boxes" => self.set_label_boxes(parse_args(args)?).await,
-            "review_label_images" => self.review_label_images(parse_args(args)?).await,
-            "export_label_dataset" => self.export_label_dataset(parse_args(args)?).await,
-            "bench_catalog" => self.bench_catalog(parse_args(args)?).await,
-            "list_benchmarks" => self.list_benchmarks(parse_args(args)?).await,
-            "get_benchmark" => self.get_benchmark(parse_args(args)?).await,
-            "create_benchmark" => self.create_benchmark(parse_args(args)?).await,
-            "delete_benchmark" => self.delete_benchmark(parse_args(args)?).await,
-            "start_bench_entry" => self.start_bench_entry(parse_args(args)?).await,
-            "bench_entry" => self.bench_entry(parse_args(args)?).await,
-            "stop_bench_entry" => self.stop_bench_entry(parse_args(args)?).await,
-            "compare_bench_entries" => self.compare_bench_entries(parse_args(args)?).await,
-            other => Err(Error::internal(format!("tool `{other}` has no handler"))),
+        let res = dispatch_tools! { self, def.name, args, progress;
+            plain {
+                folo_info, list_datasets, get_dataset, list_dataset_issues, list_dataset_images,
+                register_dataset, audit_dataset, merge_datasets, filter_dataset, dataset_export,
+                list_models, run_status, list_runs, stop_run, reorder_run, predict, export,
+                compare_runs, cloud_connections, cloud_offers, cloud_instances, cloud_terminate,
+                list_label_jobs, create_label_job, start_labeling, stop_labeling, label_status,
+                list_label_images, view_label_image, set_label_boxes, review_label_images,
+                export_label_dataset, bench_catalog, list_benchmarks, get_benchmark,
+                create_benchmark, delete_benchmark, start_bench_entry, bench_entry,
+                stop_bench_entry, compare_bench_entries,
+            }
+            progress { "create_synthetic_dataset" => create_synthetic, "val" => val, "predict_batch" => predict_batch }
+            raw { "train" => train }
         };
         match res {
             Ok(out) => Ok(out),
             Err(e) => {
                 let e = mcp_code(crate::confine::map_denied(e));
-                let target = call_ids.target_for(&e.body.code);
-                Err(match target {
-                    Some(t) => self.enrich_not_found(e, t).await,
-                    None => e,
-                })
+                match call_ids.target_for(&e.body.code) {
+                    Some(t) => Err(self.enrich_not_found(e, t).await),
+                    None => Err(e),
+                }
             }
         }
     }
 
-    /// Appends a fuzzy `"did you mean ...?"` suggestion to `e.body.hint` when `e` is a matching
-    /// `*_not_found` error. Dataset suggestions revalidate `--confine` fresh so datasets whose
-    /// manifests changed to read outside `--data-dir` are never leaked. Listing failures leave `e`
-    /// unchanged.
+    /// Appends a fuzzy `"did you mean ...?"` suggestion to `e.body.hint` on matching `*_not_found` errors.
     pub(crate) async fn enrich_not_found(&self, mut e: Error, target: NotFoundTarget) -> Error {
-        let suggestion = match (e.body.code.as_str(), target) {
-            ("dataset_not_found", NotFoundTarget::Dataset(id)) => {
-                if !within_suggest_limit(&id) {
-                    return e;
-                }
+        let fetched = match (e.body.code.as_str(), &target) {
+            ("dataset_not_found", NotFoundTarget::Dataset(id)) if within_suggest_limit(id) => {
                 let c = self.confinement.clone();
-                let Ok(items) = self
-                    .blocking(move |s| {
-                        Ok(s.list_datasets()?
-                            .into_iter()
-                            .filter(|d| c.dataset_fresh(s, &d.id).is_ok())
-                            .map(|d| (d.id, d.name))
-                            .collect::<Vec<_>>())
-                    })
-                    .await
-                else {
-                    return e;
-                };
-                closest_named(&id, &items).map(|(cid, name)| format_suggestion(cid, name))
+                self.blocking(move |s| {
+                    Ok(s.list_datasets()?
+                        .into_iter()
+                        .filter(|d| c.dataset_fresh(s, &d.id).is_ok())
+                        .map(|d| (d.id, d.name))
+                        .collect())
+                })
+                .await
             }
-            ("model_not_found", NotFoundTarget::Model(id)) => {
-                if !within_suggest_limit(&id) {
-                    return e;
-                }
-                let Ok(items) = self
-                    .blocking(|s| {
-                        Ok(s.list_models()?.into_iter().map(|m| (m.id, m.name)).collect::<Vec<_>>())
-                    })
-                    .await
-                else {
-                    return e;
-                };
-                closest_named(&id, &items).map(|(cid, name)| format_suggestion(cid, name))
+            ("model_not_found", NotFoundTarget::Model(id)) if within_suggest_limit(id) => {
+                self.blocking(|s| Ok(s.list_models()?.into_iter().map(|m| (m.id, m.name)).collect())).await
             }
-            ("run_not_found", NotFoundTarget::Run(id)) => {
-                if !within_suggest_limit(&id) {
-                    return e;
-                }
-                let Ok(items) = self
-                    .blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect::<Vec<_>>()))
-                    .await
-                else {
-                    return e;
-                };
-                closest_named(&id, &items).map(|(cid, name)| format_suggestion(cid, name))
+            ("run_not_found", NotFoundTarget::Run(id)) if within_suggest_limit(id) => {
+                self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
             }
-            ("run_not_found", NotFoundTarget::Runs(ids)) => {
-                if ids.is_empty() || ids[0].is_none() {
-                    return e;
-                }
-                let Ok(items) = self
-                    .blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect::<Vec<_>>()))
-                    .await
-                else {
-                    return e;
-                };
-                let mut failing = None;
-                for slot in &ids {
-                    match slot {
-                        Some(id) if items.iter().any(|(existing, _)| existing == id) => continue,
-                        Some(missing) => {
-                            failing = Some(missing.as_str());
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                failing
-                    .and_then(|missing| closest_named(missing, &items))
-                    .map(|(cid, name)| format_suggestion(cid, name))
+            ("run_not_found", NotFoundTarget::Runs(ids)) if ids.first().is_some_and(Option::is_some) => {
+                self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
             }
-            _ => None,
+            _ => return e,
         };
-        if let Some(s) = suggestion {
-            append_hint(&mut e, s);
+        let Ok(items): Result<Vec<(String, String)>, _> = fetched else { return e };
+        let needle = match &target {
+            NotFoundTarget::Dataset(id) | NotFoundTarget::Model(id) | NotFoundTarget::Run(id) => {
+                Some(id.as_str())
+            }
+            NotFoundTarget::Runs(ids) => ids
+                .iter()
+                .find(|slot| slot.as_deref().is_none_or(|id| !items.iter().any(|(ex, _)| ex == id)))
+                .and_then(Option::as_deref),
+        };
+        if let Some((cid, name)) = needle.and_then(|n| closest_named(n, &items)) {
+            let extra = format_suggestion(cid, name);
+            match &mut e.body.hint {
+                Some(h) if !h.is_empty() => {
+                    h.push_str("; ");
+                    h.push_str(&extra);
+                }
+                slot => *slot = Some(extra),
+            }
         }
         e
     }
@@ -309,9 +230,6 @@ impl Inner {
     }
 }
 
-/// Store errors keep their codes, except the HTTP layer's names for bad input (`invalid_body`, `invalid_query`,
-/// `invalid_path`, `bad_request`), which a tool reports as `invalid_arguments` (one vocabulary with the CLI:
-/// `folo_api::codes`).
 fn mcp_code(mut e: Error) -> Error {
     if matches!(e.body.code.as_str(), "invalid_body" | "invalid_query" | "invalid_path" | "bad_request") {
         e.body.code = "invalid_arguments".into();
