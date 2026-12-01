@@ -1,4 +1,4 @@
-/** The labeling screens on a server that cannot label (support.ts): what it needs, in the page's own frame. */
+/** Empty state shown when the connected server lacks `agent_labeling`. */
 import ArrowLeft from '$icons/arrow-left';
 import Tags from '$icons/tags';
 import { href } from '$lib/router';
@@ -13,11 +13,7 @@ export default function Unsupported() {
         icon={Tags}
         title="This server cannot label images"
         description="Labeling asks Claude Code, Codex or Antigravity on the server's machine, so it needs a current `folo serve` started without `--mock`."
-        actions={() => (
-          <Button icon={ArrowLeft} href={href('/datasets')}>
-            All datasets
-          </Button>
-        )}
+        actions={() => <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>}
       />
     </Panel>
   );
