@@ -62,7 +62,7 @@ describe('failed stylesheets', () => {
     network(false); link('http://x/assets/shared-3.css');
     network(true);
     await Promise.all([retryFailedStyles(), retryFailedStyles()]);
-    expect(sheets()).toContain('shared-3.css');
+    expect(sheets()).toEqual(['index-2.css', 'shared-2.css', 'Settings-2.css', 'shared-3.css']);
 
     const icon = document.createElement('link');
     icon.rel = 'icon';

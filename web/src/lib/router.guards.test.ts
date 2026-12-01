@@ -48,6 +48,7 @@ describe('router guards', () => {
     expect(router.route.query.get('image')).toBe('3');
     held.at(-1)!.proceed();
     expect(router.route.query.get('image')).toBe('4');
+    expect(tab.hashes()).toEqual(['#/', '#/datasets', `#${JOB}?image=3`, `#${JOB}?image=4`]);
   });
 
   it('holds a followed link and continues to it when the page proceeds', async () => {

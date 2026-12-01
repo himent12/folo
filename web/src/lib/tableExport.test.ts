@@ -5,10 +5,10 @@ import { downloadBlob, downloadText, escapeCsvCell, exportTableCsv, exportTableJ
 
 describe('tableExport', () => {
   afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-    vi.useRealTimers();
     revokePendingBlobUrls();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     toast.items = [];
   });
 

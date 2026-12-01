@@ -215,6 +215,8 @@ describe('theme preferences', () => {
     const list = p.themesFor('dark');
     expect(p.themesFor('dark')).toBe(list);
     expect(p.slotTheme('dark')).toBe(list[0]);
+    expect(p.installedThemes[1]).toBe(list.at(-1));
+    expect(p.installedThemes[0]).toBe(p.themesFor('light').at(-1));
     p.installThemes([file('m.json', JSON.stringify({ ...night, id: 'm', name: 'M' }))]);
     expect(p.themesFor('dark')).not.toBe(list);
 

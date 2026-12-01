@@ -185,11 +185,13 @@ export function parseThemeFile(text: string): ThemeCheckResult {
 /** Strips at most one leading UTF-8 BOM, decodes strictly as UTF-8, and parses as a custom theme. */
 export function parseThemeBytes(bytes: Uint8Array): ThemeCheckResult {
   const body = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
+  let text: string;
   try {
-    return parseThemeFile(utf8.decode(body));
+    text = utf8.decode(body);
   } catch {
     return { ok: false, error: NOT_UTF8 };
   }
+  return parseThemeFile(text);
 }
 
 /** A file picked for import, read and checked: its result alone (the file's bytes and text are not kept). */

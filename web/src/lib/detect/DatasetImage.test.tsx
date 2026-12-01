@@ -50,13 +50,15 @@ function mountImage(imageUrl: () => Promise<string>, inside = 'div') {
   const api = new MockApi('normal', 0);
   api.imageUrl = vi.fn(imageUrl);
   hub.api = api;
-  target = document.createElement(inside);
-  document.body.appendChild(target);
+  const host = document.createElement(inside);
+  target = host;
+  document.body.appendChild(host);
+  cleanups.push(() => host.remove());
   const view = fwRender(
     () => <DatasetImage datasetId="ds" imageId="img" width={100} height={100} classes={['a']} boxes={[{ class: 0, x1: 10, y1: 10, x2: 50, y2: 50 }]} />,
-    target,
+    host,
   );
-  cleanups.push(() => target.remove(), () => view.unmount());
+  cleanups.push(() => view.unmount());
   flushSync();
   return { url: api.imageUrl as ReturnType<typeof vi.fn>, unmount: () => view.unmount() };
 }
@@ -181,11 +183,13 @@ describe('DatasetImage', () => {
     const api = new MockApi('normal', 0);
     api.imageUrl = vi.fn(async () => '/api/datasets/ds/images/0?thumb=256');
     hub.api = api;
-    target = document.createElement('div');
-    document.body.appendChild(target);
+    const host = document.createElement('div');
+    target = host;
+    document.body.appendChild(host);
+    cleanups.push(() => host.remove());
     const rev = signal(0);
-    const view = fwRender(() => <DatasetImage datasetId="ds" imageId="0" rev={rev.get()} width={100} height={100} classes={['a']} />, target);
-    cleanups.push(() => target.remove(), () => view.unmount());
+    const view = fwRender(() => <DatasetImage datasetId="ds" imageId="0" rev={rev.get()} width={100} height={100} classes={['a']} />, host);
+    cleanups.push(() => view.unmount());
     const src = () => target.querySelector('img')?.getAttribute('src');
     expect(await until(src, 'the image')).toBe('/api/datasets/ds/images/0?thumb=256');
     rev.set(2);

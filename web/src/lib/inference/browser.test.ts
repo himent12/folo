@@ -225,7 +225,7 @@ describe('BrowserEngine', () => {
     eImg.dispose();
     await tick();
     expect(wImg.freed).toEqual(['m1:1:cpu']);
-    await eImg.predict(imgReq('dataset:d1:img2'));
+    await eImg.predict({ ...req('m1', null), image: async () => sameBlob });
     expect(decodes).toBe(5);
   });
 
