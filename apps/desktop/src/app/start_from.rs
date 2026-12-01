@@ -1,5 +1,5 @@
-//! New run's Start from: the weights a run can fine-tune from, as Studio's field offers them (from
-//! scratch, the trained models of this size best first, those of the other sizes, published weights).
+//! New run's Start from: trainable weights in priority order (scratch, matching arch, other sizes,
+//! published weights, plus preserved base weights).
 
 use folo_ui::Context;
 
@@ -9,8 +9,7 @@ use crate::ui::f3;
 use super::FoloApp;
 use super::forms::ARCHS;
 
-/// One Start from option: the weights' id (`None`: from scratch), its name, what it says beside it,
-/// and the architecture family + scale index picking it switches to.
+/// One Start from option: weights id (`None` = from scratch), label, secondary detail, and arch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartChoice {
     pub id: Option<String>,
@@ -20,7 +19,6 @@ pub struct StartChoice {
     pub family: Option<crate::arch::ArchFamily>,
 }
 
-/// Weights a run can start from: not an export (fused for inference only).
 fn trainable(m: &Model) -> bool {
     m.fused != Some(true)
 }
@@ -33,9 +31,17 @@ fn score(m: &Model) -> f32 {
     m.metrics.as_ref().map_or(-1., |s| s.map50_95)
 }
 
-/// The options in the field's order, for a form on `target` (`folo-*` or `folo2-*`); `current` (the form's
-/// weights) is kept as an option when the server doesn't list it but it is `base`'s, the weights
-/// of the run the form was prefilled from (one that started from a file).
+fn model_choice(m: &Model, ma: crate::arch::ModelArch, detail: Option<String>) -> StartChoice {
+    StartChoice {
+        id: Some(m.id.clone()),
+        label: m.name.clone(),
+        detail,
+        arch: arch_index(ma.scale),
+        family: Some(ma.family),
+    }
+}
+
+/// Ordered Start from options for `target`, preserving `current` when it matches `base` weights.
 pub fn start_choices_with_arch(
     models: &[Model],
     target: crate::arch::ModelArch,
@@ -47,7 +53,6 @@ pub fn start_choices_with_arch(
         vec![StartChoice { id: None, label: "From scratch".into(), detail: None, arch: None, family: None }];
     let published = |m: &&Model| m.source == Some(ModelSource::Published);
     let mut trained: Vec<&Model> = models.iter().filter(|m| trainable(m) && !published(m)).collect();
-    // Exact architecture match first, then same family, then other architectures, each best first.
     trained.sort_by(|a, b| {
         let (ma, mb) = (arch_of(a), arch_of(b));
         (ma != target)
@@ -57,35 +62,17 @@ pub fn start_choices_with_arch(
     });
     for m in trained {
         let ma = arch_of(m);
-        let diff = ma != target;
-        let s = m.metrics.as_ref().map(|s| f3(s.map50_95));
-        let detail = match (diff, s) {
-            (true, Some(s)) => format!("{} · {s}", ma.as_str()),
-            (true, None) => ma.as_str().to_string(),
-            (false, Some(s)) => s,
-            (false, None) => String::new(),
+        let detail = match (ma != target, m.metrics.as_ref().map(|s| f3(s.map50_95))) {
+            (true, Some(s)) => Some(format!("{} · {s}", ma.as_str())),
+            (true, None) => Some(ma.as_str().to_string()),
+            (false, s) => s,
         };
-        out.push(StartChoice {
-            id: Some(m.id.clone()),
-            label: m.name.clone(),
-            detail: (!detail.is_empty()).then_some(detail),
-            arch: arch_index(ma.scale),
-            family: Some(ma.family),
-        });
+        out.push(model_choice(m, ma, detail));
     }
     for m in models.iter().filter(|m| trainable(m) && published(m)) {
         let ma = arch_of(m);
-        out.push(StartChoice {
-            id: Some(m.id.clone()),
-            label: m.name.clone(),
-            detail: Some(if ma.is_v2() {
-                format!("{} · published", ma.as_str())
-            } else {
-                "published".into()
-            }),
-            arch: arch_index(ma.scale),
-            family: Some(ma.family),
-        });
+        let detail = if ma.is_v2() { format!("{} · published", ma.as_str()) } else { "published".into() };
+        out.push(model_choice(m, ma, Some(detail)));
     }
     if let Some(w) = current.filter(|w| base == Some(*w) && !out.iter().any(|c| c.id.as_deref() == Some(*w)))
     {
@@ -101,7 +88,6 @@ pub fn start_choices_with_arch(
     out
 }
 
-/// Legacy v1 helper wrapper kept for existing unit tests.
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn start_choices(
@@ -114,8 +100,6 @@ pub fn start_choices(
     start_choices_with_arch(models, target, current, base, |m| crate::arch::ModelArch::v1(m.arch))
 }
 
-/// The dataset published weights' description names, the usual way ("… on COCO train2017 …"):
-/// a capitalised word after "on", as Studio reads it (`web/src/lib/published.ts`).
 fn pretrained_on(about: &str) -> Option<&str> {
     about.match_indices("on ").find_map(|(i, _)| {
         let before_ok = i == 0 || about[..i].ends_with(' ');
@@ -126,8 +110,6 @@ fn pretrained_on(about: &str) -> Option<&str> {
     })
 }
 
-/// Published weights in plain words, as Studio says them: "Pretrained on COCO (80 classes) · good
-/// for fine-tuning" (the server's own description is provenance).
 fn published_summary(m: &Model) -> String {
     let on = m
         .about
@@ -139,7 +121,7 @@ fn published_summary(m: &Model) -> String {
 }
 
 impl FoloApp {
-    /// Start from's options for the open New run form.
+    /// Start from options for the open New run form.
     pub fn nr_start_choices(&self) -> Vec<StartChoice> {
         let Some(f) = self.new_run.as_ref() else { return Vec::new() };
         let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
@@ -152,21 +134,19 @@ impl FoloApp {
         )
     }
 
-    /// The picked weights are no longer listed (their run deleted elsewhere, also while the form
-    /// waited as a draft): Start waits for another choice, and this says why.
+    /// Error message when picked weights were deleted while selected.
     pub fn nr_weights_gone(&self) -> Option<String> {
         let f = self.new_run.as_ref()?;
         let w = f.weights.as_deref()?;
         let models = self.store.models.ready()?;
         let from_base = f.base.as_ref().and_then(|b| b.weights.as_deref()) == Some(w);
-        let listed = models.iter().any(|m| m.id == w);
-        (!listed && !from_base).then(|| {
+        (!models.iter().any(|m| m.id == w) && !from_base).then(|| {
             let name = f.weights_name.clone().unwrap_or_else(|| w.to_string());
             format!("{name} was deleted. Pick other weights, or From scratch.")
         })
     }
 
-    /// Picks a Start from option: its weights, and their family + size (a fine-tune trains the weights' own).
+    /// Picks a Start from option, switching architecture family/scale to match.
     pub fn pick_start(&mut self, c: &StartChoice, cx: &mut Context<Self>) {
         let Some(f) = self.new_run.as_mut() else { return };
         f.weights = c.id.clone();
@@ -185,14 +165,13 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Which of `choices` the form has: `None` when its weights are none of them (gone since).
+    /// Index of the form's currently selected weights in `choices`, or `None` if gone.
     pub fn nr_start_selected(&self, choices: &[StartChoice]) -> Option<usize> {
-        let current = self.new_run.as_ref()?.weights.clone();
-        choices.iter().position(|c| c.id == current)
+        let current = self.new_run.as_ref()?.weights.as_deref();
+        choices.iter().position(|c| c.id.as_deref() == current)
     }
 
-    /// The size picked by hand; a press on the size already chosen changes nothing (its weights
-    /// stay).
+    /// Sets the scale index by hand (no-op if unchanged).
     pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Context<Self>) {
         let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) else { return };
         f.arch = arch;
@@ -200,7 +179,7 @@ impl FoloApp {
         self.nr_arch_changed(cx);
     }
 
-    /// The architecture family (`FOLO v1` / `FOLO v2`) picked by hand.
+    /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
     pub fn nr_set_arch_family(&mut self, family: crate::arch::ArchFamily, cx: &mut Context<Self>) {
         let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) else { return };
         f.arch_family = family;
@@ -208,8 +187,7 @@ impl FoloApp {
         self.nr_arch_changed(cx);
     }
 
-    /// The architecture changed by hand: weights of another size or family can't start this run
-    /// (the server would train the weights' own architecture), so it trains from scratch again.
+    /// Clears incompatible weights after a manual architecture change and updates the suggested name.
     pub fn nr_arch_changed(&mut self, cx: &mut Context<Self>) {
         let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
         if let Some(f) = self.new_run.as_ref()
@@ -226,13 +204,13 @@ impl FoloApp {
         self.resuggest_run_name(cx);
     }
 
-    /// Start from's hint: what the picked weights are, or why to pick some.
+    /// Hint text shown under Start from.
     pub fn nr_start_hint(&self) -> String {
         let Some(f) = self.new_run.as_ref() else { return String::new() };
-        let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
         let Some(w) = f.weights.as_deref() else {
             return "Trained weights learn a small dataset much faster".into();
         };
+        let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
         let Some(m) = models.iter().find(|m| m.id == w) else { return format!("Weights {w}") };
         if m.source == Some(ModelSource::Published) {
             return published_summary(m);
@@ -253,22 +231,26 @@ mod tests {
 
     use super::super::tests::{drive, open, open_with};
     use crate::api::mock::MockBackend;
-    use crate::api::{Backend, ModelSource};
+    use crate::api::{Arch, Backend, Dataset, ModelSource};
+    use crate::app::FoloApp;
+
+    fn ds_mut<'a>(this: &'a mut FoloApp, id: &str) -> &'a mut Dataset {
+        this.store.datasets.ready_mut().unwrap().iter_mut().find(|d| d.id == id).unwrap()
+    }
 
     #[test]
     fn start_from_offers_this_size_first_then_others_then_published_and_sends_the_pick() {
         let (mut app, window) = open();
         drive(&mut app, window, |this, w, cx| {
-            // A published weights file among the demo's models (as `folo weights pull` lists one).
             let models = this.store.models.ready_mut().unwrap();
             let mut p = models[0].clone();
-            (p.id, p.name, p.source, p.about) = (
+            (p.id, p.name, p.source, p.about, p.arch) = (
                 "folo-n-coco".into(),
                 "folo-n-coco".into(),
                 Some(ModelSource::Published),
                 Some("folo-n trained from scratch on COCO train2017 at 640 px".into()),
+                Arch::N,
             );
-            p.arch = crate::api::Arch::N;
             models.push(p);
             this.open_new_run(None, w, cx);
         });
@@ -276,7 +258,6 @@ mod tests {
             let arch = this.new_run.as_ref().unwrap().arch;
             let choices = this.nr_start_choices();
             assert_eq!(choices[0].label, "From scratch");
-            // This size's trained models before the other sizes', the published ones last.
             let sizes: Vec<bool> = choices[1..]
                 .iter()
                 .filter(|c| c.detail.as_deref() != Some("published"))
@@ -285,17 +266,14 @@ mod tests {
             assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
             let published = choices.iter().position(|c| c.id.as_deref() == Some("folo-n-coco")).unwrap();
             assert_eq!(published, choices.len() - 1);
-            // Picking it sends it and switches to its size.
-            let pick = choices[published].clone();
-            this.pick_start(&pick, cx);
+            this.pick_start(&choices[published].clone(), cx);
             let config = this.form_config(cx).unwrap();
-            assert_eq!((config.weights.as_deref(), config.arch), (Some("folo-n-coco"), crate::api::Arch::N));
+            assert_eq!((config.weights.as_deref(), config.arch), (Some("folo-n-coco"), Arch::N));
             let n = this.store.models.ready().unwrap().last().unwrap().classes.len();
             assert_eq!(
                 this.nr_start_hint(),
                 format!("Pretrained on COCO ({n} classes) · good for fine-tuning")
             );
-            // Another size by hand: those weights can't start it, so from scratch again.
             this.new_run.as_mut().unwrap().arch = 1;
             this.nr_arch_changed(cx);
             assert_eq!(this.form_config(cx).unwrap().weights, None);
@@ -312,53 +290,34 @@ mod tests {
             let why = this.dataset_blocked().expect("blocked");
             assert!(why.ends_with("has no training images. Pick another dataset."), "{why}");
             this.submit_new_run(w, cx);
-            assert!(!this.new_run.as_ref().unwrap().submitting, "nothing is sent");
+            assert!(!this.new_run.as_ref().unwrap().submitting);
         });
         assert_eq!(api.runs().unwrap().len(), runs);
     }
 
     #[test]
     fn a_train_only_dataset_says_its_scores_are_on_the_training_images() {
-        // s2-runs-6: with no val split every epoch is scored on the training images (docs/API.md,
-        // "Split fallback"); New run said nothing. It trains, so Start is not held back.
         let (mut app, window) = open();
         drive(&mut app, window, |this, w, cx| this.open_new_run(Some("ds_8f2c"), w, cx));
         drive(&mut app, window, |this, _, _| {
-            assert_eq!(this.dataset_val_note(), None, "the demo dataset has a val split");
-            let list = this.store.datasets.ready_mut().unwrap();
-            list.iter_mut().find(|d| d.id == "ds_8f2c").unwrap().splits.val = 0;
+            assert_eq!(this.dataset_val_note(), None);
+            ds_mut(this, "ds_8f2c").splits.val = 0;
             let note = this.dataset_val_note().expect("said");
-            assert!(
-                note.starts_with("No validation images: each epoch is scored on the training images"),
-                "{note}"
-            );
+            assert!(note.starts_with("No validation images: each epoch is scored on the training images"));
             assert_eq!(this.dataset_blocked(), None);
         });
-        // Drawn under the picker.
         app.frame(window.into());
         drive(&mut app, window, |this, _, _| {
-            // Nothing to train on at all: the block says why, not this note.
-            let list = this.store.datasets.ready_mut().unwrap();
-            list.iter_mut().find(|d| d.id == "ds_8f2c").unwrap().splits.train = 0;
+            ds_mut(this, "ds_8f2c").splits.train = 0;
             assert_eq!(this.dataset_val_note(), None);
         });
     }
 
     #[test]
     fn a_dataset_counted_empty_before_is_asked_for_again() {
-        // The list says no training image (read before images were added); the server, asked
-        // again when New run opens on it, counts them: Start is not held back.
         let (mut app, window) = open();
         drive(&mut app, window, |this, w, cx| {
-            this.store
-                .datasets
-                .ready_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|d| d.id == "ds_8f2c")
-                .unwrap()
-                .splits
-                .train = 0;
+            ds_mut(this, "ds_8f2c").splits.train = 0;
             this.open_new_run(Some("ds_8f2c"), w, cx);
         });
         drive(&mut app, window, |this, _, _| assert_eq!(this.dataset_blocked(), None));
@@ -371,15 +330,15 @@ mod tests {
         drive(&mut app, window, |this, w, cx| {
             let pick = this.nr_start_choices()[1].clone();
             this.pick_start(&pick, cx);
-            // Its run deleted elsewhere: the next list no longer has it.
             let id = pick.id.clone().unwrap();
             this.store.models.ready_mut().unwrap().retain(|m| m.id != id);
             assert!(this.nr_start_choices().iter().all(|c| c.id.as_deref() != Some(id.as_str())));
-            let why = this.nr_weights_gone().expect("said");
-            assert_eq!(why, format!("{} was deleted. Pick other weights, or From scratch.", pick.label));
+            assert_eq!(
+                this.nr_weights_gone().as_deref(),
+                Some(format!("{} was deleted. Pick other weights, or From scratch.", pick.label).as_str())
+            );
             this.submit_new_run(w, cx);
-            assert!(!this.new_run.as_ref().unwrap().submitting, "nothing is sent");
-            // The select shows none of its options as the choice, so From scratch is a change.
+            assert!(!this.new_run.as_ref().unwrap().submitting);
             assert_eq!(this.nr_start_selected(&this.nr_start_choices()), None);
             let scratch = this.nr_start_choices()[0].clone();
             this.pick_start(&scratch, cx);
@@ -396,10 +355,8 @@ mod tests {
             this.open_new_run_from(&config, None, w, cx);
         });
         drive(&mut app, window, |this, _, cx| {
-            // Prefilled: kept, and listed as the earlier run's.
             assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("runs/a/weights/last.folo"));
             assert!(this.nr_start_choices().iter().any(|c| c.label == "last.folo"));
-            // A press on the size it has keeps them; another size drops them.
             let arch = this.new_run.as_ref().unwrap().arch;
             this.nr_set_arch(arch, cx);
             assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("runs/a/weights/last.folo"));
@@ -417,7 +374,6 @@ mod tests {
             let mut stale = fresh.clone();
             stale.splits.train = 0;
             list[0].splits.train = 0;
-            // The newer answer (images added) lands first, the older empty one after it.
             assert!(super::super::new_run::recount_dataset(list, fresh.clone()));
             assert!(!super::super::new_run::recount_dataset(list, stale));
             assert_eq!(list[0].splits.train, fresh.splits.train);

@@ -1,9 +1,9 @@
-//! The root view's render: title bar, sidebar, page and overlays, the key-hint strip, and the
-//! window's key and mouse handlers.
+//! Root view rendering: title bar, sidebar, page, overlays, key-hint strip, and window key/drop handlers.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px,
+    Context, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
+    px,
 };
 
 use crate::theme::{Theme, theme, ty};
@@ -16,20 +16,168 @@ use super::{
     PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
 };
 
-// ---------- render ----------
-
 impl FoloApp {
-    /// Whether the "retrying" pill is up: the server stopped answering and no reconnect is under
-    /// way. Not for an address typed in Settings that is not one ("http://127.0.0.1:99999"): nothing
-    /// is sent there, so no server is down and retrying can't help; the sidebar and Settings say
-    /// "Not a server address" instead (d4-bench-settings-4).
+    /// True when the connection-lost strip should show below the title bar.
     pub(crate) fn lost_banner_shown(&self) -> bool {
         self.store.unreachable() && self.connecting.is_none() && !self.store.bad_address()
     }
-}
 
-impl Render for FoloApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Toggles manual sidebar collapse on wide viewports (`>= 1120 px`).
+    pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if window.viewport_size().width >= px(1120.) {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            cx.notify();
+        }
+    }
+
+    fn run_without_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        if !self.modal_open() {
+            if self.palette.is_some() {
+                self.close_palette(window, cx);
+            }
+            f(self, window, cx);
+        }
+    }
+
+    fn run_unblocked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        if !self.modal_open() && self.palette.is_none() {
+            f(self, window, cx);
+        }
+    }
+
+    fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus();
+        self.kb = true;
+        self.cycle_focus(forward, window, cx);
+        cx.notify();
+    }
+
+    fn pan_play(&mut self, dx: f32, dy: f32) {
+        self.play_pan.0 += dx;
+        self.play_pan.1 += dy;
+        self.play_drag = None;
+        if let (Some(b), Some(img)) = (self.play_view.get(), self.play_image.as_ref()) {
+            self.play_pan = crate::viz::clamp_pan(
+                b,
+                img.width as f32,
+                img.height as f32,
+                crate::viz::Fit::Contain,
+                self.play_zoom,
+                self.play_pan,
+            );
+        }
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        ev: &folo_ui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        if matches!(key, "enter" | "space") && !self.kb {
+            self.kb = true;
+            cx.notify();
+        }
+        let m = &ev.keystroke.modifiers;
+        let plain = !(m.control || m.alt || m.platform || m.shift);
+        if matches!(key, "pageup" | "pagedown")
+            && plain
+            && self.palette.is_none()
+            && self.inspector.is_none()
+            && self.menu_open.is_none()
+            && !self.export_open
+        {
+            if let Some(s) = self.menu_scroll_handle() {
+                let (y, max) = (-s.offset().y, s.max_offset().height);
+                if max > px(0.) {
+                    let page = (s.bounds().size.height - px(32.)).max(px(32.));
+                    let to = if key == "pageup" { y - page } else { y + page };
+                    s.set_offset(folo_ui::point(s.offset().x, -to.clamp(px(0.), max)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.any_text_input_focused(window, cx)
+            || self.modal_open()
+            || self.palette.is_some()
+            || self.menu_open.is_some()
+        {
+            return;
+        }
+        if self.route == Route::Playground
+            && (self.play_image.is_some() || self.play_batch.is_active())
+            && !(m.control || m.alt || m.platform)
+        {
+            let d = if m.shift { 128. } else { 32. };
+            let (has_img, has_batch) = (self.play_image.is_some(), self.play_batch.is_active());
+            let zoomed = has_img && self.play_zoom > 1.0;
+            match key {
+                "left" if zoomed => self.pan_play(d, 0.),
+                "right" if zoomed => self.pan_play(-d, 0.),
+                "up" if zoomed => self.pan_play(0., d),
+                "down" if zoomed => self.pan_play(0., -d),
+                "left" | "[" if has_batch => self.step_play_batch(-1, cx),
+                "right" | "]" if has_batch => self.step_play_batch(1, cx),
+                "+" | "=" if has_img => self.play_zoom_by(1.4, cx),
+                "-" if has_img => self.play_zoom_by(1.0 / 1.4, cx),
+                "0" if has_img => (self.play_zoom, self.play_pan, self.play_drag) = (1.0, (0., 0.), None),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Route::LabelJob(job_id) = self.route.clone()
+            && self.label.new_job.is_none()
+            && self.label.add_folder.is_none()
+            && self.label.export_ds.is_none()
+        {
+            let handled = if m.control && !m.alt && !m.platform {
+                self.handle_label_review_shortcut(&job_id, key, m.shift, cx)
+            } else if !(m.control || m.alt || m.platform) {
+                self.handle_label_review_key(&job_id, key, cx)
+            } else {
+                false
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_close.is_some() {
+            return;
+        }
+        if self.close_menus() {
+            return cx.notify();
+        }
+        if self.cloud.connect.is_some() {
+            self.submit_connect(w, cx);
+        } else if self.new_run.is_some() {
+            self.submit_new_run(w, cx);
+        } else if self.synth.is_some() {
+            self.submit_synth(w, cx);
+        } else if !self.modal_open() && self.palette.is_none() && !self.submit_label_form(cx) {
+            self.submit_bench_form(cx);
+        }
+    }
+
+    fn sync_pending_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.route_pending.take() {
             self.navigate(r, window, cx);
         }
@@ -46,7 +194,6 @@ impl Render for FoloApp {
             }
         }
         self.sync_frame_appearance(window);
-        // Not from under the close question (a dialog that finished behind it): it keeps the focus.
         if std::mem::take(&mut self.restore_pending) && self.confirm_close.is_none() {
             self.restore_focus(window);
         }
@@ -61,8 +208,6 @@ impl Render for FoloApp {
             REVEAL.with(|r| *r.borrow_mut() = Some(vec![self.page_scroll.clone()]));
             window.request_animation_frame();
         }
-        // Not under the close question: it waits until the window stays open. Once the datasets settle
-        // (ready or failed), `open_new_run` opens or says what's missing (d2-runs-4's `--open new-run`).
         if self.open_new_run_pending
             && self.confirm_close.is_none()
             && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some())
@@ -70,10 +215,6 @@ impl Render for FoloApp {
             self.open_new_run_pending = false;
             self.open_new_run(None, window, cx);
         }
-        // Back to the window (its labels edited in another app, say): the dataset whose page is shown
-        // (or every loaded dataset card on Overview / Datasets) is read again, and an open
-        // inspector's once it closes; not one whose read is on its way.
-        // The window counts its activations, so one between two frames is not lost.
         let activations = window.window_activations();
         if activations != self.window_activations {
             self.window_activations = activations;
@@ -99,6 +240,12 @@ impl Render for FoloApp {
                 self.ds_recheck.insert(id.clone());
             }
         }
+    }
+}
+
+impl Render for FoloApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_frame(window, cx);
         self.narrow = window.viewport_size().width < px(1120.);
         self.last_scale_factor = window.scale_factor();
         self.shown_mode = if window.is_fullscreen() {
@@ -115,26 +262,20 @@ impl Render for FoloApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         *self.key_hint.borrow_mut() = None;
         if self.menu_open.is_some() || self.export_open {
-            if self.menu_trigger_clipped_out() {
-                self.close_menus();
-            } else if self.menu_trigger.get().is_some()
-                && self.reveal_pending == 0
-                && !super::focus::reveal_pending()
+            if self.menu_trigger_clipped_out()
+                || (self.menu_trigger.get().is_some()
+                    && self.reveal_pending == 0
+                    && !super::focus::reveal_pending()
+                    && self.menu_typeahead.scroll_moved(self.menu_scroll_offset()))
             {
-                let scroll_y = self.menu_scroll_offset();
-                if self.menu_typeahead.scroll_moved(scroll_y) {
-                    self.close_menus();
-                }
+                self.close_menus();
             }
         } else {
             self.menu_typeahead.reset_scroll_anchor();
         }
         let page = self.page(window, cx);
-        // A dialog or the inspector owns the keys: the page's hint stands down.
         let key_hint = self.key_hint.borrow_mut().take().filter(|_| self.kb && !self.modal_open());
         let overlays = self.overlays(window, cx);
-        // Lost the server (it was there, and the 2 s refresh can't reach it): said over the page,
-        // so the page keeps its place, until it answers again.
         let lost = self.lost_banner_shown().then(|| lost_banner(&t, self.reached));
         let verify_focus = self.verify_focus.take().map(|expected| {
             let root = self.root_focus.clone();
@@ -161,12 +302,7 @@ impl Render for FoloApp {
             .bg(t.bg_app)
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
             .on_action(cx.listener(|this, _: &NewRunAction, w, cx| {
-                if !this.modal_open() {
-                    if this.palette.is_some() {
-                        this.close_palette(w, cx);
-                    }
-                    this.open_new_run(None, w, cx)
-                }
+                this.run_without_modal(w, cx, |this, w, cx| this.open_new_run(None, w, cx));
             }))
             .on_action(cx.listener(|this, _: &GoOverview, w, cx| this.nav_shortcut(Route::Overview, w, cx)))
             .on_action(cx.listener(|this, _: &GoDatasets, w, cx| this.nav_shortcut(Route::Datasets, w, cx)))
@@ -180,229 +316,45 @@ impl Render for FoloApp {
             .on_action(cx.listener(|this, _: &GoSettings, w, cx| this.nav_shortcut(Route::Settings, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| {
-                if !this.modal_open() && this.palette.is_none() && w.viewport_size().width >= px(1120.) {
-                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                    cx.notify();
-                }
+                this.run_unblocked(w, cx, |this, w, cx| this.toggle_sidebar(w, cx));
             }))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
-            .on_action(cx.listener(|this, _: &Back, w, cx| {
-                if !this.modal_open() && this.palette.is_none() {
-                    this.back(w, cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Forward, w, cx| {
-                if !this.modal_open() && this.palette.is_none() {
-                    this.forward(w, cx)
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Back, w, cx| this.run_unblocked(w, cx, Self::back)))
+            .on_action(cx.listener(|this, _: &Forward, w, cx| this.run_unblocked(w, cx, Self::forward)))
             .on_action(cx.listener(|this, _: &OpenImage, w, cx| {
-                if !this.modal_open() {
-                    if this.palette.is_some() {
-                        this.close_palette(w, cx);
-                    }
-                    this.pick_image(w, cx)
-                }
+                this.run_without_modal(w, cx, Self::pick_image);
             }))
-            .on_action(cx.listener(|this, _: &Submit, w, cx| {
-                // Ctrl Enter never reaches a form under the close question.
-                if this.confirm_close.is_some() {
-                    return;
-                }
-                if this.close_menus() {
-                    cx.notify();
-                    return;
-                }
-                if this.cloud.connect.is_some() {
-                    this.submit_connect(w, cx);
-                } else if this.new_run.is_some() {
-                    this.submit_new_run(w, cx);
-                } else if this.synth.is_some() {
-                    this.submit_synth(w, cx);
-                } else if !this.modal_open() && this.palette.is_none() {
-                    // Not under the palette either: its Enter is the palette's.
-                    if !this.submit_label_form(cx) {
-                        this.submit_bench_form(cx);
-                    }
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
-                this.close_menus();
-                this.kb = true;
-                this.cycle_focus(true, w, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &FocusPrev, w, cx| {
-                this.close_menus();
-                this.kb = true;
-                this.cycle_focus(false, w, cx);
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &Submit, w, cx| this.handle_submit(w, cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, w, cx| this.focus_step(true, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPrev, w, cx| this.focus_step(false, w, cx)))
             .on_action(cx.listener(|this, _: &NextRegion, w, cx| this.cycle_region(true, w, cx)))
             .on_action(cx.listener(|this, _: &PrevRegion, w, cx| this.cycle_region(false, w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
-            // Keyboard mode turns on in the capture phase, before a focused control (a slider, a
-            // segmented group) consumes the key, so its first keyboard step already shows the ring.
             .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
                 this.pointer_moved = false;
-                let nav = matches!(
+                if matches!(
                     ev.keystroke.key.as_str(),
                     "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
-                );
-                if nav && !this.kb {
+                ) && !this.kb
+                {
                     this.kb = true;
                     cx.notify();
                 }
             }))
-            .on_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, window, cx| {
-                // Enter and Space only when nothing took them (typed into a field they're text).
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !this.kb {
-                    this.kb = true;
-                    cx.notify();
-                }
-                let m = &ev.keystroke.modifiers;
-                // Page Up / Down scroll the active scrollable container about a screen (less 32 px,
-                // so a line of context stays) whenever the focused control didn't use them: an open
-                // scrollable dialog's body, Playground's side rail, or the page itself.
-                if matches!(ev.keystroke.key.as_str(), "pageup" | "pagedown")
-                    && this.palette.is_none()
-                    && this.inspector.is_none()
-                    && this.menu_open.is_none()
-                    && !this.export_open
-                    && !(m.control || m.alt || m.platform || m.shift)
-                {
-                    let s = if this.new_run.is_some() || this.synth.is_some() || this.cloud.connect.is_some()
-                    {
-                        &this.dialog_scroll
-                    } else if this.modal_open() {
-                        return;
-                    } else if this.route == Route::Playground {
-                        &this.play_side_scroll
-                    } else if matches!(this.route, Route::Dataset(_)) && this.ds_tab == super::DsTab::Images {
-                        // Dataset Images scrolls via `grid_scroll`, not `page_scroll` (Statistics).
-                        return;
-                    } else {
-                        &this.page_scroll
-                    };
-                    let (y, max) = (-s.offset().y, s.max_offset().height);
-                    if max > px(0.) {
-                        let page = (s.bounds().size.height - px(32.)).max(px(32.));
-                        let to = if ev.keystroke.key == "pageup" { y - page } else { y + page };
-                        s.set_offset(folo_ui::point(s.offset().x, -to.clamp(px(0.), max)));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    return;
-                }
-                if this.any_text_input_focused(window, cx) {
-                    return;
-                }
-                if this.route == Route::Playground
-                    && (this.play_image.is_some() || this.play_batch.is_active())
-                    && !this.modal_open()
-                    && this.palette.is_none()
-                    && this.menu_open.is_none()
-                    && !(m.control || m.alt || m.platform)
-                {
-                    let d = if m.shift { 128. } else { 32. };
-                    let has_img = this.play_image.is_some();
-                    let zoomed = has_img && this.play_zoom > 1.0;
-                    let has_batch = this.play_batch.is_active();
-                    let clamp_play_pan = |this: &mut Self| {
-                        this.play_drag = None;
-                        if let (Some(b), Some(img)) = (this.play_view.get(), this.play_image.as_ref()) {
-                            this.play_pan = crate::viz::clamp_pan(
-                                b,
-                                img.width as f32,
-                                img.height as f32,
-                                crate::viz::Fit::Contain,
-                                this.play_zoom,
-                                this.play_pan,
-                            );
-                        }
-                    };
-                    match ev.keystroke.key.as_str() {
-                        // Arrows reach here only when no focused control used them: pan when zoomed,
-                        // otherwise step across the active Playground batch filmstrip.
-                        "left" if zoomed => {
-                            this.play_pan.0 += d;
-                            clamp_play_pan(this);
-                        }
-                        "right" if zoomed => {
-                            this.play_pan.0 -= d;
-                            clamp_play_pan(this);
-                        }
-                        "left" if has_batch => {
-                            this.step_play_batch(-1, cx);
-                        }
-                        "right" if has_batch => {
-                            this.step_play_batch(1, cx);
-                        }
-                        "[" if has_batch => {
-                            this.step_play_batch(-1, cx);
-                        }
-                        "]" if has_batch => {
-                            this.step_play_batch(1, cx);
-                        }
-                        "up" if zoomed => {
-                            this.play_pan.1 += d;
-                            clamp_play_pan(this);
-                        }
-                        "down" if zoomed => {
-                            this.play_pan.1 -= d;
-                            clamp_play_pan(this);
-                        }
-                        "+" | "=" if has_img => this.play_zoom_by(1.4, cx),
-                        "-" if has_img => this.play_zoom_by(1.0 / 1.4, cx),
-                        "0" if has_img => {
-                            this.play_zoom = 1.0;
-                            this.play_pan = (0., 0.);
-                            this.play_drag = None;
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if let Route::LabelJob(job_id) = this.route.clone()
-                    && !this.modal_open()
-                    && this.palette.is_none()
-                    && this.menu_open.is_none()
-                    && this.label.new_job.is_none()
-                    && this.label.add_folder.is_none()
-                    && this.label.export_ds.is_none()
-                {
-                    let handled = if m.control && !m.alt && !m.platform {
-                        this.handle_label_review_shortcut(&job_id, ev.keystroke.key.as_str(), m.shift, cx)
-                    } else if !(m.control || m.alt || m.platform) {
-                        this.handle_label_review_key(&job_id, ev.keystroke.key.as_str(), cx)
-                    } else {
-                        false
-                    };
-                    if handled {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }
-            }))
+            .on_key_down(cx.listener(Self::handle_root_key_down))
             .capture_any_mouse_down(self.leave_kb(cx))
             .on_drop(cx.listener(|this, paths: &folo_ui::ExternalPaths, w, cx| {
                 this.play_drop_hover = false;
-                // A dialog or the inspector is up: don't navigate out from under it.
                 if this.modal_open() {
-                    this.toast(
+                    return this.toast(
                         Tone::Info,
                         "Close the dialog first",
                         Some("Then drop the image again.".into()),
                         cx,
                     );
-                    return;
                 }
-                // A drop obeys Open image's rule (and says why) before it navigates anywhere.
                 if let Some(why) = this.open_image_blocked() {
-                    this.toast(Tone::Neutral, "Can't open an image yet", Some(why.into()), cx);
-                    return;
+                    return this.toast(Tone::Neutral, "Can't open an image yet", Some(why.into()), cx);
                 }
                 if !paths.paths().is_empty() {
                     let req = this.open_request();
@@ -414,33 +366,20 @@ impl Render for FoloApp {
             .children(verify_focus)
             .child(sidebar)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(titlebar)
-                    .children(lost)
-                    // The page's region anchor for F6 (not a Tab stop itself).
-                    .child(
-                        div()
-                            .id("page-region")
-                            .track_focus(&self.fh("page-region", cx).tab_stop(false))
-                            .flex_1()
-                            .min_h_0()
-                            .relative()
-                            .child(page)
-                            .when_some(key_hint, |d, h| {
-                                d.child(key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0())
-                            }),
-                    ),
+                div().flex_1().min_w_0().h_full().flex().flex_col().child(titlebar).children(lost).child(
+                    div()
+                        .id("page-region")
+                        .track_focus(&self.fh("page-region", cx).tab_stop(false))
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .child(page)
+                        .when_some(key_hint, |d, h| {
+                            d.child(key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0())
+                        }),
+                ),
             )
             .children(overlays)
-            // The top edge resizes the window, as the other three do. Windows only resizes where no
-            // caption area is hit, and the title bar is one up to the top: this strip, on top of
-            // it and hiding it from the hit test, is not. Maximized or full screen there is no edge,
-            // and the top pixels are the title bar's.
             .when(!window.is_maximized() && !window.is_fullscreen(), |d| {
                 d.child(
                     div()
@@ -457,54 +396,49 @@ impl Render for FoloApp {
     }
 }
 
-/// "Lost connection to folo serve, retrying…" (or, for a server that never answered, "Can't reach
-/// folo serve, retrying…"): a slim in-flow strip directly beneath the title bar so it never covers
-/// or intercepts page header actions at any window width.
-fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
+fn strip_bar(
+    id: &'static str,
+    h: f32,
+    icon_path: &'static str,
+    icon_color: Hsla,
+    text_color: Hsla,
+    msg: impl Into<SharedString>,
+) -> folo_ui::Stateful<folo_ui::Div> {
     div()
-        .id("lost-connection")
+        .id(id)
         .flex_none()
-        .h(px(30.))
+        .h(px(h))
         .px(px(16.))
         .overflow_hidden()
         .flex()
         .items_center()
-        .justify_center()
         .gap(px(8.))
-        .bg(t.warning_muted)
-        .border_b_1()
-        .border_color(crate::theme::alpha(t.warning_solid, 0.35))
-        .child(crate::ui::icon("icons/refresh-cw.svg", 14., t.warning_solid))
-        .child(
-            crate::ui::text(ty::SM, t.warning_text)
-                .min_w_0()
-                .whitespace_nowrap()
-                .ellipsis()
-                .child(lost_text(reached)),
-        )
+        .child(icon(icon_path, 14., icon_color))
+        .child(text(ty::SM, text_color).min_w_0().whitespace_nowrap().ellipsis().child(msg.into()))
 }
 
-/// The pill's words: nothing was lost if the server never answered.
+fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
+    strip_bar(
+        "lost-connection",
+        30.,
+        "icons/refresh-cw.svg",
+        t.warning_solid,
+        t.warning_text,
+        lost_text(reached),
+    )
+    .justify_center()
+    .bg(t.warning_muted)
+    .border_b_1()
+    .border_color(crate::theme::alpha(t.warning_solid, 0.35))
+}
+
 pub(super) fn lost_text(reached: bool) -> &'static str {
     if reached { "Lost connection to folo serve, retrying…" } else { "Can't reach folo serve, retrying…" }
 }
 
-/// The strip over the page's bottom edge that names the focused control's keys: 32 px, a
-/// hairline above, a keyboard glyph and the keys. An overlay, so focusing a control never moves
-/// the page (its last 32 px are the page's own bottom padding).
 fn key_hint_strip(t: &Theme, keys: SharedString) -> folo_ui::Stateful<folo_ui::Div> {
-    div()
-        .id("key-hint")
-        .flex_none()
-        .h(px(32.))
-        .px(px(16.))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(8.))
+    strip_bar("key-hint", 32., "icons/keyboard.svg", t.text_tertiary, t.text_secondary, keys)
         .border_t_1()
         .border_color(t.line_subtle)
         .bg(t.bg_panel)
-        .child(crate::ui::icon("icons/keyboard.svg", 14., t.text_tertiary))
-        .child(crate::ui::text(ty::SM, t.text_secondary).min_w_0().whitespace_nowrap().ellipsis().child(keys))
 }

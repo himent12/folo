@@ -1,5 +1,4 @@
-//! The colour theme (design/THEMES.md: the mode, each mode's theme, custom themes), and the window
-//! state remembered between launches.
+//! Colour theme selection, system appearance tracking, window-close confirmation, and persisted state.
 
 use folo_ui::{App, Context, WeakEntity, Window, WindowAppearance};
 
@@ -12,8 +11,7 @@ pub fn is_dark(a: WindowAppearance) -> bool {
     matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
-/// Registers `window`'s handler for the OS appearance: from then on System follows it, through
-/// folo-ui's delivery (Win32 `WM_SETTINGCHANGE`, winit's theme event, a headless test's change).
+/// Registers `window`'s OS appearance listener so System mode follows live OS theme changes.
 pub fn follow_system_appearance(window: &mut Window, this: WeakEntity<FoloApp>, cx: &App) {
     window.on_appearance_changed(cx, move |window, cx| {
         let dark = is_dark(window.appearance());
@@ -22,7 +20,7 @@ pub fn follow_system_appearance(window: &mut Window, this: WeakEntity<FoloApp>, 
 }
 
 impl FoloApp {
-    /// Shows the theme the choice resolves to now (the OS appearance decides System's mode).
+    /// Resolves and applies the current theme across all windows.
     pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
         let t = self.themes.resolve(&self.theme_prefs, self.system_dark);
         self.mode = t.mode;
@@ -36,15 +34,13 @@ impl FoloApp {
         self.apply_theme(cx);
     }
 
-    /// Ctrl Shift L and the palette's switch: the other mode than the one shown (System becomes that
-    /// explicit mode).
+    /// Toggles between dark and light mode (switching System to an explicit mode).
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_prefs.toggle(self.system_dark);
         self.apply_theme(cx);
     }
 
-    /// Settings › Dark theme / Light theme and the palette's "Theme: …": theme `id` becomes its mode's
-    /// theme, and the mode switches to it unless it is System.
+    /// Selects theme `id` for its mode (switching to that mode unless System is active).
     pub fn pick_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(mode) = self.themes.get(id).map(|e| e.mode) {
             self.theme_prefs.pick(mode, id);
@@ -52,7 +48,7 @@ impl FoloApp {
         }
     }
 
-    /// The OS switched between dark and light: System follows it at once.
+    /// Updates `system_dark` and re-applies the theme when in System mode.
     pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.system_dark, dark) != dark && self.theme_prefs.mode == ModePref::System
         {
@@ -60,8 +56,7 @@ impl FoloApp {
         }
     }
 
-    /// Settings › Custom themes › Reload: reads the themes folder again, off the UI thread, then shows
-    /// the (maybe changed) theme.
+    /// Reloads custom themes off the UI thread and re-applies the resolved theme.
     pub fn reload_themes(&mut self, cx: &mut Context<Self>) {
         if self.themes_loading {
             return;
@@ -81,8 +76,7 @@ impl FoloApp {
         .detach();
     }
 
-    /// Draws the window's system frame (DWM's caption and border on Windows) in the mode shown, once
-    /// per change (from render).
+    /// Syncs the native window frame appearance with `self.mode` when it changes.
     pub(crate) fn sync_frame_appearance(&mut self, window: &Window) {
         if self.frame_mode != Some(self.mode) {
             self.frame_mode = Some(self.mode);
@@ -93,11 +87,7 @@ impl FoloApp {
         }
     }
 
-    /// The window is asked to close (its Close button, Alt F4, full screen's Close). Closing stops the
-    /// `folo serve` this app started, and every run of this machine training or waiting on it: that
-    /// server is asked (whatever server the window shows, and however old its list), off the UI thread,
-    /// and the window stays until it answers. It closes then if nothing would stop; else, or when the
-    /// server doesn't answer in time, it asks first. `false` keeps it open for now.
+    /// Handles window close requests, checking for unsaved label edits or active spawned-server runs.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.confirm_close.is_some() || self.close_checking {
             return false;
@@ -108,7 +98,6 @@ impl FoloApp {
             return false;
         }
         let Some(url) = self.server_proc.as_mut().and_then(|p| p.running().then(|| p.url.clone())) else {
-            // Nothing of ours runs: nothing stops.
             self.save_window_state(window, cx);
             return true;
         };
@@ -136,9 +125,7 @@ impl FoloApp {
         false
     }
 
-    /// [`Self::should_close`] with the runs closing would stop (`None`: the server couldn't say):
-    /// `true` when nothing would. Else the question opens, alone: every other overlay closes first (New
-    /// run is kept as a draft, as Esc keeps it), so nothing under it takes keys, focus or Esc.
+    /// Finishes [`Self::should_close`] with the runs closing would stop, opening the confirmation if needed.
     pub(crate) fn should_close_with(
         &mut self,
         stops: Option<Vec<String>>,
@@ -150,8 +137,7 @@ impl FoloApp {
             return true;
         }
         if self.confirm_close.is_none() {
-            self.menu_open = None;
-            self.export_open = false;
+            self.close_menus();
             self.palette = None;
             self.confirm_stop = None;
             self.confirm_delete = None;
@@ -164,46 +150,41 @@ impl FoloApp {
             self.take_inspector(cx);
             self.overlay_return = None;
             self.confirm_close = Some(stops.unwrap_or_default());
-            let fh = self.fh("close-cancel", cx);
-            window.focus(&fh);
+            window.focus(&self.fh("close-cancel", cx));
             cx.notify();
         }
         false
     }
 
-    /// Keep open: the question goes, focus goes back to the page.
+    /// Dismisses the close confirmation and returns focus to the page.
     pub fn keep_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_close = None;
         window.focus(&self.root_focus);
         cx.notify();
     }
 
-    /// Close the window after "Stop and close": remembered as any close is.
+    /// Saves state and closes immediately after "Stop and close".
     pub fn close_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_window_state(window, cx);
         window.remove_window();
     }
 
-    /// Remember the window (restored bounds, maximized or full screen), the theme and a Reduce motion
-    /// that differs from the OS's for the next launch, when this one remembers (`window_state`).
+    /// Persists window placement, theme, connection, motion, and sidebar state to `desktop.json`.
     pub fn save_window_state(&self, window: &Window, cx: &App) {
         use crate::window_state::{Placement, State, WindowMode};
-        let Some(path) = &self.state_path else {
-            return;
-        };
+        let Some(path) = &self.state_path else { return };
         let (b, mode) = match window.window_bounds() {
             folo_ui::WindowBounds::Windowed(b) => (b, WindowMode::Windowed),
             folo_ui::WindowBounds::Maximized(b) => (b, WindowMode::Maximized),
             folo_ui::WindowBounds::Fullscreen(b) => (b, WindowMode::Fullscreen),
         };
-        let mode = crate::window_state::closing_mode(mode, self.shown_mode);
         let mut state = State {
             window: Some(Placement {
                 x: b.origin.x.into(),
                 y: b.origin.y.into(),
                 width: b.size.width.into(),
                 height: b.size.height.into(),
-                mode,
+                mode: crate::window_state::closing_mode(mode, self.shown_mode),
                 display: window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string()),
             }),
             theme: None,
@@ -211,7 +192,6 @@ impl FoloApp {
             light_theme: None,
             spawn_server: Some(self.spawn_server),
             server_url: self.saved_server_url.as_deref().and_then(super::connection::persistable_server_url),
-            // Kept only when picked against the OS setting, so an untouched one keeps following it.
             reduce_motion: (self.reduce_motion != crate::ui::os_prefers_reduced_motion())
                 .then_some(self.reduce_motion),
             sidebar_collapsed: Some(self.sidebar_collapsed),

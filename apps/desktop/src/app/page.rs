@@ -1,5 +1,4 @@
-//! The page area: routing to each screen, and the frame, gutter and content width every page
-//! uses.
+//! Page area: screen routing, responsive gutter/content-width helpers, and the scrollable page frame.
 
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
@@ -32,23 +31,18 @@ impl FoloApp {
             Route::Settings => self.settings(window, cx),
         }
     }
-    /// A page frame: scrollable column with the standard gutter and an optional header.
-    /// The page's side gutter: 16 px below 1120 px wide, else 24. Every page, and the breadcrumbs
-    /// (which sit 4 px further in for their hover pads), use it.
+
+    /// Horizontal page gutter: 16 px below 1120 px wide, else 24 px.
     pub fn gutter(&self) -> f32 {
         if self.narrow { 16. } else { 24. }
     }
 
-    /// Whether the sidebar is shown as the compact icon rail (either collapsed manually via
-    /// `Ctrl+B` or forced compact below 1120 px).
+    /// True when the sidebar renders as the compact icon rail (toggled or viewport `< 1120 px`).
     pub fn sidebar_compact(&self, window: &Window) -> bool {
         self.sidebar_collapsed || window.viewport_size().width < px(1120.)
     }
 
-    /// The page's content width: the window less the sidebar (an icon rail when collapsed or below
-    /// 1120 px), capped at `layout.desktop_content_max` (Desktop's own cap, apart from Studio's
-    /// `size.content_max`; border-box, so it includes the gutters), less the gutters. Layouts that
-    /// pick columns by the room they get measure it here, not by the window width.
+    /// Usable page content width (viewport minus sidebar, capped at `DESKTOP_CONTENT_MAX`, minus gutters).
     pub fn content_width(&self, window: &Window) -> f32 {
         let vw = f32::from(window.viewport_size().width);
         let side = if self.sidebar_compact(window) { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR };
@@ -93,8 +87,6 @@ impl FoloApp {
                     )
                     .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0))),
             )
-            // The page is a scroll area like the rest: edge fades where content lies past the
-            // window (the at-rest cue, thumbs being hidden), and the thumb.
             .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx))
             .into_any_element()
     }
