@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -11,7 +12,33 @@ use crate::api::*;
 
 use super::loops::step_loop;
 use super::scoring::synthesize_result;
-use super::{MockBench, MockBenchData, find_bench, snapshot_bench};
+use super::{MockBench, MockBenchData, apply_result, find_bench, snapshot_bench};
+
+fn diff_items<T: Clone + PartialEq>(
+    seen: &mut HashMap<String, Option<T>>,
+    items: &[T],
+    id_of: impl Fn(&T) -> &str,
+    wrap: impl Fn(Box<T>) -> BenchEvent,
+    updates: &mut Vec<BenchEvent>,
+    removed: &mut Vec<BenchEvent>,
+) {
+    for item in items {
+        let id = id_of(item);
+        if seen.get(id).and_then(Option::as_ref) != Some(item) {
+            seen.insert(id.into(), Some(item.clone()));
+            updates.push(wrap(Box::new(item.clone())));
+        }
+    }
+    let gone: Vec<String> = seen
+        .iter()
+        .filter(|(id, v)| v.is_some() && !items.iter().any(|x| id_of(x) == id.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in gone {
+        seen.insert(id.clone(), None);
+        removed.push(BenchEvent::Removed(BenchRemoved { id }));
+    }
+}
 
 impl MockBench {
     pub fn events(
@@ -20,7 +47,7 @@ impl MockBench {
         datasets: Vec<DatasetFixture>,
         models: Vec<Model>,
     ) -> ApiResult<BenchSubscription> {
-        let initial = this.get(id, &datasets, &models)?;
+        let initial = this.get(id, (&datasets, &models))?;
         let (tx, rx) = channel();
         let (sub, cancel) = BenchSubscription::new(rx);
         let _ = tx.send(BenchEvent::Bench(Box::new(initial)));
@@ -28,72 +55,39 @@ impl MockBench {
             return Ok(sub);
         }
         let bid = id.to_string();
-        // What the subscriber has seen, taken now (a change right after this call is streamed): each
-        // tick sends what changed since, as the server does (an entry or loop that moved, one that is
-        // gone, the benchmark's own record).
-        let (bench0, entries0, loops0) = this.with(&datasets, &models, |d, _, _| {
-            let b = find_bench(&d.benches, &bid)?;
-            Ok((
-                snapshot_bench(b),
-                b.entries.iter().map(|e| e.entry.clone()).collect::<Vec<_>>(),
-                b.loops.clone(),
-            ))
-        })?;
+        let read_snap = move |b: &Self| {
+            b.with((&datasets, &models), |d, _, _| {
+                let bf = find_bench(&d.benches, &bid)?;
+                Ok((
+                    snapshot_bench(bf),
+                    bf.entries.iter().map(|e| e.entry.clone()).collect::<Vec<_>>(),
+                    bf.loops.clone(),
+                ))
+            })
+        };
+        let (bench0, entries0, loops0) = read_snap(&this)?;
         let mut seen_bench = Some(bench0);
         let mut seen: HashMap<String, Option<BenchEntry>> =
             entries0.into_iter().map(|e| (e.id.clone(), Some(e))).collect();
         let mut seen_loops: HashMap<String, Option<BenchLoop>> =
             loops0.into_iter().map(|l| (l.id.clone(), Some(l))).collect();
         std::thread::spawn(move || {
-            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            while !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(450));
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let snap = this.with(&datasets, &models, |d, _, _| {
-                    let b = find_bench(&d.benches, &bid)?;
-                    let entries: Vec<BenchEntry> = b.entries.iter().map(|e| e.entry.clone()).collect();
-                    Ok((snapshot_bench(b), entries, b.loops.clone()))
-                });
-                let Ok((bench_snap, entries, loops)) = snap else { break };
-                let mut out = Vec::new();
-                for e in &entries {
-                    if seen.get(&e.id).and_then(Option::as_ref) != Some(e) {
-                        seen.insert(e.id.clone(), Some(e.clone()));
-                        out.push(BenchEvent::Entry(Box::new(e.clone())));
-                    }
-                }
-                for l in &loops {
-                    if seen_loops.get(&l.id).and_then(Option::as_ref) != Some(l) {
-                        seen_loops.insert(l.id.clone(), Some(l.clone()));
-                        out.push(BenchEvent::Loop(Box::new(l.clone())));
-                    }
-                }
-                // An entry or loop that is gone: one removal event names it (ids don't collide).
-                let gone: Vec<String> = seen
-                    .iter()
-                    .filter(|(id, v)| v.is_some() && !entries.iter().any(|e| &e.id == *id))
-                    .map(|(id, _)| id.clone())
-                    .chain(
-                        seen_loops
-                            .iter()
-                            .filter(|(id, v)| v.is_some() && !loops.iter().any(|l| &l.id == *id))
-                            .map(|(id, _)| id.clone()),
-                    )
-                    .collect();
-                for id in gone {
-                    seen.insert(id.clone(), None);
-                    seen_loops.insert(id.clone(), None);
-                    out.push(BenchEvent::Removed(BenchRemoved { id }));
-                }
+                let Ok((bench_snap, entries, loops)) = read_snap(&this) else { break };
+                let (mut out, mut removed) = (Vec::new(), Vec::new());
+                diff_items(&mut seen, &entries, |e| &e.id, BenchEvent::Entry, &mut out, &mut removed);
+                diff_items(&mut seen_loops, &loops, |l| &l.id, BenchEvent::Loop, &mut out, &mut removed);
+                out.extend(removed);
                 if seen_bench.as_ref() != Some(&bench_snap) {
                     seen_bench = Some(bench_snap.clone());
                     out.push(BenchEvent::Bench(Box::new(bench_snap)));
                 }
-                for ev in out {
-                    if tx.send(ev).is_err() {
-                        return;
-                    }
+                if out.into_iter().any(|ev| tx.send(ev).is_err()) {
+                    return;
                 }
             }
         });
@@ -124,21 +118,14 @@ pub(super) fn advance(data: &mut MockBenchData, dt: f64, now: i64) {
                     ef.entry.finished = Some(time::format(now));
                     ef.live = None;
                     let res = synthesize_result(&b.bench, &b.images, &ef.entry, ef.skill);
-                    ef.entry.score = Some(res.entry.score.clone().unwrap());
-                    ef.entry.map50_95 = Some(res.accuracy.map50_95);
-                    ef.entry.ci95 = Some(res.accuracy.ci95);
-                    ef.entry.conditions_run =
-                        res.robustness.as_ref().map_or(0, |r| r.conditions.len() as u32);
+                    apply_result(&mut ef.entry, &res);
                     ef.cached_result = Some(res);
                 } else {
-                    let (cond, sev) = pass_at(&b.bench.plan, ef.entry.images, ef.entry.conditions, done);
-                    ef.entry.progress.condition = cond;
-                    ef.entry.progress.severity = sev;
+                    (ef.entry.progress.condition, ef.entry.progress.severity) =
+                        pass_at(&b.bench.plan, ef.entry.images, ef.entry.conditions, done);
                 }
             }
-            if is_model && ef.entry.status.is_active() {
-                model_slot_busy = true;
-            }
+            model_slot_busy |= is_model && ef.entry.status.is_active();
         }
         for lp in &mut b.loops {
             if let Some(&t0) = b.loop_live.get(&lp.id)
@@ -156,19 +143,13 @@ pub(super) fn pass_at(
     conditions: bool,
     done: u64,
 ) -> (Option<String>, Option<u8>) {
-    let imgs = images.max(1);
-    let pass = (done / imgs) as usize;
+    let pass = (done / images.max(1)) as usize;
     if pass == 0 || !conditions {
         return (None, None);
     }
-    let mut k = 1usize;
-    for c in &plan.conditions {
-        for &s in &c.severities {
-            if k == pass {
-                return (Some(c.condition.clone()), Some(s));
-            }
-            k += 1;
-        }
-    }
-    (None, None)
+    plan.conditions
+        .iter()
+        .flat_map(|c| c.severities.iter().map(move |&s| (c.condition.clone(), s)))
+        .nth(pass - 1)
+        .map_or((None, None), |(c, s)| (Some(c), Some(s)))
 }
