@@ -16,6 +16,36 @@ pub(super) fn input<T: JsonSchema + 'static>() -> JsonObject {
     s
 }
 
+/// Removes empty defaults and unwraps nullable optional types (`["T", "null"]` or `anyOf: [T, {type: "null"}]`).
+fn simplify_optional_prop(p: &mut JsonObject) {
+    let empty = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    if p.get("default").is_some_and(empty) {
+        p.remove("default");
+    }
+    if let Some(Value::Array(types)) = p.get("type")
+        && let [t, Value::String(null)] = &types[..]
+        && null == "null"
+    {
+        let t = t.clone();
+        p.insert("type".into(), t);
+    }
+    if let Some(Value::Array(any)) = p.get("anyOf")
+        && let [t, n] = &any[..]
+        && n == &json!({ "type": "null" })
+        && let Some(t) = t.as_object()
+    {
+        let t = t.clone();
+        p.remove("anyOf");
+        p.extend(t);
+    }
+}
+
 /// [`input`] of a labeling tool, shrunk further: a `oneOf` of string constants becomes an `enum`, the `$defs`
 /// lose their descriptions (the field's own description says what the values mean), as output schemas do, empty
 /// defaults (`null`, `false`, `""`, `[]`, `{}`) and `null` in the types of optional fields go (a field that is
@@ -33,39 +63,10 @@ pub(super) fn terse_input<T: JsonSchema + 'static>() -> JsonObject {
     if let Some(Value::Object(props)) = s.get_mut("properties") {
         for (name, p) in props.iter_mut() {
             let Some(p) = p.as_object_mut() else { continue };
-            // The name says it all.
             if name == "job_id" || name == "image_id" {
                 p.remove("description");
             }
-            // An empty default is what leaving the field out means anyway.
-            let empty = |v: &Value| match v {
-                Value::Null | Value::Bool(false) => true,
-                Value::String(s) => s.is_empty(),
-                Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
-                _ => false,
-            };
-            if p.get("default").is_some_and(empty) {
-                p.remove("default");
-            }
-            // An optional field is left out, not sent as `null`: `["string", "null"]` is `"string"`, and an
-            // `anyOf` of a type and `null` that type.
-            if let Some(Value::Array(types)) = p.get("type")
-                && let [t, Value::String(null)] = &types[..]
-                && null == "null"
-            {
-                let t = t.clone();
-                p.insert("type".into(), t);
-            }
-            if let Some(Value::Array(any)) = p.get("anyOf")
-                && let [t, n] = &any[..]
-                && n == &json!({ "type": "null" })
-                && let Some(t) = t.as_object()
-            {
-                let t = t.clone();
-                p.remove("anyOf");
-                p.extend(t);
-            }
+            simplify_optional_prop(p);
         }
     }
     s
@@ -182,16 +183,7 @@ pub(super) fn create_benchmark_input() -> JsonObject {
         .and_then(Value::as_object_mut)
     {
         for p in props.values_mut().filter_map(Value::as_object_mut) {
-            if p.get("default") == Some(&Value::Bool(false)) || p.get("default") == Some(&Value::Null) {
-                p.remove("default");
-            }
-            if let Some(Value::Array(types)) = p.get("type")
-                && let [t, Value::String(null)] = &types[..]
-                && null == "null"
-            {
-                let t = t.clone();
-                p.insert("type".into(), t);
-            }
+            simplify_optional_prop(p);
         }
         if let Some(classes) = props.get_mut("classes").and_then(Value::as_object_mut) {
             classes.insert("minItems".into(), json!(1));

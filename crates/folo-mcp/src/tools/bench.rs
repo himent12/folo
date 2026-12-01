@@ -5,21 +5,21 @@
 
 use std::time::{Duration, Instant};
 
-use folo_api::{BenchEntryStatus, BenchSource, CreateBench};
-use folo_server::bench::{
-    CreateGeneratedBench, GENERATED_DEFAULT_CLASSES, GENERATED_DEFAULT_IMAGES, GENERATED_DEFAULT_IMGSZ,
-    GeneratedSourceSpec,
-};
-use http::StatusCode;
-
+use super::curate::not_supported;
 use super::results::{
-    MAX_RESULT_BYTES, MAX_SUMMARY_CHARS, Output, json_len, out, page_of_window, page_window, short,
+    MAX_RESULT_BYTES, MAX_SUMMARY_CHARS, Output, enum_word, json_len, out, page_of_window, page_window,
+    short, trim_to_budget,
 };
 use crate::bench::hints::{self, Front};
 use crate::bench::{Benchmarks, Contestant};
 use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
 use crate::types::*;
+use folo_api::{BenchEntryStatus, BenchSource, CreateBench};
+use folo_server::bench::{
+    CreateGeneratedBench, GENERATED_DEFAULT_CLASSES, GENERATED_DEFAULT_IMAGES, GENERATED_DEFAULT_IMGSZ,
+    GeneratedSourceSpec,
+};
 
 /// Longest `wait` of `bench_entry`, in seconds (well under the minute some clients give a tool call).
 pub const MAX_WAIT_SECONDS: u32 = 50;
@@ -54,12 +54,10 @@ pub(super) fn refuse_confined(tool: &str, confine: bool) -> Result<(), Error> {
     if !confine || !BENCH_TOOLS.contains(&tool) {
         return Ok(());
     }
-    Err(Error::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_supported",
+    Err(not_supported(
         format!("{tool} is not available with --confine (benchmark files are not confined to the data dir)"),
-    )
-    .hint("restart `folo mcp` without --confine to use the benchmark tools"))
+        "restart `folo mcp` without --confine to use the benchmark tools",
+    ))
 }
 
 impl Inner {
@@ -123,36 +121,39 @@ impl Inner {
     }
 
     pub(super) async fn create_benchmark(&self, a: CreateBenchmarkArgs) -> Result<Output, Error> {
-        let r = match (a.dataset_id, a.label_job_id, a.generated) {
-            (Some(dataset_id), None, None) => {
-                let req = CreateBench {
-                    name: a.name,
-                    description: a.description,
-                    source: BenchSource::Dataset { dataset_id, split: a.split },
-                    max_images: a.max_images,
-                    seed: a.seed,
-                    plan: a.plan.map(Into::into),
-                };
-                self.benchmarks(move |b| b.create(req)).await?
-            }
+        let source = match (a.dataset_id, a.label_job_id, a.generated) {
+            (Some(dataset_id), None, None) => Ok(BenchSource::Dataset { dataset_id, split: a.split }),
             (None, Some(job_id), None) => {
                 if a.split.is_some() {
                     return Err(invalid_arguments("split is for a dataset, not for label_job_id"));
                 }
-                let req = CreateBench {
-                    name: a.name,
-                    description: a.description,
-                    source: BenchSource::LabelJob { job_id },
-                    max_images: a.max_images,
-                    seed: a.seed,
-                    plan: a.plan.map(Into::into),
-                };
-                self.benchmarks(move |b| b.create(req)).await?
+                Ok(BenchSource::LabelJob { job_id })
             }
             (None, None, Some(generated)) => {
                 if a.split.is_some() {
                     return Err(invalid_arguments("split is for a dataset, not for generated"));
                 }
+                Err(generated)
+            }
+            _ => {
+                return Err(invalid_arguments(
+                    "give one source: dataset_id (with split), label_job_id, or generated",
+                ));
+            }
+        };
+        let r = match source {
+            Ok(source) => {
+                let req = CreateBench {
+                    name: a.name,
+                    description: a.description,
+                    source,
+                    max_images: a.max_images,
+                    seed: a.seed,
+                    plan: a.plan.map(Into::into),
+                };
+                self.benchmarks(move |b| b.create(req)).await?
+            }
+            Err(generated) => {
                 let images = match (generated.images, a.max_images) {
                     (Some(g), Some(m)) if g != m => {
                         return Err(invalid_arguments(format!(
@@ -177,11 +178,6 @@ impl Inner {
                     plan: a.plan.map(Into::into),
                 };
                 self.benchmarks(move |b| b.create_generated(req)).await?
-            }
-            _ => {
-                return Err(invalid_arguments(
-                    "give one source: dataset_id (with split), label_job_id, or generated",
-                ));
             }
         };
         let summary = format!(
@@ -343,9 +339,7 @@ pub(super) fn fit_detail(r: &mut BenchDetail) -> bool {
             cut |= cut_to(&mut e.name, 40);
         }
     }
-    while json_len(r) > FIT && !r.leaderboard.is_empty() {
-        r.leaderboard.pop();
-    }
+    trim_to_budget(r, FIT, |r| r.leaderboard.pop().is_some());
     cut
 }
 
@@ -429,22 +423,11 @@ fn entry_summary(r: &BenchEntryState) -> String {
         (None, status) if status.is_active() => {
             format!(
                 "{head} {}: {}/{} images; bench_entry with wait follows it",
-                status_name(status),
+                enum_word(status),
                 r.done,
                 r.total
             )
         }
-        (None, status) => format!("{head} {}", status_name(status)),
-    }
-}
-
-fn status_name(s: BenchEntryStatus) -> &'static str {
-    match s {
-        BenchEntryStatus::Queued => "queued",
-        BenchEntryStatus::Running => "running",
-        BenchEntryStatus::Stopping => "stopping",
-        BenchEntryStatus::Done => "done",
-        BenchEntryStatus::Failed => "failed",
-        BenchEntryStatus::Stopped => "stopped",
+        (None, status) => format!("{head} {}", enum_word(status)),
     }
 }

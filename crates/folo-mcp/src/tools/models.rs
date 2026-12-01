@@ -20,7 +20,7 @@ use super::arguments::check_unit;
 use super::dispatch::join;
 use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, json_len, out, page_of_window, page_window, short,
-    summary_classes,
+    summary_classes, trim_to_budget,
 };
 use crate::batch_cache::MAX_BATCH_BYTES;
 use crate::errors::{Error, invalid_arguments};
@@ -34,6 +34,24 @@ const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 /// At most this many `predict_batch` failures are listed inline.
 const MAX_FAILURES: usize = 50;
+
+macro_rules! predict_common {
+    ($a:expr, $max_det:expr) => {
+        PredictCommon {
+            conf: $a.conf,
+            iou: $a.iou,
+            tile: $a.tile,
+            tile_overlap: $a.tile_overlap,
+            tile_full_image: $a.tile_full_image,
+            tta: $a.tta,
+            tta_scales: $a.tta_scales,
+            tta_hflip: $a.tta_hflip,
+            max_det: $max_det,
+            thresholds_path: $a.thresholds_path,
+            per_class_conf: $a.per_class_conf,
+        }
+    };
+}
 
 impl Inner {
     pub(super) async fn list_models(&self, a: PageArgs) -> Result<Output, Error> {
@@ -184,54 +202,50 @@ impl Inner {
             }
             (None, Some(map)) => {
                 check_per_class_conf(&map, None).map_err(|e| invalid_arguments(e.body.message))?;
-                if map.is_empty() {
-                    Ok((default_conf, None, false))
-                } else {
-                    Ok((default_conf, Some(map), true))
-                }
+                Ok(if map.is_empty() { (default_conf, None, false) } else { (default_conf, Some(map), true) })
             }
             (None, None) => Ok((default_conf, None, false)),
         }
+    }
+
+    async fn prepare_predict(
+        &self,
+        p: PredictCommon,
+    ) -> Result<(PredictOptions, f32, Option<BTreeMap<u32, f32>>, bool), Error> {
+        if let Some(conf) = p.conf {
+            check_unit("conf", conf)?;
+        }
+        check_unit("iou", p.iou)?;
+        let options = build_predict_options(&p)?;
+        let (eff_conf, per_class_conf, conf_inclusive) =
+            self.resolve_predict_thresholds(p.conf, p.thresholds_path, p.per_class_conf).await?;
+        Ok((options, eff_conf, per_class_conf, conf_inclusive))
     }
 
     pub(super) async fn predict(&self, a: PredictArgs) -> Result<Output, Error> {
         if a.model_id.trim().is_empty() {
             return Err(invalid_arguments("model_id must not be empty"));
         }
-        if let Some(conf) = a.conf {
-            check_unit("conf", conf)?;
-        }
-        check_unit("iou", a.iou)?;
         if !(1..=300).contains(&a.max_det) {
             return Err(invalid_arguments(format!("max_det must be in 1..=300, got {}", a.max_det)));
         }
-        let options = build_predict_options(
-            a.tile,
-            a.tile_overlap,
-            a.tile_full_image,
-            a.tta,
-            a.tta_scales,
-            a.tta_hflip,
-            a.max_det as usize,
-        )?;
-        let (eff_conf, per_class_conf, conf_inclusive) =
-            self.resolve_predict_thresholds(a.conf, a.thresholds_path, a.per_class_conf).await?;
+        let (options, eff_conf, per_class_conf, conf_inclusive) =
+            self.prepare_predict(predict_common!(a, a.max_det as usize)).await?;
         // The file an `image_path` names, for a decode error (the server only sees the uploaded bytes).
         let mut file = None;
         let source = match (a.image_path, a.image_base64, a.dataset_id, a.image_id) {
             (Some(p), None, None, None) => {
                 file = Some(folo_api::json::path(&p));
                 let paths = self.paths.clone();
-                let read = move || read_image(&paths.resolve(&p)?);
-                let bytes = tokio::task::spawn_blocking(read).await.map_err(join)??;
-                if bytes.is_empty() {
-                    return Err(invalid_arguments("image must not be empty"));
-                }
+                let bytes = tokio::task::spawn_blocking(move || read_image(&paths.resolve(&p)?))
+                    .await
+                    .map_err(join)??;
                 PredictSource::Upload(bytes)
             }
             (None, Some(b64), None, None) => {
-                let decode = move || decode_image_base64(&b64, MAX_IMAGE_BYTES);
-                let bytes = tokio::task::spawn_blocking(decode).await.map_err(join)??;
+                let bytes = tokio::task::spawn_blocking(move || decode_image_base64(&b64, MAX_IMAGE_BYTES))
+                    .await
+                    .map_err(join)??;
                 if bytes.is_empty() {
                     return Err(invalid_arguments("image must not be empty"));
                 }
@@ -269,10 +283,7 @@ impl Inner {
             e
         })?;
         r.boxes.truncate(a.max_det as usize);
-        let mut dropped = 0;
-        while json_len(&r) > MAX_RESULT_BYTES && r.boxes.pop().is_some() {
-            dropped += 1;
-        }
+        let dropped = trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| r.boxes.pop().is_some());
         let mut summary = format!(
             "{} boxes on a {}x{} image in {:.1} ms ({})",
             r.boxes.len(),
@@ -292,21 +303,8 @@ impl Inner {
         a: PredictBatchArgs,
         progress: &mut Progress,
     ) -> Result<Output, Error> {
-        if let Some(conf) = a.conf {
-            check_unit("conf", conf)?;
-        }
-        check_unit("iou", a.iou)?;
-        let options = build_predict_options(
-            a.tile,
-            a.tile_overlap,
-            a.tile_full_image,
-            a.tta,
-            a.tta_scales,
-            a.tta_hflip,
-            folo_api::default_max_det() as usize,
-        )?;
-        let (eff_conf, per_class_conf, conf_inclusive) =
-            self.resolve_predict_thresholds(a.conf, a.thresholds_path, a.per_class_conf).await?;
+        let (options, eff_conf, per_class_conf, conf_inclusive) =
+            self.prepare_predict(predict_common!(a, folo_api::default_max_det() as usize)).await?;
         // Validate input source shape and bounds before hitting the store or proxy server.
         let batch_input = match (a.paths, a.glob) {
             (Some(paths), None) => {
@@ -326,13 +324,8 @@ impl Inner {
         if let Some(map) = &per_class_conf {
             check_per_class_conf(map, Some(model.classes.len()))?;
         }
-        check_predict_workload(&options, model.imgsz, None).map_err(|e| {
-            let mut err = invalid_arguments(e.body.message);
-            if let Some(h) = e.body.hint {
-                err = err.hint(h);
-            }
-            err
-        })?;
+        check_predict_workload(&options, model.imgsz, None)
+            .map_err(|e| e.body.hint.into_iter().fold(invalid_arguments(e.body.message), Error::hint))?;
         let paths: Vec<(String, BatchPath)> = match batch_input {
             Ok(paths) => {
                 let policy = self.paths.clone();
@@ -447,7 +440,7 @@ impl Inner {
             },
             details_uri: details_uri.clone(),
         };
-        while json_len(&result) > MAX_RESULT_BYTES && result.failed.pop().is_some() {}
+        trim_to_budget(&mut result, MAX_RESULT_BYTES, |r| r.failed.pop().is_some());
         let summary = format!(
             "{processed} images, {boxes_total} boxes, {failed_total} failed; per-image boxes at {details_uri}"
         );
@@ -483,26 +476,33 @@ impl Inner {
     }
 }
 
+macro_rules! map_fields {
+    ($src:expr => $dst:ident { $($f:ident),* $(,)? }) => {
+        $dst { $($f: $src.$f),* }
+    };
+}
+
+struct PredictCommon {
+    conf: Option<f32>,
+    iou: f32,
+    tile: Option<u32>,
+    tile_overlap: Option<f32>,
+    tile_full_image: Option<bool>,
+    tta: bool,
+    tta_scales: Option<Vec<f32>>,
+    tta_hflip: Option<bool>,
+    max_det: usize,
+    thresholds_path: Option<String>,
+    per_class_conf: Option<BTreeMap<u32, f32>>,
+}
+
 fn threshold_calibration_out(c: ThresholdCalibration) -> ThresholdCalibrationOut {
     ThresholdCalibrationOut {
-        global: OperatingPointOut {
-            best_conf: c.global.best_conf,
-            best_f1: c.global.best_f1,
-            precision: c.global.precision,
-            recall: c.global.recall,
-        },
+        global: map_fields!(c.global => OperatingPointOut { best_conf, best_f1, precision, recall }),
         per_class: c
             .per_class
             .into_iter()
-            .map(|p| ClassThresholdOut {
-                class: p.class,
-                best_conf: p.best_conf,
-                best_f1: p.best_f1,
-                precision: p.precision,
-                recall: p.recall,
-                truths: p.truths,
-                preds: p.preds,
-            })
+            .map(|p| map_fields!(p => ClassThresholdOut { class, best_conf, best_f1, precision, recall, truths, preds }))
             .collect(),
         macro_f1: c.macro_f1,
     }
@@ -517,12 +517,13 @@ fn fit_val_result(result: &mut ValToolResult) -> bool {
     if json_len(result) <= MAX_RESULT_BYTES {
         return false;
     }
+    let trim_worst = |r: &mut ValToolResult| {
+        trim_to_budget(r, MAX_RESULT_BYTES, |r| {
+            r.diagnostics.as_mut().and_then(|d| d.worst_images.pop()).is_some()
+        });
+    };
     let saved_worst = result.diagnostics.as_ref().map(|d| d.worst_images.clone());
-    while json_len(result) > MAX_RESULT_BYTES {
-        if result.diagnostics.as_mut().and_then(|d| d.worst_images.pop()).is_none() {
-            break;
-        }
-    }
+    trim_worst(result);
     if json_len(result) <= MAX_RESULT_BYTES {
         return false;
     }
@@ -531,17 +532,17 @@ fn fit_val_result(result: &mut ValToolResult) -> bool {
         if let Some(d) = result.diagnostics.as_mut() {
             d.worst_images = worst;
         }
-        while json_len(result) > MAX_RESULT_BYTES {
-            if result.diagnostics.as_mut().and_then(|d| d.worst_images.pop()).is_none() {
-                break;
-            }
-        }
+        trim_worst(result);
     }
     omitted
 }
 
-/// Reads and validates a `ThresholdCalibration` JSON file saved by `folo val --save-thresholds`.
-fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
+/// Reads a regular file up to `max_bytes`, mapping `NotFound` to `path_not_found` and oversize via `on_too_large`.
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: u64,
+    on_too_large: impl FnOnce(&str, u64) -> Error,
+) -> Result<(String, Vec<u8>), Error> {
     let shown = folo_api::json::path(path);
     let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
@@ -552,13 +553,18 @@ fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
     if !meta.is_file() {
         return Err(invalid_arguments(format!("{shown} is not a file")));
     }
-    if meta.len() > MAX_THRESHOLDS_BYTES {
-        return Err(invalid_arguments(format!(
-            "{shown} is too large ({} bytes, max {MAX_THRESHOLDS_BYTES})",
-            meta.len()
-        )));
+    if meta.len() > max_bytes {
+        return Err(on_too_large(&shown, meta.len()));
     }
     let bytes = std::fs::read(path).map_err(|e| Error::internal(format!("reading {shown}: {e}")))?;
+    Ok((shown, bytes))
+}
+
+/// Reads and validates a `ThresholdCalibration` JSON file saved by `folo val --save-thresholds`.
+fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
+    let (shown, bytes) = read_bounded_file(path, MAX_THRESHOLDS_BYTES, |shown, len| {
+        invalid_arguments(format!("{shown} is too large ({len} bytes, max {MAX_THRESHOLDS_BYTES})"))
+    })?;
     let cal: ThresholdCalibration = serde_json::from_slice(&bytes)
         .map_err(|e| invalid_arguments(format!("{shown} is not valid ThresholdCalibration JSON: {e}")))?;
     cal.validate().map_err(|e| invalid_arguments(format!("{shown}: {e}")))?;
@@ -572,69 +578,43 @@ fn val_diagnostics_out(d: ValDiagnostics) -> ValDiagnosticsOut {
         bg_iou: d.bg_iou,
         images_diagnosed: d.images_diagnosed,
         failing_images: d.failing_images,
-        summary: ValDiagnosticsSummaryOut {
-            num_truths: d.summary.num_truths,
-            num_preds: d.summary.num_preds,
-            tp: d.summary.tp,
-            fp: d.summary.fp,
-            fn_count: d.summary.fn_count,
-            localization_errors: d.summary.localization_errors,
-            class_confusions: d.summary.class_confusions,
-            duplicate_errors: d.summary.duplicate_errors,
-            background_fp: d.summary.background_fp,
-            mean_f1: d.summary.mean_f1,
-            mean_tp_iou: d.summary.mean_tp_iou,
-        },
+        summary: map_fields!(d.summary => ValDiagnosticsSummaryOut {
+            num_truths, num_preds, tp, fp, fn_count, localization_errors,
+            class_confusions, duplicate_errors, background_fp, mean_f1, mean_tp_iou,
+        }),
         worst_images: d
             .worst_images
             .into_iter()
-            .map(|w| ImageDiagnosticsOut {
-                image_index: w.image_index,
-                image_id: w.image_id,
-                num_truths: w.num_truths,
-                num_preds: w.num_preds,
-                tp: w.tp,
-                fp: w.fp,
-                fn_count: w.fn_count,
-                localization_errors: w.localization_errors,
-                class_confusions: w.class_confusions,
-                duplicate_errors: w.duplicate_errors,
-                background_fp: w.background_fp,
-                f1: w.f1,
-                mean_tp_iou: w.mean_tp_iou,
+            .map(|w| {
+                map_fields!(w => ImageDiagnosticsOut {
+                    image_index, image_id, num_truths, num_preds, tp, fp, fn_count,
+                    localization_errors, class_confusions, duplicate_errors, background_fp, f1, mean_tp_iou,
+                })
             })
             .collect(),
     }
 }
 
 /// Builds and validates optional SAHI tiling or TTA settings upfront before touching the store or proxy.
-fn build_predict_options(
-    tile: Option<u32>,
-    tile_overlap: Option<f32>,
-    tile_full_image: Option<bool>,
-    tta: bool,
-    tta_scales: Option<Vec<f32>>,
-    tta_hflip: Option<bool>,
-    max_det: usize,
-) -> Result<PredictOptions, Error> {
-    if tile.is_none() && (tile_overlap.is_some() || tile_full_image.is_some()) {
+fn build_predict_options(p: &PredictCommon) -> Result<PredictOptions, Error> {
+    if p.tile.is_none() && (p.tile_overlap.is_some() || p.tile_full_image.is_some()) {
         return Err(invalid_arguments("tile_overlap and tile_full_image require `tile` to be set"));
     }
-    if !tta && (tta_scales.is_some() || tta_hflip.is_some()) {
+    if !p.tta && (p.tta_scales.is_some() || p.tta_hflip.is_some()) {
         return Err(invalid_arguments("tta_scales and tta_hflip require `tta: true`"));
     }
-    if tile.is_some() && tta {
+    if p.tile.is_some() && p.tta {
         return Err(invalid_arguments("`tile` and `tta` cannot be combined in the same prediction call"));
     }
-    let tile_cfg = if let Some(size) = tile {
-        let overlap = tile_overlap.unwrap_or(0.2);
+    let tile_cfg = if let Some(size) = p.tile {
+        let overlap = p.tile_overlap.unwrap_or(0.2);
         let cfg = TileConfig {
             tile_width: size,
             tile_height: size,
             overlap_x: overlap,
             overlap_y: overlap,
-            full_image: tile_full_image.unwrap_or(true),
-            max_det,
+            full_image: p.tile_full_image.unwrap_or(true),
+            max_det: p.max_det,
             ..TileConfig::default()
         };
         cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
@@ -642,9 +622,9 @@ fn build_predict_options(
     } else {
         None
     };
-    let tta_cfg = if tta {
-        let scales = tta_scales.unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
-        let cfg = TtaConfig { hflip: tta_hflip.unwrap_or(true), scales, ..TtaConfig::default() };
+    let tta_cfg = if p.tta {
+        let scales = p.tta_scales.clone().unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
+        let cfg = TtaConfig { hflip: p.tta_hflip.unwrap_or(true), scales, ..TtaConfig::default() };
         cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
         Some(cfg)
     } else {
@@ -657,21 +637,7 @@ fn build_predict_options(
 
 /// Reads an image file for inference (non-empty, at most 64 MiB).
 fn read_image(path: &Path) -> Result<Vec<u8>, Error> {
-    let meta = std::fs::metadata(path).map_err(|_| {
-        Error::new(
-            http::StatusCode::NOT_FOUND,
-            "path_not_found",
-            format!("{} does not exist", folo_api::json::path(path)),
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(invalid_arguments(format!("{} is not a file", folo_api::json::path(path))));
-    }
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(too_large(&folo_api::json::path(path)));
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|e| Error::internal(format!("reading {}: {e}", folo_api::json::path(path))))?;
+    let (_, bytes) = read_bounded_file(path, MAX_IMAGE_BYTES, |shown, _| too_large(shown))?;
     if bytes.is_empty() {
         return Err(invalid_arguments("image must not be empty"));
     }

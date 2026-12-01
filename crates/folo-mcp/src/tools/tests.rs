@@ -1,6 +1,4 @@
-//! Unit tests of the tools: the tool count and list the docs and llms.txt state, schema memoization and unique
-//! names, unknown arguments, paging and size limits, run warnings and config diffs, issue filtering for an older
-//! server, and capped run names.
+//! Unit tests of the tools and shared test helpers (`harness`) used across `src/tools/*_tests.rs`.
 
 use super::*;
 use folo_api::{IssuePage, IssueSeverity, LogLevel, LogLine};
@@ -11,42 +9,256 @@ use super::datasets::list_issues_compat;
 use super::models::decode_image_base64;
 use super::results::{MAX_RESULT_BYTES, MAX_SUMMARY_CHARS, cursor_at, json_len, out, page_of};
 use super::runs::{MAX_WARNINGS, config_diff, log_warnings};
-use crate::errors::Error;
+use harness::*;
 
-/// The tool count the docs state, and llms.txt's tool list, follow [`TOOLS`] (DOGFOOD-1, -2 and -3 each found
-/// a stale count).
+/// Shared test helpers for MCP tool unit tests (server builders, loopback proxy, fake HTTP, call wrappers).
+pub(super) mod harness {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use folo_server::Store;
+    use serde_json::Value;
+
+    use crate::Options;
+    use crate::errors::Error;
+    use crate::proxy::HttpStore;
+    use crate::server::FoloMcp;
+    use crate::tools::results::Output;
+    use crate::tools::{Progress, find};
+
+    pub(in crate::tools) fn opts(dir: &Path, confine: bool) -> Options {
+        Options {
+            data_dir: dir.to_path_buf(),
+            read_only: false,
+            confine,
+            device: "cpu".into(),
+            published_weights: None,
+        }
+    }
+
+    pub(in crate::tools) fn mock_mcp(dir: &Path, confine: bool) -> FoloMcp {
+        FoloMcp::new(Arc::new(folo_server::MockStore::new()), None, opts(dir, confine))
+    }
+
+    pub(in crate::tools) fn real_mcp(
+        store: &Arc<folo_server::RealStore>,
+        dir: &Path,
+        confine: bool,
+    ) -> FoloMcp {
+        FoloMcp::new(store.clone(), None, opts(dir, confine))
+    }
+
+    pub(in crate::tools) fn proxy_mcp(url: &str, dir: &Path, confine: bool) -> FoloMcp {
+        proxy_mcp_with(Arc::new(HttpStore::new(url, None)), dir, confine)
+    }
+
+    pub(in crate::tools) fn proxy_mcp_with(http: Arc<HttpStore>, dir: &Path, confine: bool) -> FoloMcp {
+        FoloMcp::new(http.clone(), Some(http), opts(dir, confine))
+    }
+
+    pub(in crate::tools) fn proxy_mcp_features(
+        url: &str,
+        dir: &Path,
+        confine: bool,
+        features: &[&str],
+    ) -> FoloMcp {
+        let feats = features.iter().map(|s| (*s).to_string()).collect();
+        proxy_mcp_with(Arc::new(HttpStore::new(url, None).assume_features(feats)), dir, confine)
+    }
+
+    pub(in crate::tools) fn synth_dataset(
+        store: &folo_server::RealStore,
+        name: &str,
+        images: u64,
+        classes: &[&str],
+        seed: u64,
+    ) -> folo_api::Dataset {
+        store
+            .create_synthetic(folo_api::SyntheticDataset {
+                name: name.into(),
+                images,
+                classes: classes.iter().map(|c| (*c).into()).collect(),
+                imgsz: 64,
+                seed,
+            })
+            .unwrap()
+    }
+
+    pub(in crate::tools) fn json_merge(mut base: Value, extra: Value) -> Value {
+        base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        base
+    }
+
+    pub(in crate::tools) async fn call_raw(s: &FoloMcp, tool: &str, args: Value) -> Result<Output, Error> {
+        let args = args.as_object().unwrap().clone();
+        s.inner.call(find(tool).unwrap(), args, &mut Progress::none()).await
+    }
+
+    pub(in crate::tools) async fn call_ok(s: &FoloMcp, tool: &str, args: Value) -> Value {
+        call_raw(s, tool, args)
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: {} {}", e.body.code, e.body.message))
+            .value
+    }
+
+    pub(in crate::tools) async fn call_err(s: &FoloMcp, tool: &str, args: Value) -> Error {
+        call_raw(s, tool, args).await.err().unwrap_or_else(|| panic!("{tool} should fail"))
+    }
+
+    pub(in crate::tools) async fn call_code(s: &FoloMcp, tool: &str, args: Value) -> String {
+        call_err(s, tool, args).await.body.code
+    }
+
+    /// Loopback `folo_server::Server` for proxy-mode tests.
+    pub(in crate::tools) struct LoopbackServer {
+        pub url: String,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    }
+
+    impl LoopbackServer {
+        pub async fn start(store: Arc<dyn Store>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let srv = folo_server::Server::new(store, Default::default());
+            let task = tokio::spawn(srv.serve(listener, async move {
+                let _ = stopped.await;
+            }));
+            Self { url, stop: Some(stop), task: Some(task) }
+        }
+
+        pub async fn shutdown(mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        }
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// TCP listener that counts accepted connections and drops them immediately (verifies upfront validation).
+    pub(in crate::tools) struct CountingListener {
+        pub url: String,
+        hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CountingListener {
+        pub async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            Self { url, hits, task }
+        }
+
+        pub fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        pub async fn stop(self) {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+    }
+
+    /// Spawns a one-shot HTTP server serving sequential `(status, json_body)` responses and returning raw requests.
+    pub(in crate::tools) fn spawn_canned_http(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::with_capacity(responses.len());
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let (mut raw, mut content_len) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    raw.push_str(&line);
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                if content_len > 0 {
+                    let mut req_body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut req_body);
+                    raw.push_str(&String::from_utf8_lossy(&req_body));
+                }
+                requests.push(raw);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    pub(in crate::tools) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
+        image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).save(path).unwrap();
+    }
+
+    pub(in crate::tools) fn png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        folo_data::encode(&folo_data::Image::new(w, h, rgb), folo_data::ImageFormat::Png).unwrap()
+    }
+}
+
+/// The tool count the docs state, and llms.txt's tool list, follow [`TOOLS`].
 #[test]
 fn docs_name_every_tool() {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let count = format!("{} tools", TOOLS.len());
     for doc in ["README.md", "docs/QUICKSTART.md", "docs/MCP.md", "llms.txt"] {
-        let text = std::fs::read_to_string(repo.join(doc)).unwrap();
-        assert!(text.contains(&count), "{doc} does not say \"{count}\"");
+        assert!(std::fs::read_to_string(repo.join(doc)).unwrap().contains(&count), "{doc} missing {count}");
     }
     let llms = std::fs::read_to_string(repo.join("llms.txt")).unwrap();
     let list = llms.split_once(&count).unwrap().1.split_once("- **CLI:**").unwrap().0;
     for t in TOOLS {
-        assert!(list.contains(t.name), "llms.txt's tool list leaves out {}", t.name);
+        assert!(list.contains(t.name), "llms.txt leaves out {}", t.name);
     }
 }
 
-/// An oversized `image_base64` answers as an oversized image file does (docs/MCP.md). The limit is a parameter, so
-/// the boundary is tested on a few bytes rather than 64 MiB: padding makes 4, 5 and 6 bytes the same 8 characters.
 #[test]
 fn an_oversized_base64_image_is_payload_too_large() {
     const MAX: u64 = 4;
     assert_eq!(decode_image_base64("AAAAAA==", MAX).unwrap().len(), 4);
-    assert_eq!(
-        decode_image_base64("  AAAAAA==\r\n", MAX).unwrap().len(),
-        4,
-        "whitespace around it is not counted"
-    );
+    assert_eq!(decode_image_base64("  AAAAAA==\r\n", MAX).unwrap().len(), 4);
     for over in ["AAAAAAA=", "AAAAAAAA", " AAAAAAA= ", "AAAAAAAAAAAA"] {
         let e = decode_image_base64(over, MAX).unwrap_err();
         assert_eq!((e.status.as_u16(), e.body.code.as_str()), (413, "payload_too_large"), "{over}");
         assert_eq!(e.body.message, "image_base64 is larger than 64 MiB");
     }
-    // Not base64 is still its own error, and an over-long string is refused before it is decoded.
     assert_eq!(decode_image_base64("not base64!", 64).unwrap_err().body.code, "invalid_arguments");
     assert_eq!(decode_image_base64(&"!".repeat(13), MAX).unwrap_err().body.code, "payload_too_large");
 }
@@ -63,29 +275,36 @@ fn run_status_lists_distinct_warnings() {
     log.extend((0..10).map(|i| line(LogLevel::Warn, &format!("epoch 1 batch {i}: non-finite loss"))));
     let w = log_warnings(&log);
     assert_eq!(w.len(), MAX_WARNINGS);
-    assert_eq!(w[0], "this run takes only 36 optimizer steps");
-    assert_eq!(w[1], "epoch 1 batch 0: non-finite loss");
+    assert_eq!(
+        (w[0].as_str(), w[1].as_str()),
+        ("this run takes only 36 optimizer steps", "epoch 1 batch 0: non-finite loss")
+    );
     assert!(log_warnings(&log[..1]).is_empty());
 }
 
 #[test]
 fn unknown_arguments_are_rejected_with_a_suggestion() {
     let args = |v: Value| v.as_object().unwrap().clone();
-    let train = find("train").unwrap();
-    let schema = train.input_schema();
+    let schema = find("train").unwrap().input_schema();
     assert_eq!(schema.get("additionalProperties"), Some(&json!(false)));
-    let ok = args(json!({ "dataset_id": "ds_1", "epochs": 1, "lr0": 0.1, "augment": { "mosaic": 0.5 } }));
-    assert!(unknown_argument("train", schema, &ok).is_none());
-    assert!(unknown_argument("train", schema, &args(json!({ "resume_run_id": "run_1" }))).is_none());
+    for ok in [
+        json!({ "dataset_id": "ds_1", "epochs": 1, "lr0": 0.1, "augment": { "mosaic": 0.5 } }),
+        json!({ "resume_run_id": "run_1" }),
+    ] {
+        assert!(unknown_argument("train", schema, &args(ok)).is_none());
+    }
     let e = unknown_argument("train", schema, &args(json!({ "dataset_id": "d", "lr": 0.1 }))).unwrap();
-    assert_eq!(e.body.code, "invalid_arguments");
-    assert_eq!(e.body.message, "unknown argument `lr`; did you mean `lr0`?");
+    assert_eq!(
+        (e.body.code.as_str(), e.body.message.as_str()),
+        ("invalid_arguments", "unknown argument `lr`; did you mean `lr0`?")
+    );
     assert!(e.body.hint.as_deref().unwrap().contains("dataset_id"));
     let e =
         unknown_argument("train", schema, &args(json!({ "dataset_id": "d", "model": "folo-s" }))).unwrap();
     assert!(e.body.message.contains("did you mean `arch`?"), "{}", e.body.message);
-    let nested = args(json!({ "dataset_id": "d", "augment": { "mosiac": 0.5 } }));
-    let e = unknown_argument("train", schema, &nested).unwrap();
+    let e =
+        unknown_argument("train", schema, &args(json!({ "dataset_id": "d", "augment": { "mosiac": 0.5 } })))
+            .unwrap();
     assert_eq!(e.body.message, "unknown argument `augment.mosiac`; did you mean `mosaic`?");
     for t in TOOLS {
         let s = t.input_schema();
@@ -99,26 +318,12 @@ fn tool_schemas_are_memoized_and_names_are_unique() {
     let mut seen = std::collections::HashSet::new();
     for t in TOOLS {
         assert!(seen.insert(t.name), "duplicate tool name `{}`", t.name);
-        let in_a = t.input_schema();
-        let in_b = t.input_schema();
-        assert!(Arc::ptr_eq(in_a, in_b), "{}: input schema not memoized", t.name);
-        let out_a = t.output_schema();
-        let out_b = t.output_schema();
-        assert!(Arc::ptr_eq(out_a, out_b), "{}: output schema not memoized", t.name);
-        let tool_a = t.tool();
-        let tool_b = t.tool();
-        assert!(Arc::ptr_eq(&tool_a.input_schema, in_a), "{}: tool() rebuilt input schema", t.name);
-        assert!(Arc::ptr_eq(&tool_a.input_schema, &tool_b.input_schema), "{}", t.name);
-        assert!(
-            Arc::ptr_eq(tool_a.output_schema.as_ref().unwrap(), out_a),
-            "{}: tool() rebuilt output schema",
-            t.name
-        );
-        assert!(
-            Arc::ptr_eq(tool_a.output_schema.as_ref().unwrap(), tool_b.output_schema.as_ref().unwrap()),
-            "{}",
-            t.name
-        );
+        let (in_a, out_a) = (t.input_schema(), t.output_schema());
+        assert!(Arc::ptr_eq(in_a, t.input_schema()) && Arc::ptr_eq(out_a, t.output_schema()), "{}", t.name);
+        let (a, b) = (t.tool(), t.tool());
+        assert!(Arc::ptr_eq(&a.input_schema, in_a) && Arc::ptr_eq(&a.input_schema, &b.input_schema));
+        let (oa, ob) = (a.output_schema.as_ref().unwrap(), b.output_schema.as_ref().unwrap());
+        assert!(Arc::ptr_eq(oa, out_a) && Arc::ptr_eq(oa, ob), "{}", t.name);
     }
 }
 
@@ -133,32 +338,28 @@ fn issues_from_an_older_server_are_filtered_and_counted_here() {
         message: "m".into(),
         fix: None,
     };
-    // 60 background images, then one error: an old server ignores `severity` and sends no counts.
     let mut all: Vec<DatasetIssue> = (0..60).map(|_| issue("empty_image", IssueSeverity::Info)).collect();
     all.push(issue("class_overflow", IssueSeverity::Error));
-    let old = |q: &IssueQuery| -> Result<IssuePage, Error> {
-        let page = all.iter().skip(q.offset as usize).take(q.limit as usize).cloned().collect();
-        Ok(IssuePage { total: all.len() as u64, issues: page, counts: IssueCounts::default() })
+    let slice_page = |src: &[DatasetIssue], q: &IssueQuery| {
+        let issues = src.iter().skip(q.offset as usize).take(q.limit as usize).cloned().collect();
+        Ok(IssuePage { total: src.len() as u64, issues, counts: IssueCounts::default() })
     };
     let q = IssueQuery { severity: Some(IssueSeverity::Error), limit: 50, ..IssueQuery::default() };
-    let page = list_issues_compat(old, &q).unwrap();
-    assert_eq!((page.total, page.issues.len()), (1, 1));
-    assert_eq!(page.issues[0].kind, "class_overflow");
+    let page = list_issues_compat(|q| slice_page(&all, q), &q).unwrap();
+    assert_eq!((page.total, page.issues.len(), page.issues[0].kind.as_str()), (1, 1, "class_overflow"));
     assert_eq!((page.counts.error, page.counts.info), (1, 60));
-    // A new server's answer is used as is, also an empty one.
-    let new = |q: &IssueQuery| Ok(q.page(all.iter()));
-    assert_eq!(list_issues_compat(new, &q).unwrap(), q.page(all.iter()));
-    let none = |_: &IssueQuery| Ok(IssuePage { total: 0, issues: vec![], counts: IssueCounts::default() });
-    assert_eq!(list_issues_compat(none, &q).unwrap().total, 0);
-    // An old server that honours `kind`: a kind without matches still gets the dataset-wide counts.
-    let old_kind = |q: &IssueQuery| -> Result<IssuePage, Error> {
-        let m: Vec<_> =
-            all.iter().filter(|i| q.kind.as_ref().is_none_or(|k| *k == i.kind)).cloned().collect();
-        let page = m.iter().skip(q.offset as usize).take(q.limit as usize).cloned().collect();
-        Ok(IssuePage { total: m.len() as u64, issues: page, counts: IssueCounts::default() })
-    };
+    assert_eq!(list_issues_compat(|q| Ok(q.page(all.iter())), &q).unwrap(), q.page(all.iter()));
+    assert_eq!(list_issues_compat(|q| slice_page(&[], q), &q).unwrap().total, 0);
     let q = IssueQuery { kind: Some("clipped_box".into()), limit: 50, ..IssueQuery::default() };
-    let page = list_issues_compat(old_kind, &q).unwrap();
+    let page = list_issues_compat(
+        |q| {
+            let m: Vec<_> =
+                all.iter().filter(|i| q.kind.as_ref().is_none_or(|k| *k == i.kind)).cloned().collect();
+            slice_page(&m, q)
+        },
+        &q,
+    )
+    .unwrap();
     assert_eq!((page.total, page.counts.error, page.counts.info), (0, 1, 60));
 }
 
@@ -166,27 +367,23 @@ fn issues_from_an_older_server_are_filtered_and_counted_here() {
 fn pages_fit_the_budget() {
     let items: Vec<String> = (0..500).map(|i| format!("{i:0>200}")).collect();
     let p = page_of(items, None, Some(200)).unwrap();
-    assert!(p.items.len() < 200);
-    assert!(json_len(&p) <= MAX_RESULT_BYTES);
-    let next = p.next_cursor.clone().unwrap();
-    assert_eq!(next, cursor_at(p.items.len() as u64));
+    assert!(p.items.len() < 200 && json_len(&p) <= MAX_RESULT_BYTES);
+    assert_eq!(p.next_cursor, Some(cursor_at(p.items.len() as u64)));
     let items: Vec<u32> = (0..10).collect();
     let p = page_of(items.clone(), Some("o8"), Some(5)).unwrap();
-    assert_eq!(p.items, vec![8, 9]);
-    assert!(p.next_cursor.is_none());
+    assert_eq!((p.items, p.next_cursor), (vec![8, 9], None));
     assert!(page_of(items.clone(), Some("bogus"), None).is_err());
     assert!(page_of(items, None, Some(201)).is_err());
 }
 
 #[test]
 fn oversized_results_are_tool_errors() {
-    let big = vec!["z".repeat(1000); 40];
-    let e = out(&big, "s").err().unwrap();
-    assert_eq!(e.body.code, "result_too_large");
-    let ok = out(&json!({ "a": 1 }), "w".repeat(1000)).ok().unwrap();
-    assert_eq!(ok.summary.chars().count(), MAX_SUMMARY_CHARS + 1);
-    assert_eq!(short("héllo", 2), "hé…");
-    assert_eq!(short("hi", 2), "hi");
+    assert_eq!(out(&vec!["z".repeat(1000); 40], "s").err().unwrap().body.code, "result_too_large");
+    assert_eq!(
+        out(&json!({ "a": 1 }), "w".repeat(1000)).unwrap().summary.chars().count(),
+        MAX_SUMMARY_CHARS + 1
+    );
+    assert_eq!((short("héllo", 2).as_str(), short("hi", 2).as_str()), ("hé…", "hi"));
 }
 
 #[test]
@@ -198,50 +395,34 @@ fn diff_lists_differing_fields() {
     assert_eq!(d["epochs"], vec![json!(10), json!(20)]);
 }
 
-/// `train` takes a run name as long as the server does (`POST /api/runs`: 64 characters), and its inputSchema says so.
 #[tokio::test]
 async fn train_names_are_capped_as_the_server_caps_them() {
     use folo_server::store::{MAX_RUN_NAME_CHARS, Store};
-    let schema = find("train").unwrap().input_schema();
-    assert_eq!(schema["properties"]["name"]["maxLength"], json!(MAX_RUN_NAME_CHARS));
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
-    let ds = store.list_datasets().unwrap().remove(0).id;
+    assert_eq!(
+        find("train").unwrap().input_schema()["properties"]["name"]["maxLength"],
+        json!(MAX_RUN_NAME_CHARS)
+    );
     let home = folo_test_support::TestDir::new("mcp-train-name");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let args = |n: usize| {
-        json!({ "dataset_id": ds, "name": "é".repeat(n), "epochs": 1 }).as_object().unwrap().clone()
-    };
-    let e = server.inner.train(args(MAX_RUN_NAME_CHARS + 1)).await.err().unwrap();
+    let store = Arc::new(folo_server::MockStore::new());
+    let ds = store.list_datasets().unwrap().remove(0).id;
+    let server = crate::server::FoloMcp::new(store, None, opts(home.path(), false));
+    let args = |n: usize| json!({ "dataset_id": ds, "name": "é".repeat(n), "epochs": 1 });
+    let e = call_err(&server, "train", args(MAX_RUN_NAME_CHARS + 1)).await;
     assert_eq!(
         (e.body.code.as_str(), e.body.message.as_str()),
         ("invalid_arguments", "name must be at most 64 characters")
     );
-    assert!(server.inner.train(args(MAX_RUN_NAME_CHARS)).await.is_ok());
+    call_ok(&server, "train", args(MAX_RUN_NAME_CHARS)).await;
 }
 
 #[test]
 fn tool_annotations_match_tool_semantics() {
-    let mut destructive = Vec::new();
-    let mut idempotent_mutating = Vec::new();
-    let mut open_world = Vec::new();
+    let (mut destructive, mut idempotent_mutating, mut open_world) = (Vec::new(), Vec::new(), Vec::new());
     for t in TOOLS {
         let ann = t.tool().annotations.expect("every tool carries annotations");
-        assert_eq!(ann.read_only_hint, Some(!t.mutating), "{}: read_only_hint", t.name);
+        assert_eq!(ann.read_only_hint, Some(!t.mutating), "{}", t.name);
         if !t.mutating {
-            assert_eq!(ann.idempotent_hint, Some(true), "{}: read-only tool must be idempotent", t.name);
-            assert_eq!(
-                ann.destructive_hint,
-                Some(false),
-                "{}: read-only tool must not be destructive",
-                t.name
-            );
+            assert_eq!((ann.idempotent_hint, ann.destructive_hint), (Some(true), Some(false)), "{}", t.name);
         } else if ann.idempotent_hint == Some(true) {
             idempotent_mutating.push(t.name);
         }
@@ -267,31 +448,27 @@ fn tool_annotations_match_tool_semantics() {
 fn closest_match_and_closest_named_suggest_accurately() {
     use super::arguments::{MAX_SUGGEST_CHARS, closest_match, closest_named};
 
-    // Case-insensitive exact match, while exact matches and unrelated 3-char strings return None.
-    assert_eq!(closest_match("api", &["API", "CLI", "MCP"]), Some("API"));
-    assert_eq!(closest_match("agent_cookbook", &["API", "AGENT_COOKBOOK"]), Some("AGENT_COOKBOOK"));
-    assert_eq!(closest_match("API", &["API", "CLI"]), None);
-    assert_eq!(closest_match("CLI", &["API", "MCP"]), None);
-    assert_eq!(closest_match("MPC", &["API", "MCP"]), Some("MCP"));
-
-    // Adjacent transposition (OSA distance 1) and 1-2 edit typos.
-    assert_eq!(closest_match("predcit", &["predict", "predict_batch", "train"]), Some("predict"));
-    assert_eq!(closest_match("empty_iamge", &folo_api::ISSUE_KINDS), Some("empty_image"));
-    assert_eq!(closest_match("list_runss", &["list_runs", "list_models"]), Some("list_runs"));
-
-    // Unambiguous prefix and nested prefix hierarchy work, while ambiguous siblings do not guess.
-    assert_eq!(closest_match("ds_5a", &["ds_5a1e", "ds_7c2f"]), Some("ds_5a1e"));
-    assert_eq!(closest_match("pred", &["predict", "predict_batch", "train"]), Some("predict"));
-    assert_eq!(closest_match("ds_", &["ds_5a1e", "ds_7c2f"]), None);
-    assert_eq!(closest_match("list_", &["list_runs", "list_models", "list_datasets"]), None);
-
-    // Distant or oversized needles return None cleanly.
-    assert_eq!(closest_match("typo", &folo_api::ISSUE_KINDS), None);
-    assert_eq!(closest_match("no_such_tool", &["train", "val", "predict"]), None);
+    for (needle, cands, want) in [
+        ("api", &["API", "CLI", "MCP"][..], Some("API")),
+        ("agent_cookbook", &["API", "AGENT_COOKBOOK"][..], Some("AGENT_COOKBOOK")),
+        ("API", &["API", "CLI"][..], None),
+        ("CLI", &["API", "MCP"][..], None),
+        ("MPC", &["API", "MCP"][..], Some("MCP")),
+        ("predcit", &["predict", "predict_batch", "train"][..], Some("predict")),
+        ("empty_iamge", &folo_api::ISSUE_KINDS[..], Some("empty_image")),
+        ("list_runss", &["list_runs", "list_models"][..], Some("list_runs")),
+        ("ds_5a", &["ds_5a1e", "ds_7c2f"][..], Some("ds_5a1e")),
+        ("pred", &["predict", "predict_batch", "train"][..], Some("predict")),
+        ("ds_", &["ds_5a1e", "ds_7c2f"][..], None),
+        ("list_", &["list_runs", "list_models", "list_datasets"][..], None),
+        ("typo", &folo_api::ISSUE_KINDS[..], None),
+        ("no_such_tool", &["train", "val", "predict"][..], None),
+        ("", &["train"][..], None),
+    ] {
+        assert_eq!(closest_match(needle, cands), want, "{needle}");
+    }
     assert_eq!(closest_match(&"a".repeat(MAX_SUGGEST_CHARS + 1), &["a", "aa"]), None);
-    assert_eq!(closest_match("", &["train"]), None);
 
-    // Named entities: ID typo, unique display name, display name typo, and duplicate-name ambiguity.
     let items = vec![
         ("ds_5a1e".into(), "shapes".into()),
         ("ds_7c2f".into(), "traffic-cams".into()),
@@ -299,94 +476,70 @@ fn closest_match_and_closest_named_suggest_accurately() {
         ("ds_9002".into(), "dup".into()),
         ("ds_9003".into(), "dups".into()),
     ];
-    assert_eq!(closest_named("ds_5a1f", &items), Some(("ds_5a1e", "shapes")));
-    assert_eq!(closest_named("shapes", &items), Some(("ds_5a1e", "shapes")));
-    assert_eq!(closest_named("shapess", &items), Some(("ds_5a1e", "shapes")));
-    // Ambiguous duplicate names must not fall through to a neighboring name like `dups`.
-    assert_eq!(closest_named("dup", &items), None);
-    assert_eq!(closest_named("du", &items), None);
-    assert_eq!(closest_named("dupx", &items), None);
+    for (needle, want) in [
+        ("ds_5a1f", Some(("ds_5a1e", "shapes"))),
+        ("shapes", Some(("ds_5a1e", "shapes"))),
+        ("shapess", Some(("ds_5a1e", "shapes"))),
+        ("dup", None),
+        ("du", None),
+        ("dupx", None),
+    ] {
+        assert_eq!(closest_named(needle, &items), want, "{needle}");
+    }
 
-    // Case-insensitive alias that is absent from a tool's schema still falls through to closest_match.
-    let register = find("register_dataset").unwrap();
-    let e = unknown_argument(
-        "register_dataset",
-        register.input_schema(),
-        json!({ "PATH": "." }).as_object().unwrap(),
-    )
-    .unwrap();
+    let reg = find("register_dataset").unwrap();
+    let e =
+        unknown_argument("register_dataset", reg.input_schema(), json!({ "PATH": "." }).as_object().unwrap())
+            .unwrap();
     assert_eq!(e.body.message, "unknown argument `PATH`; did you mean `path`?");
 }
 
 #[tokio::test]
 async fn not_found_tool_errors_and_issue_kinds_include_suggestions() {
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let home = folo_test_support::TestDir::new("mcp-suggest");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let call = |tool: &str, v: Value| {
-        let def = find(tool).unwrap();
-        let args = v.as_object().unwrap().clone();
-        let inner = server.inner.clone();
-        let label = format!("{tool}({v})");
-        async move {
-            let mut p = Progress::none();
-            inner
-                .call(def, args, &mut p)
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{label} unexpectedly succeeded"))
-        }
-    };
+    let server = mock_mcp(home.path(), false);
 
-    // Dataset ID typo & display name suggestion preserve existing hint.
-    let e = call("get_dataset", json!({ "dataset_id": "ds_5a1f" })).await;
+    let e = call_err(&server, "get_dataset", json!({ "dataset_id": "ds_5a1f" })).await;
     assert_eq!(e.body.code, "dataset_not_found");
     let hint = e.body.hint.as_deref().unwrap();
-    assert!(hint.contains("list_datasets"), "{hint}");
-    assert!(hint.contains("did you mean `ds_5a1e`"), "{hint}");
+    assert!(hint.contains("list_datasets") && hint.contains("did you mean `ds_5a1e`"), "{hint}");
 
-    let e = call("get_dataset", json!({ "dataset_id": "shapes" })).await;
-    assert_eq!(e.body.code, "dataset_not_found");
-    assert!(e.body.hint.as_deref().unwrap().contains("did you mean `ds_5a1e`"), "{:?}", e.body.hint);
-
-    // Model ID typo (via predict and via train.weights).
-    let e = call("export", json!({ "model_id": "m_53d9", "format": "onnx" })).await;
-    assert_eq!(e.body.code, "model_not_found");
-    assert!(e.body.hint.as_deref().unwrap().contains("did you mean `m_53d1`"), "{:?}", e.body.hint);
-
-    let e = call("train", json!({ "dataset_id": "ds_5a1e", "arch": "folo-n", "weights": "m_53d9" })).await;
-    assert_eq!(e.body.code, "model_not_found");
-    assert!(e.body.hint.as_deref().unwrap().contains("did you mean `m_53d1`"), "{:?}", e.body.hint);
-
-    // Run ID typo (run_status and compare_runs).
-    let e = call("run_status", json!({ "run_id": "run_2b20" })).await;
-    assert_eq!(e.body.code, "run_not_found");
-    assert!(e.body.hint.as_deref().unwrap().contains("did you mean `run_2b02`"), "{:?}", e.body.hint);
-
-    let e = call("compare_runs", json!({ "run_ids": ["run_1a01", "run_2b20"] })).await;
-    assert_eq!(e.body.code, "run_not_found");
-    assert!(e.body.hint.as_deref().unwrap().contains("did you mean `run_2b02`"), "{:?}", e.body.hint);
-
-    // When compare_runs fails on an empty/overlong first ID, do not suggest for a later ID.
-    for first in [String::new(), "x".repeat(200)] {
-        let e = call("compare_runs", json!({ "run_ids": [first, "run_2b20"] })).await;
-        assert_eq!(e.body.code, "run_not_found");
-        assert!(
-            !e.body.hint.as_deref().unwrap_or("").contains("did you mean"),
-            "must not suggest for unreached index 1: {:?}",
-            e.body.hint
-        );
+    for (tool, args, code, want) in [
+        ("get_dataset", json!({ "dataset_id": "shapes" }), "dataset_not_found", "did you mean `ds_5a1e`"),
+        (
+            "export",
+            json!({ "model_id": "m_53d9", "format": "onnx" }),
+            "model_not_found",
+            "did you mean `m_53d1`",
+        ),
+        (
+            "train",
+            json!({ "dataset_id": "ds_5a1e", "arch": "folo-n", "weights": "m_53d9" }),
+            "model_not_found",
+            "did you mean `m_53d1`",
+        ),
+        ("run_status", json!({ "run_id": "run_2b20" }), "run_not_found", "did you mean `run_2b02`"),
+        (
+            "compare_runs",
+            json!({ "run_ids": ["run_1a01", "run_2b20"] }),
+            "run_not_found",
+            "did you mean `run_2b02`",
+        ),
+    ] {
+        let e = call_err(&server, tool, args).await;
+        assert_eq!(e.body.code, code, "{tool}");
+        assert!(e.body.hint.as_deref().unwrap().contains(want), "{tool}: {:?}", e.body.hint);
     }
 
-    // Unknown issue kind typo.
-    let e = call("list_dataset_issues", json!({ "dataset_id": "ds_7c2f", "kind": "empty_iamge" })).await;
+    for first in [String::new(), "x".repeat(200)] {
+        let e = call_err(&server, "compare_runs", json!({ "run_ids": [first, "run_2b20"] })).await;
+        assert_eq!(e.body.code, "run_not_found");
+        assert!(!e.body.hint.as_deref().unwrap_or("").contains("did you mean"), "{:?}", e.body.hint);
+    }
+
+    let e =
+        call_err(&server, "list_dataset_issues", json!({ "dataset_id": "ds_7c2f", "kind": "empty_iamge" }))
+            .await;
     assert_eq!(e.body.code, "invalid_arguments");
     assert!(e.body.message.contains("did you mean `empty_image`?"), "{}", e.body.message);
 }
@@ -395,213 +548,106 @@ async fn not_found_tool_errors_and_issue_kinds_include_suggestions() {
 async fn predict_batch_evicts_oldest_results_past_lru_cap() {
     use crate::batch_cache::{BatchLookup, MAX_BATCHES};
 
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let home = folo_test_support::TestDir::new("mcp-batch-lru");
-    let img_path = home.join("a.jpg");
-    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30])).save(&img_path).unwrap();
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let def = find("predict_batch").unwrap();
+    write_rgb(&home.join("a.jpg"), 16, 16, [10, 20, 30]);
+    let server = mock_mcp(home.path(), false);
+    let args = json!({ "model_id": "m_31aa", "paths": ["a.jpg"] });
     for i in 0..=MAX_BATCHES {
-        let mut p = Progress::none();
-        let out = server
-            .inner
-            .call(
-                def,
-                json!({ "model_id": "m_31aa", "paths": ["a.jpg"] }).as_object().unwrap().clone(),
-                &mut p,
-            )
-            .await
-            .unwrap();
-        assert_eq!(out.value["batch_id"], format!("pb_{}", i + 1));
-        // Touch pb_1 right after the first two batches so pb_2 becomes the LRU entry.
+        assert_eq!(
+            call_ok(&server, "predict_batch", args.clone()).await["batch_id"],
+            format!("pb_{}", i + 1)
+        );
         if i == 1 {
-            let mut cache = server.inner.batches.lock().unwrap();
-            assert!(matches!(cache.lookup("pb_1"), BatchLookup::Found(_)));
+            assert!(matches!(server.inner.batches.lock().unwrap().lookup("pb_1"), BatchLookup::Found(_)));
         }
     }
     {
         let mut cache = server.inner.batches.lock().unwrap();
         assert_eq!(cache.len(), MAX_BATCHES);
-        assert!(matches!(cache.lookup("pb_1"), BatchLookup::Found(_)), "promoted pb_1 must stay cached");
-        assert!(matches!(cache.lookup("pb_2"), BatchLookup::Evicted), "LRU pb_2 must be evicted");
+        assert!(matches!(cache.lookup("pb_1"), BatchLookup::Found(_)));
+        assert!(matches!(cache.lookup("pb_2"), BatchLookup::Evicted));
         assert!(matches!(cache.lookup(&format!("pb_{}", MAX_BATCHES + 1)), BatchLookup::Found(_)));
-
-        // An oversized batch exceeding the cache byte budget returns `payload_too_large` without evicting
-        // existing cached entries.
         *cache = crate::batch_cache::BatchCache::with_limits(MAX_BATCHES, 16);
-        assert!(cache.try_insert("pb_keep".into(), std::sync::Arc::new(json!({}))));
+        assert!(cache.try_insert("pb_keep".into(), Arc::new(json!({}))));
     }
-    let mut p = Progress::none();
-    let e = server
-        .inner
-        .call(def, json!({ "model_id": "m_31aa", "paths": ["a.jpg"] }).as_object().unwrap().clone(), &mut p)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.body.code, "payload_too_large");
-    let cache = server.inner.batches.lock().unwrap();
-    assert!(cache.contains("pb_keep"), "oversized batch must not evict valid cached entries");
+    assert_eq!(call_code(&server, "predict_batch", args).await, "payload_too_large");
+    assert!(server.inner.batches.lock().unwrap().contains("pb_keep"));
 }
 
 #[tokio::test]
 async fn predict_batch_confined_strips_verbatim_paths_and_records_missing_in_failed() {
     use crate::batch_cache::BatchLookup;
 
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let root = folo_test_support::TestDir::new("mcp-batch-confine");
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30])).save(data.join("a.png")).unwrap();
-    let opts = crate::Options {
-        data_dir: data.clone(),
-        read_only: false,
-        confine: true,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let def = find("predict_batch").unwrap();
+    write_rgb(&data.join("a.png"), 16, 16, [10, 20, 30]);
+    let server = mock_mcp(&data, true);
 
-    // 1. Glob under --confine strips Windows verbatim `\\?\` prefixes in the cached details resource.
-    let mut p = Progress::none();
-    let out = server
-        .inner
-        .call(def, json!({ "model_id": "m_31aa", "glob": "*.png" }).as_object().unwrap().clone(), &mut p)
-        .await
-        .unwrap();
-    assert_eq!(out.value["processed"], 1);
-    let batch_id = out.value["batch_id"].as_str().unwrap().to_string();
-    let details = match server.inner.batches.lock().unwrap().lookup(&batch_id) {
-        BatchLookup::Found(v) => v,
-        _ => panic!("expected cached batch {batch_id}"),
+    let out = call_ok(&server, "predict_batch", json!({ "model_id": "m_31aa", "glob": "*.png" })).await;
+    assert_eq!(out["processed"], 1);
+    let batch_id = out["batch_id"].as_str().unwrap();
+    let BatchLookup::Found(details) = server.inner.batches.lock().unwrap().lookup(batch_id) else {
+        panic!("expected cached batch {batch_id}");
     };
     let img_path = details["images"][0]["path"].as_str().unwrap();
-    assert!(!img_path.starts_with(r"\\?\"), "details path must not leak verbatim prefix: {img_path}");
-    assert!(!img_path.contains('\\'), "details path should use forward slashes: {img_path}");
+    assert!(!img_path.starts_with(r"\\?\") && !img_path.contains('\\'), "{img_path}");
 
-    // 2. Missing file inside --data-dir under --confine is recorded in `failed[]` rather than failing the call.
-    let mut p = Progress::none();
-    let out = server
-        .inner
-        .call(
-            def,
-            json!({ "model_id": "m_31aa", "paths": ["a.png", "missing.png"] }).as_object().unwrap().clone(),
-            &mut p,
-        )
-        .await
-        .unwrap();
-    assert_eq!(out.value["processed"], 1);
-    assert_eq!(out.value["failed_total"], 1);
-    assert_eq!(out.value["failed"][0]["path"], "missing.png");
-    assert_eq!(out.value["failed"][0]["code"], "path_not_found");
+    let out =
+        call_ok(&server, "predict_batch", json!({ "model_id": "m_31aa", "paths": ["a.png", "missing.png"] }))
+            .await;
+    assert_eq!((out["processed"].as_u64(), out["failed_total"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(
+        (out["failed"][0]["path"].as_str(), out["failed"][0]["code"].as_str()),
+        (Some("missing.png"), Some("path_not_found"))
+    );
 
-    // 3. Missing file outside --data-dir still aborts the whole call with `path_outside_data_dir`.
-    let mut p = Progress::none();
-    let err = server
-        .inner
-        .call(
-            def,
+    assert_eq!(
+        call_code(
+            &server,
+            "predict_batch",
             json!({ "model_id": "m_31aa", "paths": ["a.png", "../outside_missing.png"] })
-                .as_object()
-                .unwrap()
-                .clone(),
-            &mut p,
         )
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err.body.code, "path_outside_data_dir");
+        .await,
+        "path_outside_data_dir"
+    );
 }
 
 #[tokio::test]
 async fn unknown_argument_checks_nested_array_of_objects_with_suggestion() {
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let home = folo_test_support::TestDir::new("mcp-nested-array-arg");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let def = find("create_benchmark").unwrap();
-    let mut p = Progress::none();
-    let err = server
-        .inner
-        .call(
-            def,
-            json!({
-                "name": "b",
-                "dataset_id": "ds_1",
-                "plan": {
-                    "conditions": [{ "condition": "haze", "severities": [1], "wieght": 2.0 }]
-                }
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-            &mut p,
-        )
-        .await
-        .err()
-        .unwrap();
+    let server = mock_mcp(home.path(), false);
+    let args = json!({
+        "name": "b", "dataset_id": "ds_1",
+        "plan": { "conditions": [{ "condition": "haze", "severities": [1], "wieght": 2.0 }] }
+    });
+    let err = call_err(&server, "create_benchmark", args).await;
     assert_eq!(err.body.code, "invalid_arguments");
-    assert!(err.body.message.contains("plan.conditions[0].wieght"), "{}", err.body.message);
-    assert!(err.body.message.contains("did you mean `weight`"), "{}", err.body.message);
+    assert!(
+        err.body.message.contains("plan.conditions[0].wieght")
+            && err.body.message.contains("did you mean `weight`")
+    );
 }
 
 #[tokio::test]
 async fn stop_session_runs_aborts_legacy_subscriptions_without_created_runs() {
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let home = folo_test_support::TestDir::new("mcp-stop-legacy-subs");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let task = tokio::spawn(async {
-        std::future::pending::<()>().await;
-    });
+    let server = mock_mcp(home.path(), false);
+    let task = tokio::spawn(std::future::pending::<()>());
     let abort_check = task.abort_handle();
     server.inner.legacy_subs.lock().unwrap().insert("folo://runs/r_1/status".into(), task.abort_handle());
     assert!(server.inner.created_runs.lock().unwrap().is_empty());
-
     server.stop_session_runs().await;
-
     assert!(server.inner.legacy_subs.lock().unwrap().is_empty());
-    // Yield once so the aborted task observes cancellation.
     tokio::task::yield_now().await;
-    assert!(abort_check.is_finished(), "legacy subscription task must be aborted on disconnect");
+    assert!(abort_check.is_finished());
 }
 
 #[tokio::test]
 async fn cloud_connections_summary_omits_json_quotes_around_status() {
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
     let home = folo_test_support::TestDir::new("mcp-cloud-summary");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts);
-    let def = find("cloud_connections").unwrap();
-    let mut p = Progress::none();
-    let out = server.inner.call(def, serde_json::Map::new(), &mut p).await.unwrap();
-    assert!(!out.summary.contains("\"ok\""), "status must not be JSON-quoted: {}", out.summary);
-    assert!(!out.summary.contains("\"error\""), "status must not be JSON-quoted: {}", out.summary);
+    let out = call_raw(&mock_mcp(home.path(), false), "cloud_connections", json!({})).await.unwrap();
+    assert!(!out.summary.contains("\"ok\"") && !out.summary.contains("\"error\""), "{}", out.summary);
 }
 
 #[tokio::test]
@@ -610,45 +656,27 @@ async fn train_auto_batch_schema_validation_and_proxy_capability() {
     let schema = find("train").unwrap().input_schema();
     assert_eq!(
         schema["properties"]["batch"]["anyOf"],
-        json!([
-            { "type": "integer", "minimum": 1, "maximum": 1024 },
-            { "type": "string", "const": "auto" }
-        ])
+        json!([{ "type": "integer", "minimum": 1, "maximum": 1024 }, { "type": "string", "const": "auto" }])
     );
-    assert!(schema["properties"].get("auto_batch").is_some());
-    assert!(schema["properties"].get("auto_batch_target").is_some());
+    assert!(
+        schema["properties"].get("auto_batch").is_some()
+            && schema["properties"].get("auto_batch_target").is_some()
+    );
 
-    let store = std::sync::Arc::new(folo_server::MockStore::new());
-    let ds = store.list_datasets().unwrap().remove(0).id;
     let home = folo_test_support::TestDir::new("mcp-train-auto-batch");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = crate::server::FoloMcp::new(store, None, opts.clone());
-    let def = find("train").unwrap();
-    let mut p = Progress::none();
+    let store = Arc::new(folo_server::MockStore::new());
+    let ds = store.list_datasets().unwrap().remove(0).id;
+    let server = crate::server::FoloMcp::new(store, None, opts(home.path(), false));
 
-    // `batch: "auto"` + `auto_batch_target` succeeds and notes auto-batch in summary.
-    let res = server
-        .inner
-        .call(
-            def,
-            json!({ "dataset_id": ds, "batch": "auto", "auto_batch_target": 0.75, "epochs": 1 })
-                .as_object()
-                .unwrap()
-                .clone(),
-            &mut p,
-        )
-        .await
-        .unwrap();
+    let res = call_raw(
+        &server,
+        "train",
+        json!({ "dataset_id": ds, "batch": "auto", "auto_batch_target": 0.75, "epochs": 1 }),
+    )
+    .await
+    .unwrap();
     assert!(res.summary.contains("auto-batch"), "{}", res.summary);
 
-    // Conflicts and invalid values (including non-canonical `"Auto"` that violates `const: "auto"`) fail cleanly
-    // with `invalid_config`.
     for bad in [
         json!({ "dataset_id": ds, "batch": "auto", "auto_batch": false }),
         json!({ "dataset_id": ds, "batch": "Auto" }),
@@ -656,12 +684,10 @@ async fn train_auto_batch_schema_validation_and_proxy_capability() {
         json!({ "dataset_id": ds, "auto_batch_target": 0.75 }),
         json!({ "dataset_id": ds, "batch": "auto", "auto_batch_target": 0.99 }),
     ] {
-        let e = server.inner.call(def, bad.as_object().unwrap().clone(), &mut p).await.err().unwrap();
-        assert_eq!(e.body.code, "invalid_config", "{bad}: {e:?}");
+        assert_eq!(call_code(&server, "train", bad.clone()).await, "invalid_config", "{bad}");
     }
 
-    // Older proxied server without `train_auto_batch` fails cleanly with `not_implemented`.
-    let http = std::sync::Arc::new(
+    let http = Arc::new(
         crate::proxy::HttpStore::new("http://127.0.0.1:9", None).assume_features(vec!["vision_bench".into()]),
     );
     let e = http
@@ -671,60 +697,21 @@ async fn train_auto_batch_schema_validation_and_proxy_capability() {
         )
         .unwrap_err();
     assert_eq!(e.body.code, "not_implemented");
-
-    // Resuming with auto-batch fields against an older server is also refused with `not_implemented`.
-    for resume_fields in
-        [json!({ "batch": "auto" }), json!({ "auto_batch": true }), json!({ "auto_batch_target": 0.75 })]
+    for f in [json!({ "batch": "auto" }), json!({ "auto_batch": true }), json!({ "auto_batch_target": 0.75 })]
     {
-        let e = http.resume_run("run_1", resume_fields.as_object().unwrap()).unwrap_err();
-        assert_eq!(e.body.code, "not_implemented", "{resume_fields}");
+        assert_eq!(
+            http.resume_run("run_1", f.as_object().unwrap()).unwrap_err().body.code,
+            "not_implemented"
+        );
     }
 
-    // Resuming with explicit `null` auto-batch keys strips them before POSTing so an older server never sees
-    // unknown fields.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let seen_srv = seen.clone();
-    let srv = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let (mut s, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(s.try_clone().unwrap());
-        let mut raw = String::new();
-        let mut content_len = 0usize;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                content_len = rest.trim().parse().unwrap_or(0);
-            }
-            raw.push_str(&line);
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-        }
-        let mut body = vec![0u8; content_len];
-        let _ = reader.read_exact(&mut body);
-        raw.push_str(&String::from_utf8_lossy(&body));
-        *seen_srv.lock().unwrap() = raw;
-        let resp = r#"{"error":{"code":"run_not_found","message":"missing","hint":null}}"#;
-        let _ = write!(
-            s,
-            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            resp.len(),
-            resp
-        );
-    });
-    let old_http = crate::proxy::HttpStore::new(&format!("http://{addr}"), None)
-        .assume_features(vec!["vision_bench".into()]);
+    let (url, srv) = spawn_canned_http(vec![(
+        "404 Not Found",
+        r#"{"error":{"code":"run_not_found","message":"missing","hint":null}}"#.into(),
+    )]);
+    let old_http = crate::proxy::HttpStore::new(&url, None).assume_features(vec!["vision_bench".into()]);
     let nulls = json!({ "auto_batch": null, "auto_batch_target": null }).as_object().unwrap().clone();
-    let e = old_http.resume_run("run_1", &nulls).unwrap_err();
-    srv.join().unwrap();
-    assert_eq!(e.body.code, "run_not_found");
-    let raw = seen.lock().unwrap().clone();
-    assert!(raw.contains("\"resume_run_id\":\"run_1\""), "{raw}");
-    assert!(!raw.contains("auto_batch"), "explicit null auto-batch keys must be stripped: {raw}");
+    assert_eq!(old_http.resume_run("run_1", &nulls).unwrap_err().body.code, "run_not_found");
+    let raw = &srv.join().unwrap()[0];
+    assert!(raw.contains("\"resume_run_id\":\"run_1\"") && !raw.contains("auto_batch"), "{raw}");
 }
