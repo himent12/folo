@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { flush as flushSync } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
@@ -21,6 +21,7 @@ import {
   q,
   qa,
   resetSubcase,
+  saveRouteState,
   stubDescriptor,
   stubResizeObserver,
   teardownRoute,
@@ -31,6 +32,7 @@ import {
 import Settings from './Settings';
 import Throughput from './settings/Throughput';
 
+beforeEach(saveRouteState);
 afterEach(teardownRoute);
 
 const openSettings = (opts: { path?: string; api?: Scenario | MockApi } = {}) =>

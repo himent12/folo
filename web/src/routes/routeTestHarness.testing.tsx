@@ -7,7 +7,7 @@ import { expect, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { Run } from '$lib/api/types';
-import { prefs } from '$lib/prefs';
+import { prefs, THEMES_KEY } from '$lib/prefs';
 import { parse, router, type Route } from '$lib/router';
 import { buildPaletteItems } from '$lib/shell/commandPalette/providers';
 import { pageCommandList } from '$lib/shell/pageCommands';
@@ -21,10 +21,12 @@ import RunNew from './RunNew';
 
 const HUB_KEYS = ['api', 'mode', 'reason', 'version', 'features', 'serverMock', 'demoError', 'demoSlow', 'epoch'] as const;
 const PREF_KEYS = ['darkTheme', 'lightTheme', 'theme', 'serverUrl', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
+type CustomTheme = (typeof prefs.customThemes)[number];
 
 interface SavedState {
   hub: Record<(typeof HUB_KEYS)[number], unknown>;
   prefs: Record<(typeof PREF_KEYS)[number], unknown>;
+  customThemes: CustomTheme[];
   hash: string;
   route: Route;
   local: [string, string][];
@@ -45,12 +47,30 @@ const restoreStorage = (s: Storage | undefined, entries: [string, string][]) => 
   for (const [k, v] of entries) s.setItem(k, v);
 };
 
-/** Captures mutable singleton state (`hub`, `prefs`, `router`, hash, storage) once per test for LIFO restoration. */
+const sameThemes = (cur: readonly CustomTheme[], base: readonly CustomTheme[]): boolean =>
+  cur.length === base.length && cur.every((t, i) => t === base[i] || JSON.stringify(t) === JSON.stringify(base[i]));
+
+function restoreCustomThemes(baseline: readonly CustomTheme[]): void {
+  if (!prefs.themesUnsaved && sameThemes(prefs.customThemes, baseline)) return;
+  const baselineIds = new Set(baseline.map((t) => t.id));
+  for (const t of [...prefs.customThemes]) {
+    if (!baselineIds.has(t.id)) prefs.removeTheme(t.id);
+  }
+  if (prefs.themesUnsaved) prefs.removeTheme('\0');
+  if (!sameThemes(prefs.customThemes, baseline) && typeof localStorage !== 'undefined') {
+    if (baseline.length) localStorage.setItem(THEMES_KEY, JSON.stringify(baseline));
+    else localStorage.removeItem(THEMES_KEY);
+    window.dispatchEvent(new StorageEvent('storage', { key: THEMES_KEY }));
+  }
+}
+
+/** Captures mutable singleton state (`hub`, `prefs`, custom themes, `router`, hash, storage) once per test for LIFO restoration. */
 export function saveRouteState(): void {
   if (saved) return;
   saved = {
     hub: Object.fromEntries(HUB_KEYS.map((k) => [k, hub[k]])) as SavedState['hub'],
     prefs: Object.fromEntries(PREF_KEYS.map((k) => [k, prefs[k]])) as SavedState['prefs'],
+    customThemes: prefs.customThemes.length ? (JSON.parse(JSON.stringify(prefs.customThemes)) as CustomTheme[]) : [],
     hash: location.hash,
     route: router.route,
     local: snapStorage(typeof localStorage !== 'undefined' ? localStorage : undefined),
@@ -74,6 +94,20 @@ function createRunner() {
   };
 }
 
+const cancelHappyDomAsync = () =>
+  void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.();
+
+function drainSubcaseCleanup(run: (fn: () => void) => void): void {
+  while (viewUnmounts.length) run(viewUnmounts.pop()!);
+  run(() => vi.restoreAllMocks());
+  run(() => vi.unstubAllGlobals());
+  while (cleanups.length) run(cleanups.pop()!);
+  run(revokePendingBlobUrls);
+  run(() => vi.useRealTimers());
+  for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
+  run(() => toast.hold(false));
+}
+
 /** Unmounts all currently mounted views (and removes harness-created hosts) without resetting timers or mocks. */
 export function unmountViews(): void {
   const { run, rethrow } = createRunner();
@@ -81,42 +115,41 @@ export function unmountViews(): void {
   rethrow();
 }
 
-/** Between sub-cases inside one test: drains cleanups, restores mocks/globals, revokes blobs, resets timers, and clears toasts. */
+/**
+ * Between sub-cases inside one test:
+ * 1. Drain `viewUnmounts` while mocks/globals/descriptors/timers are still active.
+ * 2. `vi.restoreAllMocks()` -> `vi.unstubAllGlobals()` before descriptor restores.
+ * 3. Drain `cleanups` in LIFO order (already-unmounted views are no-ops; `stubDescriptor` restores run cleanly).
+ * 4. `revokePendingBlobUrls()` -> `vi.useRealTimers()`.
+ * 5. Dismiss all toasts before `toast.hold(false)`.
+ * 6. `hub.disconnect()` -> `happyDOM.cancelAsync()`.
+ */
 export function resetSubcase(): void {
   const { run, rethrow } = createRunner();
-  viewUnmounts.length = 0;
-  while (cleanups.length) run(cleanups.pop()!);
-  run(() => vi.restoreAllMocks());
-  run(() => vi.unstubAllGlobals());
-  run(revokePendingBlobUrls);
-  run(() => vi.useRealTimers());
-  for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
-  run(() => toast.hold(false));
+  drainSubcaseCleanup(run);
+  run(() => hub.disconnect());
+  run(cancelHappyDomAsync);
   rethrow();
 }
 
 /**
  * Throw-safe LIFO teardown:
- * 1-2. Drain registered cleanups (unmount views before host removal, restore descriptors/listeners).
- * 3. `vi.restoreAllMocks()` -> `vi.unstubAllGlobals()` -> `revokePendingBlobUrls()` -> `vi.useRealTimers()`.
- * 4. Dismiss all toasts BEFORE `toast.hold(false)`.
- * 5. `hub.disconnect()` and independently restore saved `hub`, `prefs`, storage, `location.hash`, happyDOM async tasks, `router.route`, and shell singletons.
+ * 1. Drain `viewUnmounts` while mocks/globals/descriptors/timers are still active.
+ * 2. `vi.restoreAllMocks()` -> `vi.unstubAllGlobals()` before descriptor restores.
+ * 3. Drain `cleanups` in LIFO order (non-owned hosts removed, `stubDescriptor`/listeners restored).
+ * 4. `revokePendingBlobUrls()` -> `vi.useRealTimers()`.
+ * 5. Dismiss all toasts BEFORE `toast.hold(false)`.
+ * 6. `hub.disconnect()` and independently restore saved `hub`, custom themes + `prefs`, storage, `location.hash`, happyDOM async tasks, `router.route`, and shell singletons.
  */
 export function teardownRoute(): void {
   const { run, rethrow } = createRunner();
-  viewUnmounts.length = 0;
-  while (cleanups.length) run(cleanups.pop()!);
-  run(() => vi.restoreAllMocks());
-  run(() => vi.unstubAllGlobals());
-  run(revokePendingBlobUrls);
-  run(() => vi.useRealTimers());
-  for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
-  run(() => toast.hold(false));
+  drainSubcaseCleanup(run);
   const s = saved;
   saved = null;
   run(() => hub.disconnect());
   if (s) {
     run(() => { for (const k of HUB_KEYS) (hub as unknown as Record<string, unknown>)[k] = s.hub[k]; });
+    run(() => restoreCustomThemes(s.customThemes));
     run(() => {
       for (const k of PREF_KEYS) {
         if (k === 'darkTheme' || k === 'lightTheme') {
@@ -134,7 +167,7 @@ export function teardownRoute(): void {
       }
     });
   }
-  run(() => void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.());
+  run(cancelHappyDomAsync);
   if (s) {
     run(() => { router.route = s.route; });
   }
@@ -152,7 +185,7 @@ export function teardownRoute(): void {
 /** Replaces an own property descriptor on `obj` and restores the exact original descriptor in LIFO teardown. */
 export function stubDescriptor<T extends object, K extends keyof T>(obj: T, key: K, desc: PropertyDescriptor): void {
   const prev = Object.getOwnPropertyDescriptor(obj, key);
-  Object.defineProperty(obj, key, { configurable: true, ...desc });
+  Object.defineProperty(obj, key, { ...desc, configurable: true });
   onTeardown(() => (prev ? Object.defineProperty(obj, key, prev) : Reflect.deleteProperty(obj, key)));
 }
 
