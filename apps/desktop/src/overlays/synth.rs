@@ -2,19 +2,18 @@
 
 use std::rc::Rc;
 
-use folo_ui::Focusable;
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Styled,
-    Window, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled,
+    Window, px,
 };
 
 use crate::app::{FoloApp, act};
 use crate::controls::Btn;
-use crate::theme::{radius, theme, ty};
+use crate::theme::{theme, ty};
 use crate::ui::*;
 
-use super::dialog_footer;
+use super::{dialog_body, dialog_footer, field_label, hstack, vstack};
 
 impl FoloApp {
     /// Generate a synthetic shapes dataset on folo serve: name, size, image size and classes.
@@ -24,57 +23,28 @@ impl FoloApp {
         let (name, images, imgsz, classes, submitting, error) =
             (f.name.clone(), f.images.clone(), f.imgsz, f.classes, f.submitting, f.error.clone());
         let (name_err, images_err) = crate::app::synth_errors(&name.read(cx).text(), &images.read(cx).text());
-        let label =
-            |s: &str| text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.to_string());
         let input_box = |this: &Self,
                          input: folo_ui::Entity<crate::input::TextInput>,
                          bad: bool,
                          w: f32,
                          window: &Window,
                          cx: &mut Context<Self>| {
-            let fh = input.read(cx).focus_handle(cx);
-            let ring = this.ring(&fh, window);
-            let focused = fh.is_focused(window);
-            div()
-                .relative()
+            this.dialog_input_box(&t, input, 32., 10., ty::BASE.size, bad, window, cx)
                 .w(px(w))
-                .h(px(32.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(radius::MD))
-                .bg(t.bg_raised)
-                .border_1()
-                .border_color(if bad {
-                    t.danger_solid
-                } else if focused {
-                    t.accent_line
-                } else {
-                    t.line_control
-                })
-                .text_size(px(ty::BASE.size))
-                // Enter in either field generates, as Ctrl Enter does (submit_synth checks the fields).
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                    if ev.keystroke.key != "enter" || ev.keystroke.modifiers.control {
-                        return;
+                    if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.control {
+                        this.submit_synth(w, cx);
+                        cx.stop_propagation();
                     }
-                    this.submit_synth(w, cx);
-                    cx.stop_propagation();
                 }))
-                .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::MD)))
-                .child(input)
                 .into_any_element()
         };
-        // A field's problem takes its help line's place, in red: shown at once, and nothing moves.
-        let row = |name: &str, control: AnyElement, help: &str, bad: Option<&str>| {
-            div()
-                .flex()
-                .items_center()
+        let row = |name: &'static str, control: AnyElement, help: SharedString, bad: Option<&'static str>| {
+            hstack(16.)
                 .justify_between()
-                .gap(px(16.))
-                .child(div().flex().flex_col().gap(px(2.)).child(label(name)).child(match bad {
-                    Some(msg) => text(ty::SM, t.danger_text).child(msg.to_string()),
-                    None => text(ty::SM, t.text_tertiary).child(help.to_string()),
+                .child(vstack(2.).child(field_label(&t, name)).child(match bad {
+                    Some(msg) => text(ty::SM, t.danger_text).child(msg),
+                    None => text(ty::SM, t.text_tertiary).child(help),
                 }))
                 .child(control)
         };
@@ -106,72 +76,42 @@ impl FoloApp {
                 }
             }),
         );
-        let body = div()
-            .px(px(20.))
-            .pb(px(20.))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(row("Name", name_box, "Folder under the server's data dir", name_err))
-            .child(row("Images", images_box, "Split 80 / 20 into train and val", images_err))
-            .child(row("Image size", size_seg.into_any_element(), "Square JPEGs", None))
+        let body = dialog_body(Some(16.))
+            .child(row("Name", name_box, "Folder under the server's data dir".into(), name_err))
+            .child(row("Images", images_box, "Split 80 / 20 into train and val".into(), images_err))
+            .child(row("Image size", size_seg.into_any_element(), "Square JPEGs".into(), None))
             .child(row(
                 "Classes",
                 class_seg.into_any_element(),
-                crate::app::SYNTH_CLASSES[classes].join(", ").as_str(),
+                crate::app::SYNTH_CLASSES[classes].join(", ").into(),
                 None,
             ))
             .when_some(error, |d, e| {
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
+                    hstack(8.)
                         .child(icon("icons/circle-alert.svg", 14., t.danger_solid))
                         .child(text(ty::SM, t.danger_text).child(e.message)),
                 )
             });
-        let cancel = self.button(
-            "syn-cancel",
-            "Cancel",
-            Btn::Secondary,
-            None,
+        let close = act(|this, w, cx| this.close_synth(w, cx));
+        let cancel = self.button("syn-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
+        let disabled = if submitting {
+            Some("Writing images…")
+        } else if name_err.is_some() || images_err.is_some() {
+            Some("Fix the highlighted fields first")
+        } else {
+            None
+        };
+        let go = self.action_button(
+            "syn-go",
+            if submitting { "Generating…" } else { "Generate" },
+            Btn::Primary,
+            Some("icons/zap.svg"),
+            disabled,
             window,
             cx,
-            act(|this, w, cx| this.close_synth(w, cx)),
+            act(|this, w, cx| this.submit_synth(w, cx)),
         );
-        let go = if submitting {
-            self.button_disabled(
-                "syn-go",
-                "Generating…",
-                Btn::Primary,
-                Some("icons/zap.svg"),
-                "Writing images…",
-                window,
-                cx,
-            )
-        } else if name_err.is_some() || images_err.is_some() {
-            self.button_disabled(
-                "syn-go",
-                "Generate",
-                Btn::Primary,
-                Some("icons/zap.svg"),
-                "Fix the highlighted fields first",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "syn-go",
-                "Generate",
-                Btn::Primary,
-                Some("icons/zap.svg"),
-                window,
-                cx,
-                act(|this, w, cx| this.submit_synth(w, cx)),
-            )
-        };
-        let footer = dialog_footer(&t).justify_end().child(cancel).child(go);
         self.dialog_frame(
             &t,
             "synth-dialog",
@@ -179,10 +119,10 @@ impl FoloApp {
             "Generate a synthetic dataset",
             Some("Procedural shapes with exact labels: a quick way to try training end to end.".into()),
             body,
-            footer,
+            dialog_footer(&t).justify_end().child(cancel).child(go),
             window,
             cx,
-            act(|this, w, cx| this.close_synth(w, cx)),
+            close,
         )
     }
 }

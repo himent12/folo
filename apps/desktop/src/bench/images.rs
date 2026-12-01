@@ -25,6 +25,11 @@ pub fn bench_img_key(bench: &str, image: &str, condition: Option<(&str, u8)>) ->
     (format!("bench:{bench}"), img)
 }
 
+fn bench_thumb_key(bench: &str, image: &str, condition: Option<(&str, u8)>) -> ImgKey {
+    let (dataset, image) = bench_img_key(bench, image, condition);
+    ImgKey { dataset, image, kind: ImgKind::Thumb }
+}
+
 impl FoloApp {
     /// An entry's first page of images in the chosen order (again when the order changes).
     pub fn ensure_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
@@ -35,8 +40,10 @@ impl FoloApp {
         }
         self.bench.form_seq += 1;
         let seq = self.bench.form_seq;
-        let state = EntryImages { sort, page: Load::Loading, more: false, more_error: None, seq };
-        self.bench.entry_images.insert(key.clone(), state);
+        self.bench.entry_images.insert(
+            key.clone(),
+            EntryImages { sort, page: Load::Loading, more: false, more_error: None, seq },
+        );
         let (b, e) = key.clone();
         self.fetch(
             cx,
@@ -103,8 +110,7 @@ impl FoloApp {
         );
     }
 
-    /// A benchmark image (under a condition, or unchanged) as a thumbnail, decoded and cached with the
-    /// app's other images; `None` until it is in.
+    /// A benchmark image thumbnail, decoded and cached with the app's other images; `None` until ready.
     pub fn bench_image(
         &mut self,
         bench: &str,
@@ -112,8 +118,7 @@ impl FoloApp {
         condition: Option<(&str, u8)>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<folo_ui::RenderImage>> {
-        let (dataset, img) = bench_img_key(bench, image, condition);
-        let key = ImgKey { dataset, image: img, kind: ImgKind::Thumb };
+        let key = bench_thumb_key(bench, image, condition);
         match self.store.images_px.get(&key) {
             Some(ImgSlot::Ready(img)) => return Some(img.clone()),
             Some(_) => {
@@ -134,14 +139,12 @@ impl FoloApp {
         None
     }
 
-    /// A benchmark image's thumbnail failed (it waits for its next automatic retry, or for a Retry
-    /// by hand once those are spent): its frame says so instead of looking as if it still loads.
+    /// Whether a benchmark image's thumbnail failed to load.
     pub fn bench_image_failed(&self, bench: &str, image: &str, condition: Option<(&str, u8)>) -> bool {
-        let (dataset, image) = bench_img_key(bench, image, condition);
-        self.store.images_px.failed(&ImgKey { dataset, image, kind: ImgKind::Thumb })
+        self.store.images_px.failed(&bench_thumb_key(bench, image, condition))
     }
 
-    /// Retry by hand: the benchmark image's thumbnail is asked for again, its retries afresh.
+    /// Retry by hand: the benchmark image's thumbnail is asked for again.
     pub fn retry_bench_image(
         &mut self,
         bench: &str,
@@ -149,8 +152,7 @@ impl FoloApp {
         condition: Option<(&str, u8)>,
         cx: &mut Context<Self>,
     ) {
-        let (dataset, image) = bench_img_key(bench, image, condition);
-        self.store.images_px.retry(&ImgKey { dataset, image, kind: ImgKind::Thumb });
+        self.store.images_px.retry(&bench_thumb_key(bench, image, condition));
         cx.notify();
     }
 }

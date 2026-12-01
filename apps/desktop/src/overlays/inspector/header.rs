@@ -9,6 +9,8 @@ use crate::controls::Btn;
 use crate::theme::{Theme, ty};
 use crate::ui::*;
 
+use super::super::hstack;
+
 impl FoloApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inspector_header(
@@ -18,12 +20,11 @@ impl FoloApp {
         img_id: &str,
         sample_run: Option<&str>,
         counter: String,
-        zoom: f32,
-        show_boxes: bool,
-        show_labels: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let insp = self.inspector.as_ref().unwrap();
+        let (zoom, show_boxes, show_labels) = (insp.zoom, insp.boxes, insp.labels);
         let prev = self.icon_button(
             "insp-prev",
             "icons/chevron-left.svg",
@@ -73,54 +74,38 @@ impl FoloApp {
                 act(|this, _, cx| this.toggle_inspector_labels(cx)),
             )
             .tooltip(crate::controls::tip(labels_tip, Some("L")));
-        let narrow = window.viewport_size().width < px(1060.);
-        let pg_label = if narrow { "Playground" } else { "Try in Playground" };
-        let playground_btn = match self.open_image_blocked() {
-            Some(why) => self.button_disabled(
-                "insp-playground",
-                pg_label,
-                Btn::Secondary,
-                Some("icons/scan-eye.svg"),
-                why,
-                window,
-                cx,
-            ),
-            None => {
-                let pg_ds = ds_id.to_string();
-                let pg_img = img_id.to_string();
-                let sample_model =
-                    sample_run.and_then(|run| self.store.run(run)).and_then(|r| r.model_id.clone());
-                self.button(
-                    "insp-playground",
-                    pg_label,
-                    Btn::Secondary,
-                    Some("icons/scan-eye.svg"),
-                    window,
-                    cx,
-                    act(move |this, w, cx| {
-                        if let Some(mid) = sample_model.as_deref()
-                            && this.store.model(mid).is_some()
-                        {
-                            this.pick_play_model(mid.to_string(), cx);
-                        }
-                        this.close_inspector(w, cx);
-                        this.navigate(Route::Playground, w, cx);
-                        this.play_dataset_image(&pg_ds, &pg_img, cx);
-                    }),
-                )
-                .tooltip(crate::controls::tip("Run a model on this image in Playground", None))
-            }
-        };
-        // Fitted by any path (the readout, 0, −, another image), focus left on the readout moves
-        // to its neighbour.
+        let pg_label =
+            if window.viewport_size().width < px(1060.) { "Playground" } else { "Try in Playground" };
+        let pg_blocked = self.open_image_blocked();
+        let (pg_ds, pg_img) = (ds_id.to_string(), img_id.to_string());
+        let sample_model = sample_run.and_then(|run| self.store.run(run)).and_then(|r| r.model_id.clone());
+        let mut playground_btn = self.action_button(
+            "insp-playground",
+            pg_label,
+            Btn::Secondary,
+            Some("icons/scan-eye.svg"),
+            pg_blocked,
+            window,
+            cx,
+            act(move |this, w, cx| {
+                if let Some(mid) = sample_model.as_deref()
+                    && this.store.model(mid).is_some()
+                {
+                    this.pick_play_model(mid.to_string(), cx);
+                }
+                this.close_inspector(w, cx);
+                this.navigate(Route::Playground, w, cx);
+                this.play_dataset_image(&pg_ds, &pg_img, cx);
+            }),
+        );
+        if pg_blocked.is_none() {
+            playground_btn =
+                playground_btn.tooltip(crate::controls::tip("Run a model on this image in Playground", None));
+        }
         if zoom <= 1.0 && self.fh("insp-fit", cx).is_focused(window) {
             self.focus_key("insp-zoom-in", window, cx);
         }
-        // Zoom in the top bar, right-aligned before Close, as Playground keeps it in its header.
-        let zoom_ctrls = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
+        let zoom_ctrls = hstack(2.)
             .child(self.icon_button(
                 "insp-zoom-out",
                 "icons/zoom-out.svg",
@@ -135,14 +120,7 @@ impl FoloApp {
                 window,
                 cx,
                 act(|this, _, cx| {
-                    let mut was_dragging = false;
-                    if let Some(i) = this.inspector.as_mut() {
-                        i.zoom = 1.0;
-                        i.pan = (0., 0.);
-                        was_dragging = i.drag_from.take().is_some();
-                        i.focused_box = None;
-                    }
-                    super::stage::interrupt_stage_drag(was_dragging);
+                    this.reset_inspector_view(false);
                     cx.notify();
                 }),
             ))
@@ -154,13 +132,11 @@ impl FoloApp {
                 cx,
                 act(|this, _, cx| this.zoom_by(1.4, cx)),
             ));
-        div()
+        let sep = || div().w(px(1.)).h(px(16.)).bg(t.line_subtle);
+        hstack(8.)
             .h(px(48.))
             .flex_none()
             .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
             .bg(t.bg_overlay)
             .border_b_1()
             .border_color(t.line_subtle)
@@ -170,11 +146,11 @@ impl FoloApp {
             .child(div().flex_1())
             .child(boxes_toggle)
             .child(labels_toggle)
-            .child(div().w(px(1.)).h(px(16.)).bg(t.line_subtle))
+            .child(sep())
             .child(playground_btn)
-            .child(div().w(px(1.)).h(px(16.)).bg(t.line_subtle))
+            .child(sep())
             .child(zoom_ctrls)
-            .child(div().w(px(1.)).h(px(16.)).bg(t.line_subtle))
+            .child(sep())
             .child(close)
             .into_any_element()
     }

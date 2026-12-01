@@ -4,11 +4,8 @@ use std::collections::HashMap;
 
 use crate::api::*;
 
-/// Installs a reloaded list over the one on screen. A snapshot can be older than the events applied
-/// since it was asked for (count `since`): an item the stream changed after that keeps the stream's
-/// version (unless the snapshot has it ended and the stream doesn't: an end is final), one the stream
-/// removed stays removed, and one the stream added stays. Returns the list and whether it disagrees
-/// with the snapshot in a way that can change the order (another reload then settles it).
+/// Installs a reloaded list over the one on screen, preserving newer stream updates/removals while
+/// letting final end-states win. Returns `(list, differs_in_order)`.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_snapshot<T: Clone>(
     current: Option<&[T]>,
@@ -23,13 +20,12 @@ pub fn merge_snapshot<T: Clone>(
     let newer = |i: &str| touched.get(i).is_some_and(|&s| s > since);
     let gone = |i: &str| removed.get(i).is_some_and(|&s| s > since);
     let mut differs = false;
-    let mut out: Vec<T> = Vec::with_capacity(fresh.len());
+    let mut out = Vec::with_capacity(fresh.len());
     for f in fresh {
         if gone(id(&f)) {
             continue;
         }
-        let cur = current.and_then(|c| c.iter().find(|x| id(x) == id(&f)));
-        match cur {
+        match current.and_then(|c| c.iter().find(|x| id(x) == id(&f))) {
             Some(c) if newer(id(&f)) && !(ended(&f) && !ended(c)) => {
                 differs |= ended(c) != ended(&f);
                 out.push(c.clone());
@@ -46,32 +42,38 @@ pub fn merge_snapshot<T: Clone>(
     (out, differs)
 }
 
-/// Inserts `e` where it belongs in a leaderboard that already has the rest, or replaces its old
-/// version in place. A new entry goes first among the unfinished ones (the server lists those
-/// newest first, after every finished one).
-pub fn upsert_entry(list: &mut Vec<BenchEntry>, e: BenchEntry) {
-    if let Some(old) = list.iter_mut().find(|x| x.id == e.id) {
-        // An entry that has ended never runs again: an older answer can't bring it back.
-        if !old.status.is_active() && e.status.is_active() {
+fn upsert_active<T>(
+    list: &mut Vec<T>,
+    item: T,
+    id: impl Fn(&T) -> &str,
+    active: impl Fn(&T) -> bool,
+    insert_at: impl Fn(&[T]) -> usize,
+) {
+    if let Some(old) = list.iter_mut().find(|x| id(x) == id(&item)) {
+        if !active(old) && active(&item) {
             return;
         }
-        *old = e;
+        *old = item;
     } else {
-        let at = list.iter().position(|x| x.status != BenchEntryStatus::Done).unwrap_or(list.len());
-        list.insert(at, e);
+        let at = insert_at(list);
+        list.insert(at, item);
     }
+}
+
+/// Inserts `e` first among unfinished entries, or replaces its old version in place.
+pub fn upsert_entry(list: &mut Vec<BenchEntry>, e: BenchEntry) {
+    upsert_active(
+        list,
+        e,
+        |x| x.id.as_str(),
+        |x| x.status.is_active(),
+        |l| l.iter().position(|x| x.status != BenchEntryStatus::Done).unwrap_or(l.len()),
+    );
 }
 
 /// Inserts `l` first (newest first), or replaces its old version in place.
 pub fn upsert_loop(list: &mut Vec<BenchLoop>, l: BenchLoop) {
-    if let Some(old) = list.iter_mut().find(|x| x.id == l.id) {
-        if !old.status.is_active() && l.status.is_active() {
-            return;
-        }
-        *old = l;
-    } else {
-        list.insert(0, l);
-    }
+    upsert_active(list, l, |x| x.id.as_str(), |x| x.status.is_active(), |_| 0);
 }
 
 #[cfg(test)]
@@ -104,7 +106,6 @@ mod tests {
         }
     }
 
-    /// `merge_snapshot` for entries, as the leaderboard's reload calls it.
     fn merge(
         current: &[BenchEntry],
         fresh: Vec<BenchEntry>,
@@ -128,21 +129,15 @@ mod tests {
     #[test]
     fn an_older_snapshot_never_undoes_what_the_stream_said() {
         use BenchEntryStatus::*;
-        // Asked at event 3; the stream then said `b` finished (event 4). The snapshot still has it
-        // running: the end stays, and the order is reloaded.
         let current = vec![entry("a", Done), entry("b", Done)];
         let (list, again) = merge(&current, vec![entry("a", Done), entry("b", Running)], 3, &[("b", 4)], &[]);
-        assert_eq!(list[1].status, Done);
-        assert!(again);
-        // Progress the stream reported later is kept too, without another reload (same order).
+        assert_eq!((list[1].status, again), (Done, true));
         let mut ahead = entry("c", Running);
         ahead.progress.done = 9;
         let (list, again) = merge(&[ahead], vec![entry("c", Running)], 3, &[("c", 5)], &[]);
         assert_eq!((list[0].progress.done, again), (9, false));
-        // A snapshot that has an end the stream hasn't sent yet wins: ends are final.
         let (list, _) = merge(&[entry("d", Running)], vec![entry("d", Failed)], 3, &[("d", 4)], &[]);
         assert_eq!(list[0].status, Failed);
-        // Removed after the request: it stays gone. Added by the stream after it: it stays.
         let (list, _) = merge(
             &[entry("e", Queued)],
             vec![entry("a", Done), entry("gone", Done)],
@@ -150,9 +145,7 @@ mod tests {
             &[("e", 6), ("gone", 5)],
             &[("gone", 5)],
         );
-        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["a", "e"]);
-        // Nothing said since the request: the snapshot is the list.
+        assert_eq!(list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a", "e"]);
         let (list, again) = merge(&[entry("x", Running)], vec![entry("y", Done)], 9, &[("x", 4)], &[]);
         assert_eq!((list.len(), list[0].id.as_str(), again), (1, "y", false));
     }
@@ -169,11 +162,8 @@ mod tests {
         use BenchEntryStatus::*;
         let mut list = vec![entry("a", Done), entry("b", Done), entry("c", Failed)];
         upsert_entry(&mut list, entry("d", Queued));
-        let ids: Vec<_> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "d", "c"]);
-        // An update replaces in place, whatever its status now.
+        assert_eq!(list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a", "b", "d", "c"]);
         upsert_entry(&mut list, entry("d", Running));
-        assert_eq!(list[2].status, Running);
-        assert_eq!(list.len(), 4);
+        assert_eq!((list[2].status, list.len()), (Running, 4));
     }
 }

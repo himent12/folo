@@ -68,9 +68,7 @@ pub struct ExportDatasetForm {
     pub error: Option<ApiError>,
 }
 
-/// A selected bounding box bound to the image and box-array revision it was picked from, so a live
-/// SSE update or reload that shifts/replaces boxes can never cause Delete or `1`–`9` to mutate a
-/// different box.
+/// Selected bounding box bound to `(image_id, revision)` so live updates cannot shift edits to another box.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SelectedBox {
     pub image_id: String,
@@ -78,7 +76,7 @@ pub struct SelectedBox {
     pub revision: String,
 }
 
-/// Live image SSE event buffered while a paginated image snapshot reload is in flight.
+/// Live image SSE event buffered while a paginated image reload is in flight.
 #[derive(Clone, Debug)]
 pub enum PendingImageEvent {
     Updated(LabelImage),
@@ -87,16 +85,11 @@ pub enum PendingImageEvent {
 
 /// Everything the Agent Labeling screens hold, per server.
 pub struct LabelState {
-    /// Generation bumped on `clear_label()` (backend switch or full Retry) so older in-flight
-    /// callbacks cannot mutate reset state.
     pub epoch: u64,
     pub jobs: Load<Vec<LabelJob>>,
     pub agents: Load<Vec<LabelAgent>>,
-    /// Per job: all images loaded for review.
     pub images: HashMap<String, Load<Vec<LabelImage>>>,
-    /// Per job: log history + streamed log lines.
     pub logs: HashMap<String, Load<Vec<LogLine>>>,
-    /// Active SSE stream for the currently open labeling job.
     pub events: Option<(String, LabelSubscription)>,
     pub subscribing: Option<String>,
     pub sub_for: Option<String>,
@@ -105,35 +98,24 @@ pub struct LabelState {
 
     // Active job review workspace
     pub img_filter: LabelImageFilter,
-    /// Optional class filter (index into job.classes) on the image review workspace.
     pub class_filter: Option<u32>,
-    /// Currently selected image id in the open labeling job.
     pub selected_image: Option<String>,
-    /// Currently selected box on the active image, bound to its box-array revision.
     pub selected_box: Option<SelectedBox>,
-    /// Currently hovered box index on the stage or box list.
     pub hover_box: Option<usize>,
     pub show_boxes: bool,
     pub show_labels: bool,
     pub zoom: f32,
     pub pan: (f32, f32),
     pub stage_view: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Whether a box/review mutation is currently in flight.
     pub mutating: bool,
     pub mutating_seq: u64,
-    /// Pending auto-advance target `(job_id, from_image_id, next_image_id)` cleared if the user
-    /// manually selects or steps to another image while an Approve PUT is in flight.
     pub pending_advance: Option<(String, String, String)>,
-    /// Inline error banner inside the review workspace (e.g. `409 label_boxes_changed`).
     pub review_error: Option<ApiError>,
-    /// Interactive bounding-box draft, undo/redo stacks, active draw tool/class, and drag preview.
     pub editor: LabelEditor,
-    /// Deferred route navigation executed on the next render frame after resolving unsaved edits.
     pub pending_nav: Option<super::editor::PendingRouteNav>,
 
     // Agent runner controls
     pub agent_id: Option<LabelAgentId>,
-    /// Selected model index (`0` = agent default; `1..=models.len()` = explicit model).
     pub model_idx: usize,
     pub effort: LabelEffort,
     pub fast: bool,
@@ -146,19 +128,12 @@ pub struct LabelState {
     pub new_job: Option<NewLabelJobForm>,
     pub add_folder: Option<AddFolderForm>,
     pub export_ds: Option<ExportDatasetForm>,
-    /// Two-click delete confirmation for a job id.
     pub confirm_delete_job: Option<String>,
-    /// Two-click delete confirmation for `(job_id, image_id)`.
     pub confirm_delete_image: Option<(String, String)>,
     pub busy: HashSet<String>,
     pub removed: HashSet<String>,
-    /// Per-job monotonic counter bumped on every live SSE `LabelEvent::Job` so stale HTTP
-    /// responses (`/start`, `/stop`, `/images` import, list refresh) never regress a newer streamed job state.
     pub job_event_seq: HashMap<String, u64>,
-    /// Per-(job, image) monotonic counter bumped on live SSE `LabelEvent::Image` so a delayed PUT
-    /// response never overwrites newer boxes received over SSE.
     pub image_event_seq: HashMap<(String, String), u64>,
-    /// Monotonic ticket for `GET /api/label/jobs` list refreshes and job-list mutations.
     pub jobs_seq: u64,
     pub form_seq: u64,
     pub images_seq: u64,

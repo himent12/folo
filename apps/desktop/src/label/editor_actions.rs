@@ -8,56 +8,118 @@ use crate::api::*;
 use crate::app::FoloApp;
 
 impl FoloApp {
-    /// True when the currently open `Route::LabelJob` has an unsaved box draft that is actually
-    /// active and renderable (the feature is enabled, the job still exists, and the edited image is
-    /// still in the loaded image list so the Save / Discard / Stay banner can be shown).
+    pub(super) fn label_image_by_id(&self, job_id: &str, image_id: &str) -> Option<&LabelImage> {
+        self.label.images.get(job_id)?.ready()?.iter().find(|i| i.id == image_id)
+    }
+
+    pub(super) fn clear_box_selection(&mut self) {
+        self.label.selected_box = None;
+        self.label.hover_box = None;
+    }
+
+    pub(super) fn clear_selection_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.clear_box_selection();
+        self.label.review_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Context<Self>) {
+        let revision = self.label.editor.draft_revision();
+        self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision });
+        self.label.hover_box = None;
+        self.label.review_error = None;
+        cx.notify();
+    }
+
+    /// Guards an edit against `mutating` and agent-locked (`Labeling`) images, syncing the editor.
+    pub(super) fn prepare_editable_image(
+        &mut self,
+        job_id: &str,
+        image_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<LabelImage> {
+        if self.label.mutating {
+            return None;
+        }
+        let im = self.ensure_label_editor_synced(job_id, image_id)?;
+        if im.status == LabelImageStatus::Labeling {
+            self.label.review_error =
+                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
+            cx.notify();
+            return None;
+        }
+        Some(im)
+    }
+
+    /// Validates that `selected_box` still matches `(job_id, image_id)` and current draft revision.
+    pub(super) fn prepare_selected_box(
+        &mut self,
+        job_id: &str,
+        image_id: &str,
+        verb: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(SelectedBox, LabelImage)> {
+        if self.label.mutating {
+            return None;
+        }
+        let sel = self.label.selected_box.clone()?;
+        if sel.image_id != image_id {
+            self.label.selected_box = None;
+            cx.notify();
+            return None;
+        }
+        let im = self.prepare_editable_image(job_id, image_id, cx)?;
+        if sel.index >= self.label.editor.draft.len() || self.label.editor.draft_revision() != sel.revision {
+            self.clear_box_selection();
+            self.label.review_error = Some(ApiError::new(
+                "label_boxes_changed",
+                format!("This image's boxes changed; reselect the box before {verb}."),
+            ));
+            cx.notify();
+            return None;
+        }
+        Some((sel, im))
+    }
+
+    /// Records `switch` and returns `true` when unsaved edits block immediate navigation/filtering.
+    pub(super) fn guard_dirty_switch(&mut self, switch: PendingImageSwitch, cx: &mut Context<Self>) -> bool {
+        if self.label.editor.is_dirty() {
+            self.label.editor.pending_switch = Some(switch);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// True when the open `Route::LabelJob` has an unsaved box draft whose image is still loaded.
     pub(crate) fn label_route_has_renderable_dirty_draft(&self) -> bool {
-        let crate::app::Route::LabelJob(job_id) = &self.route else {
-            return false;
-        };
-        if !self.label_on() || self.label.removed.contains(job_id) || self.label_job_by_id(job_id).is_none() {
+        let crate::app::Route::LabelJob(job_id) = &self.route else { return false };
+        if !self.label_on()
+            || self.label.removed.contains(job_id)
+            || self.label_job_by_id(job_id).is_none()
+            || !self.label.editor.is_dirty()
+            || self.label.editor.job_id.as_deref() != Some(job_id.as_str())
+        {
             return false;
         }
-        if !self.label.editor.is_dirty() || self.label.editor.job_id.as_deref() != Some(job_id.as_str()) {
-            return false;
-        }
-        let Some(img_id) = self.label.editor.image_id.as_deref() else {
-            return false;
-        };
         self.label
-            .images
-            .get(job_id)
-            .and_then(|l| l.ready())
-            .is_some_and(|list| list.iter().any(|im| im.id == img_id))
+            .editor
+            .image_id
+            .as_deref()
+            .is_some_and(|img_id| self.label_image_by_id(job_id, img_id).is_some())
     }
 
     /// Ensures `self.label.editor` is bound to `(job_id, image_id)` and returns the server snapshot.
     pub(crate) fn ensure_label_editor_synced(&mut self, job_id: &str, image_id: &str) -> Option<LabelImage> {
-        let im = self
-            .label
-            .images
-            .get(job_id)
-            .and_then(|l| l.ready())
-            .and_then(|list| list.iter().find(|i| i.id == image_id))
-            .cloned()?;
+        let im = self.label_image_by_id(job_id, image_id)?.clone();
         let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
         self.label.editor.sync_image(job_id, &im, n_classes, self.label.mutating);
         Some(im)
     }
 
-    /// Resolves the currently active image id in `job_id`'s review workspace (keeping a dirty image
-    /// active even if a concurrent SSE update moved it outside the current filter).
+    /// Resolves the active image id in `job_id`'s review workspace (keeping a dirty image active).
     pub(super) fn active_label_image_id(&self, job_id: &str) -> Option<String> {
-        if self.label.editor.is_dirty()
-            && self.label.editor.job_id.as_deref() == Some(job_id)
-            && let Some(dirty_id) = self.label.editor.image_id.as_deref()
-            && self
-                .label
-                .images
-                .get(job_id)
-                .and_then(|l| l.ready())
-                .is_some_and(|list| list.iter().any(|im| im.id == dirty_id))
-        {
+        if let Some(dirty_id) = self.dirty_editor_image_id(job_id) {
             return Some(dirty_id.to_string());
         }
         let shown = self.current_filtered_label_images(job_id);
@@ -68,9 +130,7 @@ impl FoloApp {
             .or_else(|| shown.first().map(|im| im.id.clone()))
     }
 
-    /// Handles Ctrl-modified review shortcuts (`Ctrl+Z` undo, `Ctrl+Shift+Z` / `Ctrl+Y` redo,
-    /// `Ctrl+S` save edits, `Ctrl+D` duplicate selected box) while `Route::LabelJob(job_id)` is
-    /// open and no modal/form is active.
+    /// Handles Ctrl-modified review shortcuts (`Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`, `Ctrl+S`, `Ctrl+D`).
     pub(crate) fn handle_label_review_shortcut(
         &mut self,
         job_id: &str,
@@ -81,36 +141,26 @@ impl FoloApp {
         if self.label.confirm_delete_job.is_some() || self.label.confirm_delete_image.is_some() {
             return false;
         }
-        let Some(active_id) = self.active_label_image_id(job_id) else {
-            return false;
-        };
+        let Some(active_id) = self.active_label_image_id(job_id) else { return false };
         match (key, shift) {
-            ("z" | "Z", false) => {
-                self.undo_label_edit(job_id, &active_id, cx);
-                true
-            }
-            ("z" | "Z", true) | ("y" | "Y", false) => {
-                self.redo_label_edit(job_id, &active_id, cx);
-                true
-            }
+            ("z" | "Z", false) => self.undo_label_edit(job_id, &active_id, cx),
+            ("z" | "Z", true) | ("y" | "Y", false) => self.redo_label_edit(job_id, &active_id, cx),
             ("s" | "S", false) => {
                 if self.label.editor.is_dirty_for(job_id, &active_id) {
                     self.save_label_edits(job_id, &active_id, false, cx);
                 }
-                true
             }
             ("d" | "D", false) => {
                 if self.label.selected_box.as_ref().is_some_and(|s| s.image_id == active_id) {
                     self.duplicate_selected_label_box(job_id, &active_id, cx);
                 }
-                true
             }
-            _ => false,
+            _ => return false,
         }
+        true
     }
 
-    /// Handles top-level review keyboard shortcuts while `Route::LabelJob(job_id)` is open and no
-    /// modal, menu, or inline form is active. Returns `true` when the key was handled.
+    /// Handles top-level review keyboard shortcuts while `Route::LabelJob(job_id)` is open.
     pub(crate) fn handle_label_review_key(
         &mut self,
         job_id: &str,
@@ -120,20 +170,15 @@ impl FoloApp {
         if self.label.confirm_delete_job.is_some() || self.label.confirm_delete_image.is_some() {
             return false;
         }
-        // `U` (Next unlabeled) works even when the active filter matches 0 images, clearing
-        // restrictive filters to jump to the first unlabeled image in the job.
         if matches!(key, "u" | "U") {
             let has_images =
                 self.label.images.get(job_id).and_then(|l| l.ready()).is_some_and(|list| !list.is_empty());
             if has_images {
                 self.request_jump_next_unlabeled(job_id, cx);
-                return true;
             }
-            return false;
+            return has_images;
         }
-        let Some(active_id) = self.active_label_image_id(job_id) else {
-            return false;
-        };
+        let Some(active_id) = self.active_label_image_id(job_id) else { return false };
         let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
         let has_selected_box = self.label.selected_box.as_ref().is_some_and(|s| s.image_id == active_id);
         match key {
@@ -158,9 +203,7 @@ impl FoloApp {
                     self.label.editor.cancel_transform();
                 }
             }
-            "l" | "L" => {
-                self.label.show_labels = !self.label.show_labels;
-            }
+            "l" | "L" => self.label.show_labels = !self.label.show_labels,
             "+" | "=" => {
                 (self.label.zoom, self.label.pan) =
                     crate::viz::zoom_step(self.label.zoom, self.label.pan, 1.4);
@@ -188,12 +231,9 @@ impl FoloApp {
 
     /// Guards image selection when unsaved box edits exist, prompting Save / Discard / Stay.
     pub fn request_select_label_image(&mut self, image_id: String, cx: &mut Context<Self>) {
-        if self.label.selected_image.as_deref() == Some(image_id.as_str()) {
-            return;
-        }
-        if self.label.editor.is_dirty() {
-            self.label.editor.pending_switch = Some(PendingImageSwitch::SelectImage(image_id));
-            cx.notify();
+        if self.label.selected_image.as_deref() == Some(image_id.as_str())
+            || self.guard_dirty_switch(PendingImageSwitch::SelectImage(image_id.clone()), cx)
+        {
             return;
         }
         self.select_label_image(image_id, cx);
@@ -204,14 +244,10 @@ impl FoloApp {
         let shown = self.current_filtered_label_images(job_id);
         let cur_in_shown =
             self.label.selected_image.as_deref().is_some_and(|sel| shown.iter().any(|im| im.id == sel));
-        // If stepping would stay on the exact same image (0 images, or 1 image that is already open),
-        // do nothing instead of raising a false unsaved-edits prompt.
-        if shown.is_empty() || (shown.len() == 1 && cur_in_shown) {
-            return;
-        }
-        if self.label.editor.is_dirty() {
-            self.label.editor.pending_switch = Some(PendingImageSwitch::Step(delta));
-            cx.notify();
+        if shown.is_empty()
+            || (shown.len() == 1 && cur_in_shown)
+            || self.guard_dirty_switch(PendingImageSwitch::Step(delta), cx)
+        {
             return;
         }
         self.step_label_image(job_id, delta, cx);
@@ -224,12 +260,9 @@ impl FoloApp {
         filter: LabelImageFilter,
         cx: &mut Context<Self>,
     ) {
-        if self.label.img_filter == filter {
-            return;
-        }
-        if self.label.editor.is_dirty() {
-            self.label.editor.pending_switch = Some(PendingImageSwitch::SetFilter(filter));
-            cx.notify();
+        if self.label.img_filter == filter
+            || self.guard_dirty_switch(PendingImageSwitch::SetFilter(filter), cx)
+        {
             return;
         }
         self.label.img_filter = filter;
@@ -239,12 +272,9 @@ impl FoloApp {
 
     /// Guards class filter changes when unsaved box edits exist.
     pub fn request_label_class_filter(&mut self, job_id: &str, class: Option<u32>, cx: &mut Context<Self>) {
-        if self.label.class_filter == class {
-            return;
-        }
-        if self.label.editor.is_dirty() {
-            self.label.editor.pending_switch = Some(PendingImageSwitch::SetClassFilter(class));
-            cx.notify();
+        if self.label.class_filter == class
+            || self.guard_dirty_switch(PendingImageSwitch::SetClassFilter(class), cx)
+        {
             return;
         }
         self.label.class_filter = class;
@@ -257,9 +287,7 @@ impl FoloApp {
         if self.label.mutating {
             return;
         }
-        let Some(switch) = self.label.editor.pending_switch.take() else {
-            return;
-        };
+        let Some(switch) = self.label.editor.pending_switch.take() else { return };
         if save_first {
             if let Some(active_id) = self.label.editor.image_id.clone() {
                 self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx);
@@ -267,8 +295,7 @@ impl FoloApp {
             }
         } else {
             self.label.editor.discard();
-            self.label.selected_box = None;
-            self.label.hover_box = None;
+            self.clear_box_selection();
         }
         self.execute_pending_label_switch(job_id, switch, cx);
     }
@@ -279,50 +306,39 @@ impl FoloApp {
         switch: PendingImageSwitch,
         cx: &mut Context<Self>,
     ) {
-        match switch {
-            PendingImageSwitch::SelectImage(id) => self.select_label_image(id, cx),
+        let nav = match switch {
+            PendingImageSwitch::SelectImage(id) => return self.select_label_image(id, cx),
             PendingImageSwitch::JumpToImage { image_id, clear_filters } => {
-                self.jump_to_label_image(job_id, image_id, clear_filters, cx)
+                return self.jump_to_label_image(job_id, image_id, clear_filters, cx);
             }
-            PendingImageSwitch::Step(delta) => self.step_label_image(job_id, delta, cx),
+            PendingImageSwitch::Step(delta) => return self.step_label_image(job_id, delta, cx),
             PendingImageSwitch::SetFilter(f) => {
                 self.label.img_filter = f;
                 self.reconcile_selected_label_image(job_id);
                 cx.notify();
+                return;
             }
             PendingImageSwitch::SetClassFilter(c) => {
                 self.label.class_filter = c;
                 self.reconcile_selected_label_image(job_id);
                 cx.notify();
+                return;
             }
-            PendingImageSwitch::Navigate(route) => {
-                self.label.pending_nav = Some(PendingRouteNav::Navigate(route));
-                cx.notify();
-            }
-            PendingImageSwitch::Back => {
-                self.label.pending_nav = Some(PendingRouteNav::Back);
-                cx.notify();
-            }
-            PendingImageSwitch::Forward => {
-                self.label.pending_nav = Some(PendingRouteNav::Forward);
-                cx.notify();
-            }
-            PendingImageSwitch::CloseWindow => {
-                self.label.pending_nav = Some(PendingRouteNav::CloseWindow);
-                cx.notify();
-            }
-        }
+            PendingImageSwitch::Navigate(r) => PendingRouteNav::Navigate(r),
+            PendingImageSwitch::Back => PendingRouteNav::Back,
+            PendingImageSwitch::Forward => PendingRouteNav::Forward,
+            PendingImageSwitch::CloseWindow => PendingRouteNav::CloseWindow,
+        };
+        self.label.pending_nav = Some(nav);
+        cx.notify();
     }
 
-    /// Saves the local draft boxes for `image_id` via `PUT /api/label/jobs/{id}/images/{img}`,
-    /// using the revision this draft was originally edited against (so concurrent remote edits
-    /// return `409 label_boxes_changed` instead of being silently overwritten).
+    /// Saves the local draft boxes using `expect_rev` so concurrent remote edits return 409.
     pub fn save_label_edits(&mut self, job_id: &str, image_id: &str, advance: bool, cx: &mut Context<Self>) {
         self.save_label_edits_inner(job_id, image_id, advance, false, None, cx);
     }
 
-    /// Explicitly overwrites remote changes with the local draft after the user saw the conflict
-    /// warning banner (`expect` is refreshed to the latest server `base_revision()`).
+    /// Explicitly overwrites remote changes with the local draft after a conflict warning.
     pub fn save_label_edits_overwrite(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
         self.save_label_edits_inner(job_id, image_id, false, true, None, cx);
     }
@@ -336,18 +352,7 @@ impl FoloApp {
         then_switch: Option<PendingImageSwitch>,
         cx: &mut Context<Self>,
     ) {
-        if self.label.mutating {
-            return;
-        }
-        let Some(im) = self.ensure_label_editor_synced(job_id, image_id) else {
-            return;
-        };
-        if im.status == LabelImageStatus::Labeling {
-            self.label.review_error =
-                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            cx.notify();
-            return;
-        }
+        let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
         self.label.editor.pending_switch = None;
         let expect = Some(if overwrite {
             self.label.editor.base_revision()
@@ -356,17 +361,13 @@ impl FoloApp {
         });
         let boxes = self.label.editor.draft.clone();
         let next_after = if advance { self.next_image_after(job_id, image_id) } else { None };
-        // `Approve` / `Save & next` marks the image reviewed; plain `Save` (`Ctrl+S`) preserves the
-        // image's current review state so an image in the `To review` filter doesn't jump away mid-edit.
-        let reviewed = if advance { Some(true) } else { Some(im.reviewed) };
-        let req = UpdateLabelImage { boxes: Some(boxes), reviewed, expect };
+        let req = UpdateLabelImage { boxes: Some(boxes), reviewed: Some(advance || im.reviewed), expect };
         self.send_label_image_update(job_id, image_id, req, next_after, then_switch, false, cx);
     }
 
     /// Sets the active drawing class and, when a box is selected, reclassifies it in the local draft.
     pub fn set_label_draw_class(&mut self, job_id: &str, image_id: &str, class: u32, cx: &mut Context<Self>) {
-        let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
-        if (class as usize) >= n_classes {
+        if (class as usize) >= self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()) {
             return;
         }
         self.label.editor.draw_class = class;
@@ -379,39 +380,9 @@ impl FoloApp {
 
     /// Deletes the currently selected box from the local draft of `image_id` (undoable via `Ctrl+Z`).
     pub fn delete_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
-        if self.label.mutating {
-            return;
-        }
-        let Some(sel) = self.label.selected_box.clone() else { return };
-        if sel.image_id != image_id {
-            self.label.selected_box = None;
-            cx.notify();
-            return;
-        }
-        let Some(im) = self.ensure_label_editor_synced(job_id, image_id) else {
-            return;
-        };
-        if im.status == LabelImageStatus::Labeling {
-            self.label.review_error =
-                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            cx.notify();
-            return;
-        }
-        if sel.index >= self.label.editor.draft.len() || self.label.editor.draft_revision() != sel.revision {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = Some(ApiError::new(
-                "label_boxes_changed",
-                "This image's boxes changed; reselect the box before deleting.",
-            ));
-            cx.notify();
-            return;
-        }
+        let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "deleting", cx) else { return };
         if self.label.editor.delete_box(sel.index) {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
+            self.clear_selection_and_notify(cx);
         }
     }
 
@@ -423,131 +394,99 @@ impl FoloApp {
         class: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.label.mutating {
-            return;
-        }
-        let Some(sel) = self.label.selected_box.clone() else { return };
-        if sel.image_id != image_id {
-            self.label.selected_box = None;
-            cx.notify();
-            return;
-        }
-        let Some(im) = self.ensure_label_editor_synced(job_id, image_id) else {
-            return;
-        };
-        if im.status == LabelImageStatus::Labeling {
-            self.label.review_error =
-                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            cx.notify();
-            return;
-        }
-        if sel.index >= self.label.editor.draft.len() || self.label.editor.draft_revision() != sel.revision {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = Some(ApiError::new(
-                "label_boxes_changed",
-                "This image's boxes changed; reselect the box before reclassifying.",
-            ));
-            cx.notify();
-            return;
-        }
+        let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "reclassifying", cx) else { return };
         self.label.editor.draw_class = class;
         if self.label.editor.reclassify_box(sel.index, class) {
-            let new_rev = self.label.editor.draft_revision();
-            self.label.selected_box =
-                Some(SelectedBox { image_id: image_id.to_string(), index: sel.index, revision: new_rev });
-            self.label.review_error = None;
-            cx.notify();
+            self.select_draft_box(image_id, sel.index, cx);
+        }
+    }
+
+    fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Context<Self>) {
+        if self.prepare_editable_image(job_id, image_id, cx).is_none() {
+            return;
+        }
+        let changed = if undo { self.label.editor.undo() } else { self.label.editor.redo() };
+        if changed {
+            self.clear_selection_and_notify(cx);
         }
     }
 
     /// Undoes the last bounding-box edit on `image_id` (`Ctrl+Z`).
     pub fn undo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
-        if self.label.mutating {
-            return;
-        }
-        let Some(im) = self.ensure_label_editor_synced(job_id, image_id) else {
-            return;
-        };
-        if im.status == LabelImageStatus::Labeling {
-            self.label.review_error =
-                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            cx.notify();
-            return;
-        }
-        if self.label.editor.undo() {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
-        }
+        self.apply_label_history(job_id, image_id, true, cx);
     }
 
     /// Redoes the last undone bounding-box edit on `image_id` (`Ctrl+Shift+Z` / `Ctrl+Y`).
     pub fn redo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
-        if self.label.mutating {
-            return;
-        }
-        let Some(im) = self.ensure_label_editor_synced(job_id, image_id) else {
-            return;
-        };
-        if im.status == LabelImageStatus::Labeling {
-            self.label.review_error =
-                Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            cx.notify();
-            return;
-        }
-        if self.label.editor.redo() {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
-        }
+        self.apply_label_history(job_id, image_id, false, cx);
     }
 
     /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
     pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
-        if self.label.mutating {
-            return;
-        }
-        if self.ensure_label_editor_synced(job_id, image_id).is_none() {
+        if self.label.mutating || self.ensure_label_editor_synced(job_id, image_id).is_none() {
             return;
         }
         if self.label.editor.discard() {
-            self.label.selected_box = None;
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
+            self.clear_selection_and_notify(cx);
         }
     }
 
-    /// Commits an in-progress click-drag box draw on the review stage (if moved past threshold and
-    /// at least `MIN_BOX_PX` in width/height), selecting the newly created box.
-    pub(crate) fn finish_label_box_draw(&mut self, cx: &mut Context<Self>) {
-        let Some(job_id) = self.label.editor.job_id.clone() else {
-            self.label.editor.cancel_draw();
-            return;
+    fn stage_image_point(&self, pos: folo_ui::Point<folo_ui::Pixels>) -> Option<(f32, f32)> {
+        let b = self.label.stage_view.get()?;
+        let im = self.label_image_by_id(
+            self.label.editor.job_id.as_deref()?,
+            self.label.editor.image_id.as_deref()?,
+        )?;
+        let dims = (im.width.max(1) as f32, im.height.max(1) as f32);
+        Some(crate::viz::to_image(b, dims, crate::viz::Fit::Contain, self.label.zoom, self.label.pan, pos))
+    }
+
+    fn update_stage_gesture(
+        &mut self,
+        pos: folo_ui::Point<folo_ui::Pixels>,
+        is_draw: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(img_pt) = self.stage_image_point(pos) {
+            let px_pt = (f32::from(pos.x), f32::from(pos.y));
+            let changed = if is_draw {
+                self.label.editor.update_draw(img_pt, px_pt)
+            } else {
+                self.label.editor.update_transform(img_pt, px_pt)
+            };
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    fn finish_stage_gesture(&mut self, is_draw: bool, cx: &mut Context<Self>) {
+        let cancel = |ed: &mut super::editor::LabelEditor| {
+            if is_draw {
+                ed.cancel_draw();
+            } else {
+                ed.cancel_transform();
+            }
         };
-        let Some(image_id) = self.label.editor.image_id.clone() else {
-            self.label.editor.cancel_draw();
-            return;
-        };
-        let Some((w, h, locked)) = self
-            .label
-            .images
-            .get(&job_id)
-            .and_then(|l| l.ready())
-            .and_then(|list| list.iter().find(|i| i.id == image_id))
-            .map(|im| {
-                (im.width.max(1) as f32, im.height.max(1) as f32, im.status == LabelImageStatus::Labeling)
-            })
+        let (Some(job_id), Some(image_id)) =
+            (self.label.editor.job_id.clone(), self.label.editor.image_id.clone())
         else {
-            self.label.editor.cancel_draw();
+            cancel(&mut self.label.editor);
             return;
         };
-        let was_moved = self.label.editor.drawing.as_ref().is_some_and(|d| d.moved);
+        let Some((w, h, locked)) = self.label_image_by_id(&job_id, &image_id).map(|im| {
+            (im.width.max(1) as f32, im.height.max(1) as f32, im.status == LabelImageStatus::Labeling)
+        }) else {
+            cancel(&mut self.label.editor);
+            return;
+        };
+        let was_moved = if is_draw {
+            self.label.editor.drawing.as_ref().is_some_and(|d| d.moved)
+        } else {
+            self.label.editor.transforming.as_ref().is_some_and(|t| t.moved)
+        };
         if self.label.mutating || locked {
-            self.label.editor.cancel_draw();
+            cancel(&mut self.label.editor);
             if locked && was_moved {
                 self.label.review_error =
                     Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
@@ -555,20 +494,25 @@ impl FoloApp {
             cx.notify();
             return;
         }
-        if let Some(new_idx) = self.label.editor.finish_draw(w, h) {
-            let rev = self.label.editor.draft_revision();
-            self.label.selected_box = Some(SelectedBox { image_id, index: new_idx, revision: rev });
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
-        } else if !was_moved {
-            // Plain click on empty space clears box selection.
+        let committed = if is_draw {
+            self.label.editor.finish_draw(w, h)
+        } else {
+            self.label.editor.finish_transform(w, h)
+        };
+        if let Some(idx) = committed {
+            self.select_draft_box(&image_id, idx, cx);
+        } else if is_draw && !was_moved {
             if self.label.selected_box.take().is_some() {
                 cx.notify();
             }
-        } else {
+        } else if was_moved {
             cx.notify();
         }
+    }
+
+    /// Commits an in-progress click-drag box draw on the review stage.
+    pub(crate) fn finish_label_box_draw(&mut self, cx: &mut Context<Self>) {
+        self.finish_stage_gesture(true, cx);
     }
 
     /// Updates an in-progress click-drag box Move or Resize from a window-level pointer move event.
@@ -577,73 +521,12 @@ impl FoloApp {
         pos: folo_ui::Point<folo_ui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Some(b) = self.label.stage_view.get() else {
-            return;
-        };
-        let (Some(job_id), Some(image_id)) =
-            (self.label.editor.job_id.as_deref(), self.label.editor.image_id.as_deref())
-        else {
-            return;
-        };
-        let Some(dims) = self
-            .label
-            .images
-            .get(job_id)
-            .and_then(|l| l.ready())
-            .and_then(|list| list.iter().find(|i| i.id == image_id))
-            .map(|im| (im.width.max(1) as f32, im.height.max(1) as f32))
-        else {
-            return;
-        };
-        let img_pt =
-            crate::viz::to_image(b, dims, crate::viz::Fit::Contain, self.label.zoom, self.label.pan, pos);
-        if self.label.editor.update_transform(img_pt, (f32::from(pos.x), f32::from(pos.y))) {
-            cx.notify();
-        }
+        self.update_stage_gesture(pos, false, cx);
     }
 
     /// Commits an in-progress box Move or Resize as one undoable edit and updates box selection rev.
     pub(crate) fn finish_label_box_transform(&mut self, cx: &mut Context<Self>) {
-        let Some(job_id) = self.label.editor.job_id.clone() else {
-            self.label.editor.cancel_transform();
-            return;
-        };
-        let Some(image_id) = self.label.editor.image_id.clone() else {
-            self.label.editor.cancel_transform();
-            return;
-        };
-        let Some((w, h, locked)) = self
-            .label
-            .images
-            .get(&job_id)
-            .and_then(|l| l.ready())
-            .and_then(|list| list.iter().find(|i| i.id == image_id))
-            .map(|im| {
-                (im.width.max(1) as f32, im.height.max(1) as f32, im.status == LabelImageStatus::Labeling)
-            })
-        else {
-            self.label.editor.cancel_transform();
-            return;
-        };
-        let was_moved = self.label.editor.transforming.as_ref().is_some_and(|t| t.moved);
-        if self.label.mutating || locked {
-            self.label.editor.cancel_transform();
-            if locked && was_moved {
-                self.label.review_error =
-                    Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(idx) = self.label.editor.finish_transform(w, h) {
-            let rev = self.label.editor.draft_revision();
-            self.label.selected_box = Some(SelectedBox { image_id, index: idx, revision: rev });
-            self.label.hover_box = None;
-            self.label.review_error = None;
-            cx.notify();
-        } else if was_moved {
-            cx.notify();
-        }
+        self.finish_stage_gesture(false, cx);
     }
 
     /// Updates an in-progress click-drag box draw from a window-level pointer move event.
@@ -652,28 +535,6 @@ impl FoloApp {
         pos: folo_ui::Point<folo_ui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Some(b) = self.label.stage_view.get() else {
-            return;
-        };
-        let (Some(job_id), Some(image_id)) =
-            (self.label.editor.job_id.as_deref(), self.label.editor.image_id.as_deref())
-        else {
-            return;
-        };
-        let Some(dims) = self
-            .label
-            .images
-            .get(job_id)
-            .and_then(|l| l.ready())
-            .and_then(|list| list.iter().find(|i| i.id == image_id))
-            .map(|im| (im.width.max(1) as f32, im.height.max(1) as f32))
-        else {
-            return;
-        };
-        let img_pt =
-            crate::viz::to_image(b, dims, crate::viz::Fit::Contain, self.label.zoom, self.label.pan, pos);
-        if self.label.editor.update_draw(img_pt, (f32::from(pos.x), f32::from(pos.y))) {
-            cx.notify();
-        }
+        self.update_stage_gesture(pos, true, cx);
     }
 }

@@ -22,8 +22,7 @@ pub fn is_comparable(e: &BenchEntry) -> bool {
     e.status == BenchEntryStatus::Done && e.score.is_some()
 }
 
-/// Picks the initial entries when opening Compare: `preferred` (e.g. pinned baseline or entry page)
-/// first if finished, then top ranked finished entries up to [`COMPARE_MAX`].
+/// Picks the initial entries when opening Compare: `preferred` first if finished, then top ranked.
 pub fn default_compare_entries(entries: &[BenchEntry], preferred: Option<&str>) -> Vec<String> {
     let mut out = Vec::with_capacity(COMPARE_MAX);
     if let Some(pid) = preferred
@@ -42,145 +41,123 @@ pub fn default_compare_entries(entries: &[BenchEntry], preferred: Option<&str>) 
     out
 }
 
-/// Filters `selected` to distinct finished entries that still exist in `entries`, capped at
-/// [`COMPARE_MAX`].
+/// Filters `selected` to distinct finished entries that still exist in `entries`, capped at [`COMPARE_MAX`].
 pub fn reconcile_compare_entries(selected: &[String], entries: &[BenchEntry]) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(COMPARE_MAX);
-    for id in selected {
-        if out.len() >= COMPARE_MAX {
-            break;
-        }
-        if entries.iter().any(|e| e.id == *id && is_comparable(e)) && seen.insert(id.as_str()) {
-            out.push(id.clone());
-        }
-    }
-    out
+    selected
+        .iter()
+        .filter(|id| entries.iter().any(|e| e.id == **id && is_comparable(e)) && seen.insert(id.as_str()))
+        .take(COMPARE_MAX)
+        .cloned()
+        .collect()
 }
 
-/// Plain-language caveats when compared entries are not like for like (matches Studio's
-/// `compareCaveats` rules).
+/// Plain-language caveats when compared entries are not like for like.
 pub fn compare_caveats(shown: &[BenchEntry], bench: &Bench) -> Vec<String> {
     if shown.len() < 2 {
         return Vec::new();
     }
     let mut out = Vec::new();
-
-    let stale: Vec<&str> =
-        shown.iter().filter(|e| e.fingerprint != bench.fingerprint).map(|e| e.name.as_str()).collect();
-    if !stale.is_empty() {
-        out.push(format!(
-            "{} ran on an earlier version of this benchmark — deltas and best-in-row exclude earlier versions.",
-            stale.join(", ")
-        ));
-    }
-
-    let min_imgs = shown.iter().map(|e| e.images).min().unwrap_or(0);
-    let max_imgs = shown.iter().map(|e| e.images).max().unwrap_or(0);
-    if min_imgs != max_imgs || min_imgs < bench.images {
-        let parts: Vec<String> = shown
-            .iter()
-            .filter(|e| e.images < bench.images)
-            .map(|e| format!("{} ({} of {})", e.name, e.images, bench.images))
-            .collect();
-        if !parts.is_empty() {
-            out.push(format!("Fewer images graded: {}.", parts.join(", ")));
+    let mut push_list = |items: Vec<String>, fmt: fn(String) -> String| {
+        if !items.is_empty() {
+            out.push(fmt(items.join(", ")));
         }
+    };
+    push_list(
+        shown.iter().filter(|e| e.fingerprint != bench.fingerprint).map(|e| e.name.clone()).collect(),
+        |s| {
+            format!(
+                "{s} ran on an earlier version of this benchmark — deltas and best-in-row exclude earlier versions."
+            )
+        },
+    );
+    let (min_i, max_i) =
+        shown.iter().fold((u64::MAX, 0u64), |(lo, hi), e| (lo.min(e.images), hi.max(e.images)));
+    if min_i != max_i || min_i < bench.images {
+        push_list(
+            shown
+                .iter()
+                .filter(|e| e.images < bench.images)
+                .map(|e| format!("{} ({} of {})", e.name, e.images, bench.images))
+                .collect(),
+            |s| format!("Fewer images graded: {s}."),
+        );
     }
-
     let planned = bench.plan.conditions.len();
     if planned > 0 {
-        let partial_conds: Vec<String> = shown
-            .iter()
-            .filter_map(|e| {
-                if !e.conditions || e.conditions_run == 0 {
-                    Some(format!("{} (unchanged only)", e.name))
-                } else if (e.conditions_run as usize) < planned {
-                    Some(format!("{} ({} of {planned} conditions)", e.name, e.conditions_run))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !partial_conds.is_empty() {
-            out.push(format!("Conditions left out: {}.", partial_conds.join(", ")));
-        }
+        push_list(
+            shown
+                .iter()
+                .filter_map(|e| {
+                    if !e.conditions || e.conditions_run == 0 {
+                        Some(format!("{} (unchanged only)", e.name))
+                    } else if (e.conditions_run as usize) < planned {
+                        Some(format!("{} ({} of {planned} conditions)", e.name, e.conditions_run))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            |s| format!("Conditions left out: {s}."),
+        );
     }
-
-    let unscored: Vec<&str> = shown.iter().filter(|e| !e.scored).map(|e| e.name.as_str()).collect();
-    if !unscored.is_empty() {
-        out.push(format!("No confidences used for {} — calibration is not measured.", unscored.join(", ")));
-    }
-
-    for e in shown {
-        if !e.missing_classes.is_empty() {
-            out.push(format!("{} does not know {} (AP 0 on those).", e.name, e.missing_classes.join(", ")));
-        }
+    push_list(shown.iter().filter(|e| !e.scored).map(|e| e.name.clone()).collect(), |s| {
+        format!("No confidences used for {s} — calibration is not measured.")
+    });
+    for e in shown.iter().filter(|e| !e.missing_classes.is_empty()) {
+        out.push(format!("{} does not know {} (AP 0 on those).", e.name, e.missing_classes.join(", ")));
     }
     out
 }
 
-/// Scales `v` to the integer represented by `format!("{v:.decimals$}")` so best-in-row matches
-/// printed values on screen.
 fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
     if !v.is_finite() {
         return None;
     }
     let formatted = format!("{v:.decimals$}");
-    let neg = formatted.starts_with('-');
     let digits: String = formatted.chars().filter(char::is_ascii_digit).collect();
     let mag = digits.parse::<i64>().ok()?;
-    Some(if neg { -mag } else { mag })
+    Some(if formatted.starts_with('-') { -mag } else { mag })
 }
 
-/// Marks the best displayed value(s) in a comparison row, skipping entries from an earlier
-/// benchmark version (`stale`). Returns all `false` if fewer than 2 non-stale entries have a value.
+/// Marks the best displayed value(s) in a comparison row, skipping stale entries.
 pub fn best_in_row(
     values: &[Option<f32>],
     stale: &[bool],
     decimals: usize,
     higher_is_better: bool,
 ) -> Vec<bool> {
-    let mut scaled: Vec<Option<i64>> = Vec::with_capacity(values.len());
-    let mut valid_count = 0usize;
-    let mut best: Option<i64> = None;
-    for (i, v) in values.iter().enumerate() {
-        let is_stale = stale.get(i).copied().unwrap_or(false);
-        let s = if is_stale { None } else { v.and_then(|x| displayed_scaled(x, decimals)) };
-        if let Some(sv) = s {
-            valid_count += 1;
-            best = Some(match best {
-                None => sv,
-                Some(b) => {
-                    if higher_is_better {
-                        b.max(sv)
-                    } else {
-                        b.min(sv)
-                    }
-                }
-            });
-        }
-        scaled.push(s);
-    }
+    let scaled: Vec<Option<i64>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            (!stale.get(i).copied().unwrap_or(false))
+                .then(|| v.and_then(|x| displayed_scaled(x, decimals)))
+                .flatten()
+        })
+        .collect();
+    let valid_count = scaled.iter().filter(|s| s.is_some()).count();
     if valid_count < 2 {
         return vec![false; values.len()];
     }
+    let best = if higher_is_better {
+        scaled.iter().flatten().copied().max()
+    } else {
+        scaled.iter().flatten().copied().min()
+    };
     scaled.into_iter().map(|s| s.is_some() && s == best).collect()
 }
 
 /// Shared `[lo, hi]` domain for all compared entries' 95% mAP confidence intervals.
 pub fn intervals_domain(shown: &[BenchEntry]) -> Option<(f32, f32)> {
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for e in shown {
         if let Some([a, b]) = e.ci95 {
             if a.is_finite() && b.is_finite() {
                 lo = lo.min(a).min(b);
                 hi = hi.max(a).max(b);
             }
-        } else if let Some(m) = e.map50_95
-            && m.is_finite()
-        {
+        } else if let Some(m) = e.map50_95.filter(|v| v.is_finite()) {
             lo = lo.min(m);
             hi = hi.max(m);
         }
@@ -188,11 +165,9 @@ pub fn intervals_domain(shown: &[BenchEntry]) -> Option<(f32, f32)> {
     if !lo.is_finite() || !hi.is_finite() {
         return None;
     }
-    let span = (hi - lo).max(0.06);
-    let pad = span * 0.08;
-    let a = (lo - pad).clamp(0.0, 1.0);
-    let b = (hi + pad).clamp(0.0, 1.0);
-    if (b - a) < 1e-4 { Some((0.0, 1.0)) } else { Some((a, b)) }
+    let pad = (hi - lo).max(0.06) * 0.08;
+    let (a, b) = ((lo - pad).clamp(0.0, 1.0), (hi + pad).clamp(0.0, 1.0));
+    Some(if (b - a) < 1e-4 { (0.0, 1.0) } else { (a, b) })
 }
 
 /// Plain-English verdict on whether the top current-version entries' 95% intervals separate them.
@@ -211,8 +186,7 @@ pub fn intervals_verdict(shown: &[BenchEntry], bench: &Bench) -> String {
             .to_string();
     }
     cur.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (a, am, aci) = cur[0];
-    let (b, bm, bci) = cur[1];
+    let ((a, am, aci), (b, bm, bci)) = (cur[0], cur[1]);
     if aci[0] > bci[1] {
         format!("{} ({am:.3}) leads {} ({bm:.3}) with non-overlapping 95% intervals.", a.name, b.name)
     } else {
@@ -266,8 +240,7 @@ pub fn compare_class_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Ve
         .iter()
         .enumerate()
         .filter_map(|(idx, name)| {
-            let class = idx as u32;
-            let truths = bench.class_boxes.get(idx).copied().unwrap_or(0);
+            let (class, truths) = (idx as u32, bench.class_boxes.get(idx).copied().unwrap_or(0));
             let values: Vec<Option<f32>> = results
                 .iter()
                 .map(|r| {
@@ -292,8 +265,11 @@ pub fn compare_class_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Ve
 }
 
 impl FoloApp {
-    /// Opens the Benchmark Compare page for `bench_id`, seeding its compared entries if none are
-    /// chosen yet (or placing `preferred_baseline` first when requested).
+    fn pinned_entry_for(&self, bench_id: &str) -> Option<&str> {
+        self.bench.pinned_entry.as_ref().filter(|(b, _)| b == bench_id).map(|(_, e)| e.as_str())
+    }
+
+    /// Opens the Benchmark Compare page for `bench_id`, seeding its compared entries if needed.
     pub fn open_bench_compare(
         &mut self,
         bench_id: &str,
@@ -302,9 +278,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         let entries = self.bench.entries.get(bench_id).and_then(|l| l.ready()).cloned().unwrap_or_default();
-        let pin_fallback =
-            self.bench.pinned_entry.as_ref().filter(|(b, _)| b == bench_id).map(|(_, e)| e.as_str());
-        let preferred = preferred_baseline.or(pin_fallback);
+        let preferred = preferred_baseline.or_else(|| self.pinned_entry_for(bench_id));
         let existing = self.bench.compare.get(bench_id).cloned().unwrap_or_default();
         let mut next = if existing.is_empty() {
             default_compare_entries(&entries, preferred)
@@ -329,10 +303,9 @@ impl FoloApp {
         self.navigate(Route::BenchCompare(bench_id.to_string()), window, cx);
     }
 
-    /// Resolves the active compared entries for `bench_id` against loaded `entries`, lazily seeding
-    /// defaults on first visit (e.g. deep-link via `--open bench-compare:ID`).
+    /// Resolves active compared entries for `bench_id` against loaded `entries`, lazily seeding defaults.
     pub fn resolved_compare_entries(&mut self, bench_id: &str, entries: &[BenchEntry]) -> Vec<BenchEntry> {
-        let pin = self.bench.pinned_entry.as_ref().filter(|(b, _)| b == bench_id).map(|(_, e)| e.as_str());
+        let pin = self.pinned_entry_for(bench_id).map(str::to_string);
         let ids = match self.bench.compare.get(bench_id) {
             Some(saved) => {
                 let reconciled = reconcile_compare_entries(saved, entries);
@@ -342,7 +315,7 @@ impl FoloApp {
                 reconciled
             }
             None => {
-                let defaults = default_compare_entries(entries, pin);
+                let defaults = default_compare_entries(entries, pin.as_deref());
                 self.bench.compare.insert(bench_id.to_string(), defaults.clone());
                 defaults
             }

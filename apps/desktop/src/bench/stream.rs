@@ -20,16 +20,12 @@ impl FoloApp {
             return false;
         }
         let open = route_bench(&self.route).map(str::to_string);
-        if self.bench.events.as_ref().is_some_and(|(id, _)| Some(id) != open.as_ref()) {
-            self.bench.events = None;
-        }
+        self.bench.events.take_if(|(id, _)| Some(id.as_str()) != open.as_deref());
         let Some(id) = open else {
             self.bench.sub_for = None;
             return false;
         };
-        let mut changed = false;
-        let mut ended = false;
-        let mut reload = false;
+        let (mut changed, mut ended, mut reload) = (false, false, false);
         loop {
             let ev = match self.bench.events.as_ref().map(|(_, rx)| rx.try_recv()) {
                 Some(Ok(ev)) => ev,
@@ -43,17 +39,11 @@ impl FoloApp {
             match ev {
                 BenchEvent::Bench(b) => {
                     self.touch(&b.id);
-                    let list = match self.bench.list.ready_mut() {
-                        Some(list) => list,
-                        None => &mut self.bench.early_list,
-                    };
+                    let list = self.bench.list.ready_mut().unwrap_or(&mut self.bench.early_list);
                     match list.iter_mut().find(|x| x.id == b.id) {
                         Some(old) => *old = *b,
                         None => list.insert(0, *b),
                     }
-                    // Sent when the stream opens, at a benchmark's milestones and to a subscriber that
-                    // fell behind (whose missed events are gone): the lists are reconciled from the
-                    // server.
                     reload = true;
                 }
                 BenchEvent::Entry(e) => {
@@ -66,54 +56,52 @@ impl FoloApp {
                         .and_then(|l| l.ready())
                         .and_then(|l| l.iter().find(|x| x.id == e.id))
                         .map(|x| x.status.is_active());
-                    // An entry that ends here, or one first seen ended (predictions sent in one
-                    // request are scored at once): its place on the leaderboard comes from the
-                    // server's order.
                     if finished && known != Some(false) {
                         reload = true;
                     }
                     if finished && known == Some(true) {
-                        if e.status == BenchEntryStatus::Done {
-                            let detail = e.score.as_ref().map(|s| format!("Score {:.1}", s.total).into());
-                            self.toast(Tone::Success, format!("{} finished", e.name), detail, cx);
-                        } else if e.status == BenchEntryStatus::Failed {
-                            self.toast(
+                        match e.status {
+                            BenchEntryStatus::Done => self.toast(
+                                Tone::Success,
+                                format!("{} finished", e.name),
+                                e.score.as_ref().map(|s| format!("Score {:.1}", s.total).into()),
+                                cx,
+                            ),
+                            BenchEntryStatus::Failed => self.toast(
                                 Tone::Danger,
                                 format!("{} failed", e.name),
                                 e.error.clone().map(Into::into),
                                 cx,
-                            );
+                            ),
+                            _ => {}
                         }
                         self.bench.results.remove(&(id.clone(), e.id.clone()));
                     }
-                    match self.bench.entries.get_mut(&id).and_then(|l| l.ready_mut()) {
-                        Some(list) => upsert_entry(list, *e),
-                        None => upsert_entry(self.bench.early_entries.entry(id.clone()).or_default(), *e),
-                    }
+                    let list = self
+                        .bench
+                        .entries
+                        .get_mut(&id)
+                        .and_then(|l| l.ready_mut())
+                        .unwrap_or_else(|| self.bench.early_entries.entry(id.clone()).or_default());
+                    upsert_entry(list, *e);
                 }
                 BenchEvent::Loop(l) => {
                     self.touch(&l.id);
-                    match self.bench.loops.get_mut(&id).and_then(|x| x.ready_mut()) {
-                        Some(list) => upsert_loop(list, *l),
-                        None => upsert_loop(self.bench.early_loops.entry(id.clone()).or_default(), *l),
-                    }
+                    let list = self
+                        .bench
+                        .loops
+                        .get_mut(&id)
+                        .and_then(|x| x.ready_mut())
+                        .unwrap_or_else(|| self.bench.early_loops.entry(id.clone()).or_default());
+                    upsert_loop(list, *l);
                 }
                 BenchEvent::Removed(r) => {
                     self.forget(&r.id);
-                    if let Some(list) = self.bench.entries.get_mut(&id).and_then(|l| l.ready_mut()) {
-                        list.retain(|x| x.id != r.id);
-                    }
-                    if let Some(cmp) = self.bench.compare.get_mut(&id) {
-                        cmp.retain(|x| x != &r.id);
-                    }
-                    if let Some(list) = self.bench.loops.get_mut(&id).and_then(|l| l.ready_mut()) {
-                        list.retain(|x| x.id != r.id);
-                    }
+                    self.remove_bench_item(&id, &r.id);
                 }
             }
         }
         if ended {
-            // The stream dropped: what happened in the gap comes from a reload; it reopens below.
             self.bench.events = None;
             reload = true;
         }
@@ -122,7 +110,6 @@ impl FoloApp {
             self.load_bench_loops(&id, cx);
             self.refresh_benches(cx);
         }
-        // Open (or reopen, at most every 2 s) the stream of the benchmark on screen.
         let first = self.bench.sub_for.as_deref() != Some(id.as_str());
         if self.bench.events.is_none()
             && self.bench.subscribing.is_none()
@@ -141,12 +128,7 @@ impl FoloApp {
             cx,
             move |api| api.bench_events(&a),
             move |this, r, _| {
-                if this.bench.subscribing.as_deref() == Some(id.as_str()) {
-                    this.bench.subscribing = None;
-                }
-                // Only the benchmark still on screen keeps its stream. What changed before it opened
-                // (or while it was closed) comes from the reload its first event, the benchmark,
-                // starts.
+                this.bench.subscribing.take_if(|s| s == &id);
                 if let Ok(sub) = r
                     && route_bench(&this.route) == Some(id.as_str())
                 {
