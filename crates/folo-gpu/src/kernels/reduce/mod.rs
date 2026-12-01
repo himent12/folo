@@ -16,7 +16,7 @@ pub use var::reduce_var;
 pub(crate) use var::var_rows_fits;
 use var::{VAR_COLS, VAR_ROWS};
 
-use super::{check_buf, prod, use_subgroups};
+use super::{check_buf, prod, use_subgroups, wg256_entry};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
@@ -37,100 +37,55 @@ fn typed_spec(ctx: &GpuContext, xdt: DType, ydt: DType, op: &'static str) -> Res
     Ok(Spec::new().bool("XH", xh).bool("YH", yh).f16(xh || yh))
 }
 
-const REDUCE_ROWS_MAIN_SUBGROUPS: &str = r#"
-var<workgroup> partial: array<f32, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32,
-        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {
-    let row = wid.y * nwg.x + wid.x;
-    let rows = pu(0u);
-    let r = pu(1u);
-    let acc = reduce_rows_thread(row, rows, r, lid);
-    var r_sg: f32;
-    switch OP {
-        case 1u: {
-            let nan_v = isnan1(acc);
-            let mask = subgroupBallot(nan_v).x;
-            let nan_lane = select(0u, firstTrailingBit(mask), mask != 0u);
-            r_sg = select(subgroupMax(select(acc, identity(), nan_v)), subgroupShuffle(acc, nan_lane), mask != 0u);
-        }
-        case 2u: {
-            let nan_v = isnan1(acc);
-            let mask = subgroupBallot(nan_v).x;
-            let nan_lane = select(0u, firstTrailingBit(mask), mask != 0u);
-            r_sg = select(subgroupMin(select(acc, identity(), nan_v)), subgroupShuffle(acc, nan_lane), mask != 0u);
-        }
-        default: { r_sg = subgroupAdd(acc); }
-    }
-    let sg = min(sgid, 7u);
-    if (lane == 0u) { partial[sg] = r_sg; }
-    workgroupBarrier();
-    if (lid == 0u && row < rows) {
-        let total = combine(
-            combine(combine(partial[0], partial[1]), combine(partial[2], partial[3])),
-            combine(combine(partial[4], partial[5]), combine(partial[6], partial[7])),
-        );
-        Y[row] = YT(total * pf(2u));
-    }
+fn gen_rows_main(sg: bool) -> String {
+    let sh_n = if sg { 8 } else { 256 };
+    let reduce = if sg {
+        "  var r_sg: f32;\n\
+         \x20 if (OP == 0u) { r_sg = subgroupAdd(acc); } else {\n\
+         \x20   let nan_v = isnan1(acc); let mask = subgroupBallot(nan_v).x;\n\
+         \x20   let nan_lane = select(0u, firstTrailingBit(mask), mask != 0u);\n\
+         \x20   let clean = select(acc, identity(), nan_v);\n\
+         \x20   r_sg = select(select(subgroupMin(clean), subgroupMax(clean), OP == 1u), subgroupShuffle(acc, nan_lane), mask != 0u);\n\
+         \x20 }\n\
+         \x20 if (lane == 0u) { partial[min(sgid, 7u)] = r_sg; }\n  workgroupBarrier();\n\
+         \x20 if (lid == 0u && row < rows) {\n\
+         \x20   let total = combine(combine(combine(partial[0], partial[1]), combine(partial[2], partial[3])), combine(combine(partial[4], partial[5]), combine(partial[6], partial[7])));\n\
+         \x20   Y[row] = YT(total * pf(2u));\n  }\n"
+    } else {
+        "  partial[lid] = acc; workgroupBarrier();\n\
+         \x20 for (var s = 128u; s > 0u; s >>= 1u) { if (lid < s) { partial[lid] = combine(partial[lid], partial[lid + s]); } workgroupBarrier(); }\n\
+         \x20 if (lid == 0u && row < rows) { Y[row] = YT(partial[0] * pf(2u)); }\n"
+    };
+    format!(
+        "var<workgroup> partial: array<f32, {sh_n}>;\n\
+         fn reduce_rows_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+         \x20 let row = wid.y * nwg.x + wid.x; let rows = pu(0u); let acc = reduce_rows_thread(row, rows, pu(1u), lid);\n\
+         {reduce}}}{}",
+        wg256_entry("reduce_rows_run", sg),
+    )
 }
-"#;
 
-const REDUCE_ROWS_MAIN_PORTABLE: &str = r#"
-var<workgroup> partial: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    let row = wid.y * nwg.x + wid.x;
-    let rows = pu(0u);
-    let r = pu(1u);
-    partial[lid] = reduce_rows_thread(row, rows, r, lid);
-    workgroupBarrier();
-    for (var s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) {
-            partial[lid] = combine(partial[lid], partial[lid + s]);
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u && row < rows) {
-        Y[row] = YT(partial[0] * pf(2u));
-    }
-}
-"#;
-
-const SOFTMAX_MAIN_SUBGROUPS: &str = r#"
+const SOFTMAX_REDUCE_SUBGROUPS: &str = r#"
 var<workgroup> partial: array<vec2<f32>, 8>;
 
 fn reduce_online(lid: u32, sgid: u32, lane: u32, v: vec2<f32>) -> vec2<f32> {
     var st = v;
     for (var off = 16u; off > 0u; off >>= 1u) {
-        let om = subgroupShuffleDown(st.x, off);
-        let od = subgroupShuffleDown(st.y, off);
+        let om = subgroupShuffleDown(st.x, off); let od = subgroupShuffleDown(st.y, off);
         if (lane < off) { st = online_merge(st, vec2<f32>(om, od)); }
     }
     let sg = min(sgid, 7u);
     if (lane == 0u) { partial[sg] = st; }
     workgroupBarrier();
-    // Butterfly-reduce the 8 subgroup partials across every subgroup so all 256 threads receive the final
-    // `(m, d)` with a single workgroupBarrier().
     var r = partial[lane & 7u];
-    r = online_merge(r, vec2<f32>(subgroupShuffleXor(r.x, 4u), subgroupShuffleXor(r.y, 4u)));
-    r = online_merge(r, vec2<f32>(subgroupShuffleXor(r.x, 2u), subgroupShuffleXor(r.y, 2u)));
-    r = online_merge(r, vec2<f32>(subgroupShuffleXor(r.x, 1u), subgroupShuffleXor(r.y, 1u)));
+    for (var m = 4u; m > 0u; m >>= 1u) {
+        r = online_merge(r, vec2<f32>(subgroupShuffleXor(r.x, m), subgroupShuffleXor(r.y, m)));
+    }
     return r;
-}
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32,
-        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {
-    softmax_run(wid, nwg, lid, sgid, lane);
 }
 "#;
 
-const SOFTMAX_MAIN_PORTABLE: &str = r#"
+const SOFTMAX_REDUCE_PORTABLE: &str = r#"
 var<workgroup> partial: array<vec2<f32>, 256>;
 
 fn reduce_online(lid: u32, sgid: u32, lane: u32, v: vec2<f32>) -> vec2<f32> {
@@ -142,204 +97,112 @@ fn reduce_online(lid: u32, sgid: u32, lane: u32, v: vec2<f32>) -> vec2<f32> {
     }
     return partial[0];
 }
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    softmax_run(wid, nwg, lid, 0u, 0u);
-}
-"#;
-
-const REDUCE_ROWS_THREAD_VEC4: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<vec4<XT>>;
-
-fn reduce_rows_thread(row: u32, rows: u32, r: u32, lid: u32) -> f32 {
-    var acc4 = vec4<f32>(identity());
-    if (row < rows) {
-        if (SPLIT_K) {
-            let splits = pu(4u);
-            let chunk = pu(5u);
-            let o = row / splits;
-            let k = row % splits;
-            let start = k * chunk;
-            let len = min(chunk, r - start);
-            let base = o * r + start;
-            for (var j = lid; j < len; j += 256u) {
-                acc4 = combine4(acc4, vec4<f32>(X[base + j]));
-            }
-        } else {
-            let base = row * r;
-            for (var i = lid; i < r; i += 256u) {
-                acc4 = combine4(acc4, vec4<f32>(X[base + i]));
-            }
-        }
-    }
-    return combine(combine(acc4.x, acc4.y), combine(acc4.z, acc4.w));
-}
-"#;
-
-const REDUCE_ROWS_THREAD_SCALAR: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<XT>;
-
-fn reduce_rows_thread(row: u32, rows: u32, r: u32, lid: u32) -> f32 {
-    var acc = identity();
-    if (row < rows) {
-        if (SPLIT_K) {
-            let splits = pu(4u);
-            let chunk = pu(5u);
-            let o = row / splits;
-            let k = row % splits;
-            let start = k * chunk;
-            let len = min(chunk, r - start);
-            let base = o * r + start;
-            for (var j = lid; j < len; j += 256u) {
-                acc = combine(acc, f32(X[base + j]));
-            }
-        } else {
-            let base = row * r;
-            for (var i = lid; i < r; i += 256u) {
-                acc = combine(acc, f32(X[base + i]));
-            }
-        }
-    }
-    return acc;
-}
 "#;
 
 fn gen_rows(s: &Spec) -> String {
     let split = s.get_bool("SPLIT");
     let vec4 = s.get_bool("VEC4");
-    let thread = if vec4 { REDUCE_ROWS_THREAD_VEC4 } else { REDUCE_ROWS_THREAD_SCALAR };
-    let main = if s.is_subgroups() { REDUCE_ROWS_MAIN_SUBGROUPS } else { REDUCE_ROWS_MAIN_PORTABLE };
+    let (x_ty, init, comb, cast, ret) = if vec4 {
+        (
+            "vec4<XT>",
+            "vec4<f32>(identity())",
+            "combine4",
+            "vec4<f32>",
+            "combine(combine(acc.x, acc.y), combine(acc.z, acc.w))",
+        )
+    } else {
+        ("XT", "identity()", "combine", "f32", "acc")
+    };
+    let main = gen_rows_main(s.is_subgroups());
     typed(
         s,
         &format!(
-            "const SPLIT_K: bool = {split};\n{}{thread}{main}",
+            "const SPLIT_K: bool = {split};\n{}\
+             @group(0) @binding(1) var<storage, read> X: array<{x_ty}>;\n\
+             fn reduce_rows_thread(row: u32, rows: u32, r: u32, lid: u32) -> f32 {{\n\
+             \x20 var acc = {init};\n\
+             \x20 if (row < rows) {{\n\
+             \x20   if (SPLIT_K) {{\n\
+             \x20     let splits = pu(4u); let chunk = pu(5u); let o = row / splits; let k = row % splits;\n\
+             \x20     let start = k * chunk; let len = min(chunk, r - start); let base = o * r + start;\n\
+             \x20     for (var j = lid; j < len; j += 256u) {{ acc = {comb}(acc, {cast}(X[base + j])); }}\n\
+             \x20   }} else {{\n\
+             \x20     let base = row * r;\n\
+             \x20     for (var i = lid; i < r; i += 256u) {{ acc = {comb}(acc, {cast}(X[base + i])); }}\n\
+             \x20   }}\n  }}\n\
+             \x20 return {ret};\n}}\n{main}",
             include_str!("../../shaders/reduce_rows.wgsl")
         ),
     )
 }
-const REDUCE_COLS_MAIN_VEC4: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<vec4<XT>>;
-@group(0) @binding(2) var<storage, read_write> Y: array<vec4<YT>>;
-
-var<workgroup> partial: array<vec4<f32>, 256>;
-
-@compute @workgroup_size(64, 4)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_id) lid: vec3<u32>) {
-    let g = wid.y * nwg.x + wid.x;
-    let outer_s = pu(0u);
-    let r = pu(1u);
-    let inner = pu(3u);
-    let chunks = pu(4u);
-    let os = g / chunks;
-    let col = (g % chunks) * 64u + lid.x;
-    var acc = vec4<f32>(identity());
-    if (os < outer_s && col < inner) {
-        if (SPLIT_K) {
-            let splits = pu(6u);
-            let chunk = pu(7u);
-            let o = os / splits;
-            let k = os % splits;
-            let start = k * chunk;
-            let len = min(chunk, r - start);
-            let base = (o * r + start) * inner + col;
-            for (var j = lid.y; j < len; j += 4u) {
-                acc = combine4(acc, vec4<f32>(X[base + j * inner]));
-            }
-        } else {
-            let base = os * r * inner + col;
-            for (var i = lid.y; i < r; i += 4u) {
-                acc = combine4(acc, vec4<f32>(X[base + i * inner]));
-            }
-        }
-    }
-    let slot = lid.y * 64u + lid.x;
-    partial[slot] = acc;
-    workgroupBarrier();
-    if (lid.y == 0u && os < outer_s && col < inner) {
-        let v = combine4(combine4(partial[lid.x], partial[64u + lid.x]),
-                         combine4(partial[128u + lid.x], partial[192u + lid.x]));
-        Y[os * inner + col] = vec4<YT>(v * pf(2u));
-    }
-}
-"#;
-
-const REDUCE_COLS_MAIN_SCALAR: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<XT>;
-@group(0) @binding(2) var<storage, read_write> Y: array<YT>;
-
-var<workgroup> partial: array<f32, 256>;
-
-@compute @workgroup_size(64, 4)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_id) lid: vec3<u32>) {
-    let g = wid.y * nwg.x + wid.x;
-    let outer_s = pu(0u);
-    let r = pu(1u);
-    let inner = pu(3u);
-    let chunks = pu(4u);
-    let os = g / chunks;
-    let col = (g % chunks) * 64u + lid.x;
-    var acc = identity();
-    if (os < outer_s && col < inner) {
-        if (SPLIT_K) {
-            let splits = pu(6u);
-            let chunk = pu(7u);
-            let o = os / splits;
-            let k = os % splits;
-            let start = k * chunk;
-            let len = min(chunk, r - start);
-            let base = (o * r + start) * inner + col;
-            for (var j = lid.y; j < len; j += 4u) {
-                acc = combine(acc, f32(X[base + j * inner]));
-            }
-        } else {
-            let base = os * r * inner + col;
-            for (var i = lid.y; i < r; i += 4u) {
-                acc = combine(acc, f32(X[base + i * inner]));
-            }
-        }
-    }
-    let slot = lid.y * 64u + lid.x;
-    partial[slot] = acc;
-    workgroupBarrier();
-    if (lid.y == 0u && os < outer_s && col < inner) {
-        let v = combine(combine(partial[lid.x], partial[64u + lid.x]),
-                        combine(partial[128u + lid.x], partial[192u + lid.x]));
-        Y[os * inner + col] = YT(v * pf(2u));
-    }
-}
-"#;
 
 fn gen_cols(s: &Spec) -> String {
     let split = s.get_bool("SPLIT");
-    let vec4 = s.get_bool("VEC4");
-    let main = if vec4 { REDUCE_COLS_MAIN_VEC4 } else { REDUCE_COLS_MAIN_SCALAR };
+    let (x_ty, y_ty, acc_ty, init, comb, cast, out_cast) = if s.get_bool("VEC4") {
+        ("vec4<XT>", "vec4<YT>", "vec4<f32>", "vec4<f32>(identity())", "combine4", "vec4<f32>", "vec4<YT>")
+    } else {
+        ("XT", "YT", "f32", "identity()", "combine", "f32", "YT")
+    };
     typed(
         s,
-        &format!("const SPLIT_K: bool = {split};\n{}{main}", include_str!("../../shaders/reduce_cols.wgsl")),
+        &format!(
+            "const SPLIT_K: bool = {split};\n{}\
+             @group(0) @binding(1) var<storage, read> X: array<{x_ty}>;\n\
+             @group(0) @binding(2) var<storage, read_write> Y: array<{y_ty}>;\n\
+             var<workgroup> partial: array<{acc_ty}, 256>;\n\
+             @compute @workgroup_size(64, 4)\n\
+             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+             \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             \x20 let g = wid.y * nwg.x + wid.x;\n\
+             \x20 let outer_s = pu(0u); let r = pu(1u); let inner = pu(3u); let chunks = pu(4u);\n\
+             \x20 let os = g / chunks; let col = (g % chunks) * 64u + lid.x;\n\
+             \x20 var acc = {init};\n\
+             \x20 if (os < outer_s && col < inner) {{\n\
+             \x20   if (SPLIT_K) {{\n\
+             \x20     let splits = pu(6u); let chunk = pu(7u); let o = os / splits; let k = os % splits;\n\
+             \x20     let start = k * chunk; let len = min(chunk, r - start); let base = (o * r + start) * inner + col;\n\
+             \x20     for (var j = lid.y; j < len; j += 4u) {{ acc = {comb}(acc, {cast}(X[base + j * inner])); }}\n\
+             \x20   }} else {{\n\
+             \x20     let base = os * r * inner + col;\n\
+             \x20     for (var i = lid.y; i < r; i += 4u) {{ acc = {comb}(acc, {cast}(X[base + i * inner])); }}\n\
+             \x20   }}\n  }}\n\
+             \x20 partial[lid.y * 64u + lid.x] = acc;\n  workgroupBarrier();\n\
+             \x20 if (lid.y == 0u && os < outer_s && col < inner) {{\n\
+             \x20   let v = {comb}({comb}(partial[lid.x], partial[64u + lid.x]), {comb}(partial[128u + lid.x], partial[192u + lid.x]));\n\
+             \x20   Y[os * inner + col] = {out_cast}(v * pf(2u));\n\
+             \x20 }}\n}}\n",
+            include_str!("../../shaders/reduce_cols.wgsl")
+        ),
     )
 }
+
 /// Maximum row length cached in per-thread registers (4 elements × 256 threads) for single-pass [`SOFTMAX`].
 const SOFTMAX_ROW_CACHE_MAX: usize = 1024;
 /// Maximum column length cached in a per-thread local array for single-pass [`SOFTMAX_COLS`] (covers DFL `d = 16`).
 const SOFTMAX_COL_SMALL_MAX: usize = 32;
 
 fn gen_softmax(s: &Spec) -> String {
-    let cache = s.get_bool("CACHE");
-    let main = if s.is_subgroups() { SOFTMAX_MAIN_SUBGROUPS } else { SOFTMAX_MAIN_PORTABLE };
+    let sg = s.is_subgroups();
+    let red = if sg { SOFTMAX_REDUCE_SUBGROUPS } else { SOFTMAX_REDUCE_PORTABLE };
     typed(
         s,
-        &format!("const CACHE_ROW: bool = {cache};\n{main}\n{}", include_str!("../../shaders/softmax.wgsl")),
+        &format!(
+            "const CACHE_ROW: bool = {};\n{red}{}\n{}",
+            s.get_bool("CACHE"),
+            wg256_entry("softmax_run", sg),
+            include_str!("../../shaders/softmax.wgsl")
+        ),
     )
 }
+
 fn gen_softmax_cols(s: &Spec) -> String {
-    let small = s.get_bool("SMALL");
     typed(
         s,
-        &format!("const SMALL_COL: bool = {small};\n{}", include_str!("../../shaders/softmax_cols.wgsl")),
+        &format!(
+            "const SMALL_COL: bool = {};\n{}",
+            s.get_bool("SMALL"),
+            include_str!("../../shaders/softmax_cols.wgsl")
+        ),
     )
 }
 
@@ -374,21 +237,14 @@ impl ReduceOp {
     }
 }
 
-static ROWS: KernelDef = KernelDef {
-    name: "reduce_rows",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_rows),
-};
-static COLS: KernelDef = KernelDef {
-    name: "reduce_cols",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_cols),
-};
-static SOFTMAX: KernelDef = KernelDef {
-    name: "softmax",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_softmax),
-};
+use Access::{Read as R, ReadWrite as RW};
+
+static ROWS: KernelDef =
+    KernelDef { name: "reduce_rows", storage: &[R, RW], source: Source::Generated(gen_rows) };
+static COLS: KernelDef =
+    KernelDef { name: "reduce_cols", storage: &[R, RW], source: Source::Generated(gen_cols) };
+static SOFTMAX: KernelDef =
+    KernelDef { name: "softmax", storage: &[R, RW], source: Source::Generated(gen_softmax) };
 
 /// Reduces `x` viewed as `[outer, r, inner]` over the middle axis into `y` (`[outer, inner]`), f32.
 pub fn reduce(
@@ -414,11 +270,11 @@ pub fn reduce_as(
     inner: usize,
 ) -> Result<()> {
     let scale = if op == ReduceOp::Mean { 1.0 / r as f32 } else { 1.0 };
-    reduce_scaled(ctx, op, (x, xdt), (y, ydt), outer, r, inner, scale)
+    reduce_dispatch(ctx, op, (x, xdt), (y, ydt), outer, r, inner, scale, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reduce_scaled(
+fn reduce_dispatch(
     ctx: &GpuContext,
     op: ReduceOp,
     (x, xdt): (&wgpu::Buffer, DType),
@@ -427,26 +283,43 @@ fn reduce_scaled(
     r: usize,
     inner: usize,
     scale: f32,
+    split: Option<(usize, usize)>,
 ) -> Result<()> {
-    check_buf(x, prod(&[outer, r, inner])?, xdt, "reduce input")?;
-    check_buf(y, prod(&[outer, inner])?, ydt, "reduce output")?;
-    if outer * inner == 0 {
+    let outer_out = match split {
+        Some((splits, _)) => prod(&[outer, splits])?,
+        None => outer,
+    };
+    if split.is_none() {
+        check_buf(x, prod(&[outer, r, inner])?, xdt, "reduce input")?;
+        check_buf(y, prod(&[outer, inner])?, ydt, "reduce output")?;
+    }
+    if outer_out * inner == 0 {
         return Ok(());
     }
-    let spec = typed_spec(ctx, xdt, ydt, "reduce")?.u32("OP", op.code());
+    let mut spec = typed_spec(ctx, xdt, ydt, "reduce")?.u32("OP", op.code());
+    if split.is_some() {
+        spec = spec.bool("SPLIT", true);
+    }
     if inner == 1 {
-        let vec4 = r > 0 && r.is_multiple_of(4);
-        let units_r = if vec4 { r / 4 } else { r };
+        let vec4 = r > 0 && r.is_multiple_of(4) && split.is_none_or(|(_, ch)| ch.is_multiple_of(4));
+        let q = if vec4 { 4 } else { 1 };
         let k = ctx.kernel(&ROWS, spec.bool("VEC4", vec4).subgroups(use_subgroups(ctx)))?;
-        let p = Params::new().uz(outer)?.uz(units_r)?.f(scale).f(op.identity());
-        ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(outer as u64 * 256, 256)?)
+        let mut p = Params::new().uz(outer_out)?.uz(r / q)?.f(scale).f(op.identity());
+        if let Some((splits, chunk)) = split {
+            p = p.uz(splits)?.uz(chunk / q)?;
+        }
+        ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(outer_out as u64 * 256, 256)?)
     } else {
         let vec4 = r > 0 && inner.is_multiple_of(4);
         let units_inner = if vec4 { inner / 4 } else { inner };
         let chunks = units_inner.div_ceil(64);
         let k = ctx.kernel(&COLS, spec.bool("VEC4", vec4))?;
-        let p = Params::new().uz(outer)?.uz(r)?.f(scale).uz(units_inner)?.uz(chunks)?.f(op.identity());
-        ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d((outer * chunks) as u64 * 256, 256)?)
+        let mut p =
+            Params::new().uz(outer_out)?.uz(r)?.f(scale).uz(units_inner)?.uz(chunks)?.f(op.identity());
+        if let Some((splits, chunk)) = split {
+            p = p.uz(splits)?.uz(chunk)?;
+        }
+        ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d((outer_out * chunks) as u64 * 256, 256)?)
     }
 }
 
@@ -498,11 +371,8 @@ pub fn softmax_rows(
 
 // ----- folo-core backend: arg-reductions, softmax over any dim, long-row splitting, top-k -----------------------
 
-static SOFTMAX_COLS: KernelDef = KernelDef {
-    name: "softmax_cols",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_softmax_cols),
-};
+static SOFTMAX_COLS: KernelDef =
+    KernelDef { name: "softmax_cols", storage: &[R, RW], source: Source::Generated(gen_softmax_cols) };
 /// Maximum row length sorted in-place in shared memory with a single-read bitonic sort for [`TOPK`].
 const TOPK_BITONIC_MAX: usize = 512;
 
@@ -513,32 +383,15 @@ var<workgroup> sh_i: array<u32, 512>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {
-    let row = wid.y * nwg.x + wid.x;
-    let rows = pu(0u);
-    let d = pu(1u);
-    let k = pu(2u);
-    let valid = row < rows;
-    let base = row * d;
+    let row = wid.y * nwg.x + wid.x; let rows = pu(0u); let d = pu(1u); let k = pu(2u);
+    let valid = row < rows; let base = row * d;
     var n_pad = 2u;
     while (n_pad < d) { n_pad = n_pad << 1u; }
-    let i0 = lid;
-    if (i0 < n_pad) {
-        if (valid && i0 < d) {
-            sh_k[i0] = key(X[base + i0]);
-            sh_i[i0] = i0;
-        } else {
-            sh_k[i0] = 0u;
-            sh_i[i0] = TOPK_EMPTY;
-        }
-    }
-    let i1 = lid + 256u;
-    if (i1 < n_pad) {
-        if (valid && i1 < d) {
-            sh_k[i1] = key(X[base + i1]);
-            sh_i[i1] = i1;
-        } else {
-            sh_k[i1] = 0u;
-            sh_i[i1] = TOPK_EMPTY;
+    for (var t = 0u; t < 2u; t++) {
+        let idx = lid + t * 256u;
+        if (idx < n_pad) {
+            if (valid && idx < d) { sh_k[idx] = key(X[base + idx]); sh_i[idx] = idx; }
+            else { sh_k[idx] = 0u; sh_i[idx] = TOPK_EMPTY; }
         }
     }
     workgroupBarrier();
@@ -546,21 +399,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     for (var size = 2u; size <= n_pad; size = size << 1u) {
         for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {
             if (lid < half) {
-                let lo = lid & (stride - 1u);
-                let p = ((lid - lo) << 1u) | lo;
-                let q = p | stride;
-                let kp = sh_k[p];
-                let ip = sh_i[p];
-                let kq = sh_k[q];
-                let iq = sh_i[q];
-                let best_first = (p & size) == 0u;
-                let swap = select(better_slot(kp, ip, kq, iq), better_slot(kq, iq, kp, ip), best_first);
-                if (swap) {
-                    sh_k[p] = kq;
-                    sh_i[p] = iq;
-                    sh_k[q] = kp;
-                    sh_i[q] = ip;
-                }
+                let lo = lid & (stride - 1u); let p = ((lid - lo) << 1u) | lo; let q = p | stride;
+                let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];
+                let swap = select(better_slot(kp, ip, kq, iq), better_slot(kq, iq, kp, ip), (p & size) == 0u);
+                if (swap) { sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip; }
             }
             workgroupBarrier();
         }
@@ -568,143 +410,81 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (!valid) { return; }
     for (var j = lid; j < k; j += 256u) {
         let idx = sh_i[j];
-        V[row * k + j] = X[base + idx];
-        I[2u * (row * k + j)] = idx;
-        I[2u * (row * k + j) + 1u] = 0u;
+        V[row * k + j] = X[base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u;
     }
 }
 "#;
 
-const TOPK_MAIN_SELECT_SUBGROUPS: &str = r#"
-var<workgroup> sh_k: array<u32, 8>;
-var<workgroup> sh_i: array<u32, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32,
-        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {
-    let row = wid.y * nwg.x + wid.x;
-    let rows = pu(0u);
-    let d = pu(1u);
-    let k = pu(2u);
-    let valid = row < rows;
-    let base = row * d;
-    let sg = min(sgid, 7u);
-    var pk = 0u;
-    var pi = TOPK_EMPTY;
-    for (var j = 0u; j < k; j++) {
-        var bk = 0u;
-        var bi = TOPK_EMPTY;
-        if (valid) {
-            for (var i = lid; i < d; i += 256u) {
-                let ki = key(X[base + i]);
-                if (j > 0u && !before(pk, pi, ki, i)) { continue; }
-                if (bi == TOPK_EMPTY || before(ki, i, bk, bi)) { bk = ki; bi = i; }
-            }
-        }
-        for (var off = 16u; off > 0u; off = off >> 1u) {
-            let ok = subgroupShuffleDown(bk, off);
-            let oi = subgroupShuffleDown(bi, off);
-            if (lane < off && better_slot(ok, oi, bk, bi)) { bk = ok; bi = oi; }
-        }
-        if (lane == 0u) {
-            sh_k[sg] = bk;
-            sh_i[sg] = bi;
-        }
-        workgroupBarrier();
-        var rk = sh_k[lane & 7u];
-        var ri = sh_i[lane & 7u];
-        for (var off = 4u; off > 0u; off = off >> 1u) {
-            let ok = subgroupShuffleXor(rk, off);
-            let oi = subgroupShuffleXor(ri, off);
-            if (better_slot(ok, oi, rk, ri)) { rk = ok; ri = oi; }
-        }
-        pk = rk;
-        pi = ri;
-        if (lid == 0u && valid) {
-            V[row * k + j] = X[base + pi];
-            I[2u * (row * k + j)] = pi;
-            I[2u * (row * k + j) + 1u] = 0u;
-        }
-        if (j + 1u < k) { workgroupBarrier(); }
-    }
+fn gen_topk_select(sg: bool) -> String {
+    let (sh_n, sig_extra, reduce) = if sg {
+        (
+            8u32,
+            ",\n        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32",
+            "        for (var off = 16u; off > 0u; off >>= 1u) {\n\
+             \x20         let ok = subgroupShuffleDown(bk, off); let oi = subgroupShuffleDown(bi, off);\n\
+             \x20         if (lane < off && better_slot(ok, oi, bk, bi)) { bk = ok; bi = oi; }\n\
+             \x20       }\n\
+             \x20       let sg = min(sgid, 7u);\n\
+             \x20       if (lane == 0u) { sh_k[sg] = bk; sh_i[sg] = bi; }\n\
+             \x20       workgroupBarrier();\n\
+             \x20       var rk = sh_k[lane & 7u]; var ri = sh_i[lane & 7u];\n\
+             \x20       for (var off = 4u; off > 0u; off >>= 1u) {\n\
+             \x20         let ok = subgroupShuffleXor(rk, off); let oi = subgroupShuffleXor(ri, off);\n\
+             \x20         if (better_slot(ok, oi, rk, ri)) { rk = ok; ri = oi; }\n\
+             \x20       }\n\
+             \x20       pk = rk; pi = ri;\n",
+        )
+    } else {
+        (
+            256u32,
+            "",
+            "        sh_k[lid] = bk; sh_i[lid] = bi; workgroupBarrier();\n\
+             \x20       for (var s = 128u; s > 0u; s >>= 1u) {\n\
+             \x20         if (lid < s) {\n\
+             \x20           let ok = sh_k[lid + s]; let oi = sh_i[lid + s];\n\
+             \x20           if (better_slot(ok, oi, sh_k[lid], sh_i[lid])) { sh_k[lid] = ok; sh_i[lid] = oi; }\n\
+             \x20         }\n\
+             \x20         workgroupBarrier();\n\
+             \x20       }\n\
+             \x20       pk = sh_k[0]; pi = sh_i[0];\n",
+        )
+    };
+    format!(
+        "var<workgroup> sh_k: array<u32, {sh_n}>;\nvar<workgroup> sh_i: array<u32, {sh_n}>;\n\
+         @compute @workgroup_size(256)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_index) lid: u32{sig_extra}) {{\n\
+         \x20 let row = wid.y * nwg.x + wid.x; let rows = pu(0u); let d = pu(1u); let k = pu(2u);\n\
+         \x20 let valid = row < rows; let base = row * d;\n\
+         \x20 var pk = 0u; var pi = TOPK_EMPTY;\n\
+         \x20 for (var j = 0u; j < k; j++) {{\n\
+         \x20   var bk = 0u; var bi = TOPK_EMPTY;\n\
+         \x20   if (valid) {{\n\
+         \x20     for (var i = lid; i < d; i += 256u) {{\n\
+         \x20       let ki = key(X[base + i]);\n\
+         \x20       if (j > 0u && !before(pk, pi, ki, i)) {{ continue; }}\n\
+         \x20       if (bi == TOPK_EMPTY || before(ki, i, bk, bi)) {{ bk = ki; bi = i; }}\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         {reduce}\
+         \x20   if (lid == 0u && valid) {{\n\
+         \x20     V[row * k + j] = X[base + pi]; I[2u * (row * k + j)] = pi; I[2u * (row * k + j) + 1u] = 0u;\n\
+         \x20   }}\n\
+         \x20   if (j + 1u < k) {{ workgroupBarrier(); }}\n\
+         \x20 }}\n}}\n"
+    )
 }
-"#;
-
-const TOPK_MAIN_SELECT_PORTABLE: &str = r#"
-var<workgroup> sh_k: array<u32, 256>;
-var<workgroup> sh_i: array<u32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    let row = wid.y * nwg.x + wid.x;
-    let rows = pu(0u);
-    let d = pu(1u);
-    let k = pu(2u);
-    let valid = row < rows;
-    let base = row * d;
-    var pk = 0u;
-    var pi = TOPK_EMPTY;
-    for (var j = 0u; j < k; j++) {
-        var bk = 0u;
-        var bi = TOPK_EMPTY;
-        if (valid) {
-            for (var i = lid; i < d; i += 256u) {
-                let ki = key(X[base + i]);
-                if (j > 0u && !before(pk, pi, ki, i)) { continue; }
-                if (bi == TOPK_EMPTY || before(ki, i, bk, bi)) { bk = ki; bi = i; }
-            }
-        }
-        sh_k[lid] = bk;
-        sh_i[lid] = bi;
-        workgroupBarrier();
-        for (var s = 128u; s > 0u; s = s >> 1u) {
-            if (lid < s) {
-                let ok = sh_k[lid + s];
-                let oi = sh_i[lid + s];
-                if (better_slot(ok, oi, sh_k[lid], sh_i[lid])) {
-                    sh_k[lid] = ok;
-                    sh_i[lid] = oi;
-                }
-            }
-            workgroupBarrier();
-        }
-        pk = sh_k[0];
-        pi = sh_i[0];
-        if (lid == 0u && valid) {
-            V[row * k + j] = X[base + pi];
-            I[2u * (row * k + j)] = pi;
-            I[2u * (row * k + j) + 1u] = 0u;
-        }
-        if (j + 1u < k) { workgroupBarrier(); }
-    }
-}
-"#;
 
 fn gen_topk(s: &Spec) -> String {
-    let main = if s.get_bool("BITONIC") {
-        TOPK_MAIN_BITONIC
-    } else if s.is_subgroups() {
-        TOPK_MAIN_SELECT_SUBGROUPS
-    } else {
-        TOPK_MAIN_SELECT_PORTABLE
-    };
+    let main =
+        if s.get_bool("BITONIC") { TOPK_MAIN_BITONIC.to_string() } else { gen_topk_select(s.is_subgroups()) };
     format!("{}{main}", include_str!("../../shaders/topk.wgsl"))
 }
 
-static TOPK: KernelDef = KernelDef {
-    name: "topk",
-    storage: &[Access::Read, Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(gen_topk),
-};
+static TOPK: KernelDef =
+    KernelDef { name: "topk", storage: &[R, RW, RW], source: Source::Generated(gen_topk) };
 
 /// Ceiling-division split plan `(splits, chunk_len)` for a reduction over `[outer, r, inner]`.
-///
-/// Splits when a single pass would launch fewer than 256 workgroups and `r >= 8192`, targeting ~512 total
-/// workgroups with at least `MIN_SPLIT_CHUNK` elements per chunk. Recomputing `splits = r.div_ceil(chunk_len)`
-/// guarantees every split chunk is non-empty (`(splits - 1) * chunk_len < r <= splits * chunk_len`), eliminating
-/// wasted empty partial tiles for prime/odd `r`.
 const MIN_SPLIT_CHUNK: usize = 1024;
 
 pub(super) fn split_plan(outer: usize, r: usize, inner: usize) -> (usize, usize) {
@@ -716,9 +496,7 @@ pub(super) fn split_plan(outer: usize, r: usize, inner: usize) -> (usize, usize)
     if groups >= 256 {
         return (1, r);
     }
-    let want = 512usize.div_ceil(groups);
-    let max_s = r / MIN_SPLIT_CHUNK;
-    let s0 = want.min(max_s);
+    let s0 = 512usize.div_ceil(groups).min(r / MIN_SPLIT_CHUNK);
     if s0 <= 1 {
         return (1, r);
     }
@@ -726,15 +504,11 @@ pub(super) fn split_plan(outer: usize, r: usize, inner: usize) -> (usize, usize)
     if inner == 1 && r.is_multiple_of(4) {
         chunk = chunk.next_multiple_of(4);
     }
-    let splits = r.div_ceil(chunk);
-    (splits, chunk)
+    (r.div_ceil(chunk), chunk)
 }
 
 /// [`reduce`] (sum / mean / max / min) that splits a long reduction over few outputs into two passes using
-/// ceiling-division chunks so the GPU fills up for any `r` (including prime/odd lengths): pass 1 reduces
-/// `[outer, r, inner]` into `splits` non-empty chunks `[outer, splits, inner]` in f32, and pass 2 reduces the
-/// `splits` partials into `y` (applying `1 / r` on pass 2 for [`ReduceOp::Mean`]). `x` and `y` hold `dtype`
-/// (f32 or f16); the partial results between the passes are f32.
+/// ceiling-division chunks so the GPU fills up for any `r`.
 #[allow(clippy::too_many_arguments)]
 pub fn reduce_split(
     ctx: &GpuContext,
@@ -752,40 +526,21 @@ pub fn reduce_split(
     }
     check_buf(x, prod(&[outer, r, inner])?, dtype, "reduce input")?;
     check_buf(y, prod(&[outer, inner])?, dtype, "reduce output")?;
-    let outer_s = prod(&[outer, splits])?;
-    let tmp = ctx.alloc(DType::F32.bytes(prod(&[outer_s, inner])?))?;
+    let tmp = ctx.alloc(DType::F32.bytes(prod(&[outer, splits, inner])?))?;
     let pass_op = if op == ReduceOp::Mean { ReduceOp::Sum } else { op };
-    let spec = typed_spec(ctx, dtype, DType::F32, "reduce")?.u32("OP", pass_op.code()).bool("SPLIT", true);
-    if inner == 1 {
-        let vec4 = r > 0 && r.is_multiple_of(4) && chunk.is_multiple_of(4);
-        let (units_r, units_chunk) = if vec4 { (r / 4, chunk / 4) } else { (r, chunk) };
-        let k = ctx.kernel(&ROWS, spec.bool("VEC4", vec4).subgroups(use_subgroups(ctx)))?;
-        let p = Params::new()
-            .uz(outer_s)?
-            .uz(units_r)?
-            .f(1.0)
-            .f(pass_op.identity())
-            .uz(splits)?
-            .uz(units_chunk)?;
-        ctx.dispatch(&k, &[x, tmp.raw()], &p, ctx.grid_1d(outer_s as u64 * 256, 256)?)?;
-    } else {
-        let vec4 = r > 0 && inner.is_multiple_of(4);
-        let units_inner = if vec4 { inner / 4 } else { inner };
-        let chunks = units_inner.div_ceil(64);
-        let k = ctx.kernel(&COLS, spec.bool("VEC4", vec4))?;
-        let p = Params::new()
-            .uz(outer_s)?
-            .uz(r)?
-            .f(1.0)
-            .uz(units_inner)?
-            .uz(chunks)?
-            .f(pass_op.identity())
-            .uz(splits)?
-            .uz(chunk)?;
-        ctx.dispatch(&k, &[x, tmp.raw()], &p, ctx.grid_1d((outer_s * chunks) as u64 * 256, 256)?)?;
-    }
+    reduce_dispatch(
+        ctx,
+        pass_op,
+        (x, dtype),
+        (tmp.raw(), DType::F32),
+        outer,
+        r,
+        inner,
+        1.0,
+        Some((splits, chunk)),
+    )?;
     let scale = if op == ReduceOp::Mean { 1.0 / r as f32 } else { 1.0 };
-    reduce_scaled(ctx, pass_op, (tmp.raw(), DType::F32), (y, dtype), outer, splits, inner, scale)
+    reduce_dispatch(ctx, pass_op, (tmp.raw(), DType::F32), (y, dtype), outer, splits, inner, scale, None)
 }
 
 /// Softmax (or log-softmax) over the middle axis of dense `[outer, d, inner]` of `dtype` (f32 or f16, f32
@@ -816,10 +571,7 @@ pub fn softmax_dim(
 }
 
 /// The `k` largest (`largest`) or smallest entries of each of `rows` dense f32 rows of length `d`, sorted,
-/// ties broken by lower index (total order: `-NaN < -inf < .. < -0 < +0 < .. < inf < NaN`, as
-/// `f32::total_cmp`). Values go to `values` (`[rows, k]`), `i64` indices to `indices`. One 256-thread workgroup
-/// per row: rows up to [`TOPK_BITONIC_MAX`] run a single-read shared-memory bitonic sort; longer rows run `k`
-/// coalesced workgroup-parallel selection passes (with 32-wide subgroup reduction when available).
+/// ties broken by lower index (`f32::total_cmp`). Values go to `values` (`[rows, k]`), `i64` indices to `indices`.
 #[allow(clippy::too_many_arguments)]
 pub fn topk(
     ctx: &GpuContext,

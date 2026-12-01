@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{check_buf, prod};
+use super::{WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_1D, check_buf, prod};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -70,8 +70,10 @@ impl Window2d {
     }
 
     pub(crate) fn check_limits(&self) -> Result<()> {
-        let all = [self.kernel, self.stride, self.padding, self.dilation];
-        if all.iter().any(|&(a, b)| a > 1 << 16 || b > 1 << 16) {
+        if [self.kernel, self.stride, self.padding, self.dilation]
+            .iter()
+            .any(|&(a, b)| a > 1 << 16 || b > 1 << 16)
+        {
             return Err(shape_err(format!("window {self:?} is implausibly large")));
         }
         Ok(())
@@ -80,7 +82,6 @@ impl Window2d {
 
 /// Maximum kernel dimension supported by the separable `16×16` shared-memory tiled stride-1 max-pool path.
 pub(crate) const TILED_MAX_K: usize = 7;
-
 /// Maximum `vec4` units (`h * (w / 4)`) per plane for the single-workgroup whole-plane `vec4` stride-1
 /// max-pool path (256 units = 128-thread WG covering `20×20` SPPF through `32×32`; 512 units = 256-thread WG
 /// covering `40×40` SPPF at 1280px when the device's workgroup storage holds the tile).
@@ -106,373 +107,397 @@ pub(crate) fn plane_vec4_plan(ctx: &GpuContext, hw4: usize, smem_per_unit: u32) 
     (cap.saturating_mul(smem_per_unit) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
 }
 
-/// Shared NaN-propagating, signed-zero-preserving scalar and `vec4` max helpers.
-const MAX_NAN_HELPERS: &str = r#"
-fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
-fn max_nan(a: f32, b: f32) -> f32 {
-    return select(select(a, b, b > a || isnan1(b)), a, isnan1(a));
+/// Computes a 2-D tile dispatch grid for `planes × dim_y × dim_x` with `(tx, ty)` tile size and `wg` threads.
+pub(crate) fn tile_grid(
+    ctx: &GpuContext,
+    planes: usize,
+    dim_y: usize,
+    dim_x: usize,
+    tx: usize,
+    ty: usize,
+    wg: u32,
+) -> Option<(usize, usize, usize, [u32; 3])> {
+    let (tiles_x, tiles_y) = (dim_x.div_ceil(tx), dim_y.div_ceil(ty));
+    let total_tiles = prod(&[planes, tiles_y, tiles_x]).ok()?;
+    if total_tiles > u32::MAX as usize {
+        return None;
+    }
+    let threads = (total_tiles as u64).checked_mul(wg as u64)?;
+    let grid = ctx.grid_1d(threads, wg).ok()?;
+    Some((total_tiles, tiles_x, tiles_y, grid))
 }
-fn isnan4(v: vec4<f32>) -> vec4<bool> {
-    return (bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
-}
-fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
-    return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a));
-}
-"#;
 
-/// Emits `horiz_max_vec4(left, mid, right)` using left-to-right associative shared-subexpression trees for
-/// `KW ∈ {3, 5, 7}` (`pw = KW / 2`), preserving exact NaN propagation and signed-zero order.
-fn emit_horiz_max_vec4(kw: u32) -> &'static str {
+/// Shared stride-1 fast-path dispatcher (`PLANE_VEC4` -> `TILED_VEC4` -> `TILED`) used by `max_pool2d`,
+/// `max_pool2d_indices`, and `max_pool2d_backward`. Returns `Ok(true)` if a fast path was dispatched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_stride1_maxpool(
+    ctx: &GpuContext,
+    def: &'static KernelDef,
+    mode: Option<u32>,
+    bufs: &[&wgpu::Buffer],
+    (planes, h, w, oh, ow): (usize, usize, usize, usize, usize),
+    (kh, kw): (usize, usize),
+    (ph, pw): (usize, usize),
+    half: bool,
+    smem_per_unit: u32,
+    has_neg_inf: bool,
+    tile_dims: (usize, usize),
+) -> Result<bool> {
+    if h > i32::MAX as usize - 64 || w > i32::MAX as usize - 64 {
+        return Ok(false);
+    }
+    let mk_spec = |flag: &'static str| {
+        let mut s = Spec::new();
+        if let Some(m) = mode {
+            s = s.u32("MODE", m);
+        }
+        s.bool(flag, true).u32("KH", kh as u32).u32("KW", kw as u32).f16(half)
+    };
+    if is_same_vec4_k(kh) && is_same_vec4_k(kw) && oh == h && ow == w && w.is_multiple_of(4) {
+        let w4 = w / 4;
+        let hw4 = h * w4;
+        if let Some((cap, wg)) = plane_vec4_plan(ctx, hw4, smem_per_unit)
+            && planes <= u32::MAX as usize
+            && let Some(threads) = (planes as u64).checked_mul(wg as u64)
+            && let Ok(grid) = ctx.grid_1d(threads, wg)
+        {
+            let k = ctx.kernel(def, mk_spec("PLANE_VEC4").u32("PLANE_CAP", cap))?;
+            let mut p = Params::new().uz(planes)?.uz(h)?.uz(w4)?.uz(hw4)?;
+            if has_neg_inf {
+                p = p.f(f32::NEG_INFINITY);
+            }
+            ctx.dispatch(&k, bufs, &p, grid)?;
+            return Ok(true);
+        }
+        if let Some((total_tiles, tiles_x, tiles_y, grid)) = tile_grid(ctx, planes, h, w4, 8, 16, 128) {
+            let k = ctx.kernel(def, mk_spec("TILED_VEC4"))?;
+            let mut p = Params::new().uz(total_tiles)?.uz(h)?.uz(w4)?;
+            if has_neg_inf {
+                p = p.f(f32::NEG_INFINITY);
+            }
+            let p = p.uz(tiles_x)?.uz(tiles_y)?;
+            ctx.dispatch(&k, bufs, &p, grid)?;
+            return Ok(true);
+        }
+    }
+    if (2..=TILED_MAX_K).contains(&kh)
+        && (2..=TILED_MAX_K).contains(&kw)
+        && let Some((total_tiles, tiles_x, tiles_y, grid)) =
+            tile_grid(ctx, planes, tile_dims.0, tile_dims.1, 16, 16, 256)
+    {
+        let k = ctx.kernel(def, mk_spec("TILED"))?;
+        let mut p = Params::new().uz(total_tiles)?.uz(h)?.uz(w)?.uz(oh)?.uz(ow)?;
+        if has_neg_inf {
+            p = p.f(f32::NEG_INFINITY);
+        }
+        let p = p.uz(ph)?.uz(pw)?.uz(tiles_x)?.uz(tiles_y)?;
+        ctx.dispatch(&k, bufs, &p, grid)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Shared NaN-propagating, signed-zero-preserving scalar/vec4 max and argmax (`VI`/`VI4`) helpers.
+const MAX_NAN_SCALAR: &str = "\
+fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n";
+const MAX_NAN_VEC4: &str = "\
+fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }\n";
+const VI_HELPERS: &str = "\
+struct VI { v: f32, i: i32 }\nstruct VI4 { v: vec4<f32>, i: vec4<i32> }\n\
+fn pick_vi(a: VI, b: VI) -> VI {\n\
+  if (b.i < 0) { return a; }\n  if (a.i < 0) { return b; }\n\
+  let take_b = !isnan1(a.v) && (isnan1(b.v) || b.v > a.v);\n\
+  return VI(select(a.v, b.v, take_b), select(a.i, b.i, take_b));\n}\n\
+fn take_vi4(av: vec4<f32>, ai: vec4<i32>, bv: vec4<f32>, bi: vec4<i32>) -> vec4<bool> {\n\
+  return (bi >= vec4<i32>(0)) & ((ai < vec4<i32>(0)) | (!isnan4(av) & (isnan4(bv) | (bv > av))));\n}\n";
+
+/// Emits the associative left-to-right horizontal 3/5/7 tree over `a0..` using `op` (`max_nan` or `pick_vi`).
+fn emit_horiz_tree(kw: u32, op: &str) -> String {
     match kw {
-        3 => {
-            r#"
-fn horiz_max_vec4(left: vec4<f32>, mid: vec4<f32>, right: vec4<f32>) -> vec4<f32> {
-    let m12 = max_nan(mid.x, mid.y);
-    let m23 = max_nan(mid.y, mid.z);
-    let m34 = max_nan(mid.z, mid.w);
-    return vec4<f32>(
-        max_nan(left.w, m12),
-        max_nan(m12, mid.z),
-        max_nan(m23, mid.w),
-        max_nan(m34, right.x),
-    );
-}
-"#
-        }
-        5 => {
-            r#"
-fn horiz_max_vec4(left: vec4<f32>, mid: vec4<f32>, right: vec4<f32>) -> vec4<f32> {
-    let m23 = max_nan(mid.x, mid.y);
-    let m34 = max_nan(mid.y, mid.z);
-    let m234 = max_nan(m23, mid.z);
-    let m345 = max_nan(m34, mid.w);
-    return vec4<f32>(
-        max_nan(max_nan(left.z, left.w), m234),
-        max_nan(max_nan(left.w, mid.x), m345),
-        max_nan(m234, max_nan(mid.w, right.x)),
-        max_nan(m345, max_nan(right.x, right.y)),
-    );
-}
-"#
-        }
-        7 => {
-            r#"
-fn horiz_max_vec4(left: vec4<f32>, mid: vec4<f32>, right: vec4<f32>) -> vec4<f32> {
-    let m34 = max_nan(mid.x, mid.y);
-    let m56 = max_nan(mid.z, mid.w);
-    let m3456 = max_nan(m34, m56);
-    let m23456 = max_nan(left.w, m3456);
-    let m34567 = max_nan(m3456, right.x);
-    return vec4<f32>(
-        max_nan(max_nan(left.y, left.z), m23456),
-        max_nan(left.z, max_nan(m23456, right.x)),
-        max_nan(left.w, max_nan(m34567, right.y)),
-        max_nan(m34567, max_nan(right.y, right.z)),
-    );
-}
-"#
-        }
+        3 => format!(
+            "  let m12 = {op}(a1, a2); let m23 = {op}(a2, a3); let m34 = {op}(a3, a4);\n\
+             \x20 let r0 = {op}(a0, m12); let r1 = {op}(m12, a3); let r2 = {op}(m23, a4); let r3 = {op}(m34, a5);\n"
+        ),
+        5 => format!(
+            "  let m23 = {op}(a2, a3); let m34 = {op}(a3, a4); let m234 = {op}(m23, a4); let m345 = {op}(m34, a5);\n\
+             \x20 let r0 = {op}({op}(a0, a1), m234); let r1 = {op}({op}(a1, a2), m345);\n\
+             \x20 let r2 = {op}(m234, {op}(a5, a6)); let r3 = {op}(m345, {op}(a6, a7));\n"
+        ),
+        7 => format!(
+            "  let m34 = {op}(a3, a4); let m56 = {op}(a5, a6); let m3456 = {op}(m34, m56);\n\
+             \x20 let m23456 = {op}(a2, m3456); let m34567 = {op}(m3456, a7);\n\
+             \x20 let r0 = {op}({op}(a0, a1), m23456); let r1 = {op}(a1, {op}(m23456, a7));\n\
+             \x20 let r2 = {op}(a2, {op}(m34567, a8)); let r3 = {op}(m34567, {op}(a8, a9));\n"
+        ),
         _ => unreachable!("is_same_vec4_k only allows 3, 5, 7"),
     }
 }
 
-/// Whole-plane `vec4` stride-1 same-padded `max_pool2d`: one workgroup (128 threads for `PLANE_CAP = 256`,
-/// 256 threads for `PLANE_CAP = 512`) loads the entire plane once with coalesced `vec4<T>` reads, computes
-/// horizontal `KW`-max into `sh_h`, then vertical `KH`-max with vectorized `max_nan4` and coalesced `vec4<T>`
-/// stores.
-/// Spec: `PLANE_VEC4 = true`, `PLANE_CAP ∈ {256, 512}`, `KH ∈ {3, 5, 7}`, `KW ∈ {3, 5, 7}`, `f16` (optional).
+/// Emits `horiz_max_vec4` (`!with_idx`) or `horiz_vi_vec4` (`with_idx`) for `KW ∈ {3, 5, 7}`.
+fn emit_horiz_vec4(kw: u32, with_idx: bool) -> String {
+    let pw = kw / 2;
+    let lanes = ['x', 'y', 'z', 'w'];
+    let mut s = String::from(if with_idx {
+        "fn horiz_vi_vec4(left: vec4<f32>, mid: vec4<f32>, right: vec4<f32>, b: i32, hl: bool, hr: bool) -> VI4 {\n"
+    } else {
+        "fn horiz_max_vec4(left: vec4<f32>, mid: vec4<f32>, right: vec4<f32>) -> vec4<f32> {\n"
+    });
+    let mut k = 0u32;
+    let mut push = |val: String, idx: String| {
+        if with_idx {
+            let _ = writeln!(s, "  let a{k} = VI({val}, {idx});");
+        } else {
+            let _ = writeln!(s, "  let a{k} = {val};");
+        }
+        k += 1;
+    };
+    for d in (1..=pw).rev() {
+        push(format!("left.{}", lanes[(4 - d) as usize]), format!("select(-1, b - {d}, hl)"));
+    }
+    for (j, &ch) in lanes.iter().enumerate() {
+        push(format!("mid.{ch}"), format!("b + {j}"));
+    }
+    for d in 0..pw {
+        push(format!("right.{}", lanes[d as usize]), format!("select(-1, b + {}, hr)", 4 + d));
+    }
+    s.push_str(&emit_horiz_tree(kw, if with_idx { "pick_vi" } else { "max_nan" }));
+    s.push_str(if with_idx {
+        "  return VI4(vec4<f32>(r0.v, r1.v, r2.v, r3.v), vec4<i32>(r0.i, r1.i, r2.i, r3.i));\n}\n"
+    } else {
+        "  return vec4<f32>(r0, r1, r2, r3);\n}\n"
+    });
+    s
+}
+
+const VEC4_IDX_STORE: &str = "\
+Y[out4] = vec4<T>(best);\n\
+let bi_u = vec4<u32>(max(bi, vec4<i32>(0)));\n\
+YI[2u * out4] = vec4<u32>(bi_u.x, 0u, bi_u.y, 0u); YI[2u * out4 + 1u] = vec4<u32>(bi_u.z, 0u, bi_u.w, 0u);";
+
+fn vec4_pool_hdr(with_idx: bool, in_n: u32, h_n: u32, kw: u32) -> String {
+    let yi_bind =
+        if with_idx { "@group(0) @binding(3) var<storage, read_write> YI: array<vec4<u32>>;\n" } else { "" };
+    let sh_hi =
+        if with_idx { format!("var<workgroup> sh_hi: array<vec4<i32>, {h_n}u>;\n") } else { String::new() };
+    let helpers = if with_idx { VI_HELPERS } else { "" };
+    let extra = if with_idx { "" } else { MAX_NAN_SCALAR };
+    let extra4 = if with_idx { "" } else { MAX_NAN_VEC4 };
+    format!(
+        "@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
+         @group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n{yi_bind}\
+         var<workgroup> sh_in: array<vec4<f32>, {in_n}u>;\n\
+         var<workgroup> sh_h: array<vec4<f32>, {h_n}u>;\n{sh_hi}\
+         {WGSL_ISNAN1}{WGSL_ISNAN4}{extra}{extra4}{helpers}{}",
+        emit_horiz_vec4(kw, with_idx)
+    )
+}
+
+/// Whole-plane `vec4` stride-1 same-padded max-pool (`!with_idx` = values only, `with_idx` = values + i64 indices).
 /// Params: 0 = planes, 1 = H, 2 = W/4, 3 = H*(W/4), 4 = -inf.
-fn gen_maxpool_plane_vec4(kh: u32, kw: u32, cap: u32) -> String {
+pub(crate) fn gen_maxpool_plane_vec4(kh: u32, kw: u32, cap: u32, with_idx: bool) -> String {
     let ph = kh / 2;
     let wg = if cap > 256 { 256u32 } else { 128u32 };
-    let mut s = String::new();
-    let _ = write!(
-        s,
-        "@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n\
-         var<workgroup> sh_in: array<vec4<f32>, {cap}u>;\n\
-         var<workgroup> sh_h: array<vec4<f32>, {cap}u>;\n"
-    );
-    s.push_str(MAX_NAN_HELPERS);
-    s.push_str(emit_horiz_max_vec4(kw));
-    let _ = write!(
-        s,
-        r#"
-@compute @workgroup_size({wg})
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {{
-    let p = wid.y * nwg.x + wid.x;
-    let valid = p < pu(0u);
-    let h = pu(1u); let w4 = pu(2u); let hw4 = pu(3u);
-    let neg_inf = vec4<f32>(pf(4u));
-    let base4 = p * hw4;
-
-    if (valid) {{
-        for (var u = lid; u < hw4; u += {wg}u) {{
-            sh_in[u] = vec4<f32>(X[base4 + u]);
-        }}
-    }}
-    workgroupBarrier();
-
-    if (valid) {{
-        for (var u = lid; u < hw4; u += {wg}u) {{
-            let y = u / w4;
-            let x4 = u - y * w4;
-            var left = neg_inf;
-            if (x4 > 0u) {{ left = sh_in[u - 1u]; }}
-            var right = neg_inf;
-            if (x4 + 1u < w4) {{ right = sh_in[u + 1u]; }}
-            sh_h[u] = horiz_max_vec4(left, sh_in[u], right);
-        }}
-    }}
-    workgroupBarrier();
-
-    if (!valid) {{ return; }}
-    for (var u = lid; u < hw4; u += {wg}u) {{
-        let y = u / w4;
-        let x4 = u - y * w4;
-        var m = neg_inf;
-        for (var ky = 0u; ky < {kh}u; ky++) {{
-            let iy = i32(y) + i32(ky) - {ph};
-            if (iy >= 0 && iy < i32(h)) {{
-                m = max_nan4(m, sh_h[u32(iy) * w4 + x4]);
-            }}
-        }}
-        Y[base4 + u] = vec4<T>(m);
-    }}
-}}
-"#
-    );
-    s
+    let h_step = if with_idx {
+        "let r = horiz_vi_vec4(left, sh_in[u], right, i32(u << 2u), hl, hr); sh_h[u] = r.v; sh_hi[u] = r.i;"
+    } else {
+        "sh_h[u] = horiz_max_vec4(left, sh_in[u], right);"
+    };
+    let v_body = if with_idx {
+        format!(
+            "var best = neg_inf; var bi = vec4<i32>(-1);\n\
+             \x20   for (var ky = 0u; ky < {kh}u; ky++) {{\n\
+             \x20     let iy = i32(y) + i32(ky) - {ph};\n\
+             \x20     if (iy >= 0 && iy < i32(h)) {{\n\
+             \x20       let off = u32(iy) * w4 + x4; let rv = sh_h[off]; let ri = sh_hi[off];\n\
+             \x20       let take = take_vi4(best, bi, rv, ri); best = select(best, rv, take); bi = select(bi, ri, take);\n\
+             \x20     }}\n    }}\n\
+             \x20   let out4 = base4 + u; {VEC4_IDX_STORE}"
+        )
+    } else {
+        format!(
+            "var m = neg_inf;\n\
+             \x20   for (var ky = 0u; ky < {kh}u; ky++) {{\n\
+             \x20     let iy = i32(y) + i32(ky) - {ph};\n\
+             \x20     if (iy >= 0 && iy < i32(h)) {{ m = max_nan4(m, sh_h[u32(iy) * w4 + x4]); }}\n\
+             \x20   }}\n    Y[base4 + u] = vec4<T>(m);"
+        )
+    };
+    format!(
+        "{}@compute @workgroup_size({wg})\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u);\n\
+         \x20 let h = pu(1u); let w4 = pu(2u); let hw4 = pu(3u); let neg_inf = vec4<f32>(pf(4u)); let base4 = p * hw4;\n\
+         \x20 if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ sh_in[u] = vec4<f32>(X[base4 + u]); }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (valid) {{\n\
+         \x20   for (var u = lid; u < hw4; u += {wg}u) {{\n\
+         \x20     let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4;\n\
+         \x20     var left = neg_inf; if (hl) {{ left = sh_in[u - 1u]; }}\n\
+         \x20     var right = neg_inf; if (hr) {{ right = sh_in[u + 1u]; }}\n\
+         \x20     {h_step}\n    }}\n  }}\n\
+         \x20 workgroupBarrier();\n  if (!valid) {{ return; }}\n\
+         \x20 for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; {v_body} }}\n}}\n",
+        vec4_pool_hdr(with_idx, cap, cap, kw),
+    )
 }
 
-/// Shared-memory `32×16` (`8×16` threads of `vec4`) separable stride-1 same-padded `max_pool2d`: coalesced
-/// `vec4<T>` tile loads (`LOAD_H × 10`), branchless horizontal shared-subexpression reduction into `sh_h`,
-/// and vectorized vertical `max_nan4` with coalesced `vec4<T>` stores.
-/// Spec: `TILED_VEC4 = true`, `KH ∈ {3, 5, 7}`, `KW ∈ {3, 5, 7}`, `f16` (optional).
+/// Shared-memory `32×16` (`8×16` threads of `vec4`) separable stride-1 same-padded max-pool.
 /// Params: 0 = total_tiles, 1 = H, 2 = W/4, 3 = -inf, 4 = tiles_x, 5 = tiles_y.
-fn gen_maxpool_tiled_vec4(kh: u32, kw: u32) -> String {
+pub(crate) fn gen_maxpool_tiled_vec4(kh: u32, kw: u32, with_idx: bool) -> String {
     let ph = kh / 2;
     let load_h = 16 + kh - 1;
-    let load_n = load_h * 10;
-    let h_n = load_h * 8;
-    let mut s = String::new();
-    let _ = write!(
-        s,
-        "@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n\
-         var<workgroup> sh_in: array<vec4<f32>, {load_n}u>;\n\
-         var<workgroup> sh_h: array<vec4<f32>, {h_n}u>;\n"
-    );
-    s.push_str(MAX_NAN_HELPERS);
-    s.push_str(emit_horiz_max_vec4(kw));
-    let _ = write!(
-        s,
-        r#"
-@compute @workgroup_size(8, 16)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_id) lid: vec3<u32>) {{
-    let tile_id = wid.y * nwg.x + wid.x;
-    let valid = tile_id < pu(0u);
-    let h = pu(1u); let w4 = pu(2u);
-    let neg_inf = vec4<f32>(pf(3u));
-    let tiles_x = pu(4u); let tiles_y = pu(5u);
-    let tx = tile_id % tiles_x;
-    let tmp = tile_id / tiles_x;
-    let ty = tmp % tiles_y;
-    let p = tmp / tiles_y;
-    let tx4_0 = tx * 8u;
-    let ty0 = ty * 16u;
-    let base4 = p * h * w4;
-    let tid = lid.y * 8u + lid.x;
-
-    if (valid) {{
-        for (var idx = tid; idx < {load_n}u; idx += 128u) {{
-            let ly = idx / 10u;
-            let lx = idx - ly * 10u;
-            let iy = i32(ty0 + ly) - {ph};
-            let ix4 = i32(tx4_0 + lx) - 1;
-            if (iy >= 0 && iy < i32(h) && ix4 >= 0 && ix4 < i32(w4)) {{
-                sh_in[idx] = vec4<f32>(X[base4 + u32(iy) * w4 + u32(ix4)]);
-            }} else {{
-                sh_in[idx] = neg_inf;
-            }}
-        }}
-    }}
-    workgroupBarrier();
-
-    if (valid) {{
-        for (var idx = tid; idx < {h_n}u; idx += 128u) {{
-            let ly = idx >> 3u;
-            let lx = idx & 7u;
-            let row = ly * 10u + lx;
-            sh_h[idx] = horiz_max_vec4(sh_in[row], sh_in[row + 1u], sh_in[row + 2u]);
-        }}
-    }}
-    workgroupBarrier();
-
-    if (!valid) {{ return; }}
-    let ox4 = tx4_0 + lid.x;
-    let oy = ty0 + lid.y;
-    if (oy < h && ox4 < w4) {{
-        var m = sh_h[lid.y * 8u + lid.x];
-        for (var ky = 1u; ky < {kh}u; ky++) {{
-            m = max_nan4(m, sh_h[(lid.y + ky) * 8u + lid.x]);
-        }}
-        Y[base4 + oy * w4 + ox4] = vec4<T>(m);
-    }}
-}}
-"#
-    );
-    s
+    let (load_n, h_n) = (load_h * 10, load_h * 8);
+    let h_loop = if with_idx {
+        format!(
+            "let ly = idx >> 3u; let lx = idx & 7u; let iy = i32(ty0 + ly) - {ph}; let ix4 = tx4_0 + lx;\n\
+             \x20     if (iy >= 0 && iy < i32(h) && ix4 < w4) {{\n\
+             \x20       let row = ly * 10u + lx;\n\
+             \x20       let r = horiz_vi_vec4(sh_in[row], sh_in[row + 1u], sh_in[row + 2u], i32((u32(iy) * w4 + ix4) << 2u), ix4 > 0u, ix4 + 1u < w4);\n\
+             \x20       sh_h[idx] = r.v; sh_hi[idx] = r.i;\n\
+             \x20     }} else {{ sh_h[idx] = neg_inf; sh_hi[idx] = vec4<i32>(-1); }}"
+        )
+    } else {
+        "let row = (idx >> 3u) * 10u + (idx & 7u); sh_h[idx] = horiz_max_vec4(sh_in[row], sh_in[row + 1u], sh_in[row + 2u]);".into()
+    };
+    let v_body = if with_idx {
+        format!(
+            "let col = lid.y * 8u + lid.x; var best = sh_h[col]; var bi = sh_hi[col];\n\
+             \x20   for (var ky = 1u; ky < {kh}u; ky++) {{\n\
+             \x20     let off = (lid.y + ky) * 8u + lid.x; let rv = sh_h[off]; let ri = sh_hi[off];\n\
+             \x20     let take = take_vi4(best, bi, rv, ri); best = select(best, rv, take); bi = select(bi, ri, take);\n\
+             \x20   }}\n\
+             \x20   let out4 = base4 + oy * w4 + ox4; {VEC4_IDX_STORE}"
+        )
+    } else {
+        format!(
+            "var m = sh_h[lid.y * 8u + lid.x];\n\
+             \x20   for (var ky = 1u; ky < {kh}u; ky++) {{ m = max_nan4(m, sh_h[(lid.y + ky) * 8u + lid.x]); }}\n\
+             \x20   Y[base4 + oy * w4 + ox4] = vec4<T>(m);"
+        )
+    };
+    format!(
+        "{}@compute @workgroup_size(8, 16)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
+         \x20 let h = pu(1u); let w4 = pu(2u); let neg_inf = vec4<f32>(pf(3u)); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
+         \x20 let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
+         \x20 let tx4_0 = tx * 8u; let ty0 = ty * 16u; let base4 = p * h * w4; let tid = lid.y * 8u + lid.x;\n\
+         \x20 if (valid) {{\n\
+         \x20   for (var idx = tid; idx < {load_n}u; idx += 128u) {{\n\
+         \x20     let ly = idx / 10u; let lx = idx - ly * 10u; let iy = i32(ty0 + ly) - {ph}; let ix4 = i32(tx4_0 + lx) - 1;\n\
+         \x20     if (iy >= 0 && iy < i32(h) && ix4 >= 0 && ix4 < i32(w4)) {{ sh_in[idx] = vec4<f32>(X[base4 + u32(iy) * w4 + u32(ix4)]); }}\n\
+         \x20     else {{ sh_in[idx] = neg_inf; }}\n    }}\n  }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < {h_n}u; idx += 128u) {{ {h_loop} }} }}\n\
+         \x20 workgroupBarrier();\n  if (!valid) {{ return; }}\n\
+         \x20 let ox4 = tx4_0 + lid.x; let oy = ty0 + lid.y;\n\
+         \x20 if (oy < h && ox4 < w4) {{ {v_body} }}\n}}\n",
+        vec4_pool_hdr(with_idx, load_n, h_n, kw),
+    )
 }
 
-/// Shared-memory separable `16×16` tiled stride-1 `max_pool2d` (values only, NaN-propagating).
-/// Spec: `TILED = true`, `KH` (`2..=7`), `KW` (`2..=7`), `f16` (optional).
-/// Params: 0 = total_tiles, 1 = H, 2 = W, 3 = OH, 4 = OW, 5 = -inf, 6 = PH (i32), 7 = PW (i32),
-/// 8 = tiles_x, 9 = tiles_y.
-const MAXPOOL_TILED_SRC: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<T>;
-@group(0) @binding(2) var<storage, read_write> Y: array<T>;
-
-const LOAD_H: u32 = 16u + KH - 1u;
-const LOAD_W: u32 = 16u + KW - 1u;
-const LOAD_N: u32 = LOAD_H * LOAD_W;
-const H_N: u32 = LOAD_H * 16u;
-
-var<workgroup> sh_in: array<f32, LOAD_N>;
-var<workgroup> sh_h: array<f32, H_N>;
-
-fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
-fn max_nan(a: f32, b: f32) -> f32 {
-    return select(select(a, b, b > a || isnan1(b)), a, isnan1(a));
+/// Shared-memory separable `16×16` tiled stride-1 max-pool (`!with_idx` = values only, `with_idx` = values + i64 indices).
+/// Params: 0 = total_tiles, 1 = H, 2 = W, 3 = OH, 4 = OW, 5 = -inf, 6 = PH, 7 = PW, 8 = tiles_x, 9 = tiles_y.
+pub(crate) fn gen_maxpool_tiled_16x16(with_idx: bool) -> String {
+    let (hdr, sh_i, ld_ok, ld_oob, h_body, v_body) = if with_idx {
+        (
+            format!(
+                "{WGSL_ISNAN1}{WGSL_ISNAN4}{VI_HELPERS}@group(0) @binding(3) var<storage, read_write> YI: array<u32>;\n"
+            ),
+            "var<workgroup> sh_in_i: array<i32, LOAD_N>;\nvar<workgroup> sh_h_i: array<i32, H_N>;\n",
+            "let at = iy * i32(w) + ix; sh_in[idx] = f32(X[base + u32(at)]); sh_in_i[idx] = at;",
+            "sh_in[idx] = neg_inf; sh_in_i[idx] = -1;",
+            "var best = VI(sh_in[row], sh_in_i[row]);\n\
+             \x20     for (var kx = 1u; kx < KW; kx++) { best = pick_vi(best, VI(sh_in[row + kx], sh_in_i[row + kx])); }\n\
+             \x20     sh_h[idx] = best.v; sh_h_i[idx] = best.i;",
+            "let col = lid.y * 16u + lid.x; var best = VI(sh_h[col], sh_h_i[col]);\n\
+             \x20   for (var ky = 1u; ky < KH; ky++) { let off = (lid.y + ky) * 16u + lid.x; best = pick_vi(best, VI(sh_h[off], sh_h_i[off])); }\n\
+             \x20   let out_i = (p * oh + oy) * ow + ox; Y[out_i] = T(best.v); YI[2u * out_i] = u32(max(best.i, 0)); YI[2u * out_i + 1u] = 0u;",
+        )
+    } else {
+        (
+            format!("{WGSL_ISNAN1}{MAX_NAN_SCALAR}"),
+            "",
+            "sh_in[idx] = f32(X[base + u32(iy) * w + u32(ix)]);",
+            "sh_in[idx] = neg_inf;",
+            "var m = sh_in[row]; for (var kx = 1u; kx < KW; kx++) { m = max_nan(m, sh_in[row + kx]); } sh_h[idx] = m;",
+            "var m = sh_h[lid.y * 16u + lid.x];\n\
+             \x20   for (var ky = 1u; ky < KH; ky++) { m = max_nan(m, sh_h[(lid.y + ky) * 16u + lid.x]); }\n\
+             \x20   Y[(p * oh + oy) * ow + ox] = T(m);",
+        )
+    };
+    format!(
+        "{hdr}@group(0) @binding(1) var<storage, read> X: array<T>;\n\
+         @group(0) @binding(2) var<storage, read_write> Y: array<T>;\n\
+         const LOAD_H: u32 = 16u + KH - 1u; const LOAD_W: u32 = 16u + KW - 1u;\n\
+         const LOAD_N: u32 = LOAD_H * LOAD_W; const H_N: u32 = LOAD_H * 16u;\n\
+         var<workgroup> sh_in: array<f32, LOAD_N>;\nvar<workgroup> sh_h: array<f32, H_N>;\n{sh_i}\
+         @compute @workgroup_size(16, 16)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
+         \x20 let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u);\n\
+         \x20 let neg_inf = pf(5u); let ph = i32(pu(6u)); let pw = i32(pu(7u)); let tiles_x = pu(8u); let tiles_y = pu(9u);\n\
+         \x20 let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
+         \x20 let tx0 = tx * 16u; let ty0 = ty * 16u; let base = p * h * w; let tid = lid.y * 16u + lid.x;\n\
+         \x20 if (valid) {{\n\
+         \x20   for (var idx = tid; idx < LOAD_N; idx += 256u) {{\n\
+         \x20     let iy = i32(ty0 + idx / LOAD_W) - ph; let ix = i32(tx0 + idx % LOAD_W) - pw;\n\
+         \x20     if (iy >= 0 && iy < i32(h) && ix >= 0 && ix < i32(w)) {{ {ld_ok} }} else {{ {ld_oob} }}\n    }}\n  }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < H_N; idx += 256u) {{ let row = (idx / 16u) * LOAD_W + idx % 16u; {h_body} }} }}\n\
+         \x20 workgroupBarrier();\n  if (!valid) {{ return; }}\n\
+         \x20 let ox = tx0 + lid.x; let oy = ty0 + lid.y;\n\
+         \x20 if (oy < oh && ox < ow) {{ {v_body} }}\n}}\n"
+    )
 }
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_id) lid: vec3<u32>) {
-    let tile_id = wid.y * nwg.x + wid.x;
-    let valid = tile_id < pu(0u);
-    let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u);
-    let neg_inf = pf(5u);
-    let ph = i32(pu(6u)); let pw = i32(pu(7u));
-    let tiles_x = pu(8u); let tiles_y = pu(9u);
-    let tx = tile_id % tiles_x;
-    let tmp = tile_id / tiles_x;
-    let ty = tmp % tiles_y;
-    let p = tmp / tiles_y;
-    let tx0 = tx * 16u;
-    let ty0 = ty * 16u;
-    let base = p * h * w;
-    let tid = lid.y * 16u + lid.x;
-
-    if (valid) {
-        for (var idx = tid; idx < LOAD_N; idx += 256u) {
-            let ly = idx / LOAD_W;
-            let lx = idx % LOAD_W;
-            let iy = i32(ty0 + ly) - ph;
-            let ix = i32(tx0 + lx) - pw;
-            if (iy >= 0 && iy < i32(h) && ix >= 0 && ix < i32(w)) {
-                sh_in[idx] = f32(X[base + u32(iy) * w + u32(ix)]);
-            } else {
-                sh_in[idx] = neg_inf;
-            }
-        }
-    }
-    workgroupBarrier();
-
-    if (valid) {
-        for (var idx = tid; idx < H_N; idx += 256u) {
-            let ly = idx / 16u;
-            let lx = idx % 16u;
-            let row = ly * LOAD_W + lx;
-            var m = sh_in[row];
-            for (var kx = 1u; kx < KW; kx++) {
-                m = max_nan(m, sh_in[row + kx]);
-            }
-            sh_h[idx] = m;
-        }
-    }
-    workgroupBarrier();
-
-    if (!valid) { return; }
-    let ox = tx0 + lid.x;
-    let oy = ty0 + lid.y;
-    if (oy < oh && ox < ow) {
-        var m = sh_h[lid.y * 16u + lid.x];
-        for (var ky = 1u; ky < KH; ky++) {
-            m = max_nan(m, sh_h[(lid.y + ky) * 16u + lid.x]);
-        }
-        Y[(p * oh + oy) * ow + ox] = T(m);
-    }
-}
-"#;
-
-/// Vectorized 2×2 stride-2 pad-0 `max_pool2d` (values only, NaN-propagating, signed-zero preserving) for
-/// exact 2× input dims (`h == 2 * oh`, `w == 2 * ow`) and even `ow`: each thread reads two `vec4<T>`s (8 input
-/// pixels across consecutive rows) and writes one `vec2<T>`.
-/// Params: 0 = output `vec2<T>` units (`planes * oh * (ow / 2)`), 1 = `ow / 2`.
-const MAXPOOL_2X2_S2_VEC4_SRC: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;
-@group(0) @binding(2) var<storage, read_write> Y: array<vec2<T>>;
-
-fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
-fn max_nan(a: f32, b: f32) -> f32 {
-    return select(select(a, b, b > a || isnan1(b)), a, isnan1(a));
-}
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    let i = linear_id(wid, nwg, lid, 256u);
-    if (i >= pu(0u)) { return; }
-    let w2 = pu(1u);
-    let x2 = i % w2;
-    let t = i / w2;
-    let in0 = t * (2u * w2) + x2;
-    let r0 = vec4<f32>(X[in0]);
-    let r1 = vec4<f32>(X[in0 + w2]);
-    let a = max_nan(max_nan(r0.x, r0.y), max_nan(r1.x, r1.y));
-    let b = max_nan(max_nan(r0.z, r0.w), max_nan(r1.z, r1.w));
-    Y[i] = vec2<T>(T(a), T(b));
-}
-"#;
 
 fn gen_maxpool(spec: &Spec) -> String {
     if spec.get_bool("S2_VEC4") {
-        MAXPOOL_2X2_S2_VEC4_SRC.into()
+        format!(
+            "{WGSL_ISNAN1}{MAX_NAN_SCALAR}\
+             @group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
+             @group(0) @binding(2) var<storage, read_write> Y: array<vec2<T>>;\n\
+             {WGSL_MAIN_1D}\
+             \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
+             \x20 let w2 = pu(1u); let x2 = i % w2; let in0 = (i / w2) * (2u * w2) + x2;\n\
+             \x20 let r0 = vec4<f32>(X[in0]); let r1 = vec4<f32>(X[in0 + w2]);\n\
+             \x20 Y[i] = vec2<T>(T(max_nan(max_nan(r0.x, r0.y), max_nan(r1.x, r1.y))),\n\
+             \x20                T(max_nan(max_nan(r0.z, r0.w), max_nan(r1.z, r1.w))));\n}}\n"
+        )
     } else if spec.get_bool("PLANE_VEC4") {
         gen_maxpool_plane_vec4(
             spec.get_u32("KH", 5),
             spec.get_u32("KW", 5),
             spec.get_u32("PLANE_CAP", PLANE_VEC4_SMALL_CAP as u32),
+            false,
         )
     } else if spec.get_bool("TILED_VEC4") {
-        gen_maxpool_tiled_vec4(spec.get_u32("KH", 5), spec.get_u32("KW", 5))
+        gen_maxpool_tiled_vec4(spec.get_u32("KH", 5), spec.get_u32("KW", 5), false)
     } else if spec.get_bool("TILED") {
-        MAXPOOL_TILED_SRC.into()
+        gen_maxpool_tiled_16x16(false)
     } else {
         include_str!("../shaders/maxpool.wgsl").into()
     }
 }
 
-/// Bounds check for precompiling `"max_pool2d"` from a kernel list (`kernels/bounds.rs`).
+/// Bounds check for precompiling `"max_pool2d"` (and tiled `"pool_idx"` / `"pool_bw_idx"`) from a kernel list.
 pub(crate) fn maxpool_fits(spec: &Spec) -> bool {
+    let k_ok = |f: fn(usize) -> bool| {
+        matches!(spec.get("KH"), Some(SpecVal::U32(k)) if f(k as usize))
+            && matches!(spec.get("KW"), Some(SpecVal::U32(k)) if f(k as usize))
+    };
     if spec.get_bool("PLANE_VEC4") {
-        let cap_ok = matches!(spec.get("PLANE_CAP"), Some(SpecVal::U32(256 | 512)));
-        return cap_ok
-            && matches!(spec.get("KH"), Some(SpecVal::U32(k)) if is_same_vec4_k(k as usize))
-            && matches!(spec.get("KW"), Some(SpecVal::U32(k)) if is_same_vec4_k(k as usize));
+        matches!(spec.get("PLANE_CAP"), Some(SpecVal::U32(256 | 512))) && k_ok(is_same_vec4_k)
+    } else if spec.get_bool("TILED_VEC4") {
+        k_ok(is_same_vec4_k)
+    } else if spec.get_bool("TILED") {
+        k_ok(|k| (2..=TILED_MAX_K).contains(&k))
+    } else {
+        true
     }
-    if spec.get_bool("TILED_VEC4") {
-        return matches!(spec.get("KH"), Some(SpecVal::U32(k)) if is_same_vec4_k(k as usize))
-            && matches!(spec.get("KW"), Some(SpecVal::U32(k)) if is_same_vec4_k(k as usize));
-    }
-    if !spec.get_bool("TILED") {
-        return true;
-    }
-    matches!(spec.get("KH"), Some(SpecVal::U32(k)) if (2..=TILED_MAX_K).contains(&(k as usize)))
-        && matches!(spec.get("KW"), Some(SpecVal::U32(k)) if (2..=TILED_MAX_K).contains(&(k as usize)))
 }
 
 static MAXPOOL: KernelDef = KernelDef {
@@ -522,90 +547,23 @@ pub fn max_pool2d(
         ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(units as u64, 256)?)?;
         return Ok((oh, ow));
     }
-    let same_vec4 = win.stride == (1, 1)
+    if win.stride == (1, 1)
         && win.dilation == (1, 1)
-        && is_same_vec4_k(win.kernel.0)
-        && is_same_vec4_k(win.kernel.1)
-        && oh == h
-        && ow == w
-        && w.is_multiple_of(4)
-        && h <= i32::MAX as usize - 64
-        && w <= i32::MAX as usize - 64;
-    if same_vec4 {
-        let w4 = w / 4;
-        let hw4 = h * w4;
-        if let Some((cap, wg)) = plane_vec4_plan(ctx, hw4, 32)
-            && planes <= u32::MAX as usize
-            && let Some(threads) = (planes as u64).checked_mul(wg as u64)
-            && let Ok(grid) = ctx.grid_1d(threads, wg)
-        {
-            let spec = Spec::new()
-                .bool("PLANE_VEC4", true)
-                .u32("PLANE_CAP", cap)
-                .u32("KH", win.kernel.0 as u32)
-                .u32("KW", win.kernel.1 as u32)
-                .f16(half);
-            let k = ctx.kernel(&MAXPOOL, spec)?;
-            let p = Params::new().uz(planes)?.uz(h)?.uz(w4)?.uz(hw4)?.f(f32::NEG_INFINITY);
-            ctx.dispatch(&k, &[x, y], &p, grid)?;
-            return Ok((oh, ow));
-        }
-        let (tiles_x, tiles_y) = (w4.div_ceil(8), h.div_ceil(16));
-        if let Ok(total_tiles) = prod(&[planes, tiles_y, tiles_x])
-            && total_tiles <= u32::MAX as usize
-            && let Some(threads) = (total_tiles as u64).checked_mul(128)
-            && let Ok(grid) = ctx.grid_1d(threads, 128)
-        {
-            let spec = Spec::new()
-                .bool("TILED_VEC4", true)
-                .u32("KH", win.kernel.0 as u32)
-                .u32("KW", win.kernel.1 as u32)
-                .f16(half);
-            let k = ctx.kernel(&MAXPOOL, spec)?;
-            let p = Params::new()
-                .uz(total_tiles)?
-                .uz(h)?
-                .uz(w4)?
-                .f(f32::NEG_INFINITY)
-                .uz(tiles_x)?
-                .uz(tiles_y)?;
-            ctx.dispatch(&k, &[x, y], &p, grid)?;
-            return Ok((oh, ow));
-        }
-    }
-    let tiled_geom = win.stride == (1, 1)
-        && win.dilation == (1, 1)
-        && (2..=TILED_MAX_K).contains(&win.kernel.0)
-        && (2..=TILED_MAX_K).contains(&win.kernel.1)
-        && h <= i32::MAX as usize - 64
-        && w <= i32::MAX as usize - 64;
-    if tiled_geom {
-        let (tiles_x, tiles_y) = (ow.div_ceil(16), oh.div_ceil(16));
-        if let Ok(total_tiles) = prod(&[planes, tiles_y, tiles_x])
-            && total_tiles <= u32::MAX as usize
-            && let Some(threads) = (total_tiles as u64).checked_mul(256)
-            && let Ok(grid) = ctx.grid_1d(threads, 256)
-        {
-            let spec = Spec::new()
-                .bool("TILED", true)
-                .u32("KH", win.kernel.0 as u32)
-                .u32("KW", win.kernel.1 as u32)
-                .f16(half);
-            let k = ctx.kernel(&MAXPOOL, spec)?;
-            let p = Params::new()
-                .uz(total_tiles)?
-                .uz(h)?
-                .uz(w)?
-                .uz(oh)?
-                .uz(ow)?
-                .f(f32::NEG_INFINITY)
-                .uz(win.padding.0)?
-                .uz(win.padding.1)?
-                .uz(tiles_x)?
-                .uz(tiles_y)?;
-            ctx.dispatch(&k, &[x, y], &p, grid)?;
-            return Ok((oh, ow));
-        }
+        && try_stride1_maxpool(
+            ctx,
+            &MAXPOOL,
+            None,
+            &[x, y],
+            (planes, h, w, oh, ow),
+            win.kernel,
+            win.padding,
+            half,
+            32,
+            true,
+            (oh, ow),
+        )?
+    {
+        return Ok((oh, ow));
     }
     let k = ctx.kernel(&MAXPOOL, win.spec().f16(half))?;
     let p = Params::new().uz(n)?.uz(h)?.uz(w)?.uz(oh)?.uz(ow)?.f(f32::NEG_INFINITY);

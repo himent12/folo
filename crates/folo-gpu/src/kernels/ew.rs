@@ -19,8 +19,8 @@ use std::fmt::Write as _;
 
 use folo_core::backend::{BinaryOp, UnaryOp};
 
-use super::shape_numel;
-use super::strided::{Strided, coalesce};
+use super::strided::{Strided, coalesce, coords, push_dims};
+use super::{WGSL_MAIN_1D, shape_numel};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -53,7 +53,7 @@ pub struct EwInput<'a> {
     pub view: &'a Strided,
 }
 
-/// Op code and scalar parameters `(a, b)` of a unary op in `ew_fns`.
+/// Op code and scalar parameters `(a, b)` of a unary op in `push_ew_op`.
 fn unary_code(op: UnaryOp) -> Result<(u32, f32, f32)> {
     use UnaryOp::*;
     Ok(match op {
@@ -111,22 +111,48 @@ fn binary_code(op: BinaryOp) -> Result<u32> {
     })
 }
 
-const FN_ISNANV: &str =
-    "fn isnanv(x: V) -> BV { return (bitcast<UV>(x) & UV(0x7fffffffu)) > UV(0x7f800000u); }\n";
-// Rust f32::max / f32::min: a NaN operand loses.
-const FN_MAXN: &str =
-    "fn maxn(a: V, b: V) -> V { return select(select(max(a, b), a, isnanv(b)), b, isnanv(a)); }\n";
-const FN_MINN: &str =
-    "fn minn(a: V, b: V) -> V { return select(select(min(a, b), a, isnanv(b)), b, isnanv(a)); }\n";
-const FN_SIGM: &str = "fn sigm(x: V) -> V { let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(e * r, r, x >= V(0.0)); }\n";
-const FN_LOG1PV: &str = "fn log1pv(e: V) -> V { let u = V(1.0) + e; return select(log(u) * (e / (u - V(1.0))), e, u == V(1.0)); }\n";
-const FN_TANHV: &str = "fn tanhv(x: V) -> V {\n    return select(select(tanh(clamp(x, V(-9.0), V(9.0))), sign(x), abs(x) >= V(9.0)), x, isnanv(x));\n}\n";
-const FN_SGN: &str =
-    "fn sgn(x: V) -> V { return select(select(V(0.0), V(-1.0), x < V(0.0)), V(1.0), x > V(0.0)); }\n";
-const FN_ROUNDV: &str =
-    "fn roundv(x: V) -> V { let t = trunc(x); return select(t, t + sgn(x), abs(x - t) >= V(0.5)); }\n";
-const FN_MASK: &str = "fn mask(c: BV) -> V { return select(V(0.0), V(1.0), c); }\n";
-const FN_ORDERED: &str = "fn ordered(x: V, y: V) -> BV { return !(isnanv(x) | isnanv(y)); }\n";
+// Helper dependency bitflags for `push_ew_op`.
+const H_ISNAN: u16 = 1 << 0;
+const H_MAXN: u16 = 1 << 1;
+const H_MINN: u16 = 1 << 2;
+const H_SIGM: u16 = 1 << 3;
+const H_LOG1P: u16 = 1 << 4;
+const H_TANH: u16 = 1 << 5;
+const H_SGN: u16 = 1 << 6;
+const H_ROUND: u16 = 1 << 7;
+const H_MASK: u16 = 1 << 8;
+const H_ORD: u16 = 1 << 9;
+const H_POW: u16 = 1 << 10;
+const H_CMP: u16 = H_ISNAN | H_ORD | H_MASK;
+
+const HELPERS: &[(u16, &str)] = &[
+    (H_ISNAN, "fn isnanv(x: V) -> BV { return (bitcast<UV>(x) & UV(0x7fffffffu)) > UV(0x7f800000u); }\n"),
+    // Rust f32::max / f32::min: a NaN operand loses.
+    (H_MAXN, "fn maxn(a: V, b: V) -> V { return select(select(max(a, b), a, isnanv(b)), b, isnanv(a)); }\n"),
+    (H_MINN, "fn minn(a: V, b: V) -> V { return select(select(min(a, b), a, isnanv(b)), b, isnanv(a)); }\n"),
+    (
+        H_SIGM,
+        "fn sigm(x: V) -> V { let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(e * r, r, x >= V(0.0)); }\n",
+    ),
+    (
+        H_LOG1P,
+        "fn log1pv(e: V) -> V { let u = V(1.0) + e; return select(log(u) * (e / (u - V(1.0))), e, u == V(1.0)); }\n",
+    ),
+    (
+        H_TANH,
+        "fn tanhv(x: V) -> V {\n    return select(select(tanh(clamp(x, V(-9.0), V(9.0))), sign(x), abs(x) >= V(9.0)), x, isnanv(x));\n}\n",
+    ),
+    (
+        H_SGN,
+        "fn sgn(x: V) -> V { return select(select(V(0.0), V(-1.0), x < V(0.0)), V(1.0), x > V(0.0)); }\n",
+    ),
+    (
+        H_ROUND,
+        "fn roundv(x: V) -> V { let t = trunc(x); return select(t, t + sgn(x), abs(x - t) >= V(0.5)); }\n",
+    ),
+    (H_MASK, "fn mask(c: BV) -> V { return select(V(0.0), V(1.0), c); }\n"),
+    (H_ORD, "fn ordered(x: V, y: V) -> BV { return !(isnanv(x) | isnanv(y)); }\n"),
+];
 
 // C `powf` for one lane (see binary.wgsl); NaN and +inf come from params 62 / 63.
 const FN_POW1: &str = r#"fn pow1(x: f32, y: f32) -> f32 {
@@ -155,254 +181,113 @@ const FN_POW1: &str = r#"fn pow1(x: f32, y: f32) -> f32 {
 }
 "#;
 
-const POW_SCALAR: &str = "fn powv(x: f32, y: f32) -> f32 { return pow1(x, y); }\n";
-const POW_VEC: &str = "fn powv(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {\n\
-    \x20 return vec4<f32>(pow1(x.x, y.x), pow1(x.y, y.y), pow1(x.z, y.z), pow1(x.w, y.w));\n}\n";
-
 /// Appends only the helper functions and active op function (`un`, `unb`, or `bin`) needed by `(kind, op)`.
 fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
-    let mut need_isnan = false;
-    let mut need_maxn = false;
-    let mut need_minn = false;
-    let mut need_sigm = false;
-    let mut need_log1p = false;
-    let mut need_tanh = false;
-    let mut need_sgn = false;
-    let mut need_round = false;
-    let mut need_mask = false;
-    let mut need_ordered = false;
-    let mut need_pow = false;
-
-    let body = match kind {
+    let (flags, body): (u16, &str) = match kind {
         1 => match op {
-            0 => "return -x;",
-            1 => "return abs(x);",
-            2 => "return exp(x);",
-            3 => "return log(x);",
-            4 => "return sqrt(x);",
-            5 => "return V(1.0) / sqrt(x);",
-            6 => "return V(1.0) / x;",
-            7 => "return x * x;",
-            8 => "return sin(x);",
-            9 => "return cos(x);",
-            10 => {
-                need_isnan = true;
-                need_tanh = true;
-                "return tanhv(x);"
-            }
-            11 => {
-                need_sigm = true;
-                "return sigm(x);"
-            }
-            12 => {
-                need_sigm = true;
-                "return x * sigm(x);"
-            }
-            13 => {
-                need_isnan = true;
-                need_maxn = true;
-                "return maxn(x, V(0.0));"
-            }
-            14 => "return select(V(a) * x, x, x > V(0.0));",
-            15 => "return x * clamp(x + V(3.0), V(0.0), V(6.0)) * V(1.0 / 6.0);",
-            16 => {
-                need_log1p = true;
-                "return max(x, V(0.0)) + log1pv(exp(-abs(x)));"
-            }
-            17 => {
-                need_isnan = true;
-                need_maxn = true;
-                need_minn = true;
-                "return minn(maxn(x, V(a)), V(b));"
-            }
-            18 => {
-                need_pow = true;
-                "if (a == 2.0) { return x * x; }\n    if (a == 0.5) { return sqrt(x); }\n    return powv(x, V(a));"
-            }
-            19 => "return x + V(a);",
-            20 => "return x * V(a);",
-            21 => "return V(a) - x;",
-            22 => "return V(a) / x;",
-            23 => "return x / V(a);",
-            24 => {
-                need_isnan = true;
-                need_maxn = true;
-                "return maxn(x, V(a));"
-            }
-            25 => {
-                need_isnan = true;
-                need_minn = true;
-                "return minn(x, V(a));"
-            }
-            26 => "return floor(x);",
-            27 => "return ceil(x);",
-            28 => {
-                need_sgn = true;
-                need_round = true;
-                "return roundv(x);"
-            }
-            _ => {
-                need_sgn = true;
-                "return sgn(x);"
-            }
+            0 => (0, "return -x;"),
+            1 => (0, "return abs(x);"),
+            2 => (0, "return exp(x);"),
+            3 => (0, "return log(x);"),
+            4 => (0, "return sqrt(x);"),
+            5 => (0, "return V(1.0) / sqrt(x);"),
+            6 => (0, "return V(1.0) / x;"),
+            7 => (0, "return x * x;"),
+            8 => (0, "return sin(x);"),
+            9 => (0, "return cos(x);"),
+            10 => (H_ISNAN | H_TANH, "return tanhv(x);"),
+            11 => (H_SIGM, "return sigm(x);"),
+            12 => (H_SIGM, "return x * sigm(x);"),
+            13 => (H_ISNAN | H_MAXN, "return maxn(x, V(0.0));"),
+            14 => (0, "return select(V(a) * x, x, x > V(0.0));"),
+            15 => (0, "return x * clamp(x + V(3.0), V(0.0), V(6.0)) * V(1.0 / 6.0);"),
+            16 => (H_LOG1P, "return max(x, V(0.0)) + log1pv(exp(-abs(x)));"),
+            17 => (H_ISNAN | H_MAXN | H_MINN, "return minn(maxn(x, V(a)), V(b));"),
+            18 => (
+                H_POW,
+                "if (a == 2.0) { return x * x; }\n    if (a == 0.5) { return sqrt(x); }\n    return powv(x, V(a));",
+            ),
+            19 => (0, "return x + V(a);"),
+            20 => (0, "return x * V(a);"),
+            21 => (0, "return V(a) - x;"),
+            22 => (0, "return V(a) / x;"),
+            23 => (0, "return x / V(a);"),
+            24 => (H_ISNAN | H_MAXN, "return maxn(x, V(a));"),
+            25 => (H_ISNAN | H_MINN, "return minn(x, V(a));"),
+            26 => (0, "return floor(x);"),
+            27 => (0, "return ceil(x);"),
+            28 => (H_SGN | H_ROUND, "return roundv(x);"),
+            _ => (H_SGN, "return sgn(x);"),
         },
         2 => match op {
-            0 => "return -g;",
-            1 => {
-                need_sgn = true;
-                "return g * sgn(x);"
-            }
-            2 => "return g * exp(x);",
-            3 => "return g / x;",
-            4 => "return g * V(0.5) / sqrt(x);",
-            5 => "return V(-0.5) * g / sqrt(x) / x;",
-            6 => "return -(g / x) / x;",
-            7 => "return V(2.0) * x * g;",
-            8 => "return g * cos(x);",
-            9 => "return -g * sin(x);",
-            10 => {
-                need_isnan = true;
-                need_tanh = true;
-                "let t = tanhv(x); return g * (V(1.0) - t * t);"
-            }
-            11 => {
-                need_sigm = true;
-                "let s = sigm(x); return g * s * (V(1.0) - s);"
-            }
-            12 => {
-                need_sigm = true;
-                "let s = sigm(x); return g * (s + x * s * (V(1.0) - s));"
-            }
-            13 => "return select(V(0.0), g, x > V(0.0));",
-            14 => "return select(V(a) * g, g, x > V(0.0));",
-            15 => {
+            0 | 21 => (0, "return -g;"),
+            1 => (H_SGN, "return g * sgn(x);"),
+            2 => (0, "return g * exp(x);"),
+            3 => (0, "return g / x;"),
+            4 => (0, "return g * V(0.5) / sqrt(x);"),
+            5 => (0, "return V(-0.5) * g / sqrt(x) / x;"),
+            6 => (0, "return -(g / x) / x;"),
+            7 => (0, "return V(2.0) * x * g;"),
+            8 => (0, "return g * cos(x);"),
+            9 => (0, "return -g * sin(x);"),
+            10 => (H_ISNAN | H_TANH, "let t = tanhv(x); return g * (V(1.0) - t * t);"),
+            11 => (H_SIGM, "let s = sigm(x); return g * s * (V(1.0) - s);"),
+            12 => (H_SIGM, "let s = sigm(x); return g * (s + x * s * (V(1.0) - s));"),
+            13 => (0, "return select(V(0.0), g, x > V(0.0));"),
+            14 => (0, "return select(V(a) * g, g, x > V(0.0));"),
+            15 => (
+                0,
                 "let mid = g * (V(2.0) * x + V(3.0)) * V(1.0 / 6.0);\n    \
-                 return select(select(mid, g, x > V(3.0)), V(0.0), x < V(-3.0));"
-            }
-            16 => {
-                need_sigm = true;
-                "return g * sigm(x);"
-            }
-            17 => "return select(V(0.0), g, (x >= V(a)) & (x <= V(b)));",
-            18 => {
-                need_pow = true;
-                "if (a == 0.0) { return V(0.0); }\n    return g * V(a) * powv(x, V(a - 1.0));"
-            }
-            19 => "return g;",
-            20 => "return g * V(a);",
-            21 => "return -g;",
-            22 => "return -(g * (V(a) / x)) / x;",
-            23 => "return g / V(a);",
-            24 => "return select(V(0.0), g, x >= V(a));",
-            25 => "return select(V(0.0), g, x <= V(a));",
-            _ => "return V(0.0);",
+                 return select(select(mid, g, x > V(3.0)), V(0.0), x < V(-3.0));",
+            ),
+            16 => (H_SIGM, "return g * sigm(x);"),
+            17 => (0, "return select(V(0.0), g, (x >= V(a)) & (x <= V(b)));"),
+            18 => (H_POW, "if (a == 0.0) { return V(0.0); }\n    return g * V(a) * powv(x, V(a - 1.0));"),
+            19 => (0, "return g;"),
+            20 => (0, "return g * V(a);"),
+            22 => (0, "return -(g * (V(a) / x)) / x;"),
+            23 => (0, "return g / V(a);"),
+            24 => (0, "return select(V(0.0), g, x >= V(a));"),
+            25 => (0, "return select(V(0.0), g, x <= V(a));"),
+            _ => (0, "return V(0.0);"),
         },
         3 => match op {
-            0 => "return x + y;",
-            1 => "return x - y;",
-            2 => "return x * y;",
-            3 => "return x / y;",
-            4 => {
-                need_pow = true;
-                "return powv(x, y);"
-            }
-            5 => {
-                need_isnan = true;
-                need_maxn = true;
-                "return maxn(x, y);"
-            }
-            6 => {
-                need_isnan = true;
-                need_minn = true;
-                "return minn(x, y);"
-            }
+            0 => (0, "return x + y;"),
+            1 => (0, "return x - y;"),
+            2 => (0, "return x * y;"),
+            3 => (0, "return x / y;"),
+            4 => (H_POW, "return powv(x, y);"),
+            5 => (H_ISNAN | H_MAXN, "return maxn(x, y);"),
+            6 => (H_ISNAN | H_MINN, "return minn(x, y);"),
             // Comparisons with a NaN operand are false (true for `ne`), whatever the driver assumes about NaN.
-            7 => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask((x == y) & ordered(x, y));"
-            }
-            8 => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask(!((x == y) & ordered(x, y)));"
-            }
-            9 => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask((x > y) & ordered(x, y));"
-            }
-            10 => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask((x >= y) & ordered(x, y));"
-            }
-            11 => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask((x < y) & ordered(x, y));"
-            }
-            _ => {
-                need_isnan = true;
-                need_ordered = true;
-                need_mask = true;
-                "return mask((x <= y) & ordered(x, y));"
-            }
+            7 => (H_CMP, "return mask((x == y) & ordered(x, y));"),
+            8 => (H_CMP, "return mask(!((x == y) & ordered(x, y)));"),
+            9 => (H_CMP, "return mask((x > y) & ordered(x, y));"),
+            10 => (H_CMP, "return mask((x >= y) & ordered(x, y));"),
+            11 => (H_CMP, "return mask((x < y) & ordered(x, y));"),
+            _ => (H_CMP, "return mask((x <= y) & ordered(x, y));"),
         },
         _ => return,
     };
-
-    if need_isnan {
-        s.push_str(FN_ISNANV);
+    for &(bit, code) in HELPERS {
+        if (flags & bit) != 0 {
+            s.push_str(code);
+        }
     }
-    if need_maxn {
-        s.push_str(FN_MAXN);
-    }
-    if need_minn {
-        s.push_str(FN_MINN);
-    }
-    if need_sigm {
-        s.push_str(FN_SIGM);
-    }
-    if need_log1p {
-        s.push_str(FN_LOG1PV);
-    }
-    if need_tanh {
-        s.push_str(FN_TANHV);
-    }
-    if need_sgn {
-        s.push_str(FN_SGN);
-    }
-    if need_round {
-        s.push_str(FN_ROUNDV);
-    }
-    if need_mask {
-        s.push_str(FN_MASK);
-    }
-    if need_ordered {
-        s.push_str(FN_ORDERED);
-    }
-    if need_pow {
+    if (flags & H_POW) != 0 {
         s.push_str(FN_POW1);
-        s.push_str(if vec { POW_VEC } else { POW_SCALAR });
+        s.push_str(if vec {
+            "fn powv(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(pow1(x.x, y.x), pow1(x.y, y.y), pow1(x.z, y.z), pow1(x.w, y.w));\n}\n"
+        } else {
+            "fn powv(x: f32, y: f32) -> f32 { return pow1(x, y); }\n"
+        });
     }
-    match kind {
-        1 => {
-            let _ = writeln!(s, "fn un(x: V, a: f32, b: f32) -> V {{\n    {body}\n}}");
-        }
-        2 => {
-            let _ = writeln!(s, "fn unb(x: V, g: V, a: f32, b: f32) -> V {{\n    {body}\n}}");
-        }
-        3 => {
-            let _ = writeln!(s, "fn bin(x: V, y: V) -> V {{\n    {body}\n}}");
-        }
-        _ => {}
-    }
+    let sig = match kind {
+        1 => "fn un(x: V, a: f32, b: f32) -> V",
+        2 => "fn unb(x: V, g: V, a: f32, b: f32) -> V",
+        _ => "fn bin(x: V, y: V) -> V",
+    };
+    let _ = writeln!(s, "{sig} {{\n    {body}\n}}");
 }
 
 /// Spec: KIND (1 unary, 2 unary backward, 3 binary, 4 where), OP, RANK (0 = linear), VEC4, BCAST (3-bit mask of
@@ -426,12 +311,11 @@ fn gen_ew(spec: &Spec) -> String {
         _ => 3,
     };
     let is_bcast = |k: u32| vec && ((bcast & (1u32 << k)) != 0);
-    let mut s = String::new();
-    if vec {
-        s.push_str("alias V = vec4<f32>;\nalias UV = vec4<u32>;\nalias BV = vec4<bool>;\n");
+    let mut s = String::from(if vec {
+        "alias V = vec4<f32>;\nalias UV = vec4<u32>;\nalias BV = vec4<bool>;\n"
     } else {
-        s.push_str("alias V = f32;\nalias UV = u32;\nalias BV = bool;\n");
-    }
+        "alias V = f32;\nalias UV = u32;\nalias BV = bool;\n"
+    });
     let _ = writeln!(
         s,
         "alias S = {};\nalias S1 = {};",
@@ -455,48 +339,25 @@ fn gen_ew(spec: &Spec) -> String {
         let _ = writeln!(s, "@group(0) @binding({}) var<storage, read> X{i}: array<{ty}>;", i + 1);
     }
     let _ = writeln!(s, "@group(0) @binding({}) var<storage, read_write> Y: array<S>;", nin + 1);
-    s.push_str(
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (i >= pu(0u)) { return; }\n",
-    );
+    let _ =
+        writeln!(s, "{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}");
     if kind <= 2 {
         s.push_str("  let a = pf(2u); let b = pf(3u);\n");
     }
     for k in 0..nin {
         if rank == 0 {
-            if is_bcast(k) {
-                let _ = writeln!(s, "  let o{k} = pu({}u);", 36 + k);
-            } else {
-                let _ = writeln!(s, "  let o{k} = pu({}u) + i;", 36 + k);
-            }
+            let add = if is_bcast(k) { "" } else { " + i" };
+            let _ = writeln!(s, "  let o{k} = pu({}u){add};", 36 + k);
         } else {
             let _ = writeln!(s, "  var o{k} = pu({}u);", 36 + k);
         }
     }
     if rank > 0 {
-        s.push_str("  var rem = i;\n");
-        for d in 0..rank {
-            let k = rank - 1 - d;
-            if k == 0 {
-                s.push_str("  { let c = rem;\n");
-            } else {
-                let _ = writeln!(s, "  {{ let dim = pu({}u); let c = rem % dim; rem = rem / dim;", 4 + k);
-            }
-            for j in 0..nin {
-                let _ = writeln!(s, "    o{j} += c * pu({}u);", 12 + 8 * j + k);
-            }
-            s.push_str("  }\n");
-        }
+        let n = nin as usize;
+        s.push_str(&coords(rank, 4, &[12, 20, 28][..n], &["o0", "o1", "o2"][..n], "i"));
     }
-    let load_v = |k: u32| {
-        if is_bcast(k) { format!("V(f32(X{k}[o{k}]))") } else { format!("V(X{k}[o{k}])") }
-    };
-    let load_s = |k: u32| {
-        if is_bcast(k) { format!("S(X{k}[o{k}])") } else { format!("X{k}[o{k}]") }
-    };
+    let load_v = |k: u32| if is_bcast(k) { format!("V(f32(X{k}[o{k}]))") } else { format!("V(X{k}[o{k}])") };
+    let load_s = |k: u32| if is_bcast(k) { format!("S(X{k}[o{k}])") } else { format!("X{k}[o{k}]") };
     match kind {
         1 => {
             let _ = writeln!(s, "  Y[i] = S(un({}, a, b));", load_v(0));
@@ -508,23 +369,20 @@ fn gen_ew(spec: &Spec) -> String {
             let _ = writeln!(s, "  Y[i] = S(bin({}, {}));", load_v(0), load_v(1));
         }
         _ => {
-            if cond_u8 {
+            s.push_str(if cond_u8 {
                 if !vec {
-                    s.push_str("  let c = ((X0[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xffu) != 0u;\n");
+                    "  let c = ((X0[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xffu) != 0u;\n"
                 } else if is_bcast(0) {
-                    s.push_str("  let c = vec4<bool>(((X0[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xffu) != 0u);\n");
+                    "  let c = vec4<bool>(((X0[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xffu) != 0u);\n"
                 } else {
-                    s.push_str(
-                        "  let w = X0[o0];\n  \
-                         let c = (vec4<u32>(w) & vec4<u32>(0xffu, 0xff00u, 0xff0000u, 0xff000000u)) != vec4<u32>(0u);\n",
-                    );
+                    "  let w = X0[o0];\n  let c = (vec4<u32>(w) & vec4<u32>(0xffu, 0xff00u, 0xff0000u, 0xff000000u)) != vec4<u32>(0u);\n"
                 }
             } else if is_bcast(0) {
                 // Nonzero by bit pattern, so NaN counts as true (as on the CPU) whatever the driver assumes.
-                s.push_str("  let c = vec4<bool>((bitcast<u32>(X0[o0]) & 0x7fffffffu) != 0u);\n");
+                "  let c = vec4<bool>((bitcast<u32>(X0[o0]) & 0x7fffffffu) != 0u);\n"
             } else {
-                s.push_str("  let c = (bitcast<UV>(X0[o0]) & UV(0x7fffffffu)) != UV(0u);\n");
-            }
+                "  let c = (bitcast<UV>(X0[o0]) & UV(0x7fffffffu)) != UV(0u);\n"
+            });
             let _ = writeln!(s, "  Y[i] = select({}, {}, c);", load_s(2), load_s(1));
         }
     }
@@ -532,18 +390,18 @@ fn gen_ew(spec: &Spec) -> String {
     s
 }
 
-struct EwPlan {
-    dims: Vec<usize>,
-    strides: Vec<Vec<usize>>,
-    offsets: Vec<usize>,
-    vec: bool,
-    bcast: u32,
-    linear: bool,
+pub(crate) struct EwPlan {
+    pub(crate) dims: Vec<usize>,
+    pub(crate) strides: Vec<Vec<usize>>,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) vec: bool,
+    pub(crate) bcast: u32,
+    pub(crate) linear: bool,
 }
 
 /// Coalesces `dims`/`strides` and detects whether the innermost coalesced dim can be vectorized by 4 (with
 /// broadcast operands splatted from scalar reads).
-fn plan_ew(dims: &[usize], strides: &[&[usize]], mut offsets: Vec<usize>) -> EwPlan {
+pub(crate) fn plan_ew(dims: &[usize], strides: &[&[usize]], mut offsets: Vec<usize>) -> EwPlan {
     let (mut cd, mut cs) = coalesce(dims, strides);
     let mut bcast_mask = 0u32;
     let vec = !cd.is_empty() && {
@@ -580,18 +438,11 @@ fn plan_ew(dims: &[usize], strides: &[&[usize]], mut offsets: Vec<usize>) -> EwP
     EwPlan { dims: cd, strides: cs, offsets, vec, bcast, linear }
 }
 
-static EW1: KernelDef =
-    KernelDef { name: "ew1", storage: &[Access::Read, Access::ReadWrite], source: Source::Generated(gen_ew) };
-static EW2: KernelDef = KernelDef {
-    name: "ew2",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_ew),
-};
-static EW3: KernelDef = KernelDef {
-    name: "ew3",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_ew),
-};
+use Access::{Read as R, ReadWrite as RW};
+
+static EW1: KernelDef = KernelDef { name: "ew1", storage: &[R, RW], source: Source::Generated(gen_ew) };
+static EW2: KernelDef = KernelDef { name: "ew2", storage: &[R, R, RW], source: Source::Generated(gen_ew) };
+static EW3: KernelDef = KernelDef { name: "ew3", storage: &[R, R, R, RW], source: Source::Generated(gen_ew) };
 
 /// Computes `op` over `dims` into the dense `out`. `inputs` are the op's operands (see [`EwOp`]), each a
 /// strided view with the output's dims; the value operands and `out` are stored as `dtype` (f32 or f16).
@@ -650,8 +501,7 @@ pub fn elementwise(
             plan.dims.len()
         )));
     }
-    let q = if plan.vec { 4 } else { 1 };
-    let units = n / q;
+    let units = n / if plan.vec { 4 } else { 1 };
     let mut spec = Spec::new()
         .u32("KIND", kind)
         .u32("OP", code)
@@ -662,25 +512,14 @@ pub fn elementwise(
     if plan.bcast != 0 {
         spec = spec.u32("BCAST", plan.bcast);
     }
-    let def = match nin {
-        1 => &EW1,
-        2 => &EW2,
-        _ => &EW3,
-    };
+    let def = [&EW1, &EW2, &EW3][nin - 1];
     let k = ctx.kernel(def, spec)?;
-    let mut p = Params::new().uz(units)?.u(0).f(a).f(b).at(4);
-    for i in 0..MAX_RANK {
-        p = p.uz(if plan.linear { 1 } else { plan.dims.get(i).copied().unwrap_or(1) })?;
-    }
+    let mut p = Params::new().uz(units)?.u(0).f(a).f(b);
+    let empty: &[usize] = &[];
+    p = push_dims(p, 4, if plan.linear { empty } else { &plan.dims }, 1)?;
     for j in 0..3 {
-        for i in 0..MAX_RANK {
-            let v = if plan.linear {
-                0
-            } else {
-                plan.strides.get(j).and_then(|s| s.get(i)).copied().unwrap_or(0)
-            };
-            p = p.uz(v)?;
-        }
+        let st = if plan.linear { empty } else { plan.strides.get(j).map_or(empty, Vec::as_slice) };
+        p = push_dims(p, 12 + 8 * j, st, 0)?;
     }
     for j in 0..3 {
         p = p.uz(plan.offsets.get(j).copied().unwrap_or(0))?;
