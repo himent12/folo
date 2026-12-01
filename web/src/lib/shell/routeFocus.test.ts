@@ -20,7 +20,9 @@ describe('route focus', () => {
   it("lands on the page's heading", () => {
     const m = main('<div class="page"><header><h1 tabindex="-1" data-route-focus>Runs</h1></header><button>Filter</button></div>');
     const h1 = m.querySelector('h1')!;
-    expect([routeFocusTarget(m), focusRoute(m), document.activeElement]).toEqual([h1, h1, h1]);
+    expect(routeFocusTarget(m)).toBe(h1);
+    expect(focusRoute(m)).toBe(h1);
+    expect(document.activeElement).toBe(h1);
   });
 
   it('lands on the part the URL asks for (landOn), leaving the scroll where the page put it', () => {
@@ -28,7 +30,8 @@ describe('route focus', () => {
     const units = m.querySelector<HTMLElement>('#units-title')!;
     landOn(units);
     const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    expect([focusRoute(m), document.activeElement]).toEqual([units, units]);
+    expect(focusRoute(m)).toBe(units);
+    expect(document.activeElement).toBe(units);
     expect(scrollTo).not.toHaveBeenCalled();
     landOn(m.querySelector<HTMLElement>('h1')!);
     expect(units.hasAttribute('data-route-landing')).toBe(false);

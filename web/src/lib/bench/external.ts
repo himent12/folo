@@ -64,7 +64,12 @@ export function parseAndCheckPredictions(text: string, ctx: PredictionContext): 
   return 'error' in parsed ? { ok: false, error: parsed.error } : checkPredictions(parsed.records, ctx);
 }
 
-/** Validates prediction records against `ctx`, returning the first rule violation or deduplicated records + summary. */
+/**
+ * Validates prediction records against `ctx`, returning the first rule violation or deduplicated records + summary.
+ * With `part`, `seen` tracks `(image, condition, severity)` keys across parts and is mutated in place as records are
+ * checked; because a rejected part can still add earlier keys to `seen`, callers that retry a corrected part should
+ * pass a copy of `seen`.
+ */
 export function checkPredictions(records: readonly unknown[], ctx: PredictionContext, o: { part?: boolean; seen?: Set<string> } = {}): PredictionCheck {
   const name = (id: string) => ctx.names?.[id] ?? id;
   const at = (i: number, msg: string): PredictionCheck => ({ ok: false, error: `Record ${i + 1}: ${msg}` });
@@ -185,18 +190,20 @@ export function partitionPredictions(predictions: BenchPrediction[], plan: Bench
 }
 
 /** Converts an aborted signal into an `Error` (preserving `Error` reasons, else `DOMException(..., 'AbortError')`). */
-export const abortError = (signal: AbortSignal, fallback = 'Aborted'): Error =>
-  signal.reason instanceof Error ? signal.reason : new DOMException(fallback, 'AbortError');
+export const abortError = (signal: AbortSignal): Error =>
+  signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+
+const stopReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException('Stopped', 'AbortError');
 
 /** Races `p` against `signal` without leaving an unhandled rejection if `p` settles after abort. */
-export function raceAbort<T>(p: Promise<T>, signal?: AbortSignal, fallback = 'Aborted'): Promise<T> {
+export function raceAbort<T>(p: Promise<T>, signal?: AbortSignal, onAbortReason: (signal: AbortSignal) => unknown = abortError): Promise<T> {
   if (!signal) return p;
   if (signal.aborted) {
     p.catch(() => {});
-    return Promise.reject(abortError(signal, fallback));
+    return Promise.reject(onAbortReason(signal));
   }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortError(signal, fallback));
+    const onAbort = () => reject(onAbortReason(signal));
     signal.addEventListener('abort', onAbort, { once: true });
     p.then((v) => (signal.removeEventListener('abort', onAbort), resolve(v)), (e) => (signal.removeEventListener('abort', onAbort), reject(e)));
   });
@@ -252,12 +259,12 @@ export async function sendExternal(
   })();
   const { total } = source;
   if (source.partsCount === 0) {
-    const predictions = await raceAbort(source.getPredictions(signal), signal, 'Stopped');
+    const predictions = await raceAbort(source.getPredictions(signal), signal, stopReason);
     const entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, predictions } });
     if (signal?.aborted) {
       let left: string | null = null;
       try { await api.remove(entry.id); } catch { left = `an entry “${o.name}” is still on the leaderboard: delete it there.`; }
-      throw new ExternalSendError(abortError(signal, 'Stopped'), left);
+      throw new ExternalSendError(stopReason(signal), left);
     }
     progress({ sent: total, total, entry });
     return entry;
@@ -267,12 +274,12 @@ export async function sendExternal(
   let sent = 0;
   progress({ sent, total, entry });
   const once = async <T>(call: () => Promise<T>): Promise<T> => {
-    try { return await raceAbort(call(), signal, 'Stopped'); }
-    catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await raceAbort(call(), signal, 'Stopped'); }
+    try { return await raceAbort(call(), signal, stopReason); }
+    catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await raceAbort(call(), signal, stopReason); }
   };
   try {
     for (let i = 0; i < source.partsCount; i++) {
-      const part = await raceAbort(source.getPart(i, signal), signal, 'Stopped');
+      const part = await raceAbort(source.getPart(i, signal), signal, stopReason);
       entry = await once(() => api.send(entry.id, part));
       progress({ sent: (sent += part.length), total, entry });
     }

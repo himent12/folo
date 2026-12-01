@@ -146,6 +146,10 @@ describe('parseExternalPredictionsFile', () => {
     const createWorker = vi.fn(() => new FakeWorker());
     await expect(parseFile(new File([validJson], 'preds.json'), { signal: ctl.signal, createWorker })).rejects.toSatisfy(isAbortError);
     expect(createWorker).not.toHaveBeenCalled();
+
+    const reasonCtl = new AbortController();
+    reasonCtl.abort('User stopped parsing');
+    await expect(parseFile(new File([validJson], 'preds.json'), { signal: reasonCtl.signal, createWorker })).rejects.toSatisfy(isAbortError);
   });
 
   it('falls back to main thread when Workers are unavailable, throw, emit error, or reply with transport error', async () => {

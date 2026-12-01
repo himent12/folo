@@ -205,4 +205,30 @@ describe('a large file, sent in parts', () => {
     await expect(send200(twice.api)).rejects.toMatchObject({ cause: { code: 'network' }, left: null });
     expect(twice.calls.slice(-2)).toEqual(['stop', 'remove']);
   });
+
+  it('preserves custom abort reasons before upload, during single-request upload, and during multipart upload', async () => {
+    const reason = 'User stopped exporting';
+
+    const pre = new AbortController();
+    pre.abort(reason);
+    const preFake = fake();
+    await expect(sendExternal(preFake.api, body, () => {}, pre.signal)).rejects.toBe(reason);
+    expect(preFake.calls).toEqual([]);
+
+    const singleCtl = new AbortController();
+    const singleFake = fake();
+    const realStart = singleFake.api.start;
+    singleFake.api.start = async (b) => {
+      const entry = await realStart(b);
+      singleCtl.abort(reason);
+      return entry;
+    };
+    await expect(sendExternal(singleFake.api, body, () => {}, singleCtl.signal)).rejects.toMatchObject({ cause: reason, message: reason, left: null });
+    expect(singleFake.calls.at(-1)).toBe('remove');
+
+    const multiCtl = new AbortController();
+    const multiFake = fake({ hangPart: 2 });
+    await expect(send200(multiFake.api, (s) => s.sent > 0 && multiCtl.abort(reason), multiCtl.signal)).rejects.toMatchObject({ cause: reason, message: reason, left: null });
+    expect(multiFake.calls.slice(-2)).toEqual(['stop', 'remove']);
+  });
 });
