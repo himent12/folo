@@ -45,12 +45,12 @@ Where things live, under `src/`:
 | `geometry/`, `color.rs`, `shared_string.rs`, `input_events.rs`, `keystroke.rs` | value types, events, keystrokes |
 | `opacity.rs` | opacity groups: an opacity that changes after paint without repainting the UI |
 | `style/`, `styled/`, `layout.rs`, `path_builder.rs`, `path_cache.rs`, `svg.rs`, `image.rs`, `easing.rs`, `assets.rs` | `Style` and its refinement, the `Styled` methods, the mapping to taffy, paths (and the built ones kept by input), SVG icons, images |
-| `app/`, `executor.rs`, `action.rs`, `keymap/`, `view.rs` | the runtime: `Application`, `App`, entities, contexts, effects, tasks, actions and key bindings, `--shot` |
-| `window/`, `interactive/`, `element.rs`, `elements/` | the window and its frame pipeline, dispatch, focus, hit testing; the elements |
+| `app/`, `executor.rs`, `action.rs`, `keymap/`, `view.rs` | the runtime: `app/` (`mod.rs` for `Application`, `App`, globals, windows, platform ops, and startup trace; `context.rs` for `Context`, `AsyncApp`, effects, and observers; `entity_map.rs`; `subscription.rs`; `shot.rs` for `--shot`, `--bench-frames`, and `CountingAlloc`), tasks (`executor.rs`), actions (`action.rs`), `keymap/mod.rs` (key bindings and `KeyContext`), and `view.rs` |
+| `window/`, `interactive/`, `element.rs`, `elements/` | the window and its frame pipeline, dispatch, focus, hit testing; `interactive/` (`mod.rs` for interactivity traits and `ScrollHandle`, `phases.rs` for layout/prepaint/paint, `listeners.rs` for hover, click, tooltip, scroll, and key listeners); the elements |
 | `text/` | `TextSystem`, the line layout cache, wrapping and truncation, painting; `dwrite/` and `portable/` backends |
 | `scene.rs`, `raster/` | the display list and the tile renderer with its caches and thread pool |
 | `platform.rs`, `platform/` | the platform contract; `windows/` (Win32), `winit/`, `headless/` |
-| `headless_app.rs` | `HeadlessApp`, the harness over the headless platform (tests and `--shot`) |
+| `headless_app.rs` | `HeadlessApp`, the harness over the headless platform (tests, `--shot`, and `--bench-frames`) |
 
 A frame: a view's `render` builds elements; the window lays them out with taffy, prepaints (bounds, hitboxes,
 scroll offsets), paints a `Scene` (quads, shadows, glyph and SVG sprites, images, paths, underlines); the renderer

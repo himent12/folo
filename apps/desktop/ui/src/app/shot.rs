@@ -141,7 +141,7 @@ impl HeadlessArgs {
                 .parse()
                 .with_context(|| format!("--bench-frames {frames}"))
                 .map_err(|e| prefix("--bench-frames", e))?;
-            anyhow::ensure!(frames > 0, "--bench-frames: must be positive");
+            anyhow::ensure!(frames > 0, "--bench-frames must be positive");
             let options = parse_headless_options(args).map_err(|e| prefix("--bench-frames", e))?;
             return Ok(Some(Self::Bench { frames, options }));
         }
@@ -151,7 +151,7 @@ impl HeadlessArgs {
                 .map_err(|e| prefix("--shot", e))?;
             anyhow::ensure!(
                 (0.0..=MAX_SETTLE_MS).contains(&settle_ms),
-                "--shot: --shot-time {settle_ms}: expected 0 to {MAX_SETTLE_MS} ms"
+                "--shot-time {settle_ms}: expected 0 to {MAX_SETTLE_MS} ms"
             );
             return Ok(Some(Self::Shot {
                 path: PathBuf::from(path),
@@ -463,58 +463,74 @@ mod tests {
             list.extend_from_slice(extra);
             HeadlessArgs::parse(&args(&list))
         };
-        for bad in [
-            &["--width", "inf"][..],
-            &["--width", "NaN"],
-            &["--width", "0"],
-            &["--height", "-5"],
-            &["--width", "20000"],
-            &["--width", "9000", "--scale", "2"],
-            &["--scale", "inf"],
-            &["--scale", "NaN"],
-            &["--scale", "0"],
-            &["--scale", "9"],
-            &["--scale", "0.0001"],
-            &["--width", "1", "--scale", "0.4"],
-            &["--shot-time", "1e12"],
-            &["--shot-time", "NaN"],
-            &["--shot-time", "-1"],
-        ] {
-            assert!(with(&["--shot", "a.png"], bad).is_err(), "{bad:?}");
+        let modes: [&[&str]; 2] = [&["--shot", "a.png"], &["--bench-frames", "3"]];
+        for mode in modes {
+            for bad in [
+                &["--width", "inf"][..],
+                &["--width", "NaN"],
+                &["--width", "0"],
+                &["--height", "NaN"],
+                &["--height", "-5"],
+                &["--width", "20000"],
+                &["--width", "9000", "--scale", "2"],
+                &["--scale", "inf"],
+                &["--scale", "NaN"],
+                &["--scale", "0"],
+                &["--scale", "9"],
+                &["--scale", "0.0001"],
+                &["--width", "1", "--scale", "0.4"],
+                &["--text", "dwrite"],
+            ] {
+                assert!(with(mode, bad).is_err(), "{mode:?} {bad:?}");
+            }
+            for good in [
+                &[][..],
+                &["--width", "1", "--height", "1"],
+                &["--width", "16384"],
+                &["--scale", "8"],
+                &["--scale", "0.001"],
+                &["--width", "2", "--height", "2", "--scale", "0.25"],
+            ] {
+                let parsed = with(mode, good).unwrap().unwrap();
+                if mode[0] == "--bench-frames" {
+                    assert!(matches!(parsed, HeadlessArgs::Bench { frames: 3, .. }), "{good:?}");
+                }
+            }
+            for missing in [
+                &["--width"][..],
+                &["--height"],
+                &["--height", "--scale", "2"],
+                &["--scale"],
+                &["--text"],
+                &["--width", "960", "--width"],
+            ] {
+                assert!(with(mode, missing).is_err(), "{mode:?} {missing:?}");
+            }
         }
-        for bad in [&["--width", "inf"][..], &["--height", "NaN"], &["--width", "0"], &["--scale", "0.0001"]]
-        {
-            assert!(with(&["--bench-frames", "3"], bad).is_err(), "{bad:?}");
+        for bad_time in [&["--shot-time", "1e12"][..], &["--shot-time", "NaN"], &["--shot-time", "-1"]] {
+            assert!(with(&["--shot", "a.png"], bad_time).is_err(), "{bad_time:?}");
         }
+        let err = with(&["--shot", "a.png"], &["--shot-time", "-1"]).err().unwrap();
+        assert_eq!(format!("{err:#}"), "--shot-time -1: expected 0 to 600000 ms");
+        assert!(with(&["--shot", "a.png"], &["--shot-time", "0"]).unwrap().is_some());
+
         for frames in ["0", "-1", "abc"] {
             assert!(HeadlessArgs::parse(&args(&["--bench-frames", frames])).is_err());
         }
-        for good in [
-            &["--width", "1", "--height", "1"][..],
-            &["--width", "16384"],
-            &["--scale", "8"],
-            &["--scale", "0.001"],
-            &["--width", "2", "--height", "2", "--scale", "0.25"],
-            &["--shot-time", "0"],
-        ] {
-            assert!(with(&["--shot", "a.png"], good).unwrap().is_some(), "{good:?}");
-        }
+        let err = HeadlessArgs::parse(&args(&["--bench-frames", "0"])).err().unwrap();
+        assert_eq!(format!("{err:#}"), "--bench-frames must be positive");
+
         for bad in [
             &["--shot"][..],
             &["--scenario", "runs", "--shot"],
             &["--shot", ""],
             &["--shot", "--width", "960"],
-            &["--shot", "a.png", "--width"],
-            &["--shot", "a.png", "--height", "--scale", "2"],
-            &["--shot", "a.png", "--scale"],
-            &["--shot", "a.png", "--text"],
             &["--shot", "a.png", "--shot-time"],
             &["--shot", "a.png", "--shot"],
-            &["--shot", "a.png", "--width", "960", "--width"],
             &["--bench-frames"],
+            &["--scenario", "runs", "--bench-frames"],
             &["--bench-frames", ""],
             &["--bench-frames", "--width", "960"],
-            &["--bench-frames", "3", "--width"],
             &["--bench-frames", "3", "--bench-frames"],
         ] {
             assert!(HeadlessArgs::parse(&args(bad)).is_err(), "{bad:?}");
@@ -536,9 +552,10 @@ mod tests {
                 percentile(&hundred, 0),
                 percentile(&hundred, 50),
                 percentile(&hundred, 95),
+                percentile(&hundred, 100),
                 percentile(&hundred, 150)
             ),
-            (1, 50, 95, 100)
+            (1, 50, 95, 100, 100)
         );
         assert_eq!(SCROLL_WARMUP_STEPS.iter().sum::<f32>(), 0.0);
         assert_eq!((0..10).map(scroll_step).sum::<f32>(), 0.0);

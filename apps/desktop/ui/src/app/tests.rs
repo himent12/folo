@@ -482,8 +482,31 @@ fn quit_callbacks_reentrant_entity_update_and_joined_futures() {
 }
 
 #[test]
-fn dropping_the_app_drops_queued_and_waiting_tasks_and_late_wakes_are_harmless() {
-    // Timer + queued task + late clock tick.
+fn dropping_the_app_drops_its_queued_tasks_and_dispatcher() {
+    let mut app = app();
+    let dispatcher = Arc::downgrade(app.dispatcher());
+    let drops = Rc::new(Cell::new(0));
+    // A task waiting on a timer, and one queued and never pumped: both runnables sit in the dispatcher's
+    // queues, and each one's scheduler holds the dispatcher.
+    app.update(|cx| {
+        let tracked = Tracked(drops.clone());
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            drop(tracked);
+        })
+        .detach();
+    });
+    app.run_until_idle();
+    let tracked = Tracked(drops.clone());
+    app.update(|cx| cx.spawn(async move |_| drop(tracked)).detach());
+    drop(app);
+    assert_eq!(drops.get(), 2, "both tasks' state is dropped with the app");
+    assert!(dispatcher.upgrade().is_none(), "nothing keeps the dispatcher alive");
+}
+
+#[test]
+fn late_wakes_after_dropping_the_app_are_harmless() {
+    // Timer + queued task + late clock tick on a separately held dispatcher.
     let mut app1 = app();
     let dispatcher = Arc::downgrade(app1.dispatcher());
     let strong_dispatcher = app1.dispatcher().clone();
@@ -503,6 +526,7 @@ fn dropping_the_app_drops_queued_and_waiting_tasks_and_late_wakes_are_harmless()
     let tracked = Tracked(drops.clone());
     app1.update(|cx| cx.spawn(async move |_| drop(tracked)).detach());
     drop(app1);
+    assert_eq!(drops.get(), 2, "both tasks' state is dropped immediately with the app");
     strong_dispatcher.advance_clock(Duration::from_millis(20));
     drop(strong_dispatcher);
     assert_eq!(drops.get(), 2);

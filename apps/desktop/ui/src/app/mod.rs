@@ -642,7 +642,8 @@ pub(crate) mod trace {
         static DONE: AtomicBool = AtomicBool::new(false);
         once(&DONE, "first-frame");
         if enabled() {
-            for label in std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner())) {
+            let labels = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+            for label in labels {
                 eprintln!("{label} {:.1}", since_process_start_ms());
             }
         }
