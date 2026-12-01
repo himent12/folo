@@ -140,8 +140,8 @@ describe('unitFitDomain', () => {
     expect(fitFloorNote(g)).toBe('y from 0.45');
 
     for (const lo of [0.31, 0.42, 0.47, 0.55, 0.68, 0.81, 0.9])
-      for (const max of [lo + 0.06, lo + 0.11, lo + 0.17, Math.min(0.97, lo + 0.33)]) {
-        if (max >= 1) continue;
+      for (const max of [lo + 0.06, lo + 0.11, lo + 0.17, Math.min(1, lo + 0.35)]) {
+        if (max > 1) continue;
         const vs = [...Array(30).fill(lo * 0.5), ...Array(70).fill(lo), max];
         const wide = unitFitDomain(vs, [max], max, 360);
         const at = `${lo}–${max}`;
@@ -153,7 +153,7 @@ describe('unitFitDomain', () => {
         const step = wide.ticks[1]! - wide.ticks[0]!;
         expect([0.001, 0.002, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5].some((s) => Math.abs(s - step) < 1e-9), at).toBe(true);
         expect(stepDecimals(wide.domain[0]), at).toBeLessThanOrEqual(Math.max(2, wide.decimals));
-        if (wide.domain[0] > 0) {
+        if (wide.domain[0] > 0 && max < 1) {
           const minor = stepDecimals(step / 2) <= Math.max(2, wide.decimals) ? step / 2 : step;
           expect(wide.domain[1], at).toBeGreaterThan(max);
           expect(wide.domain[1] - max, at).toBeLessThanOrEqual(step / 2 + 0.02 * (max - lo) + 1e-9);

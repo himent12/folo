@@ -117,9 +117,8 @@ export function ChartTooltip(props: ChartTooltipProps) {
 }
 
 css`
-  .swatch { flex-shrink: 0; overflow: visible; }
+  .swatch { display: block; flex-shrink: 0; overflow: visible; touch-action: pan-y; }
   .swatch line { stroke-width: 2; stroke-linecap: round; }
-  svg { display: block; overflow: visible; touch-action: pan-y; }
   .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .legend.wrapped { display: grid; grid-template-columns: repeat(var(--legend-cols), max-content); }
   .legend.wrapped .note { grid-column: 1 / -1; }

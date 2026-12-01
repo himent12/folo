@@ -28,18 +28,24 @@ export interface LineEndsProps {
   margin: { top: number; right: number; bottom: number; left: number };
 }
 
-const brackets = (h: number) => {
+const bracketsPath = (h: number) => {
   const k = 3.5;
-  return <path class="focus" d={`M${-h} ${-h + k}V${-h}H${-h + k}M${h - k} ${-h}H${h}V${-h + k}M${h} ${h - k}V${h}H${h - k}M${-h + k} ${h}H${-h}V${h - k}`} />;
+  return `M${-h} ${-h + k}V${-h}H${-h + k}M${h - k} ${-h}H${h}V${-h + k}M${h} ${h - k}V${h}H${h - k}M${-h + k} ${h}H${-h}V${h - k}`;
 };
 
-const bestRing = (r: number, m: Marker, pulseBase: number, focusBase: number) => (
-  <>
-    {m.pulse && m.pulse > pulseBase ? <Key when={m.pulse}><circle class="pulse" r={r} /></Key> : null}
-    <circle class="ring" r={r} />
-    {m.focus && m.focus > focusBase ? <Key when={m.focus}>{brackets(r + 4)}</Key> : null}
-  </>
-);
+function BestRing(props: { r: number; m: Marker; pulseBase: number; focusBase: number }) {
+  return (
+    <>
+      {props.m.pulse && props.m.pulse > props.pulseBase ? (
+        <Key when={props.m.pulse}><circle class="pulse" r={props.r} /></Key>
+      ) : null}
+      <circle class="ring" r={props.r} />
+      {props.m.focus && props.m.focus > props.focusBase ? (
+        <Key when={props.m.focus}><path class="focus" d={bracketsPath(props.r + 4)} /></Key>
+      ) : null}
+    </>
+  );
+}
 
 /** Renders line end marks, direct labels/leaders, and best markers inside the chart SVG. */
 export default function LineEnds(props: LineEndsProps) {
@@ -59,7 +65,7 @@ export default function LineEnds(props: LineEndsProps) {
               <>
                 {p() && Number.isFinite(p()!.x) && Number.isFinite(p()!.y) && Number.isFinite(px()) && Number.isFinite(py()) ? (
                   <>
-                    {best() ? <g class="marker" data-merged={s().id} transform={`translate(${px()},${py()})`}>{bestRing(ringR(), best()!, props.pulseBase, props.focusBase)}</g> : null}
+                    {best() ? <g class="marker" data-merged={s().id} transform={`translate(${px()},${py()})`}><BestRing r={ringR()} m={best()!} pulseBase={props.pulseBase} focusBase={props.focusBase} /></g> : null}
                     {s().end === 'failed' ? (
                       <path class="end-x" d={`M${px() - r()} ${py() - r()}l${2 * r()} ${2 * r()}m0 ${-2 * r()}l${-2 * r()} ${2 * r()}`} style:stroke={endMarkInk(s().end, ink())} />
                     ) : s().end === 'stopped' ? (
@@ -105,7 +111,7 @@ export default function LineEnds(props: LineEndsProps) {
             <>
               {m().x >= props.xExtent[0] && m().x <= props.xExtent[1] && Number.isFinite(at()) && Number.isFinite(my()) && props.merges[i()] == null ? (
                 <g class="marker" transform={`translate(${at()},${my()})`}>
-                  {bestRing(4.5, m(), props.pulseBase, props.focusBase)}
+                  <BestRing r={4.5} m={m()} pulseBase={props.pulseBase} focusBase={props.focusBase} />
                   {!m().quiet ? <text y="-10" text-anchor={right() ? 'end' : left() ? 'start' : 'middle'} dx={right() ? 6 : left() ? -6 : 0}>{m().label}</text> : null}
                 </g>
               ) : null}

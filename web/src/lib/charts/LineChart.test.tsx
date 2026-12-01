@@ -244,8 +244,17 @@ describe('LineChart end labels and marks', () => {
     expect(best.target.querySelector('.marker .focus')).toBeNull();
     props.markers = [{ ...marker, pulse: 4, focus: 2 }];
     flushSync();
-    expect(best.target.querySelector('.marker .pulse')).toBeTruthy();
-    expect(best.target.querySelector('.marker .focus')).toBeTruthy();
+    const ringEl = best.target.querySelector('.marker .ring');
+    const pulseEl = best.target.querySelector('.marker .pulse');
+    const focusEl = best.target.querySelector('.marker .focus');
+    expect(ringEl).toBeTruthy();
+    expect(pulseEl).toBeTruthy();
+    expect(focusEl).toBeTruthy();
+    props.markers = [{ ...marker, pulse: 4, focus: 2 }];
+    flushSync();
+    expect(best.target.querySelector('.marker .ring')).toBe(ringEl);
+    expect(best.target.querySelector('.marker .pulse')).toBe(pulseEl);
+    expect(best.target.querySelector('.marker .focus')).toBe(focusEl);
 
     const live = mountAt({ series: [{ id: 'live', label: 'mAP50-95', color: 'ink', end: 'live' as const, points: pts((x) => x / 30) }], label: 'live', endDots: true });
     expect(live.target.querySelector('svg .end-beat')).toBeNull();

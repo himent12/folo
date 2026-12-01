@@ -134,6 +134,7 @@ describe('placeEndLabels: the gutter column', () => {
 
     const ends4 = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, label: id, x: 500, y: 150 + i * 0.5, curve: i }));
     const p4 = place(ends4, ends4.map((e) => flat(e.y)), 500, { lead: 14 });
+    expect(p4).toHaveLength(4);
     const ys = p4.map((p) => p.y).sort((a, b) => a - b);
     for (let i = 1; i < ys.length; i++) expect(ys[i]! - ys[i - 1]!).toBeCloseTo(GUTTER_SLOT, 6);
     expect(p4.some(needsLeader)).toBe(true);

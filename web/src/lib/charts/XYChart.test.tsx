@@ -5,15 +5,22 @@ import XYChart, { type XYChartProps } from './XYChart';
 import { createChartEnv, makeRect, sendKey, sendPtr, tapAt } from './testHelpers.testing';
 
 const SERIES = [{ id: 'a', label: 'model A', color: 'var(--chart-1)', points: [{ x: 0, y: 0.2 }, { x: 0.5, y: 0.6 }, { x: 1, y: 0.9 }] }];
-const roListeners: ResizeObserverCallback[] = [];
+const observers = new Set<{ cb: ResizeObserverCallback; targets: Set<Element> }>();
 const OrigRO = globalThis.ResizeObserver;
 
 beforeAll(() => {
   globalThis.ResizeObserver = class {
-    constructor(cb: ResizeObserverCallback) { roListeners.push(cb); }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
+    #rec: { cb: ResizeObserverCallback; targets: Set<Element> };
+    constructor(cb: ResizeObserverCallback) {
+      this.#rec = { cb, targets: new Set() };
+      observers.add(this.#rec);
+    }
+    observe(target: Element) { this.#rec.targets.add(target); }
+    unobserve(target: Element) { this.#rec.targets.delete(target); }
+    disconnect() {
+      this.#rec.targets.clear();
+      observers.delete(this.#rec);
+    }
   } as unknown as typeof ResizeObserver;
 });
 afterAll(() => { globalThis.ResizeObserver = OrigRO; });
@@ -72,7 +79,8 @@ describe('XYChart', () => {
     expect(rectSpy).toHaveBeenCalledTimes(1);
 
     readoutHeight = 40;
-    for (const cb of roListeners) cb([{ target: readout } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    for (const o of observers)
+      if (o.targets.has(readout)) o.cb([{ target: readout } as unknown as ResizeObserverEntry], {} as ResizeObserver);
     flush();
     sendPtr(svg, 'pointermove', { clientX: 100, clientY: 80 });
     expect(rectSpy).toHaveBeenCalledTimes(2);

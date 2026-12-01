@@ -2,7 +2,7 @@
 import { flush as flushSync, signal } from 'fw';
 import { afterEach, describe, expect, it } from 'vitest';
 import Histogram, { binAt, categoryBars, edgeX, type HistogramProps } from './Histogram.tsx';
-import { createChartEnv, makeRect, sendKey, sendPtr } from './testHelpers.testing';
+import { createChartEnv, makeRect, sendKey, sendPtr, tapAt } from './testHelpers.testing';
 
 const env = createChartEnv();
 afterEach(() => env.teardown());
@@ -102,11 +102,18 @@ describe('Histogram', () => {
 
     sendKey(svg, 'ArrowLeft');
     expect(readoutOf(target)).toContain('15 boxes');
+    expect(sendKey(svg, 'Escape').defaultPrevented).toBe(true);
+
+    svg.getBoundingClientRect = () => makeRect(0, 0, 400, 160);
+    tapAt(svg, 36 + 4.5 * (360 / 7), 80);
+    expect(readoutOf(target)).toContain('10 boxes');
 
     edges.set([0, 0.5, 1]);
     counts.set([10, 15]);
     flushSync();
     expect(readoutOf(target)).toBe('25 boxes');
+    expect(sendKey(document, 'Escape', { bubbles: false }).defaultPrevented).toBe(false);
+    expect(sendKey(svg, 'Escape').defaultPrevented).toBe(false);
     expect(outOfBoundsLabels).toEqual([]);
 
     edges.set([]);

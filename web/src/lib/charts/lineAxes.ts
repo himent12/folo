@@ -6,12 +6,15 @@ import { LIVE_GROW } from './endMarks';
 import { seriesText } from './ink';
 import { endShown, endText, type Future, type Series, type XMark } from './lineSeries';
 
+/** Plot margins (px) around the data area for ticks, captions, and the end-label gutter. */
 export interface Margin {
   top: number;
   right: number;
   bottom: number;
   left: number;
 }
+
+/** Scale mapping data values to SVG pixel coordinates. */
 export type Scale = (v: number) => number;
 
 /** Horizontal leader offset (px) when gutter labels fan out. */

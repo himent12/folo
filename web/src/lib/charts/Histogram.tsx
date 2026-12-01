@@ -124,8 +124,9 @@ export default function Histogram(props: HistogramProps) {
     ptr.rectCache.clear();
   });
   effect(() => {
+    const n = p.counts.length;
     const h = hovered.peek();
-    if (h !== null && h >= p.counts.length) {
+    if (h !== null && h >= n) {
       hovered.set(null);
       ptr.pinned.set(false);
     }
