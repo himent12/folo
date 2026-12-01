@@ -1,5 +1,4 @@
 // Mock agent labeling (docs/API.md): agent catalog/validation, deterministic job simulation, and dataset export.
-
 import { AGENT_NAME, boxRevision, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, NOTE_MAX } from '../../label';
 import { ApiError, type LabelEventHandlers } from '../client';
 import type {
@@ -11,8 +10,8 @@ import { image, specs, total, type MockDatasetSpec } from './datasets';
 import { renderImage } from './render';
 import { hash, hashBytes } from './rng';
 import {
-  agentCallUsage, clamp, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, normPath, pageSlice, plural,
-  predictBoxes, round, shortId, sliceLogs, UrlCache,
+  agentCallUsage, clamp, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, normPath,
+  pageSlice, plural, predictBoxes, round, shortId, sliceLogs, UrlCache,
 } from './util';
 
 export const BATCH_MS = 1500;
@@ -25,7 +24,6 @@ const QUALITY: Record<string, number> = {
   sonnet: 0.86, haiku: 0.74, opus: 0.92,
   'gemini-4-neon': 0.91, 'gemini-4-hydrogen': 0.88, 'gemini-4-carbon': 0.84, 'gemini-4-argon': 0.8, 'gemini-3.8-flash': 0.78,
 };
-
 const inRange = (v: number | null | undefined, max: number) => v == null || (Number.isInteger(v) && v >= 1 && v <= max);
 
 export function checkAgentId(agent: string): asserts agent is LabelAgentId {
@@ -78,7 +76,6 @@ export function mockAgents(codex: boolean): LabelAgent[] {
 }
 
 export type ImgSource = { spec: MockDatasetSpec; index: number } | { blob: Blob; key: string };
-
 type Img = LabelImage & { from: ImgSource; before: { status: LabelImageStatus; error: string | null } | null; failures: number };
 type Run = {
   agent: LabelAgentId; model: string | null; effort: LabelEffort; fast: boolean; note: string;
@@ -93,13 +90,9 @@ type Job = {
 
 const zeroUsage = (): LabelUsage => ({ calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: null });
 function addUsage(a: LabelUsage, b: LabelUsage) {
-  a.calls += b.calls;
-  a.input_tokens += b.input_tokens;
-  a.cached_input_tokens += b.cached_input_tokens;
-  a.output_tokens += b.output_tokens;
+  a.calls += b.calls; a.input_tokens += b.input_tokens; a.cached_input_tokens += b.cached_input_tokens; a.output_tokens += b.output_tokens;
   if (b.cost_usd !== null) a.cost_usd = round((a.cost_usd ?? 0) + b.cost_usd, 6);
 }
-
 const serializeImage = ({ id, file, width, height, status, boxes, source, error, reviewed }: Img): LabelImage =>
   ({ id, file, width, height, status, boxes, source, error, reviewed: reviewed && status === 'labeled' });
 
@@ -107,24 +100,20 @@ function serializeJob(j: Job): LabelJob {
   const counts = { images: j.images.length, pending: 0, labeled: 0, failed: 0, boxes: 0 };
   for (const im of j.images) {
     const s = im.status === 'labeling' ? (im.before?.status ?? 'pending') : im.status;
-    if (s === 'labeled') {
-      counts.labeled++;
-      counts.boxes += im.boxes.length;
-    } else if (s === 'failed') counts.failed++;
+    if (s === 'labeled') { counts.labeled++; counts.boxes += im.boxes.length; }
+    else if (s === 'failed') counts.failed++;
     else counts.pending++;
   }
   const r = j.run;
   return {
     id: j.id, name: j.name, classes: [...j.classes], instructions: j.instructions, created: iso(j.createdAt),
     status: !r || r.outcome ? 'idle' : r.stopAt !== null ? 'stopping' : 'running', counts,
-    run: r
-      ? {
-          agent: r.agent, model: r.model, effort: r.effort, ...(r.fast ? { fast: true } : {}),
-          started: iso(r.startedAt), finished: r.finishedAt === null ? null : iso(r.finishedAt),
-          total: r.ids.length - r.left.size, done: r.done, failed: r.failed, outcome: r.outcome,
-          error: r.error, ...(r.hint ? { hint: r.hint } : {}), usage: { ...r.usage },
-        }
-      : null,
+    run: r ? {
+      agent: r.agent, model: r.model, effort: r.effort, ...(r.fast ? { fast: true } : {}),
+      started: iso(r.startedAt), finished: r.finishedAt === null ? null : iso(r.finishedAt),
+      total: r.ids.length - r.left.size, done: r.done, failed: r.failed, outcome: r.outcome,
+      error: r.error, ...(r.hint ? { hint: r.hint } : {}), usage: { ...r.usage },
+    } : null,
     usage: { ...j.usage }, dataset_id: j.datasetId,
   };
 }
@@ -145,8 +134,7 @@ function draftBoxes(j: Job, im: Img, r: Run): Box[] {
 }
 
 const runSummary = (r: Run) => {
-  const n = r.ids.length - r.left.size;
-  const u = r.usage;
+  const [n, u] = [r.ids.length - r.left.size, r.usage];
   return `${r.done} of ${n} ${plural(n, 'image')} labeled, ${r.failed} failed · ${u.calls} ${plural(u.calls, 'call')}, ${u.input_tokens} tokens in, ${u.output_tokens} out`;
 };
 
@@ -156,9 +144,7 @@ export class MockLabeling {
   #urls = new UrlCache();
   #next = 1;
 
-  constructor(readonly t0: number, seeded: boolean, readonly codex = false) {
-    if (seeded) this.#seed();
-  }
+  constructor(readonly t0: number, seeded: boolean, readonly codex = false) { if (seeded) this.#seed(); }
 
   #seed() {
     const t0 = this.t0;
@@ -171,7 +157,6 @@ export class MockLabeling {
       }
       return j;
     };
-
     const failed = seedJob('lb_9e44', 'parts-bench', ['bolt', 'nut', 'washer'], '', t0 - 26 * HOUR, 'ds_fasteners', 1500, 24, 'bench');
     this.#run(failed, { agent: 'claude', image_ids: failed.images.slice(0, 8).map((i) => i.id) }, t0 - 26 * HOUR + MIN);
     this.advance(failed, t0);
@@ -203,33 +188,25 @@ export class MockLabeling {
     this.#jobs.unshift(job);
     return job;
   }
-
-  #img = (job: Job, file: string, width: number, height: number, from: ImgSource): Img => ({
-    id: String(job.nextImage++), file, width, height, status: 'pending', boxes: [], source: null, error: null, reviewed: false, from, before: null, failures: 0,
-  });
-
+  #img = (job: Job, file: string, width: number, height: number, from: ImgSource): Img =>
+    ({ id: String(job.nextImage++), file, width, height, status: 'pending', boxes: [], source: null, error: null, reviewed: false, from, before: null, failures: 0 });
   #job(id: string, now?: number): Job {
     const j = this.#jobs.find((x) => x.id === id);
     if (!j) throw new ApiError(404, 'label_job_not_found', `No labeling job with id ${id}.`, 'List them with GET /api/label/jobs.');
     if (now !== undefined) this.advance(j, now);
     return j;
   }
-
   #image(job: Job, imageId: string): Img {
     const im = job.images.find((i) => i.id === imageId);
     if (!im) throw new ApiError(404, 'label_image_not_found', `Job ${job.name} has no image ${imageId}.`);
     return im;
   }
-
   #active = (j: Job) => !!j.run && !j.run.outcome;
   #busy = (j: Job) => new ApiError(409, 'label_job_active', `An agent is labeling images of ${j.name}.`, 'Wait for the run to finish, or stop it first.');
 
-  jobs(now: number): LabelJob[] {
-    for (const j of this.#jobs) this.advance(j, now);
-    return [...this.#jobs].sort((a, b) => b.createdAt - a.createdAt).map(serializeJob);
-  }
-
-  job(id: string, now: number): LabelJob { return serializeJob(this.#job(id, now)); }
+  jobs(now: number): LabelJob[] { for (const j of this.#jobs) this.advance(j, now); return [...this.#jobs].sort((a, b) => b.createdAt - a.createdAt).map(serializeJob); }
+  job = (id: string, now: number): LabelJob => serializeJob(this.#job(id, now));
+  logs = (id: string, limit: number, now: number): { lines: LogLine[] } => ({ lines: sliceLogs(this.#job(id, now).logs, limit) });
 
   images(id: string, q: LabelImagesQuery, now: number): LabelImagePage {
     const j = this.#job(id, now);
@@ -239,29 +216,22 @@ export class MockLabeling {
     return { total: all.length, images: pageSlice(all, q.offset, q.limit, 1000).map(serializeImage) };
   }
 
-  logs(id: string, limit: number, now: number): { lines: LogLine[] } { return { lines: sliceLogs(this.#job(id, now).logs, limit) }; }
-
   imageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> {
     const from = this.#image(this.#job(jobId), imageId).from;
     const key = 'blob' in from ? from.key : `${from.spec.id}/${from.index}/${thumb ?? 0}`;
     return this.#urls.get(key, () => ('blob' in from ? Promise.resolve(from.blob) : renderImage(from.spec, image(from.spec, from.index), from.index, thumb)));
   }
 
-  labeled(id: string, now: number): { name: string; classes: string[]; images: { file: string; width: number; height: number; boxes: Box[]; from: ImgSource }[] } {
+  labeled(id: string, now: number) {
     const j = this.#job(id, now);
-    return {
-      name: j.name, classes: [...j.classes],
-      images: j.images.filter((i) => i.status === 'labeled').map((i) => ({ file: i.file, width: i.width, height: i.height, boxes: i.boxes.map((b) => ({ ...b })), from: i.from })),
-    };
+    return { name: j.name, classes: [...j.classes], images: j.images.filter((i) => i.status === 'labeled').map((i) => ({ file: i.file, width: i.width, height: i.height, boxes: i.boxes.map((b) => ({ ...b })), from: i.from })) };
   }
 
   #checkJobFields(b: UpdateLabelJob) {
-    if (b.name !== undefined && (!b.name.trim() || b.name.trim().length > JOB_NAME_MAX))
-      throw new ApiError(400, 'invalid_body', `field \`name\`: must not be blank, at most ${JOB_NAME_MAX} characters`);
+    if (b.name !== undefined && (!b.name.trim() || b.name.trim().length > JOB_NAME_MAX)) throw new ApiError(400, 'invalid_body', `field \`name\`: must not be blank, at most ${JOB_NAME_MAX} characters`);
     const ce = b.classes ? classesError(b.classes) : null;
     if (ce) throw new ApiError(400, 'invalid_body', `field \`classes\`: ${ce}`);
-    if (b.instructions !== undefined && b.instructions.length > INSTRUCTIONS_MAX)
-      throw new ApiError(400, 'invalid_body', `field \`instructions\`: at most ${INSTRUCTIONS_MAX} characters`);
+    if (b.instructions !== undefined && b.instructions.length > INSTRUCTIONS_MAX) throw new ApiError(400, 'invalid_body', `field \`instructions\`: at most ${INSTRUCTIONS_MAX} characters`);
   }
 
   create(body: CreateLabelJob, now: number): LabelJob {
@@ -315,31 +285,23 @@ export class MockLabeling {
   }
 
   #import(job: Job, spec: MockDatasetSpec): LabelImagesAdded {
-    const added: Img[] = [];
-    const skipped: SkippedImage[] = [];
+    const [added, skipped]: [Img[], SkippedImage[]] = [[], []];
     for (let index = 0; index < total(spec); index++) {
       const d = image(spec, index);
-      if (job.images.some((i) => 'spec' in i.from && i.from.spec.id === spec.id && i.from.index === index))
-        skipped.push({ file: d.file, reason: 'the job already has this file' });
+      if (job.images.some((i) => 'spec' in i.from && i.from.spec.id === spec.id && i.from.index === index)) skipped.push({ file: d.file, reason: 'the job already has this file' });
       else this.#pushImage(job, d.file.split('/').pop() ?? d.file, d.width, d.height, { spec, index }, added, skipped, d.file);
     }
     return this.#added(job, added, skipped);
   }
 
-  importPath(id: string, path: string, now: number): LabelImagesAdded { return this.#import(this.#job(id, now), this.#folder(path)); }
+  importPath = (id: string, path: string, now: number): LabelImagesAdded => this.#import(this.#job(id, now), this.#folder(path));
 
   async upload(id: string, files: File[], now: number): Promise<LabelImagesAdded> {
     const j = this.#job(id);
-    const added: Img[] = [];
-    const skipped: SkippedImage[] = [];
+    const [added, skipped]: [Img[], SkippedImage[]] = [[], []];
     for (const f of files) {
       let size: { width: number; height: number };
-      try {
-        size = await imageSize(f);
-      } catch {
-        skipped.push({ file: f.name, reason: 'not a readable image' });
-        continue;
-      }
+      try { size = await imageSize(f); } catch { skipped.push({ file: f.name, reason: 'not a readable image' }); continue; }
       const key = `upload:${hashBytes(new Uint8Array(await f.arrayBuffer()))}`;
       const same = j.images.find((i) => 'blob' in i.from && i.from.key === key);
       if (same) skipped.push({ file: f.name, reason: `the job already has this image (${same.file})` });
@@ -356,16 +318,14 @@ export class MockLabeling {
   }
 
   #claim(j: Job, im: Img) {
-    if (im.status === 'labeling')
-      throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
+    if (im.status === 'labeling') throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
     const r = j.run;
     if (r && !r.outcome && r.ids.slice(r.applied * r.batch).includes(im.id)) r.left.add(im.id);
   }
 
   #expect(im: Img, expect: string | undefined) {
     const rev = boxRevision(im.boxes);
-    if (expect !== undefined && expect !== rev)
-      throw new ApiError(409, 'label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
+    if (expect !== undefined && expect !== rev) throw new ApiError(409, 'label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
   }
 
   updateImage(id: string, imageId: string, boxes: Box[], now: number, expect?: string): LabelImage {
@@ -374,14 +334,9 @@ export class MockLabeling {
     this.#expect(im, expect);
     if (boxes.length > 1000) throw new ApiError(400, 'invalid_body', 'field `boxes`: at most 1000');
     const clipped: Box[] = boxes.map((b) => {
-      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length)
-        throw new ApiError(400, 'invalid_body', `field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
+      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length) throw new ApiError(400, 'invalid_body', `field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
       if (![b.x1, b.y1, b.x2, b.y2].every(Number.isFinite)) throw new ApiError(400, 'invalid_body', 'field `boxes`: a coordinate is not a number');
-      const c = {
-        class: b.class,
-        x1: clamp(Math.min(b.x1, b.x2), 0, im.width), y1: clamp(Math.min(b.y1, b.y2), 0, im.height),
-        x2: clamp(Math.max(b.x1, b.x2), 0, im.width), y2: clamp(Math.max(b.y1, b.y2), 0, im.height),
-      };
+      const c = { class: b.class, x1: clamp(Math.min(b.x1, b.x2), 0, im.width), y1: clamp(Math.min(b.y1, b.y2), 0, im.height), x2: clamp(Math.max(b.x1, b.x2), 0, im.width), y2: clamp(Math.max(b.y1, b.y2), 0, im.height) };
       if (c.x2 - c.x1 < 1 || c.y2 - c.y1 < 1) throw new ApiError(400, 'invalid_body', 'field `boxes`: a box has less than a pixel left inside the image');
       return c;
     });
@@ -397,8 +352,7 @@ export class MockLabeling {
     const j = this.#job(id, now);
     const im = this.#image(j, imageId);
     this.#expect(im, expect);
-    if (im.status === 'labeling')
-      throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
+    if (im.status === 'labeling') throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
     if (im.status !== 'labeled') throw new ApiError(400, 'invalid_body', `image '${imageId}' has no labels to mark reviewed: save its boxes instead`);
     this.#claim(j, im);
     im.reviewed = reviewed;
@@ -435,10 +389,7 @@ export class MockLabeling {
     const unknown = body.image_ids?.find((x) => !j.images.some((i) => i.id === x));
     if (unknown) throw new ApiError(400, 'invalid_body', `image_ids: the job has no image '${unknown}'`);
     this.#run(j, { ...body, model: resolved.model, effort: resolved.effort, image_ids: body.image_ids ? [...new Set(body.image_ids)] : body.image_ids }, now);
-    if (!j.run?.ids.length) {
-      j.run = null;
-      throw new ApiError(400, 'invalid_body', 'nothing to label: every image of the job is labeled', 'Start with `scope: all` to label them again.');
-    }
+    if (!j.run?.ids.length) { j.run = null; throw new ApiError(400, 'invalid_body', 'nothing to label: every image of the job is labeled', 'Start with `scope: all` to label them again.'); }
     this.advance(j, now);
     return serializeJob(j);
   }
@@ -464,15 +415,11 @@ export class MockLabeling {
     const j = this.#job(id, now);
     const r = j.run;
     if (!r || r.outcome) throw new ApiError(409, 'label_job_not_active', `No agent is labeling ${j.name}.`);
-    if (r.stopAt === null) {
-      r.stopAt = now + 1000;
-      this.#log(j, now, 'info', 'stop requested');
-    }
+    if (r.stopAt === null) { r.stopAt = now + 1000; this.#log(j, now, 'info', 'stop requested'); }
     return this.#emitJob(j);
   }
 
   #batch = (r: Run, k: number) => r.ids.slice(k * r.batch, (k + 1) * r.batch);
-
   #send(j: Job) {
     const r = j.run!;
     const calls = Math.ceil(r.ids.length / r.batch);
@@ -485,31 +432,20 @@ export class MockLabeling {
         this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im)));
       }
   }
-
-  #giveBack(im: Img) {
-    if (im.status !== 'labeling') return;
-    Object.assign(im, { status: im.before?.status ?? 'pending', error: im.before?.error ?? null, before: null });
-  }
+  #giveBack(im: Img) { if (im.status === 'labeling') Object.assign(im, { status: im.before?.status ?? 'pending', error: im.before?.error ?? null, before: null }); }
 
   advance(j: Job, now: number) {
     const r = j.run;
     if (!r || r.outcome) return;
     if (r.stopAt !== null) {
       if (now < r.stopAt) return;
-      for (const im of j.images)
-        if (im.status === 'labeling') {
-          this.#giveBack(im);
-          this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im)));
-        }
+      for (const im of j.images) if (im.status === 'labeling') { this.#giveBack(im); this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im))); }
       return this.#end(j, 'stopped', r.stopAt);
     }
     const calls = Math.ceil(r.ids.length / r.batch);
     const due = Math.min(calls, Math.floor((now - r.startedAt) / BATCH_MS));
     if (r.applied >= due) return;
-    while (r.applied < due) {
-      this.#answer(j, r.applied, r.startedAt + (r.applied + 1) * BATCH_MS);
-      r.applied++;
-    }
+    while (r.applied < due) { this.#answer(j, r.applied, r.startedAt + (r.applied + 1) * BATCH_MS); r.applied++; }
     this.#send(j);
     if (r.applied >= calls) this.#end(j, 'completed', r.startedAt + calls * BATCH_MS);
     else this.#emitJob(j);
@@ -519,23 +455,17 @@ export class MockLabeling {
     const r = j.run!;
     const ids = this.#batch(r, k).filter((id) => !r.left.has(id));
     if (!ids.length) return;
-    let boxes = 0;
-    let labeled = 0;
-    let leftOut = false;
+    let [boxes, labeled, leftOut] = [0, 0, false];
     for (const id of ids) {
       const im = j.images.find((i) => i.id === id);
       if (!im) continue;
       im.before = null;
       if (im.failures === 0 && hash(`${j.id}:${im.id}`) % 13 === 0) {
         Object.assign(im, { status: 'failed', error: LEFT_OUT, reviewed: false });
-        im.failures++;
-        r.failed++;
-        leftOut = true;
+        im.failures++; r.failed++; leftOut = true;
       } else {
         Object.assign(im, { status: 'labeled', boxes: draftBoxes(j, im, r), source: 'agent', error: null, reviewed: false });
-        boxes += im.boxes.length;
-        labeled++;
-        r.done++;
+        boxes += im.boxes.length; labeled++; r.done++;
       }
       this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im)));
     }
@@ -573,25 +503,16 @@ export class MockLabeling {
     this.#log(j, now, 'info', `dataset '${name}' made: ${labeled.length - val} train and ${val} val images`);
     return {
       ...look, id: dsId, name, path: `D:/folo/datasets/${name}`, format: 'yolo', classes: [...j.classes],
-      classWeights: counts.map((c) => Math.max(1, c)),
-      classShape: j.classes.map((_, c) => look.classShape[c] ?? 'square'),
-      splits: { train: labeled.length - val, val, test: 0 },
-      meanBoxes: counts.reduce((a, b) => a + b, 0) / labeled.length,
-      emptyRate: labeled.filter((i) => !i.boxes.length).length / labeled.length,
-      brokenLabels: 0, createdAgoS: (this.t0 - now) / 1000, seed: hash(j.id),
+      classWeights: counts.map((c) => Math.max(1, c)), classShape: j.classes.map((_, c) => look.classShape[c] ?? 'square'),
+      splits: { train: labeled.length - val, val, test: 0 }, meanBoxes: counts.reduce((a, b) => a + b, 0) / labeled.length,
+      emptyRate: labeled.filter((i) => !i.boxes.length).length / labeled.length, brokenLabels: 0, createdAgoS: (this.t0 - now) / 1000, seed: hash(j.id),
     };
   }
 
   announce(id: string, now: number) { this.#emitJob(this.#job(id, now)); }
   subscribe(id: string, h: LabelEventHandlers) { return this.#hub.subscribe(id, h); }
   tick(id: string, now: number) { const j = this.#jobs.find((x) => x.id === id); if (j) this.advance(j, now); }
-
-  #emitJob(j: Job): LabelJob {
-    const out = serializeJob(j);
-    this.#hub.emit(j.id, (h) => h.job?.(out));
-    return out;
-  }
-
+  #emitJob(j: Job): LabelJob { const out = serializeJob(j); this.#hub.emit(j.id, (h) => h.job?.(out)); return out; }
   #log(j: Job, at: number, level: LogLine['level'], message: string) {
     const line: LogLine = { t: iso(at), level, message };
     j.logs.push(line);

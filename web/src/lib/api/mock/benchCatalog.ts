@@ -1,12 +1,10 @@
 // Vision benchmark condition catalog, default plan, axis metadata, and deterministic agent plan designer.
-
 import type { BenchAxisInfo, BenchCatalog, BenchCondition, BenchConditionGroup, BenchPlan, BenchPlanCondition, LabelAgentId, LabelUsage } from '../types';
 import { AXES, AXIS_NAME, AXIS_WEIGHT, MAX_SEVERITY } from '../../bench/rules';
 import { hash } from './rng';
 import { claudeCost } from './util';
 
 const cond = (id: string, name: string, group: BenchConditionGroup, description: string): BenchCondition => ({ id, name, group, description });
-
 export const CONDITIONS: BenchCondition[] = [
   cond('low_light', 'Low light', 'light', 'Darkens the scene as a short exposure does and adds the sensor noise that comes with it: dusk, indoors, night.'),
   cond('overexposure', 'Overexposure', 'light', 'Brightens the scene as a long exposure does, clipping highlights to white: glare, a bright sky, a flash too close.'),
@@ -36,27 +34,16 @@ const AXIS_DESCRIPTION: Record<(typeof AXES)[number], string> = {
 };
 
 export const AXIS_INFO: BenchAxisInfo[] = AXES.map((axis) => ({ axis, name: AXIS_NAME[axis], weight: AXIS_WEIGHT[axis], description: AXIS_DESCRIPTION[axis] }));
-
-export function catalog(): BenchCatalog {
-  return {
-    conditions: CONDITIONS.map((x) => ({ ...x })),
-    severities: MAX_SEVERITY,
-    default_plan: { conditions: CONDITIONS.map((x) => ({ condition: x.id, severities: [1, 3, 5], weight: 1, why: null })), rationale: null, designed_by: null },
-    axes: AXIS_INFO.map((a) => ({ ...a })),
-  };
-}
-
+export const catalog = (): BenchCatalog => ({
+  conditions: CONDITIONS.map((x) => ({ ...x })), severities: MAX_SEVERITY,
+  default_plan: { conditions: CONDITIONS.map((x) => ({ condition: x.id, severities: [1, 3, 5], weight: 1, why: null })), rationale: null, designed_by: null },
+  axes: AXIS_INFO.map((a) => ({ ...a })),
+});
 export const conditionName = (id: string) => CONDITIONS.find((x) => x.id === id)?.name ?? id;
-
-// ---------- agent plan designer ----------
 
 type RuleCond = [id: string, weight: number, severities: number[], why: string];
 type Rule = [words: RegExp, scene: string, conditions: RuleCond[]];
-
-const S135 = [1, 3, 5];
-const S1_5 = [1, 2, 3, 4, 5];
-const S2_5 = [2, 3, 4, 5];
-
+const [S135, S1_5, S2_5] = [[1, 3, 5], [1, 2, 3, 4, 5], [2, 3, 4, 5]];
 const RULES: Rule[] = [
   [/\b(water|pond|lake|river|fish|koi|aquarium|underwater|murky|tank)\b/i, 'looks through water', [
     ['haze', 3, S2_5, 'Murky water veils everything a little way from the lens: the camera’s everyday condition, at every severity.'],
@@ -74,29 +61,13 @@ const RULES: Rule[] = [
     ['distance', 3, S1_5, 'Objects are small and get smaller as the camera is farther: the main question here.'],
     ['low_resolution', 2, S135, 'Far objects are few pixels wide, as on a cheaper sensor.'],
   ]],
-  [/\b(conveyor|belt|moving|fast|vehicle|traffic|car|cars|sport|running)\b/i, 'watches things that move', [
-    ['motion_blur', 3, S1_5, 'Objects pass the camera fast: blur along their movement is the rule, not the exception.'],
-  ]],
-  [/\b(outdoor|outdoors|sun|sunny|glare|window|snow|beach)\b/i, 'faces bright light', [
-    ['overexposure', 2, S135, 'Direct sun and glare clip the highlights.'],
-    ['low_contrast', 1, [1, 3], 'Bright haze flattens the tones.'],
-  ]],
-  [/\b(stream|streams|webcam|cctv|security|rtsp|bandwidth|compressed|wifi)\b/i, 'sends a compressed stream', [
-    ['jpeg', 2, S2_5, 'The stream is compressed hard when bandwidth drops.'],
-    ['low_resolution', 2, S135, 'A stream falls back to a lower resolution under load.'],
-  ]],
-  [/\b(fog|foggy|smoke|mist|rain|steam|dust)\b/i, 'sees through fog or smoke', [
-    ['haze', 3, S1_5, 'Fog and smoke veil the scene.'],
-    ['low_contrast', 2, S135, 'Under a veil, tones crowd towards grey.'],
-  ]],
-  [/\b(crowd|crowded|cluttered|pile|heap|bin|bins|shelf|shelves|hidden|leaves|overlap\w*)\b/i, 'sees objects in clutter', [
-    ['occlusion', 2, S135, 'Objects lie over each other and are seldom seen whole.'],
-  ]],
-  [/\b(handheld|phone|close|macro|autofocus|focus)\b/i, 'is held or focused by hand', [
-    ['defocus', 2, S135, 'A handheld camera often misses its focus.'],
-  ]],
+  [/\b(conveyor|belt|moving|fast|vehicle|traffic|car|cars|sport|running)\b/i, 'watches things that move', [['motion_blur', 3, S1_5, 'Objects pass the camera fast: blur along their movement is the rule, not the exception.']]],
+  [/\b(outdoor|outdoors|sun|sunny|glare|window|snow|beach)\b/i, 'faces bright light', [['overexposure', 2, S135, 'Direct sun and glare clip the highlights.'], ['low_contrast', 1, [1, 3], 'Bright haze flattens the tones.']]],
+  [/\b(stream|streams|webcam|cctv|security|rtsp|bandwidth|compressed|wifi)\b/i, 'sends a compressed stream', [['jpeg', 2, S2_5, 'The stream is compressed hard when bandwidth drops.'], ['low_resolution', 2, S135, 'A stream falls back to a lower resolution under load.']]],
+  [/\b(fog|foggy|smoke|mist|rain|steam|dust)\b/i, 'sees through fog or smoke', [['haze', 3, S1_5, 'Fog and smoke veil the scene.'], ['low_contrast', 2, S135, 'Under a veil, tones crowd towards grey.']]],
+  [/\b(crowd|crowded|cluttered|pile|heap|bin|bins|shelf|shelves|hidden|leaves|overlap\w*)\b/i, 'sees objects in clutter', [['occlusion', 2, S135, 'Objects lie over each other and are seldom seen whole.']]],
+  [/\b(handheld|phone|close|macro|autofocus|focus)\b/i, 'is held or focused by hand', [['defocus', 2, S135, 'A handheld camera often misses its focus.']]],
 ];
-
 const FALLBACK: RuleCond[] = [
   ['low_light', 1, S135, 'Most cameras see dim light some of the time.'],
   ['motion_blur', 1, S135, 'Whatever moves blurs a little.'],
@@ -104,7 +75,6 @@ const FALLBACK: RuleCond[] = [
   ['jpeg', 1, S135, 'Images are usually saved or sent as JPEG.'],
   ['defocus', 1, S135, 'A lens is not always in focus.'],
 ];
-
 const joinList = (xs: string[]) => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
 
 export function designPlan(text: string, agent: LabelAgentId, model: string | null): BenchPlan {

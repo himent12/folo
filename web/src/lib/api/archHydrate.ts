@@ -8,7 +8,6 @@ const ARCH_HYDRATE_CONCURRENCY = 6;
 /** Maximum time list/detail hydration waits for in-flight arch probes before returning best-known archs. */
 export const ARCH_HYDRATE_DEADLINE_MS = 1500;
 const ARCH_PROBE_TIMEOUT_MS = 2500;
-
 const isTerminalProbeError = (err: unknown) => err instanceof ApiError && ((err.status >= 400 && err.status < 500) || err.status === 501);
 
 /** Races hydration work against `deadlineMs` and a caller `AbortSignal` (rethrows `AbortError` if caller aborts). */
@@ -16,13 +15,7 @@ export function awaitHydration(work: Promise<unknown>, deadlineMs: number, signa
   if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   return new Promise((resolve, reject) => {
     let settled = false;
-    const done = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      fn();
-    };
+    const done = (fn: () => void) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); fn(); };
     const onAbort = () => done(() => reject(new DOMException('Aborted', 'AbortError')));
     const timer = setTimeout(() => done(resolve), deadlineMs);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -30,11 +23,7 @@ export function awaitHydration(work: Promise<unknown>, deadlineMs: number, signa
   });
 }
 
-/** Minimal probe subset of `HttpApi` used by `ArchHydrator`. */
-export interface ArchProbeClient {
-  model(id: string, signal?: AbortSignal): Promise<Model>;
-  runCli(id: string, signal?: AbortSignal): Promise<CliCommand>;
-}
+export interface ArchProbeClient { model(id: string, signal?: AbortSignal): Promise<Model>; runCli(id: string, signal?: AbortSignal): Promise<CliCommand>; }
 
 /** Session-scoped cache and bounded probe hydrator for canonical `folo2-*` model/run architectures. */
 export class ArchHydrator {
@@ -51,12 +40,8 @@ export class ArchHydrator {
 
   constructor(private readonly client: ArchProbeClient) {}
 
-  noteCapabilities(info: { features?: string[] } | null | undefined) {
-    if (info && typeof info === 'object') this.#folo2Supported = supportsFolo2(info);
-  }
-  recordRun(id: string, arch: Arch) {
-    if (isFolo2Arch(arch)) this.#runArchs.set(id, arch);
-  }
+  noteCapabilities(info: { features?: string[] } | null | undefined) { if (info && typeof info === 'object') this.#folo2Supported = supportsFolo2(info); }
+  recordRun(id: string, arch: Arch) { if (isFolo2Arch(arch)) this.#runArchs.set(id, arch); }
   recordModelProbe(m: Model, headerArch: Arch | null): Model {
     if (m?.id) this.#checkedModel.add(m.id);
     if (headerArch && isFolo2Arch(headerArch)) {
@@ -103,9 +88,7 @@ export class ArchHydrator {
   #probeCli = (id: string) => this.#probe(id, this.#checkedCli, this.#pendingCli, (s) => this.client.runCli(id, s));
 
   #hydrateModel(m: Model): Promise<void> {
-    if (!m?.id || isFolo2Arch(m.arch) || this.#modelArchs.has(m.id) || (m.run_id && this.#runArchs.has(m.run_id)) || this.#hydratedModels.has(m.id)) {
-      return Promise.resolve();
-    }
+    if (!m?.id || isFolo2Arch(m.arch) || this.#modelArchs.has(m.id) || (m.run_id && this.#runArchs.has(m.run_id)) || this.#hydratedModels.has(m.id)) return Promise.resolve();
     const existing = this.#pendingModels.get(m.id);
     if (existing) return existing;
     const p = (async () => {
@@ -143,26 +126,18 @@ export class ArchHydrator {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const slice = items.slice(0, MAX_ARCH_HYDRATE);
     let idx = 0;
-    const work = Promise.all(
-      Array.from({ length: Math.min(ARCH_HYDRATE_CONCURRENCY, slice.length) }, async () => {
-        while (idx < slice.length && !signal?.aborted) await task(slice[idx++]!);
-      }),
-    );
+    const work = Promise.all(Array.from({ length: Math.min(ARCH_HYDRATE_CONCURRENCY, slice.length) }, async () => { while (idx < slice.length && !signal?.aborted) await task(slice[idx++]!); }));
     await awaitHydration(work, ARCH_HYDRATE_DEADLINE_MS, signal);
   }
 
   async hydrateModels(list: Model[], signal?: AbortSignal): Promise<Model[]> {
-    const unchecked = list.filter(
-      (m) => m?.id && !isFolo2Arch(m.arch) && !this.#modelArchs.has(m.id) && !(m.run_id && this.#runArchs.has(m.run_id)) && (!this.#hydratedModels.has(m.id) || this.#pendingModels.has(m.id)),
-    );
+    const unchecked = list.filter((m) => m?.id && !isFolo2Arch(m.arch) && !this.#modelArchs.has(m.id) && !(m.run_id && this.#runArchs.has(m.run_id)) && (!this.#hydratedModels.has(m.id) || this.#pendingModels.has(m.id)));
     await this.#hydrateList(unchecked, (m) => this.#hydrateModel(m), signal);
     return list.map((m) => this.promoteModel(m));
   }
 
   async hydrateRuns(list: Run[], signal?: AbortSignal): Promise<Run[]> {
-    const unchecked = list.filter(
-      (r) => r?.id && r?.config && !isFolo2Arch(r.config.arch) && !this.#runArchs.has(r.id) && (!this.#checkedCli.has(r.id) || (!!r.model_id && !this.#checkedModel.has(r.model_id)) || this.#pendingRuns.has(r.id)),
-    );
+    const unchecked = list.filter((r) => r?.id && r?.config && !isFolo2Arch(r.config.arch) && !this.#runArchs.has(r.id) && (!this.#checkedCli.has(r.id) || (!!r.model_id && !this.#checkedModel.has(r.model_id)) || this.#pendingRuns.has(r.id)));
     await this.#hydrateList(unchecked, (r) => this.#hydrateRun(r), signal);
     return list.map((r) => this.promoteRun(r));
   }

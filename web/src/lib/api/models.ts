@@ -7,11 +7,7 @@ import type { Model, Run } from './types';
 
 const ACTIVE = new Set(['queued', 'running', 'stopping']);
 const changes = signal(0);
-
-/** Signals that models may have changed so mounted model lists refresh quietly. */
 export const modelsChanged = (): void => { changes.set(changes.peek() + 1); };
-
-/** Fingerprint of finished runs and their model IDs; changes only when runs end or are removed. */
 export const modelsKey = (runs: readonly Run[]): string =>
   runs.filter((r) => !ACTIVE.has(r.status)).map((r) => `${r.id}:${r.status}:${r.model_id ?? ''}`).sort().join('|');
 
@@ -30,21 +26,16 @@ function watch() {
     });
     effect(() => { void hub.epoch; key = undefined; });
   });
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && hub.mode !== 'connecting') modelsChanged();
-    });
-  }
+  if (typeof document !== 'undefined')
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && hub.mode !== 'connecting') modelsChanged(); });
 }
 
-/** Quietly refreshes `r` whenever models may have changed. Call in a component body. */
 export function refreshOnModelsChange(r: { refresh(): Promise<void> }): void {
   watch();
   const seen = untrack(() => changes.get());
   effect(() => { if (changes.get() !== seen) untrack(() => void r.refresh()); });
 }
 
-/** Returns a `Resource<Model[]>` that stays current via `refreshOnModelsChange`. */
 export function modelsResource(): Resource<Model[]> {
   const r = new Resource((s) => hub.api.models(s));
   refreshOnModelsChange(r);

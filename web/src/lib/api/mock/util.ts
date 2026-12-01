@@ -1,19 +1,16 @@
-// Shared primitives for the in-browser mock: time, rounding, ids, pagination, box prediction/IoU, canvas encoding, and event/URL helpers.
-
+// Shared mock-only primitives (time, math, ids, pagination, box/IoU helpers, canvas encoding, URL cache, EventHub).
 import { ApiError } from '../client';
 import type { Box, LabelAgentId, LabelUsage } from '../types';
 import { hash, range, rng } from './rng';
 
+// ---------- Time, math, ids & pagination ----------
 export const SEC = 1000;
 export const MIN = 60 * SEC;
 export const HOUR = 60 * MIN;
 export const DAY = 24 * HOUR;
 
 export const clamp = (x: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
-export const round = (x: number, d: number) => {
-  const k = 10 ** d;
-  return Math.round(x * k) / k;
-};
+export const round = (x: number, d: number) => Math.round(x * 10 ** d) / 10 ** d;
 export const r1 = (x: number) => Math.round(x * 10) / 10;
 export const r2 = (x: number) => Math.round(x * 100) / 100;
 export const r3 = (x: number) => Math.round(x * 1000) / 1000;
@@ -28,16 +25,12 @@ export const shortId = (prefix: string, seed: string) => `${prefix}_${hex(hash(s
 export const plural = (k: number, word: string) => (k === 1 ? word : word === 'box' ? 'boxes' : `${word}s`);
 export const normPath = (p: string) => p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-export function pageSlice<T>(items: readonly T[], offset?: number, limit?: number, maxLimit = 1000): T[] {
+export const pageSlice = <T>(items: readonly T[], offset?: number, limit?: number, maxLimit = 1000): T[] => {
   const off = Math.max(0, offset ?? 0);
-  const lim = Math.max(0, Math.min(maxLimit, limit ?? 100));
-  return items.slice(off, off + lim);
-}
-
+  return items.slice(off, off + Math.max(0, Math.min(maxLimit, limit ?? 100)));
+};
 export const sliceLogs = <T>(lines: readonly T[], limit: number): T[] => lines.slice(-Math.max(1, Math.min(5000, Math.floor(limit))));
 
-/** Fisher-Yates seeded permutation of `0..length-1`. */
 export function seededOrder(length: number, seed: number): number[] {
   const r = rng(seed);
   const order = Array.from({ length }, (_, i) => i);
@@ -48,17 +41,13 @@ export function seededOrder(length: number, seed: number): number[] {
   return order;
 }
 
-/** Claude Code list prices per million tokens [input, output]; other agents report no cost. */
 export const CLAUDE_PRICE: Record<string, [number, number]> = { sonnet: [3, 15], haiku: [1, 5], opus: [15, 75] };
-
 export function claudeCost(agent: LabelAgentId, model: string | null, input: number, cached: number, output: number): number | null {
   const p = agent === 'claude' ? CLAUDE_PRICE[model ?? 'haiku'] : undefined;
   return p ? round(((input - cached) * p[0] + cached * p[0] * 0.1 + output * p[1]) / 1e6, 6) : null;
 }
 
 const REASONING_TOKENS: Record<string, number> = { low: 0, medium: 260, high: 820 };
-
-/** Token and cost usage for mock labeling or benchmark agent calls. */
 export function agentCallUsage(
   agent: LabelAgentId, model: string | null, effort: string, calls: number, images: number, boxes: number,
   promptLen: number, salt: string, jitterMod: number, cachedCalls = calls - 1,
@@ -70,72 +59,48 @@ export function agentCallUsage(
   return { calls, input_tokens: input, cached_input_tokens: cached, output_tokens: output, cost_usd: claudeCost(agent, model, input, cached, output) };
 }
 
-// ---------- boxes, IoU & predictions ----------
-
+// ---------- Boxes, IoU & predictions ----------
 export type Scored = Box & { score: number };
 
 export function iou(a: Box, b: Box): number {
-  const ix = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
-  const iy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
-  const inter = ix * iy;
+  const inter = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
   const ua = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
   return ua > 0 ? inter / ua : 0;
 }
 
-/** Greedy per-class matching at IoU >= 0.5 (predictions already sorted by descending score). */
 export function matchDetections(truths: readonly Box[], preds: readonly Box[]): { right: number; ious: number; matched: number } {
   const used = new Set<Box>();
-  let right = 0;
-  let ious = 0;
+  let [right, ious] = [0, 0];
   for (const d of preds) {
     let hit: Box | null = null;
     let best = 0.5;
     for (const t of truths) {
       if (t.class !== d.class || used.has(t)) continue;
       const v = iou(t, d);
-      if (v >= best) {
-        best = v;
-        hit = t;
-      }
+      if (v >= best) { best = v; hit = t; }
     }
-    if (hit) {
-      used.add(hit);
-      right++;
-      ious += best;
-    }
+    if (hit) { used.add(hit); right++; ious += best; }
   }
   return { right, ious, matched: used.size };
 }
 
 export async function imageSize(file: Blob): Promise<{ width: number; height: number }> {
-  try {
-    const bmp = await createImageBitmap(file);
-    const out = { width: bmp.width, height: bmp.height };
-    bmp.close();
-    return out;
-  } catch {
-    throw new ApiError(400, 'bad_image', 'That file is not an image FOLO can decode.', 'Use a JPEG, PNG, BMP or WebP.');
-  }
+  try { const bmp = await createImageBitmap(file); const out = { width: bmp.width, height: bmp.height }; bmp.close(); return out; }
+  catch { throw new ApiError(400, 'bad_image', 'That file is not an image FOLO can decode.', 'Use a JPEG, PNG, BMP or WebP.'); }
 }
 
 function clampBox<T extends Scored>(b: T, W: number, H: number): T {
-  const x1 = clamp(b.x1, 0, W);
-  const x2 = clamp(b.x2, 0, W);
-  const y1 = clamp(b.y1, 0, H);
-  const y2 = clamp(b.y2, 0, H);
+  const [x1, x2, y1, y2] = [clamp(b.x1, 0, W), clamp(b.x2, 0, W), clamp(b.y1, 0, H), clamp(b.y2, 0, H)];
   return { ...b, x1: r1(Math.min(x1, x2)), y1: r1(Math.min(y1, y2)), x2: r1(Math.max(x1, x2)), y2: r1(Math.max(y1, y2)), score: r4(b.score) };
 }
 
-/** Predictions for an image with known ground truth: misses, jitter, confusions and low-score false positives. */
 export function predictBoxes(truth: Box[], W: number, H: number, quality: number, seed: number, classes: number): Scored[] {
   const r = rng(seed);
   const q = clamp(quality);
   const out: Scored[] = [];
   for (const t of truth) {
     if (r() > 0.25 + 0.75 * Math.min(1, q * 1.25)) continue;
-    const w = t.x2 - t.x1;
-    const h = t.y2 - t.y1;
-    const j = (1 - q) * 0.22;
+    const [w, h, j] = [t.x2 - t.x1, t.y2 - t.y1, (1 - q) * 0.22];
     const nx1 = t.x1 + w * j * (r() - 0.5) * 2;
     const ny1 = t.y1 + h * j * (r() - 0.5) * 2;
     const nx2 = t.x2 + w * j * (r() - 0.5) * 2;
@@ -154,37 +119,30 @@ export function predictBoxes(truth: Box[], W: number, H: number, quality: number
   return out.sort((a, b) => b.score - a.score);
 }
 
-/** Adds lower-scored, slightly shifted copies of some boxes (IoU ≈ 0.75–0.9 with the original). */
 export function withDuplicates(boxes: Scored[], W: number, H: number, seed: number): Scored[] {
   const r = rng(seed);
   const out = [...boxes];
   for (const b of boxes) {
     if (b.score < 0.3 || r() > 0.55) continue;
-    const w = b.x2 - b.x1;
-    const h = b.y2 - b.y1;
-    const j = () => (r() - 0.5) * 0.08;
+    const [w, h, j] = [b.x2 - b.x1, b.y2 - b.y1, () => (r() - 0.5) * 0.08];
     out.push(clampBox({ ...b, x1: b.x1 + w * j(), y1: b.y1 + h * j(), x2: b.x2 + w * j(), y2: b.y2 + h * j(), score: b.score * range(r, 0.45, 0.8) }, W, H));
   }
   return out.sort((a, b) => b.score - a.score);
 }
 
-/** Plausible boxes for an uploaded image the mock knows nothing about. */
 export function inventBoxes(W: number, H: number, seed: number, classes: number): Scored[] {
   const r = rng(seed);
   const n = 3 + Math.floor(r() * 6);
   const out: Scored[] = [];
   for (let i = 0; i < n; i++) {
-    const w = range(r, W * 0.08, W * 0.35);
-    const h = range(r, H * 0.1, H * 0.45);
-    const x1 = range(r, 0, W - w);
-    const y1 = range(r, 0, H - h);
+    const [w, h] = [range(r, W * 0.08, W * 0.35), range(r, H * 0.1, H * 0.45)];
+    const [x1, y1] = [range(r, 0, W - w), range(r, 0, H - h)];
     out.push(clampBox({ class: Math.floor(r() * Math.min(classes, 12)), x1, y1, x2: x1 + w, y2: y1 + h, score: i < 3 ? range(r, 0.55, 0.96) : range(r, 0.05, 0.5) }, W, H));
   }
   return out.sort((a, b) => b.score - a.score);
 }
 
-// ---------- canvas, blob URL cache & event hub ----------
-
+// ---------- Canvas, blob URL cache & event hub ----------
 export type Canvas2D = HTMLCanvasElement | OffscreenCanvas;
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -204,7 +162,6 @@ export function encodeJpeg(canvas: Canvas2D, quality: number): Promise<Blob> {
   return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/jpeg', quality));
 }
 
-/** Bounded LRU cache of object URLs; evicted entries are revoked after a 30 s grace window. */
 export class UrlCache {
   #map = new Map<string, Promise<string>>();
   constructor(private readonly max = 0) {}
@@ -212,17 +169,12 @@ export class UrlCache {
   get(key: string, make: () => Promise<Blob>): Promise<string> {
     const hit = this.#map.get(key);
     if (hit) {
-      if (this.max > 0) {
-        this.#map.delete(key);
-        this.#map.set(key, hit);
-      }
+      if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); }
       return hit;
     }
     const p = make().then((b) => URL.createObjectURL(b));
     this.#map.set(key, p);
-    p.catch(() => {
-      if (this.#map.get(key) === p) this.#map.delete(key);
-    });
+    p.catch(() => { if (this.#map.get(key) === p) this.#map.delete(key); });
     if (this.max > 0 && this.#map.size > this.max) {
       const [oldKey, old] = this.#map.entries().next().value as [string, Promise<string>];
       this.#map.delete(oldKey);
@@ -232,10 +184,8 @@ export class UrlCache {
   }
 }
 
-/** Per-resource event subscriber registry used by mock SSE streams. */
 export class EventHub<H> {
   #subs = new Map<string, Set<H>>();
-
   subscribe(id: string, h: H): () => void {
     let set = this.#subs.get(id);
     if (!set) this.#subs.set(id, (set = new Set()));
@@ -248,8 +198,5 @@ export class EventHub<H> {
       if (set.size === 0 && this.#subs.get(id) === set) this.#subs.delete(id);
     };
   }
-
-  emit(id: string, fn: (h: H) => void) {
-    for (const h of this.#subs.get(id) ?? []) fn(h);
-  }
+  emit(id: string, fn: (h: H) => void) { for (const h of this.#subs.get(id) ?? []) fn(h); }
 }
