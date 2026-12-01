@@ -492,36 +492,32 @@ mod tests {
 
     #[test]
     fn for_each_runs_tasks_concurrently() {
-        use std::sync::atomic::AtomicBool;
         use std::time::{Duration, Instant};
 
         let pool = Pool::new(1);
-        let gate = (Mutex::new(0usize), Condvar::new());
-        let concurrent = AtomicBool::new(false);
+        let gate = (Mutex::new((0usize, false)), Condvar::new());
         let deadline = Instant::now() + Duration::from_secs(2);
         for_each(Some(&pool), vec![0u8, 1], &|_| {
-            let mut entered = lock(&gate.0);
-            *entered += 1;
-            if *entered >= 2 {
-                concurrent.store(true, Ordering::Relaxed);
+            let mut state = lock(&gate.0);
+            state.0 += 1;
+            if state.0 >= 2 {
+                state.1 = true;
                 gate.1.notify_all();
-                return;
-            }
-            while *entered < 2 {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let (g, wait) = gate.1.wait_timeout(entered, rem).unwrap_or_else(|e| e.into_inner());
-                entered = g;
-                if wait.timed_out() {
-                    break;
+            } else {
+                while !state.1 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, wait) = gate.1.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+                    state = g;
+                    if wait.timed_out() {
+                        break;
+                    }
                 }
             }
+            state.0 -= 1;
         });
-        assert!(
-            concurrent.load(Ordering::Relaxed),
-            "for_each serialized tasks instead of running concurrently"
-        );
+        assert!(lock(&gate.0).1, "for_each serialized tasks instead of running concurrently");
     }
 
     #[test]
