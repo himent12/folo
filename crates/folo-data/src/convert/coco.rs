@@ -1,13 +1,8 @@
 //! Spec-compliant COCO instances JSON export ([`export_coco`]).
-//!
-//! Exports any loaded FOLO dataset (YOLO, COCO, or Pascal VOC) to standard COCO instances JSON
-//! (`annotations/instances_<split>.json`) with selectable splits, `copy` / `link` / `reference` image handling,
-//! deterministic 1-based IDs, typed streaming atomic JSON writes, and safe path handling.
 
 use crate::Split;
 use crate::dataset::{ImageEntry, LoadedDataset};
 use crate::error::{DataError, Result};
-use crate::image::probe_size;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -15,8 +10,9 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    copy, deterministic_entries, image_extension, mkdir, resolve_link_source, select_splits,
-    should_fallback_from_link, validate_common_entries, validate_single_component, write_file_atomic,
+    LinkAttempt, clean_ext, copy, deterministic_entries, mkdir, next_unique_stem, probe_entry_sizes,
+    reserve_image, resolve_link_source, select_splits, validate_common_entries, validate_single_component,
+    write_file_atomic,
 };
 
 /// How [`export_coco`] handles source images.
@@ -26,20 +22,16 @@ pub enum CocoImageMode {
     /// Copy images byte for byte into `<out>/images/<split>/` (default; self-contained).
     #[default]
     Copy,
-    /// Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy if hard-linking
-    /// is unsupported or crosses filesystems.
+    /// Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy if unsupported.
     Link,
-    /// Do not copy or link images; write `annotations/instances_<split>.json` referencing the source images
-    /// via relative paths from `<out>/annotations/` (falling back to normalized absolute paths only when source
-    /// and destination reside on different filesystem roots).
+    /// Reference source images via relative paths from `<out>/annotations/` (or absolute paths across roots).
     Reference,
 }
 
 /// Options for [`export_coco`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CocoExportOptions {
-    /// Splits to export. Empty exports every non-empty split in canonical `[Train, Val, Test]` order;
-    /// non-empty lists are deduplicated and exported in canonical `[Train, Val, Test]` order.
+    /// Splits to export (empty exports every non-empty split in canonical `[Train, Val, Test]` order).
     pub splits: Vec<Split>,
     /// How source images are materialized or referenced.
     pub images: CocoImageMode,
@@ -60,11 +52,11 @@ pub struct CocoSplitReport {
     pub images: usize,
     /// Annotations (boxes) exported in this split.
     pub annotations: usize,
-    /// Images materialized via hard links (non-zero only under [`CocoImageMode::Link`]).
+    /// Images materialized via hard links.
     pub linked_images: usize,
-    /// Images materialized via byte-for-byte copies (`Copy`, or `Link` fallback).
+    /// Images materialized via byte-for-byte copies.
     pub copied_images: usize,
-    /// Images referenced in place without copying or linking ([`CocoImageMode::Reference`]).
+    /// Images referenced in place without copying or linking.
     pub referenced_images: usize,
 }
 
@@ -124,10 +116,6 @@ struct CocoCategoryEntry<'a> {
 }
 
 /// Exports `ds` to `out` as spec-compliant COCO instances JSON (`annotations/instances_<split>.json`).
-///
-/// `out` must not exist or must be an empty directory: it is claimed with [`crate::unfinished::claim`] before the
-/// first file is written, and each annotation JSON is written atomically via a sibling temporary file and rename.
-/// Validates all requested splits, class IDs, and box coordinates before writing anything.
 pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> Result<CocoExportReport> {
     let selected = select_splits(ds, &opts.splits)?;
     validate_entries(ds, &selected, opts.images)?;
@@ -147,42 +135,22 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
         .map(|(i, name)| CocoCategoryEntry { id: (i + 1) as u32, name: name.as_str(), supercategory: "" })
         .collect();
 
-    let mut splits = [0usize; 3];
-    let mut total_boxes = 0usize;
+    let (mut splits, mut total_boxes) = ([0usize; 3], 0usize);
     let mut exported_splits = Vec::with_capacity(selected.len());
 
     for split in selected {
-        let d = ds.split(split);
-        let ordered = deterministic_entries(d.entries());
-
-        // Probe missing or zero dimensions in parallel while enforcing the read guard.
-        let sizes: Vec<(u32, u32)> = ordered
-            .par_iter()
-            .map(|e| e.size.filter(|&(w, h)| w > 0 && h > 0).map_or_else(|| probe_size(&e.image), Ok))
-            .collect::<Result<_>>()?;
+        let ordered = deterministic_entries(ds.split(split).entries());
+        let sizes = probe_entry_sizes(&ordered)?;
 
         let (file_names, linked_images, copied_images, referenced_images) = match opts.images {
-            CocoImageMode::Copy => {
+            CocoImageMode::Copy | CocoImageMode::Link => {
                 let img_dir = out.join("images").join(split.as_str());
                 mkdir(&img_dir)?;
-                let names = reserve_exclusive_copy_targets(&img_dir, &ordered)?;
-                ordered
-                    .par_iter()
-                    .zip(&names)
-                    .try_for_each(|(e, name)| copy(&e.image, &img_dir.join(name)))?;
-                let count = names.len();
-                (names, 0, count, 0)
-            }
-            CocoImageMode::Link => {
-                let img_dir = out.join("images").join(split.as_str());
-                mkdir(&img_dir)?;
-                let (names, linked, copied) = materialize_links(&img_dir, &ordered)?;
+                let (names, linked, copied) =
+                    materialize_images(&img_dir, &ordered, opts.images == CocoImageMode::Link)?;
                 (names, linked, copied, 0)
             }
             CocoImageMode::Reference => {
-                // Anchor relative paths at `<out>/annotations/` (candidate #0 in `coco::image_base`) so both
-                // `open(out)` and `open(out/annotations/instances_<split>.json)` resolve unambiguously even when
-                // a same-named decoy exists under `<out>/`.
                 let ann_base = canonical_existing(&ann_dir)?;
                 let mut names = Vec::with_capacity(ordered.len());
                 for e in &ordered {
@@ -199,16 +167,12 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
         for (i, ((e, file_name), &(w, h))) in ordered.iter().zip(file_names).zip(&sizes).enumerate() {
             let image_id = (i + 1) as u64;
             images.push(CocoImageEntry { id: image_id, file_name, width: w, height: h });
+            let (wf, hf) = (w as f64, h as f64);
             for b in &e.boxes {
-                let [raw_x1, raw_y1, raw_x2, raw_y2] = b.pixel_xyxy(w, h);
-                let wf = w as f64;
-                let hf = h as f64;
-                let x1 = (raw_x1 as f64).clamp(0.0, wf);
-                let y1 = (raw_y1 as f64).clamp(0.0, hf);
-                let x2 = (raw_x2 as f64).clamp(x1, wf);
-                let y2 = (raw_y2 as f64).clamp(y1, hf);
-                let bw = x2 - x1;
-                let bh = y2 - y1;
+                let [rx1, ry1, rx2, ry2] = b.pixel_xyxy(w, h);
+                let (x1, y1) = ((rx1 as f64).clamp(0.0, wf), (ry1 as f64).clamp(0.0, hf));
+                let (x2, y2) = ((rx2 as f64).clamp(x1, wf), (ry2 as f64).clamp(y1, hf));
+                let (bw, bh) = (x2 - x1, y2 - y1);
                 anns.push(CocoAnnotationEntry {
                     id: (anns.len() + 1) as u64,
                     image_id,
@@ -227,10 +191,16 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
             annotations: &anns,
             categories: &categories,
         };
-        write_json_atomic(&ann_path, &doc, opts.pretty)?;
+        write_file_atomic(&ann_path, |writer| {
+            let ser = if opts.pretty {
+                serde_json::to_writer_pretty(writer, &doc)
+            } else {
+                serde_json::to_writer(writer, &doc)
+            };
+            ser.map_err(|e| DataError::Format(format!("failed to serialize {}: {e}", ann_path.display())))
+        })?;
 
-        let n_imgs = images.len();
-        let n_anns = anns.len();
+        let (n_imgs, n_anns) = (images.len(), anns.len());
         splits[split as usize] = n_imgs;
         total_boxes += n_anns;
         exported_splits.push(CocoSplitReport {
@@ -255,7 +225,6 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
     })
 }
 
-/// Validates class indices, box coordinates, and (in `Reference` mode) UTF-8 paths before claiming `out`.
 fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageMode) -> Result<()> {
     validate_common_entries(ds, splits)?;
     if image_mode == CocoImageMode::Reference {
@@ -273,8 +242,6 @@ fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageM
     Ok(())
 }
 
-/// Sanitizes a source image's stem and extension into safe single-component parts, stripping separators, drive
-/// prefixes, NULs, and control characters.
 fn sanitize_stem_and_ext(p: &Path) -> (String, String) {
     let raw_stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut stem: String = raw_stem
@@ -284,109 +251,58 @@ fn sanitize_stem_and_ext(p: &Path) -> (String, String) {
     if stem.is_empty() || stem == "." || stem == ".." || stem.chars().all(|c| c == '.') {
         stem = "image".into();
     }
-    let raw_ext = image_extension(p);
-    let ext: String = raw_ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let ext = if ext.is_empty() { "jpg".to_string() } else { ext };
-    (stem, ext)
+    (stem, clean_ext(p))
 }
 
-/// Picks the next candidate filename not yet in `taken` (case-insensitively) and validates it as one path component.
 fn next_candidate_name(stem: &str, ext: &str, taken: &mut HashSet<String>, n: &mut usize) -> Result<String> {
-    loop {
-        let candidate = if *n == 0 { stem.to_string() } else { format!("{stem}_{}", *n) };
-        *n += 1;
-        if taken.insert(candidate.to_lowercase()) {
-            let file_name = format!("{candidate}.{ext}");
-            validate_single_component(&file_name)?;
-            return Ok(file_name);
-        }
-    }
+    let candidate = next_unique_stem(stem, taken, n);
+    let file_name = format!("{candidate}.{ext}");
+    validate_single_component(&file_name)?;
+    Ok(file_name)
 }
 
-/// Exclusively reserves destination filenames in `img_dir` via `create_new(true)` (dropping each handle
-/// immediately to keep open FDs bounded at 1), retrying with a numeric suffix on `AlreadyExists` so
-/// normalization- or case-insensitive filesystems (e.g. macOS APFS NFC/NFD) never overwrite another image.
-fn reserve_exclusive_copy_targets(img_dir: &Path, ordered: &[&ImageEntry]) -> Result<Vec<String>> {
+fn materialize_images(
+    img_dir: &Path,
+    ordered: &[&ImageEntry],
+    link: bool,
+) -> Result<(Vec<String>, usize, usize)> {
     let mut taken = HashSet::with_capacity(ordered.len());
     let mut names = Vec::with_capacity(ordered.len());
-    for e in ordered {
-        let (stem, ext) = sanitize_stem_and_ext(&e.image);
-        let mut n = 0usize;
-        loop {
-            let file_name = next_candidate_name(&stem, &ext, &mut taken, &mut n)?;
-            let dest = img_dir.join(&file_name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
-                Ok(_placeholder) => {
-                    names.push(file_name);
-                    break;
-                }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(DataError::io(&dest, err)),
-            }
-        }
-    }
-    Ok(names)
-}
-
-/// Materializes images for `Link` mode with atomic exclusive naming: hard-links each resolved source file
-/// (bumping the suffix on `AlreadyExists`), and reserves any cross-device/unsupported fallbacks exclusively
-/// before copying them in parallel.
-fn materialize_links(img_dir: &Path, ordered: &[&ImageEntry]) -> Result<(Vec<String>, usize, usize)> {
-    let mut taken = HashSet::with_capacity(ordered.len());
-    let mut names = Vec::with_capacity(ordered.len());
-    let mut fallback_copies: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut copy_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut linked = 0usize;
 
     for e in ordered {
-        let src = resolve_link_source(&e.image)?;
+        let src = if link { resolve_link_source(&e.image)? } else { e.image.clone() };
         let (stem, ext) = sanitize_stem_and_ext(&e.image);
         let mut n = 0usize;
         loop {
             let file_name = next_candidate_name(&stem, &ext, &mut taken, &mut n)?;
             let dest = img_dir.join(&file_name);
-            match std::fs::hard_link(&src, &dest) {
-                Ok(()) => {
+            match reserve_image(link.then_some(src.as_path()), &dest)? {
+                LinkAttempt::Linked => {
                     linked += 1;
                     names.push(file_name);
                     break;
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) if should_fallback_from_link(&err) => {
-                    let mut chosen = file_name;
-                    let mut chosen_dest = dest;
-                    loop {
-                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&chosen_dest) {
-                            Ok(_placeholder) => break,
-                            Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
-                                chosen = next_candidate_name(&stem, &ext, &mut taken, &mut n)?;
-                                chosen_dest = img_dir.join(&chosen);
-                            }
-                            Err(ce) => return Err(DataError::io(&chosen_dest, ce)),
-                        }
-                    }
-                    names.push(chosen);
-                    fallback_copies.push((src, chosen_dest));
+                LinkAttempt::CopyReserved => {
+                    copy_jobs.push((src, dest));
+                    names.push(file_name);
                     break;
                 }
-                Err(err) => return Err(DataError::io(&src, err)),
+                LinkAttempt::AlreadyExists => continue,
             }
         }
     }
 
-    let copied = fallback_copies.len();
-    fallback_copies.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
+    let copied = copy_jobs.len();
+    copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
     Ok((names, linked, copied))
 }
 
-/// Produces a path for `CocoImageMode::Reference` relative to `base` (`<out>/annotations/`) when possible, or a
-/// normalized absolute path if `base` and `target` lie on different roots/drives. Propagates missing-file
-/// canonicalization errors, verifies the resolved target is a regular file, and enforces the read guard on the
-/// resolved target so symlinks cannot escape confinement.
 fn reference_file_name(base: &Path, target: &Path) -> Result<String> {
     let target_norm = canonical_existing(target)?;
     crate::guard::check(&target_norm).map_err(|e| DataError::io(&target_norm, e))?;
-    let meta = std::fs::metadata(&target_norm).map_err(|e| DataError::io(&target_norm, e))?;
-    if !meta.is_file() {
+    if !std::fs::metadata(&target_norm).map_err(|e| DataError::io(&target_norm, e))?.is_file() {
         return Err(DataError::io(
             &target_norm,
             std::io::Error::new(ErrorKind::InvalidInput, "referenced image path is not a regular file"),
@@ -399,15 +315,7 @@ fn reference_file_name(base: &Path, target: &Path) -> Result<String> {
     if s.contains('\0') {
         return Err(DataError::Config(format!("image path contains NUL byte: {}", target.display())));
     }
-    // Convert path separators only on Windows; on Unix `\` is a valid literal filename character.
-    #[cfg(windows)]
-    {
-        Ok(s.replace('\\', "/"))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(s.to_string())
-    }
+    Ok(if cfg!(windows) { s.replace('\\', "/") } else { s.to_string() })
 }
 
 fn canonical_existing(p: &Path) -> Result<PathBuf> {
@@ -415,20 +323,16 @@ fn canonical_existing(p: &Path) -> Result<PathBuf> {
     Ok(lexical_normalize(&strip_windows_verbatim(canon)))
 }
 
-#[cfg(windows)]
 fn strip_windows_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        p
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
     }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(p: PathBuf) -> PathBuf {
     p
 }
 
@@ -450,10 +354,8 @@ fn lexical_normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// Relative path from `base` to `target`, or `None` if they have incompatible roots/prefixes.
 fn diff_paths(target: &Path, base: &Path) -> Option<PathBuf> {
-    let t: Vec<Component<'_>> = target.components().collect();
-    let b: Vec<Component<'_>> = base.components().collect();
+    let (t, b): (Vec<_>, Vec<_>) = (target.components().collect(), base.components().collect());
     let mut common = 0usize;
     while common < t.len() && common < b.len() && components_equal(t[common], b[common]) {
         common += 1;
@@ -483,33 +385,10 @@ fn diff_paths(target: &Path, base: &Path) -> Option<PathBuf> {
 
 fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     #[cfg(windows)]
-    {
-        match (a, b) {
-            // Canonical Windows paths preserve exact on-disk casing for normal components (important for
-            // per-directory case-sensitive NTFS folders), while drive prefixes remain case-insensitive.
-            (Component::Prefix(pa), Component::Prefix(pb)) => {
-                pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
-            }
-            _ => a == b,
-        }
+    if let (Component::Prefix(pa), Component::Prefix(pb)) = (a, b) {
+        return pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy());
     }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-}
-
-/// Writes `value` as JSON atomically via a unique sibling temporary file and rename, cleaning up only the
-/// temporary file created by this call if serialization, flushing, or renaming fails.
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<()> {
-    write_file_atomic(path, |writer| {
-        let ser = if pretty {
-            serde_json::to_writer_pretty(writer, value)
-        } else {
-            serde_json::to_writer(writer, value)
-        };
-        ser.map_err(|e| DataError::Format(format!("failed to serialize {}: {e}", path.display())))
-    })
+    a == b
 }
 
 #[cfg(test)]
@@ -525,8 +404,7 @@ mod tests {
             .into_iter()
             .map(|p| {
                 let (stem, ext) = sanitize_stem_and_ext(p);
-                let mut n = 0usize;
-                next_candidate_name(&stem, &ext, &mut taken, &mut n).unwrap()
+                next_candidate_name(&stem, &ext, &mut taken, &mut 0).unwrap()
             })
             .collect();
         assert_eq!(got, vec!["a.jpg", "A_1.png", "image.jpg", "a_b.jpg"]);
@@ -537,9 +415,11 @@ mod tests {
 
     #[test]
     fn diff_paths_and_lexical_normalize_handle_roots() {
-        let base = Path::new("/tmp/work/coco-ref/annotations");
-        let target = Path::new("/tmp/work/yolo/images/train/img_01.png");
-        let rel = diff_paths(target, base).unwrap();
+        let rel = diff_paths(
+            Path::new("/tmp/work/yolo/images/train/img_01.png"),
+            Path::new("/tmp/work/coco-ref/annotations"),
+        )
+        .unwrap();
         assert_eq!(rel.to_string_lossy().replace('\\', "/"), "../../yolo/images/train/img_01.png");
         assert_eq!(lexical_normalize(Path::new("/../a/b/../c")), Path::new("/a/c"));
     }

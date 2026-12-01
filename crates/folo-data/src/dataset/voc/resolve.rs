@@ -1,28 +1,17 @@
 //! Pascal VOC layout detection, `ImageSets/Main` split scanning, and guarded image path resolution.
 
 use super::super::labels::strip_bom;
-use super::super::{IssueKind, LoadReport, Split};
+use super::super::{IssueKind, LoadReport, Split, files_with_ext, guarded_is_dir, guarded_is_file};
 use crate::image::IMAGE_EXTENSIONS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-/// One discovered VOC item before XML parsing.
 #[derive(Clone, Debug)]
 pub(crate) enum VocItem {
-    /// An XML annotation file on disk.
     Xml(PathBuf),
-    /// A validated relative image ID from `ImageSets/Main/*.txt` whose XML file does not exist.
-    StemOnly {
-        /// Exact validated relative stem (tried first so `frame.jpg.png` wins over `frame.jpg`).
-        exact_stem: PathBuf,
-        /// Optional stem after stripping a known image/XML extension, as fallback.
-        stripped_stem: Option<PathBuf>,
-        raw: String,
-        split_file: PathBuf,
-    },
+    StemOnly { exact_stem: PathBuf, stripped_stem: Option<PathBuf>, raw: String, split_file: PathBuf },
 }
 
-/// Result of scanning a VOC dataset's layout and split assignments.
 pub(crate) struct VocScan {
     pub root: PathBuf,
     pub splits: BTreeMap<Split, Vec<VocItem>>,
@@ -30,72 +19,12 @@ pub(crate) struct VocScan {
     pub report: LoadReport,
 }
 
-pub(crate) fn guarded_is_file(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_file()
-}
-
-pub(crate) fn guarded_is_dir(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_dir()
-}
-
-/// Whether `dir` looks like a Pascal VOC dataset directory without reading every annotation.
-///
-/// When `require_voc_root` is `true` (`Format::Auto`), `Annotations/` must contain at least one `<annotation` XML
-/// file so an unrelated `Annotations/metadata.xml` never hijacks a YOLO directory; when `false` (`Format::Voc`),
-/// any `.xml` inside `Annotations/` is accepted so malformed-XML diagnostics still run.
-pub(crate) fn looks_like_voc_dir(dir: &Path, require_voc_root: bool) -> bool {
-    let check_ann = |ann: &Path| {
-        if require_voc_root { has_voc_xml_files(ann) } else { has_xml_files(ann) }
-    };
-    if let Some(ann_dir) = find_annotations_dir(dir)
-        && check_ann(&ann_dir)
-    {
-        return true;
-    }
-    for sub in ["train", "val", "valid", "test"] {
-        let sub_dir = dir.join(sub);
-        if guarded_is_dir(&sub_dir) {
-            if let Some(ann) = find_annotations_dir(&sub_dir)
-                && check_ann(&ann)
-            {
-                return true;
-            }
-            if has_voc_xml_files(&sub_dir) {
-                return true;
-            }
-        }
-    }
-    has_voc_xml_files(dir)
+fn first_guarded_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|n| dir.join(n)).find(|p| guarded_is_dir(p))
 }
 
 fn find_annotations_dir(dir: &Path) -> Option<PathBuf> {
-    for name in ["Annotations", "annotations"] {
-        let p = dir.join(name);
-        if guarded_is_dir(&p) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn find_imagesets_main_dir(dir: &Path) -> Option<PathBuf> {
-    for rel in ["ImageSets/Main", "imagesets/main", "ImageSets/main", "imagesets/Main"] {
-        let p = dir.join(rel);
-        if guarded_is_dir(&p) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn xml_files_in(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return Vec::new() };
-    let mut out: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
-        .collect();
-    out.sort();
-    out
+    first_guarded_dir(dir, &["Annotations", "annotations"])
 }
 
 fn has_xml_files(dir: &Path) -> bool {
@@ -104,34 +33,45 @@ fn has_xml_files(dir: &Path) -> bool {
         .any(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
 }
 
-/// Checks if `dir` has at least one `.xml` file that starts like a Pascal VOC `<annotation>` document.
 fn has_voc_xml_files(dir: &Path) -> bool {
-    xml_files_in(dir).into_iter().take(8).any(|p| looks_like_voc_xml(&p))
+    files_with_ext(dir, &["xml"]).into_iter().take(8).any(|p| looks_like_voc_xml(&p))
 }
 
 fn looks_like_voc_xml(p: &Path) -> bool {
     use std::io::Read;
     let Ok(f) = crate::guard::check(p).and_then(|_| std::fs::File::open(p)) else { return false };
     let mut head = Vec::with_capacity(4096);
-    if f.take(4096).read_to_end(&mut head).is_err() {
-        return false;
+    f.take(4096).read_to_end(&mut head).is_ok() && String::from_utf8_lossy(&head).contains("<annotation")
+}
+
+/// Whether `dir` looks like a Pascal VOC dataset directory without reading every annotation.
+pub(crate) fn looks_like_voc_dir(dir: &Path, require_voc_root: bool) -> bool {
+    let check_ann = |ann: &Path| if require_voc_root { has_voc_xml_files(ann) } else { has_xml_files(ann) };
+    if find_annotations_dir(dir).is_some_and(|ann| check_ann(&ann)) {
+        return true;
     }
-    let head = String::from_utf8_lossy(&head);
-    head.contains("<annotation")
+    for sub in ["train", "val", "valid", "test"] {
+        let sub_dir = dir.join(sub);
+        if guarded_is_dir(&sub_dir)
+            && (find_annotations_dir(&sub_dir).is_some_and(|ann| check_ann(&ann))
+                || has_voc_xml_files(&sub_dir))
+        {
+            return true;
+        }
+    }
+    has_voc_xml_files(dir)
 }
 
 /// Discovers splits and annotation files in a VOC dataset.
 pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
     let mut report = LoadReport::default();
     let mut splits: BTreeMap<Split, Vec<VocItem>> = BTreeMap::new();
-    let mut sources: BTreeSet<PathBuf> = BTreeSet::new();
-    sources.insert(root.to_path_buf());
+    let mut sources: BTreeSet<PathBuf> = BTreeSet::from([root.to_path_buf()]);
 
     if let Some(xml_path) = single_xml {
-        let split = guess_split_from_parent(xml_path);
         sources.insert(xml_path.to_path_buf());
         sources.insert(crate::paths::parent_dir(xml_path).to_path_buf());
-        splits.insert(split, vec![VocItem::Xml(xml_path.to_path_buf())]);
+        splits.insert(guess_split_from_parent(xml_path), vec![VocItem::Xml(xml_path.to_path_buf())]);
         return VocScan { root: root.to_path_buf(), splits, sources, report };
     }
 
@@ -141,29 +81,23 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
     }
 
     // 1. Classic Pascal VOC `ImageSets/Main/{train,val,trainval,test}.txt`
-    if let Some(main_dir) = find_imagesets_main_dir(root) {
-        let train_txt = find_split_txt(&main_dir, "train.txt");
-        let val_txt = find_split_txt(&main_dir, "val.txt");
-        let trainval_txt = find_split_txt(&main_dir, "trainval.txt");
-        let test_txt = find_split_txt(&main_dir, "test.txt");
-
-        let mut split_files: Vec<(Split, PathBuf)> = Vec::new();
-        if let Some(p) = train_txt.clone() {
-            split_files.push((Split::Train, p));
+    if let Some(main_dir) =
+        first_guarded_dir(root, &["ImageSets/Main", "imagesets/main", "ImageSets/main", "imagesets/Main"])
+    {
+        let (mut split_files, mut has_tv) = (Vec::new(), false);
+        for (split, name) in [(Split::Train, "train.txt"), (Split::Val, "val.txt")] {
+            let p = main_dir.join(name);
+            if guarded_is_file(&p) {
+                has_tv = true;
+                split_files.push((split, p));
+            }
         }
-        if let Some(p) = val_txt.clone() {
-            split_files.push((Split::Val, p));
-        }
-        // Only fall back to `trainval.txt` when neither `train.txt` nor `val.txt` is present
-        // (standard VOC ships all three where `trainval.txt` is the union of `train.txt` and `val.txt`).
-        if train_txt.is_none()
-            && val_txt.is_none()
-            && let Some(p) = trainval_txt
+        for (cond, split, name) in [(!has_tv, Split::Train, "trainval.txt"), (true, Split::Test, "test.txt")]
         {
-            split_files.push((Split::Train, p));
-        }
-        if let Some(p) = test_txt {
-            split_files.push((Split::Test, p));
+            let p = main_dir.join(name);
+            if cond && guarded_is_file(&p) {
+                split_files.push((split, p));
+            }
         }
 
         if !split_files.is_empty() {
@@ -189,9 +123,9 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
         }
         let xmls = if let Some(sub_ann) = find_annotations_dir(&sub) {
             sources.insert(sub_ann.clone());
-            xml_files_in(&sub_ann)
+            files_with_ext(&sub_ann, &["xml"])
         } else {
-            xml_files_in(&sub)
+            files_with_ext(&sub, &["xml"])
         };
         if !xmls.is_empty() {
             found_split_dirs = true;
@@ -204,17 +138,11 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
     }
 
     // 3. Flat `Annotations/*.xml` or root `*.xml` -> `Split::Train`.
-    let xmls = if let Some(ref d) = ann_dir { xml_files_in(d) } else { xml_files_in(root) };
+    let xmls = files_with_ext(ann_dir.as_deref().unwrap_or(root), &["xml"]);
     if !xmls.is_empty() {
         splits.insert(Split::Train, xmls.into_iter().map(VocItem::Xml).collect());
     }
-
     VocScan { root: root.to_path_buf(), splits, sources, report }
-}
-
-fn find_split_txt(dir: &Path, name: &str) -> Option<PathBuf> {
-    let p = dir.join(name);
-    guarded_is_file(&p).then_some(p)
 }
 
 fn guess_split_from_parent(xml_path: &Path) -> Split {
@@ -224,8 +152,7 @@ fn guess_split_from_parent(xml_path: &Path) -> Split {
     } else {
         parent
     };
-    let name = check_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    match name.as_str() {
+    match check_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "val" | "valid" | "validation" => Split::Val,
         "test" => Split::Test,
         _ => Split::Train,
@@ -234,7 +161,7 @@ fn guess_split_from_parent(xml_path: &Path) -> Split {
 
 fn build_xml_stem_index(dir: &Path) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
-    for p in xml_files_in(dir) {
+    for p in files_with_ext(dir, &["xml"]) {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
             map.entry(stem.to_string()).or_insert(p);
         }
@@ -256,32 +183,24 @@ fn read_imageset_file(
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for raw_line in strip_bom(&text).lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Check exact XML stem first so image IDs containing spaces, leading `#`, or multiple dots (e.g.
-        // `frame.jpg` from `frame.jpg.png`) match verbatim before comment/flag/extension stripping.
-        if let Some(xml_path) = xml_index.get(line) {
-            if seen.insert(line.to_string()) {
+    let push_xml = |key: &str, seen: &mut HashSet<String>, out: &mut Vec<VocItem>| -> bool {
+        if let Some(xml_path) = xml_index.get(key) {
+            if seen.insert(key.to_string()) {
                 out.push(VocItem::Xml(xml_path.clone()));
             }
+            true
+        } else {
+            false
+        }
+    };
+    for line in strip_bom(&text).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if push_xml(line, &mut seen, &mut out) || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('#') {
-            continue;
-        }
-        // Strip only a trailing VOC presence column (`-1`, `0`, `1`) if present, preserving spaces inside the ID.
         let candidate = strip_trailing_voc_flag(line);
-        if let Some(xml_path) = xml_index.get(candidate) {
-            if seen.insert(candidate.to_string()) {
-                out.push(VocItem::Xml(xml_path.clone()));
-            }
+        if push_xml(candidate, &mut seen, &mut out) {
             continue;
         }
-        // Validate the candidate ID BEFORE extension stripping so unsafe entries like `../../legit.jpg` or
-        // `C:outside.png` are always rejected instead of having their prefix discarded.
         let Some(exact_stem) = safe_relative_subpath(candidate) else {
             report.push(
                 IssueKind::Other,
@@ -291,12 +210,7 @@ fn read_imageset_file(
             continue;
         };
         let stripped = strip_known_ext(candidate);
-        if stripped != candidate
-            && let Some(xml_path) = xml_index.get(stripped)
-        {
-            if seen.insert(stripped.to_string()) {
-                out.push(VocItem::Xml(xml_path.clone()));
-            }
+        if stripped != candidate && push_xml(stripped, &mut seen, &mut out) {
             continue;
         }
         let stripped_stem = (stripped != candidate).then(|| safe_relative_subpath(stripped)).flatten();
@@ -312,11 +226,9 @@ fn read_imageset_file(
     out
 }
 
-/// Strips a trailing whitespace-separated Pascal VOC presence label (`-1`, `0`, `1`), if present.
 fn strip_trailing_voc_flag(line: &str) -> &str {
     if let Some((head, tail)) = line.rsplit_once(char::is_whitespace) {
-        let tail = tail.trim();
-        let head = head.trim_end();
+        let (head, tail) = (head.trim_end(), tail.trim());
         if !head.is_empty() && matches!(tail, "-1" | "0" | "1") {
             return head;
         }
@@ -324,10 +236,8 @@ fn strip_trailing_voc_flag(line: &str) -> &str {
     line
 }
 
-/// Strips a trailing known `.xml` or image extension while preserving any leading relative directory components.
 fn strip_known_ext(token: &str) -> &str {
-    let p = Path::new(token);
-    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = Path::new(token).extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if lower == "xml" || IMAGE_EXTENSIONS.contains(&lower.as_str()) {
             let cut = token.len().saturating_sub(ext.len() + 1);
@@ -339,61 +249,53 @@ fn strip_known_ext(token: &str) -> &str {
     token
 }
 
-/// Split-level image directories that actually exist on disk and pass the read guard, in priority order.
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
+    if guarded_is_dir(&p) && !dirs.contains(&p) {
+        dirs.push(p);
+    }
+}
+
+/// Split-level image directories that exist on disk and pass the read guard, in priority order.
 pub(crate) fn existing_split_image_dirs(root: &Path, split: Split) -> Vec<PathBuf> {
-    let mut raw = vec![
+    let mut dirs = Vec::new();
+    for p in [
         root.join("JPEGImages"),
         root.join("jpegimages"),
         root.join("images").join(split.as_str()),
         root.join("images"),
         root.join(split.as_str()),
-    ];
+    ] {
+        push_unique_dir(&mut dirs, p);
+    }
     if split == Split::Val {
-        raw.push(root.join("images").join("valid"));
-        raw.push(root.join("valid"));
+        push_unique_dir(&mut dirs, root.join("images").join("valid"));
+        push_unique_dir(&mut dirs, root.join("valid"));
     }
-    raw.push(root.to_path_buf());
-    let mut dirs = Vec::new();
-    for d in raw {
-        if guarded_is_dir(&d) && !dirs.contains(&d) {
-            dirs.push(d);
-        }
-    }
+    push_unique_dir(&mut dirs, root.to_path_buf());
     dirs
 }
 
-/// Candidate directories for one XML annotation: XML-local folders, then pre-filtered split dirs, then `<folder>`.
 fn dirs_for_xml(root: &Path, split_dirs: &[PathBuf], xml_path: &Path, folder: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(split_dirs.len() + 4);
-    let push_existing = |dirs: &mut Vec<PathBuf>, p: PathBuf| {
-        if guarded_is_dir(&p) && !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    };
     let xml_dir = crate::paths::parent_dir(xml_path);
-    push_existing(&mut dirs, xml_dir.to_path_buf());
+    push_unique_dir(&mut dirs, xml_dir.to_path_buf());
     if xml_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations")) {
         let up = crate::paths::parent_dir(xml_dir);
-        push_existing(&mut dirs, up.join("JPEGImages"));
-        push_existing(&mut dirs, up.join("jpegimages"));
-        push_existing(&mut dirs, up.join("images"));
-        push_existing(&mut dirs, up.to_path_buf());
+        for p in [up.join("JPEGImages"), up.join("jpegimages"), up.join("images"), up.to_path_buf()] {
+            push_unique_dir(&mut dirs, p);
+        }
     }
     for d in split_dirs {
         if !dirs.contains(d) {
             dirs.push(d.clone());
         }
     }
-    if let Some(f) = folder
-        && let Some(safe) = safe_relative_subpath(f)
-    {
-        push_existing(&mut dirs, root.join(safe));
+    if let Some(safe) = folder.and_then(safe_relative_subpath) {
+        push_unique_dir(&mut dirs, root.join(safe));
     }
     dirs
 }
 
-/// Validates that `raw` is a safe relative subpath made exclusively of normal path components (rejects `..`,
-/// absolute roots, and Windows drive prefixes such as `C:foo.jpg` or `./C:foo.jpg` in any component).
 fn safe_relative_subpath(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let p = Path::new(&normalized);
@@ -403,43 +305,29 @@ fn safe_relative_subpath(raw: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
-            Component::Normal(s) => {
-                if s.to_str().is_some_and(has_windows_drive_prefix) {
-                    return None;
-                }
-                out.push(s);
-            }
+            Component::Normal(s) if !s.to_str().is_some_and(has_windows_drive_prefix) => out.push(s),
             Component::CurDir => {}
             _ => return None,
         }
     }
-    if out.as_os_str().is_empty()
-        || out.is_absolute()
-        || !out.components().all(|c| matches!(c, Component::Normal(_)))
-    {
-        return None;
-    }
-    Some(out)
+    (!out.as_os_str().is_empty()
+        && !out.is_absolute()
+        && out.components().all(|c| matches!(c, Component::Normal(_))))
+    .then_some(out)
 }
 
-/// Rejects Windows drive-letter prefixes (`C:...`) on every OS so untrusted paths are rejected portably.
 fn has_windows_drive_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-/// Extracts a safe single normal filename component from `<filename>` (handles exports that embed paths like
-/// `C:\path\img.jpg`, while rejecting bare Windows drive-relative strings like `C:secret.jpg`).
 fn filename_basename(raw: &str) -> Option<&str> {
     let s = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     if s.is_empty() || has_windows_drive_prefix(s) {
         return None;
     }
     let mut comps = Path::new(s).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Some(s),
-        _ => None,
-    }
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)).then_some(s)
 }
 
 /// Resolves the image file on disk corresponding to a VOC XML annotation.
@@ -451,7 +339,7 @@ pub(crate) fn resolve_voc_image(
     folder: Option<&str>,
 ) -> PathBuf {
     let dirs = dirs_for_xml(root, split_dirs, xml_path, folder);
-    let mut names: Vec<PathBuf> = Vec::new();
+    let mut names = Vec::new();
     if let Some(raw) = filename {
         if let Some(rel) = safe_relative_subpath(raw) {
             names.push(rel);
@@ -463,7 +351,6 @@ pub(crate) fn resolve_voc_image(
             }
         }
     }
-    // Try exact filename candidates first (every probe guarded).
     for dir in &dirs {
         for name in &names {
             let cand = dir.join(name);
@@ -472,20 +359,21 @@ pub(crate) fn resolve_voc_image(
             }
         }
     }
-    // Try matching stem with known image extensions (handles extensionless `<filename>` or mismatched ext).
-    let mut stems: Vec<PathBuf> = Vec::new();
-    if let Some(raw) = filename
-        && let Some(base) = filename_basename(raw)
-        && let Some(st) = Path::new(base).file_stem().and_then(|s| s.to_str())
-        && let Some(safe) = safe_relative_subpath(st)
+    let mut stems = Vec::new();
+    let mut push_stem = |raw: &str| {
+        if let Some(safe) = safe_relative_subpath(raw)
+            && !stems.contains(&safe)
+        {
+            stems.push(safe);
+        }
+    };
+    if let Some(st) =
+        filename.and_then(filename_basename).and_then(|b| Path::new(b).file_stem()).and_then(|s| s.to_str())
     {
-        stems.push(safe);
+        push_stem(st);
     }
-    if let Some(st) = xml_path.file_stem().and_then(|s| s.to_str())
-        && let Some(safe) = safe_relative_subpath(st)
-        && !stems.contains(&safe)
-    {
-        stems.push(safe);
+    if let Some(st) = xml_path.file_stem().and_then(|s| s.to_str()) {
+        push_stem(st);
     }
     for dir in &dirs {
         for stem in &stems {
@@ -494,13 +382,12 @@ pub(crate) fn resolve_voc_image(
             }
         }
     }
-    // Fallback path reported in `MissingImage` issue (always safely inside the dataset).
     let fallback_name = names
-        .first()
-        .cloned()
+        .into_iter()
+        .next()
         .or_else(|| {
-            stems.first().map(|s| {
-                let mut p = s.as_os_str().to_os_string();
+            stems.into_iter().next().map(|s| {
+                let mut p = s.into_os_string();
                 p.push(".jpg");
                 PathBuf::from(p)
             })
@@ -519,46 +406,32 @@ pub(crate) fn resolve_stem_image(
     exact_stem: &Path,
     stripped_stem: Option<&Path>,
 ) -> Option<PathBuf> {
-    // Try literal stem + image extension first (e.g. `frame.jpg` -> `frame.jpg.png`).
-    for dir in split_dirs {
-        if let Some(found) = find_image_with_stem(dir, exact_stem) {
-            return Some(found);
-        }
-    }
-    // Next try exact filename match if the split list included an image extension (`frame.jpg`).
-    for dir in split_dirs {
-        let cand = dir.join(exact_stem);
-        if crate::is_image_path(&cand) && guarded_is_file(&cand) {
-            return Some(cand);
-        }
-    }
-    // Finally fall back to extension-stripped stem (`frame.xml` -> `frame.png`).
-    if let Some(stripped) = stripped_stem {
-        for dir in split_dirs {
-            if let Some(found) = find_image_with_stem(dir, stripped) {
-                return Some(found);
-            }
-        }
-    }
-    None
+    split_dirs
+        .iter()
+        .find_map(|dir| find_image_with_stem(dir, exact_stem))
+        .or_else(|| {
+            split_dirs
+                .iter()
+                .map(|dir| dir.join(exact_stem))
+                .find(|cand| crate::is_image_path(cand) && guarded_is_file(cand))
+        })
+        .or_else(|| {
+            stripped_stem.and_then(|s| split_dirs.iter().find_map(|dir| find_image_with_stem(dir, s)))
+        })
 }
 
 fn find_image_with_stem(dir: &Path, stem: &Path) -> Option<PathBuf> {
     let base = dir.join(stem);
     for ext in IMAGE_EXTENSIONS {
-        let mut p = base.as_os_str().to_os_string();
-        p.push(".");
-        p.push(ext);
-        let cand = PathBuf::from(p);
-        if guarded_is_file(&cand) {
-            return Some(cand);
-        }
-        let mut up = base.as_os_str().to_os_string();
-        up.push(".");
-        up.push(ext.to_ascii_uppercase());
-        let upper = PathBuf::from(up);
-        if guarded_is_file(&upper) {
-            return Some(upper);
+        let upper = ext.to_ascii_uppercase();
+        for suffix in [*ext, upper.as_str()] {
+            let mut p = base.as_os_str().to_os_string();
+            p.push(".");
+            p.push(suffix);
+            let cand = PathBuf::from(p);
+            if guarded_is_file(&cand) {
+                return Some(cand);
+            }
         }
     }
     None

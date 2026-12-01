@@ -1,80 +1,136 @@
-//! Single-pass streaming JSON parser for COCO instances files.
-//!
-//! Avoids building `serde_json::Value` trees for `images` and `annotations` (and avoids double-scanning huge
-//! `segmentation` arrays), while preserving exact JSON semantics: duplicate keys take the last value, non-object
-//! entries are skipped/diagnosed rather than parsed positionally, integral float ids (`1.0`) match integers (`1`),
-//! string/integer ids follow the exact same equivalence classes as [`serde_json::Value`] stringification, invalid
-//! UTF-8 anywhere in the file (including skipped fields) is rejected, and a single overflowing number inside an
-//! image or annotation entry falls back to per-entry parsing so the rest of the split is retained.
+//! Single-pass streaming JSON parser and field deserializers for COCO instances files.
 
-#[cfg(test)]
-use super::fields::whole_number_value;
-use super::fields::{
-    IdKey, IsCrowd, OptIdKey, OptPosU32, OptString, OptWholeNumber, ParsedBbox, drain_map, drain_seq,
-};
 use serde::de::{
     self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
 };
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 
-/// One parsed entry of the COCO `images` array.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum IdKey {
+    Int(i64),
+    Str(String),
+}
+
+fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 20 {
+        return None;
+    }
+    if b == b"0" {
+        return Some(0);
+    }
+    let digits = if b[0] == b'-' { &b[1..] } else { b };
+    (!digits.is_empty() && matches!(digits[0], b'1'..=b'9') && digits[1..].iter().all(|c| c.is_ascii_digit()))
+        .then(|| s.parse::<i64>().ok())
+        .flatten()
+}
+
+impl IdKey {
+    #[inline]
+    pub(super) fn from_str_id(s: &str) -> Self {
+        parse_canonical_i64(s).map_or_else(|| IdKey::Str(s.to_string()), IdKey::Int)
+    }
+
+    #[inline]
+    fn from_string_id(s: String) -> Self {
+        parse_canonical_i64(&s).map_or(IdKey::Str(s), IdKey::Int)
+    }
+
+    #[inline]
+    pub(super) fn from_u64(n: u64) -> Self {
+        i64::try_from(n).map_or_else(|_| IdKey::Str(n.to_string()), IdKey::Int)
+    }
+
+    #[inline]
+    pub(super) fn from_f64(f: f64) -> Self {
+        if f.fract() == 0.0 && f.abs() < (1u64 << 53) as f64 {
+            IdKey::Int(f as i64)
+        } else {
+            IdKey::Str(Number::from_f64(f).map_or_else(|| f.to_string(), |n| n.to_string()))
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_value(v: &Value) -> Option<Self> {
+        match v {
+            Value::Number(n) => Some(
+                n.as_i64()
+                    .map(IdKey::Int)
+                    .or_else(|| n.as_u64().map(IdKey::from_u64))
+                    .or_else(|| n.as_f64().map(IdKey::from_f64))
+                    .unwrap_or_else(|| IdKey::Str(n.to_string())),
+            ),
+            Value::String(s) => Some(IdKey::from_str_id(s)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for IdKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IdKey::Int(n) => write!(f, "{n}"),
+            IdKey::Str(s) => f.write_str(s),
+        }
+    }
+}
+
+#[inline]
+pub(super) fn whole_number_value(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let f = v.as_f64()?;
+        (f.fract() == 0.0 && (0.0..(1u64 << 53) as f64).contains(&f)).then_some(f as u64)
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum ParsedBbox {
+    #[default]
+    Missing,
+    Valid([f64; 4]),
+    Invalid(Value),
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum ParsedImage {
     Valid { id: IdKey, file_name: String, declared: Option<(u32, u32)> },
     Bad(String),
 }
 
-/// The fields of one `annotations` entry the loader reads.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct AnnFields {
     pub(super) image_id: Option<IdKey>,
     pub(super) category_id: Option<u64>,
     pub(super) bbox: ParsedBbox,
     pub(super) iscrowd: bool,
-    /// Diagnostic summary (only populated for entries without a valid `image_id`).
     pub(super) text: String,
 }
 
-/// What the loader reads from one COCO file.
 #[derive(Debug, PartialEq)]
 pub(super) struct Sections {
-    /// `None` when the file has no `images` array; `Some(vec![])` from [`Sections::parse_categories`].
     pub(super) images: Option<Vec<ParsedImage>>,
     pub(super) categories: Option<Value>,
     pub(super) annotations: Vec<AnnFields>,
 }
 
 impl Sections {
-    /// Parses a wanted COCO file in a single streaming pass.
-    ///
-    /// Validates UTF-8 across the entire input up front (including skipped fields like `segmentation`). If a single
-    /// image or annotation contains an overflowing JSON number (`1e400`) that aborts the fast streaming pass,
-    /// retries with per-entry `RawValue` isolation so only the malformed row is reported and the rest of the split
-    /// is kept.
     pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
-        let mut de = serde_json::Deserializer::from_str(text);
-        let res = TopSeed { read_full: true }.deserialize(&mut de).and_then(|out| de.end().map(|()| out));
-        match res {
-            Ok(out) => Ok(out),
-            Err(err) => parse_tolerant(text, true).or(Err(err)),
-        }
+        Self::parse_inner(bytes, true)
+    }
+    pub(super) fn parse_categories(bytes: &[u8]) -> serde_json::Result<Self> {
+        Self::parse_inner(bytes, false)
     }
 
-    /// Parses a COCO file of an unwanted split: validates UTF-8, checks whether `images` is an array, and reads
-    /// `categories`, skipping every image entry and all `annotations` without building them. Falls back to
-    /// [`parse_tolerant`] on overflowing numbers (e.g. `1e400`) in skipped splits so categories still match
-    /// [`Sections::parse`].
-    pub(super) fn parse_categories(bytes: &[u8]) -> serde_json::Result<Self> {
+    fn parse_inner(bytes: &[u8], read_full: bool) -> serde_json::Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
         let mut de = serde_json::Deserializer::from_str(text);
-        let res = TopSeed { read_full: false }.deserialize(&mut de).and_then(|out| de.end().map(|()| out));
-        match res {
+        match (TopSeed { read_full }).deserialize(&mut de).and_then(|out| de.end().map(|()| out)) {
             Ok(out) => Ok(out),
-            Err(err) => parse_tolerant(text, false).or(Err(err)),
+            Err(err) => parse_tolerant(text, read_full).or(Err(err)),
         }
     }
 
@@ -83,15 +139,21 @@ impl Sections {
         let images = v.get("images").and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .map(|im| {
-                    let id = im.get("id").and_then(IdKey::from_value);
-                    let file = im.get("file_name").and_then(Value::as_str);
-                    if let (Some(id), Some(file)) = (id, file) {
-                        let dim =
-                            |k| im.get(k).and_then(Value::as_u64).filter(|&d| d > 0 && d <= u32::MAX as u64);
-                        let declared = dim("width").zip(dim("height")).map(|(w, h)| (w as u32, h as u32));
-                        ParsedImage::Valid { id, file_name: file.to_string(), declared }
-                    } else {
-                        ParsedImage::Bad(im.to_string())
+                    match (
+                        im.get("id").and_then(IdKey::from_value),
+                        im.get("file_name").and_then(Value::as_str),
+                    ) {
+                        (Some(id), Some(file)) => {
+                            let dim = |k| {
+                                im.get(k).and_then(Value::as_u64).filter(|&d| d > 0 && d <= u32::MAX as u64)
+                            };
+                            ParsedImage::Valid {
+                                id,
+                                file_name: file.to_string(),
+                                declared: dim("width").zip(dim("height")).map(|(w, h)| (w as u32, h as u32)),
+                            }
+                        }
+                        _ => ParsedImage::Bad(im.to_string()),
                     }
                 })
                 .collect()
@@ -101,27 +163,34 @@ impl Sections {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|a| AnnFields {
-                image_id: a.get("image_id").and_then(IdKey::from_value),
-                category_id: a.get("category_id").and_then(whole_number_value),
-                bbox: ParsedBbox::from_value(a.get("bbox")),
-                iscrowd: a
-                    .get("iscrowd")
-                    .is_some_and(|v| v.as_bool() == Some(true) || whole_number_value(v) == Some(1)),
-                text: String::new(),
+            .map(|a| {
+                let bbox = match a.get("bbox").filter(|v| !v.is_null()) {
+                    None => ParsedBbox::Missing,
+                    Some(v) => v
+                        .as_array()
+                        .filter(|arr| arr.len() == 4)
+                        .and_then(|arr| {
+                            Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?, arr[3].as_f64()?])
+                        })
+                        .map_or_else(|| ParsedBbox::Invalid(v.clone()), ParsedBbox::Valid),
+                };
+                AnnFields {
+                    image_id: a.get("image_id").and_then(IdKey::from_value),
+                    category_id: a.get("category_id").and_then(whole_number_value),
+                    bbox,
+                    iscrowd: a
+                        .get("iscrowd")
+                        .is_some_and(|v| v.as_bool() == Some(true) || whole_number_value(v) == Some(1)),
+                    text: String::new(),
+                }
             })
             .collect();
         Ok(Sections { images, categories: v.get("categories").cloned(), annotations })
     }
 }
 
-/// Fault-tolerant fallback invoked only when the single-pass streaming parser fails (e.g. a single annotation
-/// contains an overflowing number like `1e400`). Isolates each `images` and `annotations` element via `&RawValue`
-/// so one bad entry reports a row issue instead of discarding the whole split.
 fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
-    let mut de = serde_json::Deserializer::from_str(text);
-    let raw = TolerantTop.deserialize(&mut de)?;
-    de.end()?;
+    let raw: RawSections<'_> = serde_json::from_str(text)?;
     if !read_full {
         return Ok(Sections {
             images: raw.images.map(|_| Vec::new()),
@@ -131,178 +200,168 @@ fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
     }
     let images = raw.images.map(|arr| {
         arr.into_iter()
-            .map(|r| {
-                serde_json::from_str::<ParsedImageItem>(r.get())
-                    .map(|p| p.0)
-                    .unwrap_or_else(|_| ParsedImage::Bad(r.get().to_string()))
-            })
+            .map(|r| serde_json::from_str(r.get()).unwrap_or_else(|_| ParsedImage::Bad(r.get().to_string())))
             .collect()
     });
     let annotations = raw
         .annotations
         .into_iter()
         .map(|r| {
-            serde_json::from_str::<AnnItem>(r.get())
-                .map(|a| a.0)
+            serde_json::from_str(r.get())
                 .unwrap_or_else(|_| AnnFields { text: r.get().to_string(), ..Default::default() })
         })
         .collect();
     Ok(Sections { images, categories: raw.categories, annotations })
 }
 
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+fn collect_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Map<String, Value>, A::Error> {
+    let mut m = Map::new();
+    while let Some((k, v)) = map.next_entry::<String, Value>()? {
+        m.insert(k, v);
+    }
+    Ok(m)
+}
+
+macro_rules! ignore_visits {
+    ($ty:ty, $val:expr; $($kind:ident),* $(,)?) => {
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any JSON value") }
+        $(ignore_visits!(@one $ty, $val, $kind);)*
+    };
+    (@one $ty:ty, $val:expr, bool) => { fn visit_bool<E>(self, _: bool) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, i64) => { fn visit_i64<E>(self, _: i64) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, u64) => { fn visit_u64<E>(self, _: u64) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, f64) => { fn visit_f64<E>(self, _: f64) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, str) => { fn visit_str<E>(self, _: &str) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, unit) => { fn visit_unit<E>(self) -> Result<$ty, E> { Ok($val) } };
+    (@one $ty:ty, $val:expr, seq) => { fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<$ty, A::Error> { drain_seq(s)?; Ok($val) } };
+    (@one $ty:ty, $val:expr, map) => { fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<$ty, A::Error> { drain_map(m)?; Ok($val) } };
+}
+
+macro_rules! any_deser {
+    ($ty:ty, ignore($def:expr; $($ig:ident),* $(,)?); $($arms:tt)*) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $ty;
+                    ignore_visits!($ty, $def; $($ig),*);
+                    any_deser!(@arms $ty; $($arms)*);
+                }
+                d.deserialize_any(V)
+            }
+        }
+    };
+    ($ty:ty, non_object($wrap:expr); map($m:ident) => $body:block) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any JSON value") }
+                    fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<$ty, A::Error> { drain_seq(s)?; Ok(($wrap)("expected JSON object, got array".into())) }
+                    fn visit_bool<E>(self, v: bool) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
+                    fn visit_i64<E>(self, v: i64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
+                    fn visit_u64<E>(self, v: u64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
+                    fn visit_f64<E>(self, v: f64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
+                    fn visit_str<E>(self, v: &str) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v:?}"))) }
+                    fn visit_unit<E>(self) -> Result<$ty, E> { Ok(($wrap)("expected JSON object, got null".into())) }
+                    fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> Result<$ty, A::Error> $body
+                }
+                d.deserialize_any(V)
+            }
+        }
+    };
+    (@arms $ty:ty;) => {};
+    (@arms $ty:ty; bool($v:ident) => $e:expr; $($r:tt)*) => { fn visit_bool<E>(self, $v: bool) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; i64($v:ident) => $e:expr; $($r:tt)*) => { fn visit_i64<E>(self, $v: i64) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; u64($v:ident) => $e:expr; $($r:tt)*) => { fn visit_u64<E>(self, $v: u64) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; f64($v:ident) => $e:expr; $($r:tt)*) => { fn visit_f64<E>(self, $v: f64) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; str($v:ident) => $e:expr; $($r:tt)*) => { fn visit_str<E>(self, $v: &str) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; string($v:ident) => $e:expr; $($r:tt)*) => { fn visit_string<E>(self, $v: String) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; unit => $e:expr; $($r:tt)*) => { fn visit_unit<E>(self) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; seq($s:ident) => $b:block $($r:tt)*) => { #[allow(unused_mut)] fn visit_seq<A: SeqAccess<'de>>(self, mut $s: A) -> Result<$ty, A::Error> $b any_deser!(@arms $ty; $($r)*); };
+    (@arms $ty:ty; map($m:ident) => $b:block $($r:tt)*) => { #[allow(unused_mut)] fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> Result<$ty, A::Error> $b any_deser!(@arms $ty; $($r)*); };
+}
+
+struct OptSeq<T>(Option<Vec<T>>);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptSeq<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = OptSeq<T>;
+            ignore_visits!(OptSeq<T>, OptSeq(None); map, bool, i64, u64, f64, str, unit);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OptSeq<T>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<T>()? {
+                    out.push(item);
+                }
+                Ok(OptSeq(Some(out)))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+struct IsArray(bool);
+any_deser!(IsArray, ignore(IsArray(false); map, bool, i64, u64, f64, str, unit);
+    seq(seq) => { drain_seq(seq)?; Ok(IsArray(true)) }
+);
+
+#[derive(Default)]
 struct RawSections<'a> {
     images: Option<Vec<&'a RawValue>>,
     categories: Option<Value>,
     annotations: Vec<&'a RawValue>,
 }
-
-struct TolerantTop;
-
-impl<'de> DeserializeSeed<'de> for TolerantTop {
-    type Value = RawSections<'de>;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<RawSections<'de>, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = RawSections<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawSections<'de>, A::Error> {
-                let mut images: Option<Vec<&'de RawValue>> = None;
-                let mut categories: Option<Value> = None;
-                let mut annotations: Vec<&'de RawValue> = Vec::new();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "images" => images = map.next_value::<OptRawSeq<'de>>()?.0,
-                        "categories" => categories = map.next_value::<Option<Value>>()?,
-                        "annotations" => {
-                            annotations = map.next_value::<OptRawSeq<'de>>()?.0.unwrap_or_default();
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(RawSections { images, categories, annotations })
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RawSections<'de>, A::Error> {
-                drain_seq(seq)?;
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_str<E>(self, _: &str) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
-            }
-            fn visit_unit<E>(self) -> Result<RawSections<'de>, E> {
-                Ok(RawSections { images: None, categories: None, annotations: Vec::new() })
+any_deser!(RawSections<'de>, ignore(RawSections::default(); seq, bool, i64, u64, f64, str, unit);
+    map(map) => {
+        let mut out = RawSections::default();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "images" => out.images = map.next_value::<OptSeq<&'de RawValue>>()?.0,
+                "categories" => out.categories = map.next_value::<Option<Value>>()?,
+                "annotations" => out.annotations = map.next_value::<OptSeq<&'de RawValue>>()?.0.unwrap_or_default(),
+                _ => { let _ = map.next_value::<IgnoredAny>()?; }
             }
         }
-        d.deserialize_any(V)
+        Ok(out)
     }
-}
-
-struct OptRawSeq<'a>(Option<Vec<&'a RawValue>>);
-
-impl<'de> Deserialize<'de> for OptRawSeq<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptRawSeq<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OptRawSeq<'de>, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(item) = seq.next_element::<&'de RawValue>()? {
-                    out.push(item);
-                }
-                Ok(OptRawSeq(Some(out)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<OptRawSeq<'de>, A::Error> {
-                drain_map(map)?;
-                Ok(OptRawSeq(None))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-            fn visit_unit<E>(self) -> Result<OptRawSeq<'de>, E> {
-                Ok(OptRawSeq(None))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Serde streaming visitors
-// ---------------------------------------------------------------------------------------------------------------
+);
 
 struct TopSeed {
     read_full: bool,
 }
-
 impl<'de> DeserializeSeed<'de> for TopSeed {
     type Value = Sections;
-
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Sections, D::Error> {
-        d.deserialize_any(TopVisitor { read_full: self.read_full })
+        d.deserialize_any(self)
     }
 }
-
-struct TopVisitor {
-    read_full: bool,
-}
-
-impl<'de> Visitor<'de> for TopVisitor {
+impl<'de> Visitor<'de> for TopSeed {
     type Value = Sections;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("any JSON value")
-    }
-
+    ignore_visits!(Sections, Sections { images: None, categories: None, annotations: Vec::new() }; seq, bool, i64, u64, f64, str, unit);
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Sections, A::Error> {
-        let mut images: Option<Vec<ParsedImage>> = None;
-        let mut categories: Option<Value> = None;
-        let mut annotations: Vec<AnnFields> = Vec::new();
+        let (mut images, mut categories, mut annotations) = (None, None, Vec::new());
         while let Some(key) = map.next_key::<Cow<'de, str>>()? {
             match key.as_ref() {
                 "images" => {
-                    if self.read_full {
-                        images = map.next_value::<OptImages>()?.0;
+                    images = if self.read_full {
+                        map.next_value::<OptSeq<ParsedImage>>()?.0
                     } else {
-                        let is_arr = map.next_value::<IsArray>()?.0;
-                        images = is_arr.then(Vec::new);
+                        map.next_value::<IsArray>()?.0.then(Vec::new)
                     }
                 }
-                "categories" => {
-                    categories = map.next_value::<Option<Value>>()?;
-                }
+                "categories" => categories = map.next_value::<Option<Value>>()?,
                 "annotations" if self.read_full => {
-                    annotations = map.next_value::<OptAnnotations>()?.0;
+                    annotations = map.next_value::<OptSeq<AnnFields>>()?.0.unwrap_or_default()
                 }
                 _ => {
                     let _ = map.next_value::<IgnoredAny>()?;
@@ -311,298 +370,113 @@ impl<'de> Visitor<'de> for TopVisitor {
         }
         Ok(Sections { images, categories, annotations })
     }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Sections, A::Error> {
-        drain_seq(seq)?;
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_bool<E>(self, _: bool) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_i64<E>(self, _: i64) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_u64<E>(self, _: u64) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_f64<E>(self, _: f64) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_str<E>(self, _: &str) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
-    fn visit_unit<E>(self) -> Result<Sections, E> {
-        Ok(Sections { images: None, categories: None, annotations: Vec::new() })
-    }
 }
 
-/// Whether a JSON value is an array, consuming it without building it.
-struct IsArray(bool);
+any_deser!(ParsedImage, non_object(ParsedImage::Bad); map(map) => {
+    let (mut id, mut file_name, mut width, mut height) = (None, None, None, None);
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "id" => id = map.next_value::<OptIdKey>()?.0,
+            "file_name" => file_name = map.next_value::<OptString>()?.0,
+            "width" => width = map.next_value::<OptPosU32>()?.0,
+            "height" => height = map.next_value::<OptPosU32>()?.0,
+            _ => { let _ = map.next_value::<IgnoredAny>()?; }
+        }
+    }
+    Ok(match (id, file_name) {
+        (Some(id), Some(file_name)) => ParsedImage::Valid { id, file_name, declared: width.zip(height) },
+        (Some(id), None) => ParsedImage::Bad(format!("id={id}, missing or invalid `file_name`")),
+        (None, Some(file_name)) => ParsedImage::Bad(format!("file_name={file_name:?}, missing or invalid `id`")),
+        (None, None) => ParsedImage::Bad("missing or invalid `id` and `file_name`".into()),
+    })
+});
 
-impl<'de> Deserialize<'de> for IsArray {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = IsArray;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<IsArray, A::Error> {
-                drain_seq(seq)?;
-                Ok(IsArray(true))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<IsArray, A::Error> {
-                drain_map(map)?;
-                Ok(IsArray(false))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<IsArray, E> {
-                Ok(IsArray(false))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<IsArray, E> {
-                Ok(IsArray(false))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<IsArray, E> {
-                Ok(IsArray(false))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<IsArray, E> {
-                Ok(IsArray(false))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<IsArray, E> {
-                Ok(IsArray(false))
-            }
-            fn visit_unit<E>(self) -> Result<IsArray, E> {
-                Ok(IsArray(false))
+any_deser!(AnnFields, non_object(|text| AnnFields { text, ..Default::default() }); map(map) => {
+    let mut a = AnnFields::default();
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "image_id" => a.image_id = map.next_value::<OptIdKey>()?.0,
+            "category_id" => a.category_id = map.next_value::<OptWholeNumber>()?.0,
+            "bbox" => a.bbox = map.next_value::<ParsedBbox>()?,
+            "iscrowd" => a.iscrowd = map.next_value::<IsCrowd>()?.0,
+            _ => { let _ = map.next_value::<IgnoredAny>()?; }
+        }
+    }
+    if a.image_id.is_none() {
+        a.text = match a.category_id {
+            Some(cat) => format!("missing or invalid `image_id` (category_id={cat})"),
+            None => "missing or invalid `image_id`".into(),
+        };
+    }
+    Ok(a)
+});
+
+struct OptIdKey(Option<IdKey>);
+any_deser!(OptIdKey, ignore(OptIdKey(None); bool, unit, seq, map);
+    i64(v) => OptIdKey(Some(IdKey::Int(v)));
+    u64(v) => OptIdKey(Some(IdKey::from_u64(v)));
+    f64(v) => OptIdKey(Some(IdKey::from_f64(v)));
+    str(v) => OptIdKey(Some(IdKey::from_str_id(v)));
+    string(v) => OptIdKey(Some(IdKey::from_string_id(v)));
+);
+
+struct OptString(Option<String>);
+any_deser!(OptString, ignore(OptString(None); bool, i64, u64, f64, unit, seq, map);
+    str(v) => OptString(Some(v.to_string()));
+    string(v) => OptString(Some(v));
+);
+
+struct OptPosU32(Option<u32>);
+any_deser!(OptPosU32, ignore(OptPosU32(None); f64, bool, str, unit, seq, map);
+    u64(v) => OptPosU32((v > 0 && v <= u32::MAX as u64).then_some(v as u32));
+    i64(v) => OptPosU32((v > 0 && v <= u32::MAX as i64).then_some(v as u32));
+);
+
+struct OptWholeNumber(Option<u64>);
+any_deser!(OptWholeNumber, ignore(OptWholeNumber(None); bool, str, unit, seq, map);
+    u64(v) => OptWholeNumber(Some(v));
+    i64(v) => OptWholeNumber((v >= 0).then_some(v as u64));
+    f64(f) => OptWholeNumber((f.fract() == 0.0 && (0.0..(1u64 << 53) as f64).contains(&f)).then_some(f as u64));
+);
+
+#[derive(Default)]
+pub(super) struct IsCrowd(pub(super) bool);
+any_deser!(IsCrowd, ignore(IsCrowd(false); str, unit, seq, map);
+    bool(b) => IsCrowd(b);
+    u64(v) => IsCrowd(v == 1);
+    i64(v) => IsCrowd(v == 1);
+    f64(f) => IsCrowd(f == 1.0);
+);
+
+any_deser!(ParsedBbox, ignore(ParsedBbox::Missing;);
+    unit => ParsedBbox::Missing;
+    bool(v) => ParsedBbox::Invalid(Value::Bool(v));
+    i64(v) => ParsedBbox::Invalid(Value::Number(v.into()));
+    u64(v) => ParsedBbox::Invalid(Value::Number(v.into()));
+    f64(v) => ParsedBbox::Invalid(Number::from_f64(v).map_or(Value::Null, Value::Number));
+    str(v) => ParsedBbox::Invalid(Value::String(v.to_string()));
+    string(v) => ParsedBbox::Invalid(Value::String(v));
+    map(m) => { Ok(ParsedBbox::Invalid(Value::Object(collect_map(m)?))) }
+    seq(seq) => {
+        let mut head: [Option<Value>; 4] = [None, None, None, None];
+        let (mut count, mut all_num) = (0usize, true);
+        while count < 4 {
+            match seq.next_element::<Value>()? {
+                Some(v) => { all_num &= v.as_f64().is_some(); head[count] = Some(v); count += 1; }
+                None => break,
             }
         }
-        d.deserialize_any(V)
+        let extra = if count == 4 && all_num {
+            match seq.next_element::<Value>()? {
+                None => return Ok(ParsedBbox::Valid(head.map(|v| v.unwrap().as_f64().unwrap()))),
+                Some(v) => Some(v),
+            }
+        } else {
+            None
+        };
+        let mut vals: Vec<Value> = head.into_iter().flatten().collect();
+        vals.extend(extra);
+        while let Some(rest) = seq.next_element::<Value>()? { vals.push(rest); }
+        Ok(ParsedBbox::Invalid(Value::Array(vals)))
     }
-}
-
-struct OptImages(Option<Vec<ParsedImage>>);
-
-impl<'de> Deserialize<'de> for OptImages {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptImages;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OptImages, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(item) = seq.next_element::<ParsedImageItem>()? {
-                    out.push(item.0);
-                }
-                Ok(OptImages(Some(out)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<OptImages, A::Error> {
-                drain_map(map)?;
-                Ok(OptImages(None))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-            fn visit_unit<E>(self) -> Result<OptImages, E> {
-                Ok(OptImages(None))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-struct ParsedImageItem(ParsedImage);
-
-impl<'de> Deserialize<'de> for ParsedImageItem {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = ParsedImageItem;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedImageItem, A::Error> {
-                let mut id: Option<IdKey> = None;
-                let mut file_name: Option<String> = None;
-                let mut width: Option<u32> = None;
-                let mut height: Option<u32> = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "id" => id = map.next_value::<OptIdKey>()?.0,
-                        "file_name" => file_name = map.next_value::<OptString>()?.0,
-                        "width" => width = map.next_value::<OptPosU32>()?.0,
-                        "height" => height = map.next_value::<OptPosU32>()?.0,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                let item = match (id, file_name) {
-                    (Some(id), Some(file_name)) => {
-                        ParsedImage::Valid { id, file_name, declared: width.zip(height) }
-                    }
-                    (Some(id), None) => ParsedImage::Bad(format!("id={id}, missing or invalid `file_name`")),
-                    (None, Some(file_name)) => {
-                        ParsedImage::Bad(format!("file_name={file_name:?}, missing or invalid `id`"))
-                    }
-                    (None, None) => ParsedImage::Bad("missing or invalid `id` and `file_name`".into()),
-                };
-                Ok(ParsedImageItem(item))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ParsedImageItem, A::Error> {
-                drain_seq(seq)?;
-                Ok(ParsedImageItem(ParsedImage::Bad("expected JSON object, got array".into())))
-            }
-            fn visit_bool<E>(self, b: bool) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad(format!("expected JSON object, got {b}"))))
-            }
-            fn visit_i64<E>(self, n: i64) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad(format!("expected JSON object, got {n}"))))
-            }
-            fn visit_u64<E>(self, n: u64) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad(format!("expected JSON object, got {n}"))))
-            }
-            fn visit_f64<E>(self, n: f64) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad(format!("expected JSON object, got {n}"))))
-            }
-            fn visit_str<E>(self, s: &str) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad(format!("expected JSON object, got {s:?}"))))
-            }
-            fn visit_unit<E>(self) -> Result<ParsedImageItem, E> {
-                Ok(ParsedImageItem(ParsedImage::Bad("expected JSON object, got null".into())))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-struct OptAnnotations(Vec<AnnFields>);
-
-impl<'de> Deserialize<'de> for OptAnnotations {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptAnnotations;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OptAnnotations, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(item) = seq.next_element::<AnnItem>()? {
-                    out.push(item.0);
-                }
-                Ok(OptAnnotations(out))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<OptAnnotations, A::Error> {
-                drain_map(map)?;
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-            fn visit_unit<E>(self) -> Result<OptAnnotations, E> {
-                Ok(OptAnnotations(Vec::new()))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-struct AnnItem(AnnFields);
-
-impl<'de> Deserialize<'de> for AnnItem {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = AnnItem;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AnnItem, A::Error> {
-                let mut a = AnnFields::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "image_id" => a.image_id = map.next_value::<OptIdKey>()?.0,
-                        "category_id" => a.category_id = map.next_value::<OptWholeNumber>()?.0,
-                        "bbox" => a.bbox = map.next_value::<ParsedBbox>()?,
-                        "iscrowd" => a.iscrowd = map.next_value::<IsCrowd>()?.0,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                if a.image_id.is_none() {
-                    a.text = match a.category_id {
-                        Some(cat) => format!("missing or invalid `image_id` (category_id={cat})"),
-                        None => "missing or invalid `image_id`".into(),
-                    };
-                }
-                Ok(AnnItem(a))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<AnnItem, A::Error> {
-                drain_seq(seq)?;
-                Ok(AnnItem(AnnFields {
-                    text: "expected JSON object, got array".into(),
-                    ..Default::default()
-                }))
-            }
-            fn visit_bool<E>(self, b: bool) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields {
-                    text: format!("expected JSON object, got {b}"),
-                    ..Default::default()
-                }))
-            }
-            fn visit_i64<E>(self, n: i64) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields {
-                    text: format!("expected JSON object, got {n}"),
-                    ..Default::default()
-                }))
-            }
-            fn visit_u64<E>(self, n: u64) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields {
-                    text: format!("expected JSON object, got {n}"),
-                    ..Default::default()
-                }))
-            }
-            fn visit_f64<E>(self, n: f64) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields {
-                    text: format!("expected JSON object, got {n}"),
-                    ..Default::default()
-                }))
-            }
-            fn visit_str<E>(self, s: &str) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields {
-                    text: format!("expected JSON object, got {s:?}"),
-                    ..Default::default()
-                }))
-            }
-            fn visit_unit<E>(self) -> Result<AnnItem, E> {
-                Ok(AnnItem(AnnFields { text: "expected JSON object, got null".into(), ..Default::default() }))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
+);
