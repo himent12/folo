@@ -1,10 +1,8 @@
-//! Annotated images for `folo predict --save`: one colour per class, a box outline and a `class score` tag in a
-//! tiny built-in digit font (no font files).
+//! Annotated images for `folo predict --save`: coloured box outlines and a compact 3×5 digit tag.
 
 use folo_data::Image;
 use folo_vision::{Detection, TrackedDetection};
 
-/// Distinct, saturated colours (cycled by class id).
 const PALETTE: [[u8; 3]; 10] = [
     [255, 56, 56],
     [255, 157, 151],
@@ -44,15 +42,14 @@ fn draw_box(img: &mut Image, bbox: folo_vision::Xyxy, color_key: u32, label: &st
     let t = (short / 320).clamp(1, 6) + 1;
     let scale = (short / 400).clamp(1, 4);
     let c = class_color(color_key);
-    let (x1, y1) = (bbox.x1.round() as i64, bbox.y1.round() as i64);
-    let (x2, y2) = (bbox.x2.round() as i64, bbox.y2.round() as i64);
+    let (x1, y1, x2, y2) =
+        (bbox.x1.round() as i64, bbox.y1.round() as i64, bbox.x2.round() as i64, bbox.y2.round() as i64);
     img.fill_rect(x1, y1, x2, y1 + t, c);
     img.fill_rect(x1, y2 - t, x2, y2, c);
     img.fill_rect(x1, y1, x1 + t, y2, c);
     img.fill_rect(x2 - t, y1, x2, y2, c);
     let (gw, gh) = (4 * scale, 6 * scale);
-    let tag_w = label.len() as i64 * gw + 2 * scale;
-    let tag_h = gh + 2 * scale;
+    let (tag_w, tag_h) = (label.len() as i64 * gw + 2 * scale, gh + 2 * scale);
     let ty = if y1 - tag_h >= 0 { y1 - tag_h } else { y1 };
     img.fill_rect(x1, ty, x1 + tag_w, ty + tag_h, c);
     let ink =
@@ -68,8 +65,7 @@ fn draw_box(img: &mut Image, bbox: folo_vision::Xyxy, color_key: u32, label: &st
         for (row, bits) in g.iter().enumerate() {
             for col in 0..3 {
                 if bits & (0b100 >> col) != 0 {
-                    let px = gx + col * scale;
-                    let py = ty + scale + row as i64 * scale;
+                    let (px, py) = (gx + col * scale, ty + scale + row as i64 * scale);
                     img.fill_rect(px, py, px + scale, py + scale, ink);
                 }
             }
@@ -77,19 +73,16 @@ fn draw_box(img: &mut Image, bbox: folo_vision::Xyxy, color_key: u32, label: &st
     }
 }
 
-/// Draw `dets` onto `img`.
+/// Draw `dets` onto `img` (lowest score first so best boxes sit on top).
 pub fn annotate(img: &mut Image, dets: &[Detection]) {
-    // Lowest score first, so the best boxes end up on top.
     for d in dets.iter().rev() {
-        let label = format!("{} {:.2}", d.class, d.score);
-        draw_box(img, d.bbox, d.class, &label);
+        draw_box(img, d.bbox, d.class, &format!("{} {:.2}", d.class, d.score));
     }
 }
 
 /// Draw tracked detections onto `img` with `#<track_id> <class> <score>` tags.
 pub fn annotate_tracked(img: &mut Image, tracks: &[TrackedDetection]) {
     for tr in tracks.iter().rev() {
-        let label = format!("#{} {} {:.2}", tr.track_id, tr.class_id, tr.score);
-        draw_box(img, tr.bbox, tr.class_id, &label);
+        draw_box(img, tr.bbox, tr.class_id, &format!("#{} {} {:.2}", tr.track_id, tr.class_id, tr.score));
     }
 }

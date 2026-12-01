@@ -1,23 +1,16 @@
-//! `folo mcp`: the MCP server (folo-mcp) on stdio, embedded on the data dir, on the mock, or proxying a
-//! `folo serve`.
+//! `folo mcp`: the MCP server (`folo-mcp`) on stdio, embedded on the data dir, mock, or proxying `folo serve`.
 
 use crate::cli::McpArgs;
 use crate::output::{CliError, ExitCode};
 use crate::serve::{data_dir_in_use, data_dir_lock_failed, init_tracing};
 use crate::{data_dir, default_data_dir, serve_lock};
 
-/// `folo mcp`: MCP over stdio. stdout belongs to the protocol, so nothing else is printed there (not even with
-/// `--json`); logs go to stderr.
 pub(crate) fn mcp(args: McpArgs) -> Result<(), CliError> {
     init_tracing();
-    // Validate `--tls-ca` upfront (before touching the data dir or acquiring `serve.lock`) so an unreadable or
-    // unusable CA bundle fails immediately instead of falling through to `data_dir_in_use` or embedded mode.
     let tls_ca = serve_lock::load_tls_ca(args.tls_ca.as_deref())?;
     if args.tensor_cores && args.server.is_none() {
-        // As `folo serve --tensor-cores`: before anything creates the GPU context.
         folo_gpu::context::request_tensor_cores();
     }
-    // Embedded mode writes there; a mock or proxying server does not.
     let data_dir = if args.server.is_none() && !args.mock {
         data_dir(args.data_dir.clone())?
     } else {
@@ -30,8 +23,6 @@ pub(crate) fn mcp(args: McpArgs) -> Result<(), CliError> {
         (None, true) => folo_mcp::Backend::Mock,
         (None, false) => folo_mcp::Backend::Real,
     };
-    // Embedded, it owns the data dir as `folo serve` does. When a `folo serve` (FOLO Desktop's, say) already
-    // owns it, it goes through that server instead (not with --confine: the server reads datasets unconfined).
     let _data_lock = match backend {
         folo_mcp::Backend::Real => match serve_lock::acquire(&data_dir) {
             Ok(serve_lock::Acquire::Held(lock)) => Some(lock),
@@ -67,7 +58,6 @@ pub(crate) fn mcp(args: McpArgs) -> Result<(), CliError> {
             .await
             .map_err(|e| CliError::new(ExitCode::Runtime, "mcp_failed", e))
     });
-    // tokio's stdin reader sits on a blocking thread that cannot be interrupted; do not wait for it.
     runtime.shutdown_background();
     result
 }

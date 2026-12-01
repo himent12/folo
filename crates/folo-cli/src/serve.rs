@@ -1,8 +1,6 @@
-//! `folo serve`: the HTTP + SSE API (folo-server) and FOLO Studio, on the real store or the mock. Also the helpers
-//! `folo mcp` and `folo doctor` share with it: tracing to stderr, the data dir's lock errors, where the Studio comes
-//! from.
+//! `folo serve`: HTTP + SSE API (`folo-server`) and FOLO Studio, plus shared tracing and lock-error helpers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_cli::VERSION;
@@ -16,8 +14,7 @@ use crate::{data_dir, default_data_dir, serve_lock};
 /// The web app folder used when `--web-dir` is not given and nothing is embedded.
 pub(crate) const DEFAULT_WEB_DIR: &str = "web/dist";
 
-/// What `folo serve` serves outside `/api`: an explicit `--web-dir`, else the embedded Studio (`embed-web`
-/// builds), else `web/dist`.
+/// Resolves the static Studio source: explicit `--web-dir`, else embedded Studio, else `web/dist`.
 pub(crate) fn resolve_web(web_dir: Option<PathBuf>) -> WebSource {
     match web_dir {
         Some(dir) => WebSource::Dir(dir),
@@ -29,7 +26,6 @@ pub(crate) fn resolve_web(web_dir: Option<PathBuf>) -> WebSource {
 pub(crate) fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    // Logs always go to stderr so stdout stays clean for `--json` records.
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -44,11 +40,9 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
         .precision
         .parse()
         .map_err(|e: folo_vision::Error| CliError::new(ExitCode::Usage, "usage", e.to_string()))?;
-    // Validate TLS credentials upfront before locking the data dir, binding a port, or opening the store.
     let tls = load_tls(&args)?;
     let tls_enabled = tls.is_some();
     if args.tensor_cores {
-        // Before anything creates the GPU context: the device has to be created with them.
         folo_gpu::context::request_tensor_cores();
     }
     let data_dir = if args.mock {
@@ -56,7 +50,6 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
     } else {
         data_dir(args.data_dir.clone())?
     };
-    // One owner per data dir (the mock writes nothing): a second would stop the first one's active runs.
     let serve_lock = if args.mock {
         None
     } else {
@@ -96,13 +89,11 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
             .local_addr()
             .map_err(|e| CliError::new(ExitCode::Runtime, "bind_failed", e.to_string()))?;
         let listen = ListenUrls::from_bind(&args.host, addr, tls_enabled);
-        // Before the store opens (it can take a while): a second start can say where this one is.
         if let Some(lock) = &serve_lock
             && let Err(e) = lock.publish(&listen.url)
         {
             tracing::warn!("could not record the address in the data dir: {e}");
         }
-        // A file in place of a folder the store keeps (runs/, ...) would be listed as empty with nothing said.
         if !args.mock {
             RealStore::check_layout(&data_dir)
                 .map_err(|m| CliError::new(ExitCode::Runtime, "serve_failed", m))?;
@@ -170,20 +161,24 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn load_tls(args: &ServeArgs) -> Result<Option<folo_server::TlsConfig>, CliError> {
-    if args.tls_cert.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-        return Err(CliError::new(ExitCode::Usage, "usage", "--tls-cert must not be empty")
-            .hint("pass the path to a PEM certificate chain file to --tls-cert (or FOLO_TLS_CERT)"));
+    for (flag, env, desc, path) in [
+        ("--tls-cert", "FOLO_TLS_CERT", "PEM certificate chain", &args.tls_cert),
+        ("--tls-key", "FOLO_TLS_KEY", "PEM private key", &args.tls_key),
+    ] {
+        if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(CliError::new(ExitCode::Usage, "usage", format!("{flag} must not be empty"))
+                .hint(format!("pass the path to a {desc} file to {flag} (or {env})")));
+        }
     }
-    if args.tls_key.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-        return Err(CliError::new(ExitCode::Usage, "usage", "--tls-key must not be empty")
-            .hint("pass the path to a PEM private key file to --tls-key (or FOLO_TLS_KEY)"));
-    }
+    let pair_hint = "pass both --tls-cert and --tls-key (or FOLO_TLS_CERT and FOLO_TLS_KEY)";
     match (&args.tls_cert, &args.tls_key) {
         (None, None) => Ok(None),
-        (Some(_), None) => Err(CliError::new(ExitCode::Usage, "usage", "--tls-cert requires --tls-key")
-            .hint("pass both --tls-cert and --tls-key (or FOLO_TLS_CERT and FOLO_TLS_KEY)")),
-        (None, Some(_)) => Err(CliError::new(ExitCode::Usage, "usage", "--tls-key requires --tls-cert")
-            .hint("pass both --tls-cert and --tls-key (or FOLO_TLS_CERT and FOLO_TLS_KEY)")),
+        (Some(_), None) => {
+            Err(CliError::new(ExitCode::Usage, "usage", "--tls-cert requires --tls-key").hint(pair_hint))
+        }
+        (None, Some(_)) => {
+            Err(CliError::new(ExitCode::Usage, "usage", "--tls-key requires --tls-cert").hint(pair_hint))
+        }
         (Some(cert), Some(key)) => folo_server::TlsConfig::from_pem_files(cert, key).map(Some).map_err(|e| {
             let (exit, code) = if e.is_not_found() {
                 (ExitCode::NotFound, "path_not_found")
@@ -195,12 +190,6 @@ fn load_tls(args: &ServeArgs) -> Result<Option<folo_server::TlsConfig>, CliError
     }
 }
 
-/// Connectable URL and bound socket address derived from a bound listener.
-///
-/// When `folo serve` binds a wildcard address (`0.0.0.0` or `::`), `url` uses the matching loopback address
-/// (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) so humans and local agents immediately get a directly
-/// clickable, connectable URL (connecting to a wildcard address fails on Windows), while `bind` preserves the
-/// exact socket address the listener bound.
 #[derive(Debug, PartialEq, Eq)]
 struct ListenUrls {
     url: String,
@@ -212,14 +201,11 @@ struct ListenUrls {
 impl ListenUrls {
     fn from_bind(host: &str, addr: std::net::SocketAddr, tls: bool) -> Self {
         let host = host.trim();
-        let is_dns_name = !host.is_empty()
+        let is_dns = !host.is_empty()
             && !host.starts_with('[')
             && !host.contains('%')
             && host.parse::<std::net::IpAddr>().is_err();
-        // When TLS is active and `--host` was given as a DNS name (e.g. `localhost` or `gpu.example.com`), keep
-        // that hostname in the advertised `https://` URL (and `serve.json`) so DNS-only certificate SANs verify
-        // cleanly instead of failing against the resolved IP literal, while `bind` preserves the socket address.
-        let (url, show_bind) = if tls && is_dns_name {
+        let (url, show_bind) = if tls && is_dns {
             (format!("https://{host}:{}", addr.port()), true)
         } else {
             (serve_lock::local_url(addr, tls), addr.ip().is_unspecified())
@@ -244,9 +230,9 @@ impl ListenUrls {
     fn listening_record(
         &self,
         mock: bool,
-        web_dir: Option<&std::path::Path>,
+        web_dir: Option<&Path>,
         web_ready: bool,
-        data_dir: &std::path::Path,
+        data_dir: &Path,
         token: bool,
     ) -> serde_json::Value {
         json!({
@@ -265,33 +251,33 @@ impl ListenUrls {
     }
 }
 
-/// Another process (`folo serve`, or an embedded `folo mcp`) owns `dir`; `url` is where it listens, when it says.
-pub(crate) fn data_dir_in_use(dir: &std::path::Path, url: Option<&str>) -> CliError {
-    let dir = folo_api::json::path(dir);
+/// Another process owns `dir`; `url` is where it listens when known.
+pub(crate) fn data_dir_in_use(dir: &Path, url: Option<&str>) -> CliError {
     let hint = match url {
         Some(url) => format!("a folo serve listens on {url}; use that one, or pass another --data-dir"),
         None => "stop the other folo serve or folo mcp first, or pass another --data-dir".into(),
     };
-    CliError::new(ExitCode::Runtime, "data_dir_in_use", format!("another FOLO process is using {dir}"))
-        .hint(hint)
+    CliError::new(
+        ExitCode::Runtime,
+        "data_dir_in_use",
+        format!("another FOLO process is using {}", folo_api::json::path(dir)),
+    )
+    .hint(hint)
 }
 
-/// The data dir's lock could not be taken (not merely held elsewhere): refuse rather than share the store.
-pub(crate) fn data_dir_lock_failed(dir: &std::path::Path, e: std::io::Error) -> CliError {
+/// Acquiring the data dir's lock failed with an OS error.
+pub(crate) fn data_dir_lock_failed(dir: &Path, e: std::io::Error) -> CliError {
     let lock = folo_api::json::path(dir.join("serve.lock"));
     CliError::new(ExitCode::Runtime, "data_dir_lock_failed", format!("could not lock {lock}: {e}"))
         .hint("the data dir must be writable and support file locks; pass another --data-dir")
 }
 
-/// Maps a hostname-resolution failure before `bind()` to `bind_failed` with `--host` guidance.
 fn host_lookup_failed(host: &str, port: u16, e: std::io::Error) -> CliError {
     CliError::new(ExitCode::Runtime, "bind_failed", format!("could not bind {host}:{port}: {e}")).hint(
         "could not resolve --host; pass an IP address or resolvable hostname (e.g. 127.0.0.1 or 0.0.0.0)",
     )
 }
 
-/// Maps a `TcpListener::bind` failure to `bind_failed` with a hint that matches the failure kind: occupied ports
-/// point to `--port`, non-local addresses point to `--host`, and permission errors distinguish privileged ports.
 fn bind_failed(host: &str, port: u16, e: std::io::Error) -> CliError {
     use std::io::ErrorKind;
     let hint = match e.kind() {
@@ -318,115 +304,97 @@ mod tests {
 
     #[test]
     fn bind_failed_distinguishes_port_and_host_errors() {
-        let in_use = bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::AddrInUse, "in use"));
-        assert_eq!(in_use.code, "bind_failed");
-        let h = in_use.hint.as_deref().unwrap();
-        assert!(h.contains("--port") && !h.contains("--host"), "{h}");
-
-        let not_avail = bind_failed("203.0.113.1", 0, Error::new(ErrorKind::AddrNotAvailable, "not local"));
-        let h = not_avail.hint.as_deref().unwrap();
-        assert!(h.contains("--host") && !h.contains("--port"), "{h}");
-
-        let dns = host_lookup_failed("no-such-host.invalid", 7878, Error::other("failed to lookup address"));
-        let h = dns.hint.as_deref().unwrap();
-        assert!(h.contains("resolve --host") && !h.contains("--port"), "{h}");
-
-        let priv_denied = bind_failed("127.0.0.1", 80, Error::new(ErrorKind::PermissionDenied, "denied"));
-        let h = priv_denied.hint.as_deref().unwrap();
-        assert!(h.contains("privileged port") && h.contains(">= 1024"), "{h}");
-
-        let high_denied = bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::PermissionDenied, "denied"));
-        let h = high_denied.hint.as_deref().unwrap();
-        assert!(h.contains("exclusively bound") && !h.contains(">= 1024"), "{h}");
-
-        // A non-lookup socket error on a hostname does not claim DNS resolution failed.
-        let other = bind_failed("localhost", 7878, Error::other("too many open files"));
-        let h = other.hint.as_deref().unwrap();
-        assert!(!h.contains("resolve --host") && h.contains("--host") && h.contains("--port"), "{h}");
+        let cases: &[(CliError, &[&str], &[&str])] = &[
+            (
+                bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::AddrInUse, "in use")),
+                &["--port"],
+                &["--host"],
+            ),
+            (
+                bind_failed("203.0.113.1", 0, Error::new(ErrorKind::AddrNotAvailable, "not local")),
+                &["--host"],
+                &["--port"],
+            ),
+            (
+                host_lookup_failed("no-such-host.invalid", 7878, Error::other("lookup")),
+                &["resolve --host"],
+                &["--port"],
+            ),
+            (
+                bind_failed("127.0.0.1", 80, Error::new(ErrorKind::PermissionDenied, "denied")),
+                &["privileged port", ">= 1024"],
+                &[],
+            ),
+            (
+                bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::PermissionDenied, "denied")),
+                &["exclusively bound"],
+                &[">= 1024"],
+            ),
+            (
+                bind_failed("localhost", 7878, Error::other("too many open files")),
+                &["--host", "--port"],
+                &["resolve --host"],
+            ),
+        ];
+        for (err, must, forbid) in cases {
+            assert_eq!(err.code, "bind_failed");
+            let h = err.hint.as_deref().unwrap();
+            for s in *must {
+                assert!(h.contains(s), "missing {s:?} in {h}");
+            }
+            for s in *forbid {
+                assert!(!h.contains(s), "unexpected {s:?} in {h}");
+            }
+        }
     }
 
     #[test]
     fn listen_urls_expose_loopback_for_wildcards_and_preserve_explicit_hosts() {
-        let data = std::path::Path::new("data");
-
-        // IPv4 wildcard -> clickable IPv4 loopback URL + explicit bind address.
-        let v4_wild = ListenUrls::from_addr("0.0.0.0:7878".parse().unwrap(), false);
-        assert!(v4_wild.show_bind);
-        assert_eq!(v4_wild.url, "http://127.0.0.1:7878");
-        assert_eq!(v4_wild.bind, "0.0.0.0:7878");
-        assert_eq!(
-            v4_wild.banner_line(false),
-            format!("FOLO {VERSION} serving the real store on http://127.0.0.1:7878 (bound to 0.0.0.0:7878)")
-        );
-        let rec = v4_wild.listening_record(true, None, true, data, false);
-        assert_eq!(rec["url"], "http://127.0.0.1:7878");
-        assert_eq!(rec["api"], "http://127.0.0.1:7878/api");
-        assert_eq!(rec["bind"], "0.0.0.0:7878");
-        assert_eq!(rec["tls"], false);
-
-        // IPv6 wildcard -> clickable IPv6 loopback URL + explicit bind address.
-        let v6_wild = ListenUrls::from_addr("[::]:7878".parse().unwrap(), false);
-        assert!(v6_wild.show_bind);
-        assert_eq!(v6_wild.url, "http://[::1]:7878");
-        assert_eq!(v6_wild.bind, "[::]:7878");
-        assert_eq!(
-            v6_wild.banner_line(true),
-            format!("FOLO {VERSION} serving mock data on http://[::1]:7878 (bound to [::]:7878)")
-        );
-        let rec = v6_wild.listening_record(false, None, true, data, true);
-        assert_eq!(rec["url"], "http://[::1]:7878");
-        assert_eq!(rec["api"], "http://[::1]:7878/api");
-        assert_eq!(rec["bind"], "[::]:7878");
-        assert_eq!(rec["tls"], false);
-
-        // TLS wildcard and explicit hosts emit https:// and `"tls": true`.
-        let v4_tls = ListenUrls::from_addr("0.0.0.0:7878".parse().unwrap(), true);
-        assert_eq!(v4_tls.url, "https://127.0.0.1:7878");
-        assert_eq!(
-            v4_tls.banner_line(false),
-            format!(
-                "FOLO {VERSION} serving the real store on https://127.0.0.1:7878 (bound to 0.0.0.0:7878)"
-            )
-        );
-        let rec = v4_tls.listening_record(false, None, true, data, true);
-        assert_eq!(rec["url"], "https://127.0.0.1:7878");
-        assert_eq!(rec["api"], "https://127.0.0.1:7878/api");
-        assert_eq!(rec["tls"], true);
-
-        // TLS with a DNS `--host` preserves the DNS hostname in `url` while keeping the resolved IP in `bind`.
-        let dns_tls = ListenUrls::from_bind("localhost", "[::1]:7878".parse().unwrap(), true);
-        assert!(dns_tls.show_bind);
-        assert_eq!(dns_tls.url, "https://localhost:7878");
-        assert_eq!(dns_tls.bind, "[::1]:7878");
-        assert_eq!(
-            dns_tls.banner_line(false),
-            format!("FOLO {VERSION} serving the real store on https://localhost:7878 (bound to [::1]:7878)")
-        );
-
-        // Explicit loopback and LAN hosts stay as bound without a redundant "(bound to ...)" suffix.
-        for (raw, want_url, want_bind) in [
-            ("127.0.0.1:7878", "http://127.0.0.1:7878", "127.0.0.1:7878"),
-            ("[::1]:7878", "http://[::1]:7878", "[::1]:7878"),
-            ("192.168.1.5:7878", "http://192.168.1.5:7878", "192.168.1.5:7878"),
+        let data = Path::new("data");
+        for (host, addr, tls, mock, want_url, want_bind, show_bind) in [
+            ("0.0.0.0", "0.0.0.0:7878", false, false, "http://127.0.0.1:7878", "0.0.0.0:7878", true),
+            ("::", "[::]:7878", false, true, "http://[::1]:7878", "[::]:7878", true),
+            ("0.0.0.0", "0.0.0.0:7878", true, false, "https://127.0.0.1:7878", "0.0.0.0:7878", true),
+            ("localhost", "[::1]:7878", true, false, "https://localhost:7878", "[::1]:7878", true),
+            ("127.0.0.1", "127.0.0.1:7878", false, false, "http://127.0.0.1:7878", "127.0.0.1:7878", false),
+            ("::1", "[::1]:7878", false, false, "http://[::1]:7878", "[::1]:7878", false),
+            (
+                "192.168.1.5",
+                "192.168.1.5:7878",
+                false,
+                false,
+                "http://192.168.1.5:7878",
+                "192.168.1.5:7878",
+                false,
+            ),
         ] {
-            let l = ListenUrls::from_addr(raw.parse().unwrap(), false);
-            assert!(!l.show_bind, "{raw}");
-            assert_eq!(l.url, want_url, "{raw}");
-            assert_eq!(l.bind, want_bind, "{raw}");
-            assert_eq!(l.banner_line(false), format!("FOLO {VERSION} serving the real store on {want_url}"));
-            let rec = l.listening_record(false, None, true, data, false);
-            assert_eq!(rec["url"], want_url);
-            assert_eq!(rec["api"], format!("{want_url}/api"));
-            assert_eq!(rec["bind"], want_bind);
+            let l = ListenUrls::from_bind(host, addr.parse().unwrap(), tls);
+            assert_eq!(
+                (l.show_bind, l.url.as_str(), l.bind.as_str()),
+                (show_bind, want_url, want_bind),
+                "{host} {addr}"
+            );
+            let mode = if mock { "mock data" } else { "the real store" };
+            let want_banner = if show_bind {
+                format!("FOLO {VERSION} serving {mode} on {want_url} (bound to {want_bind})")
+            } else {
+                format!("FOLO {VERSION} serving {mode} on {want_url}")
+            };
+            assert_eq!(l.banner_line(mock), want_banner);
+            let rec = l.listening_record(mock, None, true, data, tls);
+            assert_eq!(
+                (&rec["url"], &rec["api"], &rec["bind"], &rec["tls"]),
+                (&json!(want_url), &json!(format!("{want_url}/api")), &json!(want_bind), &json!(tls))
+            );
         }
 
-        // Scoped IPv6 host is preserved verbatim.
         let scoped =
             std::net::SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1234".parse().unwrap(), 7878, 0, 7));
         let l = ListenUrls::from_addr(scoped, false);
-        assert!(!l.show_bind);
-        assert_eq!(l.url, "http://[fe80::1234%7]:7878");
-        assert_eq!(l.bind, "[fe80::1234%7]:7878");
+        assert_eq!(
+            (l.show_bind, l.url.as_str(), l.bind.as_str()),
+            (false, "http://[fe80::1234%7]:7878", "[fe80::1234%7]:7878")
+        );
         assert!(!l.banner_line(false).contains("bound to"));
     }
 }

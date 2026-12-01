@@ -1,12 +1,10 @@
-//! Glue between the CLI and the engine: opening datasets, registering the GPU backend for `--device`, and mapping
-//! engine errors to CLI errors.
+//! Glue between the CLI and the engine: opening datasets, GPU backend init, and engine error mapping.
 
 use std::path::Path;
 
 use crate::output::{CliError, ExitCode};
 
-/// Open a dataset folder or YAML/JSON file. Returns the dataset and a short name for it (the folder name, or the
-/// YAML's folder for `data.yaml`).
+/// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
 pub fn open_dataset(
     arg: &str,
     format: folo_data::Format,
@@ -14,16 +12,14 @@ pub fn open_dataset(
     open_dataset_splits(arg, format, &folo_data::Split::ALL)
 }
 
-/// Short display name for a dataset path: the folder name, or the parent folder's name for a file (`data.yaml`,
-/// COCO `.json`). Normalises `.` and `..` after resolving against the working directory so bare `data.yaml`,
-/// `./data.yaml`, `.`, and `../data.yaml` resolve to their folder's name instead of falling back to `"dataset"`.
+/// Short display name for a dataset path (the folder name, or its parent folder's name for a file).
 pub(crate) fn dataset_name(path: &Path) -> String {
     let abs = folo_data::paths::normalize(path);
     let dir = if path.is_dir() { abs.as_path() } else { abs.parent().unwrap_or(abs.as_path()) };
     dir.file_name().map_or_else(|| "dataset".to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// [`open_dataset`] building only `splits` (folo_data::open_splits); the others come back empty.
+/// [`open_dataset`] loading only `splits` (other splits remain empty).
 pub fn open_dataset_splits(
     arg: &str,
     format: folo_data::Format,
@@ -46,8 +42,7 @@ pub fn open_dataset_splits(
     Ok((ds, dataset_name(path)))
 }
 
-/// Map an engine error of `folo <command>` to a CLI error: the code of `folo_api::codes` with its exit code, the
-/// message capped ([`folo_vision::Error::summary`]) and a hint for the failures an agent can fix.
+/// Maps an engine error of `folo <command>` to a CLI error with stable code, exit code, and actionable hint.
 pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
     let code = e.code();
     let hint = match code {
@@ -65,14 +60,10 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
         _ => None,
     };
     let err = CliError::new(ExitCode::of(code), code, e.summary());
-    match hint {
-        Some(h) => err.hint(h),
-        None => err,
-    }
+    hint.map_or(err.clone(), |h| err.hint(h))
 }
 
-/// Register the GPU backend when `--device` may use a GPU (`auto`, `gpu`, `gpu:<n>`), so the engine can resolve
-/// it. Without an adapter, `auto` runs on the CPU quietly and an explicit GPU fails in the engine.
+/// Registers the GPU backend when `--device` may use a GPU (`auto`, `gpu`, `gpu:<n>`).
 pub fn init_device(device: &str) {
     let d = device.trim().to_ascii_lowercase();
     let explicit = d.starts_with("gpu") || d.starts_with("cuda");
@@ -86,24 +77,23 @@ pub fn init_device(device: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use folo_test_support::TestDir;
+
+    use super::*;
 
     #[test]
     fn dataset_name_resolves_bare_and_relative_yaml_to_parent_folder() {
-        let cwd = std::env::current_dir().unwrap();
-        let cwd_name = cwd.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(dataset_name(Path::new("data.yaml")), cwd_name);
-        assert_eq!(dataset_name(Path::new("./data.yaml")), cwd_name);
-        assert_eq!(dataset_name(Path::new(".")), cwd_name);
-
+        let cwd_name = std::env::current_dir().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        for p in ["data.yaml", "./data.yaml", "."] {
+            assert_eq!(dataset_name(Path::new(p)), cwd_name);
+        }
         let dir = TestDir::new("cli-engine-name");
         let ds = dir.join("my_widgets");
         std::fs::create_dir_all(ds.join("sub")).unwrap();
         let yaml = ds.join("data.yaml");
         std::fs::write(&yaml, "names: [widget]\n").unwrap();
-        assert_eq!(dataset_name(&ds), "my_widgets");
-        assert_eq!(dataset_name(&yaml), "my_widgets");
-        assert_eq!(dataset_name(&ds.join("sub/../data.yaml")), "my_widgets");
+        for p in [ds.as_path(), yaml.as_path(), &ds.join("sub/../data.yaml")] {
+            assert_eq!(dataset_name(p), "my_widgets");
+        }
     }
 }

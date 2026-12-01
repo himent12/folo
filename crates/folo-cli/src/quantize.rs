@@ -1,6 +1,5 @@
-//! `folo quantize`: calibrate int8 inference (docs/MODEL.md §9.6) on sample images of a dataset and write the
-//! weights (fused, `f32`) with the calibration in their metadata (`folo.quant`, docs/FORMAT.md), for
-//! `val` / `predict --precision int8`.
+//! `folo quantize`: int8 activation calibration (`docs/MODEL.md §9.6`), written as fused `f32` weights with
+//! `folo.quant` metadata (`docs/FORMAT.md`) for `val` / `predict --precision int8`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -14,7 +13,7 @@ use folo_vision::train::resolve_device;
 use folo_vision::{Detector, Precision};
 use serde_json::json;
 
-use crate::cli::{F32PolicyArg, QuantMethodArg, QuantizeArgs, SplitArg, bounds};
+use crate::cli::{F32PolicyArg, QuantMethodArg, QuantizeArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
@@ -23,11 +22,25 @@ fn nn_error(e: folo_nn::Error) -> CliError {
     engine_error("quantize", e.into())
 }
 
-fn usage(message: String) -> CliError {
+fn usage(message: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Usage, "usage", message)
 }
 
-/// Validated selective-`f32` calibration configuration derived from [`QuantizeArgs`].
+fn check_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {
+    if !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
+        return Err(usage(format!(
+            "{from} {imgsz} must be a multiple of 32 in 32..={}",
+            bounds::INFER_IMGSZ_MAX
+        )));
+    }
+    Ok(())
+}
+
+fn unknown_f32_conv(model: &Detector, name: &str, sample: &[&str]) -> CliError {
+    usage(format!("--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}", model.arch()))
+        .hint(format!("examples of eligible conv names: {}", sample.join(", ")))
+}
+
 struct SelectiveF32 {
     policy: F32PolicyArg,
     sensitivity: Option<SensitivityPolicy>,
@@ -35,20 +48,23 @@ struct SelectiveF32 {
 }
 
 fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
-    let has_auto_tuning = args.max_f32_macs.is_some()
+    let has_auto = args.max_f32_macs.is_some()
         || args.sqnr_threshold.is_some()
         || args.no_p5_head_out
         || args.no_pair_bottlenecks;
-    if args.f32_policy != F32PolicyArg::Auto && has_auto_tuning {
+    if args.f32_policy != F32PolicyArg::Auto && has_auto {
         return Err(usage(
             "--max-f32-macs, --sqnr-threshold, --no-p5-head-out, and --no-pair-bottlenecks only apply to \
-             `--f32-policy auto`"
-                .into(),
+             `--f32-policy auto`",
         )
         .hint("remove those flags, or use `--f32-policy auto`"));
     }
     let sensitivity = if args.f32_policy == F32PolicyArg::Auto {
-        let mut policy = SensitivityPolicy::default();
+        let mut policy = SensitivityPolicy {
+            include_p5_head_out: !args.no_p5_head_out,
+            pair_residual_bottlenecks: !args.no_pair_bottlenecks,
+            ..SensitivityPolicy::default()
+        };
         if let Some(frac) = args.max_f32_macs {
             if !bounds::UNIT_INTERVAL.contains_f64(frac) {
                 return Err(usage(format!("--max-f32-macs must be finite in 0..=1, got {frac}")));
@@ -61,12 +77,6 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
             }
             policy.sqnr_threshold_db = db;
         }
-        if args.no_p5_head_out {
-            policy.include_p5_head_out = false;
-        }
-        if args.no_pair_bottlenecks {
-            policy.pair_residual_bottlenecks = false;
-        }
         policy.validate().map_err(|e| usage(e.to_string()))?;
         Some(policy)
     } else {
@@ -77,13 +87,12 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
     for raw in &args.f32_conv {
         let name = raw.trim();
         if name.is_empty() {
-            return Err(usage("--f32-conv entries must not be empty".into()));
+            return Err(usage("--f32-conv entries must not be empty"));
         }
         if !explicit_convs.iter().any(|c| c == name) {
             explicit_convs.push(name.to_string());
         }
     }
-
     Ok(SelectiveF32 { policy: args.f32_policy, sensitivity, explicit_convs })
 }
 
@@ -100,15 +109,10 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     if !bounds::POSITIVE_INT.contains_u64(args.images as u64)
         || !bounds::POSITIVE_INT.contains_u64(u64::from(args.batch))
     {
-        return Err(usage("--images and --batch must be at least 1".into()));
+        return Err(usage("--images and --batch must be at least 1"));
     }
-    if let Some(imgsz) = args.imgsz
-        && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz))
-    {
-        return Err(usage(format!(
-            "--imgsz {imgsz} must be a multiple of 32 in 32..={}",
-            bounds::INFER_IMGSZ_MAX
-        )));
+    if let Some(imgsz) = args.imgsz {
+        check_imgsz(imgsz, "--imgsz")?;
     }
     let path = crate::weights::resolve(&args.model)?;
     let file = ModelFile::open(&path).map_err(|e| crate::infer::weights_error("quantize", &path, e))?;
@@ -116,11 +120,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     if !selective.explicit_convs.is_empty() {
         validate_explicit_convs(&model, &selective.explicit_convs)?;
     }
-    let split = match args.split {
-        SplitArg::Train => Split::Train,
-        SplitArg::Val => Split::Val,
-        SplitArg::Test => Split::Test,
-    };
+    let split = Split::from(args.split);
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
     let part = ds.split(split);
     if part.is_empty() {
@@ -132,15 +132,8 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     }
     let n = args.images.min(part.len());
     let imgsz = args.imgsz.unwrap_or(model.imgsz());
-    if !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
-        let from = if args.imgsz.is_some() { "--imgsz" } else { "the weights' imgsz (pass --imgsz)" };
-        return Err(usage(format!(
-            "{from} {imgsz} must be a multiple of 32 in 32..={}",
-            bounds::INFER_IMGSZ_MAX
-        )));
-    }
+    check_imgsz(imgsz, if args.imgsz.is_some() { "--imgsz" } else { "the weights' imgsz (pass --imgsz)" })?;
     let workers = args.workers.unwrap_or_else(folo_vision::train::default_workers);
-    // Claimed first, so a taken --output fails before the calibration, not after it.
     let mut output = OutputFile::new("quantize", &path, args.output.clone(), "-int8", "folo")?;
     out.human(format!("Calibrating int8 on {n} {} images at {imgsz}px (two passes)", split.as_str()));
     let t = Instant::now();
@@ -153,11 +146,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     for name in &selective.explicit_convs {
         if !by_name.contains_key(name.as_str()) && name != stem_conv {
             let sample: Vec<&str> = analysis.iter().take(6).map(|e| e.name.as_str()).collect();
-            return Err(usage(format!(
-                "--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}",
-                model.arch()
-            ))
-            .hint(format!("examples of eligible conv names: {}", sample.join(", "))));
+            return Err(unknown_f32_conv(&model, name, &sample));
         }
     }
     cal.f32_convs = selective.explicit_convs.clone();
@@ -173,7 +162,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     };
     write(&file, &model, &cal, imgsz, &mut output)?;
     let output = output.publish()?;
-    let bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(&output).map_or(0, |m| m.len());
     let method_name = match args.method {
         QuantMethodArg::Percentile => "percentile",
         QuantMethodArg::Minmax => "minmax",
@@ -213,6 +202,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
             "pair_residual_bottlenecks": p.pair_residual_bottlenecks,
         })
     });
+    let secs = t.elapsed().as_secs_f64();
     out.record(&json!({
         "path": folo_api::json::path(&output),
         "bytes": bytes,
@@ -226,7 +216,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         "f32_convs": cal.f32_convs,
         "f32_mac_fraction": f32_mac_fraction,
         "f32_layers": f32_layers,
-        "seconds": t.elapsed().as_secs_f64(),
+        "seconds": secs,
     }));
     let f32_note = if cal.f32_convs.is_empty() {
         format!("0 f32 convs ({policy_name})")
@@ -239,18 +229,15 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         )
     };
     out.human(format!(
-        "Wrote {} ({:.1} MB): {} int8 ranges ({method_name}), {f32_note} from {n} images in {:.1}s; use it with \
+        "Wrote {} ({:.1} MB): {} int8 ranges ({method_name}), {f32_note} from {n} images in {secs:.1}s; use it with \
          --precision int8",
         folo_api::json::path(&output),
         bytes as f64 / 1e6,
         cal.ranges.len(),
-        t.elapsed().as_secs_f64()
     ));
     Ok(())
 }
 
-/// Runs two-pass activation calibration on `images` randomly sampled images from `part` without yet applying any
-/// selective-`f32` policy (mirroring `folo_vision::model::quant::calibrate_sample_detector`).
 fn calibrate_raw(
     model: &Detector,
     part: &FileDataset,
@@ -276,12 +263,9 @@ fn calibrate_raw(
             Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?)
         })
     };
-    let cal = quant::calibrate_detector(model, batches, method).map_err(nn_error)?;
-    Ok((cal, n))
+    Ok((quant::calibrate_detector(model, batches, method).map_err(nn_error)?, n))
 }
 
-/// Write `model`'s fused tensors with `cal` to `output`, then open it again and check that the weights it loads are
-/// the ones `cal` was measured on.
 fn write(
     file: &ModelFile,
     model: &Detector,
@@ -291,23 +275,20 @@ fn write(
 ) -> Result<(), CliError> {
     let mut meta = file.metadata().clone();
     meta.fused = true;
-    // The file's default inference size is the one its ranges were measured at.
     meta.imgsz = imgsz;
     cal.store(&mut meta).map_err(nn_error)?;
     let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     output.write_with(|w| write_export(w, &meta, tensors, FloatDType::F32).map_err(nn_error))?;
     let back = ModelFile::open(output.tmp()).map_err(nn_error)?;
     let mut m = open_cpu(&back)?;
-    let stored = Calibration::from_metadata(back.metadata()).map_err(nn_error)?;
-    m.set_int8(stored).map_err(nn_error)?;
+    m.set_int8(Calibration::from_metadata(back.metadata()).map_err(nn_error)?).map_err(nn_error)?;
     if m.int8().is_none() {
         return Err(CliError::new(ExitCode::Runtime, "internal", "the written file lost its calibration"));
     }
     Ok(())
 }
 
-/// Zero-compute symbolic executor that walks a detector's quantised backbone/neck graph to discover every
-/// boundary name so `quant::analyze_sensitivity_detector` can run upfront without calibration data.
+/// Zero-compute symbolic executor that discovers every quantised backbone/neck boundary name upfront.
 struct BoundaryCollector {
     ranges: BTreeMap<String, [f32; 2]>,
     pending_attn_dims: Option<[usize; 4]>,
@@ -317,6 +298,10 @@ impl BoundaryCollector {
     fn record(&mut self, name: &str) {
         self.ranges.entry(name.to_string()).or_insert([0.0, 1.0]);
     }
+
+    fn conv_out(h: usize, w: usize, cfg: &folo_nn::Conv2dConfig, fallback: (usize, usize)) -> (usize, usize) {
+        folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or(fallback)
+    }
 }
 
 impl quant::walk::Exec for BoundaryCollector {
@@ -324,10 +309,9 @@ impl quant::walk::Exec for BoundaryCollector {
 
     fn stem(&mut self, name: &str, conv: &folo_nn::ConvBnAct, x: &Tensor) -> folo_nn::Result<Self::A> {
         self.record(name);
-        let [n, _, h, w] = x.dims4().map(|(n, c, h, w)| [n, c, h, w])?;
+        let (n, _, h, w) = x.dims4()?;
         let cfg = conv.conv.config();
-        let (oh, ow) =
-            folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or((h / 2, w / 2));
+        let (oh, ow) = Self::conv_out(h, w, cfg, (h / 2, w / 2));
         Ok([n, cfg.out_channels, oh, ow])
     }
 
@@ -338,11 +322,10 @@ impl quant::walk::Exec for BoundaryCollector {
         x: &Tensor,
     ) -> folo_nn::Result<Self::A> {
         self.record(name);
-        let [n, _, h, w] = x.dims4().map(|(n, c, h, w)| [n, c, h, w])?;
+        let (n, _, h, w) = x.dims4()?;
         let cfg = stem.conv.conv.config();
-        let (in_h, in_w) = if stem.spd { (h / 2, w / 2) } else { (h, w) };
-        let (oh, ow) = folo_core::cpu::q8::out_size(in_h, in_w, cfg.kernel, cfg.stride, cfg.padding)
-            .unwrap_or((h / 2, w / 2));
+        let (ih, iw) = if stem.spd { (h / 2, w / 2) } else { (h, w) };
+        let (oh, ow) = Self::conv_out(ih, iw, cfg, (h / 2, w / 2));
         Ok([n, cfg.out_channels, oh, ow])
     }
 
@@ -356,12 +339,8 @@ impl quant::walk::Exec for BoundaryCollector {
         self.record(name);
         let [n, _, h, w] = *parts[0];
         let cfg = conv.conv.config();
-        let (oh, ow) =
-            folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or((h, w));
-        let (oh, ow) = match res {
-            Some(r) => (oh.max(r[2]), ow.max(r[3])),
-            None => (oh, ow),
-        };
+        let (oh, ow) = Self::conv_out(h, w, cfg, (h, w));
+        let (oh, ow) = res.map_or((oh, ow), |r| (oh.max(r[2]), ow.max(r[3])));
         Ok([n, cfg.out_channels, oh, ow])
     }
 
@@ -370,29 +349,48 @@ impl quant::walk::Exec for BoundaryCollector {
         name: &str,
         rep: &folo_vision::model::v2::WsQARepConv3x3,
         x: &Self::A,
-        _out_f32: bool,
+        _: bool,
     ) -> folo_nn::Result<Self::A> {
         self.record(name);
         let [n, _, h, w] = *x;
-        let (oh, ow) = rep
-            .fused
-            .as_ref()
-            .and_then(|c| {
-                let cfg = c.config();
-                folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding)
-            })
-            .unwrap_or((h, w));
+        let (oh, ow) = rep.fused.as_ref().map_or((h, w), |c| Self::conv_out(h, w, c.config(), (h, w)));
         Ok([n, rep.out_channels, oh, ow])
     }
 
-    fn conv_f32(&mut self, _name: &str, _conv: &folo_nn::ConvBnAct, _x: &Self::A) -> folo_nn::Result<Tensor> {
+    fn conv_f32(&mut self, _: &str, _: &folo_nn::ConvBnAct, _: &Self::A) -> folo_nn::Result<Tensor> {
         Ok(Tensor::zeros([0]))
+    }
+    fn fullpad_gate(
+        &mut self,
+        _: &folo_vision::model::v2::FullPadGate,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> folo_nn::Result<Tensor> {
+        Ok(Tensor::zeros([0]))
+    }
+    fn dequantize(&mut self, _: &Self::A) -> folo_nn::Result<Tensor> {
+        Ok(Tensor::zeros([0]))
+    }
+    fn narrow(&mut self, x: &Self::A, _: usize, len: usize) -> folo_nn::Result<Self::A> {
+        Ok([x[0], len, x[2], x[3]])
+    }
+    fn max_pool(&mut self, x: &Self::A, _: usize) -> folo_nn::Result<Self::A> {
+        Ok(*x)
+    }
+    fn upsample2(&mut self, x: &Self::A) -> folo_nn::Result<Self::A> {
+        Ok([x[0], x[1], 2 * x[2], 2 * x[3]])
+    }
+    fn space_to_depth2_parts(&mut self, x: &Self::A, _: bool) -> folo_nn::Result<[Self::A; 4]> {
+        Ok([[x[0], x[1], x[2] / 2, x[3] / 2]; 4])
+    }
+    fn dims(&self, x: &Self::A) -> [usize; 4] {
+        *x
     }
 
     fn attend_and_pe(
         &mut self,
         a: &folo_vision::model::blocks::Attention,
-        _qkv: &Tensor,
+        _: &Tensor,
         b: usize,
         h: usize,
         w: usize,
@@ -404,7 +402,7 @@ impl quant::walk::Exec for BoundaryCollector {
     fn hyper_attend_and_scene(
         &mut self,
         h_ctx: &folo_vision::model::v2::HyperContext,
-        _av: &Tensor,
+        _: &Tensor,
         b: usize,
         h: usize,
         w: usize,
@@ -413,20 +411,11 @@ impl quant::walk::Exec for BoundaryCollector {
         Ok((Tensor::zeros([0]), Tensor::zeros([0])))
     }
 
-    fn fullpad_gate(
-        &mut self,
-        _gate: &folo_vision::model::v2::FullPadGate,
-        _feat: &Tensor,
-        _g_scene: &Tensor,
-    ) -> folo_nn::Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-
     fn conv_out_f32(
         &mut self,
         name: &str,
-        _conv: &folo_nn::ConvBnAct,
-        _parts: &[&Self::A],
+        _: &folo_nn::ConvBnAct,
+        _: &[&Self::A],
     ) -> folo_nn::Result<Tensor> {
         self.record(name);
         Ok(Tensor::zeros([0]))
@@ -434,48 +423,13 @@ impl quant::walk::Exec for BoundaryCollector {
 
     fn quantize(&mut self, name: &str, x: &Tensor) -> folo_nn::Result<Self::A> {
         self.record(name);
-        let dims = match self.pending_attn_dims.take() {
-            Some(d) => d,
-            None => {
-                let (n, c, h, w) = x.dims4()?;
-                [n, c, h, w]
-            }
-        };
-        Ok(dims)
-    }
-
-    fn dequantize(&mut self, _x: &Self::A) -> folo_nn::Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn narrow(&mut self, x: &Self::A, _start: usize, len: usize) -> folo_nn::Result<Self::A> {
-        Ok([x[0], len, x[2], x[3]])
-    }
-
-    fn max_pool(&mut self, x: &Self::A, _k: usize) -> folo_nn::Result<Self::A> {
-        Ok(*x)
-    }
-
-    fn upsample2(&mut self, x: &Self::A) -> folo_nn::Result<Self::A> {
-        Ok([x[0], x[1], 2 * x[2], 2 * x[3]])
-    }
-
-    fn space_to_depth2_parts(
-        &mut self,
-        x: &Self::A,
-        _consumer_is_f32: bool,
-    ) -> folo_nn::Result<[Self::A; 4]> {
-        let part = [x[0], x[1], x[2] / 2, x[3] / 2];
-        Ok([part; 4])
-    }
-
-    fn dims(&self, x: &Self::A) -> [usize; 4] {
-        *x
+        match self.pending_attn_dims.take() {
+            Some(d) => Ok(d),
+            None => x.dims4().map(|(n, c, h, w)| [n, c, h, w]).map_err(Into::into),
+        }
     }
 }
 
-/// Boundary name of the int8-capable input stem (honoured by `Int8Plan`'s `u8_stem && !is_f32` override in
-/// both FOLO v1 and FOLO v2-Iso, even though sensitivity analysis does not emit a weight-SQNR entry for it).
 fn stem_conv_name(model: &Detector) -> &'static str {
     match model {
         Detector::V1(_) => "backbone.stem",
@@ -483,8 +437,6 @@ fn stem_conv_name(model: &Detector) -> &'static str {
     }
 }
 
-/// Symbolic zero-compute walk over `model`'s quantised backbone/neck graph to list every int8-eligible conv
-/// name before opening calibration images or running two-pass calibration.
 fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
     let mut collector = BoundaryCollector { ranges: BTreeMap::new(), pending_attn_dims: None };
     let _g = folo_core::no_grad();
@@ -508,8 +460,11 @@ fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
         f32_convs: Vec::new(),
         weights: None,
     };
-    let analysis = quant::analyze_sensitivity_detector(model, &dummy).map_err(nn_error)?;
-    let mut names: Vec<String> = analysis.into_iter().map(|e| e.name).collect();
+    let mut names: Vec<String> = quant::analyze_sensitivity_detector(model, &dummy)
+        .map_err(nn_error)?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
     let stem = stem_conv_name(model);
     if !names.iter().any(|n| n == stem) {
         names.push(stem.to_string());
@@ -517,24 +472,17 @@ fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
     Ok(names)
 }
 
-/// Validates every `--f32-conv` name against `model`'s int8-eligible convs upfront so typos fail before
-/// calibration runs.
 fn validate_explicit_convs(model: &Detector, explicit_convs: &[String]) -> Result<(), CliError> {
     let eligible = eligible_conv_names(model)?;
     for name in explicit_convs {
         if !eligible.iter().any(|c| c == name) {
             let sample: Vec<&str> = eligible.iter().take(6).map(String::as_str).collect();
-            return Err(usage(format!(
-                "--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}",
-                model.arch()
-            ))
-            .hint(format!("examples of eligible conv names: {}", sample.join(", "))));
+            return Err(unknown_f32_conv(model, name, &sample));
         }
     }
     Ok(())
 }
 
-/// `file`'s fused `f32` model on the CPU.
 fn open_cpu(file: &ModelFile) -> Result<Detector, CliError> {
     let cpu = resolve_device("cpu").map_err(|e| engine_error("quantize", e))?;
     Detector::from_file_for_inference(file, cpu, Precision::F32.dtype()).map_err(nn_error)
@@ -544,39 +492,12 @@ fn open_cpu(file: &ModelFile) -> Result<Detector, CliError> {
 mod tests {
     use std::path::PathBuf;
 
+    use crate::cli::SplitArg;
+
     use super::*;
 
-    #[test]
-    fn quantize_rejects_invalid_imgsz_before_opening_model_or_dataset() {
-        for bad in [0, 31, 33, 8224] {
-            let args = QuantizeArgs {
-                model: PathBuf::from("nonexistent.folo"),
-                data: "nonexistent-dataset".into(),
-                split: SplitArg::Train,
-                images: 8,
-                seed: 0,
-                method: QuantMethodArg::Percentile,
-                tail: 1e-4,
-                f32_policy: F32PolicyArg::Auto,
-                max_f32_macs: None,
-                sqnr_threshold: None,
-                no_p5_head_out: false,
-                no_pair_bottlenecks: false,
-                f32_conv: Vec::new(),
-                imgsz: Some(bad),
-                batch: 4,
-                workers: None,
-                output: None,
-            };
-            let err = quantize(args, Out { json: false }).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "imgsz {bad}: {err:?}");
-            assert!(err.message.contains("--imgsz"), "{}", err.message);
-        }
-    }
-
-    #[test]
-    fn quantize_rejects_invalid_selective_f32_flags_upfront() {
-        let base = || QuantizeArgs {
+    fn base_args() -> QuantizeArgs {
+        QuantizeArgs {
             model: PathBuf::from("nonexistent.folo"),
             data: "nonexistent-dataset".into(),
             split: SplitArg::Train,
@@ -594,36 +515,38 @@ mod tests {
             batch: 4,
             workers: None,
             output: None,
-        };
-        // Out-of-range --max-f32-macs
+        }
+    }
+
+    fn assert_usage(args: QuantizeArgs, json: bool, needle: &str) {
+        let err = quantize(args, Out { json }).unwrap_err();
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{err:?}");
+        assert!(err.message.contains(needle), "expected {needle:?} in {}", err.message);
+    }
+
+    #[test]
+    fn quantize_rejects_invalid_imgsz_before_opening_model_or_dataset() {
+        for bad in [0, 31, 33, 8224] {
+            assert_usage(QuantizeArgs { imgsz: Some(bad), ..base_args() }, false, "--imgsz");
+        }
+    }
+
+    #[test]
+    fn quantize_rejects_invalid_selective_f32_flags_upfront() {
         for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
-            let err =
-                quantize(QuantizeArgs { max_f32_macs: Some(bad), ..base() }, Out { json: true }).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{bad}: {err:?}");
-            assert!(err.message.contains("--max-f32-macs"), "{}", err.message);
+            assert_usage(QuantizeArgs { max_f32_macs: Some(bad), ..base_args() }, true, "--max-f32-macs");
         }
-        // Non-finite --sqnr-threshold
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let err = quantize(QuantizeArgs { sqnr_threshold: Some(bad), ..base() }, Out { json: true })
-                .unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{bad}: {err:?}");
-            assert!(err.message.contains("--sqnr-threshold"), "{}", err.message);
+            assert_usage(QuantizeArgs { sqnr_threshold: Some(bad), ..base_args() }, true, "--sqnr-threshold");
         }
-        // Auto-only flags with --f32-policy none / p5-tail
         for policy in [F32PolicyArg::None, F32PolicyArg::P5Tail] {
-            let err = quantize(
-                QuantizeArgs { f32_policy: policy, max_f32_macs: Some(0.1), ..base() },
-                Out { json: true },
-            )
-            .unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-            assert!(err.message.contains("--f32-policy auto"), "{}", err.message);
+            assert_usage(
+                QuantizeArgs { f32_policy: policy, max_f32_macs: Some(0.1), ..base_args() },
+                true,
+                "--f32-policy auto",
+            );
         }
-        // Empty --f32-conv entry
-        let err =
-            quantize(QuantizeArgs { f32_conv: vec!["  ".into()], ..base() }, Out { json: true }).unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(err.message.contains("--f32-conv"), "{}", err.message);
+        assert_usage(QuantizeArgs { f32_conv: vec!["  ".into()], ..base_args() }, true, "--f32-conv");
     }
 
     #[test]
@@ -640,14 +563,13 @@ mod tests {
         )
         .unwrap();
         v2.fuse().unwrap();
-
         for (detector, stem) in [
             (Detector::V1(Box::new(v1)), "backbone.stem"),
             (Detector::V2(Box::new(v2)), "backbone.stem.conv"),
         ] {
-            validate_explicit_convs(&detector, &["neck.out5.cv2".to_string(), stem.to_string()])
+            validate_explicit_convs(&detector, &["neck.out5.cv2".into(), stem.into()])
                 .expect("neck.out5.cv2 and int8 stem must be accepted as eligible");
-            let err = validate_explicit_convs(&detector, &["bogus.conv".to_string()]).unwrap_err();
+            let err = validate_explicit_convs(&detector, &["bogus.conv".into()]).unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{err:?}");
             assert!(err.message.contains("bogus.conv"), "{}", err.message);
             assert!(err.hint.as_deref().unwrap_or("").contains("examples of eligible conv names"), "{err:?}");

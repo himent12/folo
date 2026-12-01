@@ -1,24 +1,4 @@
-//! The `folo` command-line tool. See `docs/CLI.md`.
-//!
-//! This file parses the command line, dispatches each subcommand (`run`), turns on the shared caches and resolves
-//! the data dir. The command tree is `folo_cli::cli` (src/cli.rs). The modules:
-//!
-//! - `serve`: `folo serve`, plus the tracing setup and data-dir lock errors `mcp` and `doctor` share.
-//! - `mcp`: `folo mcp` (the folo-mcp server on stdio).
-//! - `doctor`: `folo doctor`.
-//! - `describe`: `folo describe` (the clap tree as JSON).
-//! - `train`: `folo train` and `folo stop` (folder: config, progress, resume, stop).
-//! - `infer`: `folo val`, `folo predict` and `folo export`; `coco` (`val --coco` / `--save-json`) and `draw`
-//!   (`predict --save` images) serve it.
-//! - `quantize`: `folo quantize` (int8 calibration stored with the weights).
-//! - `dataset`: `folo dataset check | stats | synth | convert`.
-//! - `weights`: `folo weights list | pull` and published-name resolution (folder: download).
-//! - `cloud`: `folo cloud ...` through `folo_server::cloud`.
-//! - `label`: `folo label ...`, agent labeling on folo-mcp's labeling operations (folder: print).
-//! - `bench`: `folo bench ...`, vision benchmarks on folo-mcp's benchmark operations (folder: print).
-//! - `engine`: opening datasets, registering the GPU backend, engine errors as CLI errors.
-//! - `output`: `--json` records, the error envelope and the exit codes.
-//! - `serve_lock`: one owner per data dir (`serve.lock`, `serve.json`).
+//! The `folo` command-line tool (`docs/CLI.md`): parses args, dispatches subcommands, and initializes caches.
 
 mod bench;
 mod cloud;
@@ -43,8 +23,6 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use clap::CommandFactory;
-
-// The command tree is the library's (src/lib.rs), so tests parse commands with it.
 use folo_cli::cli;
 
 use cli::{Cli, Command};
@@ -54,17 +32,14 @@ fn main() -> std::process::ExitCode {
     let cli = match parse() {
         Ok(cli) => cli,
         Err(e) => {
-            // `folo mcp`'s stdout is the protocol's also when its arguments do not parse.
             let args: Vec<_> = std::env::args_os().collect();
             let json = args.iter().skip(1).any(|a| a == "--json") && !names_mcp(&args);
             return usage_error(Out { json }, &args, e);
         }
     };
-    // `folo mcp`'s stdout belongs to the protocol, also with --json: its errors go to stderr only.
     let out = Out { json: cli.json && !matches!(cli.command, Command::Mcp(_)) };
     init_caches();
     let result = run(cli, out);
-    // The process-wide GPU context is never dropped: write the pipelines it compiled before exiting.
     folo_gpu::save_pipeline_caches();
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -75,8 +50,6 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Parses the command line. `folo train` also learns which flags were given (not defaulted), so `--resume` can
-/// refuse a changed setting.
 fn parse() -> Result<Cli, clap::Error> {
     use clap::FromArgMatches;
     let matches = Cli::command().try_get_matches()?;
@@ -91,19 +64,10 @@ fn parse() -> Result<Cli, clap::Error> {
     Ok(cli)
 }
 
-/// Whether a command line that did not parse names `folo mcp`: its first subcommand token is exactly `mcp`
-/// ([`subcommand_token`]). Not clap's own recovery (`ignore_errors`), which stops at the first root-level error.
 fn names_mcp(args: &[OsString]) -> bool {
     subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp")
 }
 
-/// The argument that names the subcommand (`args[0]` is the program), whatever errors come before it: the first that
-/// is neither a root flag nor a root option's value. A root option (as `root` defines it) that takes a value and is
-/// not given one in its token (`--opt=v`, `-ov`) takes the next argument unless that starts with `-`, as clap does;
-/// anything else starting with `-` (a repeated, unknown or malformed flag) is skipped alone. `--` ends the scan with
-/// no subcommand: what follows it is a positional, and the root has none. A lone `-` is a value, as clap takes it. An
-/// argument that is not Unicode is read lossily: a flag still starts with `-` and matches no root flag, so it is
-/// skipped as an unknown one; anything else is a subcommand token that is not `mcp`.
 fn subcommand_token<'a>(root: &clap::Command, args: &'a [OsString]) -> Option<&'a OsStr> {
     let rest = args.get(1..)?;
     next_subcommand_index(root, rest).map(|i| rest[i].as_os_str())
@@ -119,7 +83,6 @@ fn next_subcommand_index(cmd: &clap::Command, args: &[OsString]) -> Option<usize
         } else if let Some(long) = s.strip_prefix("--") {
             !long.contains('=') && takes_value(cmd.get_arguments().find(|a| a.get_long() == Some(long)))
         } else if let Some(shorts) = s.strip_prefix('-').filter(|s| !s.is_empty()) {
-            // A cluster (`-ab`): the first short that takes a value takes the rest of the token, if any.
             let mut chars = shorts.chars();
             loop {
                 match chars.next() {
@@ -143,34 +106,26 @@ fn next_subcommand_index(cmd: &clap::Command, args: &[OsString]) -> Option<usize
     None
 }
 
-/// Matched subcommand path (e.g. `["dataset", "stats"]`) extracted from clap's `Usage:` line.
+fn visible_subcommand<'a>(cmd: &'a clap::Command, name: &str) -> Option<&'a clap::Command> {
+    cmd.get_subcommands().find(|c| !c.is_hide_set() && c.get_name() == name)
+}
+
 fn command_path_from_usage(root: &clap::Command, usage: &str) -> Vec<String> {
     let line = usage.lines().next().unwrap_or("");
     let rest = line.trim().strip_prefix("Usage:").unwrap_or(line).trim();
-    let mut cmd = root;
-    let mut path = Vec::new();
+    let (mut cmd, mut path) = (root, Vec::new());
     for token in rest.split_whitespace().skip(1) {
-        let Some(sub) = cmd.get_subcommands().filter(|c| !c.is_hide_set()).find(|c| c.get_name() == token)
-        else {
-            break;
-        };
+        let Some(sub) = visible_subcommand(cmd, token) else { break };
         path.push(sub.get_name().to_string());
         cmd = sub;
     }
     path
 }
 
-/// Matched subcommand path walked from raw `args` when clap's error omits a `Usage:` line (e.g. invalid enum value).
 fn subcommand_path(root: &clap::Command, args: &[OsString]) -> Vec<String> {
-    let mut cmd = root;
-    let mut rest = args.get(1..).unwrap_or(&[]);
-    let mut path = Vec::new();
+    let (mut cmd, mut rest, mut path) = (root, args.get(1..).unwrap_or(&[]), Vec::new());
     while let Some(idx) = next_subcommand_index(cmd, rest) {
-        let Some(name) = rest[idx].to_str() else { break };
-        let Some(sub) = cmd.get_subcommands().filter(|c| !c.is_hide_set()).find(|c| c.get_name() == name)
-        else {
-            break;
-        };
+        let Some(sub) = rest[idx].to_str().and_then(|n| visible_subcommand(cmd, n)) else { break };
         path.push(sub.get_name().to_string());
         cmd = sub;
         rest = &rest[idx + 1..];
@@ -178,54 +133,41 @@ fn subcommand_path(root: &clap::Command, args: &[OsString]) -> Vec<String> {
     path
 }
 
-/// Builds the structured `--json` usage error for a clap parse error, preserving clap's argument /
-/// subcommand / value suggestions and scoping the help hint to the matched subcommand.
 fn usage_cli_error(root: &clap::Command, args: &[OsString], e: &clap::Error) -> CliError {
     use clap::error::{ContextKind, ContextValue};
     let rendered = e.render().to_string();
-    // The first paragraph, on one line: a missing argument's names follow "were not provided:" on their own lines.
-    let message: Vec<&str> =
-        rendered.lines().map(str::trim).take_while(|l| !l.is_empty()).filter(|l| !l.is_empty()).collect();
+    let message: Vec<&str> = rendered.lines().map(str::trim).take_while(|l| !l.is_empty()).collect();
     let message = match message.join(" ").trim_start_matches("error: ") {
         "" => "invalid usage".to_string(),
         m => m.to_string(),
     };
 
     let mut tips = Vec::new();
+    let mut push_tip = |tip: String| {
+        if !tip.is_empty() && !tips.contains(&tip) {
+            tips.push(tip);
+        }
+    };
     let mut usage_line: Option<String> = None;
     for (kind, value) in e.context() {
         match (kind, value) {
-            (ContextKind::SuggestedArg, ContextValue::String(s))
-            | (ContextKind::SuggestedSubcommand, ContextValue::String(s))
-            | (ContextKind::SuggestedValue, ContextValue::String(s)) => {
-                let tip = format!("did you mean `{s}`?");
-                if !tips.contains(&tip) {
-                    tips.push(tip);
-                }
-            }
-            (ContextKind::SuggestedArg, ContextValue::Strings(vs))
-            | (ContextKind::SuggestedSubcommand, ContextValue::Strings(vs))
-            | (ContextKind::SuggestedValue, ContextValue::Strings(vs))
-                if !vs.is_empty() =>
-            {
-                let formatted: Vec<String> = vs.iter().map(|s| format!("`{s}`")).collect();
-                let tip = format!("did you mean {}?", formatted.join(", "));
-                if !tips.contains(&tip) {
-                    tips.push(tip);
-                }
+            (
+                ContextKind::SuggestedArg | ContextKind::SuggestedSubcommand | ContextKind::SuggestedValue,
+                ContextValue::String(s),
+            ) => push_tip(format!("did you mean `{s}`?")),
+            (
+                ContextKind::SuggestedArg | ContextKind::SuggestedSubcommand | ContextKind::SuggestedValue,
+                ContextValue::Strings(vs),
+            ) if !vs.is_empty() => {
+                let joined = vs.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+                push_tip(format!("did you mean {joined}?"));
             }
             (ContextKind::Suggested, ContextValue::StyledStrs(vs)) => {
                 for s in vs {
-                    let text = s.to_string();
-                    let text = text.trim();
-                    if !text.is_empty() && !tips.iter().any(|t| t == text) {
-                        tips.push(text.to_string());
-                    }
+                    push_tip(s.to_string().trim().to_string());
                 }
             }
-            (ContextKind::Usage, ContextValue::StyledStr(u)) => {
-                usage_line = Some(u.to_string());
-            }
+            (ContextKind::Usage, ContextValue::StyledStr(u)) => usage_line = Some(u.to_string()),
             _ => {}
         }
     }
@@ -244,19 +186,16 @@ fn usage_cli_error(root: &clap::Command, args: &[OsString], e: &clap::Error) -> 
     CliError::new(ExitCode::Usage, "usage", message).hint(hint)
 }
 
-/// Help and version go to stdout with exit 0; real parse errors are usage errors (exit 2).
 fn usage_error(out: Out, args: &[OsString], e: clap::Error) -> std::process::ExitCode {
     use clap::error::ErrorKind;
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
         let _ = e.print();
         return std::process::ExitCode::SUCCESS;
     }
-    let rendered = e.render().to_string();
     if out.json {
-        let err = usage_cli_error(&Cli::command(), args, &e);
-        out.record(&err.to_json());
+        out.record(&usage_cli_error(&Cli::command(), args, &e).to_json());
     }
-    eprint!("{rendered}");
+    eprint!("{}", e.render());
     std::process::ExitCode::from(ExitCode::Usage as u8)
 }
 
@@ -288,9 +227,6 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
     }
 }
 
-/// Turns on the on-disk caches every command shares: compiled GPU pipelines (`gpu/`) and dataset scans (`scan/`)
-/// under `$FOLO_CACHE_DIR`, else `<FOLO_HOME or ~/.folo>/cache`. `FOLO_NO_CACHE=1` leaves them off (docs/CLI.md,
-/// Caches).
 fn init_caches() {
     if std::env::var_os("FOLO_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
         return;
@@ -308,8 +244,7 @@ pub(crate) fn default_data_dir() -> PathBuf {
     folo_api::weights::home_dir()
 }
 
-/// `--data-dir` (else [`default_data_dir`]), refused when it is something other than a folder: the commands create
-/// it when it does not exist, but a file there failed every write later, as `internal`.
+/// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
 pub(crate) fn data_dir(given: Option<PathBuf>) -> Result<PathBuf, CliError> {
     let dir = given.unwrap_or_else(default_data_dir);
     if dir.exists() && !dir.is_dir() {
@@ -320,23 +255,64 @@ pub(crate) fn data_dir(given: Option<PathBuf>) -> Result<PathBuf, CliError> {
         )
         .hint("pass a folder (it is created when it does not exist)"));
     }
-    // Absolute, so what a server reports (`/api/system`, `serve.json`) means the same from any working directory.
     Ok(std::path::absolute(&dir).unwrap_or(dir))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeSet;
+
     use clap::Parser;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn find_cmd<'a>(node: &'a Value, path: &str) -> Option<&'a Value> {
+        if node["path"].as_str() == Some(path) {
+            return Some(node);
+        }
+        node.get("commands")
+            .or_else(|| node.get("subcommands"))?
+            .as_array()?
+            .iter()
+            .find_map(|c| find_cmd(c, path))
+    }
+
+    fn find_arg<'a>(cmd: &'a Value, name: &str) -> &'a Value {
+        cmd["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing on {}", cmd["path"]))
+    }
+
+    fn describe_path(path: &[&str]) -> Value {
+        let p: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        describe::describe(&Cli::command(), &p, false).unwrap()
+    }
+
+    fn described_pair(
+        root: &clap::Command,
+        all: &Value,
+        cmd_path: &str,
+        arg_id: &str,
+    ) -> (Value, Value, Value) {
+        let sub_path: Vec<String> = cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
+        let scoped = describe::describe(root, &sub_path, false)
+            .unwrap_or_else(|e| panic!("{cmd_path} missing from clap tree: {e:?}"));
+        let from_all =
+            find_cmd(all, cmd_path).unwrap_or_else(|| panic!("{cmd_path} missing from describe_all"));
+        let a_scoped = find_arg(&scoped, arg_id).clone();
+        let a_all = find_arg(from_all, arg_id).clone();
+        (scoped, a_scoped, a_all)
+    }
 
     #[test]
     fn clap_tree_is_valid() {
         Cli::command().debug_assert();
     }
 
-    /// `names_mcp` over raw command lines: the first subcommand token decides, whatever error comes before it; a
-    /// line whose first subcommand token is not exactly `mcp` keeps the JSON usage record.
     #[test]
     fn names_mcp_reads_the_first_subcommand_token() {
         let names = |root: &clap::Command, line: &str| {
@@ -346,12 +322,10 @@ mod tests {
         for (line, want) in [
             ("folo mcp --json --extra", true),
             ("folo --json mcp --extra", true),
-            // Root-level errors before `mcp`: a repeated flag, a value for a flag, an unknown flag.
             ("folo --json --json mcp", true),
             ("folo --json=true mcp --json", true),
             ("folo --bogus mcp --json", true),
             ("folo -x mcp --json", true),
-            // `--` ends the options: `mcp` after it is a stray positional (clap's "unexpected argument").
             ("folo --json -- mcp", false),
             ("folo --json", false),
             ("folo mcpp --json", false),
@@ -361,25 +335,20 @@ mod tests {
         ] {
             assert_eq!(names(&Cli::command(), line), want, "{line}");
         }
-        // A root option that takes a value (the root has none today) is read from clap's definition of it.
         let root = Cli::command().arg(clap::Arg::new("dir").long("dir").short('d'));
         for (line, want) in [
             ("folo --dir x mcp --json", true),
             ("folo --dir=x mcp --json", true),
             ("folo -dx mcp --json", true),
             ("folo -d x mcp --json", true),
-            // Missing its value: clap does not take a flag as one.
             ("folo --dir --json mcp", true),
             ("folo -d --json mcp", true),
-            // A value equal to `mcp` is a value.
             ("folo --dir mcp --json", false),
             ("folo -d mcp --json", false),
-            // A lone `-` is a value.
             ("folo --dir - mcp --json", true),
         ] {
             assert_eq!(names(&root, line), want, "{line}");
         }
-        // An argument that is not Unicode: a flag is skipped as an unknown one, anything else names a subcommand.
         let not_unicode = |prefix: &str| -> OsString {
             #[cfg(windows)]
             {
@@ -400,8 +369,9 @@ mod tests {
 
     #[test]
     fn train_defaults_match_the_api() {
-        let cli = Cli::try_parse_from(["folo", "train", "--data", "d"]).unwrap();
-        let Command::Train(t) = cli.command else { panic!() };
+        let Command::Train(t) = Cli::try_parse_from(["folo", "train", "--data", "d"]).unwrap().command else {
+            panic!()
+        };
         let c: folo_server::api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
         assert_eq!(t.model, c.arch.as_str());
         assert_eq!(
@@ -418,20 +388,14 @@ mod tests {
         assert_eq!((t.hsv.as_slice(), t.close_mosaic), (a.hsv.as_slice(), a.close_mosaic));
     }
 
-    /// Help strings that state a computed default state the code's: `--workers` is
-    /// `folo_vision::train::default_workers` (at most 16, not 8), and `export --output` names every default file.
     #[test]
     fn help_states_the_computed_defaults() {
-        let d = describe::describe(&Cli::command(), &[], false).unwrap();
-        let help = |cmd: &str, arg: &str| {
-            let c = d["commands"].as_array().unwrap().iter().find(|c| c["name"] == cmd).unwrap();
-            let a = c["args"].as_array().unwrap().iter().find(|a| a["name"] == arg).unwrap();
-            a["help"].as_str().unwrap().to_string()
-        };
-        for cmd in ["train", "val"] {
-            assert!(help(cmd, "workers").contains("min(cores, 16)"), "{cmd}: {}", help(cmd, "workers"));
+        let d = describe_path(&[]);
+        for cmd in ["folo train", "folo val"] {
+            let h = find_arg(find_cmd(&d, cmd).unwrap(), "workers")["help"].as_str().unwrap();
+            assert!(h.contains("min(cores, 16)"), "{cmd}: {h}");
         }
-        let output = help("export", "output");
+        let output = find_arg(find_cmd(&d, "folo export").unwrap(), "output")["help"].as_str().unwrap();
         for name in
             ["-f16.folo", "-fused.folo", "-weights.folo", ".onnx", "-decoded.onnx", "-decoded-f16.onnx"]
         {
@@ -451,83 +415,69 @@ mod tests {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
         assert_eq!(d["global_args"][0]["long"], "--json");
-        let serve = d["commands"].as_array().unwrap().iter().find(|c| c["name"] == "serve").unwrap();
-        let port = serve["args"].as_array().unwrap().iter().find(|a| a["name"] == "port").unwrap();
-        assert_eq!(port["type"], "integer");
-        assert_eq!(port["default"], "7878");
-        let mock = serve["args"].as_array().unwrap().iter().find(|a| a["name"] == "mock").unwrap();
-        assert_eq!(mock["type"], "boolean");
-        let dataset = d["commands"].as_array().unwrap().iter().find(|c| c["name"] == "dataset").unwrap();
-        let synth = dataset["subcommands"].as_array().unwrap().iter().find(|c| c["name"] == "synth").unwrap();
-        assert_eq!(synth["path"], "folo dataset synth");
-        let classes = synth["args"].as_array().unwrap().iter().find(|a| a["name"] == "classes").unwrap();
-        assert_eq!(classes["default"], json!(["circle", "square", "triangle"]));
-        let train = d["commands"].as_array().unwrap().iter().find(|c| c["name"] == "train").unwrap();
-        let opt = train["args"].as_array().unwrap().iter().find(|a| a["name"] == "optimizer").unwrap();
+        let serve = find_cmd(&d, "folo serve").unwrap();
+        assert_eq!(
+            (&find_arg(serve, "port")["type"], &find_arg(serve, "port")["default"]),
+            (&json!("integer"), &json!("7878"))
+        );
+        assert_eq!(find_arg(serve, "mock")["type"], "boolean");
+        let synth = find_cmd(&d, "folo dataset synth").unwrap();
+        assert_eq!(find_arg(synth, "classes")["default"], json!(["circle", "square", "triangle"]));
+        let opt = find_arg(find_cmd(&d, "folo train").unwrap(), "optimizer");
         assert_eq!(opt["type"], "enum");
-        // auto, sgd, adamw, musgd.
         assert_eq!(opt["possible_values"].as_array().unwrap().len(), 4);
         assert!(opt["possible_values"].to_string().contains("musgd"), "{}", opt["possible_values"]);
     }
 
     #[test]
     fn usage_cli_error_preserves_suggestions_and_scopes_help() {
-        let parse_err = |argv: &[&str]| {
+        let hint_of = |argv: &[&str]| {
             let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
             let err = Cli::command().try_get_matches_from(&args).unwrap_err();
-            usage_cli_error(&Cli::command(), &args, &err)
+            usage_cli_error(&Cli::command(), &args, &err).hint.unwrap()
         };
-
-        // Flag typo on a subcommand: keeps clap's `--batch` suggestion and scopes help to `folo train`.
-        let e = parse_err(&["folo", "train", "--batc", "2", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert!(hint.contains("`--batch`"), "{hint}");
-        assert!(hint.contains("`folo train --help`"), "{hint}");
-        assert!(hint.contains("`folo describe train --json`"), "{hint}");
-
-        // Nested subcommand typo: keeps clap's `stats` suggestion and scopes help to `folo dataset`.
-        let e = parse_err(&["folo", "dataset", "stat", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert!(hint.contains("`stats`"), "{hint}");
-        assert!(hint.contains("`folo dataset --help`"), "{hint}");
-        assert!(hint.contains("`folo describe dataset --json`"), "{hint}");
-
-        // Invalid enum value (no `Usage:` line from clap): falls back to raw args for subcommand path.
-        let e = parse_err(&["folo", "train", "--data", "d", "--optimizer", "adam", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert!(hint.contains("`adamw`"), "{hint}");
-        assert!(hint.contains("`folo train --help`"), "{hint}");
-
-        // Nested subcommand missing required arg: scoped to `folo dataset stats`.
-        let e = parse_err(&["folo", "dataset", "stats", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert_eq!(hint, "run `folo dataset stats --help` or `folo describe dataset stats --json`");
-
-        // Top-level unknown subcommand typo: keeps `train` suggestion and top-level help.
-        let e = parse_err(&["folo", "trani", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert!(hint.contains("`train`"), "{hint}");
-        assert!(hint.contains("`folo --help`"), "{hint}");
-
-        // Root-level flag errors before a valid subcommand stay scoped to root, not the subcommand.
-        let e = parse_err(&["folo", "--bogus", "dataset", "stats", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert_eq!(hint, "run `folo --help` or `folo describe --json`");
-
-        let e = parse_err(&["folo", "--jso", "train", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert!(hint.contains("`--json`"), "{hint}");
-        assert!(hint.contains("`folo --help`"), "{hint}");
-        assert!(!hint.contains("folo train"), "{hint}");
-
-        // Command group missing its subcommand: scoped to that command group.
-        let e = parse_err(&["folo", "dataset", "--json"]);
-        let hint = e.hint.as_deref().unwrap();
-        assert_eq!(hint, "run `folo dataset --help` or `folo describe dataset --json`");
+        for (argv, must, forbid) in [
+            (
+                &["folo", "train", "--batc", "2", "--json"][..],
+                &["`--batch`", "`folo train --help`", "`folo describe train --json`"][..],
+                &[][..],
+            ),
+            (
+                &["folo", "dataset", "stat", "--json"],
+                &["`stats`", "`folo dataset --help`", "`folo describe dataset --json`"],
+                &[],
+            ),
+            (
+                &["folo", "train", "--data", "d", "--optimizer", "adam", "--json"],
+                &["`adamw`", "`folo train --help`"],
+                &[],
+            ),
+            (&["folo", "trani", "--json"], &["`train`", "`folo --help`"], &[]),
+            (&["folo", "--jso", "train", "--json"], &["`--json`", "`folo --help`"], &["folo train"]),
+        ] {
+            let h = hint_of(argv);
+            for s in must {
+                assert!(h.contains(s), "{argv:?}: {h}");
+            }
+            for s in forbid {
+                assert!(!h.contains(s), "{argv:?}: {h}");
+            }
+        }
+        for (argv, exact) in [
+            (
+                &["folo", "dataset", "stats", "--json"][..],
+                "run `folo dataset stats --help` or `folo describe dataset stats --json`",
+            ),
+            (
+                &["folo", "--bogus", "dataset", "stats", "--json"],
+                "run `folo --help` or `folo describe --json`",
+            ),
+            (&["folo", "dataset", "--json"], "run `folo dataset --help` or `folo describe dataset --json`"),
+        ] {
+            assert_eq!(hint_of(argv), exact, "{argv:?}");
+        }
     }
 
-    /// Every command/subcommand in the CLI tree that defines `--server` binds it to `FOLO_SERVER`, exposes
-    /// `--tls-ca` bound to `FOLO_TLS_CA`, and rejects empty `--server` values.
     #[test]
     fn server_flag_advertises_folo_server_env_everywhere() {
         fn check_cmd(cmd: &clap::Command, found: &mut Vec<String>, prefix: &str) {
@@ -536,23 +486,14 @@ mod tests {
             } else {
                 format!("{prefix} {}", cmd.get_name())
             };
-            let mut has_server = false;
-            let mut has_tls_ca = false;
+            let (mut has_server, mut has_tls_ca) = (false, false);
             for arg in cmd.get_arguments() {
                 if arg.get_long() == Some("server") {
-                    assert_eq!(
-                        arg.get_env().and_then(|e| e.to_str()),
-                        Some("FOLO_SERVER"),
-                        "{path} --server must bind FOLO_SERVER"
-                    );
+                    assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("FOLO_SERVER"), "{path}");
                     has_server = true;
                 }
                 if arg.get_long() == Some("tls-ca") {
-                    assert_eq!(
-                        arg.get_env().and_then(|e| e.to_str()),
-                        Some("FOLO_TLS_CA"),
-                        "{path} --tls-ca must bind FOLO_TLS_CA"
-                    );
+                    assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("FOLO_TLS_CA"), "{path}");
                     has_tls_ca = true;
                 }
             }
@@ -566,15 +507,11 @@ mod tests {
         }
         let mut found = Vec::new();
         check_cmd(&Cli::command(), &mut found, "");
-        assert!(found.contains(&"folo mcp".to_string()), "{found:?}");
-        assert!(found.contains(&"folo train".to_string()), "{found:?}");
-        assert!(found.contains(&"folo bench catalog".to_string()), "{found:?}");
-        assert!(found.contains(&"folo bench compare".to_string()), "{found:?}");
-        assert!(found.contains(&"folo label jobs".to_string()), "{found:?}");
-        // All 1 mcp + 1 train + 9 bench + 12 label subcommands expose --server with FOLO_SERVER and --tls-ca with FOLO_TLS_CA.
+        for want in ["folo mcp", "folo train", "folo bench catalog", "folo bench compare", "folo label jobs"]
+        {
+            assert!(found.contains(&want.to_string()), "{found:?}");
+        }
         assert_eq!(found.len(), 23, "{found:?}");
-
-        // Explicit empty `--server ""` is rejected as a usage error.
         for argv in [
             &["folo", "mcp", "--server", ""][..],
             &["folo", "train", "--data", "d", "--cloud", "cc_1", "--server", ""],
@@ -586,382 +523,307 @@ mod tests {
         }
     }
 
-    /// `folo describe` surfaces flag aliases, enum value aliases, env vars, symmetric conflicts, and
-    /// required/exclusive argument groups without leaking derive-generated struct groups.
     #[test]
     fn describe_surfaces_aliases_env_conflicts_and_groups() {
-        let arg = |cmd: &serde_json::Value, name: &str| {
-            cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone()
-        };
-
-        // `train`: `--model` alias `--arch`, symmetric `--model`/`--weights` conflict, `end2end` value alias on
-        // `--head`, and required non-exclusive `input` group (`--data`, `--resume`).
-        let train = describe::describe(&Cli::command(), &["train".into()], false).unwrap();
-        assert_eq!(arg(&train, "model")["aliases"], json!(["--arch"]));
-        assert_eq!(arg(&train, "model")["conflicts_with"], json!(["--weights"]));
-        assert_eq!(arg(&train, "weights")["conflicts_with"], json!(["--model"]));
-        let head_vals = arg(&train, "head")["possible_values"].as_array().unwrap().clone();
-        let o2o = head_vals.iter().find(|v| v["value"] == "o2o").unwrap();
+        let train = describe_path(&["train"]);
+        assert_eq!(find_arg(&train, "model")["aliases"], json!(["--arch"]));
+        assert_eq!(find_arg(&train, "model")["conflicts_with"], json!(["--weights"]));
+        assert_eq!(find_arg(&train, "weights")["conflicts_with"], json!(["--model"]));
+        let o2o = find_arg(&train, "head")["possible_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["value"] == "o2o")
+            .unwrap();
         assert_eq!(o2o["aliases"], json!(["end2end"]));
         assert_eq!(
             train["groups"],
             json!([{ "name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"] }])
         );
 
-        // `val`: symmetric `--half` <-> `--precision` conflict.
-        let val = describe::describe(&Cli::command(), &["val".into()], false).unwrap();
-        assert_eq!(arg(&val, "half")["conflicts_with"], json!(["--precision"]));
-        assert_eq!(arg(&val, "precision")["conflicts_with"], json!(["--half"]));
+        let val = describe_path(&["val"]);
+        assert_eq!(find_arg(&val, "half")["conflicts_with"], json!(["--precision"]));
+        assert_eq!(find_arg(&val, "precision")["conflicts_with"], json!(["--half"]));
         assert_eq!(val["groups"], json!([]));
 
-        // `serve`: `--tls-cert` / `--tls-key` path flags with env vars, symmetric `requires`, and `--port` bounds.
-        let serve = describe::describe(&Cli::command(), &["serve".into()], false).unwrap();
-        assert_eq!(arg(&serve, "tls_cert")["type"], json!("path"));
-        assert_eq!(arg(&serve, "tls_cert")["env"], json!("FOLO_TLS_CERT"));
-        assert_eq!(arg(&serve, "tls_cert")["requires"], json!(["--tls-key"]));
-        assert_eq!(arg(&serve, "tls_key")["type"], json!("path"));
-        assert_eq!(arg(&serve, "tls_key")["env"], json!("FOLO_TLS_KEY"));
-        assert_eq!(arg(&serve, "tls_key")["requires"], json!(["--tls-cert"]));
-        assert_eq!(arg(&serve, "host")["requires"], json!([]));
-        assert_eq!(arg(&serve, "port")["bounds"], json!({ "minimum": 0, "maximum": 65535 }));
-        assert!(arg(&serve, "port")["help"].as_str().unwrap().contains("[0..=65535]"));
+        let serve = describe_path(&["serve"]);
+        for (name, env, req) in
+            [("tls_cert", "FOLO_TLS_CERT", "--tls-key"), ("tls_key", "FOLO_TLS_KEY", "--tls-cert")]
+        {
+            let a = find_arg(&serve, name);
+            assert_eq!((&a["type"], &a["env"], &a["requires"]), (&json!("path"), &json!(env), &json!([req])));
+        }
+        assert_eq!(find_arg(&serve, "host")["requires"], json!([]));
+        assert_eq!(find_arg(&serve, "port")["bounds"], json!({ "minimum": 0, "maximum": 65535 }));
+        assert!(find_arg(&serve, "port")["help"].as_str().unwrap().contains("[0..=65535]"));
 
-        // `mcp`: `FOLO_SERVER` / `FOLO_TLS_CA` env and symmetric `--mock` conflicts.
-        let mcp = describe::describe(&Cli::command(), &["mcp".into()], false).unwrap();
-        assert_eq!(arg(&mcp, "server")["env"], json!("FOLO_SERVER"));
-        assert_eq!(arg(&mcp, "server")["conflicts_with"], json!(["--mock"]));
-        assert_eq!(arg(&mcp, "tls_ca")["type"], json!("path"));
-        assert_eq!(arg(&mcp, "tls_ca")["env"], json!("FOLO_TLS_CA"));
-        assert_eq!(arg(&mcp, "tls_ca")["conflicts_with"], json!(["--mock"]));
-        assert_eq!(arg(&mcp, "mock")["conflicts_with"], json!(["--server", "--tls-ca"]));
+        let mcp = describe_path(&["mcp"]);
+        assert_eq!(
+            (&find_arg(&mcp, "server")["env"], &find_arg(&mcp, "server")["conflicts_with"]),
+            (&json!("FOLO_SERVER"), &json!(["--mock"]))
+        );
+        assert_eq!(
+            (
+                &find_arg(&mcp, "tls_ca")["type"],
+                &find_arg(&mcp, "tls_ca")["env"],
+                &find_arg(&mcp, "tls_ca")["conflicts_with"]
+            ),
+            (&json!("path"), &json!("FOLO_TLS_CA"), &json!(["--mock"]))
+        );
+        assert_eq!(find_arg(&mcp, "mock")["conflicts_with"], json!(["--server", "--tls-ca"]));
 
-        // `bench create`: required exclusive `source` group and symmetric group conflicts.
-        let bcreate = describe::describe(&Cli::command(), &["bench".into(), "create".into()], false).unwrap();
+        let bcreate = describe_path(&["bench", "create"]);
         assert_eq!(
             bcreate["groups"],
-            json!([{
-                "name": "source",
-                "required": true,
-                "exclusive": true,
-                "args": ["--dataset", "--data", "--label-job", "--generated"]
-            }])
+            json!([{ "name": "source", "required": true, "exclusive": true, "args": ["--dataset", "--data", "--label-job", "--generated"] }])
         );
-        assert_eq!(
-            arg(&bcreate, "dataset")["conflicts_with"],
-            json!(["--data", "--generated", "--label-job"])
-        );
-        assert_eq!(
-            arg(&bcreate, "data")["conflicts_with"],
-            json!(["--dataset", "--generated", "--label-job"])
-        );
-        assert_eq!(
-            arg(&bcreate, "label_job")["conflicts_with"],
-            json!(["--data", "--dataset", "--generated", "--split"])
-        );
-        assert_eq!(
-            arg(&bcreate, "generated")["conflicts_with"],
-            json!(["--data", "--dataset", "--label-job", "--split"])
-        );
-        assert_eq!(arg(&bcreate, "split")["conflicts_with"], json!(["--generated", "--label-job"]));
-        assert_eq!(arg(&bcreate, "generated")["aliases"], json!(["--synthetic"]));
+        for (name, conflicts) in [
+            ("dataset", json!(["--data", "--generated", "--label-job"])),
+            ("data", json!(["--dataset", "--generated", "--label-job"])),
+            ("label_job", json!(["--data", "--dataset", "--generated", "--split"])),
+            ("generated", json!(["--data", "--dataset", "--label-job", "--split"])),
+            ("split", json!(["--generated", "--label-job"])),
+        ] {
+            assert_eq!(find_arg(&bcreate, name)["conflicts_with"], conflicts, "{name}");
+        }
+        assert_eq!(find_arg(&bcreate, "generated")["aliases"], json!(["--synthetic"]));
 
-        // `dataset check`: `warn` alias on `warning` enum value.
-        let dcheck = describe::describe(&Cli::command(), &["dataset".into(), "check".into()], false).unwrap();
-        let sev_vals = arg(&dcheck, "min_severity")["possible_values"].as_array().unwrap().clone();
-        let warning = sev_vals.iter().find(|v| v["value"] == "warning").unwrap();
+        let dcheck = describe_path(&["dataset", "check"]);
+        let warning = find_arg(&dcheck, "min_severity")["possible_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["value"] == "warning")
+            .unwrap();
         assert_eq!(warning["aliases"], json!(["warn"]));
 
-        // `label set`: `--expect` is required at the CLI layer, matching runtime enforcement.
-        let lset = describe::describe(&Cli::command(), &["label".into(), "set".into()], false).unwrap();
-        assert_eq!(arg(&lset, "expect")["required"], json!(true));
+        assert_eq!(find_arg(&describe_path(&["label", "set"]), "expect")["required"], json!(true));
 
-        // `export`: symmetric `--batch` <-> `--dynamic` / `--dynamic-batch` conflicts.
-        let export = describe::describe(&Cli::command(), &["export".into()], false).unwrap();
-        assert_eq!(arg(&export, "batch")["conflicts_with"], json!(["--dynamic", "--dynamic-batch"]));
-        assert_eq!(arg(&export, "dynamic")["conflicts_with"], json!(["--batch"]));
-        assert_eq!(arg(&export, "dynamic_batch")["conflicts_with"], json!(["--batch"]));
+        let export = describe_path(&["export"]);
+        assert_eq!(find_arg(&export, "batch")["conflicts_with"], json!(["--dynamic", "--dynamic-batch"]));
+        assert_eq!(find_arg(&export, "dynamic")["conflicts_with"], json!(["--batch"]));
+        assert_eq!(find_arg(&export, "dynamic_batch")["conflicts_with"], json!(["--batch"]));
 
-        // Command alias lookup works cleanly on a synthetic command tree with a visible command alias.
         let synthetic =
             clap::Command::new("root").subcommand(clap::Command::new("check").visible_alias("verify").arg(
                 clap::Arg::new("fast").long("fast").visible_short_alias('f').action(clap::ArgAction::SetTrue),
             ));
         let via_alias = describe::describe(&synthetic, &["verify".into()], false).unwrap();
-        assert_eq!(via_alias["name"], "check");
-        assert_eq!(via_alias["aliases"], json!(["verify"]));
-        assert_eq!(arg(&via_alias, "fast")["aliases"], json!(["-f"]));
-        assert_eq!(arg(&via_alias, "fast")["bounds"], json!(null));
+        assert_eq!((&via_alias["name"], &via_alias["aliases"]), (&json!("check"), &json!(["verify"])));
+        assert_eq!(
+            (&find_arg(&via_alias, "fast")["aliases"], &find_arg(&via_alias, "fast")["bounds"]),
+            (&json!(["-f"]), &json!(null))
+        );
     }
 
-    /// Every validated numeric argument exposes its accepted bounds in `folo describe` and concise range text in
-    /// `--help`, matching the validation hints emitted on `invalid_config`.
     #[test]
     fn describe_exposes_numeric_bounds_for_validated_args() {
-        let arg = |cmd: &serde_json::Value, name: &str| {
-            cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone()
-        };
+        let unit = json!({ "minimum": 0.0, "maximum": 1.0 });
+        let pos = json!({ "minimum": 1 });
+        let infer_imgsz = json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 });
+        type BoundCase<'a> = (&'a [&'a str], &'a [(&'a str, Value)]);
+        let cases: &[BoundCase<'_>] = &[
+            (
+                &["predict"],
+                &[
+                    ("conf", unit.clone()),
+                    ("iou", unit.clone()),
+                    ("fusion_iou", unit.clone()),
+                    ("max_det", pos.clone()),
+                    ("imgsz", infer_imgsz.clone()),
+                    ("model", Value::Null),
+                    ("half", Value::Null),
+                ],
+            ),
+            (
+                &["val"],
+                &[
+                    ("conf", unit.clone()),
+                    ("iou", unit.clone()),
+                    ("fusion_iou", unit.clone()),
+                    ("max_det", pos.clone()),
+                    ("batch", pos.clone()),
+                    ("imgsz", json!({ "minimum": 32, "multiple_of": 32 })),
+                ],
+            ),
+            (
+                &["export"],
+                &[("imgsz", infer_imgsz.clone()), ("batch", pos.clone()), ("max_det", pos.clone())],
+            ),
+            (
+                &["train"],
+                &[
+                    ("epochs", json!({ "minimum": 1, "maximum": 10_000 })),
+                    ("auto_batch_target", json!({ "minimum": 0.25, "maximum": 0.95 })),
+                    ("imgsz", json!({ "minimum": 64, "maximum": 4096, "multiple_of": 32 })),
+                    ("lr0", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
+                    ("lrf", json!({ "exclusive_minimum": 0.0, "maximum": 1.0 })),
+                    ("scale", json!({ "minimum": 0.0, "exclusive_maximum": 1.0 })),
+                    ("mosaic", unit.clone()),
+                    ("warmup_epochs", json!({ "minimum": 0.0 })),
+                    ("max_preempt_retries", json!({ "minimum": 0, "maximum": 20 })),
+                    ("max_hours", json!({ "minimum": 0.25, "maximum": 720.0 })),
+                    ("disk_gb", json!({ "minimum": 10, "maximum": 4096 })),
+                ],
+            ),
+            (
+                &["quantize"],
+                &[
+                    ("tail", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 })),
+                    ("imgsz", infer_imgsz),
+                    ("images", pos.clone()),
+                    ("batch", pos),
+                    ("max_f32_macs", unit),
+                ],
+            ),
+            (
+                &["bench", "create"],
+                &[
+                    ("images", json!({ "minimum": 1, "maximum": 5000 })),
+                    ("imgsz", json!({ "minimum": 32, "maximum": 4096 })),
+                    ("max_images", json!({ "minimum": 1, "maximum": 5000 })),
+                    ("seed", json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })),
+                ],
+            ),
+        ];
+        for (path, checks) in cases {
+            let cmd = describe_path(path);
+            for (name, want) in *checks {
+                assert_eq!(find_arg(&cmd, name)["bounds"], *want, "{path:?} {name}");
+            }
+        }
+        for (path, arg_name, needle) in [
+            (&["predict"][..], "conf", "[0..=1]"),
+            (&["predict"], "imgsz", "[32..=8192, multiple of 32]"),
+            (&["val"], "imgsz", "[>= 32, multiple of 32]"),
+            (&["bench", "create"], "seed", "[0..=9007199254740991]"),
+        ] {
+            let h = find_arg(&describe_path(path), arg_name)["help"].as_str().unwrap().to_string();
+            assert!(h.contains(needle), "{path:?} {arg_name}: {h}");
+        }
 
-        let predict = describe::describe(&Cli::command(), &["predict".into()], false).unwrap();
-        assert_eq!(arg(&predict, "conf")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&predict, "iou")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&predict, "fusion_iou")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&predict, "max_det")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(
-            arg(&predict, "imgsz")["bounds"],
-            json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })
-        );
-        assert_eq!(arg(&predict, "model")["bounds"], json!(null));
-        assert_eq!(arg(&predict, "half")["bounds"], json!(null));
-        assert!(arg(&predict, "conf")["help"].as_str().unwrap().contains("[0..=1]"));
-        assert!(arg(&predict, "imgsz")["help"].as_str().unwrap().contains("[32..=8192, multiple of 32]"));
+        let bench_compare = describe_path(&["bench", "compare"]);
+        assert_eq!(find_arg(&bench_compare, "min_delta")["requires"], json!(["--fail-on-regression"]));
+        assert_eq!(find_arg(&bench_compare, "min_delta")["default"], json!("0.0"));
 
-        let val = describe::describe(&Cli::command(), &["val".into()], false).unwrap();
-        assert_eq!(arg(&val, "conf")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&val, "iou")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&val, "fusion_iou")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&val, "max_det")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(arg(&val, "batch")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(arg(&val, "imgsz")["bounds"], json!({ "minimum": 32, "multiple_of": 32 }));
-        assert!(arg(&val, "imgsz")["help"].as_str().unwrap().contains("[>= 32, multiple of 32]"));
-
-        let export = describe::describe(&Cli::command(), &["export".into()], false).unwrap();
-        assert_eq!(
-            arg(&export, "imgsz")["bounds"],
-            json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })
-        );
-        assert_eq!(arg(&export, "batch")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(arg(&export, "max_det")["bounds"], json!({ "minimum": 1 }));
-
-        let train = describe::describe(&Cli::command(), &["train".into()], false).unwrap();
-        assert_eq!(arg(&train, "epochs")["bounds"], json!({ "minimum": 1, "maximum": 10_000 }));
-        assert_eq!(arg(&train, "batch")["default"], json!("16"));
-        assert_eq!(arg(&train, "auto_batch_target")["bounds"], json!({ "minimum": 0.25, "maximum": 0.95 }));
-        assert_eq!(
-            arg(&train, "imgsz")["bounds"],
-            json!({ "minimum": 64, "maximum": 4096, "multiple_of": 32 })
-        );
-        assert_eq!(
-            arg(&train, "lr0")["bounds"],
-            json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })
-        );
-        assert_eq!(arg(&train, "lrf")["bounds"], json!({ "exclusive_minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&train, "scale")["bounds"], json!({ "minimum": 0.0, "exclusive_maximum": 1.0 }));
-        assert_eq!(arg(&train, "mosaic")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(arg(&train, "warmup_epochs")["bounds"], json!({ "minimum": 0.0 }));
-
-        let quantize = describe::describe(&Cli::command(), &["quantize".into()], false).unwrap();
-        assert_eq!(
-            arg(&quantize, "tail")["bounds"],
-            json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 })
-        );
-        assert_eq!(
-            arg(&quantize, "imgsz")["bounds"],
-            json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })
-        );
-        assert_eq!(arg(&quantize, "images")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(arg(&quantize, "batch")["bounds"], json!({ "minimum": 1 }));
-        assert_eq!(arg(&quantize, "max_f32_macs")["bounds"], json!({ "minimum": 0.0, "maximum": 1.0 }));
-
-        let bench_create =
-            describe::describe(&Cli::command(), &["bench".into(), "create".into()], false).unwrap();
-        assert_eq!(arg(&bench_create, "images")["bounds"], json!({ "minimum": 1, "maximum": 5000 }));
-        assert_eq!(arg(&bench_create, "imgsz")["bounds"], json!({ "minimum": 32, "maximum": 4096 }));
-        assert_eq!(arg(&bench_create, "max_images")["bounds"], json!({ "minimum": 1, "maximum": 5000 }));
-        assert_eq!(
-            arg(&bench_create, "seed")["bounds"],
-            json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })
-        );
-        assert!(arg(&bench_create, "seed")["help"].as_str().unwrap().contains("[0..=9007199254740991]"));
-
-        let bench_compare =
-            describe::describe(&Cli::command(), &["bench".into(), "compare".into()], false).unwrap();
-        assert_eq!(arg(&bench_compare, "min_delta")["requires"], json!(["--fail-on-regression"]));
-        assert_eq!(arg(&bench_compare, "min_delta")["default"], json!("0.0"));
-
-        let train_desc = describe::describe(&Cli::command(), &["train".into()], false).unwrap();
-        assert_eq!(arg(&train_desc, "max_preempt_retries")["bounds"], json!({ "minimum": 0, "maximum": 20 }));
-        assert_eq!(arg(&train_desc, "max_preempt_retries")["requires"], json!(["--cloud"]));
-        assert_eq!(arg(&train_desc, "max_preempt_retries")["default"], json!("3"));
-        assert_eq!(arg(&train_desc, "max_hours")["bounds"], json!({ "minimum": 0.25, "maximum": 720.0 }));
-        assert_eq!(arg(&train_desc, "max_hours")["default"], json!("12"));
-        assert_eq!(arg(&train_desc, "disk_gb")["bounds"], json!({ "minimum": 10, "maximum": 4096 }));
-        assert_eq!(arg(&train_desc, "auto_batch_target")["default"], json!("0.80"));
-        for flag in ["server", "data_dir", "token", "tls_ca"] {
-            assert_eq!(arg(&train_desc, flag)["requires"], json!(["--cloud"]), "{flag}");
+        let train = describe_path(&["train"]);
+        for (name, def) in [
+            ("batch", "16"),
+            ("max_preempt_retries", "3"),
+            ("max_hours", "12"),
+            ("auto_batch_target", "0.80"),
+        ] {
+            assert_eq!(find_arg(&train, name)["default"], json!(def), "{name}");
+        }
+        for flag in ["max_preempt_retries", "server", "data_dir", "token", "tls_ca"] {
+            assert_eq!(find_arg(&train, flag)["requires"], json!(["--cloud"]), "{flag}");
         }
     }
 
-    /// Every entry in `cli::bounds::ARG_BOUNDS` matches a real numeric argument in the clap tree, has no
-    /// duplicates, accepts its own default value(s), and appears identically in full and scoped `folo describe`.
     #[test]
     fn arg_bounds_table_matches_clap_tree_and_defaults() {
-        use std::collections::BTreeSet;
         let root = Cli::command();
         let all = describe::describe(&root, &[], false).unwrap();
         let mut seen = BTreeSet::new();
-
-        fn find_cmd<'a>(node: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-            if node["path"].as_str() == Some(path) {
-                return Some(node);
-            }
-            let children = node.get("commands").or_else(|| node.get("subcommands"))?.as_array()?;
-            children.iter().find_map(|c| find_cmd(c, path))
-        }
-
         for &(cmd_path, arg_id, b) in cli::bounds::ARG_BOUNDS {
             assert!(seen.insert((cmd_path, arg_id)), "duplicate ARG_BOUNDS entry for {cmd_path} {arg_id}");
-            let sub_path: Vec<String> =
-                cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
-            let scoped = describe::describe(&root, &sub_path, false)
-                .unwrap_or_else(|e| panic!("{cmd_path} missing from clap tree: {e:?}"));
-            let from_all =
-                find_cmd(&all, cmd_path).unwrap_or_else(|| panic!("{cmd_path} missing from describe_all"));
-            let find_arg = |cmd: &serde_json::Value| {
-                cmd["args"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|a| a["name"] == arg_id)
-                    .unwrap_or_else(|| panic!("{arg_id} missing on {cmd_path}"))
-                    .clone()
-            };
-            let a_scoped = find_arg(&scoped);
-            let a_all = find_arg(from_all);
+            let (_, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
             assert_eq!(a_scoped["bounds"], b.to_json(), "{cmd_path} {arg_id}");
             assert_eq!(a_scoped["bounds"], a_all["bounds"], "{cmd_path} {arg_id}");
             assert!(!a_scoped["bounds"].as_object().unwrap().is_empty(), "{cmd_path} {arg_id}");
             let ty = a_scoped["type"].as_str().unwrap();
             assert!(matches!(ty, "integer" | "number"), "{cmd_path} {arg_id}: unexpected type {ty}");
-            // Integer args must use Int bounds and float args must use Float bounds (no silent type mismatch).
             for bound in [b.min, b.max].into_iter().flatten() {
-                match (ty, bound) {
-                    ("integer", cli::bounds::BoundValue::Int(_))
-                    | ("number", cli::bounds::BoundValue::Float(_)) => {}
-                    _ => panic!("{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}"),
-                }
+                assert!(
+                    matches!(
+                        (ty, bound),
+                        ("integer", cli::bounds::BoundValue::Int(_))
+                            | ("number", cli::bounds::BoundValue::Float(_))
+                    ),
+                    "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}"
+                );
             }
             if ty == "number" {
                 assert!(b.multiple_of.is_none(), "{cmd_path} {arg_id}: float arg should not set multiple_of");
             }
-            // Verify every configured default value lies inside the declared bounds.
             let defaults: Vec<&str> = match &a_scoped["default"] {
-                serde_json::Value::String(s) => vec![s.as_str()],
-                serde_json::Value::Array(arr) => arr.iter().map(|v| v.as_str().unwrap()).collect(),
-                serde_json::Value::Null => vec![],
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(arr) => arr.iter().map(|v| v.as_str().unwrap()).collect(),
+                Value::Null => vec![],
                 other => panic!("{cmd_path} {arg_id}: unexpected default {other}"),
             };
             for d in defaults {
                 if ty == "integer" {
-                    let v: u64 = d.parse().unwrap_or_else(|e| panic!("{cmd_path} {arg_id}={d}: {e}"));
-                    assert!(b.contains_u64(v), "{cmd_path} {arg_id} default {v} outside {b:?}");
+                    assert!(
+                        b.contains_u64(d.parse().unwrap()),
+                        "{cmd_path} {arg_id} default {d} outside {b:?}"
+                    );
                 } else {
-                    let v: f64 = d.parse().unwrap_or_else(|e| panic!("{cmd_path} {arg_id}={d}: {e}"));
-                    assert!(b.contains_f64(v), "{cmd_path} {arg_id} default {v} outside {b:?}");
+                    assert!(
+                        b.contains_f64(d.parse().unwrap()),
+                        "{cmd_path} {arg_id} default {d} outside {b:?}"
+                    );
                 }
             }
         }
     }
 
-    /// Every entry in `cli::bounds::ARG_REQUIRES` matches visible arguments in the clap tree, appears identically
-    /// in full and scoped `folo describe`, and is actually enforced by clap when the argument is passed alone.
     #[test]
     fn arg_requires_table_matches_clap_tree_and_parser() {
-        use std::collections::BTreeSet;
+        fn clear_envs(cmd: clap::Command) -> clap::Command {
+            cmd.mut_args(|a| a.env(None::<&str>)).mut_subcommands(clear_envs)
+        }
         let root = Cli::command();
         let all = describe::describe(&root, &[], false).unwrap();
         let mut seen = BTreeSet::new();
 
-        fn find_cmd<'a>(node: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-            if node["path"].as_str() == Some(path) {
-                return Some(node);
-            }
-            let children = node.get("commands").or_else(|| node.get("subcommands"))?.as_array()?;
-            children.iter().find_map(|c| find_cmd(c, path))
-        }
+        for (is_clap_enforced, table) in
+            [(true, cli::bounds::ARG_REQUIRES), (false, cli::bounds::ARG_CLI_REQUIRES)]
+        {
+            for &(cmd_path, arg_id, req_ids) in table {
+                assert!(seen.insert((cmd_path, arg_id)), "duplicate requires entry for {cmd_path} {arg_id}");
+                assert!(!req_ids.is_empty(), "{cmd_path} {arg_id} has empty requires list");
+                let (scoped, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
+                assert_eq!(a_scoped["requires"], a_all["requires"], "{cmd_path} {arg_id}");
+                let expected: BTreeSet<String> = req_ids
+                    .iter()
+                    .map(|req| {
+                        assert_ne!(*req, arg_id, "{cmd_path} {arg_id} must not require itself");
+                        find_arg(&scoped, req)["long"].as_str().unwrap().to_string()
+                    })
+                    .collect();
+                let actual: BTreeSet<String> = a_scoped["requires"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(actual, expected, "{cmd_path} {arg_id}");
 
-        for &(cmd_path, arg_id, req_ids) in cli::bounds::ARG_REQUIRES {
-            assert!(seen.insert((cmd_path, arg_id)), "duplicate ARG_REQUIRES entry for {cmd_path} {arg_id}");
-            assert!(!req_ids.is_empty(), "{cmd_path} {arg_id} has empty requires list");
-            let sub_path: Vec<String> =
-                cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
-            let scoped = describe::describe(&root, &sub_path, false).unwrap();
-            let from_all = find_cmd(&all, cmd_path).unwrap();
-            let find_arg = |cmd: &serde_json::Value, id: &str| {
-                cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == id).unwrap().clone()
-            };
-            let a_scoped = find_arg(&scoped, arg_id);
-            let a_all = find_arg(from_all, arg_id);
-            assert_eq!(a_scoped["requires"], a_all["requires"], "{cmd_path} {arg_id}");
-            let expected: BTreeSet<String> = req_ids
-                .iter()
-                .map(|req| {
-                    assert_ne!(*req, arg_id, "{cmd_path} {arg_id} must not require itself");
-                    let peer = find_arg(&scoped, req);
-                    peer["long"].as_str().unwrap().to_string()
-                })
-                .collect();
-            let actual: BTreeSet<String> = a_scoped["requires"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect();
-            assert_eq!(actual, expected, "{cmd_path} {arg_id}");
-
-            // Prove clap enforces the pairing when the argument is supplied without its peer(s), isolated from any
-            // ambient environment variables (e.g. `FOLO_TLS_CERT` / `FOLO_TLS_KEY`) in the caller's shell.
-            fn clear_envs(cmd: clap::Command) -> clap::Command {
-                cmd.mut_args(|a| a.env(None::<&str>)).mut_subcommands(clear_envs)
-            }
-            let mut argv: Vec<String> = cmd_path.split_whitespace().map(ToString::to_string).collect();
-            argv.push(a_scoped["long"].as_str().unwrap().to_string());
-            match a_scoped["type"].as_str().unwrap_or("") {
-                "boolean" => {}
-                "integer" => argv.push("1".to_string()),
-                "number" => argv.push("0.2".to_string()),
-                "enum" => {
-                    argv.push(a_scoped["possible_values"][0]["value"].as_str().unwrap_or("dummy").to_string())
+                if is_clap_enforced {
+                    let mut argv: Vec<String> =
+                        cmd_path.split_whitespace().map(ToString::to_string).collect();
+                    argv.push(a_scoped["long"].as_str().unwrap().to_string());
+                    match a_scoped["type"].as_str().unwrap_or("") {
+                        "boolean" => {}
+                        "integer" => argv.push("1".into()),
+                        "number" => argv.push("0.2".into()),
+                        "enum" => argv
+                            .push(a_scoped["possible_values"][0]["value"].as_str().unwrap_or("dummy").into()),
+                        _ => argv.push("dummy".into()),
+                    }
+                    let err = clear_envs(Cli::command()).try_get_matches_from(&argv).unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        clap::error::ErrorKind::MissingRequiredArgument,
+                        "{argv:?}: {err}"
+                    );
+                    let rendered = err.render().to_string();
+                    for peer in &expected {
+                        assert!(rendered.contains(peer), "{argv:?}: expected {peer} in {rendered}");
+                    }
                 }
-                _ => argv.push("dummy".to_string()),
             }
-            let err = clear_envs(Cli::command()).try_get_matches_from(&argv).unwrap_err();
-            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{argv:?}: {err}");
-            let rendered = err.render().to_string();
-            for peer_flag in &expected {
-                assert!(rendered.contains(peer_flag), "{argv:?}: expected {peer_flag} in {rendered}");
-            }
-        }
-
-        // Runtime-enforced env-backed CLI requirements (`ARG_CLI_REQUIRES`) and effective defaults
-        // (`ARG_EFFECTIVE_DEFAULTS`) must match visible clap arguments and appear identically in full and scoped
-        // `folo describe`.
-        let mut cli_req_seen = BTreeSet::new();
-        for &(cmd_path, arg_id, req_ids) in cli::bounds::ARG_CLI_REQUIRES {
-            assert!(
-                cli_req_seen.insert((cmd_path, arg_id)) && !seen.contains(&(cmd_path, arg_id)),
-                "duplicate requires entry for {cmd_path} {arg_id}"
-            );
-            let sub_path: Vec<String> =
-                cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
-            let scoped = describe::describe(&root, &sub_path, false).unwrap();
-            let from_all = find_cmd(&all, cmd_path).unwrap();
-            let find_arg = |cmd: &serde_json::Value, id: &str| {
-                cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == id).unwrap().clone()
-            };
-            let a_scoped = find_arg(&scoped, arg_id);
-            let a_all = find_arg(from_all, arg_id);
-            assert_eq!(a_scoped["requires"], a_all["requires"], "{cmd_path} {arg_id}");
-            let expected: BTreeSet<String> = req_ids
-                .iter()
-                .map(|req| find_arg(&scoped, req)["long"].as_str().unwrap().to_string())
-                .collect();
-            let actual: BTreeSet<String> = a_scoped["requires"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect();
-            assert_eq!(actual, expected, "{cmd_path} {arg_id}");
         }
 
         let mut eff_seen = BTreeSet::new();
@@ -970,15 +832,7 @@ mod tests {
                 eff_seen.insert((cmd_path, arg_id)),
                 "duplicate ARG_EFFECTIVE_DEFAULTS for {cmd_path} {arg_id}"
             );
-            let sub_path: Vec<String> =
-                cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
-            let scoped = describe::describe(&root, &sub_path, false).unwrap();
-            let from_all = find_cmd(&all, cmd_path).unwrap();
-            let find_arg = |cmd: &serde_json::Value, id: &str| {
-                cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == id).unwrap().clone()
-            };
-            let a_scoped = find_arg(&scoped, arg_id);
-            let a_all = find_arg(from_all, arg_id);
+            let (_, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
             assert_eq!(a_scoped["default"], json!(val), "{cmd_path} {arg_id}");
             assert_eq!(a_scoped["default"], a_all["default"], "{cmd_path} {arg_id}");
         }

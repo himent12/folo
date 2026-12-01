@@ -1,4 +1,4 @@
-//! Output conventions shared by every command (see docs/CLI.md): `--json` puts one JSON object per line on stdout
+//! Output conventions shared by every command (`docs/CLI.md`): `--json` puts one JSON object per line on stdout
 //! and human text on stderr; errors are `{ "error": { code, message, hint } }`; exit codes are stable.
 
 use std::io::Write;
@@ -6,12 +6,10 @@ use std::io::Write;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// A path for a record: [`folo_api::json::path`], except a path that starts with `\\?\` and is not safe to show
-/// without it, which stays as it was given. On Windows that is a path Windows' own normalization would change (a
-/// volume path, `\\?\Volume{GUID}\out`, is relative without the prefix, and a name ending in a dot or a space
-/// loses that ending) or one of 248 UTF-16 units or more (`LONG_PATH`: a program held to `MAX_PATH` may open it
-/// only with the prefix). Elsewhere `\\?\` is an ordinary start of a file name, so every such path keeps its
-/// spelling. "As it was given" is the path's lossy text, as for every path in a record: JSON holds Unicode only.
+const LONG_PATH: usize = 248;
+
+/// Formats a path for JSON records (`/` separators), preserving a `\\?\` prefix where stripping it would alter
+/// Windows path resolution or exceed `MAX_PATH` (248 UTF-16 units), and preserving `\\?\` verbatim off Windows.
 pub fn record_path(p: impl AsRef<std::path::Path>) -> String {
     let p = p.as_ref();
     let raw = p.to_string_lossy();
@@ -27,10 +25,6 @@ pub fn record_path(p: impl AsRef<std::path::Path>) -> String {
     let same = std::path::absolute(&native).is_ok_and(|a| a.as_os_str() == native.as_str());
     if short && same { shown } else { raw.into_owned() }
 }
-
-/// The length from which [`record_path`] keeps a `\\?\` prefix: for a program that has not opted in to long paths,
-/// Windows limits a folder's path to 248 characters (`MAX_PATH` less an 8.3 file name).
-const LONG_PATH: usize = 248;
 
 /// Stable process exit codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +47,7 @@ impl ExitCode {
     pub const ALL: [ExitCode; 5] =
         [ExitCode::Ok, ExitCode::Runtime, ExitCode::Usage, ExitCode::NotFound, ExitCode::NotImplemented];
 
-    /// The exit code of an error code (`folo_api::codes`, the vocabulary the CLI shares with the API and MCP).
+    /// Maps an error code (`folo_api::codes`) to its CLI exit code.
     pub fn of(code: &str) -> ExitCode {
         match folo_api::codes::exit_code(code) {
             2 => ExitCode::Usage,
@@ -132,15 +126,10 @@ pub struct Out {
 impl Out {
     /// Human text: stdout normally, stderr in `--json` mode.
     pub fn human(&self, text: impl AsRef<str>) {
-        if self.json {
-            eprintln!("{}", text.as_ref());
-        } else {
-            println!("{}", text.as_ref());
-        }
+        if self.json { eprintln!("{}", text.as_ref()) } else { println!("{}", text.as_ref()) }
     }
 
-    /// A machine record: one compact JSON line on stdout in `--json` mode, nothing otherwise. Floats are written
-    /// without f32 → f64 noise (`0.01`, not `0.009999999776482582`; `folo_api::json::clean_floats`).
+    /// Emits one compact JSON line on stdout in `--json` mode (with clean floats).
     pub fn record<T: Serialize>(&self, value: &T) {
         if self.json {
             let Ok(value) = folo_api::json::to_value(value) else { return };
@@ -151,7 +140,7 @@ impl Out {
         }
     }
 
-    /// Reports an error: the JSON envelope on stdout in `--json` mode, and the human form on stderr always.
+    /// Reports an error: JSON envelope on stdout in `--json` mode, human text on stderr always.
     pub fn error(&self, e: &CliError) {
         self.record(&e.to_json());
         eprintln!("error: {}", e.message);
@@ -165,7 +154,6 @@ impl Out {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    /// Every `.rs` file under `dir`.
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();
@@ -177,26 +165,26 @@ mod tests {
         }
     }
 
-    /// What Windows opens is what the record names: the prefix goes only where that does not change it.
     #[test]
     fn a_verbatim_path_keeps_its_prefix_where_it_matters() {
         assert_eq!(super::record_path("runs/a"), "runs/a");
         if cfg!(windows) {
-            assert_eq!(super::record_path(r"C:\data\x"), "C:/data/x");
-            assert_eq!(super::record_path(r"\\?\C:\data\x"), "C:/data/x");
-            assert_eq!(super::record_path(r"\\?\UNC\server\share\x"), "//server/share/x");
-            for kept in [
-                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\out",
-                r"\\?\C:\studio\dist.",
-                r"\\?\C:\data\b ",
+            for (input, want) in [
+                (r"C:\data\x", "C:/data/x"),
+                (r"\\?\C:\data\x", "C:/data/x"),
+                (r"\\?\UNC\server\share\x", "//server/share/x"),
+                (
+                    r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\out",
+                    r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\out",
+                ),
+                (r"\\?\C:\studio\dist.", r"\\?\C:\studio\dist."),
+                (r"\\?\C:\data\b ", r"\\?\C:\data\b "),
             ] {
-                assert_eq!(super::record_path(kept), kept);
+                assert_eq!(super::record_path(input), want);
             }
-            // A long path keeps its prefix from 248 characters on, and loses it one character below.
             let long = |n: usize| format!(r"\\?\C:\{}", "a".repeat(n - 3));
             assert_eq!(super::record_path(long(248)), long(248));
             assert_eq!(super::record_path(long(247)), format!("C:/{}", "a".repeat(244)));
-            // The length is in UTF-16 units: an emoji counts two (one as a character, four as UTF-8 bytes).
             let wide = |n: usize, tail: &str| format!(r"\\?\C:\{}{tail}", "\u{1F600}".repeat(n));
             assert_eq!(super::record_path(wide(122, "a")), wide(122, "a"), "3 + 244 + 1 = 248 units");
             assert_eq!(
@@ -205,32 +193,30 @@ mod tests {
                 "247 units"
             );
         } else {
-            // Elsewhere the prefix is part of a file name: nothing is dropped or rewritten.
             for kept in [r"\\?\/studio", r"\\?\UNC\server\share\x", r"\\?\C:\data\x"] {
                 assert_eq!(super::record_path(kept), kept);
             }
         }
     }
 
-    /// A JSON key that holds a file or folder in the CLI's records.
     fn names_a_path(key: &str) -> bool {
         matches!(
             key,
-            "path" | "root" | "file" | "yaml" | "input" | "output" | "model" | "data" | "annotations"
-        ) || key == "saved"
-            || ["_dir", "_path", "_file", "_to"].iter().any(|s| key.ends_with(s))
+            "path"
+                | "root"
+                | "file"
+                | "yaml"
+                | "input"
+                | "output"
+                | "model"
+                | "data"
+                | "annotations"
+                | "saved"
+        ) || ["_dir", "_path", "_file", "_to"].iter().any(|s| key.ends_with(s))
     }
 
-    /// docs/CLI.md promises `/` in the paths of records on every OS, which a raw `PathBuf` breaks on Windows only. So
-    /// this reads the source, on every OS: a `"key": value` in a `json!`, or a `record["key"] = value`, whose key
-    /// names a path must build its value with `folo_api::json::path`, `record_path` or `rel` (the dataset-relative
-    /// form). It is a text scan and only a net for the next field; the runtime assertions in `tests/` hold the four
-    /// known ones. It cannot see a path under a key not named like one, a value on the line after its key, or a
-    /// `Serialize` struct holding a `PathBuf` (none reaches a record today), and text in a string that looks like a
-    /// field trips it.
     #[test]
     fn json_records_spell_paths_with_forward_slashes() {
-        // Not raw paths: a command's words, a string `json::path` made a few lines above, and a COCO annotation count.
         const FINE: [(&str, &str); 3] =
             [("describe.rs", "path"), ("stop.rs", "run_dir"), ("export.rs", "annotations")];
         let mut files = Vec::new();

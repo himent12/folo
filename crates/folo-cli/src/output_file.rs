@@ -1,7 +1,5 @@
-//! The file a command (export, quantize) writes: built under a temporary name in the output's folder and given the
-//! output's name only once complete ([`OutputFile::publish`], `folo_nn::io::publish_new`: one move that fails when
-//! the name exists). An export that fails or is killed therefore leaves the name free for a retry (#312), concurrent
-//! commands never share or replace a file, and an existing file is never overwritten.
+//! Atomic, no-overwrite output files for `export`, `quantize`, and `bench compare`: writes into a sibling
+//! `.folo-<pid>-<n>.tmp` file via its exclusively created handle, then publishes with `publish_new` / `publish_free`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,17 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::output::{CliError, ExitCode};
 
-/// Monotonic counter for [`create_temp_file`] so every temp file in this process gets a distinct slot.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Exclusively creates a fresh `.folo-<pid>-<n>.tmp` file in `dir`, skipping any name matching `skip_name`
-/// (case-insensitively), and returns both its path and the already-open write handle so callers write through the
-/// original handle without reopening by path.
 fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
     loop {
         let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}{}-{n}.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
-        // `--output .folo-<pid>-<n>.tmp` is not the temporary file too: skip before creating it.
         if skip_name.is_some_and(|s| s == name.to_lowercase()) {
             continue;
         }
@@ -32,31 +25,20 @@ fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(Pat
     }
 }
 
-/// A command's output being written: write directly through the exclusively created handle via
-/// [`OutputFile::write_with`] or [`OutputFile::write_bytes`], then [`OutputFile::publish`] it. Dropped unpublished
-/// (an error), the handle is closed and the temporary file is removed; a killed process leaves at most that
-/// temporary file (`.folo-<pid>-<n>.tmp`), which no later run reads or blocks on.
+/// An output file staged in a sibling temp file and published atomically without overwriting existing files.
 pub(crate) struct OutputFile {
     command: &'static str,
-    /// `--output`, or `None` for a free name next to the model.
     given: Option<PathBuf>,
-    /// True when the command can also pick a free name next to `--model` (controls the `output_exists` hint).
     has_model: bool,
-    /// The free name's parts: the model and the name's suffix and extension.
     model: PathBuf,
     suffix: &'static str,
     ext: &'static str,
     tmp: PathBuf,
-    /// Exclusively created handle held until [`OutputFile::write_with`] consumes it (or closed in `Drop` / `publish`),
-    /// so we never reopen the temp path by name and cannot follow a substituted symlink.
     file: Option<std::fs::File>,
 }
 
 impl OutputFile {
-    /// The output of `command`: `output`, or a free name next to `model` (`<stem><suffix>.<ext>`, then `-2`,
-    /// `-3`, ...). Checked before any work: an existing `output` is `output_exists` (and again at
-    /// [`OutputFile::publish`] when another command took the name meanwhile), an existing folder is what `create_new`
-    /// says of it, and a folder that cannot take the file is `io_error`, all naming the output.
+    /// Stages an output file at `output` or a free `<stem><suffix>.<ext>` name next to `model`.
     pub(crate) fn new(
         command: &'static str,
         model: &Path,
@@ -65,25 +47,33 @@ impl OutputFile {
         ext: &'static str,
     ) -> Result<OutputFile, CliError> {
         if let Some(o) = &output {
-            let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => a == b,
-            };
-            if same(o, model) {
+            if crate::serve_lock::same_dir(o, model) {
                 return Err(CliError::new(ExitCode::Usage, "usage", "--output must differ from --model"));
             }
             check_target(command, o, true)?;
         }
-        let mut out = OutputFile {
-            command,
-            given: output,
-            has_model: true,
-            model: model.to_path_buf(),
-            suffix,
-            ext,
-            tmp: PathBuf::new(),
-            file: None,
-        };
+        Self::create(command, output, true, model.to_path_buf(), suffix, ext)
+    }
+
+    /// Stages an explicit output file for a command without `--model` (e.g. `folo bench compare --out`).
+    pub(crate) fn new_explicit(command: &'static str, output: PathBuf) -> Result<OutputFile, CliError> {
+        if output.as_os_str().is_empty() {
+            return Err(CliError::new(ExitCode::Usage, "usage", "--out path must not be empty"));
+        }
+        check_target(command, &output, false)?;
+        Self::create(command, Some(output), false, PathBuf::new(), "", "")
+    }
+
+    fn create(
+        command: &'static str,
+        given: Option<PathBuf>,
+        has_model: bool,
+        model: PathBuf,
+        suffix: &'static str,
+        ext: &'static str,
+    ) -> Result<OutputFile, CliError> {
+        let mut out =
+            OutputFile { command, given, has_model, model, suffix, ext, tmp: PathBuf::new(), file: None };
         let first = out.name(1);
         let dir = first.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let first_name = first.file_name().map(|n| n.to_string_lossy().to_lowercase());
@@ -93,36 +83,12 @@ impl OutputFile {
         Ok(out)
     }
 
-    /// An explicit output file for a command without `--model` (e.g. `folo bench compare --out`).
-    /// Checked upfront and published atomically without overwriting an existing file.
-    pub(crate) fn new_explicit(command: &'static str, output: PathBuf) -> Result<OutputFile, CliError> {
-        if output.as_os_str().is_empty() {
-            return Err(CliError::new(ExitCode::Usage, "usage", "--out path must not be empty"));
-        }
-        check_target(command, &output, false)?;
-        let dir = output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let first_name = output.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let (tmp, handle) = create_temp_file(dir, first_name.as_deref()).map_err(|e| io_error(&output, e))?;
-        Ok(OutputFile {
-            command,
-            given: Some(output),
-            has_model: false,
-            model: PathBuf::new(),
-            suffix: "",
-            ext: "",
-            tmp,
-            file: Some(handle),
-        })
-    }
-
-    /// The path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
+    /// Path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
     pub(crate) fn tmp(&self) -> &Path {
         &self.tmp
     }
 
-    /// Writes directly into the exclusively created temporary file handle through a 1 MiB buffer, flushes and
-    /// `sync_all`s, then closes the handle before returning so [`OutputFile::publish`] can rename it cleanly on
-    /// Windows without reopening the path or creating a second nested temporary file.
+    /// Writes through a 1 MiB `BufWriter`, flushes, `sync_all`s, and closes the handle before returning.
     pub(crate) fn write_with(
         &mut self,
         write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), CliError>,
@@ -134,19 +100,17 @@ impl OutputFile {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         write(&mut w)?;
         let f = w.into_inner().map_err(|e| io_error(&target, e.into_error()))?;
-        f.sync_all().map_err(|e| io_error(&target, e))?;
-        Ok(())
+        f.sync_all().map_err(|e| io_error(&target, e))
     }
 
-    /// Writes `bytes` directly into the exclusively created temporary file handle, syncs it to disk, and closes it.
+    /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> {
         let target = self.name(1);
         self.write_with(|w| w.write_all(bytes).map_err(|e| io_error(&target, e)))
     }
 
-    /// Gives the written temporary file its name and returns it.
+    /// Atomically publishes the temporary file under its final name.
     pub(crate) fn publish(mut self) -> Result<PathBuf, CliError> {
-        // Ensure the handle is closed before renaming on Windows (in case a caller published without `write_with`).
         self.file.take();
         let published = match &self.given {
             Some(o) => folo_nn::io::publish_new(&self.tmp, o).map(|()| o.clone()),
@@ -160,8 +124,6 @@ impl OutputFile {
         })
     }
 
-    /// The `n`th name tried: `--output`, or `<stem><suffix>.<ext>` next to the model (`-n` before the extension
-    /// from the second on).
     fn name(&self, n: u32) -> PathBuf {
         if let Some(o) = &self.given {
             return o.clone();
@@ -175,16 +137,13 @@ impl OutputFile {
 
 impl Drop for OutputFile {
     fn drop(&mut self) {
-        // Close the open handle BEFORE unlinking on Windows so `remove_file` never fails with a sharing violation.
         self.file.take();
-        // Gone already once published (moved to its name), or never written.
         let _ = std::fs::remove_file(&self.tmp);
     }
 }
 
 fn check_target(command: &str, o: &Path, has_model: bool) -> Result<(), CliError> {
     match std::fs::symlink_metadata(o) {
-        // A folder: what main's `create_new` said (`output_exists` on Unix, access denied on Windows).
         Ok(m) if m.is_dir() => Err(match std::fs::OpenOptions::new().write(true).create_new(true).open(o) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => exists(command, o, has_model),
             Err(e) => io_error(o, e),
@@ -195,7 +154,6 @@ fn check_target(command: &str, o: &Path, has_model: bool) -> Result<(), CliError
     }
 }
 
-/// `output_exists` for `o`.
 fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
     let hint = if has_model {
         "pass another --output, or leave it out for a free name next to --model"
@@ -210,18 +168,28 @@ fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
     .hint(hint)
 }
 
-/// `io_error` for the output `o`.
 fn io_error(o: &Path, e: std::io::Error) -> CliError {
     CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {}: {e}", folo_api::json::path(o)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+
     use folo_test_support::TestDir;
 
     use super::{NEXT_TEMP, OutputFile};
+    use crate::output::{CliError, ExitCode};
 
-    /// The names in `dir`, sorted.
+    fn fixture(tag: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(tag);
+        let model = dir.join("best.folo");
+        std::fs::write(&model, b"model").unwrap();
+        (dir, model)
+    }
+
     fn names(dir: &TestDir) -> Vec<String> {
         let mut n: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -233,10 +201,8 @@ mod tests {
 
     #[test]
     fn a_killed_export_leaves_its_output_absent_or_complete_never_empty() {
-        let dir = TestDir::new("cli-output-killed");
-        let (model, out) = (dir.join("best.folo"), dir.join("new.onnx"));
-        std::fs::write(&model, b"model").unwrap();
-        // Killed after each step: created, half written, written, published. A killed process runs no destructor.
+        let (dir, model) = fixture("cli-output-killed");
+        let out = dir.join("new.onnx");
         for step in 0..4 {
             let mut killed = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
             if step == 1 {
@@ -249,18 +215,16 @@ mod tests {
                 assert_eq!(std::fs::read(&out).unwrap(), b"done");
                 continue;
             }
-            // Drop the file handle (as OS process termination does) without running `OutputFile::drop`'s unlink.
             killed.file.take();
             std::mem::forget(killed);
             assert!(!out.exists(), "step {step}: the output exists before the export finished");
-            let stale = names(&dir);
             assert!(
-                stale.iter().all(|n| n == "best.folo" || (n.starts_with(".folo-") && n.ends_with(".tmp")))
+                names(&dir)
+                    .iter()
+                    .all(|n| n == "best.folo" || (n.starts_with(".folo-") && n.ends_with(".tmp")))
             );
         }
-        // What stays is only temporary files: at most one per killed run (the first one's empty, its name reserved).
         assert_eq!(names(&dir).iter().filter(|n| n.ends_with(".tmp")).count(), 3, "{:?}", names(&dir));
-        // A retry of a killed export is not blocked by its leftovers.
         std::fs::remove_file(&out).unwrap();
         let mut retry = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
         retry.write_bytes(b"again").unwrap();
@@ -270,26 +234,15 @@ mod tests {
 
     #[test]
     fn failed_write_cleans_up_temp_file_and_leaves_no_output() {
-        let dir = TestDir::new("cli-output-write-fail");
-        let (model, out) = (dir.join("best.folo"), dir.join("failed.onnx"));
-        std::fs::write(&model, b"model").unwrap();
+        let (dir, model) = fixture("cli-output-write-fail");
+        let out = dir.join("failed.onnx");
         {
             let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
             let err = file
                 .write_with(|w| {
-                    use std::io::Write;
-                    w.write_all(b"partial").map_err(|e| {
-                        crate::output::CliError::new(
-                            crate::output::ExitCode::Runtime,
-                            "io_error",
-                            e.to_string(),
-                        )
-                    })?;
-                    Err(crate::output::CliError::new(
-                        crate::output::ExitCode::Runtime,
-                        "io_error",
-                        "simulated write error",
-                    ))
+                    w.write_all(b"partial")
+                        .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", e.to_string()))?;
+                    Err(CliError::new(ExitCode::Runtime, "io_error", "simulated write error"))
                 })
                 .unwrap_err();
             assert_eq!(err.code, "io_error");
@@ -300,10 +253,7 @@ mod tests {
 
     #[test]
     fn concurrent_exports_never_replace_a_finished_file() {
-        let dir = TestDir::new("cli-output-race");
-        let model = dir.join("best.folo");
-        std::fs::write(&model, b"model").unwrap();
-        // Two exports to one --output: the first to finish wins, the other is refused and leaves nothing.
+        let (dir, model) = fixture("cli-output-race");
         let out = dir.join("new.onnx");
         let mut a = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
         let mut b = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
@@ -312,7 +262,7 @@ mod tests {
         a.publish().unwrap();
         assert_eq!(b.publish().unwrap_err().code, "output_exists");
         assert_eq!(std::fs::read(&out).unwrap(), b"a");
-        // Two exports without --output take distinct free names.
+
         let mut c = OutputFile::new("export", &model, None, "-f16", "folo").unwrap();
         let mut d = OutputFile::new("export", &model, None, "-f16", "folo").unwrap();
         c.write_bytes(b"c").unwrap();
@@ -324,10 +274,7 @@ mod tests {
 
     #[test]
     fn an_output_name_as_long_as_the_file_system_allows_is_written() {
-        let dir = TestDir::new("cli-output-long");
-        let model = dir.join("best.folo");
-        std::fs::write(&model, b"model").unwrap();
-        // 255 characters, the limit of one path component (main took it; a temporary name built on it did not).
+        let (dir, model) = fixture("cli-output-long");
         let out = dir.join(format!("{}.onnx", "q".repeat(250)));
         let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
         file.write_bytes(b"done").unwrap();
@@ -337,11 +284,8 @@ mod tests {
 
     #[test]
     fn an_output_named_like_the_next_temporary_file_is_not_written_through_it() {
-        let dir = TestDir::new("cli-output-tmp-name");
-        let model = dir.join("best.folo");
-        std::fs::write(&model, b"model").unwrap();
-        let n = NEXT_TEMP.load(std::sync::atomic::Ordering::Relaxed);
-        let out = dir.join(format!(".folo-{}-{n}.tmp", std::process::id()));
+        let (dir, model) = fixture("cli-output-tmp-name");
+        let out = dir.join(format!(".folo-{}-{}.tmp", std::process::id(), NEXT_TEMP.load(Ordering::Relaxed)));
         let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
         assert_ne!(file.tmp(), out);
         file.write_bytes(b"done").unwrap();
@@ -352,11 +296,7 @@ mod tests {
 
     #[test]
     fn errors_name_the_output_as_before() {
-        let dir = TestDir::new("cli-output-errors");
-        let model = dir.join("best.folo");
-        std::fs::write(&model, b"model").unwrap();
-        // An existing folder is what main's `create_new` said: EEXIST (output_exists) on Unix, access denied
-        // (io_error) on Windows.
+        let (dir, model) = fixture("cli-output-errors");
         let folder = dir.join("folder");
         std::fs::create_dir(&folder).unwrap();
         let e = OutputFile::new("export", &model, Some(folder.clone()), "", "onnx").err().unwrap();
@@ -368,17 +308,17 @@ mod tests {
         };
         assert_eq!(e.code, code);
         assert!(e.message.starts_with(&start), "{}", e.message);
-        // A missing folder: io_error naming the output, not a temporary file.
+
         let missing = dir.join("nope").join("x.onnx");
         let e = OutputFile::new("export", &model, Some(missing.clone()), "", "onnx").err().unwrap();
-        let p = folo_api::json::path(&missing);
         assert_eq!(e.code, "io_error");
         assert!(
-            e.message.starts_with(&format!("cannot create {p}: ")) && !e.message.contains(".tmp"),
+            e.message.starts_with(&format!("cannot create {}: ", folo_api::json::path(&missing)))
+                && !e.message.contains(".tmp"),
             "{}",
             e.message
         );
-        // An existing file is output_exists.
+
         std::fs::write(dir.join("taken.onnx"), b"old").unwrap();
         let e = OutputFile::new("export", &model, Some(dir.join("taken.onnx")), "", "onnx").err().unwrap();
         assert_eq!(e.code, "output_exists");

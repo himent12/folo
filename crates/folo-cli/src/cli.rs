@@ -4,8 +4,20 @@
 
 use std::path::PathBuf;
 
-use clap::builder::NonEmptyStringValueParser;
+use clap::builder::{BoolishValueParser, NonEmptyStringValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+macro_rules! impl_enum_from {
+    ($src:ty => $dst:ty { $($v:ident),+ $(,)? }) => {
+        impl From<$src> for $dst {
+            fn from(value: $src) -> Self {
+                match value {
+                    $(<$src>::$v => <$dst>::$v,)+
+                }
+            }
+        }
+    };
+}
 
 mod bench;
 pub mod bounds;
@@ -113,7 +125,7 @@ pub struct ServeArgs {
     /// Run f16 inference and evaluation (`--precision f16`) on the GPU's tensor cores (wgpu's experimental
     /// cooperative matrices); the regular kernels are used where they are not available. Training runs with
     /// `"amp": true` need it (they fail with `not_supported` without tensor cores).
-    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = clap::builder::BoolishValueParser::new())]
+    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = BoolishValueParser::new())]
     pub tensor_cores: bool,
     /// Require `Authorization: Bearer <token>` on every /api request but GET /api/health (use it whenever the
     /// server listens beyond loopback; docs/CLOUD.md, Securing a server). Never logged or printed.
@@ -158,14 +170,7 @@ pub enum CacheArg {
     Ram,
 }
 
-impl From<CacheArg> for folo_data::CacheMode {
-    fn from(c: CacheArg) -> Self {
-        match c {
-            CacheArg::None => folo_data::CacheMode::None,
-            CacheArg::Ram => folo_data::CacheMode::Ram,
-        }
-    }
-}
+impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram });
 
 /// Which `folo train --json` records to print.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -185,7 +190,7 @@ pub struct DoctorArgs {
     pub web_dir: Option<PathBuf>,
     /// Ask for the tensor-core kernels, as `folo serve --tensor-cores` does, so `capabilities` shows what that
     /// server would report (the same as FOLO_GPU_TENSOR_CORES=1).
-    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = clap::builder::BoolishValueParser::new())]
+    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = BoolishValueParser::new())]
     pub tensor_cores: bool,
 }
 
@@ -369,20 +374,10 @@ pub struct TrainArgs {
     #[arg(long, value_enum, default_value_t = JsonEvents::All)]
     pub json_events: JsonEvents,
     /// Train on a connected cloud provider instead of locally: the connection id (`cc_…`, `folo cloud connections`).
-    #[arg(
-        long,
-        value_name = "CONNECTION_ID",
-        conflicts_with = "resume",
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
-    )]
+    #[arg(long, value_name = "CONNECTION_ID", conflicts_with = "resume", value_parser = NonEmptyStringValueParser::new())]
     pub cloud: Option<String>,
     /// With --cloud: GPU offer id (`folo cloud offers CONNECTION_ID`) [default: cheapest available offer].
-    #[arg(
-        long,
-        value_name = "OFFER_ID",
-        requires = "cloud",
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
-    )]
+    #[arg(long, value_name = "OFFER_ID", requires = "cloud", value_parser = NonEmptyStringValueParser::new())]
     pub offer: Option<String>,
     /// With --cloud: maximum wall-clock hours before the cloud instance is stopped [0.25..=720] [default: 12].
     #[arg(long, value_name = "HOURS", requires = "cloud")]
@@ -397,20 +392,10 @@ pub struct TrainArgs {
     #[arg(long, env = "FOLO_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
     /// With --cloud: submit the cloud run to this `folo serve` URL instead of the local data dir.
-    #[arg(
-        long,
-        env = "FOLO_SERVER",
-        value_name = "URL",
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
-    )]
+    #[arg(long, env = "FOLO_SERVER", value_name = "URL", value_parser = NonEmptyStringValueParser::new())]
     pub server: Option<String>,
     /// With --cloud: bearer token for `--server` (`folo serve --token`).
-    #[arg(
-        long,
-        env = "FOLO_TOKEN",
-        hide_env_values = true,
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
-    )]
+    #[arg(long, env = "FOLO_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     pub token: Option<String>,
     /// With --cloud: PEM CA certificate file for an https:// `--server`.
     #[arg(long = "tls-ca", env = "FOLO_TLS_CA", value_name = "PATH")]
@@ -548,6 +533,6 @@ pub struct McpArgs {
     /// Embedded mode: ask for the GPU's tensor cores, as `folo serve --tensor-cores` does, so `train` with
     /// `"amp": true` (mixed precision) can run and f16 inference uses them (the same as FOLO_GPU_TENSOR_CORES=1).
     /// With --server, the `folo serve` decides.
-    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = clap::builder::BoolishValueParser::new())]
+    #[arg(long, env = "FOLO_GPU_TENSOR_CORES", value_parser = BoolishValueParser::new())]
     pub tensor_cores: bool,
 }
