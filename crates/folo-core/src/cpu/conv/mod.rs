@@ -1,15 +1,5 @@
-//! conv2d forward and backward: implicit-im2col GEMM, with direct paths for 1x1 and depthwise convolutions.
-//!
-//! - `mod.rs`: the shared geometry (`ConvGeom`) and the forward entry points that pick a path.
-//! - `shifted.rs`: the input zero-padded and split into its stride phases once, read in place as GEMM rows.
-//! - `im2col.rs`: the packed B operands read from the input planes (strided and accumulating convs).
-//! - `small_c.rs`: the direct forward for few input channels (the 3-channel stem).
-//! - `depthwise/`: depthwise convs (groups = channels), forward and gradients.
-//! - `winograd.rs`: Winograd F(2x2, 3x3) for dense 3x3 stride-1 inference convs.
-//! - `winograd4.rs`: well-conditioned Winograd F(4x4, 3x3) (points `0, ±1/2, ±1, ∞`) with AVX2/FMA transforms.
-//! - `sites.rs`: inference convs evaluated only at some output sites (`Backend::conv2d_act_at`).
-//! - `backward_input.rs`, `backward_weight.rs`: the input and weight gradients.
-//! - `kernel_tests.rs`: unit tests of these paths against an `f64` reference.
+//! conv2d forward and backward: implicit-im2col GEMM, with direct paths for 1x1, few-channel, depthwise,
+//! and Winograd F(2x2)/F(4x4) convolutions.
 
 mod backward_input;
 mod backward_weight;
@@ -24,6 +14,9 @@ mod winograd;
 mod winograd4;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod winograd_wasm;
+
+use std::cell::RefCell;
+use std::thread::LocalKey;
 
 use rayon::prelude::*;
 
@@ -85,8 +78,7 @@ impl ConvGeom {
     }
 }
 
-/// One part of a conv input: `c` channels whose plane `(img, ci)` is `data[offset + img * img_stride + ci * h * w..]`
-/// (each image's planes contiguous, as in a contiguous tensor or a channel slice of one).
+/// One part of a conv input: `c` channels whose plane `(img, ci)` is `data[offset + img * img_stride + ci * h * w..]`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConvPart<'a> {
     pub data: &'a [f32],
@@ -102,8 +94,7 @@ impl<'a> ConvPart<'a> {
     }
 }
 
-/// The input of a forward conv: the channel concatenation of `parts` (one part is the ordinary case). Reading
-/// the planes in place lets a conv over `cat(parts, 1)` run without the concatenation ever being written.
+/// Channel concatenation of `parts` read in place as a conv input.
 #[derive(Clone, Copy)]
 pub(crate) struct ConvInput<'a> {
     pub parts: &'a [ConvPart<'a>],
@@ -121,15 +112,32 @@ impl<'a> ConvInput<'a> {
     }
 }
 
-/// Bias (one per output channel) and activation applied to every output element once, as it is finished
-/// (conv2d fuses bias + activation here).
+/// Bias (one per output channel) and activation applied to every finished output element once.
 pub(crate) type ChannelEpilogue<'a> = BiasAct<'a>;
 
-/// Floats of per-image scratch (shifted-rows copies, unfolded gradients) the images of one conv keep live at
-/// once, 16 MiB: images run side by side only as far as their scratch fits (a 640 px batch of 16 would otherwise
-/// hold sixteen 15 MB unfolded gradients at once, and the buffer cache keep them). Measured on the folo-n train
-/// step (batch 16): 16 MiB holds peak memory at `main`'s (one large image at a time) and is faster than no limit at
-/// 320 and 640 px (less scratch to fault in and keep in cache); 64 MiB keeps most of the extra memory.
+/// Borrow a thread-local `Vec<f32>` scratch buffer, dropping oversized allocations past `cap` on release,
+/// with a local `Vec` fallback on re-entrant borrow or TLS teardown.
+pub(super) fn with_tls_scratch<R>(
+    tls: &'static LocalKey<RefCell<Vec<f32>>>,
+    cap: usize,
+    f: impl FnOnce(&mut Vec<f32>) -> R,
+) -> R {
+    let mut f = Some(f);
+    let res = tls.try_with(|cell| {
+        let Ok(mut buf) = cell.try_borrow_mut() else { return None };
+        let out = (f.take().unwrap())(&mut buf);
+        if buf.capacity() > cap {
+            *buf = Vec::new();
+        }
+        Some(out)
+    });
+    match res {
+        Ok(Some(out)) => out,
+        _ => (f.take().unwrap())(&mut Vec::new()),
+    }
+}
+
+/// Floats of per-image scratch kept live across parallel images (16 MiB).
 const IMAGE_SCRATCH_BUDGET: usize = 1 << 22;
 
 static SCRATCH_BUDGET: std::sync::atomic::AtomicUsize =
@@ -147,11 +155,7 @@ fn image_lanes(n: usize, scratch: usize) -> usize {
     (budget / scratch.max(1)).clamp(1, n.max(1))
 }
 
-/// Run `f(img, out_img, threads)` for every image: one image with the whole pool, several side by side with
-/// the pool split between them (`threads / lanes` each, at least one; work stealing spreads the GEMM tiles of
-/// a batch smaller than the pool). Images side by side keep each GEMM nearer one core's efficiency than one
-/// image at a time across every thread. At most [`image_lanes`] images (by the `scratch` floats `f` allocates
-/// per image) run at once, each lane taking its images one after another. Results do not depend on the split.
+/// Run `f(img, out_img, threads)` for every image, bounding concurrent per-image scratch by [`image_lanes`].
 fn for_each_image(
     out: &mut [f32],
     per_image: usize,
@@ -159,10 +163,10 @@ fn for_each_image(
     scratch: usize,
     f: impl Fn(usize, &mut [f32], usize) + Sync,
 ) {
-    let threads = rayon::current_num_threads();
     if per_image == 0 {
         return;
     }
+    let threads = rayon::current_num_threads();
     let lanes = image_lanes(n, scratch);
     if n == 1 {
         f(0, out, threads);
@@ -179,8 +183,7 @@ fn for_each_image(
     }
 }
 
-/// Forward conv2d into `out` (`[N, O, OH, OW]`): overwritten, or accumulated into if `accumulate`. `epi`, if
-/// given, sees every finished output element once.
+/// Forward conv2d into `out` (`[N, O, OH, OW]`): overwritten, or accumulated into if `accumulate`.
 pub(crate) fn conv2d_forward(
     x: &[f32],
     wt: &[f32],
@@ -193,8 +196,7 @@ pub(crate) fn conv2d_forward(
     conv2d_forward_parts(ConvInput { parts: &part }, wt, out, g, accumulate, epi);
 }
 
-/// [`conv2d_forward`] over the channel concatenation of the parts of `x` (their channel counts add up to
-/// `g.c`), reading each part in place.
+/// [`conv2d_forward`] over the channel concatenation of the parts of `x`, reading each part in place.
 pub(crate) fn conv2d_forward_parts(
     x: ConvInput<'_>,
     wt: &[f32],
@@ -219,18 +221,14 @@ pub(crate) fn conv2d_forward_parts(
             let c = &mut out_img[grp * og * ohw..(grp + 1) * og * ohw];
             let planes = &planes[grp * cg..(grp + 1) * cg];
             let rows = epi.map(|e| e.rows_from(grp * og));
-            // Pointwise convs pack B (a plain copy); every other conv reads shifted rows in place.
             if !accumulate && !g.is_pointwise() {
                 let sr = ShiftedRows::new(planes, g, threads > 1);
-                let b = RowPtrs { rows: &sr.rows, n: sr.n };
-                gemm_rows(og, kdim, &a, &b, c, sr.map, threads, rows);
+                gemm_rows(og, kdim, &a, &RowPtrs { rows: &sr.rows, n: sr.n }, c, sr.map, threads, rows);
                 super::recycle(sr.buf);
             } else if g.is_pointwise() {
-                let b = PlaneRows { planes };
-                gemm_ex(og, ohw, kdim, &a, &b, c, ohw, accumulate, threads, rows);
+                gemm_ex(og, ohw, kdim, &a, &PlaneRows { planes }, c, ohw, accumulate, threads, rows);
             } else {
-                let b = Im2Col { planes, g: *g };
-                gemm_ex(og, ohw, kdim, &a, &b, c, ohw, accumulate, threads, rows);
+                gemm_ex(og, ohw, kdim, &a, &Im2Col { planes, g: *g }, c, ohw, accumulate, threads, rows);
             }
         }
     });
