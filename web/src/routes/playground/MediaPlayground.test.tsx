@@ -150,9 +150,12 @@ describe('Playground: Local Video Frame Scrubber & Live Webcam', () => {
   it('loads a local video file, steps frames, gates exports while predicting, previews Auto-off scrubs without hijacking Space, and revokes URLs on Clear', async () => {
     const media = mockVideoMedia();
     const firstPred = makeDeferred<Awaited<ReturnType<MockApi['predict']>>>();
+    const secondPred = makeDeferred<Awaited<ReturnType<MockApi['predict']>>>();
     let call = 0;
     const predOf = (modelId: string) => makePred([makeBox(0, 'circle', 0.91, 20, 20, 120, 120)], { model_id: modelId, image: { width: 640, height: 360 } });
-    const { target, predictSpy } = mountPg({ predict: (_input, opts) => (++call === 1 ? firstPred.promise : Promise.resolve(predOf(opts.model_id))) });
+    const { target, predictSpy } = mountPg({
+      predict: (_input, opts) => (++call === 1 ? firstPred.promise : call === 2 ? secondPred.promise : Promise.resolve(predOf(opts.model_id))),
+    });
 
     const { bar, decoder, vid } = await loadLocalVideo(target, new File(['video-bytes'], 'warehouse.mp4', { type: 'video/mp4' }), { width: 640, height: 360, duration: 10 });
     await until(() => predictSpy.mock.calls.length === 1, 'initial video frame prediction');
@@ -168,6 +171,11 @@ describe('Playground: Local Video Frame Scrubber & Live Webcam', () => {
     vid.fire('seeked');
     await until(() => predictSpy.mock.calls.length === 2, 'stepped video frame prediction');
     expect(decoder.currentTime).toBeGreaterThan(0);
+    expect(target.querySelector('button[aria-label="Export annotated PNG"]')).toBeNull();
+
+    secondPred.resolve(predOf('m_hard_s'));
+    await until(() => target.querySelector('button[aria-label="Export annotated PNG"]'), 'Export PNG enabled after stepped frame');
+    expect(target.querySelector('button[aria-label="Export detections JSON"]')).not.toBeNull();
 
     const autoSwitch = bar.querySelector<HTMLInputElement>('input[role="switch"]')!;
     const spaceEv = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });

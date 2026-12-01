@@ -43,19 +43,48 @@ export function onTestCleanup(fn: () => void): void {
   cleanups.push(fn);
 }
 
+/** Dismisses every active toast so scheduled auto-dismiss timers are cleared. */
+export function clearToasts(): void {
+  for (const item of [...toast.items]) toast.dismiss(item.id);
+}
+
 /** Unmounts active test views, clears Playground globals/session/toasts, and restores stubs. */
 export function cleanupPlayground(): void {
-  while (activeViews.length) activeViews.pop()!.unmount();
-  while (cleanups.length) cleanups.pop()!();
-  session.set(null);
-  consumeThresholdHandoff(null);
-  toast.items = [];
-  hub.features = null;
-  hub.serverMock = null;
-  resetWasmProbe();
-  revokePendingBlobUrls();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
+  let hasError = false;
+  let firstError: unknown;
+  const run = (fn: () => void) => {
+    try {
+      fn();
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+    }
+  };
+  try {
+    while (activeViews.length) {
+      const view = activeViews.pop()!;
+      run(() => view.unmount());
+    }
+    while (cleanups.length) {
+      const fn = cleanups.pop()!;
+      run(fn);
+    }
+    run(() => session.set(null));
+    run(() => consumeThresholdHandoff(null));
+    run(() => clearToasts());
+    run(() => {
+      hub.features = null;
+      hub.serverMock = null;
+    });
+    run(() => resetWasmProbe());
+    run(() => revokePendingBlobUrls());
+  } finally {
+    run(() => vi.unstubAllGlobals());
+    run(() => vi.restoreAllMocks());
+  }
+  if (hasError) throw firstError;
 }
 
 export const sleep = (ms = 20) => new Promise<void>((r) => setTimeout(r, ms));
@@ -240,11 +269,41 @@ export function makeLiveApi(features: string[], stub404Fetch = true): MockApi {
   return api;
 }
 
+function renderTracked(renderFn: () => JSX.Element): Rendered {
+  const container = document.body.appendChild(document.createElement('div'));
+  let raw: Rendered;
+  try {
+    raw = render(renderFn, container);
+  } catch (err) {
+    container.remove();
+    throw err;
+  }
+  let unmounted = false;
+  const view: Rendered = {
+    container,
+    unmount() {
+      if (unmounted) return;
+      unmounted = true;
+      try {
+        raw.unmount();
+      } finally {
+        container.remove();
+      }
+    },
+  };
+  activeViews.push(view);
+  return view;
+}
+
 /** Renders a component into a fresh body child tracked for automatic cleanup. */
 export function mountView(renderFn: () => JSX.Element): Rendered {
-  const view = render(renderFn);
-  activeViews.push(view);
-  flushSync();
+  const view = renderTracked(renderFn);
+  try {
+    flushSync();
+  } catch (err) {
+    view.unmount();
+    throw err;
+  }
   return view;
 }
 
@@ -264,8 +323,7 @@ export function mountPlaygroundView(renderFn: () => JSX.Element, opts: MountOpts
   const path = opts.path ?? '#/playground?model=m_hard_s';
   if (opts.syncHistory) history.replaceState(history.state, '', path);
   router.route = parse(path);
-  const view = render(renderFn);
-  activeViews.push(view);
+  const view = renderTracked(renderFn);
   return { target: view.container, api, view, predictSpy };
 }
 
@@ -300,7 +358,7 @@ export function mockDownloads(prefix = 'blob:dl-') {
   });
   const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
     const href = this.getAttribute('href') ?? this.href ?? '';
-    const blob = blobByUrl.get(href) ?? blobs.at(-1);
+    const blob = blobByUrl.get(href);
     if (blob) downloads.push({ filename: this.download, href, blob });
   });
   return { blobs, downloads, createdUrls, revokedUrls, createUrl, revokeUrl, clickSpy };
@@ -346,7 +404,7 @@ export function mockCanvas2d(opts: { onToBlob?: (cb: BlobCallback) => void; stub
 export function mockWebcam(opts: { getUserMedia?: () => Promise<MediaStream>; play?: () => Promise<void>; withCanvas?: boolean } = {}) {
   const stopTrack = vi.fn();
   const fakeStream = { getTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }] } as unknown as MediaStream;
-  const origMediaDevices = navigator.mediaDevices;
+  const origMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
   const origSrcObject = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
   let assignedSrc: MediaProvider | null = null;
   Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', { configurable: true, get: () => assignedSrc, set: (v) => (assignedSrc = v) });
@@ -356,7 +414,8 @@ export function mockWebcam(opts: { getUserMedia?: () => Promise<MediaStream>; pl
   if (opts.withCanvas) mockVideoMedia();
 
   onTestCleanup(() => {
-    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMediaDevices });
+    if (origMediaDevices) Object.defineProperty(navigator, 'mediaDevices', origMediaDevices);
+    else delete (navigator as unknown as { mediaDevices?: unknown }).mediaDevices;
     if (origSrcObject) Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', origSrcObject);
     else delete (HTMLMediaElement.prototype as unknown as { srcObject?: unknown }).srcObject;
   });
@@ -364,20 +423,13 @@ export function mockWebcam(opts: { getUserMedia?: () => Promise<MediaStream>; pl
 }
 
 export function mockVideoMedia(opts: { onToBlob?: (cb: BlobCallback) => void } = {}) {
-  const origCreateUrl = URL.createObjectURL;
-  const origRevokeUrl = URL.revokeObjectURL;
-  const revokeSpy = vi.fn();
   let seq = 0;
-  URL.createObjectURL = vi.fn(() => `blob:mock-media-${++seq}`);
-  URL.revokeObjectURL = revokeSpy;
+  const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:mock-media-${++seq}`);
+  const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   const canvas = mockCanvas2d({ onToBlob: opts.onToBlob });
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
-  onTestCleanup(() => {
-    URL.createObjectURL = origCreateUrl;
-    URL.revokeObjectURL = origRevokeUrl;
-  });
-  return { revokeSpy, ...canvas };
+  return { createUrlSpy, revokeSpy, ...canvas };
 }
 
 export function setupVideoElement(video: HTMLVideoElement, opts: { width?: number; height?: number; duration?: number; readyState?: number } = {}) {

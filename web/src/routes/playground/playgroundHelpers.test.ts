@@ -9,7 +9,7 @@ import { buildWasmDetectOptions, hasFoloQuantMetadata, looksLikeFolo } from './f
 import { jsonLines, jsonText, jsonTokens } from './json';
 import { focusNotice, holdNoticeFocus } from './noticeFocus';
 import { fromUrl, playgroundPath, session, type Session } from './session';
-import { cleanupPlayground, makeFileSource, onTestCleanup, sleep } from './testHelpers';
+import { cleanupPlayground, clearToasts, makeFileSource, onTestCleanup, sleep } from './testHelpers';
 import { followVanished, missing, vanished } from './vanished';
 
 afterEach(() => {
@@ -124,7 +124,7 @@ describe('vanished & missing model notifications', () => {
     expect(toast.items.map((t) => t.title)).toEqual(['a-best no longer exists']);
     stop1();
 
-    toast.items = [];
+    clearToasts();
     const list2 = signal<Model[]>([]);
     const wanted = signal<string | null>('m_gone');
     const adopted2: string[] = [];

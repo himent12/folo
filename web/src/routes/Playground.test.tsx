@@ -15,6 +15,7 @@ import {
   btn,
   chooseRunOn,
   cleanupPlayground,
+  clearToasts,
   click,
   clickTab,
   firstDatasetImages,
@@ -460,7 +461,7 @@ describe('Playground: errors, cold note, model caption, and initial model select
       ['The linked model was not found', `It was deleted or the link is wrong. Showing ${name} instead.`],
     ]);
     v3.unmount();
-    toast.items = [];
+    clearToasts();
 
     toast.error(new Error('fake.jpg could not be opened'), 'Unsupported image', { key: 'image' });
     toast.info('Something else');

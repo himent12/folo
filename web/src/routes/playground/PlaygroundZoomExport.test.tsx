@@ -9,6 +9,7 @@ import Playground from '../Playground';
 import {
   btn,
   cleanupPlayground,
+  clearToasts,
   click,
   firstDatasetImages,
   makeBox,
@@ -285,14 +286,14 @@ describe('Playground: confidence summary, quick JSON copy, and deep-link error r
     await waitUrlSettled();
     expect([router.location.query.get('dataset'), router.location.query.get('image')]).toEqual([null, null]);
 
-    toast.items = [];
+    clearToasts();
     failKind = '404';
     router.go(deep, { replace: true });
     await until(() => toast.items.some((t) => t.title.includes('could not be loaded')), '404 toast');
     await waitUrlSettled();
     expect([router.location.query.get('dataset'), router.location.query.get('image')]).toEqual([null, null]);
 
-    toast.items = [];
+    clearToasts();
     const late = makeDeferred<Awaited<ReturnType<MockApi['datasetImages']>>>();
     let started = false;
     api.datasetImages = (id, params) => (params?.limit === 1 ? ((started = true), late.promise) : origImages(id, params));
