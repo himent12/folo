@@ -95,6 +95,14 @@ impl<'a> GraphemeCursor<'a> {
     }
 }
 
+struct Cluster {
+    is_rtl: bool,
+    run_left: Pixels,
+    index: usize,
+    left_x: Pixels,
+    right_x: Pixels,
+}
+
 impl LineLayout {
     fn run_is_rtl(&self, run_ix: usize) -> bool {
         let Some(run) = self.runs.get(run_ix) else { return false };
@@ -118,15 +126,13 @@ impl LineLayout {
         (0..self.runs.len()).any(|i| self.run_is_rtl(i))
     }
 
-    /// Walks visual clusters across all runs, yielding `(is_rtl, cluster_idx, left_x, right_x)`.
-    fn for_each_cluster<T>(
-        &self,
-        mut f: impl FnMut(bool, usize, Pixels, Pixels) -> ControlFlow<T>,
-    ) -> Option<T> {
+    /// Walks visual clusters across all runs.
+    fn for_each_cluster<T>(&self, mut f: impl FnMut(Cluster) -> ControlFlow<T>) -> Option<T> {
         for (run_ix, run) in self.runs.iter().enumerate() {
-            if run.glyphs.is_empty() {
+            let Some(first) = run.glyphs.first() else {
                 continue;
-            }
+            };
+            let run_left = first.position.x;
             let is_rtl = self.run_is_rtl(run_ix);
             let run_right = self.runs[run_ix + 1..]
                 .iter()
@@ -134,14 +140,14 @@ impl LineLayout {
                 .unwrap_or(self.width);
             let mut g_ix = 0;
             while g_ix < run.glyphs.len() {
-                let cluster_idx = run.glyphs[g_ix].index;
+                let index = run.glyphs[g_ix].index;
                 let left_x = run.glyphs[g_ix].position.x;
                 let mut end = g_ix + 1;
-                while end < run.glyphs.len() && run.glyphs[end].index == cluster_idx {
+                while end < run.glyphs.len() && run.glyphs[end].index == index {
                     end += 1;
                 }
                 let right_x = run.glyphs.get(end).map_or(run_right, |g| g.position.x);
-                if let ControlFlow::Break(val) = f(is_rtl, cluster_idx, left_x, right_x) {
+                if let ControlFlow::Break(val) = f(Cluster { is_rtl, run_left, index, left_x, right_x }) {
                     return Some(val);
                 }
                 g_ix = end;
@@ -194,18 +200,18 @@ impl LineLayout {
 
         let mut first_left: Option<(Pixels, usize)> = None;
         let mut last_right = self.len;
-        if let Some(found) = self.for_each_cluster(|is_rtl, cluster_idx, left_x, right_x| {
-            let end_logical = next_logical(cluster_idx);
+        if let Some(found) = self.for_each_cluster(|c| {
+            let end_logical = next_logical(c.index);
             let (left_idx, right_idx) =
-                if is_rtl { (end_logical, cluster_idx) } else { (cluster_idx, end_logical) };
+                if c.is_rtl { (end_logical, c.index) } else { (c.index, end_logical) };
             if first_left.is_none() {
-                first_left = Some((left_x, left_idx));
-                if x < left_x {
+                first_left = Some((c.left_x, left_idx));
+                if x < c.left_x {
                     return ControlFlow::Break(left_idx);
                 }
             }
-            if x < right_x {
-                return ControlFlow::Break(if x - left_x <= right_x - x { left_idx } else { right_idx });
+            if x < c.right_x {
+                return ControlFlow::Break(if x - c.left_x <= c.right_x - x { left_idx } else { right_idx });
             }
             last_right = right_idx;
             ControlFlow::Continue(())
@@ -233,14 +239,14 @@ impl LineLayout {
             spans.push((x1.min(x2), x1.max(x2)));
             return spans;
         }
-        self.for_each_cluster::<()>(|_, cluster_idx, left_x, right_x| {
-            if range.contains(&cluster_idx) {
+        self.for_each_cluster::<()>(|c| {
+            if range.contains(&c.index) {
                 if let Some((_, prev_right)) = spans.last_mut()
-                    && left_x <= *prev_right + px(0.5)
+                    && c.left_x <= *prev_right + px(0.5)
                 {
-                    *prev_right = (*prev_right).max(right_x);
+                    *prev_right = (*prev_right).max(c.right_x);
                 } else {
-                    spans.push((left_x, right_x));
+                    spans.push((c.left_x, c.right_x));
                 }
             }
             ControlFlow::Continue(())
@@ -254,21 +260,16 @@ impl LineLayout {
     pub fn x_for_index(&self, index: usize) -> Pixels {
         let mut best: Option<(usize, Pixels)> = None;
         let mut max_run: Option<(usize, bool, Pixels)> = None;
-        for (run_ix, run) in self.runs.iter().enumerate() {
-            let Some(first) = run.glyphs.first() else { continue };
-            let is_rtl = self.run_is_rtl(run_ix);
-            let run_max_ix = run.glyphs.iter().map(|g| g.index).max().unwrap_or(0);
-            if max_run.is_none_or(|(prev, _, _)| run_max_ix >= prev) {
-                max_run = Some((run_max_ix, is_rtl, first.position.x));
-            }
-        }
-        if let Some(exact) = self.for_each_cluster(|is_rtl, cluster_idx, left_x, right_x| {
-            let edge_x = if is_rtl { right_x } else { left_x };
-            if cluster_idx == index {
+        if let Some(exact) = self.for_each_cluster(|c| {
+            let edge_x = if c.is_rtl { c.right_x } else { c.left_x };
+            if c.index == index {
                 return ControlFlow::Break(edge_x);
             }
-            if cluster_idx > index && best.is_none_or(|(best_ix, _)| cluster_idx < best_ix) {
-                best = Some((cluster_idx, edge_x));
+            if c.index > index && best.is_none_or(|(best_ix, _)| c.index < best_ix) {
+                best = Some((c.index, edge_x));
+            }
+            if max_run.is_none_or(|(prev, _, _)| c.index >= prev) {
+                max_run = Some((c.index, c.is_rtl, c.run_left));
             }
             ControlFlow::Continue(())
         }) {

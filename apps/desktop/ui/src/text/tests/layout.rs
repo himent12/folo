@@ -172,6 +172,36 @@ fn shape_text_with_style_and_newline_line_clamp_parity() {
         }
     }
 
+    // Independent newline-clamp expectations: parity alone would pass if both paths returned empty.
+    let multi = "line1\nline2\nline3";
+    for lines in [
+        window
+            .shape_text(multi.into(), px(16.), &[style.to_run(multi.len())], Some(px(200.)), Some(1))
+            .unwrap(),
+        window.shape_text_with_style(multi.into(), px(16.), &style, Some(px(200.)), Some(1)).unwrap(),
+    ] {
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text.as_ref(), "line1");
+    }
+    let wrapped_multi = "aa bb cc dd\nee ff";
+    for lines in [
+        window
+            .shape_text(
+                wrapped_multi.into(),
+                px(16.),
+                &[style.to_run(wrapped_multi.len())],
+                Some(px(60.)),
+                Some(2),
+            )
+            .unwrap(),
+        window.shape_text_with_style(wrapped_multi.into(), px(16.), &style, Some(px(60.)), Some(2)).unwrap(),
+    ] {
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text.as_ref(), "aa bb cc dd");
+        let total_visual_lines: usize = lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum();
+        assert_eq!(total_visual_lines, 2);
+    }
+
     let runs_with_zeros =
         [run(0, Hsla::default()), run(4, Hsla::default()), run(0, crate::red()), run(5, crate::red())];
     let lines = window.shape_text("ab\ncd\n\nef".into(), px(16.), &runs_with_zeros, None, None).unwrap();

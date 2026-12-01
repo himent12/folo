@@ -1,3 +1,6 @@
+// Adapted from GPUI (Apache-2.0): crates/gpui/src/text_system.rs (font_name_with_fallbacks),
+// crates/gpui/src/platform/windows/directx_renderer.rs,
+// crates/gpui/src/platform/blade/blade_renderer.rs (get_gamma_ratios)
 //! Text: the value types and `PlatformTextSystem` (`types.rs`), `TextSystem`, line layout, wrapping and
 //! painting (the rest), and the DirectWrite and cosmic-text backends.
 

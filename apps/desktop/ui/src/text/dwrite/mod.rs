@@ -1,5 +1,6 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/direct_write.rs,
-// crates/gpui/src/platform/windows/directx_renderer.rs (get_font_info)
+// crates/gpui/src/platform/windows/directx_renderer.rs (get_font_info),
+// crates/gpui/src/platform/windows/alpha_correction.hlsl
 //! The DirectWrite `PlatformTextSystem` (Windows): font selection (bundled -> system -> system UI),
 //! OpenType features, custom fallback chains, metrics, glyph queries, shaping, and CPU COLR rasterization.
 
