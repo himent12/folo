@@ -9,13 +9,12 @@ use crate::util::unix_now;
 use super::{Curve, LiveClock, STOP_S, Snap};
 
 impl LiveClock {
-    pub fn new(epoch_s: f64, queue_s: f64, hold_s: f64, looping: bool, offset_s: f64) -> LiveClock {
+    pub fn new(epoch_s: f64, queue_s: f64, hold_s: f64, looping: bool, offset_s: f64) -> Self {
         let now = Instant::now();
         let origin = now.checked_sub(Duration::from_secs_f64(offset_s)).unwrap_or(now);
-        let origin_wall = unix_now() - now.duration_since(origin).as_secs_f64();
-        LiveClock {
+        Self {
             origin,
-            origin_wall,
+            origin_wall: unix_now() - now.duration_since(origin).as_secs_f64(),
             epoch_s,
             queue_s,
             hold_s,
@@ -29,16 +28,13 @@ impl LiveClock {
         }
     }
 
-    pub fn with_tail(mut self, tail_s: f64) -> LiveClock {
+    pub fn with_tail(mut self, tail_s: f64) -> Self {
         self.tail_s = tail_s;
         self
     }
 
     pub(super) fn ends_at(&self, curve: &Curve) -> Instant {
-        let end = match self.stop_at {
-            Some(sa) => sa + STOP_S,
-            None => self.queue_s + curve.epochs as f64 * self.epoch_s,
-        };
+        let end = self.stop_at.map_or(self.queue_s + curve.epochs as f64 * self.epoch_s, |sa| sa + STOP_S);
         self.origin + Duration::from_secs_f64(end.max(0.0))
     }
 
@@ -60,10 +56,8 @@ impl LiveClock {
     }
 
     pub(super) fn snap(&mut self, curve: &Curve, now: Instant) -> Snap {
-        let step_s = self.epoch_s / curve.spe as f64;
-        let total = curve.total_steps();
-        let run_end = self.queue_s + curve.epochs as f64 * self.epoch_s + self.tail_s;
-        let queue_s = self.queue_s;
+        let (step_s, total, queue_s) = (self.epoch_s / curve.spe as f64, curve.total_steps(), self.queue_s);
+        let run_end = queue_s + curve.epochs as f64 * self.epoch_s + self.tail_s;
         let steps_at = |t: f64| (((t - queue_s) / step_s).floor().max(0.0) as u64).min(total);
         loop {
             let t = now.saturating_duration_since(self.origin).as_secs_f64();

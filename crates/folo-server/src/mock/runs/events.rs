@@ -17,18 +17,16 @@ impl SimRun {
 
     fn msg_start(&self) -> (LogLevel, String) {
         let c = &self.config;
-        (
-            LogLevel::Info,
-            format!(
-                "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
-                c.arch.as_str(),
-                self.device,
-                c.epochs,
-                c.batch,
-                c.imgsz,
-                self.spe
-            ),
-        )
+        let msg = format!(
+            "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
+            c.arch.as_str(),
+            self.device,
+            c.epochs,
+            c.batch,
+            c.imgsz,
+            self.spe
+        );
+        (LogLevel::Info, msg)
     }
 
     fn msg_stopping() -> (LogLevel, String) {
@@ -57,26 +55,24 @@ impl SimRun {
         match snap.status {
             RunStatus::Completed => {
                 let best = self.curve.best(self.epochs_done(snap));
-                Some((
-                    LogLevel::Info,
-                    format!(
-                        "training complete: best epoch {} (mAP50-95 {:.3})",
-                        best.map_or(0, |b| b.epoch),
-                        best.map_or(0.0, |b| b.map50_95)
-                    ),
-                ))
+                let msg = format!(
+                    "training complete: best epoch {} (mAP50-95 {:.3})",
+                    best.map_or(0, |b| b.epoch),
+                    best.map_or(0.0, |b| b.map50_95)
+                );
+                Some((LogLevel::Info, msg))
             }
             RunStatus::Stopped => {
                 Some((LogLevel::Info, format!("stopped at step {}; last checkpoint kept", snap.step)))
             }
-            RunStatus::Failed => Some((
-                LogLevel::Error,
-                format!(
+            RunStatus::Failed => {
+                let msg = format!(
                     "training failed at step {}: {}",
                     snap.step,
                     self.error(snap.status).unwrap_or_default()
-                ),
-            )),
+                );
+                Some((LogLevel::Error, msg))
+            }
             _ => None,
         }
     }
@@ -88,9 +84,8 @@ impl SimRun {
         if let Some(started) = snap.started {
             out.push(line(started, self.msg_start()));
             for e in 1..=self.epochs_done(&snap) {
-                let t = started + e as f64 * per_epoch;
                 let ep = self.curve.epoch(e, self.epoch_duration(e));
-                out.extend(self.msg_epoch(&ep).into_iter().map(|m| line(t, m)));
+                out.extend(self.msg_epoch(&ep).into_iter().map(|m| line(started + e as f64 * per_epoch, m)));
             }
         }
         if let Some(t) = snap.stop_requested {
@@ -121,8 +116,7 @@ impl SimRun {
         ]
         .into_iter()
         .filter_map(|(p, t)| {
-            let t = t.filter(|&t| p <= cloud.phase && t <= until)?;
-            Some((t, c.phase_line(p, cloud.cost_usd)?))
+            Some((t.filter(|&t| p <= cloud.phase && t <= until)?, c.phase_line(p, cloud.cost_usd)?))
         })
         .collect()
     }
@@ -185,16 +179,14 @@ pub(super) async fn ticker(run: Arc<SimRun>, mut last: Snap) {
     loop {
         interval.tick().await;
         let mut hub = run.hub.lock().unwrap();
-        if !run.deleted.load(Ordering::SeqCst) && hub.receiver_count() > 0 {
-            let now = run.snap();
-            let events = run.diff(&last, &now);
-            last = now;
-            for ev in events {
-                hub.broadcast(ev);
-            }
-        } else {
+        if run.deleted.load(Ordering::SeqCst) || hub.receiver_count() == 0 {
             hub.ticking = false;
             return;
         }
+        let now = run.snap();
+        for ev in run.diff(&last, &now) {
+            hub.broadcast(ev);
+        }
+        last = now;
     }
 }

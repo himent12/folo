@@ -1,4 +1,4 @@
-//! Shared HTTP client, SSE reader, model, JSON, and polling helpers for `api`, `bench`, and `cloud` tests.
+//! Shared HTTP client, SSE reader, model, dataset, link-guard, JSON, and polling helpers for integration tests.
 #![allow(dead_code)]
 
 use std::future::Future;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, Request, StatusCode, header};
-use folo_server::api::{ApiError, ErrorBody};
+use folo_server::api::{ApiError, ErrorBody, Run};
 use folo_server::{MockStore, Options, RealStore, Server, Store};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
@@ -34,14 +34,40 @@ impl Http {
         Self(Server::new(Arc::new(MockStore::new()), opts).router())
     }
 
+    pub fn from_store(store: Arc<dyn Store>) -> Self {
+        Self(Server::new(store, Options::default()).router())
+    }
+
     pub fn real(dir: PathBuf) -> (Self, Arc<RealStore>) {
         let store = Arc::new(RealStore::open(dir));
-        (Self(Server::new(store.clone(), Options::default()).router()), store)
+        (Self::from_store(store.clone()), store)
+    }
+
+    pub fn real_recheck(dir: &Path) -> Self {
+        let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO));
+        Self::from_store(store)
+    }
+
+    pub fn real_cpu(dir: &Path) -> (Self, Arc<RealStore>) {
+        let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu"));
+        (Self::from_store(store.clone()), store)
     }
 
     pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
         let (p, b) = self.0.clone().oneshot(req).await.unwrap().into_parts();
         (p.status, p.headers, b.collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    pub async fn send_frames(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>, Vec<usize>) {
+        let (p, mut b) = self.0.clone().oneshot(req).await.unwrap().into_parts();
+        let (mut bytes, mut frames) = (Vec::new(), Vec::new());
+        while let Some(f) = b.frame().await {
+            if let Ok(d) = f.unwrap().into_data() {
+                frames.push(d.len());
+                bytes.extend_from_slice(&d);
+            }
+        }
+        (p.status, p.headers, bytes, frames)
     }
 
     pub async fn json<T: DeserializeOwned>(&self, req: Request<Body>, want: Option<StatusCode>) -> T {
@@ -72,8 +98,22 @@ impl Http {
     pub async fn post_empty<T: DeserializeOwned>(&self, uri: &str) -> T {
         self.ok(empty_req("POST", uri)).await
     }
+    pub async fn post_empty_created<T: DeserializeOwned>(&self, uri: &str) -> T {
+        self.json(empty_req("POST", uri), Some(StatusCode::CREATED)).await
+    }
     pub async fn put<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T {
         self.ok(json_req("PUT", uri, v)).await
+    }
+    pub async fn put_bytes<T: DeserializeOwned>(&self, uri: &str, bytes: Vec<u8>) -> T {
+        self.ok(put_bytes_req(uri, bytes)).await
+    }
+    pub async fn wait_run(&self, id: &str, timeout: Duration, done: impl Fn(&Run) -> bool) -> Run {
+        let uri = format!("/api/runs/{id}");
+        wait_async(&format!("run {id}"), timeout, || async {
+            let run: Run = self.get(&uri).await;
+            done(&run).then_some(run)
+        })
+        .await
     }
 
     pub async fn del(&self, uri: &str) {
@@ -168,6 +208,9 @@ pub fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> {
 pub fn post_req(uri: &str, v: Value) -> Request<Body> {
     json_req("POST", uri, v)
 }
+pub fn put_bytes_req(uri: &str, bytes: Vec<u8>) -> Request<Body> {
+    req_h("PUT", uri, &[(header::CONTENT_TYPE, "application/octet-stream")], bytes)
+}
 
 pub fn multipart(
     uri: &str,
@@ -253,6 +296,31 @@ impl SseStream {
             }
         }
     }
+
+    pub async fn until_status(&mut self, timeout: Duration, statuses: &[&str]) -> Vec<(String, Value)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = self.next_json(left).await;
+            let done = ev.0 == "status" && statuses.contains(&ev.1["status"].as_str().unwrap());
+            seen.push(ev);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    pub async fn until_event(&mut self, timeout: Duration, event: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (n, v) = self.next_json(left).await;
+            if n == event {
+                return v;
+            }
+        }
+    }
 }
 
 pub async fn wait_async<T, F, Fut>(what: &str, timeout: Duration, mut f: F) -> T
@@ -335,4 +403,76 @@ pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     f(&mut v);
     std::fs::write(path, v.to_string()).unwrap();
+}
+
+pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
+    let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
+    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
+}
+
+pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
+    let mut m = folo_vision::FoloModel::with_rng(
+        folo_nn::io::ModelConfig::new(size, classes.len()).unwrap(),
+        &mut folo_core::rng::Rng::seed(seed),
+    )
+    .unwrap();
+    m.set_classes(classes.iter().map(|c| (*c).to_string()).collect()).unwrap();
+    m.set_imgsz(imgsz);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    m.save(path).unwrap();
+}
+
+pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> {
+    let img = folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]);
+    folo_data::encode(&img, folo_data::ImageFormat::Png).unwrap()
+}
+
+pub fn tar_files(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for &(name, data) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, name, data).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
+/// Removes a dangling junction / symlink on drop even if a test panics before explicit cleanup.
+pub struct DanglingLinkGuard(PathBuf);
+
+impl Drop for DanglingLinkGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&self.0);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn create_dangling_link(link: &Path, target: &Path) -> DanglingLinkGuard {
+    // Construct the cleanup guard before spawning `mklink /j` so unwinding reaps `ChildGuard` first
+    // and then removes the junction before `TestDir` cleans up.
+    let guard = DanglingLinkGuard(link.to_path_buf());
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(target).unwrap();
+        let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/d", "/c", "mklink", "/j"])
+            .arg(win(link))
+            .arg(win(target))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = folo_test_support::ChildGuard::new(cmd.spawn().expect("spawn mklink /j"));
+        let status = wait_sync("mklink /j", Duration::from_secs(15), || child.try_wait().unwrap());
+        assert!(status.success(), "mklink /j failed with {status}");
+        std::fs::remove_dir(target).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    guard
 }

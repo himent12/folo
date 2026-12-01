@@ -26,11 +26,11 @@ use crate::util::{Rng, fnv1a, mix64, noise, rfc3339, unique_id, unix_now};
 use super::cloud::{self, MockCloud, PHASE_S, SimCloud};
 use super::datasets::{DatasetEntry, ProcDataset};
 use super::models::{EvalBasis, fake_detections};
-use super::runs::{self, Curve, LiveClock, SimRun, Timeline, arch_spec};
+use super::runs::{self, LiveClock, SimRun, Timeline, arch_spec};
 use super::scene::Theme;
 use super::{
-    DEVICE, LIVE_RUN, MOCK_GPU, MockStore, MockTensorCores, mock_weights, model_bytes, quality_of, r2,
-    steps_per_epoch, throughput, val,
+    LIVE_RUN, MOCK_GPU, MockStore, MockTensorCores, mock_weights, model_bytes, quality_of, r2, run_device,
+    throughput, val,
 };
 
 fn invalid_config(msg: impl Into<String>) -> Error {
@@ -85,16 +85,14 @@ impl Store for MockStore {
         cfg: TrainConfig,
         auto_batch: AutoBatchOptions,
     ) -> Result<RunEstimate> {
-        self.estimate_run_with_options(cfg, RunOptions { auto_batch, arch: None, max_preempt_retries: None })
+        self.estimate_run_with_options(cfg, RunOptions { auto_batch, ..RunOptions::default() })
     }
 
     fn estimate_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<RunEstimate> {
         let (config, options, ds, offer) = self.prepare_run(config, options, false)?;
         let (meta, splits) = (ds.meta(), ds.meta().splits);
-        let aug = folo_data::AugmentConfig {
-            close_mosaic: config.augment.close_mosaic,
-            ..folo_data::AugmentConfig::default()
-        };
+        let aug =
+            folo_data::AugmentConfig { close_mosaic: config.augment.close_mosaic, ..Default::default() };
         let device = match (&offer, config.device.as_str()) {
             (Some(offer), _) => crate::cloud::estimate_device(offer),
             (None, "cpu") => throughput::cpu(),
@@ -121,7 +119,7 @@ impl Store for MockStore {
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
         crate::probe::check(&req)?;
-        if self.runs.read().unwrap().iter().any(|r| r.0.id != LIVE_RUN && r.0.snap().status.is_active()) {
+        if self.active_user_run().is_some() {
             return Err(Error::conflict(
                 "run_active",
                 "a training run is queued or running; a probe now would measure both slower",
@@ -130,11 +128,8 @@ impl Store for MockStore {
         }
         let amp = req.amp && self.tensor_cores == MockTensorCores::On;
         if req.amp && !amp {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_supported",
-                self.tensor_cores.capabilities().amp.reason.unwrap_or_default(),
-            ));
+            let reason = self.tensor_cores.capabilities().amp.reason.unwrap_or_default();
+            return Err(Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", reason));
         }
         let gpu = throughput::gpu();
         let seed = fnv1a(format!("{:?}{}{}{}", req.arch, req.imgsz, req.batch, amp).as_bytes());
@@ -240,19 +235,20 @@ impl Store for MockStore {
     }
 
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset> {
-        let bad = |m: &str| Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", m));
-        if req.name.trim().is_empty() {
-            return bad("name must not be empty");
-        }
-        if !(1..=100_000).contains(&req.images) {
-            return bad("images must be in 1..=100000");
-        }
-        if req.classes.is_empty() || req.classes.len() > 80 || req.classes.iter().any(|c| c.trim().is_empty())
-        {
-            return bad("classes must hold 1..=80 non-empty names");
-        }
-        if !(32..=4096).contains(&req.imgsz) {
-            return bad("imgsz must be in 32..=4096");
+        for (ok, msg) in [
+            (!req.name.trim().is_empty(), "name must not be empty"),
+            ((1..=100_000).contains(&req.images), "images must be in 1..=100000"),
+            (
+                !req.classes.is_empty()
+                    && req.classes.len() <= 80
+                    && req.classes.iter().all(|c| !c.trim().is_empty()),
+                "classes must hold 1..=80 non-empty names",
+            ),
+            ((32..=4096).contains(&req.imgsz), "imgsz must be in 32..=4096"),
+        ] {
+            if !ok {
+                return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg));
+            }
         }
         let seed = fnv1a(req.name.as_bytes()) ^ req.seed ^ unix_now().to_bits();
         let train = (req.images as f64 * 0.8).round() as u64;
@@ -270,11 +266,9 @@ impl Store for MockStore {
             0,
         );
         let mut list = self.datasets.write().unwrap();
-        let retired = self.retired.read().unwrap();
-        ds.meta.id = self.next_ds_id(&list, &retired, seed);
-        let lower = |n: &str| n.to_lowercase();
+        ds.meta.id = self.next_ds_id(&list, &self.retired.read().unwrap(), seed);
         ds.meta.name = free_name(std::mem::take(&mut ds.meta.name), |n| {
-            list.iter().any(|d| lower(&d.meta().name) == lower(n))
+            list.iter().any(|d| d.meta().name.eq_ignore_ascii_case(n))
         });
         let entry = Arc::new(DatasetEntry::Proc(ds));
         let out = entry.with_stats();
@@ -285,15 +279,12 @@ impl Store for MockStore {
     fn get_dataset(&self, id: &str) -> Result<Dataset> {
         Ok(self.dataset(id)?.with_stats())
     }
-
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage> {
         Ok(self.dataset(id)?.list_images(q))
     }
-
     fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<IssuePage> {
         Ok(self.dataset(id)?.list_issues(q))
     }
-
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData> {
         self.dataset(id)?.image(image_id, thumb)
     }
@@ -306,15 +297,10 @@ impl Store for MockStore {
                 "a folder registered from disk is not one this server wrote; its files are never deleted",
             ));
         }
-        if let Some(r) =
-            self.runs.read().unwrap().iter().find(|r| r.0.id != LIVE_RUN && r.0.snap().status.is_active())
-        {
+        if let Some(name) = self.active_user_run() {
             return Err(Error::conflict(
                 "run_active",
-                format!(
-                    "run {} is queued or training; files are deleted only while no run is",
-                    r.0.config.name
-                ),
+                format!("run {name} is queued or training; files are deleted only while no run is"),
             )
             .hint("wait for it to end, or stop it first"));
         }
@@ -336,19 +322,15 @@ impl Store for MockStore {
     fn list_models(&self) -> Result<Vec<Model>> {
         Ok(self.all_models_with_arch().into_iter().map(|(m, _)| m).collect())
     }
-
     fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> {
         Ok(self.all_models_with_arch())
     }
-
     fn get_model(&self, id: &str) -> Result<Model> {
         Ok(self.model_with_arch(id)?.0)
     }
-
     fn model_arch(&self, id: &str) -> Result<String> {
         Ok(self.model_with_arch(id)?.1)
     }
-
     fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> {
         self.model_with_arch(id)
     }
@@ -390,8 +372,12 @@ impl Store for MockStore {
         Ok(runs)
     }
 
+    fn create_run(&self, config: TrainConfig) -> Result<Run> {
+        self.create_run_inner(config, RunOptions::default())
+    }
+
     fn create_run_with_auto_batch(&self, cfg: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
-        self.create_run_with_options(cfg, RunOptions { auto_batch, arch: None, max_preempt_retries: None })
+        self.create_run_with_options(cfg, RunOptions { auto_batch, ..RunOptions::default() })
     }
 
     fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> {
@@ -401,10 +387,6 @@ impl Store for MockStore {
             return Err(Error::not_implemented("per-run cloud preemption retries"));
         }
         self.create_run_inner(config, options)
-    }
-
-    fn create_run(&self, config: TrainConfig) -> Result<Run> {
-        self.create_run_inner(config, RunOptions::default())
     }
 
     fn get_run(&self, id: &str) -> Result<Run> {
@@ -479,11 +461,9 @@ impl Store for MockStore {
         let done = run.epochs_done(&run.snap());
         let epoch = epoch.unwrap_or(done);
         if epoch == 0 || epoch > done {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("run '{id}' has no validation results for epoch {epoch} (finished epochs: {done})"),
-            ));
+            let msg =
+                format!("run '{id}' has no validation results for epoch {epoch} (finished epochs: {done})");
+            return Err(Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg));
         }
         let quality = run.curve.val(epoch).map50;
         let samples = ds
@@ -505,11 +485,9 @@ impl Store for MockStore {
     fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> {
         Ok(q.select(self.run(id)?.0.logs()))
     }
-
     fn subscribe(&self, id: &str) -> Result<Subscription> {
         Ok(self.run(id)?.0.subscribe())
     }
-
     fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
         Ok(self.run(id)?.0.subscribe_sse())
     }
@@ -580,10 +558,11 @@ impl Store for MockStore {
                 .collect();
         boxes.truncate(input.max_det as usize);
         let mut r = Rng::new(seed ^ 0x7131);
-        let (.., inf_ms) = arch_spec(model.arch);
         let mp = w as f64 * h as f64 / 1e6;
         let pre = r2(0.35 + 0.28 * mp + 0.1 * r.f32() as f64);
-        let inf = r2(inf_ms * (model.imgsz as f64 / 640.0).powi(2) * (0.94 + 0.12 * r.f32() as f64));
+        let inf = r2(arch_spec(model.arch).3
+            * (model.imgsz as f64 / 640.0).powi(2)
+            * (0.94 + 0.12 * r.f32() as f64));
         let post = r2(0.12 + 0.015 * boxes.len() as f64 + 0.05 * r.f32() as f64);
         Ok(PredictResponse {
             model_id: model.id,
@@ -642,21 +621,17 @@ impl Store for MockStore {
             .map(|(r, _)| r.id.clone())
             .collect();
         if !busy.is_empty() {
-            return Err(Error::conflict(
-                "connection_in_use",
-                format!("connection '{id}' has active run(s) {}", busy.join(", ")),
-            )
-            .hint("stop its runs and wait until GET /api/cloud/instances shows its instances terminated"));
+            let msg = format!("connection '{id}' has active run(s) {}", busy.join(", "));
+            return Err(Error::conflict("connection_in_use", msg).hint(
+                "stop its runs and wait until GET /api/cloud/instances shows its instances terminated",
+            ));
         }
         self.connections.write().unwrap().retain(|c| c.id != id);
         Ok(())
     }
 
     fn cloud_offers(&self, id: &str, _refresh: bool) -> Result<CloudOfferList> {
-        Ok(CloudOfferList {
-            offers: MockStore::offers_of(&self.connection(id)?),
-            fetched: rfc3339(unix_now()),
-        })
+        Ok(CloudOfferList { offers: Self::offers_of(&self.connection(id)?), fetched: rfc3339(unix_now()) })
     }
 
     fn cloud_instances(&self) -> Result<Vec<CloudInstance>> {
@@ -678,7 +653,6 @@ impl Store for MockStore {
     fn val(&self, req: ValRequest) -> Result<ValReport> {
         val::val_extended(self, req, None).map(|v| v.report)
     }
-
     fn val_with_diagnostics(
         &self,
         req: ValRequest,
@@ -686,7 +660,6 @@ impl Store for MockStore {
     ) -> Result<(ValReport, Option<ValDiagnostics>)> {
         val::val_extended(self, req, diag).map(|v| (v.report, v.diagnostics))
     }
-
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
         val::val_extended(self, req, diag)
     }
@@ -694,12 +667,21 @@ impl Store for MockStore {
     fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
         Ok(match &*self.dataset(id)? {
             DatasetEntry::Disk(_, idx) => Some(idx.root.clone()),
-            DatasetEntry::Proc { .. } => None,
+            DatasetEntry::Proc(_) => None,
         })
     }
 }
 
 impl MockStore {
+    fn active_user_run(&self) -> Option<String> {
+        self.runs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|r| r.0.id != LIVE_RUN && r.0.snap().status.is_active())
+            .map(|r| r.0.config.name.clone())
+    }
+
     fn next_ds_id(
         &self,
         list: &[Arc<DatasetEntry>],
@@ -794,14 +776,8 @@ impl MockStore {
             .chain(runs.iter().filter_map(|r| r.0.model_id.clone()))
             .collect();
         let model_id = unique_id("m", fnv1a(id.as_bytes()), |m| models_taken.contains(m));
-        let spe = steps_per_epoch(meta.splits.train, config.batch);
         let quality = 0.45 + 0.4 * (fnv1a(meta.id.as_bytes()) % 100) as f32 / 100.0;
-        let curve = Curve::new(fnv1a(id.as_bytes()), quality, meta.classes.len(), &config, spe);
-        let device = match (&offer, config.device.as_str()) {
-            (Some(o), _) => format!("NVIDIA GeForce {} (vulkan)", o.gpu),
-            (None, "cpu") => "CPU".into(),
-            _ => DEVICE.into(),
-        };
+        let device = run_device(offer.as_ref(), &config.device);
         let clock = match offer {
             Some(_) => LiveClock::new(6.0, 3.0 * PHASE_S, 0.0, false, 0.0).with_tail(2.0 * PHASE_S),
             None => LiveClock::new(6.0, 2.0, 0.0, false, 0.0),
@@ -810,23 +786,16 @@ impl MockStore {
             .zip(config.compute.clone())
             .map(|(o, c)| SimCloud::new(&id, &c.connection_id, o, c.max_hours));
         let local = cloud.is_none();
-        let mut sim = SimRun::new(
+        let seed = fnv1a(id.as_bytes());
+        let sim = SimRun::for_dataset(
             id,
             config,
-            meta.classes.clone(),
-            spe,
-            curve,
+            meta,
+            (seed, quality),
             device,
             Some(model_id),
-            true,
-            Timeline::Live(std::sync::Mutex::new(clock)),
-        )
-        .with_auto_batch(options.auto_batch)
-        .with_arch_override(options.arch)
-        .resolved_for(meta.splits.train);
-        if let Some(c) = cloud {
-            sim = sim.with_cloud(c);
-        }
+            (true, Timeline::Live(std::sync::Mutex::new(clock)), options, cloud),
+        );
         let run = Arc::new(sim);
         runs.push((Arc::clone(&run), Arc::clone(&ds)));
         drop(runs);

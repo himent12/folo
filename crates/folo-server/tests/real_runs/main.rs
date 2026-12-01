@@ -3,6 +3,8 @@
 //! it, stop / resume / delete runs, and reload everything after a store restart.
 
 mod cli;
+#[path = "../common/mod.rs"]
+mod common;
 mod hardware;
 mod harness;
 mod published;
