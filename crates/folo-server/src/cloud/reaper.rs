@@ -83,6 +83,9 @@ impl Core {
     }
 
     pub(crate) fn sweep(&self) {
+        if self.halt.is_on() {
+            return;
+        }
         for rec in self.ledger.list() {
             if self.halt.is_on() {
                 return;

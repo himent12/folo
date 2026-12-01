@@ -240,15 +240,15 @@ mod tests {
 
     use super::*;
 
-    fn wait_parked<V>(cache: &FlightLru<V>, key: &str) {
+    fn wait_parked<V>(cache: &FlightLru<V>, key: &str) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if cache.state.lock().unwrap().in_flight[key].waiters() >= 1 {
-                return;
+            if cache.state.lock().unwrap().in_flight.get(key).is_some_and(|f| f.waiters() >= 1) {
+                return true;
             }
             std::thread::yield_now();
         }
-        panic!("waiter did not park for {key}");
+        false
     }
 
     #[test]
@@ -259,6 +259,7 @@ mod tests {
         r.variants.get_or_compute("a/2".into(), || Ok(big.clone())).unwrap();
         assert!(r.variants.get_cached("a/1").is_none() && r.variants.get_cached("a/2").is_some());
         r.variants.get_or_compute("b/1".into(), || Ok(Arc::new(vec![1, 2, 3]))).unwrap();
+        assert!(r.variants.get_cached("a/2").is_some() && r.variants.get_cached("b/1").is_some());
         r.decoded.get_or_compute("a/img1".into(), || Ok(Arc::new(RgbImage::new(4, 4)))).unwrap();
         r.decoded.get_or_compute("b/img1".into(), || Ok(Arc::new(RgbImage::new(4, 4)))).unwrap();
         r.forget("a");
@@ -300,9 +301,11 @@ mod tests {
                             })
                             .unwrap()
                     });
-                    wait_parked(&cache, key);
+                    let parked = wait_parked(&cache, key);
                     release.wait();
-                    (h1.join().unwrap(), h2.join().unwrap())
+                    let out = (h1.join().unwrap(), h2.join().unwrap());
+                    assert!(parked, "waiter did not park for {key}");
+                    out
                 })
             };
         let (v1, v2) = run_pair("b1/i1/defocus/1", false, 9);

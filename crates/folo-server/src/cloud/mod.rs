@@ -369,8 +369,9 @@ impl Cloud {
     /// Signals background threads to halt and waits up to [`SHUTDOWN_WAIT`] for them to finish.
     pub fn shutdown(&self) {
         self.core.halt.set();
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
         let t0 = Instant::now();
-        for t in std::mem::take(&mut *self.threads.lock().unwrap()) {
+        for t in threads {
             while !t.is_finished() && t0.elapsed() < SHUTDOWN_WAIT {
                 std::thread::sleep(Duration::from_millis(20));
             }

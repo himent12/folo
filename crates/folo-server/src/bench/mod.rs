@@ -256,7 +256,8 @@ impl Benches {
         self.engine.closing.store(true, Ordering::SeqCst);
         self.engine.wake();
         self.engine.wake_sweeper();
-        for slot in &self.benches.read().unwrap().clone() {
+        let slots = self.benches.read().unwrap().clone();
+        for slot in &slots {
             let open: Vec<String> = {
                 let mut st = slot.lock();
                 st.entries
@@ -288,8 +289,8 @@ impl Benches {
         drain_all();
         let me = std::thread::current().id();
         for group in [&self.threads, &self.worker] {
-            for t in std::mem::take(&mut *group.lock().unwrap()).into_iter().filter(|t| t.thread().id() != me)
-            {
+            let handles = std::mem::take(&mut *group.lock().unwrap());
+            for t in handles.into_iter().filter(|t| t.thread().id() != me) {
                 let _ = t.join();
             }
         }
@@ -316,7 +317,8 @@ fn sweep(engine: &Engine, benches: &RwLock<Vec<Arc<Slot>>>) {
 
 fn expire(engine: &Engine, benches: &RwLock<Vec<Arc<Slot>>>, now: Instant) {
     let timeout = Duration::from_millis(engine.open_timeout_ms.load(Ordering::SeqCst));
-    for slot in benches.read().unwrap_or_else(|p| p.into_inner()).clone() {
+    let slots = benches.read().unwrap_or_else(|p| p.into_inner()).clone();
+    for slot in slots {
         external::expire(&slot, timeout, now);
     }
 }

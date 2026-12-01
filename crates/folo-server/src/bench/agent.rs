@@ -40,9 +40,10 @@ pub(super) fn resolve_agent(
     model: Option<&str>,
     effort: Option<LabelEffort>,
 ) -> Result<ResolvedAgent> {
+    let model = check_model(model)?;
     let labeler = store.labeler()?;
     let (agent, backoff) = (labeler.agent(agent_id)?, labeler.transient_backoff());
-    let (model, effort) = agent.resolve_request(check_model(model)?, effort).map_err(invalid)?;
+    let (model, effort) = agent.resolve_request(model, effort).map_err(invalid)?;
     Ok((agent, backoff, model, effort))
 }
 
@@ -311,18 +312,15 @@ impl Run<'_> {
                 }
             }
         }
-        let (total_done, emit) = {
-            let mut done = self.done.lock().unwrap();
-            done.0 += answered;
-            let emit = done.1.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY);
-            if emit {
-                done.1 = Some(Instant::now());
-            }
-            (done.0, emit)
-        };
+        let mut done = self.done.lock().unwrap();
+        done.0 += answered;
+        let emit = done.1.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY);
+        if emit {
+            done.1 = Some(Instant::now());
+        }
         let mut st = self.job.slot.lock();
         let Some(e) = st.entry_mut(&self.job.entry) else { return };
-        set_progress(&mut e.entry, total_done, self.passes[unit.pass]);
+        set_progress(&mut e.entry, done.0, self.passes[unit.pass]);
         e.entry.usage.get_or_insert_with(LabelUsage::default).add(usage);
         if emit {
             self.job.slot.emit(BenchEvent::Entry(Box::new(e.entry.clone())));
