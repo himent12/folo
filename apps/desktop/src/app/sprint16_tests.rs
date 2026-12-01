@@ -176,6 +176,7 @@ fn playground_batch_qa_filter_stepping_and_summary_csv_respect_active_filter() {
 
     h.drive(|t, _, cx| {
         t.set_play_batch_qa_filter(BatchQaFilter::ByClass(1), cx);
+        assert_eq!(t.play_batch.qa_filter, BatchQaFilter::ByClass(1));
         let other = t.store.models.ready().unwrap().iter().find(|m| m.id != mid).map(|m| m.id.clone());
         match other {
             Some(id) => t.pick_play_model(id, cx),
@@ -309,7 +310,7 @@ fn playtest_r16_playground_byclass_syncs_stage_rail_compare_confidence_and_focus
         t.play_batch.items[1].status = BatchItemStatus::Pending;
     });
     h.settle();
-    h.focus_key("play-batch-qa-cls-9");
+    h.focus("play-batch-qa-cls-9");
     assert!(h.is_focused("play-batch-qa-cls-9"));
     h.notify(|t, _| {
         let top8 = |extra| {
@@ -346,7 +347,7 @@ fn playtest_r16_labeling_next_unlabeled_disabled_and_guarded_during_save() {
 
     h.press("p");
     assert!(h.read(|t| t.label.editor.is_dirty_for("lb_4f10", &id1)));
-    h.focus_key("label-next-unlabeled");
+    h.focus("label-next-unlabeled");
     h.notify(|t, _| t.label.mutating = true);
     h.settle();
     assert!(h.is_focused("label-next-unlabeled-disabled"));

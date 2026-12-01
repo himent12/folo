@@ -105,13 +105,14 @@ fn folo2_int8_quantize_cli_builder_emits_selective_f32_flags_and_v2_hints() {
     let mut m =
         MockBackend::new(4200, true).models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
     m.path = Some("/weights/shapes-folo2-n.folo".into());
-    for (policy, cmd_has, hint_has) in [
+    for (policy, prefix, cmd_has, hint_has) in [
         (
             QuantF32Policy::Auto,
+            true,
             "folo quantize --model /weights/shapes-folo2-n.folo --data /data/shapes",
             "FOLO v2 selective-f32",
         ),
-        (QuantF32Policy::P5Tail, "--f32-policy p5-tail", "FOLO v2 P5 neck tail"),
+        (QuantF32Policy::P5Tail, false, "--f32-policy p5-tail", "FOLO v2 P5 neck tail"),
     ] {
         let st = ModelCliState {
             mode: ModelCliMode::Export,
@@ -120,9 +121,9 @@ fn folo2_int8_quantize_cli_builder_emits_selective_f32_flags_and_v2_hints() {
             ..Default::default()
         };
         let built = build_model_cli_with_arch(&m, ModelArch::v2(Arch::N), Some("/data/shapes"), &st);
-        assert!(
-            built.command.contains(cmd_has) && built.hint.as_deref().is_some_and(|s| s.contains(hint_has))
-        );
+        let cmd_ok =
+            if prefix { built.command.starts_with(cmd_has) } else { built.command.contains(cmd_has) };
+        assert!(cmd_ok && built.hint.as_deref().is_some_and(|s| s.contains(hint_has)));
     }
 }
 
@@ -259,7 +260,7 @@ fn playtest_r17_fixes_compare_fourth_model_focus_and_reconnected_arch_cache() {
     });
     drawn_keys(&mut h);
 
-    let fourth = h.drive(|t, w, cx| {
+    let requested = h.drive(|t, w, cx| {
         let fourth = t
             .store
             .models
@@ -272,11 +273,19 @@ fn playtest_r17_fixes_compare_fourth_model_focus_and_reconnected_arch_cache() {
             .clone();
         assert_eq!(t.model_compare.ids.len(), 3);
         t.model_compare_add(fourth.clone(), cx);
+        assert_eq!(t.model_compare.ids.len(), 4);
+        assert_eq!(t.model_compare.ids[3], fourth);
         w.focus(&t.fh(format!("model-cmp-open-{fourth}"), cx));
         fourth
     });
     h.frame();
-    assert!(h.is_focused(&format!("model-cmp-open-{fourth}")));
+    let fourth = h.read(|t| {
+        assert_eq!(t.model_compare.ids.len(), 4);
+        assert_eq!(t.model_compare.ids[3], requested);
+        t.model_compare.ids[3].clone()
+    });
+    let key = format!("model-cmp-open-{fourth}");
+    assert!(h.is_mounted(&key) && h.is_focused(&key) && !h.is_mounted("model-cmp-add"));
     h.drive(|t, _, cx| {
         let gen_before = t.store.arch_probe_gen;
         t.store.probed_model_archs.insert("stale_after_outage".into());

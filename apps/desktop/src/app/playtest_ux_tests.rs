@@ -36,7 +36,7 @@ fn open_new_run_on_runs() -> AppHarness {
 }
 
 fn enter_key(h: &mut AppHarness, key: &str) {
-    h.focus_key(key);
+    h.focus(key);
     h.key_down("enter");
 }
 

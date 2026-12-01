@@ -42,7 +42,7 @@ fn inspector_shortcuts_survive_unmounted_box_focus_and_background_page_arrival()
     });
     h.settle();
 
-    h.focus_key("insp-box-2");
+    h.focus("insp-box-2");
     h.settle();
     h.press("right");
     h.settle();
@@ -90,7 +90,7 @@ fn inspector_waiting_state_keeps_focus_and_steps_back_from_unloaded_sample() {
     });
     h.settle();
 
-    h.focus_key("insp-box-2");
+    h.focus("insp-box-2");
     h.settle();
     h.press("right");
     h.settle();
@@ -256,7 +256,7 @@ fn modified_arrows_do_not_activate_segmented_tabs_or_charts_and_narrow_charts_re
 
     let rid = h.first_run();
     h.nav(Route::Run(rid));
-    h.focus_key("run-loss-smooth");
+    h.focus("run-loss-smooth");
     h.settle();
     let before = h.read(|t| t.run_chart_opts.loss_smooth);
     send(&mut h, "ctrl-right");

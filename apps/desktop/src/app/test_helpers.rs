@@ -149,37 +149,25 @@ impl AppHarness {
         self.settle();
     }
     /// Focuses `key` via `FoloApp::focus_key` and draws a frame.
-    pub(crate) fn focus_key(&mut self, key: &str) {
+    pub(crate) fn focus(&mut self, key: &str) {
         self.drive(|this, w, cx| {
             this.focus_key(key, w, cx);
             cx.notify();
         });
         self.frame();
     }
-    /// Focuses `key`'s focus handle directly (without changing `kb`) and draws a frame.
-    pub(crate) fn focus(&mut self, key: &str) {
-        let key = key.to_string();
-        self.drive(move |this, w, cx| {
-            let fh = this.fh(key, cx);
-            w.focus(&fh);
-            cx.notify();
-        });
-        self.frame();
-    }
-    /// Focuses `key` via `focus_key` and presses Enter.
+    /// Focuses `key` and presses Enter.
     pub(crate) fn activate(&mut self, key: &str) {
-        self.focus_key(key);
+        self.focus(key);
         self.press("enter");
     }
-    /// Whether `key`'s focus handle is currently focused.
+    /// Whether `key`'s focus handle is currently focused (`false` if unregistered).
     pub(crate) fn is_focused(&mut self, key: &str) -> bool {
-        let key = key.to_string();
-        self.drive(move |this, w, cx| this.fh(key, cx).is_focused(w))
+        self.drive(|this, w, _| this.focus.borrow().get(key).is_some_and(|fh| fh.is_focused(w)))
     }
-    /// Whether `key`'s focus handle is currently mounted in the window's Tab tree.
+    /// Whether `key`'s focus handle is currently mounted in the window's Tab tree (`false` if unregistered).
     pub(crate) fn is_mounted(&mut self, key: &str) -> bool {
-        let key = key.to_string();
-        self.drive(move |this, w, cx| w.is_focus_mounted(&this.fh(key, cx)))
+        self.drive(|this, w, _| this.focus.borrow().get(key).is_some_and(|fh| w.is_focus_mounted(fh)))
     }
     /// Focus keys currently registered on the app.
     pub(crate) fn focus_keys(&mut self) -> Vec<String> {

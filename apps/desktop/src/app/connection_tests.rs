@@ -233,7 +233,7 @@ fn lost_local_server_recovery_and_backoff_variants() {
 }
 
 #[test]
-fn data_dir_matching_and_start_error_and_reachability_rules() {
+fn data_dir_matching_and_start_error() {
     // 1. Address and folder name normalization.
     assert!(same_server("localhost:4100", "http://127.0.0.1:4100/"));
     assert!(same_server("http://[::1]:4100", "127.0.0.1:4100"));
@@ -243,15 +243,30 @@ fn data_dir_matching_and_start_error_and_reachability_rules() {
     assert_eq!(same_dir("D:/Data", r"d:\data"), cfg!(windows));
     assert!(!same_dir("D:/data", "D:/other"));
 
-    // 2. Data dir recognition for local vs other folder vs remote server, and port reassignment.
+    // 2. Both FoloApp::note_data_dir branches:
+    //    (a) local_url set: records local_dir, keeps local_url for same-folder variants, clears local_url
+    //        directly if another folder answers on the same port while keeping local_dir.
+    let variant = if cfg!(windows) { "D:/Data/" } else { "D:/data/" };
     let mut h = AppHarness::open();
-    h.drive(|t, _, _| t.local_dir = Some("D:/data".into()));
+    h.drive(|t, _, _| {
+        t.server_mode = ServerMode::Local;
+        t.local_url = Some(LOCAL.into());
+        assert_eq!(t.local_dir, None);
+        t.note_data_dir(Some("D:/data"));
+        assert_eq!(t.local_dir.as_deref(), Some("D:/data"));
+        t.note_data_dir(Some(variant));
+        assert_eq!(t.local_url.as_deref(), Some(LOCAL));
+        t.note_data_dir(Some("D:/other"));
+        assert_eq!(t.local_url, None);
+        assert_eq!(t.local_dir.as_deref(), Some("D:/data"));
+    });
+    //    (b) local_url unset: recognizes a loopback server serving the local folder, ignores other/remote.
     connect_url(&mut h, conn(|_| Probe::Folo, found_local, demo), "127.0.0.1:4100");
     h.drive(|t, _, _| {
         assert_eq!(t.local_url, None);
         t.note_data_dir(Some("D:/data"));
         assert_eq!(t.local_url.as_deref(), Some("127.0.0.1:4100"));
-        t.note_data_dir(Some(if cfg!(windows) { "D:/Data/" } else { "D:/data/" }));
+        t.note_data_dir(Some(variant));
         assert_eq!(t.local_url.as_deref(), Some("127.0.0.1:4100"));
     });
     for (url, dir) in [("127.0.0.1:4100", "D:/other"), ("http://192.168.9.9:7878", "D:/data")] {
@@ -262,15 +277,8 @@ fn data_dir_matching_and_start_error_and_reachability_rules() {
         });
     }
 
-    // 3. Server that never answered was not lost; local server start error stays on error panels.
-    assert_eq!(super::render::lost_text(false), "Can't reach folo serve, retrying…");
-    assert_eq!(super::render::lost_text(true), "Lost connection to folo serve, retrying…");
+    // 3. Local server start error stays on error panels.
     let mut h = AppHarness::open();
-    assert!(h.read(|t| t.reached));
-    h.drive(|t, _, cx| t.set_backend(failing(""), ServerMode::Local, cx));
-    h.drive(|t, _, cx| t.ensure_core(cx));
-    assert!(h.read(|t| t.store.unreachable() && t.lost_banner_shown() && !t.reached));
-
     let msg = "FOLO_BIN names D:\\nope\\folo.exe, which isn't a file";
     let fail = |_| Err("FOLO_BIN names D:\\nope\\folo.exe, which isn't a file".into());
     h.drive(|t, _, cx| {
@@ -279,6 +287,17 @@ fn data_dir_matching_and_start_error_and_reachability_rules() {
     });
     h.drive(|t, _, cx| t.ensure_core(cx));
     assert!(h.read(|t| t.start_error.as_deref() == Some(msg) && t.store.unreachable()));
+}
+
+#[test]
+fn a_server_that_never_answered_was_not_lost() {
+    assert_eq!(super::render::lost_text(false), "Can't reach folo serve, retrying…");
+    assert_eq!(super::render::lost_text(true), "Lost connection to folo serve, retrying…");
+    let mut h = AppHarness::open();
+    assert!(h.read(|t| t.reached));
+    h.drive(|t, _, cx| t.set_backend(failing(""), ServerMode::Local, cx));
+    h.drive(|t, _, cx| t.ensure_core(cx));
+    assert!(h.read(|t| t.store.unreachable() && t.lost_banner_shown() && !t.reached));
 }
 
 #[test]
@@ -306,43 +325,56 @@ fn a_cpu_only_server_does_not_take_gpu_0_from_the_next_one() {
     });
 }
 
-#[test]
-fn reconnect_recovers_failed_lists_pages_bench_results_and_late_failures() {
+fn recover_after_outage<R>(seed: impl FnOnce(&mut FoloApp, &ApiError) -> R) -> (AppHarness, R) {
     let mut h = AppHarness::open();
     let down = down_err();
-    let bkey = ("bench".to_string(), "entry".to_string());
-    let (ds, rid) = h.drive(|t, _, cx| {
-        let (ds, rid) =
-            (t.store.datasets.ready().unwrap()[0].id.clone(), t.store.runs.ready().unwrap()[0].id.clone());
-        let smp = t.store.api.samples(&rid, None).unwrap();
+    let out = h.drive(|t, _, cx| {
         t.store.health = Load::Failed(down.clone());
+        let out = seed(t, &down);
+        t.store.system = Load::Idle;
+        t.ensure_core(cx);
+        out
+    });
+    (h, out)
+}
+
+#[test]
+fn every_list_that_failed_is_read_again_once_the_server_answers() {
+    let (mut h, ()) = recover_after_outage(|t, down| {
         t.store.datasets = Load::Failed(down.clone());
         t.store.models = Load::Failed(down.clone());
         t.store.runs = Load::Failed(down.clone());
+    });
+    assert!(h.read(|t| {
+        !t.store.unreachable()
+            && t.store.datasets.ready().is_some()
+            && t.store.models.ready().is_some()
+            && t.store.runs.ready().is_some()
+    }));
+}
+
+#[test]
+fn a_page_that_failed_while_the_server_was_away_loads_once_it_is_back() {
+    let (mut h, (ds, rid)) = recover_after_outage(|t, down| {
+        let (ds, rid) =
+            (t.store.datasets.ready().unwrap()[0].id.clone(), t.store.runs.ready().unwrap()[0].id.clone());
+        let smp = t.store.api.samples(&rid, None).unwrap();
         t.store.dataset.insert(ds.clone(), Load::Failed(down.clone()));
         t.store.samples.insert(rid.clone(), Load::Ready(smp));
         t.store.samples_refresh_error.insert(rid.clone(), down.clone());
         t.bench.list = Load::Failed(down.clone());
-        t.bench.results.insert(bkey.clone(), Load::Failed(down.clone()));
-        t.store.system = Load::Idle;
-        t.ensure_core(cx);
         (ds, rid)
     });
     h.drive(|t, _, cx| {
-        assert!(
-            !t.store.unreachable() && t.bench.list.error().is_none() && !t.bench.results.contains_key(&bkey)
-        );
-        assert!(
-            t.store.datasets.ready().is_some()
-                && t.store.models.ready().is_some()
-                && t.store.runs.ready().is_some()
-        );
+        assert!(!t.store.unreachable() && t.bench.list.error().is_none());
         assert!(!t.store.samples_refresh_error.contains_key(&rid) && t.store.samples_stale.contains(&rid));
         t.ensure_dataset(&ds, cx);
     });
     assert!(h.read(|t| t.store.dataset.get(&ds).and_then(|l| l.ready()).is_some()));
+}
 
-    // Late failure sent while down that lands after reconnect is cleared too.
+#[test]
+fn a_request_that_fails_after_the_server_is_back_is_asked_again() {
     let mut h = AppHarness::open();
     let ds = h.drive(|t, _, cx| {
         let ds = t.store.datasets.ready().unwrap()[0].id.clone();
@@ -371,26 +403,29 @@ fn reconnect_recovers_failed_lists_pages_bench_results_and_late_failures() {
 }
 
 #[test]
-fn run_stream_end_silent_drop_and_final_history_recovery() {
+fn a_benchmark_result_that_failed_while_the_server_was_away_is_asked_again() {
+    let bkey = ("bench".to_string(), "entry".to_string());
+    let (mut h, ()) = recover_after_outage(|t, down| {
+        t.bench.results.insert(bkey.clone(), Load::Failed(down.clone()));
+    });
+    assert!(h.read(|t| !t.store.unreachable() && !t.bench.results.contains_key(&bkey)));
+}
+
+#[test]
+fn a_stream_that_ends_silently_after_its_run_finished_still_ends_the_run() {
     let id = "run_52e8";
-    // 1. Silent disconnect after finished, delivered end + disconnect (handled once), and log/sample refresh.
     let mut h = AppHarness::open();
     h.drive(|t, _, cx| {
         assert!(!t.store.run(id).unwrap().status.is_active());
-        let samples = t.store.api.samples(id, None).unwrap();
-        t.store.samples.insert(id.into(), Load::Ready(samples));
-        t.store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
         drop(stream_of(t, id));
         t.drain_streams(cx);
         assert!(finished_toasts(t, id) == 1 && !t.subscriptions.contains_key(id));
-        assert!(
-            t.store.samples_stale.contains(id) && matches!(t.store.samples.get(id), Some(Load::Ready(_)))
-        );
-        t.ensure_samples(id, cx);
-        assert!(!t.store.samples_stale.contains(id));
     });
-    assert!(h.read(|t| matches!(t.store.logs.get(id), Some(Load::Ready(l)) if !l.lines.is_empty())));
+}
 
+#[test]
+fn a_delivered_end_is_handled_once() {
+    let id = "run_52e8";
     let mut h = AppHarness::open();
     h.drive(|t, _, cx| {
         let tx = stream_of(t, id);
@@ -400,33 +435,62 @@ fn run_stream_end_silent_drop_and_final_history_recovery() {
         t.drain_streams(cx);
         assert_eq!(finished_toasts(t, id), 1);
     });
+}
 
-    // 2. Lost stream unable to reopen before run ends, and failed final metrics retried on next refresh.
-    for fail_events in [true, false] {
-        let (api, mut h, all) = thinned_run(id);
-        h.drive(|t, _, cx| {
-            if fail_events {
-                t.store.runs.ready_mut().unwrap().iter_mut().find(|r| r.id == id).unwrap().status =
-                    RunStatus::Running;
-                api.fail_events_once();
-            } else {
-                api.fail_metrics_once();
-            }
-            drop(stream_of(t, id));
-            t.drain_streams(cx);
-        });
-        h.drive(|t, _, cx| {
-            if fail_events {
-                assert!(!t.subscriptions.contains_key(id) && finished_toasts(t, id) == 0);
-            }
-            t.refresh_runs(cx);
-        });
-        h.read(|t| {
-            let Some(Load::Ready(d)) = t.store.run_data.get(id) else { panic!("still shown") };
-            assert!(d.metrics.steps.len() == all && finished_toasts(t, id) == 1);
-            assert!(t.stream_lost.is_empty() && t.history_retry.is_empty());
-        });
-    }
+#[test]
+fn a_silent_end_reads_the_log_and_latest_samples_again() {
+    let id = "run_52e8";
+    let mut h = AppHarness::open();
+    h.drive(|t, _, cx| {
+        let samples = t.store.api.samples(id, None).unwrap();
+        t.store.samples.insert(id.into(), Load::Ready(samples));
+        t.store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
+        drop(stream_of(t, id));
+        t.drain_streams(cx);
+        assert!(
+            t.store.samples_stale.contains(id) && matches!(t.store.samples.get(id), Some(Load::Ready(_)))
+        );
+        t.ensure_samples(id, cx);
+        assert!(!t.store.samples_stale.contains(id));
+    });
+    assert!(h.read(|t| matches!(t.store.logs.get(id), Some(Load::Ready(l)) if !l.lines.is_empty())));
+}
+
+fn assert_lost_stream_recovery(fail_events: bool) {
+    let id = "run_52e8";
+    let (api, mut h, all) = thinned_run(id);
+    h.drive(|t, _, cx| {
+        if fail_events {
+            t.store.runs.ready_mut().unwrap().iter_mut().find(|r| r.id == id).unwrap().status =
+                RunStatus::Running;
+            api.fail_events_once();
+        } else {
+            api.fail_metrics_once();
+        }
+        drop(stream_of(t, id));
+        t.drain_streams(cx);
+    });
+    h.drive(|t, _, cx| {
+        if fail_events {
+            assert!(!t.subscriptions.contains_key(id) && finished_toasts(t, id) == 0);
+        }
+        t.refresh_runs(cx);
+    });
+    h.read(|t| {
+        let Some(Load::Ready(d)) = t.store.run_data.get(id) else { panic!("still shown") };
+        assert!(d.metrics.steps.len() == all && finished_toasts(t, id) == 1);
+        assert!(t.stream_lost.is_empty() && t.history_retry.is_empty());
+    });
+}
+
+#[test]
+fn a_run_that_ends_while_its_lost_stream_cannot_reopen_still_ends() {
+    assert_lost_stream_recovery(true);
+}
+
+#[test]
+fn a_final_history_that_failed_is_read_again_at_the_next_refresh() {
+    assert_lost_stream_recovery(false);
 }
 
 #[test]

@@ -268,7 +268,7 @@ fn playtest_r14_truth_mode_keeps_conf_slider_and_inspector_respects_predicted_vi
     h.settle();
     assert!(!h.is_mounted("insp-box-0") && h.is_mounted("insp-pred-0") && h.is_mounted("insp-sample-view"));
 
-    h.focus_key("insp-sample-view");
+    h.focus("insp-sample-view");
     for (keys, view, has_box, has_pred) in [
         (&["left"][..], SampleView::Both, true, true),
         (&["right", "right"][..], SampleView::Truth, true, false),
