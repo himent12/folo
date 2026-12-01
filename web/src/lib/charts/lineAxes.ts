@@ -1,52 +1,242 @@
-// Line-chart axis extents, ticks, margins, x-marks/events/future placement, and direct end-label layout.
-import { ticks as niceTicks } from './downsample';
+// Line-chart series types/ink/paint-order/end-marks, memoised SVG paths, axis extents, ticks, margins, and end-label layout.
+import { area as d3area, curveLinear, curveMonotoneX, line as d3line } from 'd3-shape';
+import { downsample, ticks as niceTicks, type Pt } from './downsample';
 import { capTicks, logTicks, MAX_TICKS, stepDecimals } from './domain';
 import { KEY_W, LABEL_GAP, labelWidth, leaderOf, type memoPlaceEndLabels } from './endLabels';
-import { LIVE_GROW } from './endMarks';
-import { seriesText } from './ink';
-import { endShown, endText, type Future, type Series, type XMark } from './lineSeries';
 
 /** Plot margins (px) around the data area for ticks, captions, and the end-label gutter. */
-export interface Margin {
-  top: number;
-  right: number;
-  bottom: number;
-  left: number;
-}
-
+export interface Margin { top: number; right: number; bottom: number; left: number; }
 /** Scale mapping data values to SVG pixel coordinates. */
 export type Scale = (v: number) => number;
+export type EndKind = 'live' | 'stopped' | 'failed' | undefined;
+
+export interface Series {
+  id: string;
+  label: string;
+  color: string;
+  points: Pt[];
+  dashed?: boolean;
+  pattern?: 'dash' | 'dot' | 'dashdot';
+  area?: boolean;
+  thin?: boolean;
+  ghost?: boolean;
+  context?: boolean;
+  emphasis?: boolean;
+  front?: boolean;
+  endLabel?: string | false;
+  end?: 'live' | 'stopped' | 'failed';
+  lower?: Pt[];
+  rev?: number;
+  bounds?: { lo: number; hi: number };
+}
+/** Best-epoch ring marker with optional one-shot pulse and completion-focus animations. */
+export interface Marker { x: number; y: number; label: string; quiet?: boolean; pulse?: number; focus?: number; }
+/** Phase-change or event annotation on the x axis. */
+export interface XMark { x: number; label: string; }
+/** Shaded untrained future region on a live run's planned x axis. */
+export interface Future { x: number; label?: string; }
+export interface EndAt { id: string; end: EndKind; x: number; y: number; r: number; }
+export interface Layered {
+  points: readonly { x: number }[];
+  ghost?: boolean;
+  context?: boolean;
+  emphasis?: boolean;
+  front?: boolean;
+  dashed?: boolean;
+  pattern?: 'dash' | 'dot' | 'dashdot';
+  end?: 'live' | 'stopped' | 'failed';
+}
 
 /** Horizontal leader offset (px) when gutter labels fan out. */
 export const LEAD = 14;
 /** Maximum gutter width (px) reserved for direct end labels. */
 export const GUTTER_MAX = 196;
+/** Clear edge-to-edge space (px) below which a best ring merges around its line's end mark. */
+export const MERGE_PX = 2;
+/** Outer radius of the best-epoch ring (px). */
+export const BEST_R = 5.25;
+/** Extra radius (px) of a live run's filled lime dot over the 3 px end dot. */
+export const LIVE_GROW = 1;
+/** Live run end-dot ink. */
+export const LIVE_INK = 'var(--accent-line)';
+
+const SERIES_TOKEN = /^var\(--chart-(?:fill-)?([1-6])\)$/;
+const SERIES_HUE = /^var\(--chart-(?:(?:fill-|text-)?[1-6]|context)\)$/;
+const PATTERNS = { dash: [6, 3], dot: [0.01, 4.5], dashdot: [7, 3, 0.01, 3] } as const;
+const SWATCH = { dash: [3, 4], dot: [0.01, 4.5], dashdot: [4, 3.5, 0.01, 3.5] } as const;
+
+/** Returns `--chart-text-N` for a series colour token, or `color` unchanged. */
+export const seriesText = (color: string): string => {
+  const m = SERIES_TOKEN.exec(color.trim());
+  return m ? `var(--chart-text-${m[1]})` : color;
+};
+
+/** Back-to-front paint order: context/ghost, ordinary (solid -> patterned -> ended, shorter last), front, emphasised. */
+export function paintOrder<T>(items: readonly T[], of: (t: T) => Layered): T[] {
+  const layer = (s: Layered) =>
+    s.ghost || s.context ? 0 : s.emphasis ? 6 : s.front ? 5 : 1 + (s.pattern || s.dashed ? 1 : 0) + (s.end === 'failed' || s.end === 'stopped' ? 2 : 0);
+  const endX = (s: Layered) => s.points[s.points.length - 1]?.x ?? -Infinity;
+  return items
+    .map((t, i) => ({ t, i, s: of(t), l: layer(of(t)) }))
+    .sort((a, b) => a.l - b.l || (a.l >= 1 && a.l <= 4 ? endX(b.s) - endX(a.s) : 0) || a.i - b.i)
+    .map((o) => o.t);
+}
+
+/** For each marker (px), returns the nearest end-mark id within `within` px edge-to-edge, else null. */
+export function mergedEnds(markers: readonly { x: number; y: number }[], ends: readonly EndAt[], within = MERGE_PX): (string | null)[] {
+  return markers.map((m) => {
+    let best: string | null = null, d = within;
+    for (const e of ends) {
+      const k = Math.hypot(e.x - m.x, e.y - m.y) - BEST_R - e.r;
+      if (k < d) (d = k, best = e.id);
+    }
+    return best;
+  });
+}
+
+/** End-mark ink: lime when live, danger red for failed ink lines, otherwise the line's own hue. */
+export const endMarkInk = (end: EndKind, line: string): string =>
+  end === 'live' ? LIVE_INK : end === 'failed' && !SERIES_HUE.test(line.trim()) ? 'var(--danger-text)' : line;
+
+/** Direct end label text for a series, or null when suppressed. */
+export const endText = (s: Series) => (s.ghost || s.context || s.endLabel === false ? null : (s.endLabel ?? s.label));
+/** Formatted end label (name truncated to 18 chars plus full status suffix). */
+export const endShown = (s: Series) => {
+  const t = endText(s);
+  if (t === null) return null;
+  const name = t.length > 18 ? `${t.slice(0, 17)}…` : t;
+  return s.end ? `${name} · ${s.end}` : name;
+};
+
+export const patternOf = (s: Series) => s.pattern ?? (s.dashed ? 'dash' : null);
+/** Series ink: patterned series use their 4.5:1 text token so dashes/dots stay legible in light themes. */
+export const inkOf = (s: Series) => (patternOf(s) ? seriesText(s.color) : s.color);
+/** SVG `stroke-dasharray` for a series, optionally scaled by `k` when highlighted. */
+export const dashOf = (s: Series, k = 1): string | undefined => {
+  const p = patternOf(s);
+  return p ? PATTERNS[p].map((v) => +(v * k).toFixed(3)).join(' ') : undefined;
+};
+export const swatchDash = (s: Series) => {
+  const p = patternOf(s);
+  return p ? SWATCH[p].join(' ') : undefined;
+};
+
+/** Last finite y value in `s`, or null. */
+export const latest = (s: Series) => {
+  for (let i = s.points.length - 1; i >= 0; i--) if (Number.isFinite(s.points[i]!.y)) return s.points[i]!.y;
+  return null;
+};
+
+/** Per-series summary (latest, min, max) for screen-reader tables, using O(1) `s.bounds` when present. */
+export function seriesSummary(keyed: Series[]) {
+  return keyed.map((s) => {
+    const last = latest(s);
+    if (s.bounds) return { s, last, lo: Number.isFinite(s.bounds.lo) ? s.bounds.lo : null, hi: Number.isFinite(s.bounds.hi) ? s.bounds.hi : null };
+    let lo = Infinity, hi = -Infinity;
+    for (const p of s.points) if (Number.isFinite(p.y)) (p.y < lo && (lo = p.y), p.y > hi && (hi = p.y));
+    return { s, last, lo: Number.isFinite(lo) ? lo : null, hi: Number.isFinite(hi) ? hi : null };
+  });
+}
+
+/** Stroke width (px) matching LineChart's `.line` modifiers. */
+export function strokeWidth(s: Series, receding: boolean, highlight: string | null, light: boolean): number {
+  if (s.ghost || s.context || s.thin) return 1;
+  const p = patternOf(s);
+  if (receding && s.id === highlight) return p === 'dot' ? 3.5 : 3;
+  if (receding) return p === 'dot' ? 1.75 : 1;
+  if (s.emphasis || (highlight !== null && s.id === highlight)) return p === 'dot' ? 3.25 : 2.75;
+  return p === 'dot' ? 2.25 : p ? (light ? 2 : 1.5) : 1.75;
+}
+
+/** Builds downsampled line/area/band SVG path strings for each visible series. */
+export function pathsOf(visible: Series[], curve: 'linear' | 'monotone', width: number, margin: Margin, height: number, x: Scale, y: Scale, yLog: boolean) {
+  const c = curve === 'monotone' ? curveMonotoneX : curveLinear;
+  const buckets = Math.max(32, Math.floor((width - margin.left - margin.right) / 1.5));
+  const ok = (p: Pt) => Number.isFinite(p.x) && Number.isFinite(p.y) && (!yLog || p.y > 0);
+  const ln = d3line<Pt>().defined(ok).x((p) => x(p.x)).y((p) => y(p.y)).curve(c);
+  const ar = d3area<Pt>().defined(ok).x((p) => x(p.x)).y0(height - margin.bottom).y1((p) => y(p.y)).curve(c);
+  return visible.map((s) => {
+    if (s.lower) {
+      const lo = s.lower;
+      const zipped = s.points.map((p, i) => ({ x: p.x, y: p.y, y0: lo[i]?.y ?? p.y }));
+      const band = d3area<{ x: number; y: number; y0: number }>()
+        .defined((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.y0) && (!yLog || (p.y > 0 && p.y0 > 0)))
+        .x((p) => x(p.x)).y0((p) => y(p.y0)).y1((p) => y(p.y)).curve(c);
+      return { s, d: '', a: '', b: band(zipped) ?? '' };
+    }
+    const pts = downsample(s.points, buckets);
+    return { s, d: ln(pts) ?? '', a: s.area ? (ar(pts) ?? '') : '', b: '' };
+  });
+}
+
+/** Value equality for point arrays (`Object.is` per coordinate). */
+export function samePoints(a: readonly Pt[] | undefined, b: readonly Pt[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!Object.is(a[i]!.x, b[i]!.x) || !Object.is(a[i]!.y, b[i]!.y)) return false;
+  return true;
+}
+
+type PointStamp = { arr: Pt[] | undefined; len: number; first: Pt | undefined; last: Pt | undefined };
+const stampOf = (arr: Pt[] | undefined): PointStamp => ({ arr, len: arr?.length ?? 0, first: arr?.[0], last: arr?.[arr.length - 1] });
+const sameStamped = (cur: Pt[] | undefined, prev: PointStamp) =>
+  !(prev.arr && (prev.arr.length !== prev.len || prev.arr[0] !== prev.first || prev.arr[prev.arr.length - 1] !== prev.last)) &&
+  (cur === prev.arr || samePoints(cur, prev.arr));
+
+/** Per-series memoised `pathsOf` with `{ stats: { built, reused } }` telemetry. */
+export function memoPathsOf() {
+  type Paths = ReturnType<typeof pathsOf>;
+  type Entry = { points: PointStamp; lower: PointStamp; rev: number | undefined; area: boolean; out: Paths[number] };
+  let geo: unknown[] = [], cache = new Map<string, Entry>();
+  const stats = { built: 0, reused: 0 };
+  function paths(visible: Series[], curve: 'linear' | 'monotone', width: number, margin: Margin, height: number, x: Scale, y: Scale, yLog: boolean): Paths {
+    const key = [curve, width, margin.top, margin.right, margin.bottom, margin.left, height, x, y, yLog];
+    if (key.length !== geo.length || key.some((v, i) => v !== geo[i])) (cache = new Map(), geo = key);
+    const next = new Map<string, Entry>();
+    const out = visible.map((s) => {
+      const hit = cache.get(s.id);
+      const reused = hit && !!s.area === hit.area && hit.rev === s.rev && sameStamped(s.points, hit.points) && sameStamped(s.lower, hit.lower);
+      const o = reused ? (stats.reused++, { ...hit.out, s }) : (stats.built++, pathsOf([s], curve, width, margin, height, x, y, yLog)[0]!);
+      next.set(s.id, { points: stampOf(s.points), lower: stampOf(s.lower), rev: s.rev, area: !!s.area, out: o });
+      return o;
+    });
+    cache = next;
+    return out;
+  }
+  return Object.assign(paths, { stats });
+}
+
+/** Matches each best marker to a nearby end mark so overlapping marks render as one concentric ring. */
+export function mergesOf(endDots: boolean, hasData: boolean, markers: Marker[], keyed: Series[], x: Scale, y: Scale, xExtent: [number, number]): (string | null)[] {
+  if (!endDots || !hasData) return markers.map(() => null);
+  const ends = keyed.flatMap((s) => {
+    const p = s.points[s.points.length - 1], py = p && Number.isFinite(p.y) ? y(p.y) : NaN;
+    return p && Number.isFinite(py) ? [{ id: s.id, end: s.end, x: x(p.x), y: py, r: (s.end === 'live' ? 3 + LIVE_GROW : 3) + 0.75 }] : [];
+  });
+  return mergedEnds(
+    markers.map((m) => {
+      const my = m.x >= xExtent[0] && m.x <= xExtent[1] && Number.isFinite(m.y) ? y(m.y) : NaN;
+      return Number.isFinite(my) ? { x: x(m.x), y: my } : { x: -1e9, y: -1e9 };
+    }),
+    ends,
+  );
+}
 
 /** X extent from explicit domain or finite series bounds. */
 export function xExtentOf(xDomain: [number, number] | undefined, visible: Series[]): [number, number] {
   if (xDomain && Number.isFinite(xDomain[0]) && Number.isFinite(xDomain[1])) return xDomain;
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const s of visible)
-    for (const p of s.points) {
-      if (!Number.isFinite(p.x)) continue;
-      if (p.x < lo) lo = p.x;
-      if (p.x > hi) hi = p.x;
-    }
+  let lo = Infinity, hi = -Infinity;
+  for (const s of visible) for (const p of s.points) if (Number.isFinite(p.x)) (p.x < lo && (lo = p.x), p.x > hi && (hi = p.x));
   return !Number.isFinite(lo) ? [0, 1] : lo === hi ? [lo - 1, hi + 1] : [lo, hi];
 }
 
 /** Y extent from explicit domain or padded finite values (positive-only on log scale). */
 export function yExtentOf(yDomain: [number, number] | undefined, visible: Series[], yLog: boolean): [number, number] {
   if (yDomain) return yDomain;
-  let lo = Infinity;
-  let hi = -Infinity;
+  let lo = Infinity, hi = -Infinity;
   for (const s of visible)
-    for (const p of s.points) {
-      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || (yLog && p.y <= 0)) continue;
-      if (p.y < lo) lo = p.y;
-      if (p.y > hi) hi = p.y;
-    }
+    for (const p of s.points)
+      if (Number.isFinite(p.x) && Number.isFinite(p.y) && (!yLog || p.y > 0)) (p.y < lo && (lo = p.y), p.y > hi && (hi = p.y));
   if (!Number.isFinite(lo)) return yLog ? [0.1, 1] : [0, 1];
   if (yLog) return [lo * 0.9, hi * 1.1];
   const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.1 || 1;
@@ -54,10 +244,8 @@ export function yExtentOf(yDomain: [number, number] | undefined, visible: Series
 }
 
 /** Y ticks within `yExtent` (explicit, log 1-2-5, or capped linear nice steps). */
-export function yTicksOf(yTickProp: number[] | undefined, yExtent: [number, number], yLog: boolean, yTicks: number): number[] {
-  if (yTickProp) return yTickProp.filter((t) => t >= yExtent[0] - 1e-9 && t <= yExtent[1] + 1e-9);
-  return yLog ? logTicks(yExtent[0], yExtent[1]) : capTicks(yExtent[0], yExtent[1], Math.min(yTicks, MAX_TICKS));
-}
+export const yTicksOf = (yTickProp: number[] | undefined, yExtent: [number, number], yLog: boolean, yTicks: number): number[] =>
+  yTickProp ? yTickProp.filter((t) => t >= yExtent[0] - 1e-9 && t <= yExtent[1] + 1e-9) : yLog ? logTicks(yExtent[0], yExtent[1]) : capTicks(yExtent[0], yExtent[1], Math.min(yTicks, MAX_TICKS));
 
 /** Default y tick formatter derived from explicit decimals, log precision, or tick step. */
 export function yFormatOf(yFormatProp: ((y: number) => string) | undefined, yLog: boolean, yTickValues: number[], yDecimals: number | undefined): (v: number) => string {
@@ -70,39 +258,20 @@ export function yFormatOf(yFormatProp: ((y: number) => string) | undefined, yLog
 
 /** Plot margins accounting for y ticks, captions, header band, and direct end-label gutter. */
 export function marginOf(
-  yTickValues: number[],
-  yFormat: (v: number) => string,
-  xExtent: [number, number],
-  series: Series[],
-  textWidth: (t: string) => number,
-  showEnds: boolean,
-  yLabel: string | undefined,
-  capInPlot: boolean,
-  band: boolean,
-  xLabel: string | undefined,
+  yTickValues: number[], yFormat: (v: number) => string, xExtent: [number, number], series: Series[],
+  textWidth: (t: string) => number, showEnds: boolean, yLabel: string | undefined, capInPlot: boolean, band: boolean, xLabel: string | undefined,
 ): Margin {
   const longest = Math.max(...yTickValues.map((v) => yFormat(v).length), 1);
-  const widest = Math.max(
-    0,
-    ...series.map((s) => {
-      const t = endShown(s);
-      return t === null ? 0 : textWidth(t) + ((s.points.at(-1)?.x ?? Infinity) < xExtent[1] ? KEY_W : 0);
-    }),
-  );
+  const widest = Math.max(0, ...series.map((s) => {
+    const t = endShown(s);
+    return t === null ? 0 : textWidth(t) + ((s.points.at(-1)?.x ?? Infinity) < xExtent[1] ? KEY_W : 0);
+  }));
   const labelW = showEnds ? Math.min(GUTTER_MAX, widest + 6) + LEAD - 6 : 0;
   return { top: (yLabel && !capInPlot) || band ? 24 : 8, right: 12 + labelW, bottom: xLabel ? 36 : 22, left: Math.ceil(longest * 7) + 14 };
 }
 
 /** True when a linear y-axis caption fits inside the headroom above the highest y tick. */
-export function capInPlotOf(
-  yLabel: string | undefined,
-  band: boolean,
-  yLog: boolean,
-  yTickValues: number[],
-  yExtent: [number, number],
-  height: number,
-  xLabel: string | undefined,
-): boolean {
+export function capInPlotOf(yLabel: string | undefined, band: boolean, yLog: boolean, yTickValues: number[], yExtent: [number, number], height: number, xLabel: string | undefined): boolean {
   if (!yLabel || band || yLog || !yTickValues.length) return false;
   const span = yExtent[1] - yExtent[0];
   return span > 0 && ((yExtent[1] - Math.max(...yTickValues)) / span) * (height - 8 - (xLabel ? 36 : 22)) >= 16;
@@ -110,75 +279,45 @@ export function capInPlotOf(
 
 /** X ticks: integer steps when `xInteger` fits, else nice ticks landing on fixed domains when possible. */
 export function xTicksOf(width: number, xTicks: number, xExtent: [number, number], xInteger: boolean, xDomain: [number, number] | undefined): number[] {
-  const want = Math.max(2, Math.min(xTicks, Math.floor(width / 70)));
-  const [lo, hi] = xExtent;
+  const want = Math.max(2, Math.min(xTicks, Math.floor(width / 70))), [lo, hi] = xExtent;
   if (xInteger && hi - lo <= want) {
     const out: number[] = [];
     for (let v = Math.ceil(lo); v <= Math.floor(hi); v++) out.push(v);
     if (out.length >= 2) return out;
   }
   if (xDomain) {
-    for (let c = want; c >= 2; c--) {
-      const t = niceTicks(lo, hi, c);
-      if (t[t.length - 1] === hi) return t;
-    }
+    for (let c = want; c >= 2; c--) { const t = niceTicks(lo, hi, c); if (t[t.length - 1] === hi) return t; }
   }
   return niceTicks(lo, hi, want);
 }
 
 const bandClearOfMark = (x0: number, w: number, mark: { tx: number; anchor: string; label: string } | null) => {
   if (!mark) return true;
-  const mw = labelWidth(mark.label);
-  const m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
+  const mw = labelWidth(mark.label), m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
   return x0 + w + 6 <= m0 || m0 + mw + 6 <= x0;
 };
 
 /** X phase mark geometry (e.g. "mosaic off") when strictly inside `xExtent`. */
 export function markOf(xMark: XMark | undefined, xExtent: [number, number], x: Scale, width: number, margin: Margin) {
   if (!xMark || !(xMark.x > xExtent[0] && xMark.x < xExtent[1])) return null;
-  const px = x(xMark.x);
-  const end = width - margin.right;
-  const before = px + 4 + labelWidth(xMark.label) > end;
+  const px = x(xMark.x), end = width - margin.right, before = px + 4 + labelWidth(xMark.label) > end;
   return { px, end, label: xMark.label, tx: before ? px - 4 : px + 4, anchor: before ? 'end' : 'start' };
 }
 
 /** X event annotation geometry (e.g. failed epoch), dropping inside the plot top if it would collide with `mark`. */
-export function eventOf(
-  xEvent: XMark | undefined,
-  mark: { tx: number; anchor: string; label: string } | null,
-  xExtent: [number, number],
-  x: Scale,
-  width: number,
-  margin: Margin,
-) {
+export function eventOf(xEvent: XMark | undefined, mark: { tx: number; anchor: string; label: string } | null, xExtent: [number, number], x: Scale, width: number, margin: Margin) {
   if (!xEvent || !(xEvent.x > xExtent[0] && xEvent.x <= xExtent[1])) return null;
-  const px = x(xEvent.x);
-  const w = labelWidth(xEvent.label);
-  const before = px + 4 + w > width - margin.right;
-  const tx = before ? px - 4 : px + 4;
-  const inBand = bandClearOfMark(before ? tx - w : tx, w, mark);
-  return { px, label: xEvent.label, tx, anchor: before ? 'end' : 'start', ty: inBand ? margin.top - 8 : margin.top + 14 };
+  const px = x(xEvent.x), w = labelWidth(xEvent.label), before = px + 4 + w > width - margin.right, tx = before ? px - 4 : px + 4;
+  return { px, label: xEvent.label, tx, anchor: before ? 'end' : 'start', ty: bandClearOfMark(before ? tx - w : tx, w, mark) ? margin.top - 8 : margin.top + 14 };
 }
 
 /** Untrained future region geometry and ETA label position. */
-export function futureOf(
-  future: Future | undefined,
-  mark: { tx: number; anchor: string; label: string } | null,
-  xExtent: [number, number],
-  x: Scale,
-  width: number,
-  margin: Margin,
-  height: number,
-) {
+export function futureOf(future: Future | undefined, mark: { tx: number; anchor: string; label: string } | null, xExtent: [number, number], x: Scale, width: number, margin: Margin, height: number) {
   if (!future || !(future.x < xExtent[1])) return null;
-  const end = width - margin.right;
-  const px = Math.max(margin.left, x(Math.max(xExtent[0], future.x)));
+  const end = width - margin.right, px = Math.max(margin.left, x(Math.max(xExtent[0], future.x)));
   if (px >= end) return null;
-  const label = future.label ?? '';
-  const w = label ? labelWidth(label) : 0;
-  const tx = Math.max(margin.left, Math.min(px + 6, end - w - 4));
-  const inBand = !label || bandClearOfMark(tx, w, mark);
-  return { px, end, top: margin.top, bottom: height - margin.bottom, label, tx, ty: inBand ? margin.top - 8 : margin.top + 14 };
+  const label = future.label ?? '', w = label ? labelWidth(label) : 0, tx = Math.max(margin.left, Math.min(px + 6, end - w - 4));
+  return { px, end, top: margin.top, bottom: height - margin.bottom, label, tx, ty: !label || bandClearOfMark(tx, w, mark) ? margin.top - 8 : margin.top + 14 };
 }
 
 /** Leader start radius (px) just outside a series' end mark (and merged best ring, if any). */
@@ -191,34 +330,18 @@ export function endRadius(id: string, endDots: boolean, receding: boolean, highl
 
 /** Places direct end labels against the target y scale (`yTo`) via `placeEnds`. */
 export function placedEndsOf(
-  showEnds: boolean,
-  visible: Series[],
-  x: Scale,
-  yTo: Scale,
-  textWidth: (t: string) => number,
-  highlight: string | null,
-  margin: Margin,
-  width: number,
-  height: number,
-  placeEnds: ReturnType<typeof memoPlaceEndLabels>,
+  showEnds: boolean, visible: Series[], x: Scale, yTo: Scale, textWidth: (t: string) => number,
+  highlight: string | null, margin: Margin, width: number, height: number, placeEnds: ReturnType<typeof memoPlaceEndLabels>,
 ) {
   if (!showEnds) return [];
   const points = visible
     .flatMap((s, curve) => {
       if (endText(s) === null) return [];
-      const p = s.points[s.points.length - 1];
-      const py = p && Number.isFinite(p.y) ? yTo(p.y) : NaN;
-      const label = endShown(s)!;
+      const p = s.points[s.points.length - 1], py = p && Number.isFinite(p.y) ? yTo(p.y) : NaN, label = endShown(s)!;
       return p && Number.isFinite(py) ? [{ id: s.id, label, x: x(p.x), y: py, curve, w: textWidth(label) }] : [];
     })
     .sort((a, b) => Number(b.id === highlight) - Number(a.id === highlight) || a.x - b.x);
-  const curves = visible.map((s) =>
-    s.points.flatMap((p) => {
-      if (!Number.isFinite(p.y)) return [];
-      const py = yTo(p.y);
-      return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : [];
-    }),
-  );
+  const curves = visible.map((s) => s.points.flatMap((p) => { const py = Number.isFinite(p.y) ? yTo(p.y) : NaN; return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : []; }));
   return placeEnds(points, curves, { x0: margin.left, y0: margin.top, x1: width - 2, y1: height - margin.bottom }, 2, width - margin.right, { gap: LABEL_GAP, lead: LEAD });
 }
 
@@ -226,19 +349,8 @@ export function placedEndsOf(
 export function endsOf(visible: Series[], placedEnds: ReturnType<typeof placedEndsOf>, y: Scale, receding: boolean, highlight: string | null, endR: (id: string) => number) {
   const byId = new Map(visible.map((s) => [s.id, s]));
   return placedEnds.map((p) => {
-    const s = byId.get(p.id);
-    const rawAy = s ? y(s.points[s.points.length - 1]?.y ?? NaN) : p.ay;
-    const ay = Number.isFinite(rawAy) ? rawAy : p.ay;
-    const e = { ...p, y: p.y + ay - p.ay, ay };
-    const dim = receding && e.id !== highlight;
-    const base = s?.color ?? 'var(--text-secondary)';
-    return {
-      ...e,
-      key: e.detached && s ? s : null,
-      tx: e.detached && s ? e.x + KEY_W : e.x,
-      color: dim ? 'var(--text-tertiary)' : base,
-      text: dim ? 'var(--text-tertiary)' : seriesText(base),
-      lead: leaderOf(e, endR(e.id)),
-    };
+    const s = byId.get(p.id), rawAy = s ? y(s.points[s.points.length - 1]?.y ?? NaN) : p.ay, ay = Number.isFinite(rawAy) ? rawAy : p.ay;
+    const e = { ...p, y: p.y + ay - p.ay, ay }, dim = receding && e.id !== highlight, base = s?.color ?? 'var(--text-secondary)';
+    return { ...e, key: e.detached && s ? s : null, tx: e.detached && s ? e.x + KEY_W : e.x, color: dim ? 'var(--text-tertiary)' : base, text: dim ? 'var(--text-tertiary)' : seriesText(base), lead: leaderOf(e, endR(e.id)) };
   });
 }

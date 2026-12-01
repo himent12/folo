@@ -1,42 +1,19 @@
 // Decorative trend sparkline for tables and tiles (direct linear SVG paths, zero d3 imports).
 import { computed, css, defaults } from 'fw';
 
-export interface SparklineProps {
-  values: number[];
-  width?: number;
-  height?: number;
-  color?: string;
-  domain?: [number, number];
-  fill?: boolean;
-  length?: number;
-  endColor?: string;
-}
+export interface SparklineProps { values: number[]; width?: number; height?: number; color?: string; domain?: [number, number]; fill?: boolean; length?: number; endColor?: string; }
 
 const fmt = (n: number) => Number(n.toFixed(2));
 
 /** Direct SVG polyline and closed area paths for a sparkline. */
 export function sparklinePaths(values: readonly number[], width: number, height: number, domain?: [number, number], length?: number) {
-  let min = Infinity;
-  let max = -Infinity;
-  let finiteCount = 0;
-  for (const v of values) {
-    if (!Number.isFinite(v)) continue;
-    finiteCount++;
-    if (v < min) min = v;
-    if (v > max) max = v;
-  }
+  let min = Infinity, max = -Infinity, finiteCount = 0;
+  for (const v of values) if (Number.isFinite(v)) (finiteCount++, v < min && (min = v), v > max && (max = v));
   if (finiteCount < 2) return null;
-  const lo = domain?.[0] ?? min;
-  const hi = domain?.[1] ?? max;
-  const xSpan = Math.max(1, Math.max(length ?? values.length, values.length) - 1);
-  const ySpan = hi === lo ? 1 : hi - lo;
-  const xOf = (i: number) => fmt(1 + (i / xSpan) * (width - 4));
-  const yOf = (v: number) => fmt(height - 2 - ((v - lo) / ySpan) * (height - 4));
-
-  const lineParts: string[] = [];
-  const areaParts: string[] = [];
-  let run: [number, number][] = [];
-  let last: [number, number] = [0, 0];
+  const lo = domain?.[0] ?? min, hi = domain?.[1] ?? max, xSpan = Math.max(1, Math.max(length ?? values.length, values.length) - 1), ySpan = hi === lo ? 1 : hi - lo;
+  const xOf = (i: number) => fmt(1 + (i / xSpan) * (width - 4)), yOf = (v: number) => fmt(height - 2 - ((v - lo) / ySpan) * (height - 4));
+  const lineParts: string[] = [], areaParts: string[] = [];
+  let run: [number, number][] = [], last: [number, number] = [0, 0];
   const flushRun = () => {
     if (!run.length) return;
     const seg = `M${run[0]![0]},${run[0]![1]}${run.slice(1).map(([px, py]) => `L${px},${py}`).join('')}`;
@@ -44,14 +21,7 @@ export function sparklinePaths(values: readonly number[], width: number, height:
     if (run.length >= 2) areaParts.push(`${seg}L${run[run.length - 1]![0]},${height}L${run[0]![0]},${height}Z`);
     run = [];
   };
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i]!;
-    if (!Number.isFinite(v)) {
-      flushRun();
-      continue;
-    }
-    run.push((last = [xOf(i), yOf(v)]));
-  }
+  for (let i = 0; i < values.length; i++) Number.isFinite(values[i]!) ? run.push((last = [xOf(i), yOf(values[i]!)])) : flushRun();
   flushRun();
   return { d: lineParts.join(''), a: areaParts.join(''), last };
 }
@@ -68,9 +38,7 @@ export default function Sparkline(props: SparklineProps) {
           <path class="l" d={geo.get()!.d} style:stroke={p.color} />
           <circle cx={geo.get()!.last[0]} cy={geo.get()!.last[1]} r="2" style:fill={p.endColor ?? p.color} />
         </>
-      ) : (
-        <line x1="1" x2={p.width - 1} y1={p.height / 2} y2={p.height / 2} class="none" />
-      )}
+      ) : <line x1="1" x2={p.width - 1} y1={p.height / 2} y2={p.height / 2} class="none" />}
     </svg>
   );
 }

@@ -6,8 +6,7 @@ export const OPEN_GRACE_MS = 500;
 export const DOUBLE_CLICK_SLOP_PX = 16;
 const OPENER_MS = 250;
 
-let last: { x: number; y: number; up: number } | null = null;
-let listening = false;
+let last: { x: number; y: number; up: number } | null = null, listening = false;
 function listen() {
   if (listening || typeof document === 'undefined') return;
   listening = true;
@@ -19,9 +18,7 @@ function listen() {
 /** Returns `opened`, `onpointerdown`, `onmousedown`, and `onclick` backdrop handlers for a `<dialog>`. */
 export function backdropClose(dialog: () => HTMLDialogElement, close: () => void) {
   listen();
-  let opener: { x: number; y: number; at: number } | null = null;
-  let down = false;
-  let continuing = false;
+  let opener: { x: number; y: number; at: number } | null = null, down = false, continuing = false;
   return {
     opened() {
       const now = performance.now();
@@ -30,17 +27,10 @@ export function backdropClose(dialog: () => HTMLDialogElement, close: () => void
     onpointerdown(e: PointerEvent) {
       const o = opener;
       opener = null;
-      const continues = !!o && performance.now() - o.at < OPEN_GRACE_MS && Math.hypot(e.clientX - o.x, e.clientY - o.y) <= DOUBLE_CLICK_SLOP_PX;
-      continuing = continues;
-      down = e.target === dialog() && !continues;
+      continuing = !!o && performance.now() - o.at < OPEN_GRACE_MS && Math.hypot(e.clientX - o.x, e.clientY - o.y) <= DOUBLE_CLICK_SLOP_PX;
+      down = e.target === dialog() && !continuing;
     },
-    onmousedown(e: MouseEvent) {
-      if (continuing) e.preventDefault();
-      continuing = false;
-    },
-    onclick(e: MouseEvent) {
-      if (e.target === dialog() && down) close();
-      down = false;
-    },
+    onmousedown(e: MouseEvent) { if (continuing) e.preventDefault(); continuing = false; },
+    onclick(e: MouseEvent) { if (e.target === dialog() && down) close(); down = false; },
   };
 }

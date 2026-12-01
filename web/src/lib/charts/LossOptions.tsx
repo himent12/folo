@@ -10,71 +10,39 @@ export type Scale = 'lin' | 'log';
 
 /** Default per-step loss EMA smoothing weight (~50 steps). */
 export const DEFAULT_SMOOTHING: Smoothing = '0.98';
-
 /** Trigger summary label, e.g. "EMA 0.98 · Log". */
 export const lossSummary = (smoothing: Smoothing, scale: Scale): string =>
   `${smoothing === '0' ? 'Raw' : `EMA ${smoothing}`} · ${scale === 'log' ? 'Log' : 'Linear'}`;
 
-export interface LossOptionsProps {
-  smoothing: Smoothing;
-  scale: Scale;
-  logDisabled?: boolean;
-  logNote?: string | null;
-}
+export interface LossOptionsProps { smoothing: Smoothing; scale: Scale; logDisabled?: boolean; logNote?: string | null; }
 
-const SMOOTHING: { value: Smoothing; label: string }[] = [
-  { value: '0', label: 'Raw' },
-  { value: '0.6', label: 'EMA 0.6' },
-  { value: '0.9', label: 'EMA 0.9' },
-  { value: '0.98', label: 'EMA 0.98' },
-];
-const SCALE: { value: Scale; label: string }[] = [
-  { value: 'log', label: 'Log' },
-  { value: 'lin', label: 'Linear' },
-];
+const SMOOTHING: { value: Smoothing; label: string }[] = [{ value: '0', label: 'Raw' }, { value: '0.6', label: 'EMA 0.6' }, { value: '0.9', label: 'EMA 0.9' }, { value: '0.98', label: 'EMA 0.98' }];
+const SCALE: { value: Scale; label: string }[] = [{ value: 'log', label: 'Log' }, { value: 'lin', label: 'Linear' }];
 
 /** Compact trigger button opening smoothing and y-scale radio groups (popover on desktop, modal Dialog on phones). */
 export default function LossOptions(props: LossOptionsProps) {
-  const smoothing = bindable(props, 'smoothing');
-  const scale = bindable(props, 'scale');
-  const uid = createUniqueId();
-  const open = signal(false);
-  let root!: HTMLElement;
-  let trigger!: HTMLButtonElement;
-  const sheetBody = signal<HTMLElement>();
+  const smoothing = bindable(props, 'smoothing'), scale = bindable(props, 'scale');
+  const uid = createUniqueId(), open = signal(false), sheetBody = signal<HTMLElement>();
   const phone = new MediaQuery(media.phone, false);
+  let root!: HTMLElement, trigger!: HTMLButtonElement;
 
   async function show() {
     open.set(true);
     await tick();
     (phone.current ? sheetBody.peek() : root)?.querySelector<HTMLInputElement>('input:checked')?.focus();
   }
-  function hide(refocus = true) {
-    open.set(false);
-    if (refocus) trigger?.focus();
-  }
-  function onkeydown(e: KeyboardEvent) {
-    if (open.peek() && e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      hide();
-    }
-  }
-  function onfocusout(e: FocusEvent) {
-    if (open.peek() && !phone.current && root && !root.contains(e.relatedTarget as Node | null)) hide(false);
-  }
+  function hide(refocus = true) { open.set(false); if (refocus) trigger?.focus(); }
+  function onkeydown(e: KeyboardEvent) { if (open.peek() && e.key === 'Escape') (e.preventDefault(), e.stopPropagation(), hide()); }
+  function onfocusout(e: FocusEvent) { if (open.peek() && !phone.current && root && !root.contains(e.relatedTarget as Node | null)) hide(false); }
   effect(() => {
     if (!open.get() || phone.current) return;
-    const away = (e: PointerEvent) => {
-      if (root && !root.contains(e.target as Node)) hide(false);
-    };
+    const away = (e: PointerEvent) => { if (root && !root.contains(e.target as Node)) hide(false); };
     document.addEventListener('pointerdown', away);
     return () => document.removeEventListener('pointerdown', away);
   });
 
   const effectiveScale = (): Scale => (props.logDisabled ? 'lin' : scale.get());
   const scaleNote = () => (props.logDisabled ? 'Log scale requires positive values (> 0).' : (props.logNote ?? null));
-
   const group = (name: string, legend: string, options: { value: string; label: string }[], value: () => string, set: (v: string) => void, isDisabled?: (v: string) => boolean, note?: () => string | null) => (
     <fieldset>
       <legend class="group-label">{legend}</legend>
@@ -94,7 +62,6 @@ export default function LossOptions(props: LossOptionsProps) {
       {note?.() ? <p class="scale-note">{note()}</p> : null}
     </fieldset>
   );
-
   const groups = () => (
     <>
       {group('smoothing', 'Smoothing', SMOOTHING, () => smoothing.get(), (v) => smoothing.set(v as Smoothing))}
@@ -118,11 +85,7 @@ export default function LossOptions(props: LossOptionsProps) {
           <span>{lossSummary(smoothing.get(), effectiveScale())}</span>
           <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
-        {open.get() && !phone.current ? (
-          <div class="panel" id={`${uid}-panel`} role="dialog" aria-label="Loss view" tabindex={-1}>
-            {groups()}
-          </div>
-        ) : null}
+        {open.get() && !phone.current ? <div class="panel" id={`${uid}-panel`} role="dialog" aria-label="Loss view" tabindex={-1}>{groups()}</div> : null}
       </div>
       {phone.current ? (
         <Dialog bind:open={open} title="Loss view" size="sm">
@@ -151,10 +114,7 @@ css`
   .opt.disabled { color: var(--text-disabled); cursor: not-allowed; }
   .opt.disabled:hover { background: transparent; }
   .scale-note { margin: 2px 0 var(--space-1); padding: 0 var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); max-width: 200px; }
-  @media (pointer: coarse) {
-    .trigger { height: 44px; }
-    .opt { height: 44px; }
-  }
+  @media (pointer: coarse) { .trigger, .opt { height: 44px; } }
   @keyframes in { from { opacity: 0; transform: translateY(-2px); } }
   .sheet { display: grid; gap: var(--space-1); margin: 0 calc(-1 * var(--space-3)); }
   .sheet .scale-note { max-width: none; }

@@ -12,8 +12,7 @@ export function dominantAspect(images: Iterable<{ width: number; height: number 
     const a = Math.round((im.width / im.height) * 100) / 100;
     seen.set(a, (seen.get(a) ?? 0) + 1);
   }
-  let best = 4 / 3;
-  let n = 0;
+  let best = 4 / 3, n = 0;
   for (const [a, c] of seen) if (c > n) [best, n] = [a, c];
   return Math.min(16 / 9, Math.max(3 / 4, best));
 }
@@ -21,38 +20,22 @@ export function dominantAspect(images: Iterable<{ width: number; height: number 
 export interface TileGridProps {
   total: number;
   density: Density;
-  /** Cell width over height. */
   aspect: number;
-  /** Accessible name for tile `i`. */
   label: (i: number) => string;
   onopen: (i: number) => void;
-  /** Rendered `[lo, hi)` (overscan included) and visible `[visLo, visHi)` ranges. */
   onrange?: (lo: number, hi: number, visLo: number, visHi: number) => void;
-  /** Sticky toolbar selector above the grid so keyboard moves stay clear of it. */
   toolbar: string;
-  /** Tile content renderer receiving reactive index, visibility, and scroll counter getters. */
   tile: (i: () => number, inView: () => boolean, scrollSeq: () => number) => JSX.Element;
-  /** Bias overscan 3:1 toward scroll direction (same 4-row DOM budget). */
   directional?: boolean;
-  /** Item to scroll into view and focus each time a new object is given. */
   reveal?: { i: number } | null;
 }
 
-const MIN = { s: 112, m: 172, l: 248 } as const;
-const GAP = 8;
+const MIN = { s: 112, m: 172, l: 248 } as const, GAP = 8;
 
 export default function TileGrid(props: TileGridProps) {
-  let el: HTMLDivElement | undefined;
-  let toolbarEl: Element | null = null;
-  let toolbarSel = '';
+  let el: HTMLDivElement | undefined, toolbarEl: Element | null = null, toolbarSel = '';
   let lastScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
-  const width = signal(0);
-  const top = signal(0);
-  const head = signal(0);
-  const vh = signal(800);
-  const focusIdx = signal(0);
-  const scrollDir = signal<-1 | 0 | 1>(0);
-  const scrollSeq = signal(0);
+  const width = signal(0), top = signal(0), head = signal(0), vh = signal(800), focusIdx = signal(0), scrollDir = signal<-1 | 0 | 1>(0), scrollSeq = signal(0);
 
   const safeAspect = computed(() => (Number.isFinite(props.aspect) && props.aspect > 0 ? Math.max(0.1, props.aspect) : 4 / 3));
   const cols = computed(() => Math.max(1, Math.floor((width.get() + GAP) / (MIN[props.density] + GAP))));
@@ -67,68 +50,39 @@ export default function TileGrid(props: TileGridProps) {
   const last = computed(() => Math.min(rows.get(), viewLast.get() + overscan(1)));
   const visible = computed(() => Array.from({ length: Math.max(0, last.get() - first.get()) }, (_, k) => first.get() + k));
   const tabIdx = computed(() => {
-    const f = focusIdx.get();
-    const c = cols.get();
-    return f < props.total && f >= first.get() * c && f < last.get() * c
-      ? f
-      : Math.min(Math.max(0, props.total - 1), Math.min(rows.get(), viewFirst.get()) * c);
+    const f = focusIdx.get(), c = cols.get();
+    return f < props.total && f >= first.get() * c && f < last.get() * c ? f : Math.min(Math.max(0, props.total - 1), Math.min(rows.get(), viewFirst.get()) * c);
   });
 
   function resolveToolbar(): Element | null {
     const sel = props.toolbar;
-    if (!toolbarEl || !toolbarEl.isConnected || toolbarSel !== sel) {
-      toolbarSel = sel;
-      toolbarEl = sel ? document.querySelector(sel) : null;
-    }
+    if (!toolbarEl || !toolbarEl.isConnected || toolbarSel !== sel) (toolbarSel = sel, toolbarEl = sel ? document.querySelector(sel) : null);
     return toolbarEl;
   }
 
   function measure(fromScroll = false) {
     if (!el) return;
-    const nextWidth = el.clientWidth;
-    const nextTop = el.getBoundingClientRect().top;
-    const nextScrollY = window.scrollY;
-    const tb = resolveToolbar();
-    const nextHead = tb ? Math.max(0, tb.getBoundingClientRect().bottom) : 0;
-    const nextVh = window.innerHeight;
+    const nextWidth = el.clientWidth, nextTop = el.getBoundingClientRect().top, nextScrollY = window.scrollY;
+    const tb = resolveToolbar(), nextHead = tb ? Math.max(0, tb.getBoundingClientRect().bottom) : 0, nextVh = window.innerHeight;
     batch(() => {
       if (fromScroll) {
         const dy = nextScrollY - lastScrollY;
         const dir = dy > 0 || (dy === 0 && nextTop < top.peek()) ? 1 : dy < 0 || (dy === 0 && nextTop > top.peek()) ? -1 : 0;
-        if (dir) {
-          scrollDir.set(dir);
-          scrollSeq.set((n) => n + 1);
-        }
+        if (dir) (scrollDir.set(dir), scrollSeq.set((n) => n + 1));
       }
       lastScrollY = nextScrollY;
-      width.set(nextWidth);
-      top.set(nextTop);
-      head.set(nextHead);
-      vh.set(nextVh);
+      width.set(nextWidth); top.set(nextTop); head.set(nextHead); vh.set(nextVh);
     });
   }
 
   effect(() => {
-    let raf = 0;
-    let sawScroll = false;
-    let disposed = false;
+    let raf = 0, sawScroll = false, disposed = false;
     const schedule = (isScroll: boolean) => {
       if (disposed) return;
       const firstScrollInFrame = isScroll && !sawScroll;
       if (isScroll) sawScroll = true;
-      if (typeof requestAnimationFrame === 'undefined') {
-        const scrolled = sawScroll;
-        sawScroll = false;
-        return measure(scrolled);
-      }
-      if (!raf) {
-        raf = requestAnimationFrame(() => {
-          const scrolled = sawScroll;
-          raf = 0;
-          sawScroll = false;
-          if (!disposed) measure(scrolled);
-        });
-      }
+      if (typeof requestAnimationFrame === 'undefined') { const s = sawScroll; sawScroll = false; return measure(s); }
+      if (!raf) raf = requestAnimationFrame(() => { const s = sawScroll; raf = 0; sawScroll = false; if (!disposed) measure(s); });
       if (firstScrollInFrame) scrollSeq.set((n) => n + 1);
     };
     const ro = typeof ResizeObserver === 'undefined' || !el ? null : new ResizeObserver(() => el && el.clientWidth !== width.peek() && schedule(false));
@@ -138,28 +92,16 @@ export default function TileGrid(props: TileGridProps) {
     return () => {
       disposed = true;
       if (raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
-      raf = 0;
-      ro?.disconnect();
-      off.forEach((f) => f());
+      raf = 0; ro?.disconnect(); off.forEach((f) => f());
     };
   });
 
-  effect(() => {
-    void cols.get();
-    void props.total;
-    void props.density;
-    untrack(() => (scrollDir.set(0), measure(false)));
-  });
+  effect(() => { void cols.get(); void props.total; void props.density; untrack(() => (scrollDir.set(0), measure(false))); });
 
   let lastRange: [number, number, number, number, TileGridProps['onrange']] | null = null;
   effect(() => {
-    const c = cols.get();
-    const total = props.total;
-    const lo = Math.min(total, first.get() * c);
-    const hi = Math.min(total, Math.max(lo, last.get() * c));
-    const visLo = Math.min(total, Math.max(lo, viewFirst.get() * c));
-    const visHi = Math.min(hi, Math.max(visLo, Math.max(0, viewLast.get()) * c));
-    const cb = props.onrange;
+    const c = cols.get(), total = props.total, lo = Math.min(total, first.get() * c), hi = Math.min(total, Math.max(lo, last.get() * c));
+    const visLo = Math.min(total, Math.max(lo, viewFirst.get() * c)), visHi = Math.min(hi, Math.max(visLo, Math.max(0, viewLast.get()) * c)), cb = props.onrange;
     if (lastRange && lastRange[0] === lo && lastRange[1] === hi && lastRange[2] === visLo && lastRange[3] === visHi && lastRange[4] === cb) return;
     lastRange = [lo, hi, visLo, visHi, cb];
     cb?.(lo, hi, visLo, visHi);
@@ -170,9 +112,7 @@ export default function TileGrid(props: TileGridProps) {
     const j = Math.max(0, Math.min(props.total - 1, i));
     focusIdx.set(j);
     const rowTop = el.getBoundingClientRect().top + window.scrollY + Math.floor(j / cols.peek()) * rowH.peek();
-    const tb = resolveToolbar();
-    const minTop = (tb ? tb.getBoundingClientRect().bottom : 48) + 8;
-    const foot = window.innerHeight - (window.innerWidth < 768 ? 72 : 8);
+    const tb = resolveToolbar(), minTop = (tb ? tb.getBoundingClientRect().bottom : 48) + 8, foot = window.innerHeight - (window.innerWidth < 768 ? 72 : 8);
     let scrolled = false;
     if (rowTop - window.scrollY < minTop) (window.scrollTo({ top: rowTop - minTop }), (scrolled = true));
     else if (rowTop + cellH.peek() - window.scrollY > foot) (window.scrollTo({ top: rowTop + cellH.peek() - foot }), (scrolled = true));
@@ -180,12 +120,10 @@ export default function TileGrid(props: TileGridProps) {
     await tick();
     el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
   }
-
   effect(() => { if (props.reveal) untrack(() => void moveTo(props.reveal!.i)); });
 
   function onkeydown(e: KeyboardEvent) {
-    const c = cols.peek();
-    const page = Math.max(1, Math.floor((window.innerHeight - 160) / rowH.peek())) * c;
+    const c = cols.peek(), page = Math.max(1, Math.floor((window.innerHeight - 160) / rowH.peek())) * c;
     const delta: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: c, ArrowUp: -c, PageDown: page, PageUp: -page };
     if (e.key in delta) (e.preventDefault(), void moveTo(focusIdx.peek() + delta[e.key]!));
     else if (e.key === 'Home' || e.key === 'End') (e.preventDefault(), void moveTo(e.key === 'Home' ? 0 : props.total - 1));

@@ -1,31 +1,8 @@
-// Direct end-label placement for line charts: beside each line's end when clear, else stacked in a right gutter column or placed via bounded obstacle-indexed search.
+// Direct end-label placement (near ends, gutter column, bounded obstacle search) and shared canvas text width measurement.
 
-export interface EndPoint {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  curve?: number;
-  w?: number;
-}
-
-export interface Placed {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  ax: number;
-  ay: number;
-  w: number;
-  detached?: boolean;
-  more?: string[];
-}
-
-export interface PlaceOptions {
-  gap?: number;
-  lead?: number;
-  clear?: number;
-}
+export interface EndPoint { id: string; label: string; x: number; y: number; curve?: number; w?: number; }
+export interface Placed { id: string; label: string; x: number; y: number; ax: number; ay: number; w: number; detached?: boolean; more?: string[]; }
+export interface PlaceOptions { gap?: number; lead?: number; clear?: number; }
 
 /** Minimum clear space between two in-plot end labels (px). */
 export const LABEL_GAP = 12;
@@ -44,13 +21,7 @@ export const MORE_ID = '…more';
 /** Maximum reach (px) for near-end placement before falling back to `lastResort`. */
 export const MAX_REACH = 64;
 
-const H = LABEL_H;
-const BESIDE = 8;
-const COL = 16;
-const CELL = 2;
-const NEAR = 96;
-const SPOTS = 6000;
-const TRIES = 400;
+const [H, BESIDE, COL, CELL, NEAR, SPOTS, TRIES] = [LABEL_H, 8, 16, 2, 96, 6000, 400];
 
 /** Number of gutter-column label slots that fit inside `px` vertical pixels. */
 export const columnCapacity = (px: number) => (px < LABEL_H ? 0 : Math.floor((px - LABEL_H) / GUTTER_SLOT + 1e-9) + 1);
@@ -69,32 +40,22 @@ export function leaderOf(p: Placed, r = 5): { x1: number; y1: number; x2: number
 /** Whether a placed label needs a leader line to its end marker. */
 export const needsLeader = (p: Placed) => leaderOf(p) !== null;
 
-interface Box {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-}
+interface Box { x0: number; y0: number; x1: number; y1: number; }
 type Pt = { x: number; y: number };
-
 const expand = (b: Box, m: number): Box => ({ x0: b.x0 - m, y0: b.y0 - m, x1: b.x1 + m, y1: b.y1 + m });
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
 /** Liang–Barsky segment-box intersection test. */
 function segmentHits(a: Pt, b: Pt, r: Box): boolean {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  let t0 = 0;
-  let t1 = 1;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let t0 = 0, t1 = 1;
   for (let s = 0; s < 4; s++) {
     const p = s === 0 ? -dx : s === 1 ? dx : s === 2 ? -dy : dy;
     const q = s === 0 ? a.x - r.x0 : s === 1 ? r.x1 - a.x : s === 2 ? a.y - r.y0 : r.y1 - a.y;
-    if (p === 0) {
-      if (q < 0) return false;
-    } else {
+    if (p === 0) { if (q < 0) return false; }
+    else {
       const t = q / p;
-      if (p < 0) t0 = Math.max(t0, t);
-      else t1 = Math.min(t1, t);
+      if (p < 0) t0 = Math.max(t0, t); else t1 = Math.min(t1, t);
       if (t0 > t1) return false;
     }
   }
@@ -114,24 +75,15 @@ class Obstacles {
   private readonly hi: Float64Array[];
   private sat?: { x0: number; y0: number; w: number; h: number; sum: Uint32Array };
 
-  constructor(
-    private readonly curves: readonly (readonly Pt[])[],
-    private readonly x0: number,
-    x1: number,
-  ) {
+  constructor(private readonly curves: readonly (readonly Pt[])[], private readonly x0: number, x1: number) {
     this.n = Math.max(1, Math.ceil((x1 - x0) / COL) + 1);
     this.segs = curves.map(() => []);
     this.lo = curves.map(() => new Float64Array(this.n).fill(Infinity));
     this.hi = curves.map(() => new Float64Array(this.n).fill(-Infinity));
     curves.forEach((c, k) => {
-      const segs = this.segs[k]!;
-      const lo = this.lo[k]!;
-      const hi = this.hi[k]!;
+      const segs = this.segs[k]!, lo = this.lo[k]!, hi = this.hi[k]!;
       for (let i = 1; i < c.length; i++) {
-        const a = c[i - 1]!;
-        const b = c[i]!;
-        const ax = Math.min(a.x, b.x);
-        const bx = Math.max(a.x, b.x);
+        const a = c[i - 1]!, b = c[i]!, ax = Math.min(a.x, b.x), bx = Math.max(a.x, b.x);
         const yAt = (x: number) => (b.x === a.x ? NaN : a.y + ((x - a.x) / (b.x - a.x)) * (b.y - a.y));
         for (let j = this.col(ax); j <= this.col(bx); j++) {
           (segs[j] ??= []).push(i);
@@ -146,35 +98,26 @@ class Obstacles {
     });
   }
 
-  private col(x: number): number {
-    return Math.min(this.n - 1, Math.max(0, Math.floor((x - this.x0) / COL)));
-  }
+  private col(x: number): number { return Math.min(this.n - 1, Math.max(0, Math.floor((x - this.x0) / COL))); }
 
   surelyHit(g: Box, area: Box): boolean {
     const t = (this.sat ??= this.table(area));
-    const cx0 = Math.max(0, Math.ceil((g.x0 + 1e-6 - t.x0) / CELL));
-    const cy0 = Math.max(0, Math.ceil((g.y0 + 1e-6 - t.y0) / CELL));
-    const cx1 = Math.min(t.w, Math.floor((g.x1 - 1e-6 - t.x0) / CELL));
-    const cy1 = Math.min(t.h, Math.floor((g.y1 - 1e-6 - t.y0) / CELL));
+    const cx0 = Math.max(0, Math.ceil((g.x0 + 1e-6 - t.x0) / CELL)), cy0 = Math.max(0, Math.ceil((g.y0 + 1e-6 - t.y0) / CELL));
+    const cx1 = Math.min(t.w, Math.floor((g.x1 - 1e-6 - t.x0) / CELL)), cy1 = Math.min(t.h, Math.floor((g.y1 - 1e-6 - t.y0) / CELL));
     if (cx1 <= cx0 || cy1 <= cy0) return false;
     const W = t.w + 1;
     return t.sum[cy1 * W + cx1]! - t.sum[cy0 * W + cx1]! - t.sum[cy1 * W + cx0]! + t.sum[cy0 * W + cx0]! > 0;
   }
 
   private table(area: Box) {
-    const w = Math.max(1, Math.ceil((area.x1 - area.x0) / CELL));
-    const h = Math.max(1, Math.ceil((area.y1 - area.y0) / CELL));
-    const W = w + 1;
+    const w = Math.max(1, Math.ceil((area.x1 - area.x0) / CELL)), h = Math.max(1, Math.ceil((area.y1 - area.y0) / CELL)), W = w + 1;
     const sum = new Uint32Array(W * (h + 1));
     for (const c of this.curves)
       for (let i = 1; i < c.length; i++) {
-        const a = c[i - 1]!;
-        const b = c[i]!;
-        const steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y));
+        const a = c[i - 1]!, b = c[i]!, steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y));
         for (let s = 0; s <= steps; s++) {
           const f = steps ? s / steps : 0;
-          const cx = Math.floor((a.x + (b.x - a.x) * f - area.x0) / CELL);
-          const cy = Math.floor((a.y + (b.y - a.y) * f - area.y0) / CELL);
+          const cx = Math.floor((a.x + (b.x - a.x) * f - area.x0) / CELL), cy = Math.floor((a.y + (b.y - a.y) * f - area.y0) / CELL);
           if (cx >= 0 && cx < w && cy >= 0 && cy < h) sum[(cy + 1) * W + cx + 1]!++;
         }
       }
@@ -184,10 +127,7 @@ class Obstacles {
   }
 
   private scan(k: number, x0: number, x1: number, y0: number, y1: number, test: (a: Pt, b: Pt) => boolean): boolean {
-    const c = this.curves[k]!;
-    const segs = this.segs[k]!;
-    const lo = this.lo[k]!;
-    const hi = this.hi[k]!;
+    const c = this.curves[k]!, segs = this.segs[k]!, lo = this.lo[k]!, hi = this.hi[k]!;
     for (let j = this.col(x0), z = this.col(x1); j <= z; j++) {
       if (hi[j]! < y0 || lo[j]! > y1) continue;
       for (const i of segs[j]!) if (test(c[i - 1]!, c[i]!)) return true;
@@ -195,10 +135,7 @@ class Obstacles {
     return false;
   }
 
-  hitsBox(k: number, g: Box): boolean {
-    return this.scan(k, g.x0, g.x1, g.y0, g.y1, (a, b) => segmentHits(a, b, g));
-  }
-
+  hitsBox(k: number, g: Box): boolean { return this.scan(k, g.x0, g.x1, g.y0, g.y1, (a, b) => segmentHits(a, b, g)); }
   crosses(k: number, a: Pt, b: Pt): boolean {
     return this.scan(k, Math.min(a.x, b.x), Math.max(a.x, b.x), Math.min(a.y, b.y), Math.max(a.y, b.y), (u, v) => segmentsCross(u, v, a, b));
   }
@@ -213,22 +150,15 @@ export function placeEndLabels(
   gutter?: number,
   opts: PlaceOptions = {},
 ): Placed[] {
-  const gap = Math.max(opts.gap ?? LABEL_GAP, LABEL_GAP);
-  const clear = Math.max(opts.clear ?? CLEAR, pad);
-  const taken: Box[] = [];
-  const spots = new Map<number, Box>();
-  const placed = new Map<number, Placed>();
+  const gap = Math.max(opts.gap ?? LABEL_GAP, LABEL_GAP), clear = Math.max(opts.clear ?? CLEAR, pad);
+  const taken: Box[] = [], spots = new Map<number, Box>(), placed = new Map<number, Placed>();
   let moreEntry: Placed | undefined;
-  const obstacles = new Obstacles(curves, bounds.x0 - clear - COL, bounds.x1 + clear + COL);
-  const area = expand(bounds, pad);
+  const obstacles = new Obstacles(curves, bounds.x0 - clear - COL, bounds.x1 + clear + COL), area = expand(bounds, pad);
 
   const inBounds = (b: Box) => b.x0 >= bounds.x0 && b.x1 <= bounds.x1 && b.y0 >= bounds.y0 && b.y1 <= bounds.y1;
   const ownOf = (e: EndPoint) => {
     if (e.curve !== undefined) return e.curve;
-    const k = curves.findIndex((c) => {
-      const p = c[c.length - 1];
-      return !!p && Math.abs(p.x - e.x) < 0.5 && Math.abs(p.y - e.y) < 0.5;
-    });
+    const k = curves.findIndex((c) => { const p = c[c.length - 1]; return !!p && Math.abs(p.x - e.x) < 0.5 && Math.abs(p.y - e.y) < 0.5; });
     return k < 0 ? undefined : k;
   };
   const fits = (b: Box, e: EndPoint, overOwn = false) => {
@@ -260,11 +190,7 @@ export function placeEndLabels(
     placed.set(i, detached ? { ...p, detached } : p);
   };
   const run = (round: (e: EndPoint, w: number) => Box | undefined) =>
-    ends.forEach((e, i) => {
-      if (placed.has(i)) return;
-      const spot = round(e, e.w ?? labelWidth(e.label));
-      if (spot) take(i, spot);
-    });
+    ends.forEach((e, i) => { if (!placed.has(i)) { const spot = round(e, e.w ?? labelWidth(e.label)); if (spot) take(i, spot); } });
 
   for (let k = 0; k < (gutter === undefined ? 5 : 1); k++) run((e, w) => (toColumn(e) ? undefined : ring(e, w, k).find((b) => fits(b, e))));
   run((e, w) => (ownOf(e) === undefined || toColumn(e) ? undefined : ring(e, w, 0).find((b) => fits(b, e, true))));
@@ -297,50 +223,38 @@ export function placeEndLabels(
 
   function lastResort(e: EndPoint, w: number): Box | undefined {
     const own = ownOf(e);
-    let best: { b: Box; crossed: number } | undefined;
-    let tries = 0;
-    let left = SPOTS;
-    for (const [step, near] of [
-      [4, true],
-      [8, false],
-    ] as const) {
+    let best: { b: Box; crossed: number } | undefined, tries = 0, left = SPOTS;
+    for (const [step, near] of [[4, true], [8, false]] as const) {
       const cols = Math.max(0, Math.floor((bounds.x1 - w - bounds.x0) / step) + 1);
       const rows = Math.max(0, Math.floor((bounds.y1 - bounds.y0 - H) / step) + 1);
       const c0 = near ? Math.max(0, Math.ceil((e.x - w - NEAR - bounds.x0) / step)) : 0;
       const c1 = near ? Math.min(cols, Math.floor((e.x + NEAR - bounds.x0) / step) + 1) : cols;
-      const at = new Uint32Array(Math.max(0, rows * (c1 - c0)));
-      const dist = new Uint32Array(at.length);
-      let n = 0;
-      let far = 0;
+      const at = new Uint32Array(Math.max(0, rows * (c1 - c0))), dist = new Uint32Array(at.length);
+      let n = 0, far = 0;
       for (let r = 0; r < rows; r++) {
-        const cy = bounds.y0 + H / 2 + r * step;
-        const dy = Math.max(cy - H / 2 - e.y, 0, e.y - cy - H / 2);
+        const cy = bounds.y0 + H / 2 + r * step, dy = Math.max(cy - H / 2 - e.y, 0, e.y - cy - H / 2);
         if (near && dy > NEAR) continue;
         for (let c = c0; c < c1; c++) {
-          const x0 = bounds.x0 + c * step;
-          const d = Math.hypot(Math.max(x0 - e.x, 0, e.x - x0 - w), dy);
+          const x0 = bounds.x0 + c * step, d = Math.hypot(Math.max(x0 - e.x, 0, e.x - x0 - w), dy);
           if (d <= NEAR !== near) continue;
           at[n] = r * cols + c;
           dist[n] = Math.round(d * 16);
           far = Math.max(far, dist[n++]!);
         }
       }
-      const starts = new Uint32Array(far + 2);
+      const starts = new Uint32Array(far + 2), order = new Uint32Array(n);
       for (let i = 0; i < n; i++) starts[dist[i]! + 1]!++;
       for (let d = 1; d < starts.length; d++) starts[d]! += starts[d - 1]!;
-      const order = new Uint32Array(n);
       for (let i = 0; i < n; i++) order[starts[dist[i]!]!++] = at[i]!;
       for (const k of order) {
         if (left-- <= 0) return best?.b;
-        const x0 = bounds.x0 + (k % cols) * step;
-        const cy = bounds.y0 + H / 2 + Math.floor(k / cols) * step;
+        const x0 = bounds.x0 + (k % cols) * step, cy = bounds.y0 + H / 2 + Math.floor(k / cols) * step;
         const b = { x0, y0: cy - H / 2, x1: x0 + w, y1: cy + H / 2 };
         if (!clearOf(b, e)) continue;
         const lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: cy, ax: e.x, ay: e.y, w });
         let crossed = 0;
         if (lead) {
-          const a = { x: lead.x1, y: lead.y1 };
-          const z = { x: lead.x2, y: lead.y2 };
+          const a = { x: lead.x1, y: lead.y1 }, z = { x: lead.x2, y: lead.y2 };
           for (let j = 0; j < curves.length; j++) if (j !== own && obstacles.crosses(j, a, z)) crossed++;
         }
         if (!best || crossed < best.crossed) best = { b, crossed };
@@ -353,9 +267,7 @@ export function placeEndLabels(
   function stack(x: number) {
     const members = new Set(ends.map((_, i) => i).filter((i) => !placed.has(i)));
     if (!members.size) return;
-    const lo = bounds.y0 + H / 2;
-    const hi = bounds.y1 - H / 2;
-    const cap = columnCapacity(bounds.y1 - bounds.y0);
+    const lo = bounds.y0 + H / 2, hi = bounds.y1 - H / 2, cap = columnCapacity(bounds.y1 - bounds.y0);
     const edge = (i: number) => i >= 0 && ends[i]!.x >= x - 1;
     const width = (i: number) => (i < 0 ? labelWidth(`+${members.size} more`) : (ends[i]!.w ?? labelWidth(ends[i]!.label)) + (edge(i) ? 0 : KEY_W));
     for (;;) {
@@ -366,16 +278,12 @@ export function placeEndLabels(
       const order = [...kept].sort((a, b) => yOf(a) - yOf(b) || a - b);
       if (folded.length && cap > 0) order.push(-1);
       type Group = { items: number[]; sum: number };
-      const top = (g: Group) => {
-        const n = g.items.length;
-        return Math.max(lo, Math.min(Math.max(g.sum / n - ((n - 1) * GUTTER_SLOT) / 2, lo), hi - (n - 1) * GUTTER_SLOT));
-      };
+      const top = (g: Group) => Math.max(lo, Math.min(Math.max(g.sum / g.items.length - ((g.items.length - 1) * GUTTER_SLOT) / 2, lo), hi - (g.items.length - 1) * GUTTER_SLOT));
       const groups: Group[] = [];
       for (const i of order) {
         groups.push({ items: [i], sum: Math.min(Math.max(yOf(i), lo), hi) });
         while (groups.length > 1) {
-          const b = groups[groups.length - 1]!;
-          const a = groups[groups.length - 2]!;
+          const b = groups[groups.length - 1]!, a = groups[groups.length - 2]!;
           if (top(a) + a.items.length * GUTTER_SLOT <= top(b) + 1e-9) break;
           groups.splice(groups.length - 2, 2, { items: [...a.items, ...b.items], sum: a.sum + b.sum });
         }
@@ -387,24 +295,13 @@ export function placeEndLabels(
       const x0 = Math.max(x, Math.min(x + (lead ? (opts.lead ?? 6) : 6), bounds.x1 - Math.max(...[...ys.keys()].map(width))));
       const boxes = new Map<number, Box>();
       for (const [i, y] of ys) boxes.set(i, { x0, y0: y - H / 2, x1: x0 + width(i), y1: y + H / 2 });
-      const clash = [...placed.keys()].filter((i) => {
-        const room = expand(spots.get(i)!, gap);
-        return [...boxes.values()].some((c) => overlaps(room, c));
-      });
+      const clash = [...placed.keys()].filter((i) => [...boxes.values()].some((c) => overlaps(expand(spots.get(i)!, gap), c)));
       if (clash.length) {
-        for (const i of clash) {
-          taken.splice(taken.indexOf(spots.get(i)!), 1);
-          spots.delete(i);
-          placed.delete(i);
-          members.add(i);
-        }
+        for (const i of clash) (taken.splice(taken.indexOf(spots.get(i)!), 1), spots.delete(i), placed.delete(i), members.add(i));
         continue;
       }
       for (const [i, b] of boxes) {
-        if (i >= 0) {
-          take(i, b, !edge(i));
-          continue;
-        }
+        if (i >= 0) { take(i, b, !edge(i)); continue; }
         const y = (b.y0 + b.y1) / 2;
         taken.push(b);
         moreEntry = { id: MORE_ID, label: `+${folded.length} more`, x: b.x0, y, ax: b.x0, ay: y, w: b.x1 - b.x0, detached: true, more: folded.map((k) => ends[k]!.id) };
@@ -421,12 +318,72 @@ export function memoPlaceEndLabels(): typeof placeEndLabels {
   const sameEnd = (a: EndPoint, b: EndPoint) => a.id === b.id && a.label === b.label && a.x === b.x && a.y === b.y && a.curve === b.curve && a.w === b.w;
   const sameList = <T>(a: readonly T[], b: readonly T[], eq: (p: T, q: T) => boolean) => a === b || (a.length === b.length && a.every((v, i) => eq(v, b[i]!)));
   const same = (a: Parameters<typeof placeEndLabels>, b: Parameters<typeof placeEndLabels>) =>
-    sameList(a[0], b[0], sameEnd) &&
-    sameList(a[1], b[1], (p, q) => sameList(p, q, samePt)) &&
+    sameList(a[0], b[0], sameEnd) && sameList(a[1], b[1], (p, q) => sameList(p, q, samePt)) &&
     a[2].x0 === b[2].x0 && a[2].y0 === b[2].y0 && a[2].x1 === b[2].x1 && a[2].y1 === b[2].y1 &&
     a[3] === b[3] && a[4] === b[4] && a[5]?.gap === b[5]?.gap && a[5]?.lead === b[5]?.lead && a[5]?.clear === b[5]?.clear;
-  return (...args) => {
-    if (last && same(last.args, args)) return last.out;
-    return (last = { args, out: placeEndLabels(...args) }).out;
+  return (...args) => (last && same(last.args, args) ? last.out : (last = { args, out: placeEndLabels(...args) }).out);
+}
+
+// Shared canvas text-width measurement with bounded per-font caching.
+const MAX_CACHE = 512;
+let sharedCtx: CanvasRenderingContext2D | null | undefined;
+let cachedTheme: string | undefined;
+let fontsBound = false;
+const fontByWeight: Partial<Record<'semibold' | 'regular', string>> = {};
+const widthsByFont = new Map<string, Map<string, number>>();
+const clearWidths = () => widthsByFont.clear();
+
+function getCtx(): CanvasRenderingContext2D | null {
+  if (sharedCtx === undefined) {
+    try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch { sharedCtx = null; }
+  }
+  return sharedCtx;
+}
+
+function resolveFont(weight: 'semibold' | 'regular'): string {
+  const root = document.documentElement;
+  const theme = `${root.dataset.theme ?? ''}|${root.dataset.themeId ?? ''}|${root.style.cssText}`;
+  if (theme !== cachedTheme) (cachedTheme = theme, (fontByWeight.semibold = fontByWeight.regular = undefined));
+  let font = fontByWeight[weight];
+  if (!font) {
+    const cs = getComputedStyle(root);
+    const wt = weight === 'regular' ? cs.getPropertyValue('--weight-regular').trim() || 400 : cs.getPropertyValue('--weight-semibold').trim() || 600;
+    font = fontByWeight[weight] = `${wt} ${cs.getPropertyValue('--type-sm-size').trim()} ${cs.getPropertyValue('--font-sans')}`;
+  }
+  return font;
+}
+
+/** Resets shared canvas, font, and width caches (tests). */
+export function resetTextMeasurerCache() {
+  if (fontsBound && typeof document !== 'undefined') document.fonts?.removeEventListener?.('loadingdone', clearWidths);
+  fontsBound = false;
+  sharedCtx = cachedTheme = fontByWeight.semibold = fontByWeight.regular = undefined;
+  widthsByFont.clear();
+}
+
+/** Measures 12 px label widths as drawn (`semibold` includes the 4 px halo; `regular` is for legends). */
+export function textMeasurer(weight: 'semibold' | 'regular' = 'semibold'): (t: string) => number {
+  return (t: string): number => {
+    const ctx = getCtx();
+    if (!ctx) return labelWidth(t);
+    if (!fontsBound && typeof document !== 'undefined') {
+      fontsBound = true;
+      document.fonts?.addEventListener?.('loadingdone', clearWidths);
+      void document.fonts?.ready?.then(clearWidths, () => {});
+    }
+    let font: string;
+    try { font = resolveFont(weight); } catch { return labelWidth(t); }
+    const key = `${weight}|${font}`;
+    let cache = widthsByFont.get(key);
+    if (!cache) widthsByFont.set(key, (cache = new Map()));
+    const hit = cache.get(t);
+    if (hit !== undefined) return hit;
+    if (ctx.font !== font) ctx.font = font;
+    const w = ctx.measureText(t).width;
+    if (!w) return labelWidth(t);
+    const measured = Math.ceil(w) + (weight === 'regular' ? 0 : 4);
+    if (cache.size >= MAX_CACHE) cache.clear();
+    cache.set(t, measured);
+    return measured;
   };
 }

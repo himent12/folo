@@ -4,28 +4,12 @@ import ChevronUp from '$icons/chevron-up';
 import ChevronsUpDown from '$icons/chevrons-up-down';
 import { css, defaults } from 'fw';
 
-export interface SortHeaderProps {
-  label: string;
-  /** Active sort direction for this column, or null when unsorted. */
-  dir?: 'asc' | 'desc' | null;
-  onsort: () => void;
-  align?: 'left' | 'right';
-  disabled?: boolean;
-  /** Fixed column width kept across loading and loaded states. */
-  width?: string;
-  class?: string;
-}
+export interface SortHeaderProps { label: string; dir?: 'asc' | 'desc' | null; onsort: () => void; align?: 'left' | 'right'; disabled?: boolean; width?: string; class?: string; }
 
 export default function SortHeader(props: SortHeaderProps) {
   const p = defaults(props, { dir: null, align: 'left', disabled: false, class: '' });
   return (
-    <th
-      scope="col"
-      class={`sortable ${p.class}`}
-      class:r={p.align === 'right'}
-      style:width={p.width}
-      aria-sort={p.dir ? (p.dir === 'asc' ? 'ascending' : 'descending') : undefined}
-    >
+    <th scope="col" class={`sortable ${p.class}`} class:r={p.align === 'right'} style:width={p.width} aria-sort={p.dir ? (p.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
       <button type="button" class="sort" class:on={!!p.dir} disabled={p.disabled} onclick={() => p.onsort()}>
         <span>{p.label}</span>
         <span class="mark" aria-hidden="true">
@@ -38,11 +22,7 @@ export default function SortHeader(props: SortHeaderProps) {
 
 css`
   th.sortable { padding: 0; }
-  .sort {
-    display: inline-flex; align-items: center; gap: var(--space-1); width: 100%; height: var(--size-row);
-    padding: 0 var(--space-3); color: inherit; font-weight: inherit; white-space: nowrap;
-    transition: color var(--dur-fast) var(--ease-standard);
-  }
+  .sort { display: inline-flex; align-items: center; gap: var(--space-1); width: 100%; height: var(--size-row); padding: 0 var(--space-3); color: inherit; font-weight: inherit; white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
   th.r .sort { flex-direction: row-reverse; justify-content: flex-start; }
   th:first-child .sort { padding-left: var(--space-4); }
   th:last-child .sort { padding-right: var(--space-4); }

@@ -16,8 +16,7 @@ export function edgeX(edges: readonly number[], bars: readonly { x: number; w: n
   if (!n) return 0;
   if (v <= (edges[0] ?? 0)) return bars[0]!.x;
   for (let i = 0; i < n; i++) {
-    const lo = edges[i] ?? 0;
-    const hi = edges[i + 1] ?? lo;
+    const lo = edges[i] ?? 0, hi = edges[i + 1] ?? lo;
     if (v < hi) return bars[i]!.x + ((v - lo) / Math.max(1e-12, hi - lo)) * bars[i]!.w;
   }
   const last = bars[n - 1]!;
@@ -26,14 +25,10 @@ export function edgeX(edges: readonly number[], bars: readonly { x: number; w: n
 
 /** Returns the bin index under pixel `px` (or nearest within half a bar width across gaps), else null. */
 export function binAt(bars: readonly { x: number; w: number }[], px: number): number | null {
-  let best: number | null = null;
-  let dist = Infinity;
+  let best: number | null = null, dist = Infinity;
   bars.forEach((b, i) => {
     const d = px < b.x ? b.x - px : px > b.x + b.w ? px - (b.x + b.w) : 0;
-    if (d < dist && d <= Math.max(2, b.w / 2)) {
-      dist = d;
-      best = i;
-    }
+    if (d < dist && d <= Math.max(2, b.w / 2)) (dist = d, best = i);
   });
   return best;
 }
@@ -55,8 +50,7 @@ export interface HistogramProps {
 /** Interactive SVG histogram with inline readout row, touch pinning, keyboard stepping, and SR data table. */
 export default function Histogram(props: HistogramProps) {
   const p = defaults(props, { height: 160, color: 'var(--chart-2)', unit: 'boxes' });
-  const width = signal(0);
-  const hovered = signal<number | null>(null);
+  const width = signal(0), hovered = signal<number | null>(null);
   const safeCount = (c: number) => (Number.isFinite(c) && c > 0 ? c : 0);
   const m = computed(() => ({ top: p.yLabel ? 24 : 8, right: 4, bottom: 20, left: 36 }));
   const max = computed(() => Math.max(1e-9, ...p.counts.map(safeCount)));
@@ -69,27 +63,15 @@ export default function Histogram(props: HistogramProps) {
   const total = computed(() => p.counts.reduce((a, b) => a + safeCount(b), 0));
   const firstBin = computed(() => Math.max(0, p.counts.findIndex((c) => safeCount(c) > 0)));
   const shareOf = (c: number) => (total.get() ? ((safeCount(c) / total.get()) * 100).toFixed(1) : '0');
-  const activeHovered = computed(() => {
-    const h = hovered.get();
-    return h !== null && h >= 0 && h < p.counts.length ? h : null;
-  });
-  const readout = computed(() => {
-    const h = activeHovered.get();
-    return h === null ? '' : `${name(h)}: ${safeCount(p.counts[h] ?? 0).toLocaleString('en-US')} ${p.unit}, ${shareOf(p.counts[h] ?? 0)}%`;
-  });
+  const activeHovered = computed(() => { const h = hovered.get(); return h !== null && h >= 0 && h < p.counts.length ? h : null; });
+  const readout = computed(() => { const h = activeHovered.get(); return h === null ? '' : `${name(h)}: ${safeCount(p.counts[h] ?? 0).toLocaleString('en-US')} ${p.unit}, ${shareOf(p.counts[h] ?? 0)}%`; });
   const labelEvery = computed(() => (bw.get() > 34 ? 1 : Math.ceil(34 / Math.max(bw.get(), 1))));
 
   const geo = computed(() => {
-    const mm = m.get();
-    const yy = y.get();
-    const bs = bars.get();
-    const every = labelEvery.get();
+    const mm = m.get(), yy = y.get(), bs = bars.get(), every = labelEvery.get();
     return p.counts.map((raw, i) => {
-      const c = safeCount(raw);
-      const h = Math.max(c > 0 ? 2 : 0, p.height - mm.bottom - yy(c));
-      const b = bs[i] ?? { x: mm.left, w: 0 };
-      const gap = Math.min(2, b.w / 6);
-      const r = Math.min(2, Math.max(0, (b.w - 2 * gap) / 2));
+      const c = safeCount(raw), h = Math.max(c > 0 ? 2 : 0, p.height - mm.bottom - yy(c)), b = bs[i] ?? { x: mm.left, w: 0 };
+      const gap = Math.min(2, b.w / 6), r = Math.min(2, Math.max(0, (b.w - 2 * gap) / 2));
       return {
         d: `M${b.x + gap},${p.height - mm.bottom} v${-Math.max(0, h - r)} q0,-${r} ${r},-${r} h${Math.max(0, b.w - 2 * gap - 2 * r)} q${r},0 ${r},${r} v${Math.max(0, h - r)} z`,
         tick: i % every === 0 ? { x: b.x + b.w / 2, text: tickName(i) } : null,
@@ -99,47 +81,26 @@ export default function Histogram(props: HistogramProps) {
 
   const ptr = usePlotPointer({
     size: () => ({ w: width.peek(), h: p.height }),
-    pinnedPx: () => {
-      const h = hovered.peek();
-      const at = h !== null ? bars.peek()[h] : undefined;
-      return at ? at.x + at.w / 2 : null;
-    },
+    pinnedPx: () => { const h = hovered.peek(), at = h !== null ? bars.peek()[h] : undefined; return at ? at.x + at.w / 2 : null; },
     onClear: () => hovered.set(null),
-    onPin(px) {
-      const i = binAt(bars.peek(), px);
-      if (i === null) return false;
-      hovered.set(i);
-      return true;
-    },
-    onMove(px, py) {
-      const mm = m.peek();
-      hovered.set(py >= mm.top && py <= p.height - mm.bottom ? binAt(bars.peek(), px) : null);
-    },
+    onPin(px) { const i = binAt(bars.peek(), px); if (i === null) return false; hovered.set(i); return true; },
+    onMove(px, py) { const mm = m.peek(); hovered.set(py >= mm.top && py <= p.height - mm.bottom ? binAt(bars.peek(), px) : null); },
     onLeave: () => hovered.set(null),
   });
 
-  effect(() => {
-    void width.get();
-    void p.height;
-    ptr.rectCache.clear();
-  });
+  effect(() => { void width.get(); void p.height; ptr.rectCache.clear(); });
   effect(() => {
     const n = p.counts.length;
     const h = hovered.peek();
-    if (h !== null && h >= n) {
-      hovered.set(null);
-      ptr.pinned.set(false);
-    }
+    if (h !== null && h >= n) (hovered.set(null), ptr.pinned.set(false));
   });
 
   function onkeydown(e: KeyboardEvent) {
     const cur = hovered.peek();
     const res = stepCursorKey(e, { count: p.counts.length, current: cur, first: firstBin.peek(), shiftStep: 5, active: cur !== null || ptr.pinned.peek() });
     if (res === null) return;
-    if (res === 'clear') {
-      hovered.set(null);
-      ptr.pinned.set(false);
-    } else hovered.set(res);
+    if (res === 'clear') (hovered.set(null), ptr.pinned.set(false));
+    else hovered.set(res);
   }
 
   const tickFmt = (v: number) => (v !== 0 && (y.get().domain()[1] ?? 0) >= 1000 ? `${+(v / 1000).toFixed(1)}k` : String(+v.toFixed(2)));
@@ -175,26 +136,13 @@ export default function Histogram(props: HistogramProps) {
           >
             {p.yLabel ? <text class="y-label" x="0" y="8" dy="0.32em" text-anchor="start">{p.yLabel}</text> : null}
             <Index each={yt.get()}>
-              {(t) => (
-                <>
-                  <line class="grid" x1={m.get().left} x2={width.get() - m.get().right} y1={y.get()(t())} y2={y.get()(t())} />
-                  <text class="tick" x={m.get().left - 8} y={y.get()(t())} dy="0.32em" text-anchor="end">{tickFmt(t())}</text>
-                </>
-              )}
+              {(t) => (<><line class="grid" x1={m.get().left} x2={width.get() - m.get().right} y1={y.get()(t())} y2={y.get()(t())} /><text class="tick" x={m.get().left - 8} y={y.get()(t())} dy="0.32em" text-anchor="end">{tickFmt(t())}</text></>)}
             </Index>
             <Index each={geo.get()}>
-              {(g, i) => (
-                <>
-                  <path class="bar" class:dim={!p.hoverColor && activeHovered.get() !== null && activeHovered.get() !== i} style:fill={p.hoverColor && activeHovered.get() === i ? p.hoverColor : p.color} d={g().d} />
-                  {g().tick ? <text class="tick" x={g().tick!.x} y={p.height - 6} text-anchor="middle">{g().tick!.text}</text> : null}
-                </>
-              )}
+              {(g, i) => (<><path class="bar" class:dim={!p.hoverColor && activeHovered.get() !== null && activeHovered.get() !== i} style:fill={p.hoverColor && activeHovered.get() === i ? p.hoverColor : p.color} d={g().d} />{g().tick ? <text class="tick" x={g().tick!.x} y={p.height - 6} text-anchor="middle">{g().tick!.text}</text> : null}</>)}
             </Index>
             {p.marker && bars.get().length > 0 && Number.isFinite(p.marker.x) ? (
-              <>
-                <line class="marker" x1={markerX()} x2={markerX()} y1={m.get().top} y2={p.height - m.get().bottom} />
-                <text class="marker-label" x={markerX() - 4} y={m.get().top + 8} text-anchor="end">{p.marker.label}</text>
-              </>
+              <><line class="marker" x1={markerX()} x2={markerX()} y1={m.get().top} y2={p.height - m.get().bottom} /><text class="marker-label" x={markerX() - 4} y={m.get().top + 8} text-anchor="end">{p.marker.label}</text></>
             ) : null}
             <line class="axis" x1={m.get().left} x2={width.get() - m.get().right} y1={p.height - m.get().bottom} y2={p.height - m.get().bottom} />
           </svg>
@@ -205,11 +153,7 @@ export default function Histogram(props: HistogramProps) {
         <table>
           <caption>{p.label}</caption>
           <thead><tr><th scope="col">Bin</th><th scope="col">{p.unit}</th><th scope="col">Share</th></tr></thead>
-          <tbody>
-            <Index each={p.counts}>
-              {(c, i) => <tr><th scope="row">{name(i)}</th><td>{safeCount(c()).toLocaleString('en-US')}</td><td>{`${shareOf(c())}%`}</td></tr>}
-            </Index>
-          </tbody>
+          <tbody><Index each={p.counts}>{(c, i) => <tr><th scope="row">{name(i)}</th><td>{safeCount(c()).toLocaleString('en-US')}</td><td>{`${shareOf(c())}%`}</td></tr>}</Index></tbody>
         </table>
       </div>
     </>

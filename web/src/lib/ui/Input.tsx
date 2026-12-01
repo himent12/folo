@@ -1,6 +1,6 @@
 /** Text and number input with optional leading icon, trailing unit suffix, and Field context wiring. */
 import { bindable, css, defaults, Dynamic, splitProps, type ElementProps } from 'fw';
-import { describedBy, getField } from './field';
+import { describedBy, getField } from './internal';
 import type { IconType } from './types';
 
 /** `V` is inferred from `value` / `bind:value`. */
@@ -16,31 +16,19 @@ export interface InputProps<V extends string | number | null = string | number |
 
 export default function Input<V extends string | number | null = string | number | null>(props: InputProps<V>) {
   const p = defaults(props, { invalid: false, size: 'md', class: '' });
-  const value = bindable(props, 'value');
-  const el = bindable(props, 'el');
+  const value = bindable(props, 'value'), el = bindable(props, 'el'), field = getField();
   const [, rest] = splitProps(props, ['value', 'icon', 'suffix', 'invalid', 'size', 'el', 'class', 'aria-describedby']);
-  const field = getField();
-
   return (
     <div class={`input ${p.size} ${p.class}`} class:has-icon={!!p.icon}>
       {p.icon ? <span class="icon"><Dynamic component={p.icon} size={14} strokeWidth={1.75} aria-hidden="true" /></span> : null}
-      <input
-        ref={(e) => el.set(e)}
-        bind:value={value}
-        aria-invalid={p.invalid || field?.invalid || undefined}
-        aria-describedby={describedBy(p['aria-describedby'], field?.describedby)}
-        {...rest}
-      />
+      <input ref={(e) => el.set(e)} bind:value={value} aria-invalid={p.invalid || field?.invalid || undefined} aria-describedby={describedBy(p['aria-describedby'], field?.describedby)} {...rest} />
       {p.suffix ? <span class="suffix">{p.suffix}</span> : null}
     </div>
   );
 }
 
 css`
-  .input {
-    position: relative; display: flex; align-items: center; height: var(--control-md); border-radius: var(--radius-md);
-    background: var(--bg-inset); border: 1px solid var(--line-control); transition: border-color var(--dur-fast) var(--ease-standard); min-width: 0;
-  }
+  .input { position: relative; display: flex; align-items: center; height: var(--control-md); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-control); transition: border-color var(--dur-fast) var(--ease-standard); min-width: 0; }
   :global([data-theme='light']) .input { background: var(--bg-panel); }
   .sm { height: var(--control-sm); border-radius: var(--radius-sm); }
   .input:hover:not(:has(> input:disabled)) { border-color: var(--line-control-hover); }
@@ -58,8 +46,5 @@ css`
   input[type='number']::-webkit-inner-spin-button, input[type='number']::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   .icon { position: absolute; left: 8px; display: flex; color: var(--text-tertiary); pointer-events: none; }
   .suffix { padding-right: 12px; color: var(--text-tertiary); font-size: var(--type-sm-size); white-space: nowrap; }
-  @media (pointer: coarse) {
-    .input, .sm { height: 44px; }
-    input, .sm input { font-size: var(--type-lg-size); }
-  }
+  @media (pointer: coarse) { .input, .sm { height: 44px; } input, .sm input { font-size: var(--type-lg-size); } }
 `;

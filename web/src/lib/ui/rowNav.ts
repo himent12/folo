@@ -3,10 +3,7 @@ import { isTyping } from '$lib/keys';
 import { on } from './internal';
 import { keyPrefs } from './keyPrefs';
 
-export interface RowNavOptions {
-  /** Handler for `X` on a focused row (e.g. compare selection). */
-  toggle?: (row: HTMLElement) => void;
-}
+export interface RowNavOptions { toggle?: (row: HTMLElement) => void; }
 
 const isRowVisible = (r: HTMLElement) => !r.hidden && r.style.display !== 'none' && (!r.checkVisibility || r.checkVisibility());
 
@@ -20,8 +17,7 @@ export function navRows(root: HTMLElement): HTMLElement[] {
 
 function stepVisibleRow(root: HTMLElement, from: HTMLElement, move: number | 'first' | 'last'): HTMLElement | undefined {
   if (root.checkVisibility && !root.checkVisibility()) return undefined;
-  const list = root.querySelectorAll<HTMLElement>('[data-row]');
-  const n = list.length;
+  const list = root.querySelectorAll<HTMLElement>('[data-row]'), n = list.length;
   if (!n) return undefined;
   const firstVis = () => { for (let i = 0; i < n; i++) if (isRowVisible(list[i]!)) return list[i]; };
   if (move === 'first') return firstVis();
@@ -54,8 +50,7 @@ export function stepRow(rows: HTMLElement[], from: HTMLElement | null, delta: nu
 }
 
 const MOVES: Record<string, number | 'first' | 'last'> = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1, Home: 'first', End: 'last' };
-const LETTERS = new Set(['j', 'k', 'x']);
-const lastRow = new Map<string, string>();
+const LETTERS = new Set(['j', 'k', 'x']), lastRow = new Map<string, string>();
 const listKey = (root: HTMLElement) => `${location.hash.split('?')[0]}|${root.getAttribute('aria-label') ?? ''}`;
 
 /** Clears remembered list row positions (for tests). */
@@ -63,46 +58,31 @@ export const forgetRows = () => lastRow.clear();
 
 /** Action (`use:rowNav`) wiring roving row navigation onto a table or list container. */
 export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
-  let options = opts;
-  let current: HTMLElement | null = null;
-  let resumed = false;
+  let options = opts, current: HTMLElement | null = null, resumed = false;
   const list = listKey(root);
-  const remember = (row: HTMLElement) => {
-    resumed = true;
-    if (row.dataset.id === undefined) lastRow.delete(list);
-    else lastRow.set(list, row.dataset.id);
-  };
+  const remember = (row: HTMLElement) => { resumed = true; row.dataset.id === undefined ? lastRow.delete(list) : lastRow.set(list, row.dataset.id); };
   const activate = (row: HTMLElement, rows?: HTMLElement[]) => {
     const prev = current;
     current = row;
     if (rows) settleTabStop(rows, row);
-    else if (prev && prev !== row && root.contains(prev) && prev.tabIndex === 0) (prev.tabIndex = -1), (row.tabIndex = 0);
+    else if (prev && prev !== row && root.contains(prev) && prev.tabIndex === 0) (prev.tabIndex = -1, row.tabIndex = 0);
     else settleTabStop(navRows(root), row);
   };
   const settle = () => {
-    const rows = navRows(root);
-    const was = resumed ? undefined : lastRow.get(list);
+    const rows = navRows(root), was = resumed ? undefined : lastRow.get(list);
     current = settleTabStop(rows, (was === undefined ? undefined : rows.find((r) => r.dataset.id === was)) ?? current) ?? null;
   };
   const focusRow = (row: HTMLElement | undefined, rows?: HTMLElement[]) => {
     if (!row) return;
-    remember(row);
-    activate(row, rows);
-    row.focus();
-    row.scrollIntoView?.({ block: 'nearest' });
+    remember(row); activate(row, rows); row.focus(); row.scrollIntoView?.({ block: 'nearest' });
   };
-  const closestRow = (t: EventTarget | null) => {
-    const row = (t as HTMLElement | null)?.closest<HTMLElement>('[data-row]');
-    return row && root.contains(row) ? row : null;
-  };
+  const closestRow = (t: EventTarget | null) => { const row = (t as HTMLElement | null)?.closest<HTMLElement>('[data-row]'); return row && root.contains(row) ? row : null; };
   const hasOpenPopover = () => {
     if (document.querySelector('.info-pop.open')) return true;
     try { return !!document.querySelector('[popover]:not([role="tooltip"]):popover-open'); } catch { return false; }
   };
 
-  const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => {
-    if (records.some((r) => hasRowNode(r.addedNodes) || hasRowNode(r.removedNodes))) settle();
-  });
+  const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => { if (records.some((r) => hasRowNode(r.addedNodes) || hasRowNode(r.removedNodes))) settle(); });
   observer?.observe(root, { childList: true, subtree: true });
   const off = [
     on<KeyboardEvent>(root, 'keydown', (e) => {
@@ -116,12 +96,7 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
       else if (e.key === 'Enter') (e.preventDefault(), row.click());
       else if (key === 'x' && options.toggle) (e.preventDefault(), options.toggle(row));
     }),
-    on<FocusEvent>(root, 'focusin', (e) => {
-      const row = closestRow(e.target);
-      if (!row) return;
-      remember(row);
-      if (row !== current || row.tabIndex !== 0) activate(row);
-    }),
+    on<FocusEvent>(root, 'focusin', (e) => { const row = closestRow(e.target); if (row) (remember(row), (row !== current || row.tabIndex !== 0) && activate(row)); }),
     on<MouseEvent>(root, 'click', (e) => { const row = closestRow(e.target); if (row) remember(row); }),
     on<KeyboardEvent>(window, 'keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
@@ -137,9 +112,5 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
     }),
   ];
   settle();
-
-  return {
-    update(next: RowNavOptions = {}) { options = next; },
-    destroy() { observer?.disconnect(); off.forEach((f) => f()); },
-  };
+  return { update(next: RowNavOptions = {}) { options = next; }, destroy() { observer?.disconnect(); off.forEach((f) => f()); } };
 }

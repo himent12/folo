@@ -10,35 +10,15 @@ import { rememberFocus } from './focus';
 import { sheetDrag } from './sheetDrag';
 import SheetHandle from './SheetHandle';
 
-export interface DialogProps {
-  open?: boolean;
-  title: string;
-  description?: string;
-  children?: JSX.Element;
-  footer?: JSX.Element;
-  size?: 'sm' | 'md' | 'lg';
-  onclose?: () => void;
-  /** Guard called before user-initiated close (Escape, backdrop, drag, Close); false keeps it open. */
-  onbeforeclose?: () => boolean;
-  /** Dialog status region instance; created internally when omitted. */
-  status?: DialogStatus;
-  /** Extra classes on the `<dialog>`. */
-  class?: string;
-}
+export interface DialogProps { open?: boolean; title: string; description?: string; children?: JSX.Element; footer?: JSX.Element; size?: 'sm' | 'md' | 'lg'; onclose?: () => void; onbeforeclose?: () => boolean; status?: DialogStatus; class?: string; }
 
 export default function Dialog(props: DialogProps) {
-  const p = defaults(props, { size: 'md', class: '' });
-  const open = bindable(props, 'open', false);
-  const status = props.status ?? new DialogStatus();
-  const uid = createUniqueId();
-  let el!: HTMLDialogElement;
-  const sheet = new MediaQuery(media.phone, false);
+  const p = defaults(props, { size: 'md', class: '' }), open = bindable(props, 'open', false);
+  const status = props.status ?? new DialogStatus(), uid = createUniqueId(), sheet = new MediaQuery(media.phone, false);
   provideStatus(status);
-
-  let restore: (() => void) | null = null;
-  let alive = true;
-  let shown = false;
+  let el!: HTMLDialogElement, restore: (() => void) | null = null, alive = true, shown = false;
   const closedTick = signal(0);
+
   effect(() => {
     void closedTick.get();
     if (open.get() && !el.open) {
@@ -47,15 +27,11 @@ export default function Dialog(props: DialogProps) {
       el.showModal();
       backdrop.opened();
       el.focus();
-    } else if (!open.get() && el.open) {
-      el.close();
-      untrack(onDialogClose);
-    }
+    } else if (!open.get() && el.open) (el.close(), untrack(onDialogClose));
   });
 
   onCleanup(() => {
-    alive = false;
-    shown = false;
+    alive = shown = false;
     const r = restore;
     restore = null;
     if (el?.open) el.close();
@@ -74,39 +50,15 @@ export default function Dialog(props: DialogProps) {
     restore = null;
     r?.();
   }
-
-  function dismiss() {
-    if (!p.onbeforeclose || p.onbeforeclose()) {
-      el.close();
-      onDialogClose();
-    }
-  }
-
+  const dismiss = () => { if (!p.onbeforeclose || p.onbeforeclose()) (el.close(), onDialogClose()); };
   const backdrop = backdropClose(() => el, dismiss);
 
   return (
-    <dialog
-      ref={(e) => (el = e)}
-      tabindex={-1}
-      class={`${p.size} ${p.class}`}
-      aria-labelledby={`${uid}-title`}
-      aria-describedby={p.description ? `${uid}-desc` : undefined}
-      onclose={onDialogClose}
-      oncancel={(e) => {
-        e.preventDefault();
-        dismiss();
-      }}
-      onpointerdown={backdrop.onpointerdown}
-      onmousedown={backdrop.onmousedown}
-      onclick={backdrop.onclick}
-    >
+    <dialog ref={(e) => (el = e)} tabindex={-1} class={`${p.size} ${p.class}`} aria-labelledby={`${uid}-title`} aria-describedby={p.description ? `${uid}-desc` : undefined} onclose={onDialogClose} oncancel={(e) => { e.preventDefault(); dismiss(); }} onpointerdown={backdrop.onpointerdown} onmousedown={backdrop.onmousedown} onclick={backdrop.onclick}>
       <div class="frame">
         <header use:sheetDrag={{ sheet: () => el, close: dismiss, enabled: () => sheet.current }}>
           {sheet.current ? <SheetHandle /> : null}
-          <div class="titles">
-            <h2 id={`${uid}-title`}>{p.title}</h2>
-            {p.description ? <p id={`${uid}-desc`}>{p.description}</p> : null}
-          </div>
+          <div class="titles"><h2 id={`${uid}-title`}>{p.title}</h2>{p.description ? <p id={`${uid}-desc`}>{p.description}</p> : null}</div>
           <Button variant="ghost" size="sm" icon={X} aria-label="Close" onclick={dismiss} />
         </header>
         {p.children ? <div class="body scroll-shade">{p.children}</div> : null}
@@ -118,11 +70,7 @@ export default function Dialog(props: DialogProps) {
 }
 
 css`
-  dialog {
-    --measure: var(--measure-dialog); width: min(480px, calc(100vw - 32px)); max-height: min(720px, calc(100dvh - 48px));
-    margin: auto; padding: 0; border: 0; border-radius: var(--radius-xl);
-    background: var(--bg-overlay); color: var(--text-primary); box-shadow: var(--shadow-lg); overflow: hidden;
-  }
+  dialog { --measure: var(--measure-dialog); width: min(480px, calc(100vw - 32px)); max-height: min(720px, calc(100dvh - 48px)); margin: auto; padding: 0; border: 0; border-radius: var(--radius-xl); background: var(--bg-overlay); color: var(--text-primary); box-shadow: var(--shadow-lg); overflow: hidden; }
   dialog.lg { width: min(720px, calc(100vw - 32px)); }
   dialog:focus, dialog:focus-visible { outline: none; }
   dialog[open] { animation: enter var(--dur-slow) var(--ease-out); }
@@ -135,17 +83,11 @@ css`
   header p { font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-secondary); }
   .body { padding: var(--space-2) var(--space-5) var(--space-5); font-size: var(--type-base-size); line-height: var(--type-base-line); }
   .frame > :global(.status.on) { padding: 0 var(--space-5) var(--space-4); }
-  footer {
-    display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-4);
-    border-top: 1px solid var(--line-subtle); background: color-mix(in srgb, var(--bg-overlay), var(--bg-app) 30%);
-  }
+  footer { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); background: color-mix(in srgb, var(--bg-overlay), var(--bg-app) 30%); }
   @keyframes enter { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
   @keyframes fade { from { opacity: 0; } }
   @media (max-width: 767px) {
-    dialog, dialog.lg {
-      width: 100%; max-width: 100%; margin: auto 0 0; max-height: calc(100dvh - 24px);
-      border-radius: var(--radius-xl) var(--radius-xl) 0 0; transition: transform var(--dur-fast) var(--ease-standard);
-    }
+    dialog, dialog.lg { width: 100%; max-width: 100%; margin: auto 0 0; max-height: calc(100dvh - 24px); border-radius: var(--radius-xl) var(--radius-xl) 0 0; transition: transform var(--dur-fast) var(--ease-standard); }
     dialog[open] { animation: sheet var(--dur-slow) var(--ease-out); }
     header { touch-action: none; }
     footer { flex-wrap: wrap; padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom)); }

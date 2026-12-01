@@ -6,12 +6,10 @@ export type Side = 'top' | 'bottom' | 'right' | 'left';
 export type TooltipOptions = string | { text: string; keys?: string; side?: Side } | null | undefined;
 interface Box { left: number; top: number; right: number; bottom: number; }
 
-const GAP = 8;
+const [GAP, ARROW_INSET, GRACE_MS] = [8, 8, 150];
+const FOCUSABLE = 'button, a[href], input, select, textarea, [tabindex]';
 /** Minimum margin kept from viewport edges and fixed chrome. */
 export const EDGE = 8;
-const ARROW_INSET = 8;
-const GRACE_MS = 150;
-const FOCUSABLE = 'button, a[href], input, select, textarea, [tabindex]';
 
 /** Computes collision-aware tooltip coordinates, flipped side, and arrow offset within `bounds`. */
 export function placeTip(anchor: Box, size: { width: number; height: number }, side: Side, bounds: Box) {
@@ -26,9 +24,7 @@ export function placeTip(anchor: Box, size: { width: number; height: number }, s
     else if (room[o] > room[s]) s = o;
   }
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-  const cx = (anchor.left + anchor.right) / 2;
-  const cy = (anchor.top + anchor.bottom) / 2;
-  const vert = s === 'top' || s === 'bottom';
+  const cx = (anchor.left + anchor.right) / 2, cy = (anchor.top + anchor.bottom) / 2, vert = s === 'top' || s === 'bottom';
   const x = vert ? clamp(cx - size.width / 2, bounds.left, bounds.right - size.width) : s === 'left' ? anchor.left - GAP - size.width : anchor.right + GAP;
   const y = vert ? (s === 'top' ? anchor.top - GAP - size.height : anchor.bottom + GAP) : clamp(cy - size.height / 2, bounds.top, bounds.bottom - size.height);
   const arrow = vert ? clamp(cx - x, ARROW_INSET, size.width - ARROW_INSET) : clamp(cy - y, ARROW_INSET, size.height - ARROW_INSET);
@@ -49,36 +45,21 @@ export function boundsFor(node: HTMLElement, width: number): Box {
   }
   const panel = node.closest<HTMLElement>('[data-tip-bounds], section.panel, [role="dialog"], dialog');
   if (!panel) return view;
-  const p = panel.getBoundingClientRect();
-  const left = Math.max(view.left, p.left);
-  const right = Math.min(view.right, p.right);
+  const p = panel.getBoundingClientRect(), left = Math.max(view.left, p.left), right = Math.min(view.right, p.right);
   return right - left >= width ? { ...view, left, right } : view;
 }
 
-let tip: HTMLDivElement | null = null;
-let showTimer: ReturnType<typeof setTimeout> | undefined;
-let hideTimer: ReturnType<typeof setTimeout> | undefined;
-let lastHide = 0;
-let activeAnchor: HTMLElement | null = null;
-let pendingAnchor: HTMLElement | null = null;
-let hideCurrent: (() => void) | null = null;
+let tip: HTMLDivElement | null = null, showTimer: ReturnType<typeof setTimeout> | undefined, hideTimer: ReturnType<typeof setTimeout> | undefined;
+let lastHide = 0, activeAnchor: HTMLElement | null = null, pendingAnchor: HTMLElement | null = null, hideCurrent: (() => void) | null = null;
 
-const leave = () => {
-  if (!activeAnchor) return;
-  clearTimeout(hideTimer);
-  hideTimer = setTimeout(() => hideCurrent?.(), GRACE_MS);
-};
-
+const leave = () => { if (activeAnchor) (clearTimeout(hideTimer), (hideTimer = setTimeout(() => hideCurrent?.(), GRACE_MS))); };
 /** True when the browser supports the Popover API. */
 export const popovers = () => typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
 
 function mount(host: HTMLElement): HTMLDivElement {
   if (!tip) {
-    tip = document.createElement('div');
-    tip.className = 'folo-tooltip';
+    tip = Object.assign(document.createElement('div'), { className: 'folo-tooltip', id: 'folo-tooltip', hidden: true });
     tip.setAttribute('role', 'tooltip');
-    tip.id = 'folo-tooltip';
-    tip.hidden = true;
     if (popovers()) tip.popover = 'manual';
     tip.addEventListener('pointerenter', () => clearTimeout(hideTimer));
     tip.addEventListener('pointerleave', leave);
@@ -93,35 +74,21 @@ const norm = (o: TooltipOptions) => (!o ? null : typeof o === 'string' ? { text:
 
 /** Action (`use:tooltip`) attaching a hoverable, keyboard-accessible tooltip to `node`. */
 export function tooltip(node: HTMLElement, opts: TooltipOptions) {
-  let o = norm(opts);
-  let described: HTMLElement = node;
-  let offActive: (() => void)[] = [];
+  let o = norm(opts), described: HTMLElement = node, offActive: (() => void)[] = [];
   const target = () => (node.matches(FOCUSABLE) ? node : (node.querySelector<HTMLElement>(FOCUSABLE) ?? node));
   const own = (el: HTMLElement) => (el.getAttribute('aria-describedby') ?? '').split(/\s+/).filter((id) => id && id !== 'folo-tooltip');
-  const release = (el: HTMLElement) => {
-    const rest = own(el);
-    if (rest.length) el.setAttribute('aria-describedby', rest.join(' '));
-    else el.removeAttribute('aria-describedby');
-  };
-  const cancelPending = () => {
-    if (pendingAnchor === node) (clearTimeout(showTimer), (pendingAnchor = null));
-  };
+  const release = (el: HTMLElement) => { const rest = own(el); rest.length ? el.setAttribute('aria-describedby', rest.join(' ')) : el.removeAttribute('aria-describedby'); };
+  const cancelPending = () => { if (pendingAnchor === node) (clearTimeout(showTimer), (pendingAnchor = null)); };
 
   const paint = (el: HTMLDivElement) => {
     if (!o) return;
     el.textContent = o.text;
     if (o.keys) {
-      const k = document.createElement('span');
-      k.className = 'folo-tooltip-keys';
-      for (const part of formatKeys(o.keys)) {
-        const kb = document.createElement('kbd');
-        kb.textContent = part;
-        k.appendChild(kb);
-      }
+      const k = Object.assign(document.createElement('span'), { className: 'folo-tooltip-keys' });
+      for (const part of formatKeys(o.keys)) k.appendChild(Object.assign(document.createElement('kbd'), { textContent: part }));
       el.appendChild(k);
     }
-    const t = el.getBoundingClientRect();
-    const p = placeTip(node.getBoundingClientRect(), t, o.side, boundsFor(node, t.width));
+    const t = el.getBoundingClientRect(), p = placeTip(node.getBoundingClientRect(), t, o.side, boundsFor(node, t.width));
     el.dataset.side = p.side;
     el.style.setProperty('--arrow', `${p.arrow}px`);
     el.style.transform = `translate(${p.x}px, ${p.y}px)`;
@@ -170,9 +137,7 @@ export function tooltip(node: HTMLElement, opts: TooltipOptions) {
         on(window, 'scroll', (e) => {
           const t = e.target;
           if (t !== window && t !== e.currentTarget && t !== document && !(t instanceof Node && t.contains(node))) return;
-          clearTimeout(showTimer);
-          pendingAnchor = null;
-          hide();
+          clearTimeout(showTimer); pendingAnchor = null; hide();
         }, { capture: true, passive: true }),
       ];
     }, delay);
@@ -192,11 +157,6 @@ export function tooltip(node: HTMLElement, opts: TooltipOptions) {
       if (!o) { if (activeAnchor === node || pendingAnchor === node) hide(); }
       else if (activeAnchor === node && tip && 'show' in tip.dataset) paint(tip);
     },
-    destroy() {
-      o = null;
-      cancelPending();
-      if (activeAnchor === node) hide();
-      offNode.forEach((f) => f());
-    },
+    destroy() { o = null; cancelPending(); if (activeAnchor === node) hide(); offNode.forEach((f) => f()); },
   };
 }

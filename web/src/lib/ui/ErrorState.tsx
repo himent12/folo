@@ -22,72 +22,38 @@ const GONE: Record<string, { noun: string; list?: { label: string; path: string 
   bench_not_found: { noun: 'benchmark', list: { label: 'All benchmarks', path: '/benchmarks' } },
   bench_entry_not_found: { noun: 'entry', list: { label: 'All benchmarks', path: '/benchmarks' } },
   bench_loop_not_found: { noun: 'loop', list: { label: 'All benchmarks', path: '/benchmarks' } },
-  image_not_found: { noun: 'image' },
-  bench_image_not_found: { noun: 'image' },
-  label_image_not_found: { noun: 'image' },
+  image_not_found: { noun: 'image' }, bench_image_not_found: { noun: 'image' }, label_image_not_found: { noun: 'image' },
 };
 
 /** Deleted-resource descriptor when `error` is a 404 for a known entity, else null. */
-export function goneOf(error: unknown): (typeof GONE)[string] | null {
-  return error instanceof ApiError && error.status === 404 ? (GONE[error.code] ?? null) : null;
-}
+export const goneOf = (error: unknown): (typeof GONE)[string] | null =>
+  error instanceof ApiError && error.status === 404 ? (GONE[error.code] ?? null) : null;
 
 const LISTS: Record<string, [all: string, one: string]> = {
-  runs: ['runs', 'this run'],
-  models: ['models', 'this model'],
-  datasets: ['datasets', 'this dataset'],
-  jobs: ['labeling jobs', 'this labeling job'],
-  benchmarks: ['benchmarks', 'this benchmark'],
-  entries: ['entries', 'this entry'],
-  loops: ['loops', 'this loop'],
-  images: ['images', 'this image'],
-  connections: ['cloud connections', 'this cloud connection'],
-  instances: ['cloud instances', 'this cloud instance'],
-  providers: ['cloud providers', 'this cloud provider'],
-  offers: ['GPU offers', 'this GPU offer'],
-  agents: ['labeling agents', 'this labeling agent'],
+  runs: ['runs', 'this run'], models: ['models', 'this model'], datasets: ['datasets', 'this dataset'],
+  jobs: ['labeling jobs', 'this labeling job'], benchmarks: ['benchmarks', 'this benchmark'],
+  entries: ['entries', 'this entry'], loops: ['loops', 'this loop'], images: ['images', 'this image'],
+  connections: ['cloud connections', 'this cloud connection'], instances: ['cloud instances', 'this cloud instance'],
+  providers: ['cloud providers', 'this cloud provider'], offers: ['GPU offers', 'this GPU offer'], agents: ['labeling agents', 'this labeling agent'],
 };
-
 const PARTS: Record<string, string> = {
-  metrics: "the run's metrics",
-  samples: 'the validation samples',
-  logs: 'the log',
-  eval: 'the evaluation',
-  issues: 'the dataset check',
-  system: 'the system information',
-  throughput: 'the throughput table',
-  cli: 'the command',
-  catalog: 'the conditions',
-  result: 'the result',
-  estimate: 'the estimate',
+  metrics: "the run's metrics", samples: 'the validation samples', logs: 'the log', eval: 'the evaluation',
+  issues: 'the dataset check', system: 'the system information', throughput: 'the throughput table',
+  cli: 'the command', catalog: 'the conditions', result: 'the result', estimate: 'the estimate',
 };
 
 /** Human label for a failed `GET /api/...` request, or null for non-read requests. */
 export function readOf(request: string | undefined): string | null {
   const m = /^GET \/api\/(.+)$/.exec(request ?? '');
   if (!m) return null;
-  const parts = m[1]!.split('/');
-  const last = parts[parts.length - 1]!;
-  const before = parts[parts.length - 2];
-  if (LISTS[last]) return LISTS[last][0];
-  if (before && LISTS[before]) return LISTS[before][1];
-  return PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
+  const parts = m[1]!.split('/'), last = parts[parts.length - 1]!, before = parts[parts.length - 2];
+  return LISTS[last]?.[0] ?? (before && LISTS[before]?.[1]) ?? PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
 }
 
-export interface ErrorStateProps {
-  error: unknown;
-  retry?: () => void;
-  title?: string;
-  compact?: boolean;
-  actions?: JSX.Element;
-  /** Screen-specific guidance replacing the server's hint (which moves to technical details). */
-  hint?: string;
-}
+export interface ErrorStateProps { error: unknown; retry?: () => void; title?: string; compact?: boolean; actions?: JSX.Element; hint?: string; }
 
 export default function ErrorState(props: ErrorStateProps) {
-  const offline = computed(() => isOffline(props.error));
-  const connectRefused = computed(() => isConnectRefused(props.error));
-  const gone = computed(() => goneOf(props.error));
+  const offline = computed(() => isOffline(props.error)), connectRefused = computed(() => isConnectRefused(props.error)), gone = computed(() => goneOf(props.error));
   const heading = computed(() => {
     const g = gone.get();
     if (offline.get()) return "Can't reach the FOLO server";
@@ -101,15 +67,10 @@ export default function ErrorState(props: ErrorStateProps) {
   const oom = computed(() => !offline.get() && isOom(props.error));
   const raw = computed(() => (props.error instanceof Error ? props.error.message : String(props.error)));
   const message = computed(() =>
-    offline.get()
-      ? `Nothing answered at ${hub.serverUrl}.`
-      : gone.get()
-        ? `This ${gone.get()!.noun} was deleted or the link is wrong.`
-        : oom.get()
-          ? 'The GPU ran out of memory.'
-          : props.error instanceof ApiError
-            ? sentence(raw.get())
-            : raw.get(),
+    offline.get() ? `Nothing answered at ${hub.serverUrl}.`
+    : gone.get() ? `This ${gone.get()!.noun} was deleted or the link is wrong.`
+    : oom.get() ? 'The GPU ran out of memory.'
+    : props.error instanceof ApiError ? sentence(raw.get()) : raw.get(),
   );
   const serverHint = computed(() => (props.error instanceof ApiError && props.error.hint ? sentence(props.error.hint) : undefined));
   const hint = computed(() => {
@@ -119,15 +80,10 @@ export default function ErrorState(props: ErrorStateProps) {
     const h = props.error instanceof ApiError ? userHint(props.error) : null;
     return h ? sentence(h) : undefined;
   });
-  const code = computed(() =>
-    props.error instanceof ApiError && !connectRefused.get() ? `${props.error.code}${props.error.status ? ` · HTTP ${props.error.status}` : ''}` : undefined,
-  );
+  const code = computed(() => (props.error instanceof ApiError && !connectRefused.get() ? `${props.error.code}${props.error.status ? ` · HTTP ${props.error.status}` : ''}` : undefined));
   const request = computed(() => (props.error instanceof ApiError ? props.error.request : undefined));
   const detail = computed(() => (oom.get() ? oomDetail(raw.get()) : null));
-  const hiddenHint = computed(() => {
-    const s = serverHint.get();
-    return !offline.get() && !gone.get() && s && (props.hint || forAgents(s)) ? s.replaceAll('`', '') : null;
-  });
+  const hiddenHint = computed(() => { const s = serverHint.get(); return !offline.get() && !gone.get() && s && (props.hint || forAgents(s)) ? s.replaceAll('`', '') : null; });
   const retry = computed(() => (gone.get() ? undefined : props.retry));
 
   let root!: HTMLElement;
@@ -182,11 +138,7 @@ css`
   .code .line { display: block; overflow-wrap: anywhere; }
   .code summary { display: flex; align-items: center; gap: var(--space-1); cursor: pointer; font-family: var(--font-sans); width: max-content; list-style: none; }
   .code summary::-webkit-details-marker { display: none; }
-  .code summary::before {
-    content: ''; width: 5px; height: 5px; margin: 0 2px;
-    border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
-    transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard);
-  }
+  .code summary::before { content: ''; width: 5px; height: 5px; margin: 0 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .code[open] summary::before { transform: rotate(45deg); }
   @media (pointer: coarse) { .code summary { min-height: 44px; } }
   .acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }

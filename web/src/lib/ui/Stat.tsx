@@ -25,15 +25,7 @@ export function Figure(props: { value: string; unit?: string }) {
   );
 }
 
-export interface StatProps {
-  label: string;
-  value: string;
-  unit?: string;
-  sub?: JSX.Element | string;
-  size?: 'sm' | 'md' | 'lg';
-  /** Keeps the real label while showing skeletons in the value and sub line boxes. */
-  loading?: boolean;
-}
+export interface StatProps { label: string; value: string; unit?: string; sub?: JSX.Element | string; size?: 'sm' | 'md' | 'lg'; loading?: boolean; }
 
 export default function Stat(props: StatProps) {
   const p = defaults(props, { size: 'md', loading: false });
@@ -42,9 +34,7 @@ export default function Stat(props: StatProps) {
       <span class="label">{p.label}</span>
       {p.loading ? (
         <>
-          <span class="value ph">
-            <Skeleton w={p.size === 'lg' ? '96px' : '64px'} h={p.size === 'lg' ? '28px' : p.size === 'sm' ? '12px' : '16px'} />
-          </span>
+          <span class="value ph"><Skeleton w={p.size === 'lg' ? '96px' : '64px'} h={p.size === 'lg' ? '28px' : p.size === 'sm' ? '12px' : '16px'} /></span>
           {p.sub ? <span class="sub ph"><Skeleton w="72px" h="10px" /></span> : null}
         </>
       ) : (
@@ -60,11 +50,7 @@ export default function Stat(props: StatProps) {
 css`
   .stat { display: grid; align-content: start; gap: 2px; min-width: 0; }
   .label { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
-  .value {
-    display: block; height: var(--type-2xl-line); font-size: var(--type-2xl-size); line-height: var(--type-2xl-line);
-    letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
+  .value { display: block; height: var(--type-2xl-line); font-size: var(--type-2xl-size); line-height: var(--type-2xl-line); letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sm .value { height: var(--type-md-line); font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); font-weight: var(--weight-medium); }
   .lg .value { height: var(--type-3xl-line); font-size: var(--type-3xl-size); line-height: var(--type-3xl-line); letter-spacing: var(--type-3xl-tracking); font-weight: var(--weight-semibold); }
   .ph { display: flex; align-items: center; }
