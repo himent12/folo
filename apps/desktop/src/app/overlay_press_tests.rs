@@ -1,609 +1,332 @@
-//! Presses on an overlay that a click opened (#350): the click that opens a dialog is often the
-//! first half of a double-click, and the second press lands on the dialog, not on the button. An
-//! overlay that a key opened takes every press, whatever click it continues.
+//! Presses on an overlay that a click opened (#350), double-click suppression across backdrop /
+//! confirmation / breadcrumb, inspector hover & drag cleanup, toast z-order, and scrim clicks.
 
-use folo_ui::{HeadlessApp, WindowHandle};
+use folo_ui::{Bounds, MouseButton, MouseExitEvent, PlatformInput, WindowControlArea, point, px, size};
 
-use super::select_driving::{click_n_at, press};
-use super::tests::{drive, open};
-use super::{FoloApp, Route, ServerMode};
+use super::test_helpers::{AppHarness, quads_in, sp};
+use super::{Drag, Route, ServerMode};
+use crate::theme::{Mode, theme};
 
-/// A spot on the page clear of every centred dialog and the palette: the backdrop once one is up,
-/// blank page (below the Runs table, beside the Datasets cards) before.
 const BACKDROP: (f32, f32) = (1200., 700.);
-/// Generate synthetic, in the Datasets header (1280 × 800): under the title bar, so the backdrop
-/// once the form is up.
 const SYNTH_BUTTON: (f32, f32) = (1050., 73.);
 
-fn click(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, (x, y): (f32, f32), count: usize) {
-    click_n_at(app, window, x, y, count);
-}
-
-/// The Datasets page of a local server (Generate synthetic is offered).
-fn datasets() -> (HeadlessApp, WindowHandle<FoloApp>) {
-    let (mut app, window) = open();
-    drive(&mut app, window, |this, w, cx| {
-        this.server_mode = ServerMode::Local;
-        this.navigate(Route::Datasets, w, cx);
+fn datasets() -> AppHarness {
+    let mut h = AppHarness::open();
+    h.drive(|t, w, cx| {
+        t.server_mode = ServerMode::Local;
+        t.navigate(Route::Datasets, w, cx);
     });
-    app.frame(window.into());
-    (app, window)
+    h.frame();
+    h
 }
 
-fn synth_open(app: &mut HeadlessApp, window: WindowHandle<FoloApp>) -> bool {
-    drive(app, window, |this, _, _| this.synth.is_some())
+fn synth_open(h: &mut AppHarness) -> bool {
+    h.read(|t| t.synth.is_some())
 }
 
-#[test]
-fn the_second_press_of_the_double_click_that_opened_a_dialog_leaves_it_open() {
-    let (mut app, window) = datasets();
-    click(&mut app, window, SYNTH_BUTTON, 1);
-    assert!(synth_open(&mut app, window), "the click on Generate synthetic opens the form");
-    // The second press of the double-click lands on the backdrop, and the triple click's third.
-    click(&mut app, window, SYNTH_BUTTON, 2);
-    assert!(synth_open(&mut app, window), "the double-click keeps the form");
-    click(&mut app, window, SYNTH_BUTTON, 3);
-    assert!(synth_open(&mut app, window), "and a triple click");
-    // A deliberate press on the backdrop still dismisses it.
-    click(&mut app, window, BACKDROP, 1);
-    assert!(!synth_open(&mut app, window), "a later press dismisses");
-    // Opened again by a double-click: the new one keeps out the rest of its own click too.
-    click(&mut app, window, SYNTH_BUTTON, 1);
-    click(&mut app, window, SYNTH_BUTTON, 2);
-    assert!(synth_open(&mut app, window), "a reopened dialog stays too");
-}
-
-/// #382: a double-click on the backdrop (or on Cancel) closes the dialog with its first press; the
-/// second went on to the page under it, here Generate synthetic, which opened the form again.
-#[test]
-fn the_second_press_of_the_double_click_that_closed_a_dialog_does_not_reach_the_page() {
-    let (mut app, window) = datasets();
-    drive(&mut app, window, |this, w, cx| this.open_synth(w, cx));
-    app.frame(window.into());
-    assert!(synth_open(&mut app, window), "opened by a command: it takes every press");
-    click(&mut app, window, SYNTH_BUTTON, 1);
-    assert!(!synth_open(&mut app, window), "the backdrop over Generate synthetic dismisses it");
-    click(&mut app, window, SYNTH_BUTTON, 2);
-    assert!(!synth_open(&mut app, window), "the rest of that double-click is not the button's");
-    // A click of its own there is.
-    click(&mut app, window, SYNTH_BUTTON, 1);
-    assert!(synth_open(&mut app, window), "a later click on Generate synthetic opens the form");
+fn caption_at(h: &mut AppHarness, x: f32) -> Option<WindowControlArea> {
+    h.mouse_move(x, super::titlebar::TITLEBAR / 2., false);
+    h.drive(|_, w, _| w.hit_test_window_control())
 }
 
 #[test]
-fn a_dialog_opened_by_a_key_takes_the_next_press_of_an_earlier_click() {
+fn synth_dialog_click_and_key_press_guards() {
+    // 1. Double/triple click opening a dialog leaves it open; fresh backdrop click dismisses; reopen guards too.
+    let mut h = datasets();
+    for (pt, count, open) in [
+        (SYNTH_BUTTON, 1, true),
+        (SYNTH_BUTTON, 2, true),
+        (SYNTH_BUTTON, 3, true),
+        (BACKDROP, 1, false),
+        (SYNTH_BUTTON, 1, true),
+        (SYNTH_BUTTON, 2, true),
+    ] {
+        h.click_n(pt.0, pt.1, count);
+        assert_eq!(synth_open(&mut h), open);
+    }
+
+    // 2. Second press of double-click closing a dialog does not reach Generate synthetic underneath.
+    let mut h = datasets();
+    h.drive(|t, w, cx| t.open_synth(w, cx));
+    h.frame();
+    for (count, open) in [(1, false), (2, false), (1, true)] {
+        h.click_n(SYNTH_BUTTON.0, SYNTH_BUTTON.1, count);
+        assert_eq!(synth_open(&mut h), open);
+    }
+
+    // 3. Dialog opened by Enter or Space accepts the 2nd press of an earlier click on backdrop.
     for key in ["enter", "space"] {
-        let (mut app, window) = datasets();
-        // A click on the page, then the focused button activated by its key within the
-        // double-click time: the next press on the backdrop is the platform's second of that click.
-        click(&mut app, window, BACKDROP, 1);
-        drive(&mut app, window, |this, w, cx| w.focus(&this.fh("ds-synth", cx)));
-        app.frame(window.into());
-        press(&mut app, window, key);
-        assert!(synth_open(&mut app, window), "{key} on Generate synthetic opens the form");
-        click(&mut app, window, BACKDROP, 2);
-        assert!(!synth_open(&mut app, window), "a press on the backdrop dismisses what {key} opened");
+        let mut h = datasets();
+        h.click_n(BACKDROP.0, BACKDROP.1, 1);
+        h.focus("ds-synth");
+        h.press(key);
+        assert!(synth_open(&mut h));
+        h.click_n(BACKDROP.0, BACKDROP.1, 2);
+        assert!(!synth_open(&mut h));
+    }
+
+    // 4. Dialog closed by key while mouse held leaves next press to page.
+    let mut h = datasets();
+    h.drive(|t, w, cx| t.open_synth(w, cx));
+    h.frame();
+    h.mouse_down(640., 400., 1);
+    h.frame();
+    assert!(synth_open(&mut h));
+    h.drive(|t, w, cx| t.dismiss(w, cx));
+    assert!(!synth_open(&mut h));
+    h.mouse_up(640., 400., 1);
+    h.frame();
+    h.click_n(SYNTH_BUTTON.0, SYNTH_BUTTON.1, 2);
+    assert!(synth_open(&mut h));
+
+    // 5. Two presses before a frame do not close dialog twice or steal restored focus.
+    let mut h = datasets();
+    h.focus("ds-synth");
+    h.drive(|t, w, cx| t.open_synth(w, cx));
+    h.frame();
+    for count in [1, 2] {
+        h.mouse_down(BACKDROP.0, BACKDROP.1, count);
+        h.mouse_up(BACKDROP.0, BACKDROP.1, count);
+        assert!(!synth_open(&mut h) && h.is_focused("ds-synth"));
     }
 }
 
 #[test]
-fn the_palette_opened_by_its_shortcut_takes_the_next_press_of_an_earlier_click() {
-    let (mut app, window) = open();
-    app.update(|cx| {
-        super::bind_keys(cx);
-        crate::input::bind_keys(cx);
-    });
-    drive(&mut app, window, |this, w, cx| this.navigate(Route::Runs, w, cx));
-    app.frame(window.into());
-    // A click on the blank page under the table, Ctrl+K, then the same spot clicked again within
-    // the double-click time (the platform reports it as the click's second press).
-    click(&mut app, window, BACKDROP, 1);
-    press(&mut app, window, "ctrl-k");
-    assert!(drive(&mut app, window, |this, _, _| this.palette.is_some()), "Ctrl+K opens the palette");
-    click(&mut app, window, BACKDROP, 2);
-    assert!(drive(&mut app, window, |this, _, _| this.palette.is_none()), "the press dismisses it");
-}
+fn palette_confirmation_and_breadcrumb_press_guards() {
+    // 1. Palette opened by Ctrl+K accepts next press of earlier click.
+    let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
+    h.nav(Route::Runs);
+    h.click_n(BACKDROP.0, BACKDROP.1, 1);
+    h.press("ctrl-k");
+    assert!(h.read(|t| t.palette.is_some()));
+    h.click_n(BACKDROP.0, BACKDROP.1, 2);
+    assert!(h.read(|t| t.palette.is_none()));
 
-#[test]
-fn a_double_click_that_opens_a_confirmation_cannot_confirm_it() {
-    let (mut app, window) = open();
-    drive(&mut app, window, |this, w, cx| this.navigate(Route::Run("run_52e8".into()), w, cx));
-    app.frame(window.into());
-    // Delete leads the run header's action buttons (leftmost secondary button in the header band).
-    let raised = drive(&mut app, window, |_, _, cx| crate::theme::theme(cx).bg_raised);
-    let sp = |v: folo_ui::ScaledPixels| f64::from(v) as f32;
-    let delete_btn = app
-        .scene(window.into())
-        .primitives
-        .iter()
-        .filter_map(|p| match p {
-            folo_ui::Primitive::Quad(q)
-                if q.background.solid == raised
-                    && sp(q.bounds.origin.y) >= 40.
-                    && sp(q.bounds.origin.y) <= 140.
-                    && sp(q.bounds.origin.x) >= 240.
-                    && sp(q.bounds.size.height) >= 24.
-                    && sp(q.bounds.size.height) <= 36. =>
-            {
-                Some(q.bounds)
-            }
-            _ => None,
-        })
-        .min_by(|a, b| {
-            (sp(a.origin.y).round() as i32)
-                .cmp(&(sp(b.origin.y).round() as i32))
-                .then_with(|| sp(a.origin.x).total_cmp(&sp(b.origin.x)))
-        })
-        .map(|b| (sp(b.origin.x) + sp(b.size.width) / 2., sp(b.origin.y) + sp(b.size.height) / 2.))
-        .expect("Delete button painted in run header");
-    click(&mut app, window, delete_btn, 1);
-    assert!(drive(&mut app, window, |this, _, _| this.confirm_delete.is_some()), "Delete asks");
-    // The confirm button: rightmost in the footer under the body (20 px in, 14 px down).
-    let body = drive(&mut app, window, |this, _, _| this.dialog_scroll.bounds());
-    let confirm = (f32::from(body.right()) - 20. - 8., f32::from(body.bottom()) + 14. + 8.);
-    // The second press of the double-click that opened it lands on Delete run: nothing happens.
-    click(&mut app, window, confirm, 2);
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.confirm_delete.is_some(), "still asking");
-        assert!(this.store.run("run_52e8").is_some(), "nothing deleted");
-    });
-    // A click of its own there confirms (the spot is the button).
-    click(&mut app, window, confirm, 1);
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.confirm_delete.is_none());
-        assert!(this.store.run("run_52e8").is_none(), "deleted");
-    });
-}
+    // 2. Double-click opening Delete confirmation cannot confirm it; fresh click confirms.
+    let mut h = AppHarness::open();
+    h.drive(|t, w, cx| t.navigate(Route::Run("run_52e8".into()), w, cx));
+    h.frame();
+    let raised = h.drive(|_, _, cx| theme(cx).bg_raised);
+    let del = quads_in(h.scene(), |q| {
+        q.background.solid == raised
+            && (40. ..=140.).contains(&sp(q.bounds.origin.y))
+            && sp(q.bounds.origin.x) >= 240.
+            && (24. ..=36.).contains(&sp(q.bounds.size.height))
+    })
+    .into_iter()
+    .min_by(|a, b| {
+        (sp(a.bounds.origin.y).round() as i32)
+            .cmp(&(sp(b.bounds.origin.y).round() as i32))
+            .then_with(|| sp(a.bounds.origin.x).total_cmp(&sp(b.bounds.origin.x)))
+    })
+    .map(|q| (sp(q.bounds.center().x), sp(q.bounds.center().y)))
+    .expect("Delete button painted");
+    h.click_n(del.0, del.1, 1);
+    assert!(h.read(|t| t.confirm_delete.is_some()));
+    let body = h.read(|t| t.dialog_scroll.bounds());
+    let confirm = (f32::from(body.right()) - 28., f32::from(body.bottom()) + 22.);
+    h.click_n(confirm.0, confirm.1, 2);
+    assert!(h.read(|t| t.confirm_delete.is_some() && t.store.run("run_52e8").is_some()));
+    h.click_n(confirm.0, confirm.1, 1);
+    assert!(h.read(|t| t.confirm_delete.is_none() && t.store.run("run_52e8").is_none()));
 
-fn input(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, (x, y): (f32, f32), down: bool, count: usize) {
-    use folo_ui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
-    let (position, modifiers, button) = (point(px(x), px(y)), Modifiers::default(), MouseButton::Left);
-    let ev = if down {
-        PlatformInput::MouseDown(MouseDownEvent {
-            button,
-            position,
-            modifiers,
-            click_count: count,
-            first_mouse: false,
-        })
-    } else {
-        PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: count })
-    };
-    app.simulate_input(window.into(), ev);
-    app.run_until_idle();
-}
-
-/// Review round 1: a press on the dialog, Escape closes it while the button is held, and the
-/// release comes before the next frame. The release was taken for the one that closed it, so the
-/// next press of that click was kept from the page. It closed nothing: the page takes that press.
-#[test]
-fn a_dialog_closed_by_a_key_while_the_button_is_held_leaves_the_next_press_to_the_page() {
-    let (mut app, window) = datasets();
-    drive(&mut app, window, |this, w, cx| this.open_synth(w, cx));
-    app.frame(window.into());
-    // The dialog's middle: on its panel, not the backdrop.
-    input(&mut app, window, (640., 400.), true, 1);
-    app.frame(window.into());
-    assert!(synth_open(&mut app, window), "a press on the panel keeps it");
-    // Escape (its action: the tests' app binds no keys), with no frame drawn after it.
-    drive(&mut app, window, |this, w, cx| this.dismiss(w, cx));
-    assert!(!synth_open(&mut app, window), "Escape closes it");
-    input(&mut app, window, (640., 400.), false, 1);
-    app.frame(window.into());
-    click(&mut app, window, SYNTH_BUTTON, 2);
-    assert!(synth_open(&mut app, window), "the press reaches Generate synthetic");
-}
-
-/// Review round 1: both presses of a double-click on the backdrop before a frame is drawn. The
-/// backdrop still in the last frame took the second as well and closed the dialog again, moving
-/// focus from the control it went back to (Generate synthetic) to the page. Stopped at once.
-#[test]
-fn the_second_press_before_a_frame_does_not_close_the_dialog_twice() {
-    let (mut app, window) = datasets();
-    drive(&mut app, window, |this, w, cx| w.focus(&this.fh("ds-synth", cx)));
-    app.frame(window.into());
-    drive(&mut app, window, |this, w, cx| this.open_synth(w, cx));
-    app.frame(window.into());
-    input(&mut app, window, BACKDROP, true, 1);
-    input(&mut app, window, BACKDROP, false, 1);
-    assert!(!synth_open(&mut app, window), "the backdrop dismissed it");
-    let back =
-        |app: &mut HeadlessApp| drive(app, window, |this, w, cx| this.fh("ds-synth", cx).is_focused(w));
-    assert!(back(&mut app), "focus back on Generate synthetic");
-    input(&mut app, window, BACKDROP, true, 2);
-    input(&mut app, window, BACKDROP, false, 2);
-    assert!(back(&mut app), "the second press closed nothing more");
-}
-
-/// The title bar's control area at `x` (its middle row): the drag band, a caption button, or none.
-fn caption_at(
-    app: &mut HeadlessApp,
-    window: WindowHandle<FoloApp>,
-    x: f32,
-) -> Option<folo_ui::WindowControlArea> {
-    use folo_ui::{Modifiers, MouseMoveEvent, PlatformInput, point, px};
-    let position = point(px(x), px(super::titlebar::TITLEBAR / 2.));
-    let ev = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
-    app.simulate_input(window.into(), PlatformInput::MouseMove(ev));
-    drive(app, window, |_, w, _| w.hit_test_window_control())
-}
-
-/// Review round 2: a breadcrumb that opens a page shared the caption's hit area, so the press
-/// guard let the rest of the double-click that closed a dialog through to it. It is not the
-/// caption: its press is the app's, and that press is kept from it.
-#[test]
-fn the_double_click_that_closed_a_dialog_does_not_reach_a_breadcrumb() {
-    use folo_ui::WindowControlArea;
-    let (mut app, window) = open();
+    // 3. Breadcrumb press leaves kb mode; double-click closing dialog does not reach breadcrumb.
+    let mut h = AppHarness::open();
     let page = Route::Dataset("ds_3b91".into());
-    let to_page = |app: &mut HeadlessApp| {
-        let page = page.clone();
-        drive(app, window, move |this, w, cx| {
-            this.server_mode = ServerMode::Local;
-            this.navigate(page, w, cx);
+    let to_page = |h: &mut AppHarness| {
+        let p = page.clone();
+        h.drive(move |t, w, cx| {
+            t.server_mode = ServerMode::Local;
+            t.navigate(p, w, cx);
         });
-        app.frame(window.into());
-        app.run_until_idle();
-        app.frame(window.into());
+        h.settle();
     };
-    to_page(&mut app);
-    // Right of the sidebar, the first place on the band that is not the band: the "Datasets" crumb.
+    to_page(&mut h);
     let from = crate::theme::size::SIDEBAR as i32 + 2;
     let band = (from..1280)
         .step_by(2)
-        .find(|&x| caption_at(&mut app, window, x as f32) == Some(WindowControlArea::Drag));
-    let band = band.expect("the title bar's drag band");
-    let crumb = (band..1280).step_by(2).find(|&x| caption_at(&mut app, window, x as f32).is_none());
-    let crumb = (crumb.expect("a crumb on the band") + 4) as f32;
-    let route = |app: &mut HeadlessApp| drive(app, window, |this, _, _| this.route.clone());
-    // Round 3: in keyboard mode, a press on the crumb leaves it, as one on the band does.
-    drive(&mut app, window, |this, _, _| this.kb = true);
-    click(&mut app, window, (crumb, super::titlebar::TITLEBAR / 2.), 1);
-    assert_eq!(route(&mut app), Route::Datasets, "the crumb opens Datasets");
-    assert!(!drive(&mut app, window, |this, _, _| this.kb), "a press on the crumb leaves keyboard mode");
-    to_page(&mut app);
-    drive(&mut app, window, |this, w, cx| this.open_synth(w, cx));
-    app.frame(window.into());
-    assert!(synth_open(&mut app, window));
-    // The backdrop just under the crumb dismisses the form; the double-click's second press lands
-    // on the crumb.
-    click(&mut app, window, (crumb, super::titlebar::TITLEBAR + 12.), 1);
-    assert!(!synth_open(&mut app, window), "the backdrop dismisses it");
-    click(&mut app, window, (crumb, super::titlebar::TITLEBAR / 2.), 2);
-    assert_eq!(route(&mut app), page, "the rest of that double-click is not the crumb's");
+        .find(|&x| caption_at(&mut h, x as f32) == Some(WindowControlArea::Drag))
+        .unwrap();
+    let crumb =
+        ((band..1280).step_by(2).find(|&x| caption_at(&mut h, x as f32).is_none()).unwrap() + 4) as f32;
+    h.drive(|t, _, _| t.kb = true);
+    h.click_n(crumb, super::titlebar::TITLEBAR / 2., 1);
+    assert_eq!(h.read(|t| (t.route.clone(), t.kb)), (Route::Datasets, false));
+    to_page(&mut h);
+    h.drive(|t, w, cx| t.open_synth(w, cx));
+    h.frame();
+    h.click_n(crumb, super::titlebar::TITLEBAR + 12., 1);
+    assert!(!synth_open(&mut h));
+    h.click_n(crumb, super::titlebar::TITLEBAR / 2., 2);
+    assert_eq!(h.read(|t| t.route.clone()), page);
 }
 
 #[test]
 fn inspector_hover_cleanup_modified_shortcuts_and_stuck_drag_release() {
-    use folo_ui::{
-        Bounds, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput, point,
-        px, size,
-    };
+    let mut h = AppHarness::open();
+    h.nav(Route::Dataset("ds_8f2c".into()));
+    h.drive(|t, w, cx| t.open_inspector("ds_8f2c".into(), 0, w, cx));
+    h.settle();
 
-    let (mut app, window) = open();
-    drive(&mut app, window, |this, w, cx| {
-        this.navigate(Route::Dataset("ds_8f2c".into()), w, cx);
-    });
-    app.frame(window.into());
-    app.run_until_idle();
-    app.frame(window.into());
-
-    drive(&mut app, window, |this, w, cx| {
-        this.open_inspector("ds_8f2c".into(), 0, w, cx);
-    });
-    app.frame(window.into());
-    app.run_until_idle();
-    app.frame(window.into());
-
-    let (stage, img_dims, box0_center) = drive(&mut app, window, |this, _, _| {
-        let b = this.insp_view.get().expect("inspector stage painted");
-        let meta = this.filtered_image("ds_8f2c", 0).expect("image 0 loaded");
-        let dims = (meta.width as f32, meta.height as f32);
+    let (stage, cx_, cy_) = h.read(|t| {
+        let b = t.insp_view.get().expect("inspector stage painted");
+        let meta = t.filtered_image("ds_8f2c", 0).unwrap();
         let bx = &meta.boxes[0];
-        let rect = crate::viz::image_rect(b, dims.0, dims.1, crate::viz::Fit::Contain, 1.0, (0., 0.));
-        let cx_ = rect.left() + rect.size.width * ((bx.x1 + bx.x2) * 0.5 / dims.0);
-        let cy_ = rect.top() + rect.size.height * ((bx.y1 + bx.y2) * 0.5 / dims.1);
-        (b, dims, point(cx_, cy_))
-    });
-    let _ = img_dims;
-
-    // 1. Hovering a box on the stage sets stage hover, and leaving the stage clears it.
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: box0_center,
-            pressed_button: None,
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert!(insp.hover_box.is_some(), "hovering a box on the stage highlights it");
-        assert!(insp.hover_from_stage);
-    });
-    // Move pointer off the stage into the header bar.
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(stage.left() + px(10.), px(32.)),
-            pressed_button: None,
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert_eq!(insp.hover_box, None, "leaving the stage clears stage box hover");
-        assert!(!insp.hover_from_stage);
+        let rect = crate::viz::image_rect(
+            b,
+            meta.width as f32,
+            meta.height as f32,
+            crate::viz::Fit::Contain,
+            1.,
+            (0., 0.),
+        );
+        (
+            b,
+            f32::from(rect.left() + rect.size.width * ((bx.x1 + bx.x2) * 0.5 / meta.width as f32)),
+            f32::from(rect.top() + rect.size.height * ((bx.y1 + bx.y2) * 0.5 / meta.height as f32)),
+        )
     });
 
-    // 2. Modified shortcuts (Ctrl+0, Alt+Left, Ctrl+-) must not hijack zoom/pan/step.
-    app.simulate_input(
-        window.into(),
-        PlatformInput::KeyDown(KeyDownEvent { keystroke: Keystroke::parse("=").unwrap(), is_held: false }),
-    );
-    app.frame(window.into());
-    let zoomed_before = drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert!(insp.zoom > 1.0);
-        (insp.zoom, insp.pan, insp.index)
+    h.mouse_move(cx_, cy_, false);
+    h.frame();
+    assert!(h.read(|t| t.inspector.as_ref().is_some_and(|i| i.hover_box.is_some() && i.hover_from_stage)));
+    h.mouse_move(f32::from(stage.left()) + 10., 32., false);
+    h.frame();
+    assert!(h.read(|t| t.inspector.as_ref().is_some_and(|i| i.hover_box.is_none() && !i.hover_from_stage)));
+
+    h.key_down("=");
+    let zoomed = h.read(|t| {
+        let i = t.inspector.as_ref().unwrap();
+        assert!(i.zoom > 1.0);
+        (i.zoom, i.pan, i.index)
     });
     for key in ["ctrl-0", "alt-left", "ctrl--"] {
-        app.simulate_input(
-            window.into(),
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke::parse(key).unwrap(),
-                is_held: false,
-            }),
-        );
-        app.frame(window.into());
+        h.key_down(key);
     }
-    drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert_eq!((insp.zoom, insp.pan, insp.index), zoomed_before, "modified keys ignored by inspector");
-    });
+    assert_eq!(
+        h.read(|t| {
+            let i = t.inspector.as_ref().unwrap();
+            (i.zoom, i.pan, i.index)
+        }),
+        zoomed
+    );
 
-    // 3. Inspector drag clears if MouseMove arrives without MouseButton::Left pressed.
-    let mid = point(stage.left() + stage.size.width * 0.5, stage.top() + stage.size.height * 0.5);
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position: mid,
-            click_count: 1,
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(mid.x + px(20.), mid.y + px(10.)),
-            pressed_button: Some(MouseButton::Left),
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    let panned = drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert!(insp.drag_from.is_some());
-        insp.pan
+    let (mx, my) = (f32::from(stage.center().x), f32::from(stage.center().y));
+    h.mouse_down(mx, my, 1);
+    h.frame();
+    h.mouse_move(mx + 20., my + 10., true);
+    h.frame();
+    let panned = h.read(|t| {
+        let i = t.inspector.as_ref().unwrap();
+        assert!(i.drag_from.is_some());
+        i.pan
     });
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(mid.x + px(80.), mid.y + px(40.)),
-            pressed_button: None,
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert!(insp.drag_from.is_none(), "released drag clears on MouseMove");
-        assert_eq!(insp.pan, panned, "pan does not jump after button release");
-    });
+    h.mouse_move(mx + 80., my + 40., false);
+    h.frame();
+    assert!(h.read(|t| t.inspector.as_ref().is_some_and(|i| i.drag_from.is_none() && i.pan == panned)));
 
-    // 4. Slider drag guards against zero-width bounds (no NaN) and clears on unpressed MouseMove.
-    drive(&mut app, window, |this, _, _| {
-        this.drag = Some(super::Drag { id: "play-conf" });
-        this.slider_bounds
+    h.drive(|t, _, _| {
+        t.drag = Some(Drag { id: "play-conf" });
+        t.slider_bounds
             .borrow_mut()
             .insert("play-conf", Bounds::new(point(px(10.), px(10.)), size(px(0.), px(16.))));
     });
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(50.), px(18.)),
-            pressed_button: Some(MouseButton::Left),
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.play_conf.is_finite(), "zero-width slider drag must never write NaN");
-    });
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(60.), px(18.)),
-            pressed_button: None,
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.drag.is_none(), "slider drag clears when MouseMove has no left button");
-    });
+    h.mouse_move(50., 18., true);
+    h.frame();
+    assert!(h.read(|t| t.play_conf.is_finite()));
+    h.mouse_move(60., 18., false);
+    h.frame();
+    assert!(h.read(|t| t.drag.is_none()));
 
-    // 5. Dragging a slider out of the window and back in with Left still held must NOT cancel the
-    //    drag or prematurely trigger Playground IoU prediction on cursor exit.
-    drive(&mut app, window, |this, w, cx| {
-        this.close_inspector(w, cx);
-        this.navigate(Route::Playground, w, cx);
+    h.drive(|t, w, cx| {
+        t.close_inspector(w, cx);
+        t.navigate(Route::Playground, w, cx);
     });
-    app.frame(window.into());
-    app.run_until_idle();
-    app.frame(window.into());
-    let iou_bounds = drive(&mut app, window, |this, _, _| {
-        this.slider_bounds.borrow().get("play-iou").copied().expect("play-iou slider laid out")
-    });
-    let y_iou = iou_bounds.top() + iou_bounds.size.height * 0.5;
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position: point(iou_bounds.left() + iou_bounds.size.width * 0.3, y_iou),
-            click_count: 1,
-            ..Default::default()
-        }),
+    h.settle();
+    let b = h.read(|t| *t.slider_bounds.borrow().get("play-iou").unwrap());
+    let (x0, x1, y) = (
+        f32::from(b.left() + b.size.width * 0.3),
+        f32::from(b.left() + b.size.width * 0.8),
+        f32::from(b.center().y),
     );
-    app.frame(window.into());
-    let seq_before_exit = drive(&mut app, window, |this, _, _| {
-        assert_eq!(this.drag.as_ref().map(|d| d.id), Some("play-iou"));
-        this.play_pred_seq
+    h.mouse_down(x0, y, 1);
+    h.frame();
+    let seq = h.read(|t| {
+        assert_eq!(t.drag.as_ref().map(|d| d.id), Some("play-iou"));
+        t.play_pred_seq
     });
-    // Cursor exits the window with Left still held (exact winit CursorLeft sequence).
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseExited(folo_ui::MouseExitEvent {
-            position: point(iou_bounds.left() + iou_bounds.size.width * 0.3, y_iou),
-            pressed_button: Some(MouseButton::Left),
-            ..Default::default()
-        }),
-    );
-    app.set_window_hovered(window.into(), false);
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert_eq!(
-            this.drag.as_ref().map(|d| d.id),
-            Some("play-iou"),
-            "slider drag stays active when pointer leaves window with Left held"
-        );
-        assert_eq!(this.play_pred_seq, seq_before_exit, "IoU prediction must not fire before release");
-    });
-    // Pointer re-enters window with Left still held and drags further right.
-    app.set_window_hovered(window.into(), true);
-    let iou_before_reentry = drive(&mut app, window, |this, _, _| this.play_iou);
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(iou_bounds.left() + iou_bounds.size.width * 0.8, y_iou),
-            pressed_button: Some(MouseButton::Left),
-            ..Default::default()
-        }),
-    );
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(
-            this.play_iou > iou_before_reentry,
-            "re-entering with Left held continues tracking the slider drag"
-        );
-        assert_eq!(this.drag.as_ref().map(|d| d.id), Some("play-iou"));
-    });
+    let exit = MouseExitEvent {
+        position: point(px(x0), px(y)),
+        pressed_button: Some(MouseButton::Left),
+        ..Default::default()
+    };
+    h.app.simulate_input(h.window.into(), PlatformInput::MouseExited(exit));
+    h.app.set_window_hovered(h.window.into(), false);
+    h.frame();
+    assert_eq!(h.read(|t| (t.drag.as_ref().map(|d| d.id), t.play_pred_seq)), (Some("play-iou"), seq));
+
+    h.app.set_window_hovered(h.window.into(), true);
+    let before = h.read(|t| t.play_iou);
+    h.mouse_move(x1, y, true);
+    h.frame();
+    assert!(h.read(|t| t.play_iou > before && t.drag.as_ref().map(|d| d.id) == Some("play-iou")));
 }
 
 #[test]
-fn toast_sits_beneath_new_run_dialog_at_960x620_so_submit_stays_clickable() {
-    use folo_ui::{px, size};
-
-    let (mut app, window) = open();
-    app.resize_window(window.into(), size(px(960.), px(620.)));
-    app.frame(window.into());
-    app.run_until_idle();
-    app.frame(window.into());
-
-    let runs_before = drive(&mut app, window, |this, w, cx| {
-        this.toast(
+fn toast_z_order_scrim_dropdown_dismiss_and_zoomed_inspector_margin() {
+    let mut h = AppHarness::open();
+    h.app.resize_window(h.window.into(), size(px(960.), px(620.)));
+    h.settle();
+    let before = h.drive(|t, w, cx| {
+        t.toast(
             crate::ui::Tone::Accent,
             "Started shapes-s-1",
             Some("Live metrics stream into the dashboard.".into()),
             cx,
         );
-        this.open_new_run(None, w, cx);
-        this.store.runs.ready().unwrap().len()
+        t.open_new_run(None, w, cx);
+        t.store.runs.ready().unwrap().len()
     });
-    app.frame(window.into());
-    assert!(drive(&mut app, window, |this, _, _| this.new_run.is_some() && !this.toasts.is_empty()));
+    h.frame();
+    assert!(h.read(|t| t.new_run.is_some() && !t.toasts.is_empty()));
+    h.click_n(680., 564., 1);
+    h.app.run_until_idle();
+    h.frame();
+    assert!(h.read(|t| t.new_run.is_none() && t.store.runs.ready().unwrap().len() == before + 1));
 
-    // At 960x620, the New Run footer's primary submit button sits directly over the bottom-right
-    // toast area (x=576..936, y=515..596). Clicking it must submit without dismissing the toast.
-    click(&mut app, window, (680., 564.), 1);
-    app.run_until_idle();
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.new_run.is_none(), "clicking Start/Queue training submitted despite visible toast");
-        assert_eq!(
-            this.store.runs.ready().unwrap().len(),
-            runs_before + 1,
-            "new run was created from the click"
-        );
-    });
-}
-
-#[test]
-fn clicking_dialog_scrim_with_open_select_closes_only_the_dropdown() {
-    let (mut app, window) = open();
-    drive(&mut app, window, |this, w, cx| {
-        this.open_new_run(None, w, cx);
-        this.menu_open = Some("nr-dataset");
+    let mut h = AppHarness::open();
+    h.drive(|t, w, cx| {
+        t.open_new_run(None, w, cx);
+        t.menu_open = Some("nr-dataset");
         cx.notify();
     });
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.new_run.is_some());
-        assert_eq!(this.menu_open, Some("nr-dataset"));
-    });
+    h.frame();
+    h.click_n(BACKDROP.0, BACKDROP.1, 1);
+    h.frame();
+    assert!(h.read(|t| t.menu_open.is_none() && t.new_run.is_some()));
+    h.click_n(BACKDROP.0, BACKDROP.1, 1);
+    h.frame();
+    assert!(h.read(|t| t.new_run.is_none()));
 
-    // First click on the backdrop closes only the open dropdown, leaving New run open.
-    click(&mut app, window, BACKDROP, 1);
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert_eq!(this.menu_open, None, "dropdown closed by scrim click");
-        assert!(this.new_run.is_some(), "dialog stays open until a second scrim click");
+    h.nav(Route::Dataset("ds_8f2c".into()));
+    h.drive(|t, w, cx| {
+        (t.menu_open, t.export_open) = (Some("play-model"), true);
+        t.open_inspector("ds_8f2c".into(), 0, w, cx);
     });
-
-    // Second click on the backdrop dismisses the dialog itself.
-    click(&mut app, window, BACKDROP, 1);
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.new_run.is_none(), "second scrim click dismisses the dialog");
-    });
-
-    // Opening the inspector clears any open dropdown/export popover, and clicking the inspector's
-    // 24 px margin outside the painted `inner` bounds while zoomed does not activate a clipped box.
-    drive(&mut app, window, |this, w, cx| {
-        this.navigate(Route::Dataset("ds_8f2c".into()), w, cx);
-    });
-    app.frame(window.into());
-    app.run_until_idle();
-    drive(&mut app, window, |this, w, cx| {
-        this.menu_open = Some("play-model");
-        this.export_open = true;
-        this.open_inspector("ds_8f2c".into(), 0, w, cx);
-    });
-    app.frame(window.into());
-    app.run_until_idle();
-    app.frame(window.into());
-    let margin = drive(&mut app, window, |this, _, cx| {
-        assert_eq!(this.menu_open, None);
-        assert!(!this.export_open);
-        let insp = this.inspector.as_mut().unwrap();
-        insp.zoom = 4.0;
-        insp.pan = (0., 0.);
-        insp.focused_box = None;
+    h.settle();
+    let (mx, my) = h.drive(|t, _, cx| {
+        assert!(t.menu_open.is_none() && !t.export_open);
+        let i = t.inspector.as_mut().unwrap();
+        (i.zoom, i.pan, i.focused_box) = (4.0, (0., 0.), None);
         cx.notify();
-        let inner = this.insp_view.get().expect("inspector inner bounds painted");
-        (f32::from(inner.left()) - 10., f32::from(inner.top() + inner.size.height * 0.5))
+        let inner = t.insp_view.get().unwrap();
+        (f32::from(inner.left()) - 10., f32::from(inner.center().y))
     });
-    app.frame(window.into());
-    click(&mut app, window, margin, 1);
-    app.frame(window.into());
-    drive(&mut app, window, |this, _, _| {
-        let insp = this.inspector.as_ref().unwrap();
-        assert_eq!(insp.focused_box, None, "margin click must not activate a clipped box");
-        assert_eq!(insp.zoom, 4.0);
-        assert_eq!(insp.pan, (0., 0.));
-    });
+    h.frame();
+    h.click_n(mx, my, 1);
+    h.frame();
+    assert!(h.read(|t| {
+        let i = t.inspector.as_ref().unwrap();
+        i.focused_box.is_none() && i.zoom == 4.0 && i.pan == (0., 0.)
+    }));
 }

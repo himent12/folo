@@ -1,57 +1,40 @@
-//! Regression tests for Sol Playtest Round 7 fixes:
-//! 1. Benchmarks surfaces `/api/system` failures (unreachable server, auth, `not_folo`, missing
-//!    `vision_bench` capability) via the standard error/unsupported panel instead of hanging on
-//!    "Loading…" or showing "not found", retains a ready list during transient outages, and
-//!    recovers on both explicit Retry and periodic `/api/system` reconnection.
-//! 2. Open `Select` dropdowns dismiss when their enclosing scroll container scrolls (wheel,
-//!    scrollbar, or programmatic scroll), still scroll their own overflowing list via wheel, and
-//!    reveal a scrolled-out focused trigger before mounting when reopened via keyboard.
-//! 3. Model Export menu dismisses on page scroll / scrollbar interaction, reveals a scrolled-out
-//!    focused trigger when reopened via keyboard, and never scrolls over the title bar.
-//! 4. Failed-run `Validation mAP` header (`So far / All N` + zoomed-axis footer caption) stays
-//!    strictly inside the mAP card at narrow and high-DPI viewports (960×640 @1.5×, 1120×800 @2×)
-//!    without overlapping `Training loss`.
+//! Regression tests for Sol Playtest Round 7 fixes: Benchmarks `/api/system` error/unsupported/recovery,
+//! select & export menu scroll dismissal/reveal, and failed-run `Validation mAP` card fit.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use folo_ui::{
-    AppContext, Bounds, HeadlessApp, HeadlessOptions, MouseButton, MouseDownEvent, PlatformInput, Primitive,
-    ScrollDelta, ScrollWheelEvent, TouchPhase, WindowBounds, WindowHandle, WindowOptions, point, px, size,
-};
+use folo_ui::{Bounds, Pixels, SpriteKind, point, px};
 
-use super::super::select_driving::press;
-use super::super::tests::drive;
+use super::super::test_helpers::{AppHarness, quads_in, sp, sprites_in};
 use super::super::{FoloApp, Route};
-use super::{settle, sp};
 use crate::api::mock::MockBackend;
 use crate::api::{
     ApiError, ApiResult, Backend, Bench, BenchCatalog, BenchEntry, BenchLoop, Dataset, ExportResult, Health,
     ImageData, ImagePage, ImageQuery, Model, ModelEval, PredictRequest, PredictResponse, Run, RunLogs,
     RunMetrics, RunSamples, RunStatus, Subscription, SystemResponse, TrainConfig,
 };
-use crate::theme::{Mode, Theme, theme};
+use crate::store::{Load, RunData};
+use crate::theme::theme;
 
 const SYS_OK: u8 = 0;
 const SYS_UNREACHABLE: u8 = 1;
 const SYS_UNAUTHORIZED: u8 = 2;
 const SYS_NOT_FOLO: u8 = 3;
-const SYS_NO_BENCH_FEATURE: u8 = 4;
+const SYS_NO_BENCH: u8 = 4;
 
-/// Wrapper over [`MockBackend`] whose `/api/system` and `/api/health` responses can be switched
-/// between healthy, unreachable, unauthorized, non-FOLO, and missing-capability modes.
 struct ToggleSystemBackend {
     inner: MockBackend,
     mode: Arc<AtomicU8>,
 }
 
+macro_rules! fwd {
+    ($(fn $n:ident(&self $(, $a:ident : $t:ty)*) -> $r:ty;)*) => {
+        $(fn $n(&self $(, $a : $t)*) -> $r { self.inner.$n($($a),*) })*
+    };
+}
+
 impl Backend for ToggleSystemBackend {
-    fn describe(&self) -> String {
-        self.inner.describe()
-    }
-    fn now(&self) -> i64 {
-        self.inner.now()
-    }
     fn health(&self) -> ApiResult<Health> {
         match self.mode.load(Ordering::Relaxed) {
             SYS_UNREACHABLE => Err(ApiError::new("server_unreachable", "Could not reach folo serve")),
@@ -64,115 +47,54 @@ impl Backend for ToggleSystemBackend {
             SYS_UNREACHABLE => Err(ApiError::new("server_unreachable", "Could not reach folo serve")),
             SYS_UNAUTHORIZED => Err(ApiError::new("unauthorized", "Server requires an API token")),
             SYS_NOT_FOLO => Err(ApiError::new("bad_response", "Unexpected response")),
-            SYS_NO_BENCH_FEATURE => {
-                let mut res = self.inner.system()?;
-                res.features.retain(|f| f != crate::api::FEATURE_VISION_BENCH);
-                Ok(res)
+            SYS_NO_BENCH => {
+                let mut r = self.inner.system()?;
+                r.features.retain(|f| f != crate::api::FEATURE_VISION_BENCH);
+                Ok(r)
             }
             _ => self.inner.system(),
         }
     }
-    fn datasets(&self) -> ApiResult<Vec<Dataset>> {
-        self.inner.datasets()
-    }
-    fn dataset(&self, id: &str) -> ApiResult<Dataset> {
-        self.inner.dataset(id)
-    }
-    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
-        self.inner.images(id, q)
-    }
-    fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        self.inner.image(dataset_id, image_id, thumb)
-    }
-    fn models(&self) -> ApiResult<Vec<Model>> {
-        self.inner.models()
-    }
-    fn model_eval(&self, id: &str) -> ApiResult<ModelEval> {
-        self.inner.model_eval(id)
-    }
-    fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
-        self.inner.export_model(id, format)
-    }
-    fn runs(&self) -> ApiResult<Vec<Run>> {
-        self.inner.runs()
-    }
-    fn run(&self, id: &str) -> ApiResult<Run> {
-        self.inner.run(id)
-    }
-    fn create_run(&self, config: TrainConfig) -> ApiResult<Run> {
-        self.inner.create_run(config)
-    }
-    fn stop_run(&self, id: &str) -> ApiResult<Run> {
-        self.inner.stop_run(id)
-    }
-    fn delete_run(&self, id: &str) -> ApiResult<()> {
-        self.inner.delete_run(id)
-    }
-    fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> {
-        self.inner.delete_dataset(id, files)
-    }
-    fn metrics(&self, id: &str) -> ApiResult<RunMetrics> {
-        self.inner.metrics(id)
-    }
-    fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
-        self.inner.samples(id, epoch)
-    }
-    fn logs(&self, id: &str) -> ApiResult<RunLogs> {
-        self.inner.logs(id)
-    }
-    fn events(&self, id: &str) -> ApiResult<Subscription> {
-        self.inner.events(id)
-    }
-    fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
-        self.inner.predict(req)
-    }
-    fn benches(&self) -> ApiResult<Vec<Bench>> {
-        self.inner.benches()
-    }
-    fn bench_catalog(&self) -> ApiResult<BenchCatalog> {
-        self.inner.bench_catalog()
-    }
-    fn bench_entries(&self, bench: &str) -> ApiResult<Vec<BenchEntry>> {
-        self.inner.bench_entries(bench)
-    }
-    fn bench_loops(&self, bench: &str) -> ApiResult<Vec<BenchLoop>> {
-        self.inner.bench_loops(bench)
+    fwd! {
+        fn describe(&self) -> String;
+        fn now(&self) -> i64;
+        fn datasets(&self) -> ApiResult<Vec<Dataset>>;
+        fn dataset(&self, id: &str) -> ApiResult<Dataset>;
+        fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage>;
+        fn image(&self, ds: &str, im: &str, thumb: Option<u32>) -> ApiResult<ImageData>;
+        fn models(&self) -> ApiResult<Vec<Model>>;
+        fn model_eval(&self, id: &str) -> ApiResult<ModelEval>;
+        fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult>;
+        fn runs(&self) -> ApiResult<Vec<Run>>;
+        fn run(&self, id: &str) -> ApiResult<Run>;
+        fn create_run(&self, cfg: TrainConfig) -> ApiResult<Run>;
+        fn stop_run(&self, id: &str) -> ApiResult<Run>;
+        fn delete_run(&self, id: &str) -> ApiResult<()>;
+        fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()>;
+        fn metrics(&self, id: &str) -> ApiResult<RunMetrics>;
+        fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples>;
+        fn logs(&self, id: &str) -> ApiResult<RunLogs>;
+        fn events(&self, id: &str) -> ApiResult<Subscription>;
+        fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse>;
+        fn benches(&self) -> ApiResult<Vec<Bench>>;
+        fn bench_catalog(&self) -> ApiResult<BenchCatalog>;
+        fn bench_entries(&self, b: &str) -> ApiResult<Vec<BenchEntry>>;
+        fn bench_loops(&self, b: &str) -> ApiResult<Vec<BenchLoop>>;
     }
 }
 
-fn open_with_backend(
-    api: Arc<dyn Backend>,
-    width: f32,
-    height: f32,
-    scale_factor: f32,
-) -> (HeadlessApp, WindowHandle<FoloApp>) {
-    let window_size = size(px(width), px(height));
-    let mut app = HeadlessApp::new(HeadlessOptions { size: window_size, scale_factor, ..Default::default() });
-    let window = app.update(|cx| {
-        cx.set_global(Theme::new(Mode::Dark));
-        let bounds = Bounds::new(point(px(0.), px(0.)), window_size);
-        let options =
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        cx.open_window(options, |window, cx| cx.new(|cx| FoloApp::new(api, true, window, cx)))
-            .expect("open window")
+fn assert_reopen_reveals(
+    h: &mut AppHarness,
+    is_open: fn(&FoloApp) -> bool,
+    clip_of: fn(&FoloApp) -> Bounds<Pixels>,
+) {
+    h.press("enter");
+    h.settle();
+    h.read(|t| {
+        assert!(is_open(t));
+        let (b, clip) = (t.menu_trigger.get().unwrap(), clip_of(t));
+        assert!(b.top() >= clip.top() && b.bottom() <= clip.bottom());
     });
-    drive(&mut app, window, |this, _, cx| this.ensure_core(cx));
-    settle(&mut app, window);
-    (app, window)
-}
-
-fn wheel_at(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, x: f32, y: f32, delta_y: f32) {
-    app.simulate_input(
-        window.into(),
-        PlatformInput::ScrollWheel(ScrollWheelEvent {
-            position: point(px(x), px(y)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
-            modifiers: Default::default(),
-            touch_phase: TouchPhase::Moved,
-        }),
-    );
-    app.frame(window.into());
-    app.run_until_idle();
 }
 
 #[test]
@@ -180,12 +102,17 @@ fn benchmarks_unreachable_server_shows_error_panel_and_recovers() {
     let mode = Arc::new(AtomicU8::new(SYS_UNREACHABLE));
     let api: Arc<dyn Backend> =
         Arc::new(ToggleSystemBackend { inner: MockBackend::new(4200, true), mode: mode.clone() });
-    let (mut app, window) = open_with_backend(api, 960., 640., 1.0);
+    let mut h = AppHarness::open_scaled(api, 960., 640., 1.0);
+    let retry_benches = |h: &mut AppHarness, m: u8| {
+        mode.store(m, Ordering::Relaxed);
+        h.drive(|t, w, cx| {
+            t.navigate(Route::Benches, w, cx);
+            t.retry_all(cx);
+        });
+        h.settle();
+    };
 
-    // 1. All three benchmark routes surface the unreachable `/api/system` error via `error_panel`
-    //    (mounting both Retry and Connection settings) rather than hanging on "Loading…" or
-    //    showing "not found".
-    let cases = [
+    let routes = [
         (Route::Benches, "benches-retry", "benches-retry-settings"),
         (Route::Bench("bn_3c90".into()), "bench-retry", "bench-retry-settings"),
         (
@@ -194,452 +121,214 @@ fn benchmarks_unreachable_server_shows_error_panel_and_recovers() {
             "bench-entry-retry-settings",
         ),
     ];
-    for (route, retry_key, settings_key) in cases {
-        drive(&mut app, window, |this, w, cx| this.navigate(route.clone(), w, cx));
-        settle(&mut app, window);
-        drive(&mut app, window, |this, w, cx| {
-            assert!(
-                this.bench_blocked_error().is_some(),
-                "{route:?}: system failure should be reported as bench_blocked_error"
-            );
-            assert!(!this.bench_discovering());
-            assert!(
-                w.is_focus_mounted(&this.fh(retry_key, cx)),
-                "{route:?}: Retry button should be mounted in error panel"
-            );
-            assert!(
-                w.is_focus_mounted(&this.fh(settings_key, cx)),
-                "{route:?}: Connection settings button should be mounted in error panel"
-            );
-        });
+    for (route, rk, sk) in &routes {
+        h.nav(route.clone());
+        assert!(h.read(|t| t.bench_blocked_error().is_some() && !t.bench_discovering()));
+        assert!(h.is_mounted(rk) && h.is_mounted(sk));
     }
 
-    // 2. Unauthorized and `not_folo` errors also surface `error_panel` on Benchmarks.
-    for (err_mode, expected_code) in [(SYS_UNAUTHORIZED, "unauthorized"), (SYS_NOT_FOLO, "bad_response")] {
-        mode.store(err_mode, Ordering::Relaxed);
-        drive(&mut app, window, |this, w, cx| {
-            this.navigate(Route::Benches, w, cx);
-            this.retry_all(cx);
-        });
-        settle(&mut app, window);
-        drive(&mut app, window, |this, w, cx| {
-            assert_eq!(this.bench_blocked_error().map(|e| e.code.as_str()), Some(expected_code));
-            assert!(w.is_focus_mounted(&this.fh("benches-retry", cx)));
-        });
+    for (m, code) in [(SYS_UNAUTHORIZED, "unauthorized"), (SYS_NOT_FOLO, "bad_response")] {
+        retry_benches(&mut h, m);
+        assert_eq!(h.read(|t| t.bench_blocked_error().map(|e| e.code.clone())), Some(code.into()));
+        assert!(h.is_mounted("benches-retry"));
     }
 
-    // 3. Missing `vision_bench` capability shows `bench_unsupported_panel` across list, detail,
-    //    and entry routes (mounting `bench-settings`, not `error_panel` or "not found").
-    mode.store(SYS_NO_BENCH_FEATURE, Ordering::Relaxed);
-    drive(&mut app, window, |this, _, cx| this.retry_all(cx));
-    settle(&mut app, window);
-    for route in [
-        Route::Benches,
-        Route::Bench("bn_3c90".into()),
-        Route::BenchEntry("bn_3c90".into(), "be_3c01".into()),
-    ] {
-        drive(&mut app, window, |this, w, cx| this.navigate(route.clone(), w, cx));
-        settle(&mut app, window);
-        drive(&mut app, window, |this, w, cx| {
-            assert!(this.bench_unsupported(), "{route:?}: should report bench_unsupported");
-            assert!(this.bench_blocked_error().is_none());
-            assert!(
-                w.is_focus_mounted(&this.fh("bench-settings", cx)),
-                "{route:?}: unsupported panel should mount Connection settings"
-            );
-        });
+    mode.store(SYS_NO_BENCH, Ordering::Relaxed);
+    h.drive(|t, _, cx| t.retry_all(cx));
+    h.settle();
+    for (route, _, _) in &routes {
+        h.nav(route.clone());
+        assert!(h.read(|t| t.bench_unsupported() && t.bench_blocked_error().is_none()));
+        assert!(h.is_mounted("bench-settings"));
     }
 
-    // 4. Periodic `/api/system` recovery (`refresh_system`, without clicking Retry) automatically
-    //    discovers `vision_bench` and populates `bench.list`.
-    mode.store(SYS_UNREACHABLE, Ordering::Relaxed);
-    drive(&mut app, window, |this, w, cx| {
-        this.navigate(Route::Benches, w, cx);
-        this.retry_all(cx);
-    });
-    settle(&mut app, window);
+    retry_benches(&mut h, SYS_UNREACHABLE);
     mode.store(SYS_OK, Ordering::Relaxed);
-    drive(&mut app, window, |this, _, cx| this.refresh_system(cx));
-    settle(&mut app, window);
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.bench_on(), "periodic system refresh should discover vision_bench");
-        assert!(this.bench_blocked_error().is_none());
-        assert!(
-            this.bench.list.ready().is_some_and(|l| !l.is_empty()),
-            "benchmark list should load automatically after periodic recovery"
-        );
-    });
+    h.drive(|t, _, cx| t.refresh_system(cx));
+    h.settle();
+    assert!(h.read(|t| t.bench_on() && t.bench_blocked_error().is_none()));
+    assert!(h.read(|t| t.bench.list.ready().is_some_and(|l| !l.is_empty())));
 
-    // 5. A mid-session outage while on Benchmarks retains the ready list rather than replacing it
-    //    with an error panel, and marks it stale on reconnect.
     mode.store(SYS_UNREACHABLE, Ordering::Relaxed);
-    drive(&mut app, window, |this, _, cx| this.refresh_system(cx));
-    settle(&mut app, window);
-    drive(&mut app, window, |this, w, cx| {
-        assert!(this.bench.list.ready().is_some(), "ready benchmark list must survive transient outage");
-        assert!(this.bench_blocked_error().is_none());
-        assert!(!w.is_focus_mounted(&this.fh("benches-retry", cx)));
-    });
+    h.drive(|t, _, cx| t.refresh_system(cx));
+    h.settle();
+    assert!(h.read(|t| t.bench.list.ready().is_some() && t.bench_blocked_error().is_none()));
+    assert!(!h.is_mounted("benches-retry"));
 
-    // 6. While capability discovery is still loading (`hold_loading`), detail/entry routes treat
-    //    it as discovering (skeleton) rather than "not found" or error.
-    drive(&mut app, window, |this, w, cx| {
-        this.hold_loading = true;
-        this.retry_all(cx);
-        this.navigate(Route::Bench("bn_3c90".into()), w, cx);
+    h.drive(|t, w, cx| {
+        t.hold_loading = true;
+        t.retry_all(cx);
+        t.navigate(Route::Bench("bn_3c90".into()), w, cx);
     });
-    settle(&mut app, window);
-    drive(&mut app, window, |this, w, cx| {
-        assert!(this.bench_discovering());
-        assert!(this.bench_blocked_error().is_none());
-        assert!(!w.is_focus_mounted(&this.fh("bench-retry", cx)));
-    });
+    h.settle();
+    assert!(
+        h.read(|t| t.bench_discovering() && t.bench_blocked_error().is_none())
+            && !h.is_mounted("bench-retry")
+    );
 }
 
 #[test]
 fn select_dropdown_dismisses_on_dialog_scroll_scrolls_inside_menu_and_reveals_on_keyboard_reopen() {
-    let api: Arc<dyn Backend> = Arc::new(MockBackend::new(4200, true));
-    let (mut app, window) = open_with_backend(api, 960., 640., 1.5);
-
-    // Seed enough datasets so `nr-dataset-menu` itself overflows its 288 px max height.
-    drive(&mut app, window, |this, w, cx| {
-        if let crate::store::Load::Ready(list) = &mut this.store.datasets
-            && let Some(template) = list.first().cloned()
+    let mut h = AppHarness::open_scaled(Arc::new(MockBackend::new(4200, true)), 960., 640., 1.5);
+    h.drive(|t, w, cx| {
+        if let Load::Ready(list) = &mut t.store.datasets
+            && let Some(tpl) = list.first().cloned()
         {
             for i in 0..14 {
-                let mut extra = template.clone();
-                extra.id = format!("ds_extra_{i}");
-                extra.name = format!("Extra dataset {i:02}");
+                let mut extra = tpl.clone();
+                (extra.id, extra.name) = (format!("ds_extra_{i}"), format!("Extra dataset {i:02}"));
                 list.push(extra);
             }
         }
-        this.open_new_run(None, w, cx);
+        t.open_new_run(None, w, cx);
     });
-    settle(&mut app, window);
-    let dialog_bounds = drive(&mut app, window, |this, w, cx| {
-        assert!(
-            this.dialog_scroll.max_offset().height > px(0.),
-            "new-run dialog body should overflow at 960x640"
-        );
-        w.focus(&this.fh("nr-dataset", cx));
-        this.menu_open = Some("nr-dataset");
-        this.menu_trigger.set(None);
-        this.menu_typeahead.reset_scroll_anchor();
+    h.settle();
+
+    let dlg = h.drive(|t, w, cx| {
+        assert!(t.dialog_scroll.max_offset().height > px(0.));
+        w.focus(&t.fh("nr-dataset", cx));
+        t.menu_open = Some("nr-dataset");
+        t.menu_trigger.set(None);
+        t.menu_typeahead.reset_scroll_anchor();
         cx.notify();
-        this.dialog_scroll.bounds()
+        t.dialog_scroll.bounds()
     });
-    settle(&mut app, window);
-    let trigger = drive(&mut app, window, |this, _, _| {
-        assert!(
-            this.menu_scroll.max_offset().height > px(0.),
-            "dataset dropdown menu should overflow with 14+ options"
-        );
-        this.menu_trigger.get().expect("dataset select trigger bounds measured")
+    h.settle();
+    let trig = h.read(|t| {
+        assert!(t.menu_scroll.max_offset().height > px(0.));
+        t.menu_trigger.get().expect("trigger")
     });
 
-    // 1. Scrolling INSIDE the open deferred dropdown menu scrolls `menu_scroll` without scrolling
-    //    `dialog-body` or closing the menu.
-    let menu_x = f32::from(trigger.left()) + 24.;
-    let menu_y = f32::from(trigger.bottom()) + 24.;
-    wheel_at(&mut app, window, menu_x, menu_y, -80.);
-    drive(&mut app, window, |this, _, _| {
-        assert_eq!(
-            this.menu_open,
-            Some("nr-dataset"),
-            "scrolling inside the open select menu should keep it open"
-        );
-        assert!(
-            this.menu_scroll.offset().y < px(0.),
-            "wheeling inside an overflowing select menu must scroll menu_scroll"
-        );
-        assert_eq!(
-            this.dialog_scroll.offset().y,
-            px(0.),
-            "occluded select menu must not scroll dialog-body behind it"
-        );
-    });
+    h.wheel(f32::from(trig.left()) + 24., f32::from(trig.bottom()) + 24., -80.);
+    assert!(h.read(|t| t.menu_open == Some("nr-dataset") && t.menu_scroll.offset().y < px(0.)));
+    assert_eq!(h.read(|t| t.dialog_scroll.offset().y), px(0.));
 
-    // 2. Scrolling OUTSIDE the open menu over dialog-body scrolls the dialog and dismisses the menu.
-    let outside_x = f32::from(dialog_bounds.left()) + 40.;
-    let outside_y = f32::from(dialog_bounds.top()) + 40.;
     for _ in 0..4 {
-        wheel_at(&mut app, window, outside_x, outside_y, -120.);
+        h.wheel(f32::from(dlg.left()) + 40., f32::from(dlg.top()) + 40., -120.);
     }
-    drive(&mut app, window, |this, _, _| {
-        assert!(
-            this.dialog_scroll.offset().y < px(-100.),
-            "dialog-body should scroll past the trigger when wheeled outside the menu"
-        );
-        assert_eq!(this.menu_open, None, "scrolling dialog-body must dismiss the open select dropdown");
-        assert!(this.menu_trigger.get().is_none());
-    });
+    assert!(h.read(|t| t.dialog_scroll.offset().y < px(-100.)
+        && t.menu_open.is_none()
+        && t.menu_trigger.get().is_none()));
 
-    // 3. Keyboard reopen while the focused trigger is scrolled out of view must reveal the trigger
-    //    back into `dialog-body` before mounting the popup (never mounting at clipped coordinates).
-    press(&mut app, window, "enter");
-    settle(&mut app, window);
-    drive(&mut app, window, |this, _, _| {
-        assert_eq!(this.menu_open, Some("nr-dataset"), "Enter reopens focused select");
-        let b = this.menu_trigger.get().expect("trigger measured after reveal");
-        let clip = this.dialog_scroll.bounds();
-        assert!(
-            b.top() >= clip.top() && b.bottom() <= clip.bottom(),
-            "keyboard reopen must reveal clipped trigger into dialog-body: trigger={b:?} clip={clip:?}"
-        );
-    });
+    assert_reopen_reveals(&mut h, |t| t.menu_open == Some("nr-dataset"), |t| t.dialog_scroll.bounds());
 
-    // 4. Arrow navigation inside the open menu does NOT drop the scroll anchor: a subsequent
-    //    programmatic scroll of `dialog_scroll` still dismisses the menu cleanly.
-    press(&mut app, window, "down");
-    drive(&mut app, window, |this, _, cx| {
-        let max = this.dialog_scroll.max_offset().height;
-        this.dialog_scroll.set_offset(point(px(0.), -max));
-        cx.notify();
+    h.press("down");
+    h.notify(|t, _| {
+        let max = t.dialog_scroll.max_offset().height;
+        t.dialog_scroll.set_offset(point(px(0.), -max));
     });
-    settle(&mut app, window);
-    drive(&mut app, window, |this, _, _| {
-        assert_eq!(
-            this.menu_open, None,
-            "programmatic scroll after arrow navigation must still close menu_open"
-        );
-    });
+    h.settle();
+    assert_eq!(h.read(|t| t.menu_open), None);
 }
 
 #[test]
 fn model_export_menu_dismisses_on_page_scroll_scrollbar_click_and_reveals_on_keyboard_reopen() {
-    let api: Arc<dyn Backend> = Arc::new(MockBackend::new(4200, true));
-    let (mut app, window) = open_with_backend(api, 960., 640., 1.5);
+    let mut h = AppHarness::open_scaled(Arc::new(MockBackend::new(4200, true)), 960., 640., 1.5);
+    let id = h.first_model();
+    h.nav(Route::Model(id));
 
-    drive(&mut app, window, |this, w, cx| {
-        let id = this.store.models.ready().unwrap()[0].id.clone();
-        this.navigate(Route::Model(id), w, cx);
-    });
-    settle(&mut app, window);
-
-    // Focus Export button, open its menu, and measure its trigger.
-    let page_bounds = drive(&mut app, window, |this, w, cx| {
-        assert!(this.page_scroll.max_offset().height > px(0.), "model page should overflow at 960x640");
-        w.focus(&this.fh("model-export", cx));
-        this.export_open = true;
-        this.menu_trigger.set(None);
-        this.menu_typeahead.reset_scroll_anchor();
+    let page = h.drive(|t, w, cx| {
+        assert!(t.page_scroll.max_offset().height > px(0.));
+        w.focus(&t.fh("model-export", cx));
+        t.export_open = true;
+        t.menu_trigger.set(None);
+        t.menu_typeahead.reset_scroll_anchor();
         cx.notify();
-        this.page_scroll.bounds()
+        t.page_scroll.bounds()
     });
-    settle(&mut app, window);
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.export_open);
-        assert!(this.menu_trigger.get().is_some(), "export trigger bounds should be measured");
-    });
+    h.settle();
+    assert!(h.read(|t| t.export_open && t.menu_trigger.get().is_some()));
 
-    // 1. Wheeling over the page body (outside Export menu) scrolls the page past the header and
-    //    closes Export.
-    let scroll_x = f32::from(page_bounds.left()) + 120.;
-    let scroll_y = f32::from(page_bounds.top()) + 300.;
     for _ in 0..3 {
-        wheel_at(&mut app, window, scroll_x, scroll_y, -120.);
+        h.wheel(f32::from(page.left()) + 120., f32::from(page.top()) + 300., -120.);
     }
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.page_scroll.offset().y < px(-100.), "model page should scroll past the Export trigger");
-        assert!(!this.export_open, "page scroll must dismiss the open Export menu");
-    });
+    assert!(h.read(|t| t.page_scroll.offset().y < px(-100.) && !t.export_open));
+    assert_reopen_reveals(&mut h, |t| t.export_open, |t| t.page_scroll.bounds());
 
-    // 2. Reopening the still-focused Export button with the keyboard while it is scrolled above the
-    //    title bar reveals it back into `#page` before mounting the Export menu.
-    press(&mut app, window, "enter");
-    settle(&mut app, window);
-    drive(&mut app, window, |this, _, _| {
-        assert!(this.export_open, "Enter reopens focused Export button");
-        let b = this.menu_trigger.get().expect("export trigger measured after reveal");
-        let clip = this.page_scroll.bounds();
-        assert!(
-            b.top() >= clip.top() && b.bottom() <= clip.bottom(),
-            "keyboard reopen must reveal clipped Export trigger below title bar: trigger={b:?} clip={clip:?}"
-        );
-    });
-
-    // 3. Clicking the page scrollbar track also dismisses Export.
-    let track_x = f32::from(page_bounds.right()) - 4.;
-    let track_y = f32::from(page_bounds.bottom()) - 40.;
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position: point(px(track_x), px(track_y)),
-            modifiers: Default::default(),
-            click_count: 1,
-            first_mouse: false,
-        }),
-    );
-    app.frame(window.into());
-    app.run_until_idle();
-    drive(&mut app, window, |this, _, _| {
-        assert!(!this.export_open, "scrollbar click must dismiss the open Export menu");
-    });
+    h.mouse_down(f32::from(page.right()) - 4., f32::from(page.bottom()) - 40., 1);
+    h.frame();
+    h.app.run_until_idle();
+    assert!(!h.read(|t| t.export_open));
 }
 
 #[test]
 fn failed_run_range_switch_stays_inside_map_card_at_narrow_and_hidpi_viewports() {
-    for (width, height, scale) in [(960., 640., 1.5), (1120., 800., 2.0)] {
-        let api: Arc<dyn Backend> = Arc::new(MockBackend::new(4200, true));
-        let (mut app, window) = open_with_backend(api, width, height, scale);
-
-        // Pick a run and configure it as a failed partial run with low mAP (< 0.25) so both the
-        // `So far / All 100` segmented switch and the zoomed-axis caption are active.
-        let run_id = drive(&mut app, window, |this, w, cx| {
-            let runs = this.store.runs.ready().unwrap().clone();
-            let target = runs
-                .iter()
-                .find(|r| r.status == RunStatus::Failed)
-                .or_else(|| runs.first())
-                .unwrap()
-                .id
-                .clone();
-            if let crate::store::Load::Ready(list) = &mut this.store.runs
-                && let Some(r) = list.iter_mut().find(|r| r.id == target)
+    for (width, height, s) in [(960., 640., 1.5), (1120., 800., 2.0)] {
+        let mut h = AppHarness::open_scaled(Arc::new(MockBackend::new(4200, true)), width, height, s);
+        let run_id = h.drive(|t, w, cx| {
+            let runs = t.store.runs.ready().unwrap();
+            let id = runs.iter().find(|r| r.status == RunStatus::Failed).unwrap_or(&runs[0]).id.clone();
+            if let Load::Ready(list) = &mut t.store.runs
+                && let Some(r) = list.iter_mut().find(|r| r.id == id)
             {
-                r.status = RunStatus::Failed;
-                r.epoch = 4;
-                r.epochs = 100;
+                (r.status, r.epoch, r.epochs) = (RunStatus::Failed, 4, 100);
             }
-            this.navigate(Route::Run(target.clone()), w, cx);
-            target
+            t.navigate(Route::Run(id.clone()), w, cx);
+            id
         });
-        settle(&mut app, window);
-        // Clamp epoch mAP values below 0.25 and cap steps to epoch 4 so both `unit_zoomed(map_max)`
-        // and the `So far / All 100` switch are guaranteed active.
-        drive(&mut app, window, |this, _, cx| {
-            if let Some(crate::store::Load::Ready(rd)) = this.store.run_data.get(&run_id) {
-                let mut m = rd.metrics.clone();
-                let spe = rd.spe;
-                m.steps.retain(|s| s.epoch <= 4);
-                m.epochs.retain(|e| e.epoch <= 4);
+        h.settle();
+        h.notify(|t, _| {
+            if let Some(Load::Ready(rd)) = t.store.run_data.get(&run_id) {
+                let (mut m, spe) = (rd.metrics.clone(), rd.spe);
+                m.steps.retain(|st| st.epoch <= 4);
+                m.epochs.retain(|ep| ep.epoch <= 4);
                 for ep in &mut m.epochs {
-                    ep.val.map50_95 = ep.val.map50_95.min(0.08);
-                    ep.val.map50 = ep.val.map50.min(0.15);
+                    (ep.val.map50_95, ep.val.map50) = (ep.val.map50_95.min(0.08), ep.val.map50.min(0.15));
                 }
-                this.store
-                    .run_data
-                    .insert(run_id.clone(), crate::store::Load::Ready(crate::store::RunData::new(m, spe)));
+                t.store.run_data.insert(run_id.clone(), Load::Ready(RunData::new(m, spe)));
             }
-            this.run_x_fit = Some(true);
-            cx.notify();
+            t.run_x_fit = Some(true);
         });
-        settle(&mut app, window);
-        drive(&mut app, window, |this, w, cx| {
-            assert!(
-                w.is_focus_mounted(&this.fh("run-x-fit", cx)),
-                "So far / All 100 switch should be mounted at {width}x{height}@{scale}x"
-            );
-        });
+        h.settle();
+        assert!(h.is_mounted("run-x-fit"));
 
-        let (bg_panel, bg_inset, text_tertiary) = drive(&mut app, window, |_, _, cx| {
-            let t = theme(cx);
-            (t.bg_panel, t.bg_inset, t.text_tertiary)
-        });
-        let s = scale;
-        let scene = app.scene(window.into());
-
-        // Find the two side-by-side primary chart cards (Validation mAP and Training loss): two
-        // matching-top `bg_panel` quads at least 250 logical px wide and 150 logical px tall.
-        let mut chart_panels: Vec<(f32, f32, f32, f32)> = scene
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                Primitive::Quad(q) if q.background == bg_panel.into() => {
-                    let x0 = sp(q.bounds.origin.x) / s;
-                    let y0 = sp(q.bounds.origin.y) / s;
-                    let w = sp(q.bounds.size.width) / s;
-                    let h = sp(q.bounds.size.height) / s;
-                    (w >= 250. && h >= 150.).then_some((x0, y0, x0 + w, y0 + h))
-                }
-                _ => None,
-            })
-            .collect();
-        chart_panels.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
-
-        // Pick the first side-by-side pair (same top edge within 2 px): left = mAP, right = loss.
-        let (map_card, loss_card) = chart_panels
+        let (bg_panel, bg_inset, tertiary) =
+            h.drive(|_, _, cx| (theme(cx).bg_panel, theme(cx).bg_inset, theme(cx).text_tertiary));
+        let scene = h.scene();
+        let mut panels: Vec<_> = quads_in(scene, |q| {
+            q.background == bg_panel.into()
+                && sp(q.bounds.size.width) / s >= 250.
+                && sp(q.bounds.size.height) / s >= 150.
+        })
+        .into_iter()
+        .map(|q| {
+            (
+                sp(q.bounds.origin.x) / s,
+                sp(q.bounds.origin.y) / s,
+                sp(q.bounds.right()) / s,
+                sp(q.bounds.bottom()) / s,
+            )
+        })
+        .collect();
+        panels.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        let (mc, lc) = panels
             .windows(2)
-            .find_map(|pair| {
-                let (a, b) = (pair[0], pair[1]);
-                ((a.1 - b.1).abs() <= 2. && a.2 < b.0).then_some((a, b))
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected side-by-side primary chart panels at {width}x{height}@{scale}x; panels={chart_panels:?}"
-                )
-            });
+            .find_map(|p| ((p[0].1 - p[1].1).abs() <= 2. && p[0].2 < p[1].0).then_some((p[0], p[1])))
+            .expect("side-by-side chart panels");
 
-        // Locate the `run-x-fit` segmented control inside the mAP header band (`bg_inset` quad,
-        // ~28 px tall, starting inside `map_card`'s horizontal span; note `folo-ui` paints borders
-        // in a separate pass after children).
-        let header_top = map_card.1;
-        let header_bot = map_card.1 + 44.;
-        let segs: Vec<(f32, f32)> = scene
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                Primitive::Quad(q) if q.background == bg_inset.into() => {
-                    let x0 = sp(q.bounds.origin.x) / s;
-                    let y0 = sp(q.bounds.origin.y) / s;
-                    let x1 = x0 + sp(q.bounds.size.width) / s;
-                    let h = sp(q.bounds.size.height) / s;
-                    (y0 >= header_top
-                        && y0 <= header_bot
-                        && (20. ..=34.).contains(&h)
-                        && x0 >= map_card.0
-                        && x0 < loss_card.0)
-                        .then_some((x0, x1))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            segs.len(),
-            1,
-            "expected one segmented switch (So far / All 100) in mAP header at {width}x{height}@{scale}x; got {segs:?}"
-        );
-        let (seg_left, seg_right) = segs[0];
-        assert!(
-            seg_right <= map_card.2 - 8.,
-            "at {width}x{height}@{scale}x, So far / All 100 ({seg_left:.1}..{seg_right:.1}) overflows mAP card right edge ({:.1}) toward Training loss ({:.1})",
-            map_card.2,
-            loss_card.0
-        );
+        let (htop, hbot, ftop) = (mc.1, mc.1 + 44., mc.3 - 28.);
+        let segs = quads_in(scene, |q| {
+            let (x0, y0, hh) =
+                (sp(q.bounds.origin.x) / s, sp(q.bounds.origin.y) / s, sp(q.bounds.size.height) / s);
+            q.background == bg_inset.into()
+                && (htop..=hbot).contains(&y0)
+                && (20. ..=34.).contains(&hh)
+                && x0 >= mc.0
+                && x0 < lc.0
+        });
+        assert!(segs.len() == 1 && sp(segs[0].bounds.right()) / s <= mc.2 - 8.);
 
-        // No header-band glyph may bleed across the gap between `map_card` and `loss_card`, and the
-        // zoomed-axis caption renders in the footer band below the plot strictly inside `map_card`.
-        let footer_top = map_card.3 - 28.;
         let mut footer_glyphs = 0usize;
-        for p in &scene.primitives {
-            if let Primitive::MonoSprite(g) = p
-                && g.kind == folo_ui::SpriteKind::Glyph
-            {
-                let gy = sp(g.bounds.origin.y) / s;
-                let gx0 = sp(g.bounds.origin.x) / s;
-                let gx1 = gx0 + sp(g.bounds.size.width) / s;
-                if gy >= header_top && gy <= header_bot {
-                    assert!(
-                        gx1 <= map_card.2 || gx0 >= loss_card.0,
-                        "at {width}x{height}@{scale}x, header glyph ({gx0:.1}..{gx1:.1}) bleeds into gap between mAP ({:.1}) and Training loss ({:.1})",
-                        map_card.2,
-                        loss_card.0
-                    );
-                }
-                if g.color == text_tertiary
-                    && gy >= footer_top
-                    && gy <= map_card.3
-                    && gx0 >= map_card.0
-                    && gx1 <= map_card.2
-                {
-                    footer_glyphs += 1;
-                }
+        for g in sprites_in(scene, |g| g.kind == SpriteKind::Glyph) {
+            let (gy, gx0, gx1) =
+                (sp(g.bounds.origin.y) / s, sp(g.bounds.origin.x) / s, sp(g.bounds.right()) / s);
+            if (htop..=hbot).contains(&gy) {
+                assert!(gx1 <= mc.2 || gx0 >= lc.0);
+            }
+            if g.color == tertiary && (ftop..=mc.3).contains(&gy) && gx0 >= mc.0 && gx1 <= mc.2 {
+                footer_glyphs += 1;
             }
         }
-        assert!(
-            footer_glyphs >= 10,
-            "at {width}x{height}@{scale}x, expected zoomed-axis footer caption glyphs inside mAP card (got {footer_glyphs})"
-        );
+        assert!(footer_glyphs >= 10, "footer_glyphs={footer_glyphs}");
     }
 }

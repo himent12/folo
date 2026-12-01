@@ -76,6 +76,8 @@ mod sprint17_tests;
 mod sprint18_tests;
 mod start_from;
 #[cfg(test)]
+pub(crate) mod test_helpers;
+#[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod text_input_tests;
