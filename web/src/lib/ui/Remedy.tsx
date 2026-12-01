@@ -1,17 +1,12 @@
-/**
- * One remediation block, the same wherever something is off and a command turns it on (Settings › System, New
- * run's Mixed precision): the cause in plain text (identifiers in backticks are set as code), the shell the command
- * is written for ("In PowerShell:"), the command as one full-width line (`CommandLine`: never wrapped, scrolls
- * sideways, Copy), then the server's own words folded under Driver report. `compact` (inside a form) tightens the
- * spacing; the parts and their order stay.
- */
+/** Remediation block pairing a plain-text cause, optional shell command (`CommandLine`), and collapsible `DriverReport`. */
 import { computed, css, Index } from 'fw';
+import { codeParts } from './CodeText';
 import CommandLine from './CommandLine';
 import DriverReport from './DriverReport';
 
 export interface RemedyProps {
   cause: string;
-  /** The cause's id, for the control it explains (`aria-describedby`). */
+  /** Element id on the cause paragraph for `aria-describedby`. */
   id?: string;
   shell?: string;
   command?: string;
@@ -20,7 +15,7 @@ export interface RemedyProps {
 }
 
 export default function Remedy(props: RemedyProps) {
-  const parts = computed(() => props.cause.split('`').map((text, i) => ({ text, code: i % 2 === 1 })));
+  const parts = computed(() => codeParts(props.cause));
   return (
     <div class="remedy" class:compact={props.compact ?? false}>
       <p class="cause" id={props.id}>
@@ -38,32 +33,10 @@ export default function Remedy(props: RemedyProps) {
 }
 
 css`
-  .remedy {
-    display: grid;
-    gap: var(--space-3);
-    min-width: 0;
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-  }
-  .remedy.compact {
-    gap: var(--space-2);
-  }
-  /* Helper text keeps a readable measure (≤ 60 characters a line); the command under it runs the full width. */
-  .cause {
-    max-inline-size: var(--measure);
-    color: var(--text-secondary);
-    text-wrap: pretty;
-  }
-  .cause code {
-    font-family: var(--font-mono);
-    white-space: nowrap;
-  }
-  .run {
-    display: grid;
-    gap: var(--space-1);
-    min-width: 0;
-  }
-  .shell {
-    color: var(--text-tertiary);
-  }
+  .remedy { display: grid; gap: var(--space-3); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .remedy.compact { gap: var(--space-2); }
+  .cause { max-inline-size: var(--measure); color: var(--text-secondary); text-wrap: pretty; }
+  .cause code { font-family: var(--font-mono); white-space: nowrap; }
+  .run { display: grid; gap: var(--space-1); min-width: 0; }
+  .shell { color: var(--text-tertiary); }
 `;

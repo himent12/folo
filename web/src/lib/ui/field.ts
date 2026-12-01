@@ -1,27 +1,18 @@
-/**
- * The Field → control contract (DESIGN_DIRECTION §2.11, §2.24): a Field sets the context its control reads (its id, its
- * hint and error ids); `describedBy` joins them.
- */
+// Context contract between `Field` and child form controls for `aria-describedby` and `aria-invalid`.
 import { getContext, setContext } from 'fw';
 
 export interface FieldContext {
-  /** The id of the message the Field shows now: its error while set, else its hint; none without either. */
   readonly describedby: string | undefined;
   readonly invalid: boolean;
 }
 
 const KEY = Symbol('field');
 
-export function setField(ctx: FieldContext) {
-  setContext(KEY, ctx);
-}
+export const setField = (ctx: FieldContext) => setContext(KEY, ctx);
+/** Nearest enclosing Field context (live getters), if any. */
+export const getField = (): FieldContext | undefined => getContext<FieldContext | undefined>(KEY);
 
-/** The enclosing Field, if any. A control reads it once, at init; its getters stay live. */
-export function getField(): FieldContext | undefined {
-  return getContext<FieldContext | undefined>(KEY);
-}
-
-/** Space-separated ids, each once, empty parts dropped; `undefined` when none are left (no empty attribute). */
+/** Joins unique non-empty space-separated element ids, or returns `undefined` when empty. */
 export function describedBy(...ids: (string | null | undefined | false)[]): string | undefined {
   const out = [...new Set(ids.flatMap((s) => (s ? s.split(/\s+/) : [])).filter(Boolean))];
   return out.length ? out.join(' ') : undefined;

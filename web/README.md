@@ -83,7 +83,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/lib/api/` | `index.ts` (`hub`: live server or mock), `client.ts` (the `Api` interface and `HttpApi`), `archHydrate.ts` (bounded canonical `folo2-*` arch hydration), `types.ts` + `types/` (docs/API.md's types, by resource), `resource.ts`, `sse.ts`, `live*.ts`, `reach.ts`, `handshake.ts`, `upload.ts`, `mock/` |
 | `src/lib/router.ts` | The hash router (`router`, `href`, `RouteName`) |
 | `src/lib/shell/` | App chrome: `Sidebar`, `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `index.tsx`, `scoring.ts`, `providers.ts`, `data.ts`, `types.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch` |
-| `src/lib/ui/` | The design system's components (`Button`, `Panel`, `Dialog`, `Menu`, `Segmented`, `KpiStrip`, `Stat`, `StatusBadge`, `Field`, ...) and their helpers (`focus.ts`, `motion.ts`, `toast.ts`) |
+| `src/lib/ui/` | The design system's components (`Button`, `Panel`, `Dialog`, `Menu`, `Segmented`, `KpiStrip`, `Stat`, `StatusBadge`, `Field`, ...) and their helpers (`focus.ts`, `motion.ts`, `toast.ts`, `internal.ts`, and `testHelpers.testing.tsx` for tests) |
 | `src/lib/charts/` | SVG/canvas charts (`LineChart`, `Sparkline`, `Histogram`, `ConfusionMatrix`, `XYChart`) and their geometry |
 | `src/lib/detect/` | Images with detection boxes (`DetectionView`, `DatasetImage`), label chips, NMS run in the browser (the Playground filters the server's candidates with it) |
 | `src/lib/inference/` | `browser.ts`, `options.ts`: FOLO v1/v2 models in this browser through folo-wasm, on WebGPU or the wasm CPU (single-pass, SAHI tiled `detectTiled`, TTA `detectTta`, and `FoloTracker` ByteTrack with capability detection) |
@@ -186,8 +186,9 @@ same method to the mock: `src/lib/api/mock/server.ts` (system, datasets, models)
 default-exported function and one `css\`...\`` block of scoped styles that uses the tokens' CSS variables
 (`var(--radius-sm)`, `var(--type-sm-size)`); `src/lib/ui/Badge.tsx` is a short example, and `framework/PORTING.md`
 lists more. `scripts/lint-spacing.mjs` (in `npm run check`) rejects px values off the grid and font sizes off the
-scale. A test is `<Name>.test.tsx` beside it, starting with `// @vitest-environment happy-dom` and using `render` and
-`flush` from `framework/testing.ts` (as `src/lib/ui/Segmented.test.tsx`).
+scale. A test is `<Name>.test.tsx` beside it, starting with `// @vitest-environment happy-dom` and using `mountUi` and
+`teardownUi` from `src/lib/ui/testHelpers.testing.tsx` (as `src/lib/ui/Segmented.test.tsx`) or `render` from
+`framework/testing.ts` and `flush` from `fw`.
 
 **Add or change a theme.** The built-in themes are `themes` in `design/tokens.json` (`design/THEMES.md`: a mode
 and overrides over that mode's base; the first of each mode is its default and has none). Edit it there, run `npm run

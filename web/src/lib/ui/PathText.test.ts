@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { flush } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render } from '../../../framework/testing';
 import PathText, { splitPath } from './PathText';
+import { mountUi, stubResizeObserver, teardownUi } from './testHelpers.testing';
+
+afterEach(teardownUi);
 
 describe('splitPath', () => {
   it('keeps the folder and the one holding it whole, so folders of one name in two places read apart', () => {
@@ -24,60 +25,36 @@ describe('splitPath', () => {
 });
 
 describe('PathText ResizeObserver deferral', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-    document.body.innerHTML = '';
-  });
-
   it('defers .cut class toggles from ResizeObserver via coalesced rAF and cancels on unmount', async () => {
     vi.useFakeTimers();
-    const roCallbacks: ResizeObserverCallback[] = [];
-    const disconnect = vi.fn();
-    class FakeResizeObserver {
-      constructor(cb: ResizeObserverCallback) {
-        roCallbacks.push(cb);
-      }
-      observe() {}
-      unobserve() {}
-      disconnect = disconnect;
-    }
-    const origRO = globalThis.ResizeObserver;
-    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
-
+    const ro = stubResizeObserver();
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
     const cafSpy = vi.spyOn(window, 'cancelAnimationFrame');
 
-    const { container, unmount } = render(() => PathText({ path: 'D:/folo-sweep3/studio-data/work/messy/place-a/cells' }));
-    try {
-      flush();
-      const root = container.querySelector('.ui-path') as HTMLElement;
-      const head = root.querySelector('.head') as HTMLElement;
-      let headScrollW = 100;
-      let headClientW = 100;
-      Object.defineProperty(head, 'scrollWidth', { get: () => headScrollW });
-      Object.defineProperty(head, 'clientWidth', { get: () => headClientW });
+    const { target, unmount } = mountUi(() => PathText({ path: 'D:/folo-sweep3/studio-data/work/messy/place-a/cells' }));
+    const root = target.querySelector('.ui-path') as HTMLElement;
+    const head = root.querySelector('.head') as HTMLElement;
+    let headScrollW = 100;
+    let headClientW = 100;
+    Object.defineProperty(head, 'scrollWidth', { get: () => headScrollW });
+    Object.defineProperty(head, 'clientWidth', { get: () => headClientW });
 
-      expect(root.classList.contains('cut')).toBe(false);
-      expect(roCallbacks.length).toBe(1);
+    expect(root.classList.contains('cut')).toBe(false);
+    expect(ro.callbacks.length).toBe(1);
 
-      headScrollW = 240;
-      headClientW = 100;
-      roCallbacks[0]!([], {} as ResizeObserver);
-      roCallbacks[0]!([], {} as ResizeObserver);
+    headScrollW = 240;
+    headClientW = 100;
+    ro.trigger();
+    ro.trigger();
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+    expect(root.classList.contains('cut')).toBe(false);
 
-      expect(rafSpy).toHaveBeenCalledTimes(1);
-      expect(root.classList.contains('cut')).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(root.classList.contains('cut')).toBe(true);
 
-      await vi.advanceTimersByTimeAsync(20);
-      expect(root.classList.contains('cut')).toBe(true);
-
-      roCallbacks[0]!([], {} as ResizeObserver);
-      unmount();
-      expect(cafSpy).toHaveBeenCalled();
-      expect(disconnect).toHaveBeenCalledTimes(1);
-    } finally {
-      globalThis.ResizeObserver = origRO;
-    }
+    ro.trigger();
+    unmount();
+    expect(cafSpy).toHaveBeenCalled();
+    expect(ro.disconnect).toHaveBeenCalledTimes(1);
   });
 });
