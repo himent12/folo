@@ -1,12 +1,11 @@
 //! `folo train`: a run under `<project>/<name>/` with a live progress view (or JSON lines with `--json`).
 //!
-//! This file checks the flags, reserves the run folder and starts the trainer. The rest of the folder:
-//!
-//! - `config.rs`: the trainer config of a new run, from the flags and `--set KEY=VALUE`.
-//! - `resume.rs`: `--resume`, and which flags a resumed run may change.
-//! - `progress.rs`: the live view or JSON lines while it trains, and the summary at the end.
-//! - `stop.rs`: `folo stop` (the stop file, the run folder's marker and lock) and Ctrl+C.
-//! - `tests.rs`: unit tests of `--set`, `--resume`, run-folder reservation and `folo stop`.
+//! - `config.rs`: trainer config from flags and `--set KEY=VALUE`.
+//! - `resume.rs`: `--resume` and which flags a resumed run may change.
+//! - `progress.rs`: live view / JSON lines during training and final summary.
+//! - `stop.rs`: `folo stop` (stop file, marker, lock) and Ctrl+C.
+//! - `cloud.rs`: `--cloud` launch, `--max-preempt-retries`, and live preemption progress.
+//! - `tests.rs`: unit tests of `--set`, `--resume`, run-folder reservation, and `folo stop`.
 
 mod cloud;
 mod config;
@@ -18,9 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_vision::{TrainData, TrainOptions, Trainer};
 
+use crate::bench::{io_err, rt_err, usage_err};
 use crate::cli::TrainArgs;
 use crate::engine::{engine_error, open_dataset};
 use crate::output::{CliError, ExitCode, Out};
@@ -36,20 +37,33 @@ pub(crate) use stop::watch_interrupt;
 /// current batch.
 pub const STOP_FILE: &str = "stop";
 
+pub(super) fn invalid_config(msg: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", msg)
+}
+
+pub(super) fn check_auto_batch_target(target: f64) -> Result<(), CliError> {
+    if !crate::cli::bounds::TRAIN_AUTO_BATCH_TARGET.contains_f64(target) {
+        return Err(invalid_config(format!(
+            "--auto-batch-target must be finite in {}..={}, got {target}",
+            folo_vision::train::MIN_AUTO_BATCH_UTILIZATION,
+            folo_vision::train::MAX_AUTO_BATCH_UTILIZATION
+        )));
+    }
+    Ok(())
+}
+
 pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     if args.hsv.len() != 3 {
-        return Err(CliError::new(
-            ExitCode::Usage,
-            "usage",
-            format!("--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}", args.hsv.len()),
-        ));
+        return Err(usage_err(format!(
+            "--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}",
+            args.hsv.len()
+        )));
     }
     if args.cloud.is_some() {
         return cloud::train_cloud(args, out);
     }
     cloud::reject_explicit_cloud_conn_flags(&args)?;
-    // Mixed precision needs tensor cores, which the GPU device must be created with: ask before anything creates
-    // the shared context (also when resuming a mixed-precision run without repeating --amp).
+    // Mixed precision needs tensor cores before anything creates the shared GPU context.
     if args.amp || args.resume.as_deref().is_some_and(checkpoint_uses_amp) {
         folo_gpu::context::request_tensor_cores();
     }
@@ -68,14 +82,10 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     let auto_batch_info =
         progress::auto_batch_json(trainer.config(), trainer.auto_batch_plan(), trainer.accumulate(), !fresh);
     if let Some(ab) = &auto_batch_info {
-        let mut rec = ab.clone();
-        if let Some(obj) = rec.as_object_mut() {
-            obj.insert("event".into(), serde_json::json!("auto_batch"));
-        }
-        out.record(&rec);
+        crate::bench::record_event(ab, "auto_batch", out);
     }
     if !out.json {
-        out.human(format!("Run folder: {}", folo_api::json::path(&run_dir)));
+        out.human(format!("Run folder: {}", json::path(&run_dir)));
     }
     let summary = match trainer.run() {
         Ok(s) => s,
@@ -92,28 +102,26 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Whether the training checkpoint at `ckpt` belongs to a mixed-precision run (`folo.train` has `amp: true`);
-/// `false` for anything unreadable (the resume then reports the problem).
+/// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
 fn checkpoint_uses_amp(ckpt: &Path) -> bool {
-    let Ok(file) = folo_nn::io::ModelFile::open(ckpt) else { return false };
-    file.checkpoint().is_some_and(|c| c.train.get("amp").and_then(|v| v.as_bool()) == Some(true))
+    folo_nn::io::ModelFile::open(ckpt)
+        .ok()
+        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool()))
+        == Some(true)
 }
 
-/// Removes the folder of a new run that failed before its first checkpoint, so nothing half-made is left behind
-/// (the error says what happened).
+/// Removes the folder of a new run that failed before its first checkpoint.
 fn discard_if_empty(run_dir: &Path, out: Out) {
     if !run_dir.join("weights").join("last.folo").exists() && std::fs::remove_dir_all(run_dir).is_ok() {
-        out.human(format!("removed {} (no epoch finished)", folo_api::json::path(run_dir)));
+        out.human(format!("removed {} (no epoch finished)", json::path(run_dir)));
     }
 }
 
-/// Validates an explicit `--name` before opening the dataset or creating any folder under `--project`.
-/// Must be a single safe folder name under the current OS's path rules (no empty/blank value, control
-/// characters, path separators, or `.` / `..`, plus Windows-forbidden characters, trailing dot/space, and `NUL`
-/// on Windows). Preserves the exact spelling on valid names so `--resume` config checks keep matching.
+/// Validates an explicit `--name` as a single safe folder name under the current OS's path rules,
+/// preserving the exact spelling on valid names.
 pub(super) fn check_run_name(raw: &str) -> Result<String, CliError> {
     let bad = |msg: String| {
-        CliError::new(ExitCode::Usage, "invalid_config", msg)
+        invalid_config(msg)
             .hint("pass a single folder name for --name (e.g. --name shapes-n); use --project for the parent folder")
     };
     if raw.chars().any(char::is_control) {
@@ -122,19 +130,16 @@ pub(super) fn check_run_name(raw: &str) -> Result<String, CliError> {
     if raw.trim().is_empty() {
         return Err(bad("--name must not be empty".into()));
     }
-    let mut components = Path::new(raw).components();
-    let is_single_normal =
-        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
-    if !is_single_normal || raw.contains('/') {
+    let mut comps = Path::new(raw).components();
+    let single = matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+    if !single || raw.contains('/') {
         return Err(bad(format!(
             "--name `{raw}` must be a single folder name without path separators, `.`, or `..`"
         )));
     }
     #[cfg(windows)]
     {
-        if raw.contains(['\\', ':'])
-            || raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
-        {
+        if raw.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) {
             return Err(bad(format!("--name `{raw}` contains characters Windows forbids in folder names")));
         }
         if raw.ends_with(['.', ' ']) {
@@ -156,16 +161,11 @@ fn start(
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
-    let mut weights = None;
-    let mut weights_head = folo_vision::model::HeadMode::O2m;
-    // Initial weights: --weights, or --model naming a .folo file or published weights rather than an arch.
-    let init = match &args.weights {
-        Some(w) => Some(w.as_str()),
-        None if args.model.ends_with(".folo") || crate::weights::is_published(&args.model) => {
-            Some(args.model.as_str())
-        }
-        None => None,
-    };
+    let (mut weights, mut weights_head) = (None, folo_vision::model::HeadMode::O2m);
+    let init = args.weights.as_deref().or_else(|| {
+        (args.model.ends_with(".folo") || crate::weights::is_published(&args.model))
+            .then_some(args.model.as_str())
+    });
     let arch = if let Some(init) = init {
         let p = crate::weights::resolve(Path::new(init))?;
         let file = folo_nn::io::ModelFile::open(&p).map_err(|e| engine_error("train", e.into()))?;
@@ -177,45 +177,27 @@ fn start(
     } else {
         args.model.clone()
     };
-    let suffix = arch.strip_prefix("folo-").unwrap_or(&arch).to_string();
+    let suffix = arch.strip_prefix("folo-").unwrap_or(&arch);
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
     let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head);
     if let Some(t) = &args.teacher {
-        // Resolved now for the error and its `folo weights pull` hint; the trainer resolves it again (and on resume).
         crate::weights::resolve(Path::new(t))?;
         base.distill = Some(folo_vision::DistillConfig::new(teacher_setting(t)));
     }
     let mut cfg = apply_sets(base, &args.set)?;
     if let Some(target) = args.auto_batch_target {
-        if !crate::cli::bounds::TRAIN_AUTO_BATCH_TARGET.contains_f64(target) {
-            return Err(CliError::new(
-                ExitCode::Usage,
-                "invalid_config",
-                format!(
-                    "--auto-batch-target must be finite in {}..={}, got {target}",
-                    folo_vision::train::MIN_AUTO_BATCH_UTILIZATION,
-                    folo_vision::train::MAX_AUTO_BATCH_UTILIZATION
-                ),
-            ));
-        }
+        check_auto_batch_target(target)?;
         if !cfg.auto_batch {
-            return Err(CliError::new(
-                ExitCode::Usage,
-                "invalid_config",
+            return Err(invalid_config(
                 "--auto-batch-target requires `--batch auto` (or `--set auto_batch=true`)",
             )
             .hint("pass `--batch auto` alongside `--auto-batch-target`"));
         }
     }
-    // Validate before creating the run folder, so a typo leaves nothing behind.
     cfg.validate().map_err(|e| engine_error("train", e))?;
     let data = train_data(&ds)?;
     let (run_dir, claim) = reserve_dir(&args.project, &name).map_err(|e| {
-        CliError::new(
-            ExitCode::Runtime,
-            "io_error",
-            format!("cannot create a run folder under {}: {e}", folo_api::json::path(&args.project)),
-        )
+        io_err(format!("cannot create a run folder under {}: {e}", json::path(&args.project)))
     })?;
     cfg.name = run_dir.file_name().map_or(name, |n| n.to_string_lossy().into_owned());
     let opts = TrainOptions {
@@ -238,23 +220,18 @@ fn start(
 
 /// `p` made absolute (so a resume from another folder finds the dataset).
 fn absolute(p: &str) -> String {
-    std::path::absolute(p).map_or_else(|_| p.to_string(), folo_api::json::path)
+    std::path::absolute(p).map_or_else(|_| p.to_string(), json::path)
 }
 
-/// `distill.teacher` of `--teacher t`: an existing file made absolute (so a resume from another folder finds it),
-/// else `t` as given (a published name, resolved in the weights cache whenever the run starts or resumes).
+/// `distill.teacher` of `--teacher t`: an existing file made absolute, else `t` as given.
 pub(super) fn teacher_setting(t: &str) -> String {
     if Path::new(t).is_file() { absolute(t) } else { t.to_string() }
 }
 
 fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {
     if ds.train.is_empty() {
-        return Err(CliError::new(
-            ExitCode::Runtime,
-            "invalid_dataset",
-            "the dataset has no training images",
-        )
-        .hint("YOLO datasets need images/train (or a `train:` entry in data.yaml)"));
+        return Err(rt_err("invalid_dataset", "the dataset has no training images")
+            .hint("YOLO datasets need images/train (or a `train:` entry in data.yaml)"));
     }
     Ok(TrainData {
         train: Arc::new(ds.split(Split::Train).clone()),
@@ -263,9 +240,7 @@ fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {
     })
 }
 
-/// Creates `<project>/<name>`, or `<name>2`, `<name>3`, … if it exists, and returns it with its [`RunClaim`].
-/// `create_dir` claims the folder atomically, so concurrent `folo train`s never share one (and a failed run only
-/// removes its own).
+/// Atomically creates `<project>/<name>` (or `<name>2`, `<name>3`, …) and claims it with [`RunClaim`].
 fn reserve_dir(project: &Path, name: &str) -> std::io::Result<(PathBuf, RunClaim)> {
     std::fs::create_dir_all(project)?;
     for i in 1.. {

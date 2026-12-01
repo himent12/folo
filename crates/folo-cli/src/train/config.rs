@@ -6,10 +6,11 @@ use folo_vision::train::OptimizerChoice;
 use serde_json::json;
 
 use crate::cli::{OptimizerArg, TrainArgs};
-use crate::output::{CliError, ExitCode};
+use crate::output::CliError;
 
-/// The trainer's config of `folo train` with `args`, the run `name`, the `dataset` path, the architecture `arch`
-/// (the weights' when fine-tuning) and the head a run without `--head` gets (the weights file's, else o2m).
+use super::invalid_config;
+
+/// Builds the trainer config from flags, run `name`, `dataset`, `arch`, and `default_head`.
 pub(super) fn config_of(
     args: &TrainArgs,
     name: String,
@@ -23,7 +24,6 @@ pub(super) fn config_of(
         OptimizerArg::Adamw => OptimizerChoice::Adamw,
         OptimizerArg::Musgd => OptimizerChoice::Musgd,
     };
-    let base = TrainConfig::for_arch_and_optimizer(arch, optimizer);
     TrainConfig {
         name,
         dataset,
@@ -55,12 +55,11 @@ pub(super) fn config_of(
             close_mosaic: args.close_mosaic,
             ..AugmentConfig::default()
         },
-        ..base
+        ..TrainConfig::for_arch_and_optimizer(arch, optimizer)
     }
 }
 
-/// Keys of the `train` object whose flags do more than set the key (pick the run folder, open the dataset, create
-/// the device, ask for tensor cores), with that flag: `--set` refuses them.
+/// Keys whose flags have side effects beyond setting the field; `--set` refuses them.
 const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("name", "--name"),
     ("dataset", "--data"),
@@ -70,22 +69,19 @@ const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("amp", "--amp"),
 ];
 
-/// `--set KEY=VALUE`: `cfg` with each dotted key of its JSON form replaced by the value (JSON when it parses as
-/// JSON, else a string; an object is merged into the key's object). A key the config does not have (at any depth), a
-/// key of [`FLAG_ONLY_KEYS`], or a value its field cannot take, is `invalid_config`.
+/// Applies `--set KEY=VALUE` dotted overrides onto `cfg` (JSON if parseable, else string; objects merge).
 pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfig, CliError> {
     if sets.is_empty() {
         return Ok(cfg);
     }
     let bad = |msg: String| {
-        CliError::new(ExitCode::Usage, "invalid_config", msg)
+        invalid_config(msg)
             .hint("--set takes KEY=VALUE with a key of the run's config.json `train` object, e.g. --set momentum=0.9")
     };
     let prev_optimizer = cfg.optimizer;
     let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
-    // Ensure optional/skip-if-default Wave-7 keys are discoverable via `--set` while keeping default checkpoint
-    // JSON clean when unset.
+    // Seed skip-if-default Wave-7 keys so `--set` can address them while keeping default checkpoint JSON clean.
     if let Some(root) = v.as_object_mut() {
         root.entry("wd_eff").or_insert(serde_json::Value::Null);
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
@@ -99,34 +95,27 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         };
         let key_trimmed = key.trim();
         if let Some((k, flag)) = FLAG_ONLY_KEYS.iter().find(|(k, _)| *k == key_trimmed) {
-            return Err(CliError::new(
-                ExitCode::Usage,
-                "invalid_config",
-                format!("--set {k}: use {flag} (it does more than set the key: --set cannot change `{k}`)"),
-            )
+            return Err(invalid_config(format!(
+                "--set {k}: use {flag} (it does more than set the key: --set cannot change `{k}`)"
+            ))
             .hint(format!("use {flag} instead of --set {k}=...")));
         }
         explicit_keys.insert(key_trimmed.to_string());
         let mut slot = &mut v;
         for part in key_trimmed.split('.') {
             let keys = slot.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "));
-            slot = match slot.get_mut(part) {
-                Some(next) => next,
-                None => {
-                    return Err(bad(format!(
-                        "--set {key}: no training key `{part}`{}",
-                        keys.map_or(String::new(), |k| format!(" (there are: {k})"))
-                    )));
-                }
-            };
+            slot = slot.get_mut(part).ok_or_else(|| {
+                bad(format!(
+                    "--set {key}: no training key `{part}`{}",
+                    keys.map_or(String::new(), |k| format!(" (there are: {k})"))
+                ))
+            })?;
         }
         let value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!(raw.trim()));
         merge(slot, value).map_err(|path| bad(format!("--set {key}: no training key `{path}`")))?;
     }
     let mut out: TrainConfig = serde_json::from_value(v).map_err(|e| bad(format!("--set: {e}")))?;
-    // When `--set optimizer=...` switches optimizer on a `folo2-*` run, align any untouched optimizer-dependent
-    // weight-decay defaults (e.g. clearing SGD/MuSGD-only `cautious_wd` when switching to `adamw`) while keeping
-    // any explicitly supplied decay overrides.
+    // Align untouched optimizer-dependent weight-decay defaults on `folo2-*` when `--set optimizer=...` switches it.
     if out.is_v2() && out.optimizer != prev_optimizer {
         let target = TrainConfig::for_arch_and_optimizer(out.arch.clone(), out.optimizer);
         if !explicit_keys.contains("decoupled_wd") {
@@ -142,9 +131,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     Ok(out)
 }
 
-/// `value` written into `slot`: an object into an object key by key (keys it leaves out keep their values), anything
-/// else replacing it. A key the slot's object does not have is `Err` with its dotted path (the config's structs would
-/// drop it silently).
+/// Recursively merges `value` into `slot`, rejecting unknown object keys with their dotted path.
 fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), String> {
     match (slot, value) {
         (serde_json::Value::Object(have), serde_json::Value::Object(given)) => {
