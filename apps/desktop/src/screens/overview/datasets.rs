@@ -6,11 +6,11 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::{ClickBgExt, ScreenDivExt, hstack, row, sm, tip0, vstack};
 use crate::api::{Label, SplitsExt};
 use crate::app::{FoloApp, Route, act};
-use crate::controls::Btn;
 use crate::screens::cell2;
-use crate::theme::{radius, theme, ty};
+use crate::theme::{radius, theme};
 use crate::ui::*;
 
 impl FoloApp {
@@ -20,17 +20,12 @@ impl FoloApp {
         let datasets = self.store.datasets.ready().cloned().unwrap_or_default();
         let cards: Vec<AnyElement> =
             datasets.iter().take(3).map(|d| self.dataset_card(d, window, cx)).collect();
-        // A list that failed says why, with Retry: not skeletons for good (a damaged registry on the
-        // server answers 500 with how to fix it).
         let failed = self.store.datasets.error().cloned().map(|e| {
-            let retry = self.button(
+            let retry = self.kit(window, cx).pri(
                 "ov-ds-retry",
                 "Retry",
-                Btn::Primary,
                 Some("icons/refresh-cw.svg"),
-                window,
-                cx,
-                act(|this, _, cx| this.retry_all(cx)),
+                |this, _, cx| this.retry_all(cx),
             );
             let hint = e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code));
             empty_state(&t, "icons/circle-alert.svg", &e.message, &hint, Tone::Danger).child(retry)
@@ -51,26 +46,17 @@ impl FoloApp {
                         Tone::Neutral,
                     ))
                 } else if cards.is_empty() {
-                    d.child(div().p(px(16.)).flex().gap(px(16.)).children(
+                    d.child(row(16.).p(px(16.)).children(
                         (0..3).map(|i| div().flex_1().h(px(196.)).child(skeleton(&t, format!("ov-ds-{i}")))),
                     ))
                 } else {
                     let n = cards.len();
+                    let slot = || div().flex_grow().flex_basis(px(0.)).min_w_0();
                     d.child(
-                        div()
+                        row(16.)
                             .p(px(16.))
-                            .flex()
-                            .gap(px(16.))
-                            .children(cards.into_iter().map(|c| {
-                                div()
-                                    .flex_grow()
-                                    .flex_basis(px(0.))
-                                    .min_w_0()
-                                    .flex()
-                                    .child(c)
-                                    .into_any_element()
-                            }))
-                            .children((n..3).map(|_| div().flex_grow().flex_basis(px(0.)).min_w_0())),
+                            .children(cards.into_iter().map(|c| slot().flex().child(c).into_any_element()))
+                            .children((n..3).map(|_| slot())),
                     )
                 }
             })
@@ -86,13 +72,11 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        // Its first images only: the whole list is read when the dataset is opened.
         self.ensure_dataset_card(d, cx);
         let metas = self.card_images(&d.id, 4);
         let tiles: Vec<AnyElement> = (0..4)
             .map(|i| match metas.get(i) {
                 Some(m) => {
-                    // Outlines only: the card previews the data, its page names every box.
                     let tile = self.tile(&d.id, m, true, false, crate::viz::Fit::Cover, false, cx);
                     div().flex_1().h_full().overflow_hidden().child(tile).into_any_element()
                 }
@@ -105,11 +89,8 @@ impl FoloApp {
         let id = d.id.clone();
         let key = format!("ds-card-{}", d.id);
         let view = self.effective_dataset(d).clone();
-        // Boxes per class, from the dataset's own record (the list has no stats).
         let counts = view.stats.as_ref().map(|s| s.class_counts.clone());
         let (badge_label, badge_tone, problem) = self.dataset_card_badge(&view);
-        // The card in full: its name, size and every class with its boxes (the strip's breakdown), on
-        // hover and on keyboard focus; what is wrong with it, when something is.
         let mut full = format!(
             "{} · {} · {}",
             view.name,
@@ -122,8 +103,7 @@ impl FoloApp {
         let focused = self.ring(&self.fh(key.clone(), cx), window);
         let card = div()
             .id(SharedString::from(key.clone()))
-            .tooltip(crate::controls::tip(full.clone(), None))
-            // Under the card (its mosaic and footer are about 196 px tall), kept inside the window.
+            .tooltip(tip0(full.clone()))
             .when(focused, |d| d.child(crate::controls::focus_tip(&t, full.clone(), 196.)))
             .flex_1()
             .min_w_0()
@@ -138,48 +118,27 @@ impl FoloApp {
             .hover(|s| s.border_color(t.line_strong))
             .active(|s| s.bg(crate::theme::over(t.bg_panel, t.bg_active)))
             .child(
-                div()
+                vstack(1.)
                     .h(px(136.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
                     .bg(t.bg_inset)
-                    .child(div().flex_1().flex().gap(px(1.)).children(row1))
-                    .child(div().flex_1().flex().gap(px(1.)).children(row2)),
+                    .child(row(1.).flex_1().children(row1))
+                    .child(row(1.).flex_1().children(row2)),
             )
             .child(
-                div()
+                hstack(8.)
                     .p(px(12.))
-                    .flex()
-                    .items_center()
                     .justify_between()
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(t.line_subtle)
-                    .child(cell2(
-                        &t,
-                        view.name.clone(),
-                        // Counts that never need cutting; the class names are the card's tip (hover
-                        // and keyboard focus), in full.
-                        card_facts(&view, self.dataset_unreadable(&d.id)),
-                    ))
+                    .rule_t(&t)
+                    .child(cell2(&t, view.name.clone(), card_facts(&view, self.dataset_unreadable(&d.id))))
                     .child(badge(&t, badge_label, badge_tone)),
             )
             .child(class_strip(&t, counts.as_deref()));
-        self.bind(
-            card,
-            &key,
-            radius::LG,
-            window,
-            cx,
-            act(move |this, w, cx| this.navigate(Route::Dataset(id.clone()), w, cx)),
-        )
-        .into_any_element()
+        self.kit(window, cx).bind_any(card, &key, radius::LG, move |this, w, cx| {
+            this.navigate(Route::Dataset(id.clone()), w, cx)
+        })
     }
 
-    /// A dataset card's badge: its format, or what is wrong with it when its own read failed
-    /// (folder gone, images deleted), as in Studio, with the server's reason for the card's tip.
-    /// Without it the card looked like a healthy dataset whose previews are still loading.
+    /// A dataset card's badge: its format, or what is wrong with it when its own read failed.
     pub(crate) fn dataset_card_badge(&self, d: &crate::api::Dataset) -> (&'static str, Tone, Option<String>) {
         let failed = self.store.dataset.get(&d.id).and_then(|l| l.error());
         match failed.and_then(|e| dataset_problem(e).map(|label| (label, e.message.clone()))) {
@@ -188,14 +147,12 @@ impl FoloApp {
         }
     }
 
-    /// The server can't read this listed dataset itself now (its folder gone, its images deleted):
-    /// its counts are the last known ones, from when it was registered or last read (s1-datasets-6).
+    /// The server can't read this listed dataset itself now.
     pub(crate) fn dataset_unreadable(&self, id: &str) -> bool {
         self.store.dataset.get(id).and_then(|l| l.error()).is_some_and(|e| dataset_problem(e).is_some())
     }
 
-    /// A panel header's quiet link to where it leads ("All runs →"): secondary ink with the arrow
-    /// after the words, ink and the hover fill under the pointer (Studio's small ghost button).
+    /// A panel header's quiet link to where it leads ("All runs →").
     pub fn quiet_link(
         &self,
         key: &str,
@@ -206,24 +163,16 @@ impl FoloApp {
     ) -> AnyElement {
         let t = theme(cx);
         let group = SharedString::from(format!("{key}-link"));
-        let el = div()
+        let el = hstack(4.)
             .id(SharedString::from(key.to_string()))
             .group(group.clone())
-            .flex()
-            .items_center()
-            .gap(px(4.))
             .px(px(6.))
             .mr(px(-6.))
             .h(px(22.))
             .rounded(px(radius::SM))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
-            .active(|s| s.bg(t.bg_active))
+            .click_bg(&t)
             .child(
-                text(ty::SM, t.text_secondary)
-                    .whitespace_nowrap()
-                    .group_hover(group.clone(), |s| s.text_color(t.text_primary))
-                    .child(label),
+                sm(t.text_secondary, label).nw().group_hover(group.clone(), |s| s.text_color(t.text_primary)),
             )
             .child(
                 icon("icons/arrow-right.svg", 12., t.text_secondary)
@@ -245,8 +194,7 @@ impl FoloApp {
     }
 }
 
-/// A card's counts, "24 images · 3 classes"; "24 images (last known) · 3 classes" for a dataset its
-/// server can't read now, whose count is only what it had (Studio's `cardFacts`).
+/// A card's counts, "24 images · 3 classes".
 pub(crate) fn card_facts(d: &crate::api::Dataset, last_known: bool) -> String {
     format!(
         "{}{} · {}",
@@ -256,10 +204,7 @@ pub(crate) fn card_facts(d: &crate::api::Dataset, last_known: bool) -> String {
     )
 }
 
-/// What a failed read of a listed dataset means for its card, in Studio's words
-/// (web/src/routes/datasets/problem.ts): its folder is gone, or the folder no longer reads as a
-/// dataset. Nothing for a failure that is not about the dataset (the server is unreachable, the
-/// token is wrong, the dataset was just deleted).
+/// What a failed read of a listed dataset means for its card, in Studio's words.
 pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> {
     match e.code.as_str() {
         "path_not_found" => Some("Folder missing"),
@@ -269,33 +214,23 @@ pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> 
     }
 }
 
-/// The class-balance strip along a dataset card's bottom edge: one segment per class with boxes,
-/// as wide as its share, in the class's colour, 1 px of the card between segments (Studio's
-/// `ClassStrip`). An empty track until the stats are in, and for a dataset without boxes.
 fn class_strip(t: &crate::theme::Theme, counts: Option<&[u64]>) -> folo_ui::Div {
     let strip = div().h(px(STRIP_H)).w_full().flex().gap(px(1.)).bg(t.bg_active);
     match counts.filter(|c| c.iter().any(|&n| n > 0)) {
         None => strip,
         Some(c) => {
             strip.bg(t.bg_panel).children(c.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| {
-                grow(div().h_full().flex_basis(px(0.)).min_w(px(1.)).bg(t.class(i as u32)), n)
+                let mut d = div().h_full().flex_basis(px(0.)).min_w(px(1.)).bg(t.class(i as u32));
+                d.style().flex_grow = Some(n as f32);
+                d
             }))
         }
     }
 }
 
-/// The strip's height: a hairline you can read at a glance, flush with the card's edge.
 const STRIP_H: f32 = 4.;
 
-/// A segment's share of the strip: flex-grow by its box count.
-fn grow(d: folo_ui::Div, n: u64) -> folo_ui::Div {
-    let mut d = d;
-    d.style().flex_grow = Some(n as f32);
-    d
-}
-
-/// The breakdown in words: classes largest first, "circle 5,523 · square 5,533", the first ten and
-/// the rest summed.
+/// The breakdown in words: classes largest first, the first ten and the rest summed.
 pub(crate) fn balance_text(classes: &[String], counts: &[u64]) -> String {
     let mut ranked: Vec<(usize, u64)> = counts.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -307,8 +242,7 @@ pub(crate) fn balance_text(classes: &[String], counts: &[u64]) -> String {
         ranked.iter().take(10).map(|&(i, n)| format!("{} {}", name(i), int(n))).collect();
     let rest = &ranked[ranked.len().min(10)..];
     if !rest.is_empty() {
-        let sum: u64 = rest.iter().map(|r| r.1).sum();
-        parts.push(format!("{} more classes {}", rest.len(), int(sum)));
+        parts.push(format!("{} more classes {}", rest.len(), int(rest.iter().map(|r| r.1).sum())));
     }
     parts.join(" · ")
 }
@@ -318,8 +252,6 @@ mod tests {
     use super::{balance_text, dataset_problem};
     use crate::api::ApiError;
 
-    /// x1-parity-7: a dataset whose images were deleted (the server answers 400 invalid_dataset)
-    /// reads "Can't read" on its card, as in Studio; a lost connection is not the dataset's fault.
     #[test]
     fn an_unreadable_dataset_is_named_on_its_card() {
         let e = |code: &str| ApiError::new(code, "x");
