@@ -1,5 +1,5 @@
-// Single vision benchmark (`#/benchmarks/<id>`): leaderboard, editable conditions plan, self-improvement loops, and dialogs.
-import ArrowLeft from '$icons/arrow-left';
+// Single vision benchmark (`#/benchmarks/<id>`): leaderboard, editable conditions plan, self-improvement loops tab, and dialogs.
+import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
@@ -12,82 +12,143 @@ import Trash from '$icons/trash-2';
 import WifiOff from '$icons/wifi-off';
 import { computed, css, effect, For, MediaQuery, onCleanup, onDocument, onWindow, signal, untrack } from 'fw';
 import { lastKnown, Now } from '$lib/api/freshness';
-import { ApiError, hub } from '$lib/api/index';
-import { LiveBench } from '$lib/api/liveBench';
-import { Resource } from '$lib/api/resource';
-import type { BenchEntry, BenchLoop, BenchPlan } from '$lib/api/types';
+import { hub } from '$lib/api/index';
+import type { Bench, BenchEntry, BenchLoop, BenchPlan, Dataset, LabelJob } from '$lib/api/types';
 import { clonePlan, editedPlanError, planCondition, samePlan, unreadableWeight } from '$lib/bench/plan';
 import { isEntryActive, isGeneratedBenchSource, isLoopActive, planEditable } from '$lib/bench/rules';
+import Sparkline from '$lib/charts/Sparkline';
 import { media } from '$lib/design/tokens';
-import { ago, date, num } from '$lib/format';
+import { ago, date, num, sentence } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import { pageCommands, type PageCommand } from '$lib/shell/pageCommands';
-import { gChord } from '$lib/shell/shortcuts';
 import { exportTableCsv, exportTableJson } from '$lib/tableExport';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
+import CodeText from '$lib/ui/CodeText';
 import Dialog from '$lib/ui/Dialog';
+import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
-import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
 import Ident from '$lib/ui/Ident';
 import InfoButton from '$lib/ui/InfoButton';
 import Menu, { type MenuItem } from '$lib/ui/Menu';
 import Meta from '$lib/ui/Meta';
 import Note from '$lib/ui/Note';
+import NoValue from '$lib/ui/NoValue';
 import { isDisconnected, OFFLINE_REASON } from '$lib/ui/offline';
+import Panel from '$lib/ui/Panel';
 import Skeleton from '$lib/ui/Skeleton';
+import StatusBadge from '$lib/ui/StatusBadge';
 import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
 import AddEntryDialog from './bench/AddEntryDialog';
-import { useAddQuery } from './bench/addQuery';
-import DesignDialog from './bench/DesignDialog';
-import { ConfirmDialog } from './bench/dialogForm';
-import EditBenchDialog from './bench/EditBenchDialog';
+import { boardOrder, compareHint, comparePath, compareReason, keepSelection } from './bench/charts';
+import { BenchPageShell, ConfirmDialog, isBenchEscapeBlocked, useAddQuery, useBenchLive, useConfirmAction } from './bench/dialogForm';
 import { leaderboardExport } from './bench/export';
 import Leaderboard from './bench/Leaderboard.tsx';
-import { boardOrder, compareHint, comparePath, compareReason, keepSelection } from './bench/leaderboard';
-import LoopsTab from './bench/LoopsTab';
+import { EditBenchDialog } from './bench/NewBenchDialog';
 import NewLoopDialog from './bench/NewLoopDialog';
-import PlanTab from './bench/PlanTab';
-import { benchUnavailable } from './bench/support';
-import Unsupported from './bench/Unsupported';
-import { classesText, entriesText, FINGERPRINT_HELP, FROZEN, imagesText, shortFingerprint, sourceKind, sourcePath } from './bench/words';
+import PlanTab, { DesignDialog } from './bench/PlanTab';
+import { classesText, entriesText, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
-import { labelUnavailable } from './label/support';
 import { tickingNow } from './runs/when';
 
 type Tab = 'leaderboard' | 'conditions' | 'loops';
-const hasOpenPopover = () => { try { return !!document.querySelector('[popover]:popover-open'); } catch { return false; } };
+
+function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: readonly BenchEntry[]; datasets: readonly Dataset[] | undefined; jobs: readonly LabelJob[] | undefined; onnew: () => void; offline?: boolean }) {
+  const clock = tickingNow();
+  const path = (l: BenchLoop) => `/benchmarks/${props.bench.id}/loops/${l.id}`;
+  const scores = (l: BenchLoop) => l.generations.map((g) => g.score).filter((s): s is number => s !== null);
+  const pool = (l: BenchLoop) => {
+    const p = l.config.pool;
+    return p.kind === 'dataset' ? `${props.datasets?.find((d) => d.id === p.dataset_id)?.name ?? p.dataset_id} · ${p.split ?? 'train'}` : (props.jobs?.find((j) => j.id === p.job_id)?.name ?? 'a labeling job');
+  };
+  const teacherArch = (l: BenchLoop) => {
+    const e = props.entries.find((x) => x.id === l.generations[0]?.entry_id);
+    return e?.contestant.kind === 'model' ? e.contestant.arch : null;
+  };
+  const newLoopButton = (size?: 'sm') => (
+    <Gate reason={props.offline ? OFFLINE_REASON : null}>{(why) => <Button size={size} icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onnew}>New loop</Button>}</Gate>
+  );
+
+  return (
+    <Panel title="Self-improvement loops" meta={props.loops.length ? String(props.loops.length) : undefined} pad="none" actions={() => <>{props.loops.length ? newLoopButton('sm') : null}</>}>
+      {!props.loops.length ? (
+        <EmptyState icon={Repeat} title="No loops yet" description="A loop tests whether a model's own labels can train a better one: it labels a pool of images by itself, a student trains on those labels alone, and this benchmark grades the student." actions={() => newLoopButton()} />
+      ) : (
+        <>
+          <div class="scroll">
+            <table class="table tall loops" aria-label={`Self-improvement loops of ${props.bench.name}`}>
+              <thead><tr><th class="lead">Loop</th><th class="w-st">Status</th><th class="w-sc">Score by generation</th><th class="w-v">Verdict</th><th class="r hide-md" style:width="104px">Started</th><th style:width="40px"><span class="sr-only">Open</span></th></tr></thead>
+              <tbody>
+                <For each={props.loops} key={(l) => l.id}>
+                  {(l) => {
+                    const s = computed(() => scores(l())), arch = computed(() => teacherArch(l()));
+                    return (
+                      <tr class="link" aria-label={l().name} onclick={() => router.go(path(l()))}>
+                        <td class="lead">
+                          <a class="name" href={href(path(l()))} onclick={(e) => e.stopPropagation()}>{l().name}</a>{' '}
+                          <span class="sub"><Meta>{arch.get() ? <span>teacher <Ident value={arch.get()!} /></span> : null}{l().config.student?.arch ? <span>student <Ident value={l().config.student!.arch!} /></span> : null}<span>pool {pool(l())}</span></Meta></span>{' '}
+                          {l().status === 'failed' ? <span class="cause" data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}
+                        </td>
+                        <td><StatusBadge plain state={loopStatus(l())} /></td>
+                        <td><span class="gens">{s.get().length >= 2 ? <Sparkline values={s.get()} width={56} height={20} color="var(--text-secondary)" fill={false} /> : null}<span class="num g-text">{s.get().length ? s.get().map(scoreText).join(' → ') : <NoValue label={isLoopActive(l()) ? 'no score yet' : 'no score'} />}</span></span></td>
+                        <td>{l().verdict ? <span class="verdict" title={VERDICT[l().verdict!].means}>{VERDICT[l().verdict!].word}</span> : <NoValue label={isLoopActive(l()) ? 'no verdict yet' : 'no verdict'} />}</td>
+                        <td class="r faint hide-md" title={date(l().created)}>{ago(l().created, clock.get())}</td>
+                        <td class="chev-cell"><ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" /></td>
+                      </tr>
+                    );
+                  }}
+                </For>
+              </tbody>
+            </table>
+          </div>
+          <ul class="rows" aria-label={`Self-improvement loops of ${props.bench.name}`}>
+            <For each={props.loops} key={(l) => l.id}>
+              {(l) => {
+                const s = computed(() => scores(l())), gens = () => l().config.generations ?? 1;
+                return (
+                  <li>
+                    <a class="m-row" href={href(path(l()))}>
+                      <span class="m-main">
+                        <span class="name truncate">{l().name}</span>
+                        <span class="m-meta num"><Meta><span>{loopStatus(l()).label}</span>{s.get().length > 1 ? <span>{scoreText(s.get()[0]!)} → {scoreText(s.get().at(-1)!)}</span> : s.get().length ? <span>{scoreText(s.get()[0]!)}</span> : null}<span>{gens()} {gens() === 1 ? 'generation' : 'generations'}</span></Meta></span>
+                        {l().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}
+                      </span>
+                      <span class="m-side">{l().verdict ? <span class="verdict">{VERDICT[l().verdict!].word}</span> : <StatusBadge plain dotOnly state={loopStatus(l())} />}</span>
+                    </a>
+                  </li>
+                );
+              }}
+            </For>
+          </ul>
+        </>
+      )}
+    </Panel>
+  );
+}
 
 export default function Benchmark() {
   const clock = tickingNow();
   const id = computed(() => router.route.params.id ?? '');
-  const tab = computed<Tab>(() => {
-    const t = router.route.query.get('tab');
-    return t === 'conditions' || t === 'loops' ? t : 'leaderboard';
-  });
+  const tab = computed<Tab>(() => { const t = router.route.query.get('tab'); return t === 'conditions' || t === 'loops' ? t : 'leaderboard'; });
   effect(() => {
     const l = router.route.query.get('loop');
     if (l && id.get() && router.route.name === 'benchmark' && router.location.name === 'benchmark')
       router.go(`/benchmarks/${encodeURIComponent(id.get())}/loops/${encodeURIComponent(l)}`, { replace: true });
   });
 
-  const system = new Resource((s) => hub.api.system(s));
-  const noBench = computed(() => benchUnavailable(system.data));
-  const noLabel = computed(() => labelUnavailable(system.data));
-  const catalog = new Resource((s) => (noBench.get() ? Promise.resolve(undefined) : hub.api.benchCatalog(s)));
-  const agents = new Resource((s) => (noBench.get() ? Promise.resolve(undefined) : noLabel.get() ? Promise.resolve([]) : hub.api.labelAgents(s)));
-  const models = new Resource((s) => (noBench.get() ? Promise.resolve(undefined) : hub.api.models(s)));
-  const datasets = new Resource((s) => (noBench.get() ? Promise.resolve(undefined) : hub.api.datasets(s)));
-  const jobs = new Resource((s) => (noBench.get() ? Promise.resolve(undefined) : noLabel.get() ? Promise.resolve([]) : hub.api.labelJobs(s)));
-  const live = new LiveBench(() => (noBench.get() ? null : id.get() || null));
+  const { live, unsupported, whenBench } = useBenchLive(() => id.get());
+  const catalog = whenBench((s) => hub.api.benchCatalog(s));
+  const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
+  const models = whenBench((s) => hub.api.models(s));
+  const datasets = whenBench((s) => hub.api.datasets(s));
+  const jobs = whenBench((s) => hub.api.labelJobs(s), { labelOnly: true });
   const choice = new AgentChoice(() => agents.data);
   const bench = computed(() => live.bench);
-  const unsupported = computed(() => benchUnavailable(system.data, live.error));
 
   ownCreateAction();
   effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench.get()?.name ?? id.get() }));
@@ -100,34 +161,24 @@ export default function Benchmark() {
   }
 
   // ---------- plan editing ----------
-  const draft = signal<BenchPlan>({ conditions: [] });
+  const draft = signal<BenchPlan>({ conditions: [] }), typed = signal<Record<string, string>>({});
   const editable = computed(() => !!bench.get() && planEditable(live.entries));
   const dirty = computed(() => !!bench.get() && editable.get() && !samePlan(draft.get(), bench.get()!.plan));
   const planKey = computed(() => (bench.get() ? `${bench.get()!.id}:${JSON.stringify(bench.get()!.plan)}` : ''));
-  const typed = signal<Record<string, string>>({});
   const hasUnreadable = computed(() => editable.get() && draft.get().conditions.some((c) => unreadableWeight(typed.get()[c.condition])));
   const unsaved = computed(() => dirty.get() || hasUnreadable.get());
-  const saving = signal(false);
-  const elsewhere = signal(false);
-  let sent: BenchPlan | null = null;
-  let shownKey = '';
-  let shownPlan: BenchPlan | null = null;
-  let mounted = true;
+  const saving = signal(false), elsewhere = signal(false);
+  let sent: BenchPlan | null = null, shownKey = '', shownPlan: BenchPlan | null = null, mounted = true;
   onCleanup(() => (mounted = false));
 
   effect(() => {
     const key = planKey.get();
     if (!key || key === shownKey) return;
     untrack(() => {
-      const b = bench.get()!;
-      const hadEdits = shownPlan !== null && (!samePlan(draft.get(), shownPlan) || hasUnreadable.get() || sent !== null);
-      if (!shownKey.startsWith(`${b.id}:`) || !hadEdits) {
-        draft.set(clonePlan(b.plan));
-        typed.set({});
-        elsewhere.set(false);
-      } else if (dirty.get() && !(sent && samePlan(b.plan, sent))) elsewhere.set(true);
-      shownKey = key;
-      shownPlan = clonePlan(b.plan);
+      const b = bench.get()!, hadEdits = shownPlan !== null && (!samePlan(draft.get(), shownPlan) || hasUnreadable.get() || sent !== null);
+      if (!shownKey.startsWith(`${b.id}:`) || !hadEdits) { draft.set(clonePlan(b.plan)); typed.set({}); elsewhere.set(false); }
+      else if (dirty.get() && !(sent && samePlan(b.plan, sent))) elsewhere.set(true);
+      shownKey = key; shownPlan = clonePlan(b.plan);
     });
   });
   effect(() => { if (!dirty.get()) untrack(() => elsewhere.set(false)); });
@@ -135,11 +186,7 @@ export default function Benchmark() {
   effect(() => {
     const d = draft.get();
     untrack(() => {
-      const t = typed.get();
-      const kept = Object.entries(t).filter(([c, v]) => {
-        const w = planCondition(d, c)?.weight;
-        return w !== undefined && (unreadableWeight(v) || Number(v) === w);
-      });
+      const t = typed.get(), kept = Object.entries(t).filter(([c, v]) => { const w = planCondition(d, c)?.weight; return w !== undefined && (unreadableWeight(v) || Number(v) === w); });
       if (kept.length !== Object.keys(t).length) typed.set(Object.fromEntries(kept));
     });
   });
@@ -159,25 +206,12 @@ export default function Benchmark() {
       if (hub.epoch !== epoch || hub.mode === 'connecting') return false;
       const now = bench.peek();
       // page-level: unmounted or switched benchmark while saving, or outside any modal dialog.
-      if (!mounted || !now || now.id !== benchId) {
-        toast.success('Plan saved', `${plan.conditions.length} conditions. It is fixed once the first entry runs.`);
-        return false;
-      }
-      if (!samePlan(now.plan, saved)) {
-        if (dirty.peek()) elsewhere.set(true);
-        toast.info('Plan saved, then changed elsewhere', 'Another tab or window saved its plan after yours. Save plan replaces it with yours; Discard shows it.');
-        return false;
-      }
-      elsewhere.set(false);
-      shownKey = `${benchId}:${JSON.stringify(now.plan)}`;
-      shownPlan = clonePlan(now.plan);
+      if (!mounted || !now || now.id !== benchId) { toast.success('Plan saved', `${plan.conditions.length} conditions. It is fixed once the first entry runs.`); return false; }
+      if (!samePlan(now.plan, saved)) { if (dirty.peek()) elsewhere.set(true); toast.info('Plan saved, then changed elsewhere', 'Another tab or window saved its plan after yours. Save plan replaces it with yours; Discard shows it.'); return false; }
+      elsewhere.set(false); shownKey = `${benchId}:${JSON.stringify(now.plan)}`; shownPlan = clonePlan(now.plan);
       // page-level: Save plan completes outside any modal dialog.
-      if (!samePlan(draft.peek(), plan) || hasUnreadable.peek()) {
-        toast.info('Earlier plan saved', 'Edits made while saving are still unsaved.');
-        return false;
-      }
-      draft.set(clonePlan(saved));
-      typed.set({});
+      if (!samePlan(draft.peek(), plan) || hasUnreadable.peek()) { toast.info('Earlier plan saved', 'Edits made while saving are still unsaved.'); return false; }
+      draft.set(clonePlan(saved)); typed.set({});
       toast.success('Plan saved', `${plan.conditions.length} conditions. It is fixed once the first entry runs.`);
       return true;
     } catch (e) {
@@ -186,22 +220,13 @@ export default function Benchmark() {
       toast.error(e, 'Could not save the plan');
       return false;
     } finally {
-      sent = null;
-      saving.set(false);
+      sent = null; saving.set(false);
     }
   }
-  const discard = () => {
-    const b = bench.peek();
-    if (!b || saving.peek()) return;
-    draft.set(clonePlan(b.plan));
-    typed.set({});
-  };
+  const discard = () => { const b = bench.peek(); if (b && !saving.peek()) (draft.set(clonePlan(b.plan)), typed.set({})); };
 
   const leaving = signal<{ proceed: () => void } | null>(null);
-  effect(() => {
-    const off = router.guard((to, proceed) => (!unsaved.get() || to.path === router.route.path ? true : (leaving.set({ proceed }), false)));
-    return () => void off();
-  });
+  effect(() => { const off = router.guard((to, proceed) => (!unsaved.get() || to.path === router.route.path ? true : (leaving.set({ proceed }), false))); return () => void off(); });
   async function answer(keep: 'save' | 'discard') {
     if (saving.peek()) return;
     const ask = leaving.peek(), startPath = router.location.path;
@@ -212,12 +237,9 @@ export default function Benchmark() {
   }
   onWindow('beforeunload', (e: BeforeUnloadEvent) => { if (unsaved.peek()) e.preventDefault(); });
 
-  // ---------- entries & selection ----------
+  // ---------- entries, selection & actions ----------
   const selected = signal<string[]>([]);
-  effect(() => {
-    const kept = keepSelection(selected.get(), live.entries);
-    if (kept.length !== selected.get().length) untrack(() => selected.set(kept));
-  });
+  effect(() => { const kept = keepSelection(selected.get(), live.entries); if (kept.length !== selected.get().length) untrack(() => selected.set(kept)); });
   const comparing = computed(() => selected.get().length >= 2);
   function clearSelection() {
     selected.set([]);
@@ -226,8 +248,7 @@ export default function Benchmark() {
   onDocument('keydown', (e) => {
     const onCheckbox = e.target instanceof HTMLInputElement && e.target.type === 'checkbox';
     if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || (!onCheckbox && isTyping(e))) return;
-    if (tab.peek() !== 'leaderboard' || !selected.peek().length) return;
-    if (gChord.peek() || hasOpenPopover() || document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open')) return;
+    if (tab.peek() !== 'leaderboard' || !selected.peek().length || isBenchEscapeBlocked()) return;
     e.preventDefault();
     selected.set([]);
     queueMicrotask(() => { if (!document.activeElement || document.activeElement === document.body) document.querySelector<HTMLElement>('h1[data-route-focus]')?.focus(); });
@@ -243,117 +264,77 @@ export default function Benchmark() {
     // page-level: AddEntryDialog closes before calling onstarted.
     toast.success(
       e.status === 'done' ? 'Entry scored' : 'Entry added',
-      e.status === 'done' && e.score
-        ? `${e.name} · score ${e.score.total.toFixed(1)}`
-        : `${e.name} · ${e.status === 'queued' ? (e.contestant.kind === 'agent' ? 'starting' : 'waiting for the GPU') : 'running'}`,
+      e.status === 'done' && e.score ? `${e.name} · score ${e.score.total.toFixed(1)}` : `${e.name} · ${e.status === 'queued' ? (e.contestant.kind === 'agent' ? 'starting' : 'waiting for the GPU') : 'running'}`,
     );
   }
 
-  const stopping = signal<BenchEntry | null>(null);
-  const stopBusy = signal(false);
-  const stopStatus = new DialogStatus();
-  const removing = signal<BenchEntry | null>(null);
-  const removeBusy = signal(false);
-  const removeStatus = new DialogStatus();
-  const deleteOpen = signal(false);
-  const deleteBusy = signal(false);
-  const deleteStatus = new DialogStatus();
-
-  async function runConfirmed(opts: {
-    busy: typeof stopBusy;
-    status: DialogStatus;
-    errTitle: string;
-    isOpen: () => boolean;
-    task: (benchId: string, epoch: number) => Promise<void>;
-  }) {
-    const b = bench.peek();
-    if (!b || opts.busy.peek()) return;
-    const benchId = b.id, epoch = hub.epoch;
-    opts.busy.set(true);
-    try {
-      await opts.task(benchId, epoch);
-    } catch (err) {
-      if (mounted && bench.peek()?.id === benchId && hub.epoch === epoch && opts.isOpen()) opts.status.error(err, opts.errTitle);
-      // page-level: confirm dialog is closed, unmounted, or on another benchmark.
-      else if (hub.epoch === epoch) toast.error(err, opts.errTitle);
-    } finally {
-      opts.busy.set(false);
-    }
-  }
+  const ctx = () => bench.peek()?.id ?? '';
+  const stopAct = useConfirmAction<BenchEntry | null>(null, ctx);
+  const removeAct = useConfirmAction<BenchEntry | null>(null, ctx);
+  const deleteAct = useConfirmAction(false, ctx);
 
   const stopEntry = () => {
-    const e = stopping.peek();
-    if (!e) return;
-    const targetId = e.id, mark = live.mark();
-    void runConfirmed({
-      busy: stopBusy, status: stopStatus, errTitle: 'Could not stop the entry', isOpen: () => stopping.peek()?.id === targetId,
-      task: async (benchId, epoch) => {
-        const stopped = await hub.api.stopBenchEntry(benchId, targetId);
-        const same = mounted && bench.peek()?.id === benchId && hub.epoch === epoch;
-        if (same) live.putEntry(stopped, mark);
-        if (same && stopping.peek()?.id === targetId) stopping.set(null);
+    const b = bench.peek(), e = stopAct.open.peek();
+    if (!b || !e) return;
+    const mark = live.mark();
+    void stopAct.run({
+      errTitle: 'Could not stop the entry', isOpen: () => stopAct.open.peek()?.id === e.id,
+      task: async () => {
+        const stopped = await hub.api.stopBenchEntry(b.id, e.id);
+        return (same) => { if (same) live.putEntry(stopped, mark); if (same && stopAct.open.peek()?.id === e.id) stopAct.open.set(null); };
       },
     });
   };
   const removeEntry = () => {
-    const e = removing.peek();
-    if (!e) return;
-    const targetId = e.id;
-    void runConfirmed({
-      busy: removeBusy, status: removeStatus, errTitle: 'Could not delete the entry', isOpen: () => removing.peek()?.id === targetId,
-      task: async (benchId, epoch) => {
-        await hub.api.deleteBenchEntry(benchId, targetId);
-        const same = mounted && bench.peek()?.id === benchId && hub.epoch === epoch;
-        if (same) live.dropEntry(targetId);
-        if (same && removing.peek()?.id === targetId) removing.set(null);
-        // page-level: confirm dialog closed above or moved off this benchmark.
-        if (hub.epoch === epoch) toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+    const b = bench.peek(), e = removeAct.open.peek();
+    if (!b || !e) return;
+    void removeAct.run({
+      errTitle: 'Could not delete the entry', isOpen: () => removeAct.open.peek()?.id === e.id,
+      task: async () => {
+        await hub.api.deleteBenchEntry(b.id, e.id);
+        return (same) => {
+          if (same) live.dropEntry(e.id);
+          if (same && removeAct.open.peek()?.id === e.id) removeAct.open.set(null);
+          // page-level: confirm dialog closed above or moved off this benchmark.
+          toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+        };
       },
     });
   };
-  const remove = () => {
+  const removeBench = () => {
     const b = bench.peek();
     if (!b) return;
-    const startPath = router.location.path;
-    void runConfirmed({
-      busy: deleteBusy, status: deleteStatus, errTitle: 'Could not delete the benchmark', isOpen: () => deleteOpen.peek(),
-      task: async (benchId, epoch) => {
-        await hub.api.deleteBench(benchId);
-        if (mounted && bench.peek()?.id === benchId && hub.epoch === epoch) deleteOpen.set(false);
-        if (hub.epoch === epoch) toast.success(`Deleted ${b.name}`, 'Its images, entries and loops are gone. Models, runs and datasets were not touched.');
-        if (mounted && router.location.path === startPath && hub.epoch === epoch) router.go('/benchmarks', { replace: true });
+    void deleteAct.run({
+      errTitle: 'Could not delete the benchmark', isOpen: () => deleteAct.open.peek(),
+      task: async () => {
+        await hub.api.deleteBench(b.id);
+        return (same, startPath) => {
+          const onRoute = mounted && router.location.path === startPath;
+          if (same || onRoute) deleteAct.open.set(false);
+          // page-level: confirm dialog closed above or moved off this benchmark.
+          toast.success(`Deleted ${b.name}`, 'Its images, entries and loops are gone. Models, runs and datasets were not touched.');
+          if (onRoute) router.go('/benchmarks', { replace: true });
+        };
       },
     });
   };
 
-  const editOpen = signal(false);
-  const designOpen = signal(false);
-  const loopOpen = signal(false);
-  const busyWhy = computed(() =>
-    bench.get()?.active || live.entries.some(isEntryActive) || live.loops.some(isLoopActive) ? 'Stop its running entries and loops first' : null,
-  );
+  const editOpen = signal(false), designOpen = signal(false), loopOpen = signal(false);
+  const busyWhy = computed(() => (bench.get()?.active || live.entries.some(isEntryActive) || live.loops.some(isLoopActive) ? 'Stop its running entries and loops first' : null));
   function loopStarted(l: BenchLoop) {
     live.putLoop(l, live.mark());
     // page-level: NewLoopDialog has already closed.
-    toast.success(`Loop ${l.name} started`, 'Its first generation is under way.', {
-      label: 'Open loop',
-      run: () => router.go(`/benchmarks/${encodeURIComponent(id.peek())}/loops/${encodeURIComponent(l.id)}`),
-    });
+    toast.success(`Loop ${l.name} started`, 'Its first generation is under way.', { label: 'Open loop', run: () => router.go(`/benchmarks/${encodeURIComponent(id.peek())}/loops/${encodeURIComponent(l.id)}`) });
   }
   async function copyFingerprint() {
     const b = bench.peek();
     if (!b) return;
     // page-level: header menu / fingerprint button outside any dialog.
-    try {
-      await navigator.clipboard.writeText(b.fingerprint);
-      toast.success('Fingerprint copied', b.fingerprint);
-    } catch {
-      toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the fingerprint');
-    }
+    try { await navigator.clipboard.writeText(b.fingerprint); toast.success('Fingerprint copied', b.fingerprint); }
+    catch { toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the fingerprint'); }
   }
 
-  const phone = new MediaQuery(media.phone, false);
-  const now = new Now(() => live.lost !== null);
+  const phone = new MediaQuery(media.phone, false), now = new Now(() => live.lost !== null);
   const offline = computed(() => isDisconnected(live.error) || isDisconnected(live.resyncError));
   const addWhy = computed(() => (offline.get() ? OFFLINE_REASON : unsaved.get() ? 'Save or discard the plan’s changes first' : null));
   const designWhy = computed(() => (!bench.get() ? null : !editable.get() ? FROZEN : null));
@@ -368,8 +349,8 @@ export default function Benchmark() {
   function exportBoard(format: 'csv' | 'json') {
     const b = bench.peek(), entries = board.peek();
     if (!b || !entries.length) return;
-    const payload = leaderboardExport(b, entries, agents.data);
-    const ok = format === 'csv' ? exportTableCsv(payload.filenameBase, payload.headers, payload.rows) : exportTableJson(payload.filenameBase, payload.json);
+    const p = leaderboardExport(b, entries, agents.data);
+    const ok = format === 'csv' ? exportTableCsv(p.filenameBase, p.headers, p.rows) : exportTableJson(p.filenameBase, p.json);
     // page-level: header overflow menu or command palette, outside any dialog.
     if (ok) toast.success(`Exported ${format.toUpperCase()}`, `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'} from ${b.name}.`);
   }
@@ -377,11 +358,8 @@ export default function Benchmark() {
   const menu = computed<MenuItem[]>(() => [
     { label: 'Edit name and description', icon: Pencil, onclick: () => editOpen.set(true) },
     { label: 'Copy fingerprint', icon: Copy, onclick: () => void copyFingerprint() },
-    ...(hasEntries.get() ? [
-      { label: 'Export leaderboard CSV', icon: Download, onclick: () => exportBoard('csv') },
-      { label: 'Export leaderboard JSON', icon: Download, onclick: () => exportBoard('json') },
-    ] : []),
-    { label: 'Delete benchmark', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) },
+    ...(hasEntries.get() ? [{ label: 'Export leaderboard CSV', icon: Download, onclick: () => exportBoard('csv') }, { label: 'Export leaderboard JSON', icon: Download, onclick: () => exportBoard('json') }] : []),
+    { label: 'Delete benchmark', icon: Trash, danger: true, onclick: () => deleteAct.open.set(true) },
   ]);
 
   pageCommands((): PageCommand[] => {
@@ -391,55 +369,33 @@ export default function Benchmark() {
       ...(!addWhy.get() ? [{ id: 'bench-add', label: 'Add entry', match: ['New entry', 'Benchmark a model'], icon: Plus, run: () => !addWhy.peek() && openAdd('model') }] : []),
       ...(comparing.get() ? [{ id: 'bench-compare', label: 'Compare selected entries', icon: GitCompare, run: () => router.go(comparePath(b.id, selected.peek(), board.peek())) }] : []),
       ...(editable.get() ? [{ id: 'bench-design', label: 'Design the plan with an agent', icon: Sparkles, run: () => (setQuery({ tab: 'conditions' }), designOpen.set(true)) }] : []),
-      ...live.entries.filter((x) => x.status === 'running' || x.status === 'queued').map((e) => ({ id: `bench-stop-${e.id}`, label: `Stop entry ${e.name}`, icon: Square, run: () => stopping.set(e) })),
+      ...live.entries.filter((x) => x.status === 'running' || x.status === 'queued').map((e) => ({ id: `bench-stop-${e.id}`, label: `Stop entry ${e.name}`, icon: Square, run: () => stopAct.open.set(e) })),
       ...(!offline.get() ? [{ id: 'bench-loop-new', label: 'New self-improvement loop', match: ['New loop'], icon: Repeat, run: () => (setQuery({ tab: 'loops' }), loopOpen.set(true)) }] : []),
-      ...(hasEntries.get() ? [
-        { id: 'bench-export-csv', label: 'Export leaderboard CSV', icon: Download, run: () => exportBoard('csv') },
-        { id: 'bench-export-json', label: 'Export leaderboard JSON', icon: Download, run: () => exportBoard('json') },
-      ] : []),
+      ...(hasEntries.get() ? [{ id: 'bench-export-csv', label: 'Export leaderboard CSV', icon: Download, run: () => exportBoard('csv') }, { id: 'bench-export-json', label: 'Export leaderboard JSON', icon: Download, run: () => exportBoard('json') }] : []),
       { id: 'bench-fingerprint', label: 'Copy fingerprint', icon: Copy, run: () => void copyFingerprint() },
     ];
   });
 
   const b = () => bench.get()!;
-  const addButton = (why: () => string | undefined) => (
-    <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => !addWhy.peek() && openAdd('model')}>Add entry</Button>
-  );
-
   return (
-    <>
-      {unsupported.get() ? (
-        <Page title="Benchmarks"><Unsupported /></Page>
-      ) : live.error && !bench.get() ? (
-        <Page title="Benchmark" actions={() => <Button icon={ArrowLeft} href={href('/benchmarks')}>All benchmarks</Button>}>
-          {live.error instanceof ApiError && live.error.status === 404
-            ? <ErrorState error={live.error} title="Benchmark not found" />
-            : <ErrorState error={live.error} title="Could not load this benchmark" retry={() => live.retry()} />}
-        </Page>
-      ) : !bench.get() || live.loading ? (
-        <div class="sk-page" aria-busy="true" aria-label="Loading benchmark">
+    <BenchPageShell
+      unsupported={unsupported.get()} live={live} title="Benchmark" errorTitle="Could not load this benchmark" loadingLabel="Loading benchmark"
+      skeleton={() => (
+        <>
           <div class="sk-head"><Skeleton w="min(240px, 60%)" h="24px" /><Skeleton w="min(420px, 90%)" h="14px" /></div>
           <div class="sk-head"><Skeleton w="min(500px, 90%)" h="12px" /><Skeleton w="min(380px, 70%)" h="12px" /></div>
           <div class="sk-tabs"><Skeleton w="96px" h="14px" /><Skeleton w="88px" h="14px" /><Skeleton w="56px" h="14px" /></div>
           <div class="sk-board">
             <div class="sk-title"><Skeleton w="96px" h="14px" /></div>
-            <For each={[0, 1, 2, 3, 4]} key={(i) => i}>
-              {() => (
-                <div class="sk-row">
-                  <span class="sk-name"><Skeleton w="140px" h="12px" /><Skeleton w="100px" h="10px" /></span>
-                  <Skeleton w="40px" h="16px" />
-                  <Skeleton w="66px" h="20px" />
-                  <span class="sk-plot"><Skeleton h="6px" /></span>
-                </div>
-              )}
-            </For>
+            <For each={[0, 1, 2, 3, 4]} key={(i) => i}>{() => <div class="sk-row"><span class="sk-name"><Skeleton w="140px" h="12px" /><Skeleton w="100px" h="10px" /></span><Skeleton w="40px" h="16px" /><Skeleton w="66px" h="20px" /><span class="sk-plot"><Skeleton h="6px" /></span></div>}</For>
           </div>
-        </div>
-      ) : (
+        </>
+      )}
+    >
+      {() => (
         <>
           <Page
-            title={b().name}
-            inlineActions
+            title={b().name} inlineActions
             lead={() => (
               <>
                 {isGeneratedBenchSource(b().source) ? <Badge tone="info">Generated</Badge> : null}
@@ -449,13 +405,8 @@ export default function Benchmark() {
             sub={() => (
               <Meta>
                 <span>
-                  {sourceKnown.get() ? (
-                    <a class="link" href={href(sourcePath(b().source))}>{b().source_name}</a>
-                  ) : (
-                    <>
-                      <span title={sourceKnown.get() === false ? 'No longer on this server; the benchmark keeps its own copy of the images.' : undefined}>{b().source_name}</span>
-                      {sourceKnown.get() === false ? <Note text="deleted since" /> : null}
-                    </>
+                  {sourceKnown.get() ? <a class="link" href={href(sourcePath(b().source))}>{b().source_name}</a> : (
+                    <><span title={sourceKnown.get() === false ? 'No longer on this server; the benchmark keeps its own copy of the images.' : undefined}>{b().source_name}</span>{sourceKnown.get() === false ? <Note text="deleted since" /> : null}</>
                   )}
                 </span>
                 <span>{sourceKind(b().source)}</span>
@@ -475,30 +426,21 @@ export default function Benchmark() {
                         {tab.get() === 'leaderboard' ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
                         {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
                         <Gate reason={compareReason(selected.get().length)}>
-                          {(why) => (
-                            <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={comparing.get() ? href(comparePath(b().id, selected.get(), board.get())) : undefined}>
-                              Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}
-                            </Button>
-                          )}
+                          {(why) => <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={comparing.get() ? href(comparePath(b().id, selected.get(), board.get())) : undefined}>Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}</Button>}
                         </Gate>
                       </>
                     ) : null}
                     {addWhy.get() && addWhy.get() !== OFFLINE_REASON ? <span class="cmp-hint" data-gate-why>{addWhy.get()}</span> : null}
                   </>
                 ) : null}
-                <Gate reason={addWhy.get()}>{addButton}</Gate>
+                <Gate reason={addWhy.get()}>{(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => !addWhy.peek() && openAdd('model')}>Add entry</Button>}</Gate>
                 <Menu label="More benchmark actions" items={menu.get()} />
               </>
             )}
           >
             <div class="about">
-              {b().description.trim() ? (
-                <p class="desc">{b().description}</p>
-              ) : (
-                <p class="desc none">
-                  No description yet. Say where the camera is and what makes the job hard: an agent designing the plan reads it.{' '}
-                  <button type="button" class="inline" onclick={() => editOpen.set(true)}>Add a description</button>
-                </p>
+              {b().description.trim() ? <p class="desc">{b().description}</p> : (
+                <p class="desc none">No description yet. Say where the camera is and what makes the job hard: an agent designing the plan reads it. <button type="button" class="inline" onclick={() => editOpen.set(true)}>Add a description</button></p>
               )}
               <div class="fp">
                 <InfoButton label="What the fingerprint is for" trigger={() => <>Fingerprint</>} text={FINGERPRINT_HELP} />
@@ -508,104 +450,50 @@ export default function Benchmark() {
             </div>
             <div class="tabs">
               <Tabs
-                label="Benchmark views"
-                idPrefix="bn-tab"
-                tabs={[
-                  { value: 'leaderboard', label: 'Leaderboard', meta: String(live.entries.length) },
-                  { value: 'conditions', label: 'Conditions', meta: String(b().plan.conditions.length) },
-                  { value: 'loops', label: 'Loops', meta: String(live.loops.length) },
-                ]}
-                value={tab.get()}
-                onchange={(t) => setQuery({ tab: t === 'leaderboard' ? null : t })}
+                label="Benchmark views" idPrefix="bn-tab" value={tab.get()} onchange={(t) => setQuery({ tab: t === 'leaderboard' ? null : t })}
+                tabs={[{ value: 'leaderboard', label: 'Leaderboard', meta: String(live.entries.length) }, { value: 'conditions', label: 'Conditions', meta: String(b().plan.conditions.length) }, { value: 'loops', label: 'Loops', meta: String(live.loops.length) }]}
               />
             </div>
             <div id="bn-tab-panel" role="tabpanel" aria-labelledby={`bn-tab-${tab.get()}`} class="panel">
               {tab.get() === 'conditions' ? (
                 catalog.data ? (
-                  <PlanTab
-                    bench={b()} editable={editable.get()} catalog={catalog.data} agents={agents.data}
-                    bind:draft={draft} bind:typed={typed} error={planWhy.get()} elsewhere={elsewhere.get()}
-                    dirty={dirty.get()} hasUnreadable={hasUnreadable.get()} saving={saving.get()}
-                    onsave={() => void savePlan()} ondiscard={discard} ondesign={() => designOpen.set(true)} designWhy={designWhy.get()}
-                  />
-                ) : catalog.error ? (
-                  <ErrorState error={catalog.error} title="Could not load the conditions" retry={() => catalog.refresh()} />
-                ) : <Skeleton h="480px" r="var(--radius-lg)" />
+                  <PlanTab bench={b()} editable={editable.get()} catalog={catalog.data} agents={agents.data} bind:draft={draft} bind:typed={typed} error={planWhy.get()} elsewhere={elsewhere.get()} dirty={dirty.get()} hasUnreadable={hasUnreadable.get()} saving={saving.get()} onsave={() => void savePlan()} ondiscard={discard} ondesign={() => designOpen.set(true)} designWhy={designWhy.get()} />
+                ) : catalog.error ? <ErrorState error={catalog.error} title="Could not load the conditions" retry={() => catalog.refresh()} /> : <Skeleton h="480px" r="var(--radius-lg)" />
               ) : tab.get() === 'loops' ? (
                 <LoopsTab bench={b()} loops={live.loops} entries={live.entries} datasets={datasets.data} jobs={jobs.data} onnew={() => loopOpen.set(true)} offline={offline.get()} />
               ) : (
-                <Leaderboard
-                  bench={b()} entries={live.entries} catalog={catalog.data} agents={agents.data}
-                  bind:selected={selected} lost={live.lost !== null} addWhy={addWhy.get()}
-                  onadd={() => !addWhy.peek() && openAdd('model')} onstop={(e) => stopping.set(e)} ondelete={(e) => removing.set(e)}
-                  oncompare={() => router.go(comparePath(b().id, selected.peek(), board.peek()))}
-                />
+                <Leaderboard bench={b()} entries={live.entries} catalog={catalog.data} agents={agents.data} bind:selected={selected} lost={live.lost !== null} addWhy={addWhy.get()} onadd={() => !addWhy.peek() && openAdd('model')} onstop={(e) => stopAct.open.set(e)} ondelete={(e) => removeAct.open.set(e)} oncompare={() => router.go(comparePath(b().id, selected.peek(), board.peek()))} />
               )}
             </div>
           </Page>
-          <AddEntryDialog
-            bind:open={addOpen} bind:kind={addKind} bench={b()} catalog={catalog.data} entries={live.entries}
-            models={models.data} modelsError={models.error} agents={agents.data} agentsError={agents.error}
-            retryAgents={() => agents.refresh()} choice={choice} blockedReason={addWhy.get()}
-            registerClose={(fn) => (closeAdd = fn)} onstarted={started}
-          />
-          {catalog.data ? (
-            <DesignDialog
-              bind:open={designOpen} bench={b()} catalog={catalog.data} current={draft.get()}
-              agents={agents.data} agentsError={agents.error} retryAgents={() => agents.refresh()} choice={choice}
-              onuse={(p) => { typed.set({}); draft.set(clonePlan(p)); }}
-            />
-          ) : null}
+          <AddEntryDialog bind:open={addOpen} bind:kind={addKind} bench={b()} catalog={catalog.data} entries={live.entries} models={models.data} modelsError={models.error} agents={agents.data} agentsError={agents.error} retryAgents={() => agents.refresh()} choice={choice} blockedReason={addWhy.get()} registerClose={(fn) => (closeAdd = fn)} onstarted={started} />
+          {catalog.data ? <DesignDialog bind:open={designOpen} bench={b()} catalog={catalog.data} current={draft.get()} agents={agents.data} agentsError={agents.error} retryAgents={() => agents.refresh()} choice={choice} onuse={(p) => { typed.set({}); draft.set(clonePlan(p)); }} /> : null}
           <NewLoopDialog bind:open={loopOpen} bench={b()} models={models.data} datasets={datasets.data} jobs={jobs.data} entries={live.entries} onstarted={loopStarted} />
           <EditBenchDialog bind:open={editOpen} bench={b()} onsave={(change) => live.act(() => hub.api.updateBench(b().id, change))} />
-          <ConfirmDialog
-            open={!!stopping.get()} busy={stopBusy.get()} status={stopStatus}
-            title={`Stop ${stopping.get()?.name ?? 'the entry'}?`}
-            description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept."
-            cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square}
-            onClose={() => stopping.set(null)} onConfirm={stopEntry}
-          />
-          <ConfirmDialog
-            open={!!removing.get()} busy={removeBusy.get()} status={removeStatus}
-            title={`Delete ${removing.get()?.name ?? 'the entry'}?`}
-            description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched."
-            confirmLabel="Delete entry" icon={Trash}
-            onClose={() => removing.set(null)} onConfirm={removeEntry}
-          />
-          <ConfirmDialog
-            open={deleteOpen.get()} busy={deleteBusy.get()} status={deleteStatus}
-            title={`Delete ${b().name}?`}
-            description="Removes the benchmark, its copy of the images, its entries and its loops. Models, runs and datasets (a loop's included) are not touched."
-            confirmLabel="Delete benchmark" icon={Trash} reason={busyWhy.get()}
-            onClose={() => deleteOpen.set(false)} onConfirm={remove}
-          />
+          <ConfirmDialog open={!!stopAct.open.get()} busy={stopAct.busy.get()} status={stopAct.status} title={`Stop ${stopAct.open.get()?.name ?? 'the entry'}?`} description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept." cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square} onClose={() => stopAct.open.set(null)} onConfirm={stopEntry} />
+          <ConfirmDialog open={!!removeAct.open.get()} busy={removeAct.busy.get()} status={removeAct.status} title={`Delete ${removeAct.open.get()?.name ?? 'the entry'}?`} description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched." confirmLabel="Delete entry" icon={Trash} onClose={() => removeAct.open.set(null)} onConfirm={removeEntry} />
+          <ConfirmDialog open={deleteAct.open.get()} busy={deleteAct.busy.get()} status={deleteAct.status} title={`Delete ${b().name}?`} description="Removes the benchmark, its copy of the images, its entries and its loops. Models, runs and datasets (a loop's included) are not touched." confirmLabel="Delete benchmark" icon={Trash} reason={busyWhy.get()} onClose={() => deleteAct.open.set(false)} onConfirm={removeBench} />
           <Dialog
-            open={!!leaving.get()}
-            title="Save the plan?"
+            open={!!leaving.get()} title="Save the plan?" size="sm" onclose={() => leaving.set(null)} onbeforeclose={() => !saving.peek()}
             description={`${b().name}'s plan has changes you have not saved.${elsewhere.get() ? ' It was also saved from another tab or window while you edited: Save plan replaces that with yours; Discard keeps that one.' : ''}`}
-            size="sm"
-            onclose={() => leaving.set(null)}
-            onbeforeclose={() => !saving.peek()}
             footer={() => (
               <>
                 <Button disabled={saving.get()} onclick={() => answer('discard')}>Discard changes</Button>
                 {planWhy.get() ? <p class="why" data-gate-why>{planWhy.get()}</p> : null}
-                <Gate reason={planWhy.get() ? 'Fix the plan first' : null}>
-                  {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={() => answer('save')}>Save plan</Button>}
-                </Gate>
+                <Gate reason={planWhy.get() ? 'Fix the plan first' : null}>{(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={() => answer('save')}>Save plan</Button>}</Gate>
               </>
             )}
           />
         </>
       )}
-    </>
+    </BenchPageShell>
   );
 }
 
 css`
   .count { font-weight: var(--weight-regular); margin-left: var(--space-1); }
   .cmp-hint { align-self: center; white-space: nowrap; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .link, .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  a.link, .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .about { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3) var(--space-8); margin-top: calc(-1 * var(--space-2)); }
   .desc { max-inline-size: var(--measure-dialog); color: var(--text-secondary); }
   .desc.none { color: var(--text-tertiary); }
@@ -613,25 +501,42 @@ css`
   .tabs { margin-bottom: calc(var(--space-1) * -1); }
   .panel { display: grid; gap: var(--space-5); min-width: 0; }
   .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (min-width: 768px) and (max-width: 1023px) {
-    .cmp-hint { display: none; }
-  }
-  @media (max-width: 1023px) {
-    .about { flex-direction: column; gap: var(--space-2); }
-  }
-  .sk-page { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
-  .sk-head { display: grid; gap: var(--space-2); }
+  .sk-head, .sk-name { display: grid; gap: var(--space-2); }
   .sk-tabs { display: flex; gap: var(--space-5); padding-bottom: var(--space-3); border-bottom: 1px solid var(--line-subtle); }
   .sk-board { border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
   .sk-title { display: flex; align-items: center; height: 40px; padding: 0 var(--space-4); }
   .sk-row { display: grid; grid-template-columns: minmax(0, 1fr) 40px 66px minmax(0, 200px); align-items: center; gap: var(--space-6); height: 48px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .sk-name { display: grid; gap: var(--space-2); }
+  .scroll { overflow-x: auto; }
+  .name { display: block; color: var(--text-primary); }
+  .loops td.lead { max-width: 0; white-space: normal; }
+  .cause { display: block; margin-top: 2px; white-space: normal; max-inline-size: var(--measure-dialog); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .w-st { width: 176px; }
+  .w-sc { width: 232px; }
+  .w-v { width: 120px; }
+  .gens { display: flex; align-items: center; gap: var(--space-2); }
+  .g-text { color: var(--text-secondary); font-size: var(--type-sm-size); }
+  .verdict { font-weight: var(--weight-medium); }
+  .chev-cell { padding-right: var(--space-3); color: var(--text-tertiary); }
+  .rows { display: none; }
+  @media (min-width: 768px) and (max-width: 1023px) { .cmp-hint { display: none; } }
+  @media (max-width: 1023px) {
+    .about { flex-direction: column; gap: var(--space-2); }
+    .w-st { width: 160px; }
+    .w-sc { width: 200px; }
+    .w-v { width: 96px; }
+  }
   @media (max-width: 767px) {
     .sk-row { grid-template-columns: minmax(0, 1fr) 40px; height: 56px; }
     .sk-row > :global(:nth-child(3)), .sk-plot { display: none; }
-  }
-  @media (max-width: 767px) {
-    .sk-page { padding: var(--space-4); }
     .why { flex-basis: 100%; }
+    .scroll { display: none; }
+    .rows { display: block; }
+    .rows li + li { border-top: 1px solid var(--line-subtle); }
+    .m-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 56px; padding: var(--space-2) var(--space-4); text-align: left; }
+    .m-row:active { background: var(--bg-hover); }
+    .m-main { flex: 1; min-width: 0; display: grid; }
+    .rows .name { font-weight: var(--weight-medium); }
+    .m-cause, .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+    .m-side { flex-shrink: 0; }
   }
 `;

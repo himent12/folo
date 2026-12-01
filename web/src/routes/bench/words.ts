@@ -1,38 +1,17 @@
 // Shared wording, formatting, and reading helpers for benchmark screens (docs/BENCH.md vocabulary).
 import type {
-  Bench,
-  BenchAccuracy,
-  BenchAxis,
-  BenchAxisScore,
-  BenchCalibration,
-  BenchCalibrationBin,
-  BenchCatalog,
-  BenchEntry,
-  BenchGeneration,
-  BenchLabelPoint,
-  BenchLabels,
-  BenchLoop,
-  BenchLoopPhase,
-  BenchLoopVerdict,
-  BenchReadiness,
-  BenchResult,
-  BenchSelfLabeling,
-  BenchSource,
-  LabelAgent,
-  Model,
-  RunStatus,
+  Bench, BenchAccuracy, BenchAxis, BenchAxisScore, BenchCalibration, BenchCalibrationBin, BenchCatalog,
+  BenchEntry, BenchGeneration, BenchLabelPoint, BenchLabels, BenchLoop, BenchLoopPhase, BenchLoopVerdict,
+  BenchReadiness, BenchResult, BenchSelfLabeling, BenchSource, LabelAgent, Model, RunStatus,
 } from '$lib/api/types';
 import { AXIS_NAME, isGeneratedBenchSource, TARGET_PRECISION } from '$lib/bench/rules';
 import { MIN_LABELS } from '$lib/bench/score';
 import { compact, conf, metric, ms, num, pct, sentence, usd } from '$lib/format';
 import { AGENT_NAME } from '$lib/label';
 import { modelLabel, tokens } from '../label/words';
-import { overlaps } from './leaderboard';
+import { overlaps } from './charts';
 
-interface OwnStatus {
-  status: RunStatus;
-  label: string;
-}
+interface OwnStatus { status: RunStatus; label: string; }
 
 const pl = (n: number, one: string, many: string) => `${num(n)} ${n === 1 ? one : many}`;
 const joinList = (xs: readonly string[], conj: 'or' | 'and', max?: number): string => {
@@ -48,10 +27,8 @@ export function digitsApart(a: number, b: number, min = 3, max = 7): number {
 }
 
 export const share = (x: number) => (x > 0 && x < 0.01 ? pct(x, 1) : pct(x, 0));
-export function shareApart(x: number, ref: number): string {
-  if (x === ref) return share(x);
-  return pct(x, Math.max(x > 0 && x < 0.01 ? 1 : 0, digitsApart(x * 100, ref * 100, 0, 3)));
-}
+export const shareApart = (x: number, ref: number) =>
+  x === ref ? share(x) : pct(x, Math.max(x > 0 && x < 0.01 ? 1 : 0, digitsApart(x * 100, ref * 100, 0, 3)));
 export const fine = (x: number) => (x > 0 && x < 0.1 ? pct(x, 1) : pct(x, 0));
 export const labelsText = (n: number) => pl(n, 'label', 'labels');
 export const perImageText = (perImage: number, labels: number) => (labels > 0 && perImage < 0.05 ? 'under 0.1 per image' : `${num(perImage, 1)} per image`);
@@ -60,38 +37,24 @@ export const imagesText = (n: number) => pl(n, 'image', 'images');
 export const entriesText = (n: number) => pl(n, 'entry', 'entries');
 export const classesText = (n: number) => pl(n, 'class', 'classes');
 export const conditionsText = (n: number) => pl(n, 'condition', 'conditions');
-
-const SPLIT: Record<string, string> = { train: 'training split', val: 'validation split', test: 'test split' };
-export function sourceKind(s: BenchSource): string {
-  if (isGeneratedBenchSource(s)) return 'generated scenes';
-  return s.kind === 'dataset' ? (SPLIT[s.split ?? 'val'] ?? `${s.split} split`) : 'labeling job';
-}
-export const sourcePath = (s: BenchSource) =>
-  s.kind === 'dataset' ? `/datasets/${encodeURIComponent(s.dataset_id)}` : `/datasets/label/${encodeURIComponent(s.job_id)}`;
+export const keptText = (r: number) => pct(r, 0);
+export const shortFingerprint = (f: string) => (f.length > 10 ? `${f.slice(0, 4)}…${f.slice(-4)}` : f);
 export const orList = (names: readonly string[], max = 4) => joinList(names, 'or', max);
 
-export function noModelHelp(b: Pick<Bench, 'classes' | 'source' | 'source_name'>): { title: string; text: string; action: { label: string; path: string } } {
+const SPLIT: Record<string, string> = { train: 'training split', val: 'validation split', test: 'test split' };
+export const sourceKind = (s: BenchSource) =>
+  isGeneratedBenchSource(s) ? 'generated scenes' : s.kind === 'dataset' ? (SPLIT[s.split ?? 'val'] ?? `${s.split} split`) : 'labeling job';
+export const sourcePath = (s: BenchSource) =>
+  s.kind === 'dataset' ? `/datasets/${encodeURIComponent(s.dataset_id)}` : `/datasets/label/${encodeURIComponent(s.job_id)}`;
+
+export function noModelHelp(b: Pick<Bench, 'classes' | 'source' | 'source_name'>) {
   const title = `No model here knows ${orList(b.classes)}`;
   if (isGeneratedBenchSource(b.source))
-    return {
-      title,
-      text: 'Train a model on a dataset with these classes, or run a coding agent or another model’s predictions instead.',
-      action: { label: 'Start a training run', path: '/runs/new' },
-    };
+    return { title, text: 'Train a model on a dataset with these classes, or run a coding agent or another model’s predictions instead.', action: { label: 'Start a training run', path: '/runs/new' } };
   if (b.source.kind === 'dataset')
-    return {
-      title,
-      text: `Train one on ${b.source_name}, or run a coding agent or another model's predictions instead.`,
-      action: { label: `Train on ${b.source_name}`, path: `/runs/new?dataset=${encodeURIComponent(b.source.dataset_id)}` },
-    };
-  return {
-    title,
-    text: `Make a dataset from the labeling job ${b.source_name} and train a model on it, or run a coding agent or another model's predictions instead.`,
-    action: { label: 'Open the labeling job', path: sourcePath(b.source) },
-  };
+    return { title, text: `Train one on ${b.source_name}, or run a coding agent or another model's predictions instead.`, action: { label: `Train on ${b.source_name}`, path: `/runs/new?dataset=${encodeURIComponent(b.source.dataset_id)}` } };
+  return { title, text: `Make a dataset from the labeling job ${b.source_name} and train a model on it, or run a coding agent or another model's predictions instead.`, action: { label: 'Open the labeling job', path: sourcePath(b.source) } };
 }
-
-export const shortFingerprint = (f: string) => (f.length > 10 ? `${f.slice(0, 4)}…${f.slice(-4)}` : f);
 
 const BASE_STATUS: Record<string, OwnStatus> = {
   done: { status: 'completed', label: 'Done' },
@@ -100,30 +63,35 @@ const BASE_STATUS: Record<string, OwnStatus> = {
   failed: { status: 'failed', label: 'Failed' },
 };
 
-export function entryStatus(e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>): OwnStatus {
-  if (e.status === 'running') return { status: 'running', label: receiving(e) ? 'Receiving' : 'Running' };
-  return BASE_STATUS[e.status] ?? { status: 'stopped', label: 'Stopped' };
-}
-
-export function loopStatus(l: Pick<BenchLoop, 'status' | 'phase'> & Partial<Pick<BenchLoop, 'generations'>>): OwnStatus {
-  if (l.status === 'running') {
-    const now = l.generations ? loopSteps({ status: l.status, phase: l.phase, generations: l.generations }) : null;
-    const step = now?.steps.find((x) => x.state === 'now');
-    if (now && step) return { status: 'running', label: nowLabel(now.generation, step.phase) };
-    return { status: 'running', label: l.phase ? PHASE[l.phase] : 'Running' };
-  }
-  return BASE_STATUS[l.status] ?? { status: 'stopped', label: 'Stopped' };
-}
+export const receiving = (e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>) => e.status === 'running' && e.contestant?.kind === 'external';
+export const entryStatus = (e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>): OwnStatus =>
+  e.status === 'running' ? { status: 'running', label: receiving(e) ? 'Receiving' : 'Running' } : (BASE_STATUS[e.status] ?? { status: 'stopped', label: 'Stopped' });
 
 export const PHASE: Record<BenchLoopPhase, string> = { benchmarking: 'Benchmarking', labeling: 'Labeling', training: 'Training' };
-
 export const VERDICT: Record<BenchLoopVerdict, { word: string; means: string }> = {
   improved: { word: 'Improved', means: "The last generation is above the first teacher's 95% interval: its own labels made a better model." },
   held: { word: 'Held', means: "The last generation is inside the first teacher's 95% interval: no measurable change." },
   regressed: { word: 'Regressed', means: "The last generation is below the first teacher's 95% interval." },
 };
-
 export const READINESS: Record<BenchReadiness, string> = { ready: 'Ready', partial: 'Partly ready', not_ready: 'Not ready' };
+export const READINESS_MEANS: Record<BenchReadiness, string> = {
+  ready: 'It labels at least half of all objects by itself with 9 in 10 labels right: enough to train its successor on.',
+  partial: 'It labels a quarter to half of all objects that way: its labels help, and people label the rest.',
+  not_ready: 'It labels less than a quarter of all objects that way, or never gets 9 in 10 right: its own labels would not train a model.',
+};
+
+export function loopStatus(l: Pick<BenchLoop, 'status' | 'phase'> & Partial<Pick<BenchLoop, 'generations'>>): OwnStatus {
+  if (l.status !== 'running') return BASE_STATUS[l.status] ?? { status: 'stopped', label: 'Stopped' };
+  const now = l.generations ? loopSteps({ status: l.status, phase: l.phase, generations: l.generations }) : null;
+  const step = now?.steps.find((x) => x.state === 'now');
+  if (now && step) return { status: 'running', label: now.generation === 0 ? 'Benchmarking the teacher' : step.phase === 'labeling' ? `Labeling for gen ${now.generation}` : `${PHASE[step.phase]} gen ${now.generation}` };
+  return { status: 'running', label: l.phase ? PHASE[l.phase] : 'Running' };
+}
+
+export const noConfidences = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'scored without confidences' : 'no confidences');
+export const calibrationNone = (e: Pick<BenchEntry, 'contestant' | 'scored'>) =>
+  e.scored ? 'no detection on the unchanged images reached confidence 0.1' : noConfidences(e);
+export const givesNone = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'was scored without confidences' : 'gives no confidences');
 
 export function contestantFacts(e: Pick<BenchEntry, 'contestant' | 'scored' | 'name'>, agents?: readonly LabelAgent[]): { arch?: string; facts: string[] } {
   const c = e.contestant;
@@ -138,10 +106,13 @@ export function contestantFacts(e: Pick<BenchEntry, 'contestant' | 'scored' | 'n
   return { facts: ['External', e.scored ? 'with confidences' : noConfidences(e)] };
 }
 
-export const noConfidences = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'scored without confidences' : 'no confidences');
-export const calibrationNone = (e: Pick<BenchEntry, 'contestant' | 'scored'>) =>
-  e.scored ? 'no detection on the unchanged images reached confidence 0.1' : noConfidences(e);
-export const givesNone = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'was scored without confidences' : 'gives no confidences');
+export const STALE_FACT = 'earlier version of this benchmark';
+export const STALE_HELP = 'Graded on an earlier version of this benchmark (its fingerprint differs: the engine that grades changed since): its numbers do not compare with the current entries. Run it again to compare.';
+export const CALIBRATION_NONE = 'calibration not measured';
+export const SPEED_HELP = 'Wall time per image over the unchanged images, run in batches with the first batch (loading the model, warming up the device) left out: a throughput on this server, not how long one image takes alone.';
+export const FINGERPRINT_HELP = 'A hash of the images, their truth, the plan and the seed. Entries compare when their fingerprints agree.';
+export const FROZEN = 'This benchmark has finished or running entries; its plan is fixed so they stay comparable.';
+export const LOOP_CAVEAT = 'A loop is as honest as its benchmark is held out: if the teacher trained on the benchmark’s images, every generation inherits that.';
 
 export function coverageFacts(
   e: BenchEntry,
@@ -163,19 +134,12 @@ export function coverageFacts(
   return out;
 }
 
-export const STALE_FACT = 'earlier version of this benchmark';
-export const STALE_HELP =
-  'Graded on an earlier version of this benchmark (its fingerprint differs: the engine that grades changed since): its numbers do not compare with the current entries. Run it again to compare.';
-export const CALIBRATION_NONE = 'calibration not measured';
-
 export function partialWhy(e: BenchEntry, b: Pick<Bench, 'images' | 'classes' | 'plan'>): string {
   const f = coverageFacts(e, b)
     .filter((x) => !x.startsWith('knows') && x !== STALE_FACT)
     .map((x) => (x === CALIBRATION_NONE ? 'calibration not measured (no detection on the unchanged images reached confidence 0.1)' : x));
   return `Partial: ${f.join(', ')}. It compares only loosely with complete entries.`;
 }
-
-export const receiving = (e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>) => e.status === 'running' && e.contestant?.kind === 'external';
 
 const HINT_WORDS: [RegExp, string][] = [
   [/^set min_confidence: its entry's/, 'start a new loop with “Keep labels from confidence” set: its entry’s'],
@@ -187,20 +151,16 @@ const HINT_WORDS: [RegExp, string][] = [
 export function hintText(hint: string | null | undefined): string | null {
   let h = hint ?? '';
   for (const [api, words] of HINT_WORDS) h = h.replace(api, words);
-  h = h
-    .replace(/\s*\((?:GET|POST|PUT|DELETE) \/api\/[^)]*\)/g, '')
-    .replace(/:?\s*\b(?:GET|POST|PUT|DELETE) (?:\/api\/|…\/)\S*.*$/, '')
-    .trim();
+  h = h.replace(/\s*\((?:GET|POST|PUT|DELETE) \/api\/[^)]*\)/g, '').replace(/:?\s*\b(?:GET|POST|PUT|DELETE) (?:\/api\/|…\/)\S*.*$/, '').trim();
   return h ? sentence(h) : null;
 }
 
 export function unreviewedText(unreviewed: number, labeled: number): string {
-  const which =
-    unreviewed < labeled
-      ? `${num(unreviewed)} of its ${num(labeled)} labeled images ${unreviewed === 1 ? 'has' : 'have'} not been reviewed`
-      : labeled === 1
-        ? 'Its labeled image has not been reviewed'
-        : `None of its ${num(labeled)} labeled images has been reviewed`;
+  const which = unreviewed < labeled
+    ? `${num(unreviewed)} of its ${num(labeled)} labeled images ${unreviewed === 1 ? 'has' : 'have'} not been reviewed`
+    : labeled === 1
+      ? 'Its labeled image has not been reviewed'
+      : `None of its ${num(labeled)} labeled images has been reviewed`;
   return `${which}: ${unreviewed === 1 ? 'its' : 'their'} boxes become this benchmark's truth as the agent drew them. Review them on the job's page first, or the benchmark grades agreement with the agent.`;
 }
 
@@ -214,8 +174,6 @@ export function progressFacts(e: BenchEntry, catalog?: BenchCatalog): { where: s
 }
 
 export const progressShare = (e: Pick<BenchEntry, 'progress'>) => (e.progress.total ? Math.min(1, e.progress.done / e.progress.total) : 0);
-export const SPEED_HELP =
-  'Wall time per image over the unchanged images, run in batches with the first batch (loading the model, warming up the device) left out: a throughput on this server, not how long one image takes alone.';
 
 export function costFacts(e: Pick<BenchEntry, 'speed' | 'usage' | 'contestant'>): { value: string; sub: string } | null {
   if (e.speed) return { value: ms(e.speed.ms_per_image), sub: `per image · ${e.speed.device}` };
@@ -226,15 +184,10 @@ export function costFacts(e: Pick<BenchEntry, 'speed' | 'usage' | 'contestant'>)
   return null;
 }
 
-export const FINGERPRINT_HELP = 'A hash of the images, their truth, the plan and the seed. Entries compare when their fingerprints agree.';
-export const FROZEN = 'This benchmark has finished or running entries; its plan is fixed so they stay comparable.';
-
 // ---------- reading a result ----------
 
 export function plusMinus(v: number, ci: readonly [number, number]): string | null {
-  const m = Math.round(v * 1000);
-  const lo = Math.round(ci[0] * 1000);
-  const hi = Math.round(ci[1] * 1000);
+  const m = Math.round(v * 1000), lo = Math.round(ci[0] * 1000), hi = Math.round(ci[1] * 1000);
   return m - lo === hi - m ? `± ${num((hi - m) / 1000, 3)}` : null;
 }
 
@@ -244,42 +197,28 @@ export const mapWithInterval = (map: number, ci: readonly [number, number] | nul
 
 export function axisPoints(axes: readonly BenchAxisScore[]): Record<BenchAxis, number | null> {
   const w = axes.reduce((s, a) => s + (a.value !== null ? a.weight : 0), 0);
-  const out = {} as Record<BenchAxis, number | null>;
-  for (const a of axes) out[a.axis] = a.value === null || w <= 0 ? null : (100 * a.weight * a.value) / w;
-  return out;
+  return Object.fromEntries(axes.map((a) => [a.axis, a.value === null || w <= 0 ? null : (100 * a.weight * a.value) / w])) as Record<BenchAxis, number | null>;
 }
 
 export function axisRaw(axis: BenchAxis, r: Pick<BenchResult, 'accuracy' | 'robustness' | 'calibration' | 'localization' | 'self_labeling'>, scored: boolean): string | null {
-  switch (axis) {
-    case 'accuracy':
-      return mapWithInterval(r.accuracy.map50_95, r.accuracy.ci95);
-    case 'robustness':
-      return r.robustness ? `keeps ${pct(r.robustness.retention, 0)} of its accuracy` : null;
-    case 'self_labeling': {
-      const s = r.self_labeling;
-      if (s.recall > 0) return `labels ${share(s.recall)} of objects, ${labelsText(s.labels)} at ${pct(scored ? TARGET_PRECISION : s.precision, 0)} precision`;
-      if (scored) return `never ${pct(TARGET_PRECISION, 0)} right on ${MIN_LABELS} labels or more`;
-      return s.labels < MIN_LABELS ? `${labelsText(s.labels)}: too few to judge` : `${shareApart(s.precision, TARGET_PRECISION)} of labels right, under ${pct(TARGET_PRECISION, 0)}`;
-    }
-    case 'calibration':
-      return r.calibration ? `ECE ${num(r.calibration.ece, 2)}` : null;
-    case 'localization':
-      return r.localization.mean_iou !== null ? `mean IoU ${num(r.localization.mean_iou, 2)}` : 'nothing right to measure';
-  }
+  if (axis === 'accuracy') return mapWithInterval(r.accuracy.map50_95, r.accuracy.ci95);
+  if (axis === 'robustness') return r.robustness ? `keeps ${pct(r.robustness.retention, 0)} of its accuracy` : null;
+  if (axis === 'calibration') return r.calibration ? `ECE ${num(r.calibration.ece, 2)}` : null;
+  if (axis === 'localization') return r.localization.mean_iou !== null ? `mean IoU ${num(r.localization.mean_iou, 2)}` : 'nothing right to measure';
+  const s = r.self_labeling;
+  if (s.recall > 0) return `labels ${share(s.recall)} of objects, ${labelsText(s.labels)} at ${pct(scored ? TARGET_PRECISION : s.precision, 0)} precision`;
+  if (scored) return `never ${pct(TARGET_PRECISION, 0)} right on ${MIN_LABELS} labels or more`;
+  return s.labels < MIN_LABELS ? `${labelsText(s.labels)}: too few to judge` : `${shareApart(s.precision, TARGET_PRECISION)} of labels right, under ${pct(TARGET_PRECISION, 0)}`;
 }
 
 export function axisWhyNot(axis: BenchAxis, e: Pick<BenchEntry, 'conditions' | 'scored' | 'contestant'>, b: Pick<Bench, 'plan'>): string | null {
   if (axis === 'robustness') {
     if (!b.plan.conditions.length) return 'This benchmark’s plan has no conditions, so no entry has this axis.';
-    if (!e.conditions)
-      return e.contestant.kind === 'agent' ? 'It ran the unchanged images only: for an agent every condition is another call per image.' : 'It ran the unchanged images only.';
+    if (!e.conditions) return e.contestant.kind === 'agent' ? 'It ran the unchanged images only: for an agent every condition is another call per image.' : 'It ran the unchanged images only.';
     return 'No condition of the plan was answered completely.';
   }
   if (axis === 'calibration') {
-    if (!e.scored)
-      return e.contestant.kind === 'agent'
-        ? 'This agent entry did not report confidences on its detections, so there is nothing to calibrate.'
-        : 'It was added as a model that gives no confidences, so it was scored without them, also where its predictions carry scores.';
+    if (!e.scored) return e.contestant.kind === 'agent' ? 'This agent entry did not report confidences on its detections, so there is nothing to calibrate.' : 'It was added as a model that gives no confidences, so it was scored without them, also where its predictions carry scores.';
     return 'No detection on the unchanged images reached confidence 0.1.';
   }
   return null;
@@ -298,14 +237,13 @@ export const intervalReading = (ci: readonly [number, number], images: number) =
   `Resampling these ${imagesText(images)} puts it between ${metric(ci[0])} and ${metric(ci[1])} (95%). Entries whose intervals overlap are not clearly different on this benchmark; more images make the interval narrower.`;
 
 export type CalibrationTone = 'close' | 'over' | 'under';
-const QUOTE_MIN = 20;
 
 export function calibrationReading(c: Pick<BenchCalibration, 'ece' | 'bins'>): { tone: CalibrationTone; sentence: string } {
   const filled = c.bins.filter((b) => b.count > 0 && b.confidence !== null && b.precision !== null);
   const n = filled.reduce((s, b) => s + b.count, 0);
   if (!n) return { tone: 'close', sentence: 'No detection on the unchanged images reached confidence 0.1, so there is nothing to read.' };
   const gapOf = (b: BenchCalibrationBin) => b.confidence! - b.precision!;
-  const meaningful = filled.filter((b) => b.count >= Math.max(QUOTE_MIN, 0.05 * n));
+  const meaningful = filled.filter((b) => b.count >= Math.max(20, 0.05 * n));
   const says = (b: BenchCalibrationBin) => `when it says ${num(b.confidence!, 2)}, it is right ${pct(b.precision!, 0)} of the time`;
   const ece = `ECE ${num(c.ece, 2)}`;
   if (c.ece < 0.03) {
@@ -320,16 +258,8 @@ export function calibrationReading(c: Pick<BenchCalibration, 'ece' | 'bins'>): {
     .filter((b) => (over ? gapOf(b) >= 0.02 : gapOf(b) <= -0.02))
     .reduce<BenchCalibrationBin | null>((a, b) => (!a || Math.abs(gapOf(b)) > Math.abs(gapOf(a)) ? b : a), null);
   const what = pick ? says(pick) : `on average it is right ${num(Math.abs(gap) * 100, 0)} points ${over ? 'less' : 'more'} often than it says (${ece})`;
-  return over
-    ? { tone: 'over', sentence: `Overconfident: ${what}. Trust its high scores less than they claim.` }
-    : { tone: 'under', sentence: `Underconfident: ${what}. Its scores undersell it.` };
+  return over ? { tone: 'over', sentence: `Overconfident: ${what}. Trust its high scores less than they claim.` } : { tone: 'under', sentence: `Underconfident: ${what}. Its scores undersell it.` };
 }
-
-export const READINESS_MEANS: Record<BenchReadiness, string> = {
-  ready: 'It labels at least half of all objects by itself with 9 in 10 labels right: enough to train its successor on.',
-  partial: 'It labels a quarter to half of all objects that way: its labels help, and people label the rest.',
-  not_ready: 'It labels less than a quarter of all objects that way, or never gets 9 in 10 right: its own labels would not train a model.',
-};
 
 export function selfLabelReading(
   s: Pick<BenchSelfLabeling, 'threshold' | 'precision' | 'recall' | 'mean_iou' | 'labels_per_image' | 'labels' | 'curve'>,
@@ -344,11 +274,8 @@ export function selfLabelReading(
     if (s.labels < MIN_LABELS) return `${head} ${pct(s.precision, 0)} right: too few to rest a label set on (it takes at least ${MIN_LABELS}).`;
     return `${head} ${shareApart(s.precision, TARGET_PRECISION)} right, short of the ${pct(TARGET_PRECISION, 0)} a label set to train on needs.`;
   }
-  if (s.threshold !== null)
-    return `From confidence ${conf(s.threshold)} up: ${labelsText(s.labels)} (${per}), ${pct(s.precision, 0)} right, ${share(s.recall)} of all objects${iou}.`;
-  const best = s.curve
-    .filter((p) => p.precision !== null && p.labels >= MIN_LABELS)
-    .reduce<BenchLabelPoint | null>((a, p) => (!a || p.precision! > a.precision! ? p : a), null);
+  if (s.threshold !== null) return `From confidence ${conf(s.threshold)} up: ${labelsText(s.labels)} (${per}), ${pct(s.precision, 0)} right, ${share(s.recall)} of all objects${iou}.`;
+  const best = s.curve.filter((p) => p.precision !== null && p.labels >= MIN_LABELS).reduce<BenchLabelPoint | null>((a, p) => (!a || p.precision! > a.precision! ? p : a), null);
   const few = s.curve.filter((p) => p.precision !== null && p.labels > 0 && p.labels < MIN_LABELS && p.precision >= TARGET_PRECISION).sort((a, b) => a.confidence - b.confidence)[0];
   const most = best ? `: the best is ${shareApart(best.precision!, TARGET_PRECISION)} right, from ${conf(best.confidence)} up (${labelsText(best.labels)})` : '';
   const handful = few ? ` From ${conf(few.confidence)} up its ${labelsText(few.labels)} ${few.labels === 1 ? 'is' : 'are'} ${pct(few.precision!, 0)} right, too few to rest a threshold on.` : '';
@@ -367,22 +294,16 @@ export function robustnessReading(
   return conditions.length === 1 ? hard : `${hard} Easiest: ${name(best.condition)}, ${pct(best.retention, 0)} kept on average.`;
 }
 
-export const keptText = (r: number) => pct(r, 0);
-
-// ---------- comparing entries ----------
-
-export const overlapAsPrinted = overlaps;
+// ---------- comparing entries & loops ----------
 
 export function intervalsVerdict(items: readonly { name: string; map: number; ci: readonly [number, number] | null }[]): string {
   const known = items.filter((i): i is { name: string; map: number; ci: readonly [number, number] } => !!i.ci);
   if (known.length < 2) return '';
   const [lead, ...rest] = [...known].sort((a, b) => b.map - a.map);
-  const tied = rest.filter((x) => overlapAsPrinted(x.ci, lead!.ci));
+  const tied = rest.filter((x) => overlaps(x.ci, lead!.ci));
   const behind = rest.filter((x) => !tied.includes(x));
   if (known.length === 2)
-    return tied.length
-      ? `Not clearly different on this benchmark: their 95% intervals overlap.`
-      : `${lead!.name} is clearly ahead on mAP50-95: its interval is above ${rest[0]!.name}’s.`;
+    return tied.length ? 'Not clearly different on this benchmark: their 95% intervals overlap.' : `${lead!.name} is clearly ahead on mAP50-95: its interval is above ${rest[0]!.name}’s.`;
   if (!behind.length) return `Against ${lead!.name}, the highest: every other interval overlaps ${lead!.name}’s, so none is clearly different from it on this benchmark.`;
   if (!tied.length) return `${lead!.name} is clearly ahead on mAP50-95: its interval is above each of the others’.`;
   const v = (xs: readonly unknown[], one: string, many: string) => (xs.length === 1 ? one : many);
@@ -405,36 +326,27 @@ export function compareCaveats(entries: readonly BenchEntry[], b: Pick<Bench, 'i
   return out;
 }
 
-// ---------- loops ----------
-
 export const loopQuestion = (teacher: string, pool: string, studentArch: string | null, generations: number) =>
   `Can ${teacher} label ${pool} well enough, by itself, to train ${studentArch ? `a better ${studentArch}` : 'a better model'}${generations > 1 ? ', generation after generation' : ''}?`;
 
 export function loopVerdictText(l: Pick<BenchLoop, 'verdict' | 'generations'>): string | null {
-  const first = l.generations[0];
-  const last = l.generations.at(-1);
+  const first = l.generations[0], last = l.generations.at(-1);
   if (!l.verdict || !first?.ci95 || last?.map50_95 == null) return null;
   const edge = l.verdict === 'improved' ? first.ci95[1] : l.verdict === 'regressed' ? first.ci95[0] : null;
   const d = edge === null ? 3 : digitsApart(last.map50_95, edge);
   const g = `generation ${last.generation} (${num(last.map50_95, d)})`;
   const iv = `the first teacher’s 95% interval (${num(first.ci95[0], d)}–${num(first.ci95[1], d)})`;
-  if (l.verdict === 'improved') return `Improved: ${g} is above ${iv}. Its own labels made a better model.`;
-  if (l.verdict === 'regressed') return `Regressed: ${g} is below ${iv}.`;
-  return `Held: ${g} is inside ${iv}: no measurable change.`;
+  return l.verdict === 'improved' ? `Improved: ${g} is above ${iv}. Its own labels made a better model.` : l.verdict === 'regressed' ? `Regressed: ${g} is below ${iv}.` : `Held: ${g} is inside ${iv}: no measurable change.`;
 }
 
-export const LOOP_CAVEAT = 'A loop is as honest as its benchmark is held out: if the teacher trained on the benchmark’s images, every generation inherits that.';
-
 export function loopPlanText(o: { generations: number; epochs: number; poolImages: number | null; teacherEntry: boolean }): string {
-  const g = o.generations;
-  const entries = g + (o.teacherEntry ? 0 : 1);
+  const g = o.generations, entries = g + (o.teacherEntry ? 0 : 1);
   const on = o.poolImages !== null ? ` on up to ${imagesText(o.poolImages)}` : '';
   return `${pl(g, 'generation', 'generations')}: ${g} training ${g === 1 ? 'run' : 'runs'} of ${pl(o.epochs, 'epoch', 'epochs')}${on}, ${num(entries)} benchmark ${entries === 1 ? 'entry' : 'entries'}`;
 }
 
 export function teacherEligibility(m: Pick<Model, 'classes'>, b: Pick<Bench, 'classes'>): { ok: true } | { ok: false; why: string } {
-  const mine = m.classes.map((c) => c.toLowerCase());
-  const theirs = b.classes.map((c) => c.toLowerCase());
+  const mine = m.classes.map((c) => c.toLowerCase()), theirs = b.classes.map((c) => c.toLowerCase());
   if (mine.length === theirs.length && mine.every((c, i) => c === theirs[i])) return { ok: true };
   const known = theirs.filter((c) => mine.includes(c)).length;
   if (known === theirs.length && mine.length === theirs.length) return { ok: false, why: 'Same classes in another order: labels are written by class index' };
@@ -443,16 +355,13 @@ export function teacherEligibility(m: Pick<Model, 'classes'>, b: Pick<Bench, 'cl
   return { ok: false, why: `Knows ${known} of these ${theirs.length} classes` };
 }
 
-export const LOOP_STEPS: { phase: BenchLoopPhase; name: string }[] = [
+export type StepState = 'done' | 'now' | 'next';
+const LOOP_STEPS: { phase: BenchLoopPhase; name: string }[] = [
   { phase: 'labeling', name: 'Teacher labels the pool' },
   { phase: 'training', name: 'Student trains' },
   { phase: 'benchmarking', name: 'Benchmark grades the student' },
 ];
-export const TEACHER_STEP: { phase: BenchLoopPhase; name: string } = { phase: 'benchmarking', name: 'Benchmark grades the teacher' };
-export type StepState = 'done' | 'now' | 'next';
-
-const stepDone = (g: BenchGeneration, phase: BenchLoopPhase) =>
-  phase === 'labeling' ? g.labels !== null : phase === 'training' ? g.model_id !== null : g.map50_95 !== null;
+const TEACHER_STEP: { phase: BenchLoopPhase; name: string } = { phase: 'benchmarking', name: 'Benchmark grades the teacher' };
 
 export function loopSteps(l: Pick<BenchLoop, 'status' | 'phase' | 'generations'>): { generation: number; steps: { phase: BenchLoopPhase; name: string; state: StepState }[] } | null {
   if (l.status !== 'running' && l.status !== 'stopping') return null;
@@ -460,7 +369,7 @@ export function loopSteps(l: Pick<BenchLoop, 'status' | 'phase' | 'generations'>
   if (!g) return null;
   let now = false;
   const steps = (g.generation === 0 ? [TEACHER_STEP] : LOOP_STEPS).map((st) => {
-    const done = stepDone(g, st.phase);
+    const done = st.phase === 'labeling' ? g.labels !== null : st.phase === 'training' ? g.model_id !== null : g.map50_95 !== null;
     const state: StepState = done ? 'done' : now ? 'next' : 'now';
     if (!done) now = true;
     return { ...st, state };
@@ -468,10 +377,10 @@ export function loopSteps(l: Pick<BenchLoop, 'status' | 'phase' | 'generations'>
   return { generation: g.generation, steps };
 }
 
-const nowLabel = (generation: number, phase: BenchLoopPhase) =>
-  generation === 0 ? 'Benchmarking the teacher' : phase === 'labeling' ? `Labeling for gen ${generation}` : `${PHASE[phase]} gen ${generation}`;
-
 export const THIN_LABELS = 0.1;
+export const MIN_LABELED_IMAGES = 10;
+export const STARVED_RECALL = 0.1;
+
 export function labelsLine(l: Pick<BenchLabels, 'threshold' | 'images' | 'labeled_images' | 'boxes' | 'excluded'>): { text: string; thin: boolean } {
   const left = l.excluded ? `; ${num(l.excluded)} left out as benchmark ${l.excluded === 1 ? 'image' : 'images'}` : '';
   return {
@@ -479,9 +388,6 @@ export function labelsLine(l: Pick<BenchLabels, 'threshold' | 'images' | 'labele
     thin: l.images > 0 && l.labeled_images / l.images < THIN_LABELS,
   };
 }
-
-export const MIN_LABELED_IMAGES = 10;
-export const STARVED_RECALL = 0.1;
 
 export interface LabelForecast {
   threshold: number | null;
@@ -495,19 +401,11 @@ export interface LabelForecast {
   stops: boolean;
 }
 
-export const labelPointAt = (curve: readonly BenchLabelPoint[], c: number) =>
-  curve.length ? curve.reduce((a, p) => (Math.abs(p.confidence - c) < Math.abs(a.confidence - c) ? p : a)) : null;
-
-export function labelForecast(
-  s: Pick<BenchSelfLabeling, 'threshold' | 'readiness' | 'curve'>,
-  entryImages: number,
-  poolImages: number | null,
-  chosen: number | null,
-): LabelForecast {
+export function labelForecast(s: Pick<BenchSelfLabeling, 'threshold' | 'readiness' | 'curve'>, entryImages: number, poolImages: number | null, chosen: number | null): LabelForecast {
   const from: LabelForecast['from'] = chosen !== null ? 'chosen' : s.threshold !== null ? 'entry' : 'none';
   const threshold = chosen ?? s.threshold;
   if (threshold === null) return { threshold: null, from, precision: null, recall: 0, perImage: 0, readiness: s.readiness, images: null, starved: true, stops: true };
-  const p = labelPointAt(s.curve, threshold);
+  const p = s.curve.length ? s.curve.reduce((a, x) => (Math.abs(x.confidence - threshold) < Math.abs(a.confidence - threshold) ? x : a)) : null;
   const recall = p?.recall ?? 0;
   const perImage = p && entryImages > 0 ? p.labels / entryImages : 0;
   const images = poolImages !== null ? Math.round(poolImages * (1 - Math.exp(-perImage))) : null;
@@ -549,15 +447,9 @@ export const lowerConfidence = (threshold: number, bestConf: number | null) =>
   Math.max(0.05, Math.round((bestConf !== null && bestConf < threshold ? bestConf : threshold - 0.2) * 100) / 100);
 
 export function roundToTotal(values: readonly (number | null)[], total: number, decimals = 1): (number | null)[] {
-  const k = 10 ** decimals;
-  const raw = values.map((v) => (v === null ? null : v * k));
-  const out = raw.map((v) => (v === null ? null : Math.floor(v)));
+  const k = 10 ** decimals, raw = values.map((v) => (v === null ? null : v * k)), out = raw.map((v) => (v === null ? null : Math.floor(v)));
   let left = Math.round(total * k) - out.reduce<number>((s, v) => s + (v ?? 0), 0);
-  const order = raw
-    .map((v, i) => ({ i, rem: v === null ? -1 : v - Math.floor(v) }))
-    .filter((x) => x.rem >= 0)
-    .sort((a, b) => b.rem - a.rem);
-  for (const { i } of order) {
+  for (const { i } of raw.map((v, i) => ({ i, rem: v === null ? -1 : v - Math.floor(v) })).filter((x) => x.rem >= 0).sort((a, b) => b.rem - a.rem)) {
     if (left <= 0) break;
     out[i] = out[i]! + 1;
     left--;
