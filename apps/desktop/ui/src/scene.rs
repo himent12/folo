@@ -8,7 +8,6 @@ use crate::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// One id sequence for masks and paths, so ids never collide across kinds.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_id() -> u64 {
@@ -22,9 +21,7 @@ pub struct Scene {
     pub primitives: Vec<Primitive>,
     /// Opacity groups (`opacity.rs`): factors faded into spans of `primitives`, changeable after paint.
     pub opacity_groups: Vec<crate::OpacityGroup>,
-    /// The spans of `primitives` painted inside a group, each with its innermost group.
     pub(crate) group_spans: Vec<crate::opacity::GroupSpan>,
-    /// The spans' primitives at their base colours (no group factor), in span order.
     pub(crate) group_base: Vec<Primitive>,
 }
 
@@ -33,7 +30,6 @@ impl Scene {
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Removes every primitive, keeping the capacity.
     pub fn clear(&mut self) {
         self.primitives.clear();
@@ -41,103 +37,63 @@ impl Scene {
         self.group_spans.clear();
         self.group_base.clear();
     }
-
     /// Appends any primitive.
     pub fn push(&mut self, primitive: impl Into<Primitive>) {
         self.primitives.push(primitive.into());
     }
-
-    /// Appends a quad.
-    pub fn push_quad(&mut self, quad: Quad) {
-        self.primitives.push(Primitive::Quad(quad));
-    }
-
-    /// Appends a shadow.
-    pub fn push_shadow(&mut self, shadow: Shadow) {
-        self.primitives.push(Primitive::Shadow(shadow));
-    }
-
-    /// Appends a monochrome sprite (a glyph or an SVG).
-    pub fn push_mono_sprite(&mut self, sprite: MonoSprite) {
-        self.primitives.push(Primitive::MonoSprite(sprite));
-    }
-
-    /// Appends a colour sprite (an emoji).
-    pub fn push_color_sprite(&mut self, sprite: ColorSprite) {
-        self.primitives.push(Primitive::ColorSprite(sprite));
-    }
-
-    /// Appends an image.
-    pub fn push_image(&mut self, image: Image) {
-        self.primitives.push(Primitive::Image(image));
-    }
-
-    /// Appends a path.
-    pub fn push_path(&mut self, path: Path) {
-        self.primitives.push(Primitive::Path(path));
-    }
-
-    /// Appends an underline.
-    pub fn push_underline(&mut self, underline: Underline) {
-        self.primitives.push(Primitive::Underline(underline));
-    }
-
     /// How many primitives the scene holds.
     pub fn len(&self) -> usize {
         self.primitives.len()
     }
-
     /// Whether the scene is empty.
     pub fn is_empty(&self) -> bool {
         self.primitives.is_empty()
     }
 }
 
-/// One thing to draw. Every primitive carries its clip (the content mask, already intersected).
-#[derive(Debug, Clone)]
-pub enum Primitive {
-    /// A filled, bordered, rounded rectangle.
-    Quad(Quad),
-    /// A blurred box shadow.
-    Shadow(Shadow),
-    /// An alpha mask tinted with one colour (glyphs, SVG icons).
-    MonoSprite(MonoSprite),
-    /// A colour mask (emoji).
-    ColorSprite(ColorSprite),
-    /// A decoded image.
-    Image(Image),
-    /// A filled or stroked path.
-    Path(Path),
-    /// A straight or wavy underline (or strikethrough).
-    Underline(Underline),
-}
-
-impl Primitive {
-    /// The primitive's bounds.
-    pub fn bounds(&self) -> &Bounds<ScaledPixels> {
-        match self {
-            Primitive::Quad(p) => &p.bounds,
-            Primitive::Shadow(p) => &p.bounds,
-            Primitive::MonoSprite(p) => &p.bounds,
-            Primitive::ColorSprite(p) => &p.bounds,
-            Primitive::Image(p) => &p.bounds,
-            Primitive::Path(p) => &p.bounds,
-            Primitive::Underline(p) => &p.bounds,
+macro_rules! define_scene_primitives {
+    ($(
+        $(#[$doc:meta])*
+        $name:ident ($push:ident, $push_doc:literal) {
+            $( $(#[$fdoc:meta])* $field:ident : $fty:ty ),* $(,)?
         }
-    }
-
-    /// The primitive's clip rectangle.
-    pub fn clip(&self) -> &Bounds<ScaledPixels> {
-        match self {
-            Primitive::Quad(p) => &p.clip,
-            Primitive::Shadow(p) => &p.clip,
-            Primitive::MonoSprite(p) => &p.clip,
-            Primitive::ColorSprite(p) => &p.clip,
-            Primitive::Image(p) => &p.clip,
-            Primitive::Path(p) => &p.clip,
-            Primitive::Underline(p) => &p.clip,
+    ),* $(,)?) => {
+        /// One thing to draw. Every primitive carries its clip (the content mask, already intersected).
+        #[derive(Debug, Clone)]
+        pub enum Primitive {
+            $( $(#[$doc])* $name($name), )*
         }
-    }
+
+        impl Primitive {
+            /// The primitive's bounds.
+            pub fn bounds(&self) -> &Bounds<ScaledPixels> {
+                match self { $( Self::$name(p) => &p.bounds, )* }
+            }
+            /// The primitive's clip rectangle.
+            pub fn clip(&self) -> &Bounds<ScaledPixels> {
+                match self { $( Self::$name(p) => &p.clip, )* }
+            }
+        }
+
+        impl Scene {
+            $(
+                #[doc = $push_doc]
+                pub fn $push(&mut self, value: $name) { self.primitives.push(Primitive::$name(value)); }
+            )*
+        }
+
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone)]
+            pub struct $name {
+                /// Primitive bounds in device pixels.
+                pub bounds: Bounds<ScaledPixels>,
+                /// Clip rectangle in device pixels.
+                pub clip: Bounds<ScaledPixels>,
+                $( $(#[$fdoc])* pub $field: $fty, )*
+            }
+        )*
+    };
 }
 
 /// The style of a border.
@@ -151,43 +107,7 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-/// A rectangle with a background, a border and rounded corners (GPUI's `Quad`).
-#[derive(Debug, Clone)]
-pub struct Quad {
-    /// The outer bounds.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The fill (solid, gradient or pattern), converted by the renderer with GPUI's formulas.
-    pub background: Background,
-    /// The border colour.
-    pub border_color: Hsla,
-    /// The corner radii.
-    pub corner_radii: Corners<ScaledPixels>,
-    /// The border widths.
-    pub border_widths: Edges<ScaledPixels>,
-    /// Solid or dashed.
-    pub border_style: BorderStyle,
-}
-
-/// A box shadow (GPUI's `Shadow`): the shape of `bounds` with `corner_radii`, blurred.
-#[derive(Debug, Clone)]
-pub struct Shadow {
-    /// The shadow's box, before blurring.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The box's corner radii.
-    pub corner_radii: Corners<ScaledPixels>,
-    /// The colour.
-    pub color: Hsla,
-    /// The blur radius.
-    pub blur_radius: ScaledPixels,
-}
-
-/// What a monochrome sprite's mask is: a glyph is drawn 1:1, an SVG mask is sampled linearly over the
-/// sprite's bounds. Both get the text backend's contrast / gamma correction (GPUI's one monochrome
-/// sprite shader).
+/// What a monochrome sprite's mask is: a glyph is drawn 1:1; an SVG is sampled linearly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpriteKind {
     /// A text glyph.
@@ -196,146 +116,129 @@ pub enum SpriteKind {
     Svg,
 }
 
-/// An alpha mask tinted with `color`, drawn at `bounds` (the mask's size in device pixels).
-#[derive(Debug, Clone)]
-pub struct MonoSprite {
-    /// Where the mask lands.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The tint.
-    pub color: Hsla,
-    /// The coverage mask.
-    pub mask: Arc<AlphaMask>,
-    /// Glyph or SVG.
-    pub kind: SpriteKind,
+define_scene_primitives! {
+    /// A filled, bordered, rounded rectangle (GPUI's `Quad`).
+    Quad(push_quad, "Appends a quad.") {
+        /// Fill (solid, gradient or pattern).
+        background: Background,
+        /// Border colour.
+        border_color: Hsla,
+        /// Corner radii.
+        corner_radii: Corners<ScaledPixels>,
+        /// Border widths.
+        border_widths: Edges<ScaledPixels>,
+        /// Solid or dashed.
+        border_style: BorderStyle,
+    },
+    /// A blurred box shadow (GPUI's `Shadow`).
+    Shadow(push_shadow, "Appends a shadow.") {
+        /// Corner radii.
+        corner_radii: Corners<ScaledPixels>,
+        /// Shadow colour.
+        color: Hsla,
+        /// Blur radius.
+        blur_radius: ScaledPixels,
+    },
+    /// An alpha mask tinted with `color` (glyphs, SVG icons).
+    MonoSprite(push_mono_sprite, "Appends a monochrome sprite (a glyph or an SVG).") {
+        /// Tint colour.
+        color: Hsla,
+        /// Coverage mask.
+        mask: Arc<AlphaMask>,
+        /// Glyph or SVG.
+        kind: SpriteKind,
+    },
+    /// A colour mask (emoji).
+    ColorSprite(push_color_sprite, "Appends a colour sprite (an emoji).") {
+        /// Colour mask pixels.
+        mask: Arc<ColorMask>,
+        /// Opacity multiplied into every pixel.
+        opacity: f32,
+    },
+    /// A decoded image drawn into `bounds` (GPUI's `PolychromeSprite`).
+    Image(push_image, "Appends an image.") {
+        /// Corner radii for rounding.
+        corner_radii: Corners<ScaledPixels>,
+        /// Decoded image.
+        image: Arc<RenderImage>,
+        /// Frame index.
+        frame: usize,
+        /// Draw in grayscale.
+        grayscale: bool,
+        /// Opacity multiplied into every pixel.
+        opacity: f32,
+    },
+    /// A filled or stroked path.
+    Path(push_path, "Appends a path.") {
+        /// Path geometry.
+        path: Arc<PathData>,
+        /// Fill/stroke paint.
+        paint: Background,
+    },
+    /// A straight or wavy underline (or strikethrough).
+    Underline(push_underline, "Appends an underline.") {
+        /// Line colour.
+        color: Hsla,
+        /// Line thickness.
+        thickness: ScaledPixels,
+        /// Wavy (spell-check) line rather than straight.
+        wavy: bool,
+    },
 }
 
-/// A colour mask (an emoji), drawn at `bounds`.
-#[derive(Debug, Clone)]
-pub struct ColorSprite {
-    /// Where the mask lands.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The pixels.
-    pub mask: Arc<ColorMask>,
-    /// Opacity multiplied into every pixel.
-    pub opacity: f32,
+macro_rules! define_mask {
+    ($(#[$doc:meta])* $name:ident, $bpp:expr, $new_doc:literal) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub struct $name {
+            /// Process-unique id (tile hashes and caches use it, never the bytes).
+            pub id: u64,
+            /// Mask size in device pixels.
+            pub size: Size<DevicePixels>,
+            /// Pixel bytes, rows top-down.
+            pub data: Box<[u8]>,
+        }
+        impl $name {
+            #[doc = $new_doc]
+            pub fn new(size: Size<DevicePixels>, data: impl Into<Box<[u8]>>) -> Self {
+                let data = data.into();
+                debug_assert_eq!(data.len(), size.width.0.max(0) as usize * size.height.0.max(0) as usize * $bpp);
+                Self { id: next_id(), size, data }
+            }
+        }
+    };
 }
 
-/// A decoded image drawn into `bounds` (GPUI's `PolychromeSprite` of an image).
-#[derive(Debug, Clone)]
-pub struct Image {
-    /// Where the image lands (it is scaled to fit exactly).
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The corner radii the image is rounded with.
-    pub corner_radii: Corners<ScaledPixels>,
-    /// The image.
-    pub image: Arc<RenderImage>,
-    /// Which frame of the image.
-    pub frame: usize,
-    /// Draw in grayscale.
-    pub grayscale: bool,
-    /// Opacity multiplied into every pixel.
-    pub opacity: f32,
-}
+define_mask!(
+    /// A coverage mask: one byte of alpha per device pixel, rows top-down.
+    AlphaMask,
+    1,
+    "Wraps `data` (`width * height` bytes) with a new id."
+);
+define_mask!(
+    /// A colour mask: four bytes per device pixel, BGRA premultiplied, rows top-down.
+    ColorMask,
+    4,
+    "Wraps `data` (`width * height * 4` bytes, BGRA premultiplied) with a new id."
+);
 
-/// A filled or stroked path.
-#[derive(Debug, Clone)]
-pub struct Path {
-    /// The path's bounds (stroke included).
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The geometry.
-    pub path: Arc<PathData>,
-    /// The paint.
-    pub paint: Background,
-}
-
-/// An underline or strikethrough (GPUI's `Underline`).
-#[derive(Debug, Clone)]
-pub struct Underline {
-    /// The line's box.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip rectangle.
-    pub clip: Bounds<ScaledPixels>,
-    /// The colour.
-    pub color: Hsla,
-    /// The line's thickness.
-    pub thickness: ScaledPixels,
-    /// A wavy (spell-check) line rather than a straight one.
-    pub wavy: bool,
-}
-
-/// A coverage mask: one byte of alpha per device pixel, rows top-down.
-#[derive(Debug)]
-pub struct AlphaMask {
-    /// Process-unique id (tile hashes and caches use it, never the bytes).
-    pub id: u64,
-    /// The mask's size in device pixels.
-    pub size: Size<DevicePixels>,
-    /// `width * height` alpha bytes.
-    pub data: Box<[u8]>,
-}
-
-impl AlphaMask {
-    /// Wraps `data` (`width * height` bytes) with a new id.
-    pub fn new(size: Size<DevicePixels>, data: impl Into<Box<[u8]>>) -> Self {
-        let data = data.into();
-        debug_assert_eq!(data.len(), size.width.0.max(0) as usize * size.height.0.max(0) as usize);
-        Self { id: next_id(), size, data }
-    }
-}
-
-/// A colour mask: four bytes per device pixel, BGRA premultiplied, rows top-down.
-#[derive(Debug)]
-pub struct ColorMask {
-    /// Process-unique id (tile hashes and caches use it, never the bytes).
-    pub id: u64,
-    /// The mask's size in device pixels.
-    pub size: Size<DevicePixels>,
-    /// `width * height * 4` bytes.
-    pub data: Box<[u8]>,
-}
-
-impl ColorMask {
-    /// Wraps `data` (`width * height * 4` bytes, BGRA premultiplied) with a new id.
-    pub fn new(size: Size<DevicePixels>, data: impl Into<Box<[u8]>>) -> Self {
-        let data = data.into();
-        debug_assert_eq!(data.len(), size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4);
-        Self { id: next_id(), size, data }
-    }
-}
-
-/// A path's immutable geometry in device pixels: triangles (what `PathBuilder` makes: lyon's
-/// tessellation, as GPUI draws paths), or contours filled with a rule or stroked with a style.
-/// Geometry fields are read-only after construction so the cached [`Self::geometry_hash`] can never
-/// go stale.
+/// A path's immutable geometry in device pixels: lyon triangles, or contours filled/stroked.
 #[derive(Debug)]
 pub struct PathData {
     /// Process-unique id.
     pub id: u64,
-    /// The contours (empty for `PathKind::Triangles`).
     pub(crate) contours: Vec<Contour>,
-    /// Fill, stroke, or triangles.
     pub(crate) kind: PathKind,
-    /// For `PathKind::Triangles`: three points per triangle.
     pub(crate) triangles: Vec<Point<ScaledPixels>>,
-    /// Cached geometry hash (computed lazily once the path is rendered).
     pub(crate) geometry_hash: OnceLock<u64>,
 }
 
 impl PathData {
-    /// Wraps the geometry with a new id.
+    /// Wraps contour geometry with a new id.
     pub fn new(contours: Vec<Contour>, kind: PathKind) -> Self {
         Self { id: next_id(), contours, kind, triangles: Vec::new(), geometry_hash: OnceLock::new() }
     }
-
-    /// Triangles (three points each) with a new id.
+    /// Wraps triangles (three points each) with a new id.
     pub fn from_triangles(triangles: Vec<Point<ScaledPixels>>) -> Self {
         debug_assert_eq!(triangles.len() % 3, 0);
         Self {
@@ -346,23 +249,18 @@ impl PathData {
             geometry_hash: OnceLock::new(),
         }
     }
-
     /// The contours (empty for `PathKind::Triangles`).
     pub fn contours(&self) -> &[Contour] {
         &self.contours
     }
-
     /// How this path is filled, stroked, or tessellated.
     pub fn kind(&self) -> &PathKind {
         &self.kind
     }
-
     /// The triangles (three points per triangle) when `kind` is `PathKind::Triangles`.
     pub fn triangles(&self) -> &[Point<ScaledPixels>] {
         &self.triangles
     }
-
-    /// Hash of the geometry fields that affect coverage, computed once and cached.
     pub(crate) fn geometry_hash(&self) -> u64 {
         *self.geometry_hash.get_or_init(|| crate::raster::path::compute_geometry_hash(self))
     }
@@ -371,9 +269,9 @@ impl PathData {
 /// One contour: points in device pixels, and whether it closes back to its first point.
 #[derive(Debug, Clone, Default)]
 pub struct Contour {
-    /// The points, in order.
+    /// Points in order.
     pub points: Vec<Point<ScaledPixels>>,
-    /// Closed (the last point joins the first).
+    /// Closed (last point joins the first).
     pub closed: bool,
 }
 
@@ -384,15 +282,14 @@ pub enum PathKind {
     Fill(FillRule),
     /// Stroked with a style.
     Stroke(StrokeStyle),
-    /// The union of `PathData::triangles`, each rasterized as the GPU does (GPUI's path pipeline:
-    /// 4x MSAA, the top-left rule, vertices snapped to 1/256 px).
+    /// Union of `PathData::triangles` (4x MSAA, top-left rule, 1/256 px vertex snap).
     Triangles,
 }
 
 /// Which points are inside a filled path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FillRule {
-    /// Non-zero winding. (lyon's and so GPUI's `PathBuilder::fill` default is `EvenOdd`, which `PathBuilder` sets.)
+    /// Non-zero winding.
     #[default]
     NonZero,
     /// Even-odd.
@@ -402,15 +299,15 @@ pub enum FillRule {
 /// How a path is stroked (lyon's `StrokeOptions` as GPUI's `PathBuilder` uses them).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeStyle {
-    /// The line width in device pixels.
+    /// Line width in device pixels.
     pub width: ScaledPixels,
-    /// The cap at open ends.
+    /// Cap at open ends.
     pub cap: LineCap,
-    /// The join between segments.
+    /// Join between segments.
     pub join: LineJoin,
-    /// The miter limit (lyon's default 4).
+    /// Miter limit (lyon's default 4).
     pub miter_limit: f32,
-    /// Dash lengths in device pixels, alternating on / off (`None`: solid).
+    /// Alternating on/off dash lengths in device pixels (`None`: solid).
     pub dash: Option<Vec<ScaledPixels>>,
 }
 
@@ -441,24 +338,23 @@ pub enum LineCap {
 /// The shape where stroke segments meet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LineJoin {
-    /// A sharp corner, up to the miter limit.
+    /// Sharp corner, up to the miter limit.
     #[default]
     Miter,
-    /// A cut corner.
+    /// Cut corner.
     Bevel,
-    /// A rounded corner.
+    /// Rounded corner.
     Round,
 }
 
-/// The contrast / gamma correction applied to glyph masks at blend time (as GPUI's DirectWrite
-/// renderer does). `apply == false` means none: the mask is used as plain alpha.
+/// Contrast / gamma correction applied to glyph masks at blend time (`apply == false`: plain alpha).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlyphBlend {
-    /// GPUI's gamma ratios (`get_gamma_correction_ratios` of the gamma).
+    /// GPUI's gamma ratios (`get_gamma_correction_ratios`).
     pub gamma_ratios: [f32; 4],
     /// GPUI's grayscale enhanced contrast.
     pub grayscale_enhanced_contrast: f32,
-    /// Whether to correct at all.
+    /// Whether to apply correction.
     pub apply: bool,
 }
 
@@ -466,23 +362,19 @@ impl GlyphBlend {
     /// No correction (the fixed text backend).
     pub const IDENTITY: GlyphBlend =
         GlyphBlend { gamma_ratios: [0.; 4], grayscale_enhanced_contrast: 0., apply: false };
-
     /// No correction.
     pub const fn none() -> Self {
         Self::IDENTITY
     }
-
     /// GPUI's correction with these parameters.
     pub const fn new(gamma_ratios: [f32; 4], grayscale_enhanced_contrast: f32) -> Self {
         Self { gamma_ratios, grayscale_enhanced_contrast, apply: true }
     }
-
     /// Whether this applies no correction.
     pub fn is_identity(&self) -> bool {
         !self.apply
     }
 }
-
 impl Default for GlyphBlend {
     fn default() -> Self {
         Self::IDENTITY
@@ -514,8 +406,7 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false,
         });
-        assert_eq!(scene.len(), 1);
-        assert_eq!(*scene.primitives[0].clip(), r);
+        assert_eq!((scene.len(), *scene.primitives[0].clip()), (1, r));
         let cap = scene.primitives.capacity();
         scene.clear();
         assert!(scene.is_empty() && scene.primitives.capacity() == cap);

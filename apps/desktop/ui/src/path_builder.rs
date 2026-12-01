@@ -1,9 +1,5 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/path_builder.rs
-//! `PathBuilder`: GPUI's path API (lyon's SVG-style builder: `move_to`, `line_to`, curves, `close`),
-//! built exactly as GPUI builds it: the lyon path (transformed, dashed with lyon's path measurements),
-//! tessellated by lyon (fill: even-odd; stroke: butt caps, miter joins, miter limit 4; tolerance 0.1)
-//! into triangles in logical pixels. The renderer rasterizes those triangles as GPUI's path pipeline
-//! does, so strokes keep lyon's joins (its miter limit, inner joins, folds) to the sample.
+//! `PathBuilder`: GPUI's SVG-style path builder tessellated by lyon into logical-pixel triangles.
 
 use crate::{
     Background, Bounds, FillRule, LineCap, LineJoin, PathData, Pixels, Point, ScaledPixels, Scene,
@@ -12,18 +8,18 @@ use crate::{
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// How a stroked path is drawn (lyon's `StrokeOptions` as GPUI uses them).
+/// How a stroked path is drawn (lyon's `StrokeOptions` defaults).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeOptions {
-    /// The line width in logical pixels.
+    /// Line width in logical pixels.
     pub line_width: f32,
-    /// The cap at open ends.
+    /// Cap at open ends.
     pub line_cap: LineCap,
-    /// The join between segments.
+    /// Join between segments.
     pub line_join: LineJoin,
-    /// The miter limit (beyond it a miter join is beveled).
+    /// Miter limit (beyond it a miter join is beveled).
     pub miter_limit: f32,
-    /// The maximum distance between a curve and its flattened polyline.
+    /// Maximum distance between a curve and its flattened polyline.
     pub tolerance: f32,
 }
 
@@ -52,7 +48,7 @@ impl StrokeOptions {
 pub struct FillOptions {
     /// Which points are inside.
     pub fill_rule: FillRule,
-    /// The maximum distance between a curve and its flattened polyline.
+    /// Maximum distance between a curve and its flattened polyline.
     pub tolerance: f32,
 }
 
@@ -71,17 +67,14 @@ pub enum PathStyle {
     Fill(FillOptions),
 }
 
-/// A built path (GPUI's `Path<Pixels>`; named `BuiltPath` because the scene primitive is `Path`): lyon's
-/// triangles and the box of their vertices. `PathBuilder::build` returns `BuiltPath<Pixels>`.
+/// A built path (GPUI's `Path<Pixels>`): lyon's triangles and their vertex bounding box.
 #[derive(Clone, Debug)]
 pub struct BuiltPath<P: Clone + Debug + Default + PartialEq = Pixels> {
     /// Three points per triangle (shared across cache hits).
     pub triangles: Arc<[Point<P>]>,
-    /// The vertices' bounding box (GPUI's `Path::bounds`: the first vertex's point, grown by each
-    /// triangle).
+    /// Vertices' bounding box.
     pub bounds: Bounds<P>,
-    /// Key hash of the thread-local [`crate::path_cache`] entry this path came from (verified by
-    /// `Arc::ptr_eq` on `triangles` before reusing cached device-pixel [`PathData`]).
+    /// Key hash of the [`crate::path_cache`] entry this path came from (verified via `Arc::ptr_eq`).
     pub(crate) cache_hash: Option<u64>,
 }
 
@@ -116,8 +109,7 @@ impl BuiltPath<ScaledPixels> {
     }
 }
 
-/// Pushes a path as GPUI's `Window::paint_path` does: scaled to device pixels, the paint faded by the
-/// element opacity, clipped by the content mask, skipped when its bounds are outside the mask.
+/// Pushes a path scaled to device pixels, faded by element opacity, and clipped by the content mask.
 pub fn paint_path(
     scene: &mut Scene,
     cx: &StylePaint,
@@ -129,12 +121,11 @@ pub fn paint_path(
     if bounds.intersect(&clip).is_empty() {
         return;
     }
-    let paint: Background = color.into();
     scene.push_path(crate::scene::Path {
         bounds,
         clip,
         path: crate::path_cache::scaled_path_data(path, cx.scale_factor),
-        paint: paint.opacity(cx.opacity),
+        paint: color.into().opacity(cx.opacity),
     });
 }
 
@@ -152,14 +143,13 @@ struct SubPath {
     closed: bool,
 }
 
-/// An affine transform `x' = a x + c y + e`, `y' = b x + d y + f` (lyon's `Transform` layout).
+/// Affine transform `x' = a x + c y + e`, `y' = b x + d y + f` (lyon's `Transform` layout).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Affine([f32; 6]);
 
 impl Affine {
-    fn then(self, next: Affine) -> Affine {
+    fn then(self, Affine([na, nb, nc, nd, ne, nf]): Affine) -> Affine {
         let [a, b, c, d, e, f] = self.0;
-        let [na, nb, nc, nd, ne, nf] = next.0;
         Affine([
             a * na + b * nc,
             a * nb + b * nd,
@@ -206,18 +196,15 @@ impl PathBuilder {
             ..Self::default()
         }
     }
-
     /// A builder for a fill.
     pub fn fill() -> Self {
         Self::default()
     }
-
     /// Sets fill or stroke and their options.
     pub fn with_style(self, style: PathStyle) -> Self {
         Self { style, ..self }
     }
-
-    /// Sets the dash lengths (alternating on, off; an odd list is repeated to make it even, as SVG does).
+    /// Sets alternating on/off dash lengths (an odd list is repeated once, as SVG does).
     pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self {
         let mut array = dash_array.to_vec();
         if dash_array.len() % 2 == 1 {
@@ -249,12 +236,10 @@ impl PathBuilder {
     pub fn line_to(&mut self, to: Point<Pixels>) {
         self.push(Segment::Line(to), to);
     }
-
     /// A quadratic curve to `to` with control point `ctrl`.
     pub fn curve_to(&mut self, to: Point<Pixels>, ctrl: Point<Pixels>) {
         self.push(Segment::Quadratic { ctrl, to }, to);
     }
-
     /// A cubic Bézier to `to` with control points `control_a` and `control_b`.
     pub fn cubic_bezier_to(&mut self, to: Point<Pixels>, control_a: Point<Pixels>, control_b: Point<Pixels>) {
         self.push(Segment::Cubic { ctrl1: control_a, ctrl2: control_b, to }, to);
@@ -290,62 +275,46 @@ impl PathBuilder {
     fn then_transform(&mut self, next: Affine) {
         self.transform = Some(self.transform.map_or(next, |t| t.then(next)));
     }
-
     /// Translates the whole path by `to` (after any transform set so far).
     pub fn translate(&mut self, to: Point<Pixels>) {
         self.then_transform(Affine([1., 0., 0., 1., to.x.into(), to.y.into()]));
     }
-
     /// Scales the whole path by `scale` (after any transform set so far).
     pub fn scale(&mut self, scale: f32) {
         self.then_transform(Affine([scale, 0., 0., scale, 0., 0.]));
     }
-
     /// Rotates the whole path by `angle` degrees (after any transform set so far).
     pub fn rotate(&mut self, angle: f32) {
         let (sin, cos) = angle.to_radians().sin_cos();
         self.then_transform(Affine([cos, sin, -sin, cos, 0., 0.]));
     }
 
-    /// Builds the path as GPUI does: the lyon path (transformed), dashed, then tessellated. A builder
-    /// equal to one built recently on this thread gets a copy of that result (`path_cache`), which is the
-    /// same path.
+    /// Builds the path (transform, dash, tessellate), reusing recent results via [`crate::path_cache`].
     pub fn build(self) -> anyhow::Result<BuiltPath<Pixels>> {
         crate::path_cache::cached(|k| self.write_key(k), || self.build_uncached())
     }
 
-    /// Every input of [`PathBuilder::build`] as words, each float by its bits: builders with equal keys
-    /// build equal paths. Each part says its kind and length, so no two inputs give the same words.
+    /// Encodes all inputs of [`Self::build`] as `u32` words (floats by bits) for exact cache matching.
     fn write_key(&self, k: &mut Vec<u32>) {
-        // Reserve the exact word count so a fresh or smaller scratch buffer grows at most once.
-        let style = match self.style {
+        let seg_words = |seg: &Segment| match seg {
+            Segment::Line(_) => 3,
+            Segment::Quadratic { .. } => 5,
+            Segment::Cubic { .. } => 7,
+        };
+        let len = match self.style {
             PathStyle::Stroke(_) => 6,
             PathStyle::Fill(_) => 3,
-        };
-        let transform = if self.transform.is_some() { 7 } else { 1 };
-        let dashes = self.dash_array.as_ref().map_or(1, |d| 2 + d.len());
-        let subpaths: usize = self
-            .subpaths
-            .iter()
-            .map(|s| {
-                let segments: usize = s
-                    .segments
-                    .iter()
-                    .map(|seg| match seg {
-                        Segment::Line(_) => 3,
-                        Segment::Quadratic { .. } => 5,
-                        Segment::Cubic { .. } => 7,
-                    })
-                    .sum();
-                5 + segments
-            })
-            .sum();
-        let len = style + transform + dashes + subpaths;
+        } + if self.transform.is_some() { 7 } else { 1 }
+            + self.dash_array.as_ref().map_or(1, |d| 2 + d.len())
+            + self
+                .subpaths
+                .iter()
+                .map(|s| 5 + s.segments.iter().map(seg_words).sum::<usize>())
+                .sum::<usize>();
         k.clear();
         if k.capacity() < len {
-            if len <= crate::path_cache::MAX_SCRATCH_WORDS
-                && k.capacity().saturating_mul(2) > crate::path_cache::MAX_SCRATCH_WORDS
-            {
+            let cap = crate::path_cache::MAX_SCRATCH_WORDS;
+            if len <= cap && k.capacity().saturating_mul(2) > cap {
                 k.reserve_exact(len);
             } else {
                 k.reserve(len);
@@ -376,28 +345,28 @@ impl PathBuilder {
             }
             None => k.push(0),
         }
-        let point = |k: &mut Vec<u32>, p: Point<Pixels>| {
+        let push_pt = |k: &mut Vec<u32>, p: Point<Pixels>| {
             k.extend([f32::from(p.x).to_bits(), f32::from(p.y).to_bits()])
         };
-        for subpath in &self.subpaths {
-            k.extend([2, u32::from(subpath.closed), subpath.segments.len() as u32]);
-            point(k, subpath.start);
-            for segment in &subpath.segments {
-                match *segment {
+        for s in &self.subpaths {
+            k.extend([2, u32::from(s.closed), s.segments.len() as u32]);
+            push_pt(k, s.start);
+            for &seg in &s.segments {
+                match seg {
                     Segment::Line(to) => {
                         k.push(0);
-                        point(k, to);
+                        push_pt(k, to);
                     }
                     Segment::Quadratic { ctrl, to } => {
                         k.push(1);
-                        point(k, ctrl);
-                        point(k, to);
+                        push_pt(k, ctrl);
+                        push_pt(k, to);
                     }
                     Segment::Cubic { ctrl1, ctrl2, to } => {
                         k.push(2);
-                        point(k, ctrl1);
-                        point(k, ctrl2);
-                        point(k, to);
+                        push_pt(k, ctrl1);
+                        push_pt(k, ctrl2);
+                        push_pt(k, to);
                     }
                 }
             }
@@ -409,10 +378,10 @@ impl PathBuilder {
     pub(crate) fn build_uncached(&self) -> anyhow::Result<BuiltPath<Pixels>> {
         let mut b = lyon::path::Path::svg_builder();
         let lp = |p: Point<Pixels>| lyon::math::point(p.x.into(), p.y.into());
-        for subpath in &self.subpaths {
-            b.move_to(lp(subpath.start));
-            for segment in &subpath.segments {
-                match *segment {
+        for s in &self.subpaths {
+            b.move_to(lp(s.start));
+            for &seg in &s.segments {
+                match seg {
                     Segment::Line(to) => {
                         b.line_to(lp(to));
                     }
@@ -424,7 +393,7 @@ impl PathBuilder {
                     }
                 }
             }
-            if subpath.closed {
+            if s.closed {
                 b.close();
             }
         }
@@ -441,27 +410,21 @@ impl PathBuilder {
     }
 }
 
-/// GPUI's `tessellate_fill`.
 fn tessellate_fill(path: &lyon::path::Path, options: &FillOptions) -> anyhow::Result<BuiltPath<Pixels>> {
     use lyon::tessellation::{BuffersBuilder, FillTessellator, FillVertex, VertexBuffers};
     let rule = match options.fill_rule {
         FillRule::NonZero => lyon::tessellation::FillRule::NonZero,
         FillRule::EvenOdd => lyon::tessellation::FillRule::EvenOdd,
     };
-    let options =
+    let opts =
         lyon::tessellation::FillOptions::default().with_fill_rule(rule).with_tolerance(options.tolerance);
     let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
     FillTessellator::new()
-        .tessellate_path(path, &options, &mut BuffersBuilder::new(&mut buf, |v: FillVertex| v.position()))
+        .tessellate_path(path, &opts, &mut BuffersBuilder::new(&mut buf, |v: FillVertex| v.position()))
         .map_err(|e| anyhow::anyhow!("fill tessellation: {e:?}"))?;
     Ok(built_path(buf))
 }
 
-/// GPUI's `tessellate_stroke`: dashes cut along the whole path with lyon's measurements (each "on"
-/// dash its own subpath), then stroked. A negative or non-finite dash length is an error. GPUI's loop
-/// never ends when a whole period adds nothing to the position (all lengths zero, or too small for
-/// `f32` at that length); here the cutting stops there, so an all-zero pattern draws nothing, which is
-/// what GPUI's endless zero-length dashes would draw.
 fn tessellate_stroke(
     dash_array: Option<&[Pixels]>,
     path: &lyon::path::Path,
@@ -476,23 +439,20 @@ fn tessellate_stroke(
         }
         let measurements = PathMeasurements::from_path(path, 0.01);
         let mut sampler = measurements.create_sampler(path, SampleType::Normalized);
-        let mut builder = lyon::path::Path::builder();
-        let total_length = sampler.length();
-        if total_length.is_infinite() {
+        let total = sampler.length();
+        if total.is_infinite() {
             anyhow::bail!("dashing a path of infinite length");
         }
-        let mut pos = 0.;
-        let mut dash_index = 0;
-        let mut period_start = pos;
-        while pos < total_length && !dash_array.is_empty() {
-            let dash_length = dash_array[dash_index % dash_array.len()].0;
-            let next_pos = (pos + dash_length).min(total_length);
-            if dash_index % 2 == 0 {
-                sampler.split_range(pos / total_length..next_pos / total_length, &mut builder);
+        let mut builder = lyon::path::Path::builder();
+        let (mut pos, mut idx, mut period_start) = (0., 0, 0.);
+        while pos < total && !dash_array.is_empty() {
+            let next_pos = (pos + dash_array[idx % dash_array.len()].0).min(total);
+            if idx % 2 == 0 {
+                sampler.split_range(pos / total..next_pos / total, &mut builder);
             }
             pos = next_pos;
-            dash_index += 1;
-            if dash_index % dash_array.len() == 0 {
+            idx += 1;
+            if idx % dash_array.len() == 0 {
                 if pos == period_start {
                     break;
                 }
@@ -514,7 +474,7 @@ fn tessellate_stroke(
         LineJoin::Bevel => lyon::tessellation::LineJoin::Bevel,
         LineJoin::Round => lyon::tessellation::LineJoin::Round,
     };
-    let options = lyon::tessellation::StrokeOptions::default()
+    let opts = lyon::tessellation::StrokeOptions::default()
         .with_line_width(options.line_width)
         .with_line_cap(cap)
         .with_line_join(join)
@@ -522,22 +482,19 @@ fn tessellate_stroke(
         .with_tolerance(options.tolerance);
     let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
     StrokeTessellator::new()
-        .tessellate_path(path, &options, &mut BuffersBuilder::new(&mut buf, |v: StrokeVertex| v.position()))
+        .tessellate_path(path, &opts, &mut BuffersBuilder::new(&mut buf, |v: StrokeVertex| v.position()))
         .map_err(|e| anyhow::anyhow!("stroke tessellation: {e:?}"))?;
     Ok(built_path(buf))
 }
 
-/// GPUI's `build_path`: the triangles of the index buffer, and their vertices' box grown from the
-/// first vertex (an empty tessellation is an empty path at the origin).
 fn built_path(buf: lyon::tessellation::VertexBuffers<lyon::math::Point, u16>) -> BuiltPath<Pixels> {
     let Some(first) = buf.vertices.first() else {
         return BuiltPath { triangles: Arc::from([]), bounds: Bounds::default(), cache_hash: None };
     };
-    let mut min = (first.x, first.y);
-    let mut max = min;
+    let (mut min, mut max) = ((first.x, first.y), (first.x, first.y));
     let mut triangles = Vec::with_capacity(buf.indices.len());
-    for i in buf.indices.as_chunks::<3>().0 {
-        for &v in i {
+    for tri in buf.indices.as_chunks::<3>().0 {
+        for &v in tri {
             let p = buf.vertices[v as usize];
             min = (min.0.min(p.x), min.1.min(p.y));
             max = (max.0.max(p.x), max.1.max(p.y));

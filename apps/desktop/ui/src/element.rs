@@ -1,10 +1,6 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/element.rs (the `Element` trait), crates/gpui/src/util.rs (`FluentBuilder`)
 //! The element protocol: `Element`, `IntoElement`, `AnyElement`, `Render`, `RenderOnce`, `ParentElement`,
 //! element ids and layout ids. Owner tag: `"elements"`.
-//!
-//! An element lives for one frame: built by `render`, then `request_layout` -> `prepaint` -> `paint`, then
-//! dropped. Anything that must survive to the next frame goes in element state keyed by `GlobalElementId`
-//! (`Window::with_element_state`).
 
 use std::{any::Any, fmt, hash::Hash, mem, panic, sync::Arc};
 
@@ -24,7 +20,6 @@ pub trait Element: 'static + IntoElement {
 
     /// The id that keys this element's state across frames, if it has one.
     fn id(&self) -> Option<ElementId>;
-
     /// Where the element was built (inspector only; we return `None` everywhere).
     fn source_location(&self) -> Option<&'static panic::Location<'static>>;
 
@@ -70,10 +65,8 @@ pub trait Element: 'static + IntoElement {
 pub trait IntoElement: Sized {
     /// The element it becomes.
     type Element: Element;
-
     /// Converts to the element.
     fn into_element(self) -> Self::Element;
-
     /// Converts to a type-erased element.
     fn into_any_element(self) -> AnyElement {
         self.into_element().into_any()
@@ -92,6 +85,47 @@ pub trait RenderOnce: 'static {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
 }
 
+macro_rules! impl_simple_element {
+    (
+        for ($($gen:tt)*) $ty:ty,
+        req_state = $rs:ty,
+        $(id($s0:ident) $id_body:block,)?
+        request_layout($s1:ident, $w1:ident, $c1:ident) $req:block,
+        prepaint($s2:ident, $r2:ident, $w2:ident, $c2:ident) $pre:block,
+        paint($s3:ident, $r3:ident, $w3:ident, $c3:ident) $pnt:block
+        $(, into_any_element($sa:ident) $any:block)?
+    ) => {
+        impl <$($gen)*> $crate::Element for $ty {
+            type RequestLayoutState = $rs;
+            type PrepaintState = ();
+            fn id(&self) -> Option<$crate::ElementId> {
+                $(let $s0 = self; return $id_body;)?
+                #[allow(unreachable_code)]
+                None
+            }
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+            fn request_layout(
+                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
+                $w1: &mut $crate::Window, $c1: &mut $crate::App,
+            ) -> ($crate::LayoutId, $rs) { let $s1 = self; $req }
+            fn prepaint(
+                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
+                _: $crate::Bounds<$crate::Pixels>, $r2: &mut $rs, $w2: &mut $crate::Window, $c2: &mut $crate::App,
+            ) { let $s2 = self; $pre }
+            fn paint(
+                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
+                _: $crate::Bounds<$crate::Pixels>, $r3: &mut $rs, _: &mut (), $w3: &mut $crate::Window, $c3: &mut $crate::App,
+            ) { let $s3 = self; $pnt }
+        }
+        impl <$($gen)*> $crate::IntoElement for $ty {
+            type Element = Self;
+            fn into_element(self) -> Self { self }
+            $(fn into_any_element(self) -> $crate::AnyElement { let $sa = self; $any })?
+        }
+    };
+}
+pub(crate) use impl_simple_element;
+
 /// Glue that makes a `RenderOnce` an element.
 pub struct Component<C: RenderOnce> {
     component: Option<C>,
@@ -104,64 +138,16 @@ impl<C: RenderOnce> Component<C> {
     }
 }
 
-impl<C: RenderOnce> Element for Component<C> {
-    type RequestLayoutState = AnyElement;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut element =
-            self.component.take().expect("a component renders once").render(window, cx).into_any_element();
-        let layout_id = element.request_layout(window, cx);
-        (layout_id, element)
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        request_layout.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        request_layout.paint(window, cx);
-    }
-}
-
-impl<C: RenderOnce> IntoElement for Component<C> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+impl_simple_element!(
+    for (C: RenderOnce) Component<C>,
+    req_state = AnyElement,
+    request_layout(this, window, cx) {
+        let mut el = this.component.take().expect("a component renders once").render(window, cx).into_any_element();
+        (el.request_layout(window, cx), el)
+    },
+    prepaint(_this, el, window, cx) { el.prepaint(window, cx); },
+    paint(_this, el, window, cx) { el.paint(window, cx); }
+);
 
 /// An element with children (`child`, `children`).
 pub trait ParentElement {
@@ -182,22 +168,16 @@ pub trait ParentElement {
     where
         Self: Sized,
     {
-        self.extend(children.into_iter().map(|child| child.into_any_element()));
+        self.extend(children.into_iter().map(IntoElement::into_any_element));
         self
     }
 }
 
-/// The element-erasing seam: what `AnyElement` drives, implemented by `Drawable<E>`.
 pub(crate) trait ElementObject {
-    /// The element's id.
     fn inner_element(&mut self) -> &mut dyn Any;
-    /// Phase 1.
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
-    /// Phase 2.
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
-    /// Phase 3.
     fn paint(&mut self, window: &mut Window, cx: &mut App);
-    /// Lays the element out as a root of its own taffy tree in `available_space`.
     fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,
@@ -206,51 +186,44 @@ pub(crate) trait ElementObject {
     ) -> Size<Pixels>;
 }
 
-/// Where an element is in its three phases; the states it carries between them.
 pub(crate) enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
-    /// Built, not laid out.
     Start,
-    /// `request_layout` ran.
-    RequestLayout {
-        /// Its layout node.
+    LaidOut {
         layout_id: LayoutId,
-        /// Its global id, when it has an `id()`.
         global_id: Option<GlobalElementId>,
-        /// The element's state.
+        available_space: Option<Size<AvailableSpace>>,
         request_layout: RequestLayoutState,
     },
-    /// Layout computed but not prepainted (`layout_as_root`).
-    LayoutComputed {
-        /// Its layout node.
-        layout_id: LayoutId,
-        /// Its global id.
-        global_id: Option<GlobalElementId>,
-        /// The available space it was laid out in.
-        available_space: Size<AvailableSpace>,
-        /// The element's state.
-        request_layout: RequestLayoutState,
-    },
-    /// `prepaint` ran.
     Prepaint {
-        /// Its global id.
         global_id: Option<GlobalElementId>,
-        /// Its bounds.
         bounds: Bounds<Pixels>,
-        /// The element's states.
         request_layout: RequestLayoutState,
-        /// The prepaint state.
         prepaint: PrepaintState,
     },
-    /// Painted.
     Painted,
 }
 
-/// An element plus its phase: the concrete `ElementObject`.
 pub(crate) struct Drawable<E: Element> {
-    /// The element.
     pub(crate) element: E,
-    /// Its phase and phase states.
     pub(crate) phase: ElementDrawPhase<E::RequestLayoutState, E::PrepaintState>,
+}
+
+fn with_pushed_id<R>(
+    window: &mut Window,
+    global_id: Option<&GlobalElementId>,
+    f: impl FnOnce(&mut Window) -> R,
+) -> R {
+    let pushed = if let Some(id) = global_id.and_then(|g| g.0.last()) {
+        window.element_id_stack.push(id.clone());
+        true
+    } else {
+        false
+    };
+    let out = f(window);
+    if pushed {
+        window.element_id_stack.pop();
+    }
+    out
 }
 
 impl<E: Element> ElementObject for Drawable<E> {
@@ -259,65 +232,55 @@ impl<E: Element> ElementObject for Drawable<E> {
     }
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
-        match mem::replace(&mut self.phase, ElementDrawPhase::Painted) {
-            ElementDrawPhase::Start => {
-                window.frame_times.elements += 1;
-                let global_id = self.element.id().map(|id| {
-                    window.element_id_stack.push(id);
-                    window.intern_global_id()
-                });
-                let (layout_id, request_layout) =
-                    self.element.request_layout(global_id.as_ref(), None, window, cx);
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-                self.phase = ElementDrawPhase::RequestLayout { layout_id, global_id, request_layout };
-                layout_id
-            }
-            _ => panic!("must call request_layout only once"),
+        let ElementDrawPhase::Start = mem::replace(&mut self.phase, ElementDrawPhase::Painted) else {
+            panic!("must call request_layout only once");
+        };
+        window.frame_times.elements += 1;
+        let global_id = self.element.id().map(|id| {
+            window.element_id_stack.push(id);
+            window.intern_global_id()
+        });
+        let (layout_id, request_layout) = self.element.request_layout(global_id.as_ref(), None, window, cx);
+        if global_id.is_some() {
+            window.element_id_stack.pop();
         }
+        self.phase =
+            ElementDrawPhase::LaidOut { layout_id, global_id, available_space: None, request_layout };
+        layout_id
     }
 
     fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
-        match mem::replace(&mut self.phase, ElementDrawPhase::Painted) {
-            ElementDrawPhase::RequestLayout { layout_id, global_id, mut request_layout }
-            | ElementDrawPhase::LayoutComputed { layout_id, global_id, mut request_layout, .. } => {
-                if let Some(id) = global_id.as_ref().and_then(|global_id| global_id.0.last()) {
-                    window.element_id_stack.push(id.clone());
-                }
-                let bounds = window.layout_bounds(layout_id);
-                let prepaint =
-                    self.element.prepaint(global_id.as_ref(), None, bounds, &mut request_layout, window, cx);
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-                self.phase = ElementDrawPhase::Prepaint { global_id, bounds, request_layout, prepaint };
-            }
-            _ => panic!("must call request_layout before prepaint"),
-        }
+        let ElementDrawPhase::LaidOut { layout_id, global_id, mut request_layout, .. } =
+            mem::replace(&mut self.phase, ElementDrawPhase::Painted)
+        else {
+            panic!("must call request_layout before prepaint");
+        };
+        let (bounds, prepaint) = with_pushed_id(window, global_id.as_ref(), |window| {
+            let bounds = window.layout_bounds(layout_id);
+            let prepaint =
+                self.element.prepaint(global_id.as_ref(), None, bounds, &mut request_layout, window, cx);
+            (bounds, prepaint)
+        });
+        self.phase = ElementDrawPhase::Prepaint { global_id, bounds, request_layout, prepaint };
     }
 
     fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        match mem::replace(&mut self.phase, ElementDrawPhase::Painted) {
-            ElementDrawPhase::Prepaint { global_id, bounds, mut request_layout, mut prepaint } => {
-                if let Some(id) = global_id.as_ref().and_then(|global_id| global_id.0.last()) {
-                    window.element_id_stack.push(id.clone());
-                }
-                self.element.paint(
-                    global_id.as_ref(),
-                    None,
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-            }
-            _ => panic!("must call prepaint before paint"),
-        }
+        let ElementDrawPhase::Prepaint { global_id, bounds, mut request_layout, mut prepaint } =
+            mem::replace(&mut self.phase, ElementDrawPhase::Painted)
+        else {
+            panic!("must call prepaint before paint");
+        };
+        with_pushed_id(window, global_id.as_ref(), |window| {
+            self.element.paint(
+                global_id.as_ref(),
+                None,
+                bounds,
+                &mut request_layout,
+                &mut prepaint,
+                window,
+                cx,
+            );
+        });
     }
 
     fn layout_as_root(
@@ -329,35 +292,19 @@ impl<E: Element> ElementObject for Drawable<E> {
         if matches!(self.phase, ElementDrawPhase::Start) {
             ElementObject::request_layout(self, window, cx);
         }
-        let layout_id = match mem::replace(&mut self.phase, ElementDrawPhase::Painted) {
-            ElementDrawPhase::RequestLayout { layout_id, global_id, request_layout } => {
-                window.compute_layout(layout_id, available_space, cx);
-                self.phase = ElementDrawPhase::LayoutComputed {
-                    layout_id,
-                    global_id,
-                    available_space,
-                    request_layout,
-                };
-                layout_id
-            }
-            ElementDrawPhase::LayoutComputed {
-                layout_id,
-                global_id,
-                available_space: previous_space,
-                request_layout,
-            } => {
-                if available_space != previous_space {
-                    window.compute_layout(layout_id, available_space, cx);
-                }
-                self.phase = ElementDrawPhase::LayoutComputed {
-                    layout_id,
-                    global_id,
-                    available_space,
-                    request_layout,
-                };
-                layout_id
-            }
-            _ => panic!("cannot measure after painting"),
+        let ElementDrawPhase::LaidOut { layout_id, global_id, available_space: prev, request_layout } =
+            mem::replace(&mut self.phase, ElementDrawPhase::Painted)
+        else {
+            panic!("cannot measure after painting");
+        };
+        if prev != Some(available_space) {
+            window.compute_layout(layout_id, available_space, cx);
+        }
+        self.phase = ElementDrawPhase::LaidOut {
+            layout_id,
+            global_id,
+            available_space: Some(available_space),
+            request_layout,
         };
         window.layout_bounds(layout_id).size
     }
@@ -369,34 +316,30 @@ pub struct AnyElement(Box<dyn ElementObject>);
 impl AnyElement {
     /// Erases `element`.
     pub fn new<E: Element>(element: E) -> Self {
-        AnyElement(Box::new(Drawable { element, phase: ElementDrawPhase::Start }))
+        Self(Box::new(Drawable { element, phase: ElementDrawPhase::Start }))
     }
-
     /// The element as `T`, if it is one.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         self.0.inner_element().downcast_mut::<T>()
     }
-
     /// Phase 1: requests the layout of the element and its children.
     pub fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         self.0.request_layout(window, cx)
     }
-
-    /// Phase 2. Returns the focus handle a child asked to be focused during prepaint, as GPUI does.
+    /// Phase 2. Returns the focus handle a child asked to be focused during prepaint.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
         let focus_assigned = window.next_frame.focus.is_some();
         self.0.prepaint(window, cx);
-        match window.next_frame.focus {
-            Some(focus_id) if !focus_assigned => FocusHandle::for_id(focus_id, &cx.focus_handles),
-            _ => None,
-        }
+        window
+            .next_frame
+            .focus
+            .filter(|_| !focus_assigned)
+            .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
-
     /// Phase 3.
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
         self.0.paint(window, cx)
     }
-
     /// Lays the element out as its own root in `available_space` and returns its size.
     pub fn layout_as_root(
         &mut self,
@@ -406,7 +349,6 @@ impl AnyElement {
     ) -> Size<Pixels> {
         self.0.layout_as_root(available_space, window, cx)
     }
-
     /// Prepaints at `origin` (after a layout), offset from the current element offset.
     pub fn prepaint_at(
         &mut self,
@@ -416,7 +358,6 @@ impl AnyElement {
     ) -> Option<FocusHandle> {
         window.with_absolute_element_offset(origin, |window| self.prepaint(window, cx))
     }
-
     /// `layout_as_root` then `prepaint_at(origin)`.
     pub fn prepaint_as_root(
         &mut self,
@@ -426,131 +367,33 @@ impl AnyElement {
         cx: &mut App,
     ) -> Option<FocusHandle> {
         self.layout_as_root(available_space, window, cx);
-        window.with_absolute_element_offset(origin, |window| self.prepaint(window, cx))
+        self.prepaint_at(origin, window, cx)
     }
 }
 
-impl Element for AnyElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (self.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.paint(window, cx);
-    }
-}
-
-impl IntoElement for AnyElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-
-    fn into_any_element(self) -> AnyElement {
-        self
-    }
-}
+impl_simple_element!(
+    for () AnyElement,
+    req_state = (),
+    request_layout(this, window, cx) { (this.request_layout(window, cx), ()) },
+    prepaint(this, _r, window, cx) { this.prepaint(window, cx); },
+    paint(this, _r, window, cx) { this.paint(window, cx); },
+    into_any_element(this) { this }
+);
 
 /// An element that draws nothing and takes no space.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Empty;
 
-impl Element for Empty {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (window.request_layout(Style::default(), None, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) {
-    }
-}
-
-impl IntoElement for Empty {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+impl_simple_element!(
+    for () Empty,
+    req_state = (),
+    request_layout(_this, window, cx) { (window.request_layout(Style::default(), None, cx), ()) },
+    prepaint(_this, _r, _window, _cx) {},
+    paint(_this, _r, _window, _cx) {}
+);
 
 impl<T: IntoElement> IntoElement for Option<T> {
     type Element = Option<T::Element>;
-
     fn into_element(self) -> Self::Element {
         self.map(IntoElement::into_element)
     }
@@ -559,15 +402,12 @@ impl<T: IntoElement> IntoElement for Option<T> {
 impl<E: Element> Element for Option<E> {
     type RequestLayoutState = Option<E::RequestLayoutState>;
     type PrepaintState = Option<E::PrepaintState>;
-
     fn id(&self) -> Option<ElementId> {
         self.as_ref().and_then(Element::id)
     }
-
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
         None
     }
-
     fn request_layout(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -576,14 +416,13 @@ impl<E: Element> Element for Option<E> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         match self {
-            Some(element) => {
-                let (layout_id, state) = element.request_layout(id, inspector_id, window, cx);
+            Some(el) => {
+                let (layout_id, state) = el.request_layout(id, inspector_id, window, cx);
                 (layout_id, Some(state))
             }
             None => (window.request_layout(Style::default(), None, cx), None),
         }
     }
-
     fn prepaint(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -594,13 +433,10 @@ impl<E: Element> Element for Option<E> {
         cx: &mut App,
     ) -> Self::PrepaintState {
         match (self, request_layout) {
-            (Some(element), Some(state)) => {
-                Some(element.prepaint(id, inspector_id, bounds, state, window, cx))
-            }
+            (Some(el), Some(state)) => Some(el.prepaint(id, inspector_id, bounds, state, window, cx)),
             _ => None,
         }
     }
-
     fn paint(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -611,8 +447,8 @@ impl<E: Element> Element for Option<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let (Some(element), Some(state), Some(prepaint)) = (self, request_layout, prepaint) {
-            element.paint(id, inspector_id, bounds, state, prepaint, window, cx);
+        if let (Some(el), Some(state), Some(prepaint)) = (self, request_layout, prepaint) {
+            el.paint(id, inspector_id, bounds, state, prepaint, window, cx);
         }
     }
 }
@@ -630,7 +466,7 @@ pub enum ElementId {
     Integer(u64),
     /// A name.
     Name(SharedString),
-    /// The element tracks this focus handle and has no other id.
+    /// Tracks this focus handle with no other id.
     FocusHandle(FocusId),
     /// A name and an integer (`("row", i)`).
     NamedInteger(SharedString, u64),
@@ -639,73 +475,47 @@ pub enum ElementId {
 impl fmt::Display for ElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ElementId::View(id) => write!(f, "view-{id:?}"),
-            ElementId::Integer(i) => write!(f, "{i}"),
-            ElementId::Name(name) => write!(f, "{name}"),
-            ElementId::FocusHandle(id) => write!(f, "focus-{id:?}"),
-            ElementId::NamedInteger(name, i) => write!(f, "{name}-{i}"),
+            Self::View(id) => write!(f, "view-{id:?}"),
+            Self::Integer(i) => write!(f, "{i}"),
+            Self::Name(name) => write!(f, "{name}"),
+            Self::FocusHandle(id) => write!(f, "focus-{id:?}"),
+            Self::NamedInteger(name, i) => write!(f, "{name}-{i}"),
         }
     }
 }
 
-impl From<usize> for ElementId {
-    fn from(id: usize) -> Self {
-        ElementId::Integer(id as u64)
-    }
+macro_rules! impl_element_id_from {
+    ($( $t:ty => |$v:pat_param| $body:expr ),* $(,)?) => {$(
+        impl From<$t> for ElementId {
+            fn from($v: $t) -> Self { $body }
+        }
+    )*};
 }
 
-impl From<SharedString> for ElementId {
-    fn from(name: SharedString) -> Self {
-        ElementId::Name(name)
-    }
+impl_element_id_from! {
+    usize => |id| ElementId::Integer(id as u64),
+    SharedString => |name| ElementId::Name(name),
+    &'static str => |name| ElementId::Name(name.into()),
+    (&'static str, usize) => |(name, id)| ElementId::NamedInteger(name.into(), id as u64),
+    (&'static str, u64) => |(name, id)| ElementId::NamedInteger(name.into(), id),
+    (SharedString, usize) => |(name, id)| ElementId::NamedInteger(name, id as u64),
 }
 
-impl From<&'static str> for ElementId {
-    fn from(name: &'static str) -> Self {
-        ElementId::Name(name.into())
-    }
-}
-
-impl From<(&'static str, usize)> for ElementId {
-    fn from((name, id): (&'static str, usize)) -> Self {
-        ElementId::NamedInteger(name.into(), id as u64)
-    }
-}
-
-impl From<(&'static str, u64)> for ElementId {
-    fn from((name, id): (&'static str, u64)) -> Self {
-        ElementId::NamedInteger(name.into(), id)
-    }
-}
-
-impl From<(SharedString, usize)> for ElementId {
-    fn from((name, id): (SharedString, usize)) -> Self {
-        ElementId::NamedInteger(name, id as u64)
-    }
-}
-
-/// The path of element ids from the root view to an element: the key of its state across frames. The
-/// path is hashed once, when the id is made; lookups hash that one word (`Hash` writes it) and compare the
-/// paths only when the hashes are equal.
+/// Path of element ids from root view to an element (hashed once on creation).
 #[derive(Clone, Debug, Default)]
 pub struct GlobalElementId(pub(crate) Arc<[ElementId]>, u64);
 
 impl GlobalElementId {
-    /// Hashes `path` with the same Fx hash stored in [`GlobalElementId`].
     #[inline]
     pub(crate) fn hash_path(path: &[ElementId]) -> u64 {
         let mut hasher = crate::text::fx_hash::FxHasher::default();
         path.hash(&mut hasher);
         std::hash::Hasher::finish(&hasher)
     }
-
-    /// Builds an id from `path` and its precomputed `hash`.
     #[inline]
     pub(crate) fn from_parts(path: &[ElementId], hash: u64) -> Self {
-        GlobalElementId(Arc::from(path), hash)
+        Self(Arc::from(path), hash)
     }
-
-    /// The element id path stored inside this global id.
     #[inline]
     pub(crate) fn path(&self) -> &[ElementId] {
         &self.0
@@ -717,26 +527,23 @@ impl PartialEq for GlobalElementId {
         self.1 == other.1 && (Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0)
     }
 }
-
 impl Eq for GlobalElementId {}
-
-impl std::hash::Hash for GlobalElementId {
+impl Hash for GlobalElementId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u64(self.1);
     }
 }
 
-/// GPUI's inspector id. We have no inspector: a unit type the `Element` trait still passes (as `None`).
+/// GPUI's inspector id (unit placeholder; always passed as `None`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InspectorElementId;
 
-/// The id path the window builds while walking the tree (pushed by `with_global_id`).
+/// The id path the window builds while walking the tree.
 pub(crate) type ElementIdStack = SmallVec<[ElementId; 32]>;
 
 /// An `Entity<V: Render>` used as a child element renders the view in place.
 impl<V: Render> IntoElement for Entity<V> {
     type Element = crate::AnyView;
-
     fn into_element(self) -> Self::Element {
         self.into()
     }

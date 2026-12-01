@@ -77,7 +77,7 @@ module's doc comment may name its part with an `Owner tag`):
 
 | Files (under `ui/src/`) | Contents |
 | --- | --- |
-| `geometry/` `color.rs` `shared_string.rs` `util.rs` | `Pixels` `ScaledPixels` `DevicePixels` `Rems` `Length`… `Point` `Size` `Bounds` `Edges` `Corners`, `Hsla` `Rgba` `Background` gradients |
+| `geometry/` `color.rs` `shared_string.rs` | `Pixels` `ScaledPixels` `DevicePixels` `Rems` `Length`… `Point` `Size` `Bounds` `Edges` `Corners`, `Hsla` `Rgba` `Background` gradients |
 | `input_events.rs` `keystroke.rs` | `PlatformInput` and every event struct, `Modifiers`, `Keystroke` (parse / unparse), `MouseButton`, `ScrollDelta`, `ExternalPaths`, `CursorStyle`, `WindowControlArea` |
 | `platform.rs` `platform/` (shared parts) | `Platform`, `PlatformWindow`, `PlatformDisplay`, `PlatformDispatcher`, `PlatformInputHandler`, `WindowOptions` and friends, `ClipboardItem`, `PathPromptOptions`, `Framebuffer` |
 | `scene.rs` | `Scene`, primitives, `AlphaMask`, `ColorMask` |
@@ -89,7 +89,7 @@ module's doc comment may name its part with an `Owner tag`):
 | `platform/windows/` | Win32 backend |
 | `platform/winit/` | winit + softbuffer backend |
 | `platform/headless/` `headless_app.rs` | the headless platform and `HeadlessApp` (below) |
-| `style/` `styled/` `layout.rs` `path_builder.rs` `path_cache.rs` `assets.rs` `svg.rs` `image.rs` `easing.rs` | `Style`, `StyleRefinement`, `Styled`, `TextStyle`, taffy mapping, `PathBuilder` / `Path` (and the built paths kept by input), `AssetSource`, SVG to mask, `RenderImage` |
+| `style/` `styled/` `path_builder.rs` `path_cache.rs` `assets.rs` `svg.rs` `image.rs` `easing.rs` | `Style`, `StyleRefinement`, `Styled`, `TextStyle`, taffy mapping, `PathBuilder` / `Path` (and the built paths kept by input), `AssetSource`, SVG to mask, `RenderImage` |
 | `executor.rs` `action.rs` `keymap/` `app/` `view.rs` | the runtime: `Application`, `App`, entities, contexts, effects, tasks, actions, key bindings, `--shot` |
 | `window/` `interactive/` `element.rs` `elements/` | the window, its frame pipeline and dispatch, the elements |
 

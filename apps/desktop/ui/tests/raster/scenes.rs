@@ -1,7 +1,15 @@
-//! Seeded random scenes covering every primitive kind, clips, overlap and off-frame bounds.
+//! Shared helpers and seeded random scenes covering every primitive kind, clips, overlap and off-frame bounds.
 
+use folo_ui::raster::{Mask, Renderer};
 use folo_ui::*;
 use std::sync::Arc;
+
+/// DirectWrite-like glyph blend inputs used across incremental & exact tests.
+pub const TEST_GAMMA_RATIOS: [f32; 4] = [0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47];
+pub const TEST_CONTRAST: f32 = 1.0;
+
+/// DirectWrite-like glyph blend used across incremental & exact tests.
+pub const TEST_BLEND: GlyphBlend = GlyphBlend::new(TEST_GAMMA_RATIOS, TEST_CONTRAST);
 
 /// splitmix64.
 pub struct Rng(pub u64);
@@ -14,19 +22,15 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-
     pub fn f(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (self.next() >> 40) as f32 / (1u64 << 24) as f32 * (hi - lo)
     }
-
     pub fn i(&mut self, lo: i32, hi: i32) -> i32 {
         lo + (self.next() % (hi - lo) as u64) as i32
     }
-
     pub fn chance(&mut self, n: u64) -> bool {
         self.next().is_multiple_of(n)
     }
-
     pub fn pick<T: Copy>(&mut self, v: &[T]) -> T {
         v[(self.next() % v.len() as u64) as usize]
     }
@@ -44,6 +48,41 @@ pub fn dsize(w: i32, h: i32) -> Size<DevicePixels> {
     size(DevicePixels(w), DevicePixels(h))
 }
 
+pub fn plain_quad(
+    bounds: Bounds<ScaledPixels>,
+    clip: Bounds<ScaledPixels>,
+    bg: impl Into<Background>,
+) -> Quad {
+    Quad {
+        bounds,
+        clip,
+        background: bg.into(),
+        border_color: transparent_black(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+        border_style: BorderStyle::Solid,
+    }
+}
+
+pub fn scene_of(prims: impl IntoIterator<Item = Primitive>) -> Scene {
+    let mut s = Scene::new();
+    for p in prims {
+        s.push(p);
+    }
+    s
+}
+
+pub fn fresh_render(s: &Scene, w: u32, h: u32, threads: usize, blend: GlyphBlend) -> Framebuffer {
+    let mut fb = Framebuffer::new(w, h);
+    fb.fill(0x00de_adbe); // Garbage: a fresh render must write every pixel.
+    Renderer::with_threads(threads).render(s, blend, &mut fb);
+    fb
+}
+
+pub fn alpha_mask(w: i32, h: i32, fill: u8) -> Mask {
+    Mask::Alpha(Arc::new(AlphaMask::new(dsize(w, h), vec![fill; (w * h) as usize])))
+}
+
 /// A straight-alpha BGRA image of random pixels (some translucent when `alpha`).
 pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
     let mut buf = ::image::RgbaImage::new(w, h);
@@ -54,7 +93,7 @@ pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![::image::Frame::new(buf)]))
 }
 
-/// The masks and images scenes draw (shared, so ids repeat across frames).
+/// Shared masks and images so ids repeat across frames.
 pub struct Assets {
     pub glyphs: Vec<Arc<AlphaMask>>,
     pub icons: Vec<Arc<AlphaMask>>,
@@ -84,17 +123,17 @@ impl Assets {
         let emoji = (0..3)
             .map(|_| {
                 let (w, h) = (rng.i(6, 20), rng.i(6, 20));
-                let mut data = Vec::new();
+                let mut data = Vec::with_capacity((w * h * 4) as usize);
                 for _ in 0..w * h {
                     let a = rng.pick(&[0u8, 255, 128, 40]);
-                    let c = |rng: &mut Rng| (rng.i(0, 256) as u32 * a as u32 / 255) as u8;
-                    data.extend_from_slice(&[c(rng), c(rng), c(rng), a]);
+                    let mut c = || (rng.i(0, 256) as u32 * a as u32 / 255) as u8;
+                    data.extend_from_slice(&[c(), c(), c(), a]);
                 }
                 Arc::new(ColorMask::new(dsize(w, h), data))
             })
             .collect();
         let images = vec![image(rng, 24, 18, false), image(rng, 40, 30, true), image(rng, 7, 9, true)];
-        Assets { glyphs, icons, emoji, images }
+        Self { glyphs, icons, emoji, images }
     }
 }
 
@@ -120,11 +159,9 @@ fn background(rng: &mut Rng) -> Background {
     }
 }
 
-/// A random clip: mostly the whole frame, sometimes a fractional sub-rectangle.
 fn clip(rng: &mut Rng, w: f32, h: f32) -> Bounds<ScaledPixels> {
     if rng.chance(3) {
-        let x = rng.f(-20., w * 0.6);
-        let y = rng.f(-20., h * 0.6);
+        let (x, y) = (rng.f(-20., w * 0.6), rng.f(-20., h * 0.6));
         rect(x, y, rng.f(10., w), rng.f(10., h))
     } else {
         rect(0., 0., w, h)
@@ -133,31 +170,25 @@ fn clip(rng: &mut Rng, w: f32, h: f32) -> Bounds<ScaledPixels> {
 
 /// One random primitive inside (and around) a `w` x `h` frame.
 pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
-    let x = rng.f(-40., w + 10.);
-    let y = rng.f(-40., h + 10.);
+    let (x, y) = (rng.f(-40., w + 10.), rng.f(-40., h + 10.));
     let frac = |rng: &mut Rng, v: f32| if rng.chance(2) { v.round() } else { v };
     let c = clip(rng, w, h);
     match rng.i(0, 16) {
         0..=5 => {
-            let r = |rng: &mut Rng| if rng.chance(2) { 0. } else { rng.f(0.5, 14.) };
-            let bw = |rng: &mut Rng| if rng.chance(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3.]) };
+            let r = |rng: &mut Rng| sp(if rng.chance(2) { 0. } else { rng.f(0.5, 14.) });
+            let bw = |rng: &mut Rng| sp(if rng.chance(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3.]) });
             Primitive::Quad(Quad {
                 bounds: rect(frac(rng, x), frac(rng, y), rng.f(1., 120.), rng.f(1., 90.)),
                 clip: c,
                 background: background(rng),
                 border_color: color(rng),
                 corner_radii: Corners {
-                    top_left: sp(r(rng)),
-                    top_right: sp(r(rng)),
-                    bottom_right: sp(r(rng)),
-                    bottom_left: sp(r(rng)),
+                    top_left: r(rng),
+                    top_right: r(rng),
+                    bottom_right: r(rng),
+                    bottom_left: r(rng),
                 },
-                border_widths: Edges {
-                    top: sp(bw(rng)),
-                    right: sp(bw(rng)),
-                    bottom: sp(bw(rng)),
-                    left: sp(bw(rng)),
-                },
+                border_widths: Edges { top: bw(rng), right: bw(rng), bottom: bw(rng), left: bw(rng) },
                 border_style: if rng.chance(6) { BorderStyle::Dashed } else { BorderStyle::Solid },
             })
         }
@@ -218,8 +249,7 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
         }
         14 => {
             let n = rng.i(3, 12);
-            let points: Vec<_> =
-                (0..n).map(|_| point(sp(x + rng.f(0., 80.)), sp(y + rng.f(0., 60.)))).collect();
+            let points = (0..n).map(|_| point(sp(x + rng.f(0., 80.)), sp(y + rng.f(0., 60.)))).collect();
             let kind = if rng.chance(2) {
                 PathKind::Fill(if rng.chance(2) { FillRule::NonZero } else { FillRule::EvenOdd })
             } else {
@@ -258,17 +288,8 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
 /// A scene of `n` random primitives.
 pub fn scene(rng: &mut Rng, a: &Assets, n: usize, w: f32, h: f32) -> Scene {
     let mut s = Scene::new();
-    // A full-frame backdrop most of the time, so occlusion is exercised.
     if rng.chance(2) {
-        s.push_quad(Quad {
-            bounds: rect(0., 0., w, h),
-            clip: rect(0., 0., w, h),
-            background: hsla(0.6, 0.1, 0.1, 1.).into(),
-            border_color: transparent_black(),
-            corner_radii: Corners::default(),
-            border_widths: Edges::default(),
-            border_style: BorderStyle::Solid,
-        });
+        s.push_quad(plain_quad(rect(0., 0., w, h), rect(0., 0., w, h), hsla(0.6, 0.1, 0.1, 1.)));
     }
     for _ in 0..n {
         s.push(primitive(rng, a, w, h));
@@ -287,11 +308,9 @@ pub fn mutate(rng: &mut Rng, a: &Assets, s: &Scene, w: f32, h: f32) -> Scene {
                 out.primitives[i] = primitive(rng, a, w, h);
             }
             1 if n > 0 => {
-                let i = rng.i(0, n as i32) as usize;
-                out.primitives.remove(i);
+                out.primitives.remove(rng.i(0, n as i32) as usize);
             }
             2 if n > 0 => {
-                // Move a quad by a whole or a fractional step.
                 let i = rng.i(0, n as i32) as usize;
                 if let Primitive::Quad(q) = &mut out.primitives[i] {
                     q.bounds.origin.x =
