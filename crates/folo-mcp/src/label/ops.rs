@@ -300,7 +300,7 @@ impl Labels {
             None => {
                 let n = image.boxes.len() as u32;
                 let number = |what: &str, k: u32| {
-                    (1..=n).contains(&k).then_some(k as usize - 1).ok_or_else(|| {
+                    k.checked_sub(1).map(|i| i as usize).filter(|&i| i < image.boxes.len()).ok_or_else(|| {
                         invalid_arguments(format!("{what}: image {image_id} has no box {k} (it has {n})"))
                     })
                 };
@@ -474,5 +474,75 @@ impl Labels {
     /// The jobs as summaries, newest first (`list_label_jobs`).
     pub fn job_list(&self) -> Result<Vec<LabelJobSummary>, Error> {
         Ok(self.jobs()?.into_iter().map(compact::job).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use folo_api::{BBox, UpdateLabelImage, label_box_revision};
+    use folo_server::{RealStore, Store, label::LabelImageQuery};
+    use folo_test_support::TestDir;
+
+    use super::{BoxEdit, Labels};
+
+    #[test]
+    fn set_boxes_rejects_box_zero_without_panicking() {
+        let home = TestDir::new("mcp-label-box-zero");
+        let photos = home.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        image::RgbImage::from_pixel(64, 48, image::Rgb([100, 120, 140])).save(photos.join("a.png")).unwrap();
+
+        let store = Arc::new(RealStore::open(home.to_path_buf()));
+        let labels = Labels::Store(store.clone());
+        let created = labels
+            .create_job(
+                "box-zero".into(),
+                vec!["car".into(), "bus".into()],
+                String::new(),
+                &[folo_api::json::path(&photos)],
+            )
+            .unwrap();
+        let img = labels
+            .images(&created.job_id, &LabelImageQuery { limit: 1, ..Default::default() })
+            .unwrap()
+            .images
+            .pop()
+            .unwrap();
+        let saved = labels
+            .update_image(
+                &created.job_id,
+                &img.id,
+                UpdateLabelImage {
+                    boxes: Some(vec![BBox { class: 0, x1: 16.0, y1: 12.0, x2: 48.0, y2: 36.0 }]),
+                    reviewed: None,
+                    expect: None,
+                },
+            )
+            .unwrap();
+        let rev = label_box_revision(&saved.boxes);
+
+        let remove_err = labels
+            .set_boxes(
+                &created.job_id,
+                &img.id,
+                &BoxEdit { expect: Some(rev.clone()), remove: vec![0], ..BoxEdit::default() },
+            )
+            .unwrap_err();
+        assert_eq!(remove_err.body.code, "invalid_arguments", "{remove_err:?}");
+        assert!(remove_err.body.message.contains("has no box 0"), "{}", remove_err.body.message);
+
+        let relabel_err = labels
+            .set_boxes(
+                &created.job_id,
+                &img.id,
+                &BoxEdit { expect: Some(rev), relabel: vec![[0, 1]], ..BoxEdit::default() },
+            )
+            .unwrap_err();
+        assert_eq!(relabel_err.body.code, "invalid_arguments", "{relabel_err:?}");
+        assert!(relabel_err.body.message.contains("has no box 0"), "{}", relabel_err.body.message);
+
+        store.shutdown();
     }
 }

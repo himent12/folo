@@ -46,12 +46,12 @@ fn assert_kept(
     url: &str,
     id: &str,
     err: &Error,
-    name: &str,
-    status: BenchEntryStatus,
-    phrase: &str,
+    want: (usize, &str, BenchEntryStatus, &str),
     removals: &AtomicUsize,
 ) {
+    let (expected_len, name, status, phrase) = want;
     let listed = http(url).entries(id).unwrap();
+    assert_eq!(listed.len(), expected_len, "unexpected entry count: {listed:?}");
     let kept = listed.iter().find(|l| l.name == name).expect("entry stays");
     assert_eq!((kept.status, removals.load(Ordering::Relaxed)), (status, 0));
     assert_hint(err, &[&format!("'{name}'"), &kept.id, phrase]);
@@ -148,7 +148,7 @@ fn a_finish_that_never_arrived_leaves_the_entry_open() {
         let (via, removals) =
             Forwarder::counting(url, |l| if finishes_entry(l) { Fate::Never } else { Fate::Pass });
         let e = submit_whole(&via.url, id, "unsent", dir).unwrap_err();
-        assert_kept(url, id, &e, "unsent", BenchEntryStatus::Running, "was left", &removals);
+        assert_kept(url, id, &e, (1, "unsent", BenchEntryStatus::Running, "was left"), &removals);
     });
 }
 
@@ -157,22 +157,24 @@ fn a_lost_finish_with_no_state_read_stops_nothing() {
     with_server("mcp-bench-finish-unread", |url, id, dir| {
         let (via, removals) = Forwarder::counting(url, |l| finishes_entry(l) || reads_entry(l));
         let e = submit_whole(&via.url, id, "unread", dir).unwrap_err();
-        assert_kept(url, id, &e, "unread", BenchEntryStatus::Done, "could not be read", &removals);
+        assert_kept(url, id, &e, (1, "unread", BenchEntryStatus::Done, "could not be read"), &removals);
     });
 }
 
 #[test]
 fn a_finish_answered_409_or_5xx_stops_nothing() {
     with_server("mcp-bench-finish-answered", |url, id, dir| {
-        for (status, code, name) in
+        for (i, (status, code, name)) in
             [(409, "bench_entry_not_open", "conflict"), (500, "internal", "broken"), (503, "busy", "busy")]
+                .into_iter()
+                .enumerate()
         {
             let (via, removals) = Forwarder::counting(url, move |l| {
                 if finishes_entry(l) { Fate::Answer(status, code) } else { Fate::Pass }
             });
             let e = submit_whole(&via.url, id, name, dir).unwrap_err();
             assert_eq!((e.status.as_u16(), e.body.code.as_str()), (status, code));
-            assert_kept(url, id, &e, name, BenchEntryStatus::Running, "was left", &removals);
+            assert_kept(url, id, &e, (i + 1, name, BenchEntryStatus::Running, "was left"), &removals);
         }
     });
 }
@@ -198,7 +200,7 @@ fn a_cleanup_that_cannot_read_the_entry_stops_nothing() {
     with_server("mcp-bench-unread", |url, id, dir| {
         let (via, removals) = Forwarder::counting(url, reads_entry);
         let e = submit(&via.url, id, "bad", &bad_file(dir)).unwrap_err();
-        assert_kept(url, id, &e, "bad", BenchEntryStatus::Running, "could not be read", &removals);
+        assert_kept(url, id, &e, (1, "bad", BenchEntryStatus::Running, "could not be read"), &removals);
     });
 }
 
