@@ -1,5 +1,4 @@
-//! The graph under construction: value names, nodes, initializers and shared constants, the layer-level
-//! helpers (`Conv`, activations, `Concat`, `Split`, `Reshape`, ...) and the final `ModelProto` encoding.
+//! ONNX graph builder: value names, nodes, initializers, layer helpers, and `ModelProto` encoding.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -18,7 +17,6 @@ pub(super) struct Node {
     attrs: Vec<(String, AttrValue)>,
 }
 
-/// Attribute list shorthand.
 pub(super) fn attrs<const N: usize>(a: [(&str, AttrValue); N]) -> Vec<(String, AttrValue)> {
     a.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
@@ -27,29 +25,27 @@ pub(super) fn ints(v: &[i64]) -> AttrValue {
     AttrValue::Ints(v.to_vec())
 }
 
-/// The graph under construction.
 pub(super) struct Graph {
-    /// The floating element type of weights and activations.
     pub(super) elem: DataType,
     pub(super) nodes: Vec<Node>,
-    /// Encoded initializers.
     pub(super) inits: Vec<Msg>,
-    /// Every value name (node outputs, initializers, the input), kept unique.
     names: HashSet<String>,
-    /// The model tensors consumed so far.
     pub(super) used: HashSet<String>,
-    /// Shared int64 constants, by value.
     consts: BTreeMap<Vec<i64>, String>,
 }
 
 impl Graph {
     pub(super) fn new(elem: DataType) -> Self {
-        let mut names = HashSet::new();
-        names.insert(INPUT.to_string());
-        Graph { elem, nodes: vec![], inits: vec![], names, used: HashSet::new(), consts: BTreeMap::new() }
+        Graph {
+            elem,
+            nodes: vec![],
+            inits: vec![],
+            names: HashSet::from([INPUT.to_string()]),
+            used: HashSet::new(),
+            consts: BTreeMap::new(),
+        }
     }
 
-    /// A fresh value name based on `base`.
     fn fresh(&mut self, base: &str) -> String {
         let mut name = base.to_string();
         let mut n = 1;
@@ -60,7 +56,6 @@ impl Graph {
         name
     }
 
-    /// Add a node with `n_out` outputs named after `name`.
     pub(super) fn node_n(
         &mut self,
         op: &'static str,
@@ -69,15 +64,14 @@ impl Graph {
         attrs: Vec<(String, AttrValue)>,
         n_out: usize,
     ) -> Vec<String> {
-        let outputs: Vec<String> = if n_out == 1 {
+        let outputs = if n_out == 1 {
             vec![self.fresh(name)]
         } else {
             (0..n_out).map(|i| self.fresh(&format!("{name}:{i}"))).collect()
         };
-        let node_name = format!("{name}/{op}");
         self.nodes.push(Node {
             op,
-            name: node_name,
+            name: format!("{name}/{op}"),
             inputs: inputs.iter().map(|s| s.to_string()).collect(),
             outputs: outputs.clone(),
             attrs,
@@ -95,44 +89,41 @@ impl Graph {
         self.node_n(op, name, inputs, attrs, 1).remove(0)
     }
 
-    /// An initializer of the graph's floating type from f32 values.
-    pub(super) fn float_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
+    fn init_f32(&mut self, name: &str, elem: DataType, dims: &[usize], data: &[f32]) -> String {
         let name = self.fresh(name);
-        let raw: Vec<u8> = match self.elem {
+        let raw: Vec<u8> = match elem {
             DataType::Float16 => {
                 data.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect()
             }
             _ => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
         };
-        self.inits.push(proto::tensor(&name, self.elem, dims, &raw));
+        self.inits.push(proto::tensor(&name, elem, dims, &raw));
         name
     }
 
-    /// An `F32` initializer, whatever the graph's type (`Resize` scales are always float).
+    pub(super) fn float_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
+        self.init_f32(name, self.elem, dims, data)
+    }
+
     pub(super) fn f32_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
-        let name = self.fresh(name);
-        let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.inits.push(proto::tensor(&name, DataType::Float, dims, &raw));
-        name
+        self.init_f32(name, DataType::Float, dims, data)
     }
 
-    /// A shared `int64` 1-D constant (`scalar` for a 0-d one).
     pub(super) fn i64_const(&mut self, values: &[i64], scalar: bool) -> String {
         let mut key = values.to_vec();
-        key.push(scalar as i64); // scalars and 1-element vectors are distinct constants
+        key.push(scalar as i64);
         if let Some(n) = self.consts.get(&key) {
             return n.clone();
         }
         let tag = values.iter().map(|v| v.to_string().replace('-', "m")).collect::<Vec<_>>().join("_");
         let name = self.fresh(&format!("const.i64.{tag}"));
         let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let dims: &[usize] = if scalar { &[] } else { &[values.len()] };
-        self.inits.push(proto::tensor(&name, DataType::Int64, dims, &raw));
+        let shape = [values.len()];
+        self.inits.push(proto::tensor(&name, DataType::Int64, if scalar { &[] } else { &shape }, &raw));
         self.consts.insert(key, name.clone());
         name
     }
 
-    /// A model tensor as an initializer under its `.folo` name.
     pub(super) fn weight(&mut self, name: &str, t: &Tensor) -> Result<String> {
         if !self.used.insert(name.to_string()) {
             return Err(Error::Unsupported(format!("ONNX export: tensor `{name}` mapped twice")));
@@ -144,18 +135,17 @@ impl Graph {
         Ok(self.float_init(name, t.dims(), &data))
     }
 
-    // ----- layers ---------------------------------------------------------------------------------------
-
-    /// Cast `x` to `to`.
     pub(super) fn cast(&mut self, name: &str, x: &str, to: DataType) -> String {
         self.node("Cast", name, &[x], attrs([("to", AttrValue::Int(to.code()))]))
     }
 
-    /// A bare `Conv2d` with optional bias (`p` is its prefix: `p.weight`, `p.bias`).
+    pub(super) fn cast_if(&mut self, cond: bool, name: &str, x: &str, to: DataType) -> String {
+        if cond { self.cast(name, x, to) } else { x.to_string() }
+    }
+
     pub(super) fn conv2d(&mut self, p: &str, c: &Conv2d, x: &str) -> Result<String> {
         let cfg = c.config();
-        let w = self.weight(&format!("{p}.weight"), &c.weight)?;
-        let mut inputs = vec![x.to_string(), w];
+        let mut inputs = vec![x.to_string(), self.weight(&format!("{p}.weight"), &c.weight)?];
         if let Some(b) = &c.bias {
             inputs.push(self.weight(&format!("{p}.bias"), b)?);
         }
@@ -171,7 +161,6 @@ impl Graph {
         Ok(self.node("Conv", p, &refs, a))
     }
 
-    /// A fused `Conv` block (`p.conv.*`) and its activation.
     pub(super) fn conv(&mut self, p: &str, c: &ConvBnAct, x: &str) -> Result<String> {
         if c.bn.is_some() {
             return Err(Error::Unsupported(format!(
@@ -182,16 +171,16 @@ impl Graph {
         self.act(p, c.act, &y)
     }
 
-    /// A `Linear` layer (`y = x · Wᵀ + b`) over the last dimension of `x` (any rank ≥ 2).
     pub(super) fn linear(&mut self, p: &str, l: &Linear, x: &str) -> Result<String> {
         let w = self.weight(&format!("{p}.weight"), &l.weight)?;
         let wt = self.transpose(&format!("{p}.w_t"), &w, &[1, 0]);
         let y = self.node("MatMul", &format!("{p}.matmul"), &[x, &wt], vec![]);
-        Ok(if let Some(b) = &l.bias {
-            let b = self.weight(&format!("{p}.bias"), b)?;
-            self.add(p, &y, &b)
-        } else {
-            y
+        Ok(match &l.bias {
+            Some(b) => {
+                let b = self.weight(&format!("{p}.bias"), b)?;
+                self.add(p, &y, &b)
+            }
+            None => y,
         })
     }
 
@@ -225,9 +214,8 @@ impl Graph {
     }
 
     pub(super) fn slice_axis(&mut self, name: &str, x: &str, axis: i64, start: i64, end: i64) -> String {
-        let starts = self.i64_const(&[start], false);
-        let ends = self.i64_const(&[end], false);
-        let axes = self.i64_const(&[axis], false);
+        let (starts, ends, axes) =
+            (self.i64_const(&[start], false), self.i64_const(&[end], false), self.i64_const(&[axis], false));
         self.node("Slice", name, &[x, &starts, &ends, &axes], vec![])
     }
 
@@ -252,30 +240,25 @@ impl Graph {
         self.node("Mul", name, &[a, b], vec![])
     }
 
-    /// Encode the `ModelProto`.
     pub(super) fn finish(
         self,
         input: &OnnxValue,
         outputs: &[OnnxValue],
         metadata: &BTreeMap<String, String>,
     ) -> Vec<u8> {
-        let vi = |v: &OnnxValue, elem| proto::value_info(&v.name, elem, &v.shape);
         let mut graph = Msg::default();
         for n in &self.nodes {
             graph.msg(1, &proto::node(n.op, &n.name, &n.inputs, &n.outputs, &n.attrs));
         }
         graph.string(2, "folo");
-        // Each initializer is dropped once copied, so the weights are held about twice at most, not three times.
-        let total: usize = self.inits.iter().map(|t| t.0.len() + 10).sum();
-        graph.0.reserve(total);
+        graph.0.reserve(self.inits.iter().map(|t| t.0.len() + 10).sum());
         for t in self.inits {
             graph.msg(5, &t);
         }
-        graph.msg(11, &vi(input, self.elem));
+        graph.msg(11, &proto::value_info(&input.name, self.elem, &input.shape));
         for o in outputs {
-            // End-to-end rows are `F32` in any graph.
             let elem = if o.dtype == DataType::Float.name() { DataType::Float } else { self.elem };
-            graph.msg(12, &vi(o, elem));
+            graph.msg(12, &proto::value_info(&o.name, elem, &o.shape));
         }
 
         let mut model = Msg::default();
@@ -294,7 +277,6 @@ impl Graph {
             e.string(1, k).string(2, v);
             model.msg(14, &e);
         }
-        // The graph last, so its (large) body is copied once.
         model.msg_header(7, graph.0.len());
         let mut bytes = model.0;
         bytes.reserve_exact(graph.0.len());

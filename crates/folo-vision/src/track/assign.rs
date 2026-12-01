@@ -5,11 +5,9 @@ use crate::nms::Detection;
 
 use super::Track;
 
-/// Sentinel cost for disallowed track-detection pairs in the Hungarian assignment matrix.
 const DISALLOWED_COST: f64 = 1e6;
 
-/// Exact minimum-cost linear assignment (Kuhn-Munkres / Hungarian algorithm) for rectangular `n_rows × n_cols`
-/// matrices. Returns matched `(row, col)` pairs sorted by ascending `row`.
+/// Exact minimum-cost linear assignment for rectangular `n_rows × n_cols` matrices (sorted by ascending `row`).
 pub(crate) fn hungarian(n_rows: usize, n_cols: usize, costs: &[f64]) -> Vec<(usize, usize)> {
     if n_rows == 0 || n_cols == 0 {
         return Vec::new();
@@ -27,12 +25,9 @@ pub(crate) fn hungarian(n_rows: usize, n_cols: usize, costs: &[f64]) -> Vec<(usi
         return pairs;
     }
 
-    let mut u = vec![0.0f64; n_rows + 1];
-    let mut v = vec![0.0f64; n_cols + 1];
-    let mut p = vec![0usize; n_cols + 1];
-    let mut way = vec![0usize; n_cols + 1];
-    let mut minv = vec![0.0f64; n_cols + 1];
-    let mut used = vec![false; n_cols + 1];
+    let (mut u, mut v) = (vec![0.0f64; n_rows + 1], vec![0.0f64; n_cols + 1]);
+    let (mut p, mut way) = (vec![0usize; n_cols + 1], vec![0usize; n_cols + 1]);
+    let (mut minv, mut used) = (vec![0.0f64; n_cols + 1], vec![false; n_cols + 1]);
 
     for i in 1..=n_rows {
         p[0] = i;
@@ -41,20 +36,16 @@ pub(crate) fn hungarian(n_rows: usize, n_cols: usize, costs: &[f64]) -> Vec<(usi
         used.fill(false);
         loop {
             used[j0] = true;
-            let i0 = p[j0];
-            let mut delta = f64::INFINITY;
-            let mut j1 = 0usize;
+            let (i0, mut delta, mut j1) = (p[j0], f64::INFINITY, 0usize);
             let row_off = (i0 - 1) * n_cols;
             for j in 1..=n_cols {
                 if !used[j] {
                     let cur = costs[row_off + (j - 1)] - u[i0] - v[j];
                     if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
+                        (minv[j], way[j]) = (cur, j0);
                     }
                     if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
+                        (delta, j1) = (minv[j], j);
                     }
                 }
             }
@@ -71,48 +62,49 @@ pub(crate) fn hungarian(n_rows: usize, n_cols: usize, costs: &[f64]) -> Vec<(usi
                 break;
             }
         }
-        loop {
+        while j0 != 0 {
             let j1 = way[j0];
             p[j0] = p[j1];
             j0 = j1;
-            if j0 == 0 {
-                break;
-            }
         }
     }
 
-    let mut pairs = Vec::with_capacity(n_rows);
-    for (j, &row) in p.iter().enumerate().skip(1) {
-        if row != 0 {
-            pairs.push((row - 1, j - 1));
-        }
-    }
+    let mut pairs: Vec<(usize, usize)> = p
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(_, &row)| row != 0)
+        .map(|(j, &row)| (row - 1, j - 1))
+        .collect();
     pairs.sort_unstable_by_key(|&(r, _)| r);
     pairs
 }
 
+fn compact_active(flags: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    let (mut active, mut to_compact) = (Vec::new(), vec![usize::MAX; flags.len()]);
+    for (i, &has) in flags.iter().enumerate() {
+        if has {
+            to_compact[i] = active.len();
+            active.push(i);
+        }
+    }
+    (active, to_compact)
+}
+
 /// Associate `tracks` with `dets` by optimal IoU matching (`IoU >= min_iou`, class-matched when `class_aware`).
-///
-/// Prunes isolated tracks and detections with zero legal edges before building the Hungarian matrix so crowded
-/// buffers with sparse viable overlaps avoid `O(N^3)` dense solves. Returns `(matched_pairs,
-/// unmatched_track_positions, unmatched_det_positions)`.
 pub(crate) fn associate(
     tracks: &[&Track],
     dets: &[&Detection],
     min_iou: f32,
     class_aware: bool,
 ) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
-    let nt = tracks.len();
-    let nd = dets.len();
+    let (nt, nd) = (tracks.len(), dets.len());
     if nt == 0 || nd == 0 {
         return (Vec::new(), (0..nt).collect(), (0..nd).collect());
     }
 
     let track_boxes: Vec<Xyxy> = tracks.iter().map(|t| t.kalman.bbox()).collect();
-    let mut edges: Vec<(usize, usize, f64)> = Vec::new();
-    let mut row_has_edge = vec![false; nt];
-    let mut col_has_edge = vec![false; nd];
-
+    let (mut edges, mut row_has, mut col_has) = (Vec::new(), vec![false; nt], vec![false; nd]);
     for (ti, (track, tb)) in tracks.iter().zip(&track_boxes).enumerate() {
         for (di, det) in dets.iter().enumerate() {
             if class_aware && track.class_id != det.class {
@@ -121,57 +113,33 @@ pub(crate) fn associate(
             let iou = box_iou(tb, &det.bbox, IouKind::Iou);
             if iou.is_finite() && iou >= min_iou {
                 edges.push((ti, di, (1.0 - iou as f64).clamp(0.0, 1.0)));
-                row_has_edge[ti] = true;
-                col_has_edge[di] = true;
+                (row_has[ti], col_has[di]) = (true, true);
             }
         }
     }
-
     if edges.is_empty() {
         return (Vec::new(), (0..nt).collect(), (0..nd).collect());
     }
 
-    // Compact active rows/cols into dense sub-indices before calling Hungarian.
-    let mut active_rows = Vec::new();
-    let mut row_to_compact = vec![usize::MAX; nt];
-    for (ti, &has) in row_has_edge.iter().enumerate() {
-        if has {
-            row_to_compact[ti] = active_rows.len();
-            active_rows.push(ti);
-        }
-    }
-    let mut active_cols = Vec::new();
-    let mut col_to_compact = vec![usize::MAX; nd];
-    for (di, &has) in col_has_edge.iter().enumerate() {
-        if has {
-            col_to_compact[di] = active_cols.len();
-            active_cols.push(di);
-        }
-    }
-
-    let r_act = active_rows.len();
-    let c_act = active_cols.len();
+    let ((active_rows, row_to_c), (active_cols, col_to_c)) =
+        (compact_active(&row_has), compact_active(&col_has));
+    let (r_act, c_act) = (active_rows.len(), active_cols.len());
     let mut compact_costs = vec![DISALLOWED_COST; r_act * c_act];
     for &(ti, di, cost) in &edges {
-        compact_costs[row_to_compact[ti] * c_act + col_to_compact[di]] = cost;
+        compact_costs[row_to_c[ti] * c_act + col_to_c[di]] = cost;
     }
 
     let assigned = hungarian(r_act, c_act, &compact_costs);
-    let mut matched = Vec::with_capacity(assigned.len());
-    let mut t_used = vec![false; nt];
-    let mut d_used = vec![false; nd];
+    let (mut matched, mut t_used, mut d_used) =
+        (Vec::with_capacity(assigned.len()), vec![false; nt], vec![false; nd]);
     for (rc, cc) in assigned {
         if compact_costs[rc * c_act + cc] < DISALLOWED_COST * 0.5 {
-            let ti = active_rows[rc];
-            let di = active_cols[cc];
+            let (ti, di) = (active_rows[rc], active_cols[cc]);
             matched.push((ti, di));
-            t_used[ti] = true;
-            d_used[di] = true;
+            (t_used[ti], d_used[di]) = (true, true);
         }
     }
-    let unmatched_t = (0..nt).filter(|&i| !t_used[i]).collect();
-    let unmatched_d = (0..nd).filter(|&i| !d_used[i]).collect();
-    (matched, unmatched_t, unmatched_d)
+    (matched, (0..nt).filter(|&i| !t_used[i]).collect(), (0..nd).filter(|&i| !d_used[i]).collect())
 }
 
 #[cfg(test)]
@@ -181,8 +149,8 @@ mod tests {
     use crate::track::{Track, TrackState};
 
     #[test]
-    fn hungarian_matches_bruteforce_optimum_on_rectangular_matrices() {
-        fn brute_best(r: usize, c: usize, costs: &[f64]) -> f64 {
+    fn hungarian_optimum_and_sparse_pruning() {
+        fn brute(r: usize, c: usize, costs: &[f64]) -> f64 {
             fn dfs(
                 row: usize,
                 r: usize,
@@ -193,9 +161,7 @@ mod tests {
                 best: &mut f64,
             ) {
                 if row == r {
-                    if acc < *best {
-                        *best = acc;
-                    }
+                    *best = (*best).min(acc);
                     return;
                 }
                 for col in 0..c {
@@ -206,20 +172,17 @@ mod tests {
                     }
                 }
             }
-            let mut best = f64::INFINITY;
-            if r <= c {
-                let mut used = vec![false; c];
-                dfs(0, r, c, costs, &mut used, 0.0, &mut best);
-            } else {
+            if r > c {
                 let mut t = vec![0.0; r * c];
                 for i in 0..r {
                     for j in 0..c {
                         t[j * r + i] = costs[i * c + j];
                     }
                 }
-                let mut used = vec![false; r];
-                dfs(0, c, r, &t, &mut used, 0.0, &mut best);
+                return brute(c, r, &t);
             }
+            let (mut best, mut used) = (f64::INFINITY, vec![false; c]);
+            dfs(0, r, c, costs, &mut used, 0.0, &mut best);
             best
         }
 
@@ -235,47 +198,37 @@ mod tests {
                 let got = hungarian(r, c, &costs);
                 assert_eq!(got.len(), r.min(c));
                 let got_cost: f64 = got.iter().map(|&(ri, ci)| costs[ri * c + ci]).sum();
-                let want_cost = brute_best(r, c, &costs);
-                assert!((got_cost - want_cost).abs() < 1e-9, "{r}x{c}: got {got_cost} vs {want_cost}");
+                assert!((got_cost - brute(r, c, &costs)).abs() < 1e-9);
             }
         }
-    }
 
-    #[test]
-    fn sparse_pruning_matches_large_coasting_pool_in_sub_millisecond_time() {
-        // 400 isolated buffered tracks + 2 matching tracks against 100 detections (only 2 viable pairs).
         let mut tracks: Vec<Track> = (0..400u64)
-            .map(|i| {
-                let x = (i as f32) * 100.0;
-                Track {
-                    id: i + 1,
-                    kalman: KalmanBox::from_bbox(Xyxy::new(x, 0.0, x + 20.0, 20.0)),
-                    class_id: 0,
-                    score: 0.9,
-                    age: 5,
-                    hits: 3,
-                    time_since_update: 2,
-                    state: TrackState::Lost,
-                }
+            .map(|i| Track {
+                id: i + 1,
+                kalman: KalmanBox::from_bbox(Xyxy::new(i as f32 * 100.0, 0.0, i as f32 * 100.0 + 20.0, 20.0)),
+                class_id: 0,
+                score: 0.9,
+                age: 5,
+                hits: 3,
+                time_since_update: 2,
+                state: TrackState::Lost,
             })
             .collect();
         tracks[17].kalman = KalmanBox::from_bbox(Xyxy::new(10.0, 500.0, 60.0, 550.0));
         tracks[250].kalman = KalmanBox::from_bbox(Xyxy::new(200.0, 500.0, 250.0, 550.0));
-
         let mut dets: Vec<Detection> = (0..100)
-            .map(|i| {
-                let x = (i as f32) * 100.0;
-                Detection { bbox: Xyxy::new(x, 1000.0, x + 20.0, 1020.0), score: 0.8, class: 0 }
+            .map(|i| Detection {
+                bbox: Xyxy::new(i as f32 * 100.0, 1000.0, i as f32 * 100.0 + 20.0, 1020.0),
+                score: 0.8,
+                class: 0,
             })
             .collect();
         dets[5] = Detection { bbox: Xyxy::new(202.0, 502.0, 252.0, 552.0), score: 0.85, class: 0 };
         dets[77] = Detection { bbox: Xyxy::new(12.0, 502.0, 62.0, 552.0), score: 0.88, class: 0 };
 
-        let t_refs: Vec<&Track> = tracks.iter().collect();
-        let d_refs: Vec<&Detection> = dets.iter().collect();
+        let (t_refs, d_refs): (Vec<&Track>, Vec<&Detection>) =
+            (tracks.iter().collect(), dets.iter().collect());
         let (matched, unm_t, unm_d) = associate(&t_refs, &d_refs, 0.5, true);
-        assert_eq!(matched, vec![(17, 77), (250, 5)]);
-        assert_eq!(unm_t.len(), 398);
-        assert_eq!(unm_d.len(), 98);
+        assert_eq!((matched, unm_t.len(), unm_d.len()), (vec![(17, 77), (250, 5)], 398, 98));
     }
 }

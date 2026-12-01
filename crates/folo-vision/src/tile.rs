@@ -1,10 +1,4 @@
 //! Slicing Aided Hyper Inference (SAHI) tiled detection over [`crate::Predictor`].
-//!
-//! Large high-resolution images lose small objects when downscaled straight to `imgsz`. Tiled inference slices an
-//! image into uniform overlapping [`TileRect`] windows ([`compute_tiles`]), crops each window ([`crop_tile`]),
-//! predicts them in bounded batches through [`crate::Predictor::predict_batch`] (preserving every CPU, int8, GPU,
-//! f16, o2o, and candidate-first fast path), optionally runs one full-image pass to keep large boundary-spanning
-//! objects intact, and merges all detections in original-image coordinates ([`merge_tiled_detections`]).
 
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,7 +15,7 @@ use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, fuse_boxes_sebf};
 use crate::nms::Detection;
-use crate::predict::{NmsOverride, Prediction, Predictor, Timing, add_scaled_timing, ms, rect_canvas};
+use crate::predict::{NmsOverride, Prediction, Predictor, Timing, add_preds_timing, ms, rect_canvas};
 use crate::tta::run_views_with_oom_fallback;
 
 /// One axis-aligned tile crop inside an image, in original-image pixel coordinates.
@@ -41,8 +35,7 @@ pub struct TileRect {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileMergeMetric {
-    /// Intersection-over-Smaller (`inter / min(area_a, area_b)`): suppresses both duplicate detections across
-    /// overlapping tiles and truncated partial fragments clipped at a tile seam when a full box covers them.
+    /// Intersection-over-Smaller (`inter / min(area_a, area_b)`).
     #[default]
     Ios,
     /// Standard Intersection-over-Union (`inter / union`).
@@ -53,29 +46,25 @@ pub enum TileMergeMetric {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TileConfig {
-    /// Target tile width in pixels (clamped to the image width when the image is narrower).
+    /// Target tile width in pixels (clamped to image width).
     pub tile_width: u32,
-    /// Target tile height in pixels (clamped to the image height when the image is shorter).
+    /// Target tile height in pixels (clamped to image height).
     pub tile_height: u32,
     /// Horizontal overlap ratio between adjacent tiles in `[0.0, 1.0)`.
     pub overlap_x: f32,
     /// Vertical overlap ratio between adjacent tiles in `[0.0, 1.0)`.
     pub overlap_y: f32,
-    /// Also run a full-image pass alongside the tiles so large objects spanning tile boundaries are kept whole.
+    /// Also run a full-image pass alongside the tiles for large boundary-spanning objects.
     pub full_image: bool,
-    /// Maximum number of cropped tiles predicted in one [`crate::Predictor::predict_batch`] call.
+    /// Maximum number of cropped tiles predicted in one batch.
     pub tile_batch: usize,
-    /// Overlap metric used to cluster and suppress cross-tile duplicates ([`TileMergeMetric::Ios`] by default).
+    /// Overlap metric used to cluster and suppress cross-tile duplicates.
     pub merge_metric: TileMergeMetric,
-    /// Merge overlap threshold in `[0.0, 1.0]`: candidates with `metric > merge_threshold` are assigned to the
-    /// higher-scoring survivor.
+    /// Merge overlap threshold in `[0.0, 1.0]`.
     pub merge_threshold: f32,
-    /// Box refinement across agreeing cross-tile detections ([`BoxFusion::Vote`] by default). When
-    /// [`TileMergeMetric::Ios`] suppresses a truncated fragment, only cluster members whose IoU also exceeds
-    /// `merge_threshold` contribute to fused coordinates so partial fragments do not shrink a full box.
-    /// Cross-tile merging has no DFL logits, so [`BoxFusion::Dfl`] refines as [`BoxFusion::Vote`].
+    /// Box refinement across agreeing cross-tile detections ([`BoxFusion::Vote`] by default).
     pub merge_fusion: BoxFusion,
-    /// Merge across different classes (`false`: class-aware merging, the default).
+    /// Merge across different classes (`false`: class-aware).
     pub class_agnostic: bool,
     /// Maximum merged detections kept per image.
     pub max_det: usize,
@@ -113,17 +102,10 @@ impl TileConfig {
                 self.tile_width, self.tile_height
             )));
         }
-        if !self.overlap_x.is_finite() || !(0.0..1.0).contains(&self.overlap_x) {
-            return Err(Error::Config(format!(
-                "tile overlap_x must be finite and in [0, 1), got {}",
-                self.overlap_x
-            )));
-        }
-        if !self.overlap_y.is_finite() || !(0.0..1.0).contains(&self.overlap_y) {
-            return Err(Error::Config(format!(
-                "tile overlap_y must be finite and in [0, 1), got {}",
-                self.overlap_y
-            )));
+        for (name, v) in [("overlap_x", self.overlap_x), ("overlap_y", self.overlap_y)] {
+            if !v.is_finite() || !(0.0..1.0).contains(&v) {
+                return Err(Error::Config(format!("tile {name} must be finite and in [0, 1), got {v}")));
+            }
         }
         if self.tile_batch == 0 {
             return Err(Error::Config("tile_batch must be at least 1".into()));
@@ -141,9 +123,6 @@ impl TileConfig {
     }
 }
 
-/// Axis offsets for tiling a 1D span of `img_len` pixels with tiles of size `tile_len` and `overlap` ratio.
-/// Every returned tile has the same effective width `tw = tile_len.min(img_len)` (the last tile clamps back to
-/// `img_len - tw`), guaranteeing 100% pixel coverage and uniform canvas dimensions for batched prediction.
 fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
     let tw = tile_len.min(img_len);
     if tw == img_len {
@@ -151,8 +130,7 @@ fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
     }
     let overlap_px = ((tw as f64) * (overlap as f64)).round() as u32;
     let stride = tw.saturating_sub(overlap_px.min(tw - 1)).max(1);
-    let mut starts = Vec::new();
-    let mut pos = 0u32;
+    let (mut starts, mut pos) = (Vec::new(), 0u32);
     loop {
         starts.push(pos);
         if pos + tw >= img_len {
@@ -168,9 +146,6 @@ fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
 }
 
 /// Compute the uniform overlapping tile grid covering an `img_w × img_h` image.
-///
-/// All tiles share identical `(width, height)` (`tile_width.min(img_w) × tile_height.min(img_h)`), so a whole
-/// batch of crops shares one `rect` letterbox canvas inside [`crate::Predictor::predict_batch`].
 pub fn compute_tiles(img_w: u32, img_h: u32, cfg: &TileConfig) -> Result<Vec<TileRect>> {
     cfg.validate()?;
     if img_w == 0 || img_h == 0 {
@@ -191,7 +166,6 @@ pub fn compute_tiles(img_w: u32, img_h: u32, cfg: &TileConfig) -> Result<Vec<Til
     Ok(out)
 }
 
-/// Verify that `img` has non-zero dimensions and a matching `width * height * 3` RGB byte buffer.
 pub(crate) fn check_image(img: &Image) -> Result<()> {
     if img.width == 0 || img.height == 0 {
         return Err(Error::Config(format!("cannot predict an empty image ({}x{})", img.width, img.height)));
@@ -211,17 +185,14 @@ pub(crate) fn check_image(img: &Image) -> Result<()> {
     Ok(())
 }
 
-/// Copy `rect` rows from an already-validated `img` into `dst`, reusing `dst.data`'s allocation when sized.
 fn copy_tile_rows(img: &Image, rect: TileRect, dst: &mut Image) {
     let dst_row = rect.width as usize * 3;
     let need = dst_row * rect.height as usize;
-    dst.width = rect.width;
-    dst.height = rect.height;
+    (dst.width, dst.height) = (rect.width, rect.height);
     if dst.data.len() != need {
         dst.data.resize(need, 0);
     }
-    let src_stride = img.stride();
-    let x_off = rect.x as usize * 3;
+    let (src_stride, x_off) = (img.stride(), rect.x as usize * 3);
     for row in 0..rect.height as usize {
         let src_start = (rect.y as usize + row) * src_stride + x_off;
         let dst_start = row * dst_row;
@@ -229,16 +200,13 @@ fn copy_tile_rows(img: &Image, rect: TileRect, dst: &mut Image) {
     }
 }
 
-/// Crop `rect` from `img` into `dst`, reusing `dst`'s backing pixel buffer when already sized to avoid
-/// repeated multi-megabyte allocations across SAHI tile chunks.
+/// Crop `rect` from `img` into `dst`, reusing `dst`'s backing pixel buffer when already sized.
 pub fn crop_tile_into(img: &Image, rect: TileRect, dst: &mut Image) -> Result<()> {
     check_image(img)?;
-    let x_end = rect.x.checked_add(rect.width);
-    let y_end = rect.y.checked_add(rect.height);
     if rect.width == 0
         || rect.height == 0
-        || x_end.is_none_or(|e| e > img.width)
-        || y_end.is_none_or(|e| e > img.height)
+        || rect.x.checked_add(rect.width).is_none_or(|e| e > img.width)
+        || rect.y.checked_add(rect.height).is_none_or(|e| e > img.height)
     {
         return Err(Error::Config(format!(
             "tile {rect:?} is out of bounds for {}x{} image",
@@ -261,15 +229,13 @@ fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
     match metric {
         TileMergeMetric::Iou => box_iou(a, b, IouKind::Iou),
         TileMergeMetric::Ios => {
-            let iw = (a.x2.min(b.x2) as f64 - a.x1.max(b.x1) as f64).max(0.0);
-            let ih = (a.y2.min(b.y2) as f64 - a.y1.max(b.y1) as f64).max(0.0);
-            let inter = iw * ih;
+            let inter = (a.x2.min(b.x2) as f64 - a.x1.max(b.x1) as f64).max(0.0)
+                * (a.y2.min(b.y2) as f64 - a.y1.max(b.y1) as f64).max(0.0);
             if inter <= 0.0 {
                 return 0.0;
             }
-            let area_a = (a.x2 as f64 - a.x1 as f64).max(0.0) * (a.y2 as f64 - a.y1 as f64).max(0.0);
-            let area_b = (b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0);
-            let min_area = area_a.min(area_b);
+            let min_area = ((a.x2 as f64 - a.x1 as f64).max(0.0) * (a.y2 as f64 - a.y1 as f64).max(0.0))
+                .min((b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0));
             if min_area <= 0.0 { 0.0 } else { (inter / min_area).min(1.0) as f32 }
         }
     }
@@ -277,17 +243,13 @@ fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
 
 #[inline]
 fn clip_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> {
-    if !(b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()) {
+    if !b.is_finite() {
         return None;
     }
-    let x1 = b.x1.clamp(0.0, fw);
-    let y1 = b.y1.clamp(0.0, fh);
-    let x2 = b.x2.clamp(0.0, fw);
-    let y2 = b.y2.clamp(0.0, fh);
-    (x2 > x1 && y2 > y1).then(|| Xyxy::new(x1, y1, x2, y2))
+    let c = b.clip(fw, fh);
+    (c.x2 > c.x1 && c.y2 > c.y1).then_some(c)
 }
 
-/// Shared clustering and box-fusion parameters for merging multi-view detections (SAHI tiles and TTA views).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MergeOptions {
     pub metric: TileMergeMetric,
@@ -298,11 +260,6 @@ pub(crate) struct MergeOptions {
 }
 
 /// Merge detections gathered from overlapping tiles (and optional full-image pass) in original-image pixels.
-///
-/// Detections are clamped to `[0, img_w] × [0, img_h]`, sorted deterministically by descending score (with
-/// coordinate tie-breakers so results never depend on tile order), clustered greedily under
-/// [`TileConfig::merge_metric`] and [`TileConfig::merge_threshold`], optionally refined with
-/// [`TileConfig::merge_fusion`], and capped to [`TileConfig::max_det`].
 pub fn merge_tiled_detections(
     dets: Vec<Detection>,
     img_w: u32,
@@ -324,8 +281,6 @@ pub fn merge_tiled_detections(
     )
 }
 
-/// Shared deterministic multi-view detection merge (clip, canonical sort, greedy exclusive clustering, optional
-/// `Vote`/`Sebf` box fusion, and `max_det` cap). Used by both SAHI tiled inference and TTA.
 pub(crate) fn merge_detections(
     dets: Vec<Detection>,
     img_w: u32,
@@ -348,48 +303,27 @@ pub(crate) fn merge_detections(
     let mut clean: Vec<Detection> = dets
         .into_iter()
         .filter_map(|d| {
-            if !d.score.is_finite() {
-                return None;
-            }
-            let bbox = clip_box(d.bbox, fw, fh)?;
-            Some(Detection { bbox, score: d.score, class: d.class })
+            d.score
+                .is_finite()
+                .then(|| clip_box(d.bbox, fw, fh))
+                .flatten()
+                .map(|bbox| Detection { bbox, ..d })
         })
         .collect();
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    // Canonical sort so cross-view tie-breaking is independent of view ordering, batching, or thread scheduling.
-    clean.sort_unstable_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.class.cmp(&b.class))
-            .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-            .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-            .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-            .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
-    });
+    clean.sort_unstable_by(Detection::cmp_desc);
 
-    // Greedy suppression with exclusive ownership: `owners[i]` records the position in `kept` (`0..kept.len()`)
-    // of the survivor that kept or absorbed candidate `i`, matching `fuse_boxes_sebf`'s owner convention.
-    // Once `kept` reaches `opts.max_det`, stop adding new survivors (`O(N * max_det)` instead of `O(N^2)`);
-    // for `Vote`/`Dfl`/`Sebf`, keep scanning remaining candidates so they still refine the retained survivors,
-    // which is bit-identical to keeping all survivors and truncating at the end because `kept` is scanned in
-    // ascending slot order. `BoxFusion::None` stops immediately at the cap.
     let n = clean.len();
-    let mut kept: Vec<usize> = Vec::with_capacity(n.min(opts.max_det));
-    let mut owners: Vec<u32> = vec![u32::MAX; n];
+    let (mut kept, mut owners) = (Vec::<usize>::with_capacity(n.min(opts.max_det)), vec![u32::MAX; n]);
     for i in 0..n {
         let cand = &clean[i];
-        let mut matched: Option<usize> = None;
-        for (slot, &k) in kept.iter().enumerate() {
-            if !opts.class_agnostic && clean[k].class != cand.class {
-                continue;
-            }
-            if box_overlap(&clean[k].bbox, &cand.bbox, opts.metric) > opts.threshold {
-                matched = Some(slot);
-                break;
-            }
-        }
+        let matched = kept.iter().enumerate().find_map(|(slot, &k)| {
+            ((opts.class_agnostic || clean[k].class == cand.class)
+                && box_overlap(&clean[k].bbox, &cand.bbox, opts.metric) > opts.threshold)
+                .then_some(slot)
+        });
         if let Some(slot) = matched {
             owners[i] = slot as u32;
         } else if kept.len() < opts.max_det {
@@ -404,27 +338,20 @@ pub(crate) fn merge_detections(
     let fused_boxes: Vec<Xyxy> = match opts.fusion {
         BoxFusion::None => kept.iter().map(|&k| clean[k].bbox).collect(),
         BoxFusion::Vote | BoxFusion::Dfl => {
-            // Group owned members per survivor; fuse only members whose IoU also meets `threshold`
-            // (plus the survivor itself) so IoS-suppressed truncated tile fragments never shrink a full box.
-            let mut acc = vec![[0.0f64; 4]; kept.len()];
-            let mut sum = vec![0.0f64; kept.len()];
+            let (mut acc, mut sum) = (vec![[0.0f64; 4]; kept.len()], vec![0.0f64; kept.len()]);
             for (i, d) in clean.iter().enumerate() {
                 if owners[i] == u32::MAX {
                     continue;
                 }
                 let slot = owners[i] as usize;
                 let owner = kept[slot];
-                if i != owner {
-                    let iou = box_iou(&clean[owner].bbox, &d.bbox, IouKind::Iou);
-                    if iou <= 0.0 || iou <= opts.threshold {
-                        continue;
-                    }
+                if i != owner && box_iou(&clean[owner].bbox, &d.bbox, IouKind::Iou) <= opts.threshold {
+                    continue;
                 }
                 let wt = d.score as f64;
                 if wt.is_finite() && wt > 0.0 {
-                    let edges = d.bbox.to_array();
-                    for e in 0..4 {
-                        acc[slot][e] += wt * edges[e] as f64;
+                    for (e, v) in d.bbox.to_array().into_iter().enumerate() {
+                        acc[slot][e] += wt * v as f64;
                     }
                     sum[slot] += wt;
                 }
@@ -432,8 +359,7 @@ pub(crate) fn merge_detections(
             kept.iter()
                 .enumerate()
                 .map(|(slot, &k)| {
-                    let old = clean[k].bbox;
-                    let s = sum[slot];
+                    let (old, s) = (clean[k].bbox, sum[slot]);
                     let raw = if s > 0.0 && s.is_finite() && acc[slot].iter().all(|v| v.is_finite()) {
                         Xyxy::new(
                             (acc[slot][0] / s) as f32,
@@ -479,47 +405,36 @@ pub(crate) fn merge_detections(
     Ok(out)
 }
 
-/// Push `item` into the group matching `key` (preserving first-seen group order for deterministic execution).
-fn push_grouped<K: PartialEq, V>(groups: &mut Vec<(K, Vec<V>)>, key: K, item: V) {
-    if let Some((_, items)) = groups.iter_mut().find(|(k, _)| *k == key) {
-        items.push(item);
+fn grouped_mut<K: PartialEq, V>(groups: &mut Vec<(K, Vec<V>)>, key: K) -> &mut Vec<V> {
+    if let Some(i) = groups.iter().position(|(k, _)| *k == key) {
+        &mut groups[i].1
     } else {
-        groups.push((key, vec![item]));
+        groups.push((key, Vec::new()));
+        &mut groups.last_mut().expect("just pushed").1
     }
 }
 
-/// Distribute one batch's scaled `(pre, inf, post)` wall time evenly across the owning images of each view.
 fn distribute_chunk_timing(
     per_img_timing: &mut [[f64; 3]],
     owners: impl Iterator<Item = usize>,
     preds: &[Prediction],
     batch_wall: f64,
 ) {
-    let count = preds.len();
-    if count == 0 {
+    if preds.is_empty() {
         return;
     }
-    let (mut b_pre, mut b_inf, mut b_post) = (0.0f64, 0.0f64, 0.0f64);
-    for p in preds {
-        b_pre += p.timing.preprocess_ms;
-        b_inf += p.timing.inference_ms;
-        b_post += p.timing.postprocess_ms;
-    }
-    let (mut s_pre, mut s_inf, mut s_post) = (0.0f64, 0.0f64, 0.0f64);
-    add_scaled_timing(&mut s_pre, &mut s_inf, &mut s_post, b_pre, b_inf, b_post, batch_wall);
-    let inv = 1.0 / count as f64;
-    let (d_pre, d_inf, d_post) = (s_pre * inv, s_inf * inv, s_post * inv);
+    let mut scaled = [0.0; 3];
+    add_preds_timing(&mut scaled, preds, batch_wall / preds.len() as f64);
     for img_idx in owners {
-        per_img_timing[img_idx][0] += d_pre;
-        per_img_timing[img_idx][1] += d_inf;
-        per_img_timing[img_idx][2] += d_post;
+        for (dst, s) in per_img_timing[img_idx].iter_mut().zip(scaled) {
+            *dst += s;
+        }
     }
 }
 
 impl Predictor {
     fn run_tile_views(&self, views: &[&Image], rect: bool, max_det: usize) -> Result<Vec<Prediction>> {
-        let imgsz = self.config().imgsz;
-        let ov = NmsOverride { conf: None, max_det: Some(max_det) };
+        let (imgsz, ov) = (self.config().imgsz, NmsOverride { conf: None, max_det: Some(max_det) });
         run_views_with_oom_fallback(views, &mut |chunk| {
             self.run_with_imgsz_override(chunk, rect, imgsz, Some(&ov))
         })
@@ -528,105 +443,18 @@ impl Predictor {
     /// Decode an image file and predict it with SAHI tiled inference ([`Predictor::predict_tiled`]).
     pub fn predict_file_tiled(&self, path: impl AsRef<Path>, tile_cfg: &TileConfig) -> Result<Prediction> {
         tile_cfg.validate()?;
-        let t = Instant::now();
-        let img = folo_data::read_image(path.as_ref())?;
-        let decode_ms = ms(t);
-        let mut p = self.predict_tiled(&img, tile_cfg)?;
-        p.timing =
-            Timing::new(p.timing.preprocess_ms + decode_ms, p.timing.inference_ms, p.timing.postprocess_ms);
-        Ok(p)
+        self.predict_file_with(path.as_ref(), |img| self.predict_tiled(img, tile_cfg))
     }
 
-    /// Predict one image with Slicing Aided Hyper Inference (SAHI): slices the image into uniform overlapping
-    /// tiles ([`compute_tiles`]), reuses a bounded scratch pool of [`TileConfig::tile_batch`] crop buffers across
-    /// chunks (with automatic GPU OOM chunk splitting), optionally runs one full-image pass
-    /// ([`TileConfig::full_image`]), and merges all detections in original-image coordinates.
-    ///
-    /// When the image fits inside a single tile (`width <= tile_width && height <= tile_height`), this degrades
-    /// cleanly to [`Predictor::predict`] (with `tile_cfg.max_det` applied) so small images incur zero slicing
-    /// overhead.
+    /// Predict one image with Slicing Aided Hyper Inference (SAHI).
     pub fn predict_tiled(&self, img: &Image, tile_cfg: &TileConfig) -> Result<Prediction> {
-        tile_cfg.validate()?;
-        check_image(img)?;
-        let tiles = compute_tiles(img.width, img.height, tile_cfg)?;
-        let view_max_det = self.config().max_det.max(tile_cfg.max_det);
-        if tiles.len() == 1 {
-            let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
-            let mut p = self
-                .run_with_imgsz_override(&[img], self.config().rect, self.config().imgsz, Some(&ov))?
-                .pop()
-                .expect("one image in, one out");
-            p.detections.truncate(tile_cfg.max_det);
-            return Ok(p);
-        }
-
-        let rect = self.config().rect;
-        let mut pre_ms = 0.0f64;
-        let mut inf_ms = 0.0f64;
-        let mut post_ms = 0.0f64;
-        let mut all_dets: Vec<Detection> = Vec::new();
-        let cap = tile_cfg.tile_batch.min(tiles.len());
-        let mut scratch: Vec<Image> = Vec::with_capacity(cap);
-
-        for chunk in tiles.chunks(tile_cfg.tile_batch) {
-            let t_crop = Instant::now();
-            if scratch.len() < chunk.len() {
-                scratch.resize_with(chunk.len(), || Image { width: 0, height: 0, data: Vec::new() });
-            }
-            scratch[..chunk.len()]
-                .par_iter_mut()
-                .zip(chunk.par_iter())
-                .for_each(|(dst, &r)| copy_tile_rows(img, r, dst));
-            pre_ms += ms(t_crop);
-
-            let refs: Vec<&Image> = scratch[..chunk.len()].iter().collect();
-            let t_batch = Instant::now();
-            let preds = self.run_tile_views(&refs, rect, view_max_det)?;
-            let batch_wall = ms(t_batch);
-            let (mut b_pre, mut b_inf, mut b_post) = (0.0f64, 0.0f64, 0.0f64);
-            for (pred, tile) in preds.into_iter().zip(chunk) {
-                b_pre += pred.timing.preprocess_ms;
-                b_inf += pred.timing.inference_ms;
-                b_post += pred.timing.postprocess_ms;
-                let (ox, oy) = (tile.x as f32, tile.y as f32);
-                all_dets.extend(pred.detections.into_iter().map(|d| Detection {
-                    bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
-                    ..d
-                }));
-            }
-            add_scaled_timing(&mut pre_ms, &mut inf_ms, &mut post_ms, b_pre, b_inf, b_post, batch_wall);
-        }
-
-        if tile_cfg.full_image {
-            let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
-            let full = self
-                .run_with_imgsz_override(&[img], rect, self.config().imgsz, Some(&ov))?
-                .pop()
-                .expect("one image in, one out");
-            pre_ms += full.timing.preprocess_ms;
-            inf_ms += full.timing.inference_ms;
-            post_ms += full.timing.postprocess_ms;
-            all_dets.extend(full.detections);
-        }
-
-        let t_merge = Instant::now();
-        let detections = merge_tiled_detections(all_dets, img.width, img.height, tile_cfg)?;
-        post_ms += ms(t_merge);
-
-        Ok(Prediction {
-            width: img.width,
-            height: img.height,
-            detections,
-            timing: Timing::new(pre_ms, inf_ms, post_ms),
-        })
+        Ok(self
+            .predict_batch_tiled(std::slice::from_ref(img), tile_cfg)?
+            .pop()
+            .expect("one image in, one out"))
     }
 
-    /// Predict a batch of images with SAHI tiled inference ([`Predictor::predict_tiled`]), in input order.
-    ///
-    /// Tiles and optional full-image passes are batched across images that share the same letterbox canvas (in
-    /// bounded chunks of [`TileConfig::tile_batch`] with reusable crop scratch buffers and GPU OOM chunk
-    /// splitting), and per-image cross-tile merging runs in parallel — eliminating per-image remainder batches
-    /// and sequential batch-1 full-image passes while preserving exact CPU parity with [`Predictor::predict_tiled`].
+    /// Predict a batch of images with SAHI tiled inference, in input order.
     pub fn predict_batch_tiled(&self, imgs: &[Image], tile_cfg: &TileConfig) -> Result<Vec<Prediction>> {
         tile_cfg.validate()?;
         if imgs.is_empty() {
@@ -635,47 +463,38 @@ impl Predictor {
         for img in imgs {
             check_image(img)?;
         }
-        if imgs.len() == 1 {
-            return self.predict_tiled(&imgs[0], tile_cfg).map(|p| vec![p]);
-        }
 
-        let n = imgs.len();
-        let imgsz = self.config().imgsz;
-        let rect = self.config().rect;
+        let (n, imgsz, rect) = (imgs.len(), self.config().imgsz, self.config().rect);
         let view_max_det = self.config().max_det.max(tile_cfg.max_det);
         type TileGroup = ([u32; 2], Vec<(usize, TileRect)>);
-        let mut is_single_tile = vec![false; n];
-        let mut tile_groups: Vec<TileGroup> = Vec::new();
-        let mut full_groups: Vec<([u32; 2], Vec<usize>)> = Vec::new();
+        let (mut is_single_tile, mut tile_groups, mut full_groups) =
+            (vec![false; n], Vec::<TileGroup>::new(), Vec::<([u32; 2], Vec<usize>)>::new());
 
         for (i, img) in imgs.iter().enumerate() {
             let tiles = compute_tiles(img.width, img.height, tile_cfg)?;
             if tiles.len() == 1 {
+                if n == 1 {
+                    let ov = NmsOverride { conf: None, max_det: Some(view_max_det) };
+                    let mut p = self
+                        .run_with_imgsz_override(&[img], rect, imgsz, Some(&ov))?
+                        .pop()
+                        .expect("one in, one out");
+                    p.detections.truncate(tile_cfg.max_det);
+                    return Ok(vec![p]);
+                }
                 is_single_tile[i] = true;
-                let canvas = rect_canvas(img.width, img.height, imgsz, rect);
-                push_grouped(&mut full_groups, canvas, i);
+                grouped_mut(&mut full_groups, rect_canvas(img.width, img.height, imgsz, rect)).push(i);
             } else {
                 let first = tiles[0];
                 let tile_canvas = rect_canvas(first.width, first.height, imgsz, rect);
-                let bucket = match tile_groups.iter_mut().find(|(k, _)| *k == tile_canvas) {
-                    Some((_, v)) => v,
-                    None => {
-                        tile_groups.push((tile_canvas, Vec::with_capacity(tiles.len())));
-                        &mut tile_groups.last_mut().expect("just pushed").1
-                    }
-                };
-                bucket.extend(tiles.into_iter().map(|r| (i, r)));
+                grouped_mut(&mut tile_groups, tile_canvas).extend(tiles.into_iter().map(|r| (i, r)));
                 if tile_cfg.full_image {
-                    let canvas = rect_canvas(img.width, img.height, imgsz, rect);
-                    push_grouped(&mut full_groups, canvas, i);
+                    grouped_mut(&mut full_groups, rect_canvas(img.width, img.height, imgsz, rect)).push(i);
                 }
             }
         }
 
-        let mut per_img_dets: Vec<Vec<Detection>> = vec![Vec::new(); n];
-        let mut per_img_timing: Vec<[f64; 3]> = vec![[0.0; 3]; n];
-
-        // 1. Batched cropped tiles grouped by shared letterbox canvas, reusing one crop buffer pool.
+        let (mut per_img_dets, mut per_img_timing) = (vec![Vec::<Detection>::new(); n], vec![[0.0f64; 3]; n]);
         let max_tile_chunk =
             tile_groups.iter().map(|(_, jobs)| jobs.len().min(tile_cfg.tile_batch)).max().unwrap_or(0);
         let mut scratch: Vec<Image> = Vec::with_capacity(max_tile_chunk);
@@ -694,38 +513,33 @@ impl Predictor {
                 for &(img_idx, _) in chunk {
                     per_img_timing[img_idx][0] += crop_share;
                 }
-
                 let refs: Vec<&Image> = scratch[..chunk.len()].iter().collect();
                 let t_batch = Instant::now();
                 let preds = self.run_tile_views(&refs, rect, view_max_det)?;
-                let batch_wall = ms(t_batch);
                 distribute_chunk_timing(
                     &mut per_img_timing,
                     chunk.iter().map(|&(idx, _)| idx),
                     &preds,
-                    batch_wall,
+                    ms(t_batch),
                 );
                 for (pred, &(img_idx, tile)) in preds.into_iter().zip(chunk) {
                     let (ox, oy) = (tile.x as f32, tile.y as f32);
-                    per_img_dets[img_idx].extend(pred.detections.into_iter().map(|d| Detection {
-                        bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
-                        ..d
-                    }));
+                    per_img_dets[img_idx].extend(
+                        pred.detections
+                            .into_iter()
+                            .map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d }),
+                    );
                 }
             }
         }
         drop(scratch);
 
-        // 2. Batched full-image passes (both single-tile images and `full_image: true` multi-tile images).
-        //    Running single-tile images at `view_max_det` before truncating to `tile_cfg.max_det` matches
-        //    `predict_tiled` and preserves calibrated ranking (`ScoreRule`) prefixes of ordinary `predict`.
         for (_, idxs) in &full_groups {
             for chunk in idxs.chunks(tile_cfg.tile_batch) {
                 let refs: Vec<&Image> = chunk.iter().map(|&idx| &imgs[idx]).collect();
                 let t_batch = Instant::now();
                 let preds = self.run_tile_views(&refs, rect, view_max_det)?;
-                let batch_wall = ms(t_batch);
-                distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, batch_wall);
+                distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, ms(t_batch));
                 for (mut pred, &img_idx) in preds.into_iter().zip(chunk) {
                     if is_single_tile[img_idx] {
                         pred.detections.truncate(tile_cfg.max_det);
@@ -737,7 +551,6 @@ impl Predictor {
             }
         }
 
-        // 3. Parallel cross-tile merging for multi-tile images; single-tile images pass straight through.
         let t_merge_all = Instant::now();
         let merged: Vec<(Vec<Detection>, f64)> = per_img_dets
             .into_par_iter()
@@ -747,8 +560,7 @@ impl Predictor {
                     return Ok((dets, 0.0));
                 }
                 let t0 = Instant::now();
-                let out = merge_tiled_detections(dets, imgs[i].width, imgs[i].height, tile_cfg)?;
-                Ok((out, ms(t0)))
+                Ok((merge_tiled_detections(dets, imgs[i].width, imgs[i].height, tile_cfg)?, ms(t0)))
             })
             .collect::<Result<_>>()?;
         let merge_wall = ms(t_merge_all);
@@ -773,8 +585,12 @@ impl Predictor {
 mod tests {
     use super::*;
 
+    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
+        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
+    }
+
     #[test]
-    fn compute_tiles_covers_every_pixel_with_uniform_tiles() {
+    fn compute_tiles_crop_and_config_validation() {
         let cfg = TileConfig {
             tile_width: 300,
             tile_height: 200,
@@ -783,25 +599,16 @@ mod tests {
             ..Default::default()
         };
         let tiles = compute_tiles(800, 500, &cfg).unwrap();
-        assert!(tiles.len() > 1);
-        for t in &tiles {
-            assert_eq!((t.width, t.height), (300, 200));
-            assert!(t.x + t.width <= 800 && t.y + t.height <= 500);
-        }
-        // Check 100% pixel coverage on every column and row.
-        for x in 0..800u32 {
-            assert!(tiles.iter().any(|t| x >= t.x && x < t.x + t.width), "uncovered column {x}");
-        }
-        for y in 0..500u32 {
-            assert!(tiles.iter().any(|t| y >= t.y && y < t.y + t.height), "uncovered row {y}");
-        }
-        // Small image collapses to a single tile covering the whole image.
-        let one = compute_tiles(120, 80, &cfg).unwrap();
-        assert_eq!(one, vec![TileRect { x: 0, y: 0, width: 120, height: 80 }]);
-    }
+        assert!(
+            tiles.len() > 1
+                && tiles.iter().all(|t| (t.width, t.height) == (300, 200)
+                    && t.x + t.width <= 800
+                    && t.y + t.height <= 500)
+        );
+        assert!((0..800).all(|x| tiles.iter().any(|t| x >= t.x && x < t.x + t.width)));
+        assert!((0..500).all(|y| tiles.iter().any(|t| y >= t.y && y < t.y + t.height)));
+        assert_eq!(compute_tiles(120, 80, &cfg).unwrap(), [TileRect { x: 0, y: 0, width: 120, height: 80 }]);
 
-    #[test]
-    fn crop_tile_copies_exact_pixels_and_rejects_bad_rects() {
         let mut img = Image::new(10, 8, [0, 0, 0]);
         for y in 0..8 {
             for x in 0..10 {
@@ -811,34 +618,40 @@ mod tests {
         let rect = TileRect { x: 3, y: 2, width: 5, height: 4 };
         let crop = crop_tile(&img, rect).unwrap();
         assert_eq!((crop.width, crop.height), (5, 4));
-        for y in 0..4 {
-            for x in 0..5 {
-                assert_eq!(crop.pixel(x, y), img.pixel(rect.x + x, rect.y + y));
-            }
-        }
+        assert!((0..4).all(|y| (0..5).all(|x| crop.pixel(x, y) == img.pixel(rect.x + x, rect.y + y))));
         assert!(crop_tile(&img, TileRect { x: 8, y: 0, width: 3, height: 4 }).is_err());
         assert!(crop_tile(&img, TileRect { x: 0, y: 0, width: 0, height: 4 }).is_err());
 
-        // `crop_tile_into` matches `crop_tile` and reuses backing storage across equal-sized tiles.
         let mut scratch = Image { width: 0, height: 0, data: Vec::new() };
         crop_tile_into(&img, rect, &mut scratch).unwrap();
-        assert_eq!(scratch, crop);
         let ptr_before = scratch.data.as_ptr();
         let rect2 = TileRect { x: 1, y: 3, width: 5, height: 4 };
+        assert_eq!(scratch, crop);
         crop_tile_into(&img, rect2, &mut scratch).unwrap();
-        assert_eq!(scratch.data.as_ptr(), ptr_before, "equal-size crop_tile_into must reuse buffer");
-        assert_eq!(scratch, crop_tile(&img, rect2).unwrap());
-        let rect_small = TileRect { x: 0, y: 0, width: 2, height: 2 };
-        crop_tile_into(&img, rect_small, &mut scratch).unwrap();
-        assert_eq!(scratch, crop_tile(&img, rect_small).unwrap());
+        assert!(scratch.data.as_ptr() == ptr_before && scratch == crop_tile(&img, rect2).unwrap());
+        let small = TileRect { x: 0, y: 0, width: 2, height: 2 };
+        crop_tile_into(&img, small, &mut scratch).unwrap();
+        assert_eq!(scratch, crop_tile(&img, small).unwrap());
         assert!(crop_tile_into(&img, TileRect { x: 8, y: 0, width: 3, height: 4 }, &mut scratch).is_err());
+
+        for bad in [
+            TileConfig { tile_width: 0, ..Default::default() },
+            TileConfig { tile_height: 0, ..Default::default() },
+            TileConfig { overlap_x: -0.1, ..Default::default() },
+            TileConfig { overlap_x: 1.0, ..Default::default() },
+            TileConfig { overlap_y: f32::NAN, ..Default::default() },
+            TileConfig { tile_batch: 0, ..Default::default() },
+            TileConfig { merge_threshold: 1.1, ..Default::default() },
+            TileConfig { merge_threshold: f32::NAN, ..Default::default() },
+            TileConfig { max_det: 0, ..Default::default() },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 
     #[test]
-    fn ios_suppresses_truncated_tile_fragment_without_shrinking_full_box() {
-        let full = Detection { bbox: Xyxy::new(100.0, 100.0, 300.0, 200.0), score: 0.9, class: 0 };
-        // Truncated seam fragment inside the left half of `full` (IoS = 1.0, IoU = 0.4).
-        let frag = Detection { bbox: Xyxy::new(100.0, 100.0, 180.0, 200.0), score: 0.8, class: 0 };
+    fn ios_iou_vote_and_sebf_tiled_merging() {
+        let (full, frag) = (det(100., 100., 300., 200., 0.9, 0), det(100., 100., 180., 200., 0.8, 0));
         let cfg = TileConfig {
             merge_metric: TileMergeMetric::Ios,
             merge_threshold: 0.5,
@@ -846,78 +659,67 @@ mod tests {
             ..Default::default()
         };
         let merged = merge_tiled_detections(vec![frag, full], 500, 500, &cfg).unwrap();
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].bbox, full.bbox, "truncated fragment must not pull full box inward");
+        assert!(merged.len() == 1 && merged[0].bbox == full.bbox);
+        assert_eq!(
+            merge_tiled_detections(
+                vec![frag, full],
+                500,
+                500,
+                &TileConfig { merge_metric: TileMergeMetric::Iou, ..cfg }
+            )
+            .unwrap()
+            .len(),
+            2
+        );
 
-        // Under IoU with threshold 0.5, IoU=0.4 does not suppress the fragment.
-        let iou_cfg = TileConfig { merge_metric: TileMergeMetric::Iou, ..cfg };
-        let kept_both = merge_tiled_detections(vec![frag, full], 500, 500, &iou_cfg).unwrap();
-        assert_eq!(kept_both.len(), 2);
-    }
-
-    #[test]
-    fn vote_and_sebf_fuse_agreeing_overlapping_tile_detections_deterministically() {
-        let d0 = Detection { bbox: Xyxy::new(50.0, 50.0, 100.0, 100.0), score: 0.9, class: 1 };
-        let d1 = Detection { bbox: Xyxy::new(54.0, 52.0, 104.0, 102.0), score: 0.6, class: 1 };
-        let other_cls = Detection { bbox: Xyxy::new(51.0, 51.0, 101.0, 101.0), score: 0.85, class: 2 };
-
+        let (d0, d1, other) = (
+            det(50., 50., 100., 100., 0.9, 1),
+            det(54., 52., 104., 102., 0.6, 1),
+            det(51., 51., 101., 101., 0.85, 2),
+        );
         for fusion in [BoxFusion::Vote, BoxFusion::Sebf] {
-            let cfg = TileConfig { merge_fusion: fusion, merge_threshold: 0.5, ..Default::default() };
-            let a = merge_tiled_detections(vec![d0, d1, other_cls], 200, 200, &cfg).unwrap();
-            let b = merge_tiled_detections(vec![other_cls, d1, d0], 200, 200, &cfg).unwrap();
-            assert_eq!(a, b, "merge must not depend on input order ({fusion:?})");
-            assert_eq!(a.len(), 2, "class-aware merge keeps class 1 and class 2 separate");
-            // Fused class-1 box lies strictly between d0 and d1.
-            assert!(a[0].bbox.x1 > 50.0 && a[0].bbox.x1 < 54.0, "{:?}", a[0].bbox);
+            let c = TileConfig { merge_fusion: fusion, merge_threshold: 0.5, ..Default::default() };
+            let a = merge_tiled_detections(vec![d0, d1, other], 200, 200, &c).unwrap();
+            let b = merge_tiled_detections(vec![other, d1, d0], 200, 200, &c).unwrap();
+            assert!(a == b && a.len() == 2 && a[0].bbox.x1 > 50.0 && a[0].bbox.x1 < 54.0);
         }
+        let ag = merge_tiled_detections(
+            vec![d0, other],
+            200,
+            200,
+            &TileConfig { class_agnostic: true, merge_fusion: BoxFusion::None, ..Default::default() },
+        )
+        .unwrap();
+        assert!(ag.len() == 1 && ag[0].class == 1);
 
-        // Class-agnostic merge collapses class 2 into the higher-scoring class 1 survivor.
-        let agnostic =
-            TileConfig { class_agnostic: true, merge_fusion: BoxFusion::None, ..Default::default() };
-        let res = merge_tiled_detections(vec![d0, other_cls], 200, 200, &agnostic).unwrap();
-        assert_eq!(res.len(), 1);
-        assert_eq!(res[0].class, 1);
-    }
-
-    #[test]
-    fn sebf_fuses_later_clusters_after_suppressed_candidates_without_contamination() {
-        // Cluster 0: indices 0 (survivor, kept[0]=0) and 1 (suppressed).
-        // Cluster 1: indices 2 (survivor, kept[1]=2 != 1) and 3 (suppressed).
-        // Cluster 2: indices 4 (survivor, kept[2]=4) and 5 (suppressed); slot 2 collides numerically with
-        // cluster 1's candidate index 2, verifying zero cross-cluster contamination.
         let dets = vec![
-            Detection { bbox: Xyxy::new(10.0, 10.0, 50.0, 50.0), score: 0.95, class: 0 },
-            Detection { bbox: Xyxy::new(14.0, 12.0, 54.0, 52.0), score: 0.85, class: 0 },
-            Detection { bbox: Xyxy::new(100.0, 10.0, 140.0, 50.0), score: 0.80, class: 0 },
-            Detection { bbox: Xyxy::new(104.0, 12.0, 144.0, 52.0), score: 0.70, class: 0 },
-            Detection { bbox: Xyxy::new(100.0, 12.0, 140.0, 52.0), score: 0.65, class: 1 },
-            Detection { bbox: Xyxy::new(104.0, 14.0, 144.0, 54.0), score: 0.60, class: 1 },
+            det(10., 10., 50., 50., 0.95, 0),
+            det(14., 12., 54., 52., 0.85, 0),
+            det(100., 10., 140., 50., 0.80, 0),
+            det(104., 12., 144., 52., 0.70, 0),
+            det(100., 12., 140., 52., 0.65, 1),
+            det(104., 14., 144., 54., 0.60, 1),
         ];
-        let cfg = TileConfig {
-            merge_metric: TileMergeMetric::Iou,
-            merge_threshold: 0.5,
-            merge_fusion: BoxFusion::Sebf,
-            class_agnostic: false,
-            ..Default::default()
-        };
-        let merged = merge_tiled_detections(dets, 200, 200, &cfg).unwrap();
-        assert_eq!(merged.len(), 3);
-        assert!(merged[0].bbox.x1 > 10.0 && merged[0].bbox.x1 < 14.0, "cluster 0: {:?}", merged[0].bbox);
-        assert!(merged[1].bbox.x1 > 100.0 && merged[1].bbox.x1 < 104.0, "cluster 1: {:?}", merged[1].bbox);
-        assert!(merged[2].bbox.x1 > 100.0 && merged[2].bbox.x1 < 104.0, "cluster 2: {:?}", merged[2].bbox);
-        assert!(merged[2].bbox.y1 > 12.0 && merged[2].bbox.y1 < 14.0, "cluster 2 y1: {:?}", merged[2].bbox);
-    }
-
-    #[test]
-    fn config_validation_rejects_invalid_tile_parameters() {
-        assert!(TileConfig { tile_width: 0, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { tile_height: 0, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { overlap_x: -0.1, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { overlap_x: 1.0, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { overlap_y: f32::NAN, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { tile_batch: 0, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { merge_threshold: 1.1, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { merge_threshold: f32::NAN, ..Default::default() }.validate().is_err());
-        assert!(TileConfig { max_det: 0, ..Default::default() }.validate().is_err());
+        let sebf = merge_tiled_detections(
+            dets,
+            200,
+            200,
+            &TileConfig {
+                merge_metric: TileMergeMetric::Iou,
+                merge_threshold: 0.5,
+                merge_fusion: BoxFusion::Sebf,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sebf.len() == 3 && sebf[0].bbox.x1 > 10. && sebf[0].bbox.x1 < 14.);
+        assert!(
+            sebf[1].bbox.x1 > 100.
+                && sebf[1].bbox.x1 < 104.
+                && sebf[2].bbox.x1 > 100.
+                && sebf[2].bbox.x1 < 104.
+                && sebf[2].bbox.y1 > 12.
+                && sebf[2].bbox.y1 < 14.
+        );
     }
 }

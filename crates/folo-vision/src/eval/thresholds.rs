@@ -1,8 +1,4 @@
 //! Global and per-class F1-optimal confidence threshold calibration.
-//!
-//! Computed directly from [`crate::Evaluator`]'s existing IoU 0.5 confidence sweep (`0.000..=1.000` in `0.001`
-//! steps) with zero extra inference passes, and ready to feed straight into [`crate::NmsConfig::per_class_conf`]
-//! or [`crate::Predictor::with_calibrated_thresholds`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,13 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 /// Global F1-optimal confidence operating point at IoU 0.5 on the evaluator's `0.001` confidence grid.
-///
-/// Detections with `score >= best_conf` enter the IoU 0.5 sweep (matching [`crate::EvalReport::best_conf`]); on
-/// equal F1 values, the highest confidence threshold wins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OperatingPoint {
-    /// Confidence threshold maximising class-mean F1 at IoU 0.5 (highest threshold on ties; `0.0` if no class has
-    /// ground truth).
+    /// Confidence threshold maximising class-mean F1 at IoU 0.5 (highest on ties).
     pub best_conf: f32,
     /// Class-mean F1 at `best_conf`.
     pub best_f1: f32,
@@ -27,12 +19,12 @@ pub struct OperatingPoint {
     pub recall: f32,
 }
 
-/// F1-optimal confidence operating point for one evaluated class (a class with at least one ground truth).
+/// F1-optimal confidence operating point for one evaluated class (`truths > 0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassThreshold {
     /// Class index.
     pub class: u32,
-    /// Confidence threshold maximising this class's F1 at IoU 0.5 (highest threshold on ties).
+    /// Confidence threshold maximising this class's F1 at IoU 0.5 (highest on ties).
     pub best_conf: f32,
     /// Maximum F1 achieved by this class at `best_conf`.
     pub best_f1: f32,
@@ -46,23 +38,15 @@ pub struct ClassThreshold {
     pub preds: u64,
 }
 
-/// Global and per-class F1-optimal confidence thresholds computed during evaluation
-/// ([`crate::Evaluator::compute`] / [`crate::val::ValResult::thresholds`]) from the existing IoU 0.5 confidence
-/// sweep with zero extra inference passes.
-///
-/// Applying this calibration via [`crate::Predictor::apply_calibrated_thresholds`] or
-/// [`crate::Predictor::with_calibrated_thresholds`] automatically enables inclusive (`score >= conf`) final-score
-/// thresholding ([`crate::NmsConfig::conf_inclusive`]) so detections right on a grid boundary (`0.0`, interior
-/// points, or `1.0`) match the evaluator's operating point exactly.
+/// Global and per-class F1-optimal confidence thresholds computed during evaluation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThresholdCalibration {
     /// Global operating point maximising class-mean F1 across all evaluated classes.
     pub global: OperatingPoint,
-    /// Per-class optimal operating points in ascending class-index order (only classes with `truths > 0`).
+    /// Per-class optimal operating points in ascending class-index order (`truths > 0`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_class: Vec<ClassThreshold>,
-    /// Macro-average of each evaluated class's own [`ClassThreshold::best_f1`] (`>= global.best_f1` up to float
-    /// rounding, since each class independently picks its own peak).
+    /// Macro-average of each evaluated class's own [`ClassThreshold::best_f1`].
     pub macro_f1: f32,
 }
 
@@ -73,20 +57,17 @@ impl ThresholdCalibration {
         self.per_class.is_empty()
     }
 
-    /// Build a `class_id -> best_conf` map for every calibrated class, ready for
-    /// [`crate::NmsConfig::per_class_conf`] or [`crate::Predictor::with_per_class_conf`].
+    /// Build a `class_id -> best_conf` map for every calibrated class.
     pub fn per_class_map(&self) -> BTreeMap<u32, f32> {
         self.per_class.iter().map(|c| (c.class, c.best_conf)).collect()
     }
 
-    /// Optimal threshold for `class`, falling back to [`OperatingPoint::best_conf`] when `class` had no ground
-    /// truth during evaluation.
+    /// Optimal threshold for `class`, falling back to [`OperatingPoint::best_conf`] when absent.
     pub fn threshold_for(&self, class: u32) -> f32 {
         self.per_class.iter().find(|c| c.class == class).map_or(self.global.best_conf, |c| c.best_conf)
     }
 
-    /// Validate that the global threshold and every per-class threshold are finite, in `0.0..=1.0`, and have
-    /// unique class IDs.
+    /// Validate that global and per-class thresholds are finite, in `0.0..=1.0`, with unique class IDs.
     pub fn validate(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.global.best_conf) {
             return Err(Error::Config(format!(
@@ -155,31 +136,20 @@ mod tests {
             ],
             macro_f1: 0.875,
         };
-        assert!(!cal.is_empty());
-        assert!(cal.validate().is_ok());
-        assert_eq!(cal.threshold_for(0), 0.25);
-        assert_eq!(cal.threshold_for(3), 0.65);
-        assert_eq!(cal.threshold_for(1), 0.40, "unseen class falls back to global best_conf");
-
+        assert!(!cal.is_empty() && cal.validate().is_ok());
+        assert_eq!((cal.threshold_for(0), cal.threshold_for(3), cal.threshold_for(1)), (0.25, 0.65, 0.40));
         let map = cal.per_class_map();
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[&0], 0.25);
-        assert_eq!(map[&3], 0.65);
-        assert!(validate_per_class_conf(&map).is_ok());
-
+        assert!(
+            map.len() == 2 && map[&0] == 0.25 && map[&3] == 0.65 && validate_per_class_conf(&map).is_ok()
+        );
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
-            let mut m = BTreeMap::new();
-            m.insert(2, bad);
-            assert!(validate_per_class_conf(&m).is_err(), "expected rejection for {bad}");
-            let mut bad_cal = cal.clone();
-            bad_cal.per_class[0].best_conf = bad;
-            assert!(bad_cal.validate().is_err(), "expected rejection for class conf {bad}");
-            let mut bad_global = cal.clone();
-            bad_global.global.best_conf = bad;
-            assert!(bad_global.validate().is_err(), "expected rejection for global conf {bad}");
+            assert!(validate_per_class_conf(&BTreeMap::from([(2, bad)])).is_err());
+            let (mut bc, mut bg) = (cal.clone(), cal.clone());
+            (bc.per_class[0].best_conf, bg.global.best_conf) = (bad, bad);
+            assert!(bc.validate().is_err() && bg.validate().is_err());
         }
-        let mut dup_cal = cal.clone();
-        dup_cal.per_class.push(cal.per_class[0]);
-        assert!(dup_cal.validate().is_err(), "duplicate class IDs must be rejected");
+        let mut dup = cal.clone();
+        dup.per_class.push(cal.per_class[0]);
+        assert!(dup.validate().is_err());
     }
 }

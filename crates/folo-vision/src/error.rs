@@ -52,12 +52,7 @@ impl Error {
         Error::Io { path: path.into(), source }
     }
 
-    /// True when the GPU ran out of memory (wgpu reports "Out of Memory"; buffers it could not create then fail
-    /// validation, so the whole report is searched), or when one tensor is larger than the device lets a buffer be
-    /// (folo-gpu's "buffer of N bytes exceeds the device limit"): the same "too big for this GPU" with the same fixes,
-    /// a smaller batch, image size or model, and usually what a batch or image size far past the GPU hits first.
-    /// The buffer limit is read only from the GPU backend's own error, so a `.folo` file whose header happens to hold
-    /// those words stays `invalid_weights`.
+    /// True when the GPU ran out of memory or a single buffer exceeded the wgpu device limit.
     pub fn is_gpu_out_of_memory(&self) -> bool {
         let core = match self {
             Error::Core(e) | Error::Nn(folo_nn::Error::Core(e)) => Some(e),
@@ -72,8 +67,7 @@ impl Error {
             }
     }
 
-    /// The message an agent sees: at most [`folo_api::codes::MAX_MESSAGE_CHARS`] characters (driver reports are
-    /// cut), and for a GPU out-of-memory failure one sentence plus the start of the driver's report.
+    /// Agent-facing error message capped at [`folo_api::codes::MAX_MESSAGE_CHARS`].
     pub fn summary(&self) -> String {
         let max = folo_api::codes::MAX_MESSAGE_CHARS;
         if self.is_gpu_out_of_memory() {
@@ -110,49 +104,40 @@ impl Error {
 mod tests {
     use super::*;
 
-    #[test]
-    fn gpu_out_of_memory_is_its_own_short_error() {
-        let report = format!(
-            "Out of Memory
-Validation Error
+    fn wgpu_err(msg: String) -> Error {
+        Error::Core(folo_core::Error::Backend { backend: "wgpu", msg })
+    }
 
-Caused by:
-{}",
-            "  In a buffer
-"
-            .repeat(3000)
-        );
-        let e = Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: report });
+    #[test]
+    fn gpu_out_of_memory_and_device_limit_codes() {
+        let report =
+            format!("Out of Memory\nValidation Error\n\nCaused by:\n{}", "  In a buffer\n".repeat(3000));
+        let e = wgpu_err(report);
         assert!(e.is_gpu_out_of_memory());
         assert_eq!(e.code(), "gpu_out_of_memory");
         let s = e.summary();
         assert!(s.starts_with("the GPU ran out of memory (wgpu backend: Out of Memory)"), "{s}");
         assert!(s.chars().count() <= folo_api::codes::MAX_MESSAGE_CHARS + 1);
-        // Other errors keep their code; long ones are capped too.
+
         let long = Error::Failed("x".repeat(40_000));
         assert_eq!(long.code(), "training_failed");
         assert_eq!(long.summary().chars().count(), folo_api::codes::MAX_MESSAGE_CHARS + 1);
         assert!(!Error::Config("out of memory? no".into()).is_gpu_out_of_memory());
-    }
 
-    #[test]
-    fn a_buffer_past_the_device_limit_is_out_of_memory() {
-        // folo-x at 1280 px, batch 64 on a 16 GB card: one activation is larger than wgpu lets a buffer be.
         let msg =
             "device limit exceeded: buffer of 10066329600 bytes exceeds the device limit (2147483644 bytes)";
-        let e = Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() });
+        let e = wgpu_err(msg.into());
         assert_eq!(e.code(), "gpu_out_of_memory");
         assert_eq!(e.summary(), format!("the GPU ran out of memory (wgpu backend: {msg})"));
-        // A dispatch past a limit is a kernel's to split, not the user's to shrink: it stays internal.
+
         let dispatch = "device limit exceeded: dispatch [70000, 1, 1] exceeds 65535 workgroups per dimension";
-        let e = Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: dispatch.into() });
-        assert_eq!(e.code(), "internal");
-        // Through a layer, the same.
-        let e =
+        assert_eq!(wgpu_err(dispatch.into()).code(), "internal");
+        let wrapped =
             Error::Nn(folo_nn::Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() }));
-        assert_eq!(e.code(), "gpu_out_of_memory");
-        // The words in a weights file's header are the file's fault, not the GPU's.
-        let e = Error::Nn(folo_nn::Error::Format(format!("tensor 'x': unknown dtype '{msg}'")));
-        assert_eq!(e.code(), "invalid_weights");
+        assert_eq!(wrapped.code(), "gpu_out_of_memory");
+        assert_eq!(
+            Error::Nn(folo_nn::Error::Format(format!("tensor 'x': unknown dtype '{msg}'"))).code(),
+            "invalid_weights"
+        );
     }
 }

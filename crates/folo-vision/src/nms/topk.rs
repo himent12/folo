@@ -3,13 +3,10 @@
 use crate::boxes::Xyxy;
 use crate::nms::{Candidate, Detection, NmsConfig, class_allowed};
 
-/// Ranks `(score, key)` pairs by descending score, ties by ascending key (NaN never reaches here: it fails every
-/// `> conf` test).
 fn by_score<K: Ord>(a: &(f32, K), b: &(f32, K)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
-/// The `k` best of `v` by [`by_score`], in that order.
 fn top_sorted<K: Ord + Copy>(v: &mut Vec<(f32, K)>, k: usize) {
     if v.len() > k {
         if k == 0 {
@@ -22,16 +19,7 @@ fn top_sorted<K: Ord + Copy>(v: &mut Vec<(f32, K)>, k: usize) {
     v.sort_unstable_by(by_score);
 }
 
-/// The post-process of the one-to-one (NMS-free) head for one image (docs/MODEL.md §6.6): with `k =
-/// min(max_det, A)`, the `k` anchors with the highest max-class score (ties: lower anchor), then
-///
-/// - `multi_label` (validation): the `k` best (anchor, class) pairs among those anchors (ties: the anchor's rank,
-///   then the class), each kept if its score is `> conf`;
-/// - single-label (prediction): each anchor once, with its best class (first maximum), kept if `> conf`.
-///
-/// Then the class filter. No NMS and no candidate cap (`iou`, `max_candidates` and `agnostic` are unused).
-/// Returns at most `max_det` detections sorted by descending score. Anchors whose best score is not `> conf` can
-/// contribute no pair above it, so they are dropped before ranking: the result is the spec's.
+/// Post-process of the one-to-one (NMS-free) head for one image (docs/MODEL.md §6.6).
 ///
 /// # Panics
 /// If `scores.len() != boxes.len() * num_classes`, or there are more than `u32::MAX` anchors.
@@ -46,35 +34,33 @@ pub fn topk_detections(
     if num_classes == 0 || boxes.is_empty() {
         return Vec::new();
     }
-    let k = cfg.max_det.min(boxes.len());
-    let min_conf = cfg.min_conf();
-    // MODEL.md §6.6: rank the top-`k` anchors by raw max-class score (and in multi-label mode, the top-`k`
-    // (anchor, class) pairs among those anchors) before applying per-class confidence thresholds and the class
-    // filter. Dropping scores that fail `min_conf` is an exact pre-filter because any score failing `min_conf`
-    // fails every class threshold and ranks strictly below every score passing `min_conf`.
-    let mut anchors: Vec<(f32, (u32, u32))> = Vec::new();
-    for (a, row) in scores.chunks_exact(num_classes).enumerate() {
-        let (mut bc, mut bs) = (0usize, row[0]);
-        for (c, &s) in row.iter().enumerate().skip(1) {
-            if s > bs {
-                (bc, bs) = (c, s);
-            }
-        }
-        if cfg.score_passes(bs, min_conf) {
-            anchors.push((bs, (a as u32, bc as u32)));
-        }
-    }
-    top_sorted(&mut anchors, k);
-    let dets: Vec<Detection> = if cfg.multi_label {
-        let mut pairs: Vec<(f32, (u32, u32))> = Vec::new();
-        for (rank, &(_, (a, _))) in anchors.iter().enumerate() {
-            let row = &scores[a as usize * num_classes..(a as usize + 1) * num_classes];
-            for (c, &s) in row.iter().enumerate() {
-                if cfg.score_passes(s, min_conf) {
-                    pairs.push((s, (rank as u32, c as u32)));
+    let (k, min_conf) = (cfg.max_det.min(boxes.len()), cfg.min_conf());
+    let mut anchors: Vec<(f32, (u32, u32))> = scores
+        .chunks_exact(num_classes)
+        .enumerate()
+        .filter_map(|(a, row)| {
+            let (mut bc, mut bs) = (0usize, row[0]);
+            for (c, &s) in row.iter().enumerate().skip(1) {
+                if s > bs {
+                    (bc, bs) = (c, s);
                 }
             }
-        }
+            cfg.score_passes(bs, min_conf).then_some((bs, (a as u32, bc as u32)))
+        })
+        .collect();
+    top_sorted(&mut anchors, k);
+    let dets: Vec<Detection> = if cfg.multi_label {
+        let mut pairs: Vec<(f32, (u32, u32))> = anchors
+            .iter()
+            .enumerate()
+            .flat_map(|(rank, &(_, (a, _)))| {
+                scores[a as usize * num_classes..(a as usize + 1) * num_classes]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &s)| cfg.score_passes(s, min_conf))
+                    .map(move |(c, &s)| (s, (rank as u32, c as u32)))
+            })
+            .collect();
         top_sorted(&mut pairs, k);
         pairs
             .into_iter()
@@ -92,12 +78,10 @@ pub fn topk_detections(
         .collect()
 }
 
-/// [`topk_detections`] single-label from the candidates already extracted (one per anchor whose best class passes
-/// `min_conf`, any order; folo-core's `Tensor::detect_candidates`): the same detections.
+/// [`topk_detections`] single-label from pre-extracted [`Candidate`]s.
 pub fn topk_candidates(cands: &[Candidate], cfg: &NmsConfig) -> Vec<Detection> {
     assert!(cands.len() <= u32::MAX as usize, "topk_candidates: too many candidates");
     let min_conf = cfg.min_conf();
-    // (score, (anchor, position)): ties rank by anchor, as the full selection does.
     let mut ranked: Vec<(f32, (u32, u32))> = cands
         .iter()
         .enumerate()
