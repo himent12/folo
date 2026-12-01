@@ -8,25 +8,21 @@ describe('the Models list state in the URL', () => {
     expect(q).toBe('group=%7Epublished&q=folo-n&sort=bytes&dir=asc');
     expect(readState(new URLSearchParams(q))).toEqual(s);
     expect(writeState(DEFAULT_STATE)).toBe('');
-
-    // Text columns default to asc when dir is omitted; numeric columns default to desc.
     expect(readState(new URLSearchParams('sort=name'))).toEqual({ ...DEFAULT_STATE, sort: 'name', dir: 'asc' });
     expect(readState(new URLSearchParams('sort=bytes'))).toEqual({ ...DEFAULT_STATE, sort: 'bytes', dir: 'desc' });
     expect(readState(new URLSearchParams('group=%20%20&sort=unknown&dir=sideways'))).toEqual(DEFAULT_STATE);
-    expect(readState(new URLSearchParams('group=%20~published%20&q=fo%0Alo'))).toEqual({
-      ...DEFAULT_STATE,
-      group: '~published',
-      q: 'folo',
-    });
+    expect(readState(new URLSearchParams('group=%20~published%20&q=fo%0Alo'))).toEqual({ ...DEFAULT_STATE, group: '~published', q: 'folo' });
   });
 
-  it('summarizes active group and search filters for empty-state recovery', () => {
-    expect(emptyFilterSummary({ group: '~published', q: 'zebra' }, 'Published weights')).toBe('No models in Published weights match "zebra".');
-    expect(emptyFilterSummary({ group: 'ds_missing:val', q: 'zebra' }, null)).toBe('No models match the selected group filter and "zebra".');
-    expect(emptyFilterSummary({ group: '~imported', q: '' }, 'Imported')).toBe('No models in Imported right now.');
-    expect(emptyFilterSummary({ group: 'ds_missing:val', q: '' }, null)).toBe('No models match the selected group filter.');
-    expect(emptyFilterSummary({ group: 'all', q: 'zebra' })).toBe('No models match "zebra".');
-    expect(emptyFilterSummary({ group: 'all', q: '' })).toBe('Try another dataset or search term.');
+  it.each([
+    [{ group: '~published', q: 'zebra' }, 'Published weights', 'No models in Published weights match "zebra".'],
+    [{ group: 'ds_missing:val', q: 'zebra' }, null, 'No models match the selected group filter and "zebra".'],
+    [{ group: '~imported', q: '' }, 'Imported', 'No models in Imported right now.'],
+    [{ group: 'ds_missing:val', q: '' }, null, 'No models match the selected group filter.'],
+    [{ group: 'all', q: 'zebra' }, undefined, 'No models match "zebra".'],
+    [{ group: 'all', q: '' }, undefined, 'Try another dataset or search term.'],
+  ] as const)('summarizes empty filter state %o -> %s', (state, label, want) => {
+    expect(emptyFilterSummary(state, label)).toBe(want);
   });
 
   it('restores the query once when returning from a model page to bare /models', () => {

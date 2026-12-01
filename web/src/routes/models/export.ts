@@ -1,6 +1,4 @@
-/**
- * Pure CSV / JSON payload builder for the Models list (`#/models`), respecting current group filter and sort order.
- */
+// Pure CSV / JSON payload builder for the Models list (`#/models`), preserving group filter and sort order.
 import type { Model } from '$lib/api/types';
 import type { ScoreContext } from '$lib/scoreSummary';
 import type { CsvCell } from '$lib/tableExport';
@@ -20,59 +18,27 @@ export interface ModelsExportPayload {
   json: unknown;
 }
 
+const HEADERS = [
+  'group', 'dataset', 'split', 'ranked', 'mark', 'id', 'name', 'arch',
+  'imgsz', 'params', 'classes', 'bytes', 'map50_95', 'map50', 'source_run', 'created',
+] as const;
+
 export function modelsExport(
   groups: readonly ExportModelGroup[],
   bestMarks: ReadonlyMap<string, string>,
   sourceName: (m: Model) => string,
 ): ModelsExportPayload {
-  const headers = [
-    'group',
-    'dataset',
-    'split',
-    'ranked',
-    'mark',
-    'id',
-    'name',
-    'arch',
-    'imgsz',
-    'params',
-    'classes',
-    'bytes',
-    'map50_95',
-    'map50',
-    'source_run',
-    'created',
-  ];
-  const items: Array<{
-    group: string;
-    dataset: string | null;
-    split: string | null;
-    ranked: boolean;
-    mark: string | null;
-    id: string;
-    name: string;
-    arch: string;
-    imgsz: number;
-    params: number;
-    classes: number;
-    bytes: number;
-    map50_95: number | null;
-    map50: number | null;
-    source_run: string | null;
-    created: string;
-  }> = [];
+  const items: Record<(typeof HEADERS)[number], CsvCell>[] = [];
   const rows: CsvCell[][] = [];
 
   for (const g of groups) {
     for (const m of g.rows) {
-      const mark = bestMarks.get(m.id) ?? null;
-      const src = sourceName(m) || null;
-      const item = {
+      const item: Record<(typeof HEADERS)[number], CsvCell> = {
         group: g.label,
         dataset: g.ctx.datasetName ?? null,
         split: g.ctx.split ?? null,
         ranked: g.ranked,
-        mark,
+        mark: bestMarks.get(m.id) ?? null,
         id: m.id,
         name: m.name,
         arch: m.arch,
@@ -82,34 +48,17 @@ export function modelsExport(
         bytes: m.bytes,
         map50_95: m.metrics?.map50_95 ?? null,
         map50: m.metrics?.map50 ?? null,
-        source_run: src,
+        source_run: sourceName(m) || null,
         created: m.created,
       };
       items.push(item);
-      rows.push([
-        item.group,
-        item.dataset,
-        item.split,
-        item.ranked,
-        item.mark,
-        item.id,
-        item.name,
-        item.arch,
-        item.imgsz,
-        item.params,
-        item.classes,
-        item.bytes,
-        item.map50_95,
-        item.map50,
-        item.source_run,
-        item.created,
-      ]);
+      rows.push(HEADERS.map((h) => item[h]));
     }
   }
 
   return {
     filenameBase: 'folo-models',
-    headers,
+    headers: [...HEADERS],
     rows,
     json: { count: items.length, groups: groups.length, models: items },
   };

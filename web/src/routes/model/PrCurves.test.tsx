@@ -1,137 +1,86 @@
 // @vitest-environment happy-dom
-import { flush as flushSync } from 'fw';
-import { render as renderFw } from '../../../framework/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { fromModelEval } from '$lib/api/evaluation';
-import { MockApi } from '$lib/api/mock';
 import PrCurves, { type PrCurvesProps } from './PrCurves';
+import { click, q, qa, stubMatchMedia, useModelDom } from './testHelpers';
 
-/** Port of `mount(PrCurves, { target, props })`: renders into `target`; `unmount(c)` is `c.unmount()`. */
-const mount = (_: typeof PrCurves, o: { target: HTMLElement; props: PrCurvesProps }) => renderFw(() => <PrCurves {...o.props} />, o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
+const env = useModelDom();
 
-let target: HTMLElement;
-let c: ReturnType<typeof mount> | undefined;
-let phone = false;
-
-beforeEach(() => {
-  window.matchMedia = ((q: string) => ({
-    matches: phone && q.includes('max-width: 767px'),
-    media: q,
-    addEventListener() {},
-    removeEventListener() {},
-  })) as unknown as typeof window.matchMedia;
-  target = document.createElement('div');
-  document.body.appendChild(target);
-});
-
-afterEach(() => {
-  if (c) unmount(c);
-  c = undefined;
-  target.remove();
-});
-
-async function render(view: 'all' | 'curves' | 'classes', more: { onviewcurve?: (cls: number) => void; onback?: () => void; selected?: number[] } = {}) {
-  const api = new MockApi('normal', 0);
-  const model = await api.model('m_fast_n');
-  const ev = fromModelEval(await api.modelEval('m_fast_n'));
-  c = mount(PrCurves, { target, props: { classes: model.classes, ev, map50: model.metrics?.map50 ?? null, view, ...more } });
-  flushSync();
+async function openPr(view: 'all' | 'curves' | 'classes', more: Partial<PrCurvesProps> = {}) {
+  stubMatchMedia(env, (mq) => mq.includes('max-width: 767px'));
+  const model = await env.api.model('m_fast_n');
+  const raw = await env.api.modelEval('m_fast_n');
+  env.mount(() => <PrCurves classes={model.classes} ev={fromModelEval(raw)} map50={model.metrics?.map50 ?? null} view={view} {...more} />);
+  return raw;
 }
 
 describe('PrCurves on phones', () => {
   it('traces classes from the Curves section itself: chips beside the graph, traced first, each a tap to remove', async () => {
-    phone = true;
-    await render('curves');
-    const trace = target.querySelector<HTMLButtonElement>('.tools.bar .trace')!;
-    const tracer = target.querySelector<HTMLElement>(`#${trace.getAttribute('aria-controls')}`)!;
+    await openPr('curves');
+    const trace = q<HTMLButtonElement>('.tools.bar .trace', env.target);
+    const tracer = q<HTMLElement>(`#${trace.getAttribute('aria-controls')}`, env.target);
     expect(tracer.hidden).toBe(true);
-    trace.click();
-    flushSync();
+    click(trace);
     expect(trace.getAttribute('aria-expanded')).toBe('true');
     expect(tracer.hidden).toBe(false);
-    const chips = () => [...tracer.querySelectorAll<HTMLButtonElement>('.t-chip')];
+    const chips = () => qa<HTMLButtonElement>('.t-chip', tracer);
     const second = chips()[1]!.textContent;
-    chips()[1]!.click();
-    flushSync();
-    // Traced: first in the list, pressed, named for removal, and in the legend over the graph.
+    click(chips()[1]!);
     expect(chips()[0]!.textContent).toBe(second);
     expect(chips()[0]!.getAttribute('aria-pressed')).toBe('true');
     expect(chips()[0]!.getAttribute('aria-label')).toBe(`Stop tracing ${second}`);
-    expect([...target.querySelectorAll('.legend .item')].some((i) => i.textContent?.startsWith(`${second} `))).toBe(true);
-    chips()[0]!.click();
-    flushSync();
+    expect(qa('.legend .item', env.target).some((i) => i.textContent?.startsWith(`${second} `))).toBe(true);
+    click(chips()[0]!);
     expect(chips().some((b) => b.getAttribute('aria-pressed') === 'true')).toBe(false);
   });
 
   it('keeps the legend a readout: navigation and Clear sit in the selection bar, never among the values', async () => {
-    phone = true;
-    await render('curves', { onback: () => {}, selected: [0] });
-    expect(target.querySelectorAll('.legend button, .legend .hint')).toHaveLength(0);
-    expect(target.querySelector('.tools.bar button.back')).not.toBeNull();
+    await openPr('curves', { onback: () => {}, selected: [0] });
+    expect(qa('.legend button, .legend .hint', env.target)).toHaveLength(0);
+    expect(env.target.querySelector('.tools.bar button.back')).not.toBeNull();
   });
 
   it('keeps tracing (aria-pressed) and the details row (aria-expanded) on two separate controls', async () => {
-    phone = true;
-    await render('classes');
-    const row = target.querySelector('table.table tbody tr')!;
-    const trace = row.querySelector<HTMLButtonElement>('button.cls')!;
-    const disc = row.querySelector<HTMLButtonElement>('button.disc')!;
+    await openPr('classes');
+    const row = q('table.table tbody tr', env.target);
+    const trace = q<HTMLButtonElement>('button.cls', row);
+    const disc = q<HTMLButtonElement>('button.disc', row);
     expect(trace.getAttribute('aria-label')).toMatch(/^Trace /);
-    expect(trace.getAttribute('aria-pressed')).toBe('false');
-    expect(trace.hasAttribute('aria-expanded')).toBe(false);
-    expect(disc.getAttribute('aria-expanded')).toBe('false');
-    expect(disc.hasAttribute('aria-pressed')).toBe(false);
+    expect([trace.getAttribute('aria-pressed'), trace.hasAttribute('aria-expanded'), disc.getAttribute('aria-expanded'), disc.hasAttribute('aria-pressed')]).toEqual(['false', false, 'false', false]);
 
-    disc.click();
-    flushSync();
-    expect(disc.getAttribute('aria-expanded')).toBe('true');
-    expect(trace.getAttribute('aria-pressed')).toBe('false');
-    expect(target.querySelector(`#${disc.getAttribute('aria-controls')}`)).not.toBeNull();
+    click(disc);
+    expect([disc.getAttribute('aria-expanded'), trace.getAttribute('aria-pressed')]).toEqual(['true', 'false']);
+    expect(env.target.querySelector(`#${disc.getAttribute('aria-controls')}`)).not.toBeNull();
 
-    trace.click();
-    flushSync();
-    expect(trace.getAttribute('aria-pressed')).toBe('true');
-    expect(disc.getAttribute('aria-expanded')).toBe('true');
-    disc.click();
-    flushSync();
-    expect(disc.getAttribute('aria-expanded')).toBe('false');
-    expect(trace.getAttribute('aria-pressed')).toBe('true');
+    click(trace);
+    expect([trace.getAttribute('aria-pressed'), disc.getAttribute('aria-expanded')]).toEqual(['true', 'true']);
+    click(disc);
+    expect([disc.getAttribute('aria-expanded'), trace.getAttribute('aria-pressed')]).toEqual(['false', 'true']);
   });
 
   it("shows a traced class's curve from the selection bar alone, and offers the way back in the curves' selection bar", async () => {
-    phone = true;
     const viewed: number[] = [];
-    await render('classes', { onviewcurve: (cls) => viewed.push(cls) });
-    const disc = target.querySelector<HTMLButtonElement>('table.table tbody tr button.disc')!;
+    await openPr('classes', { onviewcurve: (cls) => viewed.push(cls) });
+    const disc = q<HTMLButtonElement>('table.table tbody tr button.disc', env.target);
     const cls = Number(disc.dataset.cls);
-    target.querySelector<HTMLButtonElement>(`button.cls[data-cls="${cls}"]`)!.click();
-    disc.click();
-    flushSync();
-    // One action in one place: the opened details row does not repeat the selection bar's View curve.
-    expect([...target.querySelectorAll('tr.detail button')].some((b) => b.textContent?.includes('View curve'))).toBe(false);
-    const view = target.querySelector<HTMLButtonElement>('.tools .to-curve')!;
-    view.click();
-    flushSync();
+    click(q<HTMLButtonElement>(`button.cls[data-cls="${cls}"]`, env.target));
+    click(disc);
+    expect(qa('tr.detail button', env.target).some((b) => b.textContent?.includes('View curve'))).toBe(false);
+    click(q<HTMLButtonElement>('.tools .to-curve', env.target));
     expect(viewed).toEqual([cls]);
-    expect(target.querySelector<HTMLButtonElement>(`button.cls[data-cls="${cls}"]`)!.getAttribute('aria-pressed')).toBe('true');
-    unmount(c!);
+    expect(q<HTMLButtonElement>(`button.cls[data-cls="${cls}"]`, env.target).getAttribute('aria-pressed')).toBe('true');
+
     let back = 0;
-    await render('curves', { onback: () => back++ });
-    target.querySelector<HTMLButtonElement>('.tools.bar button.back')!.click();
+    await openPr('curves', { onback: () => back++ });
+    click(q<HTMLButtonElement>('.tools.bar button.back', env.target));
     expect(back).toBe(1);
   });
-});
 
-describe('PrCurves: the operating point (docs/API.md, best_f1_conf)', () => {
-  it('names the threshold the evaluation read precision and recall at, under the table and in a class’s details', async () => {
-    phone = true;
-    await render('classes');
-    const conf = (await new MockApi('normal', 0).modelEval('m_fast_n')).best_f1_conf!;
-    const at = `at conf ${conf.toFixed(2)} (best F1)`;
-    expect(target.querySelector('.foot')?.textContent).toContain(`Precision and recall ${at};`);
-    target.querySelector<HTMLButtonElement>('table.table tbody tr button.disc')!.click();
-    flushSync();
-    expect(target.querySelector('tr.detail .ctx')?.textContent).toBe(`${at}, IoU 0.50`);
+  it('names the best-F1 operating point threshold under the table and in a class details row', async () => {
+    const raw = await openPr('classes');
+    const at = `at conf ${raw.best_f1_conf!.toFixed(2)} (best F1)`;
+    expect(q('.foot', env.target).textContent).toContain(`Precision and recall ${at};`);
+    click(q<HTMLButtonElement>('table.table tbody tr button.disc', env.target));
+    expect(q('tr.detail .ctx', env.target).textContent).toBe(`${at}, IoU 0.50`);
   });
 });
