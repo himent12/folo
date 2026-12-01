@@ -8,7 +8,7 @@ use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
 use crate::model::HeadMode;
 use crate::nms::{Detection, NmsConfig};
 
-/// Prediction settings; the defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
+/// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PredictConfig {
@@ -20,20 +20,15 @@ pub struct PredictConfig {
     pub iou: f32,
     /// Detections kept per image.
     pub max_det: usize,
-    /// Pad only to the next multiple of 32 (`rect`, the default) instead of `S × S`: single images, and batches
-    /// whose images all get the same such canvas ([`super::Predictor::predict_batch`]).
+    /// Pad only to the next multiple of 32 (`rect`, default) instead of `S × S`.
     pub rect: bool,
-    /// The head branch to predict with (docs/MODEL.md §6.6): `None` (the default) uses the model's
-    /// ([`crate::FoloModel::head_mode`]: `o2o`, no NMS, for a `head = "o2o"` model), `o2m` forces the one-to-many
-    /// branch and NMS, `o2o` requires a model with the one-to-one branch.
+    /// Head branch (`None`: model default; `o2m` forces NMS; `o2o` requires an `o2o` head).
     pub head: Option<HeadMode>,
-    /// Refine each kept box from its NMS cluster ([`NmsConfig::fusion`]; off by default).
+    /// Refine each kept box from its NMS cluster ([`NmsConfig::fusion`]).
     pub fusion: BoxFusion,
-    /// The cluster IoU of [`PredictConfig::fusion`] ([`NmsConfig::fusion_iou`]).
+    /// Cluster IoU of [`PredictConfig::fusion`].
     pub fusion_iou: f32,
-    /// How the kept boxes are scored ([`NmsConfig::score`]; off by default). `elc`, `dfl-consensus` and
-    /// `dfl-repulse` preserve the `[0, 1]` score scale (pulling supporting anchors down to `0.10` before filtering
-    /// final scores by `conf`); `consensus` rescales scores by up to `1 / √10`.
+    /// How kept boxes are re-scored ([`NmsConfig::score`]).
     pub score: ScoreRule,
 }
 
@@ -89,15 +84,14 @@ impl PredictConfig {
     }
 }
 
-/// Wall time of a prediction in milliseconds (docs/API.md `timing`). On a GPU, `total_ms` is always the full
-/// end-to-end wall time; per-stage GPU drains are opt-in via [`super::Predictor::set_detailed_timing`].
+/// Wall time of a prediction in milliseconds (`docs/API.md` `timing`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timing {
-    /// Letterbox and conversion to the input tensor (on a GPU: the upload and the letterbox kernel).
+    /// Letterbox and conversion to the input tensor.
     pub preprocess_ms: f64,
-    /// Forward pass, until the device has finished it.
+    /// Forward pass.
     pub inference_ms: f64,
-    /// Decode of the head outputs, readback, NMS and rescale.
+    /// Decode of head outputs, readback, NMS and rescale.
     pub postprocess_ms: f64,
     /// Sum of the above.
     pub total_ms: f64,
@@ -109,7 +103,7 @@ impl Timing {
         Timing { preprocess_ms: pre, inference_ms: inf, postprocess_ms: post, total_ms: pre + inf + post }
     }
 
-    /// docs/API.md's `Timing`.
+    /// Convert to `docs/API.md`'s [`folo_api::Timing`].
     pub fn to_api(self) -> folo_api::Timing {
         folo_api::Timing {
             preprocess_ms: self.preprocess_ms,
@@ -134,7 +128,7 @@ pub struct Prediction {
 }
 
 impl Prediction {
-    /// The detections as docs/API.md `ScoredBox`es, naming each class from `classes`.
+    /// The detections as `docs/API.md` `ScoredBox`es, naming each class from `classes`.
     pub fn scored_boxes(&self, classes: &[String]) -> Vec<folo_api::ScoredBox> {
         self.detections
             .iter()
@@ -151,7 +145,7 @@ impl Prediction {
     }
 }
 
-/// The numeric precision a [`super::Predictor`] runs in (docs/API.md `precision`).
+/// The numeric precision a [`super::Predictor`] runs in (`docs/API.md` `precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Precision {
@@ -198,15 +192,12 @@ impl std::str::FromStr for Precision {
     }
 }
 
-/// Why f16 inference cannot run on `device` (so it runs in f32), or `None` when it can: it needs a GPU whose
-/// backend computes in f16 (`shader-f16`, not turned off with `FOLO_GPU_NO_F16`).
+/// Why f16 inference cannot run on `device` (so it falls back to f32), or `None` when it can.
 pub fn f16_unavailable(device: Device) -> Option<String> {
     if device.is_cpu() {
         return Some("f16 inference needs a GPU; running in f32 on the CPU".into());
     }
     (!folo_core::backend::computes_f16(device)).then(|| {
-        format!(
-            "{device} has no f16 compute (the adapter lacks shader-f16, or FOLO_GPU_NO_F16 is set); running in f32"
-        )
+        format!("{device} has no f16 compute (the adapter lacks shader-f16, or FOLO_GPU_NO_F16 is set); running in f32")
     })
 }

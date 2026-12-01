@@ -1,25 +1,4 @@
-//! Non-maximum suppression.
-//!
-//! - [`nms_sorted`]: greedy single-set NMS over boxes already sorted by descending score (the kernel).
-//! - [`batched_nms`]: class-aware NMS over arbitrary boxes, scores and classes. Boxes of different classes never
-//!   suppress each other (unless `agnostic`).
-//! - [`non_max_suppression`]: the full detector post-process from decoded head outputs (boxes `[A]`, class scores
-//!   `[A, C]`), mirroring Ultralytics' `non_max_suppression` (confidence filter, optional multi-label, class filter,
-//!   candidate cap, batched NMS, `max_det`).
-//! - [`nms_detections`]: the same filters applied to an existing list of [`Detection`]s.
-//! - [`topk_detections`] / [`topk_candidates`]: the NMS-free selection of the one-to-one head (docs/MODEL.md
-//!   §6.6), and [`postprocess`], which picks it or [`non_max_suppression`] by [`HeadMode`].
-//!
-//! **Semantics** (identical to torchvision / Ultralytics): candidates are those with `score > conf` (strict); they
-//! are visited in descending score order (ties: lower input index first); a box is suppressed when its IoU with an
-//! already kept box of the same class is `> iou` (strict). Output is sorted by descending score.
-//!
-//! **Fast path.** The candidates are sorted once; per-class buckets are then filled by a stable counting sort, so
-//! each bucket is already in score order and no per-class sort is needed. Buckets run in parallel (rayon) when there
-//! is enough work. Inside a bucket the boxes are laid out structure-of-arrays and every kept box suppresses all later
-//! boxes in one branch-free pass the compiler vectorises (split across threads for very large buckets); a bucket stops
-//! as soon as it has `max_det` survivors, since nothing after that can reach the output. With `max_det = 300` the
-//! cost is therefore `O(n log n + max_det * n)` instead of the `O(n²)` worst case of textbook greedy NMS.
+//! Non-maximum suppression and detector post-processing.
 
 use crate::boxes::Xyxy;
 use crate::fusion::{
@@ -44,7 +23,6 @@ pub use topk::{topk_candidates, topk_detections};
 /// Anchor-row count above which candidate extraction runs in parallel.
 const PAR_ROWS: usize = 4096;
 
-/// A compact NMS candidate: score, source index (anchor or input detection) and class.
 #[derive(Clone, Copy, Debug)]
 struct Cand {
     score: f32,
@@ -52,57 +30,61 @@ struct Cand {
     class: u32,
 }
 
-/// Per-side precisions ([`crate::decode::side_precision`]) of the candidates' sources, by source index (anchor
-/// or input position): what [`BoxFusion::Dfl`] and [`BoxFusion::Sebf`] weigh a cluster member's sides by.
-/// `None`: equal precisions.
+/// Per-side precisions ([`crate::decode::side_precision`]) by source index for [`BoxFusion::Dfl`] / [`BoxFusion::Sebf`].
 pub type Precisions<'a> = Option<&'a [[f32; 4]]>;
 
-/// Optional per-source DFL and anchor metadata passed to post-processing ([`BoxFusion::Dfl`], [`BoxFusion::Sebf`],
-/// [`ScoreRule::DflConsensus`], [`ScoreRule::DflRepulse`], [`ScoreRule::DflCgr`]), indexed by source position
-/// (anchor or candidate).
+/// Optional per-source DFL and anchor metadata passed to post-processing, indexed by source position.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DflInputs<'a> {
     /// Per-side DFL precisions ([`crate::decode::side_precision`]) for [`BoxFusion::Dfl`] / [`BoxFusion::Sebf`].
     pub precision: Precisions<'a>,
     /// Scale-free per-side DFL bin precisions ([`crate::decode::bin_precision`]) for [`ScoreRule::DflConsensus`].
     pub bin_precision: Precisions<'a>,
-    /// Mean 4-side DFL Shannon entropy in nats ([`crate::decode::dfl_entropy`]) for [`ScoreRule::DflRepulse`] /
-    /// [`ScoreRule::DflCgr`].
+    /// Mean 4-side DFL Shannon entropy in nats ([`crate::decode::dfl_entropy`]).
     pub entropy: Option<&'a [f32]>,
-    /// Anchor stride in input pixels for [`ScoreRule::DflRepulse`] / [`ScoreRule::DflCgr`]'s cross-scale consensus.
+    /// Anchor stride in input pixels for cross-scale consensus.
     pub strides: Option<&'a [f32]>,
 }
 
-/// Reconstruct class-local DIoU suppressor ownership for calibrated score rules when agnostic DIoU-NMS ran.
-/// Matches `fusion::reconstruct_owners` semantics (same class, lower-ranked candidate, finite boxes, first owner
-/// wins) using `iou(..., IouKind::Diou) > diou_thr`.
+impl DflInputs<'_> {
+    fn assert_len(&self, n: usize, ctx: &str) {
+        assert!(self.precision.is_none_or(|p| p.len() == n), "{ctx}: precision length mismatch");
+        assert!(self.bin_precision.is_none_or(|p| p.len() == n), "{ctx}: bin_precision length mismatch");
+        assert!(self.entropy.is_none_or(|e| e.len() == n), "{ctx}: entropy length mismatch");
+        assert!(self.strides.is_none_or(|s| s.len() == n), "{ctx}: strides length mismatch");
+    }
+}
+
+fn self_owners(len: usize, kept: &[usize]) -> Vec<u32> {
+    let mut own = vec![u32::MAX; len];
+    for (kp, &k) in kept.iter().enumerate() {
+        own[k] = kp as u32;
+    }
+    own
+}
+
 fn class_local_diou_owners(
     kept: &[usize],
     boxes: &[Xyxy],
     scores: &[f32],
     classes: &[u32],
-    diou_thr: f32,
+    thr: f32,
 ) -> Vec<u32> {
-    let finite = |x: &Xyxy| x.to_array().iter().all(|v| v.is_finite());
-    let score_key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
-    let mut own = vec![u32::MAX; boxes.len()];
-    for (kp, &k) in kept.iter().enumerate() {
-        own[k] = kp as u32;
-    }
+    let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
+    let mut own = self_owners(boxes.len(), kept);
     for (kp, &k) in kept.iter().enumerate() {
         let bk = boxes[k];
-        if !finite(&bk) {
+        if !bk.is_finite() {
             continue;
         }
-        let sk = score_key(scores[k]);
-        let ck = classes[k];
+        let (sk, ck) = (key(scores[k]), classes[k]);
         for j in 0..boxes.len() {
-            if own[j] != u32::MAX || classes[j] != ck || !finite(&boxes[j]) {
+            if own[j] != u32::MAX || classes[j] != ck || !boxes[j].is_finite() {
                 continue;
             }
-            let sj = score_key(scores[j]);
-            let lower_ranked = sj.total_cmp(&sk).is_lt() || (sj.total_cmp(&sk).is_eq() && j > k);
-            if lower_ranked && crate::boxes::iou(&bk, &boxes[j], crate::boxes::IouKind::Diou) > diou_thr {
+            let sj = key(scores[j]);
+            let lower = sj.total_cmp(&sk).is_lt() || (sj.total_cmp(&sk).is_eq() && j > k);
+            if lower && crate::boxes::iou(&bk, &boxes[j], crate::boxes::IouKind::Diou) > thr {
                 own[j] = kp as u32;
             }
         }
@@ -110,10 +92,6 @@ fn class_local_diou_owners(
     own
 }
 
-/// Cap the candidates (given in `(idx, class)` order) at the `cap` best by score, ties to the earlier candidate,
-/// then run batched NMS, fuse the kept boxes when [`NmsConfig::fusion`] asks for it (with `dfl.precision`, indexed
-/// by source index, for [`BoxFusion::Dfl`]), re-score them when [`NmsConfig::score`] does (sorted by the new score,
-/// ties in NMS's order), and build the detections. Every NMS path of every device ends here.
 fn finish(
     mut cands: Vec<Cand>,
     cfg: &NmsConfig,
@@ -122,151 +100,91 @@ fn finish(
 ) -> Vec<Detection> {
     let use_score_rule = cfg.score != ScoreRule::None && !cfg.nms_kind.is_soft();
     let calibrated = use_score_rule && cfg.score.is_calibrated();
-    let (cands, boxes): (Vec<Cand>, Vec<Xyxy>) = if calibrated {
-        // Filter non-finite scores (+Inf / NaN) and non-finite boxes before `max_candidates` truncation so
-        // malformed high-scoring entries cannot evict valid candidates or survive calibrated NMS.
-        let mut valid: Vec<(Cand, Xyxy)> = cands
-            .into_iter()
-            .filter_map(|c| {
-                if !c.score.is_finite() {
-                    return None;
-                }
-                let bx = bbox_of(c.idx);
-                bx.to_array().iter().all(|v| v.is_finite()).then_some((c, bx))
-            })
-            .collect();
-        if valid.len() > cfg.max_candidates {
-            if cfg.max_candidates == 0 {
-                return Vec::new();
-            }
-            let rank = |a: &(Cand, Xyxy), b: &(Cand, Xyxy)| {
-                b.0.score.total_cmp(&a.0.score).then(a.0.idx.cmp(&b.0.idx)).then(a.0.class.cmp(&b.0.class))
-            };
-            valid.select_nth_unstable_by(cfg.max_candidates - 1, rank);
-            valid.truncate(cfg.max_candidates);
-            valid.sort_unstable_by_key(|(c, _)| (c.idx, c.class));
+    if cfg.nms_kind.is_soft() || calibrated {
+        cands.retain(|c| c.score.is_finite() && (!calibrated || bbox_of(c.idx).is_finite()));
+    }
+    if cands.len() > cfg.max_candidates {
+        if cfg.max_candidates == 0 {
+            return Vec::new();
         }
-        valid.into_iter().unzip()
-    } else {
-        if cfg.nms_kind.is_soft() {
-            // Drop non-finite scores (+Inf / NaN) before `max_candidates` truncation so malformed entries
-            // cannot evict valid detections from Soft-NMS or Matrix-NMS.
-            cands.retain(|c| c.score.is_finite());
-        }
-        if cands.len() > cfg.max_candidates {
-            if cfg.max_candidates == 0 {
-                return Vec::new();
-            }
-            let key = |c: &Cand| if c.score.is_nan() { f32::NEG_INFINITY } else { c.score };
-            let rank = |a: &Cand, b: &Cand| {
-                key(b).total_cmp(&key(a)).then(a.idx.cmp(&b.idx)).then(a.class.cmp(&b.class))
-            };
-            cands.select_nth_unstable_by(cfg.max_candidates - 1, rank);
-            cands.truncate(cfg.max_candidates);
-            // Back to candidate order so NMS tie-breaks by position.
-            cands.sort_unstable_by_key(|c| (c.idx, c.class));
-        }
-        let boxes = cands.iter().map(|c| bbox_of(c.idx)).collect();
-        (cands, boxes)
-    };
+        let key = |c: &Cand| if c.score.is_nan() { f32::NEG_INFINITY } else { c.score };
+        cands.select_nth_unstable_by(cfg.max_candidates - 1, |a, b| {
+            key(b).total_cmp(&key(a)).then(a.idx.cmp(&b.idx)).then(a.class.cmp(&b.class))
+        });
+        cands.truncate(cfg.max_candidates);
+        cands.sort_unstable_by_key(|c| (c.idx, c.class));
+    }
+    let boxes: Vec<Xyxy> = cands.iter().map(|c| bbox_of(c.idx)).collect();
     let scores: Vec<f32> = cands.iter().map(|c| c.score).collect();
     let classes: Vec<u32> = cands.iter().map(|c| c.class).collect();
     let want_owner = cfg.fusion.wants_owner() || (!cfg.agnostic && calibrated);
-    let (kept, kept_scores, owner) = match cfg.nms_kind {
-        NmsKind::Standard | NmsKind::Diou => {
-            let (kept, owner) = kernel::batched_nms_inner(
+    let (kept, kept_scores, owner) = if !cfg.nms_kind.is_soft() {
+        let (kept, owner) = kernel::batched_nms_inner(
+            &boxes,
+            &scores,
+            &classes,
+            cfg.iou,
+            cfg.max_det,
+            cfg.agnostic,
+            want_owner,
+            cfg.nms_kind == NmsKind::Diou,
+        );
+        let ks = kept.iter().map(|&k| scores[k]).collect();
+        (kept, ks, owner)
+    } else {
+        let sigma = cfg.nms_kind.gaussian_sigma();
+        let thr_for = |c: u32| cfg.conf_for_class(c);
+        let pairs = if cfg.nms_kind.is_matrix() {
+            matrix::batched_matrix_nms_with_thr(
                 &boxes,
                 &scores,
                 &classes,
-                cfg.iou,
-                cfg.max_det,
-                cfg.agnostic,
-                want_owner,
-                cfg.nms_kind == NmsKind::Diou,
-            );
-            let ks: Vec<f32> = kept.iter().map(|&k| scores[k]).collect();
-            (kept, ks, owner)
-        }
-        NmsKind::SoftLinear | NmsKind::SoftGaussian { .. } => {
-            let sigma = match cfg.nms_kind {
-                NmsKind::SoftGaussian { sigma } => Some(sigma),
-                _ => None,
-            };
-            let pairs = kernel::batched_soft_nms_with_thr(
-                &boxes,
-                &scores,
-                &classes,
-                cfg.iou,
-                &|c| cfg.conf_for_class(c),
+                &thr_for,
                 cfg.conf_inclusive,
                 sigma,
                 cfg.max_det,
                 cfg.agnostic,
-            );
-            let (kept, ks): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
-            // Soft-NMS has no hard suppressor clusters; assign self-only owners when SEBF is requested so
-            // `BoxFusion::Sebf` never reconstructs hard-IoU owners from `cfg.iou`.
-            let self_own = cfg.fusion.wants_owner().then(|| {
-                let mut own = vec![u32::MAX; boxes.len()];
-                for (kp, &k) in kept.iter().enumerate() {
-                    own[k] = kp as u32;
-                }
-                own
-            });
-            (kept, ks, self_own)
-        }
-        NmsKind::MatrixLinear | NmsKind::MatrixGaussian { .. } => {
-            let sigma = match cfg.nms_kind {
-                NmsKind::MatrixGaussian { sigma } => Some(sigma),
-                _ => None,
-            };
-            let pairs = matrix::batched_matrix_nms_with_thr(
+            )
+        } else {
+            kernel::batched_soft_nms_with_thr(
                 &boxes,
                 &scores,
                 &classes,
-                &|c| cfg.conf_for_class(c),
+                cfg.iou,
+                &thr_for,
                 cfg.conf_inclusive,
                 sigma,
                 cfg.max_det,
                 cfg.agnostic,
-            );
-            let (kept, ks): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
-            let self_own = cfg.fusion.wants_owner().then(|| {
-                let mut own = vec![u32::MAX; boxes.len()];
-                for (kp, &k) in kept.iter().enumerate() {
-                    own[k] = kp as u32;
-                }
-                own
-            });
-            (kept, ks, self_own)
-        }
+            )
+        };
+        let (kept, ks): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
+        let self_own = cfg.fusion.wants_owner().then(|| self_owners(boxes.len(), &kept));
+        (kept, ks, self_own)
     };
-    let cands_slice = cands.as_slice();
+
+    let cs = cands.as_slice();
+    let prec_fn = dfl.precision.map(|p| move |k: usize| p[cs[k].idx as usize]);
+    let prec_ref = prec_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
     let fused = match cfg.fusion {
         BoxFusion::None => None,
         BoxFusion::Vote => {
             Some(fuse_boxes(&kept, &boxes, &scores, &classes, cfg.agnostic, cfg.fusion_iou, None))
         }
         BoxFusion::Dfl => {
-            let of = dfl.precision.map(|p| move |k: usize| p[cands_slice[k].idx as usize]);
-            let of = of.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
-            Some(fuse_boxes(&kept, &boxes, &scores, &classes, cfg.agnostic, cfg.fusion_iou, of))
+            Some(fuse_boxes(&kept, &boxes, &scores, &classes, cfg.agnostic, cfg.fusion_iou, prec_ref))
         }
-        BoxFusion::Sebf => {
-            let of = dfl.precision.map(|p| move |k: usize| p[cands_slice[k].idx as usize]);
-            let of = of.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
-            Some(fuse_boxes_sebf(
-                &kept,
-                &boxes,
-                &scores,
-                &classes,
-                cfg.agnostic,
-                cfg.fusion_iou,
-                owner.as_deref(),
-                cfg.iou,
-                of,
-            ))
-        }
+        BoxFusion::Sebf => Some(fuse_boxes_sebf(
+            &kept,
+            &boxes,
+            &scores,
+            &classes,
+            cfg.agnostic,
+            cfg.fusion_iou,
+            owner.as_deref(),
+            cfg.iou,
+            prec_ref,
+        )),
     };
     let mut dets: Vec<Detection> = kept
         .iter()
@@ -277,12 +195,10 @@ fn finish(
             class: classes[k],
         })
         .collect();
-    // Calibrated score rules always use class-local ownership (docs/MODEL.md §9.4), so under `agnostic` NMS
-    // reconstruct class-local owners matching the active hard-NMS metric (plain IoU inside `fusion`, or DIoU
-    // here). Soft-NMS has no hard suppression clusters and already decays/reorders scores, so skip `ScoreRule`.
-    let diou_local_owner = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
+
+    let diou_own = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
         .then(|| class_local_diou_owners(&kept, &boxes, &scores, &classes, cfg.iou));
-    let score_owner = if cfg.agnostic { diou_local_owner.as_deref() } else { owner.as_deref() };
+    let score_owner = if cfg.agnostic { diou_own.as_deref() } else { owner.as_deref() };
     let new_scores = if !use_score_rule {
         None
     } else {
@@ -291,18 +207,26 @@ fn finish(
             ScoreRule::Consensus => Some(consensus_scores(&kept, &boxes, &scores, &classes)),
             ScoreRule::Elc => Some(elc_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou)),
             ScoreRule::DflConsensus => {
-                let bp = dfl.bin_precision.map(|p| move |k: usize| p[cands_slice[k].idx as usize]);
+                let bp = dfl.bin_precision.map(|p| move |k: usize| p[cs[k].idx as usize]);
                 let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
                 Some(dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp))
             }
             ScoreRule::DflRepulse | ScoreRule::DflCgr => {
-                let repulse_boxes: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
-                let ent = dfl.entropy.map(|e| move |k: usize| e[cands_slice[k].idx as usize]);
-                let ent = ent.as_ref().map(|f| f as &dyn Fn(usize) -> f32);
-                let st = dfl.strides.map(|s| move |k: usize| s[cands_slice[k].idx as usize]);
-                let st = st.as_ref().map(|f| f as &dyn Fn(usize) -> f32);
+                let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
+                let ent = dfl.entropy.map(|e| move |k: usize| e[cs[k].idx as usize]);
+                let st = dfl.strides.map(|s| move |k: usize| s[cs[k].idx as usize]);
                 let scorer = if cfg.score == ScoreRule::DflCgr { dfl_cgr_scores } else { dfl_repulse_scores };
-                Some(scorer(&kept, &boxes, &repulse_boxes, &scores, &classes, score_owner, cfg.iou, ent, st))
+                Some(scorer(
+                    &kept,
+                    &boxes,
+                    &repulse,
+                    &scores,
+                    &classes,
+                    score_owner,
+                    cfg.iou,
+                    ent.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+                    st.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+                ))
             }
         }
     };
@@ -310,7 +234,6 @@ fn finish(
         for (d, s) in dets.iter_mut().zip(new_scores) {
             d.score = s;
         }
-        // Stable: equal new scores stay in NMS's order.
         dets.sort_by(|a, b| b.score.total_cmp(&a.score));
         if cfg.post_filter_score() {
             dets.retain(|d| {
@@ -326,13 +249,10 @@ pub(crate) fn class_allowed(cfg: &NmsConfig, c: u32) -> bool {
     cfg.classes.as_ref().is_none_or(|cs| cs.contains(&c))
 }
 
-/// Apply the confidence filter, class filter, candidate cap and batched NMS to a list of detections.
-///
-/// # Panics
-/// If there are more than `u32::MAX` detections.
+/// Apply confidence/class filter, candidate cap and batched NMS to a list of detections.
 pub fn nms_detections(dets: &[Detection], cfg: &NmsConfig) -> Vec<Detection> {
     assert!(dets.len() <= u32::MAX as usize, "nms_detections: too many detections");
-    let cands: Vec<Cand> = dets
+    let cands = dets
         .iter()
         .enumerate()
         .filter(|(_, d)| {
@@ -343,59 +263,35 @@ pub fn nms_detections(dets: &[Detection], cfg: &NmsConfig) -> Vec<Detection> {
     finish(cands, cfg, |i| dets[i as usize].bbox, DflInputs::default())
 }
 
-/// The detector post-process for one image.
-///
-/// - `boxes`: `[A]` decoded boxes, `xyxy` (see [`crate::decode`]).
-/// - `scores`: `[A, num_classes]` row-major class probabilities (post-sigmoid).
-///
-/// Candidates are one per anchor (its best class; first index on ties) or, with `multi_label`, one per
-/// (anchor, class) pair, filtered by `score > conf` and the class filter, capped at `max_candidates`, then batched
-/// NMS. Returns at most `max_det` detections sorted by descending score.
-///
-/// # Panics
-/// If `scores.len() != boxes.len() * num_classes`, or there are more than `u32::MAX` anchors.
-pub fn non_max_suppression(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    num_classes: usize,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    non_max_suppression_with_inputs(boxes, scores, DflInputs::default(), num_classes, cfg)
+macro_rules! dfl_wrappers {
+    (
+        $base:ident, $with:ident, $with_dfl:ident => $target:ident;
+        doc_base = $db:literal; doc_with = $dw:literal; doc_dfl = $dd:literal;
+        head($($hp:ident : $ht:ty),*);
+        tail($($tp:ident : $tt:ty),*);
+    ) => {
+        #[doc = $db]
+        pub fn $base($($hp: $ht,)* $($tp: $tt),*) -> Vec<Detection> {
+            $target($($hp,)* DflInputs::default(), $($tp),*)
+        }
+        #[doc = $dw]
+        pub fn $with($($hp: $ht,)* precision: Precisions, $($tp: $tt),*) -> Vec<Detection> {
+            $target($($hp,)* DflInputs { precision, ..Default::default() }, $($tp),*)
+        }
+        #[doc = $dd]
+        pub fn $with_dfl($($hp: $ht,)* precision: Precisions, bin_precision: Precisions, $($tp: $tt),*) -> Vec<Detection> {
+            $target($($hp,)* DflInputs { precision, bin_precision, ..Default::default() }, $($tp),*)
+        }
+    };
 }
 
-/// [`non_max_suppression`] with the anchors' side precisions (`[A]`, [`crate::decode::side_precisions`]) for
-/// [`BoxFusion::Dfl`]; `None` weighs every side alike.
-///
-/// # Panics
-/// As [`non_max_suppression`], or if `precision` is not `[A]`.
-pub fn non_max_suppression_with(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    non_max_suppression_with_inputs(
-        boxes,
-        scores,
-        DflInputs { precision, ..Default::default() },
-        num_classes,
-        cfg,
-    )
-}
-
-/// [`non_max_suppression_with`] also accepting scale-free per-anchor DFL bin precisions (`[A]`,
-/// [`crate::decode::bin_precisions`]) for [`ScoreRule::DflConsensus`].
-pub fn non_max_suppression_with_dfl(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    precision: Precisions,
-    bin_precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    let dfl = DflInputs { precision, bin_precision, ..Default::default() };
-    non_max_suppression_with_inputs(boxes, scores, dfl, num_classes, cfg)
+dfl_wrappers! {
+    non_max_suppression, non_max_suppression_with, non_max_suppression_with_dfl => non_max_suppression_with_inputs;
+    doc_base = "Detector post-process for one image from decoded `boxes` `[A]` and post-sigmoid `scores` `[A, num_classes]`.";
+    doc_with = "[`non_max_suppression`] with per-anchor side precisions (`[A]`) for [`BoxFusion::Dfl`].";
+    doc_dfl = "[`non_max_suppression_with`] also accepting scale-free DFL bin precisions (`[A]`).";
+    head(boxes: &[Xyxy], scores: &[f32]);
+    tail(num_classes: usize, cfg: &NmsConfig);
 }
 
 /// [`non_max_suppression`] accepting all optional per-anchor [`DflInputs`] (`[A]`).
@@ -407,57 +303,22 @@ pub fn non_max_suppression_with_inputs(
     cfg: &NmsConfig,
 ) -> Vec<Detection> {
     let a = boxes.len();
-    assert!(dfl.precision.is_none_or(|p| p.len() == a), "non_max_suppression: precision must be [A]");
-    assert!(dfl.bin_precision.is_none_or(|p| p.len() == a), "non_max_suppression: bin_precision must be [A]");
-    assert!(dfl.entropy.is_none_or(|e| e.len() == a), "non_max_suppression: entropy must be [A]");
-    assert!(dfl.strides.is_none_or(|s| s.len() == a), "non_max_suppression: strides must be [A]");
+    dfl.assert_len(a, "non_max_suppression");
     assert_eq!(scores.len(), a * num_classes, "non_max_suppression: scores must be [A, num_classes]");
     assert!(a <= u32::MAX as usize, "non_max_suppression: too many anchors");
     if num_classes == 0 || a == 0 {
         return Vec::new();
     }
-    let cands = extract_candidates(scores, a, num_classes, num_classes, 0, cfg);
-    finish(cands, cfg, |i| boxes[i as usize], dfl)
+    finish(extract_candidates(scores, a, num_classes, num_classes, 0, cfg), cfg, |i| boxes[i as usize], dfl)
 }
 
-/// [`non_max_suppression`] of one image's decoded outputs as rows `[A, 4 + num_classes]` (`x1, y1, x2, y2`, then
-/// the class scores: [`crate::model::HeadOutput::decoded_on_device`]'s layout), read in place. Same result.
-///
-/// # Panics
-/// If `rows.len()` is not a multiple of `4 + num_classes`, or there are more than `u32::MAX` anchors.
-pub fn non_max_suppression_rows(rows: &[f32], num_classes: usize, cfg: &NmsConfig) -> Vec<Detection> {
-    non_max_suppression_rows_with_inputs(rows, DflInputs::default(), num_classes, cfg)
-}
-
-/// [`non_max_suppression_rows`] with the anchors' side precisions (`[A]`) for [`BoxFusion::Dfl`].
-///
-/// # Panics
-/// As [`non_max_suppression_rows`], or if `precision` is not `[A]`.
-pub fn non_max_suppression_rows_with(
-    rows: &[f32],
-    precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    non_max_suppression_rows_with_inputs(
-        rows,
-        DflInputs { precision, ..Default::default() },
-        num_classes,
-        cfg,
-    )
-}
-
-/// [`non_max_suppression_rows_with`] also accepting scale-free DFL bin precisions (`[A]`) for
-/// [`ScoreRule::DflConsensus`].
-pub fn non_max_suppression_rows_with_dfl(
-    rows: &[f32],
-    precision: Precisions,
-    bin_precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    let dfl = DflInputs { precision, bin_precision, ..Default::default() };
-    non_max_suppression_rows_with_inputs(rows, dfl, num_classes, cfg)
+dfl_wrappers! {
+    non_max_suppression_rows, non_max_suppression_rows_with, non_max_suppression_rows_with_dfl => non_max_suppression_rows_with_inputs;
+    doc_base = "[`non_max_suppression`] on interleaved `[A, 4 + num_classes]` rows (`x1, y1, x2, y2, scores...`).";
+    doc_with = "[`non_max_suppression_rows`] with per-anchor side precisions (`[A]`).";
+    doc_dfl = "[`non_max_suppression_rows_with`] also accepting scale-free DFL bin precisions (`[A]`).";
+    head(rows: &[f32]);
+    tail(num_classes: usize, cfg: &NmsConfig);
 }
 
 /// [`non_max_suppression_rows`] accepting all optional per-anchor [`DflInputs`] (`[A]`).
@@ -474,57 +335,29 @@ pub fn non_max_suppression_rows_with_inputs(
     if num_classes == 0 || a == 0 {
         return Vec::new();
     }
-    assert!(dfl.precision.is_none_or(|p| p.len() == a), "non_max_suppression_rows: precision must be [A]");
-    assert!(
-        dfl.bin_precision.is_none_or(|p| p.len() == a),
-        "non_max_suppression_rows: bin_precision must be [A]"
-    );
-    assert!(dfl.entropy.is_none_or(|e| e.len() == a), "non_max_suppression_rows: entropy must be [A]");
-    assert!(dfl.strides.is_none_or(|s| s.len() == a), "non_max_suppression_rows: strides must be [A]");
+    dfl.assert_len(a, "non_max_suppression_rows");
     let cands = extract_candidates(rows, a, num_classes, w, 4, cfg);
-    let bbox_of = |i: u32| {
-        let r = &rows[i as usize * w..];
-        Xyxy::new(r[0], r[1], r[2], r[3])
-    };
-    finish(cands, cfg, bbox_of, dfl)
+    finish(
+        cands,
+        cfg,
+        |i| {
+            let r = &rows[i as usize * w..];
+            Xyxy::new(r[0], r[1], r[2], r[3])
+        },
+        dfl,
+    )
 }
 
-/// Multi-label [`non_max_suppression_rows`] from the `(anchor, class, score)` pairs whose score is `> conf`, in any
-/// order (what folo-gpu's `detect::multi_label_candidates` downloads instead of every anchor's scores), with the
-/// box of anchor `i` from `bbox_of(i)`. Given exactly the pairs above `conf` of the same scores, the result is that
-/// of [`non_max_suppression_rows`] (the pairs are put back in its `(anchor, class)` order). Needs `multi_label`.
-pub fn non_max_suppression_pairs(
-    pairs: Vec<(u32, u32, f32)>,
-    bbox_of: impl Fn(u32) -> Xyxy,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    non_max_suppression_pairs_with_inputs(pairs, bbox_of, DflInputs::default(), cfg)
+dfl_wrappers! {
+    non_max_suppression_pairs, non_max_suppression_pairs_with, non_max_suppression_pairs_with_dfl => non_max_suppression_pairs_with_inputs;
+    doc_base = "Multi-label NMS from pre-filtered `(anchor, class, score)` pairs.";
+    doc_with = "[`non_max_suppression_pairs`] with per-anchor side precisions.";
+    doc_dfl = "[`non_max_suppression_pairs_with`] also accepting scale-free DFL bin precisions.";
+    head(pairs: Vec<(u32, u32, f32)>, bbox_of: impl Fn(u32) -> Xyxy);
+    tail(cfg: &NmsConfig);
 }
 
-/// [`non_max_suppression_pairs`] with the anchors' side precisions (indexed by anchor) for [`BoxFusion::Dfl`].
-pub fn non_max_suppression_pairs_with(
-    pairs: Vec<(u32, u32, f32)>,
-    bbox_of: impl Fn(u32) -> Xyxy,
-    precision: Precisions,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    non_max_suppression_pairs_with_inputs(pairs, bbox_of, DflInputs { precision, ..Default::default() }, cfg)
-}
-
-/// [`non_max_suppression_pairs_with`] also accepting scale-free DFL bin precisions (indexed by anchor) for
-/// [`ScoreRule::DflConsensus`].
-pub fn non_max_suppression_pairs_with_dfl(
-    pairs: Vec<(u32, u32, f32)>,
-    bbox_of: impl Fn(u32) -> Xyxy,
-    precision: Precisions,
-    bin_precision: Precisions,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    let dfl = DflInputs { precision, bin_precision, ..Default::default() };
-    non_max_suppression_pairs_with_inputs(pairs, bbox_of, dfl, cfg)
-}
-
-/// [`non_max_suppression_pairs`] accepting all optional per-anchor [`DflInputs`] (indexed by anchor).
+/// [`non_max_suppression_pairs`] accepting all optional per-anchor [`DflInputs`].
 pub fn non_max_suppression_pairs_with_inputs(
     mut pairs: Vec<(u32, u32, f32)>,
     bbox_of: impl Fn(u32) -> Xyxy,
@@ -541,8 +374,6 @@ pub fn non_max_suppression_pairs_with_inputs(
     finish(cands, cfg, bbox_of, dfl)
 }
 
-/// The candidates of `anchors` score rows (row `a` is `data[a * stride + offset..][..num_classes]`), in anchor
-/// order: every class above its threshold with `multi_label`, else the anchor's best class (first on ties) if above.
 fn extract_candidates(
     data: &[f32],
     anchors: usize,
@@ -555,64 +386,43 @@ fn extract_candidates(
         .per_class_conf
         .is_some()
         .then(|| (0..num_classes).map(|c| cfg.candidate_conf_for_class(c as u32)).collect());
-    let scalar_conf = cfg.candidate_conf_for_class(0);
-    let finite_only = cfg.nms_kind.is_soft();
-    let passes = |s: f32, c: usize| {
-        let t = match &class_thrs {
-            Some(v) => v[c],
-            None => scalar_conf,
-        };
-        cfg.score_passes(s, t)
-    };
-    let extract = |a: usize, row: &[f32], out: &mut Vec<Cand>| {
-        if cfg.multi_label {
-            for (c, &s) in row.iter().enumerate() {
-                if (!finite_only || s.is_finite()) && passes(s, c) && class_allowed(cfg, c as u32) {
-                    out.push(Cand { score: s, idx: a as u32, class: c as u32 });
+    let (scalar_conf, finite_only) = (cfg.candidate_conf_for_class(0), cfg.nms_kind.is_soft());
+    let passes = |s: f32, c: usize| cfg.score_passes(s, class_thrs.as_ref().map_or(scalar_conf, |v| v[c]));
+
+    let rows = |lo: usize, hi: usize, out: &mut Vec<Cand>| {
+        for a in lo..hi {
+            let row = &data[a * stride + offset..][..num_classes];
+            if cfg.multi_label {
+                for (c, &s) in row.iter().enumerate() {
+                    if (!finite_only || s.is_finite()) && passes(s, c) && class_allowed(cfg, c as u32) {
+                        out.push(Cand { score: s, idx: a as u32, class: c as u32 });
+                    }
                 }
-            }
-        } else if finite_only {
-            let mut best: Option<(usize, f32)> = None;
-            for (c, &s) in row.iter().enumerate() {
-                if s.is_finite() && best.is_none_or(|(_, bs)| s > bs) {
-                    best = Some((c, s));
-                }
-            }
-            if let Some((best, bs)) = best
+            } else if let Some((best, bs)) =
+                row.iter().enumerate().filter(|&(_, &s)| !finite_only || s.is_finite()).fold(
+                    None,
+                    |b: Option<(usize, f32)>, (c, &s)| {
+                        if b.is_none_or(|(_, bs)| s > bs) { Some((c, s)) } else { b }
+                    },
+                )
                 && passes(bs, best)
                 && class_allowed(cfg, best as u32)
             {
                 out.push(Cand { score: bs, idx: a as u32, class: best as u32 });
             }
-        } else {
-            let (mut best, mut bs) = (0usize, row[0]);
-            for (c, &s) in row.iter().enumerate().skip(1) {
-                if s > bs {
-                    best = c;
-                    bs = s;
-                }
-            }
-            if passes(bs, best) && class_allowed(cfg, best as u32) {
-                out.push(Cand { score: bs, idx: a as u32, class: best as u32 });
-            }
-        }
-    };
-    let rows = |lo: usize, hi: usize, out: &mut Vec<Cand>| {
-        for a in lo..hi {
-            extract(a, &data[a * stride + offset..][..num_classes], out);
         }
     };
     if anchors >= PAR_ROWS {
         const ROWS: usize = 1024;
-        let parts: Vec<Vec<Cand>> = (0..anchors.div_ceil(ROWS))
+        (0..anchors.div_ceil(ROWS))
             .into_par_iter()
             .map(|ci| {
                 let mut out = Vec::new();
                 rows(ci * ROWS, ((ci + 1) * ROWS).min(anchors), &mut out);
                 out
             })
-            .collect();
-        parts.concat()
+            .collect::<Vec<_>>()
+            .concat()
     } else {
         let mut out = Vec::new();
         rows(0, anchors, &mut out);
@@ -620,8 +430,7 @@ fn extract_candidates(
     }
 }
 
-/// An anchor's best class above the confidence threshold, with its decoded box: what a device decode
-/// downloads instead of every anchor's scores (folo-core's `Tensor::detect_candidates`).
+/// An anchor's best class above the confidence threshold, with its decoded box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Candidate {
     /// Anchor index.
@@ -634,52 +443,25 @@ pub struct Candidate {
     pub bbox: Xyxy,
 }
 
-/// [`non_max_suppression`] (single-label) from the candidates already extracted: one per anchor whose best
-/// class scores `> conf`, **sorted by anchor**. Applies the class filter, the candidate cap and batched NMS;
-/// for the candidates of the same decoded outputs the result is identical to [`non_max_suppression`] with
-/// `multi_label` off.
-///
-/// # Panics
-/// If there are more than `u32::MAX` candidates.
-pub fn nms_candidates(cands: &[Candidate], cfg: &NmsConfig) -> Vec<Detection> {
-    nms_candidates_with(cands, None, cfg)
+dfl_wrappers! {
+    nms_candidates, nms_candidates_with, nms_candidates_with_dfl => nms_candidates_with_inputs;
+    doc_base = "Single-label NMS from pre-extracted [`Candidate`]s sorted by anchor.";
+    doc_with = "[`nms_candidates`] with per-candidate side precisions.";
+    doc_dfl = "[`nms_candidates_with`] also accepting scale-free DFL bin precisions.";
+    head(cands: &[Candidate]);
+    tail(cfg: &NmsConfig);
 }
 
-/// [`nms_candidates`] with each candidate's side precisions (parallel to `cands`) for [`BoxFusion::Dfl`].
-///
-/// # Panics
-/// As [`nms_candidates`], or if `precision` is not as long as `cands`.
-pub fn nms_candidates_with(cands: &[Candidate], precision: Precisions, cfg: &NmsConfig) -> Vec<Detection> {
-    nms_candidates_with_dfl(cands, precision, None, cfg)
-}
-
-/// [`nms_candidates_with`] also accepting scale-free DFL bin precisions (parallel to `cands`) for
-/// [`ScoreRule::DflConsensus`].
-pub fn nms_candidates_with_dfl(
-    cands: &[Candidate],
-    precision: Precisions,
-    bin_precision: Precisions,
-    cfg: &NmsConfig,
-) -> Vec<Detection> {
-    let dfl = DflInputs { precision, bin_precision, ..Default::default() };
-    nms_candidates_with_inputs(cands, dfl, cfg)
-}
-
-/// [`nms_candidates`] accepting all optional per-candidate [`DflInputs`] (parallel to `cands`).
+/// [`nms_candidates`] accepting all optional per-candidate [`DflInputs`].
 pub fn nms_candidates_with_inputs(
     cands: &[Candidate],
     dfl: DflInputs<'_>,
     cfg: &NmsConfig,
 ) -> Vec<Detection> {
-    let n = cands.len();
-    assert!(n <= u32::MAX as usize, "nms_candidates: too many candidates");
-    assert!(dfl.precision.is_none_or(|p| p.len() == n), "nms_candidates: precision must match cands");
-    assert!(dfl.bin_precision.is_none_or(|p| p.len() == n), "nms_candidates: bin_precision must match cands");
-    assert!(dfl.entropy.is_none_or(|e| e.len() == n), "nms_candidates: entropy must match cands");
-    assert!(dfl.strides.is_none_or(|s| s.len() == n), "nms_candidates: strides must match cands");
+    assert!(cands.len() <= u32::MAX as usize, "nms_candidates: too many candidates");
+    dfl.assert_len(cands.len(), "nms_candidates");
     debug_assert!(cands.windows(2).all(|w| w[0].anchor < w[1].anchor), "nms_candidates: unsorted");
-    // Positions in anchor order tie-break exactly as anchor indices do.
-    let list: Vec<Cand> = cands
+    let list = cands
         .iter()
         .enumerate()
         .filter(|(_, c)| {
@@ -690,49 +472,13 @@ pub fn nms_candidates_with_inputs(
     finish(list, cfg, |i| cands[i as usize].bbox, dfl)
 }
 
-/// The post-process of one image's decoded outputs for the branch that produced them: [`non_max_suppression`]
-/// (`o2m`) or [`topk_detections`] (`o2o`, no NMS).
-pub fn postprocess(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    num_classes: usize,
-    cfg: &NmsConfig,
-    mode: HeadMode,
-) -> Vec<Detection> {
-    postprocess_with_inputs(boxes, scores, DflInputs::default(), num_classes, cfg, mode)
-}
-
-/// [`postprocess`] with the anchors' side precisions (`[A]`) for [`BoxFusion::Dfl`] (unused by `o2o`).
-pub fn postprocess_with(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-    mode: HeadMode,
-) -> Vec<Detection> {
-    postprocess_with_inputs(
-        boxes,
-        scores,
-        DflInputs { precision, ..Default::default() },
-        num_classes,
-        cfg,
-        mode,
-    )
-}
-
-/// [`postprocess_with`] also accepting scale-free DFL bin precisions (`[A]`) for [`ScoreRule::DflConsensus`].
-pub fn postprocess_with_dfl(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    precision: Precisions,
-    bin_precision: Precisions,
-    num_classes: usize,
-    cfg: &NmsConfig,
-    mode: HeadMode,
-) -> Vec<Detection> {
-    let dfl = DflInputs { precision, bin_precision, ..Default::default() };
-    postprocess_with_inputs(boxes, scores, dfl, num_classes, cfg, mode)
+dfl_wrappers! {
+    postprocess, postprocess_with, postprocess_with_dfl => postprocess_with_inputs;
+    doc_base = "Post-process decoded outputs using [`non_max_suppression`] (`o2m`) or [`topk_detections`] (`o2o`).";
+    doc_with = "[`postprocess`] with per-anchor side precisions (unused by `o2o`).";
+    doc_dfl = "[`postprocess_with`] also accepting scale-free DFL bin precisions.";
+    head(boxes: &[Xyxy], scores: &[f32]);
+    tail(num_classes: usize, cfg: &NmsConfig, mode: HeadMode);
 }
 
 /// [`postprocess`] accepting all optional per-anchor [`DflInputs`] (`[A]`, unused by `o2o`).

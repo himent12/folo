@@ -1,9 +1,4 @@
-//! A minimal protobuf encoder for the ONNX messages FOLO writes (`onnx.proto`, IR version 8).
-//!
-//! Only encoding, and only the fields used: `ModelProto`, `OperatorSetIdProto`, `StringStringEntryProto`,
-//! `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto` (with `raw_data`) and `ValueInfoProto` with its
-//! `TypeProto.Tensor` / `TensorShapeProto`. Field numbers are onnx.proto's. Repeated scalars are written
-//! unpacked (one tag per element), proto2's default encoding, which every protobuf parser accepts.
+//! Minimal protobuf encoder for ONNX (`onnx.proto`, IR version 8).
 
 /// `TensorProto.DataType` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +17,7 @@ impl DataType {
         self as i64
     }
 
-    /// The ONNX type name, e.g. `tensor(float)`.
+    /// The ONNX type name (`float`, `int64`, `float16`).
     pub fn name(self) -> &'static str {
         match self {
             DataType::Float => "float",
@@ -53,7 +48,7 @@ impl Msg {
         self.varint((field << 3) | wire);
     }
 
-    /// An `int64` / `int32` / enum field (negative values take ten bytes, as protobuf specifies).
+    /// An `int64` / `int32` / enum field.
     pub fn int(&mut self, field: u64, v: i64) -> &mut Self {
         self.tag(field, VARINT);
         self.varint(v as u64);
@@ -85,7 +80,7 @@ impl Msg {
         self.bytes(field, &m.0)
     }
 
-    /// The length prefix of an embedded message of `len` bytes, for writing its body separately.
+    /// Length prefix of an embedded message of `len` bytes.
     pub fn msg_header(&mut self, field: u64, len: usize) -> &mut Self {
         self.tag(field, LEN);
         self.varint(len as u64);
@@ -122,16 +117,14 @@ pub fn value_info(name: &str, elem: DataType, dims: &[Dim]) -> Msg {
         };
         shape.msg(1, &dm);
     }
-    let mut tensor = Msg::default();
+    let (mut tensor, mut ty, mut vi) = (Msg::default(), Msg::default(), Msg::default());
     tensor.int(1, elem.code()).msg(2, &shape);
-    let mut ty = Msg::default();
     ty.msg(1, &tensor);
-    let mut vi = Msg::default();
     vi.string(1, name).msg(2, &ty);
     vi
 }
 
-/// `TensorProto { dims, data_type, name, raw_data }` (little-endian raw data).
+/// `TensorProto { dims, data_type, name, raw_data }`.
 pub fn tensor(name: &str, elem: DataType, dims: &[usize], raw: &[u8]) -> Msg {
     let mut t = Msg::default();
     for &d in dims {
@@ -178,7 +171,7 @@ pub fn attribute(name: &str, v: &AttrValue) -> Msg {
     a
 }
 
-/// `NodeProto { input, output, name, op_type, attribute }` in the default domain.
+/// `NodeProto { input, output, name, op_type, attribute }`.
 pub fn node(
     op: &str,
     name: &str,
@@ -205,29 +198,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn varints_and_tags() {
+    fn protobuf_wire_encoding() {
         let mut m = Msg::default();
         m.int(1, 1).int(2, 300).int(3, -1);
-        assert_eq!(&m.0[..5], &[0x08, 0x01, 0x10, 0xac, 0x02]);
-        // -1 as int64 is ten bytes: nine 0xff and 0x01.
-        assert_eq!(m.0[5], 0x18);
+        assert_eq!(&m.0[..6], &[0x08, 0x01, 0x10, 0xac, 0x02, 0x18]);
         assert_eq!(&m.0[6..], &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
-    }
 
-    #[test]
-    fn strings_floats_and_messages() {
-        let mut inner = Msg::default();
+        let (mut inner, mut m2) = (Msg::default(), Msg::default());
         inner.string(1, "ab");
-        let mut m = Msg::default();
-        m.msg(7, &inner).float(2, 1.0);
-        assert_eq!(m.0, [0x3a, 4, 0x0a, 2, b'a', b'b', 0x15, 0, 0, 0x80, 0x3f]);
-    }
+        m2.msg(7, &inner).float(2, 1.0);
+        assert_eq!(m2.0, [0x3a, 4, 0x0a, 2, b'a', b'b', 0x15, 0, 0, 0x80, 0x3f]);
 
-    #[test]
-    fn attribute_types() {
-        let a = attribute("axis", &AttrValue::Int(1));
-        assert_eq!(a.0, [0x0a, 4, b'a', b'x', b'i', b's', 0x18, 1, 0xa0, 0x01, 2]);
-        let a = attribute("p", &AttrValue::Ints(vec![1, 2]));
-        assert_eq!(a.0, [0x0a, 1, b'p', 0x40, 1, 0x40, 2, 0xa0, 0x01, 7]);
+        assert_eq!(
+            attribute("axis", &AttrValue::Int(1)).0,
+            [0x0a, 4, b'a', b'x', b'i', b's', 0x18, 1, 0xa0, 0x01, 2]
+        );
+        assert_eq!(
+            attribute("p", &AttrValue::Ints(vec![1, 2])).0,
+            [0x0a, 1, b'p', 0x40, 1, 0x40, 2, 0xa0, 0x01, 7]
+        );
     }
 }

@@ -1,5 +1,4 @@
-//! FOLO's blocks as graph nodes, mirroring [`FoloModel::forward`]: C3k2, SPPF, C2PSA and attention, the
-//! backbone and neck (layers 0–22), and the head's raw outputs (layer 23).
+//! FOLO v1 blocks as ONNX graph nodes, mirroring [`FoloModel::forward`].
 
 use folo_nn::ConvBnAct;
 
@@ -32,13 +31,11 @@ impl Graph {
         let half = (out_channels(&c.cv1) / 2) as i64;
         let mut parts = self.split(&format!("{p}.split"), &y, &[half, half], 1);
         for (i, b) in c.blocks.iter().enumerate() {
-            let prev = parts.last().expect("two halves").clone();
-            let q = format!("{p}.block{i}");
-            let next = match b {
+            let (prev, q) = (parts.last().expect("two halves").clone(), format!("{p}.block{i}"));
+            parts.push(match b {
                 C3k2Block::Bottleneck(b) => self.bottleneck(&q, b, &prev)?,
                 C3k2Block::C3k(b) => self.c3k(&q, b, &prev)?,
-            };
-            parts.push(next);
+            });
         }
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
         let cat = self.concat(&format!("{p}.cat"), &refs, 1);
@@ -64,14 +61,12 @@ impl Graph {
         let qkv = self.reshape(&format!("{p}.qkv_heads"), &qkv, &[0, heads, 2 * kd + hd, -1]);
         let [q, k, v]: [String; 3] =
             self.split(&format!("{p}.qkv_split"), &qkv, &[kd, kd, hd], 2).try_into().expect("three parts");
-        // A = softmax_j(scale · qᵀk): [B, heads, N, N].
         let qt = self.transpose(&format!("{p}.q_t"), &q, &[0, 1, 3, 2]);
         let logits = self.node("MatMul", &format!("{p}.qk"), &[&qt, &k], vec![]);
         let scale = self.float_init(&format!("{p}.scale"), &[], &[(kd as f64).powf(-0.5) as f32]);
-        let logits = self.node("Mul", &format!("{p}.qk_scaled"), &[&logits, &scale], vec![]);
+        let logits = self.mul(&format!("{p}.qk_scaled"), &logits, &scale);
         let attn =
             self.node("Softmax", &format!("{p}.softmax"), &[&logits], attrs([("axis", AttrValue::Int(-1))]));
-        // o = v · Aᵀ: [B, heads, hd, N], viewed as the input's [B, C, H, W].
         let at_t = self.transpose(&format!("{p}.attn_t"), &attn, &[0, 1, 3, 2]);
         let o = self.node("MatMul", &format!("{p}.av"), &[&v, &at_t], vec![]);
         let shape = self.node("Shape", &format!("{p}.shape"), &[x], vec![]);
@@ -112,7 +107,6 @@ impl Graph {
         self.node("Resize", name, &[x, "", &scales], a)
     }
 
-    /// Layers 0–22 (MODEL.md §4): the P3, P4 and P5 features.
     pub(super) fn body(&mut self, m: &FoloModel, x: &str) -> Result<[String; 3]> {
         let (b, n) = (&m.backbone, &m.neck);
         let y = self.conv("backbone.stem", &b.stem, x)?;
@@ -141,8 +135,6 @@ impl Graph {
         Ok([x16, x19, x22])
     }
 
-    /// Layer 23: the raw head outputs `(box_raw, cls_raw)` of the predicting branch ([`FoloModel::head_mode`]),
-    /// named so when they are graph outputs.
     pub(super) fn head(
         &mut self,
         m: &FoloModel,
@@ -163,6 +155,7 @@ impl Graph {
             let y = self.conv(&format!("{p}.conv1"), &bb.conv1, &y)?;
             let y = self.conv2d(&format!("{p}.out"), &bb.out, &y)?;
             boxes.push(self.reshape(&format!("{p}.flat"), &y, &[0, r4, -1]));
+
             let p = format!("{root}.cls.{name}");
             let cb = &l.cls_branch;
             let y = self.conv(&format!("{p}.dw0"), &cb.dw0, x)?;
@@ -173,11 +166,9 @@ impl Graph {
             classes.push(self.reshape(&format!("{p}.flat"), &y, &[0, nc, -1]));
         }
         let names = if are_outputs { ["box_raw", "cls_raw"] } else { ["head.box_raw", "head.cls_raw"] };
-        let br: Vec<&str> = boxes.iter().map(String::as_str).collect();
-        let cr: Vec<&str> = classes.iter().map(String::as_str).collect();
-        let box_raw = self.concat(names[0], &br, 2);
-        let cls_raw = self.concat(names[1], &cr, 2);
-        Ok((box_raw, cls_raw))
+        let (br, cr): (Vec<&str>, Vec<&str>) =
+            (boxes.iter().map(String::as_str).collect(), classes.iter().map(String::as_str).collect());
+        Ok((self.concat(names[0], &br, 2), self.concat(names[1], &cr, 2)))
     }
 }
 
