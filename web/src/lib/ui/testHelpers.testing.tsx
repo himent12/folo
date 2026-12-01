@@ -1,34 +1,26 @@
 // Shared throw-safe LIFO test harness, DOM/event/stub helpers, and fixtures for `src/lib/ui/` tests.
 import { flush, render, type Rendered } from '../../../framework/testing';
 import { vi } from 'vitest';
+import { revokePendingBlobUrls } from '$lib/tableExport';
 import InfoButton from './InfoButton';
 import Panel from './Panel';
 import { toast } from './toast';
 
 const cleanups: (() => void)[] = [];
-const pendingBlobUrls = new Set<string>();
 
 /** Registers a cleanup callback run in LIFO order by `teardownUi()`. */
 export const onTeardown = (fn: () => void) => { cleanups.push(fn); };
 
-/** Revokes any tracked blob URLs created during a test. */
-export function revokePendingBlobUrls() {
-  for (const url of [...pendingBlobUrls]) {
-    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
-    pendingBlobUrls.delete(url);
-  }
-}
-
-/** Throw-safe LIFO teardown: unmounts views and restores stubs BEFORE resetting timers, mocks, and toasts. */
+/** Throw-safe LIFO teardown: unmounts views and restores stubs BEFORE resetting mocks, globals, timers, toasts, and blobs. */
 export function teardownUi() {
   let firstErr: unknown;
   const run = (fn: () => void) => { try { fn(); } catch (err) { firstErr ??= err; } };
   while (cleanups.length) run(cleanups.pop()!);
-  run(() => { toast.hold(false); for (const t of [...toast.items]) toast.dismiss(t.id); });
-  run(revokePendingBlobUrls);
   run(() => vi.restoreAllMocks());
   run(() => vi.unstubAllGlobals());
   run(() => vi.useRealTimers());
+  run(() => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); });
+  run(revokePendingBlobUrls);
   if (firstErr !== undefined) throw firstErr;
 }
 

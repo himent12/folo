@@ -9,7 +9,7 @@ afterEach(teardownUi);
 
 const attach = (el: HTMLElement, opts: TooltipOptions) => { const t = tooltip(el, opts); onTeardown(() => t.destroy()); return t; };
 const tipEl = () => document.getElementById('folo-tooltip');
-const isShown = () => tipEl()?.hasAttribute('data-show') ?? false;
+const isShown = () => tipEl()?.hasAttribute('data-show');
 const hover = (el: EventTarget, ms = 500) => { firePointer(el, 'pointerenter', { bubbles: false }); if (ms) vi.advanceTimersByTime(ms); };
 const unhover = (el: EventTarget, ms = 0) => { firePointer(el, 'pointerleave', { bubbles: false }); if (ms) vi.advanceTimersByTime(ms); };
 const focusVisible = (el: HTMLElement) =>
@@ -27,6 +27,7 @@ describe('tooltip', () => {
       expect(b.getAttribute('aria-describedby')).toBe('hint folo-tooltip');
       expect(isShown()).toBe(true);
       fireKey(document, 'Escape');
+      expect(tipEl()).not.toBeNull();
       expect(isShown()).toBe(false);
       expect(b.getAttribute('aria-describedby')).toBe('hint');
     });
@@ -83,7 +84,7 @@ describe('tooltip', () => {
       attach(b, 'Compare runs');
       hover(b, 50);
       unhover(b, 550);
-      expect(isShown()).toBe(false);
+      expect(isShown() ?? false).toBe(false);
     });
 
     it('renders inside the open modal dialog that holds its anchor, and back in the body outside one', () => {

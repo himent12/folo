@@ -14,6 +14,7 @@ function setupDialog(oncloseImpl?: () => void) {
   const opener = hostEl('button');
   opener.textContent = 'Open';
   opener.focus();
+  expect(document.activeElement).toBe(opener);
   const open = signal(true);
   const onclose = vi.fn(oncloseImpl);
   const { target, unmount } = mountUi(() => <Dialog open={open.get()} title="Confirm" onclose={onclose} />);
