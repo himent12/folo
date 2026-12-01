@@ -1,5 +1,4 @@
-//! The run registry: loading it from disk, looking runs up, listing them with their queue places, deleting them
-//! and gating the device for benchmark probes.
+//! Run registry: loading from disk, lookups, queue-annotated listings, deletion, and probe gating.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -16,14 +15,17 @@ use super::history::reconcile;
 use super::queue::followed_elsewhere;
 use super::{Queue, RunEntry, RunFile, Runs};
 
+fn run_active(id: &str) -> Error {
+    Error::conflict("run_active", format!("run '{id}' is still active"))
+        .hint(format!("stop it first (POST /api/runs/{id}/stop)"))
+}
+
 impl Runs {
-    /// Loads the runs under `dir`. Runs a previous process left active become `stopped`, except cloud runs, which
-    /// stay as they are for [`crate::cloud`]. Trained epochs are recorded in `throughput`.
+    /// Loads runs under `dir`, reconciling any active local runs left behind by a previous process.
     pub fn open(dir: PathBuf, throughput: Arc<Throughput>) -> Arc<Runs> {
         let mut list = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut dirs: Vec<PathBuf> =
-                rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             let mut files = Vec::new();
             for d in dirs {
@@ -34,10 +36,7 @@ impl Runs {
                     Err(e) => tracing::warn!("skipping {}: {e}", path.display()),
                 }
             }
-            // A copy of a run folder (a backup made next to it) is not a second run of its id (x3-server-9).
             for (d, mut file) in crate::util::one_per_id("run", files) {
-                // Runs from before `Run.resolved` (or its `close_mosaic`, or its EMA pair): the trainer's config.json
-                // has the same numbers. (A run without an EMA has no pair: its config.json gives none either.)
                 if file
                     .run
                     .resolved
@@ -60,13 +59,9 @@ impl Runs {
                     }
                 }
                 file.run.queue_position = None;
-                let id = file.run.id.clone();
-                let e = RunEntry::new(id, d, file);
+                let e = RunEntry::new(file.run.id.clone(), d, file);
                 {
                     let mut st = e.state.lock().unwrap();
-                    // An active cloud run trains on its worker without this server: `crate::cloud` follows it again
-                    // or ends it.
-                    // One that was stopping had been asked to stop: it ends as a stop, the others as interrupted.
                     if st.file.run.status.is_active() && st.file.run.config.compute.is_none() {
                         let was = st.file.run.status;
                         reconcile(&mut st.file, &e.dir);
@@ -77,13 +72,12 @@ impl Runs {
                             LogLevel::Warn,
                             match was {
                                 RunStatus::Queued => {
-                                    "the server stopped while the run waited in the queue; start it from its page \
-                                     in Studio"
+                                    "the server stopped while the run waited in the queue; start it from its page in Studio"
                                 }
                                 RunStatus::Stopping => "the server stopped while the run was stopping; it is stopped now",
                                 _ => {
-                                    "the server stopped during training; resume the run from its page in Studio (it \
-                                     continues from its last checkpoint)"
+                                    "the server stopped during training; resume the run from its page in Studio \
+                                     (it continues from its last checkpoint)"
                                 }
                             },
                         );
@@ -107,19 +101,17 @@ impl Runs {
         })
     }
 
-    /// Changes whenever the worker takes up or lets go of a run: equal values around a prediction (with
-    /// [`Runs::busy`] false at both ends) mean no run trained during it.
+    /// Monotonic counter bumped whenever the worker starts or finishes a run.
     pub fn activity(&self) -> u64 {
         self.activity.load(Ordering::SeqCst)
     }
 
-    /// A run is queued, training or stopping.
+    /// True while any run is queued, training, or stopping.
     pub fn busy(&self) -> bool {
         !self.queue.lock().unwrap().runs.is_empty() || self.active.lock().unwrap().is_some()
     }
 
-    /// The device to a benchmark probe: `409 run_active` while a run is queued or training (or another probe
-    /// holds it). Runs queued meanwhile wait for the guard to drop.
+    /// Acquires exclusive device access for a benchmark probe (`409 run_active` if busy).
     pub fn probe_gate(&self) -> Result<MutexGuard<'_, ()>> {
         let busy = || {
             Error::conflict(
@@ -146,7 +138,7 @@ impl Runs {
         Ok(guard)
     }
 
-    /// One run.
+    /// Looks up a run entry by `id`.
     pub fn get(&self, id: &str) -> Result<Arc<RunEntry>> {
         self.list
             .read()
@@ -157,21 +149,19 @@ impl Runs {
             .ok_or_else(|| Error::not_found("run", id))
     }
 
-    /// Every run, newest first.
+    /// Lists all run entries, newest first.
     pub fn entries(&self) -> Vec<Arc<RunEntry>> {
         let list = self.list.read().unwrap();
-        let mut v: Vec<(String, usize, Arc<RunEntry>)> = list
+        let mut v: Vec<_> = list
             .iter()
             .enumerate()
             .map(|(i, e)| (e.state.lock().unwrap().file.run.created.clone(), i, e.clone()))
             .collect();
-        // Same-second runs: the later registered first.
         v.sort_by(|a, b| (&b.0, b.1).cmp(&(&a.0, a.1)));
         v.into_iter().map(|(_, _, e)| e).collect()
     }
 
-    /// Every run, newest first, with its place in the queue. Every run's state is locked, then the queue once (the
-    /// order `stop` and `move_queued` take them in), so the places are those of one queue: unique and gapless.
+    /// Lists all runs, newest first, with a consistent queue-position snapshot.
     pub fn list(&self) -> Vec<Run> {
         let entries = self.entries();
         let states: Vec<_> = entries.iter().map(|e| e.state.lock().unwrap()).collect();
@@ -180,46 +170,28 @@ impl Runs {
             .iter()
             .zip(&states)
             .filter(|(_, st)| !st.deleted)
-            .map(|(e, st)| {
-                let mut r = st.file.shown();
-                r.queue_position = q.runs.iter().position(|x| x.entry.id == e.id).map(|i| i as u32 + 1);
-                r
-            })
+            .map(|(e, st)| Run { queue_position: q.position(&e.id), ..st.file.shown() })
             .collect()
     }
 
-    /// The API record of run `id` with its place in the queue ([`Run::queue_position`]).
+    /// Returns run `id` with its current queue position.
     pub fn snapshot(&self, id: &str) -> Result<Run> {
         let e = self.get(id)?;
         self.record(&e)
     }
 
-    /// `e`'s record and its place in the queue, read together (its state, then the queue: the order `stop` and
-    /// `move_queued` lock them in), so a run that has a place is `queued`: the worker takes a run off the queue
-    /// before it can report `running`, and a stop removes it from the queue under its state lock.
     pub(super) fn record(&self, e: &RunEntry) -> Result<Run> {
-        let st = e.state.lock().unwrap();
-        if st.deleted {
-            return Err(Error::not_found("run", &e.id));
-        }
-        let mut r = st.file.shown();
+        let st = e.lock_live()?;
         let q = self.queue.lock().unwrap();
-        r.queue_position = q.runs.iter().position(|x| x.entry.id == e.id).map(|i| i as u32 + 1);
-        Ok(r)
+        Ok(Run { queue_position: q.position(&e.id), ..st.file.shown() })
     }
 
-    /// The 1-based place of run `id` among the waiting runs.
     pub(super) fn position(&self, id: &str) -> Option<u32> {
-        let q = self.queue.lock().unwrap();
-        q.runs.iter().position(|e| e.entry.id == id).map(|i| i as u32 + 1)
+        self.queue.lock().unwrap().position(id)
     }
 
-    /// Deletes a finished run and its folder, or a local run waiting in this server's queue that never started (it
-    /// leaves the queue). A run that trains, stops, is being started or waits to resume is `409 run_active`, and so
-    /// is every active cloud run: its instance may be starting, here or for another process on this data dir.
+    /// Deletes a finished run or never-started queued local run and removes its folder.
     pub fn delete(&self, id: &str) -> Result<PathBuf> {
-        // Lock order: registry, then the run's state, then the queue, then `active` (matching the worker, `stop`,
-        // and `move_queued`).
         let mut list = self.list.write().unwrap();
         let e = list.iter().find(|e| e.id == id).cloned().ok_or_else(|| Error::not_found("run", id))?;
         let mut st = e.state.lock().unwrap();
@@ -230,18 +202,14 @@ impl Runs {
         }
         let never_started = !cloud && r.status == RunStatus::Queued && r.started.is_none() && !st.claimed;
         if (r.status.is_active() && !never_started) || st.claimed {
-            return Err(Error::conflict("run_active", format!("run '{id}' is still active"))
-                .hint(format!("stop it first (POST /api/runs/{id}/stop)")));
+            return Err(run_active(id));
         }
         if never_started {
             let mut q = self.queue.lock().unwrap();
             if self.active.lock().unwrap().as_ref().is_some_and(|a| a.id == id) {
-                return Err(Error::conflict("run_active", format!("run '{id}' is still active"))
-                    .hint(format!("stop it first (POST /api/runs/{id}/stop)")));
+                return Err(run_active(id));
             }
-            let before = q.runs.len();
-            q.runs.retain(|x| x.entry.id != id);
-            if q.runs.len() != before {
+            if q.remove_id(id) {
                 Self::notify_queue(&q);
             }
         }
@@ -259,38 +227,18 @@ impl Runs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runs::DatasetRef;
+    use crate::runs::tests::{sample_run, test_runs};
     use crate::store::{LogsQuery, MetricsQuery};
     use axum::http::StatusCode;
-    use folo_api::{DatasetFormat, TrainConfig};
-    use folo_test_support::TestDir;
 
-    fn sample_run(runs: &Runs, name: &str) -> Arc<RunEntry> {
-        let config: TrainConfig =
-            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1", "name": name })).unwrap();
-        let dataset = DatasetRef {
-            id: "ds_1".into(),
-            name: "d".into(),
-            path: "nowhere".into(),
-            format: DatasetFormat::Yolo,
-            classes: vec![],
-        };
-        runs.register(config, dataset, None, None, 0, "cpu".into(), None).unwrap()
-    }
-
-    /// A queued run already popped into `active` by the worker (e.g. waiting on the device gate before `claim()`)
-    /// is being started and must refuse `delete` with `409 run_active` instead of removing its folder underneath
-    /// the worker.
     #[test]
     fn delete_refuses_queued_run_being_started_by_worker() {
-        let dir = TestDir::new("runs-delete-active-starting");
-        let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+        let (_dir, runs) = test_runs("runs-delete-active-starting");
         let e = sample_run(&runs, "starting");
-
         *runs.active.lock().unwrap() = Some(e.clone());
         let err = runs.delete(e.id()).unwrap_err();
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::CONFLICT, "run_active"));
-        assert!(e.dir.is_dir(), "refused delete must leave run directory intact");
+        assert!(e.dir.is_dir());
 
         *runs.active.lock().unwrap() = None;
         runs.delete(e.id()).unwrap();
@@ -298,16 +246,11 @@ mod tests {
         runs.shutdown(None);
     }
 
-    /// Once a run is marked `deleted`, concurrent readers (`record`, `subscribe`, `subscribe_sse`, `metrics`,
-    /// `logs`, and `list`) never return stale `200 OK` records or empty logs/metrics for it.
     #[test]
     fn deleted_run_returns_not_found_across_reads_and_subscriptions() {
-        let dir = TestDir::new("runs-deleted-reads");
-        let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+        let (_dir, runs) = test_runs("runs-deleted-reads");
         let e = sample_run(&runs, "race");
         let id = e.id().to_string();
-
-        // Simulate the race window where `self.get(id)` returned `e` just before `delete` marked `st.deleted`.
         e.state.lock().unwrap().deleted = true;
 
         assert_eq!(runs.record(&e).unwrap_err().status, StatusCode::NOT_FOUND);
@@ -316,37 +259,28 @@ mod tests {
         assert_eq!(runs.subscribe_sse(&id).err().unwrap().status, StatusCode::NOT_FOUND);
         assert_eq!(runs.metrics(&id, &MetricsQuery::default()).unwrap_err().status, StatusCode::NOT_FOUND);
         assert_eq!(runs.logs(&id, &LogsQuery::last(10)).unwrap_err().status, StatusCode::NOT_FOUND);
-        assert!(runs.list().is_empty(), "list() must exclude concurrently deleted runs");
+        assert!(runs.list().is_empty());
         runs.shutdown(None);
     }
 
-    /// A worker that popped attempt 0 before blocking on the device gate must not claim attempt 1 after
-    /// `stop` + `restart` (whether resumed locally or claimed by a cloud executor).
     #[test]
     fn stale_worker_cannot_claim_newer_or_cloud_resumed_attempt() {
-        let dir = TestDir::new("runs-stale-attempt-claim");
-        let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+        let (_dir, runs) = test_runs("runs-stale-attempt-claim");
         let e = sample_run(&runs, "race-attempt");
         let attempt0 = e.state.lock().unwrap().attempt;
-
-        // Attempt 0 is stopped before the worker acquires the gate, then restarted into attempt 1.
         runs.stop(e.id()).unwrap();
         let cfg = e.run().config.clone();
         let (_, attempt1) = runs.restart(&e, cfg.clone(), None, None).unwrap();
         assert_eq!(attempt1, attempt0 + 1);
 
-        // A delayed `enqueue` from attempt 0 must not duplicate attempt 1 in the queue.
         runs.enqueue(&e, attempt0).unwrap();
-        assert!(runs.queue.lock().unwrap().runs.is_empty(), "stale enqueue must not push into the queue");
-        assert!(!*runs.worker.lock().unwrap(), "stale enqueue must not start the worker");
+        assert!(runs.queue.lock().unwrap().runs.is_empty() && !*runs.worker.lock().unwrap());
+        assert!(!e.claim(attempt0) && e.claim(attempt1) && !e.claim(attempt1));
 
-        assert!(!e.claim(attempt0), "stale attempt 0 must not claim restarted attempt 1");
-        assert!(e.claim(attempt1), "matching attempt 1 should claim once");
-        assert!(!e.claim(attempt1), "already-claimed attempt must not be claimed twice");
-
-        // Also verify a cloud-claimed attempt cannot be enqueued locally or claimed by the local worker.
-        e.state.lock().unwrap().claimed = false;
-        e.state.lock().unwrap().file.run.status = folo_api::RunStatus::Stopped;
+        {
+            let mut st = e.state.lock().unwrap();
+            (st.claimed, st.file.run.status) = (false, RunStatus::Stopped);
+        }
         let cloud = folo_api::RunCloud {
             connection_id: "c_1".into(),
             provider: "runpod".into(),
@@ -373,8 +307,7 @@ mod tests {
         let (_, attempt2) = runs.restart(&e, cfg, Some(cloud), None).unwrap();
         runs.enqueue(&e, attempt1).unwrap();
         runs.enqueue(&e, attempt2).unwrap();
-        assert!(runs.queue.lock().unwrap().runs.is_empty(), "cloud-claimed run must never enter local queue");
-        assert!(!e.claim(attempt2), "local worker must not claim a cloud-claimed attempt");
+        assert!(runs.queue.lock().unwrap().runs.is_empty() && !e.claim(attempt2));
         runs.shutdown(None);
     }
 }

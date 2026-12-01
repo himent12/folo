@@ -1,5 +1,4 @@
-//! `DELETE /api/datasets/{id}?files=true`: deleting the folder of a dataset this server wrote, only while no run is
-//! active and nothing else reads files there.
+//! `DELETE /api/datasets/{id}?files=true`: deletes a server-owned dataset folder when nothing reads it.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -9,39 +8,29 @@ use axum::http::StatusCode;
 use crate::error::{Error, Result};
 use crate::index::reads;
 
-use super::RealStore;
+use super::{RealStore, write_rw};
 
 impl RealStore {
-    /// Unregisters the dataset and deletes the folder it was written to, the one right under `<data dir>/datasets`
-    /// (whatever inside it was registered). Refused for a dataset anywhere else (`400 invalid_query`); while any run
-    /// on this server is queued, running or stopping, whatever dataset it names (`409 run_active`: no trainer reads
-    /// files then); and while another registered dataset, or a run of an unregistered dataset that keeps its id,
-    /// reads images or labels in that folder (`409 dataset_in_use`), judged by its description as it reads now (the
-    /// folders its root and sources name, resolved through links, not a cached index), or when what one of them
-    /// reads cannot be checked (also `409 dataset_in_use`: nothing is deleted on a guess; one whose path is not
-    /// there at all reads nothing). The checks and the
-    /// deletion hold [`RealStore::files`] exclusively, so no dataset is registered and no run created or resumed in
-    /// between.
     pub(super) fn delete_own_dataset(&self, id: &str) -> Result<()> {
         self.registry_loaded()?;
-        let _files = self.files.write().unwrap_or_else(|p| p.into_inner());
+        let _files = write_rw(&self.files);
         let reg = self.entry(id)?.reg();
-        let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_query", m);
         let own = std::fs::canonicalize(self.data_dir.join("datasets")).ok();
         let at = std::fs::canonicalize(&reg.path).ok();
-        let folder = match (&own, &at) {
-            (Some(own), Some(at)) => {
-                at.strip_prefix(own).ok().and_then(|r| r.components().next()).map(|c| own.join(c))
-            }
-            _ => None,
-        };
-        let Some(folder) = folder else {
-            let path = folo_data::paths::shown(&reg.path);
-            return Err(bad(format!(
-                "'{path}' is not a folder FOLO wrote into its data dir; its files are never deleted"
-            ))
-            .hint("unregister it without files=true"));
-        };
+        let folder = own
+            .zip(at)
+            .and_then(|(o, a)| a.strip_prefix(&o).ok().and_then(|r| r.components().next()).map(|c| o.join(c)))
+            .ok_or_else(|| {
+                let path = folo_data::paths::shown(&reg.path);
+                Error::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_query",
+                    format!(
+                        "'{path}' is not a folder FOLO wrote into its data dir; its files are never deleted"
+                    ),
+                )
+                .hint("unregister it without files=true")
+            })?;
         let runs = self.runs.entries();
         if let Some(run) = runs.iter().map(|e| e.run()).find(|r| r.status.is_active()) {
             return Err(Error::conflict(
@@ -51,15 +40,12 @@ impl RealStore {
             .hint("wait for it to end, or stop it first"));
         }
         let in_use = |m: String| Error::conflict("dataset_in_use", m);
-        // Whether the dataset `name` at `path` reads files in the folder; refused when that cannot be told. A
-        // dataset whose folder or description is not there at all reads nothing (one moved away, or one deleted
-        // with its files earlier whose runs keep its id): it must not stand in the way for good.
         let reads_folder = |name: &str, path: &str, format| {
             if matches!(Path::new(path).try_exists(), Ok(false)) {
                 return Ok(false);
             }
             match reads(path, format) {
-                Ok(paths) => Ok(paths.iter().any(|p| overlaps(p, &folder))),
+                Ok(paths) => Ok(paths.iter().any(|p| p.starts_with(&folder) || folder.starts_with(p))),
                 Err(e) => Err(in_use(format!(
                     "the files of {name} could not be checked ({e}), so they may be in that folder"
                 ))
@@ -77,7 +63,6 @@ impl RealStore {
             return Err(in_use(format!("{} also read files in that folder", readers.join(", ")))
                 .hint("remove those datasets first, or unregister this one without files=true"));
         }
-        // A run of an unregistered dataset that keeps its id finds its files again when it is registered again.
         let kept: HashSet<String> =
             self.read_registry_cached()?.tombstones.into_iter().map(|t| t.id).collect();
         for e in &runs {
@@ -97,9 +82,4 @@ impl RealStore {
             Error::internal(format!("{} was unregistered, but deleting '{folder}' failed: {e}", reg.name))
         })
     }
-}
-
-/// The resolved `p` and the canonical `folder` overlap: one holds the other.
-fn overlaps(p: &Path, folder: &Path) -> bool {
-    p.starts_with(folder) || folder.starts_with(p)
 }

@@ -1,12 +1,11 @@
-//! `.folo` header metadata reading ([`read_meta`]), [`FileMeta`], [`ModelRef`], FLOPs estimates and model ID helpers.
+//! `.folo` header metadata reading ([`read_meta`]), [`FileMeta`], [`ModelRef`], FLOPs estimates, and ID helpers.
 
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
 use folo_api::{Arch, Head, Model, ModelMetrics, ModelPrecision, ModelSource, TrainedWith};
-use folo_nn::io::Metadata;
-use folo_nn::io::Namespace;
 use folo_nn::io::safetensors::Container;
+use folo_nn::io::{Metadata, Namespace};
 use serde::Deserialize;
 
 use crate::engine::nn_error;
@@ -14,39 +13,24 @@ use crate::error::{Error, Result};
 use crate::runs::DatasetRef;
 use crate::util::{fnv1a, rfc3339};
 
-/// What a `.folo` file says about itself (the parts of `Model` that come from the file).
+/// Metadata extracted from a `.folo` file header.
 #[derive(Clone, Debug)]
 pub struct FileMeta {
-    /// `folo.arch` mapped to the API scale enum (`folo-n..x`).
     pub arch: Arch,
-    /// Exact `folo.arch` string from the header (e.g. `"folo-n"` or `"folo2-n"`).
     pub arch_name: String,
-    /// `folo.config.spec` (`1` for v1, `2` legacy v2, `3` compact v2).
     pub spec: u32,
-    /// `folo.imgsz`.
     pub imgsz: u32,
-    /// `folo.classes`.
     pub classes: Vec<String>,
-    /// Learnable parameters stored (BatchNorm statistics are not counted).
     pub params: u64,
-    /// File size.
     pub bytes: u64,
-    /// `folo.created`, else the modification time.
     pub created: String,
-    /// `folo.metrics`.
     pub metrics: Option<ModelMetrics>,
-    /// `folo.config`'s head.
     pub head: Head,
-    /// From `folo.train`, when the file has it.
     pub trained_with: Option<TrainedWith>,
-    /// `folo.dtype`, when the file has a known one.
     pub precision: Option<ModelPrecision>,
-    /// `folo.fused`, unless its value is unknown.
     pub fused: Option<bool>,
 }
 
-/// [`Model::precision`] from a file's `folo.dtype`: `None` when it is missing (a file from another writer; FOLO's
-/// always writes it) or not one this server knows.
 pub(super) fn precision(dtype: Option<&str>) -> Option<ModelPrecision> {
     match dtype? {
         "F32" => Some(ModelPrecision::F32),
@@ -55,8 +39,6 @@ pub(super) fn precision(dtype: Option<&str>) -> Option<ModelPrecision> {
     }
 }
 
-/// [`Model::fused`] from a file's `folo.fused`: writers leave the key out of unfused files (docs/FORMAT.md), so a
-/// missing key is `false`; a value other than `"true"` / `"false"` is unknown.
 pub(super) fn fused(fused: Option<&str>) -> Option<bool> {
     match fused {
         None | Some("false") => Some(false),
@@ -65,8 +47,6 @@ pub(super) fn fused(fused: Option<&str>) -> Option<bool> {
     }
 }
 
-/// The parts of `folo.train` (the trainer's resolved config) that [`TrainedWith`] shows. Files written before
-/// mixed precision have no `amp`.
 #[derive(Deserialize)]
 struct TrainMeta {
     #[serde(default)]
@@ -75,14 +55,11 @@ struct TrainMeta {
     epochs: u32,
 }
 
-/// [`TrainedWith`] from a file's `folo.train`; `None` when it is missing or unreadable (the key is informational,
-/// so a file with an odd one still lists).
 pub(super) fn trained_with(train: Option<&String>) -> Option<TrainedWith> {
     let t: TrainMeta = serde_json::from_str(train?).ok()?;
     Some(TrainedWith { amp: t.amp, imgsz: t.imgsz, epochs: t.epochs })
 }
 
-/// GFLOPs per image at 640 px (docs/MODEL.md §3 for v1, §11 for v2); the class count changes them by well under 1%.
 pub(crate) fn gflops_640(arch: Arch) -> f64 {
     match arch {
         Arch::N => 6.54,
@@ -93,19 +70,44 @@ pub(crate) fn gflops_640(arch: Arch) -> f64 {
     }
 }
 
-/// GFLOPs per image at 640 px for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
 pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
+    let legacy = spec == folo_nn::io::FOLO2_SPEC_LEGACY;
     match arch_name {
-        "folo2-n" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 6.57,
-        "folo2-s" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 21.67,
-        "folo2-m" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 56.52,
-        "folo2-l" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 103.00,
-        "folo2-x" if spec == folo_nn::io::FOLO2_SPEC_LEGACY => 180.32,
-        "folo2-n" => 5.43,
-        "folo2-s" => 18.20,
-        "folo2-m" => 48.46,
-        "folo2-l" => 83.32,
-        "folo2-x" => 135.57,
+        "folo2-n" => {
+            if legacy {
+                6.57
+            } else {
+                5.43
+            }
+        }
+        "folo2-s" => {
+            if legacy {
+                21.67
+            } else {
+                18.20
+            }
+        }
+        "folo2-m" => {
+            if legacy {
+                56.52
+            } else {
+                48.46
+            }
+        }
+        "folo2-l" => {
+            if legacy {
+                103.00
+            } else {
+                83.32
+            }
+        }
+        "folo2-x" => {
+            if legacy {
+                180.32
+            } else {
+                135.57
+            }
+        }
         _ => gflops_640(fallback),
     }
 }
@@ -120,8 +122,6 @@ fn is_buffer(name: &str) -> bool {
     name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked")
 }
 
-/// Reads only the file's header: the listing reads every file once per version, and a run checkpoint is several
-/// times the size of its weights. The tensor data is checked when the file is loaded.
 pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
     let header = Container::read_header(path).map_err(|e| match e {
         folo_nn::Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => Error::new(
@@ -134,8 +134,6 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
     let mut map = header.metadata.unwrap_or_default();
     let precision = precision(map.get("folo.dtype").map(String::as_str));
     let fused = fused(map.get("folo.fused").map(String::as_str));
-    // An unknown dtype or fused flag leaves that field unknown; the file still lists (loading it says what is
-    // wrong), so the metadata is parsed without the key.
     if precision.is_none() {
         map.remove("folo.dtype");
     }
@@ -155,14 +153,10 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |d| d.as_secs_f64());
-    let canonical_arch = if m.config.is_v2() {
-        format!("folo2-{}", m.config.scale)
-    } else {
-        format!("folo-{}", m.config.scale)
-    };
+    let prefix = if m.config.is_v2() { "folo2" } else { "folo" };
     Ok(FileMeta {
         arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),
-        arch_name: canonical_arch,
+        arch_name: format!("{prefix}-{}", m.config.scale),
         spec: m.config.spec,
         imgsz: m.imgsz,
         classes: m.classes.clone(),
@@ -183,21 +177,17 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
     })
 }
 
-/// A model and where it comes from.
+/// A resolved model record along with its weights path and originating dataset.
 #[derive(Clone, Debug)]
 pub struct ModelRef {
-    /// The API record.
     pub model: Model,
-    /// Exact architecture name from the weights header (e.g. `"folo-n"` or `"folo2-n"`).
     pub arch_name: String,
-    /// The weights file.
     pub path: PathBuf,
-    /// The dataset it was trained on (run models).
     pub dataset: Option<DatasetRef>,
 }
 
 impl ModelRef {
-    /// A model and its file; `Model.path` is the file (`/` separators).
+    /// Builds a [`ModelRef`], populating `Model.path` with `/` separators.
     pub fn new(mut model: Model, path: PathBuf, dataset: Option<DatasetRef>) -> ModelRef {
         model.path = Some(folo_api::json::path(&path));
         let arch_name = model.arch.as_str().to_string();
@@ -211,8 +201,7 @@ impl ModelRef {
     }
 }
 
-/// Builds the API record of a weights file. `metrics` are used as given (`None` = unknown). The source is `run`
-/// with a `run_id`, else `file` (published weights set theirs after).
+/// Builds a [`Model`] API record from header metadata.
 pub fn model_of(
     id: String,
     name: String,
@@ -223,7 +212,6 @@ pub fn model_of(
     Model {
         source: Some(if run_id.is_some() { ModelSource::Run } else { ModelSource::File }),
         about: None,
-        // Set by `ModelRef::new`.
         path: None,
         id,
         name,
@@ -243,8 +231,7 @@ pub fn model_of(
     }
 }
 
-/// The id of a `.folo` file under the models folder: `m_` and 8 hex digits of its path's hash (stable across
-/// restarts; run models use 4-digit ids, so the two never meet).
+/// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
 pub fn file_model_id(path: &Path) -> String {
     let h = fnv1a(path.to_string_lossy().as_bytes());
     format!("m_{:08x}", (h >> 32) as u32 ^ h as u32)

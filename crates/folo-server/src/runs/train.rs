@@ -1,4 +1,4 @@
-//! The worker's training of one run: building its trainer and measuring its throughput.
+//! Worker execution of one run: building the trainer and recording throughput samples.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,13 +14,11 @@ use crate::throughput::{Throughput, TrainKey, TrainSample};
 use super::{DatasetRef, EpochHold, HoldHook, Measure, RunEntry, data_format};
 
 impl Measure {
-    /// Epoch `e` (1-based) trains with mosaic.
     fn mosaic_in(&self, e: u32) -> bool {
         self.mosaic && e + self.close_mosaic_epochs <= self.epochs
     }
 
     pub(super) fn epoch(&mut self, e: &Epoch) {
-        // Only the epoch's final step covers all of it (steps of non-finite batches are not sent).
         let step = self.last_step.take().filter(|s| {
             s.epoch == e.epoch && s.step == e.epoch as u64 * s.steps_per_epoch && s.imgs_per_s > 0.0
         });
@@ -28,29 +26,23 @@ impl Measure {
             self.first = Some((e.epoch, e.duration_s));
             return;
         };
-        // `imgs_per_s` of the epoch's last step is its training rate: images over the time since the epoch began.
-        // Without it the epoch is not a sample at all.
         let Some(s) = step else { return };
         let ips = s.imgs_per_s as f64;
         let val_s = e.duration_s - self.train_images as f64 / ips;
-        let val = (val_s > 0.01).then(|| self.val_images as f64 / val_s);
         let mosaic = self.mosaic_in(e.epoch);
-        let startup =
-            (first + 1 == e.epoch && mosaic == self.mosaic_in(first)).then_some(first_s - e.duration_s);
-        let peak = folo_gpu::context_for(self.device).map(|c| c.pool_stats().peak_live_bytes);
         self.throughput.record_train(TrainSample {
             key: self.key.clone(),
             phase: if mosaic { PhaseKind::Mosaic } else { PhaseKind::CloseMosaic },
             train_imgs_per_s: Some(ips),
-            val_imgs_per_s: val,
-            startup_s: startup,
-            peak_vram_bytes: peak,
+            val_imgs_per_s: (val_s > 0.01).then(|| self.val_images as f64 / val_s),
+            startup_s: (first + 1 == e.epoch && mosaic == self.mosaic_in(first))
+                .then_some(first_s - e.duration_s),
+            peak_vram_bytes: folo_gpu::context_for(self.device).map(|c| c.pool_stats().peak_live_bytes),
             probe: false,
         });
     }
 }
 
-/// Trains one run on the worker thread.
 pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Arc<EpochHold>) {
     let (config, dataset, weights, auto_batch, arch_override) = {
         let st = e.state.lock().unwrap();
@@ -62,12 +54,9 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
             st.file.arch_override.clone(),
         )
     };
-    let trainer = build(e, &config, &dataset, weights, auto_batch, arch_override, hold);
-    let mut trainer = match trainer {
+    let mut trainer = match build(e, &config, &dataset, weights, auto_batch, arch_override, hold) {
         Ok(t) => t,
         Err((code, msg)) => {
-            // A trainer that failed after placing its model (weights that do not load, a dataset error after the
-            // model was built) left its buffers in the pool too.
             if let Ok(device) = engine::resolve(&config.device) {
                 engine::release_gpu_memory(device);
             }
@@ -77,21 +66,20 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
         }
     };
     let actual_batch = trainer.config().batch as u32;
+    let device = trainer.device();
     {
         let mut st = e.state.lock().unwrap();
         st.file.run.steps_per_epoch = trainer.batches_per_epoch() as u64;
-        st.file.run.device = engine::describe(trainer.device());
+        st.file.run.device = engine::describe(device);
         st.file.run.resolved = Some(trainer.resolved_train());
         e.persist(&st);
     }
-    let device = trainer.device();
     if let Some(c) = folo_gpu::context_for(device) {
         c.reset_peak_memory();
     }
     let rc = trainer.run_config();
     let count = |k: &str| rc[k].as_u64().unwrap_or(0);
     let (train_images, val_images) = (count("train_images"), count("val_images"));
-    // Keep `folo2-*` timing/VRAM samples out of the v1 scale-keyed throughput table so v1 estimates stay pure.
     if e.arch_override().is_none() {
         *e.measure.lock().unwrap() = Some(Measure {
             throughput: throughput.clone(),
@@ -103,7 +91,6 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
                 amp: config.amp,
             },
             train_images,
-            // An empty val split validates the training split.
             val_images: if val_images == 0 { train_images } else { val_images },
             epochs: config.epochs,
             mosaic: config.augment.mosaic > 0.0,
@@ -113,14 +100,10 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
             last_step: None,
         });
     }
-    // The trainer reports the outcome itself (the final `status` event, the error as a log line); the worker
-    // publishes it after dropping the trainer (and with it the run's open files).
     if let Err(err) = trainer.run() {
         tracing::warn!(run = %e.id, "training failed: {err}");
     }
     drop(trainer);
-    // The run's model, optimizer state, EMA and activations are back in the pool now; hand them to the driver
-    // before the run is reported finished, so the next job on this GPU (a CLI run, another process) has its memory.
     engine::release_gpu_memory(device);
 }
 
@@ -151,7 +134,6 @@ fn build(
     let opts = TrainOptions {
         run_dir: Some(e.dir.clone()),
         events: Some(Box::new(move |ev: &RunEvent| sink.on_event(ev))),
-        // While the hold is on: at the epoch boundary, after the epoch's event (its files written).
         after_epoch: Some(Box::new(HoldHook(hold))),
         stop: e.stop.clone(),
         weights,
@@ -159,19 +141,21 @@ fn build(
     };
     let last = e.dir.join("weights").join("last.folo");
     let t = if last.is_file() {
-        let overrides = ResumeOverrides {
-            workers: None,
-            device: Some(device.to_string()),
-            data_format: Some(format),
-            distill: None,
-        };
-        Trainer::resume(&last, data, opts, overrides)
+        Trainer::resume(
+            &last,
+            data,
+            opts,
+            ResumeOverrides {
+                workers: None,
+                device: Some(device.to_string()),
+                data_format: Some(format),
+                distill: None,
+            },
+        )
     } else {
         let mut cfg = folo_vision::TrainConfig::from_api_with_arch(config, arch_override.as_deref())
             .map_err(|err| (err.code().to_string(), err.summary()))?;
-        cfg.device = device.to_string();
-        cfg.dataset = dataset.id.clone();
-        cfg.data_format = format;
+        (cfg.device, cfg.dataset, cfg.data_format) = (device.to_string(), dataset.id.clone(), format);
         if auto_batch.enabled {
             cfg.auto_batch = true;
             if let Some(target) = auto_batch.target_utilization {
