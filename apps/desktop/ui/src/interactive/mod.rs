@@ -1,81 +1,55 @@
-//! Interactivity: the listeners, styles and state an interactive element (`Div`, `Stateful<Div>`) carries,
-//! and the drag / tooltip types. Owner tag: `"window"`. Behaviour is GPUI 0.2.2's `elements/div.rs`.
+//! Interactivity: listeners, state styles, `ScrollHandle`, drag/tooltip types, and the
+//! `InteractiveElement` / `StatefulInteractiveElement` traits. Owner tag: `"window"`.
 //!
-//! Files: `mod.rs` (the `Interactivity` struct, listener types, `DragMoveEvent`, `AnyDrag`, `AnyTooltip`),
-//! `traits.rs` (`InteractiveElement`, `StatefulInteractiveElement`: the builder methods the app calls),
-//! `phases.rs` (`Interactivity::request_layout` / `prepaint` / `paint` and the style computation),
-//! `listeners.rs` (the mouse, click, hover, scroll and keyboard listeners registered at paint),
-//! `tooltip.rs` (the tooltip state machine), `scroll.rs` (`ScrollHandle`).
-//!
-//! Per-element state that must survive frames (pressed, click start, hover, scroll offset, tooltip) is
-//! `InteractiveElementState`, kept by `GlobalElementId` through `Window::with_element_state`.
+//! Files: `mod.rs` (types, `ScrollHandle`, builder traits), `phases.rs` (layout/prepaint/paint phases and
+//! style resolution), `listeners.rs` (event listeners and tooltip state machine).
 
 mod listeners;
 mod phases;
-mod scroll;
-mod tooltip;
-mod traits;
 
+pub(crate) use listeners::ActiveTooltip;
 pub(crate) use phases::{GroupHitboxes, skips_children};
-pub use scroll::*;
-pub(crate) use tooltip::ActiveTooltip;
-pub use traits::*;
 
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    fmt::Debug,
     marker::PhantomData,
     rc::Rc,
     sync::Arc,
 };
 
 use crate::{
-    AnyView, App, Bounds, ClickEvent, DispatchPhase, ElementId, FocusHandle, HitboxBehavior, KeyContext,
-    KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
-    SharedString, Size, StyleRefinement, TooltipId, Window, WindowControlArea, window::DispatchNodeId,
+    Action, AnyView, App, Bounds, ClickEvent, DispatchPhase, ElementId, FocusHandle, Hitbox, HitboxBehavior,
+    KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, Pixels,
+    Point, ScrollWheelEvent, SharedString, Size, Stateful, StyleRefinement, TooltipId, Window,
+    WindowControlArea, window::DispatchNodeId,
 };
 
-/// A mouse-down listener.
 pub(crate) type MouseDownListener =
-    Box<dyn Fn(&MouseDownEvent, DispatchPhase, &crate::Hitbox, &mut Window, &mut App)>;
-/// A mouse-up listener.
-pub(crate) type MouseUpListener =
-    Box<dyn Fn(&MouseUpEvent, DispatchPhase, &crate::Hitbox, &mut Window, &mut App)>;
-/// A mouse-move listener.
+    Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>;
+pub(crate) type MouseUpListener = Box<dyn Fn(&MouseUpEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>;
 pub(crate) type MouseMoveListener =
-    Box<dyn Fn(&MouseMoveEvent, DispatchPhase, &crate::Hitbox, &mut Window, &mut App)>;
-/// A scroll-wheel listener.
+    Box<dyn Fn(&MouseMoveEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>;
 pub(crate) type ScrollWheelListener =
-    Box<dyn Fn(&ScrollWheelEvent, DispatchPhase, &crate::Hitbox, &mut Window, &mut App)>;
-/// A click listener.
+    Box<dyn Fn(&ScrollWheelEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>;
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-/// A hover listener (`true` on enter, `false` on leave).
 pub(crate) type HoverListener = Box<dyn Fn(&bool, &mut Window, &mut App)>;
-/// A key-down listener.
 pub(crate) type KeyDownListener = Box<dyn Fn(&KeyDownEvent, DispatchPhase, &mut Window, &mut App)>;
-/// An action listener (the action as `Any`).
 pub(crate) type ActionListener = Box<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
-/// A drop listener (the dragged value as `Any`).
 pub(crate) type DropListener = Box<dyn Fn(&dyn Any, &mut Window, &mut App)>;
-/// Whether a shown tooltip is still wanted, given its bounds and its source element's hitbox id.
 pub(crate) type TooltipVisibility =
     Rc<dyn Fn(Bounds<Pixels>, Option<crate::HitboxId>, &mut Window, &mut App) -> bool>;
-/// Builds a tooltip view.
 pub(crate) type TooltipBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
 
-/// A style applied while a named group (an ancestor with `.group(name)`) is hovered or active.
 pub(crate) struct GroupStyle {
-    /// The group name.
     pub(crate) group: SharedString,
-    /// The style refinement.
     pub(crate) style: Box<StyleRefinement>,
 }
 
-/// The drag in progress: what is dragged (`ExternalPaths` for a file drag) and where it started.
+/// The drag in progress: what is dragged (`ExternalPaths` for a file drag) and its type.
 pub struct AnyDrag {
-    /// The dragged value.
     pub(crate) value: Arc<dyn Any>,
-    /// Its type.
     pub(crate) value_type: TypeId,
 }
 
@@ -90,12 +64,11 @@ pub struct DragMoveEvent<T> {
 }
 
 impl<T: 'static> DragMoveEvent<T> {
-    /// The event for a move over an element with `bounds` while `dragged_item` is dragged.
     pub(crate) fn new(event: MouseMoveEvent, bounds: Bounds<Pixels>, dragged_item: Arc<dyn Any>) -> Self {
         DragMoveEvent { event, bounds, drag: PhantomData, dragged_item }
     }
 
-    /// The dragged value (the event holds it, so the app is not needed; the signature is GPUI's).
+    /// The dragged value.
     pub fn drag<'b>(&'b self, _cx: &'b App) -> &'b T {
         self.dragged_item.downcast_ref::<T>().expect("a drag-move listener only sees drags of its type")
     }
@@ -109,49 +82,34 @@ impl<T: 'static> DragMoveEvent<T> {
 /// A tooltip request: the view and how to tell whether it is still wanted.
 #[derive(Clone)]
 pub struct AnyTooltip {
-    /// The tooltip view.
     pub(crate) view: AnyView,
-    /// Where the mouse was when it appeared.
     pub(crate) mouse_position: Point<Pixels>,
-    /// Whether the tooltip is still wanted, given its bounds (it hides when the mouse leaves its element).
     pub(crate) check_visible_and_update: TooltipVisibility,
 }
 
-/// Whether the element (or its group) is pressed (GPUI's `ElementClickedState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ElementClickedState {
-    /// The element's group was pressed.
     pub(crate) group: bool,
-    /// The element itself was pressed.
     pub(crate) element: bool,
 }
 
 impl ElementClickedState {
-    /// Either.
     pub(crate) fn is_clicked(&self) -> bool {
         self.group || self.element
     }
 }
 
-/// State an interactive element keeps across frames (GPUI's `InteractiveElementState`).
 #[derive(Default)]
 pub(crate) struct InteractiveElementState {
-    /// The focus handle it made for itself (`focusable` without a handle).
     pub(crate) focus_handle: Option<FocusHandle>,
-    /// Whether the mouse went down on it or its group (active styles).
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
-    /// Whether it is hovered (hover listeners fire on change).
     pub(crate) hover_state: Option<Rc<RefCell<bool>>>,
-    /// The mouse-down that may become a click.
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
-    /// Scroll offset of a scroll container without a `ScrollHandle`.
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    /// The tooltip timer / shown tooltip.
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
 }
 
 impl InteractiveElementState {
-    /// Whether no per-element state field is populated (so nothing needs to be boxed across frames).
     pub(crate) fn is_empty(&self) -> bool {
         self.focus_handle.is_none()
             && self.clicked_state.is_none()
@@ -165,82 +123,387 @@ impl InteractiveElementState {
 /// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
 #[derive(Default)]
 pub struct Interactivity {
-    /// The element id (`Stateful`), if any.
     pub(crate) element_id: Option<ElementId>,
-    /// Pressed this frame (set at prepaint from the element state).
     pub(crate) active: Option<bool>,
-    /// Hovered this frame (set at paint).
     pub(crate) hovered: Option<bool>,
-    /// The tooltip it shows this frame, if one is visible.
     pub(crate) tooltip_id: Option<TooltipId>,
-    /// The size of its children's bounding box (scroll containers).
     pub(crate) content_size: Size<Pixels>,
-    /// Maximum scrollable extent computed during prepaint (`-scroll_max..=0`), captured by the
-    /// wheel listener so clamped wheel input at an edge skips redundant redraws.
     pub(crate) scroll_max: Size<Pixels>,
-    /// The key context it adds to the dispatch tree.
     pub(crate) key_context: Option<KeyContext>,
-    /// It takes focus (a tracked handle, or one kept in its element state).
     pub(crate) focusable: bool,
-    /// The focus handle it tracks (`track_focus`).
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
-    /// The scroll handle it reports to (`track_scroll`).
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
-    /// The scroll offset cell (from the scroll handle or the element state) of a scroll container.
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    /// The base style (stored inline: elements are already boxed once inside `AnyElement`).
     pub(crate) base_style: StyleRefinement,
-    /// Applied while hovered.
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
-    /// Applied while a group is hovered.
     pub(crate) group_hover_style: Option<GroupStyle>,
-    /// Applied while pressed.
     pub(crate) active_style: Option<Box<StyleRefinement>>,
-    /// Applied while a group is pressed.
     pub(crate) group_active_style: Option<GroupStyle>,
-    /// The group name it defines (`.group(name)`).
     pub(crate) group: Option<SharedString>,
-    /// Mouse-down listeners.
     pub(crate) mouse_down_listeners: Vec<MouseDownListener>,
-    /// Mouse-up listeners.
     pub(crate) mouse_up_listeners: Vec<MouseUpListener>,
-    /// Mouse-move listeners.
     pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
-    /// Scroll-wheel listeners.
     pub(crate) scroll_wheel_listeners: Vec<ScrollWheelListener>,
-    /// Key-down listeners (capture and bubble).
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
-    /// Action listeners by action type.
     pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
-    /// Drop listeners by dragged type.
     pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
-    /// Click listeners.
     pub(crate) click_listeners: Vec<ClickListener>,
-    /// The hover listener.
     pub(crate) hover_listener: Option<HoverListener>,
-    /// The tooltip builder.
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
-    /// The window control area it is (title bar caption and buttons).
     pub(crate) window_control: Option<WindowControlArea>,
-    /// How its hitbox affects the ones under it (`occlude`).
     pub(crate) hitbox_behavior: HitboxBehavior,
-    /// Its position in Tab order, when set on the element.
     pub(crate) tab_index: Option<isize>,
-    /// Whether the handle it makes for itself is a tab stop.
     pub(crate) tab_stop: bool,
-    /// Its dispatch node this frame (pushed at prepaint, made current again at paint).
     pub(crate) dispatch_node: Option<DispatchNodeId>,
-    /// Index into `Window::frame_styles` holding the base+active `Style` resolved in `request_layout`,
-    /// reused by `prepaint` and `paint` when `clicked_state` and hover styles are unchanged.
     pub(crate) cached_style: Option<u32>,
-    /// The `ElementClickedState` under which `cached_style` was computed.
     pub(crate) cached_clicked: ElementClickedState,
 }
 
 impl Interactivity {
-    /// Clears any frame-cached resolved style (called whenever builder fields are mutated).
     #[inline]
     pub(crate) fn invalidate_cached_style(&mut self) {
         self.cached_style = None;
+    }
+}
+
+// --- ScrollHandle ---
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScrollToStrategy {
+    #[default]
+    FirstVisible,
+    Top,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct ScrollHandleState {
+    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) max_offset: Size<Pixels>,
+    pub(crate) child_bounds: Vec<Bounds<Pixels>>,
+    pub(crate) scroll_to_bottom: bool,
+    pub(crate) overflow: Point<Overflow>,
+    pub(crate) active_item: Option<(usize, ScrollToStrategy)>,
+}
+
+/// A handle to a scroll container (`.track_scroll(&handle)`).
+#[derive(Clone, Debug, Default)]
+pub struct ScrollHandle(pub(crate) Rc<RefCell<ScrollHandleState>>);
+
+impl ScrollHandle {
+    /// A new handle.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `self` and `other` point to the same underlying scroll state.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The current offset.
+    pub fn offset(&self) -> Point<Pixels> {
+        *self.0.borrow().offset.borrow()
+    }
+
+    /// Sets the offset (clamped at the next prepaint) and clears any queued deferred scroll request.
+    pub fn set_offset(&self, position: Point<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        state.active_item = None;
+        state.scroll_to_bottom = false;
+        *state.offset.borrow_mut() = position;
+    }
+
+    /// The largest offset (content size plus padding minus container size, two decimals).
+    pub fn max_offset(&self) -> Size<Pixels> {
+        self.0.borrow().max_offset
+    }
+
+    /// The container's bounds last frame.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.0.borrow().bounds
+    }
+
+    /// The bounds of child `ix` last frame.
+    pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.0.borrow().child_bounds.get(ix).copied()
+    }
+
+    /// Scrolls the least that makes child `ix` visible, at the next frame.
+    pub fn scroll_to_item(&self, ix: usize) {
+        self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::FirstVisible));
+    }
+
+    /// Scrolls child `ix` to the top, at the next frame.
+    pub fn scroll_to_top_of_item(&self, ix: usize) {
+        self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::Top));
+    }
+
+    /// Scrolls to the end at the next frame.
+    pub fn scroll_to_bottom(&self) {
+        self.0.borrow_mut().scroll_to_bottom = true;
+    }
+
+    /// How many children the container had last frame.
+    pub fn children_count(&self) -> usize {
+        self.0.borrow().child_bounds.len()
+    }
+}
+
+impl ScrollHandleState {
+    pub(crate) fn scroll_to_active_item(&mut self) {
+        let Some((index, strategy)) = self.active_item else { return };
+        let Some(bounds) = self.child_bounds.get(index).copied() else { return };
+        let container = self.bounds;
+        let overflow = self.overflow;
+        {
+            let mut offset = self.offset.borrow_mut();
+            let fit_axis = |cur: &mut Pixels, b_lo: Pixels, b_hi: Pixels, c_lo: Pixels, c_hi: Pixels| {
+                if b_lo + *cur < c_lo {
+                    *cur = c_lo - b_lo;
+                } else if b_hi + *cur > c_hi {
+                    *cur = c_hi - b_hi;
+                }
+            };
+            if overflow.y == Overflow::Scroll {
+                match strategy {
+                    ScrollToStrategy::FirstVisible => fit_axis(
+                        &mut offset.y,
+                        bounds.top(),
+                        bounds.bottom(),
+                        container.top(),
+                        container.bottom(),
+                    ),
+                    ScrollToStrategy::Top => offset.y = container.top() - bounds.top(),
+                }
+            }
+            if overflow.x == Overflow::Scroll {
+                fit_axis(&mut offset.x, bounds.left(), bounds.right(), container.left(), container.right());
+            }
+        }
+        self.active_item = None;
+    }
+}
+
+// --- Builder traits ---
+
+macro_rules! mouse_listener_methods {
+    ($(
+        $doc:literal $name:ident ($($btn:ident : MouseButton,)?) : $event:ty => $field:ident | $e:ident, $phase:ident, $hitbox:ident, $win:ident | $cond:expr;
+    )*) => {$(
+        #[doc = $doc]
+        fn $name(mut self, $($btn: MouseButton,)? listener: impl Fn(&$event, &mut Window, &mut App) + 'static) -> Self {
+            self.interactivity().$field.push(Box::new(move |$e, $phase, $hitbox, $win, cx| {
+                if $cond { listener($e, $win, cx) }
+            }));
+            self
+        }
+    )*};
+}
+
+/// An element with event listeners and state styles.
+pub trait InteractiveElement: Sized {
+    /// The element's interactivity.
+    fn interactivity(&mut self) -> &mut Interactivity;
+
+    /// Names a group, for `group_hover` / `group_active` on descendants.
+    fn group(mut self, group: impl Into<SharedString>) -> Self {
+        self.interactivity().group = Some(group.into());
+        self
+    }
+
+    /// Gives the element an id, making it stateful (clicks, scrolling, tooltips, hover listeners).
+    fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> {
+        self.interactivity().element_id = Some(id.into());
+        Stateful { element: self }
+    }
+
+    /// Tracks a focus handle (focus styles, key dispatch, tab stops).
+    fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.interactivity().focusable = true;
+        self.interactivity().tracked_focus_handle = Some(focus_handle.clone());
+        self
+    }
+
+    /// Adds a key context (`"TextInput"`); one that does not parse is ignored, as GPUI does.
+    fn key_context<C: TryInto<KeyContext, Error = E>, E: Debug>(mut self, key_context: C) -> Self {
+        if let Ok(key_context) = key_context.try_into() {
+            self.interactivity().key_context = Some(key_context);
+        }
+        self
+    }
+
+    /// Style while hovered.
+    fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.interactivity().hover_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
+    /// Style while the named group is hovered.
+    fn group_hover(
+        mut self,
+        group_name: impl Into<SharedString>,
+        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        self.interactivity().group_hover_style =
+            Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
+        self
+    }
+
+    mouse_listener_methods! {
+        "Bubble-phase left/right/middle mouse down on the element."
+        on_mouse_down(button: MouseButton,): MouseDownEvent => mouse_down_listeners
+            |e, phase, hb, w| phase == DispatchPhase::Bubble && e.button == button && hb.is_hovered(w);
+        "Capture-phase mouse down of any button on the element."
+        capture_any_mouse_down(): MouseDownEvent => mouse_down_listeners
+            |_e, phase, hb, w| phase == DispatchPhase::Capture && hb.is_hovered(w);
+        "Mouse up on the element."
+        on_mouse_up(button: MouseButton,): MouseUpEvent => mouse_up_listeners
+            |e, phase, hb, w| phase == DispatchPhase::Bubble && e.button == button && hb.is_hovered(w);
+        "Mouse down outside the element (capture phase; tests raw bounds as GPUI)."
+        on_mouse_down_out(): MouseDownEvent => mouse_down_listeners
+            |_e, phase, hb, w| phase == DispatchPhase::Capture && !hb.contains(&w.mouse_position());
+        "Mouse up of `button` outside the element (capture phase)."
+        on_mouse_up_out(button: MouseButton,): MouseUpEvent => mouse_up_listeners
+            |e, phase, hb, w| phase == DispatchPhase::Capture && e.button == button && !hb.is_hovered(w);
+        "A mouse move over the element (bubble phase, only while hovered)."
+        on_mouse_move(): MouseMoveEvent => mouse_move_listeners
+            |_e, phase, hb, w| phase == DispatchPhase::Bubble && hb.is_hovered(w);
+        "Scroll wheel over the element."
+        on_scroll_wheel(): ScrollWheelEvent => scroll_wheel_listeners
+            |_e, phase, hb, w| phase == DispatchPhase::Bubble && hb.should_handle_scroll(w);
+    }
+
+    /// Mouse moves while a `T` is dragged over the element.
+    fn on_drag_move<T: 'static>(
+        mut self,
+        listener: impl Fn(&DragMoveEvent<T>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().mouse_move_listeners.push(Box::new(move |event, phase, hitbox, window, cx| {
+            if phase == DispatchPhase::Capture
+                && let Some(drag) = window.active_drag.as_ref()
+                && drag.value_type == TypeId::of::<T>()
+            {
+                let event = DragMoveEvent::new(event.clone(), hitbox.bounds, drag.value.clone());
+                listener(&event, window, cx)
+            }
+        }));
+        self
+    }
+
+    /// Bubble-phase handler of action `A` when the element is on the focus path.
+    fn on_action<A: Action>(mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().action_listeners.push((
+            TypeId::of::<A>(),
+            Box::new(move |action, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && let Some(action) = action.downcast_ref::<A>()
+                {
+                    listener(action, window, cx)
+                }
+            }),
+        ));
+        self
+    }
+
+    /// Bubble-phase key down when the element is on the focus path.
+    fn on_key_down(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
+            if phase == DispatchPhase::Bubble {
+                listener(e, w, cx)
+            }
+        }));
+        self
+    }
+
+    /// Capture-phase key down when the element is on the focus path.
+    fn capture_key_down(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
+            if phase == DispatchPhase::Capture {
+                listener(e, w, cx)
+            }
+        }));
+        self
+    }
+
+    /// A `T` (`ExternalPaths` for files) dropped on the element.
+    fn on_drop<T: 'static>(mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().drop_listeners.push((
+            TypeId::of::<T>(),
+            Box::new(move |value, window, cx| {
+                if let Some(value) = value.downcast_ref::<T>() {
+                    listener(value, window, cx)
+                }
+            }),
+        ));
+        self
+    }
+
+    /// Blocks mouse events and hover for whatever is under the element.
+    fn occlude(mut self) -> Self {
+        self.interactivity().hitbox_behavior = HitboxBehavior::BlockMouse;
+        self
+    }
+
+    /// Makes the element a window control area (caption, minimize, maximize, close).
+    fn window_control_area(mut self, area: WindowControlArea) -> Self {
+        self.interactivity().window_control = Some(area);
+        self
+    }
+}
+
+/// An interactive element with an id: clicks, active styles, scrolling, tooltips, hover listeners.
+pub trait StatefulInteractiveElement: InteractiveElement {
+    /// Scrolls horizontally on overflow.
+    fn overflow_x_scroll(mut self) -> Self {
+        self.interactivity().base_style.overflow.x = Some(Overflow::Scroll);
+        self
+    }
+
+    /// Scrolls vertically on overflow.
+    fn overflow_y_scroll(mut self) -> Self {
+        self.interactivity().base_style.overflow.y = Some(Overflow::Scroll);
+        self
+    }
+
+    /// Reports scroll state to (and takes offsets from) `scroll_handle`.
+    fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
+        self.interactivity().tracked_scroll_handle = Some(scroll_handle.clone());
+        self
+    }
+
+    /// Style while pressed.
+    fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.interactivity().active_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
+    /// Style while the named group is pressed.
+    fn group_active(
+        mut self,
+        group_name: impl Into<SharedString>,
+        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        self.interactivity().group_active_style =
+            Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
+        self
+    }
+
+    /// A click (mouse down and up on the element, or Enter / Space while focused).
+    fn on_click(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().click_listeners.push(Rc::new(listener));
+        self
+    }
+
+    /// Hover enter (`true`) and leave (`false`).
+    fn on_hover(mut self, listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().hover_listener = Some(Box::new(listener));
+        self
+    }
+
+    /// A tooltip shown after the hover delay.
+    fn tooltip(mut self, build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.interactivity().tooltip_builder = Some(Rc::new(build_tooltip));
+        self
     }
 }

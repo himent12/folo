@@ -1,6 +1,5 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/taffy.rs (ToTaffy)
-//! `Style::to_taffy`: GPUI's style-to-taffy mapping. Lengths are scaled to device pixels here (taffy
-//! lays out in device pixels); nothing is rounded here (the layout engine rounds taffy's output).
+//! `Style::to_taffy`: GPUI's style-to-taffy mapping (lengths scaled to device pixels, unrounded).
 
 use super::Style;
 use crate::{AbsoluteLength, DefiniteLength, Edges, Length, Pixels, Point, Size};
@@ -21,10 +20,13 @@ impl Style {
     }
 }
 
-/// `grid-template-columns: repeat(<count>, minmax(0, 1fr))`, as GPUI's `grid_cols` / `grid_rows`.
 fn to_grid_repeat(unit: &Option<u16>) -> Vec<GridTemplateComponent<String>> {
     use taffy::style_helpers::{fr, length, minmax, repeat};
     unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])]).unwrap_or_default()
+}
+
+fn absolute_px(length: &AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
+    f32::from(length.to_pixels(rem_size)) * scale_factor
 }
 
 impl ToTaffy<taffy::style::Style> for Style {
@@ -42,10 +44,10 @@ impl ToTaffy<taffy::style::Style> for Style {
             margin: self.margin.to_taffy(rem_size, scale_factor),
             padding: self.padding.to_taffy(rem_size, scale_factor),
             border: self.border_widths.to_taffy(rem_size, scale_factor),
-            align_items: self.align_items.map(|x| x.into()),
-            align_self: self.align_self.map(|x| x.into()),
-            align_content: self.align_content.map(|x| x.into()),
-            justify_content: self.justify_content.map(|x| x.into()),
+            align_items: self.align_items.map(Into::into),
+            align_self: self.align_self.map(Into::into),
+            align_content: self.align_content.map(Into::into),
+            justify_content: self.justify_content.map(Into::into),
             gap: self.gap.to_taffy(rem_size, scale_factor),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
@@ -59,72 +61,9 @@ impl ToTaffy<taffy::style::Style> for Style {
     }
 }
 
-/// `pixels * scale_factor` for an absolute length (rems resolved first).
-fn absolute_px(length: &AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
-    match length {
-        AbsoluteLength::Pixels(pixels) => f32::from(*pixels) * scale_factor,
-        AbsoluteLength::Rems(rems) => f32::from(*rems * rem_size) * scale_factor,
-    }
-}
-
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
         absolute_px(self, rem_size, scale_factor)
-    }
-}
-
-impl ToTaffy<LengthPercentageAuto> for Length {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> LengthPercentageAuto {
-        match self {
-            Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
-            Length::Auto => LengthPercentageAuto::auto(),
-        }
-    }
-}
-
-impl ToTaffy<Dimension> for Length {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Dimension {
-        match self {
-            Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
-            Length::Auto => Dimension::auto(),
-        }
-    }
-}
-
-impl ToTaffy<LengthPercentage> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> LengthPercentage {
-        match self {
-            DefiniteLength::Absolute(length) => {
-                LengthPercentage::length(absolute_px(length, rem_size, scale_factor))
-            }
-            DefiniteLength::Fraction(fraction) => LengthPercentage::percent(*fraction),
-        }
-    }
-}
-
-impl ToTaffy<LengthPercentageAuto> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> LengthPercentageAuto {
-        match self {
-            DefiniteLength::Absolute(length) => {
-                LengthPercentageAuto::length(absolute_px(length, rem_size, scale_factor))
-            }
-            DefiniteLength::Fraction(fraction) => LengthPercentageAuto::percent(*fraction),
-        }
-    }
-}
-
-impl ToTaffy<Dimension> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Dimension {
-        match self {
-            DefiniteLength::Absolute(AbsoluteLength::Pixels(pixels)) => {
-                Dimension::length(f32::from(*pixels) * scale_factor)
-            }
-            // GPUI multiplies in `Pixels` here (`rems * rem_size * scale_factor`); same rounding as above.
-            DefiniteLength::Absolute(AbsoluteLength::Rems(rems)) => {
-                Dimension::length(f32::from(*rems * rem_size * scale_factor))
-            }
-            DefiniteLength::Fraction(fraction) => Dimension::percent(*fraction),
-        }
     }
 }
 
@@ -134,10 +73,33 @@ impl ToTaffy<LengthPercentage> for AbsoluteLength {
     }
 }
 
-impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
-where
-    T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
-{
+macro_rules! impl_length_to_taffy {
+    (definite $($out:ident),+ $(,)?) => {$(
+        impl ToTaffy<$out> for DefiniteLength {
+            fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> $out {
+                match self {
+                    DefiniteLength::Absolute(length) => $out::length(absolute_px(length, rem_size, scale_factor)),
+                    DefiniteLength::Fraction(fraction) => $out::percent(*fraction),
+                }
+            }
+        }
+    )+};
+    (auto $($out:ident),+ $(,)?) => {$(
+        impl ToTaffy<$out> for Length {
+            fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> $out {
+                match self {
+                    Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
+                    Length::Auto => $out::auto(),
+                }
+            }
+        }
+    )+};
+}
+
+impl_length_to_taffy!(definite LengthPercentage, LengthPercentageAuto, Dimension);
+impl_length_to_taffy!(auto LengthPercentageAuto, Dimension);
+
+impl<T: ToTaffy<U> + Clone + Debug + Default + PartialEq, U> ToTaffy<TaffySize<U>> for Size<T> {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
         TaffySize {
             width: self.width.to_taffy(rem_size, scale_factor),
@@ -146,10 +108,7 @@ where
     }
 }
 
-impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
-where
-    T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
-{
+impl<T: ToTaffy<U> + Clone + Debug + Default + PartialEq, U> ToTaffy<TaffyRect<U>> for Edges<T> {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffyRect<U> {
         TaffyRect {
             top: self.top.to_taffy(rem_size, scale_factor),
@@ -160,42 +119,20 @@ where
     }
 }
 
-impl<T, T2> From<TaffyPoint<T>> for Point<T2>
-where
-    T: Into<T2>,
-    T2: Clone + Debug + Default + PartialEq,
-{
-    fn from(point: TaffyPoint<T>) -> Point<T2> {
-        Point { x: point.x.into(), y: point.y.into() }
-    }
+macro_rules! impl_taffy_pair_from {
+    ($( $local:ident <=> $taffy:ident { $a:ident, $b:ident } )*) => {$(
+        impl<T: Into<U>, U: Clone + Debug + Default + PartialEq> From<$taffy<T>> for $local<U> {
+            fn from(v: $taffy<T>) -> Self { Self { $a: v.$a.into(), $b: v.$b.into() } }
+        }
+        impl<T: Into<U> + Clone + Debug + Default + PartialEq, U> From<$local<T>> for $taffy<U> {
+            fn from(v: $local<T>) -> Self { Self { $a: v.$a.into(), $b: v.$b.into() } }
+        }
+    )*};
 }
 
-impl<T, T2> From<Point<T>> for TaffyPoint<T2>
-where
-    T: Into<T2> + Clone + Debug + Default + PartialEq,
-{
-    fn from(val: Point<T>) -> Self {
-        TaffyPoint { x: val.x.into(), y: val.y.into() }
-    }
-}
-
-impl<T, U> From<TaffySize<T>> for Size<U>
-where
-    T: Into<U>,
-    U: Clone + Debug + Default + PartialEq,
-{
-    fn from(taffy_size: TaffySize<T>) -> Self {
-        Size { width: taffy_size.width.into(), height: taffy_size.height.into() }
-    }
-}
-
-impl<T, U> From<Size<T>> for TaffySize<U>
-where
-    T: Into<U> + Clone + Debug + Default + PartialEq,
-{
-    fn from(size: Size<T>) -> Self {
-        TaffySize { width: size.width.into(), height: size.height.into() }
-    }
+impl_taffy_pair_from! {
+    Point <=> TaffyPoint { x, y }
+    Size <=> TaffySize { width, height }
 }
 
 /// The space available to lay an element out in (GPUI's `AvailableSpace`).
@@ -220,7 +157,7 @@ impl AvailableSpace {
 impl From<AvailableSpace> for taffy::style::AvailableSpace {
     fn from(space: AvailableSpace) -> Self {
         match space {
-            AvailableSpace::Definite(Pixels(value)) => Self::Definite(value),
+            AvailableSpace::Definite(Pixels(v)) => Self::Definite(v),
             AvailableSpace::MinContent => Self::MinContent,
             AvailableSpace::MaxContent => Self::MaxContent,
         }
@@ -230,7 +167,7 @@ impl From<AvailableSpace> for taffy::style::AvailableSpace {
 impl From<taffy::style::AvailableSpace> for AvailableSpace {
     fn from(space: taffy::style::AvailableSpace) -> Self {
         match space {
-            taffy::style::AvailableSpace::Definite(value) => Self::Definite(Pixels(value)),
+            taffy::style::AvailableSpace::Definite(v) => Self::Definite(Pixels(v)),
             taffy::style::AvailableSpace::MinContent => Self::MinContent,
             taffy::style::AvailableSpace::MaxContent => Self::MaxContent,
         }
@@ -245,6 +182,6 @@ impl From<Pixels> for AvailableSpace {
 
 impl From<Size<Pixels>> for Size<AvailableSpace> {
     fn from(size: Size<Pixels>) -> Self {
-        Size { width: AvailableSpace::Definite(size.width), height: AvailableSpace::Definite(size.height) }
+        size.map(AvailableSpace::Definite)
     }
 }

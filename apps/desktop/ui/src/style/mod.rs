@@ -1,6 +1,5 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/style.rs
-//! `Style`, `StyleRefinement` and the style value types (GPUI's `style.rs`): what an element's layout
-//! and paint read. The taffy mapping is in `taffy.rs`, painting in `paint.rs`.
+//! `Style`, `StyleRefinement` and the style value types (GPUI's `style.rs`).
 
 mod layout;
 mod paint;
@@ -40,9 +39,9 @@ pub enum ObjectFit {
 impl ObjectFit {
     /// Where an image of `image_size` lands inside `bounds`.
     pub fn get_bounds(&self, bounds: Bounds<Pixels>, image_size: Size<DevicePixels>) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
-        let image_ratio = image_size.width / image_size.height;
-        let bounds_ratio = bounds.size.width / bounds.size.height;
+        let img = image_size.map(|d| Pixels::from(u32::from(d)));
+        let fit_w = || size(bounds.size.width, img.height * (bounds.size.width / img.width));
+        let fit_h = || size(img.width * (bounds.size.height / img.height), bounds.size.height);
         let centered = |new_size: Size<Pixels>| Bounds {
             origin: point(
                 bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
@@ -50,33 +49,19 @@ impl ObjectFit {
             ),
             size: new_size,
         };
-        let contain = || {
-            if bounds_ratio > image_ratio {
-                size(image_size.width * (bounds.size.height / image_size.height), bounds.size.height)
-            } else {
-                size(bounds.size.width, image_size.height * (bounds.size.width / image_size.width))
-            }
-        };
-
+        let wider = bounds.size.width / bounds.size.height > img.width / img.height;
         match self {
             ObjectFit::Fill => bounds,
-            ObjectFit::Contain => centered(contain()),
+            ObjectFit::Contain => centered(if wider { fit_h() } else { fit_w() }),
+            ObjectFit::Cover => centered(if wider { fit_w() } else { fit_h() }),
             ObjectFit::ScaleDown => {
-                if image_size.width > bounds.size.width || image_size.height > bounds.size.height {
-                    centered(contain())
+                if img.width > bounds.size.width || img.height > bounds.size.height {
+                    centered(if wider { fit_h() } else { fit_w() })
                 } else {
-                    centered(image_size)
+                    centered(img)
                 }
             }
-            ObjectFit::Cover => {
-                let new_size = if bounds_ratio > image_ratio {
-                    size(bounds.size.width, image_size.height * (bounds.size.width / image_size.width))
-                } else {
-                    size(image_size.width * (bounds.size.height / image_size.height), bounds.size.height)
-                };
-                centered(new_size)
-            }
-            ObjectFit::None => Bounds { origin: bounds.origin, size: image_size },
+            ObjectFit::None => Bounds { origin: bounds.origin, size: img },
         }
     }
 }
@@ -108,76 +93,41 @@ refineable! {
     /// The CSS-like style of an element, set through the [`Styled`](crate::Styled) methods.
     #[derive(Clone, Debug)]
     pub struct Style / #[derive(Clone, Debug, Default, PartialEq)] StyleRefinement {
-        /// The layout algorithm for the children.
-        plain display: Display,
-        /// Whether the element is painted.
-        plain visibility: Visibility,
-        /// How overflowing children affect layout (and whether they are clipped).
-        nested overflow: Point<Overflow> => PointRefinement<Overflow>,
-        /// Space reserved for the scrollbars of `Overflow::Scroll` nodes.
-        plain scrollbar_width: AbsoluteLength,
-        /// Whether both axes may scroll at the same time.
-        plain allow_concurrent_scroll: bool,
-        /// Whether scrolling is restricted to the axis the wheel indicates (shift for x).
-        plain restrict_scroll_to_axis: bool,
-        /// What `inset` is relative to.
-        plain position: Position,
-        /// Offsets from the position the layout gives.
-        nested inset: Edges<Length> => EdgesRefinement<Length>,
-        /// The initial size.
-        nested size: Size<Length> => SizeRefinement<Length>,
-        /// The minimum size.
-        nested min_size: Size<Length> => SizeRefinement<Length>,
-        /// The maximum size.
-        nested max_size: Size<Length> => SizeRefinement<Length>,
-        /// The preferred aspect ratio (width divided by height).
-        opt aspect_ratio: f32,
-        /// The margin on each side.
-        nested margin: Edges<Length> => EdgesRefinement<Length>,
-        /// The padding on each side.
-        nested padding: Edges<DefiniteLength> => EdgesRefinement<DefiniteLength>,
-        /// The border width on each side.
-        nested border_widths: Edges<AbsoluteLength> => EdgesRefinement<AbsoluteLength>,
-        /// How the children are aligned on the cross axis.
-        opt align_items: AlignItems,
-        /// How this element is aligned on its parent's cross axis (falls back to the parent's `align_items`).
-        opt align_self: AlignSelf,
-        /// How lines of content are aligned on the cross axis.
-        opt align_content: AlignContent,
-        /// How the children are aligned on the main axis.
-        opt justify_content: JustifyContent,
-        /// The gaps between children.
-        nested gap: Size<DefiniteLength> => SizeRefinement<DefiniteLength>,
-        /// The main axis direction.
-        plain flex_direction: FlexDirection,
-        /// Whether children wrap onto several lines.
-        plain flex_wrap: FlexWrap,
-        /// The initial main-axis size.
-        plain flex_basis: Length,
-        /// How much this element grows into free space (0 by default).
-        plain flex_grow: f32,
-        /// How much this element shrinks when space is short (1 by default).
-        plain flex_shrink: f32,
-        /// The fill.
-        opt background: Fill,
-        /// The border color.
-        opt border_color: Hsla,
-        /// Solid or dashed borders.
-        plain border_style: BorderStyle,
-        /// The corner radii.
-        nested corner_radii: Corners<AbsoluteLength> => CornersRefinement<AbsoluteLength>,
-        /// The box shadow layers.
-        plain box_shadow: Vec<BoxShadow>,
-        /// The text style this element sets for its children (replaced as a whole by a refinement).
-        plain text: TextStyleRefinement,
-        /// The mouse cursor over this element.
-        opt mouse_cursor: CursorStyle,
-        /// The opacity of this element and its children.
-        opt opacity: f32,
-        /// The number of grid columns (Tailwind `grid-cols-<n>`).
-        opt grid_cols: u16,
-        /// The number of grid rows (Tailwind `grid-rows-<n>`).
-        opt grid_rows: u16,
+        "The layout algorithm for the children." plain display: Display,
+        "Whether the element is painted." plain visibility: Visibility,
+        "How overflowing children affect layout (and whether they are clipped)." nested overflow: Point<Overflow> => PointRefinement<Overflow>,
+        "Space reserved for the scrollbars of `Overflow::Scroll` nodes." plain scrollbar_width: AbsoluteLength,
+        "Whether both axes may scroll at the same time." plain allow_concurrent_scroll: bool,
+        "Whether scrolling is restricted to the axis the wheel indicates (shift for x)." plain restrict_scroll_to_axis: bool,
+        "What `inset` is relative to." plain position: Position,
+        "Offsets from the position the layout gives." nested inset: Edges<Length> => EdgesRefinement<Length>,
+        "The initial size." nested size: Size<Length> => SizeRefinement<Length>,
+        "The minimum size." nested min_size: Size<Length> => SizeRefinement<Length>,
+        "The maximum size." nested max_size: Size<Length> => SizeRefinement<Length>,
+        "The preferred aspect ratio (width divided by height)." opt aspect_ratio: f32,
+        "The margin on each side." nested margin: Edges<Length> => EdgesRefinement<Length>,
+        "The padding on each side." nested padding: Edges<DefiniteLength> => EdgesRefinement<DefiniteLength>,
+        "The border width on each side." nested border_widths: Edges<AbsoluteLength> => EdgesRefinement<AbsoluteLength>,
+        "How the children are aligned on the cross axis." opt align_items: AlignItems,
+        "How this element is aligned on its parent's cross axis." opt align_self: AlignSelf,
+        "How lines of content are aligned on the cross axis." opt align_content: AlignContent,
+        "How the children are aligned on the main axis." opt justify_content: JustifyContent,
+        "The gaps between children." nested gap: Size<DefiniteLength> => SizeRefinement<DefiniteLength>,
+        "The main axis direction." plain flex_direction: FlexDirection,
+        "Whether children wrap onto several lines." plain flex_wrap: FlexWrap,
+        "The initial main-axis size." plain flex_basis: Length,
+        "How much this element grows into free space (0 by default)." plain flex_grow: f32,
+        "How much this element shrinks when space is short (1 by default)." plain flex_shrink: f32,
+        "The fill." opt background: Fill,
+        "The border color." opt border_color: Hsla,
+        "Solid or dashed borders." plain border_style: BorderStyle,
+        "The corner radii." nested corner_radii: Corners<AbsoluteLength> => CornersRefinement<AbsoluteLength>,
+        "The box shadow layers." plain box_shadow: Vec<BoxShadow>,
+        "The text style this element sets for its children." plain text: TextStyleRefinement,
+        "The mouse cursor over this element." opt mouse_cursor: CursorStyle,
+        "The opacity of this element and its children." opt opacity: f32,
+        "The number of grid columns (Tailwind `grid-cols-<n>`)." opt grid_cols: u16,
+        "The number of grid rows (Tailwind `grid-rows-<n>`)." opt grid_rows: u16,
     }
 }
 
@@ -226,17 +176,16 @@ impl Default for Style {
 impl Style {
     /// Whether the background is set and not transparent.
     pub fn has_opaque_background(&self) -> bool {
-        self.background.as_ref().is_some_and(|fill| fill.color().is_some_and(|color| !color.is_transparent()))
+        self.background.as_ref().is_some_and(|fill| fill.color().is_some_and(|c| !c.is_transparent()))
     }
 
     /// The text style this element sets, if it sets any field.
     pub fn text_style(&self) -> Option<&TextStyleRefinement> {
-        if self.text.is_some() { Some(&self.text) } else { None }
+        self.text.is_some().then_some(&self.text)
     }
 
     /// Whether the border is drawn: a visible color and a non-zero width on some side.
     pub fn is_border_visible(&self) -> bool {
-        self.border_color.is_some_and(|color| !color.is_transparent())
-            && self.border_widths.any(|length| !length.is_zero())
+        self.border_color.is_some_and(|c| !c.is_transparent()) && self.border_widths.any(|l| !l.is_zero())
     }
 }

@@ -1,35 +1,91 @@
-//! Key bindings and the keymap: `KeyBinding::new(keystrokes, action, context)`, `Keymap` and matching a
-//! keystroke against the bindings under a context stack. Owner tag: `"runtime"`.
-//!
-//! The app binds single keystrokes only, with either no context or one bare identifier (`"TextInput"`,
-//! `"FoloApp"`), so a binding is one `KeybindingKeystroke` and `KeyBindingContextPredicate` is an identifier.
-//! Precedence follows GPUI: the deepest matching context wins, then the binding added last. A binding
-//! with no context counts as matching at the deepest level (GPUI's `binding_enabled`), so among equally
-//! deep matches the later binding wins whether or not it names a context.
-
-mod context;
-
-pub use context::*;
+//! Key bindings, key contexts, and the keymap: `KeyContext`, `KeyBindingContextPredicate`,
+//! `KeyBinding::new(keystrokes, action, context)`, and `Keymap`. Owner tag: `"runtime"`.
 
 use std::rc::Rc;
 
 use smallvec::SmallVec;
 
-use crate::{Action, KeybindingKeystroke, Keystroke};
+use crate::{Action, KeybindingKeystroke, Keystroke, SharedString};
+
+/// The identifiers an element in the dispatch tree adds to the context stack.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeyContext(pub(crate) SmallVec<[SharedString; 1]>);
+
+impl KeyContext {
+    /// Parses a context: space-separated identifiers (the app passes one).
+    pub fn parse(source: &str) -> anyhow::Result<Self> {
+        let mut context = KeyContext::default();
+        for identifier in source.split_whitespace() {
+            anyhow::ensure!(is_identifier(identifier), "invalid key context identifier {identifier:?}");
+            context.add(SharedString::from(identifier.to_string()));
+        }
+        Ok(context)
+    }
+
+    /// Adds an identifier.
+    pub fn add<I: Into<SharedString>>(&mut self, identifier: I) {
+        self.0.push(identifier.into());
+    }
+
+    /// Whether the context has `identifier`.
+    pub fn contains(&self, identifier: &str) -> bool {
+        self.0.iter().any(|i| i.as_str() == identifier)
+    }
+
+    /// Whether it has no identifiers.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl TryFrom<&str> for KeyContext {
+    type Error = anyhow::Error;
+    fn try_from(value: &str) -> anyhow::Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// When a binding applies: a single identifier predicate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyBindingContextPredicate {
+    /// Active when some context on the stack contains the identifier.
+    Identifier(SharedString),
+}
+
+impl KeyBindingContextPredicate {
+    /// Parses a predicate (an identifier; anything else is an error).
+    pub fn parse(source: &str) -> anyhow::Result<Self> {
+        let source = source.trim();
+        anyhow::ensure!(
+            is_identifier(source),
+            "unsupported key context predicate {source:?} (only a single identifier is supported)"
+        );
+        Ok(Self::Identifier(SharedString::from(source.to_string())))
+    }
+
+    /// Deepest 1-based depth in `contexts` (root first) where the predicate matches, or `None`.
+    pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> {
+        match self {
+            Self::Identifier(name) => contexts.iter().rposition(|c| c.contains(name)).map(|ix| ix + 1),
+        }
+    }
+}
+
+fn is_identifier(source: &str) -> bool {
+    let mut chars = source.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
 
 /// One key binding: keystrokes, the action they dispatch, and the context it is active in.
 pub struct KeyBinding {
-    /// The keystroke sequence (one keystroke for every binding the app makes).
     pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>,
-    /// The action to dispatch.
     pub(crate) action: Box<dyn Action>,
-    /// Where the binding applies; `None` is everywhere.
     pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>,
 }
 
 impl KeyBinding {
-    /// A binding of `keystrokes` (`"ctrl-shift-l"`; space-separated for a sequence) to `action` in `context`.
-    /// Panics on a keystroke or context that does not parse, as GPUI does.
+    /// A binding of `keystrokes` to `action` in `context`. Panics on invalid syntax, as GPUI does.
     pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Self {
         Self::load(keystrokes, Box::new(action), context).expect("invalid key binding")
     }
@@ -55,13 +111,11 @@ impl KeyBinding {
         self.action.as_ref()
     }
 
-    /// Whether `typed` is this binding's keystroke sequence.
     pub(crate) fn match_keystrokes(&self, typed: &[Keystroke]) -> bool {
         self.keystrokes.len() == typed.len()
             && self.keystrokes.iter().zip(typed).all(|(target, typed)| typed.should_match(target))
     }
 
-    /// The deepest context depth this binding is enabled at under `contexts` (GPUI's `binding_enabled`).
     fn enabled_depth(&self, contexts: &[KeyContext]) -> Option<usize> {
         match &self.context_predicate {
             Some(predicate) => predicate.depth_of(contexts),
@@ -73,7 +127,6 @@ impl KeyBinding {
 /// Every binding, in the order added.
 #[derive(Default)]
 pub struct Keymap {
-    /// The bindings.
     pub(crate) bindings: Vec<KeyBinding>,
 }
 
@@ -98,9 +151,8 @@ impl Keymap {
                 binding.match_keystrokes(input).then_some((depth, ix, binding))
             })
             .collect();
-        // Deeper first, then later first.
-        matched.sort_by(|(depth_a, ix_a, _), (depth_b, ix_b, _)| depth_b.cmp(depth_a).then(ix_b.cmp(ix_a)));
-        matched.into_iter().map(|(_, _, binding)| binding).collect()
+        matched.sort_by(|(da, ia, _), (db, ib, _)| db.cmp(da).then(ib.cmp(ia)));
+        matched.into_iter().map(|(_, _, b)| b).collect()
     }
 }
 
@@ -128,14 +180,12 @@ mod tests {
         ]);
         let typed = [Keystroke::parse("ctrl-a").unwrap()];
         let stack = [ctx("FoloApp"), ctx("TextInput")];
-        // No context counts as the deepest level; among equals the later binding wins (GPUI).
         assert_eq!(
             names(&keymap.bindings_for_input(&typed, &stack)),
             ["keymap_test::Global", "keymap_test::InInput", "keymap_test::InApp"]
         );
-        let outside = [ctx("FoloApp")];
         assert_eq!(
-            names(&keymap.bindings_for_input(&typed, &outside)),
+            names(&keymap.bindings_for_input(&typed, &[ctx("FoloApp")])),
             ["keymap_test::Global", "keymap_test::InApp"]
         );
         keymap.add_bindings([KeyBinding::new("ctrl-a", Later, Some("TextInput"))]);
@@ -146,24 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn keystrokes_must_match_exactly() {
+    fn keystrokes_and_predicates_match_gpui() {
         let mut keymap = Keymap::default();
         keymap.add_bindings([KeyBinding::new("ctrl-shift-l", Global, None)]);
-        let hit = [Keystroke::parse("ctrl-shift-l").unwrap()];
-        let miss = [Keystroke::parse("ctrl-l").unwrap()];
-        assert_eq!(keymap.bindings_for_input(&hit, &[]).len(), 1);
-        assert!(keymap.bindings_for_input(&miss, &[]).is_empty());
+        assert_eq!(keymap.bindings_for_input(&[Keystroke::parse("ctrl-shift-l").unwrap()], &[]).len(), 1);
+        assert!(keymap.bindings_for_input(&[Keystroke::parse("ctrl-l").unwrap()], &[]).is_empty());
         assert!(KeyBinding::load("  ", Box::new(Global), None).is_err());
         assert!(KeyBinding::load("a", Box::new(Global), Some("a && b")).is_err());
-    }
 
-    #[test]
-    fn predicate_depth_is_gpuis() {
         let p = KeyBindingContextPredicate::parse("TextInput").unwrap();
         assert_eq!(p.depth_of(&[ctx("FoloApp"), ctx("TextInput")]), Some(2));
         assert_eq!(p.depth_of(&[ctx("TextInput"), ctx("FoloApp")]), Some(1));
         assert_eq!(p.depth_of(&[ctx("FoloApp")]), None);
-        assert!(ctx("a b").contains("b"));
-        assert!(KeyContext::parse("9x").is_err());
+        assert!(ctx("a b").contains("b") && KeyContext::parse("9x").is_err());
     }
 }
