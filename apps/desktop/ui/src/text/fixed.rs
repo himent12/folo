@@ -10,7 +10,6 @@ use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 
-/// Font units per em of the fixed font.
 const UNITS_PER_EM: u32 = 1000;
 /// The advance of every glyph, in ems.
 pub const FIXED_ADVANCE_EM: f32 = 0.6;
@@ -106,28 +105,27 @@ impl PlatformTextSystem for FixedTextSystem {
         if w < 0 || h < 0 {
             return Err(anyhow!("negative raster bounds {raster_bounds:?}"));
         }
-        let bytes_per_pixel = if params.is_emoji { 4 } else { 1 };
-        Ok((raster_bounds.size, vec![255; w as usize * h as usize * bytes_per_pixel]))
+        let bpp = if params.is_emoji { 4 } else { 1 };
+        Ok((raster_bounds.size, vec![255; w as usize * h as usize * bpp]))
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
         let advance = font_size * FIXED_ADVANCE_EM;
-        let mut x = px(0.);
-        let mut start = 0;
+        let (mut x, mut start) = (px(0.), 0);
         let mut shaped = Vec::with_capacity(runs.len());
         for run in runs {
             let end = (start + run.len).min(text.len());
             let glyphs = text[start..end]
                 .char_indices()
                 .map(|(i, ch)| {
-                    let glyph = ShapedGlyph {
+                    let g = ShapedGlyph {
                         id: GlyphId(ch as u32),
                         position: point(x, px(0.)),
                         index: start + i,
                         is_emoji: false,
                     };
                     x += advance;
-                    glyph
+                    g
                 })
                 .collect();
             shaped.push(ShapedRun { font_id: run.font_id, glyphs });
@@ -154,7 +152,7 @@ mod tests {
     use crate::{Point, font};
 
     #[test]
-    fn lays_out_fixed_advances_across_runs() {
+    fn lays_out_fixed_advances_across_runs_and_solid_masks() {
         let ts = FixedTextSystem::new();
         let a = ts.font_id(&font("A")).unwrap();
         let b = ts.font_id(&font("B")).unwrap();
@@ -164,18 +162,12 @@ mod tests {
             px(10.),
             &[FontRun { len: 3, font_id: a }, FontRun { len: 3, font_id: b }],
         );
-        assert_eq!(line.len, 6);
-        assert_eq!(line.width, px(30.));
-        assert_eq!((line.ascent, line.descent), (px(8.), px(2.)));
+        assert_eq!((line.len, line.width, line.ascent, line.descent), (6, px(30.), px(8.), px(2.)));
         let indices: Vec<usize> = line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.index)).collect();
         assert_eq!(indices, [0, 1, 3, 4, 5]);
         assert_eq!(line.runs[1].glyphs[0].position.x, px(12.));
         assert_eq!(line.runs[1].glyphs[0].id, GlyphId('l' as u32));
-    }
 
-    #[test]
-    fn masks_are_solid_blocks() {
-        let ts = FixedTextSystem::new();
         let params = RenderGlyphParams {
             font_id: FontId(0),
             glyph_id: GlyphId('x' as u32),
@@ -185,11 +177,12 @@ mod tests {
             is_emoji: false,
         };
         let bounds = ts.glyph_raster_bounds(&params).unwrap();
-        assert_eq!(bounds.origin.y, DevicePixels(-16));
-        assert_eq!(bounds.size, size(DevicePixels(12), DevicePixels(20)));
+        assert_eq!(
+            (bounds.origin.y, bounds.size),
+            (DevicePixels(-16), size(DevicePixels(12), DevicePixels(20)))
+        );
         let (sz, mask) = ts.rasterize_glyph(&params, bounds).unwrap();
-        assert_eq!(sz, bounds.size);
-        assert!(mask.len() == 240 && mask.iter().all(|&a| a == 255));
+        assert!(sz == bounds.size && mask.len() == 240 && mask.iter().all(|&a| a == 255));
         let space = RenderGlyphParams { glyph_id: GlyphId(' ' as u32), ..params };
         assert_eq!(ts.glyph_raster_bounds(&space).unwrap(), Bounds::default());
     }

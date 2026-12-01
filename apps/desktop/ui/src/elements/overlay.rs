@@ -1,11 +1,12 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/elements/anchored.rs (the fit and snap rules)
-//! `anchored()`: positions its children at a point (or its own layout position), anchored by a corner, and
-//! keeps them inside the window (`snap_to_window_with_margin`). Owner tag: `"elements"`.
+//! Overlay elements: `anchored()` (corner-anchored positioning with window snapping / corner flip) and
+//! `deferred(child)` (lays out in place, paints after the tree ordered by priority). Owner tag: `"elements"`.
 
 use std::panic;
 
 use smallvec::SmallVec;
 
+use super::{children_bounds_size, impl_into_element};
 use crate::{
     AnyElement, App, Axis, Bounds, Corner, Display, Edges, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
@@ -34,15 +35,10 @@ pub enum AnchoredFitMode {
 
 /// The anchored element.
 pub struct Anchored {
-    /// The children.
     pub(crate) children: SmallVec<[AnyElement; 2]>,
-    /// The corner placed at the position.
     pub(crate) anchor_corner: Corner,
-    /// How it stays on screen.
     pub(crate) fit_mode: AnchoredFitMode,
-    /// Where (window px); `None` is its own layout position.
     pub(crate) anchor_position: Option<Point<Pixels>>,
-    /// Added to the position.
     pub(crate) offset: Option<Point<Pixels>>,
 }
 
@@ -52,19 +48,16 @@ impl Anchored {
         self.anchor_corner = anchor;
         self
     }
-
     /// Where to put it (window px).
     pub fn position(mut self, anchor: Point<Pixels>) -> Self {
         self.anchor_position = Some(anchor);
         self
     }
-
     /// An offset added to the position.
     pub fn offset(mut self, offset: Point<Pixels>) -> Self {
         self.offset = Some(offset);
         self
     }
-
     /// Keeps it inside the window, `edges` from its sides.
     pub fn snap_to_window_with_margin(mut self, edges: impl Into<Edges<Pixels>>) -> Self {
         self.fit_mode = AnchoredFitMode::SnapToWindowWithMargin(edges.into());
@@ -80,8 +73,7 @@ impl ParentElement for Anchored {
 
 /// What `Anchored::request_layout` keeps: the children's layout ids.
 pub struct AnchoredState {
-    /// The children's layout ids.
-    pub(crate) child_layout_ids: SmallVec<[crate::LayoutId; 4]>,
+    pub(crate) child_layout_ids: SmallVec<[LayoutId; 4]>,
 }
 
 impl Element for Anchored {
@@ -91,15 +83,14 @@ impl Element for Anchored {
     fn id(&self) -> Option<ElementId> {
         None
     }
-
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
         None
     }
 
     fn request_layout(
         &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, AnchoredState) {
@@ -112,24 +103,17 @@ impl Element for Anchored {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        request_layout: &mut AnchoredState,
+        state: &mut AnchoredState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if request_layout.child_layout_ids.is_empty() {
+        if state.child_layout_ids.is_empty() {
             return;
         }
-        let mut child_min = point(Pixels::MAX, Pixels::MAX);
-        let mut child_max = point(Pixels::MIN, Pixels::MIN);
-        for child_layout_id in &request_layout.child_layout_ids {
-            let child_bounds = window.layout_bounds(*child_layout_id);
-            child_min = child_min.min(&child_bounds.origin);
-            child_max = child_max.max(&child_bounds.bottom_right());
-        }
-        let size: Size<Pixels> = (child_max - child_min).into();
+        let size = children_bounds_size(&state.child_layout_ids, window, None);
         let limits = Bounds { origin: Point::default(), size: window.viewport_size() };
         let desired = fit(
             self.anchor_position.unwrap_or(bounds.origin),
@@ -140,21 +124,20 @@ impl Element for Anchored {
             limits,
         );
         let offset = desired.origin - bounds.origin;
-        let offset = point(offset.x.round(), offset.y.round());
-        window.with_element_offset(offset, |window| {
+        window.with_element_offset(point(offset.x.round(), offset.y.round()), |window| {
             for child in &mut self.children {
                 child.prepaint(window, cx);
             }
-        })
+        });
     }
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut AnchoredState,
-        _prepaint: &mut (),
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut AnchoredState,
+        _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -164,16 +147,9 @@ impl Element for Anchored {
     }
 }
 
-impl IntoElement for Anchored {
-    type Element = Self;
+impl_into_element!(Anchored);
 
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-/// Where an anchored box of `size` lands (window px): GPUI's `AnchoredPositionMode::Window` placement,
-/// then its corner switch (`SwitchAnchor`) or its snapping to the window's edges with a margin.
+/// Where an anchored box of `size` lands (window px): corner flip (`SwitchAnchor`) or snapping to `limits`.
 pub(crate) fn fit(
     anchor_position: Point<Pixels>,
     offset: Point<Pixels>,
@@ -182,33 +158,26 @@ pub(crate) fn fit(
     size: Size<Pixels>,
     limits: Bounds<Pixels>,
 ) -> Bounds<Pixels> {
-    let origin = anchor_position;
     let mut desired = Bounds::from_corner_and_size(anchor_corner, anchor_position + offset, size);
-
     if fit_mode == AnchoredFitMode::SwitchAnchor {
-        let mut anchor_corner = anchor_corner;
-        let mut cur_offset = offset;
+        let (mut corner, mut off) = (anchor_corner, offset);
         if desired.left() < limits.left() || desired.right() > limits.right() {
-            let flipped_corner = anchor_corner.other_side_corner_along(Axis::Horizontal);
-            let flipped_offset = point(-cur_offset.x, cur_offset.y);
-            let switched = Bounds::from_corner_and_size(flipped_corner, origin + flipped_offset, size);
-            if !(switched.left() < limits.left() || switched.right() > limits.right()) {
-                anchor_corner = flipped_corner;
-                cur_offset = flipped_offset;
-                desired = switched;
+            let flipped = corner.other_side_corner_along(Axis::Horizontal);
+            let foff = point(-off.x, off.y);
+            let switched = Bounds::from_corner_and_size(flipped, anchor_position + foff, size);
+            if switched.left() >= limits.left() && switched.right() <= limits.right() {
+                (corner, off, desired) = (flipped, foff, switched);
             }
         }
         if desired.top() < limits.top() || desired.bottom() > limits.bottom() {
-            let flipped_corner = anchor_corner.other_side_corner_along(Axis::Vertical);
-            let flipped_offset = point(cur_offset.x, -cur_offset.y);
-            let switched = Bounds::from_corner_and_size(flipped_corner, origin + flipped_offset, size);
-            if !(switched.top() < limits.top() || switched.bottom() > limits.bottom()) {
+            let flipped = corner.other_side_corner_along(Axis::Vertical);
+            let foff = point(off.x, -off.y);
+            let switched = Bounds::from_corner_and_size(flipped, anchor_position + foff, size);
+            if switched.top() >= limits.top() && switched.bottom() <= limits.bottom() {
                 desired = switched;
             }
         }
     }
-
-    // GPUI adds the client inset (Linux client-side decorations) here; our windows have none.
     let edges = match fit_mode {
         AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
         AnchoredFitMode::SwitchAnchor => Edges::default(),
@@ -227,3 +196,72 @@ pub(crate) fn fit(
     }
     desired
 }
+
+/// Defers `child`'s paint.
+pub fn deferred(child: impl IntoElement) -> Deferred {
+    Deferred { child: Some(child.into_any_element()), priority: 0 }
+}
+
+/// The deferred element.
+pub struct Deferred {
+    pub(crate) child: Option<AnyElement>,
+    pub(crate) priority: usize,
+}
+
+impl Deferred {
+    /// Sets the priority (higher paints on top).
+    pub fn with_priority(mut self, priority: usize) -> Self {
+        self.priority = priority;
+        self
+    }
+}
+
+impl Element for Deferred {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let child = self.child.take().expect("deferred prepaints once");
+        let offset = window.element_offset();
+        window.defer_draw(child, offset, self.priority);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl_into_element!(Deferred);

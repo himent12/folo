@@ -6,7 +6,7 @@
 
 use crate::{Bounds, DevicePixels, GlyphBlend, Hsla, Pixels, Point, SharedString, Size, px};
 use anyhow::Result;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, Sub};
@@ -28,8 +28,7 @@ pub const SUBPIXEL_VARIANTS_X: u8 = 4;
 pub const SUBPIXEL_VARIANTS_Y: u8 =
     if cfg!(target_os = "windows") || cfg!(target_os = "linux") { 1 } else { SUBPIXEL_VARIANTS_X };
 
-/// The degree of blackness or stroke thickness of a font. This value ranges from 100.0 to 900.0,
-/// with 400.0 as normal.
+/// The degree of blackness or stroke thickness of a font (100.0 to 900.0, with 400.0 as normal).
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct FontWeight(pub f32);
 
@@ -38,35 +37,29 @@ impl Display for FontWeight {
         write!(f, "{}", self.0)
     }
 }
-
 impl From<f32> for FontWeight {
     fn from(weight: f32) -> Self {
         FontWeight(weight)
     }
 }
-
 impl Default for FontWeight {
     #[inline]
     fn default() -> FontWeight {
         FontWeight::NORMAL
     }
 }
-
 impl Hash for FontWeight {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.0.to_be_bytes()));
+        state.write_u32(self.0.to_bits());
     }
 }
-
 impl Eq for FontWeight {}
-
 impl Add for FontWeight {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
         FontWeight(self.0 + rhs.0)
     }
 }
-
 impl Sub for FontWeight {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
@@ -93,7 +86,6 @@ impl FontWeight {
     pub const EXTRA_BOLD: FontWeight = FontWeight(800.0);
     /// Black weight (900), the thickest value.
     pub const BLACK: FontWeight = FontWeight(900.0);
-
     /// All of the font weights, in order from thinnest to thickest.
     pub const ALL: [FontWeight; 9] = [
         Self::THIN,
@@ -111,7 +103,7 @@ impl FontWeight {
 /// Allows italic or oblique faces to be selected.
 #[derive(Clone, Copy, Eq, PartialEq, Debug, Hash, Default)]
 pub enum FontStyle {
-    /// A face that is neither italic not obliqued.
+    /// A face that is neither italic nor obliqued.
     #[default]
     Normal,
     /// A form that is generally cursive in nature.
@@ -191,7 +183,7 @@ pub struct Font {
     pub family: SharedString,
     /// The font features to use.
     pub features: FontFeatures,
-    /// The fallbacks fonts to use.
+    /// The fallback fonts to use.
     pub fallbacks: Option<FontFallbacks>,
     /// The font weight.
     pub weight: FontWeight,
@@ -221,52 +213,17 @@ impl FontKeyRef<'_> {
     }
 }
 
-/// Trait object bridge allowing `HashMap::get` on `FxHashMap<Font, _>` with [`FontKeyRef`].
-pub(crate) trait AsFontKeyRef {
-    fn as_font_key_ref(&self) -> FontKeyRef<'_>;
-}
-
-impl PartialEq for dyn AsFontKeyRef + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_font_key_ref() == other.as_font_key_ref()
-    }
-}
-
-impl Eq for dyn AsFontKeyRef + '_ {}
-
-impl Hash for dyn AsFontKeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_font_key_ref().hash(state);
-    }
-}
+impl_borrowed_key!(
+    pub(crate) trait AsFontKeyRef,
+    as_font_key_ref,
+    Font,
+    FontKeyRef<'_>,
+    borrow Font => |this| this
+);
 
 impl AsFontKeyRef for Font {
     fn as_font_key_ref(&self) -> FontKeyRef<'_> {
         self.as_key_ref()
-    }
-}
-
-impl AsFontKeyRef for FontKeyRef<'_> {
-    fn as_font_key_ref(&self) -> FontKeyRef<'_> {
-        *self
-    }
-}
-
-impl PartialEq for Font {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_key_ref() == other.as_key_ref()
-    }
-}
-
-impl Hash for Font {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_key_ref().hash(state);
-    }
-}
-
-impl<'a> Borrow<dyn AsFontKeyRef + 'a> for Font {
-    fn borrow(&self) -> &(dyn AsFontKeyRef + 'a) {
-        self
     }
 }
 
@@ -329,42 +286,34 @@ pub struct FontMetrics {
     pub bounding_box: Bounds<f32>,
 }
 
+macro_rules! metric_getters {
+    ($(#[doc = $doc:literal] $name:ident),* $(,)?) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&self, font_size: Pixels) -> Pixels {
+                Pixels((self.$name / self.units_per_em as f32) * font_size.0)
+            }
+        )*
+    };
+}
+
 impl FontMetrics {
-    /// Returns the vertical distance from the baseline of the font to the top of the glyph.
-    pub fn ascent(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.ascent / self.units_per_em as f32) * font_size.0)
+    metric_getters! {
+        /// Returns the vertical distance from the baseline of the font to the top of the glyph.
+        ascent,
+        /// Returns the vertical distance from the baseline of the font to the bottom of the glyph.
+        descent,
+        /// Returns the recommended additional space to add between lines of type.
+        line_gap,
+        /// Returns the suggested position of the underline.
+        underline_position,
+        /// Returns the suggested thickness of the underline.
+        underline_thickness,
+        /// Returns the height of a capital letter measured from the baseline.
+        cap_height,
+        /// Returns the height of a lowercase x.
+        x_height,
     }
-
-    /// Returns the vertical distance from the baseline of the font to the bottom of the glyph.
-    pub fn descent(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.descent / self.units_per_em as f32) * font_size.0)
-    }
-
-    /// Returns the recommended additional space to add between lines of type.
-    pub fn line_gap(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.line_gap / self.units_per_em as f32) * font_size.0)
-    }
-
-    /// Returns the suggested position of the underline.
-    pub fn underline_position(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.underline_position / self.units_per_em as f32) * font_size.0)
-    }
-
-    /// Returns the suggested thickness of the underline.
-    pub fn underline_thickness(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.underline_thickness / self.units_per_em as f32) * font_size.0)
-    }
-
-    /// Returns the height of a capital letter measured from the baseline.
-    pub fn cap_height(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.cap_height / self.units_per_em as f32) * font_size.0)
-    }
-
-    /// Returns the height of a lowercase x.
-    pub fn x_height(&self, font_size: Pixels) -> Pixels {
-        Pixels((self.x_height / self.units_per_em as f32) * font_size.0)
-    }
-
     /// Returns the outer limits of the area that the font covers.
     pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
         (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)

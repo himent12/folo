@@ -2,21 +2,18 @@
 
 mod layout;
 mod lists;
-mod opacity;
 mod text;
 
 use std::borrow::Cow;
 
 use crate::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, HeadlessApp, HeadlessOptions, IntoElement,
-    MonoSprite, Pixels, Primitive, Quad, Render, ScaledPixels, Scene, SharedString, TextBackend, Window,
-    WindowOptions, point, px, size,
+    Modifiers, MonoSprite, Pixels, PlatformInput, Primitive, Quad, Render, ScaledPixels, Scene, ScrollDelta,
+    ScrollWheelEvent, SharedString, TextBackend, TouchPhase, Window, WindowOptions, point, px, size,
 };
 
-/// What a `TestView` renders with.
 pub(super) type RenderFn = Box<dyn FnMut(&mut Window, &mut Context<TestView>) -> AnyElement>;
 
-/// A view whose `render` calls a closure the test sets.
 pub(super) struct TestView {
     pub(super) render: RenderFn,
 }
@@ -27,29 +24,25 @@ impl Render for TestView {
     }
 }
 
-/// Test assets: a 16x16 square icon.
 pub(super) struct Assets;
 
-pub(super) const SQUARE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="0" y="0" width="16" height="16" fill="black"/></svg>"#;
+const SQUARE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="0" y="0" width="16" height="16" fill="black"/></svg>"#;
 
 impl crate::AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         Ok((path == "icons/square.svg").then_some(Cow::Borrowed(SQUARE_SVG.as_bytes())))
     }
-
-    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
+    fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
         Ok(Vec::new())
     }
 }
 
-/// A headless app (400x300 at scale 1, fixed text) with a window rendering `render`.
 pub(super) fn open(
     render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
 ) -> (HeadlessApp, AnyWindowHandle) {
     open_sized(size(px(400.), px(300.)), 1.0, render)
 }
 
-/// `open` with a size and scale.
 pub(super) fn open_sized(
     window_size: crate::Size<Pixels>,
     scale_factor: f32,
@@ -73,42 +66,55 @@ pub(super) fn open_sized(
     (app, window)
 }
 
-/// Draws the window and returns a copy of its scene.
 pub(super) fn draw(app: &mut HeadlessApp, window: AnyWindowHandle) -> Scene {
     app.frame(window);
     app.scene(window).clone()
 }
 
-/// The scene's quads.
+pub(super) fn draw_one(
+    render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
+) -> Scene {
+    let (mut app, w) = open(render);
+    draw(&mut app, w)
+}
+
+pub(super) fn refresh_draw(app: &mut HeadlessApp, window: AnyWindowHandle) -> Scene {
+    app.update(|cx| cx.refresh_windows());
+    draw(app, window)
+}
+
+pub(super) fn wheel(app: &mut HeadlessApp, window: AnyWindowHandle, x: f32, y: f32, dy: f32) {
+    app.simulate_input(
+        window,
+        PlatformInput::ScrollWheel(ScrollWheelEvent {
+            position: point(px(x), px(y)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        }),
+    );
+}
+
 pub(super) fn quads(scene: &Scene) -> Vec<Quad> {
     scene
         .primitives
         .iter()
-        .filter_map(|p| match p {
-            Primitive::Quad(q) => Some(q.clone()),
-            _ => None,
-        })
+        .filter_map(|p| if let Primitive::Quad(q) = p { Some(q.clone()) } else { None })
         .collect()
 }
 
-/// The scene's mono sprites (glyphs and icons).
 pub(super) fn sprites(scene: &Scene) -> Vec<MonoSprite> {
     scene
         .primitives
         .iter()
-        .filter_map(|p| match p {
-            Primitive::MonoSprite(s) => Some(s.clone()),
-            _ => None,
-        })
+        .filter_map(|p| if let Primitive::MonoSprite(s) = p { Some(s.clone()) } else { None })
         .collect()
 }
 
-/// Device-pixel bounds from logical numbers (scale 1).
 pub(super) fn sb(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), size(ScaledPixels(w), ScaledPixels(h)))
 }
 
-/// The solid colour of a quad's background.
 pub(super) fn solid(quad: &Quad) -> crate::Hsla {
     quad.background.solid
 }
