@@ -8,8 +8,6 @@ use crate::error::Result;
 
 use super::{MAX_CLASS_CHARS, MAX_CLASSES, MAX_MODEL_CHARS, MAX_NAME_CHARS, invalid, prompt};
 
-/// The model an agent is asked for: trimmed, `None` when blank, else at most [`MAX_MODEL_CHARS`] of
-/// `A-Z a-z 0-9 . _ : / - [ ]` (it travels as a command-line argument).
 pub(crate) fn check_model(model: Option<&str>) -> Result<Option<String>> {
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     if let Some(m) = model
@@ -23,7 +21,6 @@ pub(crate) fn check_model(model: Option<&str>) -> Result<Option<String>> {
     Ok(model.map(str::to_string))
 }
 
-/// A display name: trimmed, not blank, one line of at most [`MAX_NAME_CHARS`].
 pub(crate) fn check_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -38,36 +35,31 @@ pub(crate) fn check_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// A class list: 1 to [`MAX_CLASSES`] trimmed names, distinct without case, each short and free of the characters
-/// that separate classes in the agent's prompt.
 pub(super) fn check_classes(classes: &[String]) -> Result<Vec<String>> {
     if classes.is_empty() || classes.len() > MAX_CLASSES {
         return Err(invalid(format!("classes must have 1 to {MAX_CLASSES} names")));
     }
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(classes.len());
-    for class in classes {
-        let class = class.trim();
-        if class.is_empty() {
-            return Err(invalid("classes must not have an empty name"));
-        }
-        if class.chars().count() > MAX_CLASS_CHARS {
-            return Err(invalid(format!("class '{class}' is longer than {MAX_CLASS_CHARS} characters")));
-        }
-        if class.contains([',', ':']) || class.chars().any(char::is_control) {
-            return Err(invalid(format!(
-                "class '{}' must not contain a comma, a colon, a line break or another control character",
-                class.escape_debug()
-            )));
-        }
-        if !seen.insert(class.to_lowercase()) {
-            return Err(invalid(format!(
-                "class '{class}' is listed twice (names are compared without case)"
-            )));
-        }
-        out.push(class.to_string());
-    }
-    Ok(out)
+    classes
+        .iter()
+        .map(|class| {
+            let class = class.trim();
+            if class.is_empty() {
+                Err(invalid("classes must not have an empty name"))
+            } else if class.chars().count() > MAX_CLASS_CHARS {
+                Err(invalid(format!("class '{class}' is longer than {MAX_CLASS_CHARS} characters")))
+            } else if class.contains([',', ':']) || class.chars().any(char::is_control) {
+                Err(invalid(format!(
+                    "class '{}' must not contain a comma, a colon, a line break or another control character",
+                    class.escape_debug()
+                )))
+            } else if !seen.insert(class.to_lowercase()) {
+                Err(invalid(format!("class '{class}' is listed twice (names are compared without case)")))
+            } else {
+                Ok(class.to_string())
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
@@ -77,7 +69,6 @@ pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
     Ok(text.trim().to_string())
 }
 
-/// Hand-drawn boxes for a `width` x `height` image of a job with `classes` classes, clipped to the image.
 pub(super) fn check_boxes(boxes: &[BBox], classes: usize, (width, height): (u32, u32)) -> Result<Vec<BBox>> {
     if boxes.len() > prompt::MAX_BOXES {
         return Err(invalid(format!("an image takes at most {} boxes", prompt::MAX_BOXES)));
@@ -124,15 +115,14 @@ mod tests {
         for bad in [&[][..], &["car", "Car"], &["a,b"], &["a: b"], &[""], &["a\nb"], &["a\u{7}b"]] {
             assert_eq!(classes(bad).unwrap_err().body.code, "invalid_body", "{bad:?}");
         }
-        assert!(check_classes(&vec!["c".to_string(); 1]).is_ok());
         let many: Vec<String> = (0..=MAX_CLASSES).map(|i| format!("c{i}")).collect();
         assert!(check_classes(&many).is_err() && check_classes(&many[..MAX_CLASSES]).is_ok());
 
         let b = |class, x1, y1, x2, y2| BBox { class, x1, y1, x2, y2 };
-        // Clipped to the image, corners put in order.
-        let ok =
-            check_boxes(&[b(1, 90.0, 40.0, -5.0, 10.0), b(0, 0.0, 0.0, 500.0, 500.0)], 2, (100, 50)).unwrap();
-        assert_eq!(ok, [b(1, 0.0, 10.0, 90.0, 40.0), b(0, 0.0, 0.0, 100.0, 50.0)]);
+        assert_eq!(
+            check_boxes(&[b(1, 90.0, 40.0, -5.0, 10.0), b(0, 0.0, 0.0, 500.0, 500.0)], 2, (100, 50)).unwrap(),
+            [b(1, 0.0, 10.0, 90.0, 40.0), b(0, 0.0, 0.0, 100.0, 50.0)]
+        );
         for bad in [b(2, 0.0, 0.0, 9.0, 9.0), b(0, f32::NAN, 0.0, 9.0, 9.0), b(0, 100.0, 0.0, 150.0, 9.0)] {
             let e = check_boxes(&[bad], 2, (100, 50)).unwrap_err();
             assert!(e.body.code == "invalid_body" && e.body.message.starts_with("boxes[0]"), "{e}");

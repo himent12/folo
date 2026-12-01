@@ -1,77 +1,132 @@
 //! Unit and fake-subprocess tests for the Antigravity ACP labeling driver.
-//!
-//! Files: this one holds catalog, option resolution, round-trip, usage, and isolation tests; `stdio` tests bounded
-//! stdout line reading, Condvar completion signals, and stdout framing error propagation; `session_mode` tests
-//! mode enforcement, mid-prompt drift, pre-dispatch cancel, and chatty parent-exit detection; `session_config` tests
-//! legacy model switches, default-model pinning, variant resolution, and stdout flood bounds; `subprocess` drives
-//! real fake-child subprocesses to verify process-tree and pipe cleanup.
 
-mod session_config;
-mod session_mode;
-mod stdio;
 mod subprocess;
 
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Cursor, ErrorKind};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use folo_api::{LabelEffort, LabelModel, LabelUsage};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::acp::{drive_acp, drive_acp_with_grace};
-use super::process::{MAX_STDERR_BYTES, StderrTail, acp_command};
+use super::acp::{CANCEL_GRACE, DriveOutcome, StdoutLine, drive_acp_inner};
+use super::process::{MAX_STDERR_BYTES, acp_command, read_bounded_line, read_stdout_loop};
 use super::protocol::{
     LABEL_AGENT_NAME, LABEL_CLI_DIR, find_effort_option, find_model_option, parse_config_options,
     prepare_isolation, resolve_effort_value, resolve_executable, resolve_model_and_effort, rpc_failure,
 };
 use super::{Antigravity, fallback_models, parse_models};
-use crate::label::agent::{Agent, AgentError, AgentRequest};
+use crate::label::agent::{
+    Agent, AgentError, AgentRequest, BUSY, DoneSignal, Failure, Piped, join_bounded, test_req,
+};
 
-fn test_req<'a>(
-    dir: &'a Path,
-    images: &'a [Vec<u8>],
-    model: Option<&'a str>,
-    effort: LabelEffort,
-    schema: &'a Value,
-    cancel: &'a AtomicBool,
-) -> AgentRequest<'a> {
-    AgentRequest {
-        system: "label objects",
-        prompt: "Classes: car\n2 images follow.",
-        images,
-        schema,
-        model,
-        effort,
-        fast: false,
-        scratch: dir,
-        cancel,
-    }
+const NEON: &str = "gemini-4-neon";
+const FLASH: &str = "gemini-3.8-flash";
+const NEON_LOW: &str = "gemini-4-neon-low";
+const NEON_HIGH: &str = "gemini-4-neon-high";
+const NEON_XH: &str = "gemini-4-neon-xhigh";
+const BOTH: &[&str] = &[NEON, FLASH];
+const FLASH_NOT_NEON: &str = "selected model `gemini-3.8-flash` instead of requested `gemini-4-neon`";
+
+fn opt(id: &str, cur: &str, vals: &[&str]) -> Value {
+    let options: Vec<Value> = vals.iter().map(|v| json!({ "value": v })).collect();
+    json!({ "id": id, "category": id, "currentValue": cur, "options": options })
 }
-
-fn init_ok(id: Option<u64>, image: bool, append: bool, close: bool) -> String {
-    let mut caps = json!({ "promptCapabilities": { "image": image } });
+fn rpc(id: Option<u64>, r: Value) -> StdoutLine {
+    StdoutLine::Line(json!({ "jsonrpc": "2.0", "id": id, "result": r }).to_string())
+}
+fn upd(u: Value) -> StdoutLine {
+    let p = json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": u } });
+    StdoutLine::Line(p.to_string())
+}
+fn cfg_upd(opts: &[Value]) -> StdoutLine {
+    upd(json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))
+}
+fn usage_upd(i: u64, o: u64) -> StdoutLine {
+    upd(json!({ "sessionUpdate": "usage_update", "inputTokens": i, "outputTokens": o }))
+}
+fn init_ok(id: Option<u64>, append: bool, close: bool) -> StdoutLine {
+    let mut caps = json!({ "promptCapabilities": { "image": true } });
     if close {
         caps["sessionCapabilities"] = json!({ "close": {} });
     }
     if append {
         caps["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": true } } });
     }
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": { "protocolVersion": 1, "agentCapabilities": caps }
-    })
-    .to_string()
+    rpc(id, json!({ "protocolVersion": 1, "agentCapabilities": caps }))
+}
+fn sess(opts: &[Value]) -> Value {
+    json!({ "sessionId": "s1", "configOptions": opts })
+}
+fn end_prompt(tx: &mpsc::Sender<StdoutLine>, id: Option<u64>) {
+    let c = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[]}" } });
+    let _ = tx.send(upd(c));
+    let _ = tx.send(rpc(id, json!({ "stopReason": "end_turn" })));
+}
+
+fn drive_ex(
+    req: &AgentRequest<'_>,
+    work: &Path,
+    session: Option<Value>,
+    stderr: &dyn Fn() -> String,
+    exited: &mut dyn FnMut() -> bool,
+    mut on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>),
+) -> DriveOutcome {
+    let (tx, rx) = mpsc::channel::<StdoutLine>();
+    let mut send = |msg: &Value| {
+        let (m, id) = (msg["method"].as_str().unwrap_or(""), msg.get("id").and_then(Value::as_u64));
+        if let Some(s) = &session {
+            if m == "initialize" {
+                let _ = tx.send(init_ok(id, false, false));
+            } else if m == "session/new" {
+                let _ = tx.send(rpc(id, s.clone()));
+            }
+        }
+        on_msg(m, id, msg, &tx);
+        true
+    };
+    let (to, gr) = (Duration::from_secs(5), Duration::from_millis(200));
+    drive_acp_inner(req, work, to, gr, &mut send, &rx, stderr, exited)
+}
+
+fn drive(
+    req: &AgentRequest<'_>,
+    work: &Path,
+    session: Value,
+    on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>),
+) -> DriveOutcome {
+    drive_ex(req, work, Some(session), &String::new, &mut || false, on_msg)
+}
+
+fn assert_err(
+    res: &Result<crate::label::AgentReply, AgentError>,
+    needle: &str,
+    unavail: bool,
+) -> Option<Failure> {
+    match (res, unavail) {
+        (Err(AgentError::Unavailable(m)), true) => {
+            assert!(m.contains(needle), "expected `{needle}` in `{m}`");
+            None
+        }
+        (Err(AgentError::Failed(f)), false) => {
+            assert!(f.message.contains(needle), "expected `{needle}` in `{}`", f.message);
+            Some(f.clone())
+        }
+        _ => panic!("expected unavail={unavail}({needle}), got {res:?}"),
+    }
+}
+
+fn u_io(i: u64, o: u64) -> LabelUsage {
+    LabelUsage { calls: 1, input_tokens: i, output_tokens: o, ..Default::default() }
 }
 
 #[test]
-fn agy_models_output_strips_ansi_ignores_noise_and_collapses_suffixes() {
-    let out = "\n\
-        2026-11-22T10:20:30Z WARNING catalog is stale\n\
-        sign-in required\n\
+fn agy_models_and_option_resolution() {
+    let out = "\n2026-11-22T10:20:30Z WARNING catalog is stale\nsign-in required\n\
         \x1b[36mgemini-4-neon-xhigh\x1b[0m          Gemini 4 Neon (XHigh)\n\
         gemini-4-neon-high           Gemini 4 Neon (High)\n\
         gemini-4-neon-low            Gemini 4 Neon (Low)\n\
@@ -79,780 +134,601 @@ fn agy_models_output_strips_ansi_ignores_noise_and_collapses_suffixes() {
         gemini-3.8-flash-medium      Gemini 3.8 Flash (Medium)\n\
         gemini-pro-orchestrator      Gemini Pro Orchestrator\n\
         gemini-4-carbon              Gemini 4 Carbon\n";
-    let models = parse_models(out);
-    assert_eq!(
-        models,
-        vec![
-            LabelModel { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), fast: false },
-            LabelModel { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into(), fast: false },
-            LabelModel { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into(), fast: false },
-            LabelModel { id: "gemini-4-carbon".into(), label: "Gemini 4 Carbon".into(), fast: false },
-        ]
-    );
-    assert!(
-        parse_models(
-            "Error: Authentication required\nPlease sign in.\nRun `agy` to authenticate.\n\
-             2026-11-22T10:20:30Z WARNING catalog is stale\nsign-in required\n"
-        )
-        .is_empty()
-    );
-    assert!(fallback_models().iter().any(|m| m.id == "gemini-4-neon" && m.label == "Gemini 4 Neon"));
-}
+    let want: Vec<LabelModel> = [
+        (NEON, "Gemini 4 Neon"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        (FLASH, "Gemini 3.8 Flash"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ]
+    .map(|(id, label)| LabelModel { id: id.into(), label: label.into(), fast: false })
+    .to_vec();
+    assert_eq!(parse_models(out), want);
+    assert!(parse_models("Error: Authentication required\nPlease sign in.\nRun `agy` to authenticate.\n2026-11-22T10:20:30Z WARNING catalog is stale\nsign-in required\n").is_empty());
+    assert!(fallback_models().iter().any(|m| m.id == NEON && m.label == "Gemini 4 Neon"));
 
-#[test]
-fn resolve_request_maps_effort_suffixes_and_rejects_conflicts() {
     let agy = Antigravity::new();
-    assert_eq!(
-        agy.resolve_request(Some("gemini-4-neon".into()), None),
-        Ok((Some("gemini-4-neon".into()), LabelEffort::Low))
-    );
-    assert_eq!(
-        agy.resolve_request(Some("gemini-4-neon-xhigh".into()), None),
-        Ok((Some("gemini-4-neon-xhigh".into()), LabelEffort::High))
-    );
-    assert_eq!(
-        agy.resolve_request(Some("gemini-4-neon-medium".into()), Some(LabelEffort::Medium)),
-        Ok((Some("gemini-4-neon-medium".into()), LabelEffort::Medium))
-    );
-    let conflict =
-        agy.resolve_request(Some("gemini-4-neon-xhigh".into()), Some(LabelEffort::Low)).unwrap_err();
-    assert!(conflict.contains("conflicts") && conflict.contains("gemini-4-neon"), "{conflict}");
+    for (m, e, want) in [
+        (NEON, None, LabelEffort::Low),
+        (NEON_XH, None, LabelEffort::High),
+        ("gemini-4-neon-medium", Some(LabelEffort::Medium), LabelEffort::Medium),
+    ] {
+        assert_eq!(agy.resolve_request(Some(m.into()), e), Ok((Some(m.into()), want)));
+    }
+    let conflict = agy.resolve_request(Some(NEON_XH.into()), Some(LabelEffort::Low)).unwrap_err();
+    assert!(conflict.contains("conflicts") && conflict.contains(NEON));
+
+    let grouped: Value = serde_json::from_str(r#"[{"id":"model","category":"model","currentValue":"gemini-3.8-flash","options":[{"group":"g4","name":"G4","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-neon-xhigh","name":"Gemini 4 Neon (XHigh)"},{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]},{"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]"#).unwrap();
+    let cfg = parse_config_options(Some(&grouped));
+    let (mdl, eff) = (find_model_option(&cfg).unwrap(), find_effort_option(&cfg).unwrap());
+    for (req_m, want) in [
+        (NEON, (Some(NEON), "low")),
+        (NEON_XH, (Some(NEON_XH), "xhigh")),
+        ("gemini-4-hydrogen-xhigh", (Some("gemini-4-hydrogen"), "xhigh")),
+    ] {
+        let (m, e) = resolve_model_and_effort(Some(req_m), LabelEffort::Low, Some(mdl), true);
+        assert_eq!((m.as_deref(), e.as_str()), want);
+    }
+    let both = parse_config_options(Some(&json!([opt("model", NEON, &[NEON, NEON_HIGH])])));
+    let (m, e) = resolve_model_and_effort(Some(NEON), LabelEffort::High, Some(&both[0]), false);
+    assert_eq!((m.as_deref(), e.as_str()), (Some(NEON_HIGH), "high"));
+    assert!(resolve_effort_value("low", eff).is_err() && resolve_effort_value("max", eff).is_err());
+    assert_eq!(resolve_effort_value("xhigh", eff).as_deref(), Ok("xhigh"));
+    let min = parse_config_options(Some(&json!([opt("thought_level", "minimal", &["minimal", "medium"])])));
+    assert_eq!(resolve_effort_value("low", &min[0]).as_deref(), Ok("minimal"));
 }
 
 #[test]
-fn model_and_effort_resolution_preserves_suffix_and_never_crosses_tiers() {
-    let config = parse_config_options(Some(&json!([
-        {
-            "id": "model",
-            "category": "model",
-            "currentValue": "gemini-3.8-flash",
-            "options": [
-                {
-                    "group": "gemini-4",
-                    "name": "Gemini 4",
-                    "options": [
-                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
-                        { "value": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
-                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }
-                    ]
-                },
-                { "value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash" }
-            ]
-        },
-        {
-            "id": "thought_level",
-            "category": "thought_level",
-            "currentValue": "high",
-            "options": [
-                { "value": "medium", "name": "Medium" },
-                { "value": "high", "name": "High" },
-                { "value": "xhigh", "name": "XHigh" }
-            ]
-        }
-    ])));
-    let model_opt = find_model_option(&config).unwrap();
-    let effort_opt = find_effort_option(&config).unwrap();
-
-    let plain = resolve_model_and_effort(Some("gemini-4-neon"), LabelEffort::Low, Some(model_opt), true);
-    assert_eq!(
-        (plain.model.as_deref(), plain.desired_effort.as_str(), plain.stripped_suffix),
-        (Some("gemini-4-neon"), "low", false)
-    );
-    let exact =
-        resolve_model_and_effort(Some("gemini-4-neon-xhigh"), LabelEffort::Low, Some(model_opt), true);
-    assert_eq!(
-        (exact.model.as_deref(), exact.desired_effort.as_str(), exact.stripped_suffix, exact.suffix_on_model),
-        (Some("gemini-4-neon-xhigh"), "xhigh", false, true)
-    );
-    let stripped =
-        resolve_model_and_effort(Some("gemini-4-hydrogen-xhigh"), LabelEffort::Low, Some(model_opt), true);
-    assert_eq!(
-        (stripped.model.as_deref(), stripped.desired_effort.as_str(), stripped.stripped_suffix),
-        (Some("gemini-4-hydrogen"), "xhigh", true)
-    );
-    // Without an effort selector, prefer an advertised suffixed variant even when the bare base ID also exists.
-    let both = parse_config_options(Some(&json!([{
-        "id": "model",
-        "category": "model",
-        "currentValue": "gemini-4-neon",
-        "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-4-neon-high" }]
-    }])));
-    let variant = resolve_model_and_effort(Some("gemini-4-neon"), LabelEffort::High, Some(&both[0]), false);
-    assert_eq!(
-        (variant.model.as_deref(), variant.desired_effort.as_str(), variant.suffix_on_model),
-        (Some("gemini-4-neon-high"), "high", true)
-    );
-
-    // Unsupported tiers (`low` and `max` here) fail closed instead of silently running `medium` or `xhigh`.
-    assert!(resolve_effort_value("low", effort_opt).is_err());
-    assert!(resolve_effort_value("max", effort_opt).is_err());
-    assert_eq!(resolve_effort_value("xhigh", effort_opt).as_deref(), Ok("xhigh"));
-    // `low` and `minimal` are documented equivalents within `LabelEffort::Low`.
-    let minimal_only = parse_config_options(Some(&json!([{
-        "id": "thought_level",
-        "category": "thought_level",
-        "currentValue": "minimal",
-        "options": [{ "value": "minimal" }, { "value": "medium" }]
-    }])));
-    assert_eq!(resolve_effort_value("low", &minimal_only[0]).as_deref(), Ok("minimal"));
-}
-
-#[test]
-fn acp_round_trip_merges_usage_denies_tools_and_verifies_full_config_snapshots() {
+fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
     let dir = TestDir::new("label-agy-acp");
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let schema = json!({ "type": "object" });
-    let cancel = AtomicBool::new(false);
+    let (schema, cancel) = (json!({ "type": "object" }), AtomicBool::new(false));
     let imgs = vec![vec![0xff, 0xd8, 1, 2], vec![0xff, 0xd8, 3, 4]];
-    let req = test_req(dir.path(), &imgs, Some("gemini-4-neon-xhigh"), LabelEffort::Low, &schema, &cancel);
-
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut sent = Vec::<Value>::new();
-    let mut mode = "auto";
-    let mut model = "gemini-3.8-flash";
-    let mut effort = "low";
-    let mut send = |msg: &Value| -> bool {
+    let req = test_req(dir.path(), &imgs, Some(NEON_XH), LabelEffort::Low, &schema, &cancel);
+    let (mut sent, mut mode, mut model, mut effort) = (Vec::new(), "auto", FLASH, "low");
+    let snap = |mo, md, ef| {
+        json!([
+            opt("mode", mo, &["auto", "default"]),
+            opt("model", md, &[NEON, NEON_XH, FLASH]),
+            opt("thought_level", ef, &["low", "xhigh"])
+        ])
+    };
+    let reply = drive_ex(&req, &work, None, &String::new, &mut || false, |m, id, msg, tx| {
         sent.push(msg.clone());
-        let id = msg.get("id").and_then(Value::as_u64);
-        let snapshot = |mo: &str, m: &str, e: &str| {
-            json!([
-                { "id": "mode", "category": "mode", "currentValue": mo, "options": [{ "value": "auto" }, { "value": "default" }] },
-                { "id": "model", "category": "model", "currentValue": m, "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-4-neon-xhigh" }, { "value": "gemini-3.8-flash" }] },
-                { "id": "thought_level", "category": "thought_level", "currentValue": e, "options": [{ "value": "low" }, { "value": "xhigh" }] }
-            ])
-        };
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, true, true));
-            }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "sess-42", "configOptions": snapshot(mode, model, effort) } })
-                        .to_string(),
-                );
-            }
-            Some("session/set_config_option") => {
+        match m {
+            "initialize" => { let _ = tx.send(init_ok(id, true, true)); }
+            "session/new" => { let _ = tx.send(rpc(id, json!({ "sessionId": "s1", "configOptions": snap(mode, model, effort) }))); }
+            "session/set_config_option" => {
                 match (msg["params"]["configId"].as_str(), msg["params"]["value"].as_str()) {
                     (Some("mode"), Some("default")) => mode = "default",
-                    (Some("model"), Some("gemini-4-neon-xhigh")) => {
-                        model = "gemini-4-neon-xhigh";
-                        effort = "xhigh";
-                    }
+                    (Some("model"), Some(v)) if v == NEON_XH => (model, effort) = (NEON_XH, "xhigh"),
                     _ => {}
                 }
-                let _ = out_tx.send(
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "configOptions": snapshot(mode, model, effort) } })
-                        .to_string(),
-                );
+                let _ = tx.send(rpc(id, json!({ "configOptions": snap(mode, model, effort) })));
             }
-            Some("session/prompt") => {
-                for line in [
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 99,
-                        "method": "session/request_permission",
-                        "params": {
-                            "sessionId": "sess-42",
-                            "options": [
-                                { "optionId": "allow", "kind": "allow_once", "name": "Allow" },
-                                { "optionId": "deny", "kind": "reject_once", "name": "Reject" }
-                            ]
-                        }
-                    }),
-                    json!({ "jsonrpc": "2.0", "id": 100, "method": "fs/read_text_file", "params": { "path": "/etc/passwd" } }),
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "sessionId": "sess-42", "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking..." } } }
-                    }),
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "sessionId": "sess-42", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[" } } }
-                    }),
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "sessionId": "sess-42", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"image\":1,\"boxes\":[]}]}" } } }
-                    }),
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": "sess-42",
-                            "update": {
-                                "sessionUpdate": "usage_update",
-                                "used": 9999,
-                                "size": 1000000,
-                                "inputTokens": 1200,
-                                "outputTokens": 85,
-                                "thoughtTokens": 40,
-                                "totalTokens": 1325,
-                                "cost": { "amount": 0.0042, "currency": "USD" }
-                            }
-                        }
-                    }),
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "stopReason": "end_turn", "usage": { "cachedReadTokens": 300 } }
-                    }),
-                ] {
-                    let _ = out_tx.send(line.to_string());
-                }
+            "session/prompt" => {
+                for l in [
+                    StdoutLine::Line(r#"{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}"#.into()),
+                    StdoutLine::Line(r#"{"jsonrpc":"2.0","id":100,"method":"fs/read_text_file","params":{"path":"/etc/passwd"}}"#.into()),
+                    upd(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking..." } })),
+                    upd(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[" } })),
+                    upd(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"image\":1,\"boxes\":[]}]}" } })),
+                    upd(json!({ "sessionUpdate": "usage_update", "used": 9999, "size": 1000000, "inputTokens": 1200, "outputTokens": 85, "thoughtTokens": 40, "totalTokens": 1325, "cost": { "amount": 0.0042, "currency": "USD" }, "usage": { "inputTokens": 7777 }, "_meta": { "cost": { "amount": 9.99, "currency": "USD" } } })),
+                    rpc(id, json!({ "stopReason": "end_turn", "usage": { "cachedReadTokens": 300 } })),
+                ] { let _ = tx.send(l); }
             }
             _ => {}
         }
-        true
+    })
+    .result
+    .unwrap();
+
+    let u = LabelUsage {
+        calls: 1,
+        input_tokens: 1200,
+        cached_input_tokens: 300,
+        output_tokens: 125,
+        cost_usd: Some(0.0042),
     };
-
-    let reply = drive_acp(&req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new).unwrap();
-    assert_eq!(reply.text, r#"{"images":[{"image":1,"boxes":[]}]}"#);
-    assert_eq!(
-        reply.usage,
-        LabelUsage {
-            calls: 1,
-            input_tokens: 1200,
-            cached_input_tokens: 300,
-            output_tokens: 125,
-            cost_usd: Some(0.0042),
-        }
-    );
-
-    let configs: Vec<(&str, &str)> = sent
+    assert_eq!((reply.text.as_str(), reply.usage), (r#"{"images":[{"image":1,"boxes":[]}]}"#, u));
+    let sets: Vec<_> = sent
         .iter()
         .filter(|m| m["method"] == "session/set_config_option")
         .map(|m| (m["params"]["configId"].as_str().unwrap(), m["params"]["value"].as_str().unwrap()))
         .collect();
-    assert_eq!(configs, vec![("mode", "default"), ("model", "gemini-4-neon-xhigh")]);
-
-    let new_msg = sent.iter().find(|m| m["method"] == "session/new").unwrap();
-    assert!(Path::new(new_msg["params"]["cwd"].as_str().unwrap()).is_absolute());
-    let prompt_msg = sent.iter().find(|m| m["method"] == "session/prompt").unwrap();
-    let blocks = prompt_msg["params"]["prompt"].as_array().unwrap();
-    assert_eq!(blocks.len(), 5);
-    assert_eq!(
-        blocks[2]["data"].as_str().unwrap(),
-        base64::engine::general_purpose::STANDARD.encode(&imgs[0])
+    assert_eq!(sets, [("mode", "default"), ("model", NEON_XH)]);
+    let find = |p: fn(&Value) -> bool| sent.iter().find(|m| p(m)).unwrap();
+    assert!(
+        Path::new(find(|m| m["method"] == "session/new")["params"]["cwd"].as_str().unwrap()).is_absolute()
     );
+    let blocks = find(|m| m["method"] == "session/prompt")["params"]["prompt"].as_array().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&imgs[0]);
+    assert_eq!((blocks.len(), blocks[2]["data"].as_str().unwrap()), (5, b64.as_str()));
     assert_eq!(
-        sent.iter().find(|m| m.get("id") == Some(&json!(99))).unwrap()["result"]["outcome"],
+        find(|m| m.get("id") == Some(&json!(99)))["result"]["outcome"],
         json!({ "outcome": "selected", "optionId": "deny" })
     );
-    assert_eq!(sent.iter().find(|m| m.get("id") == Some(&json!(100))).unwrap()["error"]["code"], -32601);
+    assert_eq!(find(|m| m.get("id") == Some(&json!(100)))["error"]["code"], -32601);
 }
 
 #[test]
-fn handshake_config_verification_mode_recheck_and_policy_aborts_fail_closed() {
-    let dir = TestDir::new("label-agy-fail-closed");
+fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
+    let dir = TestDir::new("label-agy-invariants");
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let schema = json!({ "type": "object" });
-    let cancel = AtomicBool::new(false);
-    let imgs = vec![vec![0xff, 0xd8, 0xff, 0xd9]];
-
-    // 1. Unsupported protocol version and omitted image capability fail closed.
+    let (schema, cancel, imgs) =
+        (json!({ "type": "object" }), AtomicBool::new(false), vec![vec![0xff, 0xd8, 0xff, 0xd9]]);
     let req = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &cancel);
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let _ = out_tx.send(
-            json!({ "jsonrpc": "2.0", "id": msg.get("id"), "result": { "protocolVersion": 2 } }).to_string(),
-        );
-        true
-    };
-    assert!(matches!(
-        drive_acp(&req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Unavailable(m)) if m.contains("protocol version")
-    ));
-
     let img_req = test_req(dir.path(), &imgs, None, LabelEffort::Low, &schema, &cancel);
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let _ = out_tx.send(
-            json!({ "jsonrpc": "2.0", "id": msg.get("id"), "result": { "protocolVersion": 1 } }).to_string(),
-        );
-        true
-    };
-    assert!(matches!(
-        drive_acp(&img_req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Unavailable(m)) if m.contains("inline image")
-    ));
+    let low_n = test_req(dir.path(), &[], Some(NEON), LabelEffort::Low, &schema, &cancel);
+    let high_n = test_req(dir.path(), &[], Some(NEON), LabelEffort::High, &schema, &cancel);
+    let low_enc = test_req(dir.path(), &[], Some(NEON_LOW), LabelEffort::Low, &schema, &cancel);
+    let low = opt("thought_level", "low", &["low"]);
+    let cfg_res = |v: &[Value]| json!({ "configOptions": v });
 
-    // 2. Empty `{}` response from `session/set_config_option` fails closed (ACP requires updated `configOptions`).
-    let model_req = test_req(dir.path(), &[], Some("gemini-4-neon"), LabelEffort::Low, &schema, &cancel);
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
+    for (r, ver, needle) in [(&req, 2u64, "protocol version"), (&img_req, 1, "inline image")] {
+        let out = drive_ex(r, &work, None, &String::new, &mut || false, |m, id, _, tx| {
+            if m == "initialize" {
+                let _ = tx.send(rpc(id, json!({ "protocolVersion": ver })));
             }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [{ "id": "model", "category": "model", "currentValue": "gemini-3.8-flash", "options": [{ "value": "gemini-4-neon" }] }]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/set_config_option") => {
-                let _ = out_tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string());
-            }
-            _ => {}
-        }
-        true
-    };
-    assert!(matches!(
-        drive_acp(&model_req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Failed(f)) if f.message.contains("did not return updated `configOptions`")
-    ));
+        });
+        assert_err(&out.result, needle, true);
+    }
 
-    // 3. Model setter that silently resets `mode` back to `auto` fails closed before prompting.
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut saw_prompt = false;
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
-            }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [
-                                { "id": "mode", "category": "mode", "currentValue": "default", "options": [{ "value": "default" }, { "value": "auto" }] },
-                                { "id": "model", "category": "model", "currentValue": "gemini-3.8-flash", "options": [{ "value": "gemini-4-neon" }] }
-                            ]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/set_config_option") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "configOptions": [
-                                { "id": "mode", "category": "mode", "currentValue": "auto", "options": [{ "value": "default" }, { "value": "auto" }] },
-                                { "id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon" }] }
-                            ]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/prompt") => saw_prompt = true,
-            _ => {}
-        }
-        true
-    };
-    assert!(matches!(
-        drive_acp(&model_req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Unavailable(m)) if m.contains("non-restricted mode `auto`")
-    ));
-    assert!(!saw_prompt);
+    let (m_fl, m_ne) = (opt("model", FLASH, &[NEON]), opt("model", NEON, &[NEON]));
+    let (m_nb, m_fb) = (opt("model", NEON, BOTH), opt("model", FLASH, BOTH));
+    let (e_lo, e_hi) =
+        (opt("thought_level", "low", &["low", "high"]), opt("thought_level", "high", &["low", "high"]));
+    let (mo_def, mo_auto) =
+        (opt("mode", "default", &["default", "auto"]), opt("mode", "auto", &["default", "auto"]));
+    let leg = json!({ "sessionId": "s1", "models": { "currentModelId": FLASH, "availableModels": [{ "modelId": FLASH }, { "modelId": NEON }] }, "configOptions": [e_lo.clone()] });
 
-    // 4. Effort setter that silently switches `model` back to another model fails closed before prompting.
-    let high_req = test_req(dir.path(), &[], Some("gemini-4-neon"), LabelEffort::High, &schema, &cancel);
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
-            }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [
-                                { "id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }] },
-                                { "id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{ "value": "low" }, { "value": "high" }] }
-                            ]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/set_config_option") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "configOptions": [
-                                { "id": "model", "category": "model", "currentValue": "gemini-3.8-flash", "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }] },
-                                { "id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{ "value": "low" }, { "value": "high" }] }
-                            ]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            _ => {}
-        }
-        true
-    };
-    assert!(matches!(
-        drive_acp(&high_req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Failed(f)) if f.message.contains("selected model `gemini-3.8-flash` instead of requested `gemini-4-neon`")
-    ));
-
-    // 5. Unrecognized mode id fails closed (allowlist, not denylist).
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
-            }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [{ "id": "mode", "category": "mode", "currentValue": "untrusted-custom", "options": [{ "value": "untrusted-custom" }] }]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            _ => {}
-        }
-        true
-    };
-    assert!(matches!(
-        drive_acp(&req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new),
-        Err(AgentError::Unavailable(m)) if m.contains("offers no restricted mode")
-    ));
-
-    // 6. `tool_call`, permissive `current_mode_update`, or permissive `config_option_update` mid-prompt aborts
-    // immediately (`kill_immediately`), preserves already-reported usage, and returns a non-retryable failure.
-    for (notif, expect_msg) in [
-        (json!({ "sessionUpdate": "tool_call", "title": "read_file" }), "invoke a tool"),
+    for (s, resp, r, needle, unavail) in [
         (
-            json!({ "sessionUpdate": "current_mode_update", "currentModeId": "auto" }),
-            "non-restricted mode `auto`",
+            sess(std::slice::from_ref(&m_fl)),
+            Some(json!({})),
+            &low_n,
+            "did not return updated `configOptions`",
+            false,
         ),
         (
-            json!({
-                "sessionUpdate": "config_option_update",
-                "configOptions": [{ "id": "mode", "category": "mode", "currentValue": "auto", "options": [{ "value": "auto" }] }]
-            }),
+            sess(&[mo_def.clone(), m_fl.clone()]),
+            Some(cfg_res(&[mo_auto.clone(), m_ne.clone()])),
+            &low_n,
             "non-restricted mode `auto`",
+            true,
+        ),
+        (
+            sess(&[m_nb.clone(), e_lo.clone()]),
+            Some(cfg_res(&[m_fb.clone(), e_hi.clone()])),
+            &high_n,
+            FLASH_NOT_NEON,
+            false,
+        ),
+        (
+            sess(&[opt("mode", "untrusted-custom", &["untrusted-custom"])]),
+            None,
+            &req,
+            "offers no restricted mode",
+            true,
+        ),
+        (leg.clone(), Some(cfg_res(&[m_fb.clone(), e_hi.clone()])), &high_n, FLASH_NOT_NEON, false),
+        (
+            sess(&[m_fl, e_hi.clone()]),
+            Some(cfg_res(&[m_ne])),
+            &low_n,
+            "omitted reasoning effort `low`",
+            false,
+        ),
+        (
+            sess(&[mo_auto, m_nb.clone(), low.clone()]),
+            Some(cfg_res(&[mo_def, m_fb.clone(), low.clone()])),
+            &req,
+            FLASH_NOT_NEON,
+            false,
         ),
     ] {
-        let (out_tx, out_rx) = mpsc::channel::<String>();
-        let mut saw_cancel = false;
-        let mut send = |msg: &Value| -> bool {
-            let id = msg.get("id").and_then(Value::as_u64);
-            match msg["method"].as_str() {
-                Some("initialize") => {
-                    let _ = out_tx.send(init_ok(id, true, false, false));
+        let mut saw_prompt = false;
+        let out = drive(r, &work, s, |m, id, _, tx| match m {
+            "session/set_config_option" => {
+                if let Some(v) = &resp {
+                    let _ = tx.send(rpc(id, v.clone()));
                 }
-                Some("session/new") => {
-                    let _ = out_tx.send(
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "sessionId": "s1",
-                                "configOptions": [{ "id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{ "value": "low" }] }]
-                            }
-                        })
-                        .to_string(),
-                    );
-                }
-                Some("session/prompt") => {
-                    let _ = out_tx.send(
-                        json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/update",
-                            "params": { "update": { "sessionUpdate": "usage_update", "inputTokens": 321, "outputTokens": 11 } }
-                        })
-                        .to_string(),
-                    );
-                    let _ = out_tx.send(
-                        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": notif } })
-                            .to_string(),
-                    );
-                }
-                Some("session/cancel") => saw_cancel = true,
-                _ => {}
             }
-            true
-        };
-        let out = drive_acp_with_grace(
-            &req,
-            &work,
-            Duration::from_secs(5),
-            Duration::from_millis(200),
-            &mut send,
-            &out_rx,
-            &String::new,
-        );
-        assert!(out.kill_immediately && saw_cancel);
-        let Err(AgentError::Failed(f)) = out.result else { panic!("{:?}", out.result) };
-        assert!(f.message.contains(expect_msg) && !f.is_transient(), "{f:?}");
-        assert_eq!((f.used.calls, f.used.input_tokens, f.used.output_tokens), (1, 321, 11));
+            "session/set_model" => {
+                let _ = tx.send(rpc(id, json!({})));
+            }
+            "session/prompt" => saw_prompt = true,
+            _ => {}
+        });
+        assert!(!saw_prompt);
+        assert_err(&out.result, needle, unavail);
     }
+
+    let (neon_cfg, flash_cfg) = ([m_nb.clone(), low.clone()], [m_fb.clone(), low.clone()]);
+    let mode_auto = upd(json!({ "sessionUpdate": "current_mode_update", "currentModeId": "auto" }));
+    let (e_mh, e_mm) = (
+        opt("thought_level", "high", &["medium", "high"]),
+        opt("thought_level", "medium", &["medium", "high"]),
+    );
+    let low_s = sess(std::slice::from_ref(&low));
+    for (s, r, notif, expect, used) in [
+        (
+            low_s.clone(),
+            &req,
+            upd(json!({ "sessionUpdate": "tool_call", "title": "read_file" })),
+            "invoke a tool",
+            Some(u_io(321, 11)),
+        ),
+        (low_s.clone(), &req, mode_auto.clone(), "non-restricted mode `auto`", Some(u_io(321, 11))),
+        (
+            low_s.clone(),
+            &req,
+            cfg_upd(&[opt("mode", "auto", &["auto"])]),
+            "non-restricted mode `auto`",
+            Some(u_io(321, 11)),
+        ),
+        (
+            sess(&[opt("mode", "default", &["default"]), low.clone()]),
+            &req,
+            cfg_upd(&[]),
+            "omitted `mode`",
+            None,
+        ),
+        (sess(&[m_nb, e_mh]), &high_n, cfg_upd(&[m_fb, e_mm]), FLASH_NOT_NEON, Some(u_io(200, 10))),
+        (sess(&neon_cfg), &req, cfg_upd(&flash_cfg), FLASH_NOT_NEON, None),
+    ] {
+        let mut saw_cancel = false;
+        let out = drive(r, &work, s, |m, _, _, tx| match m {
+            "session/prompt" => {
+                if let Some(u) = used {
+                    let _ = tx.send(usage_upd(u.input_tokens, u.output_tokens));
+                }
+                let _ = tx.send(notif.clone());
+            }
+            "session/cancel" => saw_cancel = true,
+            _ => {}
+        });
+        let f = assert_err(&out.result, expect, false).unwrap();
+        assert!(out.kill_immediately && saw_cancel && !f.is_transient());
+        if let Some(u) = used {
+            assert_eq!(f.used, u);
+        }
+    }
+
+    for after_ack in [false, true] {
+        let s = json!({ "sessionId": "s1", "modes": { "currentModeId": "auto", "availableModes": [{ "id": "default" }, { "id": "auto" }] }, "configOptions": [&low] });
+        let mut saw_prompt = false;
+        let out = drive(&req, &work, s, |m, id, _, tx| match m {
+            "session/set_mode" => {
+                if !after_ack {
+                    let _ = tx.send(mode_auto.clone());
+                }
+                let _ = tx.send(rpc(id, json!({})));
+                if after_ack {
+                    let _ = tx.send(mode_auto.clone());
+                }
+            }
+            "session/prompt" => saw_prompt = true,
+            _ => {}
+        });
+        assert!(!saw_prompt);
+        assert_err(&out.result, "non-restricted mode `auto`", !after_ack);
+    }
+    for mode in [0u8, 1, 2] {
+        let mut saw_set = false;
+        let out = drive(&low_n, &work, leg.clone(), |m, id, _, tx| match m {
+            "session/set_model" => {
+                if mode == 1 {
+                    let _ = tx.send(cfg_upd(std::slice::from_ref(&e_lo)));
+                }
+                let _ = tx.send(rpc(id, json!({})));
+                if mode == 2 {
+                    let _ = tx.send(cfg_upd(std::slice::from_ref(&e_lo)));
+                }
+            }
+            "session/set_config_option" => {
+                saw_set = true;
+                let _ = tx.send(rpc(id, cfg_res(std::slice::from_ref(&e_hi))));
+            }
+            _ => {}
+        });
+        assert!(saw_set);
+        assert_err(&out.result, "selected effort `high` instead of requested `low`", false);
+    }
+    let out = drive(&req, &work, low_s.clone(), |m, _, _, tx| match m {
+        "session/new" => {
+            let _ = tx.send(cfg_upd(&neon_cfg));
+        }
+        "session/prompt" => {
+            let _ = tx.send(cfg_upd(&flash_cfg));
+        }
+        _ => {}
+    });
+    assert!(out.kill_immediately);
+    assert_err(&out.result, FLASH_NOT_NEON, false);
+
+    let ok = drive(&low_enc, &work, sess(&[opt("model", NEON_LOW, &[NEON_LOW])]), |m, id, _, tx| {
+        if m == "session/prompt" {
+            end_prompt(tx, id);
+        }
+    });
+    assert_eq!(ok.result.unwrap().text, r#"{"images":[]}"#);
+
+    for (via_upd, vals) in [(false, &[NEON_LOW, NEON_HIGH][..]), (true, &[NEON, NEON_HIGH][..])] {
+        let mut picked = None;
+        let s = if via_upd { json!({ "sessionId": "s1" }) } else { sess(&[opt("model", vals[0], vals)]) };
+        let out = drive(&high_n, &work, s, |m, id, msg, tx| match m {
+            "session/new" if via_upd => {
+                let _ = tx.send(cfg_upd(&[opt("model", vals[0], vals)]));
+            }
+            "session/set_config_option" => {
+                picked = msg["params"]["value"].as_str().map(str::to_string);
+                let _ = tx.send(rpc(id, cfg_res(&[opt("model", picked.as_deref().unwrap_or(""), vals)])));
+            }
+            "session/prompt" => end_prompt(tx, id),
+            _ => {}
+        });
+        assert_eq!(
+            (out.result.unwrap().text.as_str(), picked.as_deref()),
+            (r#"{"images":[]}"#, Some(NEON_HIGH))
+        );
+    }
+
+    let mut saw_prompt = false;
+    let out = drive(&req, &work, low_s, |m, _, _, tx| match m {
+        "session/new" => (0..300).for_each(|_| {
+            let _ = tx.send(StdoutLine::Line("noise-line".into()));
+        }),
+        "session/prompt" => saw_prompt = true,
+        _ => {}
+    });
+    assert!(out.kill_immediately && !saw_prompt);
+    assert_err(&out.result, "flooded stdout", false);
 }
 
 #[test]
-fn usage_does_not_invent_context_occupancy_and_preserves_quiet_exit_and_cancel_usage() {
-    let dir = TestDir::new("label-agy-usage");
+fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
+    let dir = TestDir::new("label-agy-misc");
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let schema = json!({ "type": "object" });
-    let cancel = AtomicBool::new(false);
+    let (schema, cancel) = (json!({ "type": "object" }), AtomicBool::new(false));
     let req = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &cancel);
+    let low_s = sess(&[opt("thought_level", "low", &["low"])]);
 
-    // 1. Context-only `usage_update` never invents billed input tokens.
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
+    let out = drive(&req, &work, low_s.clone(), |m, id, _, tx| {
+        if m == "session/prompt" {
+            let _ = tx.send(upd(json!({ "sessionUpdate": "usage_update", "used": 1400, "size": 1000000 })));
+            end_prompt(tx, id);
+        }
+    });
+    assert_eq!(out.result.unwrap().usage, LabelUsage { calls: 1, ..Default::default() });
+
+    let (tx, rx) = mpsc::channel::<StdoutLine>();
+    let mut tx_opt = Some(tx);
+    let mut send = |msg: &Value| {
+        let (id, Some(tx)) = (msg.get("id").and_then(Value::as_u64), tx_opt.as_ref()) else { return false };
         match msg["method"].as_str() {
             Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
+                let _ = tx.send(init_ok(id, false, false));
             }
             Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [{ "id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{ "value": "low" }] }]
-                        }
-                    })
-                    .to_string(),
-                );
+                let _ = tx.send(rpc(id, low_s.clone()));
             }
             Some("session/prompt") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[]}" } } }
-                    })
-                    .to_string(),
-                );
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "update": { "sessionUpdate": "usage_update", "used": 1400, "size": 1000000 } }
-                    })
-                    .to_string(),
-                );
-                let _ = out_tx.send(
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }).to_string(),
-                );
+                let _ = tx.send(usage_upd(777, 12));
+                tx_opt.take();
             }
             _ => {}
         }
         true
     };
-    let reply = drive_acp(&req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new).unwrap();
-    assert_eq!(reply.usage, LabelUsage { calls: 1, ..LabelUsage::default() });
-
-    // 2. Quiet stdout EOF after billed usage returns Failed preserving `used`.
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut out_opt = Some(out_tx);
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        let Some(tx) = out_opt.as_ref() else { return false };
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = tx.send(init_ok(id, true, false, false));
-            }
-            Some("session/new") => {
-                let _ = tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [{ "id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{ "value": "low" }] }]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/prompt") => {
-                let _ = tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": { "update": { "sessionUpdate": "usage_update", "inputTokens": 777, "outputTokens": 12 } }
-                    })
-                    .to_string(),
-                );
-                out_opt.take();
-            }
-            _ => {}
-        }
-        true
-    };
-    let err = drive_acp(&req, &work, Duration::from_secs(5), &mut send, &out_rx, &String::new).unwrap_err();
-    assert_eq!(
-        err,
-        AgentError::Failed(crate::label::agent::Failure {
-            used: LabelUsage { calls: 1, input_tokens: 777, output_tokens: 12, ..LabelUsage::default() },
-            ..crate::label::agent::Failure::new("`agy` exited before replying")
-        })
-    );
-
-    // 3. Responsive cancellation grace captures final usage reported on `stopReason: "cancelled"`.
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let req_cancel = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &cancel_flag);
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let mut prompt_id = 0u64;
-    let mut send = |msg: &Value| -> bool {
-        let id = msg.get("id").and_then(Value::as_u64);
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = out_tx.send(init_ok(id, true, false, false));
-            }
-            Some("session/new") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": "s1",
-                            "configOptions": [{ "id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{ "value": "low" }] }]
-                        }
-                    })
-                    .to_string(),
-                );
-            }
-            Some("session/prompt") => {
-                prompt_id = id.unwrap();
-                cancel_flag.store(true, Ordering::Relaxed);
-            }
-            Some("session/cancel") => {
-                let _ = out_tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": prompt_id,
-                        "result": { "stopReason": "cancelled", "usage": { "inputTokens": 450, "outputTokens": 25 } }
-                    })
-                    .to_string(),
-                );
-            }
-            _ => {}
-        }
-        true
-    };
-    let out = drive_acp_with_grace(
-        &req_cancel,
+    let err = drive_acp_inner(
+        &req,
         &work,
         Duration::from_secs(5),
-        Duration::from_millis(200),
+        CANCEL_GRACE,
         &mut send,
-        &out_rx,
+        &rx,
         &String::new,
-    );
-    assert!(out.kill_immediately);
+        &mut || false,
+    )
+    .result
+    .unwrap_err();
     assert_eq!(
-        out.result,
-        Err(AgentError::Cancelled(LabelUsage {
-            calls: 1,
-            input_tokens: 450,
-            output_tokens: 25,
-            ..LabelUsage::default()
-        }))
+        err,
+        AgentError::Failed(Failure { used: u_io(777, 12), ..Failure::new("`agy` exited before replying") })
     );
-}
 
-#[test]
-fn structured_errors_hints_stderr_cap_and_isolation_work_cleanly() {
-    let f = rpc_failure(
-        &json!({
-            "code": -32000,
-            "message": "Request failed",
-            "data": {
-                "error": {
-                    "code": 429,
-                    "status": "RESOURCE_EXHAUSTED",
-                    "message": "Quota exceeded for requests per minute",
-                    "details": [{ "reason": "RATE_LIMIT_EXCEEDED", "retryDelay": "15s" }]
-                }
+    let (c_flag, mut pid) = (Arc::new(AtomicBool::new(false)), 0u64);
+    let req_c = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &c_flag);
+    let out = drive(&req_c, &work, low_s.clone(), |m, id, _, tx| match m {
+        "session/prompt" => {
+            pid = id.unwrap();
+            c_flag.store(true, Ordering::Relaxed);
+        }
+        "session/cancel" => {
+            let _ = tx.send(rpc(
+                Some(pid),
+                json!({ "stopReason": "cancelled", "usage": { "inputTokens": 450, "outputTokens": 25 } }),
+            ));
+        }
+        _ => {}
+    });
+    assert!(out.kill_immediately && out.result == Err(AgentError::Cancelled(u_io(450, 25))));
+
+    let (c_pre, mut saw_prompt) = (AtomicBool::new(false), false);
+    let req_pre = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &c_pre);
+    let out = drive(&req_pre, &work, low_s.clone(), |m, _, _, _| match m {
+        "session/new" => c_pre.store(true, Ordering::Relaxed),
+        "session/prompt" => saw_prompt = true,
+        _ => {}
+    });
+    assert!(out.kill_immediately && !saw_prompt && matches!(out.result, Err(AgentError::Cancelled(_))));
+
+    let (exited, mut spammer, t0) = (AtomicBool::new(false), None, Instant::now());
+    let out = drive_ex(
+        &req,
+        &work,
+        Some(low_s.clone()),
+        &|| "helper spam crash".into(),
+        &mut || exited.load(Ordering::Relaxed),
+        |m, _, _, tx| {
+            if m == "session/prompt" {
+                exited.store(true, Ordering::Relaxed);
+                let tx = tx.clone();
+                spammer = Some(std::thread::spawn(move || {
+                    let stop = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < stop && tx.send(StdoutLine::Line("helper-noise".into())).is_ok() {
+                        std::thread::yield_now();
+                    }
+                }));
             }
-        }),
-        LabelUsage::default(),
+        },
     );
-    assert_eq!(f.status, Some(429));
-    assert!(f.is_transient(), "structured per-minute RATE_LIMIT_EXCEEDED with 15s delay must retry: {f:?}");
+    if let Some(h) = spammer {
+        let _ = h.join();
+    }
+    assert!(out.kill_immediately && t0.elapsed() < Duration::from_secs(3));
+    assert_err(&out.result, "helper spam crash", false);
 
+    let rpc_err: Value = serde_json::from_str(r#"{"code":-32000,"message":"Request failed","data":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for requests per minute","details":[{"reason":"RATE_LIMIT_EXCEEDED","retryDelay":"15s"}]}}}"#).unwrap();
+    let f = rpc_failure(&rpc_err, LabelUsage::default());
+    assert!(f.status == Some(429) && f.is_transient());
     let agy = Antigravity::new();
-    assert!(agy.hint("Authentication required").unwrap().contains("agy acp --login"));
-    assert!(agy.hint(&f.message).unwrap().contains("provider's rate limit"));
-    assert!(
-        agy.hint("RESOURCE_EXHAUSTED: You exceeded your current quota.").unwrap().contains("usage limit")
-    );
-    assert_eq!(agy.hint("API Error: 503 Service Unavailable").as_deref(), Some(crate::label::agent::BUSY));
-    assert!(agy.hint("unknown model foo").unwrap().contains("pick another model"));
-    assert!(agy.hint("`agy` printed no reply").unwrap().contains("`agy -p hi`"));
-
-    // Bounded stderr tail keeps the latest 64 KiB and drains deterministically (no fixed sleep).
-    let tail = StderrTail::new();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let t2 = tail.clone();
-    let writer = std::thread::spawn(move || {
+    for (msg, needle) in [
+        ("Authentication required", "agy acp --login"),
+        (f.message.as_str(), "provider's rate limit"),
+        ("RESOURCE_EXHAUSTED: You exceeded your current quota.", "usage limit"),
+        ("API Error: 503 Service Unavailable", BUSY),
+        ("unknown model foo", "pick another model"),
+        ("`agy` printed no reply", "`agy -p hi`"),
+    ] {
+        assert!(agy.hint(msg).unwrap().contains(needle), "{msg}");
+    }
+    let (tail, (go_tx, go_rx)) = (Piped::new(MAX_STDERR_BYTES), mpsc::channel::<()>());
+    let t = tail.clone();
+    let w = std::thread::spawn(move || {
         go_rx.recv().unwrap();
-        t2.push(&vec![b'a'; MAX_STDERR_BYTES + 100]);
-        t2.push(b"\nAuthentication required\n");
-        t2.mark_ended();
+        t.push(&vec![b'a'; MAX_STDERR_BYTES + 100]);
+        t.push(b"\nAuthentication required\n");
+        t.done.mark();
     });
     go_tx.send(()).unwrap();
     let text = tail.drain_text(Duration::from_secs(5));
-    writer.join().unwrap();
-    assert_eq!(text.len(), MAX_STDERR_BYTES);
-    assert!(text.ends_with("Authentication required\n"));
-
-    assert_eq!(resolve_executable(Path::new("agy")), PathBuf::from("agy"));
-    assert!(resolve_executable(Path::new("./bin/agy")).is_absolute());
-
-    let dir = TestDir::new("label-agy-iso");
+    w.join().unwrap();
+    assert!(text.len() == MAX_STDERR_BYTES && text.ends_with("Authentication required\n"));
+    assert!(
+        resolve_executable(Path::new("agy")) == Path::new("agy")
+            && resolve_executable(Path::new("./bin/agy")).is_absolute()
+    );
     let home = dir.join("user-home");
     let iso = prepare_isolation(dir.path(), Some(&home)).unwrap();
-    let agent_md =
-        std::fs::read_to_string(iso.work.join(".agents/agents").join(LABEL_AGENT_NAME).join("agent.md"))
-            .unwrap();
-    assert!(agent_md.contains("inheritMcp: false") && agent_md.contains("inheritCustomizations: false"));
-    let settings: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            home.join(".gemini/antigravity-cli").join(LABEL_CLI_DIR).join("settings.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(settings["toolPermission"], "strict");
-    assert_eq!(settings["allowNonWorkspaceAccess"], false);
-    assert!(settings["permissions"]["deny"].as_array().unwrap().contains(&json!("read_file(*)")));
+    let md = std::fs::read_to_string(iso.work.join(".agents/agents").join(LABEL_AGENT_NAME).join("agent.md"))
+        .unwrap();
+    assert!(md.contains("inheritMcp: false") && md.contains("inheritCustomizations: false"));
+    let cfg_path = home.join(".gemini/antigravity-cli").join(LABEL_CLI_DIR).join("settings.json");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
+    assert!(
+        s["toolPermission"] == "strict"
+            && s["allowNonWorkspaceAccess"] == false
+            && s["permissions"]["deny"].as_array().unwrap().contains(&json!("read_file(*)"))
+    );
     let cmd = acp_command(Path::new("./bin/agy"), &iso);
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    assert!(args.windows(2).any(|w| w == ["--agent", LABEL_AGENT_NAME]));
-    assert!(args.windows(2).any(|w| w == ["--cli_dir_name", LABEL_CLI_DIR]));
-    assert!(args.iter().any(|a| a == "--sandbox"));
-    assert!(Path::new(cmd.get_program()).is_absolute());
+    assert!(
+        args.windows(2).any(|w| w == ["--agent", LABEL_AGENT_NAME])
+            && args.windows(2).any(|w| w == ["--cli_dir_name", LABEL_CLI_DIR])
+    );
+    assert!(args.iter().any(|a| a == "--sandbox") && Path::new(cmd.get_program()).is_absolute());
+
+    let mut r1 = BufReader::with_capacity(3, Cursor::new(b"ab\ncd\r\n\n\r\nef".as_slice()));
+    for w in [Some("ab"), Some("cd"), Some(""), Some(""), Some("ef"), None] {
+        assert_eq!(read_bounded_line(&mut r1, 4).unwrap().as_deref(), w);
+    }
+    let mut r2 = BufReader::with_capacity(5, Cursor::new(b"abcd\r\nok".as_slice()));
+    for w in [Some("abcd"), Some("ok"), None] {
+        assert_eq!(read_bounded_line(&mut r2, 4).unwrap().as_deref(), w);
+    }
+    for (cap, data, max) in [
+        (5, b"abcd\r".as_slice(), 4),
+        (3, b"abcdefgh\n".as_slice(), 4),
+        (32, b"abcde\n".as_slice(), 4),
+        (16, b"\xff\xfe\n".as_slice(), 16),
+    ] {
+        let mut r = BufReader::with_capacity(cap, Cursor::new(data));
+        assert_eq!(read_bounded_line(&mut r, max).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+    for wait_first in [false, true] {
+        let (sig, (tx1, rx1)) = (Arc::new(DoneSignal::new()), mpsc::channel::<()>());
+        let d = sig.clone();
+        let h = std::thread::spawn(move || {
+            let _ = rx1.recv();
+            d.mark();
+        });
+        if wait_first {
+            assert!(!sig.wait_timeout(Duration::from_millis(15)));
+        }
+        let t1 = Instant::now();
+        tx1.send(()).unwrap();
+        assert!(join_bounded(h, &sig, Duration::from_secs(5)) && t1.elapsed() < Duration::from_secs(2));
+    }
+
+    let out = drive_ex(
+        &req,
+        &work,
+        Some(low_s.clone()),
+        &|| "unrelated stderr".into(),
+        &mut || false,
+        |m, _, _, tx| {
+            if m == "session/prompt" {
+                let StdoutLine::Line(u) = usage_upd(410, 19) else { unreachable!() };
+                let stream = format!("{u}\n{}\n", "x".repeat(u.len() + 64));
+                read_stdout_loop(
+                    BufReader::new(Cursor::new(stream.into_bytes())),
+                    u.len() + 16,
+                    None,
+                    &AtomicBool::new(false),
+                    tx,
+                );
+            }
+        },
+    );
+    let f = assert_err(&out.result, "stdout framing error", false).unwrap();
+    assert!(
+        out.kill_immediately
+            && f.message.contains("exceeded")
+            && !f.is_transient()
+            && f.used == u_io(410, 19)
+            && agy.hint(&f.message).is_none()
+    );
+
+    for with_exit in [false, true] {
+        let (exited, mut saw_prompt) = (AtomicBool::new(false), false);
+        let out = drive_ex(
+            &req,
+            &work,
+            Some(low_s.clone()),
+            &|| "broken pipe".into(),
+            &mut || exited.load(Ordering::Relaxed),
+            |m, _, _, tx| match m {
+                "session/new" => {
+                    if with_exit {
+                        let _ = tx.send(usage_upd(222, 11));
+                    }
+                    let _ = tx.send(StdoutLine::Error("`agy acp` stdout framing error: too big".into()));
+                    if with_exit {
+                        exited.store(true, Ordering::Relaxed);
+                    }
+                }
+                "session/prompt" => saw_prompt = true,
+                _ => {}
+            },
+        );
+        assert!(out.kill_immediately && !saw_prompt);
+        let f = assert_err(&out.result, "stdout framing error", false).unwrap();
+        if with_exit {
+            assert_eq!(f.used, u_io(222, 11));
+        }
+    }
 }

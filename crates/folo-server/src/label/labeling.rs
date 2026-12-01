@@ -22,7 +22,6 @@ impl Labeler {
     pub fn start(&self, id: &str, req: StartLabeling) -> Result<LabelJob> {
         let note = check_text("note", &req.note, MAX_NOTE_CHARS)?;
         let model = check_model(req.model.as_deref())?;
-        let model = model.as_deref();
         if req.batch.is_some_and(|b| !(1..=MAX_BATCH).contains(&b)) {
             return Err(invalid(format!("batch must be in 1..={MAX_BATCH}")));
         }
@@ -32,23 +31,23 @@ impl Labeler {
         let job = self.job(id)?;
         let agent = self.agent(req.agent)?;
         if req.fast {
-            agent.check_fast(model).map_err(|why| invalid(format!("{why}: send \"fast\": false")))?;
+            agent
+                .check_fast(model.as_deref())
+                .map_err(|why| invalid(format!("{why}: send \"fast\": false")))?;
         }
-        let (model, effort) =
-            agent.resolve_request(model.map(str::to_string), req.effort).map_err(invalid)?;
+        let (model, effort) = agent.resolve_request(model, req.effort).map_err(invalid)?;
 
-        // Looked up before the agent was probed, which can take a while: the job may be gone by now.
         let mut state = job.live()?;
         state.check_idle("start another run")?;
-        let ids = match &req.image_ids {
+        let ids: Vec<String> = match &req.image_ids {
             Some(ids) => {
                 let mut seen = HashSet::new();
-                for id in ids {
+                for img_id in ids {
                     state
-                        .record(id)
-                        .map_err(|_| invalid(format!("image_ids: the job has no image '{id}'")))?;
+                        .record(img_id)
+                        .map_err(|_| invalid(format!("image_ids: the job has no image '{img_id}'")))?;
                 }
-                ids.iter().filter(|id| seen.insert(id.as_str())).cloned().collect()
+                ids.iter().filter(|i| seen.insert(i.as_str())).cloned().collect()
             }
             None => state
                 .file
@@ -56,7 +55,7 @@ impl Labeler {
                 .iter()
                 .filter(|r| req.scope == LabelScope::All || r.status != LabelImageStatus::Labeled)
                 .map(|r| r.id.clone())
-                .collect::<Vec<_>>(),
+                .collect(),
         };
         if ids.is_empty() {
             let why =
@@ -93,7 +92,7 @@ impl Labeler {
             hint: None,
             usage: LabelUsage::default(),
         });
-        let calls = plan.batches.len();
+        let calls = plan.batches.len() as u64;
         let message = format!(
             "{} ({}, {} effort{}) starts on {} {}: {calls} {} of up to {batch}",
             req.agent.display_name(),
@@ -101,8 +100,8 @@ impl Labeler {
             effort.as_str(),
             if req.fast { ", fast" } else { "" },
             ids.len(),
-            if ids.len() == 1 { "image" } else { "images" },
-            if calls == 1 { "call" } else { "calls" },
+            run::plural(ids.len() as u64, "image"),
+            run::plural(calls, "call"),
         );
         state.active = Some(Active {
             stopping: false,
@@ -111,7 +110,6 @@ impl Labeler {
             in_call: HashSet::new(),
             thread: None,
         });
-        // The thread's first step takes the job's lock, so it starts working once this call has let go of it.
         let worker = job.clone();
         let started = job.save(&state).and_then(|()| {
             std::thread::Builder::new()
@@ -122,7 +120,6 @@ impl Labeler {
         match started {
             Ok(thread) => state.active.as_mut().expect("set above").thread = Some(thread),
             Err(e) => {
-                // Nothing runs: the job is as it was.
                 state.active = None;
                 state.file.run = previous;
                 let _ = job.save(&state);
@@ -134,13 +131,14 @@ impl Labeler {
         Ok(state.job())
     }
 
-    /// The agent `id`, installed: `501 not_supported` with how to get it otherwise. Vision benchmarks ask the
-    /// same agents ([`crate::bench`]), so scripted agents script them too.
+    /// The agent `id`, installed: `501 not_supported` with how to get it otherwise.
     pub fn agent(&self, id: LabelAgentId) -> Result<Arc<dyn Agent>> {
-        let unsupported = |message: String| Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", message);
-        let Some(agent) = self.agents.iter().find(|a| a.id() == id) else {
-            return Err(unsupported(format!("this server has no {} agent", id.display_name())));
-        };
+        let unsupported = |msg: String| Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", msg);
+        let agent = self
+            .agents
+            .iter()
+            .find(|a| a.id() == id)
+            .ok_or_else(|| unsupported(format!("this server has no {} agent", id.display_name())))?;
         let info = agent.info();
         if !info.available {
             let e = unsupported(format!("{} is not installed on the server's machine", info.name));
@@ -156,13 +154,10 @@ impl Labeler {
     pub fn stop(&self, id: &str) -> Result<LabelJob> {
         let job = self.job(id)?;
         let mut state = job.live()?;
-        let Some(active) = state.active.as_mut() else {
-            return Err(Error::conflict(
-                "label_job_not_active",
-                format!("labeling job '{id}' has no agent run"),
-            )
-            .hint("nothing to stop; GET /api/label/jobs/{id} has the last run's result"));
-        };
+        let active = state.active.as_mut().ok_or_else(|| {
+            Error::conflict("label_job_not_active", format!("labeling job '{id}' has no agent run"))
+                .hint("nothing to stop; GET /api/label/jobs/{id} has the last run's result")
+        })?;
         if !active.stopping {
             active.stopping = true;
             active.cancel.store(true, Ordering::Relaxed);
@@ -173,13 +168,10 @@ impl Labeler {
     }
 }
 
-/// A new run id, unique in practice: the clock in nanoseconds, the process id and a counter, mixed. `started` has
-/// one-second resolution, so a waiter that compared it took a run started in the same second for its own.
 fn run_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let h = mix64(nanos ^ mix64(u64::from(std::process::id()) << 32 | n));
+    let h = mix64(nanos ^ mix64(u64::from(std::process::id()) << 32 | NEXT.fetch_add(1, Ordering::Relaxed)));
     format!("lr_{h:016x}")
 }

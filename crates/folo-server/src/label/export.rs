@@ -11,8 +11,7 @@ use super::validate::check_name;
 use super::{JobImage, JobImages, Labeler, WrittenDataset, dataset, invalid, io_error};
 
 impl Labeler {
-    /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`
-    /// (the first half of `POST /api/label/jobs/{id}/dataset`; the store registers it).
+    /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
     pub fn write_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<WrittenDataset> {
         if !(0.0..=0.5).contains(&req.val_fraction) {
             return Err(invalid("val_fraction must be in 0..=0.5"));
@@ -49,20 +48,9 @@ impl Labeler {
             )
             .hint("label images first: POST /api/label/jobs/{id}/start, or draw boxes by hand"));
         }
-        // Images added from a folder are read in place: a folder moved or renamed since leaves them behind. Said as
-        // that, before any folder is made, rather than as a failure to write the dataset.
         let missing: Vec<&dataset::Item> = items.iter().filter(|i| !i.source.is_file()).collect();
         if let Some(first) = missing.first() {
-            let what = match missing.len() {
-                1 => "1 labeled image is".to_string(),
-                n => format!("{n} labeled images are"),
-            };
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "image_not_found",
-                format!("{what} no longer on disk, such as {}", first.source.display()),
-            )
-            .hint("put the folder back where it was, or remove those images from the job"));
+            return Err(missing_image_error(missing.len(), &first.source));
         }
         let path = claim_dir(&self.datasets, &slug(&name, "labeled"))
             .map_err(|e| io_error("creating a folder in", &self.datasets, e))?;
@@ -70,68 +58,52 @@ impl Labeler {
             dataset::write(&path, &classes, &items, req.val_fraction, req.seed, dataset::PROVENANCE)
         {
             let _ = std::fs::remove_dir_all(&path);
+            let changed_hint =
+                "restore the original image, or remove it from the job, add the new image and label it again";
             return Err(match e {
-                dataset::WriteError::Missing(src) => Error::new(
-                    StatusCode::NOT_FOUND,
-                    "image_not_found",
-                    format!("1 labeled image is no longer on disk, such as {}", src.display()),
-                )
-                .hint("put the folder back where it was, or remove those images from the job"),
-                dataset::WriteError::Unreadable { file, path, reason } => Error::new(
+                dataset::WriteError::Missing(src) => missing_image_error(1, &src),
+                dataset::WriteError::Unreadable { .. } => Error::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "image_decode_failed",
-                    format!("labeled image '{file}' ({}) cannot be decoded: {reason}", path.display()),
+                    format!("labeled image {e}"),
                 )
                 .hint("restore the original image file, or remove the corrupt image from the job"),
-                dataset::WriteError::DimensionsChanged { file, path, expected, actual } => Error::new(
+                dataset::WriteError::DimensionsChanged { .. } => {
+                    Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", format!("labeled image {e}"))
+                        .hint(changed_hint)
+                }
+                dataset::WriteError::ContentChanged { .. } => Error::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_dataset",
-                    format!(
-                        "labeled image '{file}' ({}) changed size on disk: expected {}x{}, found {}x{}",
-                        path.display(),
-                        expected.0,
-                        expected.1,
-                        actual.0,
-                        actual.1
-                    ),
+                    format!("labeled image {e} to the job"),
                 )
-                .hint("restore the original image, or remove it from the job, add the new image and label it again"),
-                dataset::WriteError::ContentChanged { file, path } => Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_dataset",
-                    format!(
-                        "labeled image '{file}' ({}) changed on disk since it was added to the job",
-                        path.display()
-                    ),
-                )
-                .hint("restore the original image, or remove it from the job, add the new image and label it again"),
+                .hint(changed_hint),
                 dataset::WriteError::Io(e) => io_error("writing the dataset", &path, e),
             });
         }
         Ok(WrittenDataset { name, path, export })
     }
 
-    /// Remembers the registered `dataset` on the job `written` was made from (the second half of
-    /// `POST /api/label/jobs/{id}/dataset`), and lets the job go. The dataset exists either way: a job file that
-    /// cannot be written is logged, not an error of the request.
+    /// Remembers the registered `dataset` on the job `written` was made from, and lets the job go.
     pub fn set_dataset(&self, written: WrittenDataset, dataset: &Dataset) {
         let job = &written.export.0;
         let mut state = job.lock();
         state.file.dataset_id = Some(dataset.id.clone());
-        let message = format!(
-            "dataset '{}' made: {} train and {} val images",
-            dataset.name, dataset.splits.train, dataset.splits.val
+        job.log(
+            &mut state,
+            LogLevel::Info,
+            format!(
+                "dataset '{}' made: {} train and {} val images",
+                dataset.name, dataset.splits.train, dataset.splits.val
+            ),
         );
-        job.log(&mut state, LogLevel::Info, message);
         if let Err(e) = job.save(&state) {
             tracing::warn!(job = %job.id, "{e}");
         }
         job.emit_job(&state);
     }
 
-    /// The images of job `id` with their files and boxes, in the order they were added: every image, or only the
-    /// `labeled` ones (with the boxes they are labeled with). What a benchmark (its truth) or a self-improvement
-    /// loop (its pool, whose boxes are never read) is made from.
+    /// The images of job `id` with their files and boxes, in the order they were added.
     pub fn job_images(&self, id: &str, labeled_only: bool) -> Result<JobImages> {
         let job = self.job(id)?;
         let state = job.live()?;
@@ -151,4 +123,14 @@ impl Labeler {
             .collect();
         Ok(JobImages { name: state.file.name.clone(), classes: state.file.classes.clone(), images })
     }
+}
+
+fn missing_image_error(count: usize, first: &std::path::Path) -> Error {
+    let what = if count == 1 { "1 labeled image is".into() } else { format!("{count} labeled images are") };
+    Error::new(
+        StatusCode::NOT_FOUND,
+        "image_not_found",
+        format!("{what} no longer on disk, such as {}", first.display()),
+    )
+    .hint("put the folder back where it was, or remove those images from the job")
 }
