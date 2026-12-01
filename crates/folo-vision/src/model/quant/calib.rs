@@ -133,13 +133,17 @@ impl Calibration {
         self.f32_convs.iter().any(|c| c == name)
     }
 
-    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).
-    pub fn with_p5_tail_f32(mut self, model: &FoloModel) -> Self {
-        for name in default_sensitivity_f32_convs(model) {
+    fn extend_unique_f32(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
             if !self.is_f32(&name) {
                 self.f32_convs.push(name);
             }
         }
+    }
+
+    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).
+    pub fn with_p5_tail_f32(mut self, model: &FoloModel) -> Self {
+        self.extend_unique_f32(default_sensitivity_f32_convs(model));
         self
     }
 
@@ -154,22 +158,14 @@ impl Calibration {
     ) -> Result<Self> {
         let extra =
             super::sensitivity::select_f32_convs_with_existing(model, &self, policy, &self.f32_convs)?;
-        for name in extra {
-            if !self.is_f32(&name) {
-                self.f32_convs.push(name);
-            }
-        }
+        self.extend_unique_f32(extra);
         Ok(self)
     }
 
     /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names of a [`FoloV2Model`] to `f32_convs`
     /// (deduplicated).
     pub fn with_p5_tail_f32_v2(mut self, model: &FoloV2Model) -> Self {
-        for name in default_sensitivity_f32_convs_v2(model) {
-            if !self.is_f32(&name) {
-                self.f32_convs.push(name);
-            }
-        }
+        self.extend_unique_f32(default_sensitivity_f32_convs_v2(model));
         self
     }
 
@@ -183,11 +179,7 @@ impl Calibration {
     ) -> Result<Self> {
         let extra =
             super::sensitivity::select_f32_convs_v2_with_existing(model, &self, policy, &self.f32_convs)?;
-        for name in extra {
-            if !self.is_f32(&name) {
-                self.f32_convs.push(name);
-            }
-        }
+        self.extend_unique_f32(extra);
         Ok(self)
     }
 
@@ -380,11 +372,14 @@ impl Calibrator {
         Self::default()
     }
 
-    /// Run the `f32` model on `x` (`[B, 3, H, W]`, `f32`, on the CPU) and record every boundary.
-    pub fn observe(&mut self, model: &FoloModel, x: &Tensor) -> Result<()> {
+    fn observe_with(
+        &mut self,
+        x: &Tensor,
+        run: impl FnOnce(&mut Observe<'_>) -> Result<[Tensor; 3]> + Send,
+    ) -> Result<()> {
         let _g = folo_core::no_grad();
         let mut e = Observe { cal: self };
-        let r = folo_core::cpu::in_pool(|| walk::features(model, &mut e, x));
+        let r = folo_core::cpu::in_pool(|| run(&mut e));
         match r {
             Ok(_) => self.images[self.pass as usize] += x.dims()[0],
             Err(_) => self.failed = true,
@@ -392,16 +387,14 @@ impl Calibrator {
         r.map(|_| ())
     }
 
+    /// Run the `f32` model on `x` (`[B, 3, H, W]`, `f32`, on the CPU) and record every boundary.
+    pub fn observe(&mut self, model: &FoloModel, x: &Tensor) -> Result<()> {
+        self.observe_with(x, |e| walk::features(model, e, x))
+    }
+
     /// Run the `f32` [`FoloV2Model`] on `x` (`[B, C, H, W]`, `f32`, on the CPU) and record every boundary.
     pub fn observe_v2(&mut self, model: &FoloV2Model, x: &Tensor) -> Result<()> {
-        let _g = folo_core::no_grad();
-        let mut e = Observe { cal: self };
-        let r = folo_core::cpu::in_pool(|| walk::features_v2(model, &mut e, x));
-        match r {
-            Ok(_) => self.images[self.pass as usize] += x.dims()[0],
-            Err(_) => self.failed = true,
-        }
-        r.map(|_| ())
+        self.observe_with(x, |e| walk::features_v2(model, e, x))
     }
 
     /// Run a unified [`Detector`] (`folo-*` or `folo2-*`) on `x` and record every boundary.
@@ -487,19 +480,24 @@ pub(super) fn conv_f32(conv: &ConvBnAct, parts: &[&Tensor], res: Option<&Tensor>
     })
 }
 
+impl Observe<'_> {
+    fn record_ret(&mut self, name: &str, y: Tensor) -> Result<Tensor> {
+        self.cal.record(name, &y)?;
+        Ok(y)
+    }
+}
+
 impl Exec for Observe<'_> {
     type A = Tensor;
 
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
         let y = conv.forward(x)?;
-        self.cal.record(name, &y)?;
-        Ok(y)
+        self.record_ret(name, y)
     }
 
     fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<Tensor> {
         let y = stem.forward(x)?;
-        self.cal.record(name, &y)?;
-        Ok(y)
+        self.record_ret(name, y)
     }
 
     fn conv(
@@ -510,14 +508,12 @@ impl Exec for Observe<'_> {
         res: Option<&Tensor>,
     ) -> Result<Tensor> {
         let y = conv_f32(conv, parts, res)?;
-        self.cal.record(name, &y)?;
-        Ok(y)
+        self.record_ret(name, y)
     }
 
     fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Tensor, _out_f32: bool) -> Result<Tensor> {
         let y = rep.forward(x)?;
-        self.cal.record(name, &y)?;
-        Ok(y)
+        self.record_ret(name, y)
     }
 
     fn conv_f32(&mut self, _name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
@@ -557,24 +553,64 @@ impl Exec for Observe<'_> {
     }
 }
 
-/// Calibrate `model` (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and must yield
-/// the same images both times.
-pub fn calibrate<I>(model: &FoloModel, mut batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
+fn calibrate_with<I>(
+    mut batches: impl FnMut() -> I,
+    method: Method,
+    mut observe: impl FnMut(&mut Calibrator, &Tensor) -> Result<()>,
+    fingerprint: impl FnOnce() -> Result<String>,
+) -> Result<Calibration>
 where
     I: Iterator<Item = Result<Tensor>>,
 {
     validate_method(method)?;
     let mut c = Calibrator::new();
-    for x in batches() {
-        c.observe(model, &x?)?;
-    }
-    c.next_pass();
-    for x in batches() {
-        c.observe(model, &x?)?;
+    for pass in 0..2 {
+        if pass == 1 {
+            c.next_pass();
+        }
+        for x in batches() {
+            observe(&mut c, &x?)?;
+        }
     }
     let mut cal = c.finish(method)?;
-    cal.weights = Some(super::fingerprint(model)?);
+    cal.weights = Some(fingerprint()?);
     Ok(cal)
+}
+
+fn build_sample_loader(
+    part: &folo_data::FileDataset,
+    images: usize,
+    seed: u64,
+    (imgsz, batch, workers): (u32, usize, usize),
+) -> Result<(folo_data::DataLoader, usize)> {
+    use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig};
+    let mut entries = part.entries().to_vec();
+    folo_core::rng::Rng::seed(seed).shuffle(&mut entries);
+    entries.truncate(images);
+    let n = entries.len();
+    let sample = FileDataset::new(part.split(), part.class_names().to_vec(), entries);
+    let loader = DataLoader::new(
+        std::sync::Arc::new(sample),
+        LoaderConfig { workers, ..LoaderConfig::val(batch, imgsz) },
+    )
+    .map_err(|e| folo_nn::Error::Invalid(format!("calibration images: {e}")))?;
+    Ok((loader, n))
+}
+
+fn loader_batches(loader: &folo_data::DataLoader) -> impl Iterator<Item = Result<Tensor>> + '_ {
+    loader.epoch(0).map(|b| {
+        let mut b = b.map_err(|e| folo_nn::Error::Invalid(format!("calibration images: {e}")))?;
+        Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?)
+    })
+}
+
+/// Calibrate `model` (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and must yield
+/// the same images both times.
+pub fn calibrate<I>(model: &FoloModel, batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
+where
+    I: Iterator<Item = Result<Tensor>>,
+{
+    calibrate_with(batches, method, |c, x| c.observe(model, x), || super::fingerprint(model))
 }
 
 /// [`calibrate`] on `images` images of `part` drawn at random by `seed` (all of them when it has fewer), letterboxed
@@ -586,54 +622,22 @@ pub fn calibrate_sample(
     part: &folo_data::FileDataset,
     images: usize,
     seed: u64,
-    (imgsz, batch, workers): (u32, usize, usize),
+    sizes: (u32, usize, usize),
     method: Method,
 ) -> Result<(Calibration, usize)> {
-    use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig};
-    let mut entries = part.entries().to_vec();
-    folo_core::rng::Rng::seed(seed).shuffle(&mut entries);
-    entries.truncate(images);
-    let n = entries.len();
-    let sample = FileDataset::new(part.split(), part.class_names().to_vec(), entries);
-    let data = |e: folo_data::DataError| folo_nn::Error::Invalid(format!("calibration images: {e}"));
-    let loader = DataLoader::new(
-        std::sync::Arc::new(sample),
-        LoaderConfig { workers, ..LoaderConfig::val(batch, imgsz) },
-    )
-    .map_err(data)?;
-    let batches = || {
-        loader.epoch(0).map(|b| {
-            let mut b = b.map_err(data)?;
-            Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?)
-        })
-    };
-    let cal = calibrate(model, batches, method)?
+    let (loader, n) = build_sample_loader(part, images, seed, sizes)?;
+    let cal = calibrate(model, || loader_batches(&loader), method)?
         .with_sensitivity_f32(model, super::SensitivityPolicy::default())?;
     Ok((cal, n))
 }
 
 /// Calibrate a [`FoloV2Model`] (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and
 /// must yield the same images both times.
-pub fn calibrate_v2<I>(
-    model: &FoloV2Model,
-    mut batches: impl FnMut() -> I,
-    method: Method,
-) -> Result<Calibration>
+pub fn calibrate_v2<I>(model: &FoloV2Model, batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
 where
     I: Iterator<Item = Result<Tensor>>,
 {
-    validate_method(method)?;
-    let mut c = Calibrator::new();
-    for x in batches() {
-        c.observe_v2(model, &x?)?;
-    }
-    c.next_pass();
-    for x in batches() {
-        c.observe_v2(model, &x?)?;
-    }
-    let mut cal = c.finish(method)?;
-    cal.weights = Some(super::fingerprint_v2(model)?);
-    Ok(cal)
+    calibrate_with(batches, method, |c, x| c.observe_v2(model, x), || super::fingerprint_v2(model))
 }
 
 /// Calibrate any [`Detector`] (`folo-*` or `folo2-*`, fused, eval mode, `f32` on the CPU) on `batches`.
@@ -659,28 +663,11 @@ pub fn calibrate_sample_v2(
     part: &folo_data::FileDataset,
     images: usize,
     seed: u64,
-    (imgsz, batch, workers): (u32, usize, usize),
+    sizes: (u32, usize, usize),
     method: Method,
 ) -> Result<(Calibration, usize)> {
-    use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig};
-    let mut entries = part.entries().to_vec();
-    folo_core::rng::Rng::seed(seed).shuffle(&mut entries);
-    entries.truncate(images);
-    let n = entries.len();
-    let sample = FileDataset::new(part.split(), part.class_names().to_vec(), entries);
-    let data = |e: folo_data::DataError| folo_nn::Error::Invalid(format!("calibration images: {e}"));
-    let loader = DataLoader::new(
-        std::sync::Arc::new(sample),
-        LoaderConfig { workers, ..LoaderConfig::val(batch, imgsz) },
-    )
-    .map_err(data)?;
-    let batches = || {
-        loader.epoch(0).map(|b| {
-            let mut b = b.map_err(data)?;
-            Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?)
-        })
-    };
-    let cal = calibrate_v2(model, batches, method)?
+    let (loader, n) = build_sample_loader(part, images, seed, sizes)?;
+    let cal = calibrate_v2(model, || loader_batches(&loader), method)?
         .with_sensitivity_f32_v2(model, super::SensitivityPolicy::default())?;
     Ok((cal, n))
 }

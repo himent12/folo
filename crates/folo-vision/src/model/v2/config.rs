@@ -202,48 +202,37 @@ impl FoloV2Config {
 
     /// Validate all fields before constructing a model.
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.scale.as_str(), "n" | "s" | "m" | "l" | "x") {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: unknown scale `{}` (expected n, s, m, l or x)",
-                self.scale
-            )));
+        macro_rules! check {
+            ($cond:expr, $($msg:tt)+) => {
+                if !($cond) {
+                    return Err(Error::Invalid(format!("FoloV2Config: {}", format_args!($($msg)+))));
+                }
+            };
         }
-        if !matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: unsupported spec {} (expected {FOLO2_SPEC_LEGACY} or {FOLO2_SPEC})",
-                self.spec
-            )));
-        }
-        if self.num_classes == 0 {
-            return Err(Error::Invalid("FoloV2Config: num_classes must be positive".into()));
-        }
-        if self.in_channels == 0 {
-            return Err(Error::Invalid("FoloV2Config: in_channels must be positive".into()));
-        }
-        if self.reg_max < 2 {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: reg_max must be at least 2, got {}",
-                self.reg_max
-            )));
-        }
-        if !(self.bn_eps.is_finite() && self.bn_eps > 0.0) {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: bn_eps must be finite and > 0, got {}",
-                self.bn_eps
-            )));
-        }
-        if !(self.bn_momentum.is_finite() && (0.0..=1.0).contains(&self.bn_momentum)) {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: bn_momentum must be finite and in [0, 1], got {}",
-                self.bn_momentum
-            )));
-        }
-        if self.strides != [8, 16, 32] {
-            return Err(Error::Invalid(format!(
-                "FoloV2Config: unsupported strides {:?} (expected [8, 16, 32])",
-                self.strides
-            )));
-        }
+        check!(
+            matches!(self.scale.as_str(), "n" | "s" | "m" | "l" | "x"),
+            "unknown scale `{}` (expected n, s, m, l or x)",
+            self.scale
+        );
+        check!(
+            matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC),
+            "unsupported spec {} (expected {FOLO2_SPEC_LEGACY} or {FOLO2_SPEC})",
+            self.spec
+        );
+        check!(self.num_classes > 0, "num_classes must be positive");
+        check!(self.in_channels > 0, "in_channels must be positive");
+        check!(self.reg_max >= 2, "reg_max must be at least 2, got {}", self.reg_max);
+        check!(
+            self.bn_eps.is_finite() && self.bn_eps > 0.0,
+            "bn_eps must be finite and > 0, got {}",
+            self.bn_eps
+        );
+        check!(
+            self.bn_momentum.is_finite() && (0.0..=1.0).contains(&self.bn_momentum),
+            "bn_momentum must be finite and in [0, 1], got {}",
+            self.bn_momentum
+        );
+        check!(self.strides == [8, 16, 32], "unsupported strides {:?} (expected [8, 16, 32])", self.strides);
         Ok(())
     }
 }
@@ -278,144 +267,52 @@ pub struct ScalingV2 {
 impl ScalingV2 {
     /// Resolve scale parameters for a validated [`FoloV2Config`].
     pub fn of(cfg: &FoloV2Config) -> Self {
-        let plus = usize::from(cfg.plus);
-        if cfg.is_legacy_spec() {
-            return match cfg.scale.as_str() {
-                "n" => ScalingV2 {
-                    width: 0.25,
-                    max_channels: 1024,
-                    stage2_m: 1,
-                    bb_m: 2 + plus,
-                    stage5_m: 2 + plus,
-                    neck_m: 1,
-                    out3_m: 1 + plus,
-                    out5_m: 2,
-                    hyper_edges: 16,
-                    c_box: 48,
-                    c_cls: 64,
-                },
-                "s" => ScalingV2 {
-                    width: 0.50,
-                    max_channels: 1024,
-                    stage2_m: 1,
-                    bb_m: 2 + plus,
-                    stage5_m: 2 + plus,
-                    neck_m: 1,
-                    out3_m: 1 + plus,
-                    out5_m: 2,
-                    hyper_edges: 32,
-                    c_box: 48,
-                    c_cls: 64,
-                },
-                "m" => ScalingV2 {
-                    width: 0.75,
-                    max_channels: 768,
-                    stage2_m: 2,
-                    bb_m: 3 + plus,
-                    stage5_m: 3 + plus,
-                    neck_m: 2,
-                    out3_m: 2 + plus,
-                    out5_m: 3,
-                    hyper_edges: 32,
-                    c_box: 64,
-                    c_cls: 128,
-                },
-                "l" => ScalingV2 {
-                    width: 1.00,
-                    max_channels: 768,
-                    stage2_m: 2,
-                    bb_m: 4 + plus,
-                    stage5_m: 4 + plus,
-                    neck_m: 2,
-                    out3_m: 2 + plus,
-                    out5_m: 3,
-                    hyper_edges: 48,
-                    c_box: 64,
-                    c_cls: 160,
-                },
-                "x" => ScalingV2 {
-                    width: 1.25,
-                    max_channels: 1024,
-                    stage2_m: 2,
-                    bb_m: 4 + plus,
-                    stage5_m: 4 + plus,
-                    neck_m: 2,
-                    out3_m: 2 + plus,
-                    out5_m: 4,
-                    hyper_edges: 64,
-                    c_box: 80,
-                    c_cls: 192,
-                },
+        // `(width, max_channels, stage2_m, bb_m, stage5_m, neck_m, out3_m, out5_m, hyper_edges, c_box, c_cls)`
+        let (
+            width,
+            max_channels,
+            stage2_m,
+            bb_m,
+            stage5_m,
+            neck_m,
+            out3_m,
+            out5_m,
+            hyper_edges,
+            c_box,
+            c_cls,
+        ) = if cfg.is_legacy_spec() {
+            match cfg.scale.as_str() {
+                "n" => (0.25, 1024, 1, 2, 2, 1, 1, 2, 16, 48, 64),
+                "s" => (0.50, 1024, 1, 2, 2, 1, 1, 2, 32, 48, 64),
+                "m" => (0.75, 768, 2, 3, 3, 2, 2, 3, 32, 64, 128),
+                "l" => (1.00, 768, 2, 4, 4, 2, 2, 3, 48, 64, 160),
+                "x" => (1.25, 1024, 2, 4, 4, 2, 2, 4, 64, 80, 192),
                 other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
-            };
-        }
-        match cfg.scale.as_str() {
-            "n" => ScalingV2 {
-                width: 0.25,
-                max_channels: 768,
-                stage2_m: 1,
-                bb_m: 2 + plus,
-                stage5_m: 3 + plus,
-                neck_m: 1,
-                out3_m: 1 + plus,
-                out5_m: 1 + plus,
-                hyper_edges: 16,
-                c_box: 32,
-                c_cls: 64,
-            },
-            "s" => ScalingV2 {
-                width: 0.50,
-                max_channels: 768,
-                stage2_m: 1,
-                bb_m: 2 + plus,
-                stage5_m: 3 + plus,
-                neck_m: 1,
-                out3_m: 1 + plus,
-                out5_m: 1 + plus,
-                hyper_edges: 32,
-                c_box: 32,
-                c_cls: 64,
-            },
-            "m" => ScalingV2 {
-                width: 0.75,
-                max_channels: 768,
-                stage2_m: 2,
-                bb_m: 3 + plus,
-                stage5_m: 3 + plus,
-                neck_m: 2,
-                out3_m: 2 + plus,
-                out5_m: 2 + plus,
-                hyper_edges: 32,
-                c_box: 48,
-                c_cls: 96,
-            },
-            "l" => ScalingV2 {
-                width: 1.00,
-                max_channels: 512,
-                stage2_m: 2,
-                bb_m: 4 + plus,
-                stage5_m: 4 + plus,
-                neck_m: 2,
-                out3_m: 2 + plus,
-                out5_m: 2 + plus,
-                hyper_edges: 48,
-                c_box: 64,
-                c_cls: 128,
-            },
-            "x" => ScalingV2 {
-                width: 1.25,
-                max_channels: 640,
-                stage2_m: 2,
-                bb_m: 4 + plus,
-                stage5_m: 4 + plus,
-                neck_m: 2,
-                out3_m: 2 + plus,
-                out5_m: 3 + plus,
-                hyper_edges: 64,
-                c_box: 64,
-                c_cls: 160,
-            },
-            other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
+            }
+        } else {
+            match cfg.scale.as_str() {
+                "n" => (0.25, 768, 1, 2, 3, 1, 1, 1, 16, 32, 64),
+                "s" => (0.50, 768, 1, 2, 3, 1, 1, 1, 32, 32, 64),
+                "m" => (0.75, 768, 2, 3, 3, 2, 2, 2, 32, 48, 96),
+                "l" => (1.00, 512, 2, 4, 4, 2, 2, 2, 48, 64, 128),
+                "x" => (1.25, 640, 2, 4, 4, 2, 2, 3, 64, 64, 160),
+                other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
+            }
+        };
+        let plus = usize::from(cfg.plus);
+        let out5_plus = if cfg.is_legacy_spec() { 0 } else { plus };
+        ScalingV2 {
+            width,
+            max_channels,
+            stage2_m,
+            bb_m: bb_m + plus,
+            stage5_m: stage5_m + plus,
+            neck_m,
+            out3_m: out3_m + plus,
+            out5_m: out5_m + out5_plus,
+            hyper_edges,
+            c_box,
+            c_cls,
         }
     }
 

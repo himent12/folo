@@ -93,15 +93,32 @@ impl From<FoloV2Model> for Detector {
     }
 }
 
+macro_rules! match_det {
+    ($self:expr, |$m:ident| $body:expr) => {
+        match $self {
+            Detector::V1($m) => $body,
+            Detector::V2($m) => $body,
+        }
+    };
+}
+
+macro_rules! delegate {
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident(&self $(, $arg:ident : $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $($(#[$meta])* $vis fn $name(&self $(, $arg: $ty)*) $(-> $ret)? { match_det!(self, |m| m.$name($($arg),*)) })*
+    };
+    (mut $($(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $($(#[$meta])* $vis fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? { match_det!(self, |m| m.$name($($arg),*)) })*
+    };
+}
+
 impl Detector {
     /// Construct a `V1` or `V2` detector from a validated `.folo` [`ModelConfig`] and RNG.
     pub fn from_model_config(mc: &ModelConfig, rng: &mut Rng) -> Result<Self> {
         mc.validate()?;
         if mc.is_v2() {
-            let v2_cfg = FoloV2Config::from_model_config(mc)?;
-            Ok(Detector::V2(Box::new(FoloV2Model::with_rng(v2_cfg, rng)?)))
+            Ok(FoloV2Model::with_rng(FoloV2Config::from_model_config(mc)?, rng)?.into())
         } else {
-            Ok(Detector::V1(Box::new(FoloModel::with_rng(mc.clone(), rng)?)))
+            Ok(FoloModel::with_rng(mc.clone(), rng)?.into())
         }
     }
 
@@ -114,10 +131,10 @@ impl Detector {
     pub fn from_file(file: &ModelFile, purpose: Purpose) -> Result<(Self, LoadReport)> {
         if file.metadata().config.is_v2() {
             let (m, r) = FoloV2Model::from_file(file, purpose)?;
-            Ok((Detector::V2(Box::new(m)), r))
+            Ok((m.into(), r))
         } else {
             let (m, r) = FoloModel::from_file(file, purpose)?;
-            Ok((Detector::V1(Box::new(m)), r))
+            Ok((m.into(), r))
         }
     }
 
@@ -129,9 +146,9 @@ impl Detector {
     /// Load a fused, eval-mode detector onto `device` at `dtype` (`F32` or `F16`).
     pub fn from_file_for_inference(file: &ModelFile, device: Device, dtype: DType) -> Result<Self> {
         if file.metadata().config.is_v2() {
-            Ok(Detector::V2(Box::new(FoloV2Model::from_file_for_inference(file, device, dtype)?)))
+            Ok(FoloV2Model::from_file_for_inference(file, device, dtype)?.into())
         } else {
-            Ok(Detector::V1(Box::new(FoloModel::from_file_for_inference(file, device, dtype)?)))
+            Ok(FoloModel::from_file_for_inference(file, device, dtype)?.into())
         }
     }
 
@@ -139,9 +156,9 @@ impl Detector {
     /// int8 calibration plan.
     pub fn from_file_int8(file: &ModelFile) -> Result<Self> {
         if file.metadata().config.is_v2() {
-            Ok(Detector::V2(Box::new(FoloV2Model::from_file_int8(file)?)))
+            Ok(FoloV2Model::from_file_int8(file)?.into())
         } else {
-            Ok(Detector::V1(Box::new(FoloModel::from_file_int8(file)?)))
+            Ok(FoloModel::from_file_int8(file)?.into())
         }
     }
 
@@ -153,7 +170,7 @@ impl Detector {
     /// Borrow the underlying FOLO v1 model, if this is `Detector::V1`.
     pub fn as_v1(&self) -> Option<&FoloModel> {
         match self {
-            Detector::V1(m) => Some(m.as_ref()),
+            Detector::V1(m) => Some(m),
             Detector::V2(_) => None,
         }
     }
@@ -162,7 +179,7 @@ impl Detector {
     pub fn as_v2(&self) -> Option<&FoloV2Model> {
         match self {
             Detector::V1(_) => None,
-            Detector::V2(m) => Some(m.as_ref()),
+            Detector::V2(m) => Some(m),
         }
     }
 
@@ -171,245 +188,86 @@ impl Detector {
         matches!(self, Detector::V2(_))
     }
 
-    /// Architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
-    pub fn arch(&self) -> String {
-        match self {
-            Detector::V1(m) => m.arch(),
-            Detector::V2(m) => m.arch(),
-        }
+    delegate! {
+        /// Architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
+        pub fn arch(&self) -> String;
+        /// Number of classes.
+        pub fn num_classes(&self) -> usize;
+        /// Class names (`folo.classes`).
+        pub fn classes(&self) -> &[String];
+        /// Default image size (`folo.imgsz`).
+        pub fn imgsz(&self) -> u32;
+        /// Detection head strides (`[8, 16, 32]`).
+        pub fn strides(&self) -> [u32; 3];
+        /// Whether the model has the one-to-one head branch.
+        pub fn has_o2o(&self) -> bool;
+        /// Active evaluation head mode.
+        pub fn head_mode(&self) -> HeadMode;
+        /// Device holding the model weights.
+        pub fn device(&self) -> Device;
+        /// Floating dtype of the model weights.
+        pub fn dtype(&self) -> DType;
+        /// True once Conv+BN (and v2 `WS-QARepConv3x3`) are fused.
+        pub fn is_fused(&self) -> bool;
+        /// `.folo` weights metadata.
+        pub fn metadata(&self) -> Result<Metadata>;
+        /// Partial transfer load from `file`.
+        pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport>;
+        /// Enable or disable recorded GPU forward plans (`folo-*` and `folo2-*`).
+        pub fn set_forward_plans(&self, on: bool);
+        /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
+        pub fn plan_replays(&self) -> u64;
+        /// Why the last recording of this detector's forward did not become a GPU plan, if any.
+        pub fn plan_refusal(&self) -> Option<String>;
+        /// The calibration of the active int8 plan, if enabled.
+        pub fn int8(&self) -> Option<&quant::Calibration>;
+        /// Cheap O(1) pre-check indicating whether CPU direct `u8` stem execution is configured on this detector.
+        #[inline]
+        pub(crate) fn has_int8_u8_stem(&self) -> bool;
+        /// Active int8 plan when CPU direct `u8` stem inference applies (validating the weight stamp once).
+        pub(crate) fn int8_u8_stem_plan(&self) -> Option<std::sync::Arc<quant::Int8Plan>>;
     }
 
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        match self {
-            Detector::V1(m) => m.num_classes(),
-            Detector::V2(m) => m.num_classes(),
-        }
-    }
-
-    /// Class names (`folo.classes`).
-    pub fn classes(&self) -> &[String] {
-        match self {
-            Detector::V1(m) => m.classes(),
-            Detector::V2(m) => m.classes(),
-        }
-    }
-
-    /// Set class names (`folo.classes`).
-    pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.set_classes(classes),
-            Detector::V2(m) => m.set_classes(classes),
-        }
-    }
-
-    /// Default image size (`folo.imgsz`).
-    pub fn imgsz(&self) -> u32 {
-        match self {
-            Detector::V1(m) => m.imgsz(),
-            Detector::V2(m) => m.imgsz(),
-        }
-    }
-
-    /// Set default image size (`folo.imgsz`).
-    pub fn set_imgsz(&mut self, imgsz: u32) {
-        match self {
-            Detector::V1(m) => m.set_imgsz(imgsz),
-            Detector::V2(m) => m.set_imgsz(imgsz),
-        }
-    }
-
-    /// Detection head strides (`[8, 16, 32]`).
-    pub fn strides(&self) -> [u32; 3] {
-        match self {
-            Detector::V1(m) => [m.config().strides[0], m.config().strides[1], m.config().strides[2]],
-            Detector::V2(m) => m.strides(),
-        }
+    delegate! { mut
+        /// Set class names (`folo.classes`).
+        pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()>;
+        /// Set default image size (`folo.imgsz`).
+        pub fn set_imgsz(&mut self, imgsz: u32);
+        /// Set active evaluation head mode.
+        pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()>;
+        /// Move weights and buffers to `device` in place.
+        pub fn to_device(&mut self, device: Device) -> Result<()>;
+        /// Cast floating weights and buffers to `dtype` in place.
+        pub fn to_dtype(&mut self, dtype: DType) -> Result<()>;
+        /// Fold BatchNorms (and v2 `WS-QARepConv3x3` multi-branch convs) in place.
+        pub fn fuse(&mut self) -> Result<()>;
+        /// Enable or disable CPU int8 calibration plan (`folo-*` and `folo2-*`).
+        pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()>;
     }
 
     /// DFL bins per side (`reg_max`).
     pub fn reg_max(&self) -> usize {
-        match self {
-            Detector::V1(m) => m.head.reg_max,
-            Detector::V2(m) => m.head.reg_max,
-        }
-    }
-
-    /// Whether the model has the one-to-one head branch.
-    pub fn has_o2o(&self) -> bool {
-        match self {
-            Detector::V1(m) => m.has_o2o(),
-            Detector::V2(m) => m.has_o2o(),
-        }
-    }
-
-    /// Active evaluation head mode.
-    pub fn head_mode(&self) -> HeadMode {
-        match self {
-            Detector::V1(m) => m.head_mode(),
-            Detector::V2(m) => m.head_mode(),
-        }
-    }
-
-    /// Set active evaluation head mode.
-    pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.set_head_mode(mode),
-            Detector::V2(m) => m.set_head_mode(mode),
-        }
+        match_det!(self, |m| m.head.reg_max)
     }
 
     /// Set `o2o_detach` during training.
     pub fn set_o2o_detach(&mut self, detach: bool) {
-        match self {
-            Detector::V1(m) => m.head.o2o_detach = detach,
-            Detector::V2(m) => m.head.o2o_detach = detach,
-        }
-    }
-
-    /// Device holding the model weights.
-    pub fn device(&self) -> Device {
-        match self {
-            Detector::V1(m) => m.device(),
-            Detector::V2(m) => m.device(),
-        }
-    }
-
-    /// Floating dtype of the model weights.
-    pub fn dtype(&self) -> DType {
-        match self {
-            Detector::V1(m) => m.dtype(),
-            Detector::V2(m) => m.dtype(),
-        }
-    }
-
-    /// Move weights and buffers to `device` in place.
-    pub fn to_device(&mut self, device: Device) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.to_device(device),
-            Detector::V2(m) => m.to_device(device),
-        }
-    }
-
-    /// Cast floating weights and buffers to `dtype` in place.
-    pub fn to_dtype(&mut self, dtype: DType) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.to_dtype(dtype),
-            Detector::V2(m) => m.to_dtype(dtype),
-        }
-    }
-
-    /// True once Conv+BN (and v2 `WS-QARepConv3x3`) are fused.
-    pub fn is_fused(&self) -> bool {
-        match self {
-            Detector::V1(m) => m.is_fused(),
-            Detector::V2(m) => m.is_fused(),
-        }
-    }
-
-    /// Fold BatchNorms (and v2 `WS-QARepConv3x3` multi-branch convs) in place.
-    pub fn fuse(&mut self) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.fuse(),
-            Detector::V2(m) => m.fuse(),
-        }
+        match_det!(self, |m| m.head.o2o_detach = detach)
     }
 
     /// Detached, fused, eval-mode clone on the same device and dtype.
     pub fn fused_eval_clone(&self) -> Result<Self> {
-        match self {
-            Detector::V1(m) => Ok(Detector::V1(Box::new(m.fused_eval_clone()?))),
-            Detector::V2(m) => Ok(Detector::V2(Box::new(m.fused_eval_clone()?))),
-        }
-    }
-
-    /// `.folo` weights metadata.
-    pub fn metadata(&self) -> Result<Metadata> {
-        match self {
-            Detector::V1(m) => m.metadata(),
-            Detector::V2(m) => m.metadata(),
-        }
-    }
-
-    /// Partial transfer load from `file`.
-    pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> {
-        match self {
-            Detector::V1(m) => m.transfer_from(file),
-            Detector::V2(m) => m.transfer_from(file),
-        }
-    }
-
-    /// Enable or disable recorded GPU forward plans (`folo-*` and `folo2-*`).
-    pub fn set_forward_plans(&self, on: bool) {
-        match self {
-            Detector::V1(m) => m.set_forward_plans(on),
-            Detector::V2(m) => m.set_forward_plans(on),
-        }
-    }
-
-    /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
-    pub fn plan_replays(&self) -> u64 {
-        match self {
-            Detector::V1(m) => m.plan_replays(),
-            Detector::V2(m) => m.plan_replays(),
-        }
-    }
-
-    /// Why the last recording of this detector's forward did not become a GPU plan, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        match self {
-            Detector::V1(m) => m.plan_refusal(),
-            Detector::V2(m) => m.plan_refusal(),
-        }
-    }
-
-    /// Enable or disable CPU int8 calibration plan (`folo-*` and `folo2-*`).
-    pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> {
-        match self {
-            Detector::V1(m) => m.set_int8(cal),
-            Detector::V2(m) => m.set_int8(cal),
-        }
-    }
-
-    /// The calibration of the active int8 plan, if enabled.
-    pub fn int8(&self) -> Option<&quant::Calibration> {
-        match self {
-            Detector::V1(m) => m.int8(),
-            Detector::V2(m) => m.int8(),
-        }
-    }
-
-    /// Cheap O(1) pre-check indicating whether CPU direct `u8` stem execution is configured on this detector.
-    #[inline]
-    pub(crate) fn has_int8_u8_stem(&self) -> bool {
-        match self {
-            Detector::V1(m) => m.has_int8_u8_stem(),
-            Detector::V2(m) => m.has_int8_u8_stem(),
-        }
-    }
-
-    /// Active int8 plan when CPU direct `u8` stem inference applies (validating the weight stamp once).
-    pub(crate) fn int8_u8_stem_plan(&self) -> Option<std::sync::Arc<quant::Int8Plan>> {
-        match self {
-            Detector::V1(m) => m.int8_u8_stem_plan(),
-            Detector::V2(m) => m.int8_u8_stem_plan(),
-        }
+        match_det!(self, |m| Ok(m.fused_eval_clone()?.into()))
     }
 
     /// Switch backbone BatchNorms to eval mode (for `freeze_backbone_epochs`).
     pub fn eval_backbone(&self) {
-        match self {
-            Detector::V1(m) => m.backbone.eval(),
-            Detector::V2(m) => m.backbone.eval(),
-        }
+        match_det!(self, |m| m.backbone.eval())
     }
 
     /// All trainable parameters inside `backbone.*`.
     pub fn backbone_parameters(&self) -> Vec<Tensor> {
-        match self {
-            Detector::V1(m) => m.backbone.parameters(),
-            Detector::V2(m) => m.backbone.parameters(),
-        }
+        match_det!(self, |m| m.backbone.parameters())
     }
 
     /// Run forward pass using active `head_mode()`.
@@ -428,16 +286,10 @@ impl Detector {
 
 impl Module for Detector {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Detector::V1(m) => m.visit_children(f),
-            Detector::V2(m) => m.visit_children(f),
-        }
+        match_det!(self, |m| m.visit_children(f))
     }
 
     fn mode(&self) -> Option<&Mode> {
-        match self {
-            Detector::V1(m) => m.mode(),
-            Detector::V2(m) => m.mode(),
-        }
+        match_det!(self, |m| m.mode())
     }
 }

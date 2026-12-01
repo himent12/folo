@@ -41,26 +41,18 @@ impl GridOwner<'_> {
 }
 
 fn collect_stamp(m: &dyn Module, out: &mut Vec<(TensorId, u64)>) {
-    m.visit_tensors(&mut |_, t, _| out.push((t.id(), t.storage_version())));
-    m.visit_children(&mut |_, c| collect_stamp(c, out));
+    crate::model::each_tensor(m, &mut |t| out.push((t.id(), t.storage_version())));
 }
 
-fn stamp_matches(m: &dyn Module, stamp: &[(TensorId, u64)], idx: &mut usize, ok: &mut bool) {
-    m.visit_tensors(&mut |_, t, _| {
-        if *ok {
-            if let Some(&(id, ver)) = stamp.get(*idx) {
-                if t.id() != id || t.storage_version() != ver {
-                    *ok = false;
-                }
-            } else {
-                *ok = false;
-            }
-            *idx += 1;
+fn stamp_matches(m: &dyn Module, stamp: &[(TensorId, u64)]) -> bool {
+    let (mut idx, mut ok) = (0usize, true);
+    crate::model::each_tensor(m, &mut |t| {
+        if ok {
+            ok = stamp.get(idx).is_some_and(|&(id, ver)| t.id() == id && t.storage_version() == ver);
+            idx += 1;
         }
     });
-    if *ok {
-        m.visit_children(&mut |_, c| stamp_matches(c, stamp, idx, ok));
-    }
+    ok && idx == stamp.len()
 }
 
 /// A calibrated model's int8 plan. A conv's packed weights are kept with its weight tensor
@@ -186,13 +178,8 @@ impl Int8Plan {
         let (Some(want), Some(lock)) = (self.cal.weights.as_deref(), &self.weight_stamp) else {
             return true;
         };
-        if let Ok(guard) = lock.read() {
-            let mut idx = 0usize;
-            let mut ok = true;
-            stamp_matches(module, &guard, &mut idx, &mut ok);
-            if ok && idx == guard.len() {
-                return true;
-            }
+        if lock.read().is_ok_and(|guard| stamp_matches(module, &guard)) {
+            return true;
         }
         let mut fresh = Vec::new();
         collect_stamp(module, &mut fresh);
@@ -247,23 +234,24 @@ impl Int8Plan {
             if !self.cal.channel_ranges.contains_key(name)
                 && let Some(g) = entry.tensor
             {
-                if let Ok(guard) = self.uniform_grids.read()
-                    && let Some(bg) = guard.get(name)
-                    && bg.grids.len() == c
-                {
-                    return Ok((GridOwner::Owned(bg.clone()), entry.is_f32, None));
-                }
-                if let Ok(mut guard) = self.uniform_grids.write() {
-                    if let Some(bg) = guard.get(name)
-                        && bg.grids.len() == c
-                    {
-                        return Ok((GridOwner::Owned(bg.clone()), entry.is_f32, None));
-                    }
-                    let bg = Arc::new(BoundaryGrids::new(vec![g; c]));
-                    guard.insert(name.to_string(), bg.clone());
-                    return Ok((GridOwner::Owned(bg), entry.is_f32, None));
-                }
-                return Ok((GridOwner::Owned(Arc::new(BoundaryGrids::new(vec![g; c]))), entry.is_f32, None));
+                let bg = self
+                    .uniform_grids
+                    .read()
+                    .ok()
+                    .and_then(|rd| rd.get(name).filter(|b| b.grids.len() == c).cloned())
+                    .unwrap_or_else(|| {
+                        if let Ok(mut wr) = self.uniform_grids.write() {
+                            if let Some(b) = wr.get(name).filter(|b| b.grids.len() == c) {
+                                return b.clone();
+                            }
+                            let bg = Arc::new(BoundaryGrids::new(vec![g; c]));
+                            wr.insert(name.to_string(), bg.clone());
+                            bg
+                        } else {
+                            Arc::new(BoundaryGrids::new(vec![g; c]))
+                        }
+                    });
+                return Ok((GridOwner::Owned(bg), entry.is_f32, None));
             }
         }
         let gs = self.cal.channel_params(name, c)?;

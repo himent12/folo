@@ -19,8 +19,8 @@ use folo_nn::{
 };
 use rayon::prelude::*;
 
-use crate::model::attn_simd;
-use crate::model::blocks::{Fuse, Init};
+use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
+use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 
 thread_local! {
     /// Reusable per-thread flat scratch slab for [`HyperContext`] (`a_gather`, `a_bcast`, `e_t`, `h1`,
@@ -114,11 +114,8 @@ impl StemV2 {
     }
 }
 
-impl Module for StemV2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-    }
-}
+impl_module_children!(StemV2 => conv);
+impl_fuse!(StemV2 => conv);
 
 impl Forward for StemV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -128,12 +125,6 @@ impl Forward for StemV2 {
         } else {
             self.conv.forward(x)
         }
-    }
-}
-
-impl Fuse for StemV2 {
-    fn fuse_(&mut self) -> Result<()> {
-        self.conv.fuse_()
     }
 }
 
@@ -211,15 +202,14 @@ impl WsQARepConv3x3 {
 
     /// Construct a `WS-QARepConv3x3(c_in → c_out)` with an explicit activation.
     pub fn with_act(c_in: usize, c_out: usize, act: Activation, init_ctx: &mut Init) -> Self {
-        let scale = 0.5;
-        let b33 = scale * init::default_conv_bound(c_in * 9);
-        let b13 = scale * init::default_conv_bound(c_in * 3);
-        let b31 = scale * init::default_conv_bound(c_in * 3);
-        let b11 = scale * init::default_conv_bound(c_in);
-        let w3x3 = init::uniform([c_out, c_in, 3, 3], b33, init_ctx.rng).requires_grad_();
-        let w1x3 = init::uniform([c_out, c_in, 1, 3], b13, init_ctx.rng).requires_grad_();
-        let w3x1 = init::uniform([c_out, c_in, 3, 1], b31, init_ctx.rng).requires_grad_();
-        let w1x1 = init::uniform([c_out, c_in, 1, 1], b11, init_ctx.rng).requires_grad_();
+        let mut mk_w = |kh: usize, kw: usize, fan: usize| {
+            init::uniform([c_out, c_in, kh, kw], 0.5 * init::default_conv_bound(fan), init_ctx.rng)
+                .requires_grad_()
+        };
+        let w3x3 = mk_w(3, 3, c_in * 9);
+        let w1x3 = mk_w(1, 3, c_in * 3);
+        let w3x1 = mk_w(3, 1, c_in * 3);
+        let w1x1 = mk_w(1, 1, c_in);
         let (gamma_id, eye_cache) = if c_in == c_out {
             (Some(Tensor::ones([c_out]).requires_grad_()), Some(RwLock::new(Tensor::eye(c_out))))
         } else {
@@ -403,25 +393,12 @@ impl FoloBlock {
     }
 }
 
-impl Module for FoloBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        self.reps.visit_children(f);
-        f("cv2", &self.cv2);
-    }
-}
+impl_module_children!(FoloBlock => cv1, (flat reps), cv2);
+impl_fuse!(FoloBlock => cv1, reps, cv2);
 
 impl Forward for FoloBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_cat(&[x])
-    }
-}
-
-impl Fuse for FoloBlock {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.reps.fuse_()?;
-        self.cv2.fuse_()
     }
 }
 
@@ -445,15 +422,30 @@ pub struct HyperContext {
     pub c_g: usize,
 }
 
+fn to_f32_if_needed(t: Tensor) -> folo_core::Result<Tensor> {
+    if t.dtype() == DType::F32 { Ok(t) } else { t.to_dtype(DType::F32) }
+}
+
+fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
+    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
+        t.to_dtype(target)
+    } else {
+        Ok(t.clone())
+    }
+}
+
 impl HyperContext {
     /// Build `HyperContext(c5, m_edges)`.
     pub fn new(c5: usize, m_edges: usize, init_ctx: &mut Init) -> Self {
         let c_g = c5 / 2;
-        let av_proj = init_ctx.conv_with(c5, m_edges + c_g, 1, 1, 1, Activation::Identity);
-        let ffn1 = Linear::new(c_g, c_g, true, init_ctx.rng);
-        let ffn2 = Linear::new(c_g, c_g, true, init_ctx.rng);
-        let out_proj = init_ctx.conv_with(c_g, c5, 1, 1, 1, Activation::Identity);
-        HyperContext { av_proj, ffn1, ffn2, out_proj, m_edges, c_g }
+        HyperContext {
+            av_proj: init_ctx.conv_with(c5, m_edges + c_g, 1, 1, 1, Activation::Identity),
+            ffn1: Linear::new(c_g, c_g, true, init_ctx.rng),
+            ffn2: Linear::new(c_g, c_g, true, init_ctx.rng),
+            out_proj: init_ctx.conv_with(c_g, c5, 1, 1, 1, Activation::Identity),
+            m_edges,
+            c_g,
+        }
     }
 
     /// Run the hypergraph gather, hyperedge FFN, scene pooling, and broadcast from `av = av_proj(x)`
@@ -471,62 +463,36 @@ impl HyperContext {
             return Ok(pair);
         }
         let n = h * w;
-        let to_f32 = |t: Tensor| -> folo_core::Result<Tensor> {
-            if t.dtype() == folo_core::DType::F32 { Ok(t) } else { t.to_dtype(folo_core::DType::F32) }
-        };
-        let a_logits = to_f32(av.narrow(1, 0, self.m_edges)?.reshape([b, self.m_edges, n])?)?;
-        let v = to_f32(av.narrow(1, self.m_edges, self.c_g)?.reshape([b, self.c_g, n])?)?;
-        let a_gather = a_logits.softmax(-1)?; // [B, M, N] in F32: gather over spatial tokens
-        let a_bcast = a_logits.softmax(1)?; // [B, M, N] in F32: convex combination over hyperedges
-        let e = v.matmul(&a_gather.transpose(1, 2)?)?; // [B, C_g, M]
-        let e_t_f32 = to_f32(e.transpose(1, 2)?)?; // [B, M, C_g] in F32
-        let ffn_in = if e_t_f32.dtype() != self.ffn1.weight.dtype() && folo_core::autocast_dtype().is_none() {
-            e_t_f32.to_dtype(self.ffn1.weight.dtype())?
-        } else {
-            e_t_f32.clone()
-        };
-        let h1 = to_f32(self.ffn1.forward(&ffn_in)?)?.silu()?;
-        let h1 = if h1.dtype() != self.ffn2.weight.dtype() && folo_core::autocast_dtype().is_none() {
-            h1.to_dtype(self.ffn2.weight.dtype())?
-        } else {
-            h1
-        };
-        let e_ffn_f32 = to_f32(self.ffn2.forward(&h1)?)?;
+        let a_logits = to_f32_if_needed(av.narrow(1, 0, self.m_edges)?.reshape([b, self.m_edges, n])?)?;
+        let v = to_f32_if_needed(av.narrow(1, self.m_edges, self.c_g)?.reshape([b, self.c_g, n])?)?;
+        let a_gather = a_logits.softmax(-1)?; // [B, M, N] in F32
+        let a_bcast = a_logits.softmax(1)?; // [B, M, N] in F32
+        let e_t_f32 = to_f32_if_needed(v.matmul(&a_gather.transpose(1, 2)?)?.transpose(1, 2)?)?;
+        let h1 =
+            to_f32_if_needed(self.ffn1.forward(&cast_if_no_autocast(&e_t_f32, self.ffn1.weight.dtype())?)?)?
+                .silu()?;
+        let e_ffn_f32 =
+            to_f32_if_needed(self.ffn2.forward(&cast_if_no_autocast(&h1, self.ffn2.weight.dtype())?)?)?;
         let e_prime_t = e_t_f32.add(&e_ffn_f32)?; // [B, M, C_g] in F32
         let g_scene = e_prime_t.mean(1, false)?; // [B, C_g] in F32
-        let e_prime = e_prime_t.transpose(1, 2)?; // [B, C_g, M] in F32
-        let y_ctx = e_prime.matmul(&a_bcast)?.reshape([b, self.c_g, h, w])?;
+        let y_ctx = e_prime_t.transpose(1, 2)?.matmul(&a_bcast)?.reshape([b, self.c_g, h, w])?;
         Ok((y_ctx, g_scene))
     }
 
     fn cpu_fast_eligible(&self, av: &Tensor, b: usize, h: usize, w: usize) -> Option<usize> {
         let (m, cg) = (self.m_edges, self.c_g);
         let n = h.checked_mul(w)?;
-        let eligible = !is_grad_enabled()
+        let ok = !is_grad_enabled()
             && b > 0
             && m > 0
             && cg > 0
             && n > 0
-            && av.device().is_cpu()
-            && av.dtype() == DType::F32
-            && av.dims() == [b, m + cg, h, w]
-            && self.ffn1.weight.device().is_cpu()
-            && self.ffn1.weight.dtype() == DType::F32
-            && self.ffn1.weight.dims() == [cg, cg]
-            && self.ffn2.weight.device().is_cpu()
-            && self.ffn2.weight.dtype() == DType::F32
-            && self.ffn2.weight.dims() == [cg, cg]
-            && self
-                .ffn1
-                .bias
-                .as_ref()
-                .is_none_or(|t| t.device().is_cpu() && t.dtype() == DType::F32 && t.dims() == [cg])
-            && self
-                .ffn2
-                .bias
-                .as_ref()
-                .is_none_or(|t| t.device().is_cpu() && t.dtype() == DType::F32 && t.dims() == [cg]);
-        eligible.then_some(n)
+            && is_cpu_f32(av, &[b, m + cg, h, w])
+            && is_cpu_f32(&self.ffn1.weight, &[cg, cg])
+            && is_cpu_f32(&self.ffn2.weight, &[cg, cg])
+            && self.ffn1.bias.as_ref().is_none_or(|t| is_cpu_f32(t, &[cg]))
+            && self.ffn2.bias.as_ref().is_none_or(|t| is_cpu_f32(t, &[cg]));
+        ok.then_some(n)
     }
 
     /// Borrow `av`, `ffn1.{weight,bias}`, and `ffn2.{weight,bias}` zero-copy when distinct from `av` and each
@@ -536,55 +502,21 @@ impl HyperContext {
         av: &Tensor,
         mut f: impl FnMut(&[f32], &[f32], Option<&[f32]>, &[f32], Option<&[f32]>) -> R,
     ) -> Result<R> {
-        let w1_t = &self.ffn1.weight;
-        let b1_t = self.ffn1.bias.as_ref();
-        let w2_t = &self.ffn2.weight;
-        let b2_t = self.ffn2.bias.as_ref();
-
-        let w1_own = w1_t.same_storage(av).then(|| w1_t.to_vec::<f32>()).transpose()?;
-        let b1_own = b1_t
-            .filter(|t| t.same_storage(av) || t.same_storage(w1_t))
-            .map(|t| t.to_vec::<f32>())
-            .transpose()?;
-        let w2_own =
-            (w2_t.same_storage(av) || w2_t.same_storage(w1_t) || b1_t.is_some_and(|t| w2_t.same_storage(t)))
-                .then(|| w2_t.to_vec::<f32>())
-                .transpose()?;
-        let b2_own = b2_t
-            .filter(|t| {
-                t.same_storage(av)
-                    || t.same_storage(w1_t)
-                    || t.same_storage(w2_t)
-                    || b1_t.is_some_and(|b1| t.same_storage(b1))
+        let (w1_t, b1_t) = (&self.ffn1.weight, self.ffn1.bias.as_ref());
+        let (w2_t, b2_t) = (&self.ffn2.weight, self.ffn2.bias.as_ref());
+        let w1 = BorrowedF32::prepare(w1_t, &[av])?;
+        let b1 = BorrowedF32::prepare_opt(b1_t, &[av, w1_t])?;
+        let prev = [av, w1_t, b1_t.unwrap_or(av), w2_t];
+        let w2 = BorrowedF32::prepare(w2_t, &prev[..3])?;
+        let b2 = BorrowedF32::prepare_opt(b2_t, &prev)?;
+        Ok(av.with_f32_slice(|av_s| {
+            w1.with_slice(|w1_s| {
+                BorrowedF32::with_opt_slice(b1.as_ref(), |b1_s| {
+                    w2.with_slice(|w2_s| {
+                        BorrowedF32::with_opt_slice(b2.as_ref(), |b2_s| Ok(f(av_s, w1_s, b1_s, w2_s, b2_s)))
+                    })
+                })
             })
-            .map(|t| t.to_vec::<f32>())
-            .transpose()?;
-
-        let mut run_b2 = |av_s: &[f32], w1: &[f32], b1: Option<&[f32]>, w2: &[f32]| -> folo_core::Result<R> {
-            match (&b2_own, b2_t) {
-                (Some(v), _) => Ok(f(av_s, w1, b1, w2, Some(v))),
-                (None, Some(t)) => t.with_f32_slice(|s| f(av_s, w1, b1, w2, Some(s))),
-                (None, None) => Ok(f(av_s, w1, b1, w2, None)),
-            }
-        };
-        let mut run_w2 = |av_s: &[f32], w1: &[f32], b1: Option<&[f32]>| -> folo_core::Result<R> {
-            match &w2_own {
-                Some(v) => run_b2(av_s, w1, b1, v),
-                None => w2_t.with_f32_slice(|s| run_b2(av_s, w1, b1, s))?,
-            }
-        };
-        let mut run_b1 = |av_s: &[f32], w1: &[f32]| -> folo_core::Result<R> {
-            match (&b1_own, b1_t) {
-                (Some(v), _) => run_w2(av_s, w1, Some(v)),
-                (None, Some(t)) => t.with_f32_slice(|s| run_w2(av_s, w1, Some(s)))?,
-                (None, None) => run_w2(av_s, w1, None),
-            }
-        };
-        Ok(av.with_f32_slice(|av_s| -> folo_core::Result<R> {
-            match &w1_own {
-                Some(v) => run_b1(av_s, v),
-                None => w1_t.with_f32_slice(|s| run_b1(av_s, s))?,
-            }
         })??)
     }
 
@@ -687,6 +619,41 @@ impl HyperContext {
         }
     }
 
+    fn run_attend_and_scene_fast<R>(
+        &self,
+        av: &Tensor,
+        b: usize,
+        n: usize,
+        extra_scratch: usize,
+        f: impl FnOnce(
+            &mut [f32],
+            &mut [f32],
+            &mut [f32],
+            &[f32],
+            &[f32],
+            Option<&[f32]>,
+            &[f32],
+            Option<&[f32]>,
+        ) -> R,
+    ) -> Result<(R, Tensor)> {
+        let (m, cg) = (self.m_edges, self.c_g);
+        let work_len = 2 * m * n + 3 * m * cg + 2 * n;
+        let mut g_scene = folo_core::cpu::take_buffer(b * cg);
+        let res = attn_simd::with_tls_f32_scratch(
+            &HYPER_SCRATCH,
+            work_len + extra_scratch,
+            MAX_HYPER_TLS_ELEMS,
+            |scratch| {
+                let (work, extra) = scratch.split_at_mut(work_len);
+                let mut f = Some(f);
+                self.with_av_and_ffn(av, |av_s, w1, b1, w2, b2| {
+                    f.take().unwrap()(work, extra, &mut g_scene, av_s, w1, b1, w2, b2)
+                })
+            },
+        )?;
+        Ok((res, Tensor::from_vec(g_scene, [b, cg])?))
+    }
+
     fn attend_and_scene_cpu_fast(
         &self,
         av: &Tensor,
@@ -694,32 +661,13 @@ impl HyperContext {
         h: usize,
         w: usize,
     ) -> Result<Option<(Tensor, Tensor)>> {
-        let Some(n) = self.cpu_fast_eligible(av, b, h, w) else {
-            return Ok(None);
-        };
-        let (m, cg) = (self.m_edges, self.c_g);
-        let work_len = 2 * m * n + 3 * m * cg + 2 * n;
-        let mut y_ctx = folo_core::cpu::take_buffer(b * cg * n);
-        let mut g_scene = folo_core::cpu::take_buffer(b * cg);
-
-        attn_simd::with_tls_f32_scratch(&HYPER_SCRATCH, work_len, MAX_HYPER_TLS_ELEMS, |work| {
-            self.with_av_and_ffn(av, |av_s, w1, b1, w2, b2| {
-                self.compute_attend_and_scene_slices(
-                    av_s,
-                    w1,
-                    b1,
-                    w2,
-                    b2,
-                    b,
-                    n,
-                    work,
-                    &mut y_ctx,
-                    &mut g_scene,
-                );
-            })
-        })?;
-
-        Ok(Some((Tensor::from_vec(y_ctx, [b, cg, h, w])?, Tensor::from_vec(g_scene, [b, cg])?)))
+        let Some(n) = self.cpu_fast_eligible(av, b, h, w) else { return Ok(None) };
+        let mut y_ctx = folo_core::cpu::take_buffer(b * self.c_g * n);
+        let ((), g_scene) =
+            self.run_attend_and_scene_fast(av, b, n, 0, |work, _, gs, av_s, w1, b1, w2, b2| {
+                self.compute_attend_and_scene_slices(av_s, w1, b1, w2, b2, b, n, work, &mut y_ctx, gs);
+            })?;
+        Ok(Some((Tensor::from_vec(y_ctx, [b, self.c_g, h, w])?, g_scene)))
     }
 
     /// Fused `attend_and_scene` writing `y_ctx` straight into C4 `u8` codes (`out_u32` of length
@@ -734,31 +682,29 @@ impl HyperContext {
         grids: &[Grid],
         out_u32: &mut [u32],
     ) -> Result<Option<Tensor>> {
-        let Some(n) = self.cpu_fast_eligible(av, b, h, w) else {
-            return Ok(None);
-        };
-        let (m, cg) = (self.m_edges, self.c_g);
-        if !cg.is_multiple_of(4) || grids.len() != cg {
+        let Some(n) = self.cpu_fast_eligible(av, b, h, w) else { return Ok(None) };
+        let cg = self.c_g;
+        if !cg.is_multiple_of(4) || grids.len() != cg || out_u32.len() < b * (cg / 4) * n {
             return Ok(None);
         }
-        let total_words = b * (cg / 4) * n;
-        if out_u32.len() < total_words {
-            return Ok(None);
-        }
-        let work_len = 2 * m * n + 3 * m * cg + 2 * n;
         let y_len = b * cg * n;
-        let mut g_scene = folo_core::cpu::take_buffer(b * cg);
-
-        attn_simd::with_tls_f32_scratch(&HYPER_SCRATCH, work_len + y_len, MAX_HYPER_TLS_ELEMS, |scratch| {
-            let (work, y_buf) = scratch.split_at_mut(work_len);
-            let y_ctx = &mut y_buf[..y_len];
-            self.with_av_and_ffn(av, |av_s, w1, b1, w2, b2| {
-                self.compute_attend_and_scene_slices(av_s, w1, b1, w2, b2, b, n, work, y_ctx, &mut g_scene);
-                q8::quantize_per_channel(y_ctx, b, cg, n, grids, out_u32);
-            })
-        })?;
-
-        Ok(Some(Tensor::from_vec(g_scene, [b, cg])?))
+        let ((), g_scene) =
+            self.run_attend_and_scene_fast(av, b, n, y_len, |work, y_ctx, gs, av_s, w1, b1, w2, b2| {
+                self.compute_attend_and_scene_slices(
+                    av_s,
+                    w1,
+                    b1,
+                    w2,
+                    b2,
+                    b,
+                    n,
+                    work,
+                    &mut y_ctx[..y_len],
+                    gs,
+                );
+                q8::quantize_per_channel(&y_ctx[..y_len], b, cg, n, grids, out_u32);
+            })?;
+        Ok(Some(g_scene))
     }
 
     /// Run P5 hypergraph context; returns `(y_p5 [B, C5, H, W], g_scene [B, C_g])`.
@@ -770,38 +716,18 @@ impl HyperContext {
         let (b, _, h, w) = x.dims4()?;
         let av = self.av_proj.forward(x)?;
         let (y_ctx, g_scene) = self.attend_and_scene(&av, b, h, w)?;
-        let y_ctx =
-            if y_ctx.dtype() != self.out_proj.conv.weight.dtype() && folo_core::autocast_dtype().is_none() {
-                y_ctx.to_dtype(self.out_proj.conv.weight.dtype())?
-            } else {
-                y_ctx
-            };
-        let proj = self.out_proj.forward(&y_ctx)?;
+        let proj = self.out_proj.forward(&cast_if_no_autocast(&y_ctx, self.out_proj.conv.weight.dtype())?)?;
         let proj = if proj.dtype() != x.dtype() { proj.to_dtype(x.dtype())? } else { proj };
-        let out = x.add(&proj)?;
-        Ok((out, g_scene))
+        Ok((x.add(&proj)?, g_scene))
     }
 }
 
-impl Module for HyperContext {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("av_proj", &self.av_proj);
-        f("ffn1", &self.ffn1);
-        f("ffn2", &self.ffn2);
-        f("out_proj", &self.out_proj);
-    }
-}
+impl_module_children!(HyperContext => av_proj, ffn1, ffn2, out_proj);
+impl_fuse!(HyperContext => av_proj, out_proj);
 
 impl Forward for HyperContext {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.forward_with_scene(x)?.0)
-    }
-}
-
-impl Fuse for HyperContext {
-    fn fuse_(&mut self) -> Result<()> {
-        self.av_proj.fuse_()?;
-        self.out_proj.fuse_()
     }
 }
 
@@ -837,9 +763,8 @@ impl FullPadGate {
         c: usize,
         out: &mut [f32],
     ) -> Result<bool> {
-        let w_t = &self.proj.weight;
-        let b_t = self.proj.bias.as_ref();
-        let eligible = !is_grad_enabled()
+        let (w_t, b_t) = (&self.proj.weight, self.proj.bias.as_ref());
+        let ok = !is_grad_enabled()
             && b > 0
             && c > 0
             && out.len() >= b * c
@@ -847,51 +772,30 @@ impl FullPadGate {
             && g_scene.dtype() == DType::F32
             && g_scene.dims().len() == 2
             && g_scene.dims()[0] == b
-            && w_t.device().is_cpu()
-            && w_t.dtype() == DType::F32
-            && w_t.dims() == [c, g_scene.dims()[1]]
-            && b_t.is_none_or(|bias| {
-                bias.device().is_cpu() && bias.dtype() == DType::F32 && bias.dims() == [c]
-            });
-        if !eligible {
+            && is_cpu_f32(w_t, &[c, g_scene.dims()[1]])
+            && b_t.is_none_or(|bias| is_cpu_f32(bias, &[c]));
+        if !ok {
             return Ok(false);
         }
         let cg = g_scene.dims()[1];
-        let w_own = w_t.same_storage(g_scene).then(|| w_t.to_vec::<f32>()).transpose()?;
-        let b_own = b_t
-            .filter(|t| t.same_storage(g_scene) || t.same_storage(w_t))
-            .map(|t| t.to_vec::<f32>())
-            .transpose()?;
-        let mut run = |gs: &[f32], ws: &[f32], bs: Option<&[f32]>| {
-            for bi in 0..b {
-                attn_simd::fullpad_gate_values_row(
-                    ws,
-                    bs,
-                    &gs[bi * cg..(bi + 1) * cg],
-                    c,
-                    cg,
-                    &mut out[bi * c..(bi + 1) * c],
-                );
-            }
-        };
-        let mut run_w = |gs: &[f32], ws: &[f32]| -> folo_core::Result<()> {
-            match (&b_own, b_t) {
-                (Some(v), _) => {
-                    run(gs, ws, Some(v));
+        let w = BorrowedF32::prepare(w_t, &[g_scene])?;
+        let bias = BorrowedF32::prepare_opt(b_t, &[g_scene, w_t])?;
+        g_scene.with_f32_slice(|gs| {
+            w.with_slice(|ws| {
+                BorrowedF32::with_opt_slice(bias.as_ref(), |bs| {
+                    for bi in 0..b {
+                        attn_simd::fullpad_gate_values_row(
+                            ws,
+                            bs,
+                            &gs[bi * cg..(bi + 1) * cg],
+                            c,
+                            cg,
+                            &mut out[bi * c..(bi + 1) * c],
+                        );
+                    }
                     Ok(())
-                }
-                (None, Some(t)) => t.with_f32_slice(|bs| run(gs, ws, Some(bs))),
-                (None, None) => {
-                    run(gs, ws, None);
-                    Ok(())
-                }
-            }
-        };
-        g_scene.with_f32_slice(|gs| -> folo_core::Result<()> {
-            match &w_own {
-                Some(v) => run_w(gs, v),
-                None => w_t.with_f32_slice(|ws| run_w(gs, ws))?,
-            }
+                })
+            })
         })??;
         Ok(true)
     }
@@ -904,30 +808,18 @@ impl FullPadGate {
     pub fn forward(&self, feat: &Tensor, g_scene: &Tensor) -> Result<Tensor> {
         let (b, c, h, w) = feat.dims4()?;
         // Fused single-pass CPU F32 path under `no_grad` (zero `proj` tensor allocs or matmul dispatch).
-        if !folo_core::is_grad_enabled()
-            && h > 0
-            && w > 0
-            && feat.device().is_cpu()
-            && feat.dtype() == DType::F32
-        {
-            const STACK_GATES: usize = 512;
-            let mut stack_gates = [0.0f32; STACK_GATES];
-            let mut heap_gates = Vec::new();
-            let gates: &mut [f32] = if b * c <= STACK_GATES {
-                &mut stack_gates[..b * c]
-            } else {
-                heap_gates.resize(b * c, 0.0);
-                &mut heap_gates
-            };
-            if self.gate_values_cpu(g_scene, b, c, gates)? {
+        if !is_grad_enabled() && h > 0 && w > 0 && feat.device().is_cpu() && feat.dtype() == DType::F32 {
+            let fast = with_stack_or_heap::<f32, 512, Result<Option<Tensor>>>(b * c, 0.0, |gates| {
+                if !self.gate_values_cpu(g_scene, b, c, gates)? {
+                    return Ok(None);
+                }
                 let hw = h * w;
                 let mut out = folo_core::cpu::take_buffer(b * c * hw);
                 let gate_slice: &[f32] = gates;
                 feat.with_f32_slice(|fs| {
                     let scale_plane = |(idx, dst): (usize, &mut [f32])| {
                         let g = gate_slice[idx];
-                        let src = &fs[idx * hw..(idx + 1) * hw];
-                        for (d, &s) in dst.iter_mut().zip(src) {
+                        for (d, &s) in dst.iter_mut().zip(&fs[idx * hw..(idx + 1) * hw]) {
                             *d = s * g;
                         }
                     };
@@ -937,28 +829,21 @@ impl FullPadGate {
                         out.chunks_exact_mut(hw).enumerate().for_each(scale_plane);
                     }
                 })?;
-                return Ok(Tensor::from_vec(out, [b, c, h, w])?);
+                Ok(Some(Tensor::from_vec(out, [b, c, h, w])?))
+            })?;
+            if let Some(out) = fast {
+                return Ok(out);
             }
         }
-        let g_in = if g_scene.dtype() != self.proj.weight.dtype() && folo_core::autocast_dtype().is_none() {
-            g_scene.to_dtype(self.proj.weight.dtype())?
-        } else {
-            g_scene.clone()
-        };
-        let raw = self.proj.forward(&g_in)?;
         let raw_f32 =
-            if raw.dtype() == folo_core::DType::F32 { raw } else { raw.to_dtype(folo_core::DType::F32)? };
+            to_f32_if_needed(self.proj.forward(&cast_if_no_autocast(g_scene, self.proj.weight.dtype())?)?)?;
         let gate = raw_f32.tanh()?.add_scalar(1.0)?.reshape([b, c, 1, 1])?;
-        if feat.dtype() == folo_core::DType::F32 {
+        if feat.dtype() == DType::F32 {
             Ok(feat.mul(&gate)?)
         } else {
-            Ok(feat.to_dtype(folo_core::DType::F32)?.mul(&gate)?.to_dtype(feat.dtype())?)
+            Ok(feat.to_dtype(DType::F32)?.mul(&gate)?.to_dtype(feat.dtype())?)
         }
     }
 }
 
-impl Module for FullPadGate {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj", &self.proj);
-    }
-}
+impl_module_children!(FullPadGate => proj);

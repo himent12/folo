@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use folo_core::Tensor;
-use folo_core::cpu::q8::{self, Grid, quantize_weights, should_decouple_parts};
+use folo_core::cpu::q8::{self, Grid, should_decouple_parts};
 use folo_nn::{ConvBnAct, Result};
 
 use super::walk::{self, Exec};
@@ -202,33 +202,20 @@ fn measure_weight_sqnr(
     let mut u_err = 0.0f64;
 
     let mut eval_slice = |ch0: usize, pg: &[Grid]| {
-        let pc = pg.len();
-        let mut folded = Vec::with_capacity(o * pc * taps);
-        for oc in 0..o {
-            let base = (oc * c + ch0) * taps;
-            for (ic, g) in pg.iter().enumerate() {
-                let s = g.scale;
-                folded.extend(orig[base + ic * taps..base + (ic + 1) * taps].iter().map(|&v| v * s));
-            }
-        }
-        let (q, scales) = quantize_weights(&folded, o);
-        let k = pc * taps;
+        let (folded, q, scales) = super::fold_and_quantize_weights(orig, o, c, taps, ch0, pg);
+        let k = pg.len() * taps;
         for (oc, &sc) in scales.iter().enumerate().take(o) {
-            let s_o = f64::from(sc);
-            let orig_base = (oc * c + ch0) * taps;
+            let (s_o, orig_base) = (f64::from(sc), (oc * c + ch0) * taps);
             for (ic, g) in pg.iter().enumerate() {
                 let s_i = f64::from(g.scale).max(1e-12);
                 for t in 0..taps {
                     let fi = oc * k + ic * taps + t;
-                    let fv = f64::from(folded[fi]);
-                    let fq = f64::from(q[fi]) * s_o;
+                    let (fv, fq) = (f64::from(folded[fi]), f64::from(q[fi]) * s_o);
                     let fd = fv - fq;
                     f_sig += fv * fv;
                     f_err += fd * fd;
-
                     let ov = f64::from(orig[orig_base + ic * taps + t]);
-                    let rv = fq / s_i;
-                    let ud = ov - rv;
+                    let ud = ov - fq / s_i;
                     u_sig += ov * ov;
                     u_err += ud * ud;
                 }
@@ -260,27 +247,27 @@ fn boundary_priority(name: &str) -> f64 {
     if name == "neck.out5.cv2" { 1.3 } else { 1.0 }
 }
 
-impl Exec for Analyzer<'_> {
-    type A = SymAct;
-
-    fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<SymAct> {
-        let n = x.dims()[0];
-        let (h, w) = self.input_hw;
+impl Analyzer<'_> {
+    fn stem_sym(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor, spd: bool) -> Result<SymAct> {
+        let (n, (h, w)) = (x.dims()[0], self.input_hw);
         let cfg = conv.conv.config();
-        let (oh, ow) = q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or((h / 2, w / 2));
-        let grids = self.cal.channel_params(name, cfg.out_channels)?;
-        Ok(SymAct { dims: [n, cfg.out_channels, oh, ow], grids })
-    }
-
-    fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<SymAct> {
-        let n = x.dims()[0];
-        let (h, w) = self.input_hw;
-        let cfg = stem.conv.conv.config();
-        let (in_h, in_w) = if stem.spd { (h / 2, w / 2) } else { (h, w) };
+        let (in_h, in_w) = if spd { (h / 2, w / 2) } else { (h, w) };
         let (oh, ow) =
             q8::out_size(in_h, in_w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or((h / 2, w / 2));
         let grids = self.cal.channel_params(name, cfg.out_channels)?;
         Ok(SymAct { dims: [n, cfg.out_channels, oh, ow], grids })
+    }
+}
+
+impl Exec for Analyzer<'_> {
+    type A = SymAct;
+
+    fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<SymAct> {
+        self.stem_sym(name, conv, x, false)
+    }
+
+    fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<SymAct> {
+        self.stem_sym(name, &stem.conv, x, stem.spd)
     }
 
     fn conv(
@@ -415,6 +402,26 @@ fn finish_sensitivity_entries(
     entries
 }
 
+fn analyze_with(
+    cal: &Calibration,
+    input_hw: (usize, usize),
+    in_channels: usize,
+    run: impl FnOnce(&mut Analyzer<'_>, &Tensor) -> Result<[Tensor; 3]>,
+) -> Result<Vec<ConvSensitivity>> {
+    cal.check_version()?;
+    if input_hw.0 == 0 || input_hw.1 == 0 {
+        return Err(folo_nn::Error::Invalid(format!(
+            "sensitivity analysis input_hw must be positive, got {}x{}",
+            input_hw.0, input_hw.1
+        )));
+    }
+    let _g = folo_core::no_grad();
+    let x = Tensor::zeros([1, in_channels, 1, 1]);
+    let mut analyzer = Analyzer { cal, input_hw, pending_attn_dims: None, entries: Vec::new() };
+    let _ = run(&mut analyzer, &x)?;
+    Ok(finish_sensitivity_entries(analyzer.entries, input_hw))
+}
+
 /// Analyse per-conv quantisation sensitivity across `model`'s int8-eligible backbone and neck convolutions using
 /// `cal`'s calibrated activation grids at the `640×640` reference resolution. Results are sorted descending by
 /// [`ConvSensitivity::score`].
@@ -430,18 +437,7 @@ pub fn analyze_sensitivity_at(
     cal: &Calibration,
     input_hw: (usize, usize),
 ) -> Result<Vec<ConvSensitivity>> {
-    cal.check_version()?;
-    if input_hw.0 == 0 || input_hw.1 == 0 {
-        return Err(folo_nn::Error::Invalid(format!(
-            "sensitivity analysis input_hw must be positive, got {}x{}",
-            input_hw.0, input_hw.1
-        )));
-    }
-    let _g = folo_core::no_grad();
-    let x = Tensor::zeros([1, model.config().in_channels, 1, 1]);
-    let mut analyzer = Analyzer { cal, input_hw, pending_attn_dims: None, entries: Vec::new() };
-    let _ = walk::features(model, &mut analyzer, &x)?;
-    Ok(finish_sensitivity_entries(analyzer.entries, input_hw))
+    analyze_with(cal, input_hw, model.config().in_channels, |a, x| walk::features(model, a, x))
 }
 
 /// Analyse per-conv quantisation sensitivity across a [`FoloV2Model`]'s int8-eligible backbone and neck
@@ -456,18 +452,7 @@ pub fn analyze_sensitivity_v2_at(
     cal: &Calibration,
     input_hw: (usize, usize),
 ) -> Result<Vec<ConvSensitivity>> {
-    cal.check_version()?;
-    if input_hw.0 == 0 || input_hw.1 == 0 {
-        return Err(folo_nn::Error::Invalid(format!(
-            "sensitivity analysis input_hw must be positive, got {}x{}",
-            input_hw.0, input_hw.1
-        )));
-    }
-    let _g = folo_core::no_grad();
-    let x = Tensor::zeros([1, model.config().in_channels, 1, 1]);
-    let mut analyzer = Analyzer { cal, input_hw, pending_attn_dims: None, entries: Vec::new() };
-    let _ = walk::features_v2(model, &mut analyzer, &x)?;
-    Ok(finish_sensitivity_entries(analyzer.entries, input_hw))
+    analyze_with(cal, input_hw, model.config().in_channels, |a, x| walk::features_v2(model, a, x))
 }
 
 /// Analyse per-conv quantisation sensitivity for any unified [`Detector`] (`folo-*` or `folo2-*`).
@@ -509,6 +494,20 @@ pub fn select_f32_convs_detector(
     }
 }
 
+fn select_with(
+    cal: &Calibration,
+    policy: SensitivityPolicy,
+    existing: &[String],
+    analyze: impl FnOnce() -> Result<Vec<ConvSensitivity>>,
+) -> Result<Vec<String>> {
+    policy.validate()?;
+    cal.check_version()?;
+    if policy.max_f32_mac_fraction <= 0.0 {
+        return Ok(Vec::new());
+    }
+    select_from_ranked(&analyze()?, policy, existing)
+}
+
 /// Like [`select_f32_convs`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction` and
 /// returning only the newly selected conv names that still fit within the remaining budget.
 pub(crate) fn select_f32_convs_with_existing(
@@ -517,13 +516,7 @@ pub(crate) fn select_f32_convs_with_existing(
     policy: SensitivityPolicy,
     existing: &[String],
 ) -> Result<Vec<String>> {
-    policy.validate()?;
-    cal.check_version()?;
-    if policy.max_f32_mac_fraction <= 0.0 {
-        return Ok(Vec::new());
-    }
-    let ranked = analyze_sensitivity(model, cal)?;
-    select_from_ranked(&ranked, policy, existing)
+    select_with(cal, policy, existing, || analyze_sensitivity(model, cal))
 }
 
 /// Like [`select_f32_convs_v2`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction`.
@@ -533,13 +526,7 @@ pub(crate) fn select_f32_convs_v2_with_existing(
     policy: SensitivityPolicy,
     existing: &[String],
 ) -> Result<Vec<String>> {
-    policy.validate()?;
-    cal.check_version()?;
-    if policy.max_f32_mac_fraction <= 0.0 {
-        return Ok(Vec::new());
-    }
-    let ranked = analyze_sensitivity_v2(model, cal)?;
-    select_from_ranked(&ranked, policy, existing)
+    select_with(cal, policy, existing, || analyze_sensitivity_v2(model, cal))
 }
 
 fn select_from_ranked(
@@ -550,69 +537,53 @@ fn select_from_ranked(
     let budget = policy.max_f32_mac_fraction;
     let by_name: std::collections::HashMap<&str, &ConvSensitivity> =
         ranked.iter().map(|e| (e.name.as_str(), e)).collect();
-
-    let mut selected: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut used_frac = 0.0f64;
-
+    let (mut selected, mut seen, mut used_frac) = (Vec::new(), HashSet::new(), 0.0f64);
     for name in existing {
         if seen.insert(name.clone())
-            && let Some(entry) = by_name.get(name.as_str())
+            && let Some(e) = by_name.get(name.as_str())
         {
-            used_frac += entry.mac_fraction;
+            used_frac += e.mac_fraction;
         }
     }
     if used_frac >= budget {
-        return Ok(Vec::new());
+        return Ok(selected);
     }
-
-    let try_add = |names: &[&str], used: &mut f64, out: &mut Vec<String>, seen: &mut HashSet<String>| {
-        let mut add_frac = 0.0f64;
-        for &n in names {
-            if !seen.contains(n)
-                && let Some(entry) = by_name.get(n)
-            {
-                add_frac += entry.mac_fraction;
-            }
+    let mut try_add = |names: &[&str]| {
+        if seen.contains(names[0]) {
+            return;
         }
-        if *used + add_frac > budget + 1e-9 {
-            return false;
+        let add: f64 = names
+            .iter()
+            .filter(|&&n| !seen.contains(n))
+            .filter_map(|&n| by_name.get(n))
+            .map(|e| e.mac_fraction)
+            .sum();
+        if used_frac + add > budget + 1e-9 {
+            return;
         }
         for &n in names {
             if seen.insert(n.to_string()) {
-                out.push(n.to_string());
+                selected.push(n.to_string());
             }
         }
-        *used += add_frac;
-        true
+        used_frac += add;
     };
-
-    // 1. Head-facing P5 output conv (`neck.out5.cv2`): zero extra requantisation cost (writes f32 straight to head).
-    if policy.include_p5_head_out && !seen.contains("neck.out5.cv2") && by_name.contains_key("neck.out5.cv2")
-    {
-        try_add(&["neck.out5.cv2"], &mut used_frac, &mut selected, &mut seen);
+    if policy.include_p5_head_out && by_name.contains_key("neck.out5.cv2") {
+        try_add(&["neck.out5.cv2"]);
     }
-
-    // 2. Greedily promote the highest-sensitivity convs whose folded-weight SQNR falls below `sqnr_threshold_db`.
-    //    Residual bottleneck pairs `(cv1, cv2)` are promoted atomically when `pair_residual_bottlenecks` is set so
-    //    we never introduce a redundant internal `u8 <-> f32` conversion between `cv1` and `cv2`.
-    for entry in ranked {
-        if entry.folded_weight_sqnr_db.is_nan() || entry.folded_weight_sqnr_db >= policy.sqnr_threshold_db {
-            continue;
-        }
-        if seen.contains(&entry.name) {
+    for e in ranked {
+        if e.folded_weight_sqnr_db.is_nan() || e.folded_weight_sqnr_db >= policy.sqnr_threshold_db {
             continue;
         }
         if policy.pair_residual_bottlenecks
-            && let Some(partner) = entry.residual_partner.as_deref()
+            && let Some(partner) = e.residual_partner.as_deref()
             && by_name.contains_key(partner)
         {
-            try_add(&[entry.name.as_str(), partner], &mut used_frac, &mut selected, &mut seen);
+            try_add(&[e.name.as_str(), partner]);
         } else {
-            try_add(&[entry.name.as_str()], &mut used_frac, &mut selected, &mut seen);
+            try_add(&[e.name.as_str()]);
         }
     }
-
     selected.sort();
     Ok(selected)
 }

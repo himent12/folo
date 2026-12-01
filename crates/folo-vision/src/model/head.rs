@@ -7,7 +7,7 @@ use folo_nn::{Activation, Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Resu
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::blocks::{Fuse, Init};
+use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
@@ -23,13 +23,8 @@ pub struct BoxBranch {
     pub out: Conv2d,
 }
 
-impl Module for BoxBranch {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv0", &self.conv0);
-        f("conv1", &self.conv1);
-        f("out", &self.out);
-    }
-}
+impl_module_children!(BoxBranch => conv0, conv1, out);
+impl_fuse!(BoxBranch => conv0, conv1);
 
 impl Forward for BoxBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -52,15 +47,8 @@ pub struct ClsBranch {
     pub out: Conv2d,
 }
 
-impl Module for ClsBranch {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("dw0", &self.dw0);
-        f("pw0", &self.pw0);
-        f("dw1", &self.dw1);
-        f("pw1", &self.pw1);
-        f("out", &self.out);
-    }
-}
+impl_module_children!(ClsBranch => dw0, pw0, dw1, pw1, out);
+impl_fuse!(ClsBranch => dw0, pw0, dw1, pw1);
 
 impl Forward for ClsBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -80,6 +68,8 @@ pub struct HeadLevel {
     pub stride: u32,
 }
 
+impl_fuse!(HeadLevel => box_branch, cls_branch);
+
 impl HeadLevel {
     /// MODEL.md §6.1's branches of one level with `c` input channels, drawn from `init` in canonical order.
     fn new(c: usize, stride: u32, widths: [usize; 2], nc: usize, reg_max: usize, init: &mut Init) -> Self {
@@ -97,16 +87,6 @@ impl HeadLevel {
             out: Conv2d::new(Conv2dConfig::new(c_cls, nc, 1), init.rng),
         };
         HeadLevel { box_branch, cls_branch, stride }
-    }
-
-    fn fuse_(&mut self) -> Result<()> {
-        let (b, c) = (&mut self.box_branch, &mut self.cls_branch);
-        b.conv0.fuse_()?;
-        b.conv1.fuse_()?;
-        c.dw0.fuse_()?;
-        c.pw0.fuse_()?;
-        c.dw1.fuse_()?;
-        c.pw1.fuse_()
     }
 }
 

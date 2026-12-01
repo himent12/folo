@@ -11,7 +11,7 @@ use folo_core::{Tensor, is_grad_enabled, with_no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result, TensorKind, init};
 use rayon::prelude::*;
 
-use crate::model::blocks::{Fuse, Init};
+use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use crate::model::head::LEVELS;
 
 use super::blocks::WsQARepConv3x3;
@@ -59,27 +59,12 @@ impl BoxBranchV2 {
     }
 }
 
-impl Module for BoxBranchV2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv0", &self.conv0);
-        f("conv1", &self.conv1);
-        f("out", &self.out);
-        if let Some(iou) = &self.iou_out {
-            f("iou_out", iou);
-        }
-    }
-}
+impl_module_children!(BoxBranchV2 => conv0, conv1, out, (opt "iou_out": iou_out));
+impl_fuse!(BoxBranchV2 => conv0, conv1);
 
 impl Forward for BoxBranchV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_box_only(x)
-    }
-}
-
-impl Fuse for BoxBranchV2 {
-    fn fuse_(&mut self) -> Result<()> {
-        self.conv0.fuse_()?;
-        self.conv1.fuse_()
     }
 }
 
@@ -116,28 +101,12 @@ impl ClsBranchV2 {
     }
 }
 
-impl Module for ClsBranchV2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        if let Some(a) = &self.align {
-            f("align", a);
-        }
-        f("conv0", &self.conv0);
-        f("out", &self.out);
-    }
-}
+impl_module_children!(ClsBranchV2 => (opt "align": align), conv0, out);
+impl_fuse!(ClsBranchV2 => align, conv0);
 
 impl Forward for ClsBranchV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.forward_with_feat(x)?.0)
-    }
-}
-
-impl Fuse for ClsBranchV2 {
-    fn fuse_(&mut self) -> Result<()> {
-        if let Some(a) = &mut self.align {
-            a.fuse_()?;
-        }
-        self.conv0.fuse_()
     }
 }
 
@@ -171,29 +140,18 @@ impl PeakSuppress {
     pub fn apply(&self, logits: &Tensor, feat: &Tensor) -> Result<Tensor> {
         let g = self.gate.forward(feat)?.sigmoid()?;
         let under_autocast = folo_core::autocast_dtype().is_some();
-        if under_autocast || self.alpha_raw.dtype() != logits.dtype() {
-            let logits_f32 = logits.to_dtype(folo_core::DType::F32)?;
-            let g_f32 = g.to_dtype(folo_core::DType::F32)?;
-            let alpha = self.alpha_raw.to_dtype(folo_core::DType::F32)?.softplus()?.reshape([
-                1,
-                self.num_classes,
-                1,
-                1,
-            ])?;
-            let z_max = logits_f32.max_pool2d(3, 1, 1)?;
-            let penalty = z_max.sub(&logits_f32)?.mul(&g_f32)?.mul(&alpha)?;
-            let out = logits_f32.sub(&penalty)?;
-            if (!under_autocast || !folo_core::is_grad_enabled()) && logits.dtype() != folo_core::DType::F32 {
-                Ok(out.to_dtype(logits.dtype())?)
-            } else {
-                Ok(out)
-            }
+        let upcast = under_autocast || self.alpha_raw.dtype() != logits.dtype();
+        let target_dt = if upcast { folo_core::DType::F32 } else { logits.dtype() };
+        let cast = |t: &Tensor| -> Result<Tensor> {
+            Ok(if t.dtype() == target_dt { t.clone() } else { t.to_dtype(target_dt)? })
+        };
+        let (z, g) = (cast(logits)?, cast(&g)?);
+        let alpha = cast(&self.alpha_raw)?.softplus()?.reshape([1, self.num_classes, 1, 1])?;
+        let out = z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&alpha)?)?;
+        if upcast && (!under_autocast || !is_grad_enabled()) && logits.dtype() != folo_core::DType::F32 {
+            Ok(out.to_dtype(logits.dtype())?)
         } else {
-            let g = if g.dtype() != logits.dtype() { g.to_dtype(logits.dtype())? } else { g };
-            let alpha = self.alpha_raw.softplus()?.reshape([1, self.num_classes, 1, 1])?;
-            let z_max = logits.max_pool2d(3, 1, 1)?;
-            let penalty = z_max.sub(logits)?.mul(&g)?.mul(&alpha)?;
-            Ok(logits.sub(&penalty)?)
+            Ok(out)
         }
     }
 }
@@ -229,18 +187,10 @@ impl O2oClsLevel {
         let (logits, feat) = self.cls_branch.forward_with_feat(x)?;
         self.suppress.apply(&logits, &feat)
     }
-
-    fn fuse_(&mut self) -> Result<()> {
-        self.cls_branch.fuse_()
-    }
 }
 
-impl Module for O2oClsLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cls", &self.cls_branch);
-        f("suppress", &self.suppress);
-    }
-}
+impl_module_children!(O2oClsLevel => ("cls": cls_branch), suppress);
+impl_fuse!(O2oClsLevel => cls_branch);
 
 /// One level of [`LazyAlignHead`].
 pub struct HeadLevelV2 {
@@ -251,6 +201,8 @@ pub struct HeadLevelV2 {
     /// Spatial stride (`8`, `16`, or `32`).
     pub stride: u32,
 }
+
+impl_fuse!(HeadLevelV2 => box_branch, cls_branch);
 
 impl HeadLevelV2 {
     #[allow(clippy::too_many_arguments)]
@@ -269,11 +221,6 @@ impl HeadLevelV2 {
             cls_branch: ClsBranchV2::new(c_in, c_cls, nc, init_ctx),
             stride,
         }
-    }
-
-    fn fuse_(&mut self) -> Result<()> {
-        self.box_branch.fuse_()?;
-        self.cls_branch.fuse_()
     }
 }
 
@@ -337,78 +284,76 @@ impl LazyAlignHead {
         Ok(head)
     }
 
+    fn cls_prior(&self, stride: u32) -> f32 {
+        if self.mal_bias_prior { MAL_CLS_BIAS_PRIOR } else { init::cls_bias_prior(self.num_classes, stride) }
+    }
+
     /// Write output bias priors: `box.out.bias = 2.0`, `iou_out.bias = 0.0`, and either
     /// [`MAL_CLS_BIAS_PRIOR`] (when `mal_bias_prior`) or FOLO v1's per-level `cls_bias_prior`.
     pub fn reset_priors(&self) -> Result<()> {
+        let set_b = |b: Option<&Tensor>, v: f32| b.map(|t| init::constant_(t, v)).transpose().map(|_| ());
         for l in &self.levels {
-            if let Some(b) = &l.box_branch.out.bias {
-                init::constant_(b, init::BOX_BIAS_PRIOR)?;
-            }
-            if let Some(iou) = &l.box_branch.iou_out
-                && let Some(b) = &iou.bias
-            {
-                init::constant_(b, 0.0)?;
-            }
-            if let Some(b) = &l.cls_branch.out.bias {
-                let prior = if self.mal_bias_prior {
-                    MAL_CLS_BIAS_PRIOR
-                } else {
-                    init::cls_bias_prior(self.num_classes, l.stride)
-                };
-                init::constant_(b, prior)?;
-            }
+            set_b(l.box_branch.out.bias.as_ref(), init::BOX_BIAS_PRIOR)?;
+            set_b(l.box_branch.iou_out.as_ref().and_then(|iou| iou.bias.as_ref()), 0.0)?;
+            set_b(l.cls_branch.out.bias.as_ref(), self.cls_prior(l.stride))?;
         }
         if let Some(o2o) = &self.o2o_cls {
             for (ol, l) in o2o.iter().zip(&self.levels) {
-                if let Some(b) = &ol.cls_branch.out.bias {
-                    let prior = if self.mal_bias_prior {
-                        MAL_CLS_BIAS_PRIOR
-                    } else {
-                        init::cls_bias_prior(self.num_classes, l.stride)
-                    };
-                    init::constant_(b, prior)?;
-                }
+                set_b(ol.cls_branch.out.bias.as_ref(), self.cls_prior(l.stride))?;
             }
         }
         Ok(())
     }
 
-    /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
-    pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let run_box = |i: usize| -> Result<(Tensor, Option<Tensor>)> {
-            let (l, x) = (&self.levels[i], feats[i]);
-            let (b, _, h, w) = x.dims4()?;
-            let (bx, iou) = l.box_branch.forward_box_iou(x)?;
-            let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
-            let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
-            Ok((bx, iou))
-        };
-        let run_cls = |i: usize| -> Result<Tensor> {
-            let (l, x) = (&self.levels[i], feats[i]);
-            let (b, _, h, w) = x.dims4()?;
-            Ok(l.cls_branch.forward(x)?.reshape([b, self.num_classes, h * w])?)
-        };
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
-        let (box_outs, cls_outs) = if cpu_eval {
-            rayon::join(
-                || (0..3).into_par_iter().map(|i| with_no_grad(|| run_box(i))).collect::<Result<Vec<_>>>(),
-                || (0..3).into_par_iter().map(|i| with_no_grad(|| run_cls(i))).collect::<Result<Vec<_>>>(),
-            )
+    fn run_box_level(&self, i: usize, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> {
+        let (b, _, h, w) = x.dims4()?;
+        let (bx, iou) = if with_iou {
+            self.levels[i].box_branch.forward_box_iou(x)?
         } else {
-            ((0..3).map(run_box).collect::<Result<Vec<_>>>(), (0..3).map(run_cls).collect::<Result<Vec<_>>>())
+            (self.levels[i].box_branch.forward_box_only(x)?, None)
         };
-        let box_outs = box_outs?;
-        let cls_outs = cls_outs?;
-        let boxes: Vec<Tensor> = box_outs.iter().map(|(b, _)| b.clone()).collect();
+        Ok((bx.reshape([b, 4 * self.reg_max, h * w])?, iou.map(|t| t.reshape([b, 1, h * w])).transpose()?))
+    }
+
+    fn cat_box_iou(
+        &self,
+        box_outs: Vec<(Tensor, Option<Tensor>)>,
+        with_iou: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (boxes, ious): (Vec<_>, Vec<_>) = box_outs.into_iter().unzip();
         let box_raw = Tensor::cat(&boxes, 2)?;
-        let cls_raw = Tensor::cat(&cls_outs, 2)?;
-        let iou_raw = if self.has_iou_head {
-            let ious: Vec<Tensor> = box_outs.into_iter().map(|(_, t)| t.expect("iou_out")).collect();
+        let iou_raw = if with_iou && self.has_iou_head {
+            let ious: Vec<Tensor> = ious.into_iter().map(|t| t.expect("iou_out")).collect();
             Some(Tensor::cat(&ious, 2)?)
         } else {
             None
         };
-        Ok((box_raw, cls_raw, iou_raw))
+        Ok((box_raw, iou_raw))
+    }
+
+    fn run_levels<T: Send>(cpu_eval: bool, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+        if cpu_eval {
+            (0..3).into_par_iter().map(|i| with_no_grad(|| f(i))).collect()
+        } else {
+            (0..3).map(f).collect()
+        }
+    }
+
+    /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
+    pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let run_box = |i: usize| self.run_box_level(i, feats[i], true);
+        let run_cls = |i: usize| -> Result<Tensor> {
+            let (b, _, h, w) = feats[i].dims4()?;
+            Ok(self.levels[i].cls_branch.forward(feats[i])?.reshape([b, self.num_classes, h * w])?)
+        };
+        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let (box_outs, cls_outs) = if cpu_eval {
+            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
+        } else {
+            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
+        };
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs?, true)?;
+        Ok((box_raw, Tensor::cat(&cls_outs?, 2)?, iou_raw))
     }
 
     /// One-to-one raw outputs `(box_raw, cls_raw_o2o, iou_raw)` sharing `box_branch`.
@@ -432,48 +377,19 @@ impl LazyAlignHead {
             feats
         };
         let run_o2o_cls = |i: usize| -> Result<Tensor> {
-            let x = cls_feats[i];
-            let (b, _, h, w) = x.dims4()?;
-            Ok(o2o_levels[i].forward_o2o_cls(x)?.reshape([b, self.num_classes, h * w])?)
+            let (b, _, h, w) = cls_feats[i].dims4()?;
+            Ok(o2o_levels[i].forward_o2o_cls(cls_feats[i])?.reshape([b, self.num_classes, h * w])?)
         };
         let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
         if shared_box.is_none() && cpu_eval {
-            let run_box = |i: usize| -> Result<(Tensor, Option<Tensor>)> {
-                let x = cls_feats[i];
-                let (b, _, h, w) = x.dims4()?;
-                let (bx, iou) = self.levels[i].box_branch.forward_box_iou(x)?;
-                let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
-                let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
-                Ok((bx, iou))
-            };
             let (box_outs, cls_parts) = rayon::join(
-                || (0..3).into_par_iter().map(|i| with_no_grad(|| run_box(i))).collect::<Result<Vec<_>>>(),
-                || {
-                    (0..3)
-                        .into_par_iter()
-                        .map(|i| with_no_grad(|| run_o2o_cls(i)))
-                        .collect::<Result<Vec<_>>>()
-                },
+                || Self::run_levels(true, |i| self.run_box_level(i, cls_feats[i], true)),
+                || Self::run_levels(true, run_o2o_cls),
             );
-            let box_outs = box_outs?;
-            let cls_parts = cls_parts?;
-            let boxes: Vec<Tensor> = box_outs.iter().map(|(b, _)| b.clone()).collect();
-            let box_raw = Tensor::cat(&boxes, 2)?;
-            let cls_raw = Tensor::cat(&cls_parts, 2)?;
-            let iou_raw = if self.has_iou_head {
-                let ious: Vec<Tensor> = box_outs.into_iter().map(|(_, t)| t.expect("iou_out")).collect();
-                Some(Tensor::cat(&ious, 2)?)
-            } else {
-                None
-            };
-            return Ok(Some((box_raw, cls_raw, iou_raw)));
+            let (box_raw, iou_raw) = self.cat_box_iou(box_outs?, true)?;
+            return Ok(Some((box_raw, Tensor::cat(&cls_parts?, 2)?, iou_raw)));
         }
-        let cls_parts: Vec<Tensor> = if cpu_eval {
-            (0..3).into_par_iter().map(|i| with_no_grad(|| run_o2o_cls(i))).collect::<Result<_>>()?
-        } else {
-            (0..3).map(run_o2o_cls).collect::<Result<_>>()?
-        };
-        let cls_raw = Tensor::cat(&cls_parts, 2)?;
+        let cls_raw = Tensor::cat(&Self::run_levels(cpu_eval, run_o2o_cls)?, 2)?;
         let (box_raw, iou_raw) = match (shared_box, detach_feats) {
             (Some(b), false) => (b.clone(), None),
             (Some(_), true) => {
@@ -481,29 +397,12 @@ impl LazyAlignHead {
                 // pushing gradients into the backbone/neck, while keeping training-mode `box_branch` BN running
                 // stats updated only once per batch (from the `o2m` pass) and skipping `iou_out`.
                 let _no_bn = folo_nn::no_bn_stats_update();
-                let mut boxes = Vec::with_capacity(3);
-                for i in 0..3 {
-                    let x = cls_feats[i];
-                    let (b, _, h, w) = x.dims4()?;
-                    let bx = self.levels[i].box_branch.forward_box_only(x)?;
-                    boxes.push(bx.reshape([b, 4 * self.reg_max, h * w])?);
-                }
-                (Tensor::cat(&boxes, 2)?, None)
+                let box_outs = Self::run_levels(false, |i| self.run_box_level(i, cls_feats[i], false))?;
+                self.cat_box_iou(box_outs, false)?
             }
             (None, _) => {
-                let mut boxes = Vec::with_capacity(3);
-                let mut ious = Vec::with_capacity(3);
-                for i in 0..3 {
-                    let x = cls_feats[i];
-                    let (b, _, h, w) = x.dims4()?;
-                    let (bx, iou) = self.levels[i].box_branch.forward_box_iou(x)?;
-                    boxes.push(bx.reshape([b, 4 * self.reg_max, h * w])?);
-                    if let Some(t) = iou {
-                        ious.push(t.reshape([b, 1, h * w])?);
-                    }
-                }
-                let iou_raw = if self.has_iou_head { Some(Tensor::cat(&ious, 2)?) } else { None };
-                (Tensor::cat(&boxes, 2)?, iou_raw)
+                let box_outs = Self::run_levels(false, |i| self.run_box_level(i, cls_feats[i], true))?;
+                self.cat_box_iou(box_outs, true)?
             }
         };
         Ok(Some((box_raw, cls_raw, iou_raw)))

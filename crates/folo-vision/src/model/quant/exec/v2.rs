@@ -3,95 +3,99 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
-use std::cell::{Cell, OnceCell, RefCell};
-use std::rc::Rc;
 
 use folo_core::Tensor;
 use folo_core::cpu::q8::{self, C4, Grid, QOut};
 use folo_nn::{Error, Forward, Result};
 use rayon::prelude::*;
 
-use super::{GridOwner, Int8, Int8Plan, QAct, QActF32, QActRepr, QActU8};
+use super::{GridOwner, Int8, Int8Plan, QAct, QActRepr, QActU8, run_walk_with};
 #[cfg(target_arch = "x86_64")]
 use crate::model::attn_simd;
+use crate::model::attn_simd::with_stack_or_heap;
 use crate::model::quant::cache::BoundaryGrids;
 use crate::model::quant::walk::{self, Exec};
-use crate::model::quant::{ConvView, int8_able, int8_able_view, spd_stem_int8_able};
-use crate::model::v2::{FoloV2Model, FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
+use crate::model::quant::{ConvView, int8_able_view, spd_stem_int8_able};
+use crate::model::v2::{FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
 
 type Spd3Row<'a> = (usize, ((&'a mut [u32], &'a mut [u32]), &'a mut [u32]));
 type Spd4Group<'a> = (usize, (((&'a mut [u32], &'a mut [u32]), &'a mut [u32]), &'a mut [u32]));
 
+/// Dispatch per-image / per-row 3-group `SPD(2×2)` packing in parallel when large enough.
+fn par_spd12_rows(
+    n: usize,
+    oh: usize,
+    ow: usize,
+    out: &mut [u32],
+    run_row: impl Fn(usize, Spd3Row<'_>) + Sync,
+) {
+    let ohw = oh * ow;
+    let total = n * 3 * ohw;
+    let run_img = |(img, dst): (usize, &mut [u32])| {
+        let (g0, rest) = dst.split_at_mut(ohw);
+        let (g1, g2) = rest.split_at_mut(ohw);
+        if ohw >= 16_384 {
+            g0.par_chunks_exact_mut(ow)
+                .zip(g1.par_chunks_exact_mut(ow))
+                .zip(g2.par_chunks_exact_mut(ow))
+                .enumerate()
+                .for_each(|row| run_row(img, row));
+        } else {
+            g0.chunks_exact_mut(ow)
+                .zip(g1.chunks_exact_mut(ow))
+                .zip(g2.chunks_exact_mut(ow))
+                .enumerate()
+                .for_each(|row| run_row(img, row));
+        }
+    };
+    if n > 1 && total >= 32_768 {
+        out[..total].par_chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
+    } else {
+        out[..total].chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
+    }
+}
+
 /// Convert a single `f32` pixel in `[0, 1]` to `u8`, bit-exact with `folo_core::cpu::q8::pack_f32_to_rgb0_u8`.
+#[allow(clippy::manual_clamp)]
 #[inline(always)]
 fn f32_to_pixel_u8(x: f32) -> u8 {
-    let v = x * 255.0;
-    let v = if v > 0.0 { v } else { 0.0 };
-    let v = if v < 255.0 { v } else { 255.0 };
+    let v = (x * 255.0).max(0.0).min(255.0);
     v.round_ties_even() as i32 as u8
 }
 
 /// Pack planar `[n, 3, h, w]` `f32` pixels in `[0, 1]` directly into `[n, 3, h/2, w/2]` C4 words for
 /// `SPD(2×2)` (`12` channels = 3 C4 groups), avoiding an intermediate `[n, h, w]` `rgb0` buffer.
 fn pack_f32_to_spd12_c4(x: &[f32], n: usize, h: usize, w: usize, out: &mut [u32]) {
-    let (oh, ow) = (h / 2, w / 2);
-    let (hw, ohw) = (h * w, oh * ow);
-    let run_img = |(img, dst): (usize, &mut [u32])| {
+    let (oh, ow, hw) = (h / 2, w / 2, h * w);
+    par_spd12_rows(n, oh, ow, out, |img, (oy, ((o0, o1), o2))| {
         let base = img * 3 * hw;
-        let r_plane = &x[base..base + hw];
-        let g_plane = &x[base + hw..base + 2 * hw];
-        let b_plane = &x[base + 2 * hw..base + 3 * hw];
-        let (g0, rest) = dst.split_at_mut(ohw);
-        let (g1, g2) = rest.split_at_mut(ohw);
-        let run_rows = |(oy, ((o0, o1), o2)): Spd3Row<'_>| {
-            let e = (2 * oy) * w;
-            let o = (2 * oy + 1) * w;
-            let (re, ro) = (&r_plane[e..e + w], &r_plane[o..o + w]);
-            let (ge, go) = (&g_plane[e..e + w], &g_plane[o..o + w]);
-            let (be, bo) = (&b_plane[e..e + w], &b_plane[o..o + w]);
-            for ox in 0..ow {
-                let x0 = 2 * ox;
-                let x1 = x0 + 1;
-                o0[ox] = u32::from_le_bytes([
-                    f32_to_pixel_u8(re[x0]),
-                    f32_to_pixel_u8(ge[x0]),
-                    f32_to_pixel_u8(be[x0]),
-                    f32_to_pixel_u8(re[x1]),
-                ]);
-                o1[ox] = u32::from_le_bytes([
-                    f32_to_pixel_u8(ge[x1]),
-                    f32_to_pixel_u8(be[x1]),
-                    f32_to_pixel_u8(ro[x0]),
-                    f32_to_pixel_u8(go[x0]),
-                ]);
-                o2[ox] = u32::from_le_bytes([
-                    f32_to_pixel_u8(bo[x0]),
-                    f32_to_pixel_u8(ro[x1]),
-                    f32_to_pixel_u8(go[x1]),
-                    f32_to_pixel_u8(bo[x1]),
-                ]);
-            }
-        };
-        if ohw >= 16_384 {
-            g0.par_chunks_exact_mut(ow)
-                .zip(g1.par_chunks_exact_mut(ow))
-                .zip(g2.par_chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(run_rows);
-        } else {
-            g0.chunks_exact_mut(ow)
-                .zip(g1.chunks_exact_mut(ow))
-                .zip(g2.chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(run_rows);
+        let (e, o) = ((2 * oy) * w, (2 * oy + 1) * w);
+        let (re, ro) = (&x[base + e..base + e + w], &x[base + o..base + o + w]);
+        let (ge, go) = (&x[base + hw + e..base + hw + e + w], &x[base + hw + o..base + hw + o + w]);
+        let (be, bo) =
+            (&x[base + 2 * hw + e..base + 2 * hw + e + w], &x[base + 2 * hw + o..base + 2 * hw + o + w]);
+        for ox in 0..ow {
+            let (x0, x1) = (2 * ox, 2 * ox + 1);
+            o0[ox] = u32::from_le_bytes([
+                f32_to_pixel_u8(re[x0]),
+                f32_to_pixel_u8(ge[x0]),
+                f32_to_pixel_u8(be[x0]),
+                f32_to_pixel_u8(re[x1]),
+            ]);
+            o1[ox] = u32::from_le_bytes([
+                f32_to_pixel_u8(ge[x1]),
+                f32_to_pixel_u8(be[x1]),
+                f32_to_pixel_u8(ro[x0]),
+                f32_to_pixel_u8(go[x0]),
+            ]);
+            o2[ox] = u32::from_le_bytes([
+                f32_to_pixel_u8(bo[x0]),
+                f32_to_pixel_u8(ro[x1]),
+                f32_to_pixel_u8(go[x1]),
+                f32_to_pixel_u8(bo[x1]),
+            ]);
         }
-    };
-    let total = n * 3 * ohw;
-    if n > 1 && total >= 32_768 {
-        out[..total].par_chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    } else {
-        out[..total].chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    }
+    });
 }
 
 /// Deinterleave 16 adjacent `u32` words `[a0,b0,a1,b1,...,a7,b7]` into `([a0..a7], [b0..b7])` in 4 AVX2 ops.
@@ -104,6 +108,42 @@ unsafe fn deinterleave_u32x16_avx2(lo: __m256i, hi: __m256i) -> (__m256i, __m256
     let even_shuf = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(lo_f, hi_f));
     let odd_shuf = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(lo_f, hi_f));
     (_mm256_permute4x64_epi64::<0xD8>(even_shuf), _mm256_permute4x64_epi64::<0xD8>(odd_shuf))
+}
+
+#[inline(always)]
+fn pack_rgb0_to_spd12_tail(
+    r_even: &[u32],
+    r_odd: &[u32],
+    o0: &mut [u32],
+    o1: &mut [u32],
+    o2: &mut [u32],
+    start: usize,
+    ow: usize,
+) {
+    for ox in start..ow {
+        let (p_tl, p_tr, p_bl, p_br) = (r_even[2 * ox], r_even[2 * ox + 1], r_odd[2 * ox], r_odd[2 * ox + 1]);
+        o0[ox] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
+        o1[ox] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
+        o2[ox] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn space_to_depth2_tail(
+    r_even: &[u32],
+    r_odd: &[u32],
+    t0: &mut [u32],
+    t1: &mut [u32],
+    t2: &mut [u32],
+    t3: &mut [u32],
+    start: usize,
+    ow: usize,
+) {
+    for ox in start..ow {
+        (t0[ox], t1[ox], t2[ox], t3[ox]) =
+            (r_even[2 * ox], r_even[2 * ox + 1], r_odd[2 * ox], r_odd[2 * ox + 1]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -144,15 +184,7 @@ unsafe fn pack_rgb0_to_spd12_row_avx2(
             ox += 8;
         }
     }
-    for ox in ox..ow {
-        let p_tl = r_even[2 * ox];
-        let p_tr = r_even[2 * ox + 1];
-        let p_bl = r_odd[2 * ox];
-        let p_br = r_odd[2 * ox + 1];
-        o0[ox] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
-        o1[ox] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
-        o2[ox] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
-    }
+    pack_rgb0_to_spd12_tail(r_even, r_odd, o0, o1, o2, ox, ow);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -183,107 +215,64 @@ unsafe fn space_to_depth2_row_avx2(
             ox += 8;
         }
     }
-    for ox in ox..ow {
-        t0[ox] = r_even[2 * ox];
-        t1[ox] = r_even[2 * ox + 1];
-        t2[ox] = r_odd[2 * ox];
-        t3[ox] = r_odd[2 * ox + 1];
-    }
+    space_to_depth2_tail(r_even, r_odd, t0, t1, t2, t3, ox, ow);
 }
 
 /// Pack `[n, h, w]` `u32` `[R, G, B, 0]` pixels directly into `[n, 3, h/2, w/2]` C4 words representing
 /// `space_to_depth_2x2` of the 3-channel RGB image (`12` channels = 3 C4 groups:
 /// `[R_tl, G_tl, B_tl, R_tr]`, `[G_tr, B_tr, R_bl, G_bl]`, `[B_bl, R_br, G_br, B_br]`).
 fn pack_rgb0_to_spd12_c4(rgb0: &[u32], n: usize, h: usize, w: usize, out: &mut [u32]) {
-    let (oh, ow) = (h / 2, w / 2);
-    let (hw, ohw) = (h * w, oh * ow);
+    let (oh, ow, hw) = (h / 2, w / 2, h * w);
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = attn_simd::has_avx2_fma();
-    let run_img = |(img, dst): (usize, &mut [u32])| {
+    par_spd12_rows(n, oh, ow, out, |img, (oy, ((o0, o1), o2))| {
         let src = &rgb0[img * hw..(img + 1) * hw];
-        let (g0, rest) = dst.split_at_mut(ohw);
-        let (g1, g2) = rest.split_at_mut(ohw);
-        let run_rows = |(oy, ((o0, o1), o2)): Spd3Row<'_>| {
-            let r_even = &src[(2 * oy) * w..(2 * oy + 1) * w];
-            let r_odd = &src[(2 * oy + 1) * w..(2 * oy + 2) * w];
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                // SAFETY: AVX2 detected above; row slices cover `2 * ow` and `ow` elements.
-                unsafe { pack_rgb0_to_spd12_row_avx2(r_even, r_odd, o0, o1, o2, ow) };
-                return;
-            }
-            for ox in 0..ow {
-                let p_tl = r_even[2 * ox];
-                let p_tr = r_even[2 * ox + 1];
-                let p_bl = r_odd[2 * ox];
-                let p_br = r_odd[2 * ox + 1];
-                o0[ox] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
-                o1[ox] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
-                o2[ox] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
-            }
-        };
-        if ohw >= 16_384 {
-            g0.par_chunks_exact_mut(ow)
-                .zip(g1.par_chunks_exact_mut(ow))
-                .zip(g2.par_chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(run_rows);
-        } else {
-            g0.chunks_exact_mut(ow)
-                .zip(g1.chunks_exact_mut(ow))
-                .zip(g2.chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(run_rows);
+        let (r_even, r_odd) =
+            (&src[(2 * oy) * w..(2 * oy + 1) * w], &src[(2 * oy + 1) * w..(2 * oy + 2) * w]);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 detected above; row slices cover `2 * ow` and `ow` elements.
+            unsafe { pack_rgb0_to_spd12_row_avx2(r_even, r_odd, o0, o1, o2, ow) };
+            return;
         }
-    };
-    let total = n * 3 * ohw;
-    if n > 1 && total >= 32_768 {
-        out[..total].par_chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    } else {
-        out[..total].chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    }
+        pack_rgb0_to_spd12_tail(r_even, r_odd, o0, o1, o2, 0, ow);
+    });
 }
 
 /// Lossless `2×2` space-to-depth on C4 `u8` codes: maps `[n, c, h, w]` into 4 contiguous channel slices
 /// `[tl, tr, bl, br]` (`[n, c, h/2, w/2]` each) packed in one `ScratchPool` buffer `[n, 4*c, h/2, w/2]`.
 fn space_to_depth2_c4(u: &QActU8<'_>, src_data: &[u32], out: &mut [u32]) {
-    let [n, c, h, w] = u.dims;
-    let (oh, ow) = (h / 2, w / 2);
-    let (hw, ohw) = (h * w, oh * ow);
-    let groups = c / 4;
+    let [n, c, h, w] = u.m.dims;
+    let (oh, ow, hw) = (h / 2, w / 2, h * w);
+    let (ohw, groups) = (oh * ow, c / 4);
     let part_words = groups * ohw;
-    let img_out_words = 4 * part_words;
-    let u_offset = u.offset;
-    let u_img_stride = u.img_stride;
+    let (u_offset, u_img_stride) = (u.offset, u.img_stride);
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = attn_simd::has_avx2_fma();
 
     for img in 0..n {
-        let dst_img = &mut out[img * img_out_words..(img + 1) * img_out_words];
+        let dst_img = &mut out[img * 4 * part_words..(img + 1) * 4 * part_words];
         let (d0, rest) = dst_img.split_at_mut(part_words);
         let (d1, rest) = rest.split_at_mut(part_words);
         let (d2, d3) = rest.split_at_mut(part_words);
         let run_group = |(g, (((o0, o1), o2), o3)): Spd4Group<'_>| {
             let src = &src_data[u_offset + img * u_img_stride + g * hw..][..hw];
             for oy in 0..oh {
-                let r_even = &src[(2 * oy) * w..(2 * oy + 1) * w];
-                let r_odd = &src[(2 * oy + 1) * w..(2 * oy + 2) * w];
-                let t0 = &mut o0[oy * ow..(oy + 1) * ow];
-                let t1 = &mut o1[oy * ow..(oy + 1) * ow];
-                let t2 = &mut o2[oy * ow..(oy + 1) * ow];
-                let t3 = &mut o3[oy * ow..(oy + 1) * ow];
+                let (r_even, r_odd) =
+                    (&src[(2 * oy) * w..(2 * oy + 1) * w], &src[(2 * oy + 1) * w..(2 * oy + 2) * w]);
+                let (t0, t1, t2, t3) = (
+                    &mut o0[oy * ow..(oy + 1) * ow],
+                    &mut o1[oy * ow..(oy + 1) * ow],
+                    &mut o2[oy * ow..(oy + 1) * ow],
+                    &mut o3[oy * ow..(oy + 1) * ow],
+                );
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
                     // SAFETY: AVX2 detected above; row slices cover `2 * ow` and `ow` elements.
                     unsafe { space_to_depth2_row_avx2(r_even, r_odd, t0, t1, t2, t3, ow) };
                     continue;
                 }
-                for ox in 0..ow {
-                    t0[ox] = r_even[2 * ox];
-                    t1[ox] = r_even[2 * ox + 1];
-                    t2[ox] = r_odd[2 * ox];
-                    t3[ox] = r_odd[2 * ox + 1];
-                }
+                space_to_depth2_tail(r_even, r_odd, t0, t1, t2, t3, 0, ow);
             }
         };
         if part_words >= 16_384 {
@@ -302,6 +291,15 @@ fn space_to_depth2_c4(u: &QActU8<'_>, src_data: &[u32], out: &mut [u32]) {
                 .for_each(run_group);
         }
     }
+}
+
+fn check_even_hw(h: usize, w: usize) -> Result<()> {
+    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+        return Err(Error::Invalid(format!(
+            "int8 space_to_depth2: spatial dims ({h}, {w}) must be positive and even"
+        )));
+    }
+    Ok(())
 }
 
 impl<'a> Int8<'a> {
@@ -323,12 +321,9 @@ impl<'a> Int8<'a> {
             let mut spd_buf = self.pool.borrow_mut().take_buf(n, 12, (h / 2) * (w / 2));
             if let Some((rgb0, _)) = self.rgb0_input {
                 pack_rgb0_to_spd12_c4(rgb0, n, h, w, &mut spd_buf);
-            } else {
-                let res = x.with_f32_slice(|v| pack_f32_to_spd12_c4(v, n, h, w, &mut spd_buf));
-                if let Err(e) = res {
-                    self.pool.borrow_mut().return_buf(spd_buf);
-                    return Err(e.into());
-                }
+            } else if let Err(e) = x.with_f32_slice(|v| pack_f32_to_spd12_c4(v, n, h, w, &mut spd_buf)) {
+                self.pool.borrow_mut().return_buf(spd_buf);
+                return Err(e.into());
             }
             let spd_act = QActU8::new(
                 &self.pool,
@@ -336,30 +331,19 @@ impl<'a> Int8<'a> {
                 [n, 12, h / 2, w / 2],
                 GridOwner::Borrowed(BoundaryGrids::pixel_12()),
             );
-            let mut out = self.pool.borrow_mut().take_buf(n, o, oh * ow);
-            let dims = match self.run_view(
-                name,
-                ConvView::from_cba(conv),
-                &[&spd_act],
-                None,
-                QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.pool.borrow_mut().return_buf(out);
-                    return Err(e);
-                }
-            };
+            let res = self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
+                self.run_view(
+                    name,
+                    ConvView::from_cba(conv),
+                    &[&spd_act],
+                    None,
+                    QOut::U8PerChannel { data, grids },
+                )
+            });
             drop(spd_act);
-            return Ok(QAct::new(&self.pool, out, dims, bg));
+            return res;
         }
-        let y = if let Some((rgb0, dims)) = self.rgb0_input {
-            let x_f32 = Self::rgb0_to_f32_tensor(rgb0, dims)?;
-            stem.forward(&x_f32)?
-        } else {
-            stem.forward(x)?
-        };
-        QAct::from_f32_lazy(y, bg)
+        self.f32_stem_fallback(x, bg, |inp| stem.forward(inp))
     }
 
     pub(super) fn rep_conv_impl(
@@ -370,55 +354,20 @@ impl<'a> Int8<'a> {
         out_f32: bool,
     ) -> Result<QAct<'a>> {
         let xd = x.dims();
-        let [n, _, _, _] = xd;
         let o = rep.out_channels;
         let (bg, is_f32) = self.boundary_for(name, o)?;
-        let able = (!is_f32)
-            .then(|| {
-                ConvView::from_rep(rep).and_then(|view| {
-                    xd[1]
-                        .is_multiple_of(4)
-                        .then(|| int8_able_view(view, xd, None))
-                        .flatten()
-                        .map(|hw| (view, hw))
-                })
-            })
+        let able = (!is_f32 && xd[1].is_multiple_of(4))
+            .then(|| ConvView::from_rep(rep).and_then(|v| int8_able_view(v, xd, None).map(|hw| (v, hw))))
             .flatten();
         let Some((view, (oh, ow))) = able else {
-            let xf = x.to_f32()?;
-            let y = rep.forward(&xf)?;
-            return QAct::from_f32_lazy(y, bg);
+            return QAct::from_f32_lazy(rep.forward(&x.to_f32()?)?, bg);
         };
-        if out_f32 {
-            let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
-            let dims = self.run_parts_into(name, view, &[x], None, QOut::F32 { data: &mut out })?;
-            let y = Tensor::from_vec(out, dims.to_vec())?;
-            return QAct::from_f32_lazy(y, bg);
-        }
-        let mut out = self.pool.borrow_mut().take_buf(n, o, oh * ow);
-        let dims = match self.run_parts_into(
-            name,
-            view,
-            &[x],
-            None,
-            QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.pool.borrow_mut().return_buf(out);
-                return Err(e);
-            }
-        };
-        Ok(QAct::new(&self.pool, out, dims, bg))
+        self.run_qconv_act(name, view, &[x], None, xd[0], o, oh, ow, bg, out_f32)
     }
 
     fn space_to_depth2_u8(&mut self, u: &QActU8<'a>) -> Result<[QAct<'a>; 4]> {
-        let [n, c, h, w] = u.dims;
-        if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-            return Err(Error::Invalid(format!(
-                "int8 space_to_depth2: spatial dims ({h}, {w}) must be positive and even"
-            )));
-        }
+        let [n, c, h, w] = u.m.dims;
+        check_even_hw(h, w)?;
         let (oh, ow) = (h / 2, w / 2);
         let ohw = oh * ow;
         let part_words = (c / 4) * ohw;
@@ -429,34 +378,13 @@ impl<'a> Int8<'a> {
             space_to_depth2_c4(u, pool.slice(u.buf.slot()), &mut out);
         }
         let handle = super::SlotHandle::new(&self.pool, out);
-        let mk = |phase: usize| QAct {
-            repr: QActRepr::U8(QActU8 {
-                buf: handle.clone(),
-                offset: phase * part_words,
-                img_stride,
-                dims: [n, c, oh, ow],
-                bg: u.bg.clone(),
-                grid_offset: u.grid_offset,
-                grids_hash: u.grids_hash,
-                max_scale: u.max_scale,
-            }),
-        };
-        let p0 = mk(0);
-        let p1 = mk(1);
-        let p2 = mk(2);
-        let p3 = QAct {
-            repr: QActRepr::U8(QActU8 {
-                buf: handle,
-                offset: 3 * part_words,
-                img_stride,
-                dims: [n, c, oh, ow],
-                bg: u.bg.clone(),
-                grid_offset: u.grid_offset,
-                grids_hash: u.grids_hash,
-                max_scale: u.max_scale,
-            }),
-        };
-        Ok([p0, p1, p2, p3])
+        let dims = [n, c, oh, ow];
+        Ok([
+            u.with_handle(handle.clone(), 0, img_stride, dims),
+            u.with_handle(handle.clone(), part_words, img_stride, dims),
+            u.with_handle(handle.clone(), 2 * part_words, img_stride, dims),
+            u.with_handle(handle, 3 * part_words, img_stride, dims),
+        ])
     }
 
     pub(super) fn space_to_depth2_parts_impl(
@@ -465,77 +393,22 @@ impl<'a> Int8<'a> {
         consumer_is_f32: bool,
     ) -> Result<[QAct<'a>; 4]> {
         match &x.repr {
-            QActRepr::U8(u) => {
-                let u_clone = u.clone();
-                self.space_to_depth2_u8(&u_clone)
-            }
+            QActRepr::U8(u) => self.space_to_depth2_u8(&u.clone()),
             QActRepr::F32(f) => {
-                if !consumer_is_f32 && f.dims[1].is_multiple_of(4) {
+                if !consumer_is_f32 && f.m.dims[1].is_multiple_of(4) {
                     let u = x.as_u8(&self.pool)?.clone();
                     return self.space_to_depth2_u8(&u);
                 }
-                let [n, c, h, w] = f.dims;
-                if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-                    return Err(Error::Invalid(format!(
-                        "int8 space_to_depth2: spatial dims ({h}, {w}) must be positive and even"
-                    )));
-                }
-                let (oh, ow) = (h / 2, w / 2);
+                let [n, c, h, w] = f.m.dims;
+                check_even_hw(h, w)?;
+                let dims = [n, c, h / 2, w / 2];
                 let spd = crate::model::v2::space_to_depth_2x2(&f.tensor)?;
                 let mk = |phase: usize| -> Result<QAct<'a>> {
-                    Ok(QAct {
-                        repr: QActRepr::F32(QActF32 {
-                            tensor: spd.narrow(1, phase * c, c)?,
-                            dims: [n, c, oh, ow],
-                            bg: f.bg.clone(),
-                            grid_offset: f.grid_offset,
-                            grids_hash: f.grids_hash,
-                            max_scale: f.max_scale,
-                            u8_cache: OnceCell::new(),
-                        }),
-                    })
+                    Ok(f.with_tensor(spd.narrow(1, phase * c, c)?, dims))
                 };
                 Ok([mk(0)?, mk(1)?, mk(2)?, mk(3)?])
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn hyper_attend_and_scene_q_impl(
-        &mut self,
-        h_ctx: &HyperContext,
-        av: &Tensor,
-        res_dims: [usize; 4],
-        pin_name: &str,
-        out_f32: bool,
-    ) -> Result<(QAct<'a>, Tensor)> {
-        let [b, _, h, w] = res_dims;
-        let cg = h_ctx.c_g;
-        let proj_runs_int8 = !out_f32
-            && cg.is_multiple_of(4)
-            && int8_able(&h_ctx.out_proj, [b, cg, h, w], Some(res_dims)).is_some();
-        let mut cached_bg = None;
-        if proj_runs_int8 {
-            let (bg, _) = self.boundary_for(pin_name, cg)?;
-            let mut out = self.pool.borrow_mut().take_buf(b, cg, h * w);
-            match h_ctx.attend_and_scene_into_c4(av, b, h, w, &bg.as_ref().grids, &mut out) {
-                Ok(Some(g_scene)) => return Ok((QAct::new(&self.pool, out, [b, cg, h, w], bg), g_scene)),
-                Ok(None) => {
-                    self.pool.borrow_mut().return_buf(out);
-                    cached_bg = Some(bg);
-                }
-                Err(e) => {
-                    self.pool.borrow_mut().return_buf(out);
-                    return Err(e);
-                }
-            }
-        }
-        let (y_ctx, g_scene) = self.hyper_attend_and_scene(h_ctx, av, b, h, w)?;
-        let pin = match cached_bg {
-            Some(bg) => Self::quantize_with_grid(&y_ctx, bg)?,
-            None => self.quantize(pin_name, &y_ctx)?,
-        };
-        Ok((pin, g_scene))
     }
 
     /// Fused `dequantize` + relocated `FullPadGate`: folds each channel's `1 + tanh(proj(g_scene))` multiplier
@@ -548,36 +421,24 @@ impl<'a> Int8<'a> {
         g_scene: &Tensor,
     ) -> Result<Tensor> {
         if let QActRepr::U8(u) = &x.repr {
-            let [n, c, h, w] = u.dims;
-            const STACK_GATES: usize = 512;
-            let mut stack_gates = [0.0f32; STACK_GATES];
-            let mut heap_gates = Vec::new();
-            let gates: &mut [f32] = if n * c <= STACK_GATES {
-                &mut stack_gates[..n * c]
-            } else {
-                heap_gates.resize(n * c, 0.0);
-                &mut heap_gates
-            };
-            if gate.gate_values_cpu(g_scene, n, c, gates)? {
-                let base_grids = u.grids();
+            let [n, c, h, w] = u.m.dims;
+            let fused = with_stack_or_heap::<f32, 512, Result<Option<Tensor>>>(n * c, 0.0, |gates| {
+                if !gate.gate_values_cpu(g_scene, n, c, gates)? {
+                    return Ok(None);
+                }
+                let base_grids = u.m.grids();
                 // Guard against extreme `[0, f32::MAX]` grids or non-finite gates where folding `scale * gate`
                 // could alter `+Inf`/`NaN` boundary rounding vs separate dequantize + multiply.
                 let can_fold = base_grids.iter().all(|g| g.scale.is_finite() && g.scale.abs() <= 1e35)
                     && gates.iter().all(|g| g.is_finite());
-                if can_fold {
-                    let hw = h * w;
-                    let mut out = folo_core::cpu::take_buffer(n * c * hw);
-                    let pool = self.pool.borrow();
-                    let view = u.view(&pool);
-                    const STACK_GRIDS: usize = 512;
-                    let mut stack_grids = [Grid { scale: 0.0, zero: 0 }; STACK_GRIDS];
-                    let mut heap_grids = Vec::new();
-                    let scaled: &mut [Grid] = if c <= STACK_GRIDS {
-                        &mut stack_grids[..c]
-                    } else {
-                        heap_grids.resize(c, Grid { scale: 0.0, zero: 0 });
-                        &mut heap_grids
-                    };
+                if !can_fold {
+                    return Ok(None);
+                }
+                let hw = h * w;
+                let mut out = folo_core::cpu::take_buffer(n * c * hw);
+                let pool = self.pool.borrow();
+                let view = u.view(&pool);
+                with_stack_or_heap::<Grid, 512, _>(c, Grid { scale: 0.0, zero: 0 }, |scaled| {
                     for img in 0..n {
                         let g_row = &gates[img * c..(img + 1) * c];
                         for ch in 0..c {
@@ -599,9 +460,12 @@ impl<'a> Int8<'a> {
                             &mut out[img * c * hw..(img + 1) * c * hw],
                         );
                     }
-                    drop(pool);
-                    return Ok(Tensor::from_vec(out, [n, c, h, w])?);
-                }
+                });
+                drop(pool);
+                Ok(Some(Tensor::from_vec(out, [n, c, h, w])?))
+            })?;
+            if let Some(t) = fused {
+                return Ok(t);
             }
         }
         let raw = x.to_f32()?;
@@ -609,34 +473,10 @@ impl<'a> Int8<'a> {
     }
 }
 
-fn run_walk_v2(
-    model: &FoloV2Model,
-    plan: &Int8Plan,
-    rgb0_input: Option<(&[u32], [usize; 3])>,
-    x: &Tensor,
-) -> Result<[Tensor; 3]> {
-    let pool = plan.checkout_scratch();
-    let prev_stats = pool.stats();
-    let pool_rc = Rc::new(RefCell::new(pool));
-    let mut exec = Int8 {
-        plan,
-        rgb0_input,
-        pool: Rc::clone(&pool_rc),
-        conv_step: Cell::new(0),
-        boundary_step: Cell::new(0),
-    };
-    let res = walk::features_v2(model, &mut exec, x);
-    drop(exec);
-    if let Ok(cell) = Rc::try_unwrap(pool_rc) {
-        plan.checkin_scratch(cell.into_inner(), prev_stats);
-    }
-    res
-}
-
 /// Backbone and SPD-PAN neck of a [`FoloV2Model`] on `x` with the int8 plan: the head's three inputs (`f32`).
 /// Call it on the CPU, inside folo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.
 pub fn features_v2(model: &FoloV2Model, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> {
-    run_walk_v2(model, plan, None, x)
+    run_walk_with(plan, None, |exec| walk::features_v2(model, exec, x))
 }
 
 /// [`features_v2`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)
@@ -650,13 +490,15 @@ pub fn features_v2_rgb0_u8(
     w: usize,
 ) -> Result<[Tensor; 3]> {
     let dummy = Tensor::zeros([0]);
-    run_walk_v2(model, plan, Some((rgb0, [n, h, w])), &dummy)
+    run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features_v2(model, exec, &dummy))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::quant::pool::ScratchPool;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// AVX2 `pack_rgb0_to_spd12_c4` and `space_to_depth2_c4` match scalar bit-for-bit across small, odd,
     /// SIMD-aligned, and SIMD+tail widths.

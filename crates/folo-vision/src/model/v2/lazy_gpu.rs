@@ -5,97 +5,66 @@
 //! and one decode emits the candidate record buffer (plus optional DFL stats) in a single recorded
 //! [`folo_gpu::ForwardPlans`] replay when plans are enabled.
 
-use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
+use std::hash::{Hash, Hasher};
+
+use folo_core::{Tensor, no_grad};
 use folo_nn::{Activation, Conv2d, ConvBnAct, Error, Forward, Result};
 
 use super::blocks::{FoloBlock, WsQARepConv3x3};
 use super::head::ClsBranchV2;
 use super::{FoloV2Model, HeadMode};
-use crate::model::lazy_gpu::{
-    GPU_SITE_SLOTS, SitePart, device_bins, finish_sites_on_device, read_sites_for_strides,
-};
+use crate::model::lazy_gpu::{dense_candidates_from_head, run_gpu_candidates_plan, run_gpu_sites_levels};
 use crate::model::predict::DflWants;
-use crate::model::{HeadOutput, ImageCandidates, each_tensor};
+use crate::model::quant::cache::FnvHasher;
+use crate::model::{HeadOutput, ImageCandidates};
 use crate::nms::NmsConfig;
 
-/// FNV-1a mixer for non-tensor mutable layer settings in [`FoloV2Model::plan_signature`].
-struct Sig(u64);
-
-impl Sig {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn u64(&mut self, v: u64) {
-        self.0 = (self.0 ^ v).wrapping_mul(0x0100_0000_01b3);
-    }
-
-    fn act(&mut self, a: Activation) {
-        let (tag, extra) = match a {
-            Activation::Identity => (0, 0),
-            Activation::Silu => (1, 0),
-            Activation::Relu => (2, 0),
-            Activation::LeakyRelu(s) => (3, s.to_bits() as u64),
-            Activation::Sigmoid => (4, 0),
-            Activation::Tanh => (5, 0),
-            Activation::Hardswish => (6, 0),
-        };
-        self.u64(tag);
-        self.u64(extra);
-    }
-
-    fn conv2d(&mut self, c: &Conv2d) {
-        let cfg = c.config();
-        self.u64(cfg.in_channels as u64);
-        self.u64(cfg.out_channels as u64);
-        self.u64(cfg.kernel as u64);
-        self.u64(cfg.stride as u64);
-        self.u64(cfg.padding as u64);
-        self.u64(cfg.dilation as u64);
-        self.u64(cfg.groups as u64);
-        self.u64(cfg.bias as u64);
-    }
-
-    fn conv_bn_act(&mut self, c: &ConvBnAct) {
-        self.act(c.act);
-        self.u64(c.bn.is_some() as u64);
-        self.conv2d(&c.conv);
-    }
-
-    fn ws_qarep(&mut self, r: &WsQARepConv3x3) {
-        self.act(r.act);
-        self.u64(r.in_channels as u64);
-        self.u64(r.out_channels as u64);
-        self.u64(r.bn.is_some() as u64);
-        self.u64(r.branches.is_some() as u64);
-        self.u64(r.fused.is_some() as u64);
-        if let Some(f) = &r.fused {
-            self.conv2d(f);
-        }
-    }
-
-    fn folo_block(&mut self, b: &FoloBlock) {
-        self.conv_bn_act(&b.cv1);
-        self.u64(b.c_mid as u64);
-        self.u64(b.reps.len() as u64);
-        for r in b.reps.iter() {
-            self.ws_qarep(r);
-        }
-        self.conv_bn_act(&b.cv2);
-    }
-
-    fn cls_branch(&mut self, c: &ClsBranchV2) {
-        self.u64(c.align.is_some() as u64);
-        if let Some(a) = &c.align {
-            self.conv_bn_act(a);
-        }
-        self.ws_qarep(&c.conv0);
-        self.conv2d(&c.out);
+fn hash_act(h: &mut FnvHasher, a: Activation) {
+    match a {
+        Activation::Identity => 0u8.hash(h),
+        Activation::Silu => 1u8.hash(h),
+        Activation::Relu => 2u8.hash(h),
+        Activation::LeakyRelu(s) => (3u8, s.to_bits()).hash(h),
+        Activation::Sigmoid => 4u8.hash(h),
+        Activation::Tanh => 5u8.hash(h),
+        Activation::Hardswish => 6u8.hash(h),
     }
 }
 
-/// Tags the GPU site-plan key apart from dense [`FoloV2Model::forward_planned`] (`0`).
-const SITES_PLAN: u64 = 1;
+fn hash_conv2d(h: &mut FnvHasher, c: &Conv2d) {
+    let g = c.config();
+    (g.in_channels, g.out_channels, g.kernel, g.stride, g.padding, g.dilation, g.groups, g.bias).hash(h);
+}
+
+fn hash_cba(h: &mut FnvHasher, c: &ConvBnAct) {
+    hash_act(h, c.act);
+    c.bn.is_some().hash(h);
+    hash_conv2d(h, &c.conv);
+}
+
+fn hash_rep(h: &mut FnvHasher, r: &WsQARepConv3x3) {
+    hash_act(h, r.act);
+    (r.in_channels, r.out_channels, r.bn.is_some(), r.branches.is_some(), r.fused.is_some()).hash(h);
+    if let Some(f) = &r.fused {
+        hash_conv2d(h, f);
+    }
+}
+
+fn hash_folo_block(h: &mut FnvHasher, b: &FoloBlock) {
+    hash_cba(h, &b.cv1);
+    (b.c_mid, b.reps.len()).hash(h);
+    b.reps.iter().for_each(|r| hash_rep(h, r));
+    hash_cba(h, &b.cv2);
+}
+
+fn hash_cls_branch(h: &mut FnvHasher, c: &ClsBranchV2) {
+    c.align.is_some().hash(h);
+    if let Some(a) = &c.align {
+        hash_cba(h, a);
+    }
+    hash_rep(h, &c.conv0);
+    hash_conv2d(h, &c.out);
+}
 
 /// Run a fused [`WsQARepConv3x3`] at `sites` on a GPU (`None` when the device has no site kernel for it).
 fn rep_conv_sites(rep: &WsQARepConv3x3, x: &Tensor, sites: &Tensor, to_map: bool) -> Result<Option<Tensor>> {
@@ -107,82 +76,68 @@ fn rep_conv_sites(rep: &WsQARepConv3x3, x: &Tensor, sites: &Tensor, to_map: bool
 }
 
 impl FoloV2Model {
-    /// Hash of every mutable non-tensor kernel setting on this model (activations, conv configs, `stem.spd`,
-    /// `sppf.k`, `hyper` dims, `pad_p3`/`pad_p4` presence, head strides/flags) mixed into GPU
-    /// [`folo_gpu::ForwardPlans`] keys so mutating public layer fields never replays stale dispatches.
+    /// Hash of every mutable non-tensor kernel setting on this model mixed into GPU [`folo_gpu::ForwardPlans`]
+    /// keys so mutating public layer fields never replays stale dispatches.
     pub(super) fn plan_signature(&self) -> u64 {
-        let mut s = Sig::new();
-        let b = &self.backbone;
-        s.u64(b.stem.spd as u64);
-        s.conv_bn_act(&b.stem.conv);
-        s.conv_bn_act(&b.down2);
+        let mut s = FnvHasher::new();
+        let (b, n, h) = (&self.backbone, &self.neck, &self.head);
+        b.stem.spd.hash(&mut s);
+        for c in [
+            &b.stem.conv,
+            &b.down2,
+            &b.down3,
+            &b.down4,
+            &b.down5,
+            &b.sppf.cv1,
+            &b.sppf.cv2,
+            &b.hyper.av_proj,
+            &b.hyper.out_proj,
+            &n.p2_proj,
+            &n.down3,
+            &n.down4,
+        ] {
+            hash_cba(&mut s, c);
+        }
         match &b.stage2 {
             super::Stage2V2::Folo(fb) => {
-                s.u64(1);
-                s.folo_block(fb);
+                1u8.hash(&mut s);
+                hash_folo_block(&mut s, fb);
             }
             super::Stage2V2::RepList(list) => {
-                s.u64(0);
-                s.u64(list.len() as u64);
-                for r in list.iter() {
-                    s.ws_qarep(r);
-                }
+                (0u8, list.len()).hash(&mut s);
+                list.iter().for_each(|r| hash_rep(&mut s, r));
             }
         }
-        s.conv_bn_act(&b.down3);
-        s.folo_block(&b.stage3);
-        s.conv_bn_act(&b.down4);
-        s.folo_block(&b.stage4);
-        s.conv_bn_act(&b.down5);
-        s.folo_block(&b.stage5);
-        s.conv_bn_act(&b.sppf.cv1);
-        s.conv_bn_act(&b.sppf.cv2);
-        s.u64(b.sppf.k as u64);
-        s.conv_bn_act(&b.hyper.av_proj);
-        s.conv_bn_act(&b.hyper.out_proj);
-        s.u64(b.hyper.m_edges as u64);
-        s.u64(b.hyper.c_g as u64);
-        let n = &self.neck;
-        s.folo_block(&n.td4);
-        s.conv_bn_act(&n.p2_proj);
-        s.folo_block(&n.out3);
-        s.conv_bn_act(&n.down3);
-        s.folo_block(&n.out4);
-        s.conv_bn_act(&n.down4);
-        s.folo_block(&n.out5);
-        for g in [&n.pad_p3, &n.pad_p4] {
-            s.u64(g.is_some() as u64);
-            if let Some(g) = g {
-                s.u64(g.c_tgt as u64);
-            }
+        for blk in [&b.stage3, &b.stage4, &b.stage5, &n.td4, &n.out3, &n.out4, &n.out5] {
+            hash_folo_block(&mut s, blk);
         }
-        let h = &self.head;
-        s.u64(h.reg_max as u64);
-        s.u64(h.num_classes as u64);
-        s.u64(h.has_iou_head as u64);
-        s.u64(h.o2o_detach as u64);
-        s.u64(h.levels.len() as u64);
+        (
+            b.sppf.k,
+            b.hyper.m_edges,
+            b.hyper.c_g,
+            n.pad_p3.as_ref().map(|g| g.c_tgt),
+            n.pad_p4.as_ref().map(|g| g.c_tgt),
+        )
+            .hash(&mut s);
+        (h.reg_max, h.num_classes, h.has_iou_head, h.o2o_detach, h.levels.len()).hash(&mut s);
         for lv in &h.levels {
-            s.u64(lv.stride as u64);
-            s.ws_qarep(&lv.box_branch.conv0);
-            s.ws_qarep(&lv.box_branch.conv1);
-            s.conv2d(&lv.box_branch.out);
-            s.u64(lv.box_branch.iou_out.is_some() as u64);
+            lv.stride.hash(&mut s);
+            hash_rep(&mut s, &lv.box_branch.conv0);
+            hash_rep(&mut s, &lv.box_branch.conv1);
+            hash_conv2d(&mut s, &lv.box_branch.out);
+            lv.box_branch.iou_out.is_some().hash(&mut s);
             if let Some(iou) = &lv.box_branch.iou_out {
-                s.conv2d(iou);
+                hash_conv2d(&mut s, iou);
             }
-            s.cls_branch(&lv.cls_branch);
+            hash_cls_branch(&mut s, &lv.cls_branch);
         }
-        s.u64(h.o2o_cls.is_some() as u64);
-        if let Some(o2o) = &h.o2o_cls {
-            s.u64(o2o.len() as u64);
-            for ol in o2o {
-                s.cls_branch(&ol.cls_branch);
-                s.conv2d(&ol.suppress.gate);
-                s.u64(ol.suppress.num_classes as u64);
-            }
+        h.o2o_cls.as_ref().map(Vec::len).hash(&mut s);
+        for ol in h.o2o_cls.iter().flatten() {
+            hash_cls_branch(&mut s, &ol.cls_branch);
+            hash_conv2d(&mut s, &ol.suppress.gate);
+            ol.suppress.num_classes.hash(&mut s);
         }
-        s.0
+        s.finish()
     }
 
     /// GPU candidate-first prediction for [`FoloV2Model`]: evaluates `BoxBranchV2` only at above-threshold
@@ -195,34 +150,23 @@ impl FoloV2Model {
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let cand_conf = nms.candidate_conf_for(self.head_mode);
-        let bins = wants.moments().then(|| device_bins(x.device(), self.head.reg_max)).transpose()?;
-        let tensors = |f: &mut dyn FnMut(&Tensor)| {
-            each_tensor(self, f);
-            bins.iter().for_each(&mut *f);
-        };
-        let [s3, s4, s5] = GPU_SITE_SLOTS.map(|s| s as u64);
-        let stats_bits = (wants.moments() as u64) | ((wants.ent as u64) << 1);
-        let sig = self.plan_signature();
-        let key = [SITES_PLAN, o2o as u64, stats_bits, cand_conf.to_bits() as u64, s3, s4, s5, sig];
-        let mut unsited = None;
-        let out = self.plans.run(&key, x, &tensors, |x| {
-            let feats = self.forward_features(x)?;
-            let out = self.sites_on_device(&feats, o2o, cand_conf, wants, bins.as_ref())?;
-            if out.is_none() {
-                unsited = Some(feats);
-            }
-            Ok::<_, Error>(out.unwrap_or_default())
-        })?;
-        if out.is_empty() {
-            return self.dense_candidates_gpu(x, unsited, nms, h, w);
-        }
-        let (cands, fits) = read_sites_for_strides(&out, self.strides(), h, w, wants, want_strides)?;
-        if fits.iter().all(|&f| f) {
-            return Ok(cands);
-        }
-        // Any image whose candidates overflowed a level's fixed slot budget falls back to the dense head.
-        let dense = self.dense_candidates_gpu(x, None, nms, h, w)?;
-        Ok(cands.into_iter().zip(fits).zip(dense).map(|((c, f), d)| if f { c } else { d }).collect())
+        run_gpu_candidates_plan(
+            self,
+            &self.plans,
+            x,
+            h,
+            w,
+            self.strides(),
+            self.head.reg_max,
+            o2o,
+            wants,
+            want_strides,
+            cand_conf,
+            Some(self.plan_signature()),
+            |x| self.forward_features(x),
+            |feats, bins| self.sites_on_device(feats, o2o, cand_conf, wants, bins),
+            |feats| self.dense_candidates_gpu(x, feats, nms, h, w),
+        )
     }
 
     fn dense_candidates_gpu(
@@ -239,17 +183,12 @@ impl FoloV2Model {
         };
         let feats = [&feats[0], &feats[1], &feats[2]];
         let mode = self.head_mode;
-        let (box_raw, cls_raw) = match mode {
-            HeadMode::O2o => {
-                let (b, c, _) = self.head.forward_o2o(feats, None)?.ok_or_else(|| {
-                    Error::Invalid(format!("{} has no one-to-one head branch", self.arch()))
-                })?;
-                (b, c)
-            }
-            HeadMode::O2m => {
-                let (b, c, _) = self.head.forward(feats)?;
-                (b, c)
-            }
+        let (box_raw, cls_raw, _) = match mode {
+            HeadMode::O2o => self
+                .head
+                .forward_o2o(feats, None)?
+                .ok_or_else(|| Error::Invalid(format!("{} has no one-to-one head branch", self.arch())))?,
+            HeadMode::O2m => self.head.forward(feats)?,
         };
         let out = HeadOutput {
             box_raw,
@@ -260,17 +199,7 @@ impl FoloV2Model {
             reg_max: self.head.reg_max,
             num_classes: self.head.num_classes,
         };
-        if let Some(cands) = out.candidates_on_device(nms)? {
-            return Ok(cands);
-        }
-        // Host fallback for non-CPU backends that implement dense inference without candidate kernels.
-        let host = HeadOutput {
-            box_raw: out.box_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?,
-            cls_raw: out.cls_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?,
-            ..out
-        };
-        host.candidates_on_cpu(nms)?
-            .ok_or_else(|| Error::Invalid(format!("candidate fallback failed on {:?}", x.device())))
+        dense_candidates_from_head(out, x.device(), nms, true)
     }
 
     fn sites_on_device(
@@ -281,32 +210,31 @@ impl FoloV2Model {
         wants: DflWants,
         bins: Option<&Tensor>,
     ) -> Result<Option<Vec<Tensor>>> {
-        let (b, rm) = (feats[0].dims()[0], self.head.reg_max);
         let o2o_levels = o2o.then_some(self.head.o2o_cls.as_deref()).flatten();
-        let mut parts: Vec<SitePart> = Vec::with_capacity(3);
-        let mut start = 0usize;
-        for (l, (lv, x)) in self.head.levels.iter().zip(feats).enumerate() {
-            let (_, _, h, w) = x.dims4()?;
-            let cap = GPU_SITE_SLOTS[l].min(h * w);
-            let cls = match o2o_levels {
-                Some(ol) => {
-                    let (logits, feat) = ol[l].cls_branch.forward_with_feat(x)?;
-                    ol[l].suppress.apply(&logits, &feat)?
-                }
-                None => lv.cls_branch.forward(x)?,
-            };
-            let Some((sites, recs, field)) = cls.detect_class_sites(&ClassSites { conf, cap })? else {
-                return Ok(None);
-            };
-            let bx = &lv.box_branch;
-            let Some(h0) = rep_conv_sites(&bx.conv0, x, &field, true)? else { return Ok(None) };
-            let Some(h1) = rep_conv_sites(&bx.conv1, &h0, &sites, false)? else { return Ok(None) };
-            drop(h0);
-            let c = h1.dims()[1];
-            let raw = bx.out.forward(&h1.reshape([b, c, 1, cap])?)?.reshape([b, 4 * rm, cap])?;
-            parts.push((raw, sites, recs, w, lv.stride as f32, start));
-            start += h * w;
-        }
-        finish_sites_on_device(parts, rm, wants, bins)
+        let strides = [self.head.levels[0].stride, self.head.levels[1].stride, self.head.levels[2].stride];
+        run_gpu_sites_levels(
+            feats,
+            strides,
+            self.head.reg_max,
+            conf,
+            wants,
+            bins,
+            |l, x| {
+                let lv = &self.head.levels[l];
+                let cls = match o2o_levels {
+                    Some(ol) => {
+                        let (logits, feat) = ol[l].cls_branch.forward_with_feat(x)?;
+                        ol[l].suppress.apply(&logits, &feat)?
+                    }
+                    None => lv.cls_branch.forward(x)?,
+                };
+                Ok((cls, &lv.box_branch.out))
+            },
+            |l, x, field, sites| {
+                let bx = &self.head.levels[l].box_branch;
+                let Some(h0) = rep_conv_sites(&bx.conv0, x, field, true)? else { return Ok(None) };
+                rep_conv_sites(&bx.conv1, &h0, sites, false)
+            },
+        )
     }
 }

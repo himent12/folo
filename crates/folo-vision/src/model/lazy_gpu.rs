@@ -23,14 +23,11 @@
 
 use std::collections::HashMap;
 
-use folo_core::{ClassSites, Device, Tensor, no_grad};
-use folo_nn::{ConvBnAct, Forward, Result};
+use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
+use folo_nn::{Conv2d, ConvBnAct, Forward, Module, Result};
 
 use super::head::{HeadLevel, HeadMode};
-use super::predict::{
-    DflWants, bin_precision_from_moments, candidates_of_records, dfl_stats_channels, dfl_stats_with,
-    entropy_from_stats, moment_bins, precision_from_moments,
-};
+use super::predict::{DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins};
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
 use crate::decode::Anchors;
 use crate::nms::NmsConfig;
@@ -122,22 +119,15 @@ fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> Vec<u64> {
 /// uploading ~101 KB on every call without retaining GPU allocations across `release_memory()`.
 pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> {
     let a = anchors.len();
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        let consts = build_decode_consts(anchors, rm);
+    let build = || -> Result<Tensor> {
         let _g = no_grad();
-        return Ok(Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?);
+        Ok(Tensor::from_vec(build_decode_consts(anchors, rm), [3 * a + rm])?.to_device(dev)?)
     };
-    if a == 0 {
-        let consts = build_decode_consts(anchors, rm);
-        let _g = no_grad();
-        return Ok(Tensor::from_vec(consts, [rm])?.to_device(dev)?);
-    }
+    let Some(ctx) = (a > 0).then(|| folo_gpu::context_for(dev)).flatten() else {
+        return build();
+    };
     let key = decode_consts_key(dev, anchors, rm);
-    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, || {
-        let consts = build_decode_consts(anchors, rm);
-        let _g = no_grad();
-        Ok::<Tensor, folo_nn::Error>(Tensor::from_vec(consts, [3 * a + rm])?.to_device(dev)?)
-    })?;
+    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, build)?;
     Ok((*cached).clone())
 }
 
@@ -183,57 +173,143 @@ fn stride_of(layout: &[(usize, f32, usize)], anchor: usize) -> f32 {
     layout.last().map_or(0.0, |l| l.1)
 }
 
+/// Shared 3-level GPU site runner for `FoloModel` and [`super::v2::FoloV2Model`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gpu_sites_levels<'a>(
+    feats: &'a [Tensor; 3],
+    strides: [u32; 3],
+    rm: usize,
+    conf: f32,
+    wants: DflWants,
+    bins: Option<&Tensor>,
+    mut run_level: impl FnMut(usize, &'a Tensor) -> Result<(Tensor, &'a Conv2d)>,
+    mut run_box_convs: impl FnMut(usize, &'a Tensor, &Tensor, &Tensor) -> Result<Option<Tensor>>,
+) -> Result<Option<Vec<Tensor>>> {
+    let b = feats[0].dims()[0];
+    let mut parts: Vec<SitePart> = Vec::with_capacity(3);
+    let mut start = 0usize;
+    for (l, x) in feats.iter().enumerate() {
+        let (_, _, h, w) = x.dims4()?;
+        let (cls, out_conv) = run_level(l, x)?;
+        let cap = GPU_SITE_SLOTS[l].min(h * w);
+        let Some((sites, recs, field)) = cls.detect_class_sites(&ClassSites { conf, cap })? else {
+            return Ok(None);
+        };
+        let Some(h1) = run_box_convs(l, x, &field, &sites)? else { return Ok(None) };
+        let c = h1.dims()[1];
+        let raw = out_conv.forward(&h1.reshape([b, c, 1, cap])?)?.reshape([b, 4 * rm, cap])?;
+        parts.push((raw, sites, recs, w, strides[l] as f32, start));
+        start += h * w;
+    }
+    finish_sites_on_device(parts, rm, wants, bins)
+}
+
+/// Shared GPU candidate-first plan execution + dense fallback for `FoloModel` and [`super::v2::FoloV2Model`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gpu_candidates_plan(
+    module: &dyn Module,
+    plans: &folo_gpu::ForwardPlans,
+    x: &Tensor,
+    h: usize,
+    w: usize,
+    strides: [u32; 3],
+    rm: usize,
+    o2o: bool,
+    wants: DflWants,
+    want_strides: bool,
+    cand_conf: f32,
+    extra_key: Option<u64>,
+    features_fn: impl Fn(&Tensor) -> Result<[Tensor; 3]>,
+    sites_fn: impl Fn(&[Tensor; 3], Option<&Tensor>) -> Result<Option<Vec<Tensor>>>,
+    dense_fn: impl Fn(Option<[Tensor; 3]>) -> Result<Vec<ImageCandidates>>,
+) -> Result<Vec<ImageCandidates>> {
+    let bins = wants.moments().then(|| device_bins(x.device(), rm)).transpose()?;
+    let tensors = |f: &mut dyn FnMut(&Tensor)| {
+        each_tensor(module, f);
+        bins.iter().for_each(&mut *f);
+    };
+    let [s3, s4, s5] = GPU_SITE_SLOTS.map(|s| s as u64);
+    let stats_bits = (wants.moments() as u64) | ((wants.ent as u64) << 1);
+    let key_arr =
+        [SITES_PLAN, o2o as u64, stats_bits, cand_conf.to_bits() as u64, s3, s4, s5, extra_key.unwrap_or(0)];
+    let key = if extra_key.is_some() { &key_arr[..] } else { &key_arr[..7] };
+    // The features of a call that found no site kernel, for the dense head. Such a call returns no results, so
+    // it is never a plan, and every call of it runs (and fills this).
+    let mut unsited = None;
+    let out = plans.run(key, x, &tensors, |x| {
+        let feats = features_fn(x)?;
+        let out = sites_fn(&feats, bins.as_ref())?;
+        if out.is_none() {
+            unsited = Some(feats);
+        }
+        Ok::<_, folo_nn::Error>(out.unwrap_or_default())
+    })?;
+    if out.is_empty() {
+        return dense_fn(unsited);
+    }
+    let (cands, fits) = read_sites_for_strides(&out, strides, h, w, wants, want_strides)?;
+    if fits.iter().all(|&f| f) {
+        return Ok(cands);
+    }
+    let dense = dense_fn(None)?;
+    Ok(cands.into_iter().zip(fits).zip(dense).map(|((c, f), d)| if f { c } else { d }).collect())
+}
+
+/// Shared dense GPU candidate fallback for `FoloModel` and [`super::v2::FoloV2Model`].
+pub(crate) fn dense_candidates_from_head(
+    out: HeadOutput,
+    dev: Device,
+    nms: &NmsConfig,
+    cpu_fallback: bool,
+) -> Result<Vec<ImageCandidates>> {
+    if let Some(cands) = out.candidates_on_device(nms)? {
+        return Ok(cands);
+    }
+    if cpu_fallback {
+        let host = HeadOutput {
+            box_raw: out.box_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?,
+            cls_raw: out.cls_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?,
+            ..out
+        };
+        return host
+            .candidates_on_cpu(nms)?
+            .ok_or_else(|| folo_nn::Error::Invalid(format!("candidate fallback failed on {dev:?}")));
+    }
+    Err(folo_nn::Error::Invalid(format!("no candidate kernel on {dev:?}")))
+}
+
 impl FoloModel {
     /// [`FoloModel::predict_candidates`] on a GPU: the candidates at the sites, with the dense head serving the
     /// images whose candidates did not fit (and every image on a device without the site kernels).
     pub(super) fn predict_candidates_gpu(&self, x: &Tensor, nms: &NmsConfig) -> Result<Vec<ImageCandidates>> {
         let _g = no_grad();
         let (h, w) = self.check_input(x)?;
-        let levels = self.site_levels();
+        let levels = match (self.head_mode, &self.head.o2o) {
+            (HeadMode::O2o, Some(o2o)) => o2o,
+            _ => &self.head.levels,
+        };
         let o2o = self.head_mode == HeadMode::O2o && self.head.o2o.is_some();
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let cand_conf = nms.candidate_conf_for(self.head_mode);
-        let bins = wants.moments().then(|| device_bins(x.device(), self.head.reg_max)).transpose()?;
-        let tensors = |f: &mut dyn FnMut(&Tensor)| {
-            each_tensor(self, f);
-            bins.iter().for_each(&mut *f);
-        };
-        // What reaches a kernel besides the input and the tensors: the branch, the class pass's threshold (a
-        // parameter block), the slots, and which DFL stats (moments / entropy) are computed and returned.
-        let [s3, s4, s5] = GPU_SITE_SLOTS.map(|s| s as u64);
-        let stats_bits = (wants.moments() as u64) | ((wants.ent as u64) << 1);
-        let key = [SITES_PLAN, o2o as u64, stats_bits, cand_conf.to_bits() as u64, s3, s4, s5];
-        // The features of a call that found no site kernel, for the dense head. Such a call returns no results, so
-        // it is never a plan, and every call of it runs (and fills this).
-        let mut unsited = None;
-        let out = self.plans.run(&key, x, &tensors, |x| {
-            let feats = self.features(x, None)?;
-            let out = self.sites_on_device(levels, &feats, cand_conf, wants, bins.as_ref())?;
-            if out.is_none() {
-                unsited = Some(feats);
-            }
-            Ok::<_, folo_nn::Error>(out.unwrap_or_default())
-        })?;
-        if out.is_empty() {
-            // No site kernel on this device: the dense head on the same features.
-            return self.dense_candidates(x, unsited, nms, h, w);
-        }
-        let (cands, fits) = self.read_sites(&out, levels, h, w, wants, want_strides)?;
-        if fits.iter().all(|&f| f) {
-            return Ok(cands);
-        }
-        // The images that did not fit, from the dense head (the features again, unplanned).
-        let dense = self.dense_candidates(x, None, nms, h, w)?;
-        Ok(cands.into_iter().zip(fits).zip(dense).map(|((c, f), d)| if f { c } else { d }).collect())
-    }
-
-    /// The head levels of the [`FoloModel::head_mode`] branch.
-    fn site_levels(&self) -> &[HeadLevel] {
-        match (self.head_mode, &self.head.o2o) {
-            (HeadMode::O2o, Some(o2o)) => o2o,
-            _ => &self.head.levels,
-        }
+        let strides = [levels[0].stride, levels[1].stride, levels[2].stride];
+        run_gpu_candidates_plan(
+            self,
+            &self.plans,
+            x,
+            h,
+            w,
+            strides,
+            self.head.reg_max,
+            o2o,
+            wants,
+            want_strides,
+            cand_conf,
+            None,
+            |x| self.features(x, None),
+            |feats, bins| self.sites_on_device(levels, feats, cand_conf, wants, bins),
+            |feats| self.dense_candidates(x, feats, nms, h, w),
+        )
     }
 
     /// Every image's candidates from the dense head ([`HeadOutput::candidates_on_device`]) on `feats`, the features
@@ -268,14 +344,9 @@ impl FoloModel {
             reg_max: self.head.reg_max,
             num_classes: self.head.num_classes,
         };
-        out.candidates_on_device(nms)?
-            .ok_or_else(|| folo_nn::Error::Invalid(format!("no candidate kernel on {:?}", x.device())))
+        dense_candidates_from_head(out, x.device(), nms, false)
     }
 
-    /// The device side of candidate-first prediction on `feats`, nothing read back: the records tensor of
-    /// [`Tensor::detect_decode_sites`], or when `wants.any_stats()` two tensors: the records concatenated along
-    /// dim 1 with all three levels' `u32` site lists (one `u32` readback instead of four) and the combined
-    /// `[B, ch, Σ cap]` DFL stats tensor. `None` when the device lacks a site kernel.
     fn sites_on_device(
         &self,
         levels: &[HeadLevel],
@@ -284,43 +355,21 @@ impl FoloModel {
         wants: DflWants,
         bins: Option<&Tensor>,
     ) -> Result<Option<Vec<Tensor>>> {
-        let (b, rm) = (feats[0].dims()[0], self.head.reg_max);
-        let mut parts: Vec<SitePart> = Vec::with_capacity(3);
-        let mut start = 0;
-        for (l, (lv, x)) in levels.iter().zip(feats).enumerate() {
-            let (_, _, h, w) = x.dims4()?;
-            let cap = GPU_SITE_SLOTS[l].min(h * w);
-            let cls = lv.cls_branch.forward(x)?;
-            let Some((sites, recs, field)) = cls.detect_class_sites(&ClassSites { conf, cap })? else {
-                return Ok(None);
-            };
-            let bx = &lv.box_branch;
-            let Some(h0) = conv_sites(&bx.conv0, x, &field, true)? else { return Ok(None) };
-            let Some(h1) = conv_sites(&bx.conv1, &h0, &sites, false)? else { return Ok(None) };
-            drop(h0);
-            // `out` (1×1) on the candidates' columns as a 1-pixel-high map: the dense GEMM's sums, column by column.
-            let c = h1.dims()[1];
-            let raw = bx.out.forward(&h1.reshape([b, c, 1, cap])?)?.reshape([b, 4 * rm, cap])?;
-            parts.push((raw, sites, recs, w, lv.stride as f32, start));
-            start += h * w;
-        }
-        finish_sites_on_device(parts, rm, wants, bins)
-    }
-
-    /// Every image's candidates in anchor order from [`FoloModel::sites_on_device`]'s results (with DFL stats
-    /// when requested), and whether they fit the slots (`false`: some level had more; that image's candidates are
-    /// partial and carry no stats). `h × w` is the input.
-    fn read_sites(
-        &self,
-        out: &[Tensor],
-        levels: &[HeadLevel],
-        h: usize,
-        w: usize,
-        wants: DflWants,
-        want_strides: bool,
-    ) -> Result<(Vec<ImageCandidates>, Vec<bool>)> {
         let strides = [levels[0].stride, levels[1].stride, levels[2].stride];
-        read_sites_for_strides(out, strides, h, w, wants, want_strides)
+        run_gpu_sites_levels(
+            feats,
+            strides,
+            self.head.reg_max,
+            conf,
+            wants,
+            bins,
+            |l, x| Ok((levels[l].cls_branch.forward(x)?, &levels[l].box_branch.out)),
+            |l, x, field, sites| {
+                let bx = &levels[l].box_branch;
+                let Some(h0) = conv_sites(&bx.conv0, x, field, true)? else { return Ok(None) };
+                conv_sites(&bx.conv1, &h0, sites, false)
+            },
+        )
     }
 }
 
@@ -446,26 +495,11 @@ fn unpack_site_stats(
             off += 1 + cap;
         }
         let img = &m[i * ch * cols..(i + 1) * ch * cols];
-        let mut prec = wants.side.then(|| Vec::with_capacity(c.cands.len()));
-        let mut bprec = wants.bin.then(|| Vec::with_capacity(c.cands.len()));
-        let mut ent = wants.ent.then(|| Vec::with_capacity(c.cands.len()));
-        for cand in &c.cands {
-            let &(j, stride) = at.get(&cand.anchor).ok_or_else(|| {
+        c.fill_stats_from_moments(img, cols, wants, |_, cand| {
+            at.get(&cand.anchor).copied().ok_or_else(|| {
                 folo_nn::Error::Invalid(format!("candidate anchor {} is in no site list", cand.anchor))
-            })?;
-            if let Some(p) = prec.as_mut() {
-                p.push(precision_from_moments(img, cols, j, stride));
-            }
-            if let Some(bp) = bprec.as_mut() {
-                bp.push(bin_precision_from_moments(img, cols, j));
-            }
-            if let Some(ev) = ent.as_mut() {
-                ev.push(entropy_from_stats(img, cols, j, wants.moments()));
-            }
-        }
-        c.precisions = prec;
-        c.bin_precisions = bprec;
-        c.entropies = ent;
+            })
+        })?;
     }
     Ok(())
 }

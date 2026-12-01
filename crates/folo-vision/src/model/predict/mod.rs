@@ -237,13 +237,13 @@ impl HeadOutput {
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
         let _g = no_grad();
         if !nms.multi_label {
-            let fast = if self.box_raw.device().is_cpu() {
-                self.detections_on_cpu(nms)?
+            let cands = if self.box_raw.device().is_cpu() {
+                self.candidates_on_cpu(nms)?
             } else {
-                self.detections_on_device(nms)?
+                self.candidates_on_device(nms)?
             };
-            if let Some(d) = fast {
-                return Ok(d);
+            if let Some(imgs) = cands {
+                return Ok(imgs.into_par_iter().map(|c| c.finish(self.mode, nms)).collect());
             }
         }
         let (nc, mode) = (self.num_classes, self.mode);
@@ -254,24 +254,6 @@ impl HeadOutput {
             .enumerate()
             .map(|(i, (b, s))| postprocess_with_inputs(&b, &s, aux.inputs(i), nc, nms, mode))
             .collect())
-    }
-
-    /// The CPU half of [`HeadOutput::detections`]: delegates to [`HeadOutput::candidates_on_cpu`] and runs
-    /// [`finish_candidates`] per image. `None` for shapes (or dtypes) the full path should report.
-    fn detections_on_cpu(&self, nms: &NmsConfig) -> Result<Option<Vec<Vec<Detection>>>> {
-        Ok(self.candidates_on_cpu(nms)?.map(|imgs| {
-            imgs.into_par_iter()
-                .map(|c| {
-                    let dfl = DflInputs {
-                        precision: c.precisions.as_deref(),
-                        bin_precision: c.bin_precisions.as_deref(),
-                        entropy: c.entropies.as_deref(),
-                        strides: c.strides.as_deref(),
-                    };
-                    finish_candidates(self.mode, &c.cands, dfl, nms)
-                })
-                .collect()
-        }))
     }
 
     /// Single-label CPU candidate extraction straight from channel-major `F32` outputs (borrowed, not copied),
@@ -293,26 +275,14 @@ impl HeadOutput {
             let mut found = Vec::new();
             single_label_block(cl, a, j0, j1, cand_conf, &mut found);
             let mut bins = vec![0f32; rm];
-            let mut precs = Vec::new();
-            let mut bprecs = Vec::new();
-            let mut ents = Vec::new();
-            let mut sts = Vec::new();
-            let cands: Vec<Candidate> = found
-                .into_iter()
-                .map(|(j, class, score)| {
-                    let j = j as usize;
-                    let (point, st) = (anchors.points[j], anchors.strides[j]);
-                    let (bbox, p, bp, ent) = dfl_box(&mut bins, |i| rg[i * a + j], point, st, wants);
-                    precs.extend(p);
-                    bprecs.extend(bp);
-                    ents.extend(ent);
-                    if want_strides {
-                        sts.push(st);
-                    }
-                    Candidate { anchor: j as u32, class, score, bbox }
-                })
-                .collect();
-            (cands, precs, bprecs, ents, sts)
+            let mut out = ImageCandidates::with_capacity(found.len(), wants, want_strides);
+            for (j, class, score) in found {
+                let j = j as usize;
+                let (point, st) = (anchors.points[j], anchors.strides[j]);
+                let (bbox, p, bp, ent) = dfl_box(&mut bins, |i| rg[i * a + j], point, st, wants);
+                out.push_cand(Candidate { anchor: j as u32, class, score, bbox }, p, bp, ent, st);
+            }
+            out
         };
         let blocks = a.div_ceil(CPU_DECODE_BLOCK);
         let images = |reg: &[f32], cls: &[f32]| -> Vec<ImageCandidates> {
@@ -325,25 +295,11 @@ impl HeadOutput {
                         .into_par_iter()
                         .map(|t| block(cl, rg, t * CPU_DECODE_BLOCK, ((t + 1) * CPU_DECODE_BLOCK).min(a)))
                         .collect();
-                    let mut cands = Vec::new();
-                    let mut precs = Vec::new();
-                    let mut bprecs = Vec::new();
-                    let mut ents = Vec::new();
-                    let mut sts = Vec::new();
-                    for (c, p, bp, en, st) in parts {
-                        cands.extend(c);
-                        precs.extend(p);
-                        bprecs.extend(bp);
-                        ents.extend(en);
-                        sts.extend(st);
+                    let mut out = ImageCandidates::empty(wants, want_strides);
+                    for p in parts {
+                        out.extend_from(p);
                     }
-                    ImageCandidates {
-                        cands,
-                        precisions: wants.side.then_some(precs),
-                        bin_precisions: wants.bin.then_some(bprecs),
-                        entropies: wants.ent.then_some(ents),
-                        strides: want_strides.then_some(sts),
-                    }
+                    out
                 })
                 .collect()
         };
@@ -361,23 +317,6 @@ impl HeadOutput {
     /// The anchors as `[3, A]` on `dev`: point x, point y (grid units), stride.
     fn anchors_tensor(&self, dev: Device) -> Result<Tensor> {
         device_anchors_tensor(dev, &self.anchors, self.reg_max)
-    }
-
-    /// The device half of [`HeadOutput::detections`]; `None` when the device has no candidate kernel.
-    fn detections_on_device(&self, nms: &NmsConfig) -> Result<Option<Vec<Vec<Detection>>>> {
-        Ok(self.candidates_on_device(nms)?.map(|c| {
-            c.into_par_iter()
-                .map(|c| {
-                    let dfl = DflInputs {
-                        precision: c.precisions.as_deref(),
-                        bin_precision: c.bin_precisions.as_deref(),
-                        entropy: c.entropies.as_deref(),
-                        strides: c.strides.as_deref(),
-                    };
-                    finish_candidates(self.mode, &c.cands, dfl, nms)
-                })
-                .collect()
-        }))
     }
 
     /// Every image's candidates (best class score `> nms.candidate_conf()`) with their boxes, in anchor order,
@@ -488,35 +427,17 @@ impl HeadOutput {
                         Some(_) => raw.as_slice(),
                         None => &raw[i * ch * a..(i + 1) * ch * a],
                     };
-                    let col = |m: usize, c: &Candidate| match &offsets {
-                        Some(o) => o[i] + m,
-                        None => c.anchor as usize,
-                    };
-                    let precisions = wants.side.then(|| {
-                        cands
-                            .iter()
-                            .enumerate()
-                            .map(|(m, c)| {
-                                precision_from_moments(img, cols, col(m, c), strides[c.anchor as usize])
-                            })
-                            .collect()
-                    });
-                    let bin_precisions = wants.bin.then(|| {
-                        cands
-                            .iter()
-                            .enumerate()
-                            .map(|(m, c)| bin_precision_from_moments(img, cols, col(m, c)))
-                            .collect()
-                    });
-                    let entropies = wants.ent.then(|| {
-                        cands
-                            .iter()
-                            .enumerate()
-                            .map(|(m, c)| entropy_from_stats(img, cols, col(m, c), wants.moments()))
-                            .collect()
-                    });
                     let st = want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect());
-                    ImageCandidates { cands, precisions, bin_precisions, entropies, strides: st }
+                    let mut ic = ImageCandidates { cands, strides: st, ..ImageCandidates::default() };
+                    ic.fill_stats_from_moments(img, cols, wants, |m, c| {
+                        let col = match &offsets {
+                            Some(o) => o[i] + m,
+                            None => c.anchor as usize,
+                        };
+                        Ok((col, strides[c.anchor as usize]))
+                    })
+                    .expect("infallible");
+                    ic
                 })
                 .collect(),
         ))
