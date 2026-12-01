@@ -4,14 +4,22 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::api::{InferThroughput, Model, ModelEval, ModelSource, Run, RunStatus, ThroughputSource, time};
-use crate::app::{FoloApp, Route, act};
+use super::{
+    ModelCtx, ModelDivExt, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split, sm,
+    sm_tnum, sm_wrap,
+};
+use crate::api::{
+    InferPrecision, InferThroughput, Model, ModelEval, ModelSource, Run, RunStatus, ThroughputSource, time,
+};
+use crate::app::{FoloApp, Route};
+use crate::arch::ModelArch;
+use crate::controls::tip;
 use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
+use crate::theme::{Theme, radius, theme};
 use crate::ui::*;
 
 /// Maximum classes previewed inline before collapsing behind a "Show all" toggle.
@@ -21,7 +29,7 @@ pub(super) const CLASS_PREVIEW_CAP: usize = 10;
 /// `+{more} more` when collapsed; count alone when expanded into the full-width band below).
 pub(super) fn classes_summary(classes: &[String], expanded: bool) -> String {
     if classes.is_empty() {
-        return "0".to_string();
+        return "0".into();
     }
     let more = classes.len().saturating_sub(CLASS_PREVIEW_CAP);
     if expanded && more > 0 {
@@ -36,13 +44,7 @@ pub(super) fn classes_summary(classes: &[String], expanded: bool) -> String {
     )
 }
 
-/// The epochs a run finished, None when not known (Studio's `finishedEpochs`,
-/// web/src/routes/model/weightsEpoch.ts). A `completed` or `stopped` run's `epoch` is the server's
-/// count, brought up to its `weights/last.folo` after a crash between that checkpoint and its
-/// history line, so it is the authority (a completed run may also have stopped early, patience).
-/// Any other run's `epoch` may be one in progress or the one it failed in: its recorded history's
-/// highest epoch (`history_top`, None while not loaded, `Some(0)` for an empty one) counts, but
-/// only when `epoch` is not past it.
+/// The epochs a run finished, None when not known (Studio's `finishedEpochs`).
 pub(super) fn finished_epochs(status: RunStatus, epoch: u32, history_top: Option<u32>) -> Option<u32> {
     if matches!(status, RunStatus::Completed | RunStatus::Stopped) {
         return (epoch > 0).then_some(epoch);
@@ -51,9 +53,7 @@ pub(super) fn finished_epochs(status: RunStatus, epoch: u32, history_top: Option
 }
 
 /// The Details' "Trained for": the epochs the model's run finished, of the planned ones when it
-/// ended early (`trained_with.epochs` is the planned count): "50 epochs at 640 px", "1 of 50
-/// epochs at 320 px"; while that is not known, only the plan, labelled so: "50 epochs planned at
-/// 320 px" (s4-models-1, as Studio's `trainedFor`).
+/// ended early (`trained_with.epochs` is the planned count).
 pub(super) fn trained_for(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> {
     let t = m.trained_with?;
     let planned = t.epochs;
@@ -68,10 +68,7 @@ pub(super) fn trained_for(m: &Model, run: Option<&Run>, done: Option<u32>) -> Op
     })
 }
 
-/// Which epoch a run model's weights are from (docs/API.md, Models): `<run>-best` the run's best
-/// epoch, `<run>-last` its last finished one ("last finished epoch, 2 of 50" for a run that ended
-/// before its planned end; `done` is [`finished_epochs`]); when they are the same epoch, each says
-/// so. None without the run, or when the server didn't say which epoch was best.
+/// Which epoch a run model's weights are from (`<run>-best` vs `<run>-last`).
 pub(super) fn weights_epoch(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> {
     let run = run.filter(|r| m.run_id.as_deref() == Some(r.id.as_str()))?;
     let best = run.best.as_ref().map(|b| b.epoch);
@@ -86,116 +83,103 @@ pub(super) fn weights_epoch(m: &Model, run: Option<&Run>, done: Option<u32>) -> 
     Some(format!("best epoch {best} of {}{same}", run.epochs))
 }
 
-/// This server's measured end-to-end latency for `arch` at `imgsz` on its default device (a row of
-/// its own adapter, the one with the most samples), as Studio picks it. `folo-server` keeps FOLO v2
-/// out of the v1 scale-keyed throughput table, so v2 models never inherit v1 numbers.
 fn measured_latency<'a>(
     t: &'a crate::api::ThroughputTable,
     m: &Model,
-    model_arch: crate::arch::ModelArch,
+    ma: ModelArch,
 ) -> Option<&'a InferThroughput> {
-    if model_arch.is_v2() {
-        return None;
-    }
-    t.inference
-        .iter()
-        .filter(|r| {
-            r.source == ThroughputSource::Measured
-                && r.arch == m.arch
-                && r.imgsz == m.imgsz
-                && r.device == t.device
-                && r.measured_on == t.device_name
-        })
-        .max_by_key(|r| r.samples)
+    (!ma.is_v2()).then(|| {
+        t.inference
+            .iter()
+            .filter(|r| {
+                r.source == ThroughputSource::Measured
+                    && r.arch == m.arch
+                    && r.imgsz == m.imgsz
+                    && r.device == t.device
+                    && r.measured_on == t.device_name
+            })
+            .max_by_key(|r| r.samples)
+    })?
 }
 
-/// The reference latency for the architecture (docs/BENCHMARKS.md, as the table carries it): at
-/// 640 px, f16 first. Returns `None` for FOLO v2 models since the table holds v1 references only.
 fn reference_latency<'a>(
     t: &'a crate::api::ThroughputTable,
     m: &Model,
-    model_arch: crate::arch::ModelArch,
+    ma: ModelArch,
 ) -> Option<&'a InferThroughput> {
-    if model_arch.is_v2() {
-        return None;
-    }
-    t.inference
-        .iter()
-        .filter(|r| r.source == ThroughputSource::Reference && r.arch == m.arch && r.imgsz == 640)
-        .min_by_key(|r| r.precision != crate::api::InferPrecision::F16)
+    (!ma.is_v2()).then(|| {
+        t.inference
+            .iter()
+            .filter(|r| r.source == ThroughputSource::Reference && r.arch == m.arch && r.imgsz == 640)
+            .min_by_key(|r| r.precision != InferPrecision::F16)
+    })?
 }
 
-/// "5.90 ms" / "12.3 ms": two decimals under 10 ms.
 fn ms(x: f64) -> String {
     if x < 10. { format!("{x:.2} ms") } else { format!("{x:.1} ms") }
 }
 
-/// A fact's value: wraps under its key's line rather than cut.
-fn value(t: &Theme, s: impl Into<String>) -> folo_ui::Div {
-    text(ty::SM, t.text_primary).w_full().tnum().text_right().whitespace_normal().child(s.into())
+fn value(t: &Theme, s: impl Into<SharedString>) -> Div {
+    sm_tnum(t.text_primary, s).w_full().text_right().whitespace_normal()
 }
 
-/// A fact: its key, and its value right-aligned in the rest of the line (a width it wraps in).
-fn fact_row(t: &Theme, key: &str, v: AnyElement) -> folo_ui::Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(12.))
-        .py(px(5.))
-        .child(text(ty::SM, t.text_tertiary).flex_none().child(key.to_string()))
-        .child(div().flex_1().min_w_0().flex().justify_end().child(v))
-}
-
-/// A fact with a quieter second part ("9.42 M" then "(9,420,000)").
-fn value_with(t: &Theme, s: impl Into<String>, faint: impl Into<String>) -> folo_ui::Div {
+fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedString>) -> Div {
     div()
         .w_full()
         .flex()
         .flex_wrap()
         .justify_end()
         .gap_x(px(4.))
-        .child(text(ty::SM, t.text_primary).tnum().child(s.into()))
-        .child(text(ty::SM, t.text_tertiary).tnum().whitespace_normal().child(faint.into()))
+        .child(sm_tnum(t.text_primary, s))
+        .child(sm_tnum(t.text_tertiary, faint).whitespace_normal())
+}
+
+fn right_box(child: impl IntoElement) -> Div {
+    div().w_full().flex().justify_end().child(child)
+}
+
+struct Facts<'a>(&'a Theme, Vec<(&'static str, AnyElement)>);
+impl<'a> Facts<'a> {
+    fn push(&mut self, k: &'static str, v: impl IntoElement) {
+        self.1.push((k, v.into_any_element()));
+    }
+    fn val(&mut self, k: &'static str, s: impl Into<SharedString>) {
+        self.push(k, value(self.0, s));
+    }
+    fn opt(&mut self, k: &'static str, s: Option<impl Into<SharedString>>) {
+        if let Some(s) = s {
+            self.val(k, s);
+        }
+    }
+    fn with(&mut self, k: &'static str, s: impl Into<SharedString>, faint: impl Into<SharedString>) {
+        self.push(k, value_with(self.0, s, faint));
+    }
+    fn right_link(
+        &mut self,
+        u: &mut ModelCtx<'_, '_, '_, '_>,
+        k: &'static str,
+        id: &'static str,
+        lbl: impl Into<SharedString>,
+        route: Route,
+    ) {
+        self.push(k, right_box(nav_link(u, self.0, id, lbl, route)));
+    }
+}
+
+fn nav_link(
+    u: &mut ModelCtx<'_, '_, '_, '_>,
+    t: &Theme,
+    key: &'static str,
+    label: impl Into<SharedString>,
+    route: Route,
+) -> AnyElement {
+    let el = hover_bg(t, row(3.).id(key).max_w_full().min_w_0().px(px(4.)).mx(px(-4.)))
+        .child(sm(t.text_primary, label).min_w_0().ellipsis())
+        .child(icon("icons/arrow-up-right.svg", 11., t.text_tertiary));
+    u.bind_sm(el, key, move |this, w, cx| this.navigate(route.clone(), w, cx)).into_any_element()
 }
 
 impl FoloApp {
-    /// A compact clickable link inside the Details panel, navigating to a related run, dataset or
-    /// parent model.
-    fn details_link(
-        &self,
-        t: &Theme,
-        key: &'static str,
-        label: String,
-        route: Route,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let el = div()
-            .id(key)
-            .max_w_full()
-            .min_w_0()
-            .px(px(4.))
-            .mx(px(-4.))
-            .rounded(px(radius::SM))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
-            .active(|s| s.bg(t.bg_active))
-            .flex()
-            .items_center()
-            .gap(px(3.))
-            .child(text(ty::SM, t.text_primary).min_w_0().ellipsis().child(label))
-            .child(icon("icons/arrow-up-right.svg", 11., t.text_tertiary));
-        self.bind(
-            el,
-            key,
-            radius::SM,
-            window,
-            cx,
-            act(move |this, w, cx| this.navigate(route.clone(), w, cx)),
-        )
-        .into_any_element()
-    }
-
     pub(super) fn details_panel(
         &mut self,
         m: &Model,
@@ -204,16 +188,12 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        // The architecture's latency comes from the throughput table (Settings › Throughput's).
         if matches!(self.throughput, Load::Idle) {
             self.load_throughput(cx);
         }
         let run = m.run_id.as_ref().and_then(|r| self.store.run(r)).cloned();
-        // How many epochs its run finished: a run that ended (completed, stopped) says it; any
-        // other one's recorded history does (fetched for it).
         let done = run.as_ref().and_then(|r| {
-            let ended = matches!(r.status, RunStatus::Completed | RunStatus::Stopped);
-            if !ended {
+            if !matches!(r.status, RunStatus::Completed | RunStatus::Stopped) {
                 self.ensure_run_data(&r.id, cx);
             }
             let top = self
@@ -224,134 +204,76 @@ impl FoloApp {
                 .map(|d| d.metrics.epochs.iter().map(|e| e.epoch).max().unwrap_or(0));
             finished_epochs(r.status, r.epoch, top)
         });
-        let mut facts: Vec<(&str, AnyElement)> = Vec::new();
-        let mut fact = |k: &'static str, v: AnyElement| facts.push((k, v));
-        let model_arch = self.store.model_arch(m);
-        fact(
+        let mut f = Facts(&t, Vec::new());
+        let ma = self.store.model_arch(m);
+        f.push(
             "Architecture",
-            div()
-                .flex()
-                .items_center()
+            row(6.)
                 .justify_end()
-                .gap(px(6.))
-                .child(value(&t, model_arch.as_str()))
-                .when(model_arch.is_v2(), |d| d.child(badge(&t, "v2", Tone::Accent)))
-                .into_any_element(),
+                .child(value(&t, ma.as_str()))
+                .when(ma.is_v2(), |d| d.child(badge(&t, "v2", Tone::Accent))),
         );
-        fact("Input size", value(&t, format!("{} × {} px", m.imgsz, m.imgsz)).into_any_element());
+        f.val("Input size", format!("{} × {} px", m.imgsz, m.imgsz));
         let (p, pu) = count_si(m.params);
-        fact(
-            "Parameters",
-            value_with(&t, format!("{p} {pu}"), format!("({})", int(m.params))).into_any_element(),
-        );
-        fact("Compute", value(&t, format!("{:.1} GFLOPs", m.flops_g)).into_any_element());
-        // The e2e tag's help moved here from beside the name: the head is a fact of the model.
+        f.with("Parameters", format!("{p} {pu}"), format!("({})", int(m.params)));
+        f.val("Compute", format!("{:.1} GFLOPs", m.flops_g));
         let e2e = self.model_e2e(m);
-        fact(
+        f.push(
             "Head",
-            div()
+            row(4.)
                 .w_full()
-                .flex()
-                .items_center()
                 .justify_end()
-                .gap(px(4.))
                 .child(
-                    text(ty::SM, t.text_primary)
-                        .flex_1()
-                        .min_w_0()
-                        .text_right()
-                        .whitespace_normal()
-                        .child(if e2e { "end-to-end (no NMS)" } else { "one-to-many + NMS" }),
+                    sm_wrap(t.text_primary, if e2e { "end-to-end (no NMS)" } else { "one-to-many + NMS" })
+                        .grow_min0()
+                        .text_right(),
                 )
-                .when(e2e, |d| d.child(self.help_icon("model-head-help", FoloApp::E2E_HELP, window, cx)))
-                .into_any_element(),
+                .when(e2e, |d| d.child(self.help_icon("model-head-help", FoloApp::E2E_HELP, window, cx))),
         );
-        // How it was trained, from the file's training record (none for exports and imports).
         if let Some(w) = m.trained_with {
-            fact(
-                "Trained in",
-                value(&t, if w.amp { "mixed precision (f16)" } else { "f32" }).into_any_element(),
-            );
-            if let Some(s) = trained_for(m, run.as_ref(), done) {
-                fact("Trained for", value(&t, s).into_any_element());
-            }
+            f.val("Trained in", if w.amp { "mixed precision (f16)" } else { "f32" });
+            f.opt("Trained for", trained_for(m, run.as_ref(), done));
         }
-        if let Some(w) = weights_epoch(m, run.as_ref(), done) {
-            fact("Weights from", value(&t, w).into_any_element());
-        }
-        if let Some(s) = model_storage(m) {
-            fact("Stored as", value(&t, s).into_any_element());
-        }
+        f.opt("Weights from", weights_epoch(m, run.as_ref(), done));
+        f.opt("Stored as", model_storage(m));
         let (b, bu) = bytes(m.bytes);
-        // A training checkpoint also holds the optimizer state: say why it is bigger than an export.
-        let checkpoint = m.trained_with.is_some() && m.fused != Some(true);
-        fact(
-            "File size",
-            if checkpoint {
-                value_with(&t, format!("{b} {bu}"), "training checkpoint").into_any_element()
-            } else {
-                value(&t, format!("{b} {bu} · .folo")).into_any_element()
-            },
-        );
+        if m.trained_with.is_some() && m.fused != Some(true) {
+            f.with("File size", format!("{b} {bu}"), "training checkpoint");
+        } else {
+            f.val("File size", format!("{b} {bu} · .folo"));
+        }
         let more = m.classes.len().saturating_sub(CLASS_PREVIEW_CAP);
         let classes_expanded = more > 0 && self.model_classes_expanded.contains(&m.id);
         let mut class_actions: Vec<AnyElement> = Vec::new();
-        if more > 0 {
-            let mid = m.id.clone();
-            let toggle_label = if classes_expanded {
-                "Show fewer".to_string()
-            } else {
-                format!("Show all {}", int(m.classes.len() as u64))
-            };
-            let el = div()
-                .id("model-classes-toggle")
-                .px(px(4.))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_hover))
-                .active(|s| s.bg(t.bg_active))
-                .child(inline_link(&t, toggle_label));
-            class_actions.push(
-                self.bind(
-                    el,
-                    "model-classes-toggle",
-                    radius::SM,
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
+        {
+            let mut u = self.mctx(window, cx);
+            if more > 0 {
+                let mid = m.id.clone();
+                let lbl: SharedString = if classes_expanded {
+                    "Show fewer".into()
+                } else {
+                    format!("Show all {}", int(m.classes.len() as u64)).into()
+                };
+                let el =
+                    hover_bg(&t, div().id("model-classes-toggle").px(px(4.))).child(inline_link(&t, lbl));
+                class_actions.push(
+                    u.bind_sm(el, "model-classes-toggle", move |this, _, cx| {
                         if !this.model_classes_expanded.remove(&mid) {
                             this.model_classes_expanded.insert(mid.clone());
                         }
                         cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            );
-        }
-        if !m.classes.is_empty() {
-            let classes_text = m.classes.join(", ");
-            let class_count = m.classes.len();
-            let el = div()
-                .id("model-classes-copy")
-                .px(px(4.))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_hover))
-                .active(|s| s.bg(t.bg_active))
-                .tooltip(crate::controls::tip("Copy all class names", None))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(icon("icons/copy.svg", 12., t.text_secondary))
-                .child(text(ty::SM, t.text_secondary).child("Copy"));
-            class_actions.push(
-                self.bind(
-                    el,
-                    "model-classes-copy",
-                    radius::SM,
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
+                    })
+                    .into_any_element(),
+                );
+            }
+            if !m.classes.is_empty() {
+                let (classes_text, class_count) = (m.classes.join(", "), m.classes.len());
+                let el = hover_bg(&t, row(4.).id("model-classes-copy").px(px(4.)))
+                    .tooltip(tip("Copy all class names", None))
+                    .child(icon("icons/copy.svg", 12., t.text_secondary))
+                    .child(sm(t.text_secondary, "Copy"));
+                class_actions.push(
+                    u.bind_sm(el, "model-classes-copy", move |this, _, cx| {
                         cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(classes_text.clone()));
                         this.toast(
                             Tone::Neutral,
@@ -359,80 +281,23 @@ impl FoloApp {
                             None,
                             cx,
                         );
-                    }),
-                )
-                .into_any_element(),
-            );
-        }
-        fact(
-            "Classes",
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(4.))
-                .child(value(&t, classes_summary(&m.classes, classes_expanded)))
-                .when(!class_actions.is_empty(), |d| {
-                    d.child(div().flex().items_center().justify_end().gap(px(6.)).children(class_actions))
-                })
-                .into_any_element(),
-        );
-        let ds = run.as_ref().map(|r| self.store.run_dataset_name(r));
-        let source_val: AnyElement = match (&run, m.source) {
-            (Some(r), _) => {
-                let run_link = self.details_link(
-                    &t,
-                    "model-details-run-link",
-                    r.name.clone(),
-                    Route::Run(r.id.clone()),
-                    window,
-                    cx,
+                    })
+                    .into_any_element(),
                 );
-                match ds.filter(|d| !d.is_empty()) {
-                    Some(d) => {
-                        let ds_el: AnyElement = if self.store.dataset_summary(&r.config.dataset_id).is_some()
-                        {
-                            self.details_link(
-                                &t,
-                                "model-details-train-ds-link",
-                                d,
-                                Route::Dataset(r.config.dataset_id.clone()),
-                                window,
-                                cx,
-                            )
-                        } else {
-                            text(ty::SM, t.text_tertiary).whitespace_normal().child(d).into_any_element()
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap_x(px(4.))
-                            .child(run_link)
-                            .child(text(ty::SM, t.text_tertiary).child("on"))
-                            .child(ds_el)
-                            .into_any_element()
-                    }
-                    None => div().w_full().flex().justify_end().child(run_link).into_any_element(),
-                }
             }
-            (None, Some(ModelSource::Published)) => match &m.about {
-                Some(a) => value_with(&t, "Published weights", a.clone()).into_any_element(),
-                None => value(&t, "Published weights").into_any_element(),
-            },
-            (None, _) if m.run_id.is_some() => {
-                value(&t, m.run_id.clone().unwrap_or_default()).into_any_element()
-            }
-            _ => value(&t, "Imported .folo file").into_any_element(),
-        };
-        fact("Source", source_val);
-        // What the curves, the class table and the matrix were measured on.
+        }
+        f.push(
+            "Classes",
+            col(4.)
+                .w_full()
+                .items_end()
+                .child(value(&t, classes_summary(&m.classes, classes_expanded)))
+                .when(!class_actions.is_empty(), |d| d.child(row(6.).justify_end().children(class_actions))),
+        );
+        let ds = run.as_ref().map(|r| self.store.run_dataset_name(r)).filter(|d| !d.is_empty());
         let evaluated = ev
             .and_then(|e| {
-                e.dataset_name.clone().zip(e.split.map(|s| s.as_str())).map(|(d, s)| {
+                eval_dataset_split(e).map(|(d, s)| {
                     let id = e
                         .dataset_id
                         .as_deref()
@@ -442,163 +307,155 @@ impl FoloApp {
                 })
             })
             .or_else(|| {
-                run.as_ref().and_then(|r| self.store.dataset_summary(&r.config.dataset_id)).map(|d| {
-                    (
-                        Some(d.id.clone()),
-                        d.name.clone(),
-                        if d.splits.val == 0 { "train" } else { "val" },
-                        ev.map(|e| e.images as u64),
-                    )
-                })
+                run_dataset_split(&self.store, m)
+                    .map(|(id, name, split)| (Some(id), name, split, ev.map(|e| e.images as u64)))
             });
-        if let Some((ds_id, d, s, n)) = evaluated {
-            let label = split_label(&d, s, n);
-            let el = match ds_id {
-                Some(id) => div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(self.details_link(
+        {
+            let mut u = self.mctx(window, cx);
+            match (&run, m.source) {
+                (Some(r), _) => {
+                    let run_link = nav_link(
+                        &mut u,
                         &t,
+                        "model-details-run-link",
+                        r.name.clone(),
+                        Route::Run(r.id.clone()),
+                    );
+                    match ds {
+                        Some(d) => {
+                            let ds_el = if self.store.dataset_summary(&r.config.dataset_id).is_some() {
+                                nav_link(
+                                    &mut u,
+                                    &t,
+                                    "model-details-train-ds-link",
+                                    d,
+                                    Route::Dataset(r.config.dataset_id.clone()),
+                                )
+                            } else {
+                                sm_wrap(t.text_tertiary, d).into_any_element()
+                            };
+                            f.push(
+                                "Source",
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_x(px(4.))
+                                    .child(run_link)
+                                    .child(muted(&t, "on"))
+                                    .child(ds_el),
+                            );
+                        }
+                        None => f.push("Source", right_box(run_link)),
+                    }
+                }
+                (None, Some(ModelSource::Published)) => match &m.about {
+                    Some(a) => f.with("Source", "Published weights", a.clone()),
+                    None => f.val("Source", "Published weights"),
+                },
+                (None, _) if m.run_id.is_some() => f.val("Source", m.run_id.clone().unwrap_or_default()),
+                _ => f.val("Source", "Imported .folo file"),
+            }
+            if let Some((ds_id, d, s, n)) = evaluated {
+                let label = split_label(&d, s, n);
+                match ds_id {
+                    Some(id) => f.right_link(
+                        &mut u,
+                        "Evaluated on",
                         "model-details-eval-ds-link",
                         label,
                         Route::Dataset(id),
-                        window,
-                        cx,
-                    ))
-                    .into_any_element(),
-                None => value(&t, label).into_any_element(),
-            };
-            fact("Evaluated on", el);
-        }
-        // What the run started from: a model by name (clickable when still present), or nothing.
-        if let Some(r) = &run {
-            let el = match r.config.weights.as_deref() {
-                None => value(&t, "from scratch (random weights)").into_any_element(),
-                Some(w) => match self.store.model(w) {
-                    Some(p) if p.id != m.id => div()
-                        .w_full()
-                        .flex()
-                        .justify_end()
-                        .child(self.details_link(
-                            &t,
+                    ),
+                    None => f.val("Evaluated on", label),
+                }
+            }
+            if let Some(r) = &run {
+                match r.config.weights.as_deref() {
+                    None => f.val("Started from", "from scratch (random weights)"),
+                    Some(w) => match self.store.model(w) {
+                        Some(p) if p.id != m.id => f.right_link(
+                            &mut u,
+                            "Started from",
                             "model-details-parent-link",
                             p.name.clone(),
                             Route::Model(p.id.clone()),
-                            window,
-                            cx,
-                        ))
-                        .into_any_element(),
-                    Some(p) => value(&t, p.name.clone()).into_any_element(),
-                    None => value(&t, w.to_string()).into_any_element(),
-                },
-            };
-            fact("Started from", el);
-        }
-        fact(
-            "Model id",
-            text(ty::SM, t.text_secondary)
-                .font_family(crate::theme::MONO)
-                .child(m.id.clone())
-                .into_any_element(),
-        );
-        let created = time::parse(&m.created).map_or(m.created.clone(), time::local_datetime);
-        fact("Created", value(&t, created).into_any_element());
-        // The architecture's number, never this model's own timing: measured on this server where it
-        // has predicted at the model's size, and the reference (docs/BENCHMARKS.md).
-        if let Some(tp) = self.throughput.ready() {
-            if let Some(h) = measured_latency(tp, m, model_arch) {
-                fact(
-                    "Measured latency",
-                    value_with(
-                        &t,
-                        ms(h.latency_ms),
-                        format!(
-                            "{}–{} · {} predictions · {} · this server",
-                            ms(h.latency_ms_low).trim_end_matches(" ms"),
-                            ms(h.latency_ms_high),
-                            int(h.samples),
-                            if h.precision == crate::api::InferPrecision::F16 { "f16" } else { "f32" }
                         ),
-                    )
-                    .into_any_element(),
+                        Some(p) => f.val("Started from", p.name.clone()),
+                        None => f.val("Started from", w.to_string()),
+                    },
+                }
+            }
+        }
+        f.push("Model id", sm(t.text_secondary, m.id.clone()).font_family(crate::theme::MONO));
+        f.val("Created", time::parse(&m.created).map_or(m.created.clone(), time::local_datetime));
+        if let Some(tp) = self.throughput.ready() {
+            if let Some(h) = measured_latency(tp, m, ma) {
+                f.with(
+                    "Measured latency",
+                    ms(h.latency_ms),
+                    format!(
+                        "{}–{} · {} predictions · {} · this server",
+                        ms(h.latency_ms_low).trim_end_matches(" ms"),
+                        ms(h.latency_ms_high),
+                        int(h.samples),
+                        if h.precision == InferPrecision::F16 { "f16" } else { "f32" }
+                    ),
                 );
             }
-            fact(
-                "Reference latency",
-                match reference_latency(tp, m, model_arch) {
-                    Some(r) => value_with(
-                        &t,
-                        ms(r.latency_ms),
-                        format!("{} · 640 px · {}", model_arch.as_str(), r.measured_on),
-                    )
-                    .into_any_element(),
-                    None => text(ty::SM, t.text_tertiary)
+            match reference_latency(tp, m, ma) {
+                Some(r) => f.with(
+                    "Reference latency",
+                    ms(r.latency_ms),
+                    format!("{} · 640 px · {}", ma.as_str(), r.measured_on),
+                ),
+                None => f.push(
+                    "Reference latency",
+                    sm_wrap(t.text_tertiary, format!("not measured for {} yet", ma.as_str()))
                         .w_full()
-                        .text_right()
-                        .whitespace_normal()
-                        .child(format!("not measured for {} yet", model_arch.as_str()))
-                        .into_any_element(),
-                },
-            );
+                        .text_right(),
+                ),
+            }
         }
-        // Three columns, filled in order, top to bottom.
         let cols = if self.content_width(window) < 760. { 2 } else { 3 };
-        let per = facts.len().div_ceil(cols);
+        let per = f.1.len().div_ceil(cols);
         let mut columns = Vec::new();
-        let mut it = facts.into_iter().peekable();
+        let mut it = f.1.into_iter().peekable();
         while it.peek().is_some() {
-            columns.push(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .children(it.by_ref().take(per).map(|(k, v)| fact_row(&t, k, v))),
-            );
+            columns.push(div().grow_min0().flex().flex_col().children(it.by_ref().take(per).map(
+                |(k, v)| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.))
+                        .py(px(5.))
+                        .child(muted(&t, k).flex_none())
+                        .child(div().grow_min0().flex().justify_end().child(v))
+                },
+            )));
         }
-        panel(&t)
-            .flex()
-            .flex_col()
+        panel_col(&t)
             .child(panel_header(&t, "Details"))
-            .child(div().flex().gap(px(32.)).px(px(16.)).py(px(8.)).children(columns))
+            .child(div().flex().gap(px(32.)).pad_xy(16., 8.).children(columns))
             .when(classes_expanded, |d| {
                 d.child(
-                    div()
+                    col(8.)
                         .border_t_1()
                         .border_color(t.line_subtle)
-                        .px(px(16.))
-                        .py(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            text(ty::SM, t.text_tertiary)
-                                .child(format!("All {} classes", int(m.classes.len() as u64))),
-                        )
+                        .pad_xy(16., 12.)
+                        .child(muted(&t, format!("All {} classes", int(m.classes.len() as u64))))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(
                             m.classes.iter().enumerate().map(|(i, name)| {
-                                div()
+                                row(5.)
                                     .max_w_full()
                                     .min_w_0()
-                                    .px(px(8.))
-                                    .py(px(2.))
+                                    .pad_xy(8., 2.)
                                     .rounded(px(radius::SM))
                                     .bg(t.bg_inset)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(crate::ui::class_swatch(&t, i as u32, 6.))
-                                    .child(
-                                        text(ty::SM, t.text_tertiary).flex_none().tnum().child(i.to_string()),
-                                    )
-                                    .child(
-                                        text(ty::SM, t.text_primary)
-                                            .min_w_0()
-                                            .max_w_full()
-                                            .whitespace_normal()
-                                            .child(name.clone()),
-                                    )
+                                    .child(class_swatch(&t, i as u32, 6.))
+                                    .child(sm_tnum(t.text_tertiary, i.to_string()).flex_none())
+                                    .child(sm_wrap(t.text_primary, name.clone()).min_w_0().max_w_full())
                             }),
                         )),
                 )
@@ -609,104 +466,109 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{finished_epochs, trained_for, weights_epoch};
+    use super::{finished_epochs, measured_latency, reference_latency, trained_for, weights_epoch};
     use crate::api::{Backend, Model, Run, RunStatus, mock::MockBackend};
+    use crate::arch::ModelArch;
 
-    /// Studio's fixtures (web/src/routes/model/weightsEpoch.test.ts): run `run_a` planned for
-    /// `epochs`, best at `best`; its best and last models.
     fn fixtures(best: Option<u32>, epochs: u32) -> (Run, Model, Model) {
         let api = MockBackend::new(4200, true);
         let mut run = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
         let mut m =
             api.models().unwrap().into_iter().find(|m| m.run_id.as_deref() == Some("run_52e8")).unwrap();
-        run.id = "run_a".into();
-        run.epochs = epochs;
+        (run.id, run.epochs) = ("run_a".into(), epochs);
         match best {
             Some(b) => run.best.as_mut().unwrap().epoch = b,
             None => run.best = None,
         }
-        m.run_id = Some("run_a".into());
-        m.id = "m_a".into();
+        (m.run_id, m.id) = (Some("run_a".into()), "m_a".into());
         m.trained_with = Some(folo_api::TrainedWith { amp: false, imgsz: 320, epochs });
-        let mut last = m.clone();
-        last.id = "m_a-last".into();
+        let last = Model { id: "m_a-last".into(), ..m.clone() };
         (run, m, last)
-    }
-
-    fn we(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> {
-        weights_epoch(m, run, done)
     }
 
     #[test]
     fn names_the_epoch_the_weights_are_from_and_the_same_weights_when_best_is_last() {
-        let (r, best, last) = fixtures(Some(1), 5);
-        assert_eq!(we(&best, Some(&r), Some(5)).as_deref(), Some("best epoch 1 of 5"));
-        assert_eq!(we(&last, Some(&r), Some(5)).as_deref(), Some("last epoch, 5 of 5"));
-        let (r, best, last) = fixtures(Some(5), 5);
-        assert_eq!(we(&best, Some(&r), Some(5)).as_deref(), Some("best epoch 5 of 5, same weights as last"));
-        assert_eq!(we(&last, Some(&r), Some(5)).as_deref(), Some("last epoch, 5 of 5, same weights as best"));
+        for (best, is_last, want) in [
+            (1, false, "best epoch 1 of 5"),
+            (1, true, "last epoch, 5 of 5"),
+            (5, false, "best epoch 5 of 5, same weights as last"),
+            (5, true, "last epoch, 5 of 5, same weights as best"),
+        ] {
+            let (r, b, l) = fixtures(Some(best), 5);
+            assert_eq!(
+                weights_epoch(if is_last { &l } else { &b }, Some(&r), Some(5)).as_deref(),
+                Some(want)
+            );
+        }
     }
 
-    /// s4-models-1: a run stopped after epoch 1 of 50 said only "last finished epoch"; a completed
-    /// run that stopped early (patience) is not at its planned end either.
     #[test]
     fn numbers_the_last_finished_epoch_of_a_run_that_ended_early() {
-        let (r, best, last) = fixtures(Some(1), 50);
-        assert_eq!(
-            we(&last, Some(&r), Some(1)).as_deref(),
-            Some("last finished epoch, 1 of 50, same weights as best")
-        );
-        assert_eq!(we(&last, Some(&r), Some(2)).as_deref(), Some("last finished epoch, 2 of 50"));
-        assert_eq!(we(&best, Some(&r), Some(2)).as_deref(), Some("best epoch 1 of 50"));
-        let (r, best, last) = fixtures(Some(1), 200);
-        assert_eq!(we(&last, Some(&r), Some(101)).as_deref(), Some("last finished epoch, 101 of 200"));
-        assert_eq!(we(&best, Some(&r), Some(101)).as_deref(), Some("best epoch 1 of 200"));
+        for (epochs, done, is_last, want) in [
+            (50, 1, true, "last finished epoch, 1 of 50, same weights as best"),
+            (50, 2, true, "last finished epoch, 2 of 50"),
+            (50, 2, false, "best epoch 1 of 50"),
+            (200, 101, true, "last finished epoch, 101 of 200"),
+            (200, 101, false, "best epoch 1 of 200"),
+        ] {
+            let (r, b, l) = fixtures(Some(1), epochs);
+            assert_eq!(
+                weights_epoch(if is_last { &l } else { &b }, Some(&r), Some(done)).as_deref(),
+                Some(want)
+            );
+        }
     }
 
     #[test]
     fn says_nothing_it_does_not_know() {
         let (r, best, _) = fixtures(Some(1), 5);
-        assert_eq!(we(&best, None, Some(5)), None);
-        let mut other = r.clone();
-        other.id = "run_b".into();
-        assert_eq!(we(&best, Some(&other), Some(5)), None);
+        assert_eq!(weights_epoch(&best, None, Some(5)), None);
+        assert_eq!(weights_epoch(&best, Some(&Run { id: "run_b".into(), ..r }), Some(5)), None);
         let (r, best, last) = fixtures(None, 50);
-        assert_eq!(we(&best, Some(&r), Some(5)), None);
-        assert_eq!(we(&last, Some(&r), None).as_deref(), Some("last finished epoch"));
+        assert_eq!(weights_epoch(&best, Some(&r), Some(5)), None);
+        assert_eq!(weights_epoch(&last, Some(&r), None).as_deref(), Some("last finished epoch"));
         let (r, best, _) = fixtures(Some(5), 5);
-        assert_eq!(we(&best, Some(&r), None).as_deref(), Some("best epoch 5 of 5"));
+        assert_eq!(weights_epoch(&best, Some(&r), None).as_deref(), Some("best epoch 5 of 5"));
     }
 
     #[test]
     fn a_completed_or_stopped_runs_epoch_counts_over_a_history_that_lags_it() {
         use RunStatus::*;
-        assert_eq!(finished_epochs(Stopped, 3, Some(2)), Some(3));
-        assert_eq!(finished_epochs(Stopped, 3, None), Some(3));
-        assert_eq!(finished_epochs(Completed, 101, Some(101)), Some(101));
-        assert_eq!(finished_epochs(Stopped, 0, Some(0)), None);
+        for (st, ep, hist, want) in [
+            (Stopped, 3, Some(2), Some(3)),
+            (Stopped, 3, None, Some(3)),
+            (Completed, 101, Some(101), Some(101)),
+            (Stopped, 0, Some(0), None),
+        ] {
+            assert_eq!(finished_epochs(st, ep, hist), want);
+        }
     }
 
     #[test]
     fn any_other_run_counts_its_history_when_its_epoch_is_not_past_it() {
         use RunStatus::*;
-        assert_eq!(finished_epochs(Failed, 2, Some(2)), Some(2));
-        assert_eq!(finished_epochs(Queued, 3, Some(3)), Some(3));
-        assert_eq!(finished_epochs(Running, 2, Some(2)), Some(2));
-        assert_eq!(finished_epochs(Failed, 3, Some(2)), None);
-        assert_eq!(finished_epochs(Queued, 3, Some(2)), None);
-        assert_eq!(finished_epochs(Running, 3, Some(2)), None);
-        assert_eq!(finished_epochs(Failed, 2, None), None);
-        assert_eq!(finished_epochs(Queued, 0, Some(0)), None);
+        for (st, ep, hist, want) in [
+            (Failed, 2, Some(2), Some(2)),
+            (Queued, 3, Some(3), Some(3)),
+            (Running, 2, Some(2), Some(2)),
+            (Failed, 3, Some(2), None),
+            (Queued, 3, Some(2), None),
+            (Running, 3, Some(2), None),
+            (Failed, 2, None, None),
+            (Queued, 0, Some(0), None),
+        ] {
+            assert_eq!(finished_epochs(st, ep, hist), want);
+        }
     }
 
-    /// s4-models-1: "Trained for 50 epochs" for a run stopped after one; `trained_with.epochs` is
-    /// the planned count.
     #[test]
     fn trained_for_says_how_many_of_the_planned_epochs_ran() {
         let (r, m, _) = fixtures(Some(1), 50);
-        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), Some("1 of 50 epochs at 320 px"));
-        assert_eq!(trained_for(&m, Some(&r), Some(2)).as_deref(), Some("2 of 50 epochs at 320 px"));
-        assert_eq!(trained_for(&m, Some(&r), Some(50)).as_deref(), Some("50 epochs at 320 px"));
+        for (done, want) in
+            [(1, "1 of 50 epochs at 320 px"), (2, "2 of 50 epochs at 320 px"), (50, "50 epochs at 320 px")]
+        {
+            assert_eq!(trained_for(&m, Some(&r), Some(done)).as_deref(), Some(want));
+        }
         let (r, m, _) = fixtures(Some(1), 200);
         assert_eq!(trained_for(&m, Some(&r), Some(101)).as_deref(), Some("101 of 200 epochs at 320 px"));
         let (r, m, _) = fixtures(Some(1), 1);
@@ -716,25 +578,24 @@ mod tests {
     #[test]
     fn trained_for_labels_the_plan_while_what_ran_is_not_known() {
         let (r, mut m, _) = fixtures(Some(1), 50);
-        assert_eq!(trained_for(&m, Some(&r), None).as_deref(), Some("50 epochs planned at 320 px"));
-        assert_eq!(trained_for(&m, None, None).as_deref(), Some("50 epochs planned at 320 px"));
+        let plan = Some("50 epochs planned at 320 px");
+        assert_eq!(trained_for(&m, Some(&r), None).as_deref(), plan);
+        assert_eq!(trained_for(&m, None, None).as_deref(), plan);
         m.run_id = Some("run_b".into());
-        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), Some("50 epochs planned at 320 px"));
+        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), plan);
         m.run_id = None;
-        assert_eq!(trained_for(&m, None, None).as_deref(), Some("50 epochs planned at 320 px"));
+        assert_eq!(trained_for(&m, None, None).as_deref(), plan);
         m.trained_with = None;
         assert_eq!(trained_for(&m, None, None), None);
     }
 
     #[test]
     fn folo2_models_do_not_inherit_v1_measured_or_reference_latency() {
-        use crate::api::Backend;
-        let mock = crate::api::mock::MockBackend::new(4200, true);
+        let mock = MockBackend::new(4200, true);
         let tp = mock.throughput().unwrap();
         let m = mock.models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
-        // v1 lookup finds reference latency for Arch::N; v2 lookup must return None for both.
-        assert!(super::reference_latency(&tp, &m, crate::arch::ModelArch::v1(m.arch)).is_some());
-        assert!(super::measured_latency(&tp, &m, crate::arch::ModelArch::v2(m.arch)).is_none());
-        assert!(super::reference_latency(&tp, &m, crate::arch::ModelArch::v2(m.arch)).is_none());
+        assert!(reference_latency(&tp, &m, ModelArch::v1(m.arch)).is_some());
+        assert!(measured_latency(&tp, &m, ModelArch::v2(m.arch)).is_none());
+        assert!(reference_latency(&tp, &m, ModelArch::v2(m.arch)).is_none());
     }
 }
