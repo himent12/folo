@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { Prediction } from '$lib/api/types';
+import { filterDetections } from '$lib/detect/nms';
 import { BrowserEngine } from '$lib/inference/browser';
 import Playground from '../Playground';
 import { useInferenceOptions } from './InferenceOptions';
@@ -15,6 +16,7 @@ import { areDefaultThresholds } from './playgroundState';
 import {
   ask,
   askAllWhenCut,
+  askWithFloors,
   browserWeightsFormat,
   FETCH,
   loosePerClassFloor,
@@ -203,6 +205,56 @@ describe('Playground candidate floors, batch refresh, ByteTrack thresholds & bro
     await batch.runAll();
     expect([predictConfs.length, predictConfs[2]! < 0.005, batch.canRunAll.get(), batch.items.peek().every((i) => i.pred?.boxes.length === 1)]).toEqual([4, true, false, true]);
     disposeB(); engine.dispose();
+  });
+
+  it('passes only lowMap per-class floors to browser WASM so detections above global conf reappear when a high override is lowered', async () => {
+    const api = new MockApi('normal', 0);
+    Object.defineProperty(api, 'mock', { value: false });
+    api.modelWeightsTag = async () => '"etag-v1"';
+    api.modelWeights = async () => new ArrayBuffer(16);
+    hub.api = api; hub.mode = 'live';
+
+    const rawBoxes = [
+      makeBox(0, 'circle', 0.9, 10, 10, 40, 40),
+      makeBox(0, 'circle', 0.5, 60, 10, 90, 40),
+      makeBox(1, 'square', 0.005, 10, 60, 40, 90),
+    ];
+    const wasm = makeFakeWasm({
+      detect: ({ backend, modelId, opts }) => makePred(
+        filterDetections(rawBoxes, { conf: opts?.conf ?? 0.01, iou: opts?.iou ?? 1, maxDet: opts?.maxDet ?? 1000, perClassConf: opts?.perClassConf }),
+        { model_id: modelId, backend, device: backend === 'webgpu' ? 'gpu:0' : 'cpu' },
+      ),
+    });
+    const engine = wasm.makeEngine();
+    const predSig = signal<Prediction | null>(null);
+    const confSig = signal(0.25);
+    const pccSig = signal<PerClassConfMap>({ 0: 0.8 });
+    const dispose = createRoot((d) => (useSinglePredict(makeSinglePredictInput({
+      engine, pred: predSig, conf: confSig, perClassConf: pccSig,
+    })), d));
+    flushSync();
+
+    await vi.waitFor(() => expect(predSig.peek()).not.toBeNull());
+    // High override (0.80 >= FETCH.conf) must NOT be sent to WASM; 0.50 candidate is retained.
+    expect(wasm.detectOpts).toEqual([{ conf: 0.01, iou: 1, maxDet: 1000 }]);
+    expect(predSig.peek()!.boxes.map((b) => b.score)).toEqual([0.9, 0.5]);
+
+    const visible = () => filterDetections(predSig.peek()!.boxes, { conf: confSig.peek(), iou: 0.7, maxDet: 300, perClassConf: pccSig.peek() }).map((b) => b.score);
+    expect(visible()).toEqual([0.9]);
+
+    // Lowering/clearing the high override immediately restores the 0.50 detection with zero extra WASM calls.
+    pccSig.set({}); flushSync();
+    expect(visible()).toEqual([0.9, 0.5]);
+    expect(wasm.detectOpts).toHaveLength(1);
+    dispose();
+
+    // Mixed overrides: only sub-0.01 entries (lowMap) go to WASM, keeping the 0.50 candidate for class 0 too.
+    const mixed = await askWithFloors({
+      engine, model: 'm1', source: makeFileSource('b.png', { width: 10, height: 10 }), on: 'cpu', file: null,
+      conf: 0.25, perClassConf: { 0: 0.8, 1: 0.005 }, signal: new AbortController().signal,
+    });
+    expect(wasm.detectOpts[1]).toEqual({ conf: 0.01, iou: 1, maxDet: 1000, perClassConf: { 1: 0.005 }, confInclusive: true });
+    expect(mixed.boxes.map((b) => [b.class, b.score])).toEqual([[0, 0.9], [0, 0.5], [1, 0.005]]);
   });
 
   it('applies per-class thresholds in ByteTrack tracking (sub-0.01, maxDet gating, and global conf updates on paused frames)', async () => {

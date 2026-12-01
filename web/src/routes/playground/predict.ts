@@ -232,16 +232,20 @@ export async function askWithFloors(r: PredictTarget & { conf: number; perClassC
   const reqConf = r.plan ? r.plan.fetchConf : browser ? Math.min(FETCH.conf, r.conf) : serverFetchConf(effectiveMinConf(r.conf, r.perClassConf));
   const reqOpts = reqConf === base.conf ? base : { ...base, conf: reqConf };
   const p = await ask({
-    ...r, api: hub.api, options: reqOpts,
+    api: hub.api, engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file, options: reqOpts,
     ...(lowMap ? { perClassConf: lowMap, confInclusive: true } : {}),
     ...(browser && reqConf < FETCH.conf ? { confInclusive: true } : {}),
+    precision: r.precision, inference: r.inference, signal: r.signal,
   });
   if (!r.signal.aborted) recordFetchedFloors(p, reqOpts.conf, lowMap, browser && (!!lowMap || reqConf < FETCH.conf));
   return p;
 }
 
 export async function refreshCandidates(r: PredictTarget & { pred: Prediction; plan: RefreshPlan }): Promise<Prediction> {
-  const all = await askWithFloors({ ...r, conf: r.plan.fetchConf });
+  const all = await askWithFloors({
+    engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file,
+    conf: r.plan.fetchConf, precision: r.precision, inference: r.inference, signal: r.signal, plan: r.plan,
+  });
   if (r.signal.aborted) return r.pred;
   const next = { ...all, timing: r.pred.timing, cold: r.pred.cold, ...(r.pred.inference ? { inference: r.pred.inference } : {}) };
   r.engine.copyPredictionInfo(all, next);
@@ -272,7 +276,10 @@ export function dispatchPrediction(r: Omit<PredictTarget, 'signal'> & {
     if (r.ctrl.signal.aborted) return;
     r.onSettled?.(); r.pred.set(null); r.predSourceKey.set(null); r.onFailure(kind, e); r.predicting.set(false);
   };
-  askWithFloors({ ...r, signal: r.ctrl.signal }).then(
+  askWithFloors({
+    engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file,
+    conf: r.conf, perClassConf: r.perClassConf, precision: r.precision, inference: r.inference, signal: r.ctrl.signal,
+  }).then(
     (p) => {
       if (r.ctrl.signal.aborted) return;
       r.onSettled?.(); r.pred.set(p); r.predSourceKey.set(frameKey); r.hover.set(null); r.picked.set(null); r.predicting.set(false); r.onSuccess?.(p);
