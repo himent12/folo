@@ -70,7 +70,9 @@ describe('Benchmarks, BenchCompare, and Models export & a11y', () => {
     await env.page(Benchmark, '#/benchmarks/bn_3c90', 18);
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard CSV');
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard JSON');
-    const [lbCsv, lbJson] = await dl.read();
+    const lbFiles = await dl.read();
+    expect(lbFiles).toHaveLength(2);
+    const [lbCsv, lbJson] = lbFiles;
     expect(lbCsv!.filename).toBe('benchmark-fasteners-val-leaderboard.csv');
     expect(lbCsv!.text).toContain('rank,id,name,contestant,status,score');
     const parsedLb = JSON.parse(lbJson!.text);
@@ -107,7 +109,9 @@ describe('Benchmarks, BenchCompare, and Models export & a11y', () => {
 
     await clickMenuItem(env.target, 'Export comparison', 'Export CSV');
     await clickMenuItem(env.target, 'Export comparison', 'Export JSON');
-    const [cCsv, cJson] = await dl.read();
+    const cmpFiles = await dl.read();
+    expect(cmpFiles).toHaveLength(2);
+    const [cCsv, cJson] = cmpFiles;
     expect(cCsv!.filename).toBe('benchmark-fasteners-val-compare.csv');
     expect(cCsv!.text).toContain(`${e1Label} (baseline)`);
     expect(JSON.parse(cJson!.text)).toMatchObject({ baseline_id: e1!.id, entries: expect.any(Array) });

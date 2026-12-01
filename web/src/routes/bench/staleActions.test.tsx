@@ -40,10 +40,11 @@ async function openDeleteDialog(t: (typeof TARGETS)[number]) {
 describe('BenchEntry / BenchLoop stale async stop and delete guards', () => {
   it.each(TARGETS)('ignores a $method completion after a server switch (hub.epoch change)', async (t) => {
     const gate = deferred<void>();
-    vi.spyOn(hub.api, t.method).mockImplementation(() => gate.promise);
+    const delSpy = vi.spyOn(hub.api, t.method).mockImplementation(() => gate.promise);
     const { confirmBtn } = await openDeleteDialog(t);
     confirmBtn.click();
     flushSync();
+    expect(delSpy).toHaveBeenCalledTimes(1);
 
     hub.epoch++;
     flushSync();

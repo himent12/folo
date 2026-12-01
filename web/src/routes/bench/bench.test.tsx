@@ -294,6 +294,7 @@ describe('the benchmark page', () => {
       flushSync();
       expect(text()).toContain('made 6m ago');
     } finally {
+      env.unmount();
       vi.useRealTimers();
     }
 
@@ -459,6 +460,7 @@ describe('the benchmark page', () => {
       flushSync();
       expect(qa('table.board tbody tr[data-id]').length).toBeGreaterThan(0);
     } finally {
+      env.unmount();
       vi.useRealTimers();
     }
 
@@ -559,6 +561,7 @@ describe('the list', () => {
     flushSync();
     expect(formOpen()).toBe(false);
 
+    env.unmount();
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     env.onCleanup(() => vi.useRealTimers());
     const api = new MockApi('no-bench', 0);

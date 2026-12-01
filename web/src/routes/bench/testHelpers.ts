@@ -8,6 +8,7 @@ import { MockApi, type Scenario } from '$lib/api/mock';
 import type { Bench, BenchAccuracy, BenchEntry, BenchEntryImage, BenchImagePage, BenchResult, Model } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
+import { revokePendingBlobUrls } from '$lib/tableExport';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { toast } from '$lib/ui/toast';
 import { AgentChoice } from '../label/agentChoice';
@@ -28,7 +29,18 @@ function resetGlobals() {
   hub.features = null;
   keyPrefs.singleKeys = true;
   gChord.set(false);
-  toast.items = [];
+  for (const t of [...toast.items]) toast.dismiss(t.id);
+  toast.hold(false);
+}
+
+function shimDialogMethod(name: 'showModal' | 'close', impl: (this: HTMLDialogElement) => void): (() => void) | undefined {
+  if (HTMLDialogElement.prototype[name] != null) return undefined;
+  const prev = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, name);
+  HTMLDialogElement.prototype[name] = impl;
+  return () => {
+    if (prev) Object.defineProperty(HTMLDialogElement.prototype, name, prev);
+    else Reflect.deleteProperty(HTMLDialogElement.prototype, name);
+  };
 }
 
 /** Installs per-test MockApi, DOM container, dialog shims, and LIFO teardown hooks. */
@@ -36,33 +48,64 @@ export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}
   let target!: HTMLElement;
   let view: Rendered | undefined;
   let cleanups: Array<() => void> = [];
+  let dialogRestores: Array<() => void> = [];
 
   beforeEach(() => {
     hub.api = new MockApi(opts.scenario ?? 'normal', opts.latency ?? 0);
     hub.mode = 'mock';
     resetGlobals();
     cleanups = [];
+    dialogRestores = [];
     target = document.createElement('div');
     document.body.appendChild(target);
-    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
-    HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
+    const restoreShowModal = shimDialogMethod('showModal', function (this: HTMLDialogElement) { this.open = true; });
+    const restoreClose = shimDialogMethod('close', function (this: HTMLDialogElement) { this.open = false; });
+    if (restoreShowModal) dialogRestores.push(restoreShowModal);
+    if (restoreClose) dialogRestores.push(restoreClose);
   });
 
   afterEach(() => {
-    while (cleanups.length) cleanups.pop()!();
-    view?.unmount();
-    view = undefined;
-    target.remove();
-    resetGlobals();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+    let firstErr: unknown;
+    let hasErr = false;
+    const run = (fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        if (!hasErr) {
+          firstErr = err;
+          hasErr = true;
+        }
+      }
+    };
+
+    run(() => {
+      const prev = view;
+      view = undefined;
+      prev?.unmount();
+    });
+    while (cleanups.length) {
+      const fn = cleanups.pop()!;
+      run(fn);
+    }
+    run(() => target?.remove());
+    run(resetGlobals);
+    run(revokePendingBlobUrls);
+    run(() => vi.unstubAllGlobals());
+    run(() => vi.restoreAllMocks());
+    while (dialogRestores.length) {
+      const fn = dialogRestores.pop()!;
+      run(fn);
+    }
+    if (hasErr) throw firstErr;
   });
 
   const env: BenchDomEnv = {
     get target() { return target; },
     onCleanup: (fn) => void cleanups.push(fn),
     mount(fn) {
-      view?.unmount();
+      const prev = view;
+      view = undefined;
+      prev?.unmount();
       view = render(fn, target);
       flushSync();
       return view;
@@ -80,8 +123,9 @@ export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}
       return r;
     },
     unmount() {
-      view?.unmount();
+      const prev = view;
       view = undefined;
+      prev?.unmount();
     },
   };
   return env;
@@ -193,21 +237,32 @@ export function stubClientSize(w: number, h: number) {
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(h);
 }
 
-export function captureDownloads() {
+export function captureDownloads(env?: BenchDomEnv) {
   const blobs = new Map<string, Blob>();
   const raw: Array<{ filename: string; type: string; blob: Blob }> = [];
-  vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+  const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
     const url = `blob:test/${blobs.size}`;
     blobs.set(url, b as Blob);
     return url;
   });
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
     const blob = blobs.get(this.getAttribute('href') ?? '');
     if (blob) raw.push({ filename: this.download, type: blob.type, blob });
   });
+  clickSpy.mockClear();
+  const cleanup = () => {
+    try {
+      revokePendingBlobUrls();
+    } finally {
+      createSpy.mockRestore();
+      revokeSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  };
+  env?.onCleanup(cleanup);
   const read = () => Promise.all(raw.map(async (r) => ({ filename: r.filename, type: r.type, text: await r.blob.text() })));
-  return { raw, click: clickSpy, read };
+  return { raw, click: clickSpy, read, cleanup };
 }
 
 export function stubClipboard(env: BenchDomEnv) {
@@ -273,6 +328,8 @@ export async function mountAddEntry(
   opts: { kind?: 'model' | 'agent' | 'external'; benchId?: string; onlyModels?: (m: Model) => boolean; interceptBenchImages?: (id: string) => Promise<BenchImagePage>; settleAfter?: boolean } = {},
 ) {
   const benchId = opts.benchId ?? 'bn_3c90';
+  const benchImages = hub.api.benchImages;
+  if (vi.isMockFunction(benchImages)) benchImages.mockRestore();
   const [bench, allModels, agents, entries, catalog, imagesPage] = await Promise.all([
     hub.api.bench(benchId), hub.api.models(), hub.api.labelAgents(), hub.api.benchEntries(benchId), hub.api.benchCatalog(), hub.api.benchImages(benchId, { limit: 1000 }),
   ]);

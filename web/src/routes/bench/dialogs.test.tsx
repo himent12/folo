@@ -16,13 +16,14 @@ const startBtn = () => dlgBtn(/^Start/)!;
 
 async function submitNewBench(name: string) {
   const gate = deferred<Bench>();
-  vi.spyOn(hub.api, 'createBench').mockImplementation(() => gate.promise);
+  const createSpy = vi.spyOn(hub.api, 'createBench').mockImplementation(() => gate.promise);
   const goSpy = vi.spyOn(router, 'go').mockImplementation(() => {});
   const open = signal(true);
   env.mount(() => <NewBenchDialog bind:open={open} />);
   await waitUntil(() => q('dialog select option', env.target), 'datasets');
   typeInput(q<HTMLInputElement>('dialog input', env.target), name);
   submitForm(q('dialog', env.target));
+  expect(createSpy).toHaveBeenCalledTimes(1);
   return { gate, goSpy, open };
 }
 
@@ -56,9 +57,11 @@ describe('Bench dialogs async & busy guards', () => {
     const bench = (await hub.api.benches())[0]!;
     const editGate = deferred<void>();
     const editOpen = signal(true);
-    env.mount(() => <EditBenchDialog bind:open={editOpen} bench={bench} onsave={vi.fn(() => editGate.promise)} />);
+    const onsave = vi.fn(() => editGate.promise);
+    env.mount(() => <EditBenchDialog bind:open={editOpen} bench={bench} onsave={onsave} />);
     typeInput(q<HTMLInputElement>('dialog input', env.target), `${bench.name} v2`);
     submitForm(q('dialog', env.target));
+    expect(onsave).toHaveBeenCalledTimes(1);
     assertBusyCancelBlocked();
     env.unmount();
     editGate.reject(new Error('late error'));
