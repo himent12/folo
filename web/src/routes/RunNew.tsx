@@ -1,8 +1,10 @@
-// New run (`#/runs/new`): the training form (dataset, model, training, augmentation), its estimate, the matching
-// `folo train` command, and Start. The parts are in ./runnew/.
+// New run (`#/runs/new`): the training form (dataset, model, training, augmentation), its estimate, CLI command, and Start.
 import Images from '$icons/images';
 import Plus from '$icons/plus';
+import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, Key } from 'fw';
+import { bytes } from '$lib/format';
+import { prefs } from '$lib/prefs';
 import { href, router } from '$lib/router';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
@@ -13,31 +15,66 @@ import Panel from '$lib/ui/Panel';
 import AugmentSection from './runnew/AugmentSection';
 import DatasetSection from './runnew/DatasetSection';
 import ModelSection from './runnew/ModelSection';
-import { DEFAULT_AUGMENT, IMGSZ_OPTIONS } from './runnew/newPrefill';
-import OomNote from './runnew/OomNote';
-import StartDock from './runnew/StartDock';
-import { runNewState } from './runnew/state';
-import { SummaryRail, SummarySheet } from './runnew/SummaryRail';
+import { runNewState, type RunNewState } from './runnew/state';
+import { roughBytes } from './runnew/summary';
+import { StartDock, SummaryRail, SummarySheet } from './runnew/SummaryRail';
 import TrainingSection from './runnew/TrainingSection';
-import WhyLine from './runnew/WhyLine';
 
-/**
- * New run follows its own URL while open (v-data-runs N1): a link that changes it (the palette's "New run on X", a
- * pasted link, Back / Forward) opens the form again under the rules of a first open, the draft included (that same
- * link's draft whole, else the link's fields over the draft's). The form never writes its own URL, so this cannot loop.
- */
+/** New run follows its own URL query while open; a link change re-mounts the form under first-open draft rules. */
 export default function RunNew() {
   let shown = '';
-  // Leaving (a start goes to the run), the route is another screen's: the form stays as it is until it is gone.
   const link = computed(() => (router.route.name === 'run-new' ? (shown = String(router.route.query)) : shown));
   return <Key when={link.get()}>{() => <RunNewForm />}</Key>;
 }
 
+function OomNote(props: { s: RunNewState }) {
+  const s = props.s;
+  const run = () => s.oomRun.get()!;
+  const changes = () => s.oomChanges.get();
+  const now = () => changes().map((x) => x.now).join(', ');
+  const fit = () => s.vramFit.get();
+  return (
+    <p class="oom-note" role="status">
+      <TriangleAlert size={16} aria-hidden="true" />
+      <span>
+        <a class="link" href={href(`/runs/${run().id}`)}>
+          {run().name}
+        </a>{' '}
+        ran out of GPU memory at{' '}
+        {changes().length ? (
+          <>
+            {changes().map((x) => x.was).join(', ')}.{' '}
+            {fit() === 'no' ? (
+              <>
+                {now().replace(/^batch/, 'Batch')} still won't fit: {roughBytes(s.vram.get())} of {bytes(s.gpuMem.get(), prefs.units)}.
+              </>
+            ) : fit() === 'fits' || fit() === 'unknown' ? (
+              <>
+                Now{' '}
+                <span class="nowrap">
+                  {now()} · {roughBytes(s.vram.get())}
+                </span>
+                {fit() === 'unknown'
+                  ? " · this GPU doesn't report its memory, so the fit can't be checked."
+                  : `${s.vramLevel.get() === 'warning' ? `, close to this GPU's ${bytes(s.gpuMem.get(), prefs.units)}` : ''}.`}
+              </>
+            ) : (
+              <>Now {now()}.</>
+            )}
+          </>
+        ) : (
+          <>
+            batch {run().config.batch}, {run().config.imgsz} px. These are the same settings: lower the batch or image size, or pick a smaller model.
+          </>
+        )}
+      </span>
+    </p>
+  );
+}
+
 function RunNewForm() {
   setCrumbs({ label: 'Runs', path: '/runs' }, { label: 'New run' });
-  // This page is the create action: the top bar's New run steps aside instead of showing a pressed, disabled copy.
   ownCreateAction();
-
   const s = runNewState();
 
   return (
@@ -51,7 +88,6 @@ function RunNewForm() {
             title="Add a dataset first"
             description="Runs train on a registered dataset: add a folder or generate a synthetic one."
             actions={() => (
-              // Straight to the Add dataset dialog, as Overview's first step (Datasets reads `?add=`).
               <>
                 <Button variant="primary" icon={Plus} href={href('/datasets?add=folder')}>
                   Add dataset
@@ -63,114 +99,15 @@ function RunNewForm() {
         </Panel>
       ) : (
         <form class="layout" ref={s.formEl} onsubmit={s.submit} novalidate>
-          {s.oomRun.get() ? (
-            <OomNote
-              oomRun={s.oomRun.get()!}
-              oomChanges={s.oomChanges.get()}
-              vramFit={s.vramFit.get()}
-              vram={s.vram.get()}
-              gpuMem={s.gpuMem.get()}
-              vramLevel={s.vramLevel.get()}
-            />
-          ) : null}
+          {s.oomRun.get() ? <OomNote s={s} /> : null}
           <div class="form">
             <DatasetSection datasets={s.datasets} bind:datasetId={s.datasetId} dataset={s.dataset.get()} errors={s.errors.get()} />
-
-            <ModelSection
-              bind:arch={s.arch}
-              bind:weights={s.weights}
-              folo2Supported={s.folo2Supported.get()}
-              tp={s.tp}
-              oomRun={s.oomRun.get()}
-              was={s.was}
-              pickedPublished={s.pickedPublished.get()}
-              selArch={s.selArch.get()}
-              startHint={s.startHint.get()}
-              pickedAbout={s.pickedAbout.get()}
-              errors={s.errors.get()}
-              weightChoices={s.weightChoices.get()}
-              otherChoices={s.otherChoices.get()}
-              publishedOptions={s.publishedOptions.get()}
-              scoreCtx={s.scoreCtx.get()}
-              pickWeights={s.pickWeights}
-            />
-
-            <TrainingSection
-              bind:epochs={s.epochs}
-              bind:batch={s.batch}
-              bind:imgsz={s.imgsz}
-              bind:imgszChosen={s.imgszChosen}
-              bind:device={s.device}
-              bind:optimizer={s.optimizer}
-              bind:amp={s.amp}
-              bind:ampRefused={s.ampRefused}
-              bind:e2e={s.e2e}
-              bind:lr0={s.lr0}
-              bind:seed={s.seed}
-              bind:advancedOpen={s.advancedOpen}
-              arch={s.arch.get()}
-              hasWeights={s.weights.get() !== 'none'}
-              errors={s.errors.get()}
-              was={s.was}
-              oomRun={s.oomRun.get()}
-              dataset={s.dataset.get()}
-              datasetImgsz={s.datasetImgsz.get()}
-              IMGSZ={IMGSZ_OPTIONS}
-              cloudOn={s.cloudOn.get()}
-              onCloud={s.onCloud.get()}
-              spotResumeOn={s.spotResumeOn.get()}
-              cloudPick={s.cloudPick}
-              system={s.system}
-              gpu={s.gpu.get()}
-              deviceMsg={s.deviceMsg.get()}
-              deviceErr={s.deviceErr.get()}
-              caps={s.caps.get()}
-              ampBlock={s.ampBlock.get()}
-              ampErr={s.ampErr.get()}
-              ampOn={s.ampOn.get()}
-            />
-
-            <AugmentSection
-              bind:augment={s.augment}
-              bind:augOpen={s.augOpen}
-              bind:closeEdited={s.closeEdited}
-              defaults={DEFAULT_AUGMENT}
-              errors={s.errors.get()}
-              closeEff={s.closeEff.get()}
-              epochs={s.epochs.get()}
-              dataset={s.dataset.get()}
-              sampleImages={s.sampleImages}
-            />
+            <ModelSection s={s} />
+            <TrainingSection s={s} />
+            <AugmentSection s={s} />
           </div>
-
           <SummaryRail s={s} />
-
-          <StartDock
-            startVisible={s.startVisible.get()}
-            showWhy={s.showWhy.get()}
-            why={s.why.get()}
-            whyLine={(id, cls) => <WhyLine id={id} cls={cls} why={s.showWhy.get() ? s.why.get() : null} jump={s.jump} />}
-            bind:sumOpen={s.sumOpen}
-            shown={s.shown.get()}
-            estReady={s.estReady.get()}
-            estStale={s.estStale.get()}
-            cloudCost={s.cloudCost.get()}
-            memShown={s.memShown.get()}
-            noFit={s.noFit.get()}
-            gpuMem={s.gpuMem.get()}
-            vram={s.vram.get()}
-            short={s.short.get()}
-            dataset={s.dataset.get()}
-            arch={s.arch.get()}
-            fix={s.fix.get()}
-            fixLoading={s.fixLoading.get()}
-            applyFix={s.applyFix}
-            submitting={s.submitting.get()}
-            valid={s.valid.get()}
-            startLabel={s.startLabel.get()}
-          />
-
-          {/* Inside the form, so its Start button submits it. */}
+          <StartDock s={s} />
           <SummarySheet s={s} />
         </form>
       )}
@@ -179,32 +116,27 @@ function RunNewForm() {
 }
 
 css`
-  .layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 340px;
-    gap: var(--space-4);
-    align-items: start;
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--space-4); align-items: start; }
+  .form { display: grid; gap: var(--space-4); min-width: 0; }
+  .layout :global([data-jumped]) { outline: 2px solid var(--focus); outline-offset: 4px; border-radius: var(--radius-md); }
+  .oom-note {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    background: var(--bg-panel);
+    border: 1px solid var(--line-panel);
+    border-radius: var(--radius-lg);
+    color: var(--text-secondary);
   }
-  .form {
-    display: grid;
-    gap: var(--space-4);
-    min-width: 0;
-  }
-  .layout :global([data-jumped]) {
-    outline: 2px solid var(--focus);
-    outline-offset: 4px;
-    border-radius: var(--radius-md);
-  }
+  .oom-note > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
+  .oom-note .link { color: var(--text-primary); font-weight: var(--weight-medium); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .oom-note .link:hover { text-decoration-color: var(--text-secondary); }
   @media (max-width: 1279px) {
-    /* Laptops keep the sticky rail beside the form, 40 px slimmer. */
-    .layout {
-      grid-template-columns: minmax(0, 1fr) 300px;
-    }
+    .layout { grid-template-columns: minmax(0, 1fr) 300px; }
   }
   @media (max-width: 1023px) {
-    .layout {
-      padding-bottom: 64px;
-      grid-template-columns: minmax(0, 1fr);
-    }
+    .layout { padding-bottom: 64px; grid-template-columns: minmax(0, 1fr); }
   }
 `;
