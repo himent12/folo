@@ -1,14 +1,7 @@
-// Colour themes (design/THEMES.md): the built-in ones from tokens.ts, custom theme files checked exactly as the spec
-// says (every error names its token path), a theme resolved to its palette and to what <html> needs to show it
-// (`data-theme-id` and, for a custom theme, its overrides as inline custom properties), and each mode's list. Pure:
-// prefs.ts keeps the choice and the installed files, App.tsx applies the result, index.html's first-paint script does
-// the same before any of this has loaded (its rules are tested against these, firstPaint.test.ts). `readThemeFile` is
-// the one impure part: it reads a picked File (Blob API only).
-
-// The JSON Desktop's serde_json refuses and JSON.parse accepts (depth, lone surrogate escapes, numbers out of range),
-// shared with design/contrast.mjs so the two JS readers can't drift.
+// Colour themes (design/THEMES.md): built-in themes from tokens.ts, custom theme validation (matching contrast.mjs and
+// Desktop via design/json-scan.mjs and design/theme-cases.json), palette resolution, and per-mode catalogs.
 import { jsonProblem } from '../../../../design/json-scan.mjs';
-import { colorVars, themeIdPattern, themeIds, themes as builtins, type BuiltinTheme, type Palette, type ThemeId } from './tokens';
+import { colorVars, themeIdPattern, themeIds, themes as builtins, type Palette, type ThemeId } from './tokens';
 
 export type Mode = 'dark' | 'light';
 
@@ -39,38 +32,29 @@ export interface Theme {
   vars: [string, string][];
 }
 
+type ThemeCheckResult = { ok: true; theme: CustomThemeFile } | { ok: false; error: string };
+
 /** The format version this Studio reads. */
 export const THEME_FORMAT = 1;
 const HEX = /^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
-/** Generated from scripts/themes.mjs's THEME_ID, as index.html's first-paint check is. */
 const ID = new RegExp(themeIdPattern);
 const KEYS = ['folo_theme', 'id', 'name', 'mode', 'base', 'description', 'color'];
 const NAME_MAX = 40;
 const DESCRIPTION_MAX = 120;
 /** Not a custom theme id: Desktop's `--theme system` means the mode. */
 export const RESERVED_ID = 'system';
-/** The largest theme file, 1 MiB (1 048 576 bytes): every reader refuses a larger one (a theme is a few kB). */
+/** The largest theme file, 1 MiB (1 048 576 bytes): every reader refuses a larger one. */
 export const THEME_FILE_MAX = 1 << 20;
-/** The errors of a file that can't be a theme, the same in every reader (design/THEMES.md, Custom themes). */
+/** Standard file-level errors shared across Studio, contrast.mjs, and Desktop (design/THEMES.md). */
 export const TOO_LARGE = '(file): larger than 1 MB; not a theme';
 export const NOT_UTF8 = '(file): not UTF-8 text';
-/** Strict UTF-8: invalid bytes are an error, not U+FFFD; a byte order mark is left for `parseThemeBytes` to strip once. */
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/** Trims Unicode white space (the White_Space property, as Rust's `str::trim`; not String.prototype.trim's set). */
 const trim = (s: string) => s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
-/** Length in code points, as Rust's `chars().count()` (not UTF-16 units). */
 const length = (s: string) => [...s].length;
-/**
- * What a name may not hold, as the lists and selects could not show it as written: control characters (a newline, a
- * tab), line and paragraph separators, and invisible format characters (a zero-width space, a bidi override), but for
- * the zero-width joiner and non-joiner that emoji sequences and some scripts are written with (issue #382).
- */
+// Disallowed name characters (controls, line/para separators, invisible format chars except ZWJ/ZWNJ).
 const HIDDEN = /[\p{Cc}\p{Zl}\p{Zp}]|(?![\u200C\u200D])\p{Cf}/u;
-/**
- * A character that shows: a letter, digit, punctuation or symbol (a name of only combining marks does not), but for the
- * blank ones Unicode files as letters or symbols: the Hangul fillers and the blank Braille pattern.
- */
+// At least one visible non-filler glyph (excluding Hangul fillers and blank Braille pattern).
 const VISIBLE = /(?![ᅟᅠㅤﾠ⠀])[\p{L}\p{N}\p{P}\p{S}]/u;
 
 /** Orders two strings by code point (as Rust compares strings), not by UTF-16 unit or locale. */
@@ -89,32 +73,25 @@ export function compareCodePoints(a: string, b: string): number {
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isMeta = (k: string) => k.startsWith('$');
 const VAR = new Map(colorVars.map(([path, name]) => [path, name]));
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The mode's default theme: `dark` or `light`, with no overrides. */
 export const defaultThemeId = (mode: Mode): ThemeId => mode;
 
-export function isBuiltinId(id: string): id is ThemeId {
-  return (themeIds as readonly string[]).includes(id);
-}
-
-function fromBuiltin(t: BuiltinTheme): Theme {
-  return { id: t.id, name: t.name, mode: t.mode, description: t.description, custom: false, base: t.id, color: t.color, vars: [] };
-}
+/** Whether `id` names one of the built-in themes. */
+export const isBuiltinId = (id: string): id is ThemeId => (themeIds as readonly string[]).includes(id);
 
 /** The built-in theme `id`. */
 export function builtinTheme(id: ThemeId): Theme {
-  return fromBuiltin(builtins[id]);
+  const t = builtins[id];
+  return { id: t.id, name: t.name, mode: t.mode, description: t.description, custom: false, base: t.id, color: t.color, vars: [] };
 }
 
-/**
- * `over` checked against `base` (one level of the palette) and merged into a copy of it: every key a token of the
- * base, of its shape; arrays replace whole and keep the base's length. Throws `<path>: <why>`.
- */
+/** Validates `over` against `base` depth-first and merges it into a copy; throws `<path>: <why>`. */
 function merge(base: Record<string, unknown>, over: unknown, path: string): Record<string, unknown> {
   if (!isObj(over)) throw new Error(path === 'color' ? 'color: must be an object' : `${path}: must be an object of colour tokens`);
   const out: Record<string, unknown> = { ...base };
   const notColour = (at: string) => new Error(`${at}: not a #RRGGBB or #RRGGBBAA colour`);
-  // Depth first in the file's order: the first error is the first a reader of the file meets.
   for (const [k, v] of Object.entries(over)) {
     if (isMeta(k)) continue;
     const at = `${path}.${k}`;
@@ -138,18 +115,15 @@ function merge(base: Record<string, unknown>, over: unknown, path: string): Reco
   return out;
 }
 
-/** `color` with its comments dropped, at every level. */
+/** `color` with its `$` comments dropped recursively. */
 function strip(v: unknown): unknown {
   if (Array.isArray(v)) return [...v];
   if (!isObj(v)) return v;
   return Object.fromEntries(Object.entries(v).filter(([k]) => !isMeta(k)).map(([k, x]) => [k, strip(x)]));
 }
 
-/**
- * Checks a custom theme file's content (already parsed from JSON) per design/THEMES.md, Custom themes. The first
- * error names its path (`color.bg.ap: not a colour token`); a file with one is not installed.
- */
-export function checkCustomTheme(raw: unknown, imported = false): { ok: true; theme: CustomThemeFile } | { ok: false; error: string } {
+/** Checks a parsed custom theme object per design/THEMES.md; the first error names its token path. */
+export function checkCustomTheme(raw: unknown, imported = false): ThemeCheckResult {
   try {
     return { ok: true, theme: check(raw, imported) };
   } catch (e) {
@@ -157,10 +131,7 @@ export function checkCustomTheme(raw: unknown, imported = false): { ok: true; th
   }
 }
 
-/**
- * The checks in the order every validator runs them (design/theme-cases.json, which design/contrast.mjs and Desktop
- * replay too): unknown top-level keys, then folo_theme, id, name, description, mode, base, then `color` depth first.
- */
+/** Validates in the shared cross-app order: unknown keys, folo_theme, id, name, description, mode, base, color. */
 function check(raw: unknown, imported: boolean): CustomThemeFile {
   if (!isObj(raw)) throw new Error('(file): must be a JSON object');
   for (const k of Object.keys(raw)) if (!isMeta(k) && !KEYS.includes(k)) throw new Error(`${k}: unknown key`);
@@ -168,7 +139,6 @@ function check(raw: unknown, imported: boolean): CustomThemeFile {
     if (raw[k] === undefined) throw new Error(`${k}: required`);
     return raw[k];
   };
-  // Any JSON number equal to 1: JSON.parse reads 1.0 and 1e0 as 1.
   if (need('folo_theme') !== THEME_FORMAT) throw new Error(`folo_theme: must be ${THEME_FORMAT}`);
   const id = need('id');
   if (typeof id !== 'string' || !ID.test(id)) throw new Error('id: must be 1 to 40 characters of a-z, 0-9 and -, starting with a letter or digit');
@@ -177,8 +147,6 @@ function check(raw: unknown, imported: boolean): CustomThemeFile {
   const name = need('name');
   const trimmed = typeof name === 'string' ? trim(name) : '';
   if (!trimmed || length(trimmed) > NAME_MAX) throw new Error(`name: must be 1 to ${NAME_MAX} characters`);
-  // A file being imported only: a theme stored before this rule stays installed (`readStoredThemes`). The same rule
-  // as design/contrast.mjs and Desktop's theme/custom.rs, whose cases are design/theme-cases.json's.
   if (imported && HIDDEN.test(trimmed)) throw new Error('name: must not hold control or invisible characters');
   if (imported && !VISIBLE.test(trimmed)) throw new Error('name: must have a visible character');
   const rawDescription = raw.description;
@@ -201,14 +169,8 @@ function check(raw: unknown, imported: boolean): CustomThemeFile {
   return out;
 }
 
-/**
- * Parses and checks a file's text (decoded, its byte order mark gone: a U+FEFF still at the start is not JSON); a file
- * that is not JSON says so. So does one Desktop's serde_json refuses while parsing where JSON.parse would accept it
- * (design/json-scan.mjs, checked first): nesting past serde_json's limit, a lone surrogate escape in any string (a key
- * too, or a member a later duplicate replaces), a number out of a double's range. Duplicate members are otherwise
- * allowed, the last one winning, as in serde_json.
- */
-export function parseThemeFile(text: string): { ok: true; theme: CustomThemeFile } | { ok: false; error: string } {
+/** Parses and validates decoded JSON theme text (with `jsonProblem` pre-scan for serde_json parity). */
+export function parseThemeFile(text: string): ThemeCheckResult {
   const problem = jsonProblem(text);
   if (problem) return { ok: false, error: `(file): not valid JSON (${problem})` };
   let raw: unknown;
@@ -220,29 +182,20 @@ export function parseThemeFile(text: string): { ok: true; theme: CustomThemeFile
   return checkCustomTheme(raw, true);
 }
 
-/**
- * A theme file's bytes, checked as every reader does (design/THEMES.md): exactly one leading UTF-8 byte order mark
- * (EF BB BF) is stripped, the rest decoded strictly as UTF-8 (`(file): not UTF-8 text` otherwise), then parsed.
- */
-export function parseThemeBytes(bytes: Uint8Array): { ok: true; theme: CustomThemeFile } | { ok: false; error: string } {
+/** Strips at most one leading UTF-8 BOM, decodes strictly as UTF-8, and parses as a custom theme. */
+export function parseThemeBytes(bytes: Uint8Array): ThemeCheckResult {
   const body = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
-  let text: string;
   try {
-    text = utf8.decode(body);
+    return parseThemeFile(utf8.decode(body));
   } catch {
     return { ok: false, error: NOT_UTF8 };
   }
-  return parseThemeFile(text);
 }
 
 /** A file picked for import, read and checked: its result alone (the file's bytes and text are not kept). */
 export type ParsedFile = { file: string; ok: true; theme: CustomThemeFile } | { file: string; ok: false; error: string };
 
-/**
- * Reads one picked file and checks it (`parseThemeBytes`). One over THEME_FILE_MAX is refused by its size, unread, and
- * the limit holds on what is read too (a file that grew after it was picked). It never rejects: anything that throws
- * while one file is read or checked is that file's error, so the rest of a pick still goes ahead.
- */
+/** Reads and validates a picked theme `File` (enforcing `THEME_FILE_MAX` before and after reading; never rejects). */
 export async function readThemeFile(f: File): Promise<ParsedFile> {
   const file = f.name;
   let bytes: Uint8Array;
@@ -260,10 +213,6 @@ export async function readThemeFile(f: File): Promise<ParsedFile> {
   }
 }
 
-/** What a thrown value says (an Error's message; anything else as text). */
-const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-/** Every leaf of a (partial) palette as [token path, value], arrays by index (`chart.series.0`). */
 function leaves(color: Record<string, unknown>, prefix = ''): [string, unknown][] {
   const out: [string, unknown][] = [];
   for (const [k, v] of Object.entries(color)) {
@@ -280,8 +229,7 @@ function leaves(color: Record<string, unknown>, prefix = ''): [string, unknown][
 export function cssVarsOf(color: Record<string, unknown>): [string, string][] {
   return leaves(color).flatMap(([path, v]): [string, string][] => {
     const name = VAR.get(path);
-    if (!name) return [];
-    return [[name, typeof v === 'number' ? String(v) : String(v).toLowerCase()]];
+    return name ? [[name, typeof v === 'number' ? String(v) : String(v).toLowerCase()]] : [];
   });
 }
 
@@ -301,18 +249,14 @@ export function customTheme(file: CustomThemeFile): Theme {
   };
 }
 
-/**
- * The theme `id` names for `mode` among the built-ins and `customs`; the mode's default when it names none of that
- * mode (a removed custom theme, a typo in a hand edit, a theme of the other mode). The stored id is not changed, so
- * installing that theme again brings it back.
- */
+/** Resolves `id` for `mode` among built-ins and `customs`, falling back to the mode's default theme. */
 export function resolveTheme(id: string, mode: Mode, customs: readonly CustomThemeFile[]): Theme {
   if (isBuiltinId(id) && builtins[id].mode === mode) return builtinTheme(id);
   const c = customs.find((t) => t.id === id && t.mode === mode);
   return c ? customTheme(c) : builtinTheme(defaultThemeId(mode));
 }
 
-/** A theme of either mode by id, or undefined: what the palette's "Theme: …" commands and Settings' selects pick. */
+/** A theme of either mode by id, or undefined. */
 export function findTheme(id: string, customs: readonly CustomThemeFile[]): Theme | undefined {
   if (isBuiltinId(id)) return builtinTheme(id);
   const c = customs.find((t) => t.id === id);
@@ -320,24 +264,17 @@ export function findTheme(id: string, customs: readonly CustomThemeFile[]): Them
 }
 
 /** The themes of `mode`: the built-ins in their order, then the custom ones by name (`themeCatalog`). */
-export function themesFor(mode: Mode, customs: readonly CustomThemeFile[]): readonly Theme[] {
-  return themeCatalog(customs)[mode];
-}
+export const themesFor = (mode: Mode, customs: readonly CustomThemeFile[]): readonly Theme[] => themeCatalog(customs)[mode];
 
-/** Every theme resolved once: each mode's list (as `themesFor` orders it), the custom ones and every theme by id. */
+/** Every theme resolved once: each mode's list, custom themes in code-point name order, and lookup by id. */
 export interface ThemeCatalog {
   readonly dark: readonly Theme[];
   readonly light: readonly Theme[];
-  /** The custom themes of both modes in the lists' order (by name): Settings lists the installed ones so, as Desktop. */
   readonly custom: readonly Theme[];
   readonly byId: ReadonlyMap<string, Theme>;
 }
 
-/**
- * The catalog of the built-ins and `customs`, each resolved once. Custom themes follow the built-ins of their mode in
- * the order of every list (design/THEMES.md, and Desktop's): by lower-cased name, then by id, both by code point (no
- * locale collation, so the two apps list them alike).
- */
+/** Builds the catalog of built-in and custom themes ordered by lower-cased name then id by code point. */
 export function themeCatalog(customs: readonly CustomThemeFile[]): ThemeCatalog {
   const byId = new Map<string, Theme>(themeIds.map((id) => [id, builtinTheme(id)]));
   const mine = customs.map((f) => ({ t: customTheme(f), key: f.name.toLowerCase() }));
@@ -351,11 +288,7 @@ export function themeCatalog(customs: readonly CustomThemeFile[]): ThemeCatalog 
 /** What an import did with one file. */
 export type ImportResult = { file: string; ok: true; id: string; name: string; replaced: boolean } | { file: string; ok: false; error: string };
 
-/**
- * Adds the files that passed the check (`readThemeFile`) to `installed` (a theme whose id is installed already
- * replaces it, in place) and says per file what happened. Files go in order, so of two with one id the later wins.
- * `accepted`: the files that passed, in order (installing them one by one over `installed` gives `themes`).
- */
+/** Merges parsed files into `installed` (replacing matching ids in place) and reports per-file outcomes. */
 export function importThemes(
   installed: readonly CustomThemeFile[],
   files: readonly ParsedFile[],
@@ -373,7 +306,7 @@ export function importThemes(
   return { themes, accepted, results };
 }
 
-/** The stored list (`folo.themes`) with every entry that no longer passes the check left out (a hand edit). */
+/** The stored list (`folo.themes`) with invalid entries and duplicate ids filtered out. */
 export function readStoredThemes(raw: unknown): CustomThemeFile[] {
   if (!Array.isArray(raw)) return [];
   const out: CustomThemeFile[] = [];
