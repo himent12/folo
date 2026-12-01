@@ -1,9 +1,4 @@
-/**
- * What a condition does to an image of this benchmark: the image unchanged and under the condition, split by a
- * divider the person drags (or moves with the arrow keys), with the true boxes on both sides (a geometric condition
- * moves them: `distance`'s boxes shrink with the scene). Picks the condition, its severity (1–5) and the image. The
- * changed image is the one the server serves contestants (the mock draws an approximation).
- */
+// Split-slider condition preview: compares an unchanged benchmark image against a condition/severity with true boxes.
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Scan from '$icons/scan';
@@ -25,38 +20,30 @@ import ToggleButton from '$lib/ui/ToggleButton';
 export interface PreviewProps {
   bench: Bench;
   catalog: BenchCatalog;
-  /** Bindable: the condition shown. */
   condition?: string;
-  /** Bindable: its severity, 1–5. */
   severity?: number;
 }
 
-/** The images people step through: the benchmark's first ones (a seeded shuffle, so a fair look). */
 const PAGE = 24;
+const SEVERITY_OPTIONS = SEVERITIES.map((s) => ({ value: String(s), label: String(s) }));
 
 export default function Preview(props: PreviewProps) {
   const condition = bindable(props, 'condition', '');
   const severity = bindable(props, 'severity', 3);
-
   const uid = createUniqueId();
   const index = signal(0);
   const images = signal<BenchImage[]>([]);
   const total = signal(0);
-  /** The truth under the condition; null while it is not known (loading, or its request failed): never another
-   *  condition's boxes over this one's image. */
   const changedBoxes = signal<BenchImage['boxes'] | null>([]);
   const truthError = signal<unknown>(undefined);
   const truthTry = signal(0);
   const plainUrl = signal<string | null>(null);
   const changedUrl = signal<string | null>(null);
   const error = signal<unknown>(undefined);
-  /** Bumped by the images error's Retry: loads the first images again. */
   const imagesTry = signal(0);
   const boxes = signal(true);
-  /** Where the divider is, 0–100 from the left: unchanged on its left, the condition on its right. */
   const split = signal(50);
 
-  // The first images, once per benchmark: by its id, as the page hands down a new benchmark on every `bench` event.
   const benchId = computed(() => props.bench.id);
   effect(() => {
     const id = benchId.get();
@@ -78,17 +65,12 @@ export default function Preview(props: PreviewProps) {
   });
 
   const image = computed(() => images.get()[index.get()]);
-
-  // The image unchanged, and under the condition with its truth (a geometric condition moves the boxes).
   effect(() => {
     const im = image.get();
     if (!im) return;
     let gone = false;
     plainUrl.set(null);
-    void hub.api.benchImageUrl(benchId.get(), im.id).then(
-      (u) => !gone && plainUrl.set(u),
-      (e) => !gone && error.set(e),
-    );
+    void hub.api.benchImageUrl(benchId.get(), im.id).then((u) => !gone && plainUrl.set(u), (e) => !gone && error.set(e));
     return () => (gone = true);
   });
   effect(() => {
@@ -98,15 +80,9 @@ export default function Preview(props: PreviewProps) {
     if (!im) return;
     let gone = false;
     changedUrl.set(null);
-    const id = benchId.get();
-    void hub.api.benchImageUrl(id, im.id, { condition: c, severity: s }).then(
-      (u) => !gone && changedUrl.set(u),
-      (e) => !gone && error.set(e),
-    );
+    void hub.api.benchImageUrl(benchId.get(), im.id, { condition: c, severity: s }).then((u) => !gone && changedUrl.set(u), (e) => !gone && error.set(e));
     return () => (gone = true);
   });
-  // The truth under it: only a geometric condition moves it; the others keep the image's own. A failed request says
-  // so with Retry (it used to be swallowed, leaving the previous condition's boxes drawn over this image).
   effect(() => {
     const im = image.get();
     const c = condition.get();
@@ -114,10 +90,7 @@ export default function Preview(props: PreviewProps) {
     void truthTry.get();
     truthError.set(undefined);
     if (!im) return;
-    if (c !== 'distance') {
-      changedBoxes.set(im.boxes);
-      return;
-    }
+    if (c !== 'distance') { changedBoxes.set(im.boxes); return; }
     let gone = false;
     changedBoxes.set(null);
     void hub.api.benchImages(benchId.get(), { offset: index.get(), limit: 1, condition: c, severity: s }).then(
@@ -128,21 +101,10 @@ export default function Preview(props: PreviewProps) {
   });
 
   const options = computed(() => props.catalog.conditions.map((c) => ({ value: c.id, label: c.name, group: GROUP_NAME[c.group] })));
-  const name = computed(() => props.catalog.conditions.find((c) => c.id === condition.get())?.name ?? condition.get());
-  const desc = computed(() => props.catalog.conditions.find((c) => c.id === condition.get())?.description ?? '');
-  /**
-   * The stage's shape: the commonest among the benchmark's first images (within 3:4 to 16:9), so stepping from a
-   * landscape photo to a portrait one or a panorama never makes the panel jump; each image is shown whole in it, both
-   * halves fitted alike (DetectionView's contain), so the divider cuts the same point of both and the boxes stay on
-   * their objects.
-   */
+  const cond = computed(() => props.catalog.conditions.find((c) => c.id === condition.get()));
+  const name = computed(() => cond.get()?.name ?? condition.get());
   const ratio = computed(() => (images.get().length ? dominantAspect(images.get()) : 4 / 3));
-  /** The severity as the Segmented's string value (Svelte's function binding). */
-  const severityText = {
-    get: () => String(severity.get()),
-    set: (v: string) => severity.set(Number(v)),
-  };
-  const severityOptions = SEVERITIES.map((s) => ({ value: String(s), label: String(s) }));
+  const severityText = { get: () => String(severity.get()), set: (v: string) => severity.set(Number(v)) };
 
   return (
     <Panel
@@ -154,12 +116,10 @@ export default function Preview(props: PreviewProps) {
       <div class="pv">
         <div class="controls">
           <div class="cond">
-            <label class="sr-only" for={`${uid}-cond`}>
-              Condition
-            </label>
+            <label class="sr-only" for={`${uid}-cond`}>Condition</label>
             <Select id={`${uid}-cond`} bind:value={condition} options={options.get()} label="Condition to preview" />
           </div>
-          <Segmented label="Severity" size="sm" bind:value={severityText} options={severityOptions} />
+          <Segmented label="Severity" size="sm" bind:value={severityText} options={SEVERITY_OPTIONS} />
         </div>
         {error.get() && !image.get() ? (
           <ErrorState error={error.get()} title="Could not load the images" retry={() => imagesTry.set((n) => n + 1)} compact />
@@ -168,36 +128,14 @@ export default function Preview(props: PreviewProps) {
             {image.get() && plainUrl.get() && changedUrl.get() ? (
               <>
                 <div class="side plain" style:clip-path={`inset(0 ${100 - split.get()}% 0 0)`}>
-                  <DetectionView
-                    src={plainUrl.get()!}
-                    width={image.get()!.width}
-                    height={image.get()!.height}
-                    truth={boxes.get() ? image.get()!.boxes : []}
-                    classes={props.bench.classes}
-                    labels={false}
-                    alt={`${image.get()!.file}, unchanged`}
-                  />
+                  <DetectionView src={plainUrl.get()!} width={image.get()!.width} height={image.get()!.height} truth={boxes.get() ? image.get()!.boxes : []} classes={props.bench.classes} labels={false} alt={`${image.get()!.file}, unchanged`} />
                 </div>
                 <div class="side changed" style:clip-path={`inset(0 0 0 ${split.get()}%)`}>
-                  <DetectionView
-                    src={changedUrl.get()!}
-                    width={image.get()!.width}
-                    height={image.get()!.height}
-                    truth={boxes.get() ? (changedBoxes.get() ?? []) : []}
-                    classes={props.bench.classes}
-                    labels={false}
-                    alt={`${image.get()!.file} under ${name.get()}, severity ${severity.get()}`}
-                  />
+                  <DetectionView src={changedUrl.get()!} width={image.get()!.width} height={image.get()!.height} truth={boxes.get() ? (changedBoxes.get() ?? []) : []} classes={props.bench.classes} labels={false} alt={`${image.get()!.file} under ${name.get()}, severity ${severity.get()}`} />
                 </div>
-                <span class="divider" style:left={`${split.get()}%`} aria-hidden="true">
-                  <span class="knob"></span>
-                </span>
-                <span class="tag l" aria-hidden="true">
-                  Unchanged
-                </span>
-                <span class="tag r" aria-hidden="true">
-                  {name.get()} {severity.get()}
-                </span>
+                <span class="divider" style:left={`${split.get()}%`} aria-hidden="true"><span class="knob" /></span>
+                <span class="tag l" aria-hidden="true">Unchanged</span>
+                <span class="tag r" aria-hidden="true">{name.get()} {severity.get()}</span>
                 <input
                   class="drag"
                   type="range"
@@ -218,27 +156,11 @@ export default function Preview(props: PreviewProps) {
           <ErrorState error={truthError.get()} title={`Could not load the boxes under ${name.get()}`} retry={() => truthTry.set((n) => n + 1)} compact />
         ) : null}
         <div class="foot">
-          <p class="what">{desc.get()}</p>
+          <p class="what">{cond.get()?.description ?? ''}</p>
           <div class="step">
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={ChevronLeft}
-              aria-label="Previous image"
-              disabled={index.get() === 0}
-              onclick={() => index.set((i) => Math.max(0, i - 1))}
-            />
-            <span class="file truncate" title={image.get()?.file}>
-              {image.get()?.file ?? ''}
-            </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={ChevronRight}
-              aria-label="Next image"
-              disabled={index.get() >= images.get().length - 1}
-              onclick={() => index.set((i) => Math.min(images.get().length - 1, i + 1))}
-            />
+            <Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={index.get() === 0} onclick={() => index.set((i) => Math.max(0, i - 1))} />
+            <span class="file truncate" title={image.get()?.file}>{image.get()?.file ?? ''}</span>
+            <Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={index.get() >= images.get().length - 1} onclick={() => index.set((i) => Math.min(images.get().length - 1, i + 1))} />
           </div>
         </div>
       </div>
@@ -247,120 +169,24 @@ export default function Preview(props: PreviewProps) {
 }
 
 css`
-  .pv {
-    display: grid;
-    gap: var(--space-3);
-    padding: 0 var(--space-4) var(--space-4);
-  }
-  /* The condition takes what the severities leave; where that is too little for its name (a phone's 16 px touch
-     text), the severities wrap under it. */
-  .controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
-  .cond {
-    flex: 1 1 176px;
-    min-width: 0;
-  }
-  .stage {
-    position: relative;
-    width: 100%;
-    border-radius: var(--radius-md);
-    overflow: hidden;
-    background: var(--bg-inset);
-  }
-  /* Below 1024 px the preview spans the column up to half the viewport's height, so the plan starts in the first
-     screen (as the Playground's canvas does on a tablet): a tall or square stage takes the width that height allows,
-     centred. */
+  .pv { display: grid; gap: var(--space-3); padding: 0 var(--space-4) var(--space-4); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+  .cond { flex: 1 1 176px; min-width: 0; }
+  .stage { position: relative; width: 100%; border-radius: var(--radius-md); overflow: hidden; background: var(--bg-inset); }
   @media (max-width: 1023px) {
-    .stage {
-      width: min(100%, calc(50dvh * var(--ar)));
-      margin-inline: auto;
-    }
+    .stage { width: min(100%, calc(50dvh * var(--ar))); margin-inline: auto; }
   }
-  .side {
-    position: absolute;
-    inset: 0;
-    display: grid;
-  }
-  .side :global(.view) {
-    width: 100%;
-    height: 100%;
-  }
-  /* The divider: a hairline in the image's own light, with a grip at its centre. */
-  .divider {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    margin-left: -1px;
-    background: #ffffffd9;
-    box-shadow: 0 0 0 1px #00000040;
-    pointer-events: none;
-  }
-  .knob {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 16px;
-    height: 24px;
-    margin: -12px 0 0 -8px;
-    border-radius: 8px;
-    background: #ffffffe6;
-    box-shadow: 0 1px 4px #00000059;
-  }
-  .tag {
-    position: absolute;
-    top: var(--space-2);
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-    background: #000000a6;
-    color: #ffffff;
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    pointer-events: none;
-  }
-  .tag.l {
-    left: var(--space-2);
-  }
-  .tag.r {
-    right: var(--space-2);
-  }
-  /* The range input is the divider's control: invisible over the image, full height, so a drag anywhere moves it. */
-  .drag {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    opacity: 0;
-    cursor: ew-resize;
-  }
-  .stage:has(.drag:focus-visible) {
-    outline: var(--size-focus-ring) solid var(--focus);
-    outline-offset: var(--size-focus-offset);
-  }
-  .foot {
-    display: grid;
-    gap: var(--space-2);
-  }
-  .what {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-    min-height: 32px;
-  }
-  .step {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    gap: var(--space-2);
-  }
-  .file {
-    text-align: center;
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-  }
+  .side { position: absolute; inset: 0; display: grid; }
+  .side :global(.view) { width: 100%; height: 100%; }
+  .divider { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ffffffd9; box-shadow: 0 0 0 1px #00000040; pointer-events: none; }
+  .knob { position: absolute; top: 50%; left: 50%; width: 16px; height: 24px; margin: -12px 0 0 -8px; border-radius: 8px; background: #ffffffe6; box-shadow: 0 1px 4px #00000059; }
+  .tag { position: absolute; top: var(--space-2); padding: 2px 6px; border-radius: var(--radius-sm); background: #000000a6; color: #ffffff; font-size: var(--type-sm-size); line-height: var(--type-sm-line); pointer-events: none; }
+  .tag.l { left: var(--space-2); }
+  .tag.r { right: var(--space-2); }
+  .drag { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+  .stage:has(.drag:focus-visible) { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); }
+  .foot { display: grid; gap: var(--space-2); }
+  .what { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); min-height: 32px; }
+  .step { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
+  .file { text-align: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
 `;
