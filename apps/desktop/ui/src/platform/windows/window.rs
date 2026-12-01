@@ -514,7 +514,8 @@ impl PlatformWindow for WindowsWindow {
         super::keyboard::current_capslock()
     }
     fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        self.0.state.borrow_mut().input_handler = Some(h);
+        let prev = { self.0.state.borrow_mut().input_handler.replace(h) };
+        drop(prev);
     }
     fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> {
         self.0.state.borrow_mut().input_handler.take()

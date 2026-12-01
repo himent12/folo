@@ -384,7 +384,8 @@ impl PlatformWindow for WinitWindow {
         self.inner.state.borrow().capslock
     }
     fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        *self.inner.input_handler.borrow_mut() = Some(h);
+        let prev = { self.inner.input_handler.borrow_mut().replace(h) };
+        drop(prev);
         if !std::mem::replace(&mut self.inner.state.borrow_mut().ime_allowed, true) {
             self.inner.window.set_ime_allowed(true);
         }

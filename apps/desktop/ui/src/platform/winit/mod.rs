@@ -555,6 +555,7 @@ mod tests {
         let (r, t) = async_task::spawn(async {}, move |r| d2.dispatch_after(Duration::from_secs(3600), r));
         r.schedule();
         t.detach();
+        let timer = d.core.timer_worker_probe().expect("timer thread started");
         d.shut_down();
         let deadline = Instant::now() + Duration::from_secs(5);
         while d.background_threads() > 0 && Instant::now() < deadline {
@@ -564,6 +565,10 @@ mod tests {
         spawn_on(&d, false, || {});
         assert_eq!(d.background_threads(), 0);
         drop(d);
+        while timer.is_alive() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!timer.is_alive(), "timer thread exited");
         while weak.upgrade().is_some() && Instant::now() < deadline {
             std::thread::yield_now();
         }

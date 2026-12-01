@@ -245,7 +245,8 @@ impl PlatformWindow for HeadlessWindow {
         Capslock::default()
     }
     fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        *self.state.input_handler.borrow_mut() = Some(h);
+        let prev = { self.state.input_handler.borrow_mut().replace(h) };
+        drop(prev);
     }
     fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> {
         self.state.input_handler.borrow_mut().take()

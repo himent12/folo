@@ -181,7 +181,7 @@ Two folo-ui details (both GPUI's behaviour, kept) shape this; `tools/window-chec
 either:
 
 - **Caption areas are `.occlude()`d.** folo-ui sends a caption press to the app first and passes it to Windows
-  only if nothing handled it or prevented its default (`ui/src/platform/windows/chrome.rs`). A focus-tracked
+  only if nothing handled it or prevented its default (`ui/src/platform/windows/events.rs`). A focus-tracked
   element under the pointer prevents it (it focuses itself), and the root view is one, so without the occlusion no
   button, drag or double-click would reach Windows.
 - **The top edge is a strip over the title bar** (`resize-top`, on top and occluding). The hit test answers with
@@ -199,7 +199,7 @@ row are one drag band then (the crumbs and the search field take no clicks); a p
 dismisses. An overlay that a press or its release opened takes no later press of that same click
 (`OverlayPresses`): one whose click count, as the platform reports it, goes on from the opening press's. On
 Windows the count follows the system's double-click time and distance; the winit backend (Linux) counts with a
-fixed 400 ms and 5 logical pixels on each axis (`ui/src/platform/winit/mouse.rs`). So double-clicking the button that opens a dialog leaves it open, and the
+fixed 400 ms and 5 logical pixels on each axis (`ui/src/platform/winit/input.rs` / `ui/src/platform/services.rs`). So double-clicking the button that opens a dialog leaves it open, and the
 second press cannot press what opened under the pointer (a confirmation's Delete); a press that starts a click of
 its own dismisses. An overlay opened by a key, a command or a timer has no such guard: every press reaches it.
 The other way round too: when a press or its release closes the last overlay (Cancel, the dimmed page), the rest

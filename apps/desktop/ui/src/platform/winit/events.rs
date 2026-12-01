@@ -315,14 +315,17 @@ impl ImeBatchState {
         (self.ended_composition, self.key_text, self.commit_text) = (false, None, None);
     }
     pub fn on_preedit(&mut self, empty: bool) -> bool {
-        let was = if empty {
-            std::mem::take(&mut self.composing)
+        if empty {
+            let was = std::mem::take(&mut self.composing);
+            if was {
+                self.ended_composition = true;
+            }
+            was
         } else {
             self.composing = true;
+            self.ended_composition = false;
             false
-        };
-        self.ended_composition = was;
-        was
+        }
     }
     pub fn on_disabled(&mut self) -> bool {
         self.ended_composition = false;
@@ -473,13 +476,15 @@ mod tests {
         record_press(&mut pressed, &mut cancelled, MouseButton::Right);
         assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Right));
 
-        // Events: 'P'=preedit, 'E'=empty preedit, 'K'=key("o"), 'C'=commit("o")
-        for (seq, want) in [("KCKC", "oo"), ("CKCK", "oo"), ("PECK", "oo"), ("PEKC", "o")] {
+        // Events: 'P'=preedit, 'E'=empty preedit (clears active), 'e'=duplicate empty preedit,
+        // 'K'=key("o"), 'C'=commit("o")
+        for (seq, want) in [("KCKC", "oo"), ("CKCK", "oo"), ("PECK", "oo"), ("PEeCK", "oo"), ("PEKC", "o")] {
             let (mut ime, mut typed) = (ImeBatchState::default(), String::new());
             for ev in seq.bytes() {
                 match ev {
                     b'P' => assert!(!ime.on_preedit(false)),
                     b'E' => assert!(ime.on_preedit(true)),
+                    b'e' => assert!(!ime.on_preedit(true)),
                     b'K' => {
                         if !ime.on_key_char(Some("o")) {
                             typed.push('o');

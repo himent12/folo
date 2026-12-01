@@ -44,7 +44,7 @@ when you adapt another file.
 | `text/dwrite/blend.rs` | `platform/windows/directx_renderer.rs` (`get_font_info`, `get_gamma_ratios`), `platform/windows/alpha_correction.hlsl` |
 | `text/portable/fonts.rs`, `text/portable/layout.rs` | `platform/linux/text_system.rs` |
 | `text/portable/raster.rs` | `platform/linux/text_system.rs`, `platform/blade/blade_renderer.rs` (`get_gamma_ratios`) |
-| `platform/windows/{chrome, clipboard, display, drop_target, events, keyboard, pacer, platform, platform_window, shell, util, window}.rs` | `platform/windows/` (`events.rs`, `window.rs`, `platform.rs`, `keyboard.rs`, `display.rs`, `clipboard.rs`, `util.rs`, `vsync.rs`, `system_settings.rs`): message handling, title bar, key names, display UUID, window placement formulas |
+| `platform/windows/{events, keyboard, platform, shell, util, window}.rs` | `platform/windows/` (`events.rs`, `window.rs`, `platform.rs`, `keyboard.rs`, `display.rs`, `clipboard.rs`, `util.rs`, `vsync.rs`, `system_settings.rs`): message handling, title bar, key names, display UUID, window placement formulas |
 | `raster/quad_eval.rs`, `raster/gradient.rs`, `raster/shadow.rs`, `raster/image.rs`, `raster/path.rs` (underlines) | `platform/windows/shaders.hlsl` (quad, gradient, Oklab, shadow, polychrome sprite and underline fragment maths) |
 | `raster/sprite.rs` | `platform/windows/alpha_correction.hlsl` (glyph contrast and gamma correction) |
 | `elements/anchored.rs`, `elements/uniform_list.rs`, `elements/text.rs`, `elements/animation.rs` | `elements/anchored.rs`, `elements/uniform_list.rs`, `elements/text.rs`, `elements/animation.rs` (layout, measure and scroll rules) |

@@ -138,27 +138,64 @@ pub(crate) fn with_slot<S, C: ?Sized, R>(
 ) -> Option<R> {
     let mut item = slot(&mut cell.borrow_mut()).take()?;
     let result = f(&mut item);
-    let mut state = cell.borrow_mut();
-    let place = slot(&mut state);
-    if place.is_none() {
-        *place = Some(item);
-    }
+    let displaced = {
+        let mut state = cell.borrow_mut();
+        let place = slot(&mut state);
+        if place.is_none() {
+            *place = Some(item);
+            None
+        } else {
+            Some(item)
+        }
+    };
+    drop(displaced);
     Some(result)
 }
 
 /// Generates the 10 `PlatformWindow::on_*` callback setter methods delegating to a `WindowCallbacks` expr.
+/// Each setter drops any previously registered callback after releasing the borrow from `$cb`.
 macro_rules! impl_callback_setters {
     ($self:ident => $cb:expr) => {
-        fn on_request_frame(&$self, cb: Box<dyn FnMut(crate::RequestFrameOptions)>) { $cb.request_frame = Some(cb); }
-        fn on_input(&$self, cb: Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>) { $cb.input = Some(cb); }
-        fn on_active_status_change(&$self, cb: Box<dyn FnMut(bool)>) { $cb.active_status_change = Some(cb); }
-        fn on_hover_status_change(&$self, cb: Box<dyn FnMut(bool)>) { $cb.hover_status_change = Some(cb); }
-        fn on_resize(&$self, cb: Box<dyn FnMut(crate::Size<crate::Pixels>, f32)>) { $cb.resize = Some(cb); }
-        fn on_moved(&$self, cb: Box<dyn FnMut()>) { $cb.moved = Some(cb); }
-        fn on_should_close(&$self, cb: Box<dyn FnMut() -> bool>) { $cb.should_close = Some(cb); }
-        fn on_hit_test_window_control(&$self, cb: Box<dyn FnMut() -> Option<crate::WindowControlArea>>) { $cb.hit_test_window_control = Some(cb); }
-        fn on_close(&$self, cb: Box<dyn FnOnce()>) { $cb.close = Some(cb); }
-        fn on_appearance_changed(&$self, cb: Box<dyn FnMut()>) { $cb.appearance_changed = Some(cb); }
+        fn on_request_frame(&$self, cb: Box<dyn FnMut(crate::RequestFrameOptions)>) {
+            let prev = { $cb.request_frame.replace(cb) };
+            drop(prev);
+        }
+        fn on_input(&$self, cb: Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>) {
+            let prev = { $cb.input.replace(cb) };
+            drop(prev);
+        }
+        fn on_active_status_change(&$self, cb: Box<dyn FnMut(bool)>) {
+            let prev = { $cb.active_status_change.replace(cb) };
+            drop(prev);
+        }
+        fn on_hover_status_change(&$self, cb: Box<dyn FnMut(bool)>) {
+            let prev = { $cb.hover_status_change.replace(cb) };
+            drop(prev);
+        }
+        fn on_resize(&$self, cb: Box<dyn FnMut(crate::Size<crate::Pixels>, f32)>) {
+            let prev = { $cb.resize.replace(cb) };
+            drop(prev);
+        }
+        fn on_moved(&$self, cb: Box<dyn FnMut()>) {
+            let prev = { $cb.moved.replace(cb) };
+            drop(prev);
+        }
+        fn on_should_close(&$self, cb: Box<dyn FnMut() -> bool>) {
+            let prev = { $cb.should_close.replace(cb) };
+            drop(prev);
+        }
+        fn on_hit_test_window_control(&$self, cb: Box<dyn FnMut() -> Option<crate::WindowControlArea>>) {
+            let prev = { $cb.hit_test_window_control.replace(cb) };
+            drop(prev);
+        }
+        fn on_close(&$self, cb: Box<dyn FnOnce()>) {
+            let prev = { $cb.close.replace(cb) };
+            drop(prev);
+        }
+        fn on_appearance_changed(&$self, cb: Box<dyn FnMut()>) {
+            let prev = { $cb.appearance_changed.replace(cb) };
+            drop(prev);
+        }
     };
 }
 pub(crate) use impl_callback_setters;
@@ -379,6 +416,10 @@ impl DispatcherCore {
     pub(crate) fn threads(&self) -> usize {
         self.pool.threads()
     }
+    #[cfg(test)]
+    pub(crate) fn timer_worker_probe(&self) -> Option<TimerWorkerProbe> {
+        self.timers.worker_probe()
+    }
     pub(crate) fn shut_down(&self) {
         self.timers.shut_down();
         self.pool.shut_down();
@@ -520,6 +561,16 @@ fn pop_due(heap: &mut BinaryHeap<Delayed>, now: Instant) -> Vec<Runnable> {
     due
 }
 
+#[cfg(test)]
+pub(crate) struct TimerWorkerProbe(std::sync::Weak<TimerWorker>);
+
+#[cfg(test)]
+impl TimerWorkerProbe {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.upgrade().is_some()
+    }
+}
+
 impl TimerQueue {
     pub(crate) fn new() -> Self {
         Self {
@@ -561,6 +612,14 @@ impl TimerQueue {
         match worker {
             Some(worker) => worker.schedule(Instant::now() + duration, runnable),
             None => drop(runnable),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_probe(&self) -> Option<TimerWorkerProbe> {
+        match &*self.slot.lock() {
+            TimerSlot::Running(worker) => Some(TimerWorkerProbe(Arc::downgrade(worker))),
+            _ => None,
         }
     }
 
@@ -710,20 +769,74 @@ mod tests {
     }
 
     #[test]
+    fn callback_replacement_drops_old_callback_after_releasing_borrow() {
+        use crate::headless::HeadlessPlatform;
+        use crate::{Bounds, FixedTextSystem, Platform, PlatformWindow, WindowKind, WindowParams, px, size};
+        let platform = HeadlessPlatform::new(size(px(100.), px(100.)), 1.0, Arc::new(FixedTextSystem::new()));
+        let params = WindowParams {
+            bounds: Bounds::default(),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: false,
+            show: false,
+            display_id: None,
+            window_min_size: None,
+            app_id: None,
+        };
+        let win = std::rc::Rc::new(platform.open_window(params).unwrap());
+        let nested_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        struct ReregisterOnDrop(std::rc::Rc<Box<dyn PlatformWindow>>, std::rc::Rc<std::cell::Cell<bool>>);
+        impl Drop for ReregisterOnDrop {
+            fn drop(&mut self) {
+                let flag = self.1.clone();
+                self.0.on_close(Box::new(move || flag.set(true)));
+                self.1.set(true);
+            }
+        }
+        let guard = ReregisterOnDrop(win.clone(), nested_ran.clone());
+        win.on_moved(Box::new(move || {
+            let _ = &guard;
+        }));
+        win.on_moved(Box::new(|| {}));
+        assert!(nested_ran.get(), "old callback dropped and re-registered another without panicking");
+    }
+
+    #[test]
     fn pool_grows_and_timer_heap_and_shutdown_races() {
         let pool = BackgroundPool::new(64, Duration::from_secs(5), "folo-ui-test");
-        let (barrier, (tx, rx)) = (Arc::new(std::sync::Barrier::new(41)), mpsc::channel());
+        let gate = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
         for _ in 0..40 {
-            let (p, b, tx) = (pool.clone(), barrier.clone(), tx.clone());
+            let (p, g, tx) = (pool.clone(), gate.clone(), tx.clone());
             spawn(
                 move |r| p.dispatch(r),
                 move || {
-                    b.wait();
+                    let mut s = g.0.lock();
+                    s.0 += 1;
+                    if s.0 == 40 {
+                        g.1.notify_all();
+                    }
+                    while !s.1 {
+                        g.1.wait(&mut s);
+                    }
+                    drop(s);
                     tx.send(()).unwrap();
                 },
             );
         }
-        barrier.wait();
+        let arrived = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut s = gate.0.lock();
+            while s.0 < 40 && !gate.1.wait_until(&mut s, deadline).timed_out() {}
+            let n = s.0;
+            s.1 = true;
+            gate.1.notify_all();
+            n
+        };
+        assert_eq!(arrived, 40, "40 workers did not run concurrently before timeout");
         for _ in 0..40 {
             rx.recv_timeout(Duration::from_secs(10)).expect("job ran");
         }

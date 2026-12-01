@@ -620,12 +620,14 @@ mod tests {
         let (r, t) = async_task::spawn(async {}, move |r| dd.dispatch_after(Duration::from_secs(3600), r));
         t.detach();
         r.schedule();
+        let timer = d.core.timer_worker_probe().expect("timer thread started");
         d.shut_down();
         assert!(
             Rc::strong_count(&state) == 1 && wait_until(|| d.pool_threads() == 0) && d.main.queue.is_empty()
         );
         std::thread::spawn(move || otx.send(()).ok()).join().expect("no panic off main thread");
         drop((executor, d));
+        assert!(wait_until(|| !timer.is_alive()), "timer thread exited");
         assert!(wait_until(|| weak.upgrade().is_none()));
 
         let pacer = Arc::new(Pacer::default());

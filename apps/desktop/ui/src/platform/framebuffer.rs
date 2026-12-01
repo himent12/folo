@@ -81,11 +81,13 @@ pub(crate) fn clip_damage_rect(
     width: u32,
     height: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let x0 = rect.origin.x.0.clamp(0, width as i32) as u32;
-    let y0 = rect.origin.y.0.clamp(0, height as i32) as u32;
-    let x1 = rect.origin.x.0.saturating_add(rect.size.width.0).clamp(0, width as i32) as u32;
-    let y1 = rect.origin.y.0.saturating_add(rect.size.height.0).clamp(0, height as i32) as u32;
-    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+    let max_x = i32::try_from(width).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(height).unwrap_or(i32::MAX);
+    let x0 = rect.origin.x.0.clamp(0, max_x) as u32;
+    let y0 = rect.origin.y.0.clamp(0, max_y) as u32;
+    let x1 = rect.origin.x.0.saturating_add(rect.size.width.0).clamp(0, max_x) as u32;
+    let y1 = rect.origin.y.0.saturating_add(rect.size.height.0).clamp(0, max_y) as u32;
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Copies a clamped `(x, y, w, h)` rectangle from `src` into `dst` (both `width` pixels wide).
@@ -135,10 +137,18 @@ mod tests {
         let b = |x, y, w, h| {
             Bounds::new(point(DevicePixels(x), DevicePixels(y)), size(DevicePixels(w), DevicePixels(h)))
         };
-        let rects: Vec<_> = [b(-2, 1, 4, 2), b(3, 3, 10, 10), b(1, 1, 0, 3), b(4, 0, 2, 2)]
-            .iter()
-            .filter_map(|r| clip_damage_rect(r, 4, 4))
-            .collect();
+        let rects: Vec<_> = [
+            b(-2, 1, 4, 2),
+            b(3, 3, 10, 10),
+            b(1, 1, 0, 3),
+            b(4, 0, 2, 2),
+            b(3, 1, -1, 1),
+            b(1, 3, 2, -2),
+            b(3, 3, -5, -5),
+        ]
+        .iter()
+        .filter_map(|r| clip_damage_rect(r, 4, 4))
+        .collect();
         assert_eq!(rects, [(0, 1, 2, 2), (3, 3, 1, 1)]);
         let src: Vec<u32> = (0..16).collect();
         let mut dst = vec![99; 16];
