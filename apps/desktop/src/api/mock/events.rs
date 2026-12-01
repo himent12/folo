@@ -1,27 +1,60 @@
 //! A run's live event stream: a local run's steps, epochs and log, and a cloud run's phases.
 
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::api::time;
 use crate::api::*;
 
 use super::training::{Curve, epoch_line};
-use super::{MockBackend, STEP_DT};
+use super::{MockBackend, STEP_DT, find_run, log_line};
+
+fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) {
+    let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe)));
+}
+
+/// Emits step, epoch, and optional epoch-log events for `sent + 1..=target`. Returns `false` if receiver closed.
+fn emit_steps(
+    tx: &Sender<RunEvent>,
+    curve: &Curve,
+    spe: u64,
+    epochs: u32,
+    sent: &mut u64,
+    target: u64,
+    mut log_time: impl FnMut(u64, u32) -> Option<String>,
+) -> bool {
+    while *sent < target {
+        *sent += 1;
+        if tx.send(RunEvent::Step(curve.step(*sent))).is_err() {
+            return false;
+        }
+        if (*sent).is_multiple_of(spe) {
+            let e = (*sent / spe) as u32;
+            let ep = curve.epoch(e);
+            let msg = epoch_line(e, epochs, &ep);
+            if tx.send(RunEvent::Epoch(ep)).is_err() {
+                return false;
+            }
+            if let Some(t) = log_time(*sent, e)
+                && tx.send(RunEvent::Log(log_line(t, LogLevel::Info, msg))).is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 impl MockBackend {
-    /// [`Backend::events`]'s answer.
     pub(super) fn events_for(&self, id: &str) -> ApiResult<Subscription> {
         self.check()?;
         let (tx, rx) = channel();
         let (sub, cancel) = Subscription::new(rx);
         let (live, curve, spe, epochs, snap, log_mark, cloud) = {
             let runs = self.runs.lock().unwrap();
-            let f = runs
-                .iter()
-                .find(|f| f.run.id == id)
-                .ok_or_else(|| ApiError::new("run_not_found", format!("No run {id}")))?;
+            let f = find_run(&runs, id)?;
             (
                 f.live,
                 f.curve.clone(),
@@ -32,27 +65,21 @@ impl MockBackend {
                 f.cloud.is_some(),
             )
         };
-        let _ = tx.send(RunEvent::Status(StatusEvent::new(snap.status, None).with_length(epochs, spe)));
+        send_status(&tx, snap.status, epochs, spe);
         if cloud && !self.frozen {
             self.stream_cloud(id, snap, curve, log_mark, tx, cancel);
             return Ok(sub);
         }
         let Some((base, at)) = live else { return Ok(sub) };
-        let total = epochs as u64 * spe;
-        let start_secs = self.sim_now();
-        let runs = self.runs.clone();
-        let run_id = id.to_string();
-        // The stream starts where the history a client just fetched ends: capture it now, not
-        // whenever the worker thread happens to start.
+        let (total, start_secs, runs, run_id) =
+            (epochs as u64 * spe, self.sim_now(), self.runs.clone(), id.to_string());
         let mut sent = (base + (at.elapsed().as_secs_f64() / STEP_DT) as u64).min(total);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(100));
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                // One lock for the whole decision, so a stop can't land between "is it stopped?"
-                // and "how far has it got?".
                 let (target, stop) = {
                     let runs = runs.lock().unwrap();
                     match runs.iter().find(|f| f.run.id == run_id) {
@@ -64,49 +91,21 @@ impl MockBackend {
                         Some(f) => (Self::current_step(f), None),
                     }
                 };
-                // Stopped through the API: flush the steps up to the stop point and the stop's log
-                // lines, then report the terminal status and end the stream.
                 if let Some(lines) = stop {
-                    let stop_step = target;
-                    while sent < stop_step {
-                        sent += 1;
-                        let _ = tx.send(RunEvent::Step(curve.step(sent)));
-                        if sent.is_multiple_of(spe) {
-                            let _ = tx.send(RunEvent::Epoch(curve.epoch((sent / spe) as u32)));
-                        }
-                    }
+                    let _ = emit_steps(&tx, &curve, spe, epochs, &mut sent, target, |_, _| None);
                     for l in lines {
                         let _ = tx.send(RunEvent::Log(l));
                     }
-                    let _ = tx.send(RunEvent::Status(
-                        StatusEvent::new(RunStatus::Stopped, None).with_length(epochs, spe),
-                    ));
+                    send_status(&tx, RunStatus::Stopped, epochs, spe);
                     return;
                 }
-                let now = target;
-                while sent < now {
-                    sent += 1;
-                    if tx.send(RunEvent::Step(curve.step(sent))).is_err() {
-                        return;
-                    }
-                    if sent.is_multiple_of(spe) {
-                        let e = (sent / spe) as u32;
-                        let ep = curve.epoch(e);
-                        let t = time::format(start_secs + at.elapsed().as_secs() as i64);
-                        let msg = epoch_line(e, epochs, &ep);
-                        if tx.send(RunEvent::Epoch(ep)).is_err()
-                            || tx
-                                .send(RunEvent::Log(LogLine { t, level: LogLevel::Info, message: msg }))
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
+                if !emit_steps(&tx, &curve, spe, epochs, &mut sent, target, |_, _| {
+                    Some(time::format(start_secs + at.elapsed().as_secs() as i64))
+                }) {
+                    return;
                 }
                 if sent >= total {
-                    let _ = tx.send(RunEvent::Status(
-                        StatusEvent::new(RunStatus::Completed, None).with_length(epochs, spe),
-                    ));
+                    send_status(&tx, RunStatus::Completed, epochs, spe);
                     return;
                 }
             }
@@ -114,58 +113,36 @@ impl MockBackend {
         Ok(sub)
     }
 
-    /// A cloud run's live events, from `first` (the snapshot the stream started at) on: the steps
-    /// and epochs it trains, a `status` when its status changes, and its `cloud` state on a new
-    /// phase at once and otherwise at most once a second (transfer progress, cost). Ends once the
-    /// run is released and finished.
     fn stream_cloud(
         &self,
         id: &str,
         first: Run,
         curve: Curve,
         log_mark: usize,
-        tx: std::sync::mpsc::Sender<RunEvent>,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
+        tx: Sender<RunEvent>,
+        cancel: Arc<AtomicBool>,
     ) {
-        let runs = self.runs.clone();
-        let run_id = id.to_string();
-        let clock = self.clock;
+        let (runs, run_id, clock) = (self.runs.clone(), id.to_string(), self.clock);
         std::thread::spawn(move || {
             let (spe, epochs) = (first.steps_per_epoch, first.epochs);
             let (mut sent, mut status, mut logs) = (first.step, first.status, log_mark);
-            let mut cloud = first.cloud;
-            let mut cloud_at = Instant::now();
+            let (mut cloud, mut cloud_at) = (first.cloud, Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(100));
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                // Sent while the run is locked, so a read of its log comes before or after them;
-                // not what a read already returned (`CloudSim::read`).
                 let now = {
                     let mut runs = runs.lock().unwrap();
                     let Some(f) = runs.iter_mut().find(|f| f.run.id == run_id) else { return };
                     super::training::log_cloud_end(f);
                     let now = Self::snapshot(f);
                     let sim = f.cloud.as_ref();
-                    while sent < now.step {
-                        sent += 1;
-                        let _ = tx.send(RunEvent::Step(curve.step(sent)));
-                        if sent.is_multiple_of(spe) {
-                            let e = (sent / spe) as u32;
-                            let ep = curve.epoch(e);
-                            let message = epoch_line(e, epochs, &ep);
-                            let _ = tx.send(RunEvent::Epoch(ep));
-                            if sim.is_none_or(|s| e > s.read.1) {
-                                // On the run's step clock, as its history stamps it.
-                                let t = sim.map_or_else(
-                                    || time::format(clock.now() as i64),
-                                    |s| s.at(s.step_at(sent)),
-                                );
-                                let _ = tx.send(RunEvent::Log(LogLine { t, level: LogLevel::Info, message }));
-                            }
-                        }
-                    }
+                    let _ = emit_steps(&tx, &curve, spe, epochs, &mut sent, now.step, |st, e| {
+                        sim.is_none_or(|s| e > s.read.1).then(|| {
+                            sim.map_or_else(|| time::format(clock.now() as i64), |s| s.at(s.step_at(st)))
+                        })
+                    });
                     logs = logs.max(sim.map_or(0, |s| s.read.0));
                     for l in f.logs.iter().skip(logs) {
                         let _ = tx.send(RunEvent::Log(l.clone()));

@@ -1,24 +1,17 @@
-//! Calls a test holds back: answered from what the demo held when the call was made, then kept until the
-//! test releases them, so an answer can land after later calls and local changes (a slow server, a slow
-//! device). The test knows when the answer is made ([`Held::wait_held`]): nothing depends on a timeout.
+//! Calls a test holds back until released, so an answer can land after later calls and local changes.
 
 use std::sync::{Condvar, Mutex};
 
 use super::MockBackend;
 
-/// Where a held call is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
-    /// The next such call is held.
     Armed,
-    /// One made its answer and waits.
     Held,
-    /// Only tests release.
     #[cfg_attr(not(test), allow(dead_code))]
     Released,
 }
 
-/// One held call's state, shared by the test and the call.
 pub(super) struct Gate {
     stage: Mutex<Stage>,
     moved: Condvar,
@@ -30,12 +23,14 @@ pub struct Held(std::sync::Arc<Gate>);
 
 #[cfg(test)]
 impl Held {
-    /// Blocks until the call was made and its answer is waiting. A call that never comes fails the test.
+    /// Blocks until the call was made and its answer is waiting.
     pub fn wait_held(&self) {
-        use std::time::Duration;
         let stage = self.0.stage.lock().unwrap();
-        let (stage, timeout) =
-            self.0.moved.wait_timeout_while(stage, Duration::from_secs(10), |s| *s == Stage::Armed).unwrap();
+        let (stage, timeout) = self
+            .0
+            .moved
+            .wait_timeout_while(stage, std::time::Duration::from_secs(10), |s| *s == Stage::Armed)
+            .unwrap();
         assert!(!timeout.timed_out() || *stage != Stage::Armed, "the held call was never made");
     }
 
@@ -59,20 +54,18 @@ impl Drop for Held {
 }
 
 impl MockBackend {
-    /// Holds the next `call` (`"system"`, `"datasets"`, `"dataset"`, `"issues"`, `"models"`, `"runs"`, `"predict"`, `"images"`,
-    /// `"stop"`, `"metrics <run id>"`, `"samples <run id>"`, `"pixels <dataset id> <image id>"`) once its answer is made,
-    /// until the returned hand releases it.
+    /// Holds the next `call` once its answer is made until the returned hand releases it.
     #[cfg(test)]
     pub fn hold(&self, call: &'static str) -> Held {
         let gate = std::sync::Arc::new(Gate { stage: Mutex::new(Stage::Armed), moved: Condvar::new() });
-        self.holds.lock().unwrap().push((call, gate.clone()));
+        self.faults.holds.lock().unwrap().push((call, gate.clone()));
         Held(gate)
     }
 
     /// Called by `call` with its answer made: waits there while a test holds it.
     pub(super) fn hold_point(&self, call: &str) {
         let gate = {
-            let mut holds = self.holds.lock().unwrap();
+            let mut holds = self.faults.holds.lock().unwrap();
             let Some(at) = holds.iter().position(|(c, _)| *c == call) else { return };
             holds.remove(at).1
         };

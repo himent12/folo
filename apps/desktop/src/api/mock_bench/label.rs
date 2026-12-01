@@ -1,17 +1,18 @@
-//! Interactive in-process Agent Labeling fixtures behind [`MockBench`] / [`super::mock::MockBackend`].
+//! Interactive in-process Agent Labeling fixtures behind [`MockBench`].
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use crate::api::mock::DatasetFixture;
+use crate::api::mock::{DatasetFixture, MOCK_NOW, ensure, thumb_size};
 use crate::api::time;
 use crate::api::*;
 use crate::synth::{Scene, hash};
 
-use super::MockBench;
+use super::{BenchCtx, MockBench, MockBenchData, bad, err, find_job, find_job_idx, find_job_mut};
 
-/// One procedural image inside a mock labeling job.
 #[derive(Clone)]
 pub(super) struct MockLabelImage {
     pub image: LabelImage,
@@ -25,7 +26,62 @@ impl MockLabelImage {
     }
 }
 
-/// Builds deterministic procedural images for a seeded or imported mock labeling job.
+fn new_label_image(id: String, file: String) -> LabelImage {
+    LabelImage {
+        id,
+        file,
+        width: 640,
+        height: 480,
+        status: LabelImageStatus::Pending,
+        boxes: Vec::new(),
+        source: None,
+        error: None,
+        reviewed: false,
+    }
+}
+
+fn push_log(logs: &mut HashMap<String, Vec<LogLine>>, id: &str, now: i64, message: String) {
+    logs.entry(id.into()).or_default().push(LogLine { t: time::format(now), level: LogLevel::Info, message });
+}
+
+fn recount(images: &[MockLabelImage]) -> LabelCounts {
+    let mut c = LabelCounts { images: images.len() as u64, ..Default::default() };
+    for m in images {
+        match m.image.status {
+            LabelImageStatus::Pending | LabelImageStatus::Labeling => c.pending += 1,
+            LabelImageStatus::Labeled => {
+                c.labeled += 1;
+                c.boxes += m.image.boxes.len() as u64;
+            }
+            LabelImageStatus::Failed => c.failed += 1,
+        }
+    }
+    c
+}
+
+fn sync_counts(d: &mut MockBenchData, job_id: &str) {
+    if let Some(imgs) = d.label_images.get(job_id) {
+        let counts = recount(imgs);
+        if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.counts = counts;
+        }
+    }
+}
+
+fn no_image(id: &str) -> ApiError {
+    err("image_not_found", format!("No image {id}"))
+}
+
+fn editable_image_pos(imgs: Option<&[MockLabelImage]>, image_id: &str) -> ApiResult<usize> {
+    let imgs = imgs.ok_or_else(|| no_image(image_id))?;
+    let pos = imgs.iter().position(|m| m.image.id == image_id).ok_or_else(|| no_image(image_id))?;
+    ensure!(
+        imgs[pos].image.status != LabelImageStatus::Labeling,
+        err("label_job_active", "The agent is labeling this image right now.")
+    );
+    Ok(pos)
+}
+
 pub(super) fn seed_job_images(
     job_id: &str,
     classes: usize,
@@ -33,149 +89,78 @@ pub(super) fn seed_job_images(
     pending: u64,
     failed: u64,
 ) -> (Vec<MockLabelImage>, LabelCounts, Vec<LogLine>) {
-    let seed = hash(job_id);
-    let total = labeled + pending + failed;
-    let mut out = Vec::with_capacity(total as usize);
+    let (seed, total, cls) = (hash(job_id), labeled + pending + failed, classes.max(1) as u32);
     let mut boxes_total = 0u64;
-    for i in 0..total {
-        let s = seed ^ i.wrapping_mul(0x9E37);
-        let scene = Scene::generate(s, classes.max(1) as u32, 8, false);
-        let (status, boxes, source, reviewed, error) = if i < labeled {
-            let b = scene.boxes(640, 480);
-            boxes_total += b.len() as u64;
-            let rev = i < labeled / 3;
-            (LabelImageStatus::Labeled, b, Some(LabelSource::Agent), rev, None)
-        } else if i < labeled + pending {
-            (LabelImageStatus::Pending, Vec::new(), None, false, None)
-        } else {
-            (
-                LabelImageStatus::Failed,
-                Vec::new(),
-                None,
-                false,
-                Some("Agent reply dropped: no valid JSON object found.".into()),
-            )
-        };
-        out.push(MockLabelImage {
-            image: LabelImage {
-                id: format!("li_{:04}", i + 1),
-                file: format!("frame_{:04}.jpg", i + 1),
-                width: 640,
-                height: 480,
-                status,
-                boxes,
-                source,
-                error,
-                reviewed,
-            },
-            seed: s,
-            classes: classes.max(1) as u32,
-        });
-    }
+    let out: Vec<MockLabelImage> = (0..total)
+        .map(|i| {
+            let s = seed ^ i.wrapping_mul(0x9E37);
+            let mut image = new_label_image(format!("li_{:04}", i + 1), format!("frame_{:04}.jpg", i + 1));
+            if i < labeled {
+                image.boxes = Scene::generate(s, cls, 8, false).boxes(640, 480);
+                boxes_total += image.boxes.len() as u64;
+                (image.status, image.source, image.reviewed) =
+                    (LabelImageStatus::Labeled, Some(LabelSource::Agent), i < labeled / 3);
+            } else if i >= labeled + pending {
+                image.status = LabelImageStatus::Failed;
+                image.error = Some("Agent reply dropped: no valid JSON object found.".into());
+            }
+            MockLabelImage { image, seed: s, classes: cls }
+        })
+        .collect();
     let counts = LabelCounts { images: total, pending, labeled, failed, boxes: boxes_total };
+    let line = |dt, message| LogLine { t: time::format(MOCK_NOW - dt), level: LogLevel::Info, message };
     let logs = vec![
-        LogLine {
-            t: time::format(crate::api::mock::MOCK_NOW - 3600),
-            level: LogLevel::Info,
-            message: format!("job {job_id}: loaded {total} images ({classes} classes)"),
-        },
-        LogLine {
-            t: time::format(crate::api::mock::MOCK_NOW - 1800),
-            level: LogLevel::Info,
-            message: format!("claude/sonnet: labeled {labeled} images ({boxes_total} boxes)"),
-        },
+        line(3600, format!("job {job_id}: loaded {total} images ({classes} classes)")),
+        line(1800, format!("claude/sonnet: labeled {labeled} images ({boxes_total} boxes)")),
     ];
     (out, counts, logs)
 }
 
-fn recount(images: &[MockLabelImage]) -> LabelCounts {
-    let mut counts = LabelCounts { images: images.len() as u64, ..Default::default() };
-    for m in images {
-        match m.image.status {
-            LabelImageStatus::Pending | LabelImageStatus::Labeling => counts.pending += 1,
-            LabelImageStatus::Labeled => {
-                counts.labeled += 1;
-                counts.boxes += m.image.boxes.len() as u64;
-            }
-            LabelImageStatus::Failed => counts.failed += 1,
-        }
-    }
-    counts
-}
-
-fn find_job<'a>(jobs: &'a [LabelJob], id: &str) -> ApiResult<&'a LabelJob> {
-    jobs.iter()
-        .find(|j| j.id == id)
-        .ok_or_else(|| ApiError::new("label_job_not_found", format!("No labeling job {id}")))
-}
-
-fn find_job_mut<'a>(jobs: &'a mut [LabelJob], id: &str) -> ApiResult<&'a mut LabelJob> {
-    jobs.iter_mut()
-        .find(|j| j.id == id)
-        .ok_or_else(|| ApiError::new("label_job_not_found", format!("No labeling job {id}")))
-}
-
-fn validate_job_name(name: &str) -> ApiResult<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::new("invalid_body", "Job name is required."));
-    }
-    if trimmed.chars().count() > 100 || trimmed.contains(['\n', '\r']) {
-        return Err(ApiError::new("invalid_body", "Job name must be one line of at most 100 characters."));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn validate_classes(classes: &[String]) -> ApiResult<Vec<String>> {
-    if classes.is_empty() || classes.len() > 80 {
-        return Err(ApiError::new("invalid_body", "Provide between 1 and 80 classes."));
-    }
-    let mut out = Vec::with_capacity(classes.len());
-    let mut seen = std::collections::HashSet::new();
-    for raw in classes {
-        let c = raw.trim();
-        if c.is_empty() || c.chars().count() > 64 || c.contains([',', ':', '\n', '\r']) {
-            return Err(ApiError::new("invalid_body", format!("Invalid class name `{c}`.")));
-        }
-        if !seen.insert(c.to_lowercase()) {
-            return Err(ApiError::new("invalid_body", format!("Duplicate class `{c}`.")));
-        }
-        out.push(c.to_string());
-    }
-    Ok(out)
+fn validate_job(name: &str, classes: &[String]) -> ApiResult<(String, Vec<String>)> {
+    let t = name.trim();
+    ensure!(!t.is_empty(), bad("Job name is required."));
+    ensure!(
+        t.chars().count() <= 100 && !t.contains(['\n', '\r']),
+        bad("Job name must be one line of at most 100 characters.")
+    );
+    ensure!((1..=80).contains(&classes.len()), bad("Provide between 1 and 80 classes."));
+    let mut seen = HashSet::new();
+    let cls: Vec<String> = classes
+        .iter()
+        .map(|raw| {
+            let c = raw.trim();
+            ensure!(
+                !c.is_empty() && c.chars().count() <= 64 && !c.contains([',', ':', '\n', '\r']),
+                bad(format!("Invalid class name `{c}`."))
+            );
+            ensure!(seen.insert(c.to_lowercase()), bad(format!("Duplicate class `{c}`.")));
+            Ok(c.into())
+        })
+        .collect::<ApiResult<_>>()?;
+    Ok((t.into(), cls))
 }
 
 impl MockBench {
-    fn label_job(&self, id: &str, datasets: &[DatasetFixture], models: &[Model]) -> ApiResult<LabelJob> {
-        self.with(datasets, models, |d, _, _| Ok(find_job(&d.jobs, id)?.clone()))
-    }
-
-    pub fn create_label_job(
-        &self,
-        req: &CreateLabelJob,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<LabelJob> {
-        let name = validate_job_name(&req.name)?;
-        let classes = validate_classes(&req.classes)?;
-        if req.instructions.chars().count() > 4000 {
-            return Err(ApiError::new("invalid_body", "Instructions must be at most 4000 characters."));
-        }
-        if let Some(p) = req.path.as_deref()
-            && p.trim().is_empty()
-        {
-            return Err(ApiError::new("invalid_body", "Folder path cannot be blank."));
-        }
-        self.with(datasets, models, |d, _, now| {
+    pub fn create_label_job(&self, req: &CreateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
+        let (name, classes) = validate_job(&req.name, &req.classes)?;
+        ensure!(
+            req.instructions.chars().count() <= 4000,
+            bad("Instructions must be at most 4000 characters.")
+        );
+        ensure!(
+            !req.path.as_deref().is_some_and(|p| p.trim().is_empty()),
+            bad("Folder path cannot be blank.")
+        );
+        self.with(ctx, |d, _, now| {
             d.seq += 1;
             let id = format!("lb_{:04x}", (hash(&name) ^ d.seq) & 0xFFFF);
-            let pending = if req.path.is_some() { 12 } else { 0 };
-            let (imgs, counts, logs) = seed_job_images(&id, classes.len(), 0, pending, 0);
+            let (imgs, counts, logs) =
+                seed_job_images(&id, classes.len(), 0, if req.path.is_some() { 12 } else { 0 }, 0);
             let job = LabelJob {
                 id: id.clone(),
                 name,
                 classes,
-                instructions: req.instructions.trim().to_string(),
+                instructions: req.instructions.trim().into(),
                 created: time::format(now),
                 status: LabelJobStatus::Idle,
                 counts,
@@ -183,25 +168,21 @@ impl MockBench {
                 usage: LabelUsage::default(),
                 dataset_id: None,
             };
-            let next_seq = imgs.len() as u64;
-            d.jobs.insert(0, job.clone());
+            d.label_img_seq.insert(id.clone(), imgs.len() as u64);
             d.label_images.insert(id.clone(), imgs);
-            d.label_img_seq.insert(id.clone(), next_seq);
             d.label_logs.insert(id, logs);
+            d.jobs.insert(0, job.clone());
             Ok(job)
         })
     }
 
-    pub fn delete_label_job(&self, id: &str, datasets: &[DatasetFixture], models: &[Model]) -> ApiResult<()> {
-        self.with(datasets, models, |d, _, _| {
-            let idx = d
-                .jobs
-                .iter()
-                .position(|j| j.id == id)
-                .ok_or_else(|| ApiError::new("label_job_not_found", format!("No labeling job {id}")))?;
-            if d.jobs[idx].status.is_active() {
-                return Err(ApiError::new("label_job_active", "Stop the active agent run first."));
-            }
+    pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
+        self.with(ctx, |d, _, _| {
+            let idx = find_job_idx(&d.jobs, id)?;
+            ensure!(
+                !d.jobs[idx].status.is_active(),
+                err("label_job_active", "Stop the active agent run first.")
+            );
             d.jobs.remove(idx);
             d.label_images.remove(id);
             d.label_img_seq.remove(id);
@@ -214,46 +195,31 @@ impl MockBench {
         &self,
         id: &str,
         req: &ImportLabelImages,
-        datasets: &[DatasetFixture],
-        models: &[Model],
+        ctx: BenchCtx<'_>,
     ) -> ApiResult<LabelImagesAdded> {
         let path = req.path.trim().trim_matches('"').trim_matches('\'');
-        if path.is_empty() {
-            return Err(ApiError::new("invalid_body", "Folder path is required."));
-        }
-        self.with(datasets, models, |d, _, now| {
+        ensure!(!path.is_empty(), bad("Folder path is required."));
+        self.with(ctx, |d, _, now| {
             let classes = find_job(&d.jobs, id)?.classes.len().max(1) as u32;
-            let imgs = d.label_images.entry(id.to_string()).or_default();
-            let seq = d.label_img_seq.entry(id.to_string()).or_insert_with(|| imgs.len() as u64);
-            let mut added = Vec::new();
-            for _ in 0..8u64 {
-                *seq += 1;
-                let n = *seq;
-                let s = hash(&format!("{id}:{path}:{n}"));
-                let im = LabelImage {
-                    id: format!("li_{n:04}"),
-                    file: format!("import_{n:04}.jpg"),
-                    width: 640,
-                    height: 480,
-                    status: LabelImageStatus::Pending,
-                    boxes: Vec::new(),
-                    source: None,
-                    error: None,
-                    reviewed: false,
-                };
-                added.push(im.clone());
-                imgs.push(MockLabelImage { image: im, seed: s, classes });
-            }
-            let counts = recount(imgs);
-            let job = find_job_mut(&mut d.jobs, id)?;
-            job.counts = counts;
-            let snap = job.clone();
-            d.label_logs.entry(id.to_string()).or_default().push(LogLine {
-                t: time::format(now),
-                level: LogLevel::Info,
-                message: format!("added {} images from {path}", added.len()),
-            });
-            Ok(LabelImagesAdded { added, skipped: Vec::new(), job: snap })
+            let imgs = d.label_images.entry(id.into()).or_default();
+            let seq = d.label_img_seq.entry(id.into()).or_insert_with(|| imgs.len() as u64);
+            let added: Vec<LabelImage> = (0..8u64)
+                .map(|_| {
+                    *seq += 1;
+                    let n = *seq;
+                    let im = new_label_image(format!("li_{n:04}"), format!("import_{n:04}.jpg"));
+                    imgs.push(MockLabelImage {
+                        image: im.clone(),
+                        seed: hash(&format!("{id}:{path}:{n}")),
+                        classes,
+                    });
+                    im
+                })
+                .collect();
+            sync_counts(d, id);
+            let job = find_job(&d.jobs, id)?.clone();
+            push_log(&mut d.label_logs, id, now, format!("added {} images from {path}", added.len()));
+            Ok(LabelImagesAdded { added, skipped: Vec::new(), job })
         })
     }
 
@@ -262,16 +228,14 @@ impl MockBench {
         id: &str,
         offset: u32,
         limit: u32,
-        datasets: &[DatasetFixture],
-        models: &[Model],
+        ctx: BenchCtx<'_>,
     ) -> ApiResult<LabelImagePage> {
-        self.with(datasets, models, |d, _, _| {
+        self.with(ctx, |d, _, _| {
             let _ = find_job(&d.jobs, id)?;
             let imgs = d.label_images.get(id).map(Vec::as_slice).unwrap_or(&[]);
-            let total = imgs.len() as u64;
             let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize;
             let images = imgs.iter().skip(offset as usize).take(lim).map(|m| m.image.clone()).collect();
-            Ok(LabelImagePage { total, images })
+            Ok(LabelImagePage { total: imgs.len() as u64, images })
         })
     }
 
@@ -280,27 +244,18 @@ impl MockBench {
         job_id: &str,
         image_id: &str,
         thumb: Option<u32>,
-        datasets: &[DatasetFixture],
-        models: &[Model],
+        ctx: BenchCtx<'_>,
     ) -> ApiResult<ImageData> {
-        let src = self.with(datasets, models, |d, _, _| {
+        let src = self.with(ctx, |d, _, _| {
             let _ = find_job(&d.jobs, job_id)?;
             d.label_images
                 .get(job_id)
                 .and_then(|imgs| imgs.iter().find(|m| m.image.id == image_id))
                 .cloned()
-                .ok_or_else(|| ApiError::new("image_not_found", format!("No image {image_id}")))
+                .ok_or_else(|| no_image(image_id))
         })?;
-        let (mut w, mut h) = (src.image.width, src.image.height);
-        if let Some(t) = thumb {
-            let s = t as f32 / w.max(h) as f32;
-            if s < 1.0 {
-                w = ((w as f32 * s).round() as u32).max(1);
-                h = ((h as f32 * s).round() as u32).max(1);
-            }
-        }
-        let pixels = src.scene().render(w, h);
-        Ok(ImageData::Rgba { width: w, height: h, pixels })
+        let (w, h, _) = thumb_size(src.image.width, src.image.height, thumb);
+        Ok(ImageData::Rgba { width: w, height: h, pixels: src.scene().render(w, h) })
     }
 
     pub fn update_label_image(
@@ -308,163 +263,105 @@ impl MockBench {
         job_id: &str,
         image_id: &str,
         req: &UpdateLabelImage,
-        datasets: &[DatasetFixture],
-        models: &[Model],
+        ctx: BenchCtx<'_>,
     ) -> ApiResult<LabelImage> {
-        if req.boxes.is_none() && req.reviewed.is_none() {
-            return Err(ApiError::new("invalid_body", "Provide boxes or reviewed."));
-        }
-        self.with(datasets, models, |d, _, _| {
+        ensure!(req.boxes.is_some() || req.reviewed.is_some(), bad("Provide boxes or reviewed."));
+        self.with(ctx, |d, _, _| {
             let num_classes = find_job(&d.jobs, job_id)?.classes.len() as u32;
-            let imgs = d
-                .label_images
-                .get_mut(job_id)
-                .ok_or_else(|| ApiError::new("image_not_found", format!("No image {image_id}")))?;
-            let item = imgs
-                .iter_mut()
-                .find(|m| m.image.id == image_id)
-                .ok_or_else(|| ApiError::new("image_not_found", format!("No image {image_id}")))?;
-            if item.image.status == LabelImageStatus::Labeling {
-                return Err(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            }
-            if let Some(exp) = &req.expect
-                && label_box_revision(&item.image.boxes) != *exp
-            {
-                return Err(ApiError {
-                    status: Some(409),
-                    code: "label_boxes_changed".into(),
-                    message: "This image's boxes changed since you opened it.".into(),
-                    hint: Some("Reloaded the latest boxes from the server.".into()),
-                });
-            }
+            let pos = editable_image_pos(d.label_images.get(job_id).map(Vec::as_slice), image_id)?;
+            let item = &mut d.label_images.get_mut(job_id).unwrap()[pos];
+            ensure!(
+                !req.expect.as_ref().is_some_and(|exp| label_box_revision(&item.image.boxes) != *exp),
+                err("label_boxes_changed", "This image's boxes changed since you opened it.")
+                    .with_hint("Reloaded the latest boxes from the server.")
+                    .with_status(409)
+            );
             if let Some(boxes) = &req.boxes {
-                for b in boxes {
-                    if b.class >= num_classes {
-                        return Err(ApiError::new("invalid_body", "Box class out of range."));
-                    }
-                }
-                item.image.boxes = boxes.clone();
-                item.image.status = LabelImageStatus::Labeled;
-                item.image.source = Some(LabelSource::Manual);
-                item.image.error = None;
-                item.image.reviewed = req.reviewed.unwrap_or(true);
+                ensure!(!boxes.iter().any(|b| b.class >= num_classes), bad("Box class out of range."));
+                (
+                    item.image.boxes,
+                    item.image.status,
+                    item.image.source,
+                    item.image.error,
+                    item.image.reviewed,
+                ) = (
+                    boxes.clone(),
+                    LabelImageStatus::Labeled,
+                    Some(LabelSource::Manual),
+                    None,
+                    req.reviewed.unwrap_or(true),
+                );
             } else if let Some(rev) = req.reviewed {
-                if item.image.status != LabelImageStatus::Labeled {
-                    return Err(ApiError::new(
-                        "invalid_body",
-                        "Only a labeled image can be marked reviewed.",
-                    ));
-                }
+                ensure!(
+                    item.image.status == LabelImageStatus::Labeled,
+                    bad("Only a labeled image can be marked reviewed.")
+                );
                 item.image.reviewed = rev;
             }
             let updated = item.image.clone();
-            let counts = recount(imgs);
-            if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.counts = counts;
-            }
+            sync_counts(d, job_id);
             Ok(updated)
         })
     }
 
-    pub fn delete_label_image(
-        &self,
-        job_id: &str,
-        image_id: &str,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<()> {
-        self.with(datasets, models, |d, _, _| {
+    pub fn delete_label_image(&self, job_id: &str, image_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
+        self.with(ctx, |d, _, _| {
             let _ = find_job(&d.jobs, job_id)?;
-            let imgs = d
-                .label_images
-                .get_mut(job_id)
-                .ok_or_else(|| ApiError::new("image_not_found", format!("No image {image_id}")))?;
-            let pos = imgs
-                .iter()
-                .position(|m| m.image.id == image_id)
-                .ok_or_else(|| ApiError::new("image_not_found", format!("No image {image_id}")))?;
-            if imgs[pos].image.status == LabelImageStatus::Labeling {
-                return Err(ApiError::new("label_job_active", "The agent is labeling this image right now."));
-            }
-            imgs.remove(pos);
-            let counts = recount(imgs);
-            if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.counts = counts;
-            }
+            let pos = editable_image_pos(d.label_images.get(job_id).map(Vec::as_slice), image_id)?;
+            d.label_images.get_mut(job_id).unwrap().remove(pos);
+            sync_counts(d, job_id);
             Ok(())
         })
     }
 
-    pub fn start_labeling(
-        &self,
-        id: &str,
-        req: &StartLabeling,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<LabelJob> {
-        self.with(datasets, models, |d, _, now| {
-            let agent = d
-                .agents
+    pub fn start_labeling(&self, id: &str, req: &StartLabeling, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
+        self.with(ctx, |d, _, now| {
+            let agent =
+                d.agents.iter().find(|a| a.id == req.agent).cloned().ok_or_else(|| bad("Unknown agent."))?;
+            ensure!(agent.available, err("not_supported", format!("{} is not installed.", agent.name)));
+            ensure!(
+                !find_job(&d.jobs, id)?.status.is_active(),
+                err("label_job_active", "An agent run is already active.")
+            );
+            let imgs = d.label_images.entry(id.into()).or_default();
+            let targets: Vec<usize> = imgs
                 .iter()
-                .find(|a| a.id == req.agent)
-                .cloned()
-                .ok_or_else(|| ApiError::new("invalid_body", "Unknown agent."))?;
-            if !agent.available {
-                return Err(ApiError::new("not_supported", format!("{} is not installed.", agent.name)));
-            }
-            let job_active = find_job(&d.jobs, id)?.status.is_active();
-            if job_active {
-                return Err(ApiError::new("label_job_active", "An agent run is already active."));
-            }
-            let imgs = d.label_images.entry(id.to_string()).or_default();
-            let targets: Vec<usize> = if let Some(ids) = &req.image_ids {
-                imgs.iter().enumerate().filter(|(_, m)| ids.contains(&m.image.id)).map(|(i, _)| i).collect()
-            } else {
-                imgs.iter()
-                    .enumerate()
-                    .filter(|(_, m)| match req.scope {
-                        LabelScope::Unlabeled => {
-                            matches!(m.image.status, LabelImageStatus::Pending | LabelImageStatus::Failed)
-                        }
-                        LabelScope::All => true,
-                    })
-                    .map(|(i, _)| i)
-                    .collect()
-            };
-            if targets.is_empty() {
-                return Err(ApiError::new("invalid_body", "Nothing to label in this scope."));
-            }
-            // In demo mode, label the target images deterministically so the workflow completes cleanly.
-            let mut labeled_now = 0u64;
+                .enumerate()
+                .filter(|(_, m)| match &req.image_ids {
+                    Some(ids) => ids.contains(&m.image.id),
+                    None => {
+                        req.scope == LabelScope::All
+                            || matches!(m.image.status, LabelImageStatus::Pending | LabelImageStatus::Failed)
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+            ensure!(!targets.is_empty(), bad("Nothing to label in this scope."));
+            let n = targets.len() as u64;
             for idx in targets {
                 let m = &mut imgs[idx];
                 m.image.boxes = m.scene().boxes(m.image.width, m.image.height);
-                m.image.status = LabelImageStatus::Labeled;
-                m.image.source = Some(LabelSource::Agent);
-                m.image.error = None;
-                m.image.reviewed = false;
-                labeled_now += 1;
+                (m.image.status, m.image.source, m.image.error, m.image.reviewed) =
+                    (LabelImageStatus::Labeled, Some(LabelSource::Agent), None, false);
             }
-            let counts = recount(imgs);
             let usage = LabelUsage {
-                calls: labeled_now.div_ceil(4),
-                input_tokens: labeled_now * 620,
+                calls: n.div_ceil(4),
+                input_tokens: n * 620,
                 cached_input_tokens: 0,
-                output_tokens: labeled_now * 95,
-                cost_usd: (req.agent == LabelAgentId::Claude).then_some(labeled_now as f64 * 0.0007),
+                output_tokens: n * 95,
+                cost_usd: (req.agent == LabelAgentId::Claude).then_some(n as f64 * 0.0007),
             };
-            let effort = req.effort.unwrap_or(agent.default_effort);
             let model = req.model.clone().or(agent.default_model);
             let run = LabelRun {
                 id: format!("lr_{:04x}", (hash(id) ^ d.seq) & 0xFFFF),
                 agent: req.agent,
                 model: model.clone(),
-                effort,
+                effort: req.effort.unwrap_or(agent.default_effort),
                 fast: req.fast,
                 started: time::format(now),
                 finished: Some(time::format(now)),
-                total: labeled_now,
-                done: labeled_now,
+                total: n,
+                done: n,
                 failed: 0,
                 outcome: Some(LabelOutcome::Completed),
                 error: None,
@@ -472,48 +369,35 @@ impl MockBench {
                 usage,
             };
             d.seq += 1;
+            sync_counts(d, id);
             let job = find_job_mut(&mut d.jobs, id)?;
-            job.counts = counts;
             job.usage.add(&usage);
-            job.run = Some(run);
-            job.status = LabelJobStatus::Idle;
+            (job.run, job.status) = (Some(run), LabelJobStatus::Idle);
             let snap = job.clone();
-            d.label_logs.entry(id.to_string()).or_default().push(LogLine {
-                t: time::format(now),
-                level: LogLevel::Info,
-                message: format!(
-                    "{}/{}: labeled {} images",
-                    req.agent.as_str(),
-                    model.as_deref().unwrap_or("default"),
-                    labeled_now
-                ),
-            });
+            let msg = format!(
+                "{}/{}: labeled {n} images",
+                req.agent.as_str(),
+                model.as_deref().unwrap_or("default")
+            );
+            push_log(&mut d.label_logs, id, now, msg);
             Ok(snap)
         })
     }
 
-    pub fn stop_labeling(
-        &self,
-        id: &str,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<LabelJob> {
-        self.with(datasets, models, |d, _, now| {
+    pub fn stop_labeling(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
+        self.with(ctx, |d, _, now| {
             let job = find_job_mut(&mut d.jobs, id)?;
-            if !job.status.is_active() {
-                return Err(ApiError::new("label_job_not_active", "No agent run is active."));
-            }
+            ensure!(job.status.is_active(), err("label_job_not_active", "No agent run is active."));
             job.status = LabelJobStatus::Idle;
             if let Some(r) = job.run.as_mut() {
-                r.outcome = Some(LabelOutcome::Stopped);
-                r.finished = Some(time::format(now));
+                (r.outcome, r.finished) = (Some(LabelOutcome::Stopped), Some(time::format(now)));
             }
             Ok(job.clone())
         })
     }
 
-    pub fn label_logs(&self, id: &str, datasets: &[DatasetFixture], models: &[Model]) -> ApiResult<RunLogs> {
-        self.with(datasets, models, |d, _, _| {
+    pub fn label_logs(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<RunLogs> {
+        self.with(ctx, |d, _, _| {
             let _ = find_job(&d.jobs, id)?;
             let lines = d.label_logs.get(id).cloned().unwrap_or_default();
             let total = lines.len() as u64;
@@ -527,7 +411,7 @@ impl MockBench {
         datasets: Vec<DatasetFixture>,
         models: Vec<Model>,
     ) -> ApiResult<LabelSubscription> {
-        let initial = this.label_job(id, &datasets, &models)?;
+        let initial = this.with((&datasets, &models), |d, _, _| Ok(find_job(&d.jobs, id)?.clone()))?;
         let (tx, rx) = channel();
         let (sub, cancel) = LabelSubscription::new(rx);
         let _ = tx.send(LabelEvent::Job(Box::new(initial.clone())));
@@ -537,18 +421,19 @@ impl MockBench {
         let jid = id.to_string();
         let mut last_job = initial;
         let mut last_log_len = this
-            .with(&datasets, &models, |d, _, _| Ok(d.label_logs.get(&jid).map_or(0, Vec::len)))
+            .with((&datasets, &models), |d, _, _| Ok(d.label_logs.get(&jid).map_or(0, Vec::len)))
             .unwrap_or(0);
         std::thread::spawn(move || {
-            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            while !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let snap = this.with(&datasets, &models, |d, _, _| {
-                    let j = find_job(&d.jobs, &jid)?.clone();
-                    let logs = d.label_logs.get(&jid).cloned().unwrap_or_default();
-                    Ok((j, logs))
+                let snap = this.with((&datasets, &models), |d, _, _| {
+                    Ok((
+                        find_job(&d.jobs, &jid)?.clone(),
+                        d.label_logs.get(&jid).cloned().unwrap_or_default(),
+                    ))
                 });
                 let Ok((job, logs)) = snap else { break };
                 if job != last_job {
@@ -558,10 +443,8 @@ impl MockBench {
                     }
                 }
                 if logs.len() > last_log_len {
-                    for line in &logs[last_log_len..] {
-                        if tx.send(LabelEvent::Log(line.clone())).is_err() {
-                            return;
-                        }
+                    if logs[last_log_len..].iter().any(|l| tx.send(LabelEvent::Log(l.clone())).is_err()) {
+                        return;
                     }
                     last_log_len = logs.len();
                 }
@@ -574,20 +457,16 @@ impl MockBench {
         &self,
         id: &str,
         req: &LabelDatasetRequest,
-        datasets: &[DatasetFixture],
-        models: &[Model],
+        ctx: BenchCtx<'_>,
     ) -> ApiResult<Dataset> {
-        if !(0.0..=0.5).contains(&req.val_fraction) || !req.val_fraction.is_finite() {
-            return Err(ApiError::new("invalid_body", "val_fraction must be between 0 and 0.5."));
-        }
-        self.with(datasets, models, |d, _, now| {
+        ensure!(
+            (0.0..=0.5).contains(&req.val_fraction) && req.val_fraction.is_finite(),
+            bad("val_fraction must be between 0 and 0.5.")
+        );
+        self.with(ctx, |d, _, now| {
             let job = find_job_mut(&mut d.jobs, id)?;
-            if job.status.is_active() {
-                return Err(ApiError::new("label_job_active", "Wait for the agent run to finish."));
-            }
-            if job.counts.labeled == 0 {
-                return Err(ApiError::new("invalid_dataset", "Label at least one image first."));
-            }
+            ensure!(!job.status.is_active(), err("label_job_active", "Wait for the agent run to finish."));
+            ensure!(job.counts.labeled > 0, err("invalid_dataset", "Label at least one image first."));
             let name =
                 req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&job.name).to_string();
             let labeled = job.counts.labeled;
@@ -607,11 +486,12 @@ impl MockBench {
                 stats: None,
                 revision: None,
             };
-            d.label_logs.entry(id.to_string()).or_default().push(LogLine {
-                t: time::format(now),
-                level: LogLevel::Info,
-                message: format!("exported dataset {name} ({train} train, {val} val)"),
-            });
+            push_log(
+                &mut d.label_logs,
+                id,
+                now,
+                format!("exported dataset {name} ({train} train, {val} val)"),
+            );
             Ok(ds)
         })
     }
@@ -619,15 +499,13 @@ impl MockBench {
 
 pub(super) fn seed_default_label_data(
     jobs: &mut [LabelJob],
-) -> (std::collections::HashMap<String, Vec<MockLabelImage>>, std::collections::HashMap<String, Vec<LogLine>>)
-{
-    let mut images_map = std::collections::HashMap::new();
-    let mut logs_map = std::collections::HashMap::new();
+) -> (HashMap<String, Vec<MockLabelImage>>, HashMap<String, Vec<LogLine>>) {
+    let (mut images_map, mut logs_map) = (HashMap::new(), HashMap::new());
     for job in jobs.iter_mut() {
         let labeled = job.counts.labeled;
         let pending = job.counts.pending.saturating_sub(2);
-        let failed = job.counts.pending - pending;
-        let (imgs, counts, logs) = seed_job_images(&job.id, job.classes.len(), labeled, pending, failed);
+        let (imgs, counts, logs) =
+            seed_job_images(&job.id, job.classes.len(), labeled, pending, job.counts.pending - pending);
         job.counts = counts;
         images_map.insert(job.id.clone(), imgs);
         logs_map.insert(job.id.clone(), logs);

@@ -1,66 +1,40 @@
-//! Self-improvement loops: listing, starting, stopping and deleting them, and how a started loop runs
-//! through its generations on the demo's clock.
+//! Self-improvement loops: listing, starting, stopping, deleting, and advancing started loops.
 
-use crate::api::mock::DatasetFixture;
+use crate::api::mock::ensure;
 use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
-use super::{MockBench, find_bench, find_bench_mut};
+use super::{
+    BenchCtx, MockBench, bad, empty_generation, err, find_bench, find_bench_mut, find_loop, find_loop_mut,
+};
 
 impl MockBench {
-    pub fn loops(
-        &self,
-        id: &str,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<Vec<BenchLoop>> {
-        self.with(datasets, models, |d, _, _| {
-            let b = find_bench(&d.benches, id)?;
-            let mut out = b.loops.clone();
+    pub fn loops(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchLoop>> {
+        self.with(ctx, |d, _, _| {
+            let mut out = find_bench(&d.benches, id)?.loops.clone();
             out.sort_by(|a, b| b.created.cmp(&a.created));
             Ok(out)
         })
     }
 
-    pub fn start_loop(
-        &self,
-        id: &str,
-        req: &StartBenchLoop,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<BenchLoop> {
-        self.with(datasets, models, |d, dt, now| {
-            let teacher = models
-                .iter()
-                .find(|m| m.id == req.teacher)
-                .ok_or_else(|| ApiError::new("model_not_found", format!("No model {}", req.teacher)))?;
+    pub fn start_loop(&self, id: &str, req: &StartBenchLoop, ctx: BenchCtx<'_>) -> ApiResult<BenchLoop> {
+        self.with(ctx, |d, dt, now| {
+            let teacher = ctx.1.iter().find(|m| m.id == req.teacher)
+                .ok_or_else(|| err("model_not_found", format!("No model {}", req.teacher)))?;
             d.seq += 1;
             let seq = d.seq;
             let b = find_bench_mut(&mut d.benches, id)?;
-            if teacher.classes.len() != b.bench.classes.len()
-                || !teacher
-                    .classes
-                    .iter()
-                    .zip(&b.bench.classes)
-                    .all(|(a, c)| a.eq_ignore_ascii_case(c))
-            {
-                return Err(ApiError::new(
-                    "bench_class_mismatch",
-                    format!("{} does not have {}'s classes in order.", teacher.name, b.bench.name),
-                ));
-            }
+            ensure!(
+                teacher.classes.len() == b.bench.classes.len()
+                    && teacher.classes.iter().zip(&b.bench.classes).all(|(a, c)| a.eq_ignore_ascii_case(c)),
+                err("bench_class_mismatch", format!("{} does not have {}'s classes in order.", teacher.name, b.bench.name))
+            );
             let gens = req.generations.unwrap_or(1);
-            if !(1..=5).contains(&gens) {
-                return Err(ApiError::new("invalid_body", "generations must be 1 to 5."));
-            }
+            ensure!((1..=5).contains(&gens), bad("generations must be 1 to 5."));
             let lid = format!("bl_{:04x}", (hash(&format!("bl-{seq}")) & 0xFFFF).max(1));
-            let name = req
-                .name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("{} loop", teacher.name));
-            let teacher_entry = b.entries.iter().find(|e| {
+            let name = req.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("{} loop", teacher.name));
+            let te = b.entries.iter().find(|e| {
                 matches!(&e.entry.contestant, BenchContestant::Model { model_id, .. } if *model_id == teacher.id)
                     && e.entry.status == BenchEntryStatus::Done
                     && e.entry.fingerprint == b.bench.fingerprint
@@ -71,41 +45,21 @@ impl MockBench {
                 run_id: teacher.run_id.clone(),
                 model_id: Some(teacher.id.clone()),
                 model_name: Some(teacher.name.clone()),
-                entry_id: teacher_entry.map(|e| e.entry.id.clone()),
-                score: teacher_entry.and_then(|e| e.entry.score.as_ref().map(|s| s.total)),
-                map50_95: teacher_entry.and_then(|e| e.entry.map50_95),
-                ci95: teacher_entry.and_then(|e| e.entry.ci95),
+                entry_id: te.map(|e| e.entry.id.clone()),
+                score: te.and_then(|e| e.entry.score.as_ref().map(|s| s.total)),
+                map50_95: te.and_then(|e| e.entry.map50_95),
+                ci95: te.and_then(|e| e.entry.ci95),
             };
-            let phase = if g0.map50_95.is_some() {
-                BenchLoopPhase::Labeling
-            } else {
-                BenchLoopPhase::Benchmarking
-            };
+            let phase = if g0.map50_95.is_some() { BenchLoopPhase::Labeling } else { BenchLoopPhase::Benchmarking };
             let mut generations = vec![g0];
             if phase == BenchLoopPhase::Labeling {
-                generations.push(BenchGeneration {
-                    generation: 1,
-                    labels: None,
-                    run_id: None,
-                    model_id: None,
-                    model_name: None,
-                    entry_id: None,
-                    score: None,
-                    map50_95: None,
-                    ci95: None,
-                });
+                generations.push(empty_generation(1));
             }
             let mut config = req.clone();
             config.generations = Some(gens);
-            if config.student.arch.is_none() {
-                config.student.arch = Some(teacher.arch.as_str().to_string());
-            }
-            if config.student.epochs.is_none() {
-                config.student.epochs = Some(30);
-            }
-            if config.student.imgsz.is_none() {
-                config.student.imgsz = Some(teacher.imgsz);
-            }
+            config.student.arch.get_or_insert_with(|| teacher.arch.as_str().into());
+            config.student.epochs.get_or_insert(30);
+            config.student.imgsz.get_or_insert(teacher.imgsz);
             let lp = BenchLoop {
                 id: lid,
                 bench_id: b.bench.id.clone(),
@@ -126,60 +80,31 @@ impl MockBench {
         })
     }
 
-    pub fn stop_loop(
-        &self,
-        id: &str,
-        loop_id: &str,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<BenchLoop> {
-        self.with(datasets, models, |d, _, now| {
-            let b = find_bench_mut(&mut d.benches, id)?;
-            let lp = b
-                .loops
-                .iter_mut()
-                .find(|l| l.id == loop_id)
-                .ok_or_else(|| ApiError::new("bench_loop_not_found", format!("No loop {loop_id}")))?;
-            if !lp.status.is_active() {
-                return Err(ApiError::new("bench_loop_not_active", "The loop is no longer running."));
-            }
-            lp.status = BenchLoopStatus::Stopped;
-            lp.phase = None;
-            lp.finished = Some(time::format(now));
+    pub fn stop_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchLoop> {
+        self.with(ctx, |d, _, now| {
+            let lp = find_loop_mut(&mut find_bench_mut(&mut d.benches, id)?.loops, loop_id)?;
+            ensure!(lp.status.is_active(), err("bench_loop_not_active", "The loop is no longer running."));
+            (lp.status, lp.phase, lp.finished) = (BenchLoopStatus::Stopped, None, Some(time::format(now)));
             Ok(lp.clone())
         })
     }
 
-    pub fn delete_loop(
-        &self,
-        id: &str,
-        loop_id: &str,
-        datasets: &[DatasetFixture],
-        models: &[Model],
-    ) -> ApiResult<()> {
-        self.with(datasets, models, |d, _, _| {
+    pub fn delete_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
+        self.with(ctx, |d, _, _| {
             let b = find_bench_mut(&mut d.benches, id)?;
-            let lp = b
-                .loops
-                .iter()
-                .find(|l| l.id == loop_id)
-                .ok_or_else(|| ApiError::new("bench_loop_not_found", format!("No loop {loop_id}")))?;
-            if lp.status.is_active() {
-                return Err(ApiError::new("bench_loop_active", "Stop the loop before deleting it."));
-            }
+            ensure!(
+                !find_loop(&b.loops, loop_id)?.status.is_active(),
+                err("bench_loop_active", "Stop the loop before deleting it.")
+            );
             b.loops.retain(|l| l.id != loop_id);
             Ok(())
         })
     }
 }
 
-/// Seconds a demo loop spends on one generation: labeling the pool, training the student, then
-/// benchmarking it (a teacher without an entry here is benchmarked first, for [`LOOP_TEACHER_S`]).
 pub(super) const LOOP_GEN_S: f64 = 4.0;
 pub(super) const LOOP_TEACHER_S: f64 = 2.0;
 
-/// A loop started `t` seconds ago, as the demo runs it: each generation's student scores a little
-/// higher than the last, so a long enough loop improves.
 pub(super) fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
     let gens = lp.config.generations.unwrap_or(1).max(1) as usize;
     let mut t = t.max(0.0);
@@ -189,9 +114,7 @@ pub(super) fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
             return;
         }
         let g0 = &mut lp.generations[0];
-        g0.score = Some(50.0);
-        g0.map50_95 = Some(0.40);
-        g0.ci95 = Some([0.37, 0.43]);
+        (g0.score, g0.map50_95, g0.ci95) = (Some(50.0), Some(0.40), Some([0.37, 0.43]));
         t -= LOOP_TEACHER_S;
     }
     let base = lp.generations[0].clone();
@@ -220,8 +143,6 @@ pub(super) fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
         });
     }
     if done == gens {
-        // As docs/BENCH.md defines it: the last generation's mAP against the first teacher's interval,
-        // its bounds included in Held.
         let last = lp.generations.last().and_then(|g| g.map50_95);
         let ci0 = base.ci95.unwrap_or([base_map, base_map]);
         lp.verdict = Some(match last {
@@ -229,9 +150,7 @@ pub(super) fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
             Some(m) if m < ci0[0] => BenchLoopVerdict::Regressed,
             _ => BenchLoopVerdict::Held,
         });
-        lp.status = BenchLoopStatus::Done;
-        lp.phase = None;
-        lp.finished = Some(time::format(now));
+        (lp.status, lp.phase, lp.finished) = (BenchLoopStatus::Done, None, Some(time::format(now)));
         return;
     }
     let within = t - done as f64 * LOOP_GEN_S;
@@ -242,27 +161,25 @@ pub(super) fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
     } else {
         BenchLoopPhase::Benchmarking
     });
-    lp.generations.push(BenchGeneration {
-        generation: done as u32 + 1,
-        labels: None,
-        run_id: None,
-        model_id: None,
-        model_name: None,
-        entry_id: None,
-        score: None,
-        map50_95: None,
-        ci95: None,
-    });
+    lp.generations.push(empty_generation(done as u32 + 1));
 }
 
 #[cfg(test)]
 mod tests {
     use crate::api::mock::MockBackend;
     use crate::api::*;
+
+    fn fresh_running_loop(generations: u32) -> BenchLoop {
+        let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0);
+        lp.status = BenchLoopStatus::Running;
+        lp.config.generations = Some(generations);
+        lp.generations.truncate(1);
+        lp
+    }
+
     #[test]
     fn a_loop_starts_first_in_the_list() {
         let m = MockBackend::new(0, true);
-        // The benchmark's best model that the server still has (a loop's students may be gone).
         let models = m.models().unwrap();
         let teacher = m.bench_entries("bn_5e12").unwrap().into_iter().find_map(|e| match e.contestant {
             BenchContestant::Model { model_id, .. }
@@ -282,52 +199,37 @@ mod tests {
             student: BenchStudent { epochs: Some(10), ..BenchStudent::default() },
         };
         let l = m.start_bench_loop("bn_5e12", &req).unwrap();
-        assert!(l.status.is_active());
-        assert_eq!(m.bench_loops("bn_5e12").unwrap()[0].id, l.id);
+        assert!(l.status.is_active() && m.bench_loops("bn_5e12").unwrap()[0].id == l.id);
     }
 
     #[test]
     fn a_started_loop_runs_its_generations_and_ends() {
-        let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0);
-        lp.status = BenchLoopStatus::Running;
-        lp.config.generations = Some(2);
-        lp.generations.truncate(1);
-        lp.generations[0].map50_95 = None;
-        lp.generations[0].score = None;
-        // A teacher without an entry is benchmarked first.
+        let mut lp = fresh_running_loop(2);
+        (lp.generations[0].map50_95, lp.generations[0].score) = (None, None);
         super::step_loop(&mut lp, 1.0, 0);
         assert_eq!(lp.phase, Some(BenchLoopPhase::Benchmarking));
-        // Then each generation labels, trains and is benchmarked.
         super::step_loop(&mut lp, super::LOOP_TEACHER_S + 2.0, 0);
         assert_eq!((lp.phase, lp.generations.len()), (Some(BenchLoopPhase::Training), 2));
         assert!(lp.generations[0].map50_95.is_some() && lp.generations[1].map50_95.is_none());
         super::step_loop(&mut lp, super::LOOP_TEACHER_S + 2.0 * super::LOOP_GEN_S, 0);
-        assert_eq!(lp.status, BenchLoopStatus::Done);
-        assert_eq!(lp.generations.len(), 3);
+        assert_eq!(
+            (lp.status, lp.generations.len(), lp.verdict),
+            (BenchLoopStatus::Done, 3, Some(BenchLoopVerdict::Improved))
+        );
         assert!(lp.generations.iter().all(|g| g.map50_95.is_some()));
-        assert_eq!(lp.verdict, Some(BenchLoopVerdict::Improved));
     }
 
     #[test]
     fn a_loop_verdict_compares_the_students_map_with_the_teachers_interval() {
-        let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0);
-        lp.status = BenchLoopStatus::Running;
-        lp.config.generations = Some(1);
-        lp.generations.truncate(1);
-        // A teacher at 0.624 (0.607–0.642): the student's 0.654 is above the interval, though its own
-        // interval's lower bound (0.634) is not.
-        lp.generations[0].map50_95 = Some(0.624);
-        lp.generations[0].ci95 = Some([0.607, 0.642]);
-        lp.generations[0].score = Some(67.0);
+        let mut lp = fresh_running_loop(1);
+        (lp.generations[0].map50_95, lp.generations[0].ci95, lp.generations[0].score) =
+            (Some(0.624), Some([0.607, 0.642]), Some(67.0));
         super::step_loop(&mut lp, super::LOOP_GEN_S, 0);
         assert_eq!(lp.verdict, Some(BenchLoopVerdict::Improved));
-        // On the bound itself it holds.
         lp.status = BenchLoopStatus::Running;
         lp.generations.truncate(1);
-        lp.generations[0].map50_95 = Some(0.40);
-        lp.generations[0].ci95 = Some([0.37, 0.43]);
+        (lp.generations[0].map50_95, lp.generations[0].ci95) = (Some(0.40), Some([0.37, 0.43]));
         super::step_loop(&mut lp, super::LOOP_GEN_S, 0);
-        assert_eq!(lp.generations[1].map50_95, Some(0.43));
-        assert_eq!(lp.verdict, Some(BenchLoopVerdict::Held));
+        assert_eq!((lp.generations[1].map50_95, lp.verdict), (Some(0.43), Some(BenchLoopVerdict::Held)));
     }
 }
