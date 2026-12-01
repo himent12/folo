@@ -56,9 +56,11 @@ pub(super) fn norm_apply_wasm<const LN: bool>(
     m: f32,
     r: f32,
 ) -> usize {
-    let (xp, yp, n) = (x.as_ptr(), y.as_mut_ptr(), x.len());
+    let n = x.len();
+    assert!(y.len() == n && w.is_none_or(|s| s.len() == n) && b.is_none_or(|s| s.len() == n));
+    let (xp, yp) = (x.as_ptr(), y.as_mut_ptr());
     let (wp, bp) = (w.map_or(std::ptr::null(), <[f32]>::as_ptr), b.map_or(std::ptr::null(), <[f32]>::as_ptr));
-    // SAFETY: caller asserted lengths == n.
+    // SAFETY: lengths asserted above.
     unsafe {
         match (w.is_some(), b.is_some()) {
             (true, true) => norm_apply_wasm_k::<LN, true, true>(xp, yp, wp, bp, n, m, r),
@@ -114,6 +116,7 @@ pub(super) fn norm_bwd_sums_wasm<const LN: bool>(
     m: f32,
     r: f32,
 ) -> (f32, f32, f32) {
+    assert!(g.len() == x.len() && w.is_none_or(|s| s.len() == x.len()));
     match w {
         Some(w) => norm_bwd_sums_wasm_k::<LN, true>(x, g, w, m, r),
         None => norm_bwd_sums_wasm_k::<LN, false>(x, g, &[], m, r),
@@ -157,8 +160,16 @@ pub(super) fn norm_bwd_write_wasm<const LN: bool>(
     out: &mut BwdOuts<'_>,
     c: BwdCoeffs,
 ) -> usize {
+    let n = x.len();
+    assert!(
+        g.len() == n
+            && out.dx.len() == n
+            && w.is_none_or(|s| s.len() == n)
+            && out.dw.as_ref().is_none_or(|s| s.len() == n)
+            && out.db.as_ref().is_none_or(|s| s.len() == n)
+    );
     let (has_w, has_dw, has_db) = (w.is_some(), out.dw.is_some(), LN && out.db.is_some());
     let ptrs = BwdPtrs::new(x, g, w, out);
-    // SAFETY: caller asserted lengths == x.len() and mutable slices are disjoint.
-    unsafe { dispatch_bwd_write_bools!(has_w, has_dw, has_db, norm_bwd_write_wasm_k, LN, ptrs, x.len(), c) }
+    // SAFETY: lengths asserted above and mutable slices are disjoint.
+    unsafe { dispatch_bwd_write_bools!(has_w, has_dw, has_db, norm_bwd_write_wasm_k, LN, ptrs, n, c) }
 }

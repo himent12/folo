@@ -83,7 +83,7 @@ fn par_planes_pair_init<S>(
 #[inline]
 fn row_ew<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) {
     if OP <= 1 {
-        debug_assert_eq!(dst.len(), src.len());
+        assert_eq!(dst.len(), src.len());
     }
     // SAFETY: AVX2 detected when selected.
     let done = super::simd_done!(
@@ -100,7 +100,7 @@ fn row_ew<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn row_ew_avx2<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) -> usize {
+unsafe fn row_ew_avx2<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) -> usize {
     use std::arch::x86_64::*;
     let (kv, (dc, _)) = (_mm256_set1_ps(k), dst.as_chunks_mut::<8>());
     for (idx, d) in dc.iter_mut().enumerate() {
@@ -177,18 +177,20 @@ fn padded_extents(h: usize, w: usize, p: &Pool2dParams, [oh, ow]: [usize; 2]) ->
     })
 }
 
+#[inline]
+fn clipped_range(o: usize, s: usize, pad: usize, k: usize, n: usize) -> std::ops::Range<usize> {
+    (o * s).saturating_sub(pad)..(o * s + k).saturating_sub(pad).min(n)
+}
+
 fn clipped_ranges(
     h: usize,
     w: usize,
     p: &Pool2dParams,
     [oh, ow]: [usize; 2],
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
-    let r = |o: usize, s: usize, pad: usize, k: usize, n: usize| {
-        (o * s).saturating_sub(pad)..(o * s + k).saturating_sub(pad).min(n)
-    };
     (
-        (0..ow).map(|ox| r(ox, p.stride[1], p.padding[1], p.kernel[1], w)).collect(),
-        (0..oh).map(|oy| r(oy, p.stride[0], p.padding[0], p.kernel[0], h)).collect(),
+        (0..ow).map(|ox| clipped_range(ox, p.stride[1], p.padding[1], p.kernel[1], w)).collect(),
+        (0..oh).map(|oy| clipped_range(oy, p.stride[0], p.padding[0], p.kernel[0], h)).collect(),
     )
 }
 
@@ -467,9 +469,15 @@ pub(crate) fn avg_pool2d_backward(
     if gx.is_empty() || oh * ow == 0 {
         return gx;
     }
-    let ([kh, kw], [_sh, sw], [_ph, pw]) = (p.kernel, p.stride, p.padding);
+    let ([kh, kw], [sh, sw], [ph, pw]) = (p.kernel, p.stride, p.padding);
     let (inv, fast_dup2) = (1.0 / (kh * kw) as f32, sw == 2 && kw == 2 && pw == 0 && 2 * ow == w);
-    let ((xs, ys), gx_len) = (clipped_ranges(h, w, p, [oh, ow]), gx.len());
+    let xs: Vec<_> = if fast_dup2 || sw == 1 {
+        Vec::new()
+    } else {
+        (0..ow).map(|ox| clipped_range(ox, sw, pw, kw, w)).collect()
+    };
+    let ys: Vec<_> = (0..oh).map(|oy| clipped_range(oy, sh, ph, kh, h)).collect();
+    let gx_len = gx.len();
     par_planes_init(&mut gx, np, h * w, h * w, gx_len, Vec::new, |rv, pl, gp| {
         let gs = &g[pl * oh * ow..(pl + 1) * oh * ow];
         rv.clear();

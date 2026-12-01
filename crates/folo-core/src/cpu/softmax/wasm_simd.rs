@@ -8,6 +8,23 @@ use super::COL_TILE;
 use crate::cpu::elementwise::{exp_scalar, exp4_wasm, fast_exp, ln_scalar, ln4_wasm};
 
 macro_rules! wasm_tile_loop {
+    (x2, $tw:expr, $j:ident => $v:expr; $jj:ident => $s:expr) => {{
+        let (v8, v4, mut $j) = ($tw / 8 * 8, $tw / 4 * 4, 0usize);
+        while $j < v8 {
+            $v;
+            {
+                let $j = $j + 4;
+                $v;
+            }
+            $j += 8;
+        }
+        if $j < v4 {
+            $v;
+        }
+        for $jj in v4..$tw {
+            $s;
+        }
+    }};
     ($tw:expr, $j:ident => $v:expr; $jj:ident => $s:expr) => {{
         let (v4, mut $j) = ($tw / 4 * 4, 0usize);
         while $j < v4 {
@@ -85,6 +102,9 @@ pub(super) fn row_max_and_nan_wasm(src: &[f32]) -> (f32, bool) {
 }
 
 pub(super) fn exp_shifted_sum_wasm<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32) -> f32 {
+    if WRITE {
+        assert_eq!(src.len(), dst.len());
+    }
     let (mv, mut acc) = (f32x4_splat(m), [f32x4_splat(0.0); 4]);
     let ((sc, sr), dp) = (src.as_chunks::<16>(), dst.as_mut_ptr());
     for (idx, s) in sc.iter().enumerate() {
@@ -112,16 +132,25 @@ pub(super) fn exp_shifted_sum_wasm<const WRITE: bool>(src: &[f32], dst: &mut [f3
 }
 
 pub(super) fn apply_row_pass_wasm<const MODE: u8>(src: &[f32], dst: &mut [f32], m: f32, k1: f32) -> usize {
+    if MODE != 0 {
+        assert_eq!(src.len(), dst.len());
+    }
     let ((mv, kv), (dc, _)) = ((f32x4_splat(m), f32x4_splat(k1)), dst.as_chunks_mut::<8>());
     for (idx, d) in dc.iter_mut().enumerate() {
-        // SAFETY: `d` is 8 floats; when `MODE != 0`, `src.len() == dst.len()`.
+        // SAFETY: `d` is 8 floats; when `MODE != 0`, `src.len() == dst.len()` was asserted above.
         unsafe {
-            let (dp, sp) = (d.as_mut_ptr(), src.as_ptr().add(idx * 8));
+            let dp = d.as_mut_ptr();
             for off in [0usize, 4] {
                 let out = match MODE {
                     0 => f32x4_mul(v128_load(dp.add(off) as *const v128), kv),
-                    1 => f32x4_sub(f32x4_sub(v128_load(sp.add(off) as *const v128), mv), kv),
-                    _ => f32x4_mul(fast_exp4(f32x4_sub(v128_load(sp.add(off) as *const v128), mv)), kv),
+                    1 => f32x4_sub(
+                        f32x4_sub(v128_load(src.as_ptr().add(idx * 8 + off) as *const v128), mv),
+                        kv,
+                    ),
+                    _ => f32x4_mul(
+                        fast_exp4(f32x4_sub(v128_load(src.as_ptr().add(idx * 8 + off) as *const v128), mv)),
+                        kv,
+                    ),
                 };
                 v128_store(dp.add(off) as *mut v128, out);
             }
@@ -146,7 +175,7 @@ pub(super) unsafe fn softmax_col_tile_wasm<const LOG: bool>(
     unsafe {
         for r in 0..d {
             let srow = &src[r * inner + c0..r * inner + c0 + tw];
-            wasm_tile_loop!(tw, j => {
+            wasm_tile_loop!(x2, tw, j => {
                 let mp = m.as_mut_ptr().add(j) as *mut v128;
                 v128_store(mp, f32x4_pmax(v128_load(mp as *const v128), v128_load(srow.as_ptr().add(j) as *const v128)));
             }; jj => m[jj] = m[jj].max(srow[jj]));
@@ -189,6 +218,9 @@ pub(super) unsafe fn softmax_col_tile_wasm<const LOG: bool>(
 }
 
 pub(super) fn reduce_block_wasm<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
+    if DOT {
+        assert_eq!(g.len(), y.len());
+    }
     let ((gc, gr), mut acc) = (g.as_chunks::<16>(), [f32x4_splat(0.0); 4]);
     for (idx, gs) in gc.iter().enumerate() {
         // SAFETY: `gs` is 16 floats; when `DOT`, `y.len() == g.len()`.
@@ -220,6 +252,7 @@ pub(super) fn softmax_bwd_row_apply_wasm<const LOG: bool>(
     out: &mut [f32],
     red: f32,
 ) -> usize {
+    assert!(y.len() == g.len() && y.len() == out.len());
     let ((yc, _), (gc, _), (oc, _), rv) =
         (y.as_chunks::<8>(), g.as_chunks::<8>(), out.as_chunks_mut::<8>(), f32x4_splat(red));
     for ((ys, gs), os) in yc.iter().zip(gc).zip(oc.iter_mut()) {

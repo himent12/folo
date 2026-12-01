@@ -506,11 +506,33 @@ macro_rules! dispatch_bwd_write_bools {
 pub(super) use dispatch_bwd_write_bools;
 
 #[inline]
-fn norm_bwd_write<const LN: bool>(
+fn norm_bwd_write_scalar<const LN: bool>(
     x: &[f32],
     g: &[f32],
     w: Option<&[f32]>,
     mut out: BwdOuts<'_>,
+    c: BwdCoeffs,
+) {
+    for i in 0..x.len() {
+        let xh = if LN { (x[i] - c.mean) * c.rstd } else { x[i] * c.rstd };
+        let gv = g[i];
+        let gw = w.map_or(gv, |w| gv * w[i]);
+        out.dx[i] = if LN { c.rstd * (gw - (c.c1 + xh * c.c2)) } else { c.rstd * (gw - xh * c.c2) };
+        if let Some(ref mut dw) = out.dw {
+            dw[i] += gv * xh;
+        }
+        if LN && let Some(ref mut db) = out.db {
+            db[i] += gv;
+        }
+    }
+}
+
+#[inline]
+fn norm_bwd_write<const LN: bool>(
+    x: &[f32],
+    g: &[f32],
+    w: Option<&[f32]>,
+    #[allow(unused_mut)] mut out: BwdOuts<'_>,
     c: BwdCoeffs,
 ) {
     let n = x.len();
@@ -530,17 +552,18 @@ fn norm_bwd_write<const LN: bool>(
         },
         wasm: n >= 4 => wasm_simd::norm_bwd_write_wasm::<LN>(x, g, w, &mut out, c),
     );
-    for i in done..n {
-        let xh = if LN { (x[i] - c.mean) * c.rstd } else { x[i] * c.rstd };
-        let gv = g[i];
-        let gw = w.map_or(gv, |w| gv * w[i]);
-        out.dx[i] = if LN { c.rstd * (gw - (c.c1 + xh * c.c2)) } else { c.rstd * (gw - xh * c.c2) };
-        if let Some(ref mut dw) = out.dw {
-            dw[i] += gv * xh;
-        }
-        if LN && let Some(ref mut db) = out.db {
-            db[i] += gv;
-        }
+    if done < n {
+        norm_bwd_write_scalar::<LN>(
+            &x[done..],
+            &g[done..],
+            w.map(|v| &v[done..]),
+            BwdOuts {
+                dx: &mut out.dx[done..],
+                dw: out.dw.map(|v| &mut v[done..]),
+                db: out.db.map(|v| &mut v[done..]),
+            },
+            c,
+        );
     }
 }
 
@@ -587,22 +610,12 @@ pub(super) fn norm_backward<const LN: bool>(
         return (dx, dw, db);
     }
 
-    let rows_per = outer.div_ceil((total / CHUNK).clamp(1, 64)).max(1);
-    let n_blocks = outer.div_ceil(rows_per);
-    let mut dw_parts: Vec<Vec<f32>> =
-        if need_w { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
-    let mut db_parts: Vec<Vec<f32>> =
-        if need_b { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
-    let dw_ptrs: Vec<_> = dw_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-    let db_ptrs: Vec<_> = db_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-    run_tasks(n_blocks, total >= PAR_MIN, &|b| {
-        // SAFETY: block `b` owns distinct `dw_parts[b]`, `db_parts[b]`, and rows `b*rows_per..` of `dx`.
-        let mut dw_b = need_w.then(|| unsafe { std::slice::from_raw_parts_mut(dw_ptrs[b].ptr(), d) });
-        let mut db_b = need_b.then(|| unsafe { std::slice::from_raw_parts_mut(db_ptrs[b].ptr(), d) });
-        for o in b * rows_per..((b + 1) * rows_per).min(outer) {
+    let run_rows = |start: usize, end: usize, mut dw_b: Option<&mut [f32]>, mut db_b: Option<&mut [f32]>| {
+        for o in start..end {
             let s = o * d;
             let (rx, rg, m, r) = (&x[s..s + d], &grad[s..s + d], if LN { mean[o] } else { 0.0 }, rstd[o]);
             let c = norm_bwd_coeffs_row::<LN>(rx, rg, w, m, r, inv_d, false);
+            // SAFETY: caller ensures `start..end` owns disjoint rows of `dx`.
             let dxs = unsafe { std::slice::from_raw_parts_mut(dx_ptr.ptr().add(s), d) };
             norm_bwd_write::<LN>(
                 rx,
@@ -612,6 +625,25 @@ pub(super) fn norm_backward<const LN: bool>(
                 c,
             );
         }
+    };
+    let rows_per = outer.div_ceil((total / CHUNK).clamp(1, 64)).max(1);
+    let n_blocks = outer.div_ceil(rows_per);
+    if n_blocks == 1 {
+        let (mut dw, mut db) = (need_w.then(|| alloc_zeroed(d)), need_b.then(|| alloc_zeroed(d)));
+        run_rows(0, outer, dw.as_deref_mut(), db.as_deref_mut());
+        return (dx, dw, db);
+    }
+    let mut dw_parts: Vec<Vec<f32>> =
+        if need_w { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
+    let mut db_parts: Vec<Vec<f32>> =
+        if need_b { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
+    let dw_ptrs: Vec<_> = dw_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+    let db_ptrs: Vec<_> = db_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+    run_tasks(n_blocks, total >= PAR_MIN, &|b| {
+        // SAFETY: block `b` owns distinct `dw_parts[b]`, `db_parts[b]`, and rows `b*rows_per..` of `dx`.
+        let dw_b = need_w.then(|| unsafe { std::slice::from_raw_parts_mut(dw_ptrs[b].ptr(), d) });
+        let db_b = need_b.then(|| unsafe { std::slice::from_raw_parts_mut(db_ptrs[b].ptr(), d) });
+        run_rows(b * rows_per, ((b + 1) * rows_per).min(outer), dw_b, db_b);
     });
     (dx, need_w.then(|| tree_sum_vecs(dw_parts)), need_b.then(|| tree_sum_vecs(db_parts)))
 }

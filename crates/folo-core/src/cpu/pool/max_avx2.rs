@@ -76,9 +76,8 @@ pub(super) fn max_strided<const UNIT_STRIDE: bool>(
     dst: &mut [f32],
 ) {
     let (ow, stride) = (dst.len(), if UNIT_STRIDE { 1 } else { tap_stride });
-    assert!(
-        k >= 1 && (k - 1).checked_mul(stride).and_then(|s| s.checked_add(ow)).is_some_and(|n| src.len() >= n)
-    );
+    let need = k.checked_sub(1).and_then(|km1| km1.checked_mul(stride)).and_then(|s| s.checked_add(ow));
+    assert!(need.is_some_and(|n| src.len() >= n));
     // SAFETY: AVX2 detected when selected and bounds asserted above.
     let ox = crate::cpu::simd_done!(
         x86: ow >= 8 && has_avx2() => unsafe { max_strided_avx2::<UNIT_STRIDE>(src, k, stride, dst) },
@@ -219,8 +218,8 @@ pub(super) fn max_strided_idx<const UNIT_STRIDE: bool>(
 ) {
     let (ow, stride) = (dst.v.len(), if UNIT_STRIDE { 1 } else { tap_stride });
     let dst_ok = if UNIT_STRIDE { dst.i32.len() == ow } else { dst.i64.len() == ow };
-    let need = (k - 1).checked_mul(stride).and_then(|s| s.checked_add(ow));
-    assert!(k >= 1 && dst_ok && need.is_some_and(|n| vals.len() >= n && idxs.len() >= n));
+    let need = k.checked_sub(1).and_then(|km1| km1.checked_mul(stride)).and_then(|s| s.checked_add(ow));
+    assert!(dst_ok && need.is_some_and(|n| vals.len() >= n && idxs.len() >= n));
     // SAFETY: AVX2 detected when selected and bounds asserted above.
     let ox = crate::cpu::simd_done!(
         x86: ow >= 8 && has_avx2() => unsafe { max_strided_idx_avx2::<UNIT_STRIDE>(vals, idxs, k, stride, row_base, dst) },

@@ -11,7 +11,7 @@ use crate::cpu::reduce::{REDUCE_BLOCK, tree_combine};
 /// 16-lane `sum(g)` (`!DOT`) or `sum(g * y)` (`DOT`), matching `reduce::sum_slice` bit-for-bit.
 fn reduce_block<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
     if DOT {
-        debug_assert_eq!(g.len(), y.len());
+        assert_eq!(g.len(), y.len());
     }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
@@ -37,7 +37,7 @@ fn reduce_block<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn reduce_block_avx2<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
+unsafe fn reduce_block_avx2<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let ((gc, gr), mut a0, mut a1) = (g.as_chunks::<16>(), _mm256_setzero_ps(), _mm256_setzero_ps());
     for (idx, gs) in gc.iter().enumerate() {
@@ -81,7 +81,7 @@ fn reduce_row_blocked<const DOT: bool>(g: &[f32], y: &[f32]) -> f32 {
 }
 
 fn softmax_bwd_row<const LOG: bool>(y: &[f32], g: &[f32], out: &mut [f32]) {
-    debug_assert!(y.len() == g.len() && y.len() == out.len());
+    assert!(y.len() == g.len() && y.len() == out.len());
     let red = if LOG { reduce_row_blocked::<false>(g, &[]) } else { reduce_row_blocked::<true>(g, y) };
     // SAFETY: AVX2 detected when selected.
     let done = crate::cpu::simd_done!(

@@ -146,7 +146,7 @@ fn row_max_and_nan_avx2(src: &[f32]) -> (f32, bool) {
 /// Sum `fast_exp(src[i] - m)` in exact 16-lane order, optionally storing each `fast_exp` into `dst`.
 fn exp_shifted_sum<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32) -> f32 {
     if WRITE {
-        debug_assert_eq!(src.len(), dst.len());
+        assert_eq!(src.len(), dst.len());
     }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
@@ -180,7 +180,7 @@ fn exp_shifted_sum<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32) -> f
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn exp_shifted_sum_avx2<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32) -> f32 {
+unsafe fn exp_shifted_sum_avx2<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32) -> f32 {
     use std::arch::x86_64::*;
     let (mv, mut a0, mut a1) = (_mm256_set1_ps(m), _mm256_setzero_ps(), _mm256_setzero_ps());
     let ((sc, sr), dp) = (src.as_chunks::<16>(), dst.as_mut_ptr());
@@ -210,9 +210,9 @@ fn exp_shifted_sum_avx2<const WRITE: bool>(src: &[f32], dst: &mut [f32], m: f32)
 /// Final row write: `MODE = 0` (`dst *= k1`), `1` (`dst = (src - m) - k1`), `2` (`dst = fast_exp(src - m) * k1`).
 fn apply_row_pass<const MODE: u8>(src: &[f32], dst: &mut [f32], m: f32, k1: f32) {
     if MODE != 0 {
-        debug_assert_eq!(src.len(), dst.len());
+        assert_eq!(src.len(), dst.len());
     }
-    // SAFETY: AVX2 detected when selected.
+    // SAFETY: AVX2 detected when selected and bounds asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 16 && has_avx2() => unsafe { apply_row_pass_avx2::<MODE>(src, dst, m, k1) },
         wasm: dst.len() >= 8 => wasm_simd::apply_row_pass_wasm::<MODE>(src, dst, m, k1),
@@ -226,19 +226,25 @@ fn apply_row_pass<const MODE: u8>(src: &[f32], dst: &mut [f32], m: f32, k1: f32)
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn apply_row_pass_avx2<const MODE: u8>(src: &[f32], dst: &mut [f32], m: f32, k1: f32) -> usize {
+unsafe fn apply_row_pass_avx2<const MODE: u8>(src: &[f32], dst: &mut [f32], m: f32, k1: f32) -> usize {
     use std::arch::x86_64::*;
     let (mv, kv) = (_mm256_set1_ps(m), _mm256_set1_ps(k1));
     let (dc, _) = dst.as_chunks_mut::<16>();
     for (idx, d) in dc.iter_mut().enumerate() {
-        // SAFETY: `d` is 16 floats; when `MODE != 0`, `src.len() == dst.len()`.
+        // SAFETY: `d` is 16 floats; when `MODE != 0`, `src.len() == dst.len()` was asserted by caller.
         unsafe {
-            let (dp, sp) = (d.as_mut_ptr(), src.as_ptr().add(idx * 16));
+            let dp = d.as_mut_ptr();
             for off in [0usize, 8] {
                 let out = match MODE {
                     0 => _mm256_mul_ps(_mm256_loadu_ps(dp.add(off)), kv),
-                    1 => _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(sp.add(off)), mv), kv),
-                    _ => _mm256_mul_ps(fast_exp8(_mm256_sub_ps(_mm256_loadu_ps(sp.add(off)), mv)), kv),
+                    1 => _mm256_sub_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(src.as_ptr().add(idx * 16 + off)), mv),
+                        kv,
+                    ),
+                    _ => _mm256_mul_ps(
+                        fast_exp8(_mm256_sub_ps(_mm256_loadu_ps(src.as_ptr().add(idx * 16 + off)), mv)),
+                        kv,
+                    ),
                 };
                 _mm256_storeu_ps(dp.add(off), out);
             }

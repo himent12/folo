@@ -21,6 +21,9 @@ fn beats_indexed4(b: v128, bi: v128, a: v128, ai: v128, neg1: v128, zero: v128) 
 }
 
 pub(super) fn row_ew_wasm<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) -> usize {
+    if OP <= 1 {
+        assert_eq!(dst.len(), src.len());
+    }
     let (kv, (dc, _)) = (f32x4_splat(k), dst.as_chunks_mut::<4>());
     for (idx, d) in dc.iter_mut().enumerate() {
         // SAFETY: `d` is 4 floats; when `OP <= 1`, `src.len() == dst.len()`.
@@ -71,8 +74,10 @@ pub(super) fn max_strided_wasm<const UNIT_STRIDE: bool>(
     stride: usize,
     dst: &mut [f32],
 ) -> usize {
-    let (ow, mut ox) = (dst.len(), 0);
-    // SAFETY: caller asserted `src.len() >= (k - 1) * stride + ow` and `ox + 4 <= ow`.
+    let (ow, stride, mut ox) = (dst.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
+    let need = k.checked_sub(1).and_then(|km1| km1.checked_mul(stride)).and_then(|s| s.checked_add(ow));
+    assert!(need.is_some_and(|n| src.len() >= n));
+    // SAFETY: `src.len() >= (k - 1) * stride + ow` asserted above and `ox + 4 <= ow`.
     unsafe {
         while ox + 4 <= ow {
             let base = src.as_ptr().add(ox);
@@ -98,9 +103,12 @@ pub(super) fn max_strided_idx_wasm<const UNIT_STRIDE: bool>(
     row_base: i32,
     dst: &mut IdxDst<'_>,
 ) -> usize {
-    let (ow, mut ox) = (dst.v.len(), 0);
+    let (ow, stride, mut ox) = (dst.v.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
+    let dst_ok = if UNIT_STRIDE { dst.i32.len() == ow } else { dst.i64.len() == ow };
+    let need = k.checked_sub(1).and_then(|km1| km1.checked_mul(stride)).and_then(|s| s.checked_add(ow));
+    assert!(dst_ok && need.is_some_and(|n| vals.len() >= n && idxs.len() >= n));
     let (neg1, zero, vbase) = (i32x4_splat(-1), i32x4_splat(0), i32x4_splat(row_base));
-    // SAFETY: caller asserted all slice bounds and `ox + 4 <= ow`.
+    // SAFETY: slice bounds asserted above and `ox + 4 <= ow`.
     unsafe {
         while ox + 4 <= ow {
             let (vp, ip) = (vals.as_ptr().add(ox), idxs.as_ptr().add(ox));
@@ -139,6 +147,7 @@ pub(super) fn max_pairs_idx_wasm(
     dst_i: &mut [i32],
 ) -> usize {
     let (ow, mut ox) = (dst_v.len(), 0);
+    assert!(dst_i.len() == ow && ow.checked_mul(2).is_some_and(|n| row.len() >= n && row_idx.len() >= n));
     let (neg1, zero, vbase) = (i32x4_splat(-1), i32x4_splat(0), i32x4_splat(row_base));
     // SAFETY: `ox + 4 <= ow` implies `2 * ox + 8 <= 2 * ow <= row.len(), row_idx.len()`.
     unsafe {
@@ -166,6 +175,7 @@ pub(super) fn max_pairs_idx_wasm(
 }
 
 pub(super) fn dup_row2_wasm<const TWO_ROWS: bool>(src: &[f32], d0: &mut [f32], d1: &mut [f32]) -> usize {
+    assert!(src.len().checked_mul(2).is_some_and(|n| d0.len() == n && (!TWO_ROWS || d1.len() == n)));
     let (sc, _) = src.as_chunks::<4>();
     for (idx, s) in sc.iter().enumerate() {
         // SAFETY: `s` is 4 floats and `d0` (and `d1` when `TWO_ROWS`) hold `2 * src.len()` floats.
@@ -186,6 +196,7 @@ pub(super) fn dup_row2_wasm<const TWO_ROWS: bool>(src: &[f32], d0: &mut [f32], d
 }
 
 pub(super) fn upsample2x2_bwd_row_wasm(r0: &[f32], r1: &[f32], dst: &mut [f32]) -> usize {
+    assert!(dst.len().checked_mul(2).is_some_and(|n| r0.len() >= n && r1.len() >= n));
     let ((dc, _), (r0c, _), (r1c, _)) = (dst.as_chunks_mut::<4>(), r0.as_chunks::<8>(), r1.as_chunks::<8>());
     for ((d, p0), p1) in dc.iter_mut().zip(r0c).zip(r1c) {
         // SAFETY: `p0` and `p1` are 8 floats and `d` is 4 floats.

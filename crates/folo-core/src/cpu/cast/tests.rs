@@ -53,6 +53,13 @@ fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
         let w = h.to_f32();
         assert_bits_eq_nan(v.is_nan(), w.is_nan(), v.to_bits(), w.to_bits(), "f16->f32");
     }
+    for len in 0..17 {
+        let mut tail = vec![0f32; len];
+        f16_to_f32_slice(&all_f16[..len], &mut tail);
+        for i in 0..len {
+            assert_eq!(tail[i].to_bits(), all_f16[i].to_f32().to_bits(), "f16->f32 subnormal len={len}[{i}]");
+        }
+    }
     let par_out = cast_as!(
         F32,
         &CpuStorage::F16(all_f16.clone()),

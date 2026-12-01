@@ -59,8 +59,9 @@ pub(super) fn sum_block_wasm<const MODE: u8>(x: &[f32], mean: f32) -> f32 {
 
 /// Wasm SIMD128 column-wise sum `dst[i] += row[i]`, returning count processed.
 pub(super) fn col_sum_wasm(dst: &mut [f32], row: &[f32]) -> usize {
+    assert_eq!(dst.len(), row.len());
     let (dp, rp) = (dst.as_mut_ptr(), row.as_ptr());
-    // SAFETY: caller asserted `dst.len() == row.len()` and `j + 4 <= dst.len()`.
+    // SAFETY: `dst.len() == row.len()` asserted above and `j + 4 <= dst.len()`.
     unsafe {
         wasm_col8_4!(dst.len(), |j| {
             let p = dp.add(j) as *mut v128;
@@ -71,8 +72,9 @@ pub(super) fn col_sum_wasm(dst: &mut [f32], row: &[f32]) -> usize {
 
 /// Wasm SIMD128 column-wise squared deviation update `dst[i] += (row[i] - mean[i])^2`, returning count processed.
 pub(super) fn col_sq_diff_wasm(dst: &mut [f32], row: &[f32], mean: &[f32]) -> usize {
+    assert!(dst.len() == row.len() && dst.len() == mean.len());
     let (dp, rp, mp) = (dst.as_mut_ptr(), row.as_ptr(), mean.as_ptr());
-    // SAFETY: caller asserted equal slice lengths and `j + 4 <= dst.len()`.
+    // SAFETY: equal slice lengths asserted above and `j + 4 <= dst.len()`.
     unsafe {
         wasm_col8_4!(dst.len(), |j| {
             let df = f32x4_sub(v128_load(rp.add(j) as *const v128), v128_load(mp.add(j) as *const v128));
@@ -108,6 +110,7 @@ pub(super) fn minmax_slice_wasm<const MAX: bool>(x: &[f32]) -> f32 {
 
 /// Branchless Wasm SIMD128 column-wise Max/Min update `dst[i] = combine(op, dst[i], row[i])`.
 pub(super) fn col_minmax_wasm<const MAX: bool>(dst: &mut [f32], row: &[f32]) -> usize {
+    assert_eq!(dst.len(), row.len());
     let ((dc, _), (rc, _)) = (dst.as_chunks_mut::<4>(), row.as_chunks::<4>());
     for (d, r) in dc.iter_mut().zip(rc) {
         // SAFETY: `d` and `r` are `[f32; 4]`.
@@ -128,7 +131,7 @@ fn arg_take4<const MAX: bool>(v: v128, b: v128) -> v128 {
 
 /// 16-lane Wasm SIMD128 row `ArgMax` / `ArgMin` (`inner == 1`), bitwise identical to scalar.
 pub(super) fn arg_row_wasm<const MAX: bool>(row: &[f32]) -> i64 {
-    debug_assert!(row.len() >= 16 && row.len() <= i32::MAX as usize);
+    assert!(row.len() >= 16 && row.len() <= i32::MAX as usize);
     let ((chunks, tail), (mut best_vals, mut best_idxs)) = (row.as_chunks::<16>(), ([0f32; 16], [0i32; 16]));
     // SAFETY: `chunks` is non-empty (`row.len() >= 16`) and each chunk is `[f32; 16]`.
     unsafe {
@@ -163,7 +166,7 @@ pub(super) fn arg_col_tile_wasm<const MAX: bool>(
     c0: usize,
 ) {
     let tw = dst.len();
-    debug_assert!(tw <= ARG_COL_TILE && d <= i32::MAX as usize);
+    assert!(tw <= ARG_COL_TILE && d <= i32::MAX as usize);
     let (mut best_v, mut best_i) = ([0f32; ARG_COL_TILE], [0i32; ARG_COL_TILE]);
     best_v[..tw].copy_from_slice(&src[c0..c0 + tw]);
     let v4 = tw / 4 * 4;

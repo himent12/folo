@@ -6,7 +6,8 @@ use crate::cpu::reduce::sum_sq_row;
 /// Cold-path `f64` RMS statistic when `f32` mean-square overflows or underflows near `eps == 0`.
 #[cold]
 fn rms_rstd_f64(row: &[f32], eps: f32) -> f32 {
-    let ms64 = chunked_sum_f64(row, |c| c.iter().map(|&v| (v as f64) * (v as f64)).sum()) / row.len() as f64;
+    let inv_d = 1.0 / row.len() as f64;
+    let ms64 = chunked_sum_f64(row, |c| c.iter().map(|&v| (v as f64) * (v as f64)).sum()) * inv_d;
     (1.0 / (ms64 + eps as f64).sqrt()) as f32
 }
 
