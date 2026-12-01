@@ -1,12 +1,8 @@
-//! Procedural "shapes" scenes: the images behind the in-app mock backend.
-//!
-//! Mirrors the engine's synthetic datasets (circles / squares / triangles / stars / hexagons on
-//! textured backgrounds) so the UI can show real pixels without a server. A scene is described in
-//! normalised coordinates and rendered at any size, so thumbnails and full-size views agree.
+//! Procedural "shapes" scenes behind the in-app mock backend.
 
 use crate::api::types::BBox;
 
-/// SplitMix64: tiny, fast, good enough for deterministic fixtures.
+/// SplitMix64 PRNG for deterministic fixtures.
 #[derive(Clone)]
 pub struct Rng(u64);
 
@@ -23,7 +19,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in [0, 1).
+    /// Uniform in `[0, 1)`.
     pub fn f32(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
@@ -36,13 +32,13 @@ impl Rng {
         (self.next_u64() % n.max(1) as u64) as u32
     }
 
-    /// Approximately normal (sum of uniforms), mean 0, sd 1.
+    /// Approximate standard normal (mean 0, sd 1).
     pub fn normal(&mut self) -> f32 {
         (0..4).map(|_| self.f32()).sum::<f32>() * 1.732 - 3.464
     }
 }
 
-/// Stable 64-bit hash for string-keyed seeds.
+/// Stable 64-bit FNV-1a hash for string-keyed seeds.
 pub fn hash(s: &str) -> u64 {
     s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
 }
@@ -58,13 +54,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn for_class(class: u32) -> Kind {
-        match class % 5 {
-            0 => Kind::Circle,
-            1 => Kind::Square,
-            2 => Kind::Triangle,
-            3 => Kind::Star,
-            _ => Kind::Hexagon,
-        }
+        [Kind::Circle, Kind::Square, Kind::Triangle, Kind::Star, Kind::Hexagon][(class % 5) as usize]
     }
 }
 
@@ -72,7 +62,6 @@ impl Kind {
 pub struct Shape {
     pub class: u32,
     pub kind: Kind,
-    /// Centre and half-size, normalised to the image (0..1).
     pub cx: f32,
     pub cy: f32,
     pub r: f32,
@@ -90,7 +79,7 @@ pub struct Scene {
 }
 
 fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let h = (h.rem_euclid(1.0)) * 6.0;
+    let h = h.rem_euclid(1.0) * 6.0;
     let i = h.floor();
     let f = h - i;
     let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
@@ -105,37 +94,37 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
 }
 
 impl Scene {
-    /// A scene with up to `max_objects` shapes of `classes` classes. `small` biases sizes down.
     pub fn generate(seed: u64, classes: u32, max_objects: u32, small: bool) -> Scene {
         let mut rng = Rng::new(seed);
         let hue = rng.f32();
         let bg_a = hsv(hue, rng.range(0.15, 0.45), rng.range(0.18, 0.42));
         let bg_b = hsv(hue + rng.range(-0.08, 0.08), rng.range(0.1, 0.4), rng.range(0.30, 0.62));
         let n = if rng.f32() < 0.03 { 0 } else { 1 + rng.below(max_objects) };
-        let mut shapes = Vec::new();
-        for _ in 0..n {
-            let class = rng.below(classes);
-            let r = if small { rng.range(0.03, 0.13) } else { rng.range(0.05, 0.2) };
-            shapes.push(Shape {
-                class,
-                kind: Kind::for_class(class),
-                cx: rng.range(r * 0.6, 1.0 - r * 0.6),
-                cy: rng.range(r * 0.6, 1.0 - r * 0.6),
-                r,
-                rot: rng.range(0.0, std::f32::consts::TAU),
-                color: hsv(rng.f32(), rng.range(0.45, 0.9), rng.range(0.65, 0.98)),
-            });
-        }
+        let shapes = (0..n)
+            .map(|_| {
+                let class = rng.below(classes);
+                let r = if small { rng.range(0.03, 0.13) } else { rng.range(0.05, 0.2) };
+                Shape {
+                    class,
+                    kind: Kind::for_class(class),
+                    cx: rng.range(r * 0.6, 1.0 - r * 0.6),
+                    cy: rng.range(r * 0.6, 1.0 - r * 0.6),
+                    r,
+                    rot: rng.range(0.0, std::f32::consts::TAU),
+                    color: hsv(rng.f32(), rng.range(0.45, 0.9), rng.range(0.65, 0.98)),
+                }
+            })
+            .collect();
         Scene { seed, bg_a, bg_b, grain: rng.range(0.02, 0.07), shapes }
     }
 
-    /// Pixel `xyxy` boxes for an image of `w` × `h` (tight around each shape, clipped).
+    /// Tight clipped pixel `xyxy` boxes for an image of `w` × `h`.
     pub fn boxes(&self, w: u32, h: u32) -> Vec<BBox> {
         let s = w.min(h) as f32;
         self.shapes
             .iter()
             .map(|sh| {
-                let (ex, ey) = extent(sh);
+                let (ex, ey) = extent_of(sh.kind, &outline(sh));
                 let (cx, cy) = (sh.cx * w as f32, sh.cy * h as f32);
                 BBox {
                     class: sh.class,
@@ -150,13 +139,12 @@ impl Scene {
 
     /// Render to tightly packed RGBA8.
     pub fn render(&self, w: u32, h: u32) -> Vec<u8> {
-        let (wf, hf) = (w as f32, h as f32);
-        let s = w.min(h) as f32;
+        let (wf, hf, s) = (w as f32, h as f32, w.min(h) as f32);
         let mut px = vec![[0f32; 3]; (w * h) as usize];
-        // Background: diagonal gradient + soft value-noise texture.
         let mut noise_rng = Rng::new(self.seed ^ 0xA5A5);
         let cells = 9usize;
         let lattice: Vec<f32> = (0..(cells + 1) * (cells + 1)).map(|_| noise_rng.f32()).collect();
+        let l = |i: usize, j: usize| lattice[j * (cells + 1) + i];
         for y in 0..h {
             for x in 0..w {
                 let (u, v) = (x as f32 / wf, y as f32 / hf);
@@ -165,7 +153,6 @@ impl Scene {
                 let (ix, iy) = ((gx as usize).min(cells - 1), (gy as usize).min(cells - 1));
                 let (fx, fy) = (gx - ix as f32, gy - iy as f32);
                 let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-                let l = |i: usize, j: usize| lattice[j * (cells + 1) + i];
                 let n = (l(ix, iy) * (1.0 - sx) + l(ix + 1, iy) * sx) * (1.0 - sy)
                     + (l(ix, iy + 1) * (1.0 - sx) + l(ix + 1, iy + 1) * sx) * sy;
                 let g = (n - 0.5) * 0.16;
@@ -175,20 +162,18 @@ impl Scene {
                 }
             }
         }
-        // Shapes, painter's order, 2×2 supersampled edges with a soft drop shadow.
         for sh in &self.shapes {
-            let (ex, ey) = extent(sh);
-            let (cx, cy, r) = (sh.cx * wf, sh.cy * hf, sh.r * s);
-            let x0 = ((cx - ex * r - 3.0).floor().max(0.0)) as u32;
-            let x1 = ((cx + ex * r + 5.0).ceil().min(wf)) as u32;
-            let y0 = ((cy - ey * r - 3.0).floor().max(0.0)) as u32;
-            let y1 = ((cy + ey * r + 5.0).ceil().min(hf)) as u32;
-            let shadow = (r * 0.06).max(1.0);
             let pts = outline(sh);
+            let (ex, ey) = extent_of(sh.kind, &pts);
+            let (cx, cy, r) = (sh.cx * wf, sh.cy * hf, sh.r * s);
+            let (x0, x1) =
+                (((cx - ex * r - 3.0).floor().max(0.0)) as u32, ((cx + ex * r + 5.0).ceil().min(wf)) as u32);
+            let (y0, y1) =
+                (((cy - ey * r - 3.0).floor().max(0.0)) as u32, ((cy + ey * r + 5.0).ceil().min(hf)) as u32);
+            let shadow = (r * 0.06).max(1.0);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let mut cover = 0.0;
-                    let mut shade = 0.0;
+                    let (mut cover, mut shade) = (0.0, 0.0);
                     for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                         let (lx, ly) = ((x as f32 + ox - cx) / r, (y as f32 + oy - cy) / r);
                         if inside(sh.kind, &pts, lx, ly) {
@@ -205,7 +190,6 @@ impl Scene {
                         }
                     }
                     if cover > 0.0 {
-                        // Light from the top-left for a little depth.
                         let lit = 1.0 + 0.12 * ((cx - x as f32) + (cy - y as f32)) / (2.0 * r);
                         for (v, c) in p.iter_mut().zip(sh.color) {
                             *v = *v * (1.0 - cover) + (c * lit) * cover;
@@ -214,7 +198,6 @@ impl Scene {
                 }
             }
         }
-        // Grain, then quantise.
         let mut grain = Rng::new(self.seed ^ 0x5EED);
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for p in px {
@@ -228,16 +211,10 @@ impl Scene {
     }
 }
 
-/// Half-extent of a shape's rotated outline in units of `r`, per axis.
-fn extent(sh: &Shape) -> (f32, f32) {
-    match sh.kind {
+fn extent_of(kind: Kind, pts: &[(f32, f32)]) -> (f32, f32) {
+    match kind {
         Kind::Circle => (1.0, 1.0),
-        _ => {
-            let pts = outline(sh);
-            let ex = pts.iter().fold(0f32, |m, p| m.max(p.0.abs()));
-            let ey = pts.iter().fold(0f32, |m, p| m.max(p.1.abs()));
-            (ex, ey)
-        }
+        _ => (pts.iter().fold(0f32, |m, p| m.max(p.0.abs())), pts.iter().fold(0f32, |m, p| m.max(p.1.abs()))),
     }
 }
 
@@ -260,17 +237,14 @@ fn outline(sh: &Shape) -> Vec<(f32, f32)> {
     }
 }
 
-/// Point-in-shape test in shape-local units; `pts` is the shape's precomputed `outline`.
 fn inside(kind: Kind, pts: &[(f32, f32)], x: f32, y: f32) -> bool {
     match kind {
         Kind::Circle => x * x + y * y <= 1.0,
         _ => {
-            // Even-odd rule against the rotated outline.
             let mut odd = false;
             let mut j = pts.len() - 1;
             for i in 0..pts.len() {
-                let (xi, yi) = pts[i];
-                let (xj, yj) = pts[j];
+                let ((xi, yi), (xj, yj)) = (pts[i], pts[j]);
                 if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
                     odd = !odd;
                 }
