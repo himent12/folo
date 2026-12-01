@@ -149,6 +149,7 @@ fn external_predictions_parse_validate_upload_and_inline_form_guards() {
         &serde_json::to_string(&BenchPredictions { predictions: recs.clone() }).unwrap(),
     )
     .unwrap();
+    assert!(parsed.has_scores);
     let checked = check_predictions(parsed, &bench, Some(&img_ids), &cat, true).unwrap();
     let jsonl = recs.iter().map(|r| serde_json::to_string(r).unwrap()).collect::<Vec<_>>().join("\n");
     assert!(
@@ -163,26 +164,25 @@ fn external_predictions_parse_validate_upload_and_inline_form_guards() {
     );
 
     let id0 = &img_ids[0];
-    for (raw, needle) in [
+    for (raw, needles) in [
         (
             format!(
                 r#"[{{"image":"{id0}","boxes":[{{"class":0,"score":0.9,"x1":50,"y1":10,"x2":10,"y2":40}}]}}]"#
             ),
-            "corners",
+            &["Record 1, box 1", "corners"][..],
         ),
         (
             format!(
                 r#"[{{"image":"{id0}","boxes":[{{"class":999,"score":0.9,"x1":10,"y1":10,"x2":20,"y2":20}}]}}]"#
             ),
-            "class 999",
+            &["class 999"][..],
         ),
-        (format!(r#"[{{"image":"{id0}","boxes":[]}}]"#), "unchanged record"),
+        (format!(r#"[{{"image":"{id0}","boxes":[]}}]"#), &["unchanged record"][..]),
     ] {
-        assert!(
+        let err =
             check_predictions(parse_predictions_text(&raw).unwrap(), &bench, Some(&img_ids), &cat, true)
-                .unwrap_err()
-                .contains(needle)
-        );
+                .unwrap_err();
+        assert!(needles.iter().all(|n| err.contains(n)), "{err}");
     }
 
     assert!(parts_of(&checked.predictions, &bench.plan, 256).len() > 1);

@@ -263,10 +263,24 @@ fn log_filtering_copy_empty_state_retry_and_cached_scroll_to_bottom() {
     ];
     h.notify_frame(|t, _| t.store.install_logs(id, Ok(RunLogs { lines, total: 4 })));
 
-    for (query, filter, want_n, must_have, toast) in [
-        ("", LogFilter::All, 4, "loaded dataset", "Copied 4 log lines"),
-        ("MEMORY", LogFilter::All, 2, "memory check ok", "Copied 2 matching log lines"),
-        ("MEMORY", LogFilter::Error, 1, "ERR CUDA out of memory", "Copied 1 matching log line"),
+    for (query, filter, want_n, must_have, must_not, toast) in [
+        ("", LogFilter::All, 4, &["loaded dataset", "CUDA out of memory"][..], &[][..], "Copied 4 log lines"),
+        (
+            "MEMORY",
+            LogFilter::All,
+            2,
+            &["CUDA out of memory", "memory check ok"][..],
+            &["loaded dataset"][..],
+            "Copied 2 matching log lines",
+        ),
+        (
+            "MEMORY",
+            LogFilter::Error,
+            1,
+            &["ERR CUDA out of memory"][..],
+            &[][..],
+            "Copied 1 matching log line",
+        ),
     ] {
         h.drive(|t, _, cx| {
             t.log_filter = filter;
@@ -274,11 +288,10 @@ fn log_filtering_copy_empty_state_retry_and_cached_scroll_to_bottom() {
             t.copy_log(id, cx);
         });
         let clip = h.clipboard();
-        assert!(
-            clip.lines().count() == want_n
-                && clip.contains(must_have)
-                && h.last_toast().as_deref() == Some(toast)
-        );
+        assert_eq!(clip.lines().count(), want_n);
+        assert!(must_have.iter().all(|s| clip.contains(s)), "{clip}");
+        assert!(must_not.iter().all(|s| !clip.contains(s)), "{clip}");
+        assert_eq!(h.last_toast().as_deref(), Some(toast));
     }
 
     h.notify_frame(|t, cx| {

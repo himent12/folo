@@ -47,7 +47,10 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
     });
     drop(second);
     h.app.run_until_idle();
-    h.read(|t| assert!(img_len(t, "ds_8f2c") == ds_total(t, "ds_8f2c") && !t.images_pending("ds_8f2c")));
+    h.read(|t| {
+        assert_eq!(img_len(t, "ds_8f2c").unwrap(), ds_total(t, "ds_8f2c").unwrap());
+        assert!(!t.images_pending("ds_8f2c"));
+    });
 
     for remove_mid in [false, true] {
         let (api, mut h) = big_ds(25_000);
@@ -64,14 +67,12 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
         }
         h.advance(Duration::from_secs(5));
         h.read(|t| {
-            assert!(
-                !t.images_pending("ds_8f2c")
-                    && if remove_mid {
-                        !t.store.images.contains_key("ds_8f2c")
-                    } else {
-                        img_len(t, "ds_8f2c") == ds_total(t, "ds_8f2c")
-                    }
-            )
+            assert!(!t.images_pending("ds_8f2c"));
+            if remove_mid {
+                assert!(!t.store.images.contains_key("ds_8f2c"));
+            } else {
+                assert_eq!(img_len(t, "ds_8f2c").unwrap(), ds_total(t, "ds_8f2c").unwrap());
+            }
         });
     }
 

@@ -299,6 +299,10 @@ fn failed_list_refresh_error_replacement_retry_and_system_refresh_throttling() {
         t.store.runs = Load::Failed(ApiError::new("internal", "runs.json is malformed"));
         t.refresh_lists(cx);
         assert!(t.store.runs.error().is_some_and(|e| e.code == "internal"));
+    });
+    assert!(held.is_held());
+    h.step_held(1, |t, _, cx| {
+        assert_eq!(t.store.runs.error().map(|e| e.code.as_str()), Some("server_unreachable"));
         t.retry_all(cx);
         t.ensure_core(cx);
     });

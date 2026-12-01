@@ -291,16 +291,19 @@ impl AppHarness {
     pub(crate) fn pick_paths(&mut self, paths: Vec<PathBuf>) {
         self.answer_prompts(Some(paths));
         self.drive_settle(|t, w, cx| t.pick_image(w, cx));
+        self.answer_prompts(None);
     }
     /// Picks a folder via Playground's folder picker and settles.
     pub(crate) fn pick_folder(&mut self, dir: &Path) {
         self.answer_prompts(Some(vec![dir.to_path_buf()]));
         self.drive_settle(|t, w, cx| t.pick_play_folder(w, cx));
+        self.answer_prompts(None);
     }
     /// Pre-programs a save-file prompt for `path`, runs `f`, and settles.
     pub(crate) fn save_prompt(&mut self, path: &Path, f: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>)) {
         self.answer_prompts(Some(vec![path.to_path_buf()]));
         self.drive_settle(|t, _, cx| f(t, cx));
+        self.answer_prompts(None);
     }
     /// Drops `paths` at `(x, y)` and pumps background work.
     pub(crate) fn drop_files(&mut self, paths: Vec<PathBuf>, x: f32, y: f32) {

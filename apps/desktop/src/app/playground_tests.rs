@@ -349,7 +349,7 @@ fn open_image_staleness_and_single_prediction_guards() {
         t.navigate(Route::Model(other.clone()), w, cx);
         t.play_pred_seq
     });
-    h.drive(|t, w, cx| t.pick_image(w, cx));
+    h.pick_paths(vec![newer.path().to_path_buf()]);
     h.read(|t| {
         assert!(
             (t.play_pred_seq, t.play_pred_for.clone()) == (seq2 + 1, Some((t.play_image_gen, other)))
@@ -411,9 +411,10 @@ fn open_image_staleness_and_single_prediction_guards() {
             h.app.run_until_idle();
         }
         h.read(|t| {
-            assert!(
-                playground(t) == shown && t.play_model.as_ref() == Some(&current) && t.play_loading.is_none()
-            )
+            assert_eq!(playground(t), shown);
+            assert_eq!(t.play_model.as_ref(), Some(&current));
+            assert_eq!(t.route, Route::Playground);
+            assert!(t.play_loading.is_none());
         });
     }
 }
