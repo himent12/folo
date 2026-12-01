@@ -6,19 +6,27 @@ use std::arch::wasm32::*;
 
 use super::transpose::TILE;
 
-/// In-register 4×4 transpose of four `f32x4` rows `[r0, r1, r2, r3]`.
+/// In-register 4×4 transpose from `sptr` (row stride `src_rs`) to `dptr` (row stride `dst_rs`).
+///
+/// # Safety
+/// `sptr` must be valid for 4 rows of 4 floats spaced by `src_rs`, and `dptr` for 4 rows of 4 floats spaced by `dst_rs`.
 #[inline(always)]
-fn transpose_4x4(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
-    let t0 = u32x4_shuffle::<0, 4, 1, 5>(r0, r1);
-    let t1 = u32x4_shuffle::<2, 6, 3, 7>(r0, r1);
-    let t2 = u32x4_shuffle::<0, 4, 1, 5>(r2, r3);
-    let t3 = u32x4_shuffle::<2, 6, 3, 7>(r2, r3);
-    (
-        u32x4_shuffle::<0, 1, 4, 5>(t0, t2),
-        u32x4_shuffle::<2, 3, 6, 7>(t0, t2),
-        u32x4_shuffle::<0, 1, 4, 5>(t1, t3),
-        u32x4_shuffle::<2, 3, 6, 7>(t1, t3),
-    )
+unsafe fn transpose_4x4_block(sptr: *const f32, src_rs: usize, dptr: *mut f32, dst_rs: usize) {
+    // SAFETY: guaranteed by caller.
+    unsafe {
+        let r0 = v128_load(sptr as *const v128);
+        let r1 = v128_load(sptr.add(src_rs) as *const v128);
+        let r2 = v128_load(sptr.add(2 * src_rs) as *const v128);
+        let r3 = v128_load(sptr.add(3 * src_rs) as *const v128);
+        let t0 = u32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+        let t1 = u32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+        let t2 = u32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+        let t3 = u32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+        v128_store(dptr as *mut v128, u32x4_shuffle::<0, 1, 4, 5>(t0, t2));
+        v128_store(dptr.add(dst_rs) as *mut v128, u32x4_shuffle::<2, 3, 6, 7>(t0, t2));
+        v128_store(dptr.add(2 * dst_rs) as *mut v128, u32x4_shuffle::<0, 1, 4, 5>(t1, t3));
+        v128_store(dptr.add(3 * dst_rs) as *mut v128, u32x4_shuffle::<2, 3, 6, 7>(t1, t3));
+    }
 }
 
 /// Wasm SIMD128 4-column deinterleave (`[N, 4] -> [4, N]`).
@@ -42,32 +50,15 @@ pub(super) unsafe fn transpose_c4_deinterleave_wasm(
             .is_some_and(|need| src.len() >= need)
     );
     let i_vec = src_rows / 4 * 4;
-    // SAFETY: caller guarantees 4 destination rows spaced by `dst_rs >= src_rows`.
-    let (d0, d1, d2, d3) =
-        unsafe { (dst_ptr, dst_ptr.add(dst_rs), dst_ptr.add(2 * dst_rs), dst_ptr.add(3 * dst_rs)) };
     for i in (0..i_vec).step_by(4) {
-        // SAFETY: `(i + 3) * src_rs + j0 + 4 <= src.len()` and `i + 4 <= src_rows`.
-        unsafe {
-            let sptr = src.as_ptr().add(i * src_rs + j0);
-            let r0 = v128_load(sptr as *const v128);
-            let r1 = v128_load(sptr.add(src_rs) as *const v128);
-            let r2 = v128_load(sptr.add(2 * src_rs) as *const v128);
-            let r3 = v128_load(sptr.add(3 * src_rs) as *const v128);
-            let (c0, c1, c2, c3) = transpose_4x4(r0, r1, r2, r3);
-            v128_store(d0.add(i) as *mut v128, c0);
-            v128_store(d1.add(i) as *mut v128, c1);
-            v128_store(d2.add(i) as *mut v128, c2);
-            v128_store(d3.add(i) as *mut v128, c3);
-        }
+        // SAFETY: `(i + 3) * src_rs + j0 + 4 <= src.len()` and `i + 4 <= src_rows <= dst_rs`.
+        unsafe { transpose_4x4_block(src.as_ptr().add(i * src_rs + j0), src_rs, dst_ptr.add(i), dst_rs) };
     }
     for i in i_vec..src_rows {
         let base = i * src_rs + j0;
-        // SAFETY: `i < src_rows`, exclusively owned.
-        unsafe {
-            *d0.add(i) = src[base];
-            *d1.add(i) = src[base + 1];
-            *d2.add(i) = src[base + 2];
-            *d3.add(i) = src[base + 3];
+        for c in 0..4 {
+            // SAFETY: `c < 4`, `i < src_rows`, exclusively owned.
+            unsafe { *dst_ptr.add(c * dst_rs + i) = src[base + c] };
         }
     }
 }
@@ -95,29 +86,13 @@ pub(super) unsafe fn transpose_c4_interleave_wasm(
     let j_vec = bh / 4 * 4;
     for j in (0..j_vec).step_by(4) {
         // SAFETY: `3 * src_rs + j0 + j + 4 <= src.len()` and `(j + 3) * dst_rs + 4` is owned by caller.
-        unsafe {
-            let sptr = src.as_ptr().add(j0 + j);
-            let r0 = v128_load(sptr as *const v128);
-            let r1 = v128_load(sptr.add(src_rs) as *const v128);
-            let r2 = v128_load(sptr.add(2 * src_rs) as *const v128);
-            let r3 = v128_load(sptr.add(3 * src_rs) as *const v128);
-            let (p0, p1, p2, p3) = transpose_4x4(r0, r1, r2, r3);
-            let dptr = dst_ptr.add(j * dst_rs);
-            v128_store(dptr as *mut v128, p0);
-            v128_store(dptr.add(dst_rs) as *mut v128, p1);
-            v128_store(dptr.add(2 * dst_rs) as *mut v128, p2);
-            v128_store(dptr.add(3 * dst_rs) as *mut v128, p3);
-        }
+        unsafe { transpose_4x4_block(src.as_ptr().add(j0 + j), src_rs, dst_ptr.add(j * dst_rs), dst_rs) };
     }
     for j in j_vec..bh {
         let col = j0 + j;
-        // SAFETY: `j < bh`, `dst_rs >= 4`, exclusively owned.
-        unsafe {
-            let d = dst_ptr.add(j * dst_rs);
-            *d = src[col];
-            *d.add(1) = src[src_rs + col];
-            *d.add(2) = src[2 * src_rs + col];
-            *d.add(3) = src[3 * src_rs + col];
+        for c in 0..4 {
+            // SAFETY: `j < bh`, `c < 4 <= dst_rs`, exclusively owned.
+            unsafe { *dst_ptr.add(j * dst_rs + c) = src[c * src_rs + col] };
         }
     }
 }
@@ -146,24 +121,18 @@ pub(super) unsafe fn transpose_band_wasm(
     let j_vec = bh / 4 * 4;
     for i0 in (0..src_rows).step_by(TILE) {
         let i1 = (i0 + TILE).min(src_rows);
-        let bw = i1 - i0;
-        let i_vec = i0 + bw / 4 * 4;
+        let i_vec = i0 + (i1 - i0) / 4 * 4;
 
         for j in (0..j_vec).step_by(4) {
             for i in (i0..i_vec).step_by(4) {
                 // SAFETY: `i + 3 < src_rows`, `j0 + j + 3 < j0 + bh`, and `j + 3 < bh`.
                 unsafe {
-                    let sptr = src.as_ptr().add(i * src_rs + j0 + j);
-                    let r0 = v128_load(sptr as *const v128);
-                    let r1 = v128_load(sptr.add(src_rs) as *const v128);
-                    let r2 = v128_load(sptr.add(2 * src_rs) as *const v128);
-                    let r3 = v128_load(sptr.add(3 * src_rs) as *const v128);
-                    let (c0, c1, c2, c3) = transpose_4x4(r0, r1, r2, r3);
-                    let dptr = dst_ptr.add(j * dst_rs + i);
-                    v128_store(dptr as *mut v128, c0);
-                    v128_store(dptr.add(dst_rs) as *mut v128, c1);
-                    v128_store(dptr.add(2 * dst_rs) as *mut v128, c2);
-                    v128_store(dptr.add(3 * dst_rs) as *mut v128, c3);
+                    transpose_4x4_block(
+                        src.as_ptr().add(i * src_rs + j0 + j),
+                        src_rs,
+                        dst_ptr.add(j * dst_rs + i),
+                        dst_rs,
+                    );
                 }
             }
             if i_vec < i1 {

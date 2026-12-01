@@ -1,20 +1,41 @@
 //! Exhaustive bitwise correctness and edge-case tests for AVX2 elementwise activations, math/arithmetic ops,
 //! binary ops, bias epilogues, and `where_cond` kernels.
 
+use super::tests::{assert_bits_eq, assert_same_val, check_bias_segments};
 use super::*;
 use crate::Shape;
 
-fn assert_bits_or_nan(got: f32, want: f32, label: &str) {
-    if want.is_nan() {
-        assert!(got.is_nan(), "{label}: expected NaN, got {got} ({:#010x})", got.to_bits());
-    } else {
-        assert_eq!(
-            got.to_bits(),
-            want.to_bits(),
-            "{label}: got {got} ({:#010x}), want {want} ({:#010x})",
-            got.to_bits(),
-            want.to_bits()
-        );
+fn check_2op_layouts(
+    xs: &[f32],
+    ys: &[f32],
+    (rows, cols, stride, off_u, off_bc): (usize, usize, usize, usize, usize),
+    eval: impl Fn(&[f32], &Layout, &[f32], &Layout) -> Vec<f32>,
+    scalar: impl Fn(f32, f32) -> f32,
+    tag: &str,
+) {
+    let l_u = Layout::new(Shape::new(&[rows, cols]), vec![stride, 1].into(), off_u);
+    let l_bc = Layout::new(Shape::new(&[rows, cols]), vec![1, 0].into(), off_bc);
+    let l_t = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), off_u);
+    let l_empty = Layout::contiguous(Shape::new(&[0, cols]));
+    let (g11, g10, g01, g00, gtt) = (
+        eval(xs, &l_u, ys, &l_u),
+        eval(xs, &l_u, ys, &l_bc),
+        eval(xs, &l_bc, ys, &l_u),
+        eval(xs, &l_bc, ys, &l_bc),
+        eval(xs, &l_t, ys, &l_t),
+    );
+    assert!(eval(&[], &l_empty, &[], &l_empty).is_empty());
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let (xu, yu, xb, yb) =
+                (xs[off_u + r * stride + c], ys[off_u + r * stride + c], xs[off_bc + r], ys[off_bc + r]);
+            assert_same_val(g11[idx], scalar(xu, yu), &format!("{tag} (1,1)"));
+            assert_same_val(g10[idx], scalar(xu, yb), &format!("{tag} (1,0)"));
+            assert_same_val(g01[idx], scalar(xb, yu), &format!("{tag} (0,1)"));
+            assert_same_val(g00[idx], scalar(xb, yb), &format!("{tag} (0,0)"));
+            assert_same_val(gtt[c * rows + r], scalar(xu, yu), &format!("{tag} trans"));
+        }
     }
 }
 
@@ -49,10 +70,8 @@ fn edge_f32_values() -> Vec<f32> {
         f32::from_bits(0x7fc0_1234),
         f32::from_bits(0xffc0_4321),
     ];
-    // Pad with varied values so total length hits 16-wide, 8-wide, and unaligned tail (mod 16 == 13).
     while v.len() < 45 {
-        let i = v.len() as f32;
-        v.push((i * 0.67).sin() * 5.0);
+        v.push((v.len() as f32 * 0.67).sin() * 5.0);
     }
     v
 }
@@ -62,10 +81,10 @@ fn scalar_unary_ref(op: UnaryOp, v: f32) -> f32 {
     match op {
         Neg => -v,
         Abs => v.abs(),
-        Sqrt => v.sqrt(),
+        Sqrt | PowScalar(0.5) => v.sqrt(),
         Rsqrt => 1.0 / v.sqrt(),
         Recip => 1.0 / v,
-        Square => v * v,
+        Square | PowScalar(2.0) => v * v,
         Relu => max_num(v, 0.0),
         LeakyRelu(a) => {
             if v > 0.0 {
@@ -74,10 +93,8 @@ fn scalar_unary_ref(op: UnaryOp, v: f32) -> f32 {
                 a * v
             }
         }
-        Hardswish => v * (v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0),
+        Hardswish => hardswish_scalar(v),
         Clamp(lo, hi) => min_num(max_num(v, lo), hi),
-        PowScalar(2.0) => v * v,
-        PowScalar(0.5) => v.sqrt(),
         AddScalar(c) => v + c,
         MulScalar(c) => v * c,
         RSubScalar(c) => c - v,
@@ -120,15 +137,7 @@ fn scalar_unary_bwd_ref(op: UnaryOp, x: f32, g: f32) -> f32 {
                 a * g
             }
         }
-        Hardswish => {
-            if x < -3.0 {
-                0.0
-            } else if x > 3.0 {
-                g
-            } else {
-                g * (2.0 * x + 3.0) * (1.0 / 6.0)
-            }
-        }
+        Hardswish => hardswish_bwd_scalar(x, g),
         Clamp(lo, hi) => {
             if x >= lo && x <= hi {
                 g
@@ -210,39 +219,31 @@ fn avx2_unary_ops_bit_exact_across_edges_tails_and_layouts() {
         Round,
         Sign,
     ];
-
     let xs = edge_f32_values();
+    let (rows, cols, stride) = (2usize, 19usize, 22usize);
+    let l_unit = Layout::new(Shape::new(&[rows, cols]), vec![stride, 1].into(), 1);
+    let l_bc = Layout::new(Shape::new(&[rows, cols]), vec![1, 0].into(), 3);
+    let l_trans = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 1);
     for &op in &ops {
-        // Test every length 0..=33 to cover empty, scalar, tail-only, 8-wide, 16-wide, and combined paths.
         for len in 0..=33 {
-            let l = Layout::contiguous(Shape::new(&[len]));
-            let got = unary(op, &xs[..len], &l);
+            let got = unary(op, &xs[..len], &Layout::contiguous(Shape::new(&[len])));
             assert_eq!(got.len(), len);
             for (i, &y) in got.iter().enumerate() {
-                assert_bits_or_nan(y, scalar_unary_ref(op, xs[i]), &format!("{op:?} len={len} i={i}"));
+                assert_same_val(y, scalar_unary_ref(op, xs[i]), &format!("{op:?} len={len} i={i}"));
             }
         }
-        // Unit-stride non-contiguous rows, broadcast (stride 0), and transposed (non-unit stride).
-        let (rows, cols, stride) = (2usize, 19usize, 22usize);
-        let l_unit = Layout::new(Shape::new(&[rows, cols]), vec![stride, 1].into(), 1);
-        let l_bc = Layout::new(Shape::new(&[rows, cols]), vec![1, 0].into(), 3);
-        let l_trans = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 1);
-        let got_u = unary(op, &xs, &l_unit);
-        let got_b = unary(op, &xs, &l_bc);
-        let got_t = unary(op, &xs, &l_trans);
+        let (got_u, got_b, got_t) =
+            (unary(op, &xs, &l_unit), unary(op, &xs, &l_bc), unary(op, &xs, &l_trans));
         for r in 0..rows {
             for c in 0..cols {
-                let xv = xs[1 + r * stride + c];
-                let want = scalar_unary_ref(op, xv);
-                assert_bits_or_nan(got_u[r * cols + c], want, &format!("{op:?} unit ({r},{c})"));
-                assert_bits_or_nan(got_t[c * rows + r], want, &format!("{op:?} trans ({r},{c})"));
-                let want_bc = scalar_unary_ref(op, xs[3 + r]);
-                assert_bits_or_nan(got_b[r * cols + c], want_bc, &format!("{op:?} bc ({r},{c})"));
+                let want = scalar_unary_ref(op, xs[1 + r * stride + c]);
+                assert_same_val(got_u[r * cols + c], want, &format!("{op:?} unit"));
+                assert_same_val(got_t[c * rows + r], want, &format!("{op:?} trans"));
+                assert_same_val(got_b[r * cols + c], scalar_unary_ref(op, xs[3 + r]), &format!("{op:?} bc"));
             }
         }
     }
 
-    // Parallel contiguous (> PAR_MIN) with odd tail length.
     let n_par = PAR_MIN + 29;
     let x_par: Vec<f32> = (0..n_par).map(|i| xs[i % xs.len()]).collect();
     let l_par = Layout::contiguous(Shape::new(&[n_par]));
@@ -251,12 +252,10 @@ fn avx2_unary_ops_bit_exact_across_edges_tails_and_layouts() {
     {
         let got = unary(op, &x_par, &l_par);
         for i in 0..n_par {
-            assert_bits_or_nan(got[i], scalar_unary_ref(op, x_par[i]), &format!("par {op:?} i={i}"));
+            assert_same_val(got[i], scalar_unary_ref(op, x_par[i]), &format!("par {op:?} i={i}"));
         }
     }
 
-    // Exhaustive `round` / `floor` / `ceil` / `sign` IEEE-754 boundary values (ties away from zero,
-    // `0.5 - 2^-25`, `1.5 ± ulp`, `2^22 ± 0.5`, `2^23 ± 0.5`, `2^24`, `±0.0`, subnormals, `±Inf`, NaNs).
     let mut round_edges = vec![
         0.0f32,
         -0.0,
@@ -265,8 +264,8 @@ fn avx2_unary_ops_bit_exact_across_edges_tails_and_layouts() {
         f32::MIN_POSITIVE,
         -f32::MIN_POSITIVE,
         f32::from_bits(0x3eff_fffe),
-        f32::from_bits(0x3eff_ffff),  // 0.5 - 2^-25 -> must round to +0.0
-        -f32::from_bits(0x3eff_ffff), // must round to -0.0
+        f32::from_bits(0x3eff_ffff),
+        -f32::from_bits(0x3eff_ffff),
         0.5,
         -0.5,
         f32::from_bits(0x3f00_0001),
@@ -275,7 +274,7 @@ fn avx2_unary_ops_bit_exact_across_edges_tails_and_layouts() {
         -(1.0 - f32::EPSILON * 0.5),
         1.0,
         -1.0,
-        f32::from_bits(0x3fbf_ffff), // 1.5 - 2^-23
+        f32::from_bits(0x3fbf_ffff),
         -f32::from_bits(0x3fbf_ffff),
         1.5,
         -1.5,
@@ -308,13 +307,8 @@ fn avx2_unary_ops_bit_exact_across_edges_tails_and_layouts() {
     }
     let l_re = Layout::contiguous(Shape::new(&[round_edges.len()]));
     for op in [Floor, Ceil, Round, Sign] {
-        let got = unary(op, &round_edges, &l_re);
-        for (i, (&g, &x)) in got.iter().zip(&round_edges).enumerate() {
-            assert_bits_or_nan(
-                g,
-                scalar_unary_ref(op, x),
-                &format!("edge {op:?} i={i} x={x} ({:#010x})", x.to_bits()),
-            );
+        for (i, (&g, &x)) in unary(op, &round_edges, &l_re).iter().zip(&round_edges).enumerate() {
+            assert_same_val(g, scalar_unary_ref(op, x), &format!("edge {op:?} i={i}"));
         }
     }
 }
@@ -342,85 +336,41 @@ fn avx2_unary_backward_bit_exact_across_edges_and_broadcasts() {
         MaxScalar(-0.0),
         MinScalar(0.0),
     ];
-
     let xs = edge_f32_values();
     let gs: Vec<f32> = (0..xs.len()).map(|i| xs[(i * 7 + 3) % xs.len()]).collect();
-
-    let (rows, cols, stride) = (2usize, 19usize, 22usize);
-    let l_u = Layout::new(Shape::new(&[rows, cols]), vec![stride, 1].into(), 1);
-    let l_bc = Layout::new(Shape::new(&[rows, cols]), vec![1, 0].into(), 2);
-    let l_t = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 1);
-    let l_empty = Layout::contiguous(Shape::new(&[0, cols]));
-
     for &op in &ops {
-        // Contiguous with lengths 0..=25.
         for len in 0..=25 {
             let l = Layout::contiguous(Shape::new(&[len]));
             let got = unary_backward(op, &xs[..len], &l, &gs[..len], &l);
             for i in 0..len {
-                assert_bits_or_nan(
+                assert_same_val(
                     got[i],
                     scalar_unary_bwd_ref(op, xs[i], gs[i]),
-                    &format!("bwd {op:?} len={len} i={i}"),
+                    &format!("bwd {op:?} len={len}"),
                 );
             }
         }
-        // (1, 1), (1, 0), (0, 1), (0, 0), general stride, and empty.
-        let g11 = unary_backward(op, &xs, &l_u, &gs, &l_u);
-        let g10 = unary_backward(op, &xs, &l_u, &gs, &l_bc);
-        let g01 = unary_backward(op, &xs, &l_bc, &gs, &l_u);
-        let g00 = unary_backward(op, &xs, &l_bc, &gs, &l_bc);
-        let gtt = unary_backward(op, &xs, &l_t, &gs, &l_t);
-        assert!(unary_backward(op, &[], &l_empty, &[], &l_empty).is_empty());
-        for r in 0..rows {
-            for c in 0..cols {
-                let idx = r * cols + c;
-                let (xu, gu) = (xs[1 + r * stride + c], gs[1 + r * stride + c]);
-                let (xb, gb) = (xs[2 + r], gs[2 + r]);
-                assert_bits_or_nan(g11[idx], scalar_unary_bwd_ref(op, xu, gu), &format!("bwd (1,1) {op:?}"));
-                assert_bits_or_nan(g10[idx], scalar_unary_bwd_ref(op, xu, gb), &format!("bwd (1,0) {op:?}"));
-                assert_bits_or_nan(g01[idx], scalar_unary_bwd_ref(op, xb, gu), &format!("bwd (0,1) {op:?}"));
-                assert_bits_or_nan(g00[idx], scalar_unary_bwd_ref(op, xb, gb), &format!("bwd (0,0) {op:?}"));
-                assert_bits_or_nan(
-                    gtt[c * rows + r],
-                    scalar_unary_bwd_ref(op, xu, gu),
-                    &format!("bwd trans {op:?}"),
-                );
-            }
-        }
+        check_2op_layouts(
+            &xs,
+            &gs,
+            (2, 19, 22, 1, 2),
+            |x, lx, g, lg| unary_backward(op, x, lx, g, lg),
+            |x, g| scalar_unary_bwd_ref(op, x, g),
+            &format!("bwd {op:?}"),
+        );
     }
 }
 
 #[test]
 fn avx2_bias_act_inplace_matches_scalar_across_segments() {
     let xs = edge_f32_values();
-    let ops = [None, Some(UnaryOp::Relu), Some(UnaryOp::LeakyRelu(0.1)), Some(UnaryOp::Hardswish)];
     for bias in [-1.5f32, 0.0, 0.25] {
-        for op in ops {
-            let mut got = xs.clone();
-            bias_act_inplace(op, bias, &mut got);
-            for (&x, &y) in xs.iter().zip(&got) {
-                let want = match op {
-                    None if bias == 0.0 => x,
-                    None => x + bias,
-                    Some(u) => scalar_unary_ref(u, x + bias),
-                };
-                assert_bits_or_nan(y, want, &format!("bias_act {op:?} bias={bias} x={x}"));
-            }
-            // Segment independence (lengths 1..19).
-            let mut pieces = xs.clone();
-            let mut at = 0;
-            for len in (1..19).cycle() {
-                if at >= pieces.len() {
-                    break;
-                }
-                let end = (at + len).min(pieces.len());
-                bias_act_inplace(op, bias, &mut pieces[at..end]);
-                at = end;
-            }
-            for (i, (&a, &b)) in got.iter().zip(&pieces).enumerate() {
-                assert_bits_or_nan(a, b, &format!("bias_act seg {op:?} i={i}"));
-            }
+        for op in [None, Some(UnaryOp::Relu), Some(UnaryOp::LeakyRelu(0.1)), Some(UnaryOp::Hardswish)] {
+            check_bias_segments(&xs, op, bias, 19, |x| match op {
+                None if bias == 0.0 => x,
+                None => x + bias,
+                Some(u) => scalar_unary_ref(u, x + bias),
+            });
         }
     }
 }
@@ -429,94 +379,77 @@ fn avx2_bias_act_inplace_matches_scalar_across_segments() {
 fn avx2_binary_ops_bit_exact_across_all_pairs_and_layouts() {
     use BinaryOp::*;
     let ops = [Add, Sub, Mul, Div, Maximum, Minimum, Eq, Ne, Gt, Ge, Lt, Le];
-
-    // Cartesian product of key IEEE-754 edge values so every (NaN, +-0, +-inf, subnormal) pair is checked!
     let atoms = [
         f32::NEG_INFINITY,
+        f32::MIN,
         -2.5,
+        -1e-30,
         -f32::from_bits(1),
         -0.0,
         0.0,
         f32::from_bits(1),
+        1e-30,
+        f32::MIN_POSITIVE,
         2.5,
+        42.25,
+        f32::MAX,
         f32::INFINITY,
         f32::NAN,
         f32::from_bits(0x7fc0_1111),
     ];
-    let mut a_all = Vec::with_capacity(atoms.len() * atoms.len() + 11);
-    let mut b_all = Vec::with_capacity(atoms.len() * atoms.len() + 11);
+    let (mut a_all, mut b_all) = (
+        Vec::with_capacity(atoms.len() * atoms.len() + 15),
+        Vec::with_capacity(atoms.len() * atoms.len() + 15),
+    );
     for &x in &atoms {
         for &y in &atoms {
             a_all.push(x);
             b_all.push(y);
         }
     }
-    // Add 11 elements so length = 111 (6 * 16 + 8 + 7, exercising 16-wide, 8-wide, and 7-lane tail).
-    for k in 0..11 {
+    for k in 0..15 {
         a_all.push((k as f32) - 5.0);
         b_all.push(2.0 - (k as f32) * 0.5);
     }
     assert_eq!(a_all.len() % 16, 15);
-    // Explicit literal-bit assertions for the tie-to-right-operand signed-zero rule across SIMD and tail lanes.
-    let pz = 0.0f32.to_bits();
-    let nz = (-0.0f32).to_bits();
+
+    // Explicit tie-to-right-operand signed-zero checks across SIMD and tail lanes.
+    let (pz, nz) = (0.0f32.to_bits(), (-0.0f32).to_bits());
     let sz_a = [0.0f32, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0];
     let sz_b = [-0.0f32, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0];
     let l_sz = Layout::contiguous(Shape::new(&[sz_a.len()]));
-    let max_sz = binary(Maximum, &sz_a, &l_sz, &sz_b, &l_sz);
-    let min_sz = binary(Minimum, &sz_a, &l_sz, &sz_b, &l_sz);
-    let relu_sz = unary(UnaryOp::Relu, &sz_a, &l_sz);
-    let clamp_sz = unary(UnaryOp::Clamp(-0.0, 0.0), &sz_a, &l_sz);
+    let (max_sz, min_sz) =
+        (binary(Maximum, &sz_a, &l_sz, &sz_b, &l_sz), binary(Minimum, &sz_a, &l_sz, &sz_b, &l_sz));
+    let (relu_sz, clamp_sz) =
+        (unary(UnaryOp::Relu, &sz_a, &l_sz), unary(UnaryOp::Clamp(-0.0, 0.0), &sz_a, &l_sz));
     for i in 0..sz_a.len() {
         let want_tie = if i % 2 == 0 { nz } else { pz };
-        assert_eq!(max_sz[i].to_bits(), want_tie, "Maximum signed-zero tie at {i}");
-        assert_eq!(min_sz[i].to_bits(), want_tie, "Minimum signed-zero tie at {i}");
-        assert_eq!(relu_sz[i].to_bits(), pz, "Relu signed-zero at {i}");
-        assert_eq!(clamp_sz[i].to_bits(), pz, "Clamp(-0.0, +0.0) signed-zero at {i}");
+        assert_eq!((max_sz[i].to_bits(), min_sz[i].to_bits()), (want_tie, want_tie), "signed-zero tie {i}");
+        assert_eq!((relu_sz[i].to_bits(), clamp_sz[i].to_bits()), (pz, pz), "signed-zero relu/clamp {i}");
     }
-    let l_all = Layout::contiguous(Shape::new(&[a_all.len()]));
-
-    let (rows, cols, stride) = (3usize, 19usize, 23usize);
-    let l_u = Layout::new(Shape::new(&[rows, cols]), vec![stride, 1].into(), 2);
-    let l_bc = Layout::new(Shape::new(&[rows, cols]), vec![1, 0].into(), 4);
-    let l_t = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 2);
-    let l_empty = Layout::contiguous(Shape::new(&[0, cols]));
 
     for &op in &ops {
-        let got = binary(op, &a_all, &l_all, &b_all, &l_all);
-        for i in 0..a_all.len() {
-            assert_bits_or_nan(
-                got[i],
-                scalar_binary_ref(op, a_all[i], b_all[i]),
-                &format!("bin {op:?} pair ({}, {})", a_all[i], b_all[i]),
-            );
-        }
-        // Broadcast and strided layouts: (1, 1), (1, 0), (0, 1), (0, 0), transposed, empty.
-        let r11 = binary(op, &a_all, &l_u, &b_all, &l_u);
-        let r10 = binary(op, &a_all, &l_u, &b_all, &l_bc);
-        let r01 = binary(op, &a_all, &l_bc, &b_all, &l_u);
-        let r00 = binary(op, &a_all, &l_bc, &b_all, &l_bc);
-        let rtt = binary(op, &a_all, &l_t, &b_all, &l_t);
-        assert!(binary(op, &[], &l_empty, &[], &l_empty).is_empty());
-        for r in 0..rows {
-            for c in 0..cols {
-                let idx = r * cols + c;
-                let (au, bu) = (a_all[2 + r * stride + c], b_all[2 + r * stride + c]);
-                let (ab, bb) = (a_all[4 + r], b_all[4 + r]);
-                assert_bits_or_nan(r11[idx], scalar_binary_ref(op, au, bu), &format!("bin (1,1) {op:?}"));
-                assert_bits_or_nan(r10[idx], scalar_binary_ref(op, au, bb), &format!("bin (1,0) {op:?}"));
-                assert_bits_or_nan(r01[idx], scalar_binary_ref(op, ab, bu), &format!("bin (0,1) {op:?}"));
-                assert_bits_or_nan(r00[idx], scalar_binary_ref(op, ab, bb), &format!("bin (0,0) {op:?}"));
-                assert_bits_or_nan(
-                    rtt[c * rows + r],
-                    scalar_binary_ref(op, au, bu),
-                    &format!("bin trans {op:?}"),
+        for len in [0usize, 1, 3, 4, 7, 8, 11, 19, a_all.len()] {
+            let l = Layout::contiguous(Shape::new(&[len]));
+            let got = binary(op, &a_all[..len], &l, &b_all[..len], &l);
+            for i in 0..len {
+                assert_same_val(
+                    got[i],
+                    scalar_binary_ref(op, a_all[i], b_all[i]),
+                    &format!("bin {op:?} len={len}"),
                 );
             }
         }
+        check_2op_layouts(
+            &a_all,
+            &b_all,
+            (3, 19, 23, 2, 4),
+            |a, la, b, lb| binary(op, a, la, b, lb),
+            |a, b| scalar_binary_ref(op, a, b),
+            &format!("bin {op:?}"),
+        );
     }
 
-    // Parallel contiguous (>= PAR_MIN) binary ops.
     let n_par = PAR_MIN + 31;
     let ap: Vec<f32> = (0..n_par).map(|i| a_all[i % a_all.len()]).collect();
     let bp: Vec<f32> = (0..n_par).map(|i| b_all[i % b_all.len()]).collect();
@@ -524,7 +457,7 @@ fn avx2_binary_ops_bit_exact_across_all_pairs_and_layouts() {
     for op in [Add, Mul, Div, Maximum, Minimum, Gt] {
         let got = binary(op, &ap, &lp, &bp, &lp);
         for i in 0..n_par {
-            assert_bits_or_nan(got[i], scalar_binary_ref(op, ap[i], bp[i]), &format!("par bin {op:?} i={i}"));
+            assert_same_val(got[i], scalar_binary_ref(op, ap[i], bp[i]), &format!("par bin {op:?}"));
         }
     }
 }
@@ -534,91 +467,70 @@ fn avx2_where3_f32_and_u8_bit_exact_across_all_stride_combos() {
     let (rows, cols, stride) = (4usize, 27usize, 31usize);
     let total = rows * stride + 12;
     let mut cf: Vec<f32> = (0..total).map(|i| if i % 3 == 0 { 0.0 } else { (i as f32) * 0.25 }).collect();
-    cf[2] = -0.0;
-    cf[3] = f32::NAN;
-    cf[4] = f32::NEG_INFINITY;
-    cf[5] = -f32::from_bits(1);
-    let cu: Vec<u8> = (0..total)
-        .map(|i| match i % 5 {
-            0 => 0,
-            1 => 1,
-            2 => 127,
-            3 => 128,
-            _ => 255,
-        })
-        .collect();
+    (cf[2], cf[3], cf[4], cf[5]) = (-0.0, f32::NAN, f32::NEG_INFINITY, -f32::from_bits(1));
+    let cu: Vec<u8> = (0..total).map(|i| [0, 1, 127, 128, 255][i % 5]).collect();
     let mut a: Vec<f32> = (0..total).map(|i| i as f32 + 0.125).collect();
-    a[3] = f32::from_bits(0x7fc0_2222);
-    a[2] = -0.0;
+    (a[2], a[3]) = (-0.0, f32::from_bits(0x7fc0_2222));
     let mut b: Vec<f32> = (0..total).map(|i| -(i as f32) - 0.5).collect();
-    b[2] = -0.0;
-    b[4] = f32::from_bits(0x7fc0_3333);
+    (b[2], b[4]) = (-0.0, f32::from_bits(0x7fc0_3333));
 
-    let make = |s_inner: usize, off: usize| {
-        let s_outer = if s_inner == 0 { 1 } else { stride };
-        Layout::new(Shape::new(&[rows, cols]), vec![s_outer, s_inner].into(), off)
+    let ref_where = |c: &[f32], lc: &Layout, a: &[f32], la: &Layout, b: &[f32], lb: &Layout| -> Vec<f32> {
+        let mut out = Vec::with_capacity(la.numel());
+        let p = RowPlan::<3>::new(
+            la.dims(),
+            [lc.strides(), la.strides(), lb.strides()],
+            [lc.offset(), la.offset(), lb.offset()],
+        );
+        p.for_rows(0..p.rows, |_, [oc, oa, ob]| {
+            for i in 0..p.len {
+                out.push(if c[oc + i * p.inner[0]] != 0.0 {
+                    a[oa + i * p.inner[1]]
+                } else {
+                    b[ob + i * p.inner[2]]
+                });
+            }
+        });
+        out
+    };
+    let check =
+        |lc: &Layout, la: &Layout, lb: &Layout, cf: &[f32], cu: &[u8], a: &[f32], b: &[f32], tag: &str| {
+            let want_f = where3(cf, lc, a, la, b, lb, |v| v != 0.0);
+            assert_bits_eq(&want_f, &ref_where(cf, lc, a, la, b, lb), &format!("where3 {tag}"));
+            assert_bits_eq(&where3_f32(cf, lc, a, la, b, lb), &want_f, &format!("f32 {tag}"));
+            assert_bits_eq(
+                &where3_u8(cu, lc, a, la, b, lb),
+                &where3(cu, lc, a, la, b, lb, |v| v != 0),
+                &format!("u8 {tag}"),
+            );
+        };
+    let make = |si: usize, off: usize| {
+        Layout::new(Shape::new(&[rows, cols]), vec![if si == 0 { 1 } else { stride }, si].into(), off)
     };
     for sc in [0, 1] {
         for sa in [0, 1] {
             for sb in [0, 1] {
-                let (lc, la, lb) = (make(sc, 1), make(sa, 2), make(sb, 3));
-                let got_f = where3_f32(&cf, &lc, &a, &la, &b, &lb);
-                let ref_f = where3(&cf, &lc, &a, &la, &b, &lb, |v| v != 0.0);
-                assert_eq!(
-                    got_f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    ref_f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "where3_f32 ({sc},{sa},{sb})"
-                );
-                let got_u = where3_u8(&cu, &lc, &a, &la, &b, &lb);
-                let ref_u = where3(&cu, &lc, &a, &la, &b, &lb, |v| v != 0);
-                assert_eq!(
-                    got_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    ref_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "where3_u8 ({sc},{sa},{sb})"
+                check(
+                    &make(sc, 1),
+                    &make(sa, 2),
+                    &make(sb, 3),
+                    &cf,
+                    &cu,
+                    &a,
+                    &b,
+                    &format!("({sc},{sa},{sb})"),
                 );
             }
         }
     }
-
-    // Contiguous lengths 0..=33 + parallel (> PAR_MIN) + transposed + empty.
     for len in 0..=33 {
         let l = Layout::contiguous(Shape::new(&[len]));
-        let gf = where3_f32(&cf[..len], &l, &a[..len], &l, &b[..len], &l);
-        let rf = where3(&cf[..len], &l, &a[..len], &l, &b[..len], &l, |v| v != 0.0);
-        assert_eq!(
-            gf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            rf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "where3_f32 contig len={len}"
-        );
-        let gu = where3_u8(&cu[..len], &l, &a[..len], &l, &b[..len], &l);
-        let ru = where3(&cu[..len], &l, &a[..len], &l, &b[..len], &l, |v| v != 0);
-        assert_eq!(
-            gu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ru.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "where3_u8 contig len={len}"
-        );
+        check(&l, &l, &l, &cf[..len], &cu[..len], &a[..len], &b[..len], &format!("len={len}"));
     }
-
-    // Transposed / general non-unit inner stride and empty layout for both F32 and U8 masks.
-    let l_trans = Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 2);
-    let l_step = Layout::new(Shape::new(&[rows, 11]), vec![stride, 2].into(), 1);
-    for l_gen in [&l_trans, &l_step] {
-        let got_f = where3_f32(&cf, l_gen, &a, l_gen, &b, l_gen);
-        let ref_f = where3(&cf, l_gen, &a, l_gen, &b, l_gen, |v| v != 0.0);
-        assert_eq!(
-            got_f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "where3_f32 general stride {:?}",
-            l_gen.strides()
-        );
-        let got_u = where3_u8(&cu, l_gen, &a, l_gen, &b, l_gen);
-        let ref_u = where3(&cu, l_gen, &a, l_gen, &b, l_gen, |v| v != 0);
-        assert_eq!(
-            got_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "where3_u8 general stride {:?}",
-            l_gen.strides()
-        );
+    for l_gen in [
+        Layout::new(Shape::new(&[cols, rows]), vec![1, stride].into(), 2),
+        Layout::new(Shape::new(&[rows, 11]), vec![stride, 2].into(), 1),
+    ] {
+        check(&l_gen, &l_gen, &l_gen, &cf, &cu, &a, &b, "general");
     }
     let l_empty = Layout::new(Shape::new(&[0, cols]), vec![cols, 1].into(), 5);
     assert!(where3_f32(&[], &l_empty, &[], &l_empty, &[], &l_empty).is_empty());
@@ -630,16 +542,5 @@ fn avx2_where3_f32_and_u8_bit_exact_across_all_stride_combos() {
     let a_p: Vec<f32> = (0..n_par).map(|i| a[i % a.len()]).collect();
     let b_p: Vec<f32> = (0..n_par).map(|i| b[i % b.len()]).collect();
     let lp = Layout::contiguous(Shape::new(&[n_par]));
-    let gf = where3_f32(&cf_p, &lp, &a_p, &lp, &b_p, &lp);
-    let rf = where3(&cf_p, &lp, &a_p, &lp, &b_p, &lp, |v| v != 0.0);
-    assert_eq!(
-        gf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        rf.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
-    let gu = where3_u8(&cu_p, &lp, &a_p, &lp, &b_p, &lp);
-    let ru = where3(&cu_p, &lp, &a_p, &lp, &b_p, &lp, |v| v != 0);
-    assert_eq!(
-        gu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        ru.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    check(&lp, &lp, &lp, &cf_p, &cu_p, &a_p, &b_p, "parallel");
 }
