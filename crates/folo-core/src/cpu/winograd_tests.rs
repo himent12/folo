@@ -267,3 +267,24 @@ fn winograd4_direct_fallback_cancellation_stays_finite() {
         }
     }
 }
+
+#[test]
+fn winograd_f2_nonfinite_weight_preserves_inf_without_nan() {
+    let _g = no_grad();
+    let p = Conv2dParams { padding: [0, 0], ..P };
+    let mut x_data = vec![0.0f32; 16 * 34 * 34];
+    let pat = [1.0f32, 1.0, 0.0, 1.0];
+    for r in 0..4 {
+        for c in 0..4 {
+            x_data[r * 34 + c] = pat[r] * pat[c];
+        }
+    }
+    let mut w_data = vec![0.0f32; 8 * 16 * 9];
+    w_data[4] = f32::INFINITY; // w[0, 0, 1, 1]
+    let x = Tensor::from_vec(x_data, [1, 16, 34, 34]).unwrap();
+    let w = Tensor::from_vec(w_data, [8, 16, 3, 3]).unwrap();
+    let ((got, calls4), calls) = counting(|| counting4(|| act_vec(&x, &w, None, &p, None)));
+    assert_eq!(calls, [1, 1], "expected Winograd F(2x2) dispatch");
+    assert_eq!(calls4, [0, 0], "expected F(2x2), not F(4x4)");
+    assert_eq!(got[0], f32::INFINITY);
+}

@@ -119,8 +119,8 @@ pub(super) struct SuperBlock<'a> {
 }
 
 /// Compute `(ARows::of(a, m, k_end), ks)` — the K super-block size for LHS `a`.
-pub(super) fn lhs_superblock_k(
-    a: &dyn Operand,
+pub(super) fn lhs_superblock_k<T: Operand + ?Sized>(
+    a: &T,
     m: usize,
     k: usize,
     k_end: usize,
@@ -137,11 +137,11 @@ pub(super) fn lhs_superblock_k(
 /// Drive the LHS K super-block loop (packing `a` unless [`ARows::of`] succeeds) and dispatch `(i0..i1, j0..j1)`
 /// tiles in parallel or serially. Shared by [`gemm_blocked`] and [`super::gemm_rows`].
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_lhs_superblocks(
+pub(super) fn run_lhs_superblocks<T: Operand + ?Sized>(
     m: usize,
     n: usize,
     krange: std::ops::Range<usize>,
-    a: &dyn Operand,
+    a: &T,
     threads: usize,
     on_tile: impl Fn(SuperBlock<'_>, usize, usize, usize, usize) + Sync,
 ) {

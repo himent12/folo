@@ -328,26 +328,36 @@ unsafe fn small_c_s2k3p1_rows_avx2<const O: usize>(
     let ws: [*const f32; O] = std::array::from_fn(|j| unsafe { wt.as_ptr().add(j * k) });
     let vbs: [__m256; O] = std::array::from_fn(|j| _mm256_set1_ps(bias[j]));
     let bptr = buf.as_ptr();
+    let ord_off = ord.map(|s| s * slot_len);
     let mut tmp = [0f32; 16];
     for x0 in (0..owp16).step_by(16) {
         let mut acc = [[_mm256_setzero_ps(); 2]; O];
         // SAFETY: extents asserted above; `x0 + 16 <= owp16` and `od` holds `owp16 + 1` floats.
         unsafe {
-            let mut kk = 0usize;
-            for ci in 0..c {
-                for &sl in &ord {
-                    let base = bptr.add(sl * slot_len + ci * ch_stride);
-                    let (ev, od) = (base.add(x0), base.add(owp16 + x0));
-                    for (src, koff) in [(od, kk), (ev, kk + 1), (od.add(1), kk + 2)] {
-                        let (g0, g1) = (_mm256_loadu_ps(src), _mm256_loadu_ps(src.add(8)));
-                        for j in 0..O {
-                            let a = _mm256_broadcast_ss(&*ws[j].add(koff));
-                            acc[j][0] = _mm256_fmadd_ps(a, g0, acc[j][0]);
-                            acc[j][1] = _mm256_fmadd_ps(a, g1, acc[j][1]);
-                        }
+            macro_rules! tap {
+                ($src:expr, $koff:expr) => {{
+                    let (g0, g1) = (_mm256_loadu_ps($src), _mm256_loadu_ps($src.add(8)));
+                    for j in 0..O {
+                        let a = _mm256_broadcast_ss(&*ws[j].add($koff));
+                        acc[j][0] = _mm256_fmadd_ps(a, g0, acc[j][0]);
+                        acc[j][1] = _mm256_fmadd_ps(a, g1, acc[j][1]);
                     }
-                    kk += 3;
-                }
+                }};
+            }
+            macro_rules! row_ky {
+                ($ky:expr, $ci_off:expr, $kk:expr) => {{
+                    let base = bptr.add(ord_off[$ky] + $ci_off);
+                    let (ev, od) = (base.add(x0), base.add(owp16 + x0));
+                    tap!(od, $kk);
+                    tap!(ev, $kk + 1);
+                    tap!(od.add(1), $kk + 2);
+                }};
+            }
+            for ci in 0..c {
+                let (ci_off, kk) = (ci * ch_stride, ci * 9);
+                row_ky!(0, ci_off, kk);
+                row_ky!(1, ci_off, kk + 3);
+                row_ky!(2, ci_off, kk + 6);
             }
             for j in 0..O {
                 finish_and_store_avx2(acc[j], add_bias, vbs[j], silu, dsts[j], x0, ow, &mut tmp);

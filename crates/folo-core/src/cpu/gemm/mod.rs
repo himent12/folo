@@ -71,7 +71,7 @@ pub(super) struct ARows<'a> {
 impl<'a> ARows<'a> {
     /// `a`'s rows in place, if it has them and its packed form would fit one K super-block ([`PACK_BUDGET`]),
     /// checked to hold `m x k` elements.
-    pub(super) fn of(a: &'a dyn Operand, m: usize, k: usize) -> Option<Self> {
+    pub(super) fn of<T: Operand + ?Sized>(a: &'a T, m: usize, k: usize) -> Option<Self> {
         let (data, offset, so) = a.rows_in_place()?;
         if (m.div_ceil(MR) * MR).checked_mul(k).is_none_or(|v| v > PACK_BUDGET) {
             return None;

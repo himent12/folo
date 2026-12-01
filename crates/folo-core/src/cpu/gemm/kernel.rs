@@ -244,23 +244,32 @@ pub(super) unsafe fn store_block_avx2(
         None => v,
         Some(e) => apply_bias_act_avx2(v, e.act, _mm256_set1_ps(e.bias[i])),
     };
-    let mut tmp = [0f32; NR];
     // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
     unsafe {
-        for (i, r) in rows.iter().enumerate().take(mr) {
-            let (cp, t) = (c.add(i * ldc), tmp.as_mut_ptr());
-            let dst = if nr == NR { cp } else { t };
-            let (mut v0, mut v1) = (r[0], r[1]);
-            if acc {
-                if nr < NR {
-                    std::ptr::copy_nonoverlapping(cp, t, nr);
+        if nr == NR {
+            for (i, r) in rows.iter().enumerate().take(mr) {
+                let cp = c.add(i * ldc);
+                let (mut v0, mut v1) = (r[0], r[1]);
+                if acc {
+                    v0 = _mm256_add_ps(_mm256_loadu_ps(cp), v0);
+                    v1 = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), v1);
                 }
-                v0 = _mm256_add_ps(_mm256_loadu_ps(dst), v0);
-                v1 = _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), v1);
+                _mm256_storeu_ps(cp, finish(v0, i));
+                _mm256_storeu_ps(cp.add(8), finish(v1, i));
             }
-            _mm256_storeu_ps(dst, finish(v0, i));
-            _mm256_storeu_ps(dst.add(8), finish(v1, i));
-            if nr < NR {
+        } else {
+            let mut tmp = [0f32; NR];
+            let t = tmp.as_mut_ptr();
+            for (i, r) in rows.iter().enumerate().take(mr) {
+                let cp = c.add(i * ldc);
+                let (mut v0, mut v1) = (r[0], r[1]);
+                if acc {
+                    std::ptr::copy_nonoverlapping(cp, t, nr);
+                    v0 = _mm256_add_ps(_mm256_loadu_ps(t), v0);
+                    v1 = _mm256_add_ps(_mm256_loadu_ps(t.add(8)), v1);
+                }
+                _mm256_storeu_ps(t, finish(v0, i));
+                _mm256_storeu_ps(t.add(8), finish(v1, i));
                 std::ptr::copy_nonoverlapping(t, cp, nr);
             }
         }

@@ -139,12 +139,15 @@ impl ShiftedRows {
         // Collect unique `(a, b)` stride phases sorted by `(a, b)` so column phases of the same `a` are adjacent.
         let mut phases: SmallVec<[(usize, usize); 16]> = SmallVec::new();
         for ky in 0..g.kh {
+            let a = (ky * dy) % sy;
             for kx in 0..g.kw {
-                phases.push(((ky * dy) % sy, (kx * dx) % sx));
+                let phase = (a, (kx * dx) % sx);
+                if !phases.contains(&phase) {
+                    phases.push(phase);
+                }
             }
         }
         phases.sort_unstable();
-        phases.dedup();
         let mut taps: SmallVec<[usize; 16]> = SmallVec::with_capacity(g.kh * g.kw);
         for ky in 0..g.kh {
             for kx in 0..g.kw {

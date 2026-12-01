@@ -20,9 +20,6 @@ pub(super) const SEG: usize = 64;
 const BLOCK_FLOATS: usize = 1 << 18;
 const MAX_CHANNELS: usize = 4096;
 
-/// Weight transform matrix `G` (4x3) for F(2x2, 3x3).
-const G2: [[f64; 3]; 4] = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]];
-
 /// Whether `g` has the 3x3 stride-1 dilation-1 single-group shape Winograd handles.
 pub(crate) fn winograd_shape(g: &ConvGeom) -> bool {
     g.kh == 3
@@ -83,14 +80,15 @@ pub(super) fn load_row_seg(
     }
 }
 
-/// Generic `U = G g Gᵀ` weight transform for `ALPHA x 3` `g_mat` (`XI = ALPHA * ALPHA`), pre-packed into
-/// `[XI][o.div_ceil(MR)][c][MR]` in `f64` and rounded once. When `check_finite`, returns `None` on non-finite.
+/// Generic `U = G g Gᵀ` weight transform via 1D transform `apply_g` (`ALPHA x 3`, `XI = ALPHA * ALPHA`),
+/// pre-packed into `[XI][o.div_ceil(MR)][c][MR]` in `f64` and rounded once. When `check_finite`, returns `None`
+/// on non-finite.
 pub(super) fn try_transform_weights_g<const ALPHA: usize, const XI: usize>(
     wt: &[f32],
     o: usize,
     c: usize,
-    g_mat: &[[f64; 3]; ALPHA],
     check_finite: bool,
+    apply_g: impl Fn([f64; 3]) -> [f64; ALPHA],
 ) -> Option<Vec<f32>> {
     let wt_len = o.checked_mul(c).and_then(|v| v.checked_mul(9)).expect("winograd: weight length overflow");
     let pm = o.div_ceil(MR);
@@ -105,17 +103,15 @@ pub(super) fn try_transform_weights_g<const ALPHA: usize, const XI: usize>(
         let ((oc_i, ci), g) = ((k / c, k % c), std::array::from_fn::<f64, 9, _>(|i| g[i] as f64));
         let (p, r_off) = (oc_i / MR, oc_i % MR);
         let mut t = [[0f64; 3]; ALPHA];
-        for i in 0..ALPHA {
-            let [a0, a1, a2] = g_mat[i];
-            for j in 0..3 {
-                t[i][j] = a0 * g[j] + a1 * g[3 + j] + a2 * g[6 + j];
+        for j in 0..3 {
+            let col = apply_g([g[j], g[3 + j], g[6 + j]]);
+            for i in 0..ALPHA {
+                t[i][j] = col[i];
             }
         }
-        for i in 0..ALPHA {
-            let [r0, r1, r2] = t[i];
-            for j in 0..ALPHA {
-                let [b0, b1, b2] = g_mat[j];
-                let val = (b0 * r0 + b1 * r1 + b2 * r2) as f32;
+        for (i, r) in t.iter().enumerate() {
+            for (j, v) in apply_g(*r).into_iter().enumerate() {
+                let val = v as f32;
                 if check_finite && !val.is_finite() {
                     return None;
                 }
@@ -130,7 +126,11 @@ pub(super) fn try_transform_weights_g<const ALPHA: usize, const XI: usize>(
 pub(crate) fn transform_weights(wt: &[f32], o: usize, c: usize) -> Vec<f32> {
     #[cfg(test)]
     count(0);
-    try_transform_weights_g::<4, 16>(wt, o, c, &G2, false).unwrap()
+    // Avoid explicit `0.0 * g_i` products so non-finite weights at untouched positions do not produce NaN.
+    try_transform_weights_g::<4, 16>(wt, o, c, false, |[g0, g1, g2]| {
+        [g0, 0.5 * (g0 + g1 + g2), 0.5 * (g0 - g1 + g2), g2]
+    })
+    .unwrap()
 }
 
 /// Output tiles a Winograd pass computes in one image: all (`0..n`) or a sorted list of tile indices.

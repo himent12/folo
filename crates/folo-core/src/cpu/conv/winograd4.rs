@@ -63,7 +63,12 @@ fn count4(i: usize) {
 pub(crate) fn try_transform_weights4(wt: &[f32], o: usize, c: usize) -> Option<Vec<f32>> {
     #[cfg(test)]
     TRANSFORM4_ATTEMPTS.with(|n| n.set(n.get() + 1));
-    let u = try_transform_weights_g::<6, 36>(wt, o, c, &G4, true)?;
+    let u = try_transform_weights_g::<6, 36>(wt, o, c, true, |[g0, g1, g2]| {
+        std::array::from_fn(|i| {
+            let [a0, a1, a2] = G4[i];
+            a0 * g0 + a1 * g1 + a2 * g2
+        })
+    })?;
     #[cfg(test)]
     {
         super::winograd::count(0);
