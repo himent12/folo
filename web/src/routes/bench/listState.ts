@@ -1,8 +1,4 @@
-// The Benchmarks list's view state (source/status filter, sort column/direction, search query), kept in the page's
-// URL query so Back from a benchmark, a reload, or a shared link restores the list as it was left:
-// `?source=active&sort=leader&dir=desc&q=haze`. Defaults are omitted so the default view keeps a bare `#/benchmarks`,
-// and transient `?new=1` params are preserved.
-
+// Benchmarks list URL query state (source/status filter, sort, search) and return-query restoration.
 export type BenchFilter = 'all' | 'dataset' | 'label_job' | 'generated' | 'active';
 export type BenchSortKey = 'name' | 'source' | 'images' | 'classes' | 'conditions' | 'entries' | 'leader' | 'created';
 export type Dir = 'asc' | 'desc';
@@ -23,36 +19,26 @@ const FILTER_LABELS: Record<Exclude<BenchFilter, 'all'>, string> = {
   generated: 'generated',
   active: 'running',
 };
+const OWN_KEYS = new Set(['source', 'sort', 'dir', 'q']);
 
 export const DEFAULT_STATE: BenchListState = { filter: 'all', sort: 'created', dir: 'desc', q: '' };
 
-/** Reads view state from URL query params; unknown or invalid values fall back to defaults. */
 export function readState(query: URLSearchParams): BenchListState {
   const rawFilter = query.get('source');
   const rawSort = query.get('sort');
   const rawDir = query.get('dir');
   const sort: BenchSortKey = rawSort && SORTS.includes(rawSort as BenchSortKey) ? (rawSort as BenchSortKey) : 'created';
-  const defaultDir: Dir = TEXT_SORTS.has(sort) ? 'asc' : 'desc';
-  const dir: Dir = rawDir === 'asc' || rawDir === 'desc' ? rawDir : defaultDir;
   return {
     filter: rawFilter && FILTERS.includes(rawFilter as BenchFilter) ? (rawFilter as BenchFilter) : 'all',
     sort,
-    dir,
+    dir: rawDir === 'asc' || rawDir === 'desc' ? rawDir : TEXT_SORTS.has(sort) ? 'asc' : 'desc',
     q: (query.get('q') ?? '').replace(/[\r\n]+/g, ''),
   };
 }
 
-/**
- * Serializes `s` to a query string with defaults omitted. When `preserve` is given, unrelated transient params
- * (such as `?new=1`) are kept intact.
- */
 export function writeState(s: BenchListState, preserve?: URLSearchParams): string {
   const q = new URLSearchParams();
-  if (preserve) {
-    for (const [k, v] of preserve.entries()) {
-      if (k !== 'source' && k !== 'sort' && k !== 'dir' && k !== 'q') q.append(k, v);
-    }
-  }
+  if (preserve) for (const [k, v] of preserve.entries()) if (!OWN_KEYS.has(k)) q.append(k, v);
   if (s.filter !== 'all') q.set('source', s.filter);
   if (s.q) q.set('q', s.q);
   if (s.sort !== 'created' || s.dir !== 'desc') {
@@ -62,7 +48,6 @@ export function writeState(s: BenchListState, preserve?: URLSearchParams): strin
   return q.toString();
 }
 
-/** Describes the active filters when 0 benchmarks match, so empty-state recovery explains what narrowed the list. */
 export function emptyFilterSummary(s: Pick<BenchListState, 'filter' | 'q'>): string {
   const term = s.q.trim();
   const kind = s.filter === 'all' ? null : FILTER_LABELS[s.filter];
@@ -73,13 +58,7 @@ export function emptyFilterSummary(s: Pick<BenchListState, 'filter' | 'q'>): str
 }
 
 let leftFor: { entry: number; query: string } | null = null;
-
-/** Remembers the list's query when navigating into a benchmark page, so Escape restores it as Back would. */
-export function leftForBench(entry: number, query: string): void {
-  leftFor = query ? { entry, query } : null;
-}
-
-/** Restores the remembered query once when returning to a bare `/benchmarks` right after that benchmark page. */
+export const leftForBench = (entry: number, query: string): void => { leftFor = query ? { entry, query } : null; };
 export function returnQuery(entry: number, query: URLSearchParams): string | null {
   const l = leftFor;
   leftFor = null;
