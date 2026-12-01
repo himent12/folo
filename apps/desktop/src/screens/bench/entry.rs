@@ -2,8 +2,8 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px, relative,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use super::cells::{bar_row, partial_badge};
@@ -12,7 +12,7 @@ use super::format::{
     pct, prf_label,
 };
 use super::{
-    col, grow, hstack, id_div, pad, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum, tip0, vpad,
+    Str, col, grow, hstack, id_div, pad, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum, tip0, vpad,
     vstack, wrap_gap,
 };
 use crate::api::{Bench, BenchAxis, BenchEntryStatus, BenchReadiness, BenchResult, Label, time};
@@ -22,8 +22,8 @@ use crate::store::Load;
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
 
-fn kv_block(t: &Theme, rows: impl IntoIterator<Item = (String, String)>) -> Div {
-    pad(16., 8.).children(rows.into_iter().map(|(k, v)| kv(t, &k, sm_tnum(t.text_primary, v))))
+fn kv_block<V: Str>(t: &Theme, rows: impl IntoIterator<Item = (SharedString, V)>) -> Div {
+    pad(16., 8.).children(rows.into_iter().map(|(k, v)| kv(t, k.as_ref(), sm_tnum(t.text_primary, v))))
 }
 
 impl FoloApp {
@@ -158,7 +158,7 @@ impl FoloApp {
 
     fn entry_result(&self, t: &Theme, b: &Bench, r: &BenchResult, w: &Window) -> AnyElement {
         let (t, e, score, two_rows) = (*t, &r.entry, r.entry.score.as_ref(), self.content_width(w) < 960.);
-        let kpi = |basis: f32, label: &str, value_el: AnyElement, note: String| {
+        let kpi = |basis: f32, label: &str, value_el: AnyElement, note: SharedString| {
             let cell = pad(16., 14.).min_w_0().overflow_hidden().child(
                 vstack(4.)
                     .min_w_0()
@@ -174,7 +174,7 @@ impl FoloApp {
             "Score",
             metric(
                 &t,
-                score.map_or("–".into(), |s| format!("{:.1}", s.total)),
+                score.map_or(SharedString::from("–"), |s| format!("{:.1}", s.total).into()),
                 "/ 100",
                 KPI_HEADLINE,
                 KPI_UNIT,
@@ -189,24 +189,24 @@ impl FoloApp {
         ));
         for a in BenchAxis::ALL {
             let s = score.and_then(|s| s.axes.iter().find(|x| x.axis == a)).copied();
-            let detail = match a {
-                BenchAxis::Accuracy => format!("mAP50-95 {}", f3(r.accuracy.map50_95)),
-                BenchAxis::Robustness => r
-                    .robustness
-                    .as_ref()
-                    .map_or("conditions not run".into(), |x| format!("{} accuracy kept", pct(x.retention))),
+            let detail: SharedString = match a {
+                BenchAxis::Accuracy => format!("mAP50-95 {}", f3(r.accuracy.map50_95)).into(),
+                BenchAxis::Robustness => r.robustness.as_ref().map_or("conditions not run".into(), |x| {
+                    format!("{} accuracy kept", pct(x.retention)).into()
+                }),
                 BenchAxis::SelfLabeling => match r.self_labeling.readiness {
                     BenchReadiness::Ready => "ready to self-label".into(),
                     BenchReadiness::Partial => "partly ready".into(),
                     BenchReadiness::NotReady => "not ready".into(),
                 },
-                BenchAxis::Calibration => {
-                    r.calibration.as_ref().map_or(calibration_none(e), |c| format!("ECE {}", f3(c.ece)))
-                }
+                BenchAxis::Calibration => r
+                    .calibration
+                    .as_ref()
+                    .map_or_else(|| calibration_none(e).into(), |c| format!("ECE {}", f3(c.ece)).into()),
                 BenchAxis::Localization => r
                     .localization
                     .mean_iou
-                    .map_or("nothing correct".into(), |m| format!("mean IoU {}", f3(m))),
+                    .map_or("nothing correct".into(), |m| format!("mean IoU {}", f3(m)).into()),
             };
             let val_el = div()
                 .h(px(KPI_HEADLINE.line))
@@ -235,14 +235,15 @@ impl FoloApp {
             panel(&t).flex().children(tiles)
         };
 
-        let (acc, opt) = (&r.accuracy, |v: Option<f32>| v.map_or_else(|| "–".into(), f3));
-        let mut acc_rows = vec![
+        let (acc, opt) =
+            (&r.accuracy, |v: Option<f32>| v.map_or(SharedString::from("–"), |x| f3(x).into()));
+        let mut acc_rows: Vec<(SharedString, String)> = vec![
             (
                 "mAP50-95".into(),
                 format!("{}  ({} – {}, 95%)", f3(acc.map50_95), f3(acc.ci95[0]), f3(acc.ci95[1])),
             ),
             ("mAP50 · mAP75".into(), format!("{} · {}", f3(acc.map50), f3(acc.map75))),
-            (prf_label(acc), format!("{} · {} · {}", f3(acc.precision), f3(acc.recall), f3(acc.f1))),
+            (prf_label(acc).into(), format!("{} · {} · {}", f3(acc.precision), f3(acc.recall), f3(acc.f1))),
             (
                 "Small · medium · large".into(),
                 format!("{} · {} · {}", opt(acc.map_small), opt(acc.map_medium), opt(acc.map_large)),
@@ -257,11 +258,13 @@ impl FoloApp {
         let accuracy =
             panel_card_sub(&t, 320., "Accuracy", "on the unchanged images").child(kv_block(&t, acc_rows));
         let sl = &r.self_labeling;
-        let thr = if !e.scored {
+        let thr: SharedString = if !e.scored {
             "none (no confidences)".into()
         } else {
-            sl.threshold
-                .map_or_else(|| "never reaches the target".into(), |c| format!("confidence {}", fmt_conf(c)))
+            sl.threshold.map_or_else(
+                || "never reaches the target".into(),
+                |c| format!("confidence {}", fmt_conf(c)).into(),
+            )
         };
         let self_label = panel(&t)
             .flex_1()
@@ -275,9 +278,12 @@ impl FoloApp {
                 &t,
                 [
                     ("Threshold".into(), thr),
-                    (format!("Precision (target {})", pct(sl.target_precision)), pct(sl.precision)),
-                    ("Objects it labels".into(), pct(sl.recall)),
-                    ("Labels per image".into(), format!("{:.1}", sl.labels_per_image)),
+                    (
+                        format!("Precision (target {})", pct(sl.target_precision)).into(),
+                        pct(sl.precision).into(),
+                    ),
+                    ("Objects it labels".into(), pct(sl.recall).into()),
+                    ("Labels per image".into(), format!("{:.1}", sl.labels_per_image).into()),
                     ("Mean IoU of right labels".into(), opt(sl.mean_iou)),
                 ],
             ));

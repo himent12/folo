@@ -105,7 +105,6 @@ fn bench_list_row(
                 ),
             )
         });
-    let ago = time::parse(&b.created).map_or(String::new(), |ts| time::ago(ts, now));
     let row = hrow(&t, 16., 16.)
         .id(SharedString::from(key.clone()))
         .h(px(36.))
@@ -138,7 +137,10 @@ fn bench_list_row(
         })
         .child(tnum_cell(64., t.text_secondary, b.entries.to_string()))
         .child(w_fix(leader_w).min_w_0().child(leader))
-        .when(c.created, |d| d.child(num_cell(84., sm_tnum(t.text_tertiary, ago).whitespace_nowrap())));
+        .when(c.created, |d| {
+            let ago = time::parse(&b.created).map_or(String::new(), |ts| time::ago(ts, now));
+            d.child(num_cell(84., sm_tnum(t.text_tertiary, ago).whitespace_nowrap()))
+        });
     u.bind(row, &key, 0., move |this, w, cx| this.navigate(Route::Bench(id.clone()), w, cx))
         .into_any_element()
 }

@@ -7,7 +7,7 @@ use folo_ui::{
     AnyElement, Context, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, px, relative,
 };
 
-use super::cells::{delta_el, tnum_cell};
+use super::cells::{delta_el, tnum_right};
 use super::format::{axis_name, calibration_none, pct, score_text};
 use super::{
     axis_pct, col, grow, hrow, hstack, hwrap, id_div, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum,
@@ -415,9 +415,9 @@ impl FoloApp {
                             .child(slot_swatch(color))
                             .child(sm(t.text_primary, e.name.clone()).ellipsis()),
                     )
-                    .child(tnum_cell(46., t.text_primary, m.map_or_else(|| "–".into(), f3)))
+                    .child(tnum_right(46., t.text_primary, m.map_or_else(|| "–".into(), f3)))
                     .child(track)
-                    .child(tnum_cell(104., t.text_tertiary, ci_text))
+                    .child(tnum_right(104., t.text_tertiary, ci_text))
             }))
             .child(
                 hstack(12.)
@@ -518,10 +518,10 @@ impl FoloApp {
                                     hstack(8.)
                                         .h(px(16.))
                                         .child(track)
-                                        .child(tnum_cell(38., t.text_primary, pct(*v)))
+                                        .child(tnum_right(38., t.text_primary, pct(*v)))
                                         .child(w_fix(36.).flex().justify_end().children(delta))
                                 }
-                                None => hstack(8.).h(px(16.)).child(track).child(tnum_cell(
+                                None => hstack(8.).h(px(16.)).child(track).child(tnum_right(
                                     82.,
                                     t.text_tertiary,
                                     "–",
@@ -599,7 +599,7 @@ impl FoloApp {
                     .child(class_swatch(&t, row.class, 9.))
                     .child(sm(t.text_secondary, format!("{} · {}", row.name, int(row.truths))).ellipsis()),
                 row.values.iter().enumerate().map(|(slot, val)| {
-                    hstack(8.).h(px(16.)).child(bar_track(&t, *val, slot_color(&t, slot))).child(tnum_cell(
+                    hstack(8.).h(px(16.)).child(bar_track(&t, *val, slot_color(&t, slot))).child(tnum_right(
                         46.,
                         if val.is_some() { t.text_primary } else { t.text_tertiary },
                         val.map_or_else(|| "–".into(), f3),

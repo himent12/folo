@@ -190,10 +190,10 @@ impl FoloApp {
             })
             .collect();
 
-        let section_list = |title: &str, empty: &str, rows: Vec<AnyElement>| {
+        let section_list = |title: &str, empty: &'static str, rows: Vec<AnyElement>| {
             vstack(2.)
                 .child(overline(t, title))
-                .when(rows.is_empty(), |d| d.child(sm(t.text_tertiary, empty.to_string())))
+                .when(rows.is_empty(), |d| d.child(sm(t.text_tertiary, empty)))
                 .children(rows)
         };
         let stat_badge = |lbl: &str, n: u32, on_tone: Tone| {

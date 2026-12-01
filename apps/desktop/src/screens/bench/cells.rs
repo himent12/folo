@@ -69,6 +69,10 @@ pub(super) fn tnum_cell(w: f32, color: Hsla, value: impl Str) -> Div {
     num_cell(w, sm_tnum(color, value))
 }
 
+pub(super) fn tnum_right(w: f32, color: Hsla, value: impl Str) -> Div {
+    sm_tnum(color, value).w(px(w)).flex_none().flex().justify_end()
+}
+
 /// Formatted `+/-` delta against a baseline, coloured semantically (`higher_is_better` flips polarity).
 pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_is_better: bool) -> Div {
     let (label, raw) = delta_text(val, base, decimals);
@@ -86,5 +90,5 @@ pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, colo
         .h(px(28.))
         .child(sm(t.text_secondary, label).w(px(140.)).flex_none().ellipsis())
         .child(grow().child(progress(t, frac, color, 6.)))
-        .child(sm_tnum(t.text_primary, value).w(px(56.)).flex_none().flex().justify_end())
+        .child(tnum_right(56., t.text_primary, value))
 }

@@ -1,7 +1,9 @@
 //! "Design with an agent" beside the plan: the request, then the proposal.
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
 
 use super::cells::tnum_cell;
 use super::format::pct;
@@ -110,14 +112,13 @@ impl FoloApp {
                 })
             });
             let note = u.text_field(note_input, 420., false, false);
-            let who =
-                agents.iter().find(|a| a.id == agent).map_or("the agent".to_string(), |a| a.name.clone());
-            let (ask_label, ask_off) = if agents.is_empty() {
+            let who = agents.iter().find(|a| a.id == agent).map_or("the agent", |a| a.name.as_str());
+            let (ask_label, ask_off): (SharedString, Option<&'static str>) = if agents.is_empty() {
                 ("Ask".into(), Some("Install Claude Code, Codex or Antigravity on the server's machine"))
             } else if asking {
-                (format!("Asking {who}…"), Some("Waiting for the plan"))
+                (format!("Asking {who}…").into(), Some("Waiting for the plan"))
             } else {
-                (format!("Ask {who}"), None)
+                (format!("Ask {who}").into(), None)
             };
             let ask = u.opt(
                 "bench-design-ask",

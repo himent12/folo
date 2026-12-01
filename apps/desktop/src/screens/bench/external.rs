@@ -2,7 +2,7 @@
 //! a JSON/JSONL predictions file, validate against the benchmark before upload, toggle
 //! confidences, and submit (single-shot or chunked pass-by-pass).
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
 use super::{field, form_body, form_row, hstack, hwrap, panel_sub, sm, vstack, with_form_error};
 use crate::api::Bench;
@@ -74,7 +74,7 @@ impl FoloApp {
             busy.then_some("Checking predictions file"),
             |this, _, cx| this.check_typed_external_file(cx),
         );
-        let alert = |ic: &'static str, c, msg: String| {
+        fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> AnyElement {
             div()
                 .flex()
                 .items_start()
@@ -82,7 +82,7 @@ impl FoloApp {
                 .child(icon(ic, 14., c))
                 .child(sm(c, msg).whitespace_normal())
                 .into_any_element()
-        };
+        }
         let status_el: AnyElement = if reading {
             sm(t.text_secondary, "Reading and validating predictions against this benchmark…")
                 .into_any_element()
@@ -90,13 +90,13 @@ impl FoloApp {
             alert(
                 "icons/triangle-alert.svg",
                 t.warning_text,
-                "File path changed — click Check file to validate the new file before scoring.".into(),
+                "File path changed — click Check file to validate the new file before scoring.",
             )
         } else if needs_scored_recheck {
             alert(
                 "icons/triangle-alert.svg",
                 t.warning_text,
-                "Confidences were enabled after checking — click Check file to re-validate.".into(),
+                "Confidences were enabled after checking — click Check file to re-validate.",
             )
         } else if let Some(ref msg) = score_err {
             alert("icons/circle-alert.svg", t.danger_text, msg.clone())
