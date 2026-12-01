@@ -1,19 +1,9 @@
 /**
- * An image with detection boxes drawn over it in screen pixels (crisp at any size). Two styles, one per job:
- * - Full size (the inspector, the Playground): a 2 px class-colour stroke wrapped in a dark halo, 1.5 px outside and
- *   1 px inside, so a stroke holds on any colour under it; label chips with the class name (and score) sit on the
- *   top-left corner, or elsewhere next to their own box (see ./chips).
- * - Compact thumbnails: a 1 px stroke in a 1 px halo and no chips, so a small object is not buried under its frame.
- *   Only a hovered or selected box gets the full-size weight. A thumbnail that draws boxes shows the whole image
- *   (`fit="contain"`, letterboxed on bg.inset): a cropped one would cut boxes in half at its edge.
- * - The edges: a contained image clips only itself, never the overlay, so a box on the image's edge keeps its outer
- *   stroke and halo (up to 4 px outside it); a frame that shows the image edge to edge (the phone Playground) insets
- *   it by 4 px so that halo stays on screen. A cropped (`cover`) view clips everything at its edge.
- * Ground truth, when given, is dashed (predictions are solid) and drawn underneath: in the class colour at full size,
- * neutral and just outside the prediction's halo in compact thumbnails (where the two would otherwise coincide).
- * A selection: the selected box takes a 3 px accent stroke and its chip an accent edge; every other box, chip and
- * truth mark recedes to 30 %; a selected box under 32 px on screen is also framed by lime viewfinder corners (the
- * product's mark), so it cannot be lost among bigger ones.
+ * An image with detection boxes drawn over it in screen pixels (crisp at any size):
+ * - Full size (inspector, Playground): 2 px class-colour stroke in a dark halo (1.5 px out, 1 px in) with label chips.
+ * - Compact thumbnails: 1 px stroke in a 1 px halo and no chips; hovered/selected gets full weight.
+ * - Ground truth is dashed underneath (class colour at full size; neutral white outside the halo in compact mode).
+ * - Selection uses a 3 px accent stroke, accent chip edge, 30% receding context, and viewfinder corners under 32 px.
  */
 import { computed, css, defaults, effect, Index, onCleanup, signal } from 'fw';
 import { classColor } from '$lib/design/tokens';
@@ -99,40 +89,36 @@ export default function DetectionView(props: DetectionViewProps) {
     return { s, ox: (w - width * s) / 2, oy: (h - height * s) / 2 };
   });
 
-  const shown = (b: ViewBox) => {
-    const only = p.only;
-    return !only || only.has(b.class);
-  };
-  const shownTruth = (b: ViewBox) => {
-    if (p.truthOnly !== undefined) return !p.truthOnly || p.truthOnly.has(b.class);
-    return shown(b);
-  };
-  // Small views (phones) get smaller chips, inside their box when they fit there, and never over another box (./chips).
-  // Boxes under 20 px on screen keep their label for a tap (selection) or hover (a chip would cover the object), as
-  // does a box whose chip has no free slot; their chips are placed and clamped but reserve no slot, so they never push
-  // others around.
+  const shownClass = (cls: number) => !p.only || p.only.has(cls);
+  const shown = (b: ViewBox) => shownClass(b.class);
+  const shownTruth = (b: ViewBox) => (p.truthOnly !== undefined ? !p.truthOnly || p.truthOnly.has(b.class) : shown(b));
   const small = computed(() => cw.get() > 0 && cw.get() < 480);
   const chipH = computed(() => (small.get() ? 14 : CHIP_H));
-  const tiny = (b: ViewBox) => {
+  const underPx = (b: ViewBox, px: number) => {
     const g = geo.get();
-    return !!g && Math.min(b.x2 - b.x1, b.y2 - b.y1) * g.s < 20;
+    return !!g && Math.min(b.x2 - b.x1, b.y2 - b.y1) * g.s < px;
   };
-  /** Under 32 px on screen: a selected box this small also gets viewfinder corners. */
-  const small32 = (b: ViewBox) => {
-    const g = geo.get();
-    return !!g && Math.min(b.x2 - b.x1, b.y2 - b.y1) * g.s < 32;
-  };
+  const tiny = (b: ViewBox) => underPx(b, 20);
+  const small32 = (b: ViewBox) => underPx(b, 32);
   const name = (c: number) => p.classes[c] ?? `class ${c}`;
   const chipLabel = (b: ViewBox) => (b.track_id !== undefined ? `#${b.track_id} ${name(b.class)}` : name(b.class));
+  const boxStyle = (b: ViewBox) => {
+    const g = geo.get()!;
+    return {
+      '--c': classColor(b.class),
+      left: `${g.ox + b.x1 * g.s}px`,
+      top: `${g.oy + b.y1 * g.s}px`,
+      width: `${(b.x2 - b.x1) * g.s}px`,
+      height: `${(b.y2 - b.y1) * g.s}px`,
+    };
+  };
 
   /** Label chips placed in screen pixels (see ./chips). Widths are estimated from the text (11 px Geist). */
   const chips = computed(() => {
     const g = geo.get();
     if (!g || !p.labels || p.compact) return [];
     const sm = small.get();
-    const scores = p.scores;
-    const width = p.width;
-    const height = p.height;
+    const { scores, width, height } = p;
     const w = cw.get();
     const h = ch.get();
     return placeChips(
@@ -144,31 +130,19 @@ export default function DetectionView(props: DetectionViewProps) {
               w: Math.ceil(chipLabel(b).length * (sm ? 5.8 : 6.4) + (sm ? 10 : 12) + (scores && b.score !== undefined ? (sm ? 28 : 32) : 0)),
               bw: (b.x2 - b.x1) * g.s,
               bh: (b.y2 - b.y1) * g.s,
-              // A tiny box's label shows only on hover / selection: placed and clamped, but it reserves no slot.
               reserve: !tiny(b),
             }
           : null,
       ),
-      {
-        minX: Math.max(0, g.ox) + 4,
-        maxX: Math.min(w, g.ox + width * g.s) - 4,
-        minY: Math.max(0, g.oy) + 2,
-        maxY: Math.min(h, g.oy + height * g.s) - 2,
-      },
+      { minX: Math.max(0, g.ox) + 4, maxX: Math.min(w, g.ox + width * g.s) - 4, minY: Math.max(0, g.oy) + 2, maxY: Math.min(h, g.oy + height * g.s) - 2 },
       chipH.get(),
-      // Phones: inside the box when the chip fits, outside otherwise, and never over another box (./chips).
       { small: sm },
     );
   });
 
-  // A new image is not loaded yet. Through a computed + effect.pre: only a new `src` value counts, and `loadSeq`
-  // advances before the DOM `src` updates so any in-flight `img.decode()` or stale load/error from an earlier URL
-  // (rapid scroll or filter change) is cancelled and ignored.
   const src = computed(() => p.src);
   let loadSeq = 0;
-  onCleanup(() => {
-    loadSeq++;
-  });
+  onCleanup(() => loadSeq++);
   effect.pre(() => {
     void src.get();
     loadSeq++;
@@ -178,22 +152,17 @@ export default function DetectionView(props: DetectionViewProps) {
   function onImgLoad(e: Event) {
     const el = e.currentTarget as HTMLImageElement;
     const seq = loadSeq;
+    const active = () => seq === loadSeq && el.hasAttribute('src');
     const finish = () => {
-      if (seq !== loadSeq || !el.hasAttribute('src')) return;
+      if (!active()) return;
       loaded.set(true);
       p.onload?.(true);
     };
-    // Real raster images populate `naturalWidth > 0` once bytes arrive; await off-main-thread `decode()` before
-    // revealing the tile/boxes so rapid scroll/filter changes can cancel stale decodes cleanly. Intrinsic-width-less
-    // SVGs and synthetic test DOMs have `naturalWidth === 0` and finish immediately.
     if (el.naturalWidth > 0 && typeof el.decode === 'function') {
       void el.decode().then(finish, () => {
-        if (seq !== loadSeq || !el.hasAttribute('src')) return;
-        p.onload?.(false);
+        if (active()) p.onload?.(false);
       });
-    } else {
-      finish();
-    }
+    } else finish();
   }
 
   function onImgError(e: Event) {
@@ -217,20 +186,16 @@ export default function DetectionView(props: DetectionViewProps) {
   function onLayerPointerOver(e: PointerEvent) {
     if (!p.onhover) return;
     const to = boxIndex(e.target);
-    if (to === null || to === boxIndex(e.relatedTarget)) return;
-    p.onhover(to);
+    if (to !== null && to !== boxIndex(e.relatedTarget)) p.onhover(to);
   }
 
   function onLayerPointerOut(e: PointerEvent) {
-    if (!p.onhover) return;
-    if (boxIndex(e.target) === null) return;
-    if (boxIndex(e.relatedTarget) === null) p.onhover(null);
+    if (p.onhover && boxIndex(e.target) !== null && boxIndex(e.relatedTarget) === null) p.onhover(null);
   }
 
   function onLayerClick(e: MouseEvent) {
-    if (!p.onselect) return;
-    const i = boxIndex(e.target);
-    if (i !== null) p.onselect(i);
+    const i = p.onselect ? boxIndex(e.target) : null;
+    if (i !== null) p.onselect!(i);
   }
 
   return (
@@ -267,7 +232,7 @@ export default function DetectionView(props: DetectionViewProps) {
                   const head = () => t().points[t().points.length - 1]!;
                   return (
                     <>
-                      {shown({ class: t().class, x1: 0, y1: 0, x2: 0, y2: 0 }) && t().points.length >= 2 ? (
+                      {shownClass(t().class) && t().points.length >= 2 ? (
                         <g style={{ '--c': classColor(t().class) }}>
                           <polyline class="trail-halo" points={pts()} />
                           <polyline class="trail-line" points={pts()} />
@@ -281,27 +246,10 @@ export default function DetectionView(props: DetectionViewProps) {
             </svg>
           ) : null}
           <Index each={p.truth}>
-            {(b) => (
-              <>
-                {shownTruth(b()) ? (
-                  <div
-                    class="box truth"
-                    class:fade={p.selected !== null}
-                    style={{
-                      '--c': classColor(b().class),
-                      left: `${geo.get()!.ox + b().x1 * geo.get()!.s}px`,
-                      top: `${geo.get()!.oy + b().y1 * geo.get()!.s}px`,
-                      width: `${(b().x2 - b().x1) * geo.get()!.s}px`,
-                      height: `${(b().y2 - b().y1) * geo.get()!.s}px`,
-                    }}
-                  ></div>
-                ) : null}
-              </>
-            )}
+            {(b) => <>{shownTruth(b()) ? <div class="box truth" class:fade={p.selected !== null} style={boxStyle(b())}></div> : null}</>}
           </Index>
           <Index each={p.boxes}>
             {(b, i) => {
-              const top = () => geo.get()!.oy + b().y1 * geo.get()!.s;
               const c = () => chips.get()[i];
               // With viewfinder corners, the chip steps 8 px further from the box so it never covers them.
               const corners = () => p.selected === i && small32(b()) && !c()?.inside;
@@ -317,21 +265,12 @@ export default function DetectionView(props: DetectionViewProps) {
                       class:dim={p.active !== null && p.active !== i && p.selected !== i}
                       class:recede={p.selected !== null && p.selected !== i && p.active !== i}
                       data-box={i}
-                      style={{
-                        '--c': classColor(b().class),
-                        left: `${geo.get()!.ox + b().x1 * geo.get()!.s}px`,
-                        top: `${top()}px`,
-                        width: `${(b().x2 - b().x1) * geo.get()!.s}px`,
-                        height: `${(b().y2 - b().y1) * geo.get()!.s}px`,
-                      }}
+                      style={boxStyle(b())}
                     >
                       {p.selected === i && small32(b()) ? <span class="vf"></span> : null}
                       {p.labels && !p.compact && ((!c()?.hidden && !tiny(b())) || p.active === i || p.selected === i) ? (
                         <>
                           {c() && c()!.leader > 0 ? (
-                            /* Hung below its box: a leader from the box's bottom stroke keeps ownership readable. */
-                            /* Each binding reads the chip again (`?.`): the list can shrink under a binding that has not
-                               re-run yet (a threshold drag), so the chip checked above may be gone. */
                             <span
                               class="leader"
                               style:left={`${Math.max(0, (c()?.dx ?? 0) + 6) - 2}px`}
@@ -371,10 +310,7 @@ css`
     background: var(--bg-inset);
     user-select: none;
   }
-  /* Cropped: boxes run past the edge, so the view clips them with the image. */
-  .view.cover {
-    overflow: hidden;
-  }
+  .view.cover { overflow: hidden; }
   img {
     position: absolute;
     inset: 0;
@@ -384,58 +320,35 @@ css`
     opacity: 0;
     transition: opacity var(--dur-base) var(--ease-standard);
   }
-  img.loaded {
-    opacity: 1;
-  }
-  .layer {
+  img.loaded { opacity: 1; }
+  .layer,
+  .trails {
     position: absolute;
     inset: 0;
     pointer-events: none;
   }
   .trails {
-    position: absolute;
-    inset: 0;
     width: 100%;
     height: 100%;
     overflow: visible;
-    pointer-events: none;
   }
-  .trail-halo {
-    fill: none;
-    stroke: var(--class-halo);
-    stroke-width: 4;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    opacity: 0.7;
-  }
+  .trail-halo,
   .trail-line {
     fill: none;
-    stroke: var(--c);
-    stroke-width: 2;
     stroke-linecap: round;
     stroke-linejoin: round;
-    opacity: 0.85;
   }
-  .trail-head {
-    fill: var(--c);
-    stroke: var(--class-halo);
-    stroke-width: 1;
-  }
-  /* Strokes sit outside the box (content-box plus a negative margin of the border width), so the object inside stays
-     fully visible: a small circle no longer reads as a filled square under a 2 px border. The halo wraps the stroke on
-     both sides (1.5 px out, 1 px in): a low-contrast pair (violet over an orange disc) still reads at 1x. */
+  .trail-halo { stroke: var(--class-halo); stroke-width: 4; opacity: 0.7; }
+  .trail-line { stroke: var(--c); stroke-width: 2; opacity: 0.85; }
+  .trail-head { fill: var(--c); stroke: var(--class-halo); stroke-width: 1; }
   .box {
     position: absolute;
     box-sizing: content-box;
     margin: -2px;
     border: 2px solid var(--c);
-    box-shadow:
-      0 0 0 1.5px var(--class-halo),
-      inset 0 0 0 1px var(--class-halo);
+    box-shadow: 0 0 0 1.5px var(--class-halo), inset 0 0 0 1px var(--class-halo);
     pointer-events: auto;
-    transition:
-      opacity var(--dur-fast) var(--ease-standard),
-      background-color var(--dur-fast) var(--ease-standard);
+    transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
   }
   .box.active,
   .box.selected {
@@ -443,22 +356,15 @@ css`
     z-index: 2;
   }
   .box.selected {
-    /* Selected: a 3 px accent stroke (lime reads on any photo inside its dark halo), drawn above everything else. */
     margin: -3px; /* grid-ok: equals the stroke width */
     border: 3px solid var(--accent-solid);
-    box-shadow:
-      0 0 0 1px var(--class-halo),
-      0 0 0 3px color-mix(in srgb, var(--class-halo) 50%, transparent);
+    box-shadow: 0 0 0 1px var(--class-halo), 0 0 0 3px color-mix(in srgb, var(--class-halo) 50%, transparent);
     z-index: 5;
   }
-  /* The selected box's chip: an accent edge, so its label is found as fast as its box. */
   .box.selected .chip {
     z-index: 6;
-    box-shadow:
-      0 0 0 1.5px var(--accent-solid),
-      0 0 0 2.5px var(--class-halo);
+    box-shadow: 0 0 0 1.5px var(--accent-solid), 0 0 0 2.5px var(--class-halo);
   }
-  /* A selected box under 32 px on screen: lime viewfinder corners 4 px outside its stroke, in a dark halo. */
   .vf {
     position: absolute;
     inset: -8px;
@@ -476,25 +382,17 @@ css`
     background-repeat: no-repeat;
     filter: drop-shadow(0 0 1px var(--class-halo)) drop-shadow(0 0 1px var(--class-halo));
   }
-  /* Keep context readable: fade the stroke, never the label. Hovering one box fades the others' strokes a little... */
   .box.dim {
     border-color: color-mix(in srgb, var(--c) 55%, transparent);
     box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--class-halo) 50%, transparent);
   }
-  /* ...and with a selection the rest of the scene steps back to 30 %, strokes, chips, leaders and truth alike, so a
-     small selected detection is never lost among full-strength chips. Hovering one of them brings it back. */
   .box.recede {
     border-color: color-mix(in srgb, var(--c) 30%, transparent);
     box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--class-halo) 30%, transparent);
   }
   .box.recede .chip,
-  .box.recede .leader {
-    opacity: 0.3;
-  }
-  .box.truth.fade {
-    opacity: 0.3;
-  }
-  /* Touch: a box smaller than a fingertip still gets a 32 px target, centred on it. */
+  .box.recede .leader,
+  .box.truth.fade { opacity: 0.3; }
   @media (pointer: coarse) {
     .box:not(.truth)::before {
       content: '';
@@ -510,31 +408,22 @@ css`
     margin: -1.5px; /* grid-ok: equals the stroke width */
     border: 1.5px dashed var(--c);
     box-shadow: none;
-    /* A dark halo that follows the dashes keeps light classes (near-white) visible on bright photos. */
     filter: drop-shadow(0 0 0.75px var(--class-halo)) drop-shadow(0 0 0.75px var(--class-halo));
     opacity: 0.85;
     pointer-events: none;
   }
-  /* Thumbnails: the compact style, a 1 px stroke in a 1 px halo, so a small object is not buried under nested frames;
-     the halo still holds every class edge against a pale photo. */
   .compact .box {
     margin: -1px;
     border-width: 1px;
     box-shadow: 0 0 0 1px var(--class-halo);
   }
-  /* The strongest outline in a thumbnail is the hovered or selected object's: the full-size weight. */
   .compact .box.active,
   .compact .box.selected {
     margin: -2px;
     border-width: 2px;
     box-shadow: 0 0 0 1.5px var(--class-halo);
   }
-  .compact .box.selected {
-    border-color: var(--accent-solid);
-  }
-  /* Thumbnails: a prediction and its matching truth share a class colour and nearly the same rectangle, so a coloured
-     dash would vanish under the solid stroke. Truth is neutral there (white 1 px dashes) and sits right outside the
-     prediction's stroke and halo, so a match reads as one solid line with a dashed shadow and a miss as a lone ring. */
+  .compact .box.selected { border-color: var(--accent-solid); }
   .compact .box.truth {
     margin: 0;
     border: 0;
@@ -543,7 +432,6 @@ css`
     opacity: 1;
   }
   .chip {
-    /* left/top come from the placement pass, relative to the box's own top-left (its stroke lies just outside). */
     position: absolute;
     z-index: 1;
     display: inline-flex;
@@ -567,21 +455,15 @@ css`
     box-shadow: 0 0 0 1px var(--class-halo);
     pointer-events: none;
   }
-  .chip.inside {
-    border-radius: 0 0 3px 0;
-  }
-  .chip.below {
-    border-radius: 3px;
-  }
+  .chip.inside { border-radius: 0 0 3px 0; }
+  .chip.below { border-radius: 3px; }
   .small .chip {
     height: 14px;
     padding: 0 4px;
     gap: 4px;
     font-size: var(--type-micro-size); /* small: image chip (views under 480 px) */
   }
-  .small .score {
-    font-size: var(--type-micro-size); /* small: image chip */
-  }
+  .small .score { font-size: var(--type-micro-size); /* small: image chip */ }
   .score {
     font-variant-numeric: tabular-nums;
     font-size: var(--type-micro-size); /* small: image chip (the score after the name) */
@@ -589,11 +471,7 @@ css`
   }
 `;
 
-/**
- * An `<img>` taken out of the page goes on loading in Chrome (a fast scroll through a virtualised grid queued thousands
- * of thumbnails, and the image the user then opened waited behind them, stress s1-datasets-2); without its `src` it
- * stops. Registered on the owner that created the element, so it runs when that branch or the view goes.
- */
+/** Removes `src` on unmount so detached `<img>` elements cancel in-flight fetches (stress s1-datasets-2). */
 export function cancelOnRemove(el: HTMLImageElement): void {
   onCleanup(() => el.removeAttribute('src'));
 }

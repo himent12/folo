@@ -1,42 +1,23 @@
-/* Reset, base typography and a few global utilities. Component styles live in their components. */
+/* Reset, base typography and global utilities. Component styles live in their components. */
 
-/* The outer edge of every panel-like surface (ui/Panel, KPI strips, Health, cards, folds, their skeletons): line.default
-   in light, line.subtle in dark (design/README.md, Lines). One alias, so no panel draws a different edge. A strip that
-   paints its hairline dividers with a line-coloured background clips that background to its padding box, or the
-   translucent edge composites over it and reads darker than its neighbours. */
 :root {
   --line-panel: var(--line-default);
-  /* The measure of helper and explanatory text (DESIGN_DIRECTION §2.3, "Measure"): about 60 characters a line. A `ch`
-     is the width of Geist's 0, a tabular digit about 1.5 average characters wide, so 40ch is ~60 characters (60ch ran
-     ~90). Every paragraph that explains (hints, notes, findings, a Why? fold, an empty state's sentence) caps its
-     `max-inline-size` here, through `.measure` or its own rule, never a measure of its own. */
   --measure: 40ch;
-  /* Inside a dialog the measure is the dialog's text column: ui/Dialog sets `--measure` to this on its <dialog>, so a
-     note, a hint or a body paragraph runs to the 480 px dialog's padding (its 440 px column holds about 60ch of 12 px
-     text, ~68 characters) instead of stopping at 40ch with the right third of the dialog empty; in the 720 px dialog
-     it still stops at a readable line. */
   --measure-dialog: 60ch;
+  --select-bar: inset 2px 0 0 var(--text-primary);
+  --line-control-hover: var(--text-tertiary);
+  --tabbar-h: 56px;
+  --dock-h: 0px;
+  --toast-h: 0px;
 }
-:root[data-theme='dark'] {
-  --line-panel: var(--line-subtle);
-}
-/* The top bar is 40 px from 768 px up (design/UNIFIED.md §1, Desktop's title bar: a 40 px control row); the phone's
-   keeps `size.topbar` (48), its title and its 44 px touch targets. Sticky offsets under the bar read this one value. */
+:root[data-theme='dark'] { --line-panel: var(--line-subtle); }
+:root[data-dock] { --tabbar-h: 0px; }
 @media (min-width: 768px) {
-  :root {
-    --size-topbar: var(--control-xl);
-  }
+  :root { --size-topbar: var(--control-xl); }
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-* {
-  margin: 0;
-}
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 
 html {
   -webkit-text-size-adjust: 100%;
@@ -50,168 +31,45 @@ html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  /* Prose never ends on an orphan ("shapes.", "of 32."): every hint, help line, dialog, banner and description
-     inherits it. One-line labels are unaffected. */
   text-wrap: pretty;
-  /* Keep keyboard-focused controls and anchor jumps clear of the sticky topbar and any fixed bottom chrome
-     (bottom dock, and on phones the fixed tab bar). */
   scroll-padding-top: calc(var(--size-topbar) + var(--space-3));
   scroll-padding-bottom: calc(var(--dock-h) + var(--space-4));
 }
+body { min-height: 100dvh; background: var(--bg-app); }
+img, svg, canvas, video { display: block; max-width: 100%; }
+button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+button:disabled { cursor: not-allowed; }
+a { color: inherit; text-decoration: none; }
+h1, h2, h3, h4 { font-weight: var(--weight-semibold); font-size: inherit; line-height: inherit; }
+ul, ol { list-style: none; padding: 0; }
+table { border-collapse: collapse; border-spacing: 0; }
+::selection { background: var(--accent-muted); color: var(--text-primary); }
+:focus { outline: none; }
+:focus-visible { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); border-radius: var(--radius-sm); }
 
-body {
-  min-height: 100dvh;
-  background: var(--bg-app);
-}
-
-img,
-svg,
-canvas,
-video {
-  display: block;
-  max-width: 100%;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
-  color: inherit;
-  letter-spacing: inherit;
-}
-
-button {
-  cursor: pointer;
-  background: none;
-  border: 0;
-  padding: 0;
-}
-
-button:disabled {
-  cursor: not-allowed;
-}
-
-a {
-  color: inherit;
-  text-decoration: none;
-}
-
-h1,
-h2,
-h3,
-h4 {
-  font-weight: var(--weight-semibold);
-  font-size: inherit;
-  line-height: inherit;
-}
-
-ul,
-ol {
-  list-style: none;
-  padding: 0;
-}
-
-table {
-  border-collapse: collapse;
-  border-spacing: 0;
-}
-
-::selection {
-  background: var(--accent-muted);
-  color: var(--text-primary);
-}
-
-:focus {
-  outline: none;
-}
-
-:focus-visible {
-  outline: var(--size-focus-ring) solid var(--focus);
-  outline-offset: var(--size-focus-offset);
-  border-radius: var(--radius-sm);
-}
-
-/* Thin, quiet scrollbars. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
-}
-
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
-  border: 3px solid transparent;
-  border-radius: 999px;
-  background-clip: content-box;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border: 3px solid transparent; border-radius: 999px; background-clip: content-box; }
+::-webkit-scrollbar-track { background: transparent; }
 
 /* Utilities */
-.num {
-  font-variant-numeric: tabular-nums;
-  font-feature-settings: 'tnum';
-}
-
-.mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.94em;
-}
-
-/* A model, checkpoint or run identifier (ui/Ident: `.mono`, or `.name` for an architecture or a model named for
-   one); as a link it keeps the text colour it sits in and underlines on hover, like every link (DESIGN_DIRECTION
-   §2.6). */
-a.ident:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  text-decoration-color: var(--line-strong);
-}
-
-/* Class swatches (any `.sw`): the palette hue plus a hairline edge so pale hues hold on light surfaces. */
-.sw {
-  box-shadow: inset 0 0 0 1px var(--chart-swatch-edge);
-}
-
-/* A group label inside a panel or dialog. Sentence case at 12 px: uppercase micro text is reserved for key hints. */
-.overline {
+.num { font-variant-numeric: tabular-nums; font-feature-settings: 'tnum'; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.94em; }
+a.ident:hover,
+:where(.table) td a:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.sw { box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
+.overline,
+.group-label {
   font-size: var(--type-sm-size);
   line-height: var(--type-sm-line);
   font-weight: var(--weight-medium);
   color: var(--text-secondary);
 }
-
-.muted {
-  color: var(--text-secondary);
-}
-
-.faint {
-  color: var(--text-tertiary);
-}
-
-/* Words that must stay on one line: a key group and the punctuation after it ("Ctrl V."), a value and its unit. */
-.nowrap {
-  white-space: nowrap;
-}
-
-/* Helper and explanatory text at the readable measure (`--measure`). */
-.measure {
-  max-inline-size: var(--measure);
-}
-
-.truncate {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
+.muted { color: var(--text-secondary); }
+.faint { color: var(--text-tertiary); }
+.nowrap { white-space: nowrap; }
+.measure { max-inline-size: var(--measure); }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -225,9 +83,7 @@ a.ident:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  *, *::before, *::after {
     animation-duration: 0ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0ms !important;
@@ -235,8 +91,7 @@ a.ident:hover {
   }
 }
 
-/* Tooltip (see ui/tooltip.ts). It is a manual popover (the top layer, so it draws above an open modal dialog that
-   holds its anchor): the popover's UA box (centred, bordered, scrolling) is reset to the tooltip's own. */
+/* Tooltip (see ui/tooltip.ts) */
 .folo-tooltip {
   position: fixed;
   inset: 0 auto auto 0;
@@ -259,20 +114,10 @@ a.ident:hover {
   opacity: 0;
   transition: opacity var(--dur-instant) var(--ease-standard);
 }
-.folo-tooltip[data-show] {
-  display: flex;
-  opacity: 1;
-  /* Hoverable while shown (WCAG 1.4.13): the pointer can move onto it to read it. */
-  pointer-events: auto;
-}
-/* A popover enters from display: none; it still fades in from 0. */
+.folo-tooltip[data-show] { display: flex; opacity: 1; pointer-events: auto; }
 @starting-style {
-  .folo-tooltip[data-show] {
-    opacity: 0;
-  }
+  .folo-tooltip[data-show] { opacity: 0; }
 }
-/* The arrow: a square turned 45°, in the tooltip's fill, half of it out on the anchor's side and centred on the
-   anchor (--arrow, from ui/tooltip.ts placeTip), wherever the tooltip had to shift to stay inside its bounds. */
 .folo-tooltip::after {
   content: '';
   position: absolute;
@@ -281,26 +126,11 @@ a.ident:hover {
   background: inherit;
   transform: rotate(45deg);
 }
-.folo-tooltip[data-side='top']::after {
-  bottom: -4px;
-  left: calc(var(--arrow, 50%) - 4px);
-}
-.folo-tooltip[data-side='bottom']::after {
-  top: -4px;
-  left: calc(var(--arrow, 50%) - 4px);
-}
-.folo-tooltip[data-side='left']::after {
-  right: -4px;
-  top: calc(var(--arrow, 50%) - 4px);
-}
-.folo-tooltip[data-side='right']::after {
-  left: -4px;
-  top: calc(var(--arrow, 50%) - 4px);
-}
-.folo-tooltip-keys {
-  display: inline-flex;
-  gap: 2px;
-}
+.folo-tooltip[data-side='top']::after { bottom: -4px; left: calc(var(--arrow, 50%) - 4px); }
+.folo-tooltip[data-side='bottom']::after { top: -4px; left: calc(var(--arrow, 50%) - 4px); }
+.folo-tooltip[data-side='left']::after { right: -4px; top: calc(var(--arrow, 50%) - 4px); }
+.folo-tooltip[data-side='right']::after { left: -4px; top: calc(var(--arrow, 50%) - 4px); }
+.folo-tooltip-keys { display: inline-flex; gap: 2px; }
 .folo-tooltip kbd {
   font-family: var(--font-sans);
   font-size: var(--type-sm-size);
@@ -309,61 +139,27 @@ a.ident:hover {
   background: color-mix(in srgb, var(--bg-app) 14%, transparent);
 }
 
-/*
- * Data tables: the one table system (DESIGN_DIRECTION §2.7, design/UNIFIED.md §2 Tables). Every <table class="table">
- * gets the same header, row heights, first column, hover, selection bar and keyboard focus from here; a sortable header
- * is ui/SortHeader, arrow-key rows are ui/rowNav.ts, and an empty / error / loading state sits in the frame with
- * ui/TableState. The defaults are wrapped in :where() so they weigh nothing: a table's own classes (.faint, a column
- * style) win.
- *   rows   36 px single-line, the header row too (.dense 28; .tall 48 only where a phone or tablet stacks a meta line)
- *   header 12/500 text.secondary, sentence case; numbers right-aligned (.r) and tabular, the unit in the header; the
- *          number a list is ranked by in text.primary 500, the others text.secondary
- *   lead   the first cell of a row is 13/500 primary (the row's name); a second fact gets its own column, never a
- *          second line (.sub, 12/400 tertiary, is for the smaller tiers' stacked rows)
- *   rows that open something carry .link (hover fill, pointer); selected rows .on (bg.active + the 2 px ink bar, --select-bar)
- */
-.table {
-  width: 100%;
-  font-variant-numeric: tabular-nums;
-}
-:where(.table) th {
+/* Data tables (DESIGN_DIRECTION §2.7, design/UNIFIED.md §2 Tables) */
+.table { width: 100%; font-variant-numeric: tabular-nums; }
+:where(.table) :is(th, td) {
   height: var(--size-row);
   padding: 0 var(--space-3);
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line-subtle);
+}
+:where(.table) th {
   text-align: left;
   font-size: var(--type-sm-size);
   line-height: var(--type-sm-line);
   font-weight: var(--weight-medium);
   color: var(--text-secondary);
-  white-space: nowrap;
-  border-bottom: 1px solid var(--line-subtle);
 }
-:where(.table) td {
-  height: var(--size-row);
-  padding: 0 var(--space-3);
-  border-bottom: 1px solid var(--line-subtle);
-  white-space: nowrap;
-}
-:where(.table) :is(th, td):first-child {
-  padding-left: var(--space-4);
-}
-:where(.table) :is(th, td):last-child {
-  padding-right: var(--space-4);
-}
-:where(.table) tr:last-child td {
-  border-bottom: 0;
-}
-:where(.table.dense) td {
-  height: var(--size-row-dense);
-}
-:where(.table.tall) td {
-  height: 48px;
-}
-/* The row's name: the first cell, or the cell marked .lead when a checkbox or index comes first. A cell spanning the
-   whole row (a state, a fold, a details row) is not a name. */
-:where(.table tbody tr > :first-child:not([colspan]), .table .lead) {
-  color: var(--text-primary);
-  font-weight: var(--weight-medium);
-}
+:where(.table) :is(th, td):first-child { padding-left: var(--space-4); }
+:where(.table) :is(th, td):last-child { padding-right: var(--space-4); }
+:where(.table) tr:last-child td { border-bottom: 0; }
+:where(.table.dense) td { height: var(--size-row-dense); }
+:where(.table.tall) td { height: 48px; }
+:where(.table tbody tr > :first-child:not([colspan]), .table .lead) { color: var(--text-primary); font-weight: var(--weight-medium); }
 :where(.table) .sub {
   display: block;
   font-size: var(--type-sm-size);
@@ -371,118 +167,34 @@ a.ident:hover {
   font-weight: var(--weight-regular);
   color: var(--text-tertiary);
 }
-.table .r {
-  text-align: right;
-}
-/* A loading row's placeholder bar (ui/Skeleton, a block) sits where the number will: on the right edge of a .r cell. */
-.table td.r > .sk {
-  margin-left: auto;
-}
-
-:where(.table) tbody tr.link {
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-standard);
-}
-/* Hover fills only where a pointer can hover (a tap never leaves one behind), and never over a selection's fill: a
-   list shows one highlighted row per meaning (DESIGN_DIRECTION §2.7). */
+.table .r { text-align: right; }
+.table td.r > .sk { margin-left: auto; }
+:where(.table) tbody tr.link { cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
 @media (hover: hover) {
-  :where(.table) tbody tr.link:hover:not(.on, [aria-selected='true']) {
-    background: var(--bg-hover);
-  }
+  :where(.table) tbody tr.link:hover:not(.on, [aria-selected='true']) { background: var(--bg-hover); }
 }
-/* The selection rule, for every list and option (tables, New run's sizes, the inspector's labels, Runs' phone rows,
-   Compare's pinned run, Model's traced classes): bg.active and a 2 px ink bar on the leading edge, `--select-bar`.
-   Lime is "now" or the one action, never a selection state: only a selected detection on an image is lime
-   (DESIGN_DIRECTION §2.7). */
-:root {
-  --select-bar: inset 2px 0 0 var(--text-primary);
-}
-:where(.table) tbody tr:is(.on, [aria-selected='true']) {
-  background: var(--bg-active);
-}
-:where(.table) tbody tr:is(.on, [aria-selected='true']) > :first-child {
-  box-shadow: var(--select-bar);
-}
-/* Arrow-key rows (rowNav): the ring sits inside the row, so the scroll box never clips it, and 4 px in from its edges,
-   so on a selected row the ring (a closed rectangle) and the selection (a 2 px bar on the very edge, and the fill) stay
-   two different shapes with a gap between them. */
+:where(.table) tbody tr:is(.on, [aria-selected='true']) { background: var(--bg-active); }
+:where(.table) tbody tr:is(.on, [aria-selected='true']) > :first-child { box-shadow: var(--select-bar); }
 :where(.table) tbody tr[tabindex]:focus-visible {
   outline: var(--size-focus-ring) solid var(--focus);
   outline-offset: calc(-1 * (var(--size-focus-ring) + var(--space-1)));
   border-radius: 0;
 }
-:where(.table) tbody tr[tabindex]:focus-visible:not(.on, [aria-selected='true']) {
-  background: var(--bg-hover);
-}
-/* Links inside a row (the name, a source run) underline on hover; the row is the bigger target. */
-:where(.table) td a:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  text-decoration-color: var(--line-strong);
-}
+:where(.table) tbody tr[tabindex]:focus-visible:not(.on, [aria-selected='true']) { background: var(--bg-hover); }
 
-/*
- * Responsive columns: one rule for every .table, so a header cell and the cells under it always hide together (a
- * component-scoped rule cannot reach a header rendered by ui/SortHeader, and the values then slide under the wrong
- * headings). Put the same class on the <th> and on every <td> of the column, the loading skeleton's too. Never define
- * these in a component.
- * One class per layout tier (design/README.md), so a column shows or hides at the same widths on every page:
- *   .hide-lg  below 1280 (laptops)     .hide-md  below 1024 (tablets)     .hide-sm  below 768 (phones)
- */
-@media (max-width: 1279px) {
-  .table :is(th, td).hide-lg {
-    display: none;
-  }
-}
+/* Responsive columns */
+@media (max-width: 1279px) { .table :is(th, td).hide-lg { display: none; } }
+@media (max-width: 1023px) { .table :is(th, td).hide-md { display: none; } }
+@media (max-width: 767px) { .table :is(th, td).hide-sm { display: none; } }
+
+/* List toolbars & footers */
+.list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.list-toolbar .lt-filter { min-width: 0; max-width: 100%; }
+.list-toolbar .lt-search { width: 280px; margin-left: auto; }
 @media (max-width: 1023px) {
-  .table :is(th, td).hide-md {
-    display: none;
-  }
+  .list-toolbar .lt-filter { flex: 1; }
+  .list-toolbar .lt-search { flex-basis: 100%; width: auto; }
 }
-@media (max-width: 767px) {
-  .table :is(th, td).hide-sm {
-    display: none;
-  }
-}
-
-/*
- * List toolbars (Runs, Models, Datasets): one structure per tier, its slots always in this order, either optional:
- *   .lt-filter  status or dataset chips (a picker on phones where chips cannot fit)
- *   .lt-search  the filter field
- * Laptops and desktops: one row, the chips on the left, a 280 px field on the right.
- * Tablets and phones: two rows, the chips, then the field across the full width.
- * What the list holds is said once, at its end (.list-foot), not here.
- */
-.list-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3) var(--space-4);
-}
-.list-toolbar .lt-filter {
-  min-width: 0;
-  max-width: 100%;
-}
-.list-toolbar .lt-search {
-  width: 280px;
-  margin-left: auto;
-}
-@media (max-width: 1023px) {
-  .list-toolbar .lt-filter {
-    flex: 1;
-  }
-  .list-toolbar .lt-search {
-    flex-basis: 100%;
-    width: auto;
-  }
-}
-
-/*
- * A list page ends with one quiet line under its table (DESIGN_DIRECTION 8): what the list holds ("3 datasets ·
- * 8,400 images · 64,086 boxes", "2 of 6 models · 10.3 MiB" while filtered), its text on the table's cell edge, 12 px
- * under the panel. A short list then ends on purpose instead of trailing off into the canvas; with no rows (empty, no
- * match, error) there is nothing to sum and the line is left out.
- */
 .list-foot {
   margin-top: calc(var(--space-3) - var(--space-5));
   padding: 0 var(--space-4);
@@ -491,19 +203,11 @@ a.ident:hover {
   color: var(--text-tertiary);
 }
 @media (max-width: 767px) {
-  .list-foot {
-    margin-top: calc(var(--space-3) - var(--space-4));
-  }
+  html { scroll-padding-bottom: calc(var(--tabbar-h) + var(--dock-h) + var(--toast-h) + var(--space-4) + env(safe-area-inset-bottom)); }
+  .list-foot { margin-top: calc(var(--space-3) - var(--space-4)); }
 }
 
-/*
- * Invalid fields (aria-invalid='true' on an Input, a Select or a Segmented group): a danger.solid edge at rest and on
- * hover, and a danger ring instead of the lime one when focused. The controls draw their edge, hover edge and ring
- * from these properties, so overriding them here covers every state; Field adds the icon and the message.
- */
-:root {
-  --line-control-hover: var(--text-tertiary);
-}
+/* Invalid fields */
 .input:has(> input[aria-invalid='true']),
 select[aria-invalid='true'],
 [role='radiogroup'][aria-invalid='true'] {
@@ -513,27 +217,7 @@ select[aria-invalid='true'],
   --focus: var(--danger-solid);
 }
 
-/* Shell metrics shared by fixed bars (mobile tab bar, bottom docks, and active toast stack). A page with a bottom
-   dock (shell/dock.ts) hides the tab bar: the bar's height drops to 0, so docks and toasts move down to the edge. */
-:root {
-  --tabbar-h: 56px;
-  --dock-h: 0px;
-  --toast-h: 0px;
-}
-:root[data-dock] {
-  --tabbar-h: 0px;
-}
-@media (max-width: 767px) {
-  html {
-    scroll-padding-bottom: calc(var(--tabbar-h) + var(--dock-h) + var(--toast-h) + var(--space-4) + env(safe-area-inset-bottom));
-  }
-}
-
-/*
- * An overlay's scrolling body (ui/Dialog's body, the command palette's results): a shade at each edge that has more
- * behind it, so a cut last row reads as "more below", never as a row clipped by the footer. The two covers in the
- * overlay's colour scroll with the content (local) and hide the edge shades (scroll) once that end is reached.
- */
+/* Overlay scroll edge shades */
 .scroll-shade {
   overflow-y: auto;
   background:
@@ -542,16 +226,4 @@ select[aria-invalid='true'],
     linear-gradient(var(--line-strong), transparent) top / 100% 16px no-repeat scroll,
     linear-gradient(transparent, var(--line-strong)) bottom / 100% 16px no-repeat scroll,
     var(--shade-bg, var(--bg-overlay));
-}
-
-/*
- * A group label: the one caption over a group of rows or options (Run's Config "Training" / "Optimizer" /
- * "Augmentation", the loss view's "Smoothing" / "Y scale", Settings' benchmark sections, the palette's "Pages"),
- * 12/500 in text.secondary, sentence case. A component sets its own spacing, never its own type or ink.
- */
-.group-label {
-  font-size: var(--type-sm-size);
-  line-height: var(--type-sm-line);
-  font-weight: var(--weight-medium);
-  color: var(--text-secondary);
 }

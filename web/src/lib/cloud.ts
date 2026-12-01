@@ -1,22 +1,16 @@
-// Cloud compute in words and rules (docs/CLOUD.md): the phases of a cloud run as people read them, an offer in one
-// line, the offer New run preselects, the default time limit, the states of an instance. One module, so Settings, New
-// run and the run page say the same thing with the same numbers.
+// Cloud compute wording and rules (docs/CLOUD.md) shared across Settings, New run, and the Run page.
 
 import type { CloudAvailability, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, Run, RunCloud, SystemInfo, TransferProgress } from './api/types';
 import { bytes, deviceName, hoursText, pct, pricePerHour, usd } from './format';
 
-/** The `Run.error_code`s of a collection that failed (docs/CLOUD.md): a copy that failed, or the instance gone while it copied. Any other failure in `collecting` is the worker's. */
 const COLLECT_FAILURES: readonly string[] = ['cloud_sync_failed', 'cloud_instance_lost'];
 
-/**
- * Whether the server has cloud compute (`/api/system`'s `cloud` feature): without it no cloud control renders and no
- * request carries `compute`.
- */
+/** Whether the server advertises cloud compute (`/api/system`'s `cloud` feature). */
 export const hasCloud = (sys: SystemInfo | null | undefined): boolean => !!sys?.features?.includes('cloud');
 
 /** Feature flag advertised when `POST /api/runs` honours `max_preempt_retries` and `GET /api/runs/{id}` returns `cloud_preemption`. */
 export const CLOUD_SPOT_RESUME_FEATURE = 'cloud_spot_resume';
-/** Default maximum automatic spot preemption recovery attempts per cloud run (`crates/folo-server/src/store_diag.rs`). */
+/** Default maximum automatic spot preemption recovery attempts per cloud run. */
 export const DEFAULT_MAX_PREEMPT_RETRIES = 3;
 /** Upper bound on per-run `max_preempt_retries` (`0..=20`, where `0` disables automatic preemption recovery). */
 export const MAX_PREEMPT_RETRIES = 20;
@@ -44,57 +38,46 @@ export const PHASE_LABEL: Record<CloudPhase, string> = {
 
 const known = (phase: string): phase is CloudPhase => (PHASES as readonly string[]).includes(phase);
 
-/** A phase's words; a phase from a newer server that this Studio does not know is its raw word. */
+/** A phase's display label; unknown phases from newer servers pass through verbatim. */
 export const phaseLabel = (phase: string): string => (known(phase) ? PHASE_LABEL[phase] : phase);
 
-/** A phase's place in `PHASES`, or -1 for one this Studio does not know. */
+/** A phase's index in `PHASES`, or -1 for an unknown phase. */
 export const phaseIndex = (phase: string): number => (known(phase) ? PHASES.indexOf(phase) : -1);
 
-/** Before `training`: nothing trains yet, so a queued run is the hand-over, not a wait in the training queue. */
+/** Before `training`: the run is in hand-over, not waiting in the training queue. */
 export const beforeTraining = (phase: string): boolean => {
   const i = phaseIndex(phase);
   return i >= 0 && i < PHASES.indexOf('training');
 };
 
-/**
- * A queued cloud run whose hand-over is still before `training` (provisioning, booting, uploading its data): it waits in
- * no queue, so it is shown by its phase, not as "Queued", and has no place in the queue.
- */
+/** Whether a queued cloud run is still in hand-over (shown by phase instead of "Queued"). */
 export const inHandover = <R extends Pick<Run, 'status' | 'cloud'>>(run: R): run is R & { cloud: RunCloud } =>
   run.status === 'queued' && !!run.cloud && beforeTraining(run.cloud.phase);
 
-/** The share of a transfer done (0..1), or null when its size is not known. */
-export function transferShare(p: TransferProgress | null | undefined): number | null {
-  return p && p.total_bytes > 0 ? Math.min(1, p.done_bytes / p.total_bytes) : null;
-}
+/** The share of a transfer done (0..1), or null when its total size is unknown. */
+export const transferShare = (p: TransferProgress | null | undefined): number | null =>
+  p && p.total_bytes > 0 ? Math.min(1, p.done_bytes / p.total_bytes) : null;
 
-/** "118.0 of 460.0 MiB" (the unit once when both ends share it), "118.0 MiB" while the total is unknown. */
+/** "118.0 of 460.0 MiB" (unit once when shared), or "118.0 MiB" while total is unknown. */
 export function transferText(p: TransferProgress, units: 'binary' | 'metric' = 'binary'): string {
   const done = bytes(p.done_bytes, units);
   if (p.total_bytes <= 0) return done;
   const total = bytes(p.total_bytes, units);
-  const unit = (s: string) => s.slice(s.lastIndexOf(' ') + 1);
-  return unit(done) === unit(total) ? `${done.slice(0, done.lastIndexOf(' '))} of ${total}` : `${done} of ${total}`;
+  const split = done.lastIndexOf(' ');
+  return done.slice(split + 1) === total.slice(total.lastIndexOf(' ') + 1) ? `${done.slice(0, split)} of ${total}` : `${done} of ${total}`;
 }
 
-/** "a" or "an" before a GPU's name as it is read aloud: "an RTX 4090", "an A100", "an H100", "a GeForce". */
-export function article(name: string): 'a' | 'an' {
-  // An acronym or model number is read letter by letter: the letters whose names start with a vowel sound take "an".
-  if (/^[A-Z][A-Z0-9]/.test(name)) return /^[AEFHILMNORSX]/.test(name) ? 'an' : 'a';
-  return /^[aeiou]/i.test(name) ? 'an' : 'a';
-}
+/** "a" or "an" before a GPU name as spoken: "an RTX 4090", "an A100", "a GeForce". */
+export const article = (name: string): 'a' | 'an' =>
+  (/^[A-Z][A-Z0-9]/.test(name) ? /^[AEFHILMNORSX]/ : /^[aeiou]/i).test(name) ? 'an' : 'a';
 
-/** The names of the providers this Studio knows, until the server's list is in (so a page never flashes "remote"). */
 const KNOWN_PROVIDERS: Record<string, string> = { runpod: 'RunPod', remote: 'Remote FOLO server' };
 
-/** A provider's display name ("RunPod") from its id: the server's word, a known one until the list is in, else the id. */
+/** A provider's display name from its id: server list name, known fallback, or raw id. */
 export const providerName = (id: string, providers: readonly CloudProvider[] | undefined): string =>
   providers?.find((p) => p.id === id)?.name ?? KNOWN_PROVIDERS[id] ?? id;
 
-/**
- * The GPU a cloud run's header names: the worker's device once it reported one, else the offer's GPU. Until then the
- * server's `device` is "<gpu> at <provider>", and the header already says the provider.
- */
+/** GPU display name for a cloud run header (worker device once reported, else the offer's GPU). */
 export function cloudGpu(run: Pick<Run, 'device'> & { cloud: RunCloud }): string {
   const d = run.device;
   return deviceName(!d || d.startsWith(`${run.cloud.offer.gpu} at `) ? run.cloud.offer.gpu : d);
@@ -106,17 +89,7 @@ export type PhaseState = 'done' | 'now' | 'next' | 'failed' | 'skipped';
 /** What a cloud run's phases need of the run: how it ended. */
 export type PhaseRun = Pick<Run, 'status' | 'error_code'>;
 
-/**
- * The phases a cloud run's panel lists, each with its state. A provider that launches nothing (a remote server) has no
- * provisioning or releasing. Live, the phases before the current one are done. Once released, the server says which
- * phase the run ended in (`ended_in`): the phases before it are done, it is failed for a failed run (not done for one
- * stopped before training), and the phases after it were never reached, so a run whose upload failed does not read as
- * trained. A run that failed on the worker still has its weights collected (it ends in `collecting`): its training
- * failed, not the collection, which fails only as `cloud_sync_failed` or `cloud_instance_lost`. A server from before
- * `ended_in` says nothing, and then every phase is done, as it said before.
- * `unconfirmed`: the instance's termination is not confirmed yet (the run stops waiting after a minute), so releasing
- * is still under way.
- */
+/** Per-phase status list for the Cloud panel (live, released, failed/stopped with `ended_in`, or unconfirmed termination). */
 export function phaseStates(cloud: RunCloud, run: PhaseRun | undefined, provisions: boolean, unconfirmed = false): { phase: CloudPhase; state: PhaseState }[] {
   const shown = provisions ? PHASES : PHASES.filter((p) => p !== 'provisioning' && p !== 'releasing');
   const at = phaseIndex(cloud.phase);
@@ -124,48 +97,38 @@ export function phaseStates(cloud: RunCloud, run: PhaseRun | undefined, provisio
   const collected = cloud.ended_in === 'collecting' && run?.status === 'failed' && !COLLECT_FAILURES.includes(run.error_code ?? '');
   const ended = collected ? PHASES.indexOf('training') : cloud.ended_in ? phaseIndex(cloud.ended_in) : -1;
   const releasing = PHASES.indexOf('releasing');
-  const endState = (): PhaseState =>
-    run?.status === 'failed' ? 'failed' : run?.status === 'stopped' && ended < PHASES.indexOf('training') ? 'skipped' : 'done';
+  const endState: PhaseState = run?.status === 'failed' ? 'failed' : run?.status === 'stopped' && ended < PHASES.indexOf('training') ? 'skipped' : 'done';
   return shown.map((p) => {
     const i = PHASES.indexOf(p);
     if (unconfirmed && p === 'releasing') return { phase: p, state: 'now' };
     if (unconfirmed && p === 'released') return { phase: p, state: 'next' };
-    if (i >= releasing || ended < 0 || i < ended) return { phase: p, state: 'done' };
-    if (collected && p === 'collecting') return { phase: p, state: 'done' };
-    return { phase: p, state: i === ended ? endState() : 'skipped' };
+    if (i >= releasing || ended < 0 || i < ended || (collected && p === 'collecting')) return { phase: p, state: 'done' };
+    return { phase: p, state: i === ended ? endState : 'skipped' };
   });
 }
 
-/** A phase's words in the panel: a remote server's boot is the wait for it to answer, and its end is not a release. */
+/** Phase label in the Cloud panel (remote servers label `booting` as "Connecting" and `released` as "Done"). */
 export const panelPhaseLabel = (phase: CloudPhase, provisions: boolean): string =>
   provisions ? PHASE_LABEL[phase] : phase === 'booting' ? 'Connecting' : phase === 'released' ? 'Done' : PHASE_LABEL[phase];
 
 /** `Compute.max_hours` within its limits: what New run can price and send. */
 export const validHours = (h: number | null): h is number => h !== null && h >= MIN_HOURS && h <= MAX_HOURS;
 
-/**
- * The waiting state's title while a cloud run is queued: the phase it is in ("Provisioning an RTX 4090 at RunPod",
- * "Booting the instance", "Uploading data · 25%"), or, once the worker has the run, that it starts there.
- */
+/** Waiting-state title while a cloud run is queued/handing over. */
 export function phaseTitle(cloud: RunCloud, provider: string): string {
   switch (cloud.phase) {
-    case 'provisioning':
-      return `Provisioning ${article(cloud.offer.gpu)} ${cloud.offer.gpu} at ${provider}`;
-    case 'booting':
-      // A remote server launches nothing: the wait is for it to answer.
-      return cloud.instance_id ? 'Booting the instance' : `Connecting to ${provider}`;
+    case 'provisioning': return `Provisioning ${article(cloud.offer.gpu)} ${cloud.offer.gpu} at ${provider}`;
+    case 'booting': return cloud.instance_id ? 'Booting the instance' : `Connecting to ${provider}`;
     case 'syncing': {
       const share = transferShare(cloud.progress);
       return share === null ? PHASE_LABEL.syncing : `${PHASE_LABEL.syncing} · ${pct(Math.floor(share * 100) / 100, 0)}`;
     }
-    case 'training':
-      return `Starting on ${cloud.instance_id ? 'the instance' : provider}`;
-    default:
-      return phaseLabel(cloud.phase);
+    case 'training': return `Starting on ${cloud.instance_id ? 'the instance' : provider}`;
+    default: return phaseLabel(cloud.phase);
   }
 }
 
-/** What the hand-over is doing, in one sentence under the waiting state's title (`phaseTitle`). */
+/** One-sentence description under the waiting-state title (`phaseTitle`). */
 export function phaseWhat(cloud: RunCloud, provider: string, units: 'binary' | 'metric' = 'binary'): string {
   const gpu = cloud.offer.gpu;
   switch (cloud.phase) {
@@ -182,35 +145,24 @@ export function phaseWhat(cloud: RunCloud, provider: string, units: 'binary' | '
   }
 }
 
-/** An offer's own words after its GPU: "low stock", "none available now"; null when there is nothing to say. */
-export function availabilityNote(a: CloudAvailability): string | null {
-  return a === 'low' ? 'low stock' : a === 'none' ? 'none available now' : null;
-}
+/** Offer availability wording ("low stock", "none available now", or null). */
+export const availabilityNote = (a: CloudAvailability): string | null =>
+  a === 'low' ? 'low stock' : a === 'none' ? 'none available now' : null;
 
-/** An offer in one line, without its price: "RTX 4090 · 24.0 GiB · Secure Cloud" (memory in the app's one size format). */
-export function offerLine(o: CloudOffer, units: 'binary' | 'metric' = 'binary'): string {
-  return offerParts(o, units).join(' · ');
-}
+/** Offer parts for meta lines (`ui/Meta`) so wrapped lines never end on a separator. */
+export const offerParts = (o: CloudOffer, units: 'binary' | 'metric' = 'binary'): string[] =>
+  [o.gpu_count > 1 ? `${o.gpu_count} × ${o.gpu}` : o.gpu, o.vram_bytes > 0 ? bytes(o.vram_bytes, units) : null, o.detail].filter((p): p is string => !!p);
 
-/** `offerLine`'s items, for markup that sets them as a meta line (`ui/Meta`), so a wrapped line never ends on a "·". */
-export function offerParts(o: CloudOffer, units: 'binary' | 'metric' = 'binary'): string[] {
-  return [o.gpu_count > 1 ? `${o.gpu_count} × ${o.gpu}` : o.gpu, o.vram_bytes > 0 ? bytes(o.vram_bytes, units) : null, o.detail].filter((p): p is string => !!p);
-}
+/** Offer summary line without price ("RTX 4090 · 24.0 GiB · Secure Cloud"). */
+export const offerLine = (o: CloudOffer, units: 'binary' | 'metric' = 'binary'): string => offerParts(o, units).join(' · ');
 
-/**
- * The offers in the order New run's GPU menu lists them: those that can start now, then those with none in stock,
- * each group as the server sent it (cheapest first). A provider's catalogue is mostly out of stock at its cheap end
- * (RunPod: a dozen of the first twenty), and a menu that opens on rows that can't be picked reads as broken.
- */
-export function menuOrder(offers: readonly CloudOffer[]): CloudOffer[] {
-  return [...offers.filter((o) => o.availability !== 'none'), ...offers.filter((o) => o.availability === 'none')];
-}
+/** Orders available offers before out-of-stock offers, preserving server ordering within each group. */
+export const menuOrder = (offers: readonly CloudOffer[]): CloudOffer[] => [
+  ...offers.filter((o) => o.availability !== 'none'),
+  ...offers.filter((o) => o.availability === 'none'),
+];
 
-/**
- * The offer New run preselects: the cheapest available one with at least `needBytes` of GPU memory, or, without an
- * estimate, the cheapest available. When none has the memory, the one with the most (the cheapest of those), so the
- * "won't fit" warning stands against the nearest miss. Null when nothing is available.
- */
+/** Preselects the cheapest available offer meeting `needBytes` (or largest VRAM cheapest if none fits; null if none available). */
 export function pickOffer(offers: readonly CloudOffer[], needBytes: number | null): string | null {
   const open = offers.filter((o) => o.availability !== 'none');
   if (!open.length) return null;
@@ -222,24 +174,21 @@ export function pickOffer(offers: readonly CloudOffer[], needBytes: number | nul
   return cheapest(open.filter((o) => o.vram_bytes === most)).id;
 }
 
-/** `Compute.max_hours`' limits and default (folo_api::cloud). */
+/** `Compute.max_hours` limits and default (`folo_api::cloud`). */
 export const MIN_HOURS = 0.25;
 export const MAX_HOURS = 720;
 export const DEFAULT_HOURS = 12;
 
-/**
- * New run's "Stop after" until it is set by hand: the high end of the time estimate × 1.5, plus half an hour, rounded up
- * to a whole hour, at least 1 (12 until there is an estimate).
- */
+/** Default "Stop after" limit: `ceil((highSeconds * 1.5) / 3600 + 0.5)` clamped to `1..=MAX_HOURS` (12 if unknown). */
 export function defaultMaxHours(highSeconds: number | null | undefined): number {
   if (highSeconds === null || highSeconds === undefined || !Number.isFinite(highSeconds)) return DEFAULT_HOURS;
   return Math.min(MAX_HOURS, Math.max(1, Math.ceil((highSeconds * 1.5) / 3600 + 0.5)));
 }
 
-/** The most a run on `price` can cost within `hours` (`CostEstimate.max_usd`); null without a price. */
+/** Maximum cost within `hours`, or null without a price. */
 export const maxCost = (price: number | null, hours: number): number | null => (price === null ? null : price * hours);
 
-/** "$8.28 at 12 h": the limit in money and time, or the time alone for compute that is not billed. */
+/** "$8.28 at 12 h", or just the hours text when unbilled. */
 export const limitText = (price: number | null, hours: number): string => {
   const most = maxCost(price, hours);
   return most === null ? hoursText(hours) : `${usd(most)} at ${hoursText(hours)}`;
@@ -255,5 +204,5 @@ export const INSTANCE_LABEL: Record<CloudInstanceStatus, string> = {
   lost: 'Lost',
 };
 
-/** True until it is `terminated` or `lost`: it may still cost money. */
+/** True until `terminated` or `lost` (may still cost money). */
 export const isAlive = (s: CloudInstanceStatus): boolean => s !== 'terminated' && s !== 'lost';

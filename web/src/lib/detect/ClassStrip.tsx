@@ -1,16 +1,6 @@
 /**
- * A stacked bar of class shares in class colours, with 1 px surface gaps between segments, that is one disclosure:
- * "Class balance" (a click, Enter or a tap) opens a compact breakdown, each class's name, box count and share,
- * largest first, the first BREAKDOWN_MAX of a long list and the rest summed. One tab stop per strip, never one per
- * tiny segment, and no native hover titles (round 26: the names and counts were only in them). It is a button, so a
- * caller never puts it inside a link or a label: the card's link sits beside it (a stretched link), with the strip
- * above it.
- *
- * **It looks like a control at rest** (DESIGN_DIRECTION §2.9, round 27: a thin multicolour bar read as decoration, and
- * hover thickening never reaches touch): a small neutral chevron sits inside the hit area at the strip's end and turns
- * while open. `named` adds the visible words "Class balance" over the strip (with the chevron beside them) where no
- * column heading names it (Overview's and New run's dataset cards, the phone Datasets list); a table under a "Class
- * balance" heading keeps the bare strip and its chevron.
+ * Stacked bar of class shares in class colours that opens a compact "Class balance" breakdown popover (top 10 classes
+ * largest first, rest summed). One tab stop per strip; never placed inside a link or label.
  */
 import ChevronDown from '$icons/chevron-down';
 import { computed, css, defaults, For, Index } from 'fw';
@@ -46,7 +36,6 @@ export default function ClassStrip(props: ClassStripProps) {
   const rest = computed(() => ranked.get().slice(BREAKDOWN_MAX));
   const restN = computed(() => rest.get().reduce((a, c) => a + c.n, 0));
 
-  // The words are the button's name already (InfoButton's label, read once): what shows here is for the eye.
   const strip = () => (
     <>
       {p.named ? (
@@ -64,7 +53,6 @@ export default function ClassStrip(props: ClassStripProps) {
   );
 
   return (
-    /* A click inside (the strip, the breakdown) never reaches a clickable row around it (Datasets' table). */
     <span class="cs" onclick={(e) => e.stopPropagation()}>
       <InfoButton label="Class balance" class="cs-btn" trigger={strip}>
         <span class="bd">
@@ -102,12 +90,7 @@ export default function ClassStrip(props: ClassStripProps) {
 }
 
 css`
-  .cs {
-    display: block;
-    min-width: 0;
-  }
-  /* The strip is the trigger: the full width, a taller hit area than its 4–6 px (8 px above and below, 44 px on
-     touch), and it thickens under the pointer, the cue that it opens. */
+  .cs { display: block; min-width: 0; }
   .cs :global(.info-btn.cs-btn) {
     display: block;
     width: 100%;
@@ -117,14 +100,9 @@ css`
     text-decoration: none;
     cursor: pointer;
   }
-  /* Full width by hand: a button's content box shrink-wraps its children, even block ones. */
   .cs-head,
-  .cs-line {
-    width: 100%;
-  }
+  .cs-line { display: flex; align-items: center; width: 100%; }
   .cs-head {
-    display: flex;
-    align-items: center;
     gap: 2px;
     margin-bottom: var(--space-1);
     font-size: var(--type-sm-size);
@@ -132,24 +110,15 @@ css`
     color: var(--text-tertiary);
     white-space: nowrap;
   }
-  .cs-line {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1);
-  }
-  /* The disclosure's mark: neutral, in the hit area, turned while open (the breakdown is below or beside it). */
+  .cs-line { gap: var(--space-1); }
   .cs :global(.cs-chev) {
     flex-shrink: 0;
     color: var(--text-tertiary);
     transition: transform var(--dur-fast) var(--ease-standard);
   }
-  .cs :global(.info-btn.cs-btn[aria-expanded='true'] .cs-chev) {
-    transform: rotate(180deg);
-  }
+  .cs :global(.info-btn.cs-btn[aria-expanded='true'] .cs-chev) { transform: rotate(180deg); }
   .cs :global(.info-btn.cs-btn:hover .cs-chev),
-  .cs :global(.info-btn.cs-btn:hover .cs-head) {
-    color: var(--text-secondary);
-  }
+  .cs :global(.info-btn.cs-btn:hover .cs-head) { color: var(--text-secondary); }
   .strip {
     flex: 1;
     min-width: 0;
@@ -162,42 +131,18 @@ css`
     transition: transform var(--dur-fast) var(--ease-standard);
   }
   :global(.info-btn.cs-btn:hover) .strip,
-  :global(.info-btn.cs-btn[aria-expanded='true']) .strip {
-    transform: scaleY(1.5);
-  }
+  :global(.info-btn.cs-btn[aria-expanded='true']) .strip { transform: scaleY(1.5); }
   .strip > span {
     flex-basis: 0;
     min-width: 2px;
     box-shadow: inset 0 0 0 1px var(--chart-swatch-edge);
   }
-  /* The breakdown: a compact table of 24 px rows, name, count and share. */
-  .bd {
-    display: grid;
-    gap: var(--space-2);
-    min-width: 200px;
-  }
-  .bd-h {
-    color: var(--text-primary);
-    font-weight: var(--weight-medium);
-  }
-  .bd-sub {
-    margin-left: var(--space-1);
-    color: var(--text-tertiary);
-    font-weight: var(--weight-regular);
-  }
-  .bd-rows {
-    display: grid;
-    grid-template-columns: 8px minmax(0, 1fr) auto 40px;
-    column-gap: var(--space-2);
-  }
-  .bd-row {
-    display: contents;
-  }
-  .bd-row > span {
-    display: flex;
-    align-items: center;
-    min-height: 24px;
-  }
+  .bd { display: grid; gap: var(--space-2); min-width: 200px; }
+  .bd-h { color: var(--text-primary); font-weight: var(--weight-medium); }
+  .bd-sub { margin-left: var(--space-1); color: var(--text-tertiary); font-weight: var(--weight-regular); }
+  .bd-rows { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 40px; column-gap: var(--space-2); }
+  .bd-row { display: contents; }
+  .bd-row > span { display: flex; align-items: center; min-height: 24px; }
   .bd-row .sw {
     width: 8px;
     height: 8px;
@@ -206,18 +151,8 @@ css`
     border-radius: 2px;
     box-shadow: inset 0 0 0 1px var(--chart-swatch-edge);
   }
-  .bd-rest .sw {
-    box-shadow: inset 0 0 0 1px var(--line-strong);
-  }
-  .bd-name {
-    color: var(--text-primary);
-    overflow-wrap: anywhere;
-  }
-  .bd-n,
-  .bd-p {
-    justify-content: flex-end;
-  }
-  .bd-p {
-    color: var(--text-tertiary);
-  }
+  .bd-rest .sw { box-shadow: inset 0 0 0 1px var(--line-strong); }
+  .bd-name { color: var(--text-primary); overflow-wrap: anywhere; }
+  .bd-n, .bd-p { justify-content: flex-end; }
+  .bd-p { color: var(--text-tertiary); }
 `;

@@ -1,22 +1,13 @@
-/**
- * Client-side CSV and JSON table export helpers: RFC-4180 CSV quoting, OWASP spreadsheet formula neutralization on
- * string cells (ASCII and full-width formula operators plus leading tab/CR/LF, while keeping finite numbers numeric),
- * safe slug filenames, and clean Blob downloads with `URL.revokeObjectURL` cleanup and error toast fallback.
- */
+// Client-side CSV and JSON table export helpers: RFC-4180 CSV quoting, OWASP spreadsheet formula neutralization,
+// safe slug filenames, and Blob downloads with tracked `URL.revokeObjectURL` cleanup and error toast fallback.
 import { toast } from '$lib/ui/toast';
 
 export type CsvCell = string | number | boolean | null | undefined;
 
-// Neutralize ASCII formula triggers (=, +, -, @), their full-width Unicode equivalents (＝, ＋, －, ＠), and any
-// leading tab/CR/LF control character (even standalone LF or after leading whitespace).
 const FORMULA_LEAD = /^[\t\r\n ]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]|^[\t\r\n]/;
 const NEEDS_QUOTES = /[",\r\n]/;
 
-/**
- * Formats one CSV cell per RFC-4180. String values that could be interpreted as spreadsheet formulas (`=`, `+`, `-`,
- * `@`, full-width `＝`/`＋`/`－`/`＠`, or leading tab/CR/LF) are prefixed with a single quote; finite `number` values
- * remain plain numeric literals so spreadsheets keep them as numbers.
- */
+/** RFC-4180 cell formatter with OWASP formula neutralization on strings while keeping finite numbers numeric. */
 export function escapeCsvCell(value: CsvCell): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
@@ -26,11 +17,8 @@ export function escapeCsvCell(value: CsvCell): string {
 }
 
 /** Builds an RFC-4180 CSV string with CRLF line endings. */
-export function toCsv(headers: readonly string[], rows: readonly (readonly CsvCell[])[]): string {
-  const lines = [headers.map(escapeCsvCell).join(',')];
-  for (const row of rows) lines.push(row.map(escapeCsvCell).join(','));
-  return `${lines.join('\r\n')}\r\n`;
-}
+export const toCsv = (headers: readonly string[], rows: readonly (readonly CsvCell[])[]): string =>
+  `${[headers, ...rows].map((r) => r.map(escapeCsvCell).join(',')).join('\r\n')}\r\n`;
 
 /** Formats an export payload as pretty-printed JSON with a trailing newline. Throws if not JSON-serializable. */
 export function toJson(data: unknown): string {
@@ -41,16 +29,10 @@ export function toJson(data: unknown): string {
 
 /** Normalises an arbitrary title into a clean, cross-platform lowercase filename. */
 export function safeFilename(base: string, ext: 'csv' | 'json'): string {
-  const slug = base
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80)
-    .replace(/-+$/g, '');
+  const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/g, '');
   return `${slug || 'export'}.${ext}`;
 }
 
-/** Pending object-URL revocation timers, tracked so page unload or tests can revoke immediately without leaks. */
 const pendingRevokes = new Set<{ timer: ReturnType<typeof setTimeout>; url: string }>();
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -59,7 +41,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 
 /** Schedules `URL.revokeObjectURL(url)` after `delayMs` and tracks the timer for clean teardown. */
 export function scheduleBlobRevoke(url: string, delayMs = 1000): void {
-  const entry: { timer: ReturnType<typeof setTimeout>; url: string } = {
+  const entry = {
     url,
     timer: setTimeout(() => {
       pendingRevokes.delete(entry);
@@ -79,9 +61,11 @@ export function revokePendingBlobUrls(): void {
 }
 
 /** Count of currently pending blob-URL revoke timers (used by tests to assert zero timer leaks). */
-export function pendingBlobRevokeCount(): number {
-  return pendingRevokes.size;
-}
+export const pendingBlobRevokeCount = (): number => pendingRevokes.size;
+
+const reportError = (err: unknown, fallback: string, title: string, toastKey?: string) => {
+  toast.error(err instanceof Error ? err : new Error(fallback), title, toastKey ? { key: toastKey } : undefined);
+};
 
 /** Triggers a browser download for a Blob and schedules safe object-URL revocation. */
 export function downloadBlob(blob: Blob, filename: string, toastKey?: string, errorTitle = 'Download failed'): boolean {
@@ -99,11 +83,7 @@ export function downloadBlob(blob: Blob, filename: string, toastKey?: string, er
     return true;
   } catch (err) {
     if (url) URL.revokeObjectURL(url);
-    toast.error(
-      err instanceof Error ? err : new Error('Your browser blocked the file download.'),
-      errorTitle,
-      toastKey ? { key: toastKey } : undefined,
-    );
+    reportError(err, 'Your browser blocked the file download.', errorTitle, toastKey);
     return false;
   } finally {
     a?.remove();
@@ -111,29 +91,20 @@ export function downloadBlob(blob: Blob, filename: string, toastKey?: string, er
 }
 
 /** Triggers a browser download for a text payload and revokes its object URL cleanly. */
-export function downloadText(content: string, filename: string, mimeType: string, toastKey?: string): boolean {
-  return downloadBlob(new Blob([content], { type: mimeType }), filename, toastKey, 'Download failed');
-}
+export const downloadText = (content: string, filename: string, mimeType: string, toastKey?: string): boolean =>
+  downloadBlob(new Blob([content], { type: mimeType }), filename, toastKey, 'Download failed');
 
-export function exportTableCsv(
-  filenameBase: string,
-  headers: readonly string[],
-  rows: readonly (readonly CsvCell[])[],
-  toastKey?: string,
-): boolean {
-  return downloadText(toCsv(headers, rows), safeFilename(filenameBase, 'csv'), 'text/csv;charset=utf-8', toastKey);
-}
+/** Exports tabular data as a downloaded RFC-4180 CSV file. */
+export const exportTableCsv = (filenameBase: string, headers: readonly string[], rows: readonly (readonly CsvCell[])[], toastKey?: string): boolean =>
+  downloadText(toCsv(headers, rows), safeFilename(filenameBase, 'csv'), 'text/csv;charset=utf-8', toastKey);
 
+/** Exports serializable data as a downloaded pretty-printed JSON file. */
 export function exportTableJson(filenameBase: string, data: unknown, toastKey?: string): boolean {
   let content: string;
   try {
     content = toJson(data);
   } catch (err) {
-    toast.error(
-      err instanceof Error ? err : new Error('Could not serialize export data.'),
-      'Download failed',
-      toastKey ? { key: toastKey } : undefined,
-    );
+    reportError(err, 'Could not serialize export data.', 'Download failed', toastKey);
     return false;
   }
   return downloadText(content, safeFilename(filenameBase, 'json'), 'application/json;charset=utf-8', toastKey);

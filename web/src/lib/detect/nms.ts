@@ -1,6 +1,5 @@
-// Client-side post-processing for the Playground: the server is asked once with a very low confidence, then the
-// confidence, IoU and max-detections controls re-filter its boxes here instantly, without another round trip.
-// Mirrors the server's class-aware greedy NMS (crates/folo-vision), so what you see matches `folo predict`.
+// Client-side post-processing for the Playground: re-filters cached server candidates with class-aware greedy NMS
+// mirroring `crates/folo-vision` so slider drags update instantly and match `folo predict`.
 
 export interface NmsBox {
   class: number;
@@ -21,11 +20,7 @@ export function iou(a: NmsBox, b: NmsBox): number {
   return union > 0 ? inter / union : 0;
 }
 
-/**
- * Class-aware greedy non-maximum suppression: visit boxes by descending score and keep one unless it overlaps an
- * already kept box of the same class by more than `iouThreshold`. Returns kept boxes, highest score first.
- * Ties keep input order, so the result is deterministic.
- */
+/** Class-aware greedy NMS by descending score (stable on ties), suppressing overlaps strictly above `iouThreshold`. */
 export function nms<T extends NmsBox>(boxes: readonly T[], iouThreshold: number, maxDet = Infinity): T[] {
   const order = boxes.map((_, i) => i).sort((i, j) => boxes[j]!.score - boxes[i]!.score || i - j);
   const kept: T[] = [];
@@ -55,30 +50,21 @@ export interface FilterOptions {
 }
 
 /** Resolves the active confidence threshold for `classId` (per-class override when finite, else global `conf`). */
-export function thresholdForClass(
-  classId: number,
-  globalConf: number,
-  perClassConf?: Readonly<Record<number, number>> | null,
-): number {
+export function thresholdForClass(classId: number, globalConf: number, perClassConf?: Readonly<Record<number, number>> | null): number {
   const override = perClassConf?.[classId];
   return typeof override === 'number' && Number.isFinite(override) ? override : globalConf;
 }
 
 /** Lowest effective confidence threshold across global `conf` and any valid per-class overrides. */
-export function effectiveMinConf(
-  globalConf: number,
-  perClassConf?: Readonly<Record<number, number>> | null,
-): number {
+export function effectiveMinConf(globalConf: number, perClassConf?: Readonly<Record<number, number>> | null): number {
   let min = globalConf;
   if (perClassConf) {
-    for (const v of Object.values(perClassConf)) {
-      if (typeof v === 'number' && Number.isFinite(v) && v < min) min = v;
-    }
+    for (const v of Object.values(perClassConf)) if (typeof v === 'number' && Number.isFinite(v) && v < min) min = v;
   }
   return min;
 }
 
-/** The Playground's pipeline: confidence filter (global + optional per-class overrides), then NMS, then max-detections cap. */
+/** Confidence filter (global + optional per-class overrides), then class-aware NMS, then max-detections cap. */
 export function filterDetections<T extends NmsBox>(boxes: readonly T[], o: FilterOptions): T[] {
   const inclusive = o.confInclusive ?? true;
   const map = o.perClassConf;
