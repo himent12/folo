@@ -235,12 +235,10 @@ fn batch_file_options_and_error_paths() {
     }
 
     let mixed = [rect_pattern_image(96, 64), rect_pattern_image(64, 96)];
-    for (p, img) in pred
-        .predict_batch_with_options(&mixed, &PredictOptions::with_tta(tta_cfg.clone()))
-        .unwrap()
-        .iter()
-        .zip(&mixed)
-    {
+    let mixed_out =
+        pred.predict_batch_with_options(&mixed, &PredictOptions::with_tta(tta_cfg.clone())).unwrap();
+    assert_eq!(mixed_out.len(), 2);
+    for (p, img) in mixed_out.iter().zip(&mixed) {
         assert_eq!((p.width, p.height), (img.width, img.height));
         assert_in_bounds(&p.detections, img.width, img.height, 0.0);
     }
@@ -301,6 +299,7 @@ fn gpu_multiscale_tta_zero_reupload_matches_independent_scales() {
     assert_eq!(single.detections, manual_multiscale_tta(&[&pred32, &pred96], &img1, &tta_cfg, 0.6, 15, true));
 
     let batch = pred64.predict_batch_tta(&[img1, img2.clone()], &tta_cfg).unwrap();
+    assert_eq!(batch.len(), 2);
     let single2 = pred64.predict_tta(&img2, &tta_cfg).unwrap();
     for (got, want) in
         [(&batch[0].detections, &single.detections), (&batch[1].detections, &single2.detections)]

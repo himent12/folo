@@ -320,6 +320,7 @@ pub fn assert_dense_eq_lazy_v2(
     let _g = no_grad();
     let dense = m.forward(x).unwrap().detections(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
     let lazy = lazy_dets_v2(m, x, nms);
+    assert_eq!((dense.len(), lazy.len()), (x.dims()[0], x.dims()[0]), "{tag}: batch len");
     for (i, (d, l)) in dense.iter().zip(&lazy).enumerate() {
         assert_eq!(det_bits(d), det_bits(l), "{tag} img {i}");
     }

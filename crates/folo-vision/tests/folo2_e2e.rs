@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{
     StopAfter, assert_ckpts_eq, base_auto_batch_req, calibrate_v2, epochs_of, f32s, rand_img_tensor,
-    run_and_assert_resume_bit_exact, save_v2_iou_seed_checkpoint, shapes_cfg, synth_train_data, train_opts,
+    save_v2_iou_seed_checkpoint, shapes_cfg, synth_train_data, train_opts,
 };
 use folo_api::RunStatus;
 use folo_core::Device;
@@ -420,20 +420,25 @@ fn folo2_default_recipe_train_and_bit_exact_resume() {
         augment: AugmentConfig { close_mosaic: 1, ..AugmentConfig::default() },
         ..TrainConfig::for_arch("folo2-n")
     };
-    let probe = Trainer::new(cfg.clone(), data.clone(), train_opts(None).0).unwrap();
+    let (opts_a, log_a) = train_opts(Some(&dir_a));
+    let mut a = Trainer::new(cfg.clone(), data.clone(), opts_a).unwrap();
     assert_eq!(
-        (probe.optimizer().kind, probe.optimizer().lr0),
+        (a.optimizer().kind, a.optimizer().lr0),
         (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
     );
-    let (log_a, log_b2) = run_and_assert_resume_bit_exact(cfg, &data, &dir_a, &dir_b, "folo2 default recipe");
-    let resumed = Trainer::resume(
-        dir_b.join("weights/last.folo"),
-        data,
-        train_opts(None).0,
-        ResumeOverrides::default(),
-    )
-    .unwrap();
-    assert_eq!(resumed.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0);
+    assert_eq!(a.run().unwrap().status, RunStatus::Completed);
+
+    let (mut opts_b1, _) = train_opts(Some(&dir_b));
+    opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
+    assert_eq!(Trainer::new(cfg, data.clone(), opts_b1).unwrap().run().unwrap().status, RunStatus::Stopped);
+
+    let ckpt = dir_b.join("weights/last.folo");
+    let (opts_b2, log_b2) = train_opts(Some(&dir_b));
+    let mut b2 = Trainer::resume(&ckpt, data, opts_b2, ResumeOverrides::default()).unwrap();
+    assert_eq!(b2.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0);
+    assert_eq!(b2.run().unwrap().status, RunStatus::Completed);
+
+    assert_ckpts_eq(&dir_a.join("weights/last.folo"), &ckpt, "folo2 default recipe");
     assert_eq!(
         epochs_of(&log_a)[1].train_loss.total.to_bits(),
         epochs_of(&log_b2)[0].train_loss.total.to_bits()

@@ -116,8 +116,9 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
     let (s_limit, b_limit) =
         (4 * hi_fp.max_single_tensor_per_sample + 1024, 2 * hi_fp.max_single_tensor_per_sample + 1024);
 
-    // Table-driven plan checks: (req, budget, fits, chosen_batch, grad_accum, eff_batch, limiting_factor).
-    for (r, b, fits, chosen, ga, eff, lim) in [
+    // Table-driven plan checks:
+    // (req, budget, fits, chosen_batch, grad_accum, eff_batch, limiting_factor, exp_nominal, exp_val_batch).
+    for (r, b, fits, chosen, ga, eff, lim, exp_nom, exp_val) in [
         (
             req.clone(),
             budget(Some(24 * GIB), 4 * GIB, 2 * GIB),
@@ -126,8 +127,10 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             1,
             64,
             BatchLimitFactor::RequestedBatch,
+            None,
+            None,
         ),
-        (req.clone(), tight_vram, true, 8, 8, 64, BatchLimitFactor::VramBudget),
+        (req.clone(), tight_vram, true, 8, 8, 64, BatchLimitFactor::VramBudget, Some(64), None),
         (
             AutoBatchRequest { requested_batch: 128, nominal_batch: 64, ..req.clone() },
             tight_vram,
@@ -136,6 +139,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             16,
             128,
             BatchLimitFactor::VramBudget,
+            Some(128),
+            None,
         ),
         (
             req.clone(),
@@ -145,6 +150,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             2,
             64,
             BatchLimitFactor::VramBudget,
+            None,
+            None,
         ),
         (
             hi_req.clone(),
@@ -154,6 +161,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             16,
             64,
             BatchLimitFactor::StorageBindingLimit,
+            None,
+            None,
         ),
         (
             hi_req.clone(),
@@ -163,8 +172,20 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             32,
             64,
             BatchLimitFactor::MaxBufferSize,
+            None,
+            None,
         ),
-        (req.clone(), budget(None, 4 * GIB, 2 * GIB), true, 16, 4, 64, BatchLimitFactor::DeviceUnbounded),
+        (
+            req.clone(),
+            budget(None, 4 * GIB, 2 * GIB),
+            true,
+            16,
+            4,
+            64,
+            BatchLimitFactor::DeviceUnbounded,
+            None,
+            None,
+        ),
         (
             AutoBatchRequest { max_batch: Some(8), ..req.clone() },
             budget(None, 4 * GIB, 2 * GIB),
@@ -173,6 +194,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             8,
             64,
             BatchLimitFactor::MaxBatchCap,
+            None,
+            None,
         ),
         (
             hi_req.clone(),
@@ -182,6 +205,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             16,
             64,
             BatchLimitFactor::StorageBindingLimit,
+            None,
+            None,
         ),
         (
             AutoBatchRequest { max_batch: Some(128), ..req.clone() },
@@ -191,6 +216,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             1,
             128,
             BatchLimitFactor::MaxBatchCap,
+            None,
+            None,
         ),
         (
             req.clone(),
@@ -200,6 +227,8 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             0,
             0,
             BatchLimitFactor::VramBudget,
+            None,
+            Some(0),
         ),
     ] {
         let p = auto_batch_plan(&r, &b).unwrap();
@@ -207,6 +236,12 @@ fn auto_batch_plan_handles_vram_buffer_limits_reclaim_and_grad_accum_pairing() {
             (p.fits, p.chosen_batch, p.grad_accum, p.effective_batch, p.limiting_factor),
             (fits, chosen, ga, eff, lim)
         );
+        if let Some(nom) = exp_nom {
+            assert_eq!(p.nominal_batch, nom);
+        }
+        if let Some(vb) = exp_val {
+            assert_eq!(p.chosen_val_batch, vb);
+        }
     }
 
     // Extra field checks: abundant val_batch/reclaim, non-divisor max_fit_batch, storage val_batch cap, reclaim & OOM summaries.

@@ -552,6 +552,7 @@ fn cpu_rect_batch_matches_predict() {
         .map(|(i, &(w, h))| rand_image(w, h, 22 + i as u64))
         .collect();
     let (batch, padded) = (p.predict_batch(&shared).unwrap(), square.predict_batch(&shared).unwrap());
+    assert_eq!((batch.len(), padded.len()), (shared.len(), shared.len()));
     let mut differs = false;
     for ((img, b), sq) in shared.iter().zip(&batch).zip(&padded) {
         let one = p.predict(img).unwrap();
@@ -568,7 +569,9 @@ fn cpu_rect_batch_matches_predict() {
         .enumerate()
         .map(|(i, &(w, h))| rand_image(w, h, 30 + i as u64))
         .collect();
-    for (b, sq) in p.predict_batch(&mixed).unwrap().iter().zip(square.predict_batch(&mixed).unwrap()) {
+    let (batch, padded) = (p.predict_batch(&mixed).unwrap(), square.predict_batch(&mixed).unwrap());
+    assert_eq!((batch.len(), padded.len()), (mixed.len(), mixed.len()));
+    for (b, sq) in batch.iter().zip(&padded) {
         assert_eq!(b.detections, sq.detections);
     }
 }
@@ -578,6 +581,7 @@ fn cpu_predict_batch_matches_single_images() {
     let p = Predictor::new(model("n", 4), PredictConfig { rect: false, ..pcfg(96, 0.001, 300) }).unwrap();
     let imgs: Vec<_> = (0..5).map(|i| rand_image(80 + 8 * i, 96 - 4 * i, 21 + i as u64)).collect();
     let batch = p.predict_batch(&imgs).unwrap();
+    assert_eq!(batch.len(), imgs.len());
     let mut any = false;
     for (img, b) in imgs.iter().zip(&batch) {
         let one = p.predict_batch(std::slice::from_ref(img)).unwrap().pop().unwrap();

@@ -687,6 +687,11 @@ fn lazyalign_iou_score_fusion_and_detections() {
         fuse_cls_iou_scores(&mut s, &iou_logits, 2, alpha);
         if alpha == 0.0 {
             assert_eq!(s, want);
+        } else if alpha == DEFAULT_IOU_FUSION_ALPHA {
+            assert_eq!(s.len(), want.len());
+            for (i, (&g, &w)) in s.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() < 1e-6, "alpha={alpha}[{i}]: {g} vs {w}");
+            }
         } else {
             assert_rel_close(&s, &want, 1e-6, &format!("alpha={alpha}"));
         }

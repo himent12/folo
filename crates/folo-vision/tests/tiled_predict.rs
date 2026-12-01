@@ -233,9 +233,9 @@ fn batched_sahi_uniform_mixed_timing_and_gpu_parity() {
             max_det: 15,
             ..Default::default()
         };
-        for (got, im) in
-            pred_gpu.predict_batch_tiled(&uniform[..2], &gpu_cfg).unwrap().iter().zip(&uniform[..2])
-        {
+        let batch_gpu = pred_gpu.predict_batch_tiled(&uniform[..2], &gpu_cfg).unwrap();
+        assert_eq!(batch_gpu.len(), 2);
+        for (got, im) in batch_gpu.iter().zip(&uniform[..2]) {
             let single = pred_gpu.predict_tiled(im, &gpu_cfg).unwrap();
             assert_eq!(got.detections.len(), single.detections.len());
             for (a, b) in got.detections.iter().zip(&single.detections) {

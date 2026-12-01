@@ -468,12 +468,14 @@ fn folo2_complete_inference_parity_f32_int8_o2m_o2o_iou_head_sahi_tta_bytetrack_
             .with_per_class_conf(BTreeMap::from([(0, 0.99), (1, 0.99), (2, 0.99)]))
             .unwrap();
         let pred_plain = Predictor::new_v2(model, base_cfg).unwrap();
-        for (a, b) in pred_high
-            .predict_sequence(&seq_frames, &trk_cfg)
-            .unwrap()
-            .iter()
-            .zip(pred_plain.predict_sequence(&seq_frames, &trk_cfg).unwrap())
-        {
+        let seq_high = pred_high.predict_sequence(&seq_frames, &trk_cfg).unwrap();
+        let seq_plain = pred_plain.predict_sequence(&seq_frames, &trk_cfg).unwrap();
+        assert_eq!(
+            (seq_high.len(), seq_plain.len()),
+            (seq_frames.len(), seq_frames.len()),
+            "{label}: sequence length"
+        );
+        for (a, b) in seq_high.iter().zip(&seq_plain) {
             assert_eq!(a.tracks, b.tracks, "{label}: ByteTrack floor clamp");
         }
     }
