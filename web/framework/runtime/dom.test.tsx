@@ -346,6 +346,26 @@ describe('attributes, classes & styles', () => {
     expect([cascEl.style.getPropertyValue('padding-top'), cascEl.style.getPropertyValue('padding-left'), cascEl.style.getPropertyPriority('padding-left')]).toEqual(['20px', '8px', 'important']);
   });
 
+  it('preserves shorthand-before-longhand removal order when updating reactive style objects', () => {
+    const obj = signal<Record<string, string | null>>({ margin: '10px', marginLeft: '2px' });
+    const { container } = env.mount(() => <div style={obj.get()} />);
+    const el = container.firstElementChild as HTMLDivElement;
+    expect([el.style.marginTop, el.style.marginLeft]).toEqual(['10px', '2px']);
+
+    obj.set({ margin: '20px', marginLeft: null });
+    flush();
+    expect([el.style.marginTop, el.style.marginRight, el.style.marginLeft]).toEqual(['20px', '20px', '']);
+
+    // Same ordering for !important maps: shorthand update precedes explicit longhand removal.
+    const imp = signal<Record<string, string | null>>({ margin: '10px', 'margin-left': '2px' });
+    const impEl = document.createElement('div');
+    env.root(() => bindStyle(impEl, '', undefined, () => imp.get()));
+    expect([impEl.style.getPropertyValue('margin-top'), impEl.style.getPropertyValue('margin-left')]).toEqual(['10px', '2px']);
+    imp.set({ margin: '20px', 'margin-left': null });
+    flush();
+    expect([impEl.style.getPropertyValue('margin-top'), impEl.style.getPropertyPriority('margin-top'), impEl.style.getPropertyValue('margin-left')]).toEqual(['20px', 'important', '']);
+  });
+
   it('handles reactive spreads: attributes, classes, listeners, camelCase events, nullish props, xlink, and cleanup', () => {
     const extra = signal<Record<string, unknown>>({ title: 'a', 'data-x': 1 });
     const click = vi.fn();

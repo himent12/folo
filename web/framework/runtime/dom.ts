@@ -861,17 +861,25 @@ function updateStyleMap(
 ): void {
   const style = el.style;
   if (prev !== undefined) {
-    for (const k in prev) if (hasStyleValue(prev[k]) && !hasStyleValue(next?.[k]) && !hasStyleValue(nextImportant?.[k])) style.removeProperty(k);
+    for (const k in prev) {
+      if (hasStyleValue(prev[k]) && (next === undefined || !(k in next)) && (nextImportant === undefined || !(k in nextImportant))) {
+        style.removeProperty(k);
+      }
+    }
   }
   if (prevImportant !== undefined) {
-    for (const k in prevImportant) if (hasStyleValue(prevImportant[k]) && !hasStyleValue(next?.[k]) && !hasStyleValue(nextImportant?.[k])) style.removeProperty(k);
+    for (const k in prevImportant) {
+      if (hasStyleValue(prevImportant[k]) && (next === undefined || !(k in next)) && (nextImportant === undefined || !(k in nextImportant))) {
+        style.removeProperty(k);
+      }
+    }
   }
   if (next !== undefined) {
     for (const k in next) {
       if (hasStyleValue(nextImportant?.[k])) continue;
       const nVal = next[k];
       if (!hasStyleValue(nVal)) {
-        if (!hasStyleValue(prev?.[k]) && !hasStyleValue(prevImportant?.[k]) && (prev === undefined || !(k in prev) || prev[k] !== nVal)) {
+        if (hasStyleValue(prev?.[k]) || hasStyleValue(prevImportant?.[k]) || prev === undefined || !(k in prev) || prev[k] !== nVal) {
           style.removeProperty(k);
         }
         continue;
@@ -885,7 +893,10 @@ function updateStyleMap(
     for (const k in nextImportant) {
       const nVal = nextImportant[k];
       if (!hasStyleValue(nVal)) {
-        if (!hasStyleValue(next?.[k]) && !hasStyleValue(prev?.[k]) && !hasStyleValue(prevImportant?.[k]) && (prevImportant === undefined || !(k in prevImportant) || prevImportant[k] !== nVal)) {
+        if (
+          !hasStyleValue(next?.[k]) &&
+          (hasStyleValue(prev?.[k]) || hasStyleValue(prevImportant?.[k]) || prevImportant === undefined || !(k in prevImportant) || prevImportant[k] !== nVal)
+        ) {
           style.removeProperty(k);
         }
         continue;
