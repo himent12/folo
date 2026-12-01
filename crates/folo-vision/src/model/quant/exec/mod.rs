@@ -46,6 +46,27 @@ struct Int8<'a> {
     boundary_step: Cell<usize>,
 }
 
+/// Map `parts` into a stack array (`<= 8`) or `Vec` (`> 8`) and pass the slice to `f`, avoiding heap allocations
+/// on every standard FOLO concat (`<= 4` parts).
+#[inline]
+fn map_parts_try<A, T: Copy, R>(
+    parts: &[A],
+    mut map: impl FnMut(&A) -> Result<T>,
+    f: impl FnOnce(&[T]) -> Result<R>,
+) -> Result<R> {
+    if parts.len() <= 8 {
+        let first = map(&parts[0])?;
+        let mut arr = [first; 8];
+        for (slot, a) in arr[1..parts.len()].iter_mut().zip(&parts[1..]) {
+            *slot = map(a)?;
+        }
+        f(&arr[..parts.len()])
+    } else {
+        let v: Vec<T> = parts.iter().map(map).collect::<Result<_>>()?;
+        f(&v)
+    }
+}
+
 impl<'a> Int8<'a> {
     /// Cached per-step boundary lookup: hits `plan.boundary_list[slot]` in O(1) without FNV hashing on steady-state
     /// forwards, falling back to `plan.boundary_for_slot` on miss.
@@ -63,33 +84,27 @@ impl<'a> Int8<'a> {
         }
         Ok((bg, is_f32))
     }
+
     /// `conv`'s packed weights for inputs `parts` (cached on `conv.conv.weight`).
     fn qconv_view(
         &self,
         conv: ConvView<'_>,
         parts: &[&QActU8<'a>],
     ) -> Result<(Arc<QConv>, Option<ConvLiveness>)> {
-        fn to_ref<'b, 'a>(a: &'b QActU8<'a>) -> PartKeyRef<'b> {
-            PartKeyRef {
-                grids_arc: &a.bg.as_ref().grids,
-                grid_offset: a.grid_offset,
-                channels: a.dims[1],
-                grids_hash: a.grids_hash,
-                max_scale: a.max_scale,
-            }
-        }
         let allow_decouple = self.plan.cal.version >= VERSION_V2;
-        if parts.len() <= 8 {
-            let first = to_ref(parts[0]);
-            let mut arr = [first; 8];
-            for (i, a) in parts.iter().enumerate().skip(1) {
-                arr[i] = to_ref(a);
-            }
-            load_qconv_view(conv, &arr[..parts.len()], allow_decouple)
-        } else {
-            let pk: Vec<PartKeyRef<'_>> = parts.iter().map(|a| to_ref(a)).collect();
-            load_qconv_view(conv, &pk, allow_decouple)
-        }
+        map_parts_try(
+            parts,
+            |a| {
+                Ok(PartKeyRef {
+                    grids_arc: &a.m.bg.as_ref().grids,
+                    grid_offset: a.m.grid_offset,
+                    channels: a.m.dims[1],
+                    grids_hash: a.m.grids_hash,
+                    max_scale: a.m.max_scale,
+                })
+            },
+            |pk| load_qconv_view(conv, pk, allow_decouple),
+        )
     }
 
     #[cfg(test)]
@@ -107,13 +122,13 @@ impl<'a> Int8<'a> {
         let r = res.map(QAct::to_f32).transpose()?;
         if parts.len() <= 8 {
             let mut ts: [Option<Tensor>; 8] = [const { None }; 8];
-            for (i, a) in parts.iter().enumerate() {
-                ts[i] = Some(a.to_f32()?);
+            for (slot, a) in ts.iter_mut().zip(parts) {
+                *slot = Some(a.to_f32()?);
             }
             let first = ts[0].as_ref().expect("non-empty parts");
             let mut refs = [first; 8];
-            for i in 1..parts.len() {
-                refs[i] = ts[i].as_ref().expect("initialized part");
+            for (slot, t) in refs[1..parts.len()].iter_mut().zip(&ts[1..parts.len()]) {
+                *slot = t.as_ref().expect("initialized part");
             }
             conv_f32(conv, &refs[..parts.len()], r.as_ref())
         } else {
@@ -124,35 +139,22 @@ impl<'a> Int8<'a> {
     }
 
     fn max_pool_u8(&mut self, u: &QActU8<'a>, k: usize) -> QAct<'a> {
-        let [n, c, h, w] = u.dims;
+        let [n, c, h, w] = u.m.dims;
         let mut out = self.pool.borrow_mut().take_buf(n, c, h * w);
         {
             let pool = self.pool.borrow();
             q8::max_pool(u.view(&pool), n, h, w, k, &mut out);
         }
-        QAct {
-            repr: QActRepr::U8(QActU8 {
-                buf: SlotHandle::new(&self.pool, out),
-                offset: 0,
-                img_stride: c / 4 * h * w,
-                dims: u.dims,
-                bg: u.bg.clone(),
-                grid_offset: u.grid_offset,
-                grids_hash: u.grids_hash,
-                max_scale: u.max_scale,
-            }),
-        }
+        u.with_new_buf(&self.pool, out, u.m.dims)
     }
 
     /// Fused 3-stage `SPPF` C4 max pooling (`y0 -> y1 -> y2 -> y3`) running all 3 stages per C4 group in L1
     /// cache across Rayon workers, keeping worker threads warm for `sppf.cv2` and staying bit-exact with 3×
     /// `q8::max_pool`.
     fn sppf_pools_u8(&mut self, u: &QActU8<'a>, k: usize) -> [QAct<'a>; 3] {
-        let [n, c, h, w] = u.dims;
-        let hw = h * w;
-        let groups = c / 4;
+        let [n, c, h, w] = u.m.dims;
+        let (hw, groups, r) = (h * w, c / 4, k / 2);
         let total = n * groups * hw;
-        let r = k / 2;
         let (mut out1, mut out2, mut out3) = {
             let mut pool = self.pool.borrow_mut();
             (pool.take_buf(n, c, hw), pool.take_buf(n, c, hw), pool.take_buf(n, c, hw))
@@ -160,66 +162,45 @@ impl<'a> Int8<'a> {
         if total > 0 {
             let pool = self.pool.borrow();
             let src_data = pool.slice(u.buf.slot());
-            let u_offset = u.offset;
-            let u_img_stride = u.img_stride;
-            type SppfOutItem<'s> = (usize, ((&'s mut [u32], &'s mut [u32]), &'s mut [u32]));
-            let run_group = |tmp: &mut Vec<u32>, (ig, ((o1, o2), o3)): SppfOutItem<'_>| {
-                if tmp.len() < hw {
-                    tmp.resize(hw, 0);
-                }
-                let (img, g) = (ig / groups, ig % groups);
-                let src = &src_data[u_offset + img * u_img_stride + g * hw..][..hw];
-                attn_simd::max_pool_c4_plane(src, h, w, r, &mut tmp[..hw], o1);
-                attn_simd::max_pool_c4_plane(o1, h, w, r, &mut tmp[..hw], o2);
-                attn_simd::max_pool_c4_plane(o2, h, w, r, &mut tmp[..hw], o3);
+            let (u_offset, u_img_stride) = (u.offset, u.img_stride);
+            let run_plane = |tmp: &mut [u32], ig: usize, o1: &mut [u32], o2: &mut [u32], o3: &mut [u32]| {
+                let src = &src_data[u_offset + (ig / groups) * u_img_stride + (ig % groups) * hw..][..hw];
+                attn_simd::max_pool_c4_plane(src, h, w, r, tmp, o1);
+                attn_simd::max_pool_c4_plane(o1, h, w, r, tmp, o2);
+                attn_simd::max_pool_c4_plane(o2, h, w, r, tmp, o3);
             };
             if n * groups >= 8 && hw > 0 {
-                if hw <= 1024 {
-                    out1[..total]
-                        .par_chunks_exact_mut(hw)
-                        .zip(out2[..total].par_chunks_exact_mut(hw))
-                        .zip(out3[..total].par_chunks_exact_mut(hw))
-                        .enumerate()
-                        .for_each(|(ig, ((o1, o2), o3))| {
-                            let mut stack_tmp = [0u32; 1024];
-                            let tmp = &mut stack_tmp[..hw];
-                            let (img, g) = (ig / groups, ig % groups);
-                            let src = &src_data[u_offset + img * u_img_stride + g * hw..][..hw];
-                            attn_simd::max_pool_c4_plane(src, h, w, r, tmp, o1);
-                            attn_simd::max_pool_c4_plane(o1, h, w, r, tmp, o2);
-                            attn_simd::max_pool_c4_plane(o2, h, w, r, tmp, o3);
-                        });
-                } else {
-                    out1[..total]
-                        .par_chunks_exact_mut(hw)
-                        .zip(out2[..total].par_chunks_exact_mut(hw))
-                        .zip(out3[..total].par_chunks_exact_mut(hw))
-                        .enumerate()
-                        .for_each_init(|| Vec::with_capacity(hw), run_group);
-                }
-            } else {
-                let mut tmp = vec![0u32; hw];
                 out1[..total]
-                    .chunks_exact_mut(hw)
-                    .zip(out2[..total].chunks_exact_mut(hw))
-                    .zip(out3[..total].chunks_exact_mut(hw))
+                    .par_chunks_exact_mut(hw)
+                    .zip(out2[..total].par_chunks_exact_mut(hw))
+                    .zip(out3[..total].par_chunks_exact_mut(hw))
                     .enumerate()
-                    .for_each(|item| run_group(&mut tmp, item));
+                    .for_each_init(
+                        || (hw > 1024).then(|| vec![0u32; hw]),
+                        |heap, (ig, ((o1, o2), o3))| match heap {
+                            Some(tmp) => run_plane(tmp, ig, o1, o2, o3),
+                            None => {
+                                let mut stack = [0u32; 1024];
+                                run_plane(&mut stack[..hw], ig, o1, o2, o3);
+                            }
+                        },
+                    );
+            } else {
+                attn_simd::with_stack_or_heap::<u32, 1024, _>(hw, 0, |tmp| {
+                    out1[..total]
+                        .chunks_exact_mut(hw)
+                        .zip(out2[..total].chunks_exact_mut(hw))
+                        .zip(out3[..total].chunks_exact_mut(hw))
+                        .enumerate()
+                        .for_each(|(ig, ((o1, o2), o3))| run_plane(tmp, ig, o1, o2, o3));
+                });
             }
         }
-        let wrap = |buf: Vec<u32>| QAct {
-            repr: QActRepr::U8(QActU8 {
-                buf: SlotHandle::new(&self.pool, buf),
-                offset: 0,
-                img_stride: groups * hw,
-                dims: u.dims,
-                bg: u.bg.clone(),
-                grid_offset: u.grid_offset,
-                grids_hash: u.grids_hash,
-                max_scale: u.max_scale,
-            }),
-        };
-        [wrap(out1), wrap(out2), wrap(out3)]
+        [
+            u.with_new_buf(&self.pool, out1, u.m.dims),
+            u.with_new_buf(&self.pool, out2, u.m.dims),
+            u.with_new_buf(&self.pool, out3, u.m.dims),
+        ]
     }
 
     /// Execute the int8 conv into `out`, borrowing all input C4 views and the cached [`QConv`] from `self.pool`
@@ -232,54 +213,44 @@ impl<'a> Int8<'a> {
         res: Option<&QActU8<'a>>,
         out: QOut<'_>,
     ) -> Result<[usize; 4]> {
-        let [n, _, h, w] = parts[0].dims;
-        if parts.iter().any(|a| a.dims[0] != n || a.dims[2] != h || a.dims[3] != w) {
+        let [n, _, h, w] = parts[0].m.dims;
+        if parts.iter().any(|a| a.m.dims[0] != n || a.m.dims[2] != h || a.m.dims[3] != w) {
             return Err(Error::Invalid(format!("int8 {name}: parts of different shapes")));
         }
         let allow_decouple = self.plan.cal.version >= VERSION_V2;
         let step = self.conv_step.get();
         self.conv_step.set(step + 1);
-        let ensure_cached = |pkeys: &[(&Arc<[Grid]>, usize, usize)]| -> Result<Option<Arc<QConv>>> {
-            if self.pool.borrow().conv_hit(step, conv, pkeys, allow_decouple) {
-                return Ok(None);
-            }
-            let (qc, liveness) = self.qconv_view(conv, parts)?;
-            if let Some(live) = liveness {
-                self.pool.borrow_mut().store_conv(step, conv, pkeys, allow_decouple, live, qc);
-                Ok(None)
-            } else {
-                Ok(Some(qc))
-            }
-        };
-        let uncached = if parts.len() <= 8 {
-            let p0 = (&parts[0].bg.as_ref().grids, parts[0].grid_offset, parts[0].dims[1]);
-            let mut pk = [p0; 8];
-            for (i, a) in parts.iter().enumerate().skip(1) {
-                pk[i] = (&a.bg.as_ref().grids, a.grid_offset, a.dims[1]);
-            }
-            ensure_cached(&pk[..parts.len()])?
-        } else {
-            let pk: Vec<_> = parts.iter().map(|a| (&a.bg.as_ref().grids, a.grid_offset, a.dims[1])).collect();
-            ensure_cached(&pk)?
-        };
+        let uncached = map_parts_try(
+            parts,
+            |a| Ok((&a.m.bg.as_ref().grids, a.m.grid_offset, a.m.dims[1])),
+            |pkeys| {
+                if self.pool.borrow().conv_hit(step, conv, pkeys, allow_decouple) {
+                    return Ok(None);
+                }
+                let (qc, liveness) = self.qconv_view(conv, parts)?;
+                if let Some(live) = liveness {
+                    self.pool.borrow_mut().store_conv(step, conv, pkeys, allow_decouple, live, qc);
+                    Ok(None)
+                } else {
+                    Ok(Some(qc))
+                }
+            },
+        )?;
         let pool = self.pool.borrow();
-        let qc: &QConv = match &uncached {
-            Some(arc) => arc,
-            None => pool.conv_at(step),
-        };
+        let qc: &QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));
         let (oh, ow) = qc.out_hw(h, w);
-        let res = res.map(|r| (r.view(&pool), r.grids()));
+        let res = res.map(|r| (r.view(&pool), r.m.grids()));
         if parts.len() <= 8 {
             let mut v_arr = [parts[0].view(&pool); 8];
             let mut z_arr: [&[u8]; 8] = [&[]; 8];
             for (i, a) in parts.iter().enumerate() {
                 v_arr[i] = a.view(&pool);
-                z_arr[i] = a.zeros();
+                z_arr[i] = a.m.zeros();
             }
             q8::conv_per_channel(&v_arr[..parts.len()], &z_arr[..parts.len()], n, h, w, qc, res, out);
         } else {
             let views: Vec<C4<'_>> = parts.iter().map(|a| a.view(&pool)).collect();
-            let zeros: Vec<&[u8]> = parts.iter().map(|a| a.zeros()).collect();
+            let zeros: Vec<&[u8]> = parts.iter().map(|a| a.m.zeros()).collect();
             q8::conv_per_channel(&views, &zeros, n, h, w, qc, res, out);
         }
         Ok([n, qc.out_channels(), oh, ow])
@@ -294,39 +265,159 @@ impl<'a> Int8<'a> {
         out: QOut<'_>,
     ) -> Result<[usize; 4]> {
         let u8_res = res.map(|r| r.as_u8(&self.pool)).transpose()?;
-        if parts.len() <= 8 {
-            let first = parts[0].as_u8(&self.pool)?;
-            let mut arr = [first; 8];
-            for (i, a) in parts.iter().enumerate().skip(1) {
-                arr[i] = a.as_u8(&self.pool)?;
+        map_parts_try(
+            parts,
+            |a| a.as_u8(&self.pool),
+            |u8_parts| self.run_view(name, conv, u8_parts, u8_res, out),
+        )
+    }
+
+    pub(super) fn run_pooled_u8(
+        &self,
+        n: usize,
+        o: usize,
+        hw: usize,
+        bg: GridOwner<'a>,
+        f: impl FnOnce(&mut [u32], &[Grid]) -> Result<[usize; 4]>,
+    ) -> Result<QAct<'a>> {
+        let mut out = self.pool.borrow_mut().take_buf(n, o, hw);
+        match f(&mut out, &bg.as_ref().grids) {
+            Ok(dims) => Ok(QAct::new(&self.pool, out, dims, bg)),
+            Err(e) => {
+                self.pool.borrow_mut().return_buf(out);
+                Err(e)
             }
-            self.run_view(name, conv, &arr[..parts.len()], u8_res, out)
-        } else {
-            let u8_parts: Vec<&QActU8<'a>> =
-                parts.iter().map(|a| a.as_u8(&self.pool)).collect::<Result<_>>()?;
-            self.run_view(name, conv, &u8_parts, u8_res, out)
         }
     }
 
+    /// Execute an int8-eligible conv into either a pooled C4 `QAct` (`out_f32 == false`) or a lazy `f32` `QAct`
+    /// (`out_f32 == true`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_qconv_act(
+        &self,
+        name: &str,
+        conv: ConvView<'_>,
+        parts: &[&QAct<'a>],
+        res: Option<&QAct<'a>>,
+        n: usize,
+        o: usize,
+        oh: usize,
+        ow: usize,
+        bg: GridOwner<'a>,
+        out_f32: bool,
+    ) -> Result<QAct<'a>> {
+        if out_f32 {
+            let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
+            let dims = self.run_parts_into(name, conv, parts, res, QOut::F32 { data: &mut out })?;
+            return QAct::from_f32_lazy(Tensor::from_vec(out, dims.to_vec())?, bg);
+        }
+        self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
+            self.run_parts_into(name, conv, parts, res, QOut::U8PerChannel { data, grids })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_c4_or_fallback<R>(
+        &mut self,
+        proj: &ConvBnAct,
+        res_dims: [usize; 4],
+        c: usize,
+        pin_name: &str,
+        out_f32: bool,
+        try_c4: impl FnOnce(&[Grid], &mut [u32]) -> Result<Option<R>>,
+        fallback: impl FnOnce(&mut Self) -> Result<(Tensor, R)>,
+    ) -> Result<(QAct<'a>, R)> {
+        let [b, _, h, w] = res_dims;
+        let proj_runs_int8 =
+            !out_f32 && c.is_multiple_of(4) && int8_able(proj, [b, c, h, w], Some(res_dims)).is_some();
+        let mut cached_bg = None;
+        if proj_runs_int8 {
+            let (bg, _) = self.boundary_for(pin_name, c)?;
+            let mut out = self.pool.borrow_mut().take_buf(b, c, h * w);
+            match try_c4(&bg.as_ref().grids, &mut out) {
+                Ok(Some(extra)) => return Ok((QAct::new(&self.pool, out, [b, c, h, w], bg), extra)),
+                Ok(None) => {
+                    self.pool.borrow_mut().return_buf(out);
+                    cached_bg = Some(bg);
+                }
+                Err(e) => {
+                    self.pool.borrow_mut().return_buf(out);
+                    return Err(e);
+                }
+            }
+        }
+        let (t, extra) = fallback(self)?;
+        let pin = match cached_bg {
+            Some(bg) => Self::quantize_with_grid(&t, bg)?,
+            None => self.quantize(pin_name, &t)?,
+        };
+        Ok((pin, extra))
+    }
+
+    pub(super) fn f32_stem_fallback(
+        &self,
+        x: &Tensor,
+        bg: GridOwner<'a>,
+        run: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<QAct<'a>> {
+        let y = match self.rgb0_input {
+            Some((rgb0, dims)) => run(&Self::rgb0_to_f32_tensor(rgb0, dims)?)?,
+            None => run(x)?,
+        };
+        QAct::from_f32_lazy(y, bg)
+    }
+
+    fn run_conv_to_f32(
+        &self,
+        name: &str,
+        conv: &ConvBnAct,
+        parts: &[&QAct<'a>],
+        is_f32: bool,
+    ) -> Result<Tensor> {
+        let [n, _, h, w] = parts[0].dims();
+        let c = parts.iter().map(|a| a.dims()[1]).sum();
+        let o = conv.conv.config().out_channels;
+        let able = (!is_f32 && parts.iter().all(|a| a.dims()[1].is_multiple_of(4)))
+            .then(|| int8_able(conv, [n, c, h, w], None))
+            .flatten();
+        let Some((oh, ow)) = able else {
+            return Self::run_conv_f32_parts(conv, parts, None);
+        };
+        let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
+        let dims =
+            self.run_parts_into(name, ConvView::from_cba(conv), parts, None, QOut::F32 { data: &mut out })?;
+        Ok(Tensor::from_vec(out, dims.to_vec())?)
+    }
+
+    fn conv_u8_or_f32(
+        &mut self,
+        name: &str,
+        conv: &ConvBnAct,
+        parts: &[&QAct<'a>],
+        res: Option<&QAct<'a>>,
+        out_f32: bool,
+    ) -> Result<QAct<'a>> {
+        let [n, _, h, w] = parts[0].dims();
+        let c = parts.iter().map(|a| a.dims()[1]).sum();
+        let o = conv.conv.config().out_channels;
+        let (bg, is_f32) = self.boundary_for(name, o)?;
+        let able = (!is_f32 && parts.iter().all(|a| a.dims()[1].is_multiple_of(4)))
+            .then(|| int8_able(conv, [n, c, h, w], res.map(QAct::dims)))
+            .flatten();
+        let Some((oh, ow)) = able else {
+            return QAct::from_f32_lazy(Self::run_conv_f32_parts(conv, parts, res)?, bg);
+        };
+        self.run_qconv_act(name, ConvView::from_cba(conv), parts, res, n, o, oh, ow, bg, out_f32)
+    }
+
     fn upsample2_u8(&mut self, u: &QActU8<'a>) -> QAct<'a> {
-        let [n, c, h, w] = u.dims;
+        let [n, c, h, w] = u.m.dims;
         let mut out = self.pool.borrow_mut().take_buf(n, c, 4 * h * w);
         {
             let pool = self.pool.borrow();
             q8::upsample2(u.view(&pool), n, h, w, &mut out);
         }
-        QAct {
-            repr: QActRepr::U8(QActU8 {
-                buf: SlotHandle::new(&self.pool, out),
-                offset: 0,
-                img_stride: c / 4 * 4 * h * w,
-                dims: [n, c, 2 * h, 2 * w],
-                bg: u.bg.clone(),
-                grid_offset: u.grid_offset,
-                grids_hash: u.grids_hash,
-                max_scale: u.max_scale,
-            }),
-        }
+        u.with_new_buf(&self.pool, out, [n, c, 2 * h, 2 * w])
     }
 
     pub(super) fn quantize_with_grid(x: &Tensor, bg: GridOwner<'a>) -> Result<QAct<'a>> {
@@ -386,55 +477,37 @@ impl<'a> Exec for Int8<'a> {
                 }
             };
             let mut out = self.pool.borrow_mut().take_buf(n, o, oh * ow);
-            if let Some((rgb0, _)) = self.rgb0_input {
+            let mut tmp_rgb0 = None;
+            let rgb0_slice: &[u32] = if let Some((rgb0, _)) = self.rgb0_input {
+                rgb0
+            } else {
+                let mut buf = self.pool.borrow_mut().take_buf(n, 4, h * w);
+                if let Err(e) = x.with_f32_slice(|v| q8::pack_f32_to_rgb0_u8(v, n, h, w, &mut buf)) {
+                    let mut p = self.pool.borrow_mut();
+                    p.return_buf(buf);
+                    p.return_buf(out);
+                    return Err(e.into());
+                }
+                tmp_rgb0.insert(buf)
+            };
+            {
                 let pool = self.pool.borrow();
-                let qs: &QStem = match &uncached_stem {
-                    Some(arc) => arc,
-                    None => pool.stem(),
-                };
+                let qs: &QStem = uncached_stem.as_deref().unwrap_or_else(|| pool.stem());
                 q8::stem_u8(
-                    rgb0,
+                    rgb0_slice,
                     n,
                     h,
                     w,
                     qs,
                     QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
                 );
-            } else {
-                let mut rgb0 = self.pool.borrow_mut().take_buf(n, 4, h * w);
-                let res = x.with_f32_slice(|v| q8::pack_f32_to_rgb0_u8(v, n, h, w, &mut rgb0));
-                if let Err(e) = res {
-                    let mut p = self.pool.borrow_mut();
-                    p.return_buf(rgb0);
-                    p.return_buf(out);
-                    return Err(e.into());
-                }
-                {
-                    let pool = self.pool.borrow();
-                    let qs: &QStem = match &uncached_stem {
-                        Some(arc) => arc,
-                        None => pool.stem(),
-                    };
-                    q8::stem_u8(
-                        &rgb0,
-                        n,
-                        h,
-                        w,
-                        qs,
-                        QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
-                    );
-                }
-                self.pool.borrow_mut().return_buf(rgb0);
+            }
+            if let Some(buf) = tmp_rgb0 {
+                self.pool.borrow_mut().return_buf(buf);
             }
             return Ok(QAct::new(&self.pool, out, [n, o, oh, ow], bg));
         }
-        let y = if let Some((rgb0, dims)) = self.rgb0_input {
-            let x_f32 = Self::rgb0_to_f32_tensor(rgb0, dims)?;
-            conv.forward(&x_f32)?
-        } else {
-            conv.forward(x)?
-        };
-        QAct::from_f32_lazy(y, bg)
+        self.f32_stem_fallback(x, bg, |inp| conv.forward(inp))
     }
 
     fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<QAct<'a>> {
@@ -448,38 +521,7 @@ impl<'a> Exec for Int8<'a> {
         parts: &[&QAct<'a>],
         res: Option<&QAct<'a>>,
     ) -> Result<QAct<'a>> {
-        let [n, _, h, w] = parts[0].dims();
-        let c = parts.iter().map(|a| a.dims()[1]).sum();
-        let o = conv.conv.config().out_channels;
-        let (bg, is_f32) = self.boundary_for(name, o)?;
-        let able = (!is_f32)
-            .then(|| {
-                parts
-                    .iter()
-                    .all(|a| a.dims()[1].is_multiple_of(4))
-                    .then(|| int8_able(conv, [n, c, h, w], res.map(QAct::dims)))
-                    .flatten()
-            })
-            .flatten();
-        let Some((oh, ow)) = able else {
-            let y = Self::run_conv_f32_parts(conv, parts, res)?;
-            return QAct::from_f32_lazy(y, bg);
-        };
-        let mut out = self.pool.borrow_mut().take_buf(n, o, oh * ow);
-        let dims = match self.run_parts_into(
-            name,
-            ConvView::from_cba(conv),
-            parts,
-            res,
-            QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.pool.borrow_mut().return_buf(out);
-                return Err(e);
-            }
-        };
-        Ok(QAct::new(&self.pool, out, dims, bg))
+        self.conv_u8_or_f32(name, conv, parts, res, false)
     }
 
     fn conv_f32_out(
@@ -489,28 +531,7 @@ impl<'a> Exec for Int8<'a> {
         parts: &[&QAct<'a>],
         res: Option<&QAct<'a>>,
     ) -> Result<QAct<'a>> {
-        let [n, _, h, w] = parts[0].dims();
-        let c = parts.iter().map(|a| a.dims()[1]).sum();
-        let o = conv.conv.config().out_channels;
-        let (bg, is_f32) = self.boundary_for(name, o)?;
-        let able = (!is_f32)
-            .then(|| {
-                parts
-                    .iter()
-                    .all(|a| a.dims()[1].is_multiple_of(4))
-                    .then(|| int8_able(conv, [n, c, h, w], res.map(QAct::dims)))
-                    .flatten()
-            })
-            .flatten();
-        let Some((oh, ow)) = able else {
-            let y = Self::run_conv_f32_parts(conv, parts, res)?;
-            return QAct::from_f32_lazy(y, bg);
-        };
-        let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
-        let dims =
-            self.run_parts_into(name, ConvView::from_cba(conv), parts, res, QOut::F32 { data: &mut out })?;
-        let y = Tensor::from_vec(out, dims.to_vec())?;
-        QAct::from_f32_lazy(y, bg)
+        self.conv_u8_or_f32(name, conv, parts, res, true)
     }
 
     fn rep_conv(
@@ -524,39 +545,12 @@ impl<'a> Exec for Int8<'a> {
     }
 
     fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &QAct<'a>) -> Result<Tensor> {
-        let xd = x.dims();
-        let (Some((oh, ow)), false) = (int8_able(conv, xd, None), self.plan.is_f32(name)) else {
-            return conv_f32(conv, &[&x.to_f32()?], None);
-        };
-        let u8_x = x.as_u8(&self.pool)?;
-        let (n, o) = (xd[0], conv.conv.config().out_channels);
-        let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
-        let dims =
-            self.run_view(name, ConvView::from_cba(conv), &[u8_x], None, QOut::F32 { data: &mut out })?;
-        Ok(Tensor::from_vec(out, dims.to_vec())?)
+        self.run_conv_to_f32(name, conv, &[x], self.plan.is_f32(name))
     }
 
     fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&QAct<'a>]) -> Result<Tensor> {
-        let [n, _, h, w] = parts[0].dims();
-        let c = parts.iter().map(|a| a.dims()[1]).sum();
-        let o = conv.conv.config().out_channels;
-        let (_, is_f32) = self.boundary_for(name, o)?;
-        let able = (!is_f32)
-            .then(|| {
-                parts
-                    .iter()
-                    .all(|a| a.dims()[1].is_multiple_of(4))
-                    .then(|| int8_able(conv, [n, c, h, w], None))
-                    .flatten()
-            })
-            .flatten();
-        let Some((oh, ow)) = able else {
-            return Self::run_conv_f32_parts(conv, parts, None);
-        };
-        let mut out = folo_core::cpu::take_buffer(n * o * oh * ow);
-        let dims =
-            self.run_parts_into(name, ConvView::from_cba(conv), parts, None, QOut::F32 { data: &mut out })?;
-        Ok(Tensor::from_vec(out, dims.to_vec())?)
+        let (_, is_f32) = self.boundary_for(name, conv.conv.config().out_channels)?;
+        self.run_conv_to_f32(name, conv, parts, is_f32)
     }
 
     fn attend_and_pe_q(
@@ -568,30 +562,16 @@ impl<'a> Exec for Int8<'a> {
         out_f32: bool,
     ) -> Result<QAct<'a>> {
         let [b, _, h, w] = res_dims;
-        let c = a.heads * a.head_dim;
-        let proj_runs_int8 =
-            !out_f32 && c.is_multiple_of(4) && int8_able(&a.proj, [b, c, h, w], Some(res_dims)).is_some();
-        let mut cached_bg = None;
-        if proj_runs_int8 {
-            let (bg, _) = self.boundary_for(pin_name, c)?;
-            let mut out = self.pool.borrow_mut().take_buf(b, c, h * w);
-            match a.attend_and_pe_into_c4(qkv, b, h, w, &bg.as_ref().grids, &mut out) {
-                Ok(true) => return Ok(QAct::new(&self.pool, out, [b, c, h, w], bg)),
-                Ok(false) => {
-                    self.pool.borrow_mut().return_buf(out);
-                    cached_bg = Some(bg);
-                }
-                Err(e) => {
-                    self.pool.borrow_mut().return_buf(out);
-                    return Err(e);
-                }
-            }
-        }
-        let attn_out = self.attend_and_pe(a, qkv, b, h, w)?;
-        match cached_bg {
-            Some(bg) => Self::quantize_with_grid(&attn_out, bg),
-            None => self.quantize(pin_name, &attn_out),
-        }
+        let (pin, ()) = self.try_c4_or_fallback(
+            &a.proj,
+            res_dims,
+            a.heads * a.head_dim,
+            pin_name,
+            out_f32,
+            |grids, out| Ok(a.attend_and_pe_into_c4(qkv, b, h, w, grids, out)?.then_some(())),
+            |this| Ok((this.attend_and_pe(a, qkv, b, h, w)?, ())),
+        )?;
+        Ok(pin)
     }
 
     fn hyper_attend_and_scene_q(
@@ -602,7 +582,16 @@ impl<'a> Exec for Int8<'a> {
         pin_name: &str,
         out_f32: bool,
     ) -> Result<(QAct<'a>, Tensor)> {
-        self.hyper_attend_and_scene_q_impl(h_ctx, av, res_dims, pin_name, out_f32)
+        let [b, _, h, w] = res_dims;
+        self.try_c4_or_fallback(
+            &h_ctx.out_proj,
+            res_dims,
+            h_ctx.c_g,
+            pin_name,
+            out_f32,
+            |grids, out| h_ctx.attend_and_scene_into_c4(av, b, h, w, grids, out),
+            |this| this.hyper_attend_and_scene(h_ctx, av, b, h, w),
+        )
     }
 
     fn dequantize_fullpad_gate(
@@ -617,19 +606,10 @@ impl<'a> Exec for Int8<'a> {
     fn materialize_f32(&mut self, x: &QAct<'a>) -> Result<Option<QAct<'a>>> {
         match &x.repr {
             QActRepr::U8(u) => {
-                let tensor = u.to_f32()?;
                 let u8_cache = OnceCell::new();
                 let _ = u8_cache.set(u.clone());
                 Ok(Some(QAct {
-                    repr: QActRepr::F32(QActF32 {
-                        tensor,
-                        dims: u.dims,
-                        bg: u.bg.clone(),
-                        grid_offset: u.grid_offset,
-                        grids_hash: u.grids_hash,
-                        max_scale: u.max_scale,
-                        u8_cache,
-                    }),
+                    repr: QActRepr::F32(QActF32 { tensor: u.to_f32()?, m: u.m.clone(), u8_cache }),
                 }))
             }
             QActRepr::F32(_) => Ok(None),
@@ -637,8 +617,7 @@ impl<'a> Exec for Int8<'a> {
     }
 
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<QAct<'a>> {
-        let c = x.dims4()?.1;
-        let (bg, _) = self.boundary_for(name, c)?;
+        let (bg, _) = self.boundary_for(name, x.dims4()?.1)?;
         Self::quantize_with_grid(x, bg)
     }
 
@@ -648,7 +627,7 @@ impl<'a> Exec for Int8<'a> {
 
     fn ensure_u8(&mut self, x: &QAct<'a>) -> Result<()> {
         if let QActRepr::F32(f) = &x.repr
-            && f.dims[1].is_multiple_of(4)
+            && f.m.dims[1].is_multiple_of(4)
         {
             let _ = x.as_u8(&self.pool)?;
         }
@@ -659,15 +638,13 @@ impl<'a> Exec for Int8<'a> {
         match &x.repr {
             QActRepr::U8(u) => Ok(QAct { repr: QActRepr::U8(u.narrow_slice(start, len)?) }),
             QActRepr::F32(f) => {
-                let [n, c, h, w] = f.dims;
+                let c = f.m.dims[1];
                 if start + len > c {
                     return Err(Error::Invalid(format!(
                         "int8: channels {start}..{} out of bounds for {c}",
                         start + len
                     )));
                 }
-                let grid_offset = f.grid_offset + start;
-                let (grids_hash, max_scale) = f.bg.as_ref().slice_meta(grid_offset, len);
                 let u8_cache = OnceCell::new();
                 if let Some(u) = f.u8_cache.get()
                     && start.is_multiple_of(4)
@@ -678,11 +655,7 @@ impl<'a> Exec for Int8<'a> {
                 Ok(QAct {
                     repr: QActRepr::F32(QActF32 {
                         tensor: f.tensor.narrow(1, start, len)?,
-                        dims: [n, len, h, w],
-                        bg: f.bg.clone(),
-                        grid_offset,
-                        grids_hash,
-                        max_scale,
+                        m: f.m.narrow(start, len),
                         u8_cache,
                     }),
                 })
@@ -699,31 +672,17 @@ impl<'a> Exec for Int8<'a> {
                 }
                 let tensor = f.tensor.max_pool2d(k, 1, k / 2)?;
                 let (n, c, oh, ow) = tensor.dims4()?;
-                Ok(QAct {
-                    repr: QActRepr::F32(QActF32 {
-                        tensor,
-                        dims: [n, c, oh, ow],
-                        bg: f.bg.clone(),
-                        grid_offset: f.grid_offset,
-                        grids_hash: f.grids_hash,
-                        max_scale: f.max_scale,
-                        u8_cache: OnceCell::new(),
-                    }),
-                })
+                Ok(f.with_tensor(tensor, [n, c, oh, ow]))
             }
         }
     }
 
     fn sppf_pools(&mut self, y0: &QAct<'a>, k: usize) -> Result<[QAct<'a>; 3]> {
         match &y0.repr {
-            QActRepr::U8(u) => {
-                let u_clone = u.clone();
-                Ok(self.sppf_pools_u8(&u_clone, k))
-            }
+            QActRepr::U8(u) => Ok(self.sppf_pools_u8(&u.clone(), k)),
             QActRepr::F32(f) => {
                 if let Some(u) = f.u8_cache.get() {
-                    let u_clone = u.clone();
-                    return Ok(self.sppf_pools_u8(&u_clone, k));
+                    return Ok(self.sppf_pools_u8(&u.clone(), k));
                 }
                 let y1 = self.max_pool(y0, k)?;
                 let y2 = self.max_pool(&y1, k)?;
@@ -741,22 +700,12 @@ impl<'a> Exec for Int8<'a> {
         match &x.repr {
             QActRepr::U8(u) => Ok(self.upsample2_u8(u)),
             QActRepr::F32(f) => {
-                if !consumer_is_f32 && f.dims[1].is_multiple_of(4) {
+                if !consumer_is_f32 && f.m.dims[1].is_multiple_of(4) {
                     let u = x.as_u8(&self.pool)?.clone();
                     return Ok(self.upsample2_u8(&u));
                 }
-                let [n, c, h, w] = f.dims;
-                Ok(QAct {
-                    repr: QActRepr::F32(QActF32 {
-                        tensor: f.tensor.upsample_nearest2d(2)?,
-                        dims: [n, c, 2 * h, 2 * w],
-                        bg: f.bg.clone(),
-                        grid_offset: f.grid_offset,
-                        grids_hash: f.grids_hash,
-                        max_scale: f.max_scale,
-                        u8_cache: OnceCell::new(),
-                    }),
-                })
+                let [n, c, h, w] = f.m.dims;
+                Ok(f.with_tensor(f.tensor.upsample_nearest2d(2)?, [n, c, 2 * h, 2 * w]))
             }
         }
     }
@@ -770,11 +719,10 @@ impl<'a> Exec for Int8<'a> {
     }
 }
 
-fn run_walk(
-    model: &FoloModel,
-    plan: &Int8Plan,
-    rgb0_input: Option<(&[u32], [usize; 3])>,
-    x: &Tensor,
+fn run_walk_with<'a>(
+    plan: &'a Int8Plan,
+    rgb0_input: Option<(&'a [u32], [usize; 3])>,
+    f: impl FnOnce(&mut Int8<'a>) -> Result<[Tensor; 3]>,
 ) -> Result<[Tensor; 3]> {
     let pool = plan.checkout_scratch();
     let prev_stats = pool.stats();
@@ -786,7 +734,7 @@ fn run_walk(
         conv_step: Cell::new(0),
         boundary_step: Cell::new(0),
     };
-    let res = walk::features(model, &mut exec, x);
+    let res = f(&mut exec);
     drop(exec);
     if let Ok(cell) = Rc::try_unwrap(pool_rc) {
         plan.checkin_scratch(cell.into_inner(), prev_stats);
@@ -797,7 +745,7 @@ fn run_walk(
 /// Layers 0–22 of `model` on `x` with the int8 plan: the head's three inputs (`f32`). Call it on the CPU, inside
 /// folo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.
 pub fn features(model: &FoloModel, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> {
-    run_walk(model, plan, None, x)
+    run_walk_with(plan, None, |exec| walk::features(model, exec, x))
 }
 
 /// [`features`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)
@@ -811,7 +759,7 @@ pub fn features_rgb0_u8(
     w: usize,
 ) -> Result<[Tensor; 3]> {
     let dummy = Tensor::zeros([0]);
-    run_walk(model, plan, Some((rgb0, [n, h, w])), &dummy)
+    run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features(model, exec, &dummy))
 }
 
 #[cfg(test)]

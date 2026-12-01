@@ -39,50 +39,48 @@ pub fn iou_quality_loss(
     reg_max: usize,
     gain: f32,
 ) -> Result<Tensor> {
-    if !gain.is_finite() || gain < 0.0 {
-        return Err(invalid(format!("gain must be finite and >= 0, got {gain}")));
+    macro_rules! check {
+        ($cond:expr, $($msg:tt)+) => {
+            if !($cond) {
+                return Err(invalid(format!($($msg)+)));
+            }
+        };
     }
-    if reg_max < 2 {
-        return Err(invalid(format!("reg_max must be at least 2, got {reg_max}")));
-    }
+    check!(gain.is_finite() && gain >= 0.0, "gain must be finite and >= 0, got {gain}");
+    check!(reg_max >= 2, "reg_max must be at least 2, got {reg_max}");
     let (b, c_iou, a) =
         iou_raw.dims3().map_err(|_| invalid(format!("iou_raw {:?} must be [B, 1, A]", iou_raw.dims())))?;
-    if c_iou != 1 {
-        return Err(invalid(format!("iou_raw {:?} must have 1 channel", iou_raw.dims())));
-    }
+    check!(c_iou == 1, "iou_raw {:?} must have 1 channel", iou_raw.dims());
     let (b2, c_box, a2) = box_raw
         .dims3()
         .map_err(|_| invalid(format!("box_raw {:?} must be [B, 4 * reg_max, A]", box_raw.dims())))?;
-    if (b2, a2) != (b, a) || c_box != 4 * reg_max {
-        return Err(invalid(format!(
-            "box_raw {:?} does not match iou_raw [{b}, 1, {a}] with reg_max {reg_max}",
-            box_raw.dims()
-        )));
-    }
-    if anchors.points.len() != a || anchors.strides.len() != a {
-        return Err(invalid(format!(
-            "anchors (points {}, strides {}) do not match A = {a}",
-            anchors.points.len(),
-            anchors.strides.len()
-        )));
-    }
-    if asg.batch != b || asg.num_anchors != a {
-        return Err(invalid(format!(
-            "assignment ({}, {}) does not match batch {b}, anchors {a}",
-            asg.batch, asg.num_anchors
-        )));
-    }
-    if iou_raw.device() != box_raw.device() {
-        return Err(invalid("iou_raw and box_raw must be on the same device"));
-    }
+    check!(
+        (b2, a2) == (b, a) && c_box == 4 * reg_max,
+        "box_raw {:?} does not match iou_raw [{b}, 1, {a}] with reg_max {reg_max}",
+        box_raw.dims()
+    );
+    check!(
+        anchors.points.len() == a && anchors.strides.len() == a,
+        "anchors (points {}, strides {}) do not match A = {a}",
+        anchors.points.len(),
+        anchors.strides.len()
+    );
+    check!(
+        asg.batch == b && asg.num_anchors == a,
+        "assignment ({}, {}) does not match batch {b}, anchors {a}",
+        asg.batch,
+        asg.num_anchors
+    );
+    check!(iou_raw.device() == box_raw.device(), "iou_raw and box_raw must be on the same device");
 
     let dev = iou_raw.device();
     let iou_f32 =
         if iou_raw.dtype() == DType::F32 { iou_raw.clone() } else { iou_raw.to_dtype(DType::F32)? };
     let n_fg = asg.num_fg();
-    if asg.image.len() != n_fg || asg.target.len() != n_fg || asg.score.len() != n_fg {
-        return Err(invalid("assignment foreground arrays have inconsistent lengths"));
-    }
+    check!(
+        asg.image.len() == n_fg && asg.target.len() == n_fg && asg.score.len() == n_fg,
+        "assignment foreground arrays have inconsistent lengths"
+    );
     if n_fg == 0 || gain == 0.0 {
         // Graph-connected zero without reducing `iou_f32` values so NaN/Inf logits cannot poison a disabled loss.
         let out = Tensor::zeros_with([], DType::F32, dev)?;
@@ -197,21 +195,16 @@ pub fn fuse_cls_iou_scores(cls_scores: &mut [f32], iou_logits: &[f32], num_class
         return;
     }
     let cls_exp = 1.0 - alpha;
+    let clamp01 = |s: f32| if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) };
     for (row, &z) in cls_scores.chunks_exact_mut(num_classes).zip(iou_logits) {
         let p_iou = sigmoid_f32(z);
         if alpha == 1.0 {
             row.fill(p_iou);
         } else if alpha == 0.5 {
-            for s in row {
-                let c = if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) };
-                *s = (c * p_iou).sqrt();
-            }
+            row.iter_mut().for_each(|s| *s = (clamp01(*s) * p_iou).sqrt());
         } else {
             let iou_fac = p_iou.powf(alpha);
-            for s in row {
-                let c = if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) };
-                *s = c.powf(cls_exp) * iou_fac;
-            }
+            row.iter_mut().for_each(|s| *s = clamp01(*s).powf(cls_exp) * iou_fac);
         }
     }
 }

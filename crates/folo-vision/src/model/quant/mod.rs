@@ -9,7 +9,7 @@
 //! - [`exec`]: the int8 executor on folo-core's kernels ([`Int8Plan`]) with reusable activation scratch buffers.
 //! - [`fake`]: the fake-quant reference executor ([`FakeQuant`]): `f32` arithmetic on the int8 plan's grids.
 
-mod cache;
+pub(crate) mod cache;
 pub mod calib;
 pub mod exec;
 pub mod fake;
@@ -170,25 +170,41 @@ impl Calibration {
     }
 }
 
+/// Fold `orig[oc, ch0..ch0 + pg.len(), :] * pg[ic].scale` and quantise per output channel (`s8`), returning
+/// `(folded_f32, q_i8, scales)` — shared by fake-quant and sensitivity analysis.
+pub(super) fn fold_and_quantize_weights(
+    orig: &[f32],
+    o: usize,
+    c: usize,
+    taps: usize,
+    ch0: usize,
+    pg: &[QParam],
+) -> (Vec<f32>, Vec<i8>, Vec<f32>) {
+    let mut folded = Vec::with_capacity(o * pg.len() * taps);
+    for oc in 0..o {
+        let base = (oc * c + ch0) * taps;
+        for (ic, g) in pg.iter().enumerate() {
+            folded.extend(orig[base + ic * taps..base + (ic + 1) * taps].iter().map(|&v| v * g.scale));
+        }
+    }
+    let (q, s) = quantize_weights(&folded, o);
+    (folded, q, s)
+}
+
 /// A fingerprint of any [`Module`]'s tensors (names, shapes, dtypes and bits; FNV-1a, 64 bits, hex).
 pub fn fingerprint_module(module: &dyn Module) -> Result<String> {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
+    use std::hash::Hasher;
+    let mut h = cache::FnvHasher::new();
     let mut ts = module.named_tensors();
     ts.sort_by(|a, b| a.name.cmp(&b.name));
     for t in ts {
-        eat(t.name.as_bytes());
-        eat(format!("{:?}{:?}", t.tensor.dims(), t.tensor.dtype()).as_bytes());
-        let v = t.tensor.to_dtype(folo_core::DType::F32)?.to_vec::<f32>()?;
-        for x in v {
-            eat(&x.to_bits().to_le_bytes());
+        h.write(t.name.as_bytes());
+        h.write(format!("{:?}{:?}", t.tensor.dims(), t.tensor.dtype()).as_bytes());
+        for x in t.tensor.to_dtype(folo_core::DType::F32)?.to_vec::<f32>()? {
+            h.write(&x.to_bits().to_le_bytes());
         }
     }
-    Ok(format!("{h:016x}"))
+    Ok(format!("{:016x}", h.finish()))
 }
 
 /// A fingerprint of a FOLO v1 model's tensors (names, shapes, dtypes and bits; FNV-1a, 64 bits, hex): a

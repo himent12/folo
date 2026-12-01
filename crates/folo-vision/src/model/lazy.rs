@@ -15,8 +15,12 @@ use folo_nn::{ConvBnAct, Forward, Module, Result};
 use rayon::prelude::*;
 
 use super::FoloModel;
+use super::attn_simd::with_stack_or_heap;
 use super::head::{HeadLevel, HeadMode};
-use super::predict::{CPU_DECODE_BLOCK, DflWants, Found, dfl_box, finish_candidates, single_label_block};
+use super::predict::{
+    CPU_DECODE_BLOCK, DflWants, Found, bin_precision_from_moments, dfl_box, entropy_from_stats,
+    finish_candidates, precision_from_moments, single_label_block,
+};
 use crate::nms::{Candidate, Detection, DflInputs, NmsConfig, class_allowed};
 
 /// One image's candidates from [`FoloModel::predict_candidates`], in anchor order.
@@ -36,6 +40,237 @@ pub struct ImageCandidates {
     /// With a score rule that uses anchor strides (`ScoreRule::DflRepulse` or `ScoreRule::DflCgr`, an `o2m` head):
     /// each candidate's anchor stride in input pixels, parallel to `cands`. `None` otherwise.
     pub strides: Option<Vec<f32>>,
+}
+
+impl ImageCandidates {
+    pub(crate) fn with_capacity(cap: usize, wants: DflWants, want_strides: bool) -> Self {
+        ImageCandidates {
+            cands: Vec::with_capacity(cap),
+            precisions: wants.side.then(|| Vec::with_capacity(cap)),
+            bin_precisions: wants.bin.then(|| Vec::with_capacity(cap)),
+            entropies: wants.ent.then(|| Vec::with_capacity(cap)),
+            strides: want_strides.then(|| Vec::with_capacity(cap)),
+        }
+    }
+
+    pub(crate) fn empty(wants: DflWants, want_strides: bool) -> Self {
+        Self::with_capacity(0, wants, want_strides)
+    }
+
+    pub(crate) fn push_cand(
+        &mut self,
+        cand: Candidate,
+        p: Option<[f32; 4]>,
+        bp: Option<[f32; 4]>,
+        ent: Option<f32>,
+        stride: f32,
+    ) {
+        self.cands.push(cand);
+        self.precisions.iter_mut().zip(p).for_each(|(v, x)| v.push(x));
+        self.bin_precisions.iter_mut().zip(bp).for_each(|(v, x)| v.push(x));
+        self.entropies.iter_mut().zip(ent).for_each(|(v, x)| v.push(x));
+        if let Some(sv) = self.strides.as_mut() {
+            sv.push(stride);
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, other: ImageCandidates) {
+        self.cands.extend(other.cands);
+        self.precisions.iter_mut().zip(other.precisions).for_each(|(a, b)| a.extend(b));
+        self.bin_precisions.iter_mut().zip(other.bin_precisions).for_each(|(a, b)| a.extend(b));
+        self.entropies.iter_mut().zip(other.entropies).for_each(|(a, b)| a.extend(b));
+        self.strides.iter_mut().zip(other.strides).for_each(|(a, b)| a.extend(b));
+    }
+
+    /// Populate `precisions`, `bin_precisions`, and `entropies` from a `[ch, cols]` device DFL-stats slice.
+    pub(crate) fn fill_stats_from_moments(
+        &mut self,
+        img: &[f32],
+        cols: usize,
+        wants: DflWants,
+        mut col_and_stride: impl FnMut(usize, &Candidate) -> Result<(usize, f32)>,
+    ) -> Result<()> {
+        let n = self.cands.len();
+        let mut prec = wants.side.then(|| Vec::with_capacity(n));
+        let mut bprec = wants.bin.then(|| Vec::with_capacity(n));
+        let mut ent = wants.ent.then(|| Vec::with_capacity(n));
+        for (m, c) in self.cands.iter().enumerate() {
+            let (j, stride) = col_and_stride(m, c)?;
+            if let Some(p) = prec.as_mut() {
+                p.push(precision_from_moments(img, cols, j, stride));
+            }
+            if let Some(bp) = bprec.as_mut() {
+                bp.push(bin_precision_from_moments(img, cols, j));
+            }
+            if let Some(ev) = ent.as_mut() {
+                ev.push(entropy_from_stats(img, cols, j, wants.moments()));
+            }
+        }
+        (self.precisions, self.bin_precisions, self.entropies) = (prec, bprec, ent);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> {
+        let dfl = DflInputs {
+            precision: self.precisions.as_deref(),
+            bin_precision: self.bin_precisions.as_deref(),
+            entropy: self.entropies.as_deref(),
+            strides: self.strides.as_deref(),
+        };
+        finish_candidates(mode, &self.cands, dfl, nms)
+    }
+
+    pub(crate) fn merge_levels(
+        boxed: &[Vec<ImageCandidates>],
+        b: usize,
+        wants: DflWants,
+        want_strides: bool,
+    ) -> Vec<ImageCandidates> {
+        (0..b)
+            .map(|i| ImageCandidates {
+                cands: boxed.iter().flat_map(|lv| lv[i].cands.iter().copied()).collect(),
+                precisions: wants.side.then(|| {
+                    boxed.iter().flat_map(|lv| lv[i].precisions.iter().flatten().copied()).collect()
+                }),
+                bin_precisions: wants.bin.then(|| {
+                    boxed.iter().flat_map(|lv| lv[i].bin_precisions.iter().flatten().copied()).collect()
+                }),
+                entropies: wants
+                    .ent
+                    .then(|| boxed.iter().flat_map(|lv| lv[i].entropies.iter().flatten().copied()).collect()),
+                strides: want_strides
+                    .then(|| boxed.iter().flat_map(|lv| lv[i].strides.iter().flatten().copied()).collect()),
+            })
+            .collect()
+    }
+}
+
+/// Extract per-image single-label candidates from one level's `[B, nc, h, w]` class logits map.
+pub(crate) fn extract_cls_candidates(
+    cls: &Tensor,
+    b: usize,
+    a: usize,
+    nc: usize,
+    conf: f32,
+) -> Result<Vec<Vec<Found>>> {
+    if a == 0 || nc == 0 {
+        return Ok(vec![Vec::new(); b]);
+    }
+    Ok(cls.with_f32_slice(|cl| {
+        (0..b).into_par_iter().map(|i| level_candidates(&cl[i * nc * a..(i + 1) * nc * a], a, conf)).collect()
+    })?)
+}
+
+/// Shared CPU candidate-first pipeline over 3 feature levels for both `FoloModel` and `FoloV2Model`.
+pub(crate) fn predict_candidates_cpu_levels(
+    feats: &[Tensor; 3],
+    b: usize,
+    mode: HeadMode,
+    nms: &NmsConfig,
+    class_level: impl Fn(usize, &Tensor, f32) -> Result<Vec<Vec<Found>>> + Sync,
+    box_level: impl Fn(usize, &Tensor, &[Vec<Found>], usize, DflWants, bool) -> Result<Vec<ImageCandidates>>
+    + Sync,
+) -> Result<Vec<ImageCandidates>> {
+    let wants = DflWants::for_mode(mode, nms);
+    let want_strides = DflWants::wants_strides(mode, nms);
+    let cand_conf = nms.candidate_conf_for(mode);
+    let hw = [
+        feats[0].dims()[2] * feats[0].dims()[3],
+        feats[1].dims()[2] * feats[1].dims()[3],
+        feats[2].dims()[2] * feats[2].dims()[3],
+    ];
+    let offsets = [0, hw[0], hw[0] + hw[1]];
+    let found: Vec<Vec<Vec<Found>>> = (0..3)
+        .into_par_iter()
+        .map(|l| with_no_grad(|| class_level(l, &feats[l], cand_conf)))
+        .collect::<Result<_>>()?;
+    let mut need: [Vec<Vec<Found>>; 3] = Default::default();
+    let mut found: Vec<_> = found.into_iter().map(Vec::into_iter).collect();
+    for _ in 0..b {
+        let per_level = [0, 1, 2].map(|l| found[l].next().unwrap_or_default());
+        for (l, v) in needing_boxes(per_level, offsets, mode, nms).into_iter().enumerate() {
+            need[l].push(v);
+        }
+    }
+    if need.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
+        return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
+    }
+    let boxed: Vec<Vec<ImageCandidates>> = (0..3)
+        .into_par_iter()
+        .map(|l| with_no_grad(|| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides)))
+        .collect::<Result<_>>()?;
+    Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides))
+}
+
+/// Shared CPU sparse-or-dense box branch execution and DFL decode for one level (`FoloModel` and `FoloV2Model`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_box_branch_at(
+    x: &Tensor,
+    need: &[Vec<Found>],
+    rm: usize,
+    stride: u32,
+    offset: usize,
+    wants: DflWants,
+    want_strides: bool,
+    is_3x3_s1_p1: bool,
+    run_dense: impl FnOnce() -> Result<Tensor>,
+    run_sparse: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Vec<ImageCandidates>> {
+    let (b, _, h, w) = x.dims4()?;
+    let (hw, st) = (h * w, stride as f32);
+    if need.iter().all(Vec::is_empty) {
+        return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
+    }
+    let tile = if is_3x3_s1_p1 && h >= 24 && w >= 24 {
+        4
+    } else if is_3x3_s1_p1 {
+        2
+    } else {
+        1
+    };
+    let mut sites = Vec::new();
+    let mut field = vec![false; b * hw];
+    for (i, v) in need.iter().enumerate() {
+        for &(j, _, _) in v {
+            let j = j as usize;
+            sites.push((i * hw + j) as u32);
+            let (by, bx) = ((j / w) / tile * tile, (j % w) / tile * tile);
+            let (y_lo, y_hi) = (by.saturating_sub(1), (by + tile + 1).min(h));
+            let (x_lo, x_hi) = (bx.saturating_sub(1), (bx + tile + 1).min(w));
+            for y in y_lo..y_hi {
+                field[i * hw + y * w + x_lo..i * hw + y * w + x_hi].fill(true);
+            }
+        }
+    }
+    let field: Vec<u32> = (0..b * hw).filter(|&p| field[p]).map(|p| p as u32).collect();
+    let (n1, n0) = (sites.len(), field.len());
+    // When >= 2/3 of `conv0`'s receptive field is active (e.g. crowded scenes or low-conf validation),
+    // running dense box branch avoids sparse-tile index overhead and is bit-identical to dense forward.
+    let raw = if n0 * 3 >= 2 * b * hw {
+        run_dense()?
+    } else {
+        let (sites, field) = (Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?);
+        run_sparse(&sites, &field)?
+    };
+    let per = 4 * rm * hw;
+    Ok(raw.with_f32_slice(|rg| {
+        need.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let rg = &rg[i * per..(i + 1) * per];
+                with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
+                    let mut out = ImageCandidates::with_capacity(v.len(), wants, want_strides);
+                    for &(j, class, score) in v {
+                        let (j, k) = (j as usize, offset + j as usize);
+                        let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
+                        let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * hw + j], point, st, wants);
+                        out.push_cand(Candidate { anchor: k as u32, class, score, bbox }, p, bp, ent, st);
+                    }
+                    out
+                })
+            })
+            .collect()
+    })?)
 }
 
 /// `c` (a fused `Conv` block) at the output sites `at` ([`Tensor::conv2d_act_at_tiles`]).
@@ -194,70 +429,24 @@ impl FoloModel {
         b: usize,
         nms: &NmsConfig,
     ) -> Result<Vec<ImageCandidates>> {
-        let mode = self.head_mode;
-        let wants = self.dfl_wants(nms);
-        let want_strides = self.wants_strides(nms);
-        let cand_conf = nms.candidate_conf_for(mode);
-        let levels = match (mode, &self.head.o2o) {
+        let levels = match (self.head_mode, &self.head.o2o) {
             (HeadMode::O2o, Some(o2o)) => o2o,
             _ => &self.head.levels,
         };
-        let hw = [
-            feats[0].dims()[2] * feats[0].dims()[3],
-            feats[1].dims()[2] * feats[1].dims()[3],
-            feats[2].dims()[2] * feats[2].dims()[3],
-        ];
-        let offsets = [0, hw[0], hw[0] + hw[1]];
-        // The class branches and the candidates of every level (side by side, like the dense head).
-        let found: Vec<Vec<Vec<Found>>> = (0..3)
-            .into_par_iter()
-            .map(|l| with_no_grad(|| self.class_candidates(&levels[l], &feats[l], cand_conf)))
-            .collect::<Result<_>>()?;
-        // Per image, the candidates that need a box.
-        let mut need: [Vec<Vec<Found>>; 3] = Default::default();
-        let mut found: Vec<_> = found.into_iter().map(Vec::into_iter).collect();
-        for _ in 0..b {
-            let per_level = [0, 1, 2].map(|l| found[l].next().unwrap_or_default());
-            for (l, v) in needing_boxes(per_level, offsets, mode, nms).into_iter().enumerate() {
-                need[l].push(v);
-            }
-        }
-        // Fast exit when no level has any surviving candidates (zero rayon join or box-branch work).
-        if need.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
-            let empty = ImageCandidates {
-                cands: Vec::new(),
-                precisions: wants.side.then(Vec::new),
-                bin_precisions: wants.bin.then(Vec::new),
-                entropies: wants.ent.then(Vec::new),
-                strides: want_strides.then(Vec::new),
-            };
-            return Ok(vec![empty; b]);
-        }
-        // Their boxes, level by level (side by side), then every image's records in anchor order.
-        let boxed: Vec<Vec<ImageCandidates>> = (0..3)
-            .into_par_iter()
-            .map(|l| {
-                with_no_grad(|| {
-                    self.boxes_at(&levels[l], &feats[l], &need[l], offsets[l], wants, want_strides)
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok((0..b)
-            .map(|i| ImageCandidates {
-                cands: boxed.iter().flat_map(|lv| lv[i].cands.iter().copied()).collect(),
-                precisions: wants.side.then(|| {
-                    boxed.iter().flat_map(|lv| lv[i].precisions.iter().flatten().copied()).collect()
-                }),
-                bin_precisions: wants.bin.then(|| {
-                    boxed.iter().flat_map(|lv| lv[i].bin_precisions.iter().flatten().copied()).collect()
-                }),
-                entropies: wants
-                    .ent
-                    .then(|| boxed.iter().flat_map(|lv| lv[i].entropies.iter().flatten().copied()).collect()),
-                strides: want_strides
-                    .then(|| boxed.iter().flat_map(|lv| lv[i].strides.iter().flatten().copied()).collect()),
-            })
-            .collect())
+        predict_candidates_cpu_levels(
+            &feats,
+            b,
+            self.head_mode,
+            nms,
+            |l, x, conf| {
+                let (b, _, h, w) = x.dims4()?;
+                let cls = levels[l].cls_branch.forward(x)?;
+                extract_cls_candidates(&cls, b, h * w, self.head.num_classes, conf)
+            },
+            |l, x, need, offset, wants, want_strides| {
+                self.boxes_at(&levels[l], x, need, offset, wants, want_strides)
+            },
+        )
     }
 
     /// The single-label post-process of one image's candidates from [`FoloModel::predict_candidates`] for the
@@ -265,46 +454,17 @@ impl FoloModel {
     /// `o2m`, §6.6's top-k for `o2o`. Highest score first, in network-input pixels. `c` must come from
     /// [`FoloModel::predict_candidates`] with the same `nms` (DFL fusion needs its precisions).
     pub fn finish_candidates(&self, c: &ImageCandidates, nms: &NmsConfig) -> Vec<Detection> {
-        let dfl = DflInputs {
-            precision: c.precisions.as_deref(),
-            bin_precision: c.bin_precisions.as_deref(),
-            entropy: c.entropies.as_deref(),
-            strides: c.strides.as_deref(),
-        };
-        finish_candidates(self.head_mode, &c.cands, dfl, nms)
+        c.finish(self.head_mode, nms)
     }
 
     /// Which DFL side statistics `nms` needs on this model's branch (`o2m` only).
     pub(super) fn dfl_wants(&self, nms: &NmsConfig) -> DflWants {
-        if self.head_mode != HeadMode::O2m {
-            return DflWants::default();
-        }
-        DflWants {
-            side: nms.fusion.wants_side_precision(),
-            bin: nms.score.wants_bin_precisions(),
-            ent: nms.score.wants_dfl_entropy(),
-        }
+        DflWants::for_mode(self.head_mode, nms)
     }
 
     /// Whether the post-process of `nms` needs each candidate's anchor stride (`o2m` head).
     pub(super) fn wants_strides(&self, nms: &NmsConfig) -> bool {
-        nms.score.wants_strides() && self.head_mode == HeadMode::O2m
-    }
-
-    /// One level's class branch on `x` (`[B, C, h, w]`) and each image's candidates in it (local anchors).
-    fn class_candidates(&self, level: &HeadLevel, x: &Tensor, conf: f32) -> Result<Vec<Vec<Found>>> {
-        let (b, _, h, w) = x.dims4()?;
-        let (a, nc) = (h * w, self.head.num_classes);
-        let cls = level.cls_branch.forward(x)?;
-        if a == 0 || nc == 0 {
-            return Ok(vec![Vec::new(); b]);
-        }
-        Ok(cls.with_f32_slice(|cl| {
-            (0..b)
-                .into_par_iter()
-                .map(|i| level_candidates(&cl[i * nc * a..(i + 1) * nc * a], a, conf))
-                .collect()
-        })?)
+        DflWants::wants_strides(self.head_mode, nms)
     }
 
     /// One level's box branch at the anchors `need[img]` (local, ascending) of `x` (`[B, C, h, w]`), decoded into
@@ -319,107 +479,27 @@ impl FoloModel {
         wants: DflWants,
         want_strides: bool,
     ) -> Result<Vec<ImageCandidates>> {
-        let (b, _, h, w) = x.dims4()?;
-        let (hw, rm) = (h * w, self.head.reg_max);
-        let st = level.stride as f32;
-        if need.iter().all(Vec::is_empty) {
-            let empty = ImageCandidates {
-                cands: Vec::new(),
-                precisions: wants.side.then(Vec::new),
-                bin_precisions: wants.bin.then(Vec::new),
-                entropies: wants.ent.then(Vec::new),
-                strides: want_strides.then(Vec::new),
-            };
-            return Ok(vec![empty; b]);
-        }
-        // `out` and `conv1` at the candidates; `conv0` on the patch `conv1` reads: the 3×3 receptive field, or
-        // the full 6×6 input patch of each site's 4×4 tile when `conv1` may take Winograd F(4×4, 3×3).
         let bx = &level.box_branch;
         let c1 = bx.conv1.conv.config();
         let is_3x3_s1_p1 = c1.kernel == 3 && c1.stride == 1 && c1.padding == 1;
-        let wino4 = is_3x3_s1_p1 && h >= 24 && w >= 24;
-        let mut sites = Vec::new();
-        let mut field = vec![false; b * hw];
-        for (i, v) in need.iter().enumerate() {
-            for &(j, _, _) in v {
-                let j = j as usize;
-                sites.push((i * hw + j) as u32);
-                let (y0, x0) = (j / w, j % w);
-                let (y_lo, y_hi, x_lo, x_hi) = if wino4 {
-                    let (ty, tx) = (y0 / 4, x0 / 4);
-                    (
-                        (4 * ty).saturating_sub(1),
-                        (4 * ty + 5).min(h),
-                        (4 * tx).saturating_sub(1),
-                        (4 * tx + 5).min(w),
-                    )
-                } else if is_3x3_s1_p1 {
-                    let (ty, tx) = (y0 / 2, x0 / 2);
-                    (
-                        (2 * ty).saturating_sub(1),
-                        (2 * ty + 3).min(h),
-                        (2 * tx).saturating_sub(1),
-                        (2 * tx + 3).min(w),
-                    )
-                } else {
-                    (y0.saturating_sub(1), (y0 + 2).min(h), x0.saturating_sub(1), (x0 + 2).min(w))
-                };
-                for y in y_lo..y_hi {
-                    field[i * hw + y * w + x_lo..i * hw + y * w + x_hi].fill(true);
-                }
-            }
-        }
-        let field: Vec<u32> = (0..b * hw).filter(|&p| field[p]).map(|p| p as u32).collect();
-        let (n1, n0) = (sites.len(), field.len());
-        // When >= 2/3 of `conv0`'s receptive field is active (e.g. crowded scenes or low-conf validation),
-        // running dense `BoxBranch` avoids sparse-tile index overhead and is bit-identical to dense forward.
-        let raw = if n0 * 3 >= 2 * b * hw {
-            bx.forward(x)?
-        } else {
-            let (sites, field) = (Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?);
-            let h0 = conv_at(&bx.conv0, x, &field)?;
-            let h1 = conv_at(&bx.conv1, &h0, &sites)?;
-            drop(h0);
-            let p = bx.out.config().params();
-            h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p, None, &sites)?
-        };
-        let per = 4 * rm * hw;
-        Ok(raw.with_f32_slice(|rg| {
-            need.iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let rg = &rg[i * per..(i + 1) * per];
-                    let mut stack_bins = [0f32; 16];
-                    let mut heap_bins = Vec::new();
-                    let bins: &mut [f32] = if rm <= 16 {
-                        &mut stack_bins[..rm]
-                    } else {
-                        heap_bins.resize(rm, 0.0);
-                        &mut heap_bins
-                    };
-                    let mut out = ImageCandidates {
-                        cands: Vec::with_capacity(v.len()),
-                        precisions: wants.side.then(|| Vec::with_capacity(v.len())),
-                        bin_precisions: wants.bin.then(|| Vec::with_capacity(v.len())),
-                        entropies: wants.ent.then(|| Vec::with_capacity(v.len())),
-                        strides: want_strides.then(|| Vec::with_capacity(v.len())),
-                    };
-                    for &(j, class, score) in v {
-                        let (j, k) = (j as usize, offset + j as usize);
-                        let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
-                        let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * hw + j], point, st, wants);
-                        out.cands.push(Candidate { anchor: k as u32, class, score, bbox });
-                        out.precisions.iter_mut().zip(p).for_each(|(v, p)| v.push(p));
-                        out.bin_precisions.iter_mut().zip(bp).for_each(|(v, p)| v.push(p));
-                        out.entropies.iter_mut().zip(ent).for_each(|(v, e)| v.push(e));
-                        if let Some(sv) = out.strides.as_mut() {
-                            sv.push(st);
-                        }
-                    }
-                    out
-                })
-                .collect()
-        })?)
+        run_box_branch_at(
+            x,
+            need,
+            self.head.reg_max,
+            level.stride,
+            offset,
+            wants,
+            want_strides,
+            is_3x3_s1_p1,
+            || bx.forward(x),
+            |sites, field| {
+                let h0 = conv_at(&bx.conv0, x, field)?;
+                let h1 = conv_at(&bx.conv1, &h0, sites)?;
+                drop(h0);
+                let p = bx.out.config().params();
+                Ok(h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p, None, sites)?)
+            },
+        )
     }
 }
 

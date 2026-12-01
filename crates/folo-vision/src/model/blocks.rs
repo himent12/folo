@@ -6,15 +6,15 @@
 
 use std::cell::RefCell;
 
+use folo_core::Tensor;
 use folo_core::cpu::q8::Grid;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_nn::{
     Activation, BN_EPS, BN_MOMENTUM, Conv2dConfig, ConvBnAct, Error, Forward, Module, ModuleList, Result,
 };
 use rayon::prelude::*;
 
-use crate::model::attn_simd;
+use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32};
 
 thread_local! {
     /// Reusable per-thread `[b * heads, n, hd]` scratch buffer for [`Attention::attend_and_pe_cpu_fast`] and
@@ -74,11 +74,59 @@ impl Fuse for ConvBnAct {
     }
 }
 
+impl<M: Fuse> Fuse for Option<M> {
+    fn fuse_(&mut self) -> Result<()> {
+        if let Some(m) = self {
+            m.fuse_()?;
+        }
+        Ok(())
+    }
+}
+
 impl<M: Fuse> Fuse for ModuleList<M> {
     fn fuse_(&mut self) -> Result<()> {
         self.items_mut().iter_mut().try_for_each(Fuse::fuse_)
     }
 }
+
+/// Implement [`Module::visit_children`] in canonical field order for a struct.
+macro_rules! impl_module_children {
+    ($ty:ty => $($item:tt),+ $(,)?) => {
+        impl folo_nn::Module for $ty {
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn folo_nn::Module)) {
+                $(crate::model::blocks::impl_module_children!(@visit self, f, $item);)+
+            }
+        }
+    };
+    (@visit $self:ident, $f:ident, (opt $name:literal: $field:ident)) => {
+        if let Some(child) = &$self.$field {
+            $f($name, child);
+        }
+    };
+    (@visit $self:ident, $f:ident, (flat $field:ident)) => {
+        $self.$field.visit_children($f);
+    };
+    (@visit $self:ident, $f:ident, ($name:literal: $field:ident)) => {
+        $f($name, &$self.$field);
+    };
+    (@visit $self:ident, $f:ident, $field:ident) => {
+        $f(stringify!($field), &$self.$field);
+    };
+}
+pub(crate) use impl_module_children;
+
+/// Implement [`Fuse::fuse_`] by fusing each listed field in order.
+macro_rules! impl_fuse {
+    ($ty:ty => $($field:ident),+ $(,)?) => {
+        impl crate::model::blocks::Fuse for $ty {
+            fn fuse_(&mut self) -> folo_nn::Result<()> {
+                $(self.$field.fuse_()?;)+
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use impl_fuse;
 
 /// `int(c · e)` of MODEL.md (truncation).
 fn hidden(c: usize, e: f64) -> usize {
@@ -106,24 +154,13 @@ impl Bottleneck {
     }
 }
 
-impl Module for Bottleneck {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-    }
-}
+impl_module_children!(Bottleneck => cv1, cv2);
+impl_fuse!(Bottleneck => cv1, cv2);
 
 impl Forward for Bottleneck {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let y = self.cv2.forward(&self.cv1.forward(x)?)?;
         Ok(if self.residual { x.add(&y)? } else { y })
-    }
-}
-
-impl Fuse for Bottleneck {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.cv2.fuse_()
     }
 }
 
@@ -151,29 +188,14 @@ impl C3k {
     }
 }
 
-impl Module for C3k {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-        f("cv3", &self.cv3);
-        self.blocks.visit_children(f);
-    }
-}
+impl_module_children!(C3k => cv1, cv2, cv3, (flat blocks));
+impl_fuse!(C3k => cv1, cv2, cv3, blocks);
 
 impl Forward for C3k {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let a = self.blocks.forward(&self.cv1.forward(x)?)?;
         let b = self.cv2.forward(x)?;
         self.cv3.forward_cat(&[&a, &b])
-    }
-}
-
-impl Fuse for C3k {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.cv2.fuse_()?;
-        self.cv3.fuse_()?;
-        self.blocks.fuse_()
     }
 }
 
@@ -188,8 +210,8 @@ pub enum C3k2Block {
 impl Module for C3k2Block {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         match self {
-            C3k2Block::Bottleneck(b) => b.visit_children(f),
-            C3k2Block::C3k(b) => b.visit_children(f),
+            Self::Bottleneck(b) => b.visit_children(f),
+            Self::C3k(b) => b.visit_children(f),
         }
     }
 }
@@ -197,8 +219,8 @@ impl Module for C3k2Block {
 impl Forward for C3k2Block {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            C3k2Block::Bottleneck(b) => b.forward(x),
-            C3k2Block::C3k(b) => b.forward(x),
+            Self::Bottleneck(b) => b.forward(x),
+            Self::C3k(b) => b.forward(x),
         }
     }
 }
@@ -206,8 +228,8 @@ impl Forward for C3k2Block {
 impl Fuse for C3k2Block {
     fn fuse_(&mut self) -> Result<()> {
         match self {
-            C3k2Block::Bottleneck(b) => b.fuse_(),
-            C3k2Block::C3k(b) => b.fuse_(),
+            Self::Bottleneck(b) => b.fuse_(),
+            Self::C3k(b) => b.fuse_(),
         }
     }
 }
@@ -240,17 +262,7 @@ impl C3k2 {
             .collect();
         C3k2 { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c }
     }
-}
 
-impl Module for C3k2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-        self.blocks.visit_children(f);
-    }
-}
-
-impl C3k2 {
     /// `forward(&Tensor::cat(xs, 1))` without writing the concatenation when the convs run fused
     /// ([`ConvBnAct::forward_cat`]).
     pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> {
@@ -272,17 +284,12 @@ impl C3k2 {
     }
 }
 
+impl_module_children!(C3k2 => cv1, cv2, (flat blocks));
+impl_fuse!(C3k2 => cv1, cv2, blocks);
+
 impl Forward for C3k2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_cat(&[x])
-    }
-}
-
-impl Fuse for C3k2 {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.cv2.fuse_()?;
-        self.blocks.fuse_()
     }
 }
 
@@ -301,18 +308,12 @@ impl Sppf {
     /// `SPPF(c1→c2, k)`.
     pub fn new(c1: usize, c2: usize, k: usize, init: &mut Init) -> Self {
         let h = c1 / 2;
-        let cv1 = init.conv(c1, h, 1, 1);
-        let cv2 = init.conv(4 * h, c2, 1, 1);
-        Sppf { cv1, cv2, k }
+        Sppf { cv1: init.conv(c1, h, 1, 1), cv2: init.conv(4 * h, c2, 1, 1), k }
     }
 }
 
-impl Module for Sppf {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-    }
-}
+impl_module_children!(Sppf => cv1, cv2);
+impl_fuse!(Sppf => cv1, cv2);
 
 impl Forward for Sppf {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -322,13 +323,6 @@ impl Forward for Sppf {
         let y2 = pool(&y1)?;
         let y3 = pool(&y2)?;
         self.cv2.forward_cat(&[&y0, &y1, &y2, &y3])
-    }
-}
-
-impl Fuse for Sppf {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.cv2.fuse_()
     }
 }
 
@@ -391,41 +385,27 @@ impl Attention {
         Ok(o.add(&self.pe.forward(&v)?)?)
     }
 
-    /// Check whether CPU fast path applies to `qkv` and `self.pe`.
     fn cpu_fast_eligible(&self, qkv: &Tensor, b: usize, h: usize, w: usize) -> Option<(usize, usize)> {
         let (heads, kd, hd) = (self.heads, self.key_dim, self.head_dim);
-        let c = heads.checked_mul(hd)?;
-        let n = h.checked_mul(w)?;
+        let (c, n) = (heads.checked_mul(hd)?, h.checked_mul(w)?);
         let qkv_c = kd.checked_mul(2)?.checked_add(hd)?.checked_mul(heads)?;
-        let _ = n.checked_mul(n)?;
-        let _ = b.checked_mul(c)?.checked_mul(n)?;
-        let pe_cfg = self.pe.conv.config();
-        let eligible = !folo_core::is_grad_enabled()
+        let _ = (n.checked_mul(n)?, b.checked_mul(c)?.checked_mul(n)?);
+        let pe = self.pe.conv.config();
+        let ok = !folo_core::is_grad_enabled()
             && b > 0
             && h > 0
             && w > 0
             && heads > 0
             && kd > 0
             && hd > 0
-            && qkv.device().is_cpu()
-            && qkv.dtype() == DType::F32
-            && qkv.dims() == [b, qkv_c, h, w]
+            && is_cpu_f32(qkv, &[b, qkv_c, h, w])
             && self.pe.bn.is_none()
             && self.pe.act == Activation::Identity
-            && pe_cfg.in_channels == c
-            && pe_cfg.out_channels == c
-            && pe_cfg.kernel == 3
-            && pe_cfg.stride == 1
-            && pe_cfg.padding == 1
-            && pe_cfg.dilation == 1
-            && pe_cfg.groups == c
-            && self.pe.conv.weight.device().is_cpu()
-            && self.pe.conv.weight.dtype() == DType::F32
-            && self.pe.conv.weight.dims() == [c, 1, 3, 3]
-            && self.pe.conv.bias.as_ref().is_none_or(|bias| {
-                bias.device().is_cpu() && bias.dtype() == DType::F32 && bias.dims() == [c]
-            });
-        eligible.then_some((c, n))
+            && (pe.in_channels, pe.out_channels, pe.kernel, pe.stride, pe.padding, pe.dilation, pe.groups)
+                == (c, c, 3, 1, 1, 1, c)
+            && is_cpu_f32(&self.pe.conv.weight, &[c, 1, 3, 3])
+            && self.pe.conv.bias.as_ref().is_none_or(|bias| is_cpu_f32(bias, &[c]));
+        ok.then_some((c, n))
     }
 
     /// Write `out_plane[p] = o_head[p * hd + d] + pe(v)[p]` for one `(bi, ch)` plane in a single pass.
@@ -442,17 +422,15 @@ impl Attention {
         w: usize,
         out_plane: &mut [f32],
     ) {
-        let (w00, w01, w02) = (w9[0], w9[1], w9[2]);
-        let (w10, w11, w12) = (w9[3], w9[4], w9[5]);
-        let (w20, w21, w22) = (w9[6], w9[7], w9[8]);
-
         if h >= 3 && w >= 3 {
+            let [w00, w01, w02, w10, w11, w12, w20, w21, w22] = w9[..9].try_into().unwrap();
             for y in 1..h - 1 {
-                let r0 = &v_plane[(y - 1) * w..y * w];
-                let r1 = &v_plane[y * w..(y + 1) * w];
-                let r2 = &v_plane[(y + 1) * w..(y + 2) * w];
+                let (r0, r1, r2) = (
+                    &v_plane[(y - 1) * w..y * w],
+                    &v_plane[y * w..(y + 1) * w],
+                    &v_plane[(y + 1) * w..(y + 2) * w],
+                );
                 let dst = &mut out_plane[y * w..(y + 1) * w];
-                let row_p = y * w;
                 for x in 1..w - 1 {
                     let taps = w00 * r0[x - 1]
                         + w01 * r0[x]
@@ -463,11 +441,11 @@ impl Attention {
                         + w20 * r2[x - 1]
                         + w21 * r2[x]
                         + w22 * r2[x + 1];
-                    dst[x] = o_head[(row_p + x) * hd + d] + (taps + bias);
+                    dst[x] = o_head[(y * w + x) * hd + d] + (taps + bias);
                 }
             }
         }
-        let border_pixel = |y: usize, x: usize| -> f32 {
+        let border = |y: usize, x: usize| -> f32 {
             let mut taps = 0.0f32;
             for ky in 0..3usize {
                 let iy = y + ky;
@@ -477,93 +455,106 @@ impl Attention {
                 let row = &v_plane[(iy - 1) * w..iy * w];
                 for kx in 0..3usize {
                     let ix = x + kx;
-                    if ix == 0 || ix > w {
-                        continue;
+                    if ix > 0 && ix <= w {
+                        taps += w9[ky * 3 + kx] * row[ix - 1];
                     }
-                    taps += w9[ky * 3 + kx] * row[ix - 1];
                 }
             }
             o_head[(y * w + x) * hd + d] + (taps + bias)
         };
         for x in 0..w {
-            out_plane[x] = border_pixel(0, x);
+            out_plane[x] = border(0, x);
             if h > 1 {
-                out_plane[(h - 1) * w + x] = border_pixel(h - 1, x);
+                out_plane[(h - 1) * w + x] = border(h - 1, x);
             }
         }
         for y in 1..h.saturating_sub(1) {
-            out_plane[y * w] = border_pixel(y, 0);
+            out_plane[y * w] = border(y, 0);
             if w > 1 {
-                out_plane[y * w + (w - 1)] = border_pixel(y, w - 1);
+                out_plane[y * w + w - 1] = border(y, w - 1);
             }
         }
     }
 
-    fn with_qkv_and_pe<R>(
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn write_channel_plane(
+        &self,
+        o_bnhd: &[f32],
+        qkv_s: &[f32],
+        pe_w: &[f32],
+        pe_b: Option<&[f32]>,
+        bi: usize,
+        ch: usize,
+        h: usize,
+        w: usize,
+        out_plane: &mut [f32],
+    ) {
+        let (heads, kd, hd, n) = (self.heads, self.key_dim, self.head_dim, h * w);
+        let (hi, d) = (ch / hd, ch % hd);
+        let o_head = &o_bnhd[(bi * heads + hi) * n * hd..(bi * heads + hi + 1) * n * hd];
+        let v_off = (bi * heads + hi) * (2 * kd + hd) * n + (2 * kd + d) * n;
+        Self::write_o_plus_pe_plane_f32(
+            o_head,
+            hd,
+            d,
+            &qkv_s[v_off..v_off + n],
+            &pe_w[ch * 9..ch * 9 + 9],
+            pe_b.map_or(0.0, |bs| bs[ch]),
+            h,
+            w,
+            out_plane,
+        );
+    }
+
+    fn run_fused_attn_with_pe(
         &self,
         qkv: &Tensor,
-        mut f: impl FnMut(&[f32], &[f32], Option<&[f32]>) -> R,
-    ) -> Result<R> {
-        // Borrow PE weight/bias zero-copy when distinct from `qkv` storage (snapshot only if aliased).
-        let weight_aliased = self.pe.conv.weight.same_storage(qkv);
-        let bias_aliased = self
-            .pe
-            .conv
-            .bias
-            .as_ref()
-            .is_some_and(|bias| bias.same_storage(qkv) || bias.same_storage(&self.pe.conv.weight));
-        let pe_w_owned = if weight_aliased { Some(self.pe.conv.weight.to_vec::<f32>()?) } else { None };
-        let pe_b_owned = if bias_aliased {
-            self.pe.conv.bias.as_ref().map(|bias| bias.to_vec::<f32>()).transpose()?
-        } else {
-            None
-        };
-        let mut run_with_w = |qkv_s: &[f32], pe_w: &[f32]| -> folo_core::Result<R> {
-            match (&pe_b_owned, &self.pe.conv.bias) {
-                (Some(b_vec), _) => Ok(f(qkv_s, pe_w, Some(b_vec))),
-                (None, Some(b_t)) => b_t.with_f32_slice(|bs| f(qkv_s, pe_w, Some(bs))),
-                (None, None) => Ok(f(qkv_s, pe_w, None)),
-            }
-        };
-        Ok(qkv.with_f32_slice(|qkv_s| -> folo_core::Result<R> {
-            match &pe_w_owned {
-                Some(w_vec) => run_with_w(qkv_s, w_vec),
-                None => self.pe.conv.weight.with_f32_slice(|ws| run_with_w(qkv_s, ws))?,
-            }
-        })??)
+        b: usize,
+        c: usize,
+        n: usize,
+        mut on_ready: impl FnMut(&[f32], &[f32], &[f32], Option<&[f32]>),
+    ) -> Result<()> {
+        let scale = (self.key_dim as f64).powf(-0.5) as f32;
+        let pe_w = BorrowedF32::prepare(&self.pe.conv.weight, &[qkv])?;
+        let pe_b = BorrowedF32::prepare_opt(self.pe.conv.bias.as_ref(), &[qkv, &self.pe.conv.weight])?;
+        attn_simd::with_tls_f32_scratch(&ATTN_SCRATCH, b * c * n, MAX_ATTN_TLS_ELEMS, |o_bnhd| {
+            qkv.with_f32_slice(|qkv_s| {
+                pe_w.with_slice(|ws| {
+                    BorrowedF32::with_opt_slice(pe_b.as_ref(), |bs| {
+                        attn_simd::fused_attn_o_bnhd(
+                            qkv_s,
+                            b,
+                            self.heads,
+                            self.key_dim,
+                            self.head_dim,
+                            n,
+                            scale,
+                            o_bnhd,
+                        );
+                        on_ready(o_bnhd, qkv_s, ws, bs);
+                        Ok(())
+                    })
+                })
+            })?
+        })?;
+        Ok(())
     }
 
     fn attend_and_pe_cpu_fast(&self, qkv: &Tensor, b: usize, h: usize, w: usize) -> Result<Option<Tensor>> {
         let Some((c, n)) = self.cpu_fast_eligible(qkv, b, h, w) else {
             return Ok(None);
         };
-        let (heads, kd, hd) = (self.heads, self.key_dim, self.head_dim);
-        let scale = (kd as f64).powf(-0.5) as f32;
-        let head_stride = (2 * kd + hd) * n;
-        let batch_stride = heads * head_stride;
-
         let mut out = folo_core::cpu::take_buffer(b * c * n);
-        attn_simd::with_tls_f32_scratch(&ATTN_SCRATCH, b * c * n, MAX_ATTN_TLS_ELEMS, |o_bnhd| {
-            self.with_qkv_and_pe(qkv, |qkv_s, pe_w, pe_b| {
-                attn_simd::fused_attn_o_bnhd(qkv_s, b, heads, kd, hd, n, scale, o_bnhd);
-                let write_plane = |(idx, out_plane): (usize, &mut [f32])| {
-                    let bi = idx / c;
-                    let ch = idx % c;
-                    let hi = ch / hd;
-                    let d = ch % hd;
-                    let o_head = &o_bnhd[(bi * heads + hi) * n * hd..(bi * heads + hi + 1) * n * hd];
-                    let v_off = bi * batch_stride + hi * head_stride + (2 * kd + d) * n;
-                    let v_plane = &qkv_s[v_off..v_off + n];
-                    let w9 = &pe_w[ch * 9..ch * 9 + 9];
-                    let bias = pe_b.map_or(0.0, |bs| bs[ch]);
-                    Self::write_o_plus_pe_plane_f32(o_head, hd, d, v_plane, w9, bias, h, w, out_plane);
-                };
-                if out.len() >= 16_384 {
-                    out.par_chunks_mut(n).enumerate().for_each(write_plane);
-                } else {
-                    out.chunks_mut(n).enumerate().for_each(write_plane);
-                }
-            })
+        self.run_fused_attn_with_pe(qkv, b, c, n, |o_bnhd, qkv_s, pe_w, pe_b| {
+            let write_plane = |(idx, out_plane): (usize, &mut [f32])| {
+                self.write_channel_plane(o_bnhd, qkv_s, pe_w, pe_b, idx / c, idx % c, h, w, out_plane);
+            };
+            if out.len() >= 16_384 {
+                out.par_chunks_mut(n).enumerate().for_each(write_plane);
+            } else {
+                out.chunks_mut(n).enumerate().for_each(write_plane);
+            }
         })?;
         Ok(Some(Tensor::from_vec(out, [b, c, h, w])?))
     }
@@ -591,80 +582,48 @@ impl Attention {
         if out_u32.len() < total_words {
             return Ok(false);
         }
-        let (heads, kd, hd) = (self.heads, self.key_dim, self.head_dim);
-        let scale = (kd as f64).powf(-0.5) as f32;
-        let head_stride = (2 * kd + hd) * n;
-        let batch_stride = heads * head_stride;
-        let o_len = b * c * n;
-
-        attn_simd::with_tls_f32_scratch(&ATTN_SCRATCH, o_len, MAX_ATTN_TLS_ELEMS, |o_bnhd| {
-            self.with_qkv_and_pe(qkv, |qkv_s, pe_w, pe_b| {
-                attn_simd::fused_attn_o_bnhd(qkv_s, b, heads, kd, hd, n, scale, o_bnhd);
-
-                // Fused per-C4-group: compute `o + pe(v)` for 4 channels into a tiny L1 buffer (`4*n` floats)
-                // and immediately pack all 4 channels into C4 `u32` words.
-                let fuse_group = |buf4: &mut Vec<f32>, (ig, dst_c4): (usize, &mut [u32])| {
-                    if buf4.len() < 4 * n {
-                        buf4.resize(4 * n, 0.0);
-                    }
-                    let bi = ig / groups;
-                    let g = ig % groups;
-                    let ch0 = 4 * g;
-                    let (p0, rest) = buf4[..4 * n].split_at_mut(n);
-                    let (p1, rest) = rest.split_at_mut(n);
-                    let (p2, p3) = rest.split_at_mut(n);
-                    for (t, plane) in [p0, p1, p2, p3].into_iter().enumerate() {
-                        let ch = ch0 + t;
-                        let hi = ch / hd;
-                        let d = ch % hd;
-                        let o_head = &o_bnhd[(bi * heads + hi) * n * hd..(bi * heads + hi + 1) * n * hd];
-                        let v_off = bi * batch_stride + hi * head_stride + (2 * kd + d) * n;
-                        let v_plane = &qkv_s[v_off..v_off + n];
-                        let w9 = &pe_w[ch * 9..ch * 9 + 9];
-                        let bias = pe_b.map_or(0.0, |bs| bs[ch]);
-                        Self::write_o_plus_pe_plane_f32(o_head, hd, d, v_plane, w9, bias, h, w, plane);
-                    }
-                    let (p0, rest) = buf4[..4 * n].split_at(n);
-                    let (p1, rest) = rest.split_at(n);
-                    let (p2, p3) = rest.split_at(n);
-                    let g0 = grids[ch0];
-                    let g1 = grids[ch0 + 1];
-                    let g2 = grids[ch0 + 2];
-                    let g3 = grids[ch0 + 3];
-                    for p in 0..n {
-                        dst_c4[p] = u32::from_le_bytes([
-                            g0.quantize(p0[p]),
-                            g1.quantize(p1[p]),
-                            g2.quantize(p2[p]),
-                            g3.quantize(p3[p]),
-                        ]);
-                    }
-                };
-                if o_len >= 16_384 {
-                    out_u32[..total_words]
-                        .par_chunks_exact_mut(n)
-                        .enumerate()
-                        .for_each_init(|| Vec::with_capacity(4 * n), fuse_group);
-                } else {
-                    let mut buf4 = vec![0.0f32; 4 * n];
-                    out_u32[..total_words]
-                        .chunks_exact_mut(n)
-                        .enumerate()
-                        .for_each(|item| fuse_group(&mut buf4, item));
+        self.run_fused_attn_with_pe(qkv, b, c, n, |o_bnhd, qkv_s, pe_w, pe_b| {
+            // Fused per-C4-group: compute `o + pe(v)` for 4 channels into a tiny L1 buffer (`4*n` floats)
+            // and immediately pack all 4 channels into C4 `u32` words.
+            let fuse_group = |buf4: &mut Vec<f32>, (ig, dst_c4): (usize, &mut [u32])| {
+                if buf4.len() < 4 * n {
+                    buf4.resize(4 * n, 0.0);
                 }
-            })
+                let (bi, ch0) = (ig / groups, 4 * (ig % groups));
+                for (t, plane) in buf4[..4 * n].chunks_exact_mut(n).enumerate() {
+                    self.write_channel_plane(o_bnhd, qkv_s, pe_w, pe_b, bi, ch0 + t, h, w, plane);
+                }
+                let (p0, p1, p2, p3) =
+                    (&buf4[..n], &buf4[n..2 * n], &buf4[2 * n..3 * n], &buf4[3 * n..4 * n]);
+                let [g0, g1, g2, g3] = [grids[ch0], grids[ch0 + 1], grids[ch0 + 2], grids[ch0 + 3]];
+                for p in 0..n {
+                    dst_c4[p] = u32::from_le_bytes([
+                        g0.quantize(p0[p]),
+                        g1.quantize(p1[p]),
+                        g2.quantize(p2[p]),
+                        g3.quantize(p3[p]),
+                    ]);
+                }
+            };
+            if b * c * n >= 16_384 {
+                out_u32[..total_words]
+                    .par_chunks_exact_mut(n)
+                    .enumerate()
+                    .for_each_init(|| Vec::with_capacity(4 * n), fuse_group);
+            } else {
+                let mut buf4 = vec![0.0f32; 4 * n];
+                out_u32[..total_words]
+                    .chunks_exact_mut(n)
+                    .enumerate()
+                    .for_each(|item| fuse_group(&mut buf4, item));
+            }
         })?;
         Ok(true)
     }
 }
 
-impl Module for Attention {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("qkv", &self.qkv);
-        f("proj", &self.proj);
-        f("pe", &self.pe);
-    }
-}
+impl_module_children!(Attention => qkv, proj, pe);
+impl_fuse!(Attention => qkv, proj, pe);
 
 impl Forward for Attention {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -672,14 +631,6 @@ impl Forward for Attention {
         let qkv = self.qkv.forward(x)?;
         let pin = self.attend_and_pe(&qkv, b, h, w)?;
         self.proj.forward(&pin)
-    }
-}
-
-impl Fuse for Attention {
-    fn fuse_(&mut self) -> Result<()> {
-        self.qkv.fuse_()?;
-        self.proj.fuse_()?;
-        self.pe.fuse_()
     }
 }
 
@@ -704,27 +655,14 @@ impl PsaBlock {
     }
 }
 
-impl Module for PsaBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("attn", &self.attn);
-        f("ffn1", &self.ffn1);
-        f("ffn2", &self.ffn2);
-    }
-}
+impl_module_children!(PsaBlock => attn, ffn1, ffn2);
+impl_fuse!(PsaBlock => attn, ffn1, ffn2);
 
 impl Forward for PsaBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x = x.add(&self.attn.forward(x)?)?;
         let y = self.ffn2.forward(&self.ffn1.forward(&x)?)?;
         Ok(x.add(&y)?)
-    }
-}
-
-impl Fuse for PsaBlock {
-    fn fuse_(&mut self) -> Result<()> {
-        self.attn.fuse_()?;
-        self.ffn1.fuse_()?;
-        self.ffn2.fuse_()
     }
 }
 
@@ -755,13 +693,8 @@ impl C2Psa {
     }
 }
 
-impl Module for C2Psa {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-        self.blocks.visit_children(f);
-    }
-}
+impl_module_children!(C2Psa => cv1, cv2, (flat blocks));
+impl_fuse!(C2Psa => cv1, cv2, blocks);
 
 impl Forward for C2Psa {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -769,13 +702,5 @@ impl Forward for C2Psa {
         let ab = y.split_sizes(&[self.c, self.c], 1)?;
         let b = self.blocks.forward(&ab[1])?;
         self.cv2.forward_cat(&[&ab[0], &b])
-    }
-}
-
-impl Fuse for C2Psa {
-    fn fuse_(&mut self) -> Result<()> {
-        self.cv1.fuse_()?;
-        self.cv2.fuse_()?;
-        self.blocks.fuse_()
     }
 }

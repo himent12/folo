@@ -7,6 +7,8 @@
 use std::cell::RefCell;
 use std::thread::LocalKey;
 
+use folo_core::{DType, Tensor};
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
@@ -14,6 +16,71 @@ use std::sync::OnceLock;
 
 mod fused;
 pub(crate) use fused::fused_attn_o_bnhd;
+
+/// Run `f` with a stack-allocated `[T; N]` scratch buffer when `len <= N`, falling back to `vec![init; len]`.
+#[inline]
+pub(crate) fn with_stack_or_heap<T: Copy, const N: usize, R>(
+    len: usize,
+    init: T,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    if len <= N {
+        let mut stack = [init; N];
+        f(&mut stack[..len])
+    } else {
+        let mut heap = vec![init; len];
+        f(&mut heap)
+    }
+}
+
+/// True when `t` lives on CPU with `F32` dtype and exact shape `dims`.
+#[inline]
+pub(crate) fn is_cpu_f32(t: &Tensor, dims: &[usize]) -> bool {
+    t.device().is_cpu() && t.dtype() == DType::F32 && t.dims() == dims
+}
+
+/// Alias-safe `f32` tensor slice borrow: snapshots to an owned `Vec<f32>` before any lock is taken only when the
+/// tensor aliases an earlier tensor in the same call, otherwise borrows zero-copy via `Tensor::with_f32_slice`.
+pub(crate) enum BorrowedF32<'a> {
+    Live(&'a Tensor),
+    Owned(Vec<f32>),
+}
+
+impl<'a> BorrowedF32<'a> {
+    pub(crate) fn prepare(t: &'a Tensor, prev: &[&Tensor]) -> folo_core::Result<Self> {
+        if prev.iter().any(|p| t.same_storage(p)) {
+            Ok(Self::Owned(t.to_vec::<f32>()?))
+        } else {
+            Ok(Self::Live(t))
+        }
+    }
+
+    pub(crate) fn prepare_opt(t: Option<&'a Tensor>, prev: &[&Tensor]) -> folo_core::Result<Option<Self>> {
+        t.map(|x| Self::prepare(x, prev)).transpose()
+    }
+
+    #[inline]
+    pub(crate) fn with_slice<R>(
+        &self,
+        f: impl FnOnce(&[f32]) -> folo_core::Result<R>,
+    ) -> folo_core::Result<R> {
+        match self {
+            Self::Live(t) => t.with_f32_slice(f)?,
+            Self::Owned(v) => f(v),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_opt_slice<R>(
+        this: Option<&Self>,
+        f: impl FnOnce(Option<&[f32]>) -> folo_core::Result<R>,
+    ) -> folo_core::Result<R> {
+        match this {
+            Some(b) => b.with_slice(|s| f(Some(s))),
+            None => f(None),
+        }
+    }
+}
 
 /// Runtime check for AVX2 + FMA on x86-64 (cached once).
 #[cfg(target_arch = "x86_64")]
@@ -97,32 +164,28 @@ fn fast_exp_neg_scalar(z: f32) -> f32 {
 #[inline]
 unsafe fn fast_exp_neg_avx2(z: __m256) -> __m256 {
     let v_lo = _mm256_set1_ps(EXP_LO);
-    let v_log2e = _mm256_set1_ps(LOG2E);
-    let v_ln2_hi = _mm256_set1_ps(LN2_HI);
-    let v_ln2_lo = _mm256_set1_ps(LN2_LO);
     let v_one = _mm256_set1_ps(1.0);
-    let v_c2 = _mm256_set1_ps(C2);
-    let v_c3 = _mm256_set1_ps(C3);
-    let v_c4 = _mm256_set1_ps(C4);
-    let v_c5 = _mm256_set1_ps(C5);
-    let v_c6 = _mm256_set1_ps(C6);
-    let v_127 = _mm256_set1_epi32(127);
-
     let v = _mm256_max_ps(z, v_lo);
-    let kf = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(v, v_log2e));
-    let r = _mm256_fnmadd_ps(kf, v_ln2_hi, v);
-    let r = _mm256_fnmadd_ps(kf, v_ln2_lo, r);
-    let mut p = _mm256_fmadd_ps(v_c6, r, v_c5);
-    p = _mm256_fmadd_ps(p, r, v_c4);
-    p = _mm256_fmadd_ps(p, r, v_c3);
-    p = _mm256_fmadd_ps(p, r, v_c2);
-    p = _mm256_fmadd_ps(p, r, v_one);
-    p = _mm256_fmadd_ps(p, r, v_one);
+    let kf = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        v,
+        _mm256_set1_ps(LOG2E),
+    ));
+    let r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(LN2_LO), _mm256_fnmadd_ps(kf, _mm256_set1_ps(LN2_HI), v));
+    let mut p = _mm256_fmadd_ps(_mm256_set1_ps(C6), r, _mm256_set1_ps(C5));
+    for c in [C4, C3, C2] {
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+    }
+    p = _mm256_fmadd_ps(_mm256_fmadd_ps(p, r, v_one), r, v_one);
     let ki = _mm256_cvtps_epi32(kf);
-    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(ki, v_127)));
-    let res = _mm256_mul_ps(p, pow2k);
-    let underflow = _mm256_cmp_ps::<_CMP_LT_OQ>(z, v_lo);
-    _mm256_andnot_ps(underflow, res)
+    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(ki, _mm256_set1_epi32(127))));
+    _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(z, v_lo), _mm256_mul_ps(p, pow2k))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn is_non_finite_avx2(v: __m256, exp_mask: __m256i) -> __m256i {
+    _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -149,20 +212,19 @@ pub(super) unsafe fn hsum_avx2(v: __m256) -> f32 {
     _mm_cvtss_f32(s3)
 }
 
+#[inline(always)]
+fn nan_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
+}
+
 fn softmax_row_non_finite(row: &mut [f32]) {
+    let m = row.iter().copied().fold(f32::NEG_INFINITY, nan_max);
     let mut sum = 0.0f32;
-    let m = row
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, |a, b| if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) });
     for x in row.iter_mut() {
-        let e = (*x - m).exp();
-        *x = e;
-        sum += e;
+        *x = (*x - m).exp();
+        sum += *x;
     }
-    for x in row.iter_mut() {
-        *x /= sum;
-    }
+    row.iter_mut().for_each(|x| *x /= sum);
 }
 
 /// In-place scaled softmax over `row`: `row[i] = softmax(row[i] * scale)`.
@@ -229,8 +291,7 @@ pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
             let v = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(i)), v_scale);
             _mm256_storeu_ps(ptr.add(i), v);
             vmax = _mm256_max_ps(vmax, v);
-            let is_nf = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
-            non_fin = _mm256_or_si256(non_fin, is_nf);
+            non_fin = _mm256_or_si256(non_fin, is_non_finite_avx2(v, exp_mask));
             i += 8;
         }
         let mut max = hmax_avx2(vmax);
@@ -323,11 +384,7 @@ pub(crate) fn softmax_cols_row_major(
 
 fn softmax_cols_non_finite(src: &[f32], dst: &mut [f32], m: usize, n: usize) {
     for j in 0..n {
-        let mut mx = f32::NEG_INFINITY;
-        for r in 0..m {
-            let v = src[r * n + j];
-            mx = if mx.is_nan() || v.is_nan() { f32::NAN } else { mx.max(v) };
-        }
+        let mx = (0..m).fold(f32::NEG_INFINITY, |acc, r| nan_max(acc, src[r * n + j]));
         let mut s = 0.0f32;
         for r in 0..m {
             let e = (src[r * n + j] - mx).exp();
@@ -405,34 +462,16 @@ unsafe fn softmax_cols_row_major_avx2(
     // slice reborrows so Stacked Borrows provenance stays valid across all passes.
     unsafe {
         // Pass 1: column maxima + non-finite check (row-major contiguous).
+        mx[..n].fill(f32::NEG_INFINITY);
         let mp = mx.as_mut_ptr();
-        {
-            let sp0 = src.as_ptr();
-            let mut j = 0;
-            while j + 8 <= n {
-                let v = _mm256_loadu_ps(sp0.add(j));
-                _mm256_storeu_ps(mp.add(j), v);
-                let is_nf = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
-                non_fin = _mm256_or_si256(non_fin, is_nf);
-                j += 8;
-            }
-            for jj in j..n {
-                let v = *sp0.add(jj);
-                *mp.add(jj) = v;
-                if !v.is_finite() {
-                    tail_nf = true;
-                }
-            }
-        }
-        for r in 1..m {
+        for r in 0..m {
             let sp = src.as_ptr().add(r * n);
             let mut j = 0;
             while j + 8 <= n {
                 let v = _mm256_loadu_ps(sp.add(j));
                 let cur = _mm256_loadu_ps(mp.add(j));
                 _mm256_storeu_ps(mp.add(j), _mm256_max_ps(cur, v));
-                let is_nf = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
-                non_fin = _mm256_or_si256(non_fin, is_nf);
+                non_fin = _mm256_or_si256(non_fin, is_non_finite_avx2(v, exp_mask));
                 j += 8;
             }
             for jj in j..n {

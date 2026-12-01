@@ -6,37 +6,46 @@ use crate::model::quant::cache::BoundaryGrids;
 use crate::model::quant::{Calibration, Method};
 use folo_core::rng::Rng;
 
+fn test_plan(
+    ranges: BTreeMap<String, [f32; 2]>,
+    channel_ranges: BTreeMap<String, Vec<[f32; 2]>>,
+) -> Int8Plan {
+    Int8Plan::new(Calibration {
+        version: VERSION_V2,
+        method: Method::MinMax,
+        images: 1,
+        ranges,
+        channel_ranges,
+        u8_stem: true,
+        f32_convs: Vec::new(),
+        weights: None,
+    })
+}
+
+fn test_exec<'a>(plan: &'a Int8Plan, pool: &Rc<RefCell<ScratchPool>>) -> Int8<'a> {
+    Int8 {
+        plan,
+        rgb0_input: None,
+        pool: Rc::clone(pool),
+        conv_step: Cell::new(0),
+        boundary_step: Cell::new(0),
+    }
+}
+
 /// Weight and bias views sharing the same underlying storage `RwLock` must never deadlock during `qconv` or
 /// `qstem` packing (cache miss) or lookup (cache hit).
 #[test]
 fn aliased_weight_and_bias_storage_does_not_deadlock() {
     let mut rng = Rng::seed(99);
-    let cal = Calibration {
-        version: VERSION_V2,
-        method: Method::MinMax,
-        images: 1,
-        ranges: BTreeMap::new(),
-        channel_ranges: BTreeMap::new(),
-        u8_stem: true,
-        f32_convs: Vec::new(),
-        weights: None,
-    };
-    let plan = Int8Plan::new(cal);
+    let plan = test_plan(BTreeMap::new(), BTreeMap::new());
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
-    let exec = Int8 {
-        plan: &plan,
-        rgb0_input: None,
-        pool: Rc::clone(&pool),
-        conv_step: Cell::new(0),
-        boundary_step: Cell::new(0),
-    };
+    let exec = test_exec(&plan, &pool);
 
     // Aliased conv (`bias` is a view into `weight`'s own storage).
     let mut conv = Init::new(&mut rng).conv(8, 8, 3, 1);
     conv.fuse_().unwrap();
     conv.conv.bias = Some(conv.conv.weight.reshape([8 * 8 * 9]).unwrap().narrow(0, 0, 8).unwrap());
-    let g = Grid::from_range(-1.0, 1.0);
-    let bg = Arc::new(BoundaryGrids::new(vec![g; 8]));
+    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
     let buf = pool.borrow_mut().take_buf(1, 8, 16);
     let act = QActU8::new(&pool, buf, [1, 8, 4, 4], GridOwner::Owned(bg));
     let first = exec.qconv(&conv, &[&act]).unwrap();
@@ -59,36 +68,19 @@ fn aliased_weight_and_bias_storage_does_not_deadlock() {
 #[test]
 fn scratch_pool_step_cache_rejects_overlapping_write_race() {
     let mut rng = Rng::seed(2025);
-    let cal = Calibration {
-        version: VERSION_V2,
-        method: Method::MinMax,
-        images: 1,
-        ranges: BTreeMap::new(),
-        channel_ranges: BTreeMap::new(),
-        u8_stem: true,
-        f32_convs: Vec::new(),
-        weights: None,
-    };
-    let plan = Int8Plan::new(cal);
+    let plan = test_plan(BTreeMap::new(), BTreeMap::new());
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
-    let exec = Int8 {
-        plan: &plan,
-        rgb0_input: None,
-        pool: Rc::clone(&pool),
-        conv_step: Cell::new(0),
-        boundary_step: Cell::new(0),
-    };
+    let exec = test_exec(&plan, &pool);
 
     // 1. Overlapping weight write and overlapping bias write for a conv entry.
     let mut conv = Init::new(&mut rng).conv(8, 8, 1, 1);
     conv.fuse_().unwrap();
-    let g = Grid::from_range(-1.0, 1.0);
-    let bg = Arc::new(BoundaryGrids::new(vec![g; 8]));
+    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
     let buf = pool.borrow_mut().take_buf(1, 8, 16);
     let act = QActU8::new(&pool, buf, [1, 8, 4, 4], GridOwner::Owned(bg));
     let cv = ConvView::from_cba(&conv);
     let parts = [&act];
-    let part_specs = [(&act.bg.as_ref().grids, act.grid_offset, act.dims[1])];
+    let part_specs = [(&act.m.bg.as_ref().grids, act.m.grid_offset, act.m.dims[1])];
 
     let (qc_old, live_old) = exec.qconv_view(cv, &parts).unwrap();
     let live_old = live_old.expect("fresh conv pack yields liveness");
@@ -137,34 +129,21 @@ fn scratch_pool_step_cache_rejects_overlapping_write_race() {
 #[test]
 fn scratch_pool_step_cache_invalidates_on_in_place_weight_mutation() {
     let mut rng = Rng::seed(123);
-    let cal = Calibration {
-        version: VERSION_V2,
-        method: Method::MinMax,
-        images: 1,
-        ranges: BTreeMap::new(),
-        channel_ranges: BTreeMap::new(),
-        u8_stem: true,
-        f32_convs: Vec::new(),
-        weights: None,
-    };
-    let plan = Int8Plan::new(cal);
+    let plan = test_plan(BTreeMap::new(), BTreeMap::new());
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
     let mut conv = Init::new(&mut rng).conv(8, 8, 1, 1);
     conv.fuse_().unwrap();
-    let g = Grid::from_range(-1.0, 1.0);
-    let bg = Arc::new(BoundaryGrids::new(vec![g; 8]));
+    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
 
     let run_once = || -> Vec<f32> {
-        let exec = Int8 {
-            plan: &plan,
-            rgb0_input: None,
-            pool: Rc::clone(&pool),
-            conv_step: Cell::new(0),
-            boundary_step: Cell::new(0),
-        };
+        let exec = test_exec(&plan, &pool);
         let x = Tensor::full([1, 8, 4, 4], 0.5);
-        let act =
-            QActU8::from_f32(&pool, &x, GridOwner::Owned(Arc::clone(&bg)), 0, bg.hash, bg.max_scale).unwrap();
+        let act = QActU8::from_f32(
+            &pool,
+            &x,
+            super::act::GridMeta::from_bg([1, 8, 4, 4], GridOwner::Owned(Arc::clone(&bg))),
+        )
+        .unwrap();
         let mut out = vec![0.0f32; 8 * 16];
         exec.run_view("c", ConvView::from_cba(&conv), &[&act], None, QOut::F32 { data: &mut out }).unwrap();
         out
@@ -196,31 +175,15 @@ fn boundary_step_increments_once_on_attend_and_hyper_fallback() {
     use crate::model::v2::HyperContext;
 
     let mut rng = Rng::seed(77);
-    let mut ranges = BTreeMap::new();
-    ranges.insert("attn.pin".to_string(), [-1.0, 1.0]);
-    ranges.insert("hyper.pin".to_string(), [-1.0, 1.0]);
-    let mut channel_ranges = BTreeMap::new();
-    channel_ranges.insert("attn.pin".to_string(), vec![[-1.0, 1.0]; 16]);
-    channel_ranges.insert("hyper.pin".to_string(), vec![[-1.0, 1.0]; 16]);
-    let cal = Calibration {
-        version: VERSION_V2,
-        method: Method::MinMax,
-        images: 1,
-        ranges,
-        channel_ranges,
-        u8_stem: true,
-        f32_convs: Vec::new(),
-        weights: None,
-    };
-    let plan = Int8Plan::new(cal);
+    let ranges =
+        BTreeMap::from([("attn.pin".to_string(), [-1.0, 1.0]), ("hyper.pin".to_string(), [-1.0, 1.0])]);
+    let channel_ranges = BTreeMap::from([
+        ("attn.pin".to_string(), vec![[-1.0, 1.0]; 16]),
+        ("hyper.pin".to_string(), vec![[-1.0, 1.0]; 16]),
+    ]);
+    let plan = test_plan(ranges, channel_ranges);
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
-    let mut exec = Int8 {
-        plan: &plan,
-        rgb0_input: None,
-        pool: Rc::clone(&pool),
-        conv_step: Cell::new(0),
-        boundary_step: Cell::new(0),
-    };
+    let mut exec = test_exec(&plan, &pool);
 
     // Autograd is enabled here (`is_grad_enabled() == true`), which forces `cpu_fast_eligible` to return `None`
     // while `proj_runs_int8` is `true` — exercising the fallback path in both methods.
@@ -239,7 +202,7 @@ fn boundary_step_increments_once_on_attend_and_hyper_fallback() {
     let mut h_ctx = HyperContext::new(32, 4, &mut Init::new(&mut rng));
     h_ctx.fuse_().unwrap();
     let av = Tensor::rand_uniform([1, h_ctx.m_edges + h_ctx.c_g, 4, 4], -0.5, 0.5, &mut rng);
-    let _ = exec.hyper_attend_and_scene_q_impl(&h_ctx, &av, [1, 32, 4, 4], "hyper.pin", false).unwrap();
+    let _ = exec.hyper_attend_and_scene_q(&h_ctx, &av, [1, 32, 4, 4], "hyper.pin", false).unwrap();
     assert_eq!(
         exec.boundary_step.get(),
         2,

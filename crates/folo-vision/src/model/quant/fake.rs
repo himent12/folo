@@ -89,45 +89,85 @@ impl<'a> FakeQuant<'a> {
         FakeQuant { cal, ch_grids: HashMap::new(), f32_acts: HashSet::new() }
     }
 
-    /// Layers 0–22 of `model` on `x` with fake quantisation: the head's three inputs.
-    pub fn features(&mut self, model: &FoloModel, x: &Tensor) -> Result<[Tensor; 3]> {
+    fn run_walk(&mut self, f: impl FnOnce(&mut Self) -> Result<[Tensor; 3]> + Send) -> Result<[Tensor; 3]> {
         self.ch_grids.clear();
         self.f32_acts.clear();
         let _g = folo_core::no_grad();
-        let res = folo_core::cpu::in_pool(|| walk::features(model, self, x));
+        let res = folo_core::cpu::in_pool(|| f(self));
         self.ch_grids.clear();
         self.f32_acts.clear();
         res
+    }
+
+    /// Layers 0–22 of `model` on `x` with fake quantisation: the head's three inputs.
+    pub fn features(&mut self, model: &FoloModel, x: &Tensor) -> Result<[Tensor; 3]> {
+        self.run_walk(|s| walk::features(model, s, x))
     }
 
     /// Backbone and SPD-PAN neck of a [`FoloV2Model`] on `x` with fake quantisation: the head's three inputs.
     pub fn features_v2(&mut self, model: &FoloV2Model, x: &Tensor) -> Result<[Tensor; 3]> {
-        self.ch_grids.clear();
-        self.f32_acts.clear();
-        let _g = folo_core::no_grad();
-        let res = folo_core::cpu::in_pool(|| walk::features_v2(model, self, x));
-        self.ch_grids.clear();
-        self.f32_acts.clear();
-        res
+        self.run_walk(|s| walk::features_v2(model, s, x))
     }
 
     fn grids_of(&self, a: &Fq) -> Vec<QParam> {
-        if let Some(gs) = self.ch_grids.get(&a.t.id()) {
-            return gs.clone();
-        }
-        vec![a.q; a.t.dims()[1]]
+        self.ch_grids.get(&a.t.id()).cloned().unwrap_or_else(|| vec![a.q; a.t.dims()[1]])
     }
 
-    fn wrap_u8(&mut self, t: Tensor, q: QParam, grids: Vec<QParam>) -> Fq {
-        self.ch_grids.insert(t.id(), grids);
-        Fq { t, q }
-    }
-
-    fn wrap_f32(&mut self, t: Tensor, q: QParam, grids: Vec<QParam>) -> Fq {
+    fn wrap(&mut self, t: Tensor, q: QParam, grids: Vec<QParam>, is_f32: bool) -> Fq {
         let id = t.id();
         self.ch_grids.insert(id, grids);
-        self.f32_acts.insert(id);
+        if is_f32 {
+            self.f32_acts.insert(id);
+        }
         Fq { t, q }
+    }
+
+    fn wrap_like(&mut self, src: &Fq, t: Tensor, grids: Vec<QParam>) -> Fq {
+        let is_f32 = self.f32_acts.contains(&src.t.id());
+        self.wrap(t, src.q, grids, is_f32)
+    }
+
+    /// Quantise `u8` stem input `xq` (`[N, in_c, H, W]` with integer pixel values `0..=255`) and run the exact
+    /// integer-code stem conv + scale/bias/`silu_q8` epilogue matching `q8::stem_u8` / `SPD(2×2)` stem.
+    fn run_u8_stem(
+        &mut self,
+        conv: &ConvBnAct,
+        xq: &Tensor,
+        in_c: usize,
+        q: QParam,
+        grids: Vec<QParam>,
+    ) -> Result<Fq> {
+        let pixel_grids = vec![QParam { scale: PIXEL_SCALE, zero: 0 }; in_c];
+        let y = run_quant_conv_parts(ConvView::from_cba(conv), &[xq], &[pixel_grids.as_slice()], false)?;
+        let t = fake_quantize_per_channel(&y, &grids)?;
+        Ok(self.wrap(t, q, grids, false))
+    }
+
+    fn conv_inner(
+        &mut self,
+        name: &str,
+        conv: &ConvBnAct,
+        parts: &[&Fq],
+        res: Option<&Fq>,
+        force_f32_out: bool,
+    ) -> Result<Fq> {
+        let (y, ran_f32) = self.run(name, conv, parts, res)?;
+        let q = self.cal.param(name)?;
+        let grids = self.cal.channel_params(name, y.dims()[1])?;
+        let y = match res {
+            Some(r) if ran_f32 => r.t.add(&y)?,
+            Some(r) => {
+                let rg = self.grids_of(r);
+                self.as_quantized_tensor(r, &rg)?.add(&y)?
+            }
+            None => y,
+        };
+        if ran_f32 || force_f32_out {
+            Ok(self.wrap(y, q, grids, true))
+        } else {
+            let t = fake_quantize_per_channel(&y, &grids)?;
+            Ok(self.wrap(t, q, grids, false))
+        }
     }
 
     /// Quantise `a` onto its boundary grid if it is still deferred `f32`, else return it as-is.
@@ -164,7 +204,6 @@ impl<'a> FakeQuant<'a> {
         parts: &[&Fq],
         res: Option<&Fq>,
     ) -> Result<(Tensor, bool)> {
-        let c: usize = parts.iter().map(|p| p.t.dims()[1]).sum();
         let p = conv.conv.config().params();
         if self.is_f32_conv_view(name, conv, parts, res) {
             let ts: Vec<&Tensor> = parts.iter().map(|p| &p.t).collect();
@@ -185,79 +224,82 @@ impl<'a> FakeQuant<'a> {
         let norm_parts: Vec<Tensor> = parts
             .iter()
             .zip(&owned_grids)
-            .map(|(a, gs)| {
-                let qt = self.as_quantized_tensor(a, gs)?;
-                divide_by_scales(&qt, gs)
-            })
+            .map(|(a, gs)| divide_by_scales(&self.as_quantized_tensor(a, gs)?, gs))
             .collect::<Result<_>>()?;
-        let o = conv.conv.config().out_channels;
-        let taps = conv.conv.config().kernel * conv.conv.config().kernel;
-        let orig_w = conv.conv.weight.to_vec::<f32>()?;
-        let bias_v: Vec<f32> = match &conv.conv.bias {
-            Some(b) => b.to_vec::<f32>()?,
-            None => vec![0.0; o],
-        };
-        let acc = if decouple && parts.len() > 1 {
-            let mut sum: Option<Vec<f32>> = None;
-            let mut out_dims = Vec::new();
-            let mut ch0 = 0;
-            for (part_t, pg) in norm_parts.iter().zip(&owned_grids) {
-                let pc = pg.len();
-                let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, ch0, pg)?;
-                let raw = Tensor::conv2d_act_cat(&[part_t], &qw, None, &p, None)?;
-                let (n, oc_n, oh, ow) = raw.dims4()?;
-                let hw = oh * ow;
-                out_dims = vec![n, oc_n, oh, ow];
-                let rv = raw.to_vec::<f32>()?;
-                let dst = sum.get_or_insert_with(|| vec![0.0; rv.len()]);
-                for img in 0..n {
-                    for (oc, &s) in sc.iter().enumerate().take(oc_n) {
-                        let base = (img * oc_n + oc) * hw;
-                        for idx in base..base + hw {
-                            dst[idx] = rv[idx].round_ties_even().mul_add(s, dst[idx]);
-                        }
-                    }
-                }
-                ch0 += pc;
-            }
-            let mut dst = sum.expect("at least one part");
-            let (n, oc_n, hw) = (out_dims[0], out_dims[1], out_dims[2] * out_dims[3]);
-            for img in 0..n {
-                for (oc, &b) in bias_v.iter().enumerate().take(oc_n) {
-                    let base = (img * oc_n + oc) * hw;
-                    for v in &mut dst[base..base + hw] {
-                        *v += b;
-                    }
-                }
-            }
-            Tensor::from_vec(dst, out_dims)?
-        } else {
-            let all_grids: Vec<QParam> = owned_grids.iter().flat_map(|gs| gs.iter().copied()).collect();
-            let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, 0, &all_grids)?;
-            let ts: Vec<&Tensor> = norm_parts.iter().collect();
-            let raw = Tensor::conv2d_act_cat(&ts, &qw, None, &p, None)?;
+        let part_refs: Vec<&Tensor> = norm_parts.iter().collect();
+        Ok((run_quant_conv_parts(conv, &part_refs, &grid_refs, decouple)?, false))
+    }
+}
+
+/// Run an integer-code quantised conv over pre-normalised `norm_parts` with exact `QConv` rounding, scale/bias
+/// epilogue, and `silu_q8` activation (shared by decoupled/coupled `run_view` and `run_u8_stem`).
+fn run_quant_conv_parts(
+    conv: ConvView<'_>,
+    norm_parts: &[&Tensor],
+    part_grids: &[&[QParam]],
+    decouple: bool,
+) -> Result<Tensor> {
+    let cfg = conv.conv.config();
+    let (o, taps, p) = (cfg.out_channels, cfg.kernel * cfg.kernel, cfg.params());
+    let c: usize = part_grids.iter().map(|pg| pg.len()).sum();
+    let orig_w = conv.conv.weight.to_vec::<f32>()?;
+    let bias_v = match &conv.conv.bias {
+        Some(b) => b.to_vec::<f32>()?,
+        None => vec![0.0; o],
+    };
+    let (mut acc, out_dims) = if decouple && norm_parts.len() > 1 {
+        let mut sum: Option<Vec<f32>> = None;
+        let mut out_dims = [0; 4];
+        let mut ch0 = 0;
+        for (&part_t, &pg) in norm_parts.iter().zip(part_grids) {
+            let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, ch0, pg)?;
+            let raw = Tensor::conv2d_act_cat(&[part_t], &qw, None, &p, None)?;
             let (n, oc_n, oh, ow) = raw.dims4()?;
-            let hw = oh * ow;
-            let mut rv = raw.to_vec::<f32>()?;
-            for img in 0..n {
-                for oc in 0..oc_n {
-                    let (s, b) = (sc[oc], bias_v[oc]);
-                    let base = (img * oc_n + oc) * hw;
-                    for v in &mut rv[base..base + hw] {
-                        *v = v.round_ties_even().mul_add(s, b);
+            out_dims = [n, oc_n, oh, ow];
+            let rv = raw.to_vec::<f32>()?;
+            let dst = sum.get_or_insert_with(|| vec![0.0; rv.len()]);
+            for (img, (d_img, r_img)) in
+                dst.chunks_exact_mut(oc_n * oh * ow).zip(rv.chunks_exact(oc_n * oh * ow)).enumerate()
+            {
+                let _ = img;
+                for (oc, &s) in sc.iter().enumerate().take(oc_n) {
+                    let base = oc * oh * ow;
+                    for idx in base..base + oh * ow {
+                        d_img[idx] = r_img[idx].round_ties_even().mul_add(s, d_img[idx]);
                     }
                 }
             }
-            Tensor::from_vec(rv, [n, oc_n, oh, ow])?
-        };
-        let out = if conv.act == folo_nn::Activation::Silu {
-            let d = acc.dims().to_vec();
-            let v: Vec<f32> = acc.to_vec::<f32>()?.into_iter().map(silu_q8).collect();
-            Tensor::from_vec(v, d)?
-        } else {
-            conv.act.forward(&acc)?
-        };
-        Ok((out, false))
+            ch0 += pg.len();
+        }
+        let mut dst = sum.expect("at least one part");
+        let [_, oc_n, oh, ow] = out_dims;
+        for d_img in dst.chunks_exact_mut(oc_n * oh * ow) {
+            for (oc, &b) in bias_v.iter().enumerate().take(oc_n) {
+                d_img[oc * oh * ow..(oc + 1) * oh * ow].iter_mut().for_each(|v| *v += b);
+            }
+        }
+        (dst, out_dims)
+    } else {
+        let all_grids: Vec<QParam> = part_grids.iter().flat_map(|gs| gs.iter().copied()).collect();
+        let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, 0, &all_grids)?;
+        let raw = Tensor::conv2d_act_cat(norm_parts, &qw, None, &p, None)?;
+        let (n, oc_n, oh, ow) = raw.dims4()?;
+        let mut rv = raw.to_vec::<f32>()?;
+        for r_img in rv.chunks_exact_mut(oc_n * oh * ow) {
+            for oc in 0..oc_n {
+                let (s, b) = (sc[oc], bias_v[oc]);
+                for v in &mut r_img[oc * oh * ow..(oc + 1) * oh * ow] {
+                    *v = v.round_ties_even().mul_add(s, b);
+                }
+            }
+        }
+        (rv, [n, oc_n, oh, ow])
+    };
+    if conv.act == folo_nn::Activation::Silu {
+        acc.iter_mut().for_each(|v| *v = silu_q8(*v));
+        Ok(Tensor::from_vec(acc, out_dims)?)
+    } else {
+        conv.act.forward(&Tensor::from_vec(acc, out_dims)?)
     }
 }
 
@@ -288,18 +330,16 @@ fn quantized_folded_weight(
     ch0: usize,
     pg: &[QParam],
 ) -> Result<(Tensor, Vec<f32>)> {
-    let pc = pg.len();
     let k_side = (taps as f64).sqrt().round() as usize;
-    let mut folded = Vec::with_capacity(o * pc * taps);
-    for oc in 0..o {
-        let base = (oc * c + ch0) * taps;
-        for (ic, g) in pg.iter().enumerate() {
-            folded.extend(orig[base + ic * taps..base + (ic + 1) * taps].iter().map(|&v| v * g.scale));
-        }
-    }
-    let (q, s) = quantize_weights(&folded, o);
+    let (_, q, s) = super::fold_and_quantize_weights(orig, o, c, taps, ch0, pg);
     let q_f32: Vec<f32> = q.into_iter().map(f32::from).collect();
-    Ok((Tensor::from_vec(q_f32, [o, pc, k_side, k_side])?, s))
+    Ok((Tensor::from_vec(q_f32, [o, pg.len(), k_side, k_side])?, s))
+}
+
+fn quantize_pixels_tensor(x: &Tensor) -> Result<Tensor> {
+    let xq_vec: Vec<f32> =
+        x.to_vec::<f32>()?.into_iter().map(|v| (v * 255.0).clamp(0.0, 255.0).round_ties_even()).collect();
+    Ok(Tensor::from_vec(xq_vec, x.dims().to_vec())?)
 }
 
 impl Exec for FakeQuant<'_> {
@@ -319,45 +359,13 @@ impl Exec for FakeQuant<'_> {
         }
         let conv = &stem.conv;
         let q = self.cal.param(name)?;
-        let o = conv.conv.config().out_channels;
-        let grids = self.cal.channel_params(name, o)?;
+        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
         if self.cal.u8_stem && !self.cal.is_f32(name) && spd_stem_int8_able(conv, dims4(x)).is_some() {
-            let xq_vec: Vec<f32> = x
-                .to_vec::<f32>()?
-                .into_iter()
-                .map(|v| (v * 255.0).clamp(0.0, 255.0).round_ties_even())
-                .collect();
-            let xq = space_to_depth_2x2(&Tensor::from_vec(xq_vec, x.dims().to_vec())?)?;
-            let orig_w = conv.conv.weight.to_vec::<f32>()?;
-            let taps = conv.conv.config().kernel * conv.conv.config().kernel;
-            let pixel_grids = [QParam { scale: PIXEL_SCALE, zero: 0 }; 12];
-            let (qw, sc) = quantized_folded_weight(&orig_w, o, 12, taps, 0, &pixel_grids)?;
-            let bias_v: Vec<f32> = match &conv.conv.bias {
-                Some(b) => b.to_vec::<f32>()?,
-                None => vec![0.0; o],
-            };
-            let p = conv.conv.config().params();
-            let raw = Tensor::conv2d_act_cat(&[&xq], &qw, None, &p, None)?;
-            let (n, oc_n, oh, ow) = raw.dims4()?;
-            let hw = oh * ow;
-            let mut rv = raw.to_vec::<f32>()?;
-            let is_silu = conv.act == folo_nn::Activation::Silu;
-            for img in 0..n {
-                for oc in 0..oc_n {
-                    let (s, b) = (sc[oc], bias_v[oc]);
-                    let base = (img * oc_n + oc) * hw;
-                    for v in &mut rv[base..base + hw] {
-                        let y = v.round_ties_even().mul_add(s, b);
-                        *v = if is_silu { silu_q8(y) } else { y };
-                    }
-                }
-            }
-            let y = Tensor::from_vec(rv, [n, oc_n, oh, ow])?;
-            let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap_u8(t, q, grids))
+            let xq = space_to_depth_2x2(&quantize_pixels_tensor(x)?)?;
+            self.run_u8_stem(conv, &xq, 12, q, grids)
         } else {
             let y = stem.forward(x)?;
-            Ok(self.wrap_f32(y, q, grids))
+            Ok(self.wrap(y, q, grids, true))
         }
     }
 
@@ -365,102 +373,35 @@ impl Exec for FakeQuant<'_> {
         let q = self.cal.param(name)?;
         let grids = self.cal.channel_params(name, rep.out_channels)?;
         let Some(view) = ConvView::from_rep(rep) else {
-            let y = rep.forward(&x.t)?;
-            return Ok(self.wrap_f32(y, q, grids));
+            return Ok(self.wrap(rep.forward(&x.t)?, q, grids, true));
         };
         let (y, ran_f32) = self.run_view(name, view, &[x], None)?;
         if ran_f32 || out_f32 {
-            Ok(self.wrap_f32(y, q, grids))
+            Ok(self.wrap(y, q, grids, true))
         } else {
             let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap_u8(t, q, grids))
+            Ok(self.wrap(t, q, grids, false))
         }
     }
 
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Fq> {
         let q = self.cal.param(name)?;
-        let o = conv.conv.config().out_channels;
-        let grids = self.cal.channel_params(name, o)?;
+        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
         if self.cal.u8_stem && !self.cal.is_f32(name) && stem_int8_able(conv, dims4(x)).is_some() {
-            // Compute in the exact integer-code domain `(u8_pixel * s8_weight).round_ties_even() * s_o + bias`
-            // followed by `silu_q8` (matching `q8::stem_u8`'s exact `i32` sums and epilogue).
-            let xq_vec: Vec<f32> = x
-                .to_vec::<f32>()?
-                .into_iter()
-                .map(|v| (v * 255.0).clamp(0.0, 255.0).round_ties_even())
-                .collect();
-            let xq = Tensor::from_vec(xq_vec, x.dims().to_vec())?;
-            let orig_w = conv.conv.weight.to_vec::<f32>()?;
-            let taps = conv.conv.config().kernel * conv.conv.config().kernel;
-            let pixel_grids = [QParam { scale: PIXEL_SCALE, zero: 0 }; 3];
-            let (qw, sc) = quantized_folded_weight(&orig_w, o, 3, taps, 0, &pixel_grids)?;
-            let bias_v: Vec<f32> = match &conv.conv.bias {
-                Some(b) => b.to_vec::<f32>()?,
-                None => vec![0.0; o],
-            };
-            let p = conv.conv.config().params();
-            let raw = Tensor::conv2d_act_cat(&[&xq], &qw, None, &p, None)?;
-            let (n, oc_n, oh, ow) = raw.dims4()?;
-            let hw = oh * ow;
-            let mut rv = raw.to_vec::<f32>()?;
-            let is_silu = conv.act == folo_nn::Activation::Silu;
-            for img in 0..n {
-                for oc in 0..oc_n {
-                    let (s, b) = (sc[oc], bias_v[oc]);
-                    let base = (img * oc_n + oc) * hw;
-                    for v in &mut rv[base..base + hw] {
-                        let y = v.round_ties_even().mul_add(s, b);
-                        *v = if is_silu { silu_q8(y) } else { y };
-                    }
-                }
-            }
-            let y = Tensor::from_vec(rv, [n, oc_n, oh, ow])?;
-            let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap_u8(t, q, grids))
+            let xq = quantize_pixels_tensor(x)?;
+            self.run_u8_stem(conv, &xq, 3, q, grids)
         } else {
             let y = conv.forward(x)?;
-            Ok(self.wrap_f32(y, q, grids))
+            Ok(self.wrap(y, q, grids, true))
         }
     }
 
     fn conv(&mut self, name: &str, conv: &ConvBnAct, parts: &[&Fq], res: Option<&Fq>) -> Result<Fq> {
-        let (y, ran_f32) = self.run(name, conv, parts, res)?;
-        let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, y.dims()[1])?;
-        if ran_f32 {
-            let y = match res {
-                Some(r) => r.t.add(&y)?,
-                None => y,
-            };
-            Ok(self.wrap_f32(y, q, grids))
-        } else {
-            let y = match res {
-                Some(r) => {
-                    let rg = self.grids_of(r);
-                    let rt = self.as_quantized_tensor(r, &rg)?;
-                    rt.add(&y)?
-                }
-                None => y,
-            };
-            let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap_u8(t, q, grids))
-        }
+        self.conv_inner(name, conv, parts, res, false)
     }
 
     fn conv_f32_out(&mut self, name: &str, conv: &ConvBnAct, parts: &[&Fq], res: Option<&Fq>) -> Result<Fq> {
-        let (y, ran_f32) = self.run(name, conv, parts, res)?;
-        let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, y.dims()[1])?;
-        let y = match res {
-            Some(r) if ran_f32 => r.t.add(&y)?,
-            Some(r) => {
-                let rg = self.grids_of(r);
-                let rt = self.as_quantized_tensor(r, &rg)?;
-                rt.add(&y)?
-            }
-            None => y,
-        };
-        Ok(self.wrap_f32(y, q, grids))
+        self.conv_inner(name, conv, parts, res, true)
     }
 
     fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &Fq) -> Result<Tensor> {
@@ -476,7 +417,7 @@ impl Exec for FakeQuant<'_> {
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<Fq> {
         let q = self.cal.param(name)?;
         let grids = self.cal.channel_params(name, x.dims()[1])?;
-        Ok(self.wrap_f32(x.clone(), q, grids))
+        Ok(self.wrap(x.clone(), q, grids, true))
     }
 
     fn dequantize(&mut self, x: &Fq) -> Result<Tensor> {
@@ -486,42 +427,27 @@ impl Exec for FakeQuant<'_> {
     fn narrow(&mut self, x: &Fq, start: usize, len: usize) -> Result<Fq> {
         let t = x.t.narrow(1, start, len)?;
         let gs = self.grids_of(x)[start..start + len].to_vec();
-        if self.f32_acts.contains(&x.t.id()) {
-            Ok(self.wrap_f32(t, x.q, gs))
-        } else {
-            Ok(self.wrap_u8(t, x.q, gs))
-        }
+        Ok(self.wrap_like(x, t, gs))
     }
 
     fn max_pool(&mut self, x: &Fq, k: usize) -> Result<Fq> {
         let t = x.t.max_pool2d(k, 1, k / 2)?;
         let gs = self.grids_of(x);
-        if self.f32_acts.contains(&x.t.id()) {
-            Ok(self.wrap_f32(t, x.q, gs))
-        } else {
-            Ok(self.wrap_u8(t, x.q, gs))
-        }
+        Ok(self.wrap_like(x, t, gs))
     }
 
     fn upsample2(&mut self, x: &Fq) -> Result<Fq> {
         let t = x.t.upsample_nearest2d(2)?;
         let gs = self.grids_of(x);
-        if self.f32_acts.contains(&x.t.id()) {
-            Ok(self.wrap_f32(t, x.q, gs))
-        } else {
-            Ok(self.wrap_u8(t, x.q, gs))
-        }
+        Ok(self.wrap_like(x, t, gs))
     }
 
     fn space_to_depth2_parts(&mut self, x: &Fq, _consumer_is_f32: bool) -> Result<[Fq; 4]> {
         let c = x.t.dims4()?.1;
         let spd = space_to_depth_2x2(&x.t)?;
         let gs = self.grids_of(x);
-        let is_f32 = self.f32_acts.contains(&x.t.id());
-        let mut mk = |phase: usize| -> Result<Fq> {
-            let t = spd.narrow(1, phase * c, c)?;
-            if is_f32 { Ok(self.wrap_f32(t, x.q, gs.clone())) } else { Ok(self.wrap_u8(t, x.q, gs.clone())) }
-        };
+        let mut mk =
+            |phase: usize| -> Result<Fq> { Ok(self.wrap_like(x, spd.narrow(1, phase * c, c)?, gs.clone())) };
         Ok([mk(0)?, mk(1)?, mk(2)?, mk(3)?])
     }
 

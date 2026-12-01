@@ -202,18 +202,92 @@ impl BoundaryGrids {
     }
 }
 
+/// Reusable layout + bias cache key shared by [`Key`] (`QConv`) and [`StemKey`] (`QStem`).
+struct LayoutBiasKey {
+    dims: Vec<usize>,
+    offset: usize,
+    strides: Vec<usize>,
+    silu: bool,
+    bias_cache: Option<Weak<BiasCache>>,
+    bias_bits: Vec<u32>,
+}
+
+impl LayoutBiasKey {
+    fn new(
+        dims: &[usize],
+        offset: usize,
+        strides: &[usize],
+        silu: bool,
+        out_channels: usize,
+        bias: Option<&Arc<BiasCache>>,
+    ) -> Self {
+        Self {
+            dims: dims.to_vec(),
+            offset,
+            strides: strides.to_vec(),
+            silu,
+            bias_cache: bias.map(Arc::downgrade),
+            bias_bits: match bias {
+                Some(b) => b.bits.to_vec(),
+                None => vec![0u32; out_channels],
+            },
+        }
+    }
+
+    fn matches(
+        &self,
+        dims: &[usize],
+        offset: usize,
+        strides: &[usize],
+        silu: bool,
+        out_channels: usize,
+        bias: Option<&Arc<BiasCache>>,
+    ) -> bool {
+        if self.silu != silu
+            || self.offset != offset
+            || self.dims.as_slice() != dims
+            || self.strides.as_slice() != strides
+        {
+            return false;
+        }
+        match (&self.bias_cache, bias) {
+            (Some(a), Some(b)) if a.strong_count() > 0 && Weak::as_ptr(a) == Arc::as_ptr(b) => true,
+            (None, None) => true,
+            (_, Some(b)) => self.bias_bits.as_slice() == b.bits.as_ref(),
+            (_, None) => self.bias_bits.len() == out_channels && self.bias_bits.iter().all(|&wb| wb == 0),
+        }
+    }
+}
+
+fn hash_bias(h: &mut FnvHasher, bias: Option<&Arc<BiasCache>>, out_channels: usize) {
+    match bias {
+        Some(b) => {
+            1u8.hash(h);
+            b.hash.hash(h);
+        }
+        None => {
+            0u8.hash(h);
+            out_channels.hash(h);
+        }
+    }
+}
+
+fn with_bias_vals<R>(bias: Option<&Arc<BiasCache>>, out_channels: usize, f: impl FnOnce(&[f32]) -> R) -> R {
+    match bias {
+        Some(b) => f(&b.vals),
+        None => f(&vec![0.0; out_channels]),
+    }
+}
+
 /// Everything a conv's packed weights are made from besides the weights' elements, kept with the packing so a
 /// hash collision cannot pass for a hit. Holds `Weak<BiasCache>` (not `Arc`) so `bias.storage.derived` remains
 /// the sole strong owner of `BiasCache` and an in-place bias write immediately drops its strong count to zero.
 pub(crate) struct Key {
-    pub(crate) layout: (Vec<usize>, usize, Vec<usize>),
-    pub(crate) geometry: [usize; 5],
-    pub(crate) silu: bool,
-    pub(crate) decouple: bool,
-    pub(crate) part_refs: Vec<(Arc<[Grid]>, usize, usize)>,
-    pub(crate) in_grids: Vec<(u32, u8)>,
-    pub(crate) bias_cache: Option<Weak<BiasCache>>,
-    pub(crate) bias_bits: Vec<u32>,
+    base: LayoutBiasKey,
+    geometry: [usize; 5],
+    decouple: bool,
+    part_refs: Vec<(Arc<[Grid]>, usize, usize)>,
+    in_grids: Vec<(u32, u8)>,
 }
 
 /// Minimal part metadata needed to hash, match, and pack a [`QConv`] without exposing `exec` internals.
@@ -235,7 +309,7 @@ impl<'a> PartKeyRef<'a> {
 
 impl Key {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn matches(
+    fn matches(
         &self,
         dims: &[usize],
         offset: usize,
@@ -247,12 +321,9 @@ impl Key {
         bias: Option<&Arc<BiasCache>>,
     ) -> bool {
         if self.geometry != geometry
-            || self.silu != silu
             || self.decouple != decouple
-            || self.layout.1 != offset
-            || self.layout.0.as_slice() != dims
-            || self.layout.2.as_slice() != strides
             || self.part_refs.len() != parts.len()
+            || !self.base.matches(dims, offset, strides, silu, geometry[1], bias)
         {
             return false;
         }
@@ -265,7 +336,7 @@ impl Key {
                 if p.channels != want_len {
                     return false;
                 }
-                for g in &p.grids_arc[p.grid_offset..p.grid_offset + p.channels] {
+                for g in p.grids() {
                     if self.in_grids.get(idx).copied() != Some((g.scale.to_bits(), g.zero)) {
                         return false;
                     }
@@ -276,72 +347,58 @@ impl Key {
                 return false;
             }
         }
-        match (&self.bias_cache, bias) {
-            (Some(a), Some(b)) if a.strong_count() > 0 && Weak::as_ptr(a) == Arc::as_ptr(b) => true,
-            (None, None) => true,
-            (_, Some(b)) => self.bias_bits.as_slice() == b.bits.as_ref(),
-            (_, None) => self.bias_bits.len() == geometry[1] && self.bias_bits.iter().all(|&wb| wb == 0),
-        }
+        true
     }
 }
 
 pub(crate) struct Packed {
-    pub(crate) key: Key,
-    pub(crate) conv: Arc<QConv>,
+    key: Key,
+    conv: Arc<QConv>,
 }
 
 pub(crate) struct StemKey {
-    pub(crate) layout: (Vec<usize>, usize, Vec<usize>),
-    pub(crate) geometry: [usize; 4],
-    pub(crate) silu: bool,
-    pub(crate) bias_cache: Option<Weak<BiasCache>>,
-    pub(crate) bias_bits: Vec<u32>,
-}
-
-impl StemKey {
-    pub(crate) fn matches(
-        &self,
-        dims: &[usize],
-        offset: usize,
-        strides: &[usize],
-        geometry: [usize; 4],
-        silu: bool,
-        bias: Option<&Arc<BiasCache>>,
-    ) -> bool {
-        if self.geometry != geometry
-            || self.silu != silu
-            || self.layout.1 != offset
-            || self.layout.0.as_slice() != dims
-            || self.layout.2.as_slice() != strides
-        {
-            return false;
-        }
-        match (&self.bias_cache, bias) {
-            (Some(a), Some(b)) if a.strong_count() > 0 && Weak::as_ptr(a) == Arc::as_ptr(b) => true,
-            (None, None) => true,
-            (_, Some(b)) => self.bias_bits.as_slice() == b.bits.as_ref(),
-            (_, None) => self.bias_bits.len() == geometry[0] && self.bias_bits.iter().all(|&wb| wb == 0),
-        }
-    }
+    base: LayoutBiasKey,
+    geometry: [usize; 4],
 }
 
 pub(crate) struct PackedStem {
-    pub(crate) key: StemKey,
-    pub(crate) stem: Arc<QStem>,
+    key: StemKey,
+    stem: Arc<QStem>,
 }
 
 /// Liveness tokens tying a `ScratchPool` step-cache entry directly to `weight.storage.derived` and
 /// `bias.storage.derived`: `StorageCell::write()` clears `derived` strictly under its write lock, so an
 /// overlapping or subsequent write drops the strong count to zero even when `storage_version()` bumped early.
-pub(crate) struct ConvLiveness {
-    pub(crate) packed: Weak<Packed>,
+pub(crate) struct Liveness<T> {
+    pub(crate) packed: Weak<T>,
     pub(crate) bias: Option<Weak<BiasCache>>,
 }
 
-/// Liveness tokens for a cached [`QStem`] tied directly to `weight.storage.derived` and `bias.storage.derived`.
-pub(crate) struct StemLiveness {
-    pub(crate) packed: Weak<PackedStem>,
-    pub(crate) bias: Option<Weak<BiasCache>>,
+impl<T> Liveness<T> {
+    #[inline]
+    pub(crate) fn is_live(&self) -> bool {
+        self.packed.strong_count() > 0 && self.bias.as_ref().is_none_or(|bw| bw.strong_count() > 0)
+    }
+}
+
+pub(crate) type ConvLiveness = Liveness<Packed>;
+pub(crate) type StemLiveness = Liveness<PackedStem>;
+
+fn load_derived_packed<P: Send + Sync + 'static, V: Clone>(
+    weight: &Tensor,
+    hash: u64,
+    bias_cache: Option<&Arc<BiasCache>>,
+    make_packed: impl FnOnce(&[f32]) -> P,
+    matches: impl FnOnce(&P) -> bool,
+    extract: impl FnOnce(&P) -> V,
+    fallback_pack: impl FnOnce(&[f32]) -> V,
+) -> Result<(V, Option<Liveness<P>>)> {
+    let kept = weight.derived_f32(hash, make_packed)?;
+    if matches(&kept) {
+        let live = Liveness { packed: Arc::downgrade(&kept), bias: bias_cache.map(Arc::downgrade) };
+        return Ok((extract(&kept), Some(live)));
+    }
+    Ok((fallback_pack(&weight.to_vec::<f32>()?), None))
 }
 
 /// Load or pack `conv`'s int8 weights for input `parts`, caching the result on `conv.conv.weight` via
@@ -355,97 +412,48 @@ pub(crate) fn load_qconv_view(
     let cfg = conv.conv.config();
     let geometry = [cfg.in_channels, cfg.out_channels, cfg.kernel, cfg.stride, cfg.padding];
     let silu = conv.act == Activation::Silu;
-
-    let decouple = if allow_decouple && parts.len() > 1 {
-        if parts.len() <= 8 {
-            let mut ms = [0.0f32; 8];
-            for (i, a) in parts.iter().enumerate() {
-                ms[i] = a.max_scale;
-            }
-            should_decouple_max_scales(&ms[..parts.len()])
-        } else {
-            let ms: Vec<f32> = parts.iter().map(|a| a.max_scale).collect();
-            should_decouple_max_scales(&ms)
-        }
-    } else {
-        false
-    };
-
+    let decouple = allow_decouple
+        && parts.len() > 1
+        && crate::model::attn_simd::with_stack_or_heap::<f32, 8, _>(parts.len(), 0.0, |ms| {
+            ms.iter_mut().zip(parts).for_each(|(d, a)| *d = a.max_scale);
+            should_decouple_max_scales(ms)
+        });
     let l = conv.conv.weight.layout();
     let (dims, offset, strides) = (l.shape().dims(), l.offset(), l.strides());
     let bias_cache = BiasCache::load(conv.conv.bias.as_ref())?;
     let mut h = FnvHasher::new();
-    0x7163_6f6e_7676_3500u64.hash(&mut h); // "qconvv5\0"
-    dims.hash(&mut h);
-    offset.hash(&mut h);
-    strides.hash(&mut h);
-    geometry.hash(&mut h);
-    silu.hash(&mut h);
-    decouple.hash(&mut h);
-    parts.len().hash(&mut h);
-    for a in parts {
-        a.channels.hash(&mut h);
-        a.grids_hash.hash(&mut h);
-    }
-    match &bias_cache {
-        Some(b) => {
-            1u8.hash(&mut h);
-            b.hash.hash(&mut h);
-        }
-        None => {
-            0u8.hash(&mut h);
-            cfg.out_channels.hash(&mut h);
-        }
-    }
-    let make_key = || Key {
-        layout: (dims.to_vec(), offset, strides.to_vec()),
-        geometry,
-        silu,
-        decouple,
-        part_refs: parts.iter().map(|a| (a.grids_arc.clone(), a.grid_offset, a.channels)).collect(),
-        in_grids: parts.iter().flat_map(|a| a.grids().iter().map(|g| (g.scale.to_bits(), g.zero))).collect(),
-        bias_cache: bias_cache.as_ref().map(Arc::downgrade),
-        bias_bits: match &bias_cache {
-            Some(b) => b.bits.to_vec(),
-            None => vec![0u32; cfg.out_channels],
-        },
-    };
+    (0x7163_6f6e_7676_3500u64, dims, offset, strides, geometry, silu, decouple, parts.len()).hash(&mut h);
+    parts.iter().for_each(|a| (a.channels, a.grids_hash).hash(&mut h));
+    hash_bias(&mut h, bias_cache.as_ref(), cfg.out_channels);
+
     let pack = |w: &[f32]| {
         let part_grids: Vec<&[Grid]> = parts.iter().map(PartKeyRef::grids).collect();
         let shape = (cfg.out_channels, cfg.in_channels, cfg.kernel);
-        match &bias_cache {
-            Some(b) => Arc::new(QConv::new_parts(
-                w,
-                &b.vals,
-                shape,
-                cfg.stride,
-                cfg.padding,
-                silu,
-                &part_grids,
-                decouple,
-            )),
-            None => {
-                let zeros = vec![0.0; cfg.out_channels];
-                Arc::new(QConv::new_parts(
-                    w,
-                    &zeros,
-                    shape,
-                    cfg.stride,
-                    cfg.padding,
-                    silu,
-                    &part_grids,
-                    decouple,
-                ))
-            }
-        }
+        with_bias_vals(bias_cache.as_ref(), cfg.out_channels, |b| {
+            Arc::new(QConv::new_parts(w, b, shape, cfg.stride, cfg.padding, silu, &part_grids, decouple))
+        })
     };
-    let kept = conv.conv.weight.derived_f32(h.finish(), |w| Packed { key: make_key(), conv: pack(w) })?;
-    if kept.key.matches(dims, offset, strides, geometry, silu, decouple, parts, bias_cache.as_ref()) {
-        let liveness =
-            ConvLiveness { packed: Arc::downgrade(&kept), bias: bias_cache.as_ref().map(Arc::downgrade) };
-        return Ok((kept.conv.clone(), Some(liveness)));
-    }
-    Ok((pack(&conv.conv.weight.to_vec::<f32>()?), None))
+    load_derived_packed(
+        &conv.conv.weight,
+        h.finish(),
+        bias_cache.as_ref(),
+        |w| Packed {
+            key: Key {
+                base: LayoutBiasKey::new(dims, offset, strides, silu, cfg.out_channels, bias_cache.as_ref()),
+                geometry,
+                decouple,
+                part_refs: parts.iter().map(|a| (a.grids_arc.clone(), a.grid_offset, a.channels)).collect(),
+                in_grids: parts
+                    .iter()
+                    .flat_map(|a| a.grids().iter().map(|g| (g.scale.to_bits(), g.zero)))
+                    .collect(),
+            },
+            conv: pack(w),
+        },
+        |p| p.key.matches(dims, offset, strides, geometry, silu, decouple, parts, bias_cache.as_ref()),
+        |p| p.conv.clone(),
+        pack,
+    )
 }
 
 /// Load or pack the 3-channel stem's `u8` weights, cached on `conv.conv.weight` (zero heap allocations on hit).
@@ -458,46 +466,30 @@ pub(crate) fn load_qstem(conv: &ConvBnAct) -> Result<(Arc<QStem>, Option<StemLiv
     let (dims, offset, strides) = (l.shape().dims(), l.offset(), l.strides());
     let bias_cache = BiasCache::load(conv.conv.bias.as_ref())?;
     let mut h = FnvHasher::new();
-    0x7173_7465_6d76_3500u64.hash(&mut h); // "qstemv5\0"
-    dims.hash(&mut h);
-    offset.hash(&mut h);
-    strides.hash(&mut h);
-    geometry.hash(&mut h);
-    silu.hash(&mut h);
-    match &bias_cache {
-        Some(b) => {
-            1u8.hash(&mut h);
-            b.hash.hash(&mut h);
-        }
-        None => {
-            0u8.hash(&mut h);
-            cfg.out_channels.hash(&mut h);
-        }
-    }
-    let make_key = || StemKey {
-        layout: (dims.to_vec(), offset, strides.to_vec()),
-        geometry,
-        silu,
-        bias_cache: bias_cache.as_ref().map(Arc::downgrade),
-        bias_bits: match &bias_cache {
-            Some(b) => b.bits.to_vec(),
-            None => vec![0u32; cfg.out_channels],
+    (0x7173_7465_6d76_3500u64, dims, offset, strides, geometry, silu).hash(&mut h);
+    hash_bias(&mut h, bias_cache.as_ref(), cfg.out_channels);
+
+    let pack = |w: &[f32]| {
+        with_bias_vals(bias_cache.as_ref(), cfg.out_channels, |b| {
+            Arc::new(QStem::new(w, b, (cfg.out_channels, cfg.kernel), cfg.stride, cfg.padding, silu))
+        })
+    };
+    load_derived_packed(
+        &conv.conv.weight,
+        h.finish(),
+        bias_cache.as_ref(),
+        |w| PackedStem {
+            key: StemKey {
+                base: LayoutBiasKey::new(dims, offset, strides, silu, cfg.out_channels, bias_cache.as_ref()),
+                geometry,
+            },
+            stem: pack(w),
         },
-    };
-    let pack = |w: &[f32]| match &bias_cache {
-        Some(b) => {
-            Arc::new(QStem::new(w, &b.vals, (cfg.out_channels, cfg.kernel), cfg.stride, cfg.padding, silu))
-        }
-        None => {
-            let zeros = vec![0.0; cfg.out_channels];
-            Arc::new(QStem::new(w, &zeros, (cfg.out_channels, cfg.kernel), cfg.stride, cfg.padding, silu))
-        }
-    };
-    let kept = conv.conv.weight.derived_f32(h.finish(), |w| PackedStem { key: make_key(), stem: pack(w) })?;
-    if kept.key.matches(dims, offset, strides, geometry, silu, bias_cache.as_ref()) {
-        let liveness =
-            StemLiveness { packed: Arc::downgrade(&kept), bias: bias_cache.as_ref().map(Arc::downgrade) };
-        return Ok((kept.stem.clone(), Some(liveness)));
-    }
-    Ok((pack(&conv.conv.weight.to_vec::<f32>()?), None))
+        |p| {
+            p.key.geometry == geometry
+                && p.key.base.matches(dims, offset, strides, silu, cfg.out_channels, bias_cache.as_ref())
+        },
+        |p| p.stem.clone(),
+        pack,
+    )
 }
