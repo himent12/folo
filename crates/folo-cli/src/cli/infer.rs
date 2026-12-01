@@ -14,14 +14,7 @@ pub enum HeadArg {
     O2o,
 }
 
-impl From<HeadArg> for folo_vision::model::HeadMode {
-    fn from(h: HeadArg) -> Self {
-        match h {
-            HeadArg::O2m => folo_vision::model::HeadMode::O2m,
-            HeadArg::O2o => folo_vision::model::HeadMode::O2o,
-        }
-    }
-}
+impl_enum_from!(HeadArg => folo_vision::model::HeadMode { O2m, O2o });
 
 /// Box fusion after NMS (docs/MODEL.md §9.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -36,16 +29,7 @@ pub enum FusionArg {
     Sebf,
 }
 
-impl From<FusionArg> for folo_vision::fusion::BoxFusion {
-    fn from(f: FusionArg) -> Self {
-        match f {
-            FusionArg::None => folo_vision::fusion::BoxFusion::None,
-            FusionArg::Vote => folo_vision::fusion::BoxFusion::Vote,
-            FusionArg::Dfl => folo_vision::fusion::BoxFusion::Dfl,
-            FusionArg::Sebf => folo_vision::fusion::BoxFusion::Sebf,
-        }
-    }
-}
+impl_enum_from!(FusionArg => folo_vision::fusion::BoxFusion { None, Vote, Dfl, Sebf });
 
 /// How the boxes NMS keeps are scored (docs/MODEL.md §9.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -69,18 +53,7 @@ pub enum ScoreArg {
     DflCgr,
 }
 
-impl From<ScoreArg> for folo_vision::fusion::ScoreRule {
-    fn from(s: ScoreArg) -> Self {
-        match s {
-            ScoreArg::None => folo_vision::fusion::ScoreRule::None,
-            ScoreArg::Consensus => folo_vision::fusion::ScoreRule::Consensus,
-            ScoreArg::Elc => folo_vision::fusion::ScoreRule::Elc,
-            ScoreArg::DflConsensus => folo_vision::fusion::ScoreRule::DflConsensus,
-            ScoreArg::DflRepulse => folo_vision::fusion::ScoreRule::DflRepulse,
-            ScoreArg::DflCgr => folo_vision::fusion::ScoreRule::DflCgr,
-        }
-    }
-}
+impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr });
 
 /// Dataset split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -93,15 +66,7 @@ pub enum SplitArg {
     Test,
 }
 
-impl From<SplitArg> for folo_data::Split {
-    fn from(s: SplitArg) -> Self {
-        match s {
-            SplitArg::Train => folo_data::Split::Train,
-            SplitArg::Val => folo_data::Split::Val,
-            SplitArg::Test => folo_data::Split::Test,
-        }
-    }
-}
+impl_enum_from!(SplitArg => folo_data::Split { Train, Val, Test });
 
 /// Precision of `val` and `predict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -449,14 +414,7 @@ pub enum TileMergeArg {
     Iou,
 }
 
-impl From<TileMergeArg> for folo_vision::TileMergeMetric {
-    fn from(m: TileMergeArg) -> Self {
-        match m {
-            TileMergeArg::Ios => folo_vision::TileMergeMetric::Ios,
-            TileMergeArg::Iou => folo_vision::TileMergeMetric::Iou,
-        }
-    }
-}
+impl_enum_from!(TileMergeArg => folo_vision::TileMergeMetric { Ios, Iou });
 
 /// Export format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

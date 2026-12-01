@@ -1,7 +1,4 @@
-//! Shared numeric validation bounds for CLI arguments.
-//!
-//! Runtime argument validation (`infer`, `quantize`, `dataset`, `label`) and `folo describe` both read from this
-//! module so accepted numeric ranges never drift between validation errors, `--help`, and `folo describe --json`.
+//! Shared numeric validation bounds for CLI arguments, read by both runtime validation and `folo describe`.
 
 use serde_json::{Map, Value, json};
 
@@ -19,6 +16,13 @@ impl BoundValue {
         match self {
             Self::Int(v) => json!(v),
             Self::Float(v) => json!(v),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Float(f) => f,
         }
     }
 }
@@ -39,140 +43,92 @@ pub struct NumericBounds {
 }
 
 impl NumericBounds {
+    const fn new(
+        min: Option<BoundValue>,
+        max: Option<BoundValue>,
+        min_inclusive: bool,
+        max_inclusive: bool,
+        multiple_of: Option<u64>,
+    ) -> Self {
+        Self { min, max, min_inclusive, max_inclusive, multiple_of }
+    }
+
     /// Inclusive integer range `[min..=max]`.
     pub const fn int_range(min: u64, max: u64) -> Self {
-        Self {
-            min: Some(BoundValue::Int(min)),
-            max: Some(BoundValue::Int(max)),
-            min_inclusive: true,
-            max_inclusive: true,
-            multiple_of: None,
-        }
+        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None)
     }
 
     /// Lower-bounded integer `[>= min]`.
     pub const fn int_min(min: u64) -> Self {
-        Self {
-            min: Some(BoundValue::Int(min)),
-            max: None,
-            min_inclusive: true,
-            max_inclusive: true,
-            multiple_of: None,
-        }
+        Self::new(Some(BoundValue::Int(min)), None, true, true, None)
     }
 
     /// Inclusive integer range `[min..=max]` restricted to multiples of `step`.
     pub const fn int_range_multiple(min: u64, max: u64, step: u64) -> Self {
-        Self {
-            min: Some(BoundValue::Int(min)),
-            max: Some(BoundValue::Int(max)),
-            min_inclusive: true,
-            max_inclusive: true,
-            multiple_of: Some(step),
-        }
+        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, Some(step))
     }
 
     /// Lower-bounded integer `[>= min]` restricted to multiples of `step`.
     pub const fn int_min_multiple(min: u64, step: u64) -> Self {
-        Self {
-            min: Some(BoundValue::Int(min)),
-            max: None,
-            min_inclusive: true,
-            max_inclusive: true,
-            multiple_of: Some(step),
-        }
+        Self::new(Some(BoundValue::Int(min)), None, true, true, Some(step))
     }
 
     /// Floating-point range with configurable endpoint inclusivity.
     pub const fn float_range(min: f64, min_inclusive: bool, max: f64, max_inclusive: bool) -> Self {
-        Self {
-            min: Some(BoundValue::Float(min)),
-            max: Some(BoundValue::Float(max)),
+        Self::new(
+            Some(BoundValue::Float(min)),
+            Some(BoundValue::Float(max)),
             min_inclusive,
             max_inclusive,
-            multiple_of: None,
-        }
+            None,
+        )
     }
 
-    /// Lower-bounded finite float `[>= min]`.
+    /// Lower-bounded finite float `[>= min]` or `(> min)`.
     pub const fn float_min(min: f64, min_inclusive: bool) -> Self {
-        Self {
-            min: Some(BoundValue::Float(min)),
-            max: None,
-            min_inclusive,
-            max_inclusive: true,
-            multiple_of: None,
-        }
+        Self::new(Some(BoundValue::Float(min)), None, min_inclusive, true, None)
     }
 
     /// Whether an unsigned integer value satisfies these bounds.
     pub fn contains_u64(self, v: u64) -> bool {
-        if let Some(min) = self.min {
-            let ok = match min {
-                BoundValue::Int(lo) => {
-                    if self.min_inclusive {
-                        v >= lo
-                    } else {
-                        v > lo
-                    }
+        let min_ok = self.min.is_none_or(|b| match b {
+            BoundValue::Int(lo) => {
+                if self.min_inclusive {
+                    v >= lo
+                } else {
+                    v > lo
                 }
-                BoundValue::Float(lo) => {
-                    if !lo.is_finite() {
-                        false
-                    } else if lo < 0.0 {
-                        true
-                    } else if lo == 0.0 {
-                        self.min_inclusive || v > 0
-                    } else {
-                        let floor = lo.floor();
-                        if floor >= (u64::MAX as f64) {
-                            false
-                        } else {
-                            let k = floor as u64;
-                            if lo == floor && self.min_inclusive { v >= k } else { v > k }
-                        }
-                    }
-                }
-            };
-            if !ok {
-                return false;
             }
-        }
-        if let Some(max) = self.max {
-            let ok = match max {
-                BoundValue::Int(hi) => {
-                    if self.max_inclusive {
-                        v <= hi
-                    } else {
-                        v < hi
-                    }
+            BoundValue::Float(lo) if !lo.is_finite() => false,
+            BoundValue::Float(lo) if lo < 0.0 => true,
+            BoundValue::Float(0.0) => self.min_inclusive || v > 0,
+            BoundValue::Float(lo) => {
+                let floor = lo.floor();
+                floor < u64::MAX as f64 && {
+                    let k = floor as u64;
+                    if lo == floor && self.min_inclusive { v >= k } else { v > k }
                 }
-                BoundValue::Float(hi) => {
-                    if !hi.is_finite() || hi < 0.0 {
-                        false
-                    } else if hi == 0.0 {
-                        self.max_inclusive && v == 0
-                    } else {
-                        let floor = hi.floor();
-                        if floor >= (u64::MAX as f64) {
-                            true
-                        } else {
-                            let k = floor as u64;
-                            if hi == floor && !self.max_inclusive { v < k } else { v <= k }
-                        }
-                    }
-                }
-            };
-            if !ok {
-                return false;
             }
-        }
-        if let Some(step) = self.multiple_of
-            && (step == 0 || !v.is_multiple_of(step))
-        {
-            return false;
-        }
-        true
+        });
+        let max_ok = self.max.is_none_or(|b| match b {
+            BoundValue::Int(hi) => {
+                if self.max_inclusive {
+                    v <= hi
+                } else {
+                    v < hi
+                }
+            }
+            BoundValue::Float(hi) if !hi.is_finite() || hi < 0.0 => false,
+            BoundValue::Float(0.0) => self.max_inclusive && v == 0,
+            BoundValue::Float(hi) => {
+                let floor = hi.floor();
+                floor >= u64::MAX as f64 || {
+                    let k = floor as u64;
+                    if hi == floor && !self.max_inclusive { v < k } else { v <= k }
+                }
+            }
+        });
+        min_ok && max_ok && self.multiple_of.is_none_or(|step| step > 0 && v.is_multiple_of(step))
     }
 
     /// Whether a finite floating-point value satisfies these bounds (`NaN` and infinities always fail).
@@ -180,51 +136,31 @@ impl NumericBounds {
         if !v.is_finite() {
             return false;
         }
-        if let Some(min) = self.min {
-            let lo = match min {
-                BoundValue::Int(n) => n as f64,
-                BoundValue::Float(f) => f,
-            };
-            if !lo.is_finite() {
-                return false;
-            }
-            let ok = if self.min_inclusive { v >= lo } else { v > lo };
-            if !ok {
-                return false;
-            }
-        }
-        if let Some(max) = self.max {
-            let hi = match max {
-                BoundValue::Int(n) => n as f64,
-                BoundValue::Float(f) => f,
-            };
-            if !hi.is_finite() {
-                return false;
-            }
-            let ok = if self.max_inclusive { v <= hi } else { v < hi };
-            if !ok {
-                return false;
-            }
-        }
-        if let Some(step) = self.multiple_of
-            && (step == 0 || (v % (step as f64)) != 0.0)
-        {
-            return false;
-        }
-        true
+        let min_ok = self.min.is_none_or(|b| {
+            let lo = b.as_f64();
+            lo.is_finite() && if self.min_inclusive { v >= lo } else { v > lo }
+        });
+        let max_ok = self.max.is_none_or(|b| {
+            let hi = b.as_f64();
+            hi.is_finite() && if self.max_inclusive { v <= hi } else { v < hi }
+        });
+        min_ok && max_ok && self.multiple_of.is_none_or(|step| step > 0 && (v % step as f64) == 0.0)
     }
 
-    /// Serializes the active bounds as a JSON object (`minimum` / `exclusive_minimum`,
-    /// `maximum` / `exclusive_maximum`, `multiple_of`).
+    /// Serializes active bounds as a JSON object (`minimum`/`exclusive_minimum`, `maximum`/`exclusive_maximum`, `multiple_of`).
     pub fn to_json(self) -> Value {
         let mut map = Map::new();
         if let Some(min) = self.min {
-            let key = if self.min_inclusive { "minimum" } else { "exclusive_minimum" };
-            map.insert(key.into(), min.to_json());
+            map.insert(
+                if self.min_inclusive { "minimum" } else { "exclusive_minimum" }.into(),
+                min.to_json(),
+            );
         }
         if let Some(max) = self.max {
-            let key = if self.max_inclusive { "maximum" } else { "exclusive_maximum" };
-            map.insert(key.into(), max.to_json());
+            map.insert(
+                if self.max_inclusive { "maximum" } else { "exclusive_maximum" }.into(),
+                max.to_json(),
+            );
         }
         if let Some(step) = self.multiple_of {
             map.insert("multiple_of".into(), json!(step));
@@ -252,10 +188,10 @@ pub const INFER_IMGSZ_MAX: u32 = 8192;
 /// Square input size for `predict`, `export`, and `quantize`: `32..=8192`, multiple of 32.
 pub const INFER_IMGSZ: NumericBounds =
     NumericBounds::int_range_multiple(IMGSZ_STRIDE, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
-/// Square input size for `val`: `>= 32`, multiple of 32 (no 8192 upper cap, matching `val::check_config`).
+/// Square input size for `val`: `>= 32`, multiple of 32.
 pub const VAL_IMGSZ: NumericBounds = NumericBounds::int_min_multiple(IMGSZ_STRIDE, IMGSZ_STRIDE);
 
-/// `folo train` bounds (matching `folo_vision::TrainConfig::validate` and `folo_data::AugmentConfig::validate`).
+/// `folo train --epochs`.
 pub const TRAIN_EPOCHS: NumericBounds = NumericBounds::int_range(1, 10_000);
 /// `folo train --auto-batch-target`.
 pub const TRAIN_AUTO_BATCH_TARGET: NumericBounds = NumericBounds::float_range(
@@ -314,14 +250,12 @@ pub const BENCH_GENERATED_IMGSZ: NumericBounds = NumericBounds::int_range(
     folo_server::bench::GENERATED_MIN_IMGSZ as u64,
     folo_server::bench::GENERATED_MAX_IMGSZ as u64,
 );
-/// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`, matching `folo_server::bench::MAX_SEED`).
+/// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).
 pub const BENCH_SEED: NumericBounds = NumericBounds::int_range(0, (1u64 << 53) - 1);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
-    // `folo serve`
     ("folo serve", "port", SERVE_PORT),
-    // `folo train`
     ("folo train", "epochs", TRAIN_EPOCHS),
     ("folo train", "auto_batch_target", TRAIN_AUTO_BATCH_TARGET),
     ("folo train", "imgsz", TRAIN_IMGSZ),
@@ -337,7 +271,6 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo train", "max_hours", CLOUD_MAX_HOURS),
     ("folo train", "disk_gb", CLOUD_DISK_GB),
     ("folo train", "max_preempt_retries", CLOUD_MAX_PREEMPT_RETRIES),
-    // `folo val`
     ("folo val", "batch", POSITIVE_INT),
     ("folo val", "imgsz", VAL_IMGSZ),
     ("folo val", "conf", UNIT_INTERVAL),
@@ -348,7 +281,6 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo val", "diag_conf", UNIT_INTERVAL),
     ("folo val", "diag_tp_iou", UNIT_INTERVAL),
     ("folo val", "diag_bg_iou", UNIT_INTERVAL),
-    // `folo predict`
     ("folo predict", "conf", UNIT_INTERVAL),
     ("folo predict", "iou", UNIT_INTERVAL),
     ("folo predict", "max_det", POSITIVE_INT),
@@ -363,29 +295,22 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo predict", "track_new_thresh", UNIT_INTERVAL),
     ("folo predict", "track_match_iou", UNIT_INTERVAL),
     ("folo predict", "track_min_hits", POSITIVE_INT),
-    // `folo export`
     ("folo export", "imgsz", INFER_IMGSZ),
     ("folo export", "batch", POSITIVE_INT),
     ("folo export", "max_det", POSITIVE_INT),
-    // `folo quantize`
     ("folo quantize", "images", POSITIVE_INT),
     ("folo quantize", "tail", QUANTIZE_TAIL),
     ("folo quantize", "imgsz", INFER_IMGSZ),
     ("folo quantize", "batch", POSITIVE_INT),
     ("folo quantize", "max_f32_macs", UNIT_INTERVAL),
-    // `folo dataset check`
     ("folo dataset check", "dhash_threshold", DHASH_THRESHOLD),
-    // `folo dataset synth`
     ("folo dataset synth", "images", SYNTH_IMAGES),
     ("folo dataset synth", "imgsz", SYNTH_IMGSZ),
     ("folo dataset synth", "val_frac", UNIT_INTERVAL),
-    // `folo dataset split`
     ("folo dataset split", "val", UNIT_INTERVAL),
     ("folo dataset split", "test", UNIT_INTERVAL),
-    // `folo dataset merge`
     ("folo dataset merge", "val", UNIT_INTERVAL),
     ("folo dataset merge", "test", UNIT_INTERVAL),
-    // `folo dataset filter`
     ("folo dataset filter", "min_box_area", UNIT_INTERVAL),
     ("folo dataset filter", "max_box_area", UNIT_INTERVAL),
     ("folo dataset filter", "min_box_width", NON_NEGATIVE_FLOAT),
@@ -396,7 +321,6 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo dataset filter", "max_image_width", POSITIVE_INT),
     ("folo dataset filter", "min_image_height", POSITIVE_INT),
     ("folo dataset filter", "max_image_height", POSITIVE_INT),
-    // `folo label`
     ("folo label start", "batch", LABEL_BATCH),
     ("folo label start", "parallel", LABEL_PARALLEL),
     ("folo label status", "log", LABEL_LOG),
@@ -405,7 +329,6 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo label view", "from", POSITIVE_INT),
     ("folo label set", "remove", POSITIVE_INT),
     ("folo label export", "val_fraction", LABEL_VAL_FRACTION),
-    // `folo bench`
     ("folo bench create", "images", BENCH_MAX_IMAGES),
     ("folo bench create", "imgsz", BENCH_GENERATED_IMGSZ),
     ("folo bench create", "max_images", BENCH_MAX_IMAGES),
@@ -419,10 +342,6 @@ pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
 }
 
 /// Peer arguments unconditionally required whenever an argument is supplied, keyed by `(command_path, arg_id)`.
-///
-/// `clap` enforces these via `#[arg(requires = ...)]`, but `clap_builder` does not expose a public `requires`
-/// getter for reflection, so `folo describe` reads this table and unit tests verify every entry against the real
-/// clap parser.
 pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo serve", "tls_cert", &["tls_key"]),
     ("folo serve", "tls_key", &["tls_cert"]),
@@ -450,9 +369,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "max_preempt_retries", &["cloud"]),
 ];
 
-/// Peer arguments required when an env-backed argument is passed explicitly on the command line (enforced at
-/// runtime rather than by clap so ambient environment variables like `FOLO_DATA_DIR` / `FOLO_SERVER` do not break
-/// unrelated local runs).
+/// Peer arguments required when an env-backed argument is passed explicitly on the command line.
 pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "data_dir", &["cloud"]),
     ("folo train", "server", &["cloud"]),
@@ -460,8 +377,7 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "tls_ca", &["cloud"]),
 ];
 
-/// Effective default values for conditional `Option<T>` arguments that cannot carry clap `default_value_t`
-/// without tripping `requires = ...` or losing presence detection, keyed by `(command_path, arg_id)`.
+/// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
     ("folo train", "auto_batch_target", "0.80"),
     ("folo train", "max_hours", "12"),
@@ -489,85 +405,61 @@ mod tests {
 
     #[test]
     fn contains_f64_handles_inclusive_exclusive_nonfinite_and_multiple_of() {
-        // Inclusive [0..=1]
-        assert!(UNIT_INTERVAL.contains_f64(0.0));
-        assert!(UNIT_INTERVAL.contains_f64(0.5));
-        assert!(UNIT_INTERVAL.contains_f64(1.0));
-        assert!(!UNIT_INTERVAL.contains_f64(-0.001));
-        assert!(!UNIT_INTERVAL.contains_f64(1.001));
-        assert!(!UNIT_INTERVAL.contains_f64(f64::NAN));
-        assert!(!UNIT_INTERVAL.contains_f64(f64::INFINITY));
-        assert!(!UNIT_INTERVAL.contains_f64(f64::NEG_INFINITY));
-
-        // Open (0, 0.5) and (0, 10)
-        assert!(!QUANTIZE_TAIL.contains_f64(0.0));
-        assert!(QUANTIZE_TAIL.contains_f64(1e-4));
-        assert!(!QUANTIZE_TAIL.contains_f64(0.5));
-        assert!(!QUANTIZE_TAIL.contains_f64(f64::NAN));
-        assert!(!TRAIN_LR0.contains_f64(0.0));
-        assert!(TRAIN_LR0.contains_f64(0.01));
-        assert!(!TRAIN_LR0.contains_f64(10.0));
-
-        // Half-open (0, 1] and [0, 1)
-        assert!(!TRAIN_LRF.contains_f64(0.0));
-        assert!(TRAIN_LRF.contains_f64(1.0));
-        assert!(TRAIN_SCALE.contains_f64(0.0));
-        assert!(!TRAIN_SCALE.contains_f64(1.0));
-
-        // Lower-bounded >= 0
-        assert!(NON_NEGATIVE_FLOAT.contains_f64(0.0));
-        assert!(NON_NEGATIVE_FLOAT.contains_f64(100.0));
-        assert!(!NON_NEGATIVE_FLOAT.contains_f64(-1e-9));
-        assert!(!NON_NEGATIVE_FLOAT.contains_f64(f64::INFINITY));
-        assert!(!NON_NEGATIVE_FLOAT.contains_f64(f64::NAN));
-
-        // Integer multiple_of enforced for floats too (and step 0 rejected)
-        assert!(INFER_IMGSZ.contains_f64(32.0));
-        assert!(INFER_IMGSZ.contains_f64(640.0));
-        assert!(!INFER_IMGSZ.contains_f64(33.0));
-        assert!(!INFER_IMGSZ.contains_f64(32.5));
-        assert!(!NumericBounds::int_min_multiple(1, 0).contains_f64(32.0));
+        let cases: &[(NumericBounds, &[f64], &[f64])] = &[
+            (UNIT_INTERVAL, &[0.0, 0.5, 1.0], &[-0.001, 1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+            (QUANTIZE_TAIL, &[1e-4], &[0.0, 0.5, f64::NAN]),
+            (TRAIN_LR0, &[0.01], &[0.0, 10.0]),
+            (TRAIN_LRF, &[1.0], &[0.0]),
+            (TRAIN_SCALE, &[0.0], &[1.0]),
+            (NON_NEGATIVE_FLOAT, &[0.0, 100.0], &[-1e-9, f64::INFINITY, f64::NAN]),
+            (INFER_IMGSZ, &[32.0, 640.0], &[33.0, 32.5]),
+            (NumericBounds::int_min_multiple(1, 0), &[], &[32.0]),
+        ];
+        for &(b, ok, bad) in cases {
+            for &v in ok {
+                assert!(b.contains_f64(v), "{b:?} should accept {v}");
+            }
+            for &v in bad {
+                assert!(!b.contains_f64(v), "{b:?} should reject {v}");
+            }
+        }
     }
 
     #[test]
     fn contains_u64_enforces_int_float_and_multiple_of_bounds() {
-        assert!(!POSITIVE_INT.contains_u64(0));
-        assert!(POSITIVE_INT.contains_u64(1));
-        assert!(INFER_IMGSZ.contains_u64(32));
-        assert!(INFER_IMGSZ.contains_u64(8192));
-        assert!(!INFER_IMGSZ.contains_u64(0));
-        assert!(!INFER_IMGSZ.contains_u64(33));
-        assert!(!INFER_IMGSZ.contains_u64(8224));
-        assert!(!NumericBounds::int_min_multiple(1, 0).contains_u64(32));
-
-        assert!(BENCH_SEED.contains_u64(0));
-        assert!(BENCH_SEED.contains_u64((1u64 << 53) - 1));
-        assert!(!BENCH_SEED.contains_u64(1u64 << 53));
-
-        // Float bounds are enforced on u64 rather than silently bypassed
-        assert!(UNIT_INTERVAL.contains_u64(0));
-        assert!(UNIT_INTERVAL.contains_u64(1));
-        assert!(!UNIT_INTERVAL.contains_u64(2));
-        assert!(!UNIT_INTERVAL.contains_u64(42));
-        assert!(!QUANTIZE_TAIL.contains_u64(0));
-        assert!(!QUANTIZE_TAIL.contains_u64(1));
-        assert!(TRAIN_SCALE.contains_u64(0));
-        assert!(!TRAIN_SCALE.contains_u64(1));
-        assert!(!TRAIN_LR0.contains_u64(0));
-        assert!(TRAIN_LR0.contains_u64(1));
-        assert!(TRAIN_LR0.contains_u64(9));
-        assert!(!TRAIN_LR0.contains_u64(10));
-        assert!(!NumericBounds::float_range(f64::NAN, true, 1.0, true).contains_u64(0));
+        let cases: &[(NumericBounds, &[u64], &[u64])] = &[
+            (POSITIVE_INT, &[1], &[0]),
+            (INFER_IMGSZ, &[32, 8192], &[0, 33, 8224]),
+            (NumericBounds::int_min_multiple(1, 0), &[], &[32]),
+            (BENCH_SEED, &[0, (1u64 << 53) - 1], &[1u64 << 53]),
+            (UNIT_INTERVAL, &[0, 1], &[2, 42]),
+            (QUANTIZE_TAIL, &[], &[0, 1]),
+            (TRAIN_SCALE, &[0], &[1]),
+            (TRAIN_LR0, &[1, 9], &[0, 10]),
+            (NumericBounds::float_range(f64::NAN, true, 1.0, true), &[], &[0]),
+        ];
+        for &(b, ok, bad) in cases {
+            for &v in ok {
+                assert!(b.contains_u64(v), "{b:?} should accept {v}");
+            }
+            for &v in bad {
+                assert!(!b.contains_u64(v), "{b:?} should reject {v}");
+            }
+        }
     }
 
     #[test]
     fn to_json_serializes_active_keys_only() {
-        assert_eq!(UNIT_INTERVAL.to_json(), json!({ "minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(POSITIVE_INT.to_json(), json!({ "minimum": 1 }));
-        assert_eq!(INFER_IMGSZ.to_json(), json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 }));
-        assert_eq!(VAL_IMGSZ.to_json(), json!({ "minimum": 32, "multiple_of": 32 }));
-        assert_eq!(TRAIN_LR0.to_json(), json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 }));
-        assert_eq!(TRAIN_LRF.to_json(), json!({ "exclusive_minimum": 0.0, "maximum": 1.0 }));
-        assert_eq!(TRAIN_SCALE.to_json(), json!({ "minimum": 0.0, "exclusive_maximum": 1.0 }));
+        for (b, want) in [
+            (UNIT_INTERVAL, json!({ "minimum": 0.0, "maximum": 1.0 })),
+            (POSITIVE_INT, json!({ "minimum": 1 })),
+            (INFER_IMGSZ, json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })),
+            (VAL_IMGSZ, json!({ "minimum": 32, "multiple_of": 32 })),
+            (TRAIN_LR0, json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
+            (TRAIN_LRF, json!({ "exclusive_minimum": 0.0, "maximum": 1.0 })),
+            (TRAIN_SCALE, json!({ "minimum": 0.0, "exclusive_maximum": 1.0 })),
+        ] {
+            assert_eq!(b.to_json(), want);
+        }
     }
 }

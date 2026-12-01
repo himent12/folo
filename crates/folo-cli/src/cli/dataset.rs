@@ -68,14 +68,7 @@ pub enum ClassNormalizeArg {
     CaseAndWhitespace,
 }
 
-impl From<ClassNormalizeArg> for folo_data::ClassNormalize {
-    fn from(n: ClassNormalizeArg) -> Self {
-        match n {
-            ClassNormalizeArg::Exact => folo_data::ClassNormalize::Exact,
-            ClassNormalizeArg::CaseAndWhitespace => folo_data::ClassNormalize::CaseAndWhitespace,
-        }
-    }
-}
+impl_enum_from!(ClassNormalizeArg => folo_data::ClassNormalize { Exact, CaseAndWhitespace });
 
 /// How splits from input datasets are combined during `folo dataset merge`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -103,14 +96,7 @@ pub enum CollisionArg {
     AlwaysPrefix,
 }
 
-impl From<CollisionArg> for folo_data::CollisionPolicy {
-    fn from(c: CollisionArg) -> Self {
-        match c {
-            CollisionArg::PrefixOnCollision => folo_data::CollisionPolicy::PrefixOnCollision,
-            CollisionArg::AlwaysPrefix => folo_data::CollisionPolicy::AlwaysPrefix,
-        }
-    }
-}
+impl_enum_from!(CollisionArg => folo_data::CollisionPolicy { PrefixOnCollision, AlwaysPrefix });
 
 /// `folo dataset check`.
 #[derive(Debug, Args)]
@@ -368,15 +354,7 @@ pub enum CocoImageModeArg {
     Reference,
 }
 
-impl From<CocoImageModeArg> for folo_data::convert::CocoImageMode {
-    fn from(m: CocoImageModeArg) -> Self {
-        match m {
-            CocoImageModeArg::Copy => folo_data::convert::CocoImageMode::Copy,
-            CocoImageModeArg::Link => folo_data::convert::CocoImageMode::Link,
-            CocoImageModeArg::Reference => folo_data::convert::CocoImageMode::Reference,
-        }
-    }
-}
+impl_enum_from!(CocoImageModeArg => folo_data::convert::CocoImageMode { Copy, Link, Reference });
 
 /// `folo dataset export`.
 #[derive(Debug, Args)]

@@ -1,79 +1,57 @@
-//! `folo cloud`: cloud providers, connections, offers and instances (docs/CLI.md, Cloud; docs/CLOUD.md) on the data
-//! dir, through `folo_server::cloud`, with or without a server running. A connection's secrets come from the
-//! environment or stdin, never from the command line.
+//! `folo cloud`: cloud providers, connections, offers and instances (`docs/CLI.md`, `docs/CLOUD.md`) on the data
+//! dir through `folo_server::cloud`. Secrets come from env or stdin, never from the command line.
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
 
 use folo_api::{CloudConnection, CloudInstance, CloudOffer, CloudProvider, ConnectCloud};
 use folo_server::cloud::Cloud;
+use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{CloudCommand, CloudConnectArgs, CloudDirArgs};
 use crate::output::{CliError, ExitCode, Out};
 
+fn emit<T: Serialize>(items: &[T], out: Out, render: impl FnOnce(&[T], Out)) {
+    for item in items {
+        out.record(item);
+    }
+    render(items, out);
+}
+
 pub fn run(cmd: CloudCommand, out: Out) -> Result<(), CliError> {
     match cmd {
-        CloudCommand::Providers(dir) => {
-            let providers = open(&dir)?.providers();
-            for p in &providers {
-                out.record(p);
-            }
-            providers_table(&providers, out);
-            Ok(())
-        }
-        CloudCommand::Connect(args) => connect(args, out),
+        CloudCommand::Providers(dir) => emit(&open(&dir)?.providers(), out, providers_table),
+        CloudCommand::Connect(args) => return connect(args, out),
         CloudCommand::Connections(dir) => {
-            let list = open(&dir)?.connections().map_err(api_error)?;
-            for c in &list {
-                out.record(c);
-            }
-            connections_table(&list, out);
-            Ok(())
+            emit(&open(&dir)?.connections().map_err(api_error)?, out, connections_table)
         }
         CloudCommand::Check(args) => {
             let c = open(&args.dir)?.check(&args.id).map_err(api_error)?;
-            out.record(&c);
-            connections_table(std::slice::from_ref(&c), out);
-            Ok(())
+            emit(std::slice::from_ref(&c), out, connections_table);
         }
         CloudCommand::Disconnect(args) => {
             open(&args.dir)?.disconnect(&args.id).map_err(api_error)?;
             out.record(&json!({ "event": "disconnected", "id": args.id }));
             out.human(format!("disconnected {}", args.id));
-            Ok(())
         }
         CloudCommand::Offers(args) => {
             let list = open(&args.dir)?.offers(&args.connection, args.refresh).map_err(api_error)?;
-            for o in &list.offers {
-                out.record(o);
-            }
-            offers_table(&list.offers, out);
-            Ok(())
+            emit(&list.offers, out, offers_table);
         }
-        CloudCommand::Instances(dir) => {
-            let list = open(&dir)?.instances();
-            for i in &list {
-                out.record(i);
-            }
-            instances_table(&list, out);
-            Ok(())
-        }
+        CloudCommand::Instances(dir) => emit(&open(&dir)?.instances(), out, instances_table),
         CloudCommand::Terminate(args) => {
             let i = open(&args.dir)?.terminate(&args.id).map_err(api_error)?;
-            out.record(&i);
-            instances_table(std::slice::from_ref(&i), out);
-            Ok(())
+            emit(std::slice::from_ref(&i), out, instances_table);
         }
     }
+    Ok(())
 }
 
-/// The control plane of the command's data dir.
 fn open(dir: &CloudDirArgs) -> Result<Cloud, CliError> {
     Ok(Cloud::open(&crate::data_dir(dir.data_dir.clone())?))
 }
 
-/// A store error as the CLI reports it: the same code, its exit code.
 fn api_error(e: folo_server::error::Error) -> CliError {
     let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message);
     match e.body.hint {
@@ -86,19 +64,16 @@ fn usage(message: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Usage, "usage", message).hint("see `folo cloud connect --help`")
 }
 
-/// `KEY=VALUE` split at its first `=`.
 fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
     s.split_once('=').filter(|(k, _)| !k.trim().is_empty()).map(|(k, v)| (k.trim(), v)).ok_or_else(|| {
         match flag {
-            // What was given may be the secret itself: it is not repeated.
+            // Never echo `--secret` input: it may be the secret itself.
             "--secret" => usage("--secret takes KEY=env:VAR or KEY=-"),
             _ => usage(format!("{flag} takes KEY=VALUE, got `{s}`")),
         }
     })
 }
 
-/// The value of a `--secret KEY=SOURCE`: the environment variable of `env:VAR`, or a line of stdin for `-`
-/// (`stdin_used` refuses a second one). A literal is a usage error: the command line is not a place for secrets.
 fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliError> {
     if let Some(var) = source.strip_prefix("env:") {
         return match std::env::var(var) {
@@ -150,14 +125,13 @@ fn connect(args: CloudConnectArgs, out: Out) -> Result<(), CliError> {
         }
         values.insert(key.to_string(), secret(key, source, &mut stdin_used)?);
     }
-    let req = ConnectCloud { provider: args.provider, name: args.name, values };
-    let c = cloud.connect(req).map_err(api_error)?;
-    out.record(&c);
-    connections_table(std::slice::from_ref(&c), out);
+    let c = cloud
+        .connect(ConnectCloud { provider: args.provider, name: args.name, values })
+        .map_err(api_error)?;
+    emit(std::slice::from_ref(&c), out, connections_table);
     Ok(())
 }
 
-/// `rows` as a table: a header, then columns padded to their widest cell.
 fn table(header: &[&str], rows: Vec<Vec<String>>) -> String {
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
     for row in &rows {
@@ -166,10 +140,16 @@ fn table(header: &[&str], rows: Vec<Vec<String>>) -> String {
         }
     }
     let line = |cells: Vec<String>| {
-        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
-        padded.join("  ").trim_end().to_string()
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
     };
-    let mut out = vec![line(header.iter().map(|h| h.to_string()).collect())];
+    let mut out = vec![line(header.iter().map(|h| (*h).to_string()).collect())];
     out.extend(rows.into_iter().map(line));
     out.join("\n")
 }
@@ -182,18 +162,15 @@ fn usd(v: Option<f64>) -> String {
     or_dash(v.map(|v| format!("${v:.2}")))
 }
 
-/// A value's wire spelling (`ok`, `terminated`, `high`, ...).
-fn word<T: serde::Serialize>(v: T) -> String {
+fn word<T: Serialize>(v: T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-/// A provider's field in the providers table: `key`, `key (secret)` for a credential, in `[brackets]` when optional.
 fn field_word(f: &folo_api::CloudField) -> String {
-    let word = if f.secret { format!("{} (secret)", f.key) } else { f.key.clone() };
-    if f.required { word } else { format!("[{word}]") }
+    let w = if f.secret { format!("{} (secret)", f.key) } else { f.key.clone() };
+    if f.required { w } else { format!("[{w}]") }
 }
 
-/// An offer's GPU memory, in GiB with one decimal as `folo doctor` says it ("15.7 GiB"); `-` when not reported.
 fn memory(bytes: u64) -> String {
     if bytes == 0 { "-".into() } else { format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64) }
 }
@@ -202,8 +179,7 @@ fn providers_table(providers: &[CloudProvider], out: Out) {
     let rows = providers
         .iter()
         .map(|p| {
-            let fields: Vec<String> = p.fields.iter().map(field_word).collect();
-            vec![p.id.clone(), p.name.clone(), fields.join(", ")]
+            vec![p.id.clone(), p.name.clone(), p.fields.iter().map(field_word).collect::<Vec<_>>().join(", ")]
         })
         .collect();
     out.human(table(&["ID", "NAME", "FIELDS"], rows));
@@ -213,8 +189,6 @@ fn connections_table(list: &[CloudConnection], out: Out) {
     out.human(connections_text(list));
 }
 
-/// The connections as a table, then a line for each one's `note` (below the table: a note is a sentence or two). With
-/// several connections a note names its connection.
 fn connections_text(list: &[CloudConnection]) -> String {
     if list.is_empty() {
         return "no connections; make one with `folo cloud connect <provider>`".into();
@@ -238,10 +212,12 @@ fn connections_text(list: &[CloudConnection]) -> String {
         .collect();
     let mut text = table(&["ID", "PROVIDER", "NAME", "ACCOUNT", "BALANCE", "STATUS"], rows);
     for c in list {
-        match &c.note {
-            Some(note) if list.len() == 1 => text.push_str(&format!("\nnote: {note}")),
-            Some(note) => text.push_str(&format!("\nnote ({}): {note}", c.id)),
-            None => {}
+        if let Some(note) = &c.note {
+            if list.len() == 1 {
+                text.push_str(&format!("\nnote: {note}"));
+            } else {
+                text.push_str(&format!("\nnote ({}): {note}", c.id));
+            }
         }
     }
     text
@@ -251,9 +227,13 @@ fn offers_table(offers: &[CloudOffer], out: Out) {
     let rows = offers
         .iter()
         .map(|o| {
-            let vram = memory(o.vram_bytes);
-            let price = or_dash(o.price_per_hour.map(|p| format!("${p:.2}/h")));
-            vec![o.id.clone(), o.gpu.clone(), vram, price, word(o.availability)]
+            vec![
+                o.id.clone(),
+                o.gpu.clone(),
+                memory(o.vram_bytes),
+                or_dash(o.price_per_hour.map(|p| format!("${p:.2}/h"))),
+                word(o.availability),
+            ]
         })
         .collect();
     out.human(table(&["OFFER", "GPU", "MEMORY", "PRICE", "AVAILABILITY"], rows));
@@ -303,13 +283,15 @@ mod tests {
             checked: None,
             values: BTreeMap::new(),
         };
-        // One connection (`connect`, `check`): the note alone. No note: only the table.
         let one = connections_text(&[conn("c_1", Some("reached over http://"))]);
         assert_eq!(one.lines().last(), Some("note: reached over http://"), "{one}");
         assert_eq!(connections_text(&[conn("c_1", None)]).lines().count(), 2);
-        // Several (`connections`): each note names its connection, and a row without one adds no line.
-        let list = [conn("c_1", None), conn("c_2", Some("reached over http://")), conn("c_3", None)];
-        let text = connections_text(&list);
+
+        let text = connections_text(&[
+            conn("c_1", None),
+            conn("c_2", Some("reached over http://")),
+            conn("c_3", None),
+        ]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 5, "{text}");
         assert!(lines[1..4].iter().all(|l| !l.contains("note")), "{text}");
@@ -318,8 +300,10 @@ mod tests {
 
     #[test]
     fn tables_align_and_secrets_stay_off_the_command_line() {
-        let t = table(&["A", "LONGER"], vec![vec!["xyz".into(), "1".into()], vec!["q".into(), "".into()]]);
-        assert_eq!(t, "A    LONGER\nxyz  1\nq");
+        assert_eq!(
+            table(&["A", "LONGER"], vec![vec!["xyz".into(), "1".into()], vec!["q".into(), "".into()]]),
+            "A    LONGER\nxyz  1\nq"
+        );
         let mut stdin_used = false;
         let e = secret("api_key", "rpa_SECRET", &mut stdin_used).unwrap_err();
         assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
@@ -328,7 +312,7 @@ mod tests {
         assert!(e.message.contains("is not set"), "{}", e.message);
         assert_eq!(pair("--set", "url=https://a=b").unwrap(), ("url", "https://a=b"));
         assert!(pair("--set", "=x").is_err() && pair("--set", "nothing").is_err());
-        // An optional secret is bracketed like any optional field; memory is GiB as reported, not cut to whole "GB".
+
         let field = |key: &str, secret, required| folo_api::CloudField {
             key: key.into(),
             label: key.into(),
@@ -351,7 +335,6 @@ mod tests {
             (memory(16_824_401_920), memory(24 << 30), memory(0)),
             ("15.7 GiB".into(), "24.0 GiB".into(), "-".into())
         );
-        // A secret given without its key is not repeated in the error (which `--json` prints to stdout).
         for given in ["rpa_SECRET", "=rpa_SECRET"] {
             let e = pair("--secret", given).unwrap_err();
             assert!(!e.message.contains("rpa_SECRET") && e.message.contains("KEY="), "{}", e.message);
@@ -361,20 +344,26 @@ mod tests {
     #[test]
     fn connect_rejects_duplicate_fields_across_set_and_secret() {
         let dir = folo_test_support::TestDir::new("cli-cloud-dup");
-        let base = |set: Vec<&str>, secret: Vec<&str>| CloudConnectArgs {
-            provider: "remote".into(),
-            name: String::new(),
-            set: set.into_iter().map(String::from).collect(),
-            secret: secret.into_iter().map(String::from).collect(),
-            dir: CloudDirArgs { data_dir: Some(dir.to_path_buf()) },
+        let run_connect = |set: &[&str], secret: &[&str]| {
+            connect(
+                CloudConnectArgs {
+                    provider: "remote".into(),
+                    name: String::new(),
+                    set: set.iter().map(|s| (*s).into()).collect(),
+                    secret: secret.iter().map(|s| (*s).into()).collect(),
+                    dir: CloudDirArgs { data_dir: Some(dir.to_path_buf()) },
+                },
+                Out { json: true },
+            )
+            .unwrap_err()
         };
-        let out = Out { json: true };
-        let e = connect(base(vec!["url=http://a", "url=http://b"], vec![]), out).unwrap_err();
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(e.message.contains("more than once"), "{}", e.message);
-
-        let e = connect(base(vec!["url=http://a"], vec!["url=env:FOLO_CLI_TEST_DUP"]), out).unwrap_err();
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(e.message.contains("more than once"), "{}", e.message);
+        for (set, sec) in [
+            (&["url=http://a", "url=http://b"][..], &[][..]),
+            (&["url=http://a"], &["url=env:FOLO_CLI_TEST_DUP"]),
+        ] {
+            let e = run_connect(set, sec);
+            assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
+            assert!(e.message.contains("more than once"), "{}", e.message);
+        }
     }
 }

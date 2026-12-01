@@ -1,18 +1,10 @@
-//! A blocking client for a FOLO server's HTTP API (docs/API.md).
-//!
-//! [`Client`] is the transport every FOLO-to-FOLO caller shares: `folo mcp --server` (the proxy store) and the
-//! cloud control plane talking to a worker (docs/CLOUD.md). It knows the API's conventions and nothing about its
-//! routes: paths are relative to `/api`, bodies are JSON, a non-2xx answer is the error envelope
-//! `{ "error": { code, message, hint } }`, and a server started with `--token` gets `Authorization: Bearer`.
-//! `http://` and `https://` (rustls, the bundled web PKI roots) both work.
-//!
-//! Calls block; async callers run them on a blocking pool. [`transfer`] moves files in parts on top of it.
-//!
-//! This file holds [`Client`] (JSON calls, raw bytes, `Range` parts), [`Error`] and its codes ([`UNREACHABLE`],
-//! [`NOT_FOLO`]) and [`encode`] for path segments.
+//! Blocking client for a FOLO server's HTTP API (`docs/API.md`), shared by `folo mcp --server` and the cloud
+//! control plane (`docs/CLOUD.md`). Paths are relative to `/api`, bodies are JSON, non-2xx answers carry the
+//! `{ "error": { code, message, hint } }` envelope, and `--token` servers get `Authorization: Bearer`.
 
 pub mod transfer;
 
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,11 +22,8 @@ use serde::de::DeserializeOwned;
 
 /// Largest response body read into memory (images, metric histories, one part of a download).
 pub const MAX_BODY: u64 = 256 * 1024 * 1024;
-/// Largest error response body read into memory on a non-2xx response.
 const MAX_ERROR_BODY: u64 = 1024 * 1024;
-/// Shortest token blanked out of error messages (shorter strings would shred ordinary words).
 const MIN_SECRET_CHARS: usize = 8;
-/// Chunk size used when streaming a `Range` response directly to a writer.
 const STREAM_CHUNK: usize = 64 * 1024;
 
 /// The code of an [`Error`] that never reached the server (refused, timed out, TLS failure, a cut connection).
@@ -57,10 +46,8 @@ impl Error {
         self.status.is_none()
     }
 
-    /// True for a failure that may pass when the same request is sent again: no answer, or an answer that blames
-    /// the moment rather than the request (`429`, `502`, `503`, `504`, and the `408` / `520`–`524` of proxies).
-    /// So does a `404` that is not FOLO's own (no error envelope): a proxy in front of the server saying it cannot
-    /// reach it right now. RunPod's answers so for a pod's port, also for a moment after the port has answered.
+    /// True for a failure that may pass when retried: no answer, transient proxy/rate statuses (`408`, `429`,
+    /// `502`–`504`, `520`–`524`), or a non-FOLO `404` from a proxy whose upstream port is not ready.
     pub fn is_transient(&self) -> bool {
         match self.status {
             None => true,
@@ -77,7 +64,7 @@ impl Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.error.message)
+        f.write_str(&self.error.message)
     }
 }
 
@@ -156,20 +143,20 @@ impl std::fmt::Debug for TlsCa {
 impl TlsCa {
     /// Parses and validates PEM X.509 root certificate(s) from memory.
     pub fn from_pem(pem: &[u8]) -> std::result::Result<Self, String> {
-        let certs = parse_ca_pem(pem)?;
-        Ok(Self { certs: Arc::new(certs) })
+        Ok(Self { certs: Arc::new(parse_ca_pem(pem)?) })
     }
 
     /// Reads and validates PEM X.509 root certificate(s) from `path`.
     pub fn from_file(path: &Path) -> std::result::Result<Self, TlsCaError> {
         let label = folo_api::json::path(path);
-        let pem = std::fs::read(path).map_err(|e| TlsCaError {
-            not_found: e.kind() == std::io::ErrorKind::NotFound,
-            message: if e.kind() == std::io::ErrorKind::NotFound {
+        let pem = std::fs::read(path).map_err(|e| {
+            let not_found = e.kind() == std::io::ErrorKind::NotFound;
+            let message = if not_found {
                 format!("TLS CA file '{label}' does not exist")
             } else {
                 format!("could not read TLS CA file '{label}': {e}")
-            },
+            };
+            TlsCaError { not_found, message }
         })?;
         let certs = parse_ca_pem(&pem).map_err(|why| TlsCaError {
             not_found: false,
@@ -185,7 +172,6 @@ pub struct Client {
     base: String,
     token: Option<String>,
     agent: ureq::Agent,
-    /// When set, every request ends by then ([`Client::until`]).
     deadline: Option<Instant>,
 }
 
@@ -207,7 +193,7 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err("URL must start with http:// or https://".into());
     }
-    if rest.contains('?') || rest.contains('#') {
+    if rest.contains(['?', '#']) {
         return Err("URL must not contain a query or fragment".into());
     }
     let authority = rest.split('/').next().unwrap_or_default();
@@ -225,22 +211,19 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
             s => Some(s.strip_prefix(':').ok_or_else(|| "URL has an invalid host or port".to_string())?),
         };
         (h, port)
-    } else if let Some((h, p)) = authority.split_once(':') {
-        (h, Some(p))
     } else {
-        (authority, None)
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
     if host.is_empty() || host.contains(['[', ']']) {
         return Err("URL is missing a host".into());
     }
-    if let Some(p) = port {
-        let valid_port = (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse::<u16>().ok())
-            .flatten()
-            .is_some_and(|n| n > 0);
-        if !valid_port {
-            return Err("URL has an invalid port".into());
-        }
+    if let Some(p) = port
+        && !parse_ascii_u64(p).is_some_and(|n| (1..=u16::MAX as u64).contains(&n))
+    {
+        return Err("URL has an invalid port".into());
     }
     let probe = format!("{}/api/health", url.trim_end_matches('/'));
     let uri = http::Uri::try_from(probe.as_str()).map_err(|_| "URL is not a valid HTTP URI".to_string())?;
@@ -264,14 +247,12 @@ pub fn encode(s: &str) -> String {
 }
 
 impl Client {
-    /// A client of the server at `base` (e.g. `http://127.0.0.1:7878`): 5 s to connect, 10 minutes per request
-    /// (validation and exports answer when they are done).
+    /// A client of the server at `base`: 5 s to connect, 10 minutes per request.
     pub fn new(base: &str) -> Client {
         Client::with_timeouts(base, Duration::from_secs(5), Duration::from_secs(600))
     }
 
-    /// [`Client::new`] with its own timeouts: `connect` to establish a connection, `request` for a whole call,
-    /// body included.
+    /// [`Client::new`] with custom `connect` and whole-request timeouts.
     pub fn with_timeouts(base: &str, connect: Duration, request: Duration) -> Client {
         Self::build(base, connect, request, None)
     }
@@ -281,16 +262,14 @@ impl Client {
         Self::build(base, connect, request, Some(ca))
     }
 
-    /// [`Client::with_timeouts`] trusting the PEM root certificate(s) in `ca_pem` instead of the bundled web PKI
-    /// roots (for self-signed or private-CA `folo serve --tls-cert` workers).
+    /// [`Client::with_timeouts`] trusting the PEM root certificate(s) in `ca_pem`.
     pub fn with_tls_ca_pem(
         base: &str,
         connect: Duration,
         request: Duration,
         ca_pem: &[u8],
     ) -> std::result::Result<Client, String> {
-        let ca = TlsCa::from_pem(ca_pem)?;
-        Ok(Self::build(base, connect, request, Some(&ca)))
+        Ok(Self::build(base, connect, request, Some(&TlsCa::from_pem(ca_pem)?)))
     }
 
     /// [`Client::with_tls_ca_pem`] reading the PEM CA bundle from `ca_path`.
@@ -305,8 +284,7 @@ impl Client {
     }
 
     fn build(base: &str, connect: Duration, request: Duration, ca: Option<&TlsCa>) -> Client {
-        // Never follow HTTP redirects: FOLO endpoints do not redirect, and following one would risk treating a
-        // proxy or captive portal's answer as the server's (or sending requests to an unexpected host).
+        // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
         let mut builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -319,19 +297,22 @@ impl Client {
                 .build();
             builder = builder.tls_config(tls);
         }
-        let agent = builder.build().into();
-        Client { base: base.trim_end_matches('/').to_string(), token: None, agent, deadline: None }
+        Client {
+            base: base.trim_end_matches('/').to_string(),
+            token: None,
+            agent: builder.build().into(),
+            deadline: None,
+        }
     }
 
-    /// Sends `token` as `Authorization: Bearer` (a server started with `--token`). An empty token sends none.
+    /// Sends `token` as `Authorization: Bearer` (an empty token sends none).
     pub fn token(mut self, token: impl Into<String>) -> Client {
         let token = token.into();
         self.token = (!token.is_empty()).then_some(token);
         self
     }
 
-    /// This client with every request ending by `deadline` (body included), for a caller that has promised an
-    /// answer by then: one past it fails as [`UNREACHABLE`]. Shares the connection pool.
+    /// This client with every request ending by `deadline` (shares the connection pool).
     pub fn until(&self, deadline: Instant) -> Client {
         Client { deadline: Some(deadline), ..self.clone() }
     }
@@ -359,39 +340,45 @@ impl Client {
         Ok(())
     }
 
-    fn unreachable(&self, e: impl std::fmt::Display) -> Error {
-        Error {
-            status: None,
-            error: ApiError {
-                code: UNREACHABLE.into(),
-                message: format!("{}: {}", self.base, self.scrub(&e.to_string())),
-                hint: Some("is `folo serve` running there, and reachable from this machine?".into()),
-            },
-        }
+    fn make_error(status: Option<StatusCode>, code: &str, message: String, hint: Option<&str>) -> Error {
+        Error { status, error: ApiError { code: code.into(), message, hint: hint.map(str::to_string) } }
     }
 
-    /// Maps a `ureq::Error` from sending a request: deterministic local request-construction errors (`Http`,
-    /// `BadUri`) are non-transient `400 bad_request` so transfers do not waste retries on them; network, DNS, TLS,
-    /// and timeout errors remain transient [`UNREACHABLE`].
+    fn unreachable(&self, e: impl std::fmt::Display) -> Error {
+        Self::make_error(
+            None,
+            UNREACHABLE,
+            format!("{}: {}", self.base, self.scrub(&e.to_string())),
+            Some("is `folo serve` running there, and reachable from this machine?"),
+        )
+    }
+
+    pub(crate) fn bad_gateway(&self, message: impl std::fmt::Display) -> Error {
+        Self::make_error(
+            Some(StatusCode::BAD_GATEWAY),
+            NOT_FOLO,
+            format!("{}: {message}", self.base),
+            Some("the server may be a different FOLO version"),
+        )
+    }
+
+    /// Deterministic local request errors (`Http`, `BadUri`) map to non-transient `400 bad_request`; network,
+    /// DNS, TLS, and timeout errors remain transient [`UNREACHABLE`].
     fn transport_error(&self, e: ureq::Error) -> Error {
         match e {
-            ureq::Error::Http(_) | ureq::Error::BadUri(_) => Error {
-                status: Some(StatusCode::BAD_REQUEST),
-                error: ApiError {
-                    code: "bad_request".into(),
-                    message: format!("{}: {}", self.base, self.scrub(&e.to_string())),
-                    hint: Some(
-                        "check the server URL and token (the URL must not contain spaces or control characters, \
-                         and the token must be a valid HTTP header value)"
-                            .into(),
-                    ),
-                },
-            },
+            ureq::Error::Http(_) | ureq::Error::BadUri(_) => Self::make_error(
+                Some(StatusCode::BAD_REQUEST),
+                "bad_request",
+                format!("{}: {}", self.base, self.scrub(&e.to_string())),
+                Some(
+                    "check the server URL and token (the URL must not contain spaces or control characters, \
+                     and the token must be a valid HTTP header value)",
+                ),
+            ),
             other => self.unreachable(other),
         }
     }
 
-    /// `request` with the token, if there is one, and what is left until the deadline, if there is one.
     fn auth<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         let request = match self.deadline {
             Some(d) => {
@@ -406,32 +393,9 @@ impl Client {
         }
     }
 
-    /// Reads an answer: status, headers and body, whatever the status. Non-2xx bodies are capped at
-    /// [`MAX_ERROR_BODY`] so a huge proxy error page cannot exhaust memory or hide the HTTP status.
-    fn read(
-        &self,
-        res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
-    ) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
-        let res = res.map_err(|e| self.transport_error(e))?;
-        let (status, headers) = (res.status(), res.headers().clone());
-        let bytes = if status.is_success() {
-            res.into_body().with_config().limit(MAX_BODY).read_to_vec().map_err(|e| self.unreachable(e))?
-        } else {
-            let mut bytes = Vec::new();
-            let mut limited = std::io::Read::take(res.into_body().into_reader(), MAX_ERROR_BODY);
-            let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
-            bytes
-        };
-        Ok((status, headers, bytes))
-    }
-
-    /// The error of a non-2xx answer: its envelope, or (an answer that is not FOLO's, e.g. a proxy's page) the
-    /// start of its text under the code `bad_gateway`. Any echoed bearer token is scrubbed before truncation.
     fn failure(&self, status: StatusCode, bytes: &[u8]) -> Error {
         let error = match serde_json::from_slice::<ErrorBody>(bytes) {
             Ok(mut b) => {
-                // Never forward a remote `error.code` that echoes our bearer token (of any length), while
-                // keeping known FOLO error codes intact.
                 if let Some(t) = &self.token
                     && folo_api::codes::find(&b.error.code).is_none()
                     && b.error.code.contains(t.as_str())
@@ -456,50 +420,73 @@ impl Client {
         Error { status: Some(status), error }
     }
 
-    /// The headers and body of a 2xx answer; any other status is its error.
     fn finish(
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
-        let (status, headers, bytes) = self.read(res)?;
-        if status.is_success() { Ok((headers, bytes)) } else { Err(self.failure(status, &bytes)) }
+        let res = res.map_err(|e| self.transport_error(e))?;
+        let (status, headers) = (res.status(), res.headers().clone());
+        if status.is_success() {
+            let bytes = res
+                .into_body()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .map_err(|e| self.unreachable(e))?;
+            Ok((headers, bytes))
+        } else {
+            Err(self.failure(status, &read_error_body(res.into_body())))
+        }
     }
 
     fn parse<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
-        serde_json::from_slice(bytes).map_err(|e| Error {
-            status: Some(StatusCode::BAD_GATEWAY),
-            error: ApiError {
-                code: "bad_gateway".into(),
-                message: format!("unexpected response from {}: {}", self.base, self.scrub(&e.to_string())),
-                hint: Some("the server may be a different FOLO version".into()),
-            },
+        serde_json::from_slice(bytes).map_err(|e| {
+            Self::make_error(
+                Some(StatusCode::BAD_GATEWAY),
+                NOT_FOLO,
+                format!("unexpected response from {}: {}", self.base, self.scrub(&e.to_string())),
+                Some("the server may be a different FOLO version"),
+            )
         })
+    }
+
+    fn call_no_body(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
+        self.check_deadline()?;
+        self.finish(self.auth(req).call())
+    }
+
+    fn send_with_body(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<(HeaderMap, Vec<u8>)> {
+        self.check_deadline()?;
+        self.finish(self.auth(req).header(CONTENT_TYPE, content_type).send(body))
     }
 
     /// `GET /api{path}`, parsed.
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.check_deadline()?;
-        let (_, b) = self.finish(self.auth(self.agent.get(self.url(path))).call())?;
-        self.parse(&b)
+        self.get_with_headers(path).map(|(_, v)| v)
     }
 
     /// `GET /api{path}`, returning response headers and the parsed body.
     pub fn get_with_headers<T: DeserializeOwned>(&self, path: &str) -> Result<(HeaderMap, T)> {
-        self.check_deadline()?;
-        let (headers, b) = self.finish(self.auth(self.agent.get(self.url(path))).call())?;
+        let (headers, b) = self.get_bytes(path)?;
         Ok((headers, self.parse(&b)?))
     }
 
     /// `GET /api{path}` as bytes with the answer's headers (images).
     pub fn get_bytes(&self, path: &str) -> Result<(HeaderMap, Vec<u8>)> {
-        self.check_deadline()?;
-        self.finish(self.auth(self.agent.get(self.url(path))).call())
+        self.call_no_body(self.agent.get(self.url(path)))
     }
 
     /// `POST /api{path}` with a JSON body, parsed.
     pub fn post<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        self.send(path, "application/json", &json)
+        self.post_with_headers(path, body).map(|(_, v)| v)
     }
 
     /// `POST /api{path}` with a JSON body, returning response headers and the parsed body.
@@ -508,10 +495,8 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<(HeaderMap, T)> {
-        self.check_deadline()?;
         let json = serde_json::to_vec(body).expect("request bodies serialize");
-        let req = self.auth(self.agent.post(self.url(path))).header(CONTENT_TYPE, "application/json");
-        let (headers, b) = self.finish(req.send(&json[..]))?;
+        let (headers, b) = self.send_with_body(self.agent.post(self.url(path)), "application/json", &json)?;
         Ok((headers, self.parse(&b)?))
     }
 
@@ -524,45 +509,35 @@ impl Client {
 
     /// `POST /api{path}` with `body` as `content_type` (multipart forms), parsed.
     pub fn send<T: DeserializeOwned>(&self, path: &str, content_type: &str, body: &[u8]) -> Result<T> {
-        self.check_deadline()?;
-        let req = self.auth(self.agent.post(self.url(path))).header(CONTENT_TYPE, content_type);
-        let (_, b) = self.finish(req.send(body))?;
+        let (_, b) = self.send_with_body(self.agent.post(self.url(path)), content_type, body)?;
         self.parse(&b)
     }
 
     /// `PUT /api{path}` with `body` as `application/octet-stream` (an upload part), parsed.
     pub fn put<T: DeserializeOwned>(&self, path: &str, body: &[u8]) -> Result<T> {
-        self.check_deadline()?;
-        let req = self.auth(self.agent.put(self.url(path))).header(CONTENT_TYPE, "application/octet-stream");
-        let (_, b) = self.finish(req.send(body))?;
+        let (_, b) = self.send_with_body(self.agent.put(self.url(path)), "application/octet-stream", body)?;
         self.parse(&b)
     }
 
     /// `PUT /api{path}` with a JSON body, parsed.
     pub fn put_json<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        self.check_deadline()?;
         let json = serde_json::to_vec(body).expect("request bodies serialize");
-        let req = self.auth(self.agent.put(self.url(path))).header(CONTENT_TYPE, "application/json");
-        let (_, b) = self.finish(req.send(&json[..]))?;
+        let (_, b) = self.send_with_body(self.agent.put(self.url(path)), "application/json", &json)?;
         self.parse(&b)
     }
 
     /// `DELETE /api{path}`.
     pub fn delete(&self, path: &str) -> Result<()> {
-        self.check_deadline()?;
-        self.finish(self.auth(self.agent.delete(self.url(path))).call()).map(|_| ())
+        self.call_no_body(self.agent.delete(self.url(path))).map(|_| ())
     }
 
     /// `DELETE /api{path}` of an endpoint that answers with a body (`DELETE /api/cloud/instances/{id}`), parsed.
     pub fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.check_deadline()?;
-        let (_, b) = self.finish(self.auth(self.agent.delete(self.url(path))).call())?;
+        let (_, b) = self.call_no_body(self.agent.delete(self.url(path)))?;
         self.parse(&b)
     }
 
-    /// `GET /api{path}` for the bytes `range` of a file, with `If-Match: etag` when `etag` is given: a file that
-    /// was replaced since answers `412 Precondition Failed` (an [`Error`] with that status) instead of bytes of
-    /// another version. A range starting at or past the end of the file is `416`.
+    /// `GET /api{path}` for `range` bytes, with `If-Match: etag` when given (`412` if replaced, `416` past EOF).
     pub fn get_range(&self, path: &str, range: Range<u64>, etag: Option<&str>) -> Result<Part> {
         let mut bytes = Vec::new();
         let meta = self.get_range_to(path, range, etag, &mut bytes, || false).map_err(|e| match e {
@@ -573,11 +548,7 @@ impl Client {
         Ok(Part { bytes, total: meta.total, etag: meta.etag })
     }
 
-    /// `GET /api{path}` for the bytes `range` of a file, streaming the body directly into `out` in small chunks
-    /// instead of buffering the whole part in memory. Checks `stop` between chunks so a large range stops promptly.
-    ///
-    /// On a mid-stream transport failure (`StreamError::Http`) or stop (`StreamError::Stopped`), some prefix of the
-    /// range may already have been written to `out`; callers that retry must rewind or discard those bytes first.
+    /// `GET /api{path}` for `range` bytes, streaming directly into `out` in small chunks while polling `stop`.
     pub fn get_range_to<W: std::io::Write>(
         &self,
         path: &str,
@@ -590,14 +561,12 @@ impl Client {
             return Err(StreamError::Stopped);
         }
         if range.is_empty() {
-            return Err(StreamError::Http(Error {
-                status: Some(StatusCode::BAD_REQUEST),
-                error: ApiError {
-                    code: "bad_request".into(),
-                    message: format!("{}: empty byte range {}..{}", self.base, range.start, range.end),
-                    hint: None,
-                },
-            }));
+            return Err(StreamError::Http(Self::make_error(
+                Some(StatusCode::BAD_REQUEST),
+                "bad_request",
+                format!("{}: empty byte range {}..{}", self.base, range.start, range.end),
+                None,
+            )));
         }
         self.check_deadline().map_err(StreamError::Http)?;
         let mut req = self
@@ -607,62 +576,22 @@ impl Client {
             req = req.header(IF_MATCH, etag);
         }
         let res = req.call().map_err(|e| StreamError::Http(self.transport_error(e)))?;
-        let status = res.status();
-        let headers = res.headers().clone();
+        let (status, headers) = (res.status(), res.headers().clone());
         if !status.is_success() {
-            // Read only a bounded diagnostic prefix so a huge non-2xx proxy body cannot exhaust memory or hide
-            // the HTTP status code behind a transport error.
-            let mut bytes = Vec::new();
-            let mut limited = std::io::Read::take(res.into_body().into_reader(), MAX_ERROR_BODY);
-            let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
-            return Err(StreamError::Http(self.failure(status, &bytes)));
+            return Err(StreamError::Http(self.failure(status, &read_error_body(res.into_body()))));
         }
         let etag = headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        // `206` must advertise `Content-Range: bytes <start>-<end>/<total>` starting at `range.start`; a server
-        // that ignores `Range` answers `200` with the whole file (only valid when `range.start == 0`). Validate
-        // headers before writing any bytes to `out`.
-        let declared = match status {
-            StatusCode::PARTIAL_CONTENT => Some(
-                headers
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| parse_content_range(v, range.start))
-                    .ok_or_else(|| {
-                        StreamError::Http(
-                            self.failure(StatusCode::BAD_GATEWAY, b"a 206 answer with invalid Content-Range"),
-                        )
-                    })?,
-            ),
-            _ if range.start == 0 => {
-                let encoded = headers
-                    .get(CONTENT_ENCODING)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
-                if encoded {
-                    None
-                } else if let Some(cl) = headers.get(CONTENT_LENGTH) {
-                    let len = cl.to_str().ok().and_then(parse_ascii_u64).ok_or_else(|| {
-                        StreamError::Http(
-                            self.failure(StatusCode::BAD_GATEWAY, b"invalid Content-Length header"),
-                        )
-                    })?;
-                    Some((len, len))
-                } else {
-                    None
-                }
-            }
-            _ => {
-                return Err(StreamError::Http(
-                    self.failure(StatusCode::BAD_GATEWAY, b"the server ignored the Range header"),
-                ));
-            }
+        let declared = self.range_bounds(status, &headers, range.start).map_err(StreamError::Http)?;
+        let is_partial = status == StatusCode::PARTIAL_CONTENT;
+        let too_large =
+            || StreamError::Http(self.unreachable(format!("response body exceeded {MAX_BODY} bytes")));
+        let bad_len = |msg_206: &[u8], msg_200: &[u8]| {
+            StreamError::Http(
+                self.failure(StatusCode::BAD_GATEWAY, if is_partial { msg_206 } else { msg_200 }),
+            )
         };
-        if let Some((expected_len, _)) = declared
-            && expected_len > MAX_BODY
-        {
-            return Err(StreamError::Http(
-                self.unreachable(format!("response body exceeded {MAX_BODY} bytes")),
-            ));
+        if declared.is_some_and(|(expected_len, _)| expected_len > MAX_BODY) {
+            return Err(too_large());
         }
 
         let mut reader = res.into_body().into_reader();
@@ -672,7 +601,7 @@ impl Client {
             if stop() {
                 return Err(StreamError::Stopped);
             }
-            let n = match std::io::Read::read(&mut reader, &mut buf) {
+            let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -680,38 +609,71 @@ impl Client {
             };
             written = written.saturating_add(n as u64);
             if written > MAX_BODY {
-                return Err(StreamError::Http(
-                    self.unreachable(format!("response body exceeded {MAX_BODY} bytes")),
-                ));
+                return Err(too_large());
             }
-            if let Some((expected_len, _)) = declared
-                && written > expected_len
-            {
-                let msg: &[u8] = if status == StatusCode::PARTIAL_CONTENT {
-                    b"206 body exceeded Content-Range length"
-                } else {
-                    b"response body exceeded Content-Length"
-                };
-                return Err(StreamError::Http(self.failure(StatusCode::BAD_GATEWAY, msg)));
+            if declared.is_some_and(|(expected_len, _)| written > expected_len) {
+                return Err(bad_len(
+                    b"206 body exceeded Content-Range length",
+                    b"response body exceeded Content-Length",
+                ));
             }
             out.write_all(&buf[..n]).map_err(StreamError::Io)?;
         }
         let total = match declared {
-            Some((expected_len, total)) => {
-                if written != expected_len {
-                    let msg: &[u8] = if status == StatusCode::PARTIAL_CONTENT {
-                        b"206 body length did not match Content-Range"
-                    } else {
-                        b"response body length did not match Content-Length"
-                    };
-                    return Err(StreamError::Http(self.failure(StatusCode::BAD_GATEWAY, msg)));
-                }
-                total
+            Some((expected_len, _)) if written != expected_len => {
+                return Err(bad_len(
+                    b"206 body length did not match Content-Range",
+                    b"response body length did not match Content-Length",
+                ));
             }
+            Some((_, total)) => total,
             None => written,
         };
         Ok(StreamedPart { written, total, etag })
     }
+
+    fn range_bounds(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        start: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        match status {
+            StatusCode::PARTIAL_CONTENT => headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| parse_content_range(v, start))
+                .map(Some)
+                .ok_or_else(|| {
+                    self.failure(StatusCode::BAD_GATEWAY, b"a 206 answer with invalid Content-Range")
+                }),
+            _ if start == 0 => {
+                let encoded = headers
+                    .get(CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
+                if encoded {
+                    return Ok(None);
+                }
+                match headers.get(CONTENT_LENGTH) {
+                    Some(cl) => {
+                        let len = cl.to_str().ok().and_then(parse_ascii_u64).ok_or_else(|| {
+                            self.failure(StatusCode::BAD_GATEWAY, b"invalid Content-Length header")
+                        })?;
+                        Ok(Some((len, len)))
+                    }
+                    None => Ok(None),
+                }
+            }
+            _ => Err(self.failure(StatusCode::BAD_GATEWAY, b"the server ignored the Range header")),
+        }
+    }
+}
+
+fn read_error_body(body: ureq::Body) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = body.into_reader().take(MAX_ERROR_BODY).read_to_end(&mut bytes);
+    bytes
 }
 
 fn describe_pem_error(e: &rustls_pki_types::pem::Error) -> &'static str {
@@ -749,25 +711,20 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().ok()).flatten()
 }
 
-/// Parses `Content-Range: bytes <start>-<end>/<total>`, requiring `<start> == expected_start` and
-/// `start <= end < total`. Returns `(expected_len, total)`.
+/// Parses `Content-Range: bytes <start>-<end>/<total>`, requiring `start == expected_start` and `start <= end < total`.
 fn parse_content_range(header: &str, expected_start: u64) -> Option<(u64, u64)> {
-    let rest = header.trim();
-    let (unit, spec) = rest.split_once(char::is_whitespace)?;
+    let (unit, spec) = header.trim().split_once(char::is_whitespace)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
     let (range_part, total_part) = spec.trim().split_once('/')?;
     let (start_part, end_part) = range_part.trim().split_once('-')?;
-    let parse_u64 = parse_ascii_u64;
-    let start = parse_u64(start_part)?;
-    let end = parse_u64(end_part)?;
-    let total = parse_u64(total_part)?;
+    let (start, end, total) =
+        (parse_ascii_u64(start_part)?, parse_ascii_u64(end_part)?, parse_ascii_u64(total_part)?);
     if start != expected_start || start > end || end >= total {
         return None;
     }
-    let expected_len = end.checked_sub(start)?.checked_add(1)?;
-    Some((expected_len, total))
+    Some((end.checked_sub(start)?.checked_add(1)?, total))
 }
 
 #[cfg(test)]

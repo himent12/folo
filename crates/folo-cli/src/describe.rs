@@ -21,9 +21,7 @@ fn value_type(arg: &Arg) -> &'static str {
     }
     let t = arg.get_value_parser().type_id();
     let is = |id: TypeId| t == id;
-    if is(TypeId::of::<String>()) {
-        "string"
-    } else if is(TypeId::of::<PathBuf>()) {
+    if is(TypeId::of::<PathBuf>()) {
         "path"
     } else if is(TypeId::of::<bool>()) {
         "boolean"
@@ -61,16 +59,10 @@ fn arg_label(arg: &Arg) -> String {
     }
 }
 
-fn group_is_multiple(g: &ArgGroup) -> bool {
-    g.clone().is_multiple()
+fn visible_arg<'a>(cmd: &'a Command, id: &clap::Id) -> Option<&'a Arg> {
+    cmd.get_arguments().find(|a| a.get_id() == id && !a.is_hide_set())
 }
 
-fn is_constraint_group(g: &ArgGroup) -> bool {
-    g.is_required_set() || !group_is_multiple(g)
-}
-
-/// Symmetric conflict set for `arg` on `cmd`: forward `conflicts_with`, reverse `conflicts_with` declared on
-/// peer args, and peer args in any mutually exclusive `ArgGroup` containing `arg`.
 fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
     let mut out = BTreeSet::new();
     let self_id = arg.get_id();
@@ -84,10 +76,10 @@ fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
             out.insert(arg_label(other));
         }
     }
-    for group in cmd.get_groups().filter(|g| !group_is_multiple(g)) {
+    for group in cmd.get_groups().filter(|g| !(*g).clone().is_multiple()) {
         if group.get_args().any(|id| id == self_id) {
             for id in group.get_args().filter(|id| *id != self_id) {
-                if let Some(other) = cmd.get_arguments().find(|a| a.get_id() == id && !a.is_hide_set()) {
+                if let Some(other) = visible_arg(cmd, id) {
                     out.insert(arg_label(other));
                 }
             }
@@ -96,30 +88,26 @@ fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Peer arguments that must be supplied whenever `arg` is given on `cmd`.
 fn arg_requires(cmd: &Command, cmd_path: &str, arg: &Arg) -> Vec<String> {
-    let mut out = BTreeSet::new();
     let self_id = arg.get_id();
-    for &req_id in crate::cli::bounds::required_args(cmd_path, self_id.as_str()) {
-        if let Some(other) =
-            cmd.get_arguments().find(|a| a.get_id() == req_id && !a.is_hide_set() && a.get_id() != self_id)
-        {
-            out.insert(arg_label(other));
-        }
-    }
-    out.into_iter().collect()
+    crate::cli::bounds::required_args(cmd_path, self_id.as_str())
+        .iter()
+        .filter_map(|&req_id| {
+            cmd.get_arguments()
+                .find(|a| a.get_id() == req_id && !a.is_hide_set() && a.get_id() != self_id)
+                .map(arg_label)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn describe_group(cmd: &Command, group: &ArgGroup) -> Value {
-    let args: Vec<String> = group
-        .get_args()
-        .filter_map(|id| cmd.get_arguments().find(|a| a.get_id() == id && !a.is_hide_set()))
-        .map(arg_label)
-        .collect();
+    let args: Vec<String> = group.get_args().filter_map(|id| visible_arg(cmd, id)).map(arg_label).collect();
     json!({
         "name": group.get_id().as_str(),
         "required": group.is_required_set(),
-        "exclusive": !group_is_multiple(group),
+        "exclusive": !group.clone().is_multiple(),
         "args": args,
     })
 }
@@ -143,11 +131,10 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         (true, 1) if !multiple => Value::String(defaults[0].clone()),
         (true, _) => json!(defaults),
     };
-    let is_flag = !takes_values;
     let possible: Vec<Value> = arg
         .get_possible_values()
         .iter()
-        .filter(|p| !is_flag && !p.is_hide_set())
+        .filter(|p| takes_values && !p.is_hide_set())
         .map(|p| {
             let aliases: Vec<&str> = p.get_name_and_aliases().skip(1).collect();
             json!({ "value": p.get_name(), "aliases": aliases, "help": styled(p.get_help()) })
@@ -165,7 +152,7 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         "aliases": aliases,
         "positional": arg.is_positional(),
         "type": value_type(arg),
-        "value_name": arg.get_value_names().filter(|_| !is_flag).and_then(|v| v.first()).map(|v| v.as_str().to_string()),
+        "value_name": arg.get_value_names().filter(|_| takes_values).and_then(|v| v.first()).map(|v| v.as_str().to_string()),
         "required": arg.is_required_set(),
         "multiple": multiple,
         "default": default,
@@ -179,12 +166,15 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
 }
 
 fn describe_command(cmd: &Command, path: &[&str]) -> Value {
-    let mut path: Vec<&str> = path.to_vec();
+    let mut path = path.to_vec();
     path.push(cmd.get_name());
     let cmd_path = path.join(" ");
     let aliases: Vec<&str> = cmd.get_visible_aliases().collect();
-    let groups: Vec<Value> =
-        cmd.get_groups().filter(|g| is_constraint_group(g)).map(|g| describe_group(cmd, g)).collect();
+    let groups: Vec<Value> = cmd
+        .get_groups()
+        .filter(|g| g.is_required_set() || !(*g).clone().is_multiple())
+        .map(|g| describe_group(cmd, g))
+        .collect();
     let args: Vec<Value> = cmd
         .get_arguments()
         .filter(|a| !a.is_global_set() && !a.is_hide_set())
@@ -204,12 +194,10 @@ fn describe_command(cmd: &Command, path: &[&str]) -> Value {
 }
 
 /// The CLI surface: everything (`path` empty), or the command `path` names (e.g. `["dataset", "check"]`).
-/// `mcp_tools` adds the `folo mcp` tool schemas to the full surface.
 pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Value, CliError> {
     if path.is_empty() {
         let mut all = describe_all(root);
         if mcp_tools {
-            // The `folo mcp` tools with the same JSON Schemas `tools/list` publishes (docs/MCP.md).
             all["mcp_tools"] = folo_mcp::describe_tools();
         }
         return Ok(all);
@@ -219,8 +207,9 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
     for name in path {
         cmd = cmd
             .get_subcommands()
-            .filter(|c| !c.is_hide_set())
-            .find(|c| c.get_name() == name || c.get_visible_aliases().any(|a| a == name))
+            .find(|c| {
+                !c.is_hide_set() && (c.get_name() == name || c.get_visible_aliases().any(|a| a == name))
+            })
             .ok_or_else(|| {
                 let have: Vec<&str> =
                     cmd.get_subcommands().filter(|c| !c.is_hide_set()).map(Command::get_name).collect();
@@ -237,38 +226,28 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
     Ok(describe_command(cmd, &names))
 }
 
-/// Built-in detector architectures supported by `folo train --model`, `val`, `predict`, and `export`.
 fn architectures() -> Vec<Value> {
-    const SCALES: [&str; 5] = ["n", "s", "m", "l", "x"];
+    type ScaleLookup = fn(&str) -> Option<(f64, f64, u32)>;
+    const FAMILIES: [(&str, ScaleLookup); 2] =
+        [("folo", folo_nn::io::scale_row), ("folo2", folo_nn::io::scale_row_v2)];
     let mut out = Vec::with_capacity(10);
-    for scale in SCALES {
-        if let Some((depth, width, max_channels)) = folo_nn::io::scale_row(scale) {
-            out.push(json!({
-                "arch": format!("folo-{scale}"),
-                "family": "folo",
-                "scale": scale,
-                "depth": depth,
-                "width": width,
-                "max_channels": max_channels,
-            }));
-        }
-    }
-    for scale in SCALES {
-        if let Some((depth, width, max_channels)) = folo_nn::io::scale_row_v2(scale) {
-            out.push(json!({
-                "arch": format!("folo2-{scale}"),
-                "family": "folo2",
-                "scale": scale,
-                "depth": depth,
-                "width": width,
-                "max_channels": max_channels,
-            }));
+    for (family, lookup) in FAMILIES {
+        for scale in ["n", "s", "m", "l", "x"] {
+            if let Some((depth, width, max_channels)) = lookup(scale) {
+                out.push(json!({
+                    "arch": format!("{family}-{scale}"),
+                    "family": family,
+                    "scale": scale,
+                    "depth": depth,
+                    "width": width,
+                    "max_channels": max_channels,
+                }));
+            }
         }
     }
     out
 }
 
-/// The whole CLI surface, without the MCP tools.
 fn describe_all(root: &Command) -> Value {
     let globals: Vec<Value> = root
         .get_arguments()
