@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::pool::{pool1k, take_give};
 use super::vision::{check_lb_plain, lb_desc, make_taps};
-use super::{ADD_N, Rng, gpu, private_gpu, raw_buf, tensor, zeros};
+use super::{ADD_N, Rng, gpu, private_gpu, raw_buf, tensor, try_private_gpu, zeros};
 use crate::context::parse_backends;
 use crate::pipeline::{KernelDef, Params, Source, Spec};
 use crate::pool::{BufferPool, NEED_WINDOW};
@@ -46,7 +46,7 @@ fn pool_reuses_freed_buffers() {
 
 #[test]
 fn release_memory_empties_the_pool_and_lowers_its_cap() {
-    let (ctx, bytes) = (private_gpu!(), 5 * 1024 * 1024 + 4 * 1013);
+    let (ctx, bytes) = (try_private_gpu!(), 5 * 1024 * 1024 + 4 * 1013);
     let held: Vec<_> = (0..4).map(|_| ctx.alloc(bytes).unwrap()).collect();
     let size = held[0].size();
     drop(held);
@@ -113,7 +113,7 @@ fn long_chains_span_several_batches() {
 
 #[test]
 fn pipeline_cache_hits() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let k1 = ctx.kernel(&ADD_N, Spec::new().u32("N", 1)).unwrap();
     let k2 = ctx.kernel(&ADD_N, Spec::new().u32("N", 1)).unwrap();
     let k3 = ctx.kernel(&ADD_N, Spec::new().u32("N", 2)).unwrap();
@@ -270,7 +270,8 @@ fn waits_spin_then_block() {
         assert!(t.to_vec().unwrap().iter().all(|&v| v == 0.5 + adds as f32));
         (after.spin_waits - before.spin_waits, after.blocked_waits - before.blocked_waits, waited)
     };
-    assert_eq!((job(0, 4096, 300).0, job(0, 4096, 300).1), (0, 1));
+    let (s0, b0, _) = job(0, 4096, 300);
+    assert_eq!((s0, b0), (0, 1));
     let before = ctx.work_stats();
     ctx.sync().unwrap();
     let after = ctx.work_stats();

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::{gpu, private_gpu, raw_buf, zeros};
+use super::{gpu, raw_buf, try_private_gpu, zeros};
 use crate::context::binds::{BindCache, FxSet, GENERATION};
 use crate::pipeline::{Access, Kernel, KernelDef, Params, Source, Spec};
 use crate::pool::{BufferPool, NEED_WINDOW, Retired};
@@ -40,7 +40,7 @@ fn env<'a>(ctx: &'a GpuContext, def: &'static KernelDef, n: usize) -> Env<'a> {
 
 #[test]
 fn reused_bind_groups_read_their_own_parameters() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
     let (a, b) = (zeros(&ctx, 100, DType::F32), zeros(&ctx, 100, DType::F32));
     ctx.sync().unwrap();
@@ -65,7 +65,7 @@ fn reused_bind_groups_read_their_own_parameters() {
 
 #[test]
 fn dropped_buffers_leave_the_bind_cache() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
     let (keep, gone) = (zeros(&ctx, 64, DType::F32), zeros(&ctx, 64, DType::F32));
     [&keep, &gone, &keep, &gone].into_iter().for_each(|t| d1(&ctx, &k, t.raw(), 64, 1.0, 1));
@@ -85,7 +85,7 @@ fn dropped_buffers_leave_the_bind_cache() {
 
 #[test]
 fn sync_drops_the_entries_of_evicted_buffers() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
     ctx.set_pool_cap(0);
     let a = ctx.alloc(256).unwrap();
@@ -102,7 +102,7 @@ fn sync_drops_the_entries_of_evicted_buffers() {
 
 #[test]
 fn only_pool_buffers_are_cached() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
     let (raw, before) = (raw_buf(ctx.wgpu_device(), 256, wgpu::BufferUsages::STORAGE), bgs(&ctx));
     (0..5).for_each(|_| d1(&ctx, &k, &raw, 0, 1.0, 1));
@@ -199,7 +199,7 @@ fn the_reverse_index_stays_bounded() {
 
 #[test]
 fn the_bind_cache_can_be_switched_off() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     let (k, a) = (ctx.kernel(&ADD_PARAM, Spec::new()).unwrap(), zeros(&ctx, 64, DType::F32));
     let run = |n| {
         let before = bgs(&ctx);
@@ -215,7 +215,7 @@ fn the_bind_cache_can_be_switched_off() {
 
 #[test]
 fn pipeline_dedup_skips_redundant_set_pipeline_within_pass() {
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     ctx.set_flush_interval(64);
     let (k1, k2) = (ctx.kernel(&ADD_PARAM, Spec::new()).unwrap(), ctx.kernel(&SET_AT, Spec::new()).unwrap());
     let (a, b) = (zeros(&ctx, 64, DType::F32), zeros(&ctx, 64, DType::F32));

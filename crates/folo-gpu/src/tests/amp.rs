@@ -85,13 +85,27 @@ fn cpu_bn_f64(shape: [usize; 4], ins: &[T; 4], eps: f64, act: Option<UnaryOp>, r
 }
 
 #[track_caller]
-fn assert_bn_close(got: &BnOut, want: &BnOut, ts: &[Tol], tag: &str) {
-    let f = |t: &T| t.to_dtype(DType::F32).unwrap();
+fn assert_bn_close(got: &BnOut, want: &BnOut, got_dt: DType, want_dt: DType, ts: &[Tol], tag: &str) {
     for (i, (g, w)) in got.0.iter().zip(&want.0).enumerate() {
-        assert_close_t(&f(g), &f(w), ts[i].0, ts[i].1, tag);
+        let (eg, ew) = if i == 2 || i == 3 { (got_dt, want_dt) } else { (DType::F32, DType::F32) };
+        assert_eq!((g.dtype(), w.dtype()), (eg, ew), "{tag}[{i}] dtype");
+        if eg != ew {
+            assert_close_t(
+                &g.to_dtype(DType::F32).unwrap(),
+                &w.to_dtype(DType::F32).unwrap(),
+                ts[i].0,
+                ts[i].1,
+                tag,
+            );
+        } else {
+            assert_close_t(g, w, ts[i].0, ts[i].1, tag);
+        }
     }
     if let (Some(g), Some(w)) = (&got.1, &want.1) {
-        (0..2).for_each(|i| assert_close_t(&g[i], &w[i], ts[6 + i].0, ts[6 + i].1, tag));
+        for i in 0..2 {
+            assert_eq!((g[i].dtype(), w[i].dtype()), (DType::F32, DType::F32), "{tag} running[{i}] dtype");
+            assert_close_t(&g[i], &w[i], ts[6 + i].0, ts[6 + i].1, tag);
+        }
     }
 }
 
@@ -110,7 +124,7 @@ fn check_bn(
         let _g = norm_guard(fb);
         let run = ri.map(|(r, v, m)| (on_dev(T::full([s[1]], r), dev), on_dev(T::full([s[1]], v), dev), m));
         let got = run_bn(&ins, DType::F32, 1e-3, act, run);
-        assert_bn_close(&got, &want, ts, &format!("bn {s:?} fb={fb}"));
+        assert_bn_close(&got, &want, DType::F32, DType::F32, ts, &format!("bn {s:?} fb={fb}"));
         last = Some(got);
     }
     (ins, last.unwrap())
@@ -127,10 +141,7 @@ fn batch_norm_on_f16_data_matches_f32() {
         let mk = || Some((on_dev(T::zeros([shape[1]]), dev), on_dev(T::ones([shape[1]]), dev), 0.03));
         let (o16, o32) =
             (run_bn(&ins, DType::F16, 1e-3, act, mk()), run_bn(&ins, DType::F32, 1e-3, act, mk()));
-        assert_eq!((o16.0[2].dtype(), o16.0[3].dtype()), (DType::F16, DType::F16));
-        assert_eq!((o16.0[0].dtype(), o16.0[4].dtype()), (DType::F32, DType::F32));
-        assert_eq!(o16.1.as_ref().unwrap()[0].dtype(), DType::F32);
-        assert_bn_close(&o16, &o32, &ts, &format!("{shape:?} {act:?}"));
+        assert_bn_close(&o16, &o32, DType::F16, DType::F32, &ts, &format!("{shape:?} {act:?}"));
     }
 }
 
@@ -212,7 +223,7 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
                 let _g = norm_guard(fb);
                 run_bn(&ins, dt, 1e-3, act, None)
             };
-            assert_bn_close(&go(false), &go(true), &sg_ts, "sg/fb");
+            assert_bn_close(&go(false), &go(true), dt, dt, &sg_ts, "sg/fb");
         }
     }
 
@@ -252,7 +263,7 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
     };
     let mut mc_ts = tols((1e-4, 1e-4), (1e-4, 1e-4), (1e-3, 1e-4), (1e-4, 1e-4));
     (mc_ts[0], mc_ts[6]) = ((1e-4, 1e-5), (1e-4, 1e-5));
-    assert_bn_close(&run_mc(false), &run_mc(true), &mc_ts, "bn multi-chunk");
+    assert_bn_close(&run_mc(false), &run_mc(true), DType::F32, DType::F32, &mc_ts, "bn multi-chunk");
 }
 
 #[test]
@@ -279,13 +290,12 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
         check_bn(dev, (shape, act), (s0, 1.0, 0.0, ri), &ts, &[false, true]);
     }
     if ctx.caps().shader_f16 {
-        let mut f_ts = tols((1e-4, 1e-4), (3e-3, 3e-3), (2e-3, 1e-3), (0.0, 0.0));
-        f_ts[5] = (2e-3, 1e-3);
+        let f_ts = tols((1e-4, 1e-4), (3e-3, 3e-3), (2e-3, 1e-3), (0.0, 0.0));
         for shape in [[16usize, 32, 20, 20], [4, 32, 9, 11]] {
             let ins = bn_inputs(shape, 501, 1.0, 0.0, true).map(|t| on_dev(t, dev));
             let o32 = run_bn(&ins, DType::F32, 1e-3, Some(UnaryOp::Silu), None);
             let o16 = run_bn(&ins, DType::F16, 1e-3, Some(UnaryOp::Silu), None);
-            assert_bn_close(&o16, &o32, &f_ts, "f16 fused");
+            assert_bn_close(&o16, &o32, DType::F16, DType::F32, &f_ts, "f16 fused");
         }
     }
 
@@ -354,7 +364,14 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
         let (ins, got) =
             check_bn(dev, (shape, act), (71, 2.5, -0.3, cr.then_some((0.25, 1.5, 0.1))), &s_ts, &[fb]);
         if has_f16 && !fb && cr {
-            assert_bn_close(&run_bn(&ins, DType::F16, 1e-3, act, None), &got, &f_ts, "streaming f16");
+            assert_bn_close(
+                &run_bn(&ins, DType::F16, 1e-3, act, None),
+                &got,
+                DType::F16,
+                DType::F32,
+                &f_ts,
+                "streaming f16",
+            );
         }
     }
 

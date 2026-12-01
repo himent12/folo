@@ -50,7 +50,15 @@ pub(crate) fn ctx() -> Option<GpuContext> {
     Some(c)
 }
 
+/// A private context, skipping only when no suitable adapter exists; panics if creating the second
+/// context fails once `ctx()` succeeded.
 pub(crate) fn private_ctx() -> Option<GpuContext> {
+    let _shared = ctx()?;
+    Some(GpuContext::new().unwrap())
+}
+
+/// Like [`private_ctx`], but also skips (with a note) when creating a second context fails.
+pub(crate) fn try_private_ctx() -> Option<GpuContext> {
     let _shared = ctx()?;
     GpuContext::new().map_err(|e| eprintln!("note: skipping, no second context: {e}")).ok()
 }
@@ -62,6 +70,12 @@ pub(crate) fn cached_ctx(dir: &Path) -> GpuContext {
 
 pub(crate) fn register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_core::Device)> {
     let (ctx, d) = (private_ctx()?, folo_core::Device::Gpu(ordinal));
+    crate::register(ctx.clone(), d).unwrap();
+    Some((ctx, d))
+}
+
+pub(crate) fn try_register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_core::Device)> {
+    let (ctx, d) = (try_private_ctx()?, folo_core::Device::Gpu(ordinal));
     crate::register(ctx.clone(), d).unwrap();
     Some((ctx, d))
 }
@@ -81,6 +95,14 @@ macro_rules! private_gpu {
     }};
 }
 pub(crate) use private_gpu;
+
+macro_rules! try_private_gpu {
+    () => {{
+        let Some(c) = $crate::tests::try_private_ctx() else { return };
+        c
+    }};
+}
+pub(crate) use try_private_gpu;
 
 macro_rules! dev16 {
     () => {{
@@ -158,6 +180,7 @@ pub(crate) fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32, what
 
 #[track_caller]
 pub(crate) fn close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
+    assert!(!got.is_empty(), "empty comparison");
     assert_close(got, want, atol, rtol, "");
 }
 

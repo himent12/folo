@@ -1,6 +1,6 @@
 //! Buffer pool hand-out order, need-window eviction, high-water bounds, and `MemoryBudget` tracking.
 
-use super::{Rng, gpu, private_gpu, shuffle, tensor};
+use super::{Rng, gpu, shuffle, tensor, try_private_gpu};
 use crate::UnaryOp;
 use crate::context::buffer_id;
 use crate::pool::{BufferPool, NEED_WINDOW};
@@ -51,7 +51,7 @@ fn every_step_gets_the_same_buffers_whatever_the_free_order() {
 
 #[test]
 fn a_context_step_reuses_its_buffers_and_bind_groups_whatever_the_free_order() {
-    let (ctx, mut rng) = (private_gpu!(), Rng::new(21));
+    let (ctx, mut rng) = (try_private_gpu!(), Rng::new(21));
     let step = |rng: &mut Rng| {
         let mut temps = Vec::new();
         for n in [3000, 5000, 9000] {
@@ -155,7 +155,7 @@ fn a_window_rollover_on_a_hit_applies_the_lower_need() {
 #[test]
 fn memory_budget_tracks_peaks_headroom_and_limit_diagnostics() {
     use crate::{AllocationKind, GpuError, HeadroomBlocker};
-    let ctx = private_gpu!();
+    let ctx = try_private_gpu!();
     ctx.reset_peak_memory();
     let (bl, cl) = (ctx.memory_budget().limits, ctx.caps());
     assert_eq!(bl.max_buffer_size, cl.max_buffer_size);

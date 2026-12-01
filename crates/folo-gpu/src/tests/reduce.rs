@@ -1,8 +1,8 @@
 //! Reductions along every dim, softmax/log-softmax, multi-tensor optimizer & detection-loss subgroup parity.
 
 use super::{
-    Rng, close, f16_round, gpu, on_dev, raw_buf, read_dtype, read_pod, register_private_dev, sg_guard,
-    tensor, upload_dtype, upload_pod,
+    Rng, close, f16_round, gpu, on_dev, raw_buf, read_dtype, read_pod, sg_guard, tensor,
+    try_register_private_dev, upload_dtype, upload_pod,
 };
 use crate::kernels::optim::{
     ManyItem, NormPartial, OptimUpdate, norm_partials_len, norm_partials_many, optimizer_step,
@@ -49,14 +49,20 @@ fn check_split(ctx: &Ctx, seed: u64, cases: &[[usize; 3]], f16s: &[[usize; 3]], 
         }
         for lane in 0..if mode == 0 { 1 } else { 4 } {
             let mut xn = x.clone();
-            let pos = [xn.len() - 1, (o - 1) * r + r - 4 + lane, ((o - 1) * r + r - 1) * i + i - 4 + lane]
-                [mode as usize];
+            let pos = match mode {
+                0 => xn.len() - 1,
+                1 => (o - 1) * r + r - 4 + lane,
+                _ => ((o - 1) * r + r - 1) * i + i - 4 + lane,
+            };
             xn[pos] = f32::NAN;
             let bxn = upload_pod(ctx, &xn);
             for op in ALL_OPS {
                 let got = run_split(ctx, op, bxn.raw(), s, DType::F32);
                 if mode == 2 {
-                    assert!((0..4).all(|l| got[(o - 1) * i + i - 4 + l].is_nan() == (l == lane)));
+                    assert!((0..4).all(|l| {
+                        let v = got[(o - 1) * i + i - 4 + l];
+                        if l == lane { v.is_nan() } else { v.is_finite() }
+                    }));
                 } else {
                     assert!(got[o * i - 1].is_nan() && (o * i == 1 || got[0].is_finite()));
                 }
@@ -140,7 +146,14 @@ fn check_partials_sg(ctx: &Ctx, ts: &[Vec<f32>], h: &Buf, nans: &[(usize, bool)]
     let xs: Vec<_> = bs.iter().zip(&lens).map(|(b, &n)| (b.raw(), n)).collect();
     for op in [NormPartial::AbsMax, NormPartial::ScaledSquares] {
         let (sg, fb) = (partials(ctx, op, &xs, (h, plen, false)), partials(ctx, op, &xs, (h, plen, true)));
-        assert!(sg.len() == plen && nans.iter().all(|&(i, n)| sg[i].is_nan() == n && fb[i].is_nan() == n));
+        assert!(
+            sg.len() == plen
+                && nans.iter().all(|&(i, n)| if n {
+                    sg[i].is_nan() && fb[i].is_nan()
+                } else {
+                    sg[i].is_finite() && fb[i].is_finite()
+                })
+        );
         close(&sg, &fb, 1e-4, 1e-5);
     }
 }
@@ -215,7 +228,7 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
     };
     use folo_core::Tensor;
 
-    let Some((ctx, dev)) = register_private_dev(8) else { return };
+    let Some((ctx, dev)) = try_register_private_dev(8) else { return };
     let pts: Vec<[f32; 2]> = (0..1200).map(|i| [(i % 40) as f32 + 0.5, (i / 40) as f32 + 0.5]).collect();
     let strides = vec![8.0f32; pts.len()];
     assert_eq!(ctx.cached_anchors(&pts, &strides).unwrap(), ctx.cached_anchors(&pts, &strides).unwrap());

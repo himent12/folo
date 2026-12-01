@@ -41,7 +41,11 @@ fn check_sent(
     let out = upload_dtype(ctx, &vec![sv; tot], dt);
     f(out.raw());
     let got = read_dtype(ctx, out.raw(), tot, dt);
-    assert_vision_parity(&got[o..o + n], w, dt);
+    if n == 0 {
+        assert!(got[o..o + n].is_empty() && w.is_empty());
+    } else {
+        assert_vision_parity(&got[o..o + n], w, dt);
+    }
     assert!(got[..o].iter().all(|&v| v == sv) && got[o + n..].iter().all(|&v| v == sv));
 }
 
