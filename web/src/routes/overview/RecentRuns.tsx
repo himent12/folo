@@ -20,14 +20,11 @@ import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 
 export interface RecentRunsProps {
-  /** Every run (undefined while loading). */
   all: Run[] | undefined;
-  /** Latest runs excluding the one in the live panel. */
   recent: Run[];
   failed: boolean;
   error: unknown;
   retry: () => void;
-  /** Dataset display name: undefined while loading, null to omit. */
   dsLabel: (r: Run) => string | null | undefined;
 }
 
@@ -75,20 +72,14 @@ export default function RecentRuns(props: RecentRunsProps) {
                 <EmptyState
                   icon={Activity}
                   title={props.all.length > 0 ? 'No other runs' : 'No runs yet'}
-                  description={
-                    props.all.length > 0
-                      ? 'The run in Training above is your only one. Runs you start next appear here with their progress and best mAP.'
-                      : 'Runs you start appear here with their progress and best mAP.'
-                  }
+                  description={props.all.length > 0 ? 'The run in Training above is your only one. Runs you start next appear here with their progress and best mAP.' : 'Runs you start appear here with their progress and best mAP.'}
                 />
               </TableState>
             ) : (
               <For each={props.recent} key={(r) => r.id}>
                 {(r) => (
                   <tr class="link" onclick={() => router.go(`/runs/${r().id}`)}>
-                    <td>
-                      <a class="cut" href={href(`/runs/${r().id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={r().name}>{r().name}</a>
-                    </td>
+                    <td><a class="cut" href={href(`/runs/${r().id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={r().name}>{r().name}</a></td>
                     <td class="hide-sm c-arch">
                       <span class="cut faint">
                         <Ident value={r().config.arch} />
@@ -121,12 +112,8 @@ export default function RecentRuns(props: RecentRunsProps) {
 
 css`
   .scroll { overflow-x: auto; container-type: inline-size; }
-  @container (max-width: 719.98px) {
-    .c-arch { display: none; }
-  }
-  @container (max-width: 559.98px) {
-    .c-created { display: none; }
-  }
+  @container (max-width: 719.98px) { .c-arch { display: none; } }
+  @container (max-width: 559.98px) { .c-created { display: none; } }
   .scroll :global(table) { table-layout: fixed; }
   .scroll :global(th) { overflow: hidden; text-overflow: ellipsis; }
   .cut { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

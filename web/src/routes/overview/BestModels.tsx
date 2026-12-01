@@ -16,31 +16,16 @@ import { tooltip } from '$lib/ui/tooltip';
 
 export interface BestModelsProps {
   models: Resource<Model[]>;
-  /** Whether every model's run and dataset are available (or failed). */
   ready: boolean;
   top: { m: Model; ctx: ScoreContext }[];
-  /** Footnote explaining what the list leaves out, or null/empty. */
   note: string | null;
 }
 
 export default function BestModels(props: BestModelsProps) {
   const models = props.models;
-  const head = () => (
-    <thead>
-      <tr>
-        <th class="w-ds">Dataset</th>
-        <th class="w-min">Best model</th>
-        <th class="r">mAP50-95</th>
-      </tr>
-    </thead>
-  );
+  const head = () => <thead><tr><th class="w-ds">Dataset</th><th class="w-min">Best model</th><th class="r">mAP50-95</th></tr></thead>;
   return (
-    <Panel
-      title="Best models"
-      pad="none"
-      id="best-models"
-      actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/models')}>All models</Button>}
-    >
+    <Panel title="Best models" pad="none" id="best-models" actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/models')}>All models</Button>}>
       {models.error && !models.data ? (
         <ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" />
       ) : !props.ready ? (
@@ -82,9 +67,7 @@ export default function BestModels(props: BestModelsProps) {
                             </span>
                           </td>
                           <td class="w-min">
-                            <a class="name cut" href={href(`/models/${t().m.id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={t().m.name}>
-                              {t().m.name}
-                            </a>
+                            <a class="name cut" href={href(`/models/${t().m.id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={t().m.name}>{t().m.name}</a>
                           </td>
                           <td class="r num"><span class="sr-only">mAP50-95 </span>{metric(t().m.metrics?.map50_95)}</td>
                         </tr>
