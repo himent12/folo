@@ -1,8 +1,9 @@
 //! Shared fixtures of the backend tests (also used by the other test modules): the GPU device, seeded inputs,
-//! and the CPU-versus-GPU comparison of an op's outputs and gradients.
+//! subgroup override guards, trace helpers, and CPU-versus-GPU comparisons of outputs and gradients.
 
+use folo_core::backend::Backend;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Result, Tensor};
+use folo_core::{DType, Device, Layout, Result, Shape, Storage, Tensor};
 
 /// The registered GPU device, or `None` (with a note) when there is no suitable adapter.
 pub(crate) fn device() -> Option<Device> {
@@ -27,12 +28,92 @@ macro_rules! dev {
 }
 pub(crate) use dev;
 
+/// RAII guard for [`crate::kernels::FORCE_NO_SUBGROUPS`].
+pub(super) struct ForceNoSubgroups(bool);
+
+impl Drop for ForceNoSubgroups {
+    fn drop(&mut self) {
+        crate::kernels::FORCE_NO_SUBGROUPS.set(self.0);
+    }
+}
+
+pub(super) fn force_no_subgroups(v: bool) -> ForceNoSubgroups {
+    ForceNoSubgroups(crate::kernels::FORCE_NO_SUBGROUPS.replace(v))
+}
+
 pub(crate) fn randn(shape: &[usize], seed: u64) -> Tensor {
     Tensor::randn(shape, 0.0, 1.0, &mut Rng::seed(seed))
 }
 
 pub(super) fn uniform(shape: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
     Tensor::rand_uniform(shape, lo, hi, &mut Rng::seed(seed))
+}
+
+pub(super) fn f16_round(t: &Tensor) -> Tensor {
+    t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()
+}
+
+pub(super) fn f16_dtypes(dev: Device) -> Vec<DType> {
+    if folo_core::backend::computes_f16(dev) { vec![DType::F32, DType::F16] } else { vec![DType::F32] }
+}
+
+pub(super) fn cpu_f32(t: &Tensor) -> Tensor {
+    if t.dtype() == DType::F16 { t.to_dtype(DType::F32).unwrap() } else { t.clone() }
+}
+
+pub(super) fn trace_ops<R>(ctx: &crate::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+    ctx.trace_begin();
+    let r = f();
+    (r, ctx.trace_end().iter().map(|o| o.name).collect())
+}
+
+pub(super) fn trace_groups<R>(
+    ctx: &crate::GpuContext,
+    f: impl FnOnce() -> R,
+) -> (R, Vec<(&'static str, [u32; 3])>) {
+    ctx.trace_begin();
+    let r = f();
+    (r, ctx.trace_end().iter().map(|o| (o.name, o.groups)).collect())
+}
+
+/// Fresh [`crate::GpuContext`] + [`crate::GpuBackend`] for isolated dispatch-trace and registry checks.
+pub(super) struct FreshCtx {
+    pub ctx: crate::GpuContext,
+    pub backend: crate::GpuBackend,
+    pub dev: Device,
+}
+
+impl FreshCtx {
+    pub fn new(dev: Device) -> Self {
+        let ctx = crate::GpuContext::new().unwrap();
+        let backend = crate::GpuBackend::new(ctx.clone(), dev);
+        Self { ctx, backend, dev }
+    }
+
+    pub fn full(&self, dims: &[usize], dt: DType, val: f64) -> (Shape, Layout, Storage) {
+        let s = Shape::new(dims);
+        let b = self.backend.full(self.dev, dt, s.numel(), val).unwrap();
+        let l = Layout::contiguous(s.clone());
+        (s, l, b)
+    }
+
+    pub fn ops<R>(&self, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+        trace_ops(&self.ctx, f)
+    }
+
+    pub fn groups<R>(&self, f: impl FnOnce() -> R) -> (R, Vec<(&'static str, [u32; 3])>) {
+        trace_groups(&self.ctx, f)
+    }
+
+    #[track_caller]
+    pub fn assert_registered(&self) {
+        assert!(self.ctx.kernels_without_registry().is_empty(), "{:?}", self.ctx.kernels_without_registry());
+    }
+}
+
+#[track_caller]
+pub(super) fn check_same(dev: Device, x: &Tensor, what: &str, f: impl Fn(&Tensor) -> Tensor) {
+    assert_same(&f(&x.to_device(dev).unwrap()), &f(x), what);
 }
 
 /// Asserts two f32 tensors (on any devices) match elementwise within `atol + rtol·|cpu|`.
@@ -92,6 +173,55 @@ where
             (Some(a), Some(b)) => {
                 assert!(b.device().is_gpu(), "{what}: grad {i} left the GPU");
                 assert_close_t(b, a, atol, rtol, &format!("{what}: grad of input {i}"));
+            }
+            (None, None) => {}
+            (a, b) => panic!("{what}: grad {i} present on cpu {} / gpu {}", a.is_some(), b.is_some()),
+        }
+    }
+}
+
+/// Single-input shorthand for [`check`].
+#[track_caller]
+pub(super) fn check_one<F>(dev: Device, x: &Tensor, atol: f32, rtol: f32, what: &str, f: F)
+where
+    F: Fn(&Tensor) -> Result<Tensor>,
+{
+    check(dev, std::slice::from_ref(x), atol, rtol, what, |v| f(&v[0]));
+}
+
+/// Compares native GPU `F16` forward and backward of `f` against CPU `F32` on `F16`-rounded inputs.
+#[track_caller]
+pub(super) fn check_f16_fwd_bwd<F>(
+    dev: Device,
+    inputs: &[Tensor],
+    seed: u64,
+    fwd_tol: Option<f32>,
+    bwd_tols: &[f32],
+    what: &str,
+    f: F,
+) where
+    F: Fn(&[Tensor]) -> Result<Tensor>,
+{
+    let qs: Vec<Tensor> = inputs.iter().map(|t| t.to_dtype(DType::F16).unwrap()).collect();
+    let cpu: Vec<Tensor> =
+        qs.iter().map(|t| t.to_dtype(DType::F32).unwrap().detach().requires_grad_()).collect();
+    let gpu: Vec<Tensor> = qs.iter().map(|t| t.to_device(dev).unwrap().detach().requires_grad_()).collect();
+    let yc = f(&cpu).unwrap();
+    let yg = f(&gpu).unwrap();
+    assert_eq!(yg.dtype(), DType::F16, "{what}: fwd dtype");
+    if let Some(tol) = fwd_tol {
+        assert_close_t(&yg.to_dtype(DType::F32).unwrap(), &yc, tol, tol, &format!("{what} fwd"));
+    }
+    let gy = randn(yc.dims(), seed).to_dtype(DType::F16).unwrap();
+    let gc = yc.backward_with(&gy.to_dtype(DType::F32).unwrap()).unwrap();
+    let gg = yg.backward_with(&gy.to_device(dev).unwrap()).unwrap();
+    for (i, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+        match (gc.get(c), gg.get(g)) {
+            (Some(a), Some(b)) => {
+                assert!(b.device().is_gpu(), "{what}: grad {i} left the GPU");
+                assert_eq!(b.dtype(), DType::F16, "{what}: grad {i} dtype");
+                let tol = bwd_tols.get(i).copied().unwrap_or_else(|| *bwd_tols.last().unwrap());
+                assert_close_t(&b.to_dtype(DType::F32).unwrap(), a, tol, tol, &format!("{what} grad {i}"));
             }
             (None, None) => {}
             (a, b) => panic!("{what}: grad {i} present on cpu {} / gpu {}", a.is_some(), b.is_some()),

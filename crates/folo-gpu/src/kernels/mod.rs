@@ -154,6 +154,127 @@ pub(crate) fn vec_prelude_f16(vec: bool) -> &'static str {
     }
 }
 
+/// [`vec_prelude`] for `F32` or [`vec_prelude_f16`] for `F16`, selected from `spec`'s `VEC4` and `f16` switches.
+pub(crate) fn vec_prelude_for(spec: &Spec) -> &'static str {
+    let vec = spec.get_bool("VEC4");
+    if spec.is_f16() { vec_prelude_f16(vec) } else { vec_prelude(vec) }
+}
+
+/// WGSL `@compute @workgroup_size(256)` entry forwarding to `fn_name(wid, nwg, lid, sgid, lane)` (or `0u, 0u`
+/// when `!sg`, emitting no `subgroup` tokens).
+pub(crate) fn wg256_entry(fn_name: &str, sg: bool) -> String {
+    if sg {
+        format!(
+            "\n@compute @workgroup_size(256)\n\
+             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+             \x20       @builtin(local_invocation_index) lid: u32,\n\
+             \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
+             \x20   {fn_name}(wid, nwg, lid, sgid, lane);\n}}\n"
+        )
+    } else {
+        format!(
+            "\n@compute @workgroup_size(256)\n\
+             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+             \x20       @builtin(local_invocation_index) lid: u32) {{\n\
+             \x20   {fn_name}(wid, nwg, lid, 0u, 0u);\n}}\n"
+        )
+    }
+}
+
+/// WGSL 256-thread workgroup sum-reduction helper `fn {fn_name}(lid, sgid, lane, s) -> f32` using existing
+/// `var<workgroup> {sh}` (length 8 when `sg`, 256 otherwise). Set `post_barrier` when the caller reuses `{sh}`.
+pub(crate) fn wg256_reduce_sum_fn(fn_name: &str, sh: &str, sg: bool, post_barrier: bool) -> String {
+    let tail = if post_barrier { "    workgroupBarrier();\n" } else { "" };
+    if sg {
+        format!(
+            "fn {fn_name}(lid: u32, sgid: u32, lane: u32, s: f32) -> f32 {{\n\
+             \x20   let rs = subgroupAdd(s);\n\
+             \x20   let sg = min(sgid, 7u);\n\
+             \x20   if (lane == 0u) {{ {sh}[sg] = rs; }}\n\
+             \x20   workgroupBarrier();\n\
+             \x20   var v = {sh}[lane & 7u];\n\
+             \x20   v += subgroupShuffleXor(v, 4u);\n\
+             \x20   v += subgroupShuffleXor(v, 2u);\n\
+             \x20   v += subgroupShuffleXor(v, 1u);\n\
+             {tail}\
+             \x20   return v;\n}}\n"
+        )
+    } else {
+        format!(
+            "fn {fn_name}(lid: u32, sgid: u32, lane: u32, s: f32) -> f32 {{\n\
+             \x20   {sh}[lid] = s;\n\
+             \x20   workgroupBarrier();\n\
+             \x20   for (var step = 128u; step > 0u; step >>= 1u) {{\n\
+             \x20       if (lid < step) {{ {sh}[lid] += {sh}[lid + step]; }}\n\
+             \x20       workgroupBarrier();\n\
+             \x20   }}\n\
+             \x20   let res = {sh}[0];\n\
+             {tail}\
+             \x20   return res;\n}}\n"
+        )
+    }
+}
+
+/// Standard 1-D `@compute @workgroup_size(256)` entry signature (`wid`, `nwg`, `lid`).
+pub(crate) const WGSL_MAIN_1D: &str = "\
+@compute @workgroup_size(256)\n\
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+        @builtin(local_invocation_index) lid: u32) {\n";
+
+/// WGSL scalar and `vec4` NaN predicates (`isnan1`, `isnan4`).
+pub(crate) const WGSL_ISNAN1: &str =
+    "fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }\n";
+pub(crate) const WGSL_ISNAN4: &str = "fn isnan4(v: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n";
+
+/// WGSL `lane_sum(v: vec4<f32>) -> f32` for `VEC`-specialized kernels.
+pub(crate) const WGSL_LANE_SUM: &str =
+    "fn lane_sum(v: vec4<f32>) -> f32 { if (VEC) { return (v.x + v.y) + (v.z + v.w); } return v.x; }\n";
+
+/// WGSL exact pairwise Chan/Welford merge `chan_merge(na, ma, qa, nb, mb, qb) -> vec3<f32>`.
+pub(crate) const WGSL_CHAN_MERGE: &str = "\
+fn chan_merge(na: f32, ma: f32, qa: f32, nb: f32, mb: f32, qb: f32) -> vec3<f32> {\n\
+  if (na == 0.0) { return vec3<f32>(nb, mb, qb); }\n\
+  if (nb <= 0.0) { return vec3<f32>(na, ma, qa); }\n\
+  let n = na + nb; let d = mb - ma; let delta = d * (nb / n);\n\
+  return vec3<f32>(n, ma + delta, qa + qb + d * (delta * na));\n\
+}\n";
+
+/// WGSL workgroup Chan/Welford reduction (`wg` = 256 or 512) from `in_expr: vec3<f32>` into `acc: vec3<f32>`
+/// on `lid == 0u`, then executes `on_zero`. Expects `wn`/`wm`/`wq` of size `wg/32` (`sg`) or `wg` (`!sg`).
+pub(crate) fn wg_chan_reduce(wg: u32, sg: bool, in_expr: &str, on_zero: &str) -> String {
+    if sg {
+        let n_sg = wg / 32;
+        let last = n_sg - 1;
+        format!(
+            "  var st = {in_expr};\n\
+             \x20 for (var off = 16u; off > 0u; off >>= 1u) {{\n\
+             \x20   let nb = subgroupShuffleDown(st.x, off); let mb = subgroupShuffleDown(st.y, off); let qb = subgroupShuffleDown(st.z, off);\n\
+             \x20   if (lane < off) {{ st = chan_merge(st.x, st.y, st.z, nb, mb, qb); }}\n\
+             \x20 }}\n\
+             \x20 let sg = min(sgid, {last}u);\n\
+             \x20 if (lane == 0u) {{ wn[sg] = st.x; wm[sg] = st.y; wq[sg] = st.z; }}\n\
+             \x20 workgroupBarrier();\n\
+             \x20 if (lid == 0u) {{\n\
+             \x20   var acc = vec3<f32>(wn[0], wm[0], wq[0]);\n\
+             \x20   for (var i = 1u; i < {n_sg}u; i += 1u) {{ acc = chan_merge(acc.x, acc.y, acc.z, wn[i], wm[i], wq[i]); }}\n\
+             \x20   {on_zero}\n  }}\n"
+        )
+    } else {
+        format!(
+            "  let st_in = {in_expr};\n\
+             \x20 wn[lid] = st_in.x; wm[lid] = st_in.y; wq[lid] = st_in.z;\n\
+             \x20 workgroupBarrier();\n\
+             \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
+             \x20   if (lid < step) {{\n\
+             \x20     let m = chan_merge(wn[lid], wm[lid], wq[lid], wn[lid + step], wm[lid + step], wq[lid + step]);\n\
+             \x20     wn[lid] = m.x; wm[lid] = m.y; wq[lid] = m.z;\n\
+             \x20   }}\n    workgroupBarrier();\n  }}\n\
+             \x20 if (lid == 0u) {{ let acc = vec3<f32>(wn[0], wm[0], wq[0]); {on_zero} }}\n",
+            wg / 2
+        )
+    }
+}
+
 /// WGSL for the unary function table shared by unary, bias+activation, GEMM and conv epilogues.
 pub(crate) const UNARY_FN: &str = include_str!("../shaders/unary_fn.wgsl");
 
