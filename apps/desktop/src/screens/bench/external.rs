@@ -2,14 +2,14 @@
 //! a JSON/JSONL predictions file, validate against the benchmark before upload, toggle
 //! confidences, and submit (single-shot or chunked pass-by-pass).
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
+use super::{field, form_body, form_row, hstack, hwrap, panel_sub, sm, vstack, with_form_error};
 use crate::api::Bench;
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::bench::BenchForm;
 use crate::controls::Btn;
-use crate::theme::{Theme, radius, ty};
+use crate::theme::{Theme, radius};
 use crate::ui::*;
 
 impl FoloApp {
@@ -18,14 +18,14 @@ impl FoloApp {
         &mut self,
         t: &Theme,
         b: &Bench,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *t;
         let Some(f) = self.bench.external.as_ref().filter(|f| f.bench == b.id) else {
             return div().into_any_element();
         };
-        let (file_path, name_ent, scored, reading, submitting, show_how, file_name, file_bytes) = (
+        let (file_path, name_ent, scored, reading, submitting, show_how, file_name, file_bytes, error) = (
             f.file_path.clone(),
             f.name.clone(),
             f.scored,
@@ -34,114 +34,75 @@ impl FoloApp {
             f.show_how,
             f.file_name.clone(),
             f.file_bytes,
+            f.error.clone(),
         );
         let cur_path = file_path.read(cx).text().trim().to_string();
         let path_matches = f.checked_path.as_deref().map(str::trim) == Some(cur_path.as_str())
             || (f.checked_path.is_none() && cur_path.is_empty());
         let path_changed = f.checked_path.is_some() && !path_matches;
-        let check_ok = if path_matches {
-            f.check.as_ref().and_then(|r| r.as_ref().ok()).map(|c| c.summary.clone())
-        } else {
-            None
-        };
+        let checked_ok = path_matches.then(|| f.check.as_ref().and_then(|r| r.as_ref().ok())).flatten();
+        let check_ok = checked_ok.map(|c| c.summary.clone());
         let check_err =
-            if path_matches { f.check.as_ref().and_then(|r| r.as_ref().err()).cloned() } else { None };
-        let needs_scored_recheck = path_matches
-            && scored
-            && f.check.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|c| !c.checked_scored));
-        let score_err = if path_matches && scored && !needs_scored_recheck {
-            f.check
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(|c| crate::bench::validate_box_scores(&c.predictions).err())
-        } else {
-            None
-        };
-        let error = f.error.clone();
+            path_matches.then(|| f.check.as_ref().and_then(|r| r.as_ref().err()).cloned()).flatten();
+        let needs_scored_recheck = scored && checked_ok.is_some_and(|c| !c.checked_scored);
+        let score_err = (scored && !needs_scored_recheck)
+            .then(|| checked_ok.and_then(|c| crate::bench::validate_box_scores(&c.predictions).err()))
+            .flatten();
         let name_val = name_ent.read(cx).text().trim().to_string();
+        let raw_url = self.server_url.read(cx).text().trim().trim_end_matches('/').to_string();
+        let server_url = if raw_url.is_empty() { "http://127.0.0.1:7878".into() } else { raw_url };
+        let helper_cmd = format!(
+            "python examples/bench_external.py --server {server_url} --bench {} --name my-detector",
+            b.id
+        );
 
-        let pick_btn = if reading || submitting {
-            self.button_disabled(
-                "bench-ext-pick",
-                "Choose file…",
-                Btn::Secondary,
-                Some("icons/folder-open.svg"),
-                "Wait for the current file operation to finish",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "bench-ext-pick",
-                if file_name.is_some() { "Choose another…" } else { "Choose file…" },
-                Btn::Secondary,
-                Some("icons/folder-open.svg"),
-                window,
-                cx,
-                act(|this, w, cx| this.pick_external_file(w, cx)),
-            )
+        let busy = reading || submitting;
+        let mut u = self.bui(t, w, cx);
+        let pick_btn = u.opt(
+            "bench-ext-pick",
+            if !busy && file_name.is_some() { "Choose another…" } else { "Choose file…" },
+            Btn::Secondary,
+            Some("icons/folder-open.svg"),
+            busy.then_some("Wait for the current file operation to finish"),
+            |this, w, cx| this.pick_external_file(w, cx),
+        );
+        let check_btn = u.opt(
+            "bench-ext-check",
+            if busy { "Checking…" } else { "Check file" },
+            Btn::Secondary,
+            None,
+            busy.then_some("Checking predictions file"),
+            |this, _, cx| this.check_typed_external_file(cx),
+        );
+        let alert = |ic: &'static str, c, msg: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(ic, 14., c))
+                .child(sm(c, msg).whitespace_normal())
+                .into_any_element()
         };
-        let check_btn = if reading || submitting {
-            self.button_disabled(
-                "bench-ext-check",
-                "Checking…",
-                Btn::Secondary,
-                None,
-                "Checking predictions file",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "bench-ext-check",
-                "Check file",
-                Btn::Secondary,
-                None,
-                window,
-                cx,
-                act(|this, _, cx| this.check_typed_external_file(cx)),
-            )
-        };
-
         let status_el: AnyElement = if reading {
-            text(ty::SM, t.text_secondary)
-                .child("Reading and validating predictions against this benchmark…")
+            sm(t.text_secondary, "Reading and validating predictions against this benchmark…")
                 .into_any_element()
         } else if path_changed {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon("icons/triangle-alert.svg", 14., t.warning_text))
-                .child(
-                    text(ty::SM, t.warning_text).whitespace_normal().child(
-                        "File path changed — click Check file to validate the new file before scoring.",
-                    ),
-                )
-                .into_any_element()
+            alert(
+                "icons/triangle-alert.svg",
+                t.warning_text,
+                "File path changed — click Check file to validate the new file before scoring.".into(),
+            )
         } else if needs_scored_recheck {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon("icons/triangle-alert.svg", 14., t.warning_text))
-                .child(
-                    text(ty::SM, t.warning_text)
-                        .whitespace_normal()
-                        .child("Confidences were enabled after checking — click Check file to re-validate."),
-                )
-                .into_any_element()
+            alert(
+                "icons/triangle-alert.svg",
+                t.warning_text,
+                "Confidences were enabled after checking — click Check file to re-validate.".into(),
+            )
         } else if let Some(ref msg) = score_err {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon("icons/circle-alert.svg", 14., t.danger_text))
-                .child(text(ty::SM, t.danger_text).whitespace_normal().child(msg.clone()))
-                .into_any_element()
+            alert("icons/circle-alert.svg", t.danger_text, msg.clone())
         } else if let Some(ref s) = check_ok {
             let cond_part = if s.conditions.is_empty() {
-                "unchanged only".to_string()
+                "unchanged only".into()
             } else {
                 format!("{} of {} conditions", s.conditions.len(), b.plan.conditions.len())
             };
@@ -152,122 +113,64 @@ impl FoloApp {
                 String::new()
             };
             let left_out = if !s.missing_conditions.is_empty() && !s.conditions.is_empty() {
-                let names: Vec<String> =
-                    s.missing_conditions.iter().map(|c| self.bench_condition_name(c)).collect();
+                let names: Vec<_> =
+                    s.missing_conditions.iter().map(|c| u.app.bench_condition_name(c)).collect();
                 format!(" Left out: {} (partial).", names.join(", "))
             } else {
                 String::new()
             };
             let size_tag = if file_bytes > 0 {
-                let (v, u) = bytes(file_bytes);
-                format!(" ({v} {u})")
+                let (v, unit) = bytes(file_bytes);
+                format!(" ({v} {unit})")
             } else {
                 String::new()
             };
-            let summary_line = format!(
-                "{} answered · {cond_part} · {} {score_part}{parts_note}{size_tag}.{left_out}",
-                counted(s.images as u64, "image", "images"),
-                counted(s.boxes as u64, "box", "boxes"),
-            );
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon("icons/circle-check.svg", 14., t.success_text))
-                .child(text(ty::SM, t.success_text).whitespace_normal().child(summary_line))
-                .into_any_element()
+            alert(
+                "icons/circle-check.svg",
+                t.success_text,
+                format!(
+                    "{} answered · {cond_part} · {} {score_part}{parts_note}{size_tag}.{left_out}",
+                    counted(s.images as u64, "image", "images"),
+                    counted(s.boxes as u64, "box", "boxes"),
+                ),
+            )
         } else if let Some(ref msg) = check_err {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon("icons/circle-alert.svg", 14., t.danger_text))
-                .child(text(ty::SM, t.danger_text).whitespace_normal().child(msg.clone()))
-                .into_any_element()
+            alert("icons/circle-alert.svg", t.danger_text, msg.clone())
         } else {
-            text(ty::SM, t.text_tertiary)
-                .whitespace_normal()
-                .child("A JSON file of {\"predictions\": [...]}, a bare JSON array, or JSONL: one record per image and condition, boxes as corners (x1, y1, x2, y2) in pixels.")
-                .into_any_element()
+            sm(t.text_tertiary, "A JSON file of {\"predictions\": [...]}, a bare JSON array, or JSONL: one record per image and condition, boxes as corners (x1, y1, x2, y2) in pixels.").whitespace_normal().into_any_element()
         };
 
-        let scored_ctl = self.segmented(
+        let scored_ctl = u.seg(
             "bench-ext-scored",
             &["Uses confidences", "No confidences"],
-            if scored { 0 } else { 1 },
-            window,
-            cx,
-            std::rc::Rc::new(|this, i, _, cx| {
-                this.set_external_scored(i == 0, cx);
-            }),
+            usize::from(!scored),
+            |this, i, cx| this.set_external_scored(i == 0, cx),
         );
         let scored_hint = if scored {
             "Every box's score is read; boxes without one count as 1."
         } else {
             "Every score is treated as 1: calibration is not measured and self-labeling has one operating point."
         };
-
-        let how_btn = self.button(
+        let how_btn = u.plain(
             "bench-ext-how",
             if show_how { "Hide helper command" } else { "How to generate predictions" },
-            Btn::Secondary,
-            None,
-            window,
-            cx,
-            act(|this, _, cx| {
+            |this, _, cx| {
                 if let Some(f) = this.bench.external.as_mut() {
                     f.show_how = !f.show_how;
                 }
                 cx.notify();
-            }),
+            },
         );
-        let raw_url = self.server_url.read(cx).text().trim().trim_end_matches('/').to_string();
-        let server_url = if raw_url.is_empty() { "http://127.0.0.1:7878".to_string() } else { raw_url };
-        let helper_cmd = format!(
-            "python examples/bench_external.py --server {server_url} --bench {} --name my-detector",
-            b.id
-        );
-        let copy_cmd = helper_cmd.clone();
         let how_box = show_how.then(|| {
-            let copy = self.button(
-                "bench-ext-copy-cmd",
-                "Copy",
-                Btn::Secondary,
-                Some("icons/copy.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| {
-                    cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(copy_cmd.clone()));
-                    this.toast(Tone::Neutral, "Copied command", None, cx);
-                }),
-            );
-            div()
+            let copy = u.copy_btn("bench-ext-copy-cmd", "Copy", helper_cmd.clone(), "Copied command");
+            vstack(8.)
                 .p(px(12.))
                 .rounded(px(radius::MD))
                 .bg(t.bg_inset)
                 .border_1()
                 .border_color(t.line_subtle)
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(text(ty::SM, t.text_secondary).whitespace_normal().child(
-                    "Wrap any model behind examples/bench_external.py to fetch images under every condition and upload predictions in parts:",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            text(ty::SM, t.text_primary)
-                                .font_family(crate::theme::MONO)
-                                .flex_1()
-                                .min_w_0()
-                                .ellipsis()
-                                .child(helper_cmd),
-                        )
-                        .child(copy),
-                )
+                .child(sm(t.text_secondary, "Wrap any model behind examples/bench_external.py to fetch images under every condition and upload predictions in parts:").whitespace_normal())
+                .child(hstack(8.).child(sm(t.text_primary, helper_cmd).font_family(crate::theme::MONO).flex_1().min_w_0().ellipsis()).child(copy))
         });
 
         let submit_why = if submitting {
@@ -287,89 +190,36 @@ impl FoloApp {
         } else {
             None
         };
-        let submit = match submit_why {
-            Some(why) => self.button_disabled(
-                "bench-ext-submit",
-                if submitting { "Scoring…" } else { "Score and add" },
-                Btn::Primary,
-                Some("icons/plus.svg"),
-                why,
-                window,
-                cx,
-            ),
-            None => self.button(
-                "bench-ext-submit",
-                "Score and add",
-                Btn::Primary,
-                Some("icons/plus.svg"),
-                window,
-                cx,
-                act(|this, _, cx| this.submit_external_entry(cx)),
-            ),
-        };
-        let cancel = self.button(
-            "bench-ext-cancel",
-            "Cancel",
-            Btn::Secondary,
-            None,
-            window,
-            cx,
-            act(|this, w, cx| this.close_bench_form(BenchForm::External, w, cx)),
+        let submit = u.opt(
+            "bench-ext-submit",
+            if submitting { "Scoring…" } else { "Score and add" },
+            Btn::Primary,
+            Some("icons/plus.svg"),
+            submit_why,
+            |this, _, cx| this.submit_external_entry(cx),
         );
-
-        let field = |label: &str, control: AnyElement| {
-            div().flex().flex_col().gap(px(6.)).child(caption(&t, label)).child(control)
-        };
-        panel(&t)
+        let cancel = u.plain("bench-ext-cancel", "Cancel", |this, w, cx| {
+            this.close_bench_form(BenchForm::External, w, cx)
+        });
+        let body = form_body()
             .child(
-                panel_header(&t, "Import external predictions")
-                    .child(text(ty::SM, t.text_tertiary).child("Any model run elsewhere, scored here")),
+                hwrap(8.)
+                    .child(pick_btn)
+                    .child(div().flex_1().min_w(px(220.)).child(file_path))
+                    .child(check_btn),
             )
+            .child(status_el)
             .child(
-                div()
-                    .p(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(pick_btn)
-                            .child(div().flex_1().min_w(px(220.)).child(file_path))
-                            .child(check_btn),
-                    )
-                    .child(status_el)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap(px(16.))
-                            .child(field(
-                                "Name on the leaderboard",
-                                div().w(px(240.)).child(name_ent).into_any_element(),
-                            ))
-                            .child(field("Confidences", scored_ctl.into_any_element())),
-                    )
-                    .child(text(ty::SM, t.text_tertiary).whitespace_normal().child(scored_hint))
-                    .child(div().flex().child(how_btn))
-                    .children(how_box)
-                    .when_some(error, |d, e| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(icon("icons/circle-alert.svg", 14., t.danger_text))
-                                .child(text(ty::SM, t.danger_text).whitespace_normal().child(e.message)),
-                        )
-                        .when_some(e.hint, |d, h| {
-                            d.child(text(ty::SM, t.text_tertiary).whitespace_normal().child(h))
-                        })
-                    })
+                form_row()
+                    .child(field(&t, "Name on the leaderboard", div().w(px(240.)).child(name_ent)))
+                    .child(field(&t, "Confidences", scored_ctl)),
+            )
+            .child(sm(t.text_tertiary, scored_hint).whitespace_normal())
+            .child(div().flex().child(how_btn))
+            .children(how_box);
+        panel_sub(&t, "Import external predictions", "Any model run elsewhere, scored here")
+            .child(
+                with_form_error(body, &t, error, true)
                     .child(div().flex().gap(px(8.)).child(submit).child(cancel)),
             )
             .into_any_element()

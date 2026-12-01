@@ -1,17 +1,18 @@
-//! Table cells the benchmark tables share: names with badges, numbers and bars.
+//! Table cells the benchmark tables share: names with badges, numbers, deltas, and bars.
 
 use folo_ui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    Window, px,
 };
 
-use crate::theme::{Theme, ty};
+use super::leaderboard::delta_text;
+use super::{Str, grow, hstack, id_div, sm, sm_tnum, tip0, w_fix};
+use crate::theme::Theme;
 use crate::ui::*;
 
 /// A name, its status (the table form: glyph and plain word) and its badges on one line `width` px
 /// wide. folo-ui truncates text only against a width it knows, so the name gets one: its own width,
-/// or what the status and badges leave of the line. `id` keys the status mark's animation. A badge
-/// with a tip says it on hover ("partial": why).
+/// or what the status and badges leave of the line. `id` keys the status mark's animation.
 pub(super) fn name_with_badges(
     t: &Theme,
     window: &mut Window,
@@ -20,45 +21,34 @@ pub(super) fn name_with_badges(
     badges: &[(&str, Tone, Option<String>)],
     width: f32,
     id: &str,
-) -> folo_ui::Div {
-    use crate::charts::text_width;
-    // Medium weight runs a little wider than the regular face text_width measures.
-    let mut measure = |s: &str| f32::from(text_width(window, s, ty::SM.size)) * 1.04;
-    let status_w = status.map_or(0., |(_, w)| measure(w) + 8. + 6. + 8.);
-    let badge_w: f32 = badges.iter().map(|(l, _, _)| measure(l) + 12. + 8.).sum::<f32>() + status_w;
-    let full_w = measure(name) + 2.;
-    let avail_w = (width - badge_w).max(48.);
+) -> Div {
+    let mut measure =
+        |s: &str| f32::from(crate::charts::text_width(window, s, crate::theme::ty::SM.size)) * 1.04;
+    let status_w = status.map_or(0., |(_, w)| measure(w) + 22.);
+    let badge_w: f32 = badges.iter().map(|(l, _, _)| measure(l) + 20.).sum::<f32>() + status_w;
+    let (full_w, avail_w) = (measure(name) + 2., (width - badge_w).max(48.));
     let name_w = full_w.min(avail_w);
-    let truncated = full_w > avail_w + 0.5;
-    let name_text = text(ty::SM, t.text_primary)
-        .font_weight(FontWeight::MEDIUM)
-        .w(px(name_w))
-        .ellipsis()
-        .child(name.to_string());
-    let name_el: AnyElement = if truncated {
-        div()
-            .id(SharedString::from(format!("{id}-name")))
+    let name_text =
+        sm(t.text_primary, name.to_string()).font_weight(FontWeight::MEDIUM).w(px(name_w)).ellipsis();
+    let name_el: AnyElement = if full_w > avail_w + 0.5 {
+        id_div(format!("{id}-name"))
             .w(px(name_w))
-            .tooltip(crate::controls::tip(name.to_string(), None))
+            .tooltip(tip0(name.to_string()))
             .child(name_text)
             .into_any_element()
     } else {
         name_text.into_any_element()
     };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
+    hstack(8.)
         .w(px(width))
         .child(name_el)
         .children(status.map(|(k, w)| status_cell(t, k, w.to_string(), format!("nb-{id}")).flex_none()))
         .children(badges.iter().enumerate().map(|(i, (l, tone, tip))| {
             let b = badge(t, l.to_string(), *tone);
             match tip {
-                Some(tip) => div()
-                    .id(SharedString::from(format!("{id}-badge-{i}")))
+                Some(tip) => id_div(format!("{id}-badge-{i}"))
                     .flex_none()
-                    .tooltip(crate::controls::tip(tip.clone(), None))
+                    .tooltip(tip0(tip.clone()))
                     .child(b)
                     .into_any_element(),
                 None => b.into_any_element(),
@@ -68,32 +58,33 @@ pub(super) fn name_with_badges(
 
 /// The "partial" badge with its reasons on hover (`partial_why`), as Studio's.
 pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> AnyElement {
-    div()
-        .id(SharedString::from(id))
-        .flex_none()
-        .tooltip(crate::controls::tip(why, None))
-        .child(badge(t, "partial", Tone::Neutral))
-        .into_any_element()
+    id_div(id).flex_none().tooltip(tip0(why)).child(badge(t, "partial", Tone::Neutral)).into_any_element()
 }
 
-pub(super) fn num_cell(w: f32, content: impl IntoElement) -> folo_ui::Div {
-    div().w(px(w)).flex_none().flex().justify_end().child(content)
+pub(super) fn num_cell(w: f32, content: impl IntoElement) -> Div {
+    w_fix(w).flex().justify_end().child(content)
+}
+
+pub(super) fn tnum_cell(w: f32, color: Hsla, value: impl Str) -> Div {
+    num_cell(w, sm_tnum(color, value))
+}
+
+/// Formatted `+/-` delta against a baseline, coloured semantically (`higher_is_better` flips polarity).
+pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_is_better: bool) -> Div {
+    let (label, raw) = delta_text(val, base, decimals);
+    let tone = match (higher_is_better, raw) {
+        (false, Tone::Success) => Tone::Danger,
+        (false, Tone::Danger) => Tone::Success,
+        (_, other) => other,
+    };
+    sm_tnum(if tone == Tone::Neutral { t.text_tertiary } else { tone.colors(t).1 }, label)
 }
 
 /// A labelled bar: a 0..=1 value as a filled track with its text on the right.
-pub(super) fn bar_row(
-    t: &Theme,
-    label: impl Into<SharedString>,
-    frac: f32,
-    value: String,
-    color: folo_ui::Hsla,
-) -> folo_ui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.))
+pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, color: Hsla) -> Div {
+    hstack(12.)
         .h(px(28.))
-        .child(text(ty::SM, t.text_secondary).w(px(140.)).flex_none().ellipsis().child(label.into()))
-        .child(div().flex_1().min_w_0().child(progress(t, frac, color, 6.)))
-        .child(text(ty::SM, t.text_primary).tnum().w(px(56.)).flex_none().flex().justify_end().child(value))
+        .child(sm(t.text_secondary, label).w(px(140.)).flex_none().ellipsis())
+        .child(grow().child(progress(t, frac, color, 6.)))
+        .child(sm_tnum(t.text_primary, value).w(px(56.)).flex_none().flex().justify_end())
 }
