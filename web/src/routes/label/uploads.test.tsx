@@ -1,31 +1,23 @@
 // @vitest-environment happy-dom
-import { flush as flushSync } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render } from '../../../framework/testing';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type Api } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { LiveLabelJob } from '$lib/api/liveLabel';
-import type { LabelImage, LabelImagesAdded, LabelJob } from '$lib/api/types';
+import type { LabelImagesAdded, LabelJob } from '$lib/api/types';
 import { UploadIncomplete } from '$lib/api/upload';
-import UploadStatus from './UploadStatus';
-import { Uploads } from './uploads';
+import UploadStatus, { Uploads } from './UploadStatus';
+import { makeLabelImage, qa, useLabelDom } from './testHelpers';
 
-/** Port of `mount(UploadStatus, { target, props })`; `unmount(c)` is `c.unmount()`. */
-const mount = (_: typeof UploadStatus, o: { target: HTMLElement; props: { uploads: Uploads } }) => render(() => <UploadStatus {...o.props} />, o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
-
-const img = (id: string): LabelImage => ({ id, file: `${id}.jpg`, width: 64, height: 48, status: 'pending', boxes: [], source: null, error: null });
+const env = useLabelDom();
 const job = { id: 'lb_1', counts: { images: 2 } } as LabelJob;
 
 describe('Uploads', () => {
-  const saved = hub.api;
-  afterEach(() => {
-    hub.api = saved;
-    document.body.innerHTML = '';
-  });
-
-  it('when a later request fails: shows what the first ones added and skipped, puts those images in the list, and says how many files were not sent and why', async () => {
-    const sofar: LabelImagesAdded = { added: [img('1'), img('2')], skipped: [{ file: 'notes.txt', reason: 'not a readable image' }], job };
+  it('shows partial additions and skipped reasons beside an UploadIncomplete error with one Dismiss control', async () => {
+    const sofar: LabelImagesAdded = {
+      added: [makeLabelImage({ id: '1', file: '1.jpg' }), makeLabelImage({ id: '2', file: '2.jpg' })],
+      skipped: [{ file: 'notes.txt', reason: 'not a readable image' }],
+      job,
+    };
     const cause = new ApiError(413, 'payload_too_large', 'the request is too large');
     hub.api = { addLabelImages: async () => Promise.reject(new UploadIncomplete(sofar, 50, cause)) } as unknown as Api;
     const put = vi.fn();
@@ -37,22 +29,16 @@ describe('Uploads', () => {
     expect(uploads.result).toBe(sofar);
     expect(uploads.error).toBeInstanceOf(UploadIncomplete);
 
-    const target = document.createElement('div');
-    document.body.appendChild(target);
-    const c = mount(UploadStatus, { target, props: { uploads } });
-    flushSync();
-    const text = target.textContent ?? '';
+    env.open(UploadStatus, { uploads });
+    const text = env.target.textContent ?? '';
     expect(text).toMatch(/2 added/);
     expect(text).toMatch(/1 skipped/);
     expect(text).toMatch(/50 files were not sent/);
     expect(text).toMatch(/The request is too large/i);
-    // One way to put it away: the failure's Dismiss.
-    const dismiss = [...target.querySelectorAll('button')].filter((b) => /Dismiss/.test(b.textContent ?? '') || b.getAttribute('aria-label') === 'Dismiss');
-    expect(dismiss).toHaveLength(1);
-    unmount(c);
+    expect(qa('button', env.target).filter((b) => /Dismiss/.test(b.textContent ?? '') || b.getAttribute('aria-label') === 'Dismiss')).toHaveLength(1);
   });
 
-  it('says a failure of the first request alone, as before', async () => {
+  it('reports an initial request failure without partial results', async () => {
     hub.api = { addLabelImages: async () => Promise.reject(new ApiError(404, 'label_job_not_found', 'no job')) } as unknown as Api;
     const put = vi.fn();
     const live = { mark: () => 0, act: async (call: () => Promise<LabelJob>) => call(), put } as unknown as LiveLabelJob;

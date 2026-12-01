@@ -1,8 +1,4 @@
-/**
- * A labeling job's images: a toolbar (which images, how they show, Add images), the upload in progress or its
- * result, and the virtualised grid. Image files dropped anywhere on it are uploaded. With no images yet, the grid's
- * place is a drop target (the Playground's look, and its rule: a touch device is told to choose, never to drop).
- */
+/** Labeling job image toolbar, upload status banner, drop target, and virtualized tile grid keyed by image id. */
 import FolderOpen from '$icons/folder-open';
 import ImageOff from '$icons/image-off';
 import ImagePlus from '$icons/image-plus';
@@ -24,15 +20,10 @@ import ToggleButton from '$lib/ui/ToggleButton';
 import Viewfinder from '$lib/ui/Viewfinder';
 import DisplayMenu from '../dataset/DisplayMenu';
 import LabelTile from './LabelTile';
-import UploadStatus from './UploadStatus';
-import type { Uploads } from './uploads';
+import UploadStatus, { type Uploads } from './UploadStatus';
 
 export type Show = 'all' | 'pending' | 'review' | 'reviewed' | 'failed';
 
-/**
- * Whether an image is in a filter: "To label" holds the images waiting and the ones with the agent now; a labeled
- * image is "To review" until a person checked it, then "Reviewed".
- */
 export const inFilter = (img: LabelImage, show: Show) =>
   show === 'all' ||
   (show === 'pending'
@@ -41,7 +32,6 @@ export const inFilter = (img: LabelImage, show: Show) =>
       ? img.status === 'labeled' && !!img.reviewed === (show === 'reviewed')
       : img.status === show);
 
-/** Truthful empty-state copy for a status filter that matches zero images in a non-empty job. */
 export function emptyFilterDescription(
   show: Show,
   c: { pending: number; labeling: number; review: number; reviewed: number; failed: number },
@@ -52,9 +42,7 @@ export function emptyFilterDescription(
     if (c.labeling > 0) return 'No images ready to review. The agent is still labeling images.';
     return c.reviewed > 0 ? 'Every labeled image is reviewed.' : 'No labeled images yet: run an agent or open an image to label it.';
   }
-  if (show === 'reviewed') {
-    return 'No image is reviewed yet: open one and press Enter or Looks right when its labels look right.';
-  }
+  if (show === 'reviewed') return 'No image is reviewed yet: open one and press Enter or Looks right when its labels look right.';
   return c.failed > 0 ? 'No images waiting to be labeled. Check Failed to retry the rest.' : 'Every image has labels.';
 }
 
@@ -66,9 +54,7 @@ export interface ImagesAreaProps {
   uploads: Uploads;
   onshow: (s: Show) => void;
   onopen: (id: string) => void;
-  /** Opens the file picker. */
   onbrowse: () => void;
-  /** Opens Add images, on its upload or its server folder tab. */
   onadd: (tab: 'upload' | 'folder') => void;
 }
 
@@ -80,27 +66,29 @@ const FILTERS = [
   ['failed', 'Failed'],
 ] as const;
 
+const DENSITIES = [
+  { value: 's', label: 'S' },
+  { value: 'm', label: 'M' },
+  { value: 'l', label: 'L' },
+] as const;
+
 export default function ImagesArea(props: ImagesAreaProps) {
   const touchOnly = new MediaQuery(TOUCH_ONLY, false);
   const phoneQuery = new MediaQuery(media.phone, false);
   const phone = computed(() => phoneQuery.current);
   const touch = computed(() => touchOnly.current || phone.get());
 
-  // One pass over the images (up to 10,000, re-counted on every image event of a run) instead of one per filter.
   const counts = computed(() => {
     const c = { all: props.images.length, pending: 0, labeling: 0, review: 0, reviewed: 0, failed: 0 };
     for (const i of props.images) {
-      if (i.status === 'labeling') {
-        c.pending++;
-        c.labeling++;
-      } else if (i.status === 'pending') c.pending++;
+      if (i.status === 'labeling') { c.pending++; c.labeling++; }
+      else if (i.status === 'pending') c.pending++;
       else if (i.status === 'labeled') c[i.reviewed ? 'reviewed' : 'review']++;
       else if (i.status === 'failed') c.failed++;
     }
     return c;
   });
   const shown = computed(() => (props.show === 'all' ? props.images : props.images.filter((i) => inFilter(i, props.show))));
-  // Announce filter counts only when the active filter changes, never on live agent SSE image updates.
   const filterStatus = signal('');
   let prevShow = untrack(() => props.show);
   effect(() => {
@@ -108,15 +96,11 @@ export default function ImagesArea(props: ImagesAreaProps) {
     if (cur === prevShow) return;
     prevShow = cur;
     const total = untrack(() => props.images.length);
-    if (!total) {
-      filterStatus.set('');
-      return;
-    }
+    if (!total) return void filterStatus.set('');
     const n = shown.peek().length;
     filterStatus.set(n < total ? `Showing ${num(n)} of ${count(total, 'image')}.` : `Showing all ${count(total, 'image')}.`);
   });
   const options = computed(() => FILTERS.map(([value, label]) => ({ value, label, meta: num(counts.get()[value]) })));
-  // The cells take the job's commonest image shape (ui/TileGrid).
   const aspect = computed(() => dominantAspect(props.images.slice(0, 64)));
 
   const dragging = signal(false);
@@ -147,22 +131,8 @@ export default function ImagesArea(props: ImagesAreaProps) {
       : 'Image';
   };
 
-  // ---------- the tiles, keyed by image id ----------
-  // TileGrid's cells are places (the item at row × columns + column); a tile belongs to an image. Each image shown has
-  // one tile, made once, and a cell shows its image's tile, moving it in from the cell that showed it before. So when
-  // the images shift (an image labeled leaves "To label", one is removed, the column count changes) the tiles move with
-  // their images, already loaded, instead of each cell's tile loading the next image (Svelte reloaded every tile after
-  // the change: a skeleton flash across the grid on every image a run labeled). Rows that stay in view while the grid
-  // scrolls keep their cells, so their tiles are untouched; an image replaced by a newer copy of itself (the agent
-  // labeled it) updates its tile in place. A tile no cell shows any more goes at the end of the turn (one cell may give
-  // it up before the next takes it).
-  interface Tile {
-    node: Node;
-    img: Signal<LabelImage>;
-    /** The cell showing it (its anchor), or null. */
-    at: Comment | null;
-    dispose: () => void;
-  }
+  // Keyed tile pool: each visible image owns one LabelTile node moved across grid cells so shifts never reload thumbnails.
+  interface Tile { node: Node; img: Signal<LabelImage>; at: Comment | null; dispose: () => void; }
   const owner = getOwner();
   const tiles = new Map<string, Tile>();
   let sweeping = false;
@@ -181,17 +151,13 @@ export default function ImagesArea(props: ImagesAreaProps) {
   const make = (img: LabelImage): Tile =>
     createRoot((dispose) => {
       const sig = signal(img);
-      const node = (
-        <LabelTile img={sig.get()} jobId={props.jobId} classes={props.classes} boxes={gridView.boxes} density={gridView.density} />
-      ) as Node;
+      const node = (<LabelTile img={sig.get()} jobId={props.jobId} classes={props.classes} boxes={gridView.boxes} density={gridView.density} />) as Node;
       return { node, img: sig, at: null, dispose };
     }, owner);
-  // The tiles' roots are this component's: they go with it.
   onCleanup(() => tiles.clear());
 
   const tile = (i: () => number) => {
     const img = computed(() => shown.get()[i()]);
-    // The cell's place for its tile (comments are not rendered).
     const anchor = document.createComment('');
     let held: Tile | null = null;
     const letGo = () => {
@@ -219,7 +185,6 @@ export default function ImagesArea(props: ImagesAreaProps) {
   };
 
   return (
-    /* The whole area takes dropped files. */
     <section
       class="area"
       aria-label="Images"
@@ -240,48 +205,22 @@ export default function ImagesArea(props: ImagesAreaProps) {
                 onchange={props.onshow}
               />
             </span>
-            <DisplayMenu
-              boxes={gridView.boxes}
-              density={gridView.density}
-              onboxes={(on) => (gridView.boxes = on)}
-              ondensity={(d) => (gridView.density = d)}
-            />
+            <DisplayMenu boxes={gridView.boxes} density={gridView.density} onboxes={(on) => (gridView.boxes = on)} ondensity={(d) => (gridView.density = d)} />
             <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />
           </>
         ) : (
           <>
-            <Segmented
-              label="Filter images by status"
-              size="sm"
-              options={options.get()}
-              value={props.show}
-              onchange={props.onshow}
-              disabled={!props.images.length}
-            />
+            <Segmented label="Filter images by status" size="sm" options={options.get()} value={props.show} onchange={props.onshow} disabled={!props.images.length} />
             <span class="spacer"></span>
             <ToggleButton pressed={gridView.boxes} label="Boxes" icon={Scan} onchange={(on) => (gridView.boxes = on)} />
-            <Segmented
-              label="Thumbnail size"
-              size="sm"
-              options={[
-                { value: 's', label: 'S' },
-                { value: 'm', label: 'M' },
-                { value: 'l', label: 'L' },
-              ]}
-              value={gridView.density}
-              onchange={(d) => (gridView.density = d)}
-            />
-            <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>
-              Add images
-            </Button>
+            <Segmented label="Thumbnail size" size="sm" options={[...DENSITIES]} value={gridView.density} onchange={(d) => (gridView.density = d)} />
+            <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
           </>
         )}
       </div>
 
       <UploadStatus uploads={props.uploads} />
-      <p class="sr-only" role="status" aria-live="polite" data-filter-status>
-        {filterStatus.get()}
-      </p>
+      <p class="sr-only" role="status" aria-live="polite" data-filter-status>{filterStatus.get()}</p>
 
       {props.images.length === 0 ? (
         <div class="zone" class:dragging={dragging.get()}>
@@ -297,12 +236,8 @@ export default function ImagesArea(props: ImagesAreaProps) {
             )}
             actions={() => (
               <>
-                <Button variant="primary" icon={Upload} onclick={props.onbrowse}>
-                  {touch.get() ? 'Choose images' : 'Browse files'}
-                </Button>
-                <Button icon={FolderOpen} onclick={() => props.onadd('folder')}>
-                  Add a folder on the server
-                </Button>
+                <Button variant="primary" icon={Upload} onclick={props.onbrowse}>{touch.get() ? 'Choose images' : 'Browse files'}</Button>
+                <Button icon={FolderOpen} onclick={() => props.onadd('folder')}>Add a folder on the server</Button>
               </>
             )}
           />
@@ -344,13 +279,7 @@ export default function ImagesArea(props: ImagesAreaProps) {
 }
 
 css`
-  .area {
-    display: grid;
-    gap: var(--space-3);
-    align-content: start;
-    min-width: 0;
-  }
-  /* The images' toolbar sticks under the top bar as the grid scrolls, as a dataset's does. */
+  .area { display: grid; gap: var(--space-3); align-content: start; min-width: 0; }
   .lj-toolbar {
     position: sticky;
     top: var(--size-topbar);
@@ -364,44 +293,14 @@ css`
     background: color-mix(in srgb, var(--bg-app) 92%, transparent);
     backdrop-filter: blur(8px);
   }
-  .spacer {
-    flex: 1;
-  }
-  .lj-toolbar.phone {
-    flex-wrap: nowrap;
-    gap: var(--space-2);
-  }
-  .pick {
-    flex: 1;
-    min-width: 0;
-  }
-  .zone {
-    display: grid;
-    border-radius: var(--radius-lg);
-    background: var(--bg-inset);
-    --vf-pad: var(--space-8) var(--space-6);
-    min-height: 360px;
-    transition: background-color var(--dur-fast) var(--ease-standard);
-  }
-  .zone.dragging {
-    background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%);
-  }
-  .grid-wrap {
-    position: relative;
-  }
-  /* Files over a grid: the drop target over the whole of it. */
-  .over {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    border-radius: var(--radius-lg);
-    background: color-mix(in srgb, var(--bg-app) 86%, transparent);
-    pointer-events: none;
-  }
+  .spacer { flex: 1; }
+  .lj-toolbar.phone { flex-wrap: nowrap; gap: var(--space-2); }
+  .pick { flex: 1; min-width: 0; }
+  .zone { display: grid; border-radius: var(--radius-lg); background: var(--bg-inset); --vf-pad: var(--space-8) var(--space-6); min-height: 360px; transition: background-color var(--dur-fast) var(--ease-standard); }
+  .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
+  .grid-wrap { position: relative; }
+  .over { position: absolute; inset: 0; display: grid; border-radius: var(--radius-lg); background: color-mix(in srgb, var(--bg-app) 86%, transparent); pointer-events: none; }
   @media (max-width: 767px) {
-    .zone {
-      min-height: 0;
-      --vf-pad: var(--space-8) var(--space-4);
-    }
+    .zone { min-height: 0; --vf-pad: var(--space-8) var(--space-4); }
   }
 `;

@@ -1,19 +1,13 @@
-/**
- * The job page's rail: first the run, "Label N images" while some have no labels (naming the agent, model and effort
- * it will use), live progress with Stop while an agent works, and how the last run ended and what it used (a failed one
- * with its cause, the fix the server gives, and Try again); then who labels (agent, model, effort) and what it is told
- * (the instructions, the classes). The instructions cannot be typed in while a run starts: what is saved then is what
- * the agent gets.
- */
+/** Job page rail: live progress, failed-run diagnostics, last-run usage summary, agent/model/effort controls, instructions, and classes. */
 import CircleAlert from '$icons/circle-alert';
 import Pencil from '$icons/pencil';
 import RotateCw from '$icons/rotate-cw';
 import Sparkles from '$icons/sparkles';
 import Square from '$icons/square';
-import { bindable, computed, createUniqueId, css, effect, Index, signal } from 'fw';
-import type { LabelAgent, LabelJob } from '$lib/api/types';
+import { bindable, computed, createUniqueId, css, effect, For, Index, signal } from 'fw';
+import type { LabelAgent, LabelJob, LabelRun } from '$lib/api/types';
 import { classColor } from '$lib/design/tokens';
-import { count, duration, num, sentence } from '$lib/format';
+import { ago, count, duration, num, sentence } from '$lib/format';
 import { AGENT_NAME, INSTRUCTIONS_MAX } from '$lib/label';
 import Button from '$lib/ui/Button';
 import CodeText from '$lib/ui/CodeText';
@@ -28,9 +22,7 @@ import TextArea from '$lib/ui/TextArea';
 import Callout from '../run/Callout';
 import AgentFields from './AgentFields';
 import type { AgentChoice } from './agentChoice';
-import LastRun from './LastRun';
-import ModelId from './ModelId';
-import { images, modelLabel, runAgent, toLabel } from './words';
+import { images, modelLabel, OUTCOME, runAgent, toLabel, usageFacts } from './words';
 
 export interface AgentPanelProps {
   job: LabelJob;
@@ -40,19 +32,48 @@ export interface AgentPanelProps {
   choice: AgentChoice;
   instructions?: string;
   instructionsError: string | null;
-  /** The instructions were just saved and not edited since: the field says so. */
   instructionsSaved?: boolean;
   starting: boolean;
   startError: unknown;
-  /** The stream is down: progress is as last heard. */
   lost: boolean;
   onsaveinstructions: () => void;
-  /** Labels the images without labels. */
   onstart: () => void;
-  /** Labels every image again (asks first). */
   onagain: () => void;
   onstop: () => void;
   onedit: () => void;
+}
+
+function ModelId(props: { id: string }) {
+  return <span class="model"><span>{props.id}</span></span>;
+}
+
+function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAgent[] | undefined }) {
+  const used = computed(() => usageFacts(props.run.usage));
+  const total = computed(() => (props.job.usage.calls > props.run.usage.calls ? usageFacts(props.job.usage) : []));
+  const who = computed(() => runAgent(props.run, props.agents));
+
+  return (
+    <div class="last">
+      <p class="group-label">Last run</p>
+      <p class="line num">
+        <Meta>
+          <span>{props.run.outcome ? OUTCOME[props.run.outcome] : 'Running'}</span>
+          <span>{num(props.run.done)} labeled</span>
+          {props.run.failed ? <span>{num(props.run.failed)} failed</span> : null}
+          <span>{who.get()[0]}</span>
+          <ModelId id={who.get()[1]} />
+          {props.run.finished ? <span>{ago(props.run.finished)}</span> : null}
+        </Meta>
+      </p>
+      {used.get().length ? (
+        <p class="line num"><Meta><For each={used.get()}>{(f) => <span>{f()}</span>}</For></Meta></p>
+      ) : null}
+      {total.get().length ? (
+        <p class="line num"><Meta><span>All runs</span><For each={total.get()}>{(f) => <span>{f()}</span>}</For></Meta></p>
+      ) : null}
+      {used.get().length ? <p class="last-note">Tokens and cost as reported by the agent.</p> : null}
+    </div>
+  );
 }
 
 export default function AgentPanel(props: AgentPanelProps) {
@@ -64,7 +85,6 @@ export default function AgentPanel(props: AgentPanelProps) {
   const failed = computed(() => !running.get() && run.get()?.outcome === 'failed');
   const n = computed(() => toLabel(props.job));
   const agent = computed(() => props.choice.agent);
-  /** Why the run cannot start, in words beside the button; null when it can. */
   const why = computed(() =>
     props.job.counts.images === 0
       ? 'Add images to label first'
@@ -80,7 +100,6 @@ export default function AgentPanel(props: AgentPanelProps) {
     const r = run.get();
     return r ? r.done + r.failed : 0;
   });
-  // Until its first answer a run shows an empty bar: a line says it is working, and for how long.
   const waiting = computed(() => props.job.status === 'running' && !!run.get() && done.get() === 0);
   const elapsed = signal(0);
   effect(() => {
@@ -100,9 +119,7 @@ export default function AgentPanel(props: AgentPanelProps) {
           <>
             <div class="progress">
               <p class="p-head num">
-                <b>
-                  {num(run.get()!.done)} of {images(run.get()!.total)} labeled
-                </b>
+                <b>{num(run.get()!.done)} of {images(run.get()!.total)} labeled</b>
                 {run.get()!.failed ? <span class="faint">{num(run.get()!.failed)} failed</span> : null}
               </p>
               <Progress
@@ -112,9 +129,7 @@ export default function AgentPanel(props: AgentPanelProps) {
                 label={`${done.get()} of ${count(run.get()!.total, 'image')} done`}
               />
               {waiting.get() ? (
-                <p class="p-wait num">
-                  {AGENT_NAME[run.get()!.agent]} is working on the first images · {duration(elapsed.get())}
-                </p>
+                <p class="p-wait num">{AGENT_NAME[run.get()!.agent]} is working on the first images · {duration(elapsed.get())}</p>
               ) : null}
               <p class="p-meta">
                 <Meta>
@@ -128,9 +143,7 @@ export default function AgentPanel(props: AgentPanelProps) {
             {props.job.status === 'stopping' ? (
               <p class="note">Stopping: ending the calls in flight.</p>
             ) : (
-              <Button variant="danger" icon={Square} block onclick={props.onstop}>
-                Stop
-              </Button>
+              <Button variant="danger" icon={Square} block onclick={props.onstop}>Stop</Button>
             )}
           </>
         ) : (
@@ -140,11 +153,7 @@ export default function AgentPanel(props: AgentPanelProps) {
                 <Callout tone="danger" icon={CircleAlert} title={`${AGENT_NAME[run.get()!.agent]} stopped`} role="alert" label="Last run failed">
                   <CodeText text={sentence(run.get()!.error ?? 'The agent kept failing.')} />
                 </Callout>
-                {run.get()!.hint ? (
-                  <p class="note">
-                    <CodeText text={sentence(run.get()!.hint!)} />
-                  </p>
-                ) : null}
+                {run.get()!.hint ? <p class="note"><CodeText text={sentence(run.get()!.hint!)} /></p> : null}
               </>
             ) : null}
             {n.get() > 0 || props.job.counts.images === 0 ? (
@@ -165,31 +174,24 @@ export default function AgentPanel(props: AgentPanelProps) {
                   )}
                 </Gate>
                 {why.get() ? (
-                  <p class="note" data-gate-why>
-                    {why.get()}
-                  </p>
+                  <p class="note" data-gate-why>{why.get()}</p>
                 ) : agent.get() ? (
                   <p class="note">
-                    {agent.get()!.name} · {modelLabel(props.choice.model || null, agent.get())} · {props.choice.effort} effort{props.choice.fast ? ' · fast' : ''}. The boxes are a draft
-                    for you to review.
+                    {agent.get()!.name} · {modelLabel(props.choice.model || null, agent.get())} · {props.choice.effort} effort{props.choice.fast ? ' · fast' : ''}. The boxes are a draft for you to review.
                   </p>
                 ) : null}
               </>
             ) : (
               <>
                 <p class="note">Every image has labels. Review them, then create a dataset.</p>
-                <Button icon={RotateCw} block disabled={!agent.get()} onclick={props.onagain}>
-                  Label all again
-                </Button>
+                <Button icon={RotateCw} block disabled={!agent.get()} onclick={props.onagain}>Label all again</Button>
               </>
             )}
             {props.startError ? <ErrorState error={props.startError} title="Could not start the agent" compact /> : null}
-            {/* A failed run too: the calls it made before it stopped were paid for, and that counts in whether to try again. */}
             {run.get() ? <LastRun job={props.job} run={run.get()!} agents={props.agents} /> : null}
           </>
         )}
       </div>
-      {/* The settings are for the next run: while one runs, its own line above says what it uses. */}
       {!running.get() ? (
         <div class="sec">
           <AgentFields agents={props.agents} agentsError={props.agentsError} retryAgents={props.retryAgents} choice={props.choice} />
@@ -231,9 +233,7 @@ export default function AgentPanel(props: AgentPanelProps) {
           aside={() => (
             <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>
               {(reason) => (
-                <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>
-                  Edit
-                </Button>
+                <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>
               )}
             </Gate>
           )}
@@ -255,62 +255,20 @@ export default function AgentPanel(props: AgentPanelProps) {
 }
 
 css`
-  .sec {
-    display: grid;
-    gap: var(--space-4);
-    padding: var(--space-4);
-    border-top: 1px solid var(--line-subtle);
-  }
-  .sec:first-child {
-    border-top: 0;
-    padding-top: 0;
-  }
-  .sec.run {
-    gap: var(--space-3);
-  }
-  .sec :global(.seg) {
-    justify-self: start;
-  }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1);
-  }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 var(--space-2);
-    border-radius: var(--radius-sm);
-    background: var(--bg-active);
-    font-size: var(--type-sm-size);
-  }
-  .sw {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-  }
-  /* One column no wider than the rail: a long model id wraps (ModelId) instead of widening the panel and the page. */
-  .progress {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-2);
-  }
-  .p-head {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--space-3);
-  }
-  .p-head b {
-    font-weight: var(--weight-medium);
-  }
-  .p-meta,
-  .p-wait,
-  .note {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-    max-inline-size: none;
-  }
+  .sec { display: grid; gap: var(--space-4); padding: var(--space-4); border-top: 1px solid var(--line-subtle); }
+  .sec:first-child { border-top: 0; padding-top: 0; }
+  .sec.run { gap: var(--space-3); }
+  .sec :global(.seg) { justify-self: start; }
+  .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+  .chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); }
+  .sw { width: 8px; height: 8px; border-radius: 2px; }
+  .progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+  .p-head { display: flex; justify-content: space-between; gap: var(--space-3); }
+  .p-head b { font-weight: var(--weight-medium); }
+  .p-meta, .p-wait, .note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: none; }
+  .last { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .line { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .last-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  :global(.ui-meta) > .model { display: flex; white-space: normal; }
+  .model > span { min-width: 0; overflow-wrap: anywhere; }
 `;

@@ -1,9 +1,4 @@
-/**
- * Who answers: the agent CLI (Claude Code, Codex or Antigravity, the ones not installed off with how to install them in words),
- * its model and its effort, for the `AgentChoice` they set. Agent labeling's rail and the vision benchmarks' agent
- * entry and plan design ask through it, so an agent is picked the same way everywhere. The caller frames it (a rail
- * section, a dialog's fields) and says what the effort costs in its own terms when it has more to say.
- */
+/** Agent CLI, model, and effort selector shared by AgentPanel and vision benchmark dialogs. */
 import { computed, createUniqueId, css, field } from 'fw';
 import type { LabelAgent } from '$lib/api/types';
 import ErrorState from '$lib/ui/ErrorState';
@@ -18,14 +13,18 @@ export interface AgentFieldsProps {
   agentsError: unknown;
   retryAgents: () => void;
   choice: AgentChoice;
-  /** What more effort means where it is asked (labeling's: more reasoning tokens per call and a slower run). */
   effortHint?: (agent: LabelAgent) => string;
 }
+
+const EFFORTS = [
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+] as const;
 
 export default function AgentFields(props: AgentFieldsProps) {
   const uid = createUniqueId();
   const agent = computed(() => props.choice.agent);
-  /** The agents that are not set up, said in words under the choice (a disabled option's tooltip alone reaches no one on touch). */
   const notReady = computed(() => (props.agents ?? []).filter((a) => !a.available && a.hint));
   const modelOptions = computed(() => {
     const a = agent.get();
@@ -69,15 +68,7 @@ export default function AgentFields(props: AgentFieldsProps) {
                 <Select id={`${uid}-model`} bind:value={field(props.choice, 'model')} options={modelOptions.get()} />
               </Field>
               <Field label="Effort" hint={hint(agent.get()!)}>
-                <Segmented
-                  label="Effort"
-                  bind:value={field(props.choice, 'effort')}
-                  options={[
-                    { value: 'low', label: 'Low' },
-                    { value: 'medium', label: 'Medium' },
-                    { value: 'high', label: 'High' },
-                  ]}
-                />
+                <Segmented label="Effort" bind:value={field(props.choice, 'effort')} options={[...EFFORTS]} />
               </Field>
             </>
           ) : null}
@@ -88,8 +79,5 @@ export default function AgentFields(props: AgentFieldsProps) {
 }
 
 css`
-  .sk {
-    display: grid;
-    gap: var(--space-2);
-  }
+  .sk { display: grid; gap: var(--space-2); }
 `;
