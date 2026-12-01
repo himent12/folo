@@ -12,15 +12,17 @@ export default function ScoreAxes(props: { axes: readonly BenchAxisScore[] }) {
   return (
     <span class="axes" role="img" aria-label={`Axes: ${text.get()}`}>
       <For each={props.axes} key={(a) => a.axis}>
-        {(a) =>
-          a().value === null ? (
-            <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
-          ) : (
-            <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}>
-              <span class="fill" style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} />
-            </span>
-          )
-        }
+        {(a) => (
+          <>
+            {a().value === null ? (
+              <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
+            ) : (
+              <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}>
+                <span class="fill" style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} />
+              </span>
+            )}
+          </>
+        )}
       </For>
     </span>
   );

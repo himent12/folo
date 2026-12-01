@@ -19,6 +19,7 @@ export interface BenchCompareCliResult {
   minDeltaError: string | null;
 }
 
+/** Validates an optional `--min-delta` input string (empty = default `0.0`, finite numbers including negatives allowed). */
 export function parseMinDelta(raw: string | undefined): { value: number | null; error: string | null } {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return { value: null, error: null };
@@ -28,6 +29,7 @@ export function parseMinDelta(raw: string | undefined): { value: number | null; 
     : { value: null, error: 'Enter a finite score delta in points (e.g. 0 or -0.5).' };
 }
 
+/** Builds a shell-safe `folo bench compare` command matching `crates/folo-cli/src/cli/bench.rs` (attaching negative values as `--flag=-v`). */
 export function buildBenchCompareCli(opts: BenchCompareCliOptions): BenchCompareCliResult {
   const format = opts.format ?? 'table';
   const fail = !!opts.failOnRegression;

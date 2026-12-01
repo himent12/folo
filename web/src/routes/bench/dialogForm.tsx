@@ -7,11 +7,13 @@ import Dialog from '$lib/ui/Dialog';
 import type { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
 
+/** True when `t` parses as an integer in `[lo, hi]`. */
 export const wholeInRange = (t: string, lo: number, hi: number): boolean => {
   const n = Number(t);
   return t.trim() !== '' && Number.isInteger(n) && n >= lo && n <= hi;
 };
 
+/** Gate reason while coding agents are loading or none are installed on the server. */
 export const agentMissingWhy = (agent: LabelAgent | undefined, agents: readonly LabelAgent[] | undefined): string | null =>
   agent ? null : agents ? 'Install Claude Code, Codex or Antigravity on the server’s machine' : 'Checking which agents are installed';
 
@@ -81,6 +83,7 @@ export interface DialogFooterProps {
   left?: () => unknown;
 }
 
+/** Standard dialog footer with optional status/gate message, Cancel button, and gated primary submit button. */
 export function DialogFooter(props: DialogFooterProps) {
   return (
     <>
@@ -120,6 +123,7 @@ export interface ConfirmDialogProps {
   onConfirm: () => void;
 }
 
+/** Destructive confirmation dialog with optional gate reason and busy-close guard. */
 export function ConfirmDialog(props: ConfirmDialogProps) {
   return (
     <Dialog

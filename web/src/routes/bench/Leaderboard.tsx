@@ -82,12 +82,16 @@ export default function Leaderboard(props: LeaderboardProps) {
 
   const coverage = (e: () => BenchEntry) => {
     const f = computed(() => coverageFacts(e(), props.bench));
-    return !finished(e()) ? (
-      <NoValue label={isEntryActive(e()) ? 'not yet' : 'nothing was graded'} />
-    ) : f.get().length ? (
-      <Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta>
-    ) : (
-      <span class="faint">Complete</span>
+    return (
+      <>
+        {!finished(e()) ? (
+          <NoValue label={isEntryActive(e()) ? 'not yet' : 'nothing was graded'} />
+        ) : f.get().length ? (
+          <Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta>
+        ) : (
+          <span class="faint">Complete</span>
+        )}
+      </>
     );
   };
 

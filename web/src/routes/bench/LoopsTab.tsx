@@ -53,7 +53,7 @@ export default function LoopsTab(props: LoopsTabProps) {
   );
 
   return (
-    <Panel title="Self-improvement loops" meta={props.loops.length ? String(props.loops.length) : undefined} pad="none" actions={() => (props.loops.length ? newLoopButton('sm') : null)}>
+    <Panel title="Self-improvement loops" meta={props.loops.length ? String(props.loops.length) : undefined} pad="none" actions={() => <>{props.loops.length ? newLoopButton('sm') : null}</>}>
       {!props.loops.length ? (
         <EmptyState
           icon={Repeat}

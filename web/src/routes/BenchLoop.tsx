@@ -172,39 +172,45 @@ export default function BenchLoop() {
     ];
   });
 
-  const readout = (c: () => number | null, hint: () => string | null) =>
-    hint() ? (
-      <span class="hint">{hint()}</span>
-    ) : c() === null && !graded.get() ? (
-      <span class="hint">{loop.get()?.status === 'running' ? 'No generation graded yet: the first point is the teacher’s, once its benchmark entry is done.' : 'No generation was graded.'}</span>
-    ) : c() === null ? (
-      <>
-        <span class="key"><i class="dot" aria-hidden="true" />mAP50-95 per generation, with its 95% interval</span>{' '}
-        {first.get()?.ci95 ? <span class="key gap"><i class="bandk" aria-hidden="true" />the first teacher’s interval</span> : null}
-      </>
-    ) : (
-      (() => {
-        const g = () => genAt(c()!);
-        return (
-          <>
-            <span class="t">{c() === 0 ? 'Generation 0, the first teacher' : `Generation ${c()}`}</span>
-            <span class="sep">·</span>{' '}
-            {g()?.map50_95 != null ? (
-              <>
-                <span class="v">mAP50-95 {metric(g()!.map50_95!)}</span>
-                {g()!.ci95 ? <><span class="sep">·</span><span>{intervalText(g()!.ci95!)}</span></> : null}
-                {g()!.score !== null ? <><span class="sep">·</span><span>score {scoreText(g()!.score!)}</span></> : null}
-              </>
-            ) : <span>{g() ? (ended.get() ? 'not benchmarked' : 'not benchmarked yet') : ended.get() ? 'not run' : 'to come'}</span>}
-          </>
-        );
-      })()
-    );
+  const readout = (c: () => number | null, hint: () => string | null) => (
+    <>
+      {hint() ? (
+        <span class="hint">{hint()}</span>
+      ) : c() === null && !graded.get() ? (
+        <span class="hint">{loop.get()?.status === 'running' ? 'No generation graded yet: the first point is the teacher’s, once its benchmark entry is done.' : 'No generation was graded.'}</span>
+      ) : c() === null ? (
+        <>
+          <span class="key"><i class="dot" aria-hidden="true" />mAP50-95 per generation, with its 95% interval</span>{' '}
+          {first.get()?.ci95 ? <span class="key gap"><i class="bandk" aria-hidden="true" />the first teacher’s interval</span> : null}
+        </>
+      ) : (
+        (() => {
+          const g = () => genAt(c()!);
+          return (
+            <>
+              <span class="t">{c() === 0 ? 'Generation 0, the first teacher' : `Generation ${c()}`}</span>
+              <span class="sep">·</span>{' '}
+              {g()?.map50_95 != null ? (
+                <>
+                  <span class="v">mAP50-95 {metric(g()!.map50_95!)}</span>
+                  {g()!.ci95 ? <><span class="sep">·</span><span>{intervalText(g()!.ci95!)}</span></> : null}
+                  {g()!.score !== null ? <><span class="sep">·</span><span>score {scoreText(g()!.score!)}</span></> : null}
+                </>
+              ) : <span>{g() ? (ended.get() ? 'not benchmarked' : 'not benchmarked yet') : ended.get() ? 'not run' : 'to come'}</span>}
+            </>
+          );
+        })()
+      )}
+    </>
+  );
 
-  const refLink = <T extends { id: string }>(res: Resource<T[]>, x: string, label: string, url: string) =>
-    known(res.data, x) ? <a class="link" href={href(url)}>{label}</a>
-      : gone(res, x) ? <span class="faint" title="No longer on this server">{label} deleted</span>
-      : <span class="faint">{label}</span>;
+  const refLink = <T extends { id: string }>(res: Resource<T[]>, x: string, label: string, url: string) => (
+    <>
+      {known(res.data, x) ? <a class="link" href={href(url)}>{label}</a>
+        : gone(res, x) ? <span class="faint" title="No longer on this server">{label} deleted</span>
+        : <span class="faint">{label}</span>}
+    </>
+  );
 
   const generationsList = computed(() => Array.from({ length: planned.get() + 1 }, (_, g) => g));
 

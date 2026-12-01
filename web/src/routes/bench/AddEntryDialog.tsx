@@ -421,25 +421,27 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
       onbeforeclose={beforeClose}
       title="Add entry"
       description={`Run a contestant on ${props.bench.name}: a model of this server, a coding agent looking at the images, or the predictions of any other model.`}
-      footer={() =>
-        confirmStop.get() ? (
-          <>
-            <p class="why" role="alert">Stop sending? The entry is discarded.</p>
-            <Button variant="ghost" onclick={() => ((pendingNav = null), confirmStop.set(false))}>Keep sending</Button>
-            <Button variant="destructive" onclick={() => abort?.abort(new DOMException('Stopped', 'AbortError'))}>Stop and discard</Button>
-          </>
-        ) : (
-          <DialogFooter
-            why={whyText.get()}
-            reason={reason.get()}
-            busy={form.busy.get()}
-            onCancel={() => beforeClose() && open.set(false)}
-            form={`${uid}-form`}
-            icon={Plus}
-            submitLabel={kind.get() === 'external' ? 'Score and add' : 'Add entry'}
-          />
-        )
-      }
+      footer={() => (
+        <>
+          {confirmStop.get() ? (
+            <>
+              <p class="why" role="alert">Stop sending? The entry is discarded.</p>
+              <Button variant="ghost" onclick={() => ((pendingNav = null), confirmStop.set(false))}>Keep sending</Button>
+              <Button variant="destructive" onclick={() => abort?.abort(new DOMException('Stopped', 'AbortError'))}>Stop and discard</Button>
+            </>
+          ) : (
+            <DialogFooter
+              why={whyText.get()}
+              reason={reason.get()}
+              busy={form.busy.get()}
+              onCancel={() => beforeClose() && open.set(false)}
+              form={`${uid}-form`}
+              icon={Plus}
+              submitLabel={kind.get() === 'external' ? 'Score and add' : 'Add entry'}
+            />
+          )}
+        </>
+      )}
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
         <Segmented label="Contestant" bind:value={kind} options={KIND_OPTIONS} />

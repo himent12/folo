@@ -338,22 +338,24 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
           form={`${uid}-form`}
           icon={Repeat}
           submitLabel={forecast.get()?.starved && forecast.get()!.threshold !== null ? 'Start anyway' : 'Start loop'}
-          left={() =>
-            missingWhy.get() ? (
-              <p class="why" data-gate-why>{missingWhy.get()}</p>
-            ) : forecast.get()?.starved ? (
-              <p class="why warn-text num" role="status">
-                <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-                {forecast.get()!.threshold === null
-                  ? 'Without a confidence the loop would stop before labeling'
-                  : forecast.get()!.stops
-                    ? 'Its labels would be too few: the loop would stop at labeling'
-                    : 'Its labels would be too few to train a student on'}
-              </p>
-            ) : (
-              <p class="why s-text num" role="status">{summary.get()}</p>
-            )
-          }
+          left={() => (
+            <>
+              {missingWhy.get() ? (
+                <p class="why" data-gate-why>{missingWhy.get()}</p>
+              ) : forecast.get()?.starved ? (
+                <p class="why warn-text num" role="status">
+                  <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+                  {forecast.get()!.threshold === null
+                    ? 'Without a confidence the loop would stop before labeling'
+                    : forecast.get()!.stops
+                      ? 'Its labels would be too few: the loop would stop at labeling'
+                      : 'Its labels would be too few to train a student on'}
+                </p>
+              ) : (
+                <p class="why s-text num" role="status">{summary.get()}</p>
+              )}
+            </>
+          )}
         />
       )}
     >

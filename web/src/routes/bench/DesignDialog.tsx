@@ -120,26 +120,28 @@ export default function DesignDialog(props: DesignDialogProps) {
           ? `${proposedBy.get()} proposes ${conditionsText(design.get()?.plan.conditions.length ?? 0)} for ${props.bench.name}, set against the current plan. Use this plan puts it in the editor, unsaved.`
           : 'One request, no tools: the agent reads the description, the classes and four of the images, and answers with a plan from the catalog. You see it next to the current plan first.'
       }
-      footer={() =>
-        step.get() === 'proposal' ? (
-          <>
-            <Button variant="ghost" onclick={() => open.set(false)}>Discard</Button>
-            <Button icon={RotateCw} onclick={() => step.set('ask')}>Ask again</Button>
-            <Button variant="primary" onclick={use}>Use this plan</Button>
-          </>
-        ) : step.get() === 'asking' ? (
-          <Button onclick={() => open.set(false)}>Cancel</Button>
-        ) : (
-          <DialogFooter
-            why={why.get()}
-            reason={why.get()}
-            onCancel={() => open.set(false)}
-            onSubmit={ask}
-            icon={error.get() ? RotateCw : Sparkles}
-            submitLabel={error.get() ? 'Try again' : `Ask ${agent.get()?.name ?? 'the agent'}`}
-          />
-        )
-      }
+      footer={() => (
+        <>
+          {step.get() === 'proposal' ? (
+            <>
+              <Button variant="ghost" onclick={() => open.set(false)}>Discard</Button>
+              <Button icon={RotateCw} onclick={() => step.set('ask')}>Ask again</Button>
+              <Button variant="primary" onclick={use}>Use this plan</Button>
+            </>
+          ) : step.get() === 'asking' ? (
+            <Button onclick={() => open.set(false)}>Cancel</Button>
+          ) : (
+            <DialogFooter
+              why={why.get()}
+              reason={why.get()}
+              onCancel={() => open.set(false)}
+              onSubmit={ask}
+              icon={error.get() ? RotateCw : Sparkles}
+              submitLabel={error.get() ? 'Try again' : `Ask ${agent.get()?.name ?? 'the agent'}`}
+            />
+          )}
+        </>
+      )}
     >
       {step.get() === 'ask' ? (
         <div class="form">
@@ -214,7 +216,7 @@ export default function DesignDialog(props: DesignDialogProps) {
               <h3 class="group-label">Kept as they are · {diff.get()!.kept.length}</h3>
               <ul>
                 <For each={diff.get()!.kept} key={(c) => c.condition}>
-                  {(c) => (c().to?.why ? change(c, 'changed') : <li class="ch"><span class="ch-name">{name(c().condition)}</span></li>)}
+                  {(c) => <>{c().to?.why ? change(c, 'changed') : <li class="ch"><span class="ch-name">{name(c().condition)}</span></li>}</>}
                 </For>
               </ul>
             </section>

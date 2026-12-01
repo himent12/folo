@@ -26,6 +26,7 @@ const BENCH_HEADERS = [
   'entries', 'active', 'leader_name', 'leader_score', 'leader_partial', 'created',
 ] as const;
 
+/** Builds CSV/JSON export payload for the benchmarks list table. */
 export function benchmarksExport(list: readonly Bench[]): TableExportPayload {
   const items = list.map((b) => ({
     id: b.id,
@@ -50,6 +51,7 @@ export function benchmarksExport(list: readonly Bench[]): TableExportPayload {
   };
 }
 
+/** Builds CSV/JSON export payload for a benchmark's leaderboard entries. */
 export function leaderboardExport(bench: Bench, entries: readonly BenchEntry[], agents?: readonly LabelAgent[]): TableExportPayload {
   const rankMap = ranks(entries.filter((e) => !stale(e, bench.fingerprint)));
   const headers = [
@@ -119,6 +121,7 @@ function conditionDelta(v: number | null, base: number | null, comparable: boole
   };
 }
 
+/** Builds CSV/JSON export payload for a side-by-side entry comparison (measures + stress conditions). */
 export function compareExport(
   bench: Bench,
   shown: readonly BenchEntry[],
@@ -194,6 +197,7 @@ export function compareExport(
   };
 }
 
+/** Renders a side-by-side benchmark comparison as a GitHub-flavored Markdown report. */
 export function compareMarkdown(
   bench: Bench,
   shown: readonly BenchEntry[],
@@ -255,6 +259,7 @@ export function compareMarkdown(
   return `${lines.join('\n')}\n`;
 }
 
+/** Downloads a benchmark comparison as CSV or JSON and returns a live-region status message. */
 export function runCompareDownload(
   format: 'csv' | 'json',
   bench: Bench | undefined,
@@ -273,6 +278,7 @@ export function runCompareDownload(
   return ok ? `Exported comparison of ${shown.length} entries as ${format.toUpperCase()}.` : null;
 }
 
+/** Copies the Markdown benchmark comparison to the clipboard, shows a toast, and returns an announcement string. */
 export async function runCompareCopyMarkdown(
   bench: Bench | undefined,
   shown: readonly BenchEntry[],

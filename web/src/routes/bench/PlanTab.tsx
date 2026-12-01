@@ -91,21 +91,25 @@ export default function PlanTab(props: PlanTabProps) {
                 {(s) => {
                   const has = () => pc.get()!.severities.includes(s());
                   const only = () => has() && pc.get()!.severities.length === 1;
-                  return props.editable ? (
-                    <button
-                      type="button"
-                      class="sev"
-                      class:has={has()}
-                      aria-pressed={has()}
-                      aria-label={`Severity ${s()}`}
-                      disabled={only()}
-                      use:tooltip={only() ? 'A condition runs at one severity at least: turn it off instead' : null}
-                      onclick={() => draft.set(toggleSeverity(draft.peek(), c().id, s()))}
-                    >
-                      {s()}
-                    </button>
-                  ) : (
-                    <span class="sev static" class:has={has()} aria-label={has() ? `Severity ${s()}: runs` : `Severity ${s()}: not run`}>{s()}</span>
+                  return (
+                    <>
+                      {props.editable ? (
+                        <button
+                          type="button"
+                          class="sev"
+                          class:has={has()}
+                          aria-pressed={has()}
+                          aria-label={`Severity ${s()}`}
+                          disabled={only()}
+                          use:tooltip={only() ? 'A condition runs at one severity at least: turn it off instead' : null}
+                          onclick={() => draft.set(toggleSeverity(draft.peek(), c().id, s()))}
+                        >
+                          {s()}
+                        </button>
+                      ) : (
+                        <span class="sev static" class:has={has()} aria-label={has() ? `Severity ${s()}: runs` : `Severity ${s()}: not run`}>{s()}</span>
+                      )}
+                    </>
                   );
                 }}
               </For>
@@ -159,26 +163,28 @@ export default function PlanTab(props: PlanTabProps) {
             meta={`${plan.get().conditions.length} of ${props.catalog.conditions.length} conditions · ${planPasses(plan.get())} severities`}
             class={props.editable && (props.dirty || props.saving) ? 'unsaved-plan' : ''}
             pad="none"
-            actions={() =>
-              props.editable ? (
-                props.dirty || props.saving ? (
-                  <>
-                    <span class="unsaved" data-gate-why>Unsaved changes</span>
-                    <Button variant="ghost" size="sm" disabled={props.saving} onclick={props.ondiscard}>Discard</Button>
-                    <Gate reason={error() ? 'Fix the plan first' : null}>
-                      {(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}
-                    </Gate>
-                  </>
-                ) : (
-                  <>
-                    {props.hasUnreadable ? <Button variant="ghost" size="sm" onclick={props.ondiscard}>Discard</Button> : null}
-                    <Gate reason={props.designWhy}>
-                      {(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}
-                    </Gate>
-                  </>
-                )
-              ) : null
-            }
+            actions={() => (
+              <>
+                {props.editable ? (
+                  props.dirty || props.saving ? (
+                    <>
+                      <span class="unsaved" data-gate-why>Unsaved changes</span>
+                      <Button variant="ghost" size="sm" disabled={props.saving} onclick={props.ondiscard}>Discard</Button>
+                      <Gate reason={error() ? 'Fix the plan first' : null}>
+                        {(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}
+                      </Gate>
+                    </>
+                  ) : (
+                    <>
+                      {props.hasUnreadable ? <Button variant="ghost" size="sm" onclick={props.ondiscard}>Discard</Button> : null}
+                      <Gate reason={props.designWhy}>
+                        {(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}
+                      </Gate>
+                    </>
+                  )
+                ) : null}
+              </>
+            )}
           >
             <div class="about">
               {designer.get() ? (

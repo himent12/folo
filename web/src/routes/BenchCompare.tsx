@@ -170,22 +170,25 @@ export default function BenchCompare() {
     }
   });
 
-  const calRead = (c: () => number | null, hint: () => string | null) =>
-    hint() ? (
-      <span class="hint">{hint()}</span>
-    ) : c() === null ? (
-      <span class="lr">Each line one entry’s bins: the share right against what it said; the dashed line is said = right.</span>
-    ) : (
-      <>
-        <span class="t">Bin {num(c()! - 0.05, 1)}–{num(c()! + 0.05, 1)}</span>{' '}
-        <For each={shown.get()} key={(e) => e.id}>
-          {(e, i) => {
-            const b = () => res.get()[i()]?.calibration?.bins.find((x) => Math.abs(x.lo + 0.05 - c()!) < 1e-6);
-            return <span class="rv">{key(e().id)}{b()?.count ? `says ${num(b()!.confidence!, 2)}, right ${pct(b()!.precision!, 0)}` : 'none'}</span>;
-          }}
-        </For>
-      </>
-    );
+  const calRead = (c: () => number | null, hint: () => string | null) => (
+    <>
+      {hint() ? (
+        <span class="hint">{hint()}</span>
+      ) : c() === null ? (
+        <span class="lr">Each line one entry’s bins: the share right against what it said; the dashed line is said = right.</span>
+      ) : (
+        <>
+          <span class="t">Bin {num(c()! - 0.05, 1)}–{num(c()! + 0.05, 1)}</span>{' '}
+          <For each={shown.get()} key={(e) => e.id}>
+            {(e, i) => {
+              const b = () => res.get()[i()]?.calibration?.bins.find((x) => Math.abs(x.lo + 0.05 - c()!) < 1e-6);
+              return <span class="rv">{key(e().id)}{b()?.count ? `says ${num(b()!.confidence!, 2)}, right ${pct(b()!.precision!, 0)}` : 'none'}</span>;
+            }}
+          </For>
+        </>
+      )}
+    </>
+  );
 
   const resultsView = () => (
     <>
@@ -229,7 +232,7 @@ export default function BenchCompare() {
           ) : null}{' '}
           <p class="note">
             <For each={shown.get()} key={(e) => e.id}>
-              {(e, i) => (res.get()[i()]?.calibration ? <span class="ece">{key(e().id)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null)}
+              {(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{key(e().id)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}
             </For>{' '}
             <For each={noCal.get()} key={(e) => e.id}>
               {(e) => <span>{e().name}: {calibrationNone(e())}, not measured.</span>}
@@ -253,7 +256,7 @@ export default function BenchCompare() {
             refs={[{ axis: 'y', value: TARGET_PRECISION, label: '90% right' }]}
             marks={slMarks.get()}
             stops={[]}
-            readout={(_c, hint) => (hint() ? <span class="hint">{hint()}</span> : <span class="lr">The entries’ hues and names are the chips above.</span>)}
+            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : <span class="lr">The entries’ hues and names are the chips above.</span>}</>}
             table={{
               caption: 'Self-labeling per entry',
               head: ['Entry', 'Threshold t*', 'Objects at 90%', 'Labels right'],
@@ -268,7 +271,7 @@ export default function BenchCompare() {
             <For each={shown.get()} key={(e) => e.id}>
               {(e, i) => {
                 const sl = () => res.get()[i()]?.self_labeling;
-                return sl() ? <span class="ece">{key(e().id)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null;
+                return <>{sl() ? <span class="ece">{key(e().id)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null}</>;
               }}
             </For>
           </p>

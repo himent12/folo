@@ -28,16 +28,19 @@ export interface DotRowsProps {
   sub?: (key: string) => string;
 }
 
-const shape = (k: () => DotKey) =>
-  k().shape === 'circle' ? (
-    <circle r="4.5" style:fill={k().color} />
-  ) : k().shape === 'square' ? (
-    <rect x="-4" y="-4" width="8" height="8" style:fill={k().color} />
-  ) : k().shape === 'diamond' ? (
-    <path d="M0 -5.5 L5.5 0 L0 5.5 L-5.5 0 Z" style:fill={k().color} />
-  ) : (
-    <path d="M0 -5 L5 4.5 L-5 4.5 Z" style:fill={k().color} />
-  );
+const shape = (k: () => DotKey) => (
+  <>
+    {k().shape === 'circle' ? (
+      <circle r="4.5" style:fill={k().color} />
+    ) : k().shape === 'square' ? (
+      <rect x="-4" y="-4" width="8" height="8" style:fill={k().color} />
+    ) : k().shape === 'diamond' ? (
+      <path d="M0 -5.5 L5.5 0 L0 5.5 L-5.5 0 Z" style:fill={k().color} />
+    ) : (
+      <path d="M0 -5 L5 4.5 L-5 4.5 Z" style:fill={k().color} />
+    )}
+  </>
+);
 
 export default function DotRows(props: DotRowsProps) {
   const highlight = () => props.highlight ?? null;
@@ -111,11 +114,15 @@ export default function DotRows(props: DotRowsProps) {
                 <For each={order.get()} key={(o) => o.k.id}>
                   {(o) => {
                     const v = () => r().values[o().i] ?? null;
-                    return v() !== null ? (
-                      <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">
-                        {shape(() => o().k)}
-                      </svg>
-                    ) : null;
+                    return (
+                      <>
+                        {v() !== null ? (
+                          <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">
+                            {shape(() => o().k)}
+                          </svg>
+                        ) : null}
+                      </>
+                    );
                   }}
                 </For>
               </span>

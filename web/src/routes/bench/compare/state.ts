@@ -27,6 +27,7 @@ export interface Row {
   d: number;
 }
 
+/** Disambiguates duplicate entry names in a comparison using version, score, or entry ID. */
 export function entryLabels(shown: readonly BenchEntry[], old: readonly boolean[]): Map<string, string> {
   const nameCounts = new Map<string, number>();
   for (const e of shown) nameCounts.set(e.name, (nameCounts.get(e.name) ?? 0) + 1);
@@ -40,6 +41,7 @@ export function entryLabels(shown: readonly BenchEntry[], old: readonly boolean[
   return new Map(draft.map((d) => [d.id, (labelCounts.get(d.label) ?? 0) > 1 ? `${d.label} (${d.id})` : d.label]));
 }
 
+/** Reactive state, URL sync, and derived chart/table datasets for the BenchCompare screen. */
 export function compareState() {
   const id = computed(() => router.route.params.id ?? '');
   const ids = computed(() => compareIds(router.route.query));
