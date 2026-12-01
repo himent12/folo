@@ -129,18 +129,14 @@ impl AugmentConfig {
 
     /// Checks ranges; returns a message for the first bad value.
     pub fn validate(&self) -> Result<(), String> {
-        let probs = [
-            ("mosaic", self.mosaic),
-            ("mixup", self.mixup),
-            ("fliplr", self.fliplr),
-            ("flipud", self.flipud),
-        ];
-        for (name, p) in probs {
+        for (name, p) in
+            [("mosaic", self.mosaic), ("mixup", self.mixup), ("fliplr", self.fliplr), ("flipud", self.flipud)]
+        {
             if !(0.0..=1.0).contains(&p) {
                 return Err(format!("augment.{name} must be a probability in [0, 1], got {p}"));
             }
         }
-        let ranges = [
+        for (name, v) in [
             ("hsv[0]", self.hsv[0]),
             ("hsv[1]", self.hsv[1]),
             ("hsv[2]", self.hsv[2]),
@@ -149,8 +145,7 @@ impl AugmentConfig {
             ("shear", self.shear),
             ("min_box_px", self.min_box_px),
             ("min_area_ratio", self.min_area_ratio),
-        ];
-        for (name, v) in ranges {
+        ] {
             if !(v.is_finite() && v >= 0.0) {
                 return Err(format!("augment.{name} must be finite and >= 0, got {v}"));
             }
@@ -176,17 +171,14 @@ mod tests {
         let cfg: AugmentConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg, AugmentConfig::default());
         assert!(cfg.validate().is_ok());
-        assert!(cfg.mosaic_active(89, 100));
-        assert!(!cfg.mosaic_active(90, 100));
-        assert!(cfg.mosaic_active(1000, 0));
-        // Short runs keep mosaic for at least half of their epochs.
+        assert!(cfg.mosaic_active(89, 100) && !cfg.mosaic_active(90, 100) && cfg.mosaic_active(1000, 0));
         assert_eq!((cfg.close_mosaic_epochs(30), cfg.close_mosaic_epochs(20)), (10, 10));
-        assert_eq!((cfg.close_mosaic_epochs(12), cfg.close_mosaic_epochs(8)), (6, 4));
-        assert_eq!(cfg.close_mosaic_epochs(1), 0);
+        assert_eq!(
+            (cfg.close_mosaic_epochs(12), cfg.close_mosaic_epochs(8), cfg.close_mosaic_epochs(1)),
+            (6, 4, 0)
+        );
         assert!(cfg.mosaic_active(3, 8) && !cfg.mosaic_active(4, 8));
-        // A resumed run keeps its closing epochs (the pre-cap rule: no mosaic at all in 8 epochs).
-        let legacy = AugmentConfig { close_mosaic_fixed: Some(8), ..cfg };
-        assert!(!legacy.mosaic_active(0, 8));
+        assert!(!AugmentConfig { close_mosaic_fixed: Some(8), ..cfg }.mosaic_active(0, 8));
         assert_eq!(AugmentConfig { close_mosaic_fixed: Some(99), ..cfg }.close_mosaic_epochs(8), 8);
         assert!(AugmentConfig { mosaic: 2.0, ..cfg }.validate().is_err());
     }

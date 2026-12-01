@@ -1,5 +1,4 @@
-//! Renders a contact sheet of synthetic shapes images (optionally with their boxes drawn) to a PNG.
-//!
+//! Renders a contact sheet of synthetic shapes images (optionally with boxes drawn) to a PNG.
 //! `cargo run --release -p folo-data --example synth_sheet -- out.png [seed] [--boxes] [--augment] [--all]`
 
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
@@ -13,10 +12,11 @@ fn draw_boxes(s: &mut Sample) {
     for b in &s.boxes {
         let [x1, y1, x2, y2] = b.pixel_xyxy(w, h).map(|v| v.round() as i64);
         let c = palette[b.class as usize % palette.len()];
-        s.image.fill_rect(x1, y1, x2, y1 + 1, c);
-        s.image.fill_rect(x1, y2 - 1, x2, y2, c);
-        s.image.fill_rect(x1, y1, x1 + 1, y2, c);
-        s.image.fill_rect(x2 - 1, y1, x2, y2, c);
+        for [a, b, d, e] in
+            [[x1, y1, x2, y1 + 1], [x1, y2 - 1, x2, y2], [x1, y1, x1 + 1, y2], [x2 - 1, y1, x2, y2]]
+        {
+            s.image.fill_rect(a, b, d, e, c);
+        }
     }
 }
 
@@ -24,25 +24,22 @@ fn main() -> folo_data::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let out = args.get(1).map_or("synth_sheet.png", String::as_str);
     let seed = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let boxes = args.iter().any(|a| a == "--boxes");
-    let augment = args.iter().any(|a| a == "--augment");
-    let all = args.iter().any(|a| a == "--all");
+    let has = |f| args.iter().any(|a| a == f);
     let mut cfg = SyntheticConfig { images: 16, imgsz: 320, seed, val_fraction: 0.0, ..Default::default() };
-    if all {
-        cfg.classes = folo_data::synthetic::SHAPES.iter().map(|s| s.to_string()).collect();
+    if has("--all") {
+        cfg.classes = folo_data::synthetic::SHAPES.iter().map(|s| (*s).into()).collect();
     }
     let ds = SyntheticDataset::new(cfg, Split::Train)?;
     let (cols, cell) = (4u32, 320u32);
     let mut sheet = Image::new(cols * cell, 4 * cell, [30, 30, 30]);
     let transform = TrainTransform::train(cell, AugmentConfig::default(), 0, 0);
     for i in 0..16 {
-        let mut s = if augment {
-            let mut rng = Rng::new(seed ^ i as u64);
-            transform.apply_dataset(&ds, i, &mut rng)?.sample
+        let mut s = if has("--augment") {
+            transform.apply_dataset(&ds, i, &mut Rng::new(seed ^ i as u64))?.sample
         } else {
             letterbox_sample(&ds.get(i)?, cell, cell, &Default::default()).0
         };
-        if boxes {
+        if has("--boxes") {
             draw_boxes(&mut s);
         }
         let (ox, oy) = ((i as u32 % cols) * cell, (i as u32 / cols) * cell);

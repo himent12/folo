@@ -1,13 +1,5 @@
-//! Times opening a dataset (`folo_data::open_with`), for the scan cache's numbers (docs/DATA.md, Scan cache;
-//! docs/notes/hill/r2-trainer.md).
-//!
-//! ```sh
-//! SCAN_CACHE=D:/scan-cache cargo run -p folo-data --release --example open_time -- D:/folo-data/coco [noverify]
-//! ```
-//!
-//! `PATH` is anything `open_with` takes (a folder, a `data.yaml`, a COCO `.json`). `noverify` skips the image header
-//! probes (`OpenOptions::verify_images = false`). With `SCAN_CACHE=DIR` the open uses the scan cache in `DIR`: run
-//! twice for a cold and a warm number. Prints the time, the split sizes and the number of issues.
+//! Times opening a dataset (`folo_data::open_with`), for the scan cache's numbers (docs/DATA.md, Scan cache).
+//! `SCAN_CACHE=D:/scan-cache cargo run -p folo-data --release --example open_time -- D:/folo-data/coco [noverify]`
 
 use std::process::ExitCode;
 

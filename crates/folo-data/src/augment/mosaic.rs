@@ -40,42 +40,33 @@ pub(crate) fn mosaic_plane<'a>(
     let yc = rng.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
     let mut tiles = PlaneTiles::new();
     let total_boxes: usize = parts.iter().map(|p| p.boxes.len()).sum();
-    let mut boxes = Vec::with_capacity(total_boxes);
-    let mut orig_areas = Vec::with_capacity(total_boxes);
+    let (mut boxes, mut orig_areas) = (Vec::with_capacity(total_boxes), Vec::with_capacity(total_boxes));
     for (i, part) in parts.into_iter().enumerate() {
         let (w, h) = (part.image.width as i64, part.image.height as i64);
-        // Destination rectangle on the canvas (a) and source rectangle in the image (b).
-        let (x1a, y1a, x2a, y2a) = match i {
-            0 => ((xc - w).max(0), (yc - h).max(0), xc, yc),
-            1 => (xc, (yc - h).max(0), (xc + w).min(cs), yc),
-            2 => ((xc - w).max(0), yc, xc, (yc + h).min(cs)),
-            _ => (xc, yc, (xc + w).min(cs), (yc + h).min(cs)),
-        };
-        let (x1b, y1b) = match i {
-            0 => (w - (x2a - x1a), h - (y2a - y1a)),
-            1 => (0, h - (y2a - y1a)),
-            2 => (w - (x2a - x1a), 0),
-            _ => (0, 0),
-        };
-        if x2a > x1a && y2a > y1a {
-            tiles.push(Tile { img: &part.image, dst: [x1a, y1a, x2a, y2a], src: [x1b, y1b] });
-            let (padw, padh) = ((x1a - x1b) as f32, (y1a - y1b) as f32);
-            let (tx0, ty0, tx1, ty1) = (x1a as f32, y1a as f32, x2a as f32, y2a as f32);
-            let (img_w, img_h) = (part.image.width as f32, part.image.height as f32);
-            for b in &part.boxes {
-                let [x1, y1, x2, y2] = b.pixel_xyxy(part.image.width, part.image.height);
-                let c = [
-                    (x1 + padw).clamp(tx0, tx1),
-                    (y1 + padh).clamp(ty0, ty1),
-                    (x2 + padw).clamp(tx0, tx1),
-                    (y2 + padh).clamp(ty0, ty1),
-                ];
-                if c[2] > c[0] && c[3] > c[1] {
-                    let orig_area = (x2.clamp(0.0, img_w) - x1.clamp(0.0, img_w)).max(0.0)
-                        * (y2.clamp(0.0, img_h) - y1.clamp(0.0, img_h)).max(0.0);
-                    boxes.push(BBox::from_pixel_xyxy(b.class, c, cs as u32, cs as u32));
-                    orig_areas.push(orig_area);
-                }
+        let (x1a, x2a) = if i % 2 == 0 { ((xc - w).max(0), xc) } else { (xc, (xc + w).min(cs)) };
+        let (y1a, y2a) = if i < 2 { ((yc - h).max(0), yc) } else { (yc, (yc + h).min(cs)) };
+        if x2a <= x1a || y2a <= y1a {
+            continue;
+        }
+        let x1b = if i % 2 == 0 { w - (x2a - x1a) } else { 0 };
+        let y1b = if i < 2 { h - (y2a - y1a) } else { 0 };
+        tiles.push(Tile { img: &part.image, dst: [x1a, y1a, x2a, y2a], src: [x1b, y1b] });
+        let (padw, padh) = ((x1a - x1b) as f32, (y1a - y1b) as f32);
+        let (tx0, ty0, tx1, ty1) = (x1a as f32, y1a as f32, x2a as f32, y2a as f32);
+        let (img_w, img_h) = (part.image.width as f32, part.image.height as f32);
+        for b in &part.boxes {
+            let [x1, y1, x2, y2] = b.pixel_xyxy(part.image.width, part.image.height);
+            let c = [
+                (x1 + padw).clamp(tx0, tx1),
+                (y1 + padh).clamp(ty0, ty1),
+                (x2 + padw).clamp(tx0, tx1),
+                (y2 + padh).clamp(ty0, ty1),
+            ];
+            if c[2] > c[0] && c[3] > c[1] {
+                let orig_area = (x2.clamp(0.0, img_w) - x1.clamp(0.0, img_w)).max(0.0)
+                    * (y2.clamp(0.0, img_h) - y1.clamp(0.0, img_h)).max(0.0);
+                boxes.push(BBox::from_pixel_xyxy(b.class, c, cs as u32, cs as u32));
+                orig_areas.push(orig_area);
             }
         }
     }

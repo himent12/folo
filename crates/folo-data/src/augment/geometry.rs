@@ -53,9 +53,8 @@ pub fn affine_sample(s: &Sample, m: &Affine, width: u32, height: u32, filter: &B
     if m.is_identity() && s.image.width == width && s.image.height == height {
         return s.clone();
     }
-    let image = warp_affine(&s.image, m, width, height, [PAD_VALUE; 3]);
     Sample {
-        image,
+        image: warp_affine(&s.image, m, width, height, [PAD_VALUE; 3]),
         boxes: transform_boxes(&s.boxes, s.image.width, s.image.height, m, width, height, filter),
     }
 }
@@ -84,16 +83,25 @@ fn transform_boxes_with_areas(
     height: u32,
     filter: &BoxFilter,
 ) -> Vec<BBox> {
-    if boxes.is_empty() || width == 0 || height == 0 || m.inverse().is_none() {
+    if let Some(areas) = orig_areas {
+        assert_eq!(areas.len(), boxes.len(), "orig_areas length must match boxes length");
+    }
+    let Some(xf) = BoxTransform::new(src_w, src_h, m, width, height, filter) else {
+        return Vec::new();
+    };
+    if boxes.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(boxes.len());
-    transform_boxes_into(boxes, orig_areas, src_w, src_h, m, width, height, filter, &mut out);
+    for (i, bx) in boxes.iter().enumerate() {
+        if let Some(t) = xf.map(bx, orig_areas.map(|a| a[i])) {
+            out.push(t);
+        }
+    }
     out
 }
 
 /// Clips a convex polygon (at most 8 vertices) against one axis-aligned half-plane.
-///
 /// `axis` is `0` for X or `1` for Y; `keep_ge` keeps `p[axis] >= limit` when `true`, else `p[axis] <= limit`.
 #[inline]
 fn clip_half_plane(
@@ -116,8 +124,7 @@ fn clip_half_plane(
         hit[other] = if s[other] == e[other] { s[other] } else { (1.0 - t) * s[other] + t * e[other] };
         hit
     };
-    let mut out = 0usize;
-    let mut s = src[len - 1];
+    let (mut out, mut s) = (0usize, src[len - 1]);
     let mut ds = dist(s);
     for &e in &src[..len] {
         let de = dist(e);
@@ -134,175 +141,139 @@ fn clip_half_plane(
             dst[out] = intersect(s, ds, e, de);
             out += 1;
         }
-        s = e;
-        ds = de;
+        (s, ds) = (e, de);
     }
     out
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn transform_box_axis(
-    bx: &BBox,
-    orig_area: Option<f32>,
+struct BoxTransform<'a> {
     src_w: u32,
     src_h: u32,
-    a: f64,
-    c: f64,
-    e: f64,
-    f: f64,
+    m: [f64; 6],
     area_scale: f32,
     width: u32,
     height: u32,
     fw: f32,
     fh: f32,
-    filter: &BoxFilter,
-) -> Option<BBox> {
-    let [x1, y1, x2, y2] = bx.pixel_xyxy(src_w, src_h);
-    if !(x2 > x1 && y2 > y1 && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
-        return None;
-    }
-    let u1 = (a * x1 as f64 + c) as f32;
-    let u2 = (a * x2 as f64 + c) as f32;
-    let v1 = (e * y1 as f64 + f) as f32;
-    let v2 = (e * y2 as f64 + f) as f32;
-    if !(u1.is_finite() && u2.is_finite() && v1.is_finite() && v2.is_finite()) {
-        return None;
-    }
-    let (lx, hx) = (u1.min(u2), u1.max(u2));
-    let (ly, hy) = (v1.min(v2), v1.max(v2));
-    let (cx1, cy1, cx2, cy2) = (lx.clamp(0.0, fw), ly.clamp(0.0, fh), hx.clamp(0.0, fw), hy.clamp(0.0, fh));
-    let unclipped = orig_area.unwrap_or((x2 - x1) * (y2 - y1)) * area_scale;
-    filter
-        .keep(cx2 - cx1, cy2 - cy1, unclipped)
-        .then(|| BBox::from_pixel_xyxy(bx.class, [cx1, cy1, cx2, cy2], width, height))
+    filter: &'a BoxFilter,
+    axis: bool,
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn transform_box_general(
-    bx: &BBox,
-    orig_area: Option<f32>,
-    src_w: u32,
-    src_h: u32,
-    [a, b, c, d, e, f]: [f64; 6],
-    area_scale: f32,
-    width: u32,
-    height: u32,
-    fw: f32,
-    fh: f32,
-    filter: &BoxFilter,
-) -> Option<BBox> {
-    let [x1, y1, x2, y2] = bx.pixel_xyxy(src_w, src_h);
-    if !(x2 > x1 && y2 > y1 && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
-        return None;
+impl<'a> BoxTransform<'a> {
+    fn new(
+        src_w: u32,
+        src_h: u32,
+        m: &Affine,
+        width: u32,
+        height: u32,
+        filter: &'a BoxFilter,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || m.inverse().is_none() {
+            return None;
+        }
+        Some(BoxTransform {
+            src_w,
+            src_h,
+            m: m.0,
+            area_scale: m.det().abs() as f32,
+            width,
+            height,
+            fw: width as f32,
+            fh: height as f32,
+            filter,
+            axis: m.0[1] == 0.0 && m.0[3] == 0.0,
+        })
     }
-    let (x1d, y1d, x2d, y2d) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64);
-    let (ax1, ax2, by1, by2) = (a * x1d, a * x2d, b * y1d, b * y2d);
-    let (dx1, dx2, ey1, ey2) = (d * x1d, d * x2d, e * y1d, e * y2d);
-    // Cyclic order: (x1, y1) -> (x2, y1) -> (x2, y2) -> (x1, y2).
-    let p0 = [ax1 + by1 + c, dx1 + ey1 + f];
-    let p1 = [ax2 + by1 + c, dx2 + ey1 + f];
-    let p2 = [ax2 + by2 + c, dx2 + ey2 + f];
-    let p3 = [ax1 + by2 + c, dx1 + ey2 + f];
-    if ![p0, p1, p2, p3].iter().all(|&[u, v]| u.is_finite() && v.is_finite()) {
-        return None;
-    }
-    let (fw_d, fh_d) = (width as f64, height as f64);
-    let lx = p0[0].min(p1[0]).min(p2[0]).min(p3[0]);
-    let hx = p0[0].max(p1[0]).max(p2[0]).max(p3[0]);
-    let ly = p0[1].min(p1[1]).min(p2[1]).min(p3[1]);
-    let hy = p0[1].max(p1[1]).max(p2[1]).max(p3[1]);
-    if hx <= 0.0 || lx >= fw_d || hy <= 0.0 || ly >= fh_d {
-        return None;
-    }
-    let (min_x, min_y, max_x, max_y, visible_area) = if lx >= 0.0 && hx <= fw_d && ly >= 0.0 && hy <= fh_d {
-        (lx, ly, hx, hy, (x2 - x1) * (y2 - y1) * area_scale)
-    } else {
-        let mut buf_a = [p0, p1, p2, p3, [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]];
-        let mut buf_b = [[0.0; 2]; 8];
-        let mut n = clip_half_plane(&buf_a, 4, &mut buf_b, 0, 0.0, true);
-        if n < 3 {
-            return None;
-        }
-        n = clip_half_plane(&buf_b, n, &mut buf_a, 0, fw_d, false);
-        if n < 3 {
-            return None;
-        }
-        n = clip_half_plane(&buf_a, n, &mut buf_b, 1, 0.0, true);
-        if n < 3 {
-            return None;
-        }
-        n = clip_half_plane(&buf_b, n, &mut buf_a, 1, fh_d, false);
-        if n < 3 {
-            return None;
-        }
-        let (mut mx0, mut my0, mut mx1, mut my1) = (buf_a[0][0], buf_a[0][1], buf_a[0][0], buf_a[0][1]);
-        for &[u, v] in &buf_a[1..n] {
-            mx0 = mx0.min(u);
-            my0 = my0.min(v);
-            mx1 = mx1.max(u);
-            my1 = my1.max(v);
-        }
-        // Shoelace area of the clipped convex polygon in f64 (shifted by the first vertex for precision).
-        let (ox, oy) = (buf_a[0][0], buf_a[0][1]);
-        let mut twice_area = 0.0f64;
-        for i in 1..(n - 1) {
-            let (ax, ay) = (buf_a[i][0] - ox, buf_a[i][1] - oy);
-            let (bx, by) = (buf_a[i + 1][0] - ox, buf_a[i + 1][1] - oy);
-            twice_area += ax * by - ay * bx;
-        }
-        let poly_area = (0.5 * twice_area.abs()) as f32;
-        (mx0, my0, mx1, my1, poly_area)
-    };
-    let (cx1, cy1, cx2, cy2) = (
-        (min_x as f32).clamp(0.0, fw),
-        (min_y as f32).clamp(0.0, fh),
-        (max_x as f32).clamp(0.0, fw),
-        (max_y as f32).clamp(0.0, fh),
-    );
-    let unclipped = orig_area.unwrap_or((x2 - x1) * (y2 - y1)) * area_scale;
-    filter
-        .keep_with_area(cx2 - cx1, cy2 - cy1, visible_area, unclipped)
-        .then(|| BBox::from_pixel_xyxy(bx.class, [cx1, cy1, cx2, cy2], width, height))
-}
 
-#[allow(clippy::too_many_arguments)]
-fn transform_boxes_into(
-    boxes: &[BBox],
-    orig_areas: Option<&[f32]>,
-    src_w: u32,
-    src_h: u32,
-    m: &Affine,
-    width: u32,
-    height: u32,
-    filter: &BoxFilter,
-    out: &mut Vec<BBox>,
-) {
-    if let Some(areas) = orig_areas {
-        assert_eq!(areas.len(), boxes.len(), "orig_areas length must match boxes length");
-    }
-    let [a, b, c, d, e, f] = m.0;
-    let area_scale = m.det().abs() as f32;
-    let (fw, fh) = (width as f32, height as f32);
-    if b == 0.0 && d == 0.0 {
-        for (i, bx) in boxes.iter().enumerate() {
-            let orig_area = orig_areas.map(|areas| areas[i]);
-            if let Some(t) = transform_box_axis(
-                bx, orig_area, src_w, src_h, a, c, e, f, area_scale, width, height, fw, fh, filter,
-            ) {
-                out.push(t);
+    #[inline]
+    fn map(&self, bx: &BBox, orig_area: Option<f32>) -> Option<BBox> {
+        let [x1, y1, x2, y2] = bx.pixel_xyxy(self.src_w, self.src_h);
+        if !(x2 > x1 && y2 > y1 && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
+            return None;
+        }
+        let [a, b, c, d, e, f] = self.m;
+        let unclipped = orig_area.unwrap_or((x2 - x1) * (y2 - y1)) * self.area_scale;
+        if self.axis {
+            let (u1, u2) = ((a * x1 as f64 + c) as f32, (a * x2 as f64 + c) as f32);
+            let (v1, v2) = ((e * y1 as f64 + f) as f32, (e * y2 as f64 + f) as f32);
+            if !(u1.is_finite() && u2.is_finite() && v1.is_finite() && v2.is_finite()) {
+                return None;
             }
+            let rect = [
+                u1.min(u2).clamp(0.0, self.fw),
+                v1.min(v2).clamp(0.0, self.fh),
+                u1.max(u2).clamp(0.0, self.fw),
+                v1.max(v2).clamp(0.0, self.fh),
+            ];
+            return self
+                .filter
+                .keep(rect[2] - rect[0], rect[3] - rect[1], unclipped)
+                .then(|| BBox::from_pixel_xyxy(bx.class, rect, self.width, self.height));
         }
-        return;
-    }
-    for (i, bx) in boxes.iter().enumerate() {
-        let orig_area = orig_areas.map(|areas| areas[i]);
-        if let Some(t) =
-            transform_box_general(bx, orig_area, src_w, src_h, m.0, area_scale, width, height, fw, fh, filter)
+
+        let (x1d, y1d, x2d, y2d) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64);
+        let (ax1, ax2, by1, by2) = (a * x1d, a * x2d, b * y1d, b * y2d);
+        let (dx1, dx2, ey1, ey2) = (d * x1d, d * x2d, e * y1d, e * y2d);
+        // Cyclic order: (x1, y1) -> (x2, y1) -> (x2, y2) -> (x1, y2).
+        let quad = [
+            [ax1 + by1 + c, dx1 + ey1 + f],
+            [ax2 + by1 + c, dx2 + ey1 + f],
+            [ax2 + by2 + c, dx2 + ey2 + f],
+            [ax1 + by2 + c, dx1 + ey2 + f],
+        ];
+        if !quad.iter().all(|&[u, v]| u.is_finite() && v.is_finite()) {
+            return None;
+        }
+        let (fw_d, fh_d) = (self.width as f64, self.height as f64);
+        let (lx, hx) = (
+            quad[0][0].min(quad[1][0]).min(quad[2][0]).min(quad[3][0]),
+            quad[0][0].max(quad[1][0]).max(quad[2][0]).max(quad[3][0]),
+        );
+        let (ly, hy) = (
+            quad[0][1].min(quad[1][1]).min(quad[2][1]).min(quad[3][1]),
+            quad[0][1].max(quad[1][1]).max(quad[2][1]).max(quad[3][1]),
+        );
+        if hx <= 0.0 || lx >= fw_d || hy <= 0.0 || ly >= fh_d {
+            return None;
+        }
+        let (min_x, min_y, max_x, max_y, visible_area) = if lx >= 0.0 && hx <= fw_d && ly >= 0.0 && hy <= fh_d
         {
-            out.push(t);
-        }
+            (lx, ly, hx, hy, (x2 - x1) * (y2 - y1) * self.area_scale)
+        } else {
+            let mut buf_a = [quad[0], quad[1], quad[2], quad[3], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]];
+            let mut buf_b = [[0.0; 2]; 8];
+            let mut n = 4usize;
+            for (axis, limit, keep_ge) in [(0, 0.0, true), (0, fw_d, false), (1, 0.0, true), (1, fh_d, false)]
+            {
+                n = clip_half_plane(&buf_a, n, &mut buf_b, axis, limit, keep_ge);
+                if n < 3 {
+                    return None;
+                }
+                std::mem::swap(&mut buf_a, &mut buf_b);
+            }
+            let (mut mx0, mut my0, mut mx1, mut my1) = (buf_a[0][0], buf_a[0][1], buf_a[0][0], buf_a[0][1]);
+            for &[u, v] in &buf_a[1..n] {
+                (mx0, my0, mx1, my1) = (mx0.min(u), my0.min(v), mx1.max(u), my1.max(v));
+            }
+            let (ox, oy) = (buf_a[0][0], buf_a[0][1]);
+            let twice_area: f64 = (1..n - 1)
+                .map(|i| {
+                    let (ax, ay) = (buf_a[i][0] - ox, buf_a[i][1] - oy);
+                    let (bx, by) = (buf_a[i + 1][0] - ox, buf_a[i + 1][1] - oy);
+                    ax * by - ay * bx
+                })
+                .sum();
+            (mx0, my0, mx1, my1, (0.5 * twice_area.abs()) as f32)
+        };
+        let rect = [
+            (min_x as f32).clamp(0.0, self.fw),
+            (min_y as f32).clamp(0.0, self.fh),
+            (max_x as f32).clamp(0.0, self.fw),
+            (max_y as f32).clamp(0.0, self.fh),
+        ];
+        self.filter
+            .keep_with_area(rect[2] - rect[0], rect[3] - rect[1], visible_area, unclipped)
+            .then(|| BBox::from_pixel_xyxy(bx.class, rect, self.width, self.height))
     }
 }
 
@@ -324,56 +295,15 @@ pub(crate) fn transform_boxes_in_place(
     if boxes.is_empty() {
         return;
     }
-    if width == 0 || height == 0 || m.inverse().is_none() {
+    let Some(xf) = BoxTransform::new(src_w, src_h, m, width, height, filter) else {
         boxes.clear();
         return;
-    }
-    let [a, b, c, d, e, f] = m.0;
-    let area_scale = m.det().abs() as f32;
-    let (fw, fh) = (width as f32, height as f32);
+    };
     let mut write = 0usize;
-    if b == 0.0 && d == 0.0 {
-        for read in 0..boxes.len() {
-            let orig_area = orig_areas.map(|areas| areas[read]);
-            if let Some(t) = transform_box_axis(
-                &boxes[read],
-                orig_area,
-                src_w,
-                src_h,
-                a,
-                c,
-                e,
-                f,
-                area_scale,
-                width,
-                height,
-                fw,
-                fh,
-                filter,
-            ) {
-                boxes[write] = t;
-                write += 1;
-            }
-        }
-    } else {
-        for read in 0..boxes.len() {
-            let orig_area = orig_areas.map(|areas| areas[read]);
-            if let Some(t) = transform_box_general(
-                &boxes[read],
-                orig_area,
-                src_w,
-                src_h,
-                m.0,
-                area_scale,
-                width,
-                height,
-                fw,
-                fh,
-                filter,
-            ) {
-                boxes[write] = t;
-                write += 1;
-            }
+    for read in 0..boxes.len() {
+        if let Some(t) = xf.map(&boxes[read], orig_areas.map(|a| a[read])) {
+            boxes[write] = t;
+            write += 1;
         }
     }
     boxes.truncate(write);
@@ -434,8 +364,7 @@ pub(crate) fn random_affine_plane(
 
 /// Mirrors a sample left to right in place.
 pub fn flip_lr(s: &mut Sample) {
-    let stride = s.image.stride();
-    let h = s.image.height as usize;
+    let (stride, h) = (s.image.stride(), s.image.height as usize);
     if stride > 0 && h > 0 {
         crate::simd::assert_image_data(&s.image);
         crate::par::for_rows(&mut s.image.data[..h * stride], stride, |_, row| {
@@ -449,13 +378,11 @@ pub fn flip_lr(s: &mut Sample) {
 
 /// Mirrors a sample top to bottom in place.
 pub fn flip_ud(s: &mut Sample) {
-    let stride = s.image.stride();
-    let h = s.image.height as usize;
+    let (stride, h) = (s.image.stride(), s.image.height as usize);
     let half = h / 2;
     if stride > 0 && half > 0 {
         let total = h.checked_mul(stride).expect("flip_ud image size overflow");
-        let data = &mut s.image.data[..total];
-        let (top, bot) = data.split_at_mut((h - half) * stride);
+        let (top, bot) = s.image.data[..total].split_at_mut((h - half) * stride);
         for (t, b) in top[..half * stride].chunks_exact_mut(stride).zip(bot.chunks_exact_mut(stride).rev()) {
             t.swap_with_slice(b);
         }
@@ -468,9 +395,7 @@ pub fn flip_ud(s: &mut Sample) {
 /// Target `(width, height)` after scaling `(w, h)` so its long side is `long` pixels.
 pub(crate) fn long_side_dims(w: u32, h: u32, long: u32) -> (u32, u32) {
     let r = long as f64 / w.max(h) as f64;
-    let nw = ((w as f64 * r).round() as u32).max(1);
-    let nh = ((h as f64 * r).round() as u32).max(1);
-    (nw, nh)
+    (((w as f64 * r).round() as u32).max(1), ((h as f64 * r).round() as u32).max(1))
 }
 
 /// Resizes a sample so its long side is `long` pixels (keeping the aspect ratio). Boxes are normalised, so they do
@@ -491,6 +416,18 @@ mod tests {
     use super::*;
     use crate::image::Image;
 
+    fn assert_boxes_bit_exact(got: &[BBox], want: &[BBox], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}");
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.class, w.class, "{ctx}");
+            assert_eq!(
+                [g.cx.to_bits(), g.cy.to_bits(), g.w.to_bits(), g.h.to_bits()],
+                [w.cx.to_bits(), w.cy.to_bits(), w.w.to_bits(), w.h.to_bits()],
+                "{ctx}"
+            );
+        }
+    }
+
     fn transform_boxes_ref(
         boxes: &[BBox],
         src_w: u32,
@@ -500,29 +437,23 @@ mod tests {
         height: u32,
         filter: &BoxFilter,
     ) -> Vec<BBox> {
-        let area_scale = m.det().abs() as f32;
-        let (fw, fh) = (width as f32, height as f32);
-        let mut out = Vec::new();
-        for b in boxes {
-            let [x1, y1, x2, y2] = b.pixel_xyxy(src_w, src_h);
-            let corners = [(x1, y1), (x2, y1), (x1, y2), (x2, y2)];
-            let (mut lx, mut ly, mut hx, mut hy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for (x, y) in corners {
-                let (u, v) = m.apply(x as f64, y as f64);
-                let (u, v) = (u as f32, v as f32);
-                lx = lx.min(u);
-                ly = ly.min(v);
-                hx = hx.max(u);
-                hy = hy.max(v);
-            }
-            let (cx1, cy1, cx2, cy2) =
-                (lx.clamp(0.0, fw), ly.clamp(0.0, fh), hx.clamp(0.0, fw), hy.clamp(0.0, fh));
-            let unclipped = (x2 - x1) * (y2 - y1) * area_scale;
-            if filter.keep(cx2 - cx1, cy2 - cy1, unclipped) {
-                out.push(BBox::from_pixel_xyxy(b.class, [cx1, cy1, cx2, cy2], width, height));
-            }
-        }
-        out
+        let (area_scale, fw, fh) = (m.det().abs() as f32, width as f32, height as f32);
+        boxes
+            .iter()
+            .filter_map(|b| {
+                let [x1, y1, x2, y2] = b.pixel_xyxy(src_w, src_h);
+                let (mut lx, mut ly, mut hx, mut hy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)] {
+                    let (u, v) = m.apply(x as f64, y as f64);
+                    let (u, v) = (u as f32, v as f32);
+                    (lx, ly, hx, hy) = (lx.min(u), ly.min(v), hx.max(u), hy.max(v));
+                }
+                let rect = [lx.clamp(0.0, fw), ly.clamp(0.0, fh), hx.clamp(0.0, fw), hy.clamp(0.0, fh)];
+                filter
+                    .keep(rect[2] - rect[0], rect[3] - rect[1], (x2 - x1) * (y2 - y1) * area_scale)
+                    .then(|| BBox::from_pixel_xyxy(b.class, rect, width, height))
+            })
+            .collect()
     }
 
     #[test]
@@ -534,178 +465,138 @@ mod tests {
             BBox::new(3, 0.1, 0.85, 0.18, 0.4),
         ];
         let filter = BoxFilter::default();
-        // Axis-aligned matrices match the 4-corner AABB reference bit for bit (including boundary clipping).
-        let axis_matrices =
-            [Affine([1.25, 0.0, -30.5, 0.0, 0.85, 14.25]), Affine([-0.9, 0.0, 640.0, 0.0, -1.1, 480.0])];
-        for m in &axis_matrices {
-            let got = transform_boxes(&boxes, 640, 480, m, 640, 640, &filter);
-            let want = transform_boxes_ref(&boxes, 640, 480, m, 640, 640, &filter);
-            assert_eq!(got.len(), want.len(), "{m:?}");
-            for (g, w) in got.iter().zip(&want) {
-                assert_eq!(g.class, w.class);
-                assert_eq!(
-                    [g.cx.to_bits(), g.cy.to_bits(), g.w.to_bits(), g.h.to_bits()],
-                    [w.cx.to_bits(), w.cy.to_bits(), w.w.to_bits(), w.h.to_bits()],
-                    "{m:?}"
-                );
-            }
+        for m in [Affine([1.25, 0.0, -30.5, 0.0, 0.85, 14.25]), Affine([-0.9, 0.0, 640.0, 0.0, -1.1, 480.0])]
+        {
+            assert_boxes_bit_exact(
+                &transform_boxes(&boxes, 640, 480, &m, 640, 640, &filter),
+                &transform_boxes_ref(&boxes, 640, 480, &m, 640, 640, &filter),
+                &format!("{m:?}"),
+            );
         }
-        // Interior rotated/sheared boxes match the 4-corner AABB reference bit for bit.
         let interior = vec![BBox::new(0, 0.35, 0.4, 0.15, 0.2), BBox::new(2, 0.5, 0.5, 0.1, 0.12)];
         let general = Affine::translate(-320.0, -240.0)
             .then(&Affine::rotate(13.5))
             .then(&Affine::scale(0.92, 1.07))
             .then(&Affine::shear(3.0, -2.5))
             .then(&Affine::translate(310.0, 260.0));
-        let got = transform_boxes(&interior, 640, 480, &general, 640, 640, &filter);
-        let want = transform_boxes_ref(&interior, 640, 480, &general, 640, 640, &filter);
-        assert_eq!(got.len(), want.len());
-        for (g, w) in got.iter().zip(&want) {
-            assert_eq!(g.class, w.class);
-            assert_eq!(
-                [g.cx.to_bits(), g.cy.to_bits(), g.w.to_bits(), g.h.to_bits()],
-                [w.cx.to_bits(), w.cy.to_bits(), w.w.to_bits(), w.h.to_bits()],
-            );
-        }
+        assert_boxes_bit_exact(
+            &transform_boxes(&interior, 640, 480, &general, 640, 640, &filter),
+            &transform_boxes_ref(&interior, 640, 480, &general, 640, 640, &filter),
+            "general",
+        );
     }
 
     #[test]
     fn transform_box_general_sutherland_hodgman_clipping() {
         let perm = BoxFilter { min_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9 };
         let s2 = std::f64::consts::SQRT_2;
-
-        // (a) Rotated box strictly outside a canvas corner whose naive AABB overlaps [0, 100] x [0, 100].
-        // A square [0, 25*sqrt(2)]^2 rotated 45° and placed so its diamond vertices are:
-        // (5, -20), (-20, 5), (-45, -20), (-20, -45). Edge (5,-20)->(-20,5) is x+y = -15 < 0: zero visible pixels!
-        let side = (25.0 * s2) as f32;
-        let sq = [BBox::from_pixel_xyxy(0, [0.0, 0.0, side, side], 100, 100)];
-        let to_corner = |tx: f64, ty: f64| {
+        let rot45 = |side: f32, tx: f64, ty: f64| {
             Affine::translate(-0.5 * side as f64, -0.5 * side as f64)
                 .then(&Affine::rotate(45.0))
                 .then(&Affine::translate(tx, ty))
         };
-        for (tx, ty) in [(-20.0, -20.0), (120.0, -20.0), (-20.0, 120.0), (120.0, 120.0)] {
-            let m = to_corner(tx, ty);
-            // Confirm naive AABB would have created a ghost box, while exact clipping drops it.
-            assert!(!transform_boxes_ref(&sq, 100, 100, &m, 100, 100, &perm).is_empty());
-            assert!(
-                transform_boxes(&sq, 100, 100, &m, 100, 100, &perm).is_empty(),
-                "ghost box at corner ({tx}, {ty})"
-            );
-        }
-        // Also check boundary-only tangency (single vertex touching (0, 0), diamond centered at (-25, 0)):
-        // vertex (0, 0) touches x = 0, rest is in x < 0 -> zero area, dropped.
-        assert!(transform_boxes(&sq, 100, 100, &to_corner(-25.0, 0.0), 100, 100, &perm).is_empty());
 
-        // (b) Partially clipped rotated box has the exact tight AABB of the visible clipped polygon.
-        // Diamond centered at (-10, 50) with half-diagonal 20: vertices (10,50), (-10,70), (-30,50), (-10,30).
-        // Visible intersection with [0, 100]^2 is triangle (0, 40), (10, 50), (0, 60) -> AABB [0, 40, 10, 60]
-        // (naive AABB-then-clamp would wrongly give [0, 30, 10, 70]).
+        // (a) Rotated box outside canvas corners (and single-vertex tangency) drops ghost boxes.
+        let side = (25.0 * s2) as f32;
+        let sq = [BBox::from_pixel_xyxy(0, [0.0, 0.0, side, side], 100, 100)];
+        for (tx, ty) in [(-20.0, -20.0), (120.0, -20.0), (-20.0, 120.0), (120.0, 120.0)] {
+            let m = rot45(side, tx, ty);
+            assert!(!transform_boxes_ref(&sq, 100, 100, &m, 100, 100, &perm).is_empty());
+            assert!(transform_boxes(&sq, 100, 100, &m, 100, 100, &perm).is_empty(), "ghost ({tx},{ty})");
+        }
+        assert!(transform_boxes(&sq, 100, 100, &rot45(side, -25.0, 0.0), 100, 100, &perm).is_empty());
+
+        // (b) Partially clipped diamond and 8-vertex clipped octagon yield exact tight AABBs.
         let side20 = (20.0 * s2) as f32;
         let sq20 = [BBox::from_pixel_xyxy(3, [0.0, 0.0, side20, side20], 100, 100)];
-        let m_partial = Affine::translate(-0.5 * side20 as f64, -0.5 * side20 as f64)
-            .then(&Affine::rotate(45.0))
-            .then(&Affine::translate(-10.0, 50.0));
-        let clipped = transform_boxes(&sq20, 100, 100, &m_partial, 100, 100, &perm);
-        assert_eq!(clipped.len(), 1);
-        assert_eq!(clipped[0].class, 3);
-        let [cx1, cy1, cx2, cy2] = clipped[0].pixel_xyxy(100, 100);
-        for (got, want) in [cx1, cy1, cx2, cy2].into_iter().zip([0.0f32, 40.0, 10.0, 60.0]) {
-            assert!((got - want).abs() < 1e-4, "got [{cx1}, {cy1}, {cx2}, {cy2}], want [0, 40, 10, 60]");
+        let m_partial = rot45(side20, -10.0, 50.0);
+        for (got, want, w, h, cls) in [
+            (
+                transform_boxes(&sq20, 100, 100, &m_partial, 100, 100, &perm),
+                [0.0f32, 40.0, 10.0, 60.0],
+                100,
+                100,
+                3,
+            ),
+            (
+                transform_boxes(&sq, 100, 100, &rot45(side, 10.0, 10.0), 20, 20, &perm),
+                [0.0, 0.0, 20.0, 20.0],
+                20,
+                20,
+                0,
+            ),
+        ] {
+            assert_eq!((got.len(), got[0].class), (1, cls));
+            let xyxy = got[0].pixel_xyxy(w, h);
+            assert_eq!(xyxy.len(), want.len());
+            for (g, wt) in xyxy.into_iter().zip(want) {
+                assert!((g - wt).abs() < 1e-4, "got {xyxy:?}, want {want:?}");
+            }
         }
 
-        // All-4-edges clipped rotated square -> 8-vertex octagon inside [0, 20] x [0, 20].
-        let big_side = (25.0 * s2) as f32;
-        let big = [BBox::from_pixel_xyxy(1, [0.0, 0.0, big_side, big_side], 100, 100)];
-        let m_oct = Affine::translate(-0.5 * big_side as f64, -0.5 * big_side as f64)
-            .then(&Affine::rotate(45.0))
-            .then(&Affine::translate(10.0, 10.0));
-        let oct = transform_boxes(&big, 100, 100, &m_oct, 20, 20, &perm);
-        assert_eq!(oct.len(), 1);
-        let [ox1, oy1, ox2, oy2] = oct[0].pixel_xyxy(20, 20);
-        for (got, want) in [ox1, oy1, ox2, oy2].into_iter().zip([0.0f32, 0.0, 20.0, 20.0]) {
-            assert!((got - want).abs() < 1e-4, "octagon AABB [{ox1}, {oy1}, {ox2}, {oy2}]");
-        }
+        // (c) NaN / Inf inputs rejected.
+        let bad = [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(1, 0.5, f32::INFINITY, 0.2, 0.2)];
+        assert!(transform_boxes(&bad, 100, 100, &m_partial, 100, 100, &perm).is_empty());
+        assert!(transform_boxes(&bad, 100, 100, &Affine::IDENTITY, 100, 100, &perm).is_empty());
 
-        // (c) NaN / Inf coordinates or affine entries are safely rejected.
-        let bad_boxes = [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(1, 0.5, f32::INFINITY, 0.2, 0.2)];
-        assert!(transform_boxes(&bad_boxes, 100, 100, &m_partial, 100, 100, &perm).is_empty());
-        assert!(transform_boxes(&bad_boxes, 100, 100, &Affine::IDENTITY, 100, 100, &perm).is_empty());
-
-        // (d) `orig_areas` override enforces `min_area_ratio` identically in `transform_boxes_with_areas`
-        // and `transform_boxes_in_place` for both axis-aligned and general matrices.
-        let bx = [BBox::from_pixel_xyxy(0, [10.0, 10.0, 20.0, 20.0], 100, 100)]; // 10x10 = 100 px^2
-        let filter = BoxFilter::default(); // min_area_ratio = 0.1
+        // (d) `orig_areas` override enforces `min_area_ratio` identically in both paths.
+        let bx = [BBox::from_pixel_xyxy(0, [10.0, 10.0, 20.0, 20.0], 100, 100)];
+        let filter = BoxFilter::default();
+        let both = |b: &[BBox],
+                    areas: Option<&[f32]>,
+                    sw: u32,
+                    sh: u32,
+                    m: &Affine,
+                    w: u32,
+                    h: u32,
+                    f: &BoxFilter| {
+            let out = transform_boxes_with_areas(b, areas, sw, sh, m, w, h, f);
+            let mut ip = b.to_vec();
+            transform_boxes_in_place(&mut ip, areas, sw, sh, m, w, h, f);
+            assert_eq!(out, ip);
+            out
+        };
         for m in [
             Affine::scale(1.0, 1.0),
             Affine::translate(-50.0, -50.0).then(&Affine::rotate(20.0)).then(&Affine::translate(50.0, 50.0)),
         ] {
-            // Original pre-clip area 5000 px^2 -> 100 / 5000 = 0.02 < 0.1 => dropped.
-            assert!(
-                transform_boxes_with_areas(&bx, Some(&[5000.0]), 100, 100, &m, 100, 100, &filter).is_empty()
-            );
-            let mut in_place = bx.to_vec();
-            transform_boxes_in_place(&mut in_place, Some(&[5000.0]), 100, 100, &m, 100, 100, &filter);
-            assert!(in_place.is_empty());
-            // Original pre-clip area 200 px^2 -> 100 / 200 = 0.5 >= 0.1 => kept.
-            let kept = transform_boxes_with_areas(&bx, Some(&[200.0]), 100, 100, &m, 100, 100, &filter);
-            let mut kept_ip = bx.to_vec();
-            transform_boxes_in_place(&mut kept_ip, Some(&[200.0]), 100, 100, &m, 100, 100, &filter);
-            assert_eq!(kept.len(), 1);
-            assert_eq!(kept, kept_ip);
+            assert!(both(&bx, Some(&[5000.0]), 100, 100, &m, 100, 100, &filter).is_empty());
+            assert_eq!(both(&bx, Some(&[200.0]), 100, 100, &m, 100, 100, &filter).len(), 1);
         }
     }
 
     #[test]
-    fn flips_match_reference_across_widths_and_heights() {
+    fn flips_and_box_filter_edge_cases() {
         for (w, h) in [(1, 1), (3, 2), (16, 3), (31, 4), (32, 5), (33, 6), (48, 7), (67, 8)] {
-            let mut data = vec![0u8; (w * h * 3) as usize];
-            for (i, b) in data.iter_mut().enumerate() {
-                *b = ((i * 37 + 13) % 251) as u8;
-            }
+            let data: Vec<u8> = (0..(w * h * 3) as usize).map(|i| ((i * 37 + 13) % 251) as u8).collect();
             let orig = Sample {
                 image: Image { width: w, height: h, data },
                 boxes: vec![BBox::new(0, 0.25, 0.3, 0.2, 0.4)],
             };
-            let mut lr = orig.clone();
+            let (mut lr, mut ud) = (orig.clone(), orig.clone());
             flip_lr(&mut lr);
-            for y in 0..h {
-                for x in 0..w {
-                    assert_eq!(lr.image.pixel(x, y), orig.image.pixel(w - 1 - x, y), "lr {w}x{h} ({x},{y})");
-                }
-            }
-            assert!((lr.boxes[0].cx - 0.75).abs() < 1e-6);
-
-            let mut ud = orig.clone();
             flip_ud(&mut ud);
             for y in 0..h {
                 for x in 0..w {
+                    assert_eq!(lr.image.pixel(x, y), orig.image.pixel(w - 1 - x, y), "lr {w}x{h} ({x},{y})");
                     assert_eq!(ud.image.pixel(x, y), orig.image.pixel(x, h - 1 - y), "ud {w}x{h} ({x},{y})");
                 }
             }
-            assert!((ud.boxes[0].cy - 0.7).abs() < 1e-6);
+            assert!((lr.boxes[0].cx - 0.75).abs() < 1e-6 && (ud.boxes[0].cy - 0.7).abs() < 1e-6);
         }
-        // Oversized backing buffer: only the declared `height` rows are flipped; trailing bytes stay untouched.
-        let mut oversized = Sample {
+        // Oversized buffers preserve trailing bytes; empty sizes don't panic; truncated buffers panic.
+        let mut ov_ud = Sample {
             image: Image { width: 1, height: 2, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9] },
             boxes: vec![BBox::new(0, 0.5, 0.25, 0.2, 0.2)],
         };
-        flip_ud(&mut oversized);
-        assert_eq!(oversized.image.data, vec![4, 5, 6, 1, 2, 3, 7, 8, 9]);
-        // Truncated backing buffer panics before swapping any rows.
-        let truncated = std::panic::catch_unwind(|| {
-            let mut s = Sample {
-                image: Image { width: 1, height: 4, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9] },
-                boxes: vec![],
-            };
-            flip_ud(&mut s);
-        });
-        assert!(truncated.is_err());
-    }
-
-    #[test]
-    fn flip_lr_and_box_filter_edge_cases() {
-        // Zero-width/zero-height images do not panic in `flip_lr`.
+        flip_ud(&mut ov_ud);
+        assert_eq!(ov_ud.image.data, vec![4, 5, 6, 1, 2, 3, 7, 8, 9]);
+        let mut ov_lr = Sample {
+            image: Image { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 9, 9, 9] },
+            boxes: vec![],
+        };
+        flip_lr(&mut ov_lr);
+        assert_eq!(ov_lr.image.data, vec![4, 5, 6, 1, 2, 3, 9, 9, 9]);
         for (w, h) in [(0u32, 0u32), (0, 5), (5, 0)] {
             let mut s = Sample {
                 image: Image { width: w, height: h, data: Vec::new() },
@@ -714,64 +605,74 @@ mod tests {
             flip_lr(&mut s);
             assert!((s.boxes[0].cx - 0.75).abs() < 1e-6);
         }
-        // Oversized backing buffer leaves trailing bytes untouched; truncated panics.
-        let mut oversized = Sample {
-            image: Image { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 9, 9, 9] },
-            boxes: vec![],
-        };
-        flip_lr(&mut oversized);
-        assert_eq!(oversized.image.data, vec![4, 5, 6, 1, 2, 3, 9, 9, 9]);
-        let truncated = std::panic::catch_unwind(|| {
-            let mut s =
-                Sample { image: Image { width: 4, height: 2, data: vec![1, 2, 3, 4, 5, 6] }, boxes: vec![] };
-            flip_lr(&mut s);
-        });
-        assert!(truncated.is_err());
-        // Permissive BoxFilter (`min_px == 0.0`) still rejects zero-area, negative, and NaN inputs.
+        assert!(
+            std::panic::catch_unwind(|| flip_ud(&mut Sample {
+                image: Image { width: 1, height: 4, data: vec![1; 9] },
+                boxes: vec![]
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| flip_lr(&mut Sample {
+                image: Image { width: 4, height: 2, data: vec![1; 6] },
+                boxes: vec![]
+            }))
+            .is_err()
+        );
+
         let perm = BoxFilter { min_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9 };
-        assert!(!perm.keep(0.0, 10.0, 100.0));
-        assert!(!perm.keep(10.0, 0.0, 100.0));
-        assert!(!perm.keep(10.0, 10.0, 0.0));
-        assert!(!perm.keep(10.0, 10.0, f32::NAN));
-        assert!(!perm.keep(10.0, 10.0, -1.0));
+        for (w, h, a) in [
+            (0.0, 10.0, 100.0),
+            (10.0, 0.0, 100.0),
+            (10.0, 10.0, 0.0),
+            (10.0, 10.0, f32::NAN),
+            (10.0, 10.0, -1.0),
+        ] {
+            assert!(!perm.keep(w, h, a));
+        }
         assert!(perm.keep(1.0, 1.0, 1.0));
-        // Invertible shear must not expand a zero-width or inverted annotation into a positive-area box.
+
+        let both = |b: &[BBox], sw: u32, sh: u32, m: &Affine, w: u32, h: u32, f: &BoxFilter| {
+            let out = transform_boxes(b, sw, sh, m, w, h, f);
+            let mut ip = b.to_vec();
+            transform_boxes_in_place(&mut ip, None, sw, sh, m, w, h, f);
+            assert_eq!(out, ip);
+            out
+        };
         let shear = Affine([1.0, 1.0, -32.0, 0.0, 1.0, 0.0]);
-        let degenerate = vec![BBox::new(0, 0.5, 0.5, 0.0, 0.5), BBox::new(1, 0.5, 0.5, -0.2, -0.2)];
-        assert!(transform_boxes(&degenerate, 64, 64, &shear, 64, 64, &BoxFilter::default()).is_empty());
-        assert!(transform_boxes(&degenerate, 64, 64, &shear, 64, 64, &perm).is_empty());
-        let mut degen_in_place = degenerate;
-        transform_boxes_in_place(&mut degen_in_place, None, 64, 64, &shear, 64, 64, &BoxFilter::default());
-        assert!(degen_in_place.is_empty());
-        // `transform_boxes_in_place` matches `transform_boxes` bit for bit and handles zero output size.
+        let degenerate = [BBox::new(0, 0.5, 0.5, 0.0, 0.5), BBox::new(1, 0.5, 0.5, -0.2, -0.2)];
+        assert!(both(&degenerate, 64, 64, &shear, 64, 64, &BoxFilter::default()).is_empty());
+        assert!(both(&degenerate, 64, 64, &shear, 64, 64, &perm).is_empty());
+
         let boxes = vec![BBox::new(0, 0.5, 0.5, 0.3, 0.4), BBox::new(1, 0.99, 0.99, 0.01, 0.01)];
         let m = Affine::rotate(11.0).then(&Affine::translate(20.0, 10.0));
-        let want = transform_boxes(&boxes, 100, 100, &m, 64, 64, &BoxFilter::default());
-        let mut got = boxes.clone();
-        transform_boxes_in_place(&mut got, None, 100, 100, &m, 64, 64, &BoxFilter::default());
-        assert_eq!(got, want);
-        let mut zero_out = boxes.clone();
-        transform_boxes_in_place(&mut zero_out, None, 100, 100, &m, 0, 64, &BoxFilter::default());
-        assert!(zero_out.is_empty());
-        // Singular affine collapses the image to border padding and must drop all boxes, even when its
-        // collapsed diagonal bounding box would otherwise have positive width and height.
+        let _ = both(&boxes, 100, 100, &m, 64, 64, &BoxFilter::default());
+        assert!(both(&boxes, 100, 100, &m, 0, 64, &BoxFilter::default()).is_empty());
+
         let singular = Affine([0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
-        assert!(singular.inverse().is_none());
-        assert!(transform_boxes(&boxes, 100, 100, &singular, 64, 64, &perm).is_empty());
-        let mut sing_in_place = boxes.clone();
-        transform_boxes_in_place(&mut sing_in_place, None, 100, 100, &singular, 64, 64, &perm);
-        assert!(sing_in_place.is_empty());
-        let sample = Sample { image: Image::new(32, 32, [200, 10, 20]), boxes };
-        let warped = affine_sample(&sample, &singular, 32, 32, &perm);
-        assert!(warped.boxes.is_empty());
-        assert!(warped.image.data.iter().all(|&b| b == PAD_VALUE));
-        // Rotated thin sliver whose clipped polygon has 4.5% visibility (area 9 / 200) must be dropped by
-        // `min_area_ratio = 0.1` even though its enclosing AABB has area 30 (15% of 200).
-        let sliver = vec![BBox::from_pixel_xyxy(0, [0.0, 0.0, 100.0, 1.0], 100, 100)];
-        let m_sliver = Affine([1.0, -1.0, -95.0, 1.0, 1.0, -75.0]);
+        assert!(singular.inverse().is_none() && both(&boxes, 100, 100, &singular, 64, 64, &perm).is_empty());
+        let warped = affine_sample(
+            &Sample { image: Image::new(32, 32, [200, 10, 20]), boxes },
+            &singular,
+            32,
+            32,
+            &perm,
+        );
+        assert!(warped.boxes.is_empty() && warped.image.data.iter().all(|&b| b == PAD_VALUE));
+
+        // 4.5%-visible rotated sliver must be dropped by `min_area_ratio = 0.1` despite AABB area inflation.
+        let sliver = [BBox::from_pixel_xyxy(0, [0.0, 0.0, 100.0, 1.0], 100, 100)];
         assert!(
-            transform_boxes(&sliver, 100, 100, &m_sliver, 100, 100, &BoxFilter::default()).is_empty(),
-            "4.5%-visible rotated sliver must not survive 10% min_area_ratio via AABB inflation"
+            transform_boxes(
+                &sliver,
+                100,
+                100,
+                &Affine([1.0, -1.0, -95.0, 1.0, 1.0, -75.0]),
+                100,
+                100,
+                &BoxFilter::default()
+            )
+            .is_empty()
         );
     }
 }

@@ -4,21 +4,19 @@
 //! and box corners. The warp inverts the matrix, steps the source position along each destination row in 16.16
 //! fixed point and samples with 11-bit bilinear weights; rows run in parallel.
 //!
-//! When the source position does not move vertically along a destination row (no rotation or shear: the default
-//! training augmentation), every pixel of a destination row reads the same two source rows, and the warp blends
-//! those two rows once into `u32` sums and then interpolates along them, without a bounds check per pixel. The
-//! products and their single rounding are those of the general path, so both give the same bytes. The warp reads
-//! its source as a [`Plane`]: images placed on a plane of one colour, so a mosaic is warped straight from its four
-//! images without painting its canvas first.
+//! When the source position does not move vertically along a destination row (no rotation or shear), every pixel of
+//! a destination row reads the same two source rows, so the warp blends those two rows once into `u32` sums and
+//! interpolates along them, reading its source as a [`Plane`] of inline tiles without painting a mosaic canvas.
 
 use crate::buffers::{ScratchU8, ScratchU32, scratch_u8};
 use crate::image::Image;
 use crate::par::{for_bands, for_rows};
 use crate::simd::bilinear::{
-    vblend_rgb_to_rgba32, vshift_rgb_to_rgba32, warp_general_interior_to_rgb, warp_hinterp_interior_to_rgb,
+    ROUND, SHIFT, WBITS, WONE, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32, warp_general_interior_to_rgb,
+    warp_hinterp_interior_to_rgb,
 };
 use crate::simd::hsv::{HsvTables, rgb_row_to_planar_fused, warp_interior_to_planar_fused};
-use crate::simd::{PlanarDst, PlanarRow, assert_image_data, for_planar_bands};
+use crate::simd::{PlanarDst, assert_image_data, for_planar_bands};
 
 /// A 2x3 affine matrix `[a, b, c, d, e, f]` mapping `(x, y)` to `(a x + b y + c, d x + e y + f)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,8 +55,7 @@ impl Affine {
 
     /// `other ∘ self`: apply `self` first, then `other`.
     pub fn then(&self, other: &Affine) -> Affine {
-        let [a, b, c, d, e, f] = self.0;
-        let [p, q, r, s, t, u] = other.0;
+        let ([a, b, c, d, e, f], [p, q, r, s, t, u]) = (self.0, other.0);
         Affine([
             p * a + q * d,
             p * b + q * e,
@@ -100,22 +97,16 @@ impl Affine {
 }
 
 const FRAC: u32 = 16;
-const WBITS: u32 = 11;
-const WONE: u32 = 1 << WBITS;
 
-/// An image placed on a [`Plane`]: plane pixel `(x, y)` in `[x0, x1) x [y0, y1)` is pixel
-/// `(x - x0 + sx, y - y0 + sy)` of `img`.
+/// An image placed on a [`Plane`]: plane pixel `(x, y)` in `[x0, x1) x [y0, y1)` is `(x - x0 + sx, y - y0 + sy)`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tile<'a> {
     pub img: &'a Image,
-    /// The covered rectangle `[x0, y0, x1, y1]` on the plane (end-exclusive), inside `img` once offset.
     pub dst: [i64; 4],
-    /// `[sx, sy]`: the pixel of `img` at `(x0, y0)`.
     pub src: [i64; 2],
 }
 
-/// Inline storage for up to 4 tiles on a [`Plane`] (1 for letterbox/single-image warp, up to 4 for mosaic),
-/// avoiding a heap `Vec` allocation per image.
+/// Inline storage for up to 4 tiles on a [`Plane`], avoiding a heap `Vec` allocation per image.
 #[derive(Clone, Debug)]
 pub(crate) struct PlaneTiles<'a> {
     items: [Option<Tile<'a>>; 4],
@@ -157,8 +148,7 @@ impl<'a> PlaneTiles<'a> {
 }
 
 /// A warp's source: tiles on an endless plane of colour `fill`, of which `width x height` from the origin is the
-/// source image (its size for the matrix). A plane pixel no tile covers is `fill`, inside that rectangle or not.
-/// Tiles do not overlap.
+/// source image. A plane pixel no tile covers is `fill`.
 #[derive(Clone, Debug)]
 pub(crate) struct Plane<'a> {
     pub width: u32,
@@ -167,23 +157,31 @@ pub(crate) struct Plane<'a> {
     pub tiles: PlaneTiles<'a>,
 }
 
+#[inline]
+fn tile_span(t: &Tile<'_>, y: i64, x0: i64, x1: i64) -> Option<(i64, i64)> {
+    let (a, b) = (t.dst[0].max(x0), t.dst[2].min(x1));
+    (y >= t.dst[1] && y < t.dst[3] && a < b).then_some((a, b))
+}
+
+#[inline]
+fn copy_tile_span(t: &Tile<'_>, y: i64, a: i64, b: i64, x0: i64, out: &mut [u8]) {
+    let (sx, sy) = ((a - t.dst[0] + t.src[0]) as usize, (y - t.dst[1] + t.src[1]) as usize);
+    let len = (b - a) as usize * 3;
+    out[(a - x0) as usize * 3..][..len].copy_from_slice(&t.img.data[sy * t.img.stride() + sx * 3..][..len]);
+}
+
 impl<'a> Plane<'a> {
-    /// `img` with `fill` around it.
     pub fn image(img: &'a Image, fill: [u8; 3]) -> Self {
         let tile = Tile { img, dst: [0, 0, img.width as i64, img.height as i64], src: [0, 0] };
         Plane { width: img.width, height: img.height, fill, tiles: PlaneTiles::single(tile) }
     }
 
-    /// Writes plane row `y`, columns `x0 .. x0 + out.len() / 3`, into `out` (interleaved RGB), filling only
-    /// uncovered gaps with `self.fill` so tile pixels are never double-written.
+    /// Writes plane row `y`, columns `x0 .. x0 + out.len() / 3`, into `out`, filling only uncovered gaps.
     pub(crate) fn row(&self, y: i64, x0: i64, out: &mut [u8]) {
         let x1 = x0 + (out.len() / 3) as i64;
-        let mut spans = [(0i64, 0i64, 0usize); 4];
-        let mut n = 0usize;
+        let (mut spans, mut n) = ([(0i64, 0i64, 0usize); 4], 0usize);
         for (idx, t) in self.tiles.iter().enumerate() {
-            let [tx0, ty0, tx1, ty1] = t.dst;
-            let (a, b) = (tx0.max(x0), tx1.min(x1));
-            if y >= ty0 && y < ty1 && a < b {
+            if let Some((a, b)) = tile_span(t, y, x0, x1) {
                 spans[n] = (a, b, idx);
                 n += 1;
             }
@@ -192,15 +190,7 @@ impl<'a> Plane<'a> {
             fill_rgb(out, self.fill);
             return;
         }
-        for i in 1..n {
-            let cur = spans[i];
-            let mut j = i;
-            while j > 0 && spans[j - 1].0 > cur.0 {
-                spans[j] = spans[j - 1];
-                j -= 1;
-            }
-            spans[j] = cur;
-        }
+        spans[..n].sort_unstable_by_key(|s| s.0);
         if spans[..n].windows(2).any(|w| w[0].1 > w[1].0) {
             fill_rgb(out, self.fill);
             self.overlay_tiles(y, x0, out);
@@ -211,12 +201,7 @@ impl<'a> Plane<'a> {
             if a > cursor {
                 fill_rgb(&mut out[(cursor - x0) as usize * 3..(a - x0) as usize * 3], self.fill);
             }
-            let t = self.tiles.get(idx);
-            let img = t.img;
-            let (sx, sy) = ((a - t.dst[0] + t.src[0]) as usize, (y - t.dst[1] + t.src[1]) as usize);
-            let len = (b - a) as usize * 3;
-            out[(a - x0) as usize * 3..][..len]
-                .copy_from_slice(&img.data[sy * img.stride() + sx * 3..][..len]);
+            copy_tile_span(self.tiles.get(idx), y, a, b, x0, out);
             cursor = b;
         }
         if cursor < x1 {
@@ -234,28 +219,20 @@ impl<'a> Plane<'a> {
         for t in self.tiles.iter() {
             let [tx0, ty0, tx1, ty1] = t.dst;
             if y >= ty0 && y < ty1 && tx0 <= x0 && tx1 >= x1 {
-                let img = t.img;
                 let (sx, sy) = ((x0 - tx0 + t.src[0]) as usize, (y - ty0 + t.src[1]) as usize);
-                return Some(&img.data[sy * img.stride() + sx * 3..][..len]);
+                return Some(&t.img.data[sy * t.img.stride() + sx * 3..][..len]);
             }
         }
         None
     }
 
-    /// Copies the portions of all tiles intersecting row `y`, columns `x0 .. x0 + out.len() / 3`, into `out`.
     #[inline]
     fn overlay_tiles(&self, y: i64, x0: i64, out: &mut [u8]) {
         let x1 = x0 + (out.len() / 3) as i64;
         for t in self.tiles.iter() {
-            let [tx0, ty0, tx1, ty1] = t.dst;
-            let (a, b) = (tx0.max(x0), tx1.min(x1));
-            if y < ty0 || y >= ty1 || a >= b {
-                continue;
+            if let Some((a, b)) = tile_span(t, y, x0, x1) {
+                copy_tile_span(t, y, a, b, x0, out);
             }
-            let img = t.img;
-            let (sx, sy) = ((a - tx0 + t.src[0]) as usize, (y - ty0 + t.src[1]) as usize);
-            let n = (b - a) as usize * 3;
-            out[(a - x0) as usize * 3..][..n].copy_from_slice(&img.data[sy * img.stride() + sx * 3..][..n]);
         }
     }
 
@@ -264,27 +241,40 @@ impl<'a> Plane<'a> {
         let stride = (self.width as usize).checked_mul(3).expect("plane row stride overflow");
         let total = stride.checked_mul(self.height as usize).expect("plane image size overflow");
         let mut img = Image { width: self.width, height: self.height, data: crate::buffers::scratch(total) };
-        if img.data.is_empty() {
-            return img;
+        if !img.data.is_empty() {
+            for_bands(&mut img.data, stride, |y0, band| {
+                for (i, row) in band.chunks_exact_mut(stride).enumerate() {
+                    self.row((y0 + i) as i64, 0, row);
+                }
+            });
         }
-        for_bands(&mut img.data, stride, |y0, band| {
-            for (i, row) in band.chunks_exact_mut(stride).enumerate() {
-                self.row((y0 + i) as i64, 0, row);
-            }
-        });
         img
     }
 }
 
-/// Fills an interleaved RGB buffer with one colour (`memset` when all three channels match).
+fn with_plane_image(plane: &Plane, f: impl FnOnce(&Image)) {
+    match plane.tiles.single_tile() {
+        Some(t)
+            if t.dst == [0, 0, plane.width as i64, plane.height as i64]
+                && t.src == [0, 0]
+                && (t.img.width, t.img.height) == (plane.width, plane.height) =>
+        {
+            f(t.img)
+        }
+        _ => {
+            let rendered = plane.render();
+            f(&rendered);
+            crate::buffers::recycle(rendered.data);
+        }
+    }
+}
+
 #[inline]
 fn fill_rgb(out: &mut [u8], fill: [u8; 3]) {
     if fill[0] == fill[1] && fill[1] == fill[2] {
         out.fill(fill[0]);
     } else {
-        for px in out.as_chunks_mut::<3>().0.iter_mut() {
-            *px = fill;
-        }
+        out.as_chunks_mut::<3>().0.fill(fill);
     }
 }
 
@@ -299,18 +289,16 @@ fn linear_range(f0: i128, df: i128, lo: i128, hi_excl: i128, width: usize) -> (u
     }
     let w = width as i128;
     let (x0, x1) = if df > 0 {
-        let start = if f0 >= lo { 0 } else { (lo - f0 + df - 1) / df };
-        let end = if f0 >= hi_excl { 0 } else { (hi_excl - f0 + df - 1) / df };
-        (start, end)
+        (
+            if f0 >= lo { 0 } else { (lo - f0 + df - 1) / df },
+            if f0 >= hi_excl { 0 } else { (hi_excl - f0 + df - 1) / df },
+        )
     } else {
         let ad = -df;
-        let start = if f0 < hi_excl { 0 } else { (f0 - hi_excl) / ad + 1 };
-        let end = if f0 < lo { 0 } else { (f0 - lo) / ad + 1 };
-        (start, end)
+        (if f0 < hi_excl { 0 } else { (f0 - hi_excl) / ad + 1 }, if f0 < lo { 0 } else { (f0 - lo) / ad + 1 })
     };
     let a = x0.clamp(0, w) as usize;
-    let b = x1.clamp(a as i128, w) as usize;
-    (a, b)
+    (a, x1.clamp(a as i128, w) as usize)
 }
 
 /// Warps `src` by `m` (source → destination) into a `width x height` image; uncovered pixels get `border`.
@@ -318,52 +306,27 @@ pub fn warp_affine(src: &Image, m: &Affine, width: u32, height: u32, border: [u8
     warp_plane(&Plane::image(src, border), m, width, height)
 }
 
-/// Warps `plane` by `m` into a `width x height` image: bit for bit [`warp_affine`] of [`Plane::render`] with the
-/// plane's fill as the border, without rendering the plane when the source row does not change along a destination
-/// row.
+/// Warps `plane` by `m` into a `width x height` image without rendering the plane when the row path applies.
 pub(crate) fn warp_plane(plane: &Plane, m: &Affine, width: u32, height: u32) -> Image {
-    for t in plane.tiles.iter() {
-        assert_image_data(t.img);
-    }
-    if width == 0 || height == 0 {
+    plane.tiles.iter().for_each(|t| assert_image_data(t.img));
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
         return Image { width, height, data: Vec::new() };
     }
-    let mut out = crate::buffers::scratch(width as usize * height as usize * 3);
-    let border = plane.fill;
+    let mut out = crate::buffers::scratch(w * h * 3);
     let Some(inv) = m.inverse() else {
-        // Degenerate transform: nothing of the source is visible.
-        let mut img = Image { width, height, data: out };
-        img.fill_rect(0, 0, width as i64, height as i64, border);
-        return img;
+        fill_rgb(&mut out, plane.fill);
+        return Image { width, height, data: out };
     };
-    if (inv.0[3] * (1i64 << FRAC) as f64).round() as i64 == 0
-        && rows_fit(&inv, width as usize, height as usize)
-    {
-        warp_rows(plane, &inv, width as usize, &mut out);
+    if rows_fit(&inv, w, h) {
+        warp_rows(plane, &inv, w, &mut out);
     } else {
-        match plane.tiles.single_tile() {
-            // One tile that is its whole image and the whole plane: warp the image itself. (A tile showing part of
-            // a larger image must not: the general path would read the image's pixels outside the plane.)
-            Some(t)
-                if t.dst == [0, 0, plane.width as i64, plane.height as i64]
-                    && t.src == [0, 0]
-                    && (t.img.width, t.img.height) == (plane.width, plane.height) =>
-            {
-                warp_general(t.img, &inv, width as usize, border, &mut out)
-            }
-            _ => {
-                let rendered = plane.render();
-                warp_general(&rendered, &inv, width as usize, border, &mut out);
-                crate::buffers::recycle(rendered.data);
-            }
-        }
+        with_plane_image(plane, |img| warp_general(img, &inv, w, plane.fill, &mut out));
     }
     Image { width, height, data: out }
 }
 
-/// Warps `plane` by `m`, applies optional HSV jitter and flips, and writes straight into planar `dst` (`u8` or
-/// `f32 / 255.0`) in a single L1-resident pass without allocating an intermediate HWC image. Bit for bit identical to
-/// `warp_plane` followed by `apply_hsv`, `flip_ud`, `flip_lr`, and planar conversion.
+/// Single-pass L1-fused `warp_plane → optional HSV → optional flips → planar (u8 or f32/255)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warp_plane_fused(
     plane: &Plane,
@@ -375,9 +338,7 @@ pub(crate) fn warp_plane_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    for t in plane.tiles.iter() {
-        assert_image_data(t.img);
-    }
+    plane.tiles.iter().for_each(|t| assert_image_data(t.img));
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
         return;
@@ -386,196 +347,156 @@ pub(crate) fn warp_plane_fused(
     if m.is_identity() && (plane.width, plane.height) == (width, height) {
         for_planar_bands(dst, w, h, |dy0, band| {
             let mut scratch = ScratchU8::empty();
-            let rows = band.rows(w);
-            for bi in 0..rows {
+            for bi in 0..band.rows(w) {
                 let src_y = if flip_ud { h - 1 - (dy0 + bi) } else { dy0 + bi } as i64;
                 let mut drow = band.row_slices(bi, w);
-                if let Some(direct) = plane.row_ref_direct(src_y, 0, w * 3) {
-                    rgb_row_to_planar_fused(direct, hsv, flip_lr, &mut drow);
-                } else {
-                    let row = scratch.ensure(w * 3);
-                    plane.row(src_y, 0, row);
-                    rgb_row_to_planar_fused(row, hsv, flip_lr, &mut drow);
-                }
+                let row = match plane.row_ref_direct(src_y, 0, w * 3) {
+                    Some(direct) => direct,
+                    None => {
+                        let buf = scratch.ensure(w * 3);
+                        plane.row(src_y, 0, buf);
+                        buf
+                    }
+                };
+                rgb_row_to_planar_fused(row, hsv, flip_lr, &mut drow);
             }
         });
         return;
     }
     let Some(inv) = m.inverse() else {
-        for dy in 0..h {
-            dst.row_slices(dy, w).fill_range(0, w, fill_post);
-        }
+        (0..h).for_each(|dy| dst.row_slices(dy, w).fill_range(0, w, fill_post));
         return;
     };
-    if (inv.0[3] * (1i64 << FRAC) as f64).round() as i64 == 0 && rows_fit(&inv, w, h) {
+    if rows_fit(&inv, w, h) {
         warp_rows_fused(plane, &inv, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
     } else {
-        match plane.tiles.single_tile() {
-            Some(t)
-                if t.dst == [0, 0, plane.width as i64, plane.height as i64]
-                    && t.src == [0, 0]
-                    && (t.img.width, t.img.height) == (plane.width, plane.height) =>
-            {
-                warp_general_fused(t.img, &inv, w, h, plane.fill, hsv, flip_ud, flip_lr, dst);
-            }
-            _ => {
-                let rendered = plane.render();
-                warp_general_fused(&rendered, &inv, w, h, plane.fill, hsv, flip_ud, flip_lr, dst);
-                crate::buffers::recycle(rendered.data);
-            }
-        }
+        with_plane_image(plane, |img| {
+            warp_general_fused(img, &inv, w, h, plane.fill, hsv, flip_ud, flip_lr, dst)
+        });
     }
 }
 
-/// Scalar `warp_general` pixel loop on `row[..count * 3]` starting at `(fu, fv)`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn warp_general_scalar_span(
-    sdata: &[u8],
-    sw: i64,
-    sh: i64,
-    sstride: usize,
-    mut fu: i64,
-    mut fv: i64,
-    du: i64,
-    dv: i64,
+#[derive(Clone, Copy)]
+struct SrcView<'a> {
+    data: &'a [u8],
+    w: i64,
+    h: i64,
+    stride: usize,
     border: [u8; 3],
-    row: &mut [u8],
-) {
-    for px in row.as_chunks_mut::<3>().0.iter_mut() {
-        let ix = fu >> FRAC;
-        let iy = fv >> FRAC;
-        let wx = ((fu >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32;
-        let wy = ((fv >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32;
-        fu += du;
-        fv += dv;
-        if ix >= 0 && iy >= 0 && ix + 1 < sw && iy + 1 < sh {
-            let o = iy as usize * sstride + ix as usize * 3;
-            let (r0, r1) = (&sdata[o..o + 6], &sdata[o + sstride..o + sstride + 6]);
-            let (iwx, iwy) = (WONE - wx, WONE - wy);
-            for ch in 0..3 {
-                let t = r0[ch] as u32 * iwx + r0[ch + 3] as u32 * wx;
-                let u = r1[ch] as u32 * iwx + r1[ch + 3] as u32 * wx;
-                px[ch] = ((t * iwy + u * wy + (1 << (2 * WBITS - 1))) >> (2 * WBITS)) as u8;
-            }
-        } else if ix < -1 || iy < -1 || ix >= sw || iy >= sh {
-            px.copy_from_slice(&border);
+}
+
+impl<'a> SrcView<'a> {
+    fn new(src: &'a Image, border: [u8; 3]) -> Self {
+        assert_image_data(src);
+        SrcView { data: &src.data, w: src.width as i64, h: src.height as i64, stride: src.stride(), border }
+    }
+
+    #[inline]
+    fn px(&self, x: i64, y: i64) -> [u8; 3] {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            let o = y as usize * self.stride + x as usize * 3;
+            [self.data[o], self.data[o + 1], self.data[o + 2]]
         } else {
-            let fetch = |x: i64, y: i64, ch: usize| -> u32 {
-                if x >= 0 && y >= 0 && x < sw && y < sh {
-                    sdata[y as usize * sstride + x as usize * 3 + ch] as u32
-                } else {
-                    border[ch] as u32
-                }
-            };
-            let (iwx, iwy) = (WONE - wx, WONE - wy);
-            for (ch, out) in px.iter_mut().enumerate() {
-                let t = fetch(ix, iy, ch) * iwx + fetch(ix + 1, iy, ch) * wx;
-                let u = fetch(ix, iy + 1, ch) * iwx + fetch(ix + 1, iy + 1, ch) * wx;
-                *out = ((t * iwy + u * wy + (1 << (2 * WBITS - 1))) >> (2 * WBITS)) as u8;
-            }
+            self.border
         }
     }
 }
 
-/// Advances a 16.16 fixed-point position `f0` by `x * df` using widened `i128` arithmetic so intermediate products
-/// `x * df` cannot overflow `i64` when the final position `f0 + x * df` fits in `i64`.
+#[inline(always)]
+fn bilerp_px(c: [[u8; 3]; 4], wx: u32, wy: u32) -> [u8; 3] {
+    let (iwx, iwy) = (WONE - wx, WONE - wy);
+    std::array::from_fn(|ch| {
+        let t = c[0][ch] as u32 * iwx + c[1][ch] as u32 * wx;
+        let u = c[2][ch] as u32 * iwx + c[3][ch] as u32 * wx;
+        ((t * iwy + u * wy + ROUND) >> SHIFT) as u8
+    })
+}
+
+#[inline]
+fn warp_general_scalar_span(src: SrcView<'_>, mut fu: i64, mut fv: i64, du: i64, dv: i64, row: &mut [u8]) {
+    for px in row.as_chunks_mut::<3>().0.iter_mut() {
+        let (ix, iy) = (fu >> FRAC, fv >> FRAC);
+        let (wx, wy) = (
+            ((fu >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32,
+            ((fv >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32,
+        );
+        (fu, fv) = (fu + du, fv + dv);
+        *px = if ix >= 0 && iy >= 0 && ix + 1 < src.w && iy + 1 < src.h {
+            let o = iy as usize * src.stride + ix as usize * 3;
+            let (r0, r1) = (&src.data[o..o + 6], &src.data[o + src.stride..o + src.stride + 6]);
+            bilerp_px(
+                [[r0[0], r0[1], r0[2]], [r0[3], r0[4], r0[5]], [r1[0], r1[1], r1[2]], [r1[3], r1[4], r1[5]]],
+                wx,
+                wy,
+            )
+        } else if ix < -1 || iy < -1 || ix >= src.w || iy >= src.h {
+            src.border
+        } else {
+            bilerp_px(
+                [src.px(ix, iy), src.px(ix + 1, iy), src.px(ix, iy + 1), src.px(ix + 1, iy + 1)],
+                wx,
+                wy,
+            )
+        };
+    }
+}
+
+/// Advances a 16.16 fixed-point position `f0` by `x * df` using widened `i128` arithmetic.
 #[inline]
 pub(crate) fn step_fp(f0: i64, x: usize, df: i64) -> i64 {
     (f0 as i128 + x as i128 * df as i128) as i64
 }
 
-/// Computes one destination row `y` of `warp_general`, taking the AVX2 interior span when safe.
-#[allow(clippy::too_many_arguments)]
-fn warp_general_row(
-    sdata: &[u8],
-    sw: i64,
-    sh: i64,
-    sstride: usize,
-    inv: &Affine,
-    y: usize,
-    width: usize,
-    border: [u8; 3],
-    row: &mut [u8],
-) {
+fn warp_general_row(src: SrcView<'_>, inv: &Affine, y: usize, width: usize, row: &mut [u8]) {
     let [a, b, c, d, e, f] = inv.0;
-    let fone = (1i64 << FRAC) as f64;
-    let yc = y as f64 + 0.5;
+    let (fone, yc) = ((1i64 << FRAC) as f64, y as f64 + 0.5);
     let fu0 = ((a * 0.5 + b * yc + c - 0.5) * fone).round() as i64;
     let fv0 = ((d * 0.5 + e * yc + f - 0.5) * fone).round() as i64;
-    let du = (a * fone).round() as i64;
-    let dv = (d * fone).round() as i64;
+    let (du, dv) = ((a * fone).round() as i64, (d * fone).round() as i64);
 
-    if sw >= 2
-        && sh >= 3
+    if src.w >= 2
+        && src.h >= 3
         && width >= 6
         && i64::try_from(fu0 as i128 + du as i128 * (width - 1) as i128).is_ok()
         && i64::try_from(fv0 as i128 + dv as i128 * (width - 1) as i128).is_ok()
     {
-        let (ux0, ux1) = linear_range(fu0 as i128, du as i128, 0, (sw as i128 - 1) << FRAC, width);
-        let (vy0, vy1) = linear_range(fv0 as i128, dv as i128, 0, (sh as i128 - 2) << FRAC, width);
-        let x0 = ux0.max(vy0);
-        let x1 = ux1.min(vy1);
+        let (ux0, ux1) = linear_range(fu0 as i128, du as i128, 0, (src.w as i128 - 1) << FRAC, width);
+        let (vy0, vy1) = linear_range(fv0 as i128, dv as i128, 0, (src.h as i128 - 2) << FRAC, width);
+        let (x0, x1) = (ux0.max(vy0), ux1.min(vy1));
         if x1 >= x0 + 6 {
             if x0 > 0 {
-                warp_general_scalar_span(
-                    sdata,
-                    sw,
-                    sh,
-                    sstride,
-                    fu0,
-                    fv0,
-                    du,
-                    dv,
-                    border,
-                    &mut row[..x0 * 3],
-                );
+                warp_general_scalar_span(src, fu0, fv0, du, dv, &mut row[..x0 * 3]);
             }
-            let fu_x0 = step_fp(fu0, x0, du);
-            let fv_x0 = step_fp(fv0, x0, dv);
             warp_general_interior_to_rgb(
-                sdata,
-                sw as usize,
-                sh as usize,
-                sstride,
-                fu_x0,
-                fv_x0,
+                src.data,
+                src.w as usize,
+                src.h as usize,
+                src.stride,
+                step_fp(fu0, x0, du),
+                step_fp(fv0, x0, dv),
                 du,
                 dv,
                 &mut row[x0 * 3..x1 * 3],
             );
             if x1 < width {
-                let fu_x1 = step_fp(fu0, x1, du);
-                let fv_x1 = step_fp(fv0, x1, dv);
                 warp_general_scalar_span(
-                    sdata,
-                    sw,
-                    sh,
-                    sstride,
-                    fu_x1,
-                    fv_x1,
+                    src,
+                    step_fp(fu0, x1, du),
+                    step_fp(fv0, x1, dv),
                     du,
                     dv,
-                    border,
                     &mut row[x1 * 3..],
                 );
             }
             return;
         }
     }
-    warp_general_scalar_span(sdata, sw, sh, sstride, fu0, fv0, du, dv, border, row);
+    warp_general_scalar_span(src, fu0, fv0, du, dv, row);
 }
 
-/// The warp of `src` by the inverse matrix `inv` into `out` (rows of `width` pixels), any matrix: each pixel steps
-/// its own source position.
 fn warp_general(src: &Image, inv: &Affine, width: usize, border: [u8; 3], out: &mut [u8]) {
-    assert_image_data(src);
-    let (sw, sh) = (src.width as i64, src.height as i64);
-    let sstride = src.stride();
-    let sdata = &src.data;
-    for_rows(out, width * 3, |y, row| {
-        warp_general_row(sdata, sw, sh, sstride, inv, y, width, border, row);
-    });
+    let view = SrcView::new(src, border);
+    for_rows(out, width * 3, |y, row| warp_general_row(view, inv, y, width, row));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,24 +511,17 @@ fn warp_general_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    assert_image_data(src);
-    let (sw, sh) = (src.width as i64, src.height as i64);
-    let sstride = src.stride();
-    let sdata = &src.data;
+    let view = SrcView::new(src, border);
     for_planar_bands(dst, width, height, |dy0, band| {
         let mut row_rgb = scratch_u8(width * 3);
-        let rows = band.rows(width);
-        for bi in 0..rows {
+        for bi in 0..band.rows(width) {
             let src_y = if flip_ud { height - 1 - (dy0 + bi) } else { dy0 + bi };
-            warp_general_row(sdata, sw, sh, sstride, inv, src_y, width, border, &mut row_rgb);
-            let mut drow = band.row_slices(bi, width);
-            rgb_row_to_planar_fused(&row_rgb, hsv, flip_lr, &mut drow);
+            warp_general_row(view, inv, src_y, width, &mut row_rgb);
+            rgb_row_to_planar_fused(&row_rgb, hsv, flip_lr, &mut band.row_slices(bi, width));
         }
     });
 }
 
-/// Reusable per-band scratch for [`warp_rows`] and [`warp_rows_fused`]: caches copied multi-tile rows and the
-/// vertically blended `[R, G, B, 0]` `u32` buffer across consecutive destination rows, backed by per-thread scratch.
 struct PlaneRowCache {
     top: ScratchU8,
     bot: ScratchU8,
@@ -617,8 +531,8 @@ struct PlaneRowCache {
     v_key: Option<(i64, u32, i64, usize)>,
 }
 
-impl Default for PlaneRowCache {
-    fn default() -> Self {
+impl PlaneRowCache {
+    fn new() -> Self {
         PlaneRowCache {
             top: ScratchU8::empty(),
             bot: ScratchU8::empty(),
@@ -628,9 +542,26 @@ impl Default for PlaneRowCache {
             v_key: None,
         }
     }
-}
 
-impl PlaneRowCache {
+    #[inline]
+    fn swap_rows(&mut self) {
+        std::mem::swap(&mut self.top, &mut self.bot);
+        std::mem::swap(&mut self.top_key, &mut self.bot_key);
+    }
+
+    #[inline]
+    fn ensure_top(&mut self, plane: &Plane, iy: i64, lo: i64, n: usize) {
+        let want = Some((iy, lo, n));
+        if self.top_key != want {
+            if self.bot_key == want {
+                self.swap_rows();
+            } else {
+                plane.row(iy, lo, self.top.ensure(n));
+                self.top_key = want;
+            }
+        }
+    }
+
     #[inline]
     fn prepare(&mut self, plane: &Plane, iy: i64, wy: u32, lo: i64, cols: usize) -> &[u32] {
         let key = (iy, wy, lo, cols);
@@ -643,116 +574,103 @@ impl PlaneRowCache {
         }
         let top_direct = plane.row_ref_direct(iy, lo, n);
         if wy == 0 {
-            if top_direct.is_none() && self.top_key != Some((iy, lo, n)) {
-                if self.bot_key == Some((iy, lo, n)) {
-                    std::mem::swap(&mut self.top, &mut self.bot);
-                    std::mem::swap(&mut self.top_key, &mut self.bot_key);
-                } else {
-                    let top = self.top.ensure(n);
-                    plane.row(iy, lo, top);
-                    self.top_key = Some((iy, lo, n));
-                }
+            if top_direct.is_none() {
+                self.ensure_top(plane, iy, lo, n);
             }
-            let top = top_direct.unwrap_or_else(|| &self.top[..n]);
-            vshift_rgb_to_rgba32(top, &mut self.v[..cols * 4]);
-            self.v_key = Some(key);
-            return &self.v[..cols * 4];
-        }
-        let bot_direct = plane.row_ref_direct(iy + 1, lo, n);
-        // Preserve a cached `top` row that is now needed as `bot` (e.g. when `flip_ud` or `e < 0` steps upward)
-        // before overwriting `top`.
-        if bot_direct.is_none()
-            && self.top_key == Some((iy + 1, lo, n))
-            && self.bot_key != Some((iy + 1, lo, n))
-        {
-            std::mem::swap(&mut self.top, &mut self.bot);
-            std::mem::swap(&mut self.top_key, &mut self.bot_key);
-        }
-        if top_direct.is_none() && self.top_key != Some((iy, lo, n)) {
-            if self.bot_key == Some((iy, lo, n)) {
-                std::mem::swap(&mut self.top, &mut self.bot);
-                std::mem::swap(&mut self.top_key, &mut self.bot_key);
-            } else {
-                let top = self.top.ensure(n);
-                plane.row(iy, lo, top);
-                self.top_key = Some((iy, lo, n));
+            vshift_rgb_to_rgba32(top_direct.unwrap_or_else(|| &self.top[..n]), &mut self.v[..cols * 4]);
+        } else {
+            let (bot_direct, bot_want) = (plane.row_ref_direct(iy + 1, lo, n), Some((iy + 1, lo, n)));
+            if bot_direct.is_none() && self.top_key == bot_want && self.bot_key != bot_want {
+                self.swap_rows();
             }
+            if top_direct.is_none() {
+                self.ensure_top(plane, iy, lo, n);
+            }
+            if bot_direct.is_none() && self.bot_key != bot_want {
+                plane.row(iy + 1, lo, self.bot.ensure(n));
+                self.bot_key = bot_want;
+            }
+            vblend_rgb_to_rgba32(
+                top_direct.unwrap_or_else(|| &self.top[..n]),
+                bot_direct.unwrap_or_else(|| &self.bot[..n]),
+                wy,
+                &mut self.v[..cols * 4],
+            );
         }
-        if bot_direct.is_none() && self.bot_key != Some((iy + 1, lo, n)) {
-            let bot = self.bot.ensure(n);
-            plane.row(iy + 1, lo, bot);
-            self.bot_key = Some((iy + 1, lo, n));
-        }
-        let top = top_direct.unwrap_or_else(|| &self.top[..n]);
-        let bot = bot_direct.unwrap_or_else(|| &self.bot[..n]);
-        vblend_rgb_to_rgba32(top, bot, wy, &mut self.v[..cols * 4]);
         self.v_key = Some(key);
         &self.v[..cols * 4]
     }
 }
 
-/// Whether [`warp_rows`] may run (both paths give the same bytes; this picks where the rows are the faster and safe
-/// one): the step is at most 4 source pixels per output pixel (a row blends the source span it crosses, so a much
-/// smaller output would blend far more than it samples), and every horizontal position it samples, `fu0 + k·du`
-/// for `k < width` in each of `height` rows, fits in `i64`. Then the general path's running sums reach them without
-/// wrapping; otherwise the general path runs, whose `i64` sums wrap in a release build exactly as they always did.
 fn rows_fit(inv: &Affine, width: usize, height: usize) -> bool {
-    let [a, b, c, ..] = inv.0;
+    let [a, b, c, d, ..] = inv.0;
     let fone = (1i64 << FRAC) as f64;
     let du = (a * fone).round() as i64 as i128;
-    if du.abs() > 4 << FRAC {
-        return false;
+    (d * fone).round() as i64 == 0
+        && du.abs() <= 4 << FRAC
+        && (0..height).all(|y| {
+            let fu0 = ((a * 0.5 + b * (y as f64 + 0.5) + c - 0.5) * fone).round() as i64 as i128;
+            i64::try_from(fu0 + du * (width.max(1) as i128 - 1)).is_ok()
+        })
+}
+
+struct RowSpan {
+    iy: i64,
+    wy: u32,
+    lo: i64,
+    cols: usize,
+    x_start: usize,
+    x_end: usize,
+    rel_fu0: i64,
+}
+
+#[inline]
+fn compute_row_span(inv: &Affine, du: i64, pw: i64, ph: i64, width: usize, src_y: usize) -> Option<RowSpan> {
+    let [a, b, c, d, e, f] = inv.0;
+    let (fone, yc) = ((1i64 << FRAC) as f64, src_y as f64 + 0.5);
+    let fu0 = ((a * 0.5 + b * yc + c - 0.5) * fone).round() as i64;
+    let fv = ((d * 0.5 + e * yc + f - 0.5) * fone).round() as i64;
+    let (iy, wy) = (fv >> FRAC, ((fv >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32);
+    let last_fu = fu0 as i128 + du as i128 * (width as i128 - 1);
+    let (ix_a, ix_b) = (fu0 >> FRAC, (last_fu >> FRAC) as i64);
+    let (lo, hi) = (ix_a.min(ix_b).max(-1), (ix_a.max(ix_b) + 1).min(pw));
+    if iy < -1 || iy >= ph || hi <= lo {
+        return None;
     }
-    (0..height).all(|y| {
-        let yc = y as f64 + 0.5;
-        let fu0 = ((a * 0.5 + b * yc + c - 0.5) * fone).round() as i64 as i128;
-        i64::try_from(fu0 + du * (width.max(1) as i128 - 1)).is_ok()
+    let (x_start, x_end) =
+        linear_range(fu0 as i128, du as i128, (lo as i128) << FRAC, (hi as i128) << FRAC, width);
+    (x_start < x_end).then(|| RowSpan {
+        iy,
+        wy,
+        lo,
+        cols: (hi - lo + 1) as usize,
+        x_start,
+        x_end,
+        rel_fu0: (fu0 as i128 + du as i128 * x_start as i128 - ((lo as i128) << FRAC)) as i64,
     })
 }
 
-/// The warp of `plane` by the inverse matrix `inv` into `out` (rows of `width` pixels) when the source row does not
-/// change along a destination row (`inv`'s vertical step per pixel rounds to zero). Per destination row, the two
-/// source rows `iy`, `iy + 1` over the columns the row reaches are blended into `v = top·(1 − wy) + bottom·wy`
-/// (`u32`, padded `[R, G, B, 0]` for AVX2), then each interior pixel is
-/// `(v[ix]·(1 − wx) + v[ix + 1]·wx + 2^21) >> 22`: the four products and the one rounding of the general path's
-/// `(t·(1 − wy) + u·wy + 2^21) >> 22`, so the same bytes.
 fn warp_rows(plane: &Plane, inv: &Affine, width: usize, out: &mut [u8]) {
-    let [a, b, c, d, e, f] = inv.0;
-    let fone = (1i64 << FRAC) as f64;
-    let du = (a * fone).round() as i64;
-    let (pw, ph) = (plane.width as i64, plane.height as i64);
-    let fill = plane.fill;
+    let (du, pw, ph, fill) = (
+        (inv.0[0] * (1i64 << FRAC) as f64).round() as i64,
+        plane.width as i64,
+        plane.height as i64,
+        plane.fill,
+    );
     for_bands(out, width * 3, |y0, band| {
-        let mut cache = PlaneRowCache::default();
+        let mut cache = PlaneRowCache::new();
         for (i, row) in band.chunks_exact_mut(width * 3).enumerate() {
-            let yc = (y0 + i) as f64 + 0.5;
-            let fu0 = ((a * 0.5 + b * yc + c - 0.5) * fone).round() as i64;
-            let fv = ((d * 0.5 + e * yc + f - 0.5) * fone).round() as i64;
-            let iy = fv >> FRAC;
-            let wy = ((fv >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32;
-            let last_fu = fu0 as i128 + du as i128 * (width as i128 - 1);
-            let (ix_a, ix_b) = (fu0 >> FRAC, (last_fu >> FRAC) as i64);
-            let lo = ix_a.min(ix_b).max(-1);
-            let hi = (ix_a.max(ix_b) + 1).min(pw);
-            if iy < -1 || iy >= ph || hi <= lo {
+            let Some(sp) = compute_row_span(inv, du, pw, ph, width, y0 + i) else {
                 fill_rgb(row, fill);
                 continue;
+            };
+            let v = cache.prepare(plane, sp.iy, sp.wy, sp.lo, sp.cols);
+            if sp.x_start > 0 {
+                fill_rgb(&mut row[..sp.x_start * 3], fill);
             }
-            let (x_start, x_end) =
-                linear_range(fu0 as i128, du as i128, (lo as i128) << FRAC, (hi as i128) << FRAC, width);
-            if x_start >= x_end {
-                fill_rgb(row, fill);
-                continue;
-            }
-            let cols = (hi - lo + 1) as usize;
-            let v = cache.prepare(plane, iy, wy, lo, cols);
-            if x_start > 0 {
-                fill_rgb(&mut row[..x_start * 3], fill);
-            }
-            let rel_fu0 = (fu0 as i128 + du as i128 * x_start as i128 - ((lo as i128) << FRAC)) as i64;
-            warp_hinterp_interior_to_rgb(v, rel_fu0, du, &mut row[x_start * 3..x_end * 3]);
-            if x_end < width {
-                fill_rgb(&mut row[x_end * 3..], fill);
+            warp_hinterp_interior_to_rgb(v, sp.rel_fu0, du, &mut row[sp.x_start * 3..sp.x_end * 3]);
+            if sp.x_end < width {
+                fill_rgb(&mut row[sp.x_end * 3..], fill);
             }
         }
     });
@@ -770,46 +688,28 @@ fn warp_rows_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    let [a, b, c, d, e, f] = inv.0;
-    let fone = (1i64 << FRAC) as f64;
-    let du = (a * fone).round() as i64;
-    let (pw, ph) = (plane.width as i64, plane.height as i64);
+    let (du, pw, ph) =
+        ((inv.0[0] * (1i64 << FRAC) as f64).round() as i64, plane.width as i64, plane.height as i64);
     for_planar_bands(dst, width, height, |dy0, band| {
-        let mut cache = PlaneRowCache::default();
-        let rows = band.rows(width);
-        for bi in 0..rows {
+        let mut cache = PlaneRowCache::new();
+        for bi in 0..band.rows(width) {
             let src_y = if flip_ud { height - 1 - (dy0 + bi) } else { dy0 + bi };
-            let yc = src_y as f64 + 0.5;
-            let fu0 = ((a * 0.5 + b * yc + c - 0.5) * fone).round() as i64;
-            let fv = ((d * 0.5 + e * yc + f - 0.5) * fone).round() as i64;
-            let iy = fv >> FRAC;
-            let wy = ((fv >> (FRAC - WBITS)) & (WONE as i64 - 1)) as u32;
-            let last_fu = fu0 as i128 + du as i128 * (width as i128 - 1);
-            let (ix_a, ix_b) = (fu0 >> FRAC, (last_fu >> FRAC) as i64);
-            let lo = ix_a.min(ix_b).max(-1);
-            let hi = (ix_a.max(ix_b) + 1).min(pw);
-            let mut drow: PlanarRow<'_> = band.row_slices(bi, width);
-            if iy < -1 || iy >= ph || hi <= lo {
+            let mut drow = band.row_slices(bi, width);
+            let Some(sp) = compute_row_span(inv, du, pw, ph, width, src_y) else {
                 drow.fill_range(0, width, fill_post);
                 continue;
-            }
-            let (x_start, x_end) =
-                linear_range(fu0 as i128, du as i128, (lo as i128) << FRAC, (hi as i128) << FRAC, width);
-            if x_start >= x_end {
-                drow.fill_range(0, width, fill_post);
-                continue;
-            }
-            let cols = (hi - lo + 1) as usize;
-            let v = cache.prepare(plane, iy, wy, lo, cols);
+            };
+            let v = cache.prepare(plane, sp.iy, sp.wy, sp.lo, sp.cols);
             if flip_lr {
-                drow.fill_range(0, width - x_end, fill_post);
-                drow.fill_range(width - x_start, width, fill_post);
+                drow.fill_range(0, width - sp.x_end, fill_post);
+                drow.fill_range(width - sp.x_start, width, fill_post);
             } else {
-                drow.fill_range(0, x_start, fill_post);
-                drow.fill_range(x_end, width, fill_post);
+                drow.fill_range(0, sp.x_start, fill_post);
+                drow.fill_range(sp.x_end, width, fill_post);
             }
-            let rel_fu0 = (fu0 as i128 + du as i128 * x_start as i128 - ((lo as i128) << FRAC)) as i64;
-            warp_interior_to_planar_fused(v, rel_fu0, du, width, x_start, x_end, hsv, flip_lr, &mut drow);
+            warp_interior_to_planar_fused(
+                v, sp.rel_fu0, du, width, sp.x_start, sp.x_end, hsv, flip_lr, &mut drow,
+            );
         }
     });
 }
