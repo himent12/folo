@@ -1,21 +1,31 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { labelWidth } from './endLabels';
+import { createChartEnv } from './testHelpers.testing';
 import { resetTextMeasurerCache, textMeasurer } from './textWidth';
 
+const env = createChartEnv();
 afterEach(() => {
+  env.teardown();
   resetTextMeasurerCache();
   delete document.documentElement.dataset.theme;
   delete document.documentElement.dataset.themeId;
   document.documentElement.style.cssText = '';
-  vi.restoreAllMocks();
 });
+
+const stubFontStyle = (size = () => '12px') =>
+  vi.spyOn(window, 'getComputedStyle').mockImplementation(
+    () =>
+      ({
+        getPropertyValue: (prop: string) =>
+          prop === '--weight-semibold' ? '600' : prop === '--weight-regular' ? '400' : prop === '--type-sm-size' ? size() : prop === '--font-sans' ? 'Geist' : '',
+      }) as CSSStyleDeclaration,
+  );
 
 describe('textMeasurer', () => {
   it('falls back to labelWidth when 2D canvas is unavailable', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
-    const m = textMeasurer('semibold');
-    expect(m('mAP@50')).toBe(labelWidth('mAP@50'));
+    expect(textMeasurer('semibold')('mAP@50')).toBe(labelWidth('mAP@50'));
   });
 
   it('reuses a single shared canvas and caches per-font widths across measurers', () => {
@@ -31,57 +41,31 @@ describe('textMeasurer', () => {
       }
       return el;
     }) as typeof document.createElement);
-
-    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
-      getPropertyValue: (prop: string) =>
-        prop === '--weight-semibold'
-          ? '600'
-          : prop === '--weight-regular'
-            ? '400'
-            : prop === '--type-sm-size'
-              ? '12px'
-              : prop === '--font-sans'
-                ? 'Geist'
-                : '',
-    } as CSSStyleDeclaration);
+    stubFontStyle();
 
     const bold1 = textMeasurer('semibold');
     const bold2 = textMeasurer('semibold');
     const reg = textMeasurer('regular');
-
     expect(bold1('loss')).toBe(Math.ceil(4 * 7.2) + 4);
     expect(bold2('loss')).toBe(Math.ceil(4 * 7.2) + 4);
     expect(reg('loss')).toBe(Math.ceil(4 * 7.2));
     expect(reg('loss')).toBe(Math.ceil(4 * 7.2));
-
     expect(canvases).toBe(1);
-    // One call for semibold 'loss', one call for regular 'loss' (second calls hit cache).
     expect(measureText).toHaveBeenCalledTimes(2);
   });
 
   it('re-resolves font tokens when theme attributes change', () => {
     let size = '12px';
     const measureText = vi.fn(() => ({ width: size === '14px' ? 40 : 30 }) as TextMetrics);
-    const fakeCtx = { font: '', measureText } as unknown as CanvasRenderingContext2D;
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeCtx);
-    const getCS = vi.spyOn(window, 'getComputedStyle').mockImplementation(
-      () =>
-        ({
-          getPropertyValue: (prop: string) =>
-            prop === '--weight-regular' ? '400' : prop === '--type-sm-size' ? size : prop === '--font-sans' ? 'Geist' : '',
-        }) as CSSStyleDeclaration,
-    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ font: '', measureText } as unknown as CanvasRenderingContext2D);
+    const getCS = stubFontStyle(() => size);
 
     const m = textMeasurer('regular');
     document.documentElement.dataset.theme = 'dark';
     expect(m('box')).toBe(30);
     expect(getCS).toHaveBeenCalledTimes(1);
-
-    // Same theme: font stays cached.
     expect(m('cls')).toBe(30);
     expect(getCS).toHaveBeenCalledTimes(1);
-
-    // Theme changes: re-reads computed font and measures against the new font key.
     size = '14px';
     document.documentElement.dataset.theme = 'light';
     expect(m('box')).toBe(40);
@@ -91,45 +75,28 @@ describe('textMeasurer', () => {
   it('invalidates cached widths when web fonts finish loading', async () => {
     let loaded = false;
     const measureText = vi.fn(() => ({ width: loaded ? 40 : 30 }) as TextMetrics);
-    const fakeCtx = { font: '', measureText } as unknown as CanvasRenderingContext2D;
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeCtx);
-    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
-      getPropertyValue: (prop: string) => (prop === '--weight-regular' ? '400' : prop === '--type-sm-size' ? '12px' : prop === '--font-sans' ? 'Geist' : ''),
-    } as CSSStyleDeclaration);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ font: '', measureText } as unknown as CanvasRenderingContext2D);
+    stubFontStyle();
 
     const listeners = new Set<() => void>();
     let resolveReady!: () => void;
     const ready = new Promise<void>((r) => (resolveReady = r));
-    const origFonts = Object.getOwnPropertyDescriptor(document, 'fonts');
-    Object.defineProperty(document, 'fonts', {
-      configurable: true,
-      value: {
-        ready,
-        addEventListener: (_type: string, fn: () => void) => listeners.add(fn),
-        removeEventListener: (_type: string, fn: () => void) => listeners.delete(fn),
-      },
+    env.patchProp(document, 'fonts', {
+      value: { ready, addEventListener: (_t: string, fn: () => void) => listeners.add(fn), removeEventListener: (_t: string, fn: () => void) => listeners.delete(fn) },
     });
-    try {
-      const m = textMeasurer('regular');
-      expect(m('mAP@50')).toBe(30);
-      expect(measureText).toHaveBeenCalledTimes(1);
+    env.defer(resetTextMeasurerCache);
 
-      // Font finishes loading and fires loadingdone: cache clears and remeasures.
-      loaded = true;
-      for (const fn of listeners) fn();
-      expect(m('mAP@50')).toBe(40);
-      expect(measureText).toHaveBeenCalledTimes(2);
-
-      // Resolving document.fonts.ready also invalidates stale fallback measurements.
-      loaded = false;
-      resolveReady();
-      await ready;
-      expect(m('mAP@50')).toBe(30);
-      expect(measureText).toHaveBeenCalledTimes(3);
-    } finally {
-      resetTextMeasurerCache();
-      if (origFonts) Object.defineProperty(document, 'fonts', origFonts);
-      else delete (document as unknown as Record<string, unknown>).fonts;
-    }
+    const m = textMeasurer('regular');
+    expect(m('mAP@50')).toBe(30);
+    expect(measureText).toHaveBeenCalledTimes(1);
+    loaded = true;
+    for (const fn of listeners) fn();
+    expect(m('mAP@50')).toBe(40);
+    expect(measureText).toHaveBeenCalledTimes(2);
+    loaded = false;
+    resolveReady();
+    await ready;
+    expect(m('mAP@50')).toBe(30);
+    expect(measureText).toHaveBeenCalledTimes(3);
   });
 });

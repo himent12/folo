@@ -1,4 +1,4 @@
-/** mAP50-95 per epoch for one run, as a sparkline. */
+// mAP50-95 per epoch sparkline for one training run.
 import { computed, effect, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { mapHistory } from '$lib/api/metricsCache';
@@ -11,37 +11,17 @@ export interface RunSparkProps {
   height?: number;
 }
 
+/** Fetches and renders a run's mAP50-95 trend as a compact Sparkline. */
 export default function RunSpark(props: RunSparkProps) {
   const values = signal<number[]>([]);
-
   effect(() => {
     let live = true;
-    mapHistory(hub.api, props.run).then(
-      (v) => {
-        if (live) values.set(v);
-      },
-      () => {},
-    );
+    mapHistory(hub.api, props.run).then((v) => live && values.set(v), () => {});
     return () => {
       live = false;
     };
   });
-
-  // Neutral ink, a live run's end dot lime ("now", design/UNIFIED.md §4 Runs). Failure is stated by the status mark,
-  // not repeated here.
   const end = computed(() => (props.run.status === 'running' ? 'var(--accent-line)' : undefined));
   const domain = computed<[number, number]>(() => [0, Math.max(0.1, ...values.get())]);
-
-  return (
-    <Sparkline
-      values={values.get()}
-      width={props.width ?? 96}
-      height={props.height ?? 20}
-      color="var(--text-tertiary)"
-      endColor={end.get()}
-      domain={domain.get()}
-      length={props.run.epochs}
-      fill={false}
-    />
-  );
+  return <Sparkline values={values.get()} width={props.width ?? 96} height={props.height ?? 20} color="var(--text-tertiary)" endColor={end.get()} domain={domain.get()} length={props.run.epochs} fill={false} />;
 }

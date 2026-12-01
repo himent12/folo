@@ -1,9 +1,9 @@
-/** A line chart's readings under the pointer (LineChart): the cursor's rows, the line a pointer picks, the x pill. */
+// Line-chart pointer hover readout, nearest-line picking, and narrow-plot cursor x pill.
 import { nearest, type Pt } from './downsample';
 import type { Scale } from './lineAxes';
 import type { Series } from './lineSeries';
 
-/** What the cursor reads: each keyed series' nearest point (only where it has data), under one x title. */
+/** Computes the cursor readout rows, x position, and title for `cursor`, or null when outside data. */
 export function hoverOf(
   cursor: number | null | undefined,
   hasData: boolean,
@@ -13,36 +13,28 @@ export function hoverOf(
   xFormat: (x: number) => string,
   x: Scale,
 ) {
-  if (cursor === null || cursor === undefined || !Number.isFinite(cursor) || !hasData) return null;
-  if (cursor < xExtent[0] || cursor > xExtent[1]) return null;
-  const c = cursor as number;
-  const rows = keyed
-    .map((s) => {
-      const pts = s.points;
-      const first = pts[0];
-      const last = pts[pts.length - 1];
-      if (!first || !last || !Number.isFinite(first.x) || !Number.isFinite(last.x)) return null;
-      // A series only reads out where it has data: never its last value under a cursor past its end.
-      const tol = pts.length > 1 ? (last.x - first.x) / (pts.length - 1) / 2 : 0.5;
-      if (c < first.x - tol || c > last.x + tol) return null;
-      const p = pts[nearest(pts, c)];
-      return p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { s, p } : null;
-    })
-    .filter((r): r is { s: Series; p: Pt } => r !== null);
+  if (cursor == null || !Number.isFinite(cursor) || !hasData || cursor < xExtent[0] || cursor > xExtent[1]) return null;
+  const rows: { s: Series; p: Pt }[] = [];
+  for (const s of keyed) {
+    const pts = s.points;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (!first || !last || !Number.isFinite(first.x) || !Number.isFinite(last.x)) continue;
+    const tol = pts.length > 1 ? (last.x - first.x) / (pts.length - 1) / 2 : 0.5;
+    if (cursor < first.x - tol || cursor > last.x + tol) continue;
+    const p = pts[nearest(pts, cursor)];
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) rows.push({ s, p });
+  }
   if (!rows.length) return null;
-  // Title at the series with the densest sampling (closest to the cursor); rows sampled elsewhere say where.
-  const ref = rows.reduce((a, b) => (Math.abs(b.p.x - c) < Math.abs(a.p.x - c) ? b : a));
+  const ref = rows.reduce((a, b) => (Math.abs(b.p.x - cursor) < Math.abs(a.p.x - cursor) ? b : a));
   const px = x(ref.p.x);
   if (!Number.isFinite(px)) return null;
-  const title = xTitle ? xTitle(ref.p.x) : xFormat(ref.p.x);
-  const labelled = rows.map((r) => {
-    const t = xTitle ? xTitle(r.p.x) : xFormat(r.p.x);
-    return { ...r, at: t === title ? null : t };
-  });
-  return { rows: labelled, px, xv: ref.p.x, title };
+  const fmt = (v: number) => (xTitle ? xTitle(v) : xFormat(v));
+  const title = fmt(ref.p.x);
+  return { rows: rows.map((r) => ({ ...r, at: fmt(r.p.x) === title ? null : fmt(r.p.x) })), px, xv: ref.p.x, title };
 }
 
-/** The pickable series whose drawn line passes nearest (px, py), within `r` px; null for none. */
+/** Returns the pickable series id whose drawn polyline passes closest to `(px, py)` within `r` px. */
 export function pickNearest(
   pick: ((s: Series) => boolean) | undefined,
   inPlot: (px: number) => boolean,
@@ -59,56 +51,46 @@ export function pickNearest(
   for (const s of visible) {
     if (!pick(s)) continue;
     const pts = s.points;
-    let prevValid = false;
+    let prevX = NaN;
+    let prevY = NaN;
     for (let i = 0; i < pts.length; i++) {
       const b = pts[i]!;
-      const bValid = Number.isFinite(b.x) && Number.isFinite(b.y);
-      if (!bValid) {
-        prevValid = false;
-        continue;
-      }
-      const bx = x(b.x);
-      const by = y(b.y);
+      const bx = Number.isFinite(b.x) && Number.isFinite(b.y) ? x(b.x) : NaN;
+      const by = Number.isFinite(bx) ? y(b.y) : NaN;
       if (!Number.isFinite(bx) || !Number.isFinite(by)) {
-        prevValid = false;
+        prevX = prevY = NaN;
         continue;
       }
-      if (!prevValid) {
-        // Single-point series or isolated finite point: measure distance directly to the point.
+      if (!Number.isFinite(prevX)) {
         const next = pts[i + 1];
-        const nextValid = !!next && Number.isFinite(next.x) && Number.isFinite(next.y) && Number.isFinite(x(next.x)) && Number.isFinite(y(next.y));
-        if (!nextValid) {
+        const nextOk = !!next && Number.isFinite(next.x) && Number.isFinite(next.y) && Number.isFinite(x(next.x)) && Number.isFinite(y(next.y));
+        if (!nextOk) {
           const d = Math.hypot(px - bx, py - by);
           if (d < bd) {
             bd = d;
             best = s.id;
           }
         }
-        prevValid = true;
-        continue;
+      } else if (Math.max(prevX, bx) >= px - bd && Math.min(prevX, bx) <= px + bd) {
+        const dx = bx - prevX;
+        const dy = by - prevY;
+        const t = dx || dy ? Math.min(1, Math.max(0, ((px - prevX) * dx + (py - prevY) * dy) / (dx * dx + dy * dy))) : 0;
+        const d = Math.hypot(px - (prevX + t * dx), py - (prevY + t * dy));
+        if (d < bd) {
+          bd = d;
+          best = s.id;
+        }
       }
-      const a = pts[i - 1]!;
-      const ax = x(a.x);
-      const ay = y(a.y);
-      if (Math.max(ax, bx) < px - bd || Math.min(ax, bx) > px + bd) continue;
-      // Distance from the point to the segment.
-      const dx = bx - ax;
-      const dy = by - ay;
-      const t = dx || dy ? Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy))) : 0;
-      const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-      if (d < bd) {
-        bd = d;
-        best = s.id;
-      }
+      prevX = bx;
+      prevY = by;
     }
   }
   return best;
 }
 
-/** Narrow plots: the cursor's x title as a pill over the x ticks it covers. */
+/** Narrow-plot cursor x pill geometry clamped inside `[0, width]`. */
 export function pillOf(compact: boolean, hover: { title: string; px: number } | null, width: number) {
   if (!compact || !hover) return null;
   const w = Math.ceil(hover.title.length * 6.8) + 12;
-  const cx = Math.min(width - w / 2 - 1, Math.max(w / 2 + 1, hover.px));
-  return { w, cx, text: hover.title };
+  return { w, cx: Math.min(width - w / 2 - 1, Math.max(w / 2 + 1, hover.px)), text: hover.title };
 }
