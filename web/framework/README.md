@@ -37,7 +37,7 @@ Related: [Studio's README](../README.md) (the app built on it, and how to add a 
 | `bench/` | The js-framework-benchmark operations (`run.mjs`) and the runtime's size (`size.mjs`) |
 | `PORTING.md` | Every construct, with the Svelte 5 one it replaced |
 
-Tests sit beside the code: `runtime/*.test.ts(x)` and `compiler/*.test.ts`.
+Tests sit beside the code: `runtime/*.test.ts(x)` (with shared test helpers in `runtime/testHelpers.testing.ts`) and `compiler/*.test.ts`.
 
 ```sh
 npx vitest run framework/             # runtime and compiler tests (npm test runs them with the app's)

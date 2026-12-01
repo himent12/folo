@@ -74,27 +74,16 @@ export function useValue<E extends Element>(el: E, value: unknown): void {
   }
 }
 
-function isNumberLike(input: HTMLInputElement): boolean {
-  const type = input.type;
-  return type === 'number' || type === 'range';
-}
-
-function toNumber(value: string): number | null {
-  return value === '' ? null : +value;
-}
+const isNumberLike = (input: HTMLInputElement) => input.type === 'number' || input.type === 'range';
+const toNumber = (value: string) => (value === '' ? null : +value);
+const readInput = (input: HTMLInputElement) => (isNumberLike(input) ? toNumber(input.value) : input.value);
 
 /** Internal: `bind:value={sig}` on `<input>`, `<textarea>` or `<select>`. */
 export function bindValue(el: Element, sig: Bindable<unknown>): void {
-  if (el.nodeName === 'SELECT') {
-    bindSelect(el as HTMLSelectElement, sig);
-    return;
-  }
+  if (el.nodeName === 'SELECT') return bindSelect(el as HTMLSelectElement, sig);
   const input = el as HTMLInputElement;
-  on(input, 'input', () => {
-    const value = isNumberLike(input) ? toNumber(input.value) : input.value;
-    sig.set(value);
-  });
-  if (untrack(() => sig.get()) == null && input.value) sig.set(isNumberLike(input) ? toNumber(input.value) : input.value);
+  on(input, 'input', () => sig.set(readInput(input)));
+  if (untrack(() => sig.get()) == null && input.value) sig.set(readInput(input));
   renderEffect(() => {
     const value = sig.get();
     if (isNumberLike(input) && value === toNumber(input.value)) return;

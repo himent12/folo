@@ -3,7 +3,7 @@
 // `<svg>` as @lucide/svelte's Icon: same attributes, same order, same classes.
 
 import { renderEffect } from './core';
-import { PROXY } from './component';
+import { isProxy } from './component';
 import { setAttribute } from './dom';
 import { setDelegated, DELEGATED, on } from './events';
 
@@ -33,20 +33,15 @@ export type IconComponent = (props: IconProps) => JSX.Element;
 
 const NS = 'http://www.w3.org/2000/svg';
 const OWN = new Set(['color', 'size', 'width', 'height', 'strokeWidth', 'absoluteStrokeWidth', 'nonScalingStroke', 'class', 'children', 'iconNode', 'icon']);
+const isA11yKey = (k: string) => k.startsWith('aria-') || k === 'role' || k === 'title';
 
 function mergeClasses(...classes: (string | undefined)[]): string {
   return classes.filter((c, i, a) => Boolean(c) && c!.trim() !== '' && a.indexOf(c) === i).join(' ').trim();
 }
 
-const DEEP = Symbol.for('fw.deep');
-
 function hasReactiveProps(p: Record<PropertyKey, unknown>): boolean {
-  if (p[PROXY] || p[DEEP]) return true;
-  const proto = Object.getPrototypeOf(p);
-  if (proto !== Object.prototype && proto !== null) return true;
-  for (const k of Object.getOwnPropertyNames(p)) {
-    if (Object.getOwnPropertyDescriptor(p, k)?.get !== undefined) return true;
-  }
+  if (isProxy(p)) return true;
+  for (const k of Object.getOwnPropertyNames(p)) if (Object.getOwnPropertyDescriptor(p, k)?.get !== undefined) return true;
   return false;
 }
 
@@ -63,7 +58,7 @@ export function createIcon(icon: IconData): IconComponent {
   const box = icon.size ?? 24;
   const viewBox = `0 0 ${box} ${box}`;
   const classes = mergeClasses('lucide', `lucide-${icon.name}`, ...(icon.aliases ?? []).filter((a) => a.trim() !== '').map((a) => `lucide-${a}`), 'lucide-icon');
-  const defaults: Record<string, unknown> = {
+  const baseDefaults: Record<string, unknown> = {
     xmlns: NS,
     width: 24,
     height: 24,
@@ -74,23 +69,13 @@ export function createIcon(icon: IconData): IconComponent {
     'stroke-linecap': 'round',
     'stroke-linejoin': 'round',
     class: classes,
-    'aria-hidden': 'true',
   };
+  const defaults: Record<string, unknown> = { ...baseDefaults, 'aria-hidden': 'true' };
   let body: SVGElement | undefined;
   return (props) => {
     if (body === undefined) {
       body = document.createElementNS(NS, 'svg');
-      body.setAttribute('xmlns', NS);
-      body.setAttribute('width', '24');
-      body.setAttribute('height', '24');
-      body.setAttribute('viewBox', viewBox);
-      body.setAttribute('fill', 'none');
-      body.setAttribute('stroke', 'currentColor');
-      body.setAttribute('stroke-width', '2');
-      body.setAttribute('stroke-linecap', 'round');
-      body.setAttribute('stroke-linejoin', 'round');
-      body.setAttribute('class', classes);
-      body.setAttribute('aria-hidden', 'true');
+      for (const k in defaults) body.setAttribute(k, String(defaults[k]));
       for (const [tag, attrs] of icon.node) {
         const child = document.createElementNS(NS, tag);
         for (const k in attrs) child.setAttribute(k, attrs[k]!);
@@ -107,14 +92,19 @@ export function createIcon(icon: IconData): IconComponent {
         svg.appendChild(clone);
       }
     }
-    if (!hasReactiveProps(p)) {
+    const resolveCore = () => {
       const size = p.size ?? 24;
-      const width = p.width ?? size;
-      const height = p.height ?? size;
       const strokeWidth = p.strokeWidth ?? 2;
-      const sw = p.absoluteStrokeWidth ? (Number(strokeWidth) * box) / Number(size) : strokeWidth;
-      const stroke = p.color || 'currentColor';
-      const cls = p.class ? `${classes} ${p.class}` : classes;
+      return {
+        width: p.width ?? size,
+        height: p.height ?? size,
+        stroke: p.color || 'currentColor',
+        sw: p.absoluteStrokeWidth ? (Number(strokeWidth) * box) / Number(size) : strokeWidth,
+        cls: p.class ? `${classes} ${p.class}` : classes,
+      };
+    };
+    if (!hasReactiveProps(p)) {
+      const { width, height, stroke, sw, cls } = resolveCore();
       if (width !== 24) setAttribute(svg, 'width', width);
       if (height !== 24) setAttribute(svg, 'height', height);
       if (stroke !== 'currentColor') setAttribute(svg, 'stroke', stroke);
@@ -125,7 +115,7 @@ export function createIcon(icon: IconData): IconComponent {
       if (hasAriaHidden) svg.removeAttribute('aria-hidden');
       for (const k in p) {
         if (OWN.has(k)) continue;
-        if (k.startsWith('aria-') || k === 'role' || k === 'title') a11y = true;
+        if (isA11yKey(k)) a11y = true;
         setEventOrAttr(svg, k, p[k]);
       }
       if (a11y && !hasAriaHidden) svg.removeAttribute('aria-hidden');
@@ -133,29 +123,22 @@ export function createIcon(icon: IconData): IconComponent {
     }
     let prev: Record<string, unknown> = defaults;
     renderEffect(() => {
-      const size = p.size ?? 24;
-      const width = p.width ?? size;
-      const height = p.height ?? size;
-      const strokeWidth = p.strokeWidth ?? 2;
+      const { width, height, stroke, sw, cls } = resolveCore();
       const rest: Record<string, unknown> = {};
-      let a11y = false;
+      let a11y = 'children' in p;
       for (const k in p) {
         if (OWN.has(k)) continue;
         rest[k] = p[k];
-        if (k.startsWith('aria-') || k === 'role' || k === 'title') a11y = true;
+        if (isA11yKey(k)) a11y = true;
       }
       const next: Record<string, unknown> = {
-        xmlns: NS,
+        ...baseDefaults,
         width,
         height,
-        viewBox,
-        fill: 'none',
-        stroke: p.color || 'currentColor',
-        'stroke-width': p.absoluteStrokeWidth ? (Number(strokeWidth) * box) / Number(size) : strokeWidth,
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
-        class: p.class ? `${classes} ${p.class}` : classes,
-        ...(a11y || 'children' in p ? {} : { 'aria-hidden': 'true' }),
+        stroke,
+        'stroke-width': sw,
+        class: cls,
+        ...(a11y ? {} : { 'aria-hidden': 'true' }),
         ...rest,
       };
       const hadExplicitAria = prev === defaults && 'aria-hidden' in rest;

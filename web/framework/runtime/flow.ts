@@ -24,6 +24,58 @@ function settle(v: JSX.Element): JSX.Element {
   return typeof v === 'function' && !isReader(v) ? memo(v as () => JSX.Element) : v;
 }
 
+function resolveChild(ch: unknown): JSX.Element;
+function resolveChild<A>(ch: unknown, arg: A): JSX.Element;
+function resolveChild<A>(ch: unknown, arg?: A): JSX.Element {
+  if (typeof ch !== 'function' || isReader(ch)) return ch as JSX.Element;
+  return arguments.length > 1 ? (ch as (a: A) => JSX.Element)(arg as A) : (ch as () => JSX.Element)();
+}
+
+function disposeSafe(root: Owner): void {
+  try {
+    dispose(root);
+  } catch {
+    // Keep the primary error.
+  }
+}
+
+function disposeRoots(rows: readonly { root: Owner }[], from: number, to: number): void {
+  for (let i = from; i < to; i++) disposeSafe(rows[i]!.root);
+}
+
+function setItemSignal<T>(sig: Signal<T>, item: T): void {
+  sig.set(typeof item === 'function' ? ((() => item) as unknown as T) : item);
+}
+
+/** Owning memo with local branch intro/outro tracking shared by `Show`, `Switch`, and `Key`. */
+function branchMemo<S>(select: () => S, render: (s: S) => JSX.Element): Reader<JSX.Element> {
+  let ran = false;
+  let prevT: BranchTransitions = null;
+  let prevV: JSX.Element = undefined;
+  return memo(() => {
+    const s = select();
+    if (prevT !== null) {
+      const t0 = prevT;
+      const v0 = prevV;
+      prevT = null;
+      prevV = undefined;
+      leaveBranch(t0, v0);
+    }
+    enterBranch(ran);
+    let v: JSX.Element;
+    let t: BranchTransitions = null;
+    try {
+      v = render(s);
+    } finally {
+      t = exitBranch();
+    }
+    ran = true;
+    prevT = t;
+    prevV = v;
+    return settle(v);
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Show
 
@@ -46,38 +98,88 @@ export function Show<T>(props: ShowProps<T>): JSX.Element {
   const keyed = props.keyed;
   const value = computed(() => props.when);
   const cond = keyed ? value : computed(() => value.get(), { equals: (a, b) => !a === !b });
-  let ran = false;
-  let prevT: BranchTransitions = null;
-  let prevV: JSX.Element = undefined;
-  return memo(() => {
-    const c = cond.get();
-    if (prevT !== null) {
-      const t0 = prevT;
-      const v0 = prevV;
-      prevT = null;
-      prevV = undefined;
-      leaveBranch(t0, v0);
-    }
+  return branchMemo(
+    () => cond.get(),
+    (c) => (!c ? props.fallback : untrack(() => resolveChild(props.children, keyed ? () => c : () => value.get()))),
+  );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// List row / fallback helpers (shared by For and Index)
+
+interface RowBase {
+  root: Owner;
+  value: JSX.Element;
+  t: BranchTransitions;
+}
+
+interface FallbackSlot {
+  root: Owner;
+  value: JSX.Element;
+}
+
+function initRow<A, B>(ran: boolean, fn: (a: A, b: B) => JSX.Element, a: A, b: B, row: RowBase): void {
+  const prevOwner = swapOwner(row.root);
+  try {
     enterBranch(ran);
-    let v: JSX.Element;
-    let t: BranchTransitions = null;
+    let raw: JSX.Element;
     try {
-      if (!c) v = props.fallback;
-      else
-        v = untrack(() => {
-          const ch = props.children;
-          return typeof ch === 'function' && !isReader(ch)
-            ? (ch as (v: () => unknown) => JSX.Element)(keyed ? () => c : () => value.get())
-            : (ch as JSX.Element);
-        });
+      raw = fn(a, b);
     } finally {
-      t = exitBranch();
+      row.t = exitBranch();
     }
-    ran = true;
-    prevT = t;
-    prevV = v;
-    return settle(v);
-  });
+    row.value = settle(raw);
+  } catch (e) {
+    disposeSafe(row.root);
+    throw e;
+  } finally {
+    swapOwner(prevOwner);
+  }
+}
+
+function createFallback(parent: Owner | null, props: { fallback?: JSX.Element }, getRan: () => boolean): FallbackSlot {
+  const root = ownedRoot(parent);
+  const prevOwner = swapOwner(root);
+  let value: JSX.Element;
+  try {
+    value = memo(() => {
+      enterBranch(getRan(), false);
+      try {
+        return props.fallback;
+      } finally {
+        exitBranch();
+      }
+    });
+    // Eagerly surface a synchronous initial error (preserving throwing-fallback recovery semantics).
+    (value as Reader<JSX.Element>)();
+  } catch (e) {
+    disposeSafe(root);
+    throw e;
+  } finally {
+    swapOwner(prevOwner);
+  }
+  return { root, value };
+}
+
+function dropRow(row: RowBase): void {
+  if (row.t !== null) leaveBranch(row.t, row.value);
+  dispose(row.root);
+}
+
+function dropRows(rows: readonly RowBase[], from: number, to: number, noteDrop: (e: unknown) => void): void {
+  for (let i = from; i < to; i++) {
+    try {
+      dropRow(rows[i]!);
+    } catch (e) {
+      noteDrop(e);
+    }
+  }
+}
+
+function rowValues(rows: readonly RowBase[], n = rows.length): JSX.Element[] {
+  const next = new Array<JSX.Element>(n);
+  for (let i = 0; i < n; i++) next[i] = rows[i]!.value;
+  return next;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -93,14 +195,11 @@ export interface ForProps<T> {
   children: (item: () => T, index: () => number) => JSX.Element;
 }
 
-interface Row<T> {
+interface Row<T> extends RowBase {
   key: unknown;
   item: T;
   sig: Signal<T> | null;
   idx: Signal<number> | null;
-  root: Owner;
-  value: JSX.Element;
-  t: BranchTransitions;
 }
 
 const EMPTY_KEYS: readonly unknown[] = [];
@@ -136,92 +235,23 @@ export function For<T>(props: ForProps<T>): JSX.Element {
   const fn = props.children;
   const withIndex = fn.length > 1;
   let rows: Row<T>[] = [];
-  let fallback: { root: Owner; value: JSX.Element } | null = null;
+  let fallback: FallbackSlot | null = null;
   let out: JSX.Element[] = [];
   let outDirty = false;
   let ran = false;
 
   const make = (item: T, i: number, key: unknown): Row<T> => {
-    const root = ownedRoot(parent);
-    const prevOwner = swapOwner(root);
     const sig = keyFn ? signal(item) : null;
     const idx = withIndex ? signal(i) : null;
-    let value: JSX.Element;
-    let t: BranchTransitions = null;
-    try {
-      enterBranch(ran);
-      let raw: JSX.Element;
-      try {
-        raw = fn(sig ? () => sig.get() : () => item, idx ? () => idx.get() : () => i);
-      } finally {
-        t = exitBranch();
-      }
-      value = settle(raw);
-    } catch (e) {
-      try {
-        dispose(root);
-      } catch {
-        // Keep the row error.
-      }
-      throw e;
-    } finally {
-      swapOwner(prevOwner);
-    }
-    return { key, item, sig, idx, root, value, t };
-  };
-
-  const makeFallback = (): { root: Owner; value: JSX.Element } | null => {
-    const root = ownedRoot(parent);
-    const prevOwner = swapOwner(root);
-    let value: JSX.Element;
-    try {
-      value = memo(() => {
-        enterBranch(ran, false);
-        try {
-          return props.fallback;
-        } finally {
-          exitBranch();
-        }
-      });
-      // Eagerly surface a synchronous initial error (preserving throwing-fallback recovery semantics).
-      (value as Reader<JSX.Element>)();
-    } catch (e) {
-      try {
-        dispose(root);
-      } catch {
-        // Keep the fallback error.
-      }
-      throw e;
-    } finally {
-      swapOwner(prevOwner);
-    }
-    return { root, value };
-  };
-
-  const drop = (row: Row<T>) => {
-    if (row.t !== null) leaveBranch(row.t, row.value);
-    dispose(row.root);
-  };
-  const dropRange = (from: number, to: number): unknown => {
-    let err: unknown;
-    let hasErr = false;
-    for (let i = from; i < to; i++) {
-      try {
-        drop(rows[i]!);
-      } catch (e) {
-        if (!hasErr) {
-          hasErr = true;
-          err = e;
-        }
-      }
-    }
-    return hasErr ? { err } : null;
+    const row: Row<T> = { key, item, sig, idx, root: ownedRoot(parent), value: undefined, t: null };
+    initRow(ran, fn, sig ? () => sig.get() : () => item, idx ? () => idx.get() : () => i, row);
+    return row;
   };
 
   const update = (row: Row<T>, item: T, i: number) => {
     if (row.item !== item) {
       row.item = item;
-      row.sig?.set(typeof item === 'function' ? () => item : item);
+      if (row.sig !== null) setItemSignal(row.sig, item);
     }
     row.idx?.set(i);
   };
@@ -246,24 +276,29 @@ export function For<T>(props: ForProps<T>): JSX.Element {
           dropErr = e;
         }
       };
-      if (n === 0) {
-        if (rows.length > 0) {
-          const dropped = dropRange(0, rows.length) as { err: unknown } | null;
-          rows = [];
-          outDirty = true;
-          if (dropped !== null) noteDrop(dropped.err);
-        }
-        if (fallback === null && 'fallback' in props) {
-          fallback = makeFallback();
-          if (fallback !== null) outDirty = true;
-        }
+      const done = (nextOut?: JSX.Element[]): JSX.Element[] => {
         ran = true;
-        if (outDirty) {
-          out = fallback !== null ? [fallback.value] : [];
+        if (nextOut !== undefined) {
+          out = nextOut;
+          outDirty = false;
+        } else if (outDirty) {
+          out = n === 0 ? (fallback !== null ? [fallback.value] : []) : rowValues(rows, n);
           outDirty = false;
         }
         if (hasDropErr) deferFlushError(dropErr);
         return out;
+      };
+      if (n === 0) {
+        if (rows.length > 0) {
+          dropRows(rows, 0, rows.length, noteDrop);
+          rows = [];
+          outDirty = true;
+        }
+        if (fallback === null && 'fallback' in props) {
+          fallback = createFallback(parent, props, () => ran);
+          outDirty = true;
+        }
+        return done();
       }
       if (fallback !== null) {
         const prevFallback = fallback;
@@ -289,21 +324,11 @@ export function For<T>(props: ForProps<T>): JSX.Element {
             built = j + 1;
           }
         } catch (e) {
-          for (let j = 0; j < built; j++) {
-            try {
-              dispose(next[j]!.root);
-            } catch {
-              // Keep the original row error.
-            }
-          }
+          disposeRoots(next, 0, built);
           throw e;
         }
         rows = next;
-        ran = true;
-        outDirty = false;
-        out = nextOut;
-        if (hasDropErr) deferFlushError(dropErr);
-        return out;
+        return done(nextOut);
       }
       // Scan common prefix before allocating `next` so identical-order updates, pure appends, and pure truncations
       // skip full array reconciliation.
@@ -313,17 +338,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
         update(rows[start]!, list[start]!, start);
         start++;
       }
-      if (start === n && n === prevLen) {
-        ran = true;
-        if (outDirty) {
-          const nextOut = new Array<JSX.Element>(n);
-          for (let j = 0; j < n; j++) nextOut[j] = rows[j]!.value;
-          out = nextOut;
-          outDirty = false;
-        }
-        if (hasDropErr) deferFlushError(dropErr);
-        return out;
-      }
+      if (start === n && n === prevLen) return done();
       if (start === prevLen) {
         outDirty = true;
         const nextOut = new Array<JSX.Element>(n);
@@ -335,34 +350,17 @@ export function For<T>(props: ForProps<T>): JSX.Element {
             nextOut[j] = r.value;
           }
         } catch (e) {
-          for (let j = prevLen; j < rows.length; j++) {
-            try {
-              dispose(rows[j]!.root);
-            } catch {
-              // Keep the original row error.
-            }
-          }
+          disposeRoots(rows, prevLen, rows.length);
           rows.length = prevLen;
           throw e;
         }
-        ran = true;
-        outDirty = false;
-        out = nextOut;
-        if (hasDropErr) deferFlushError(dropErr);
-        return out;
+        return done(nextOut);
       }
       if (start === n) {
         outDirty = true;
-        const dropped = dropRange(n, prevLen) as { err: unknown } | null;
+        dropRows(rows, n, prevLen, noteDrop);
         rows.length = n;
-        if (dropped !== null) noteDrop(dropped.err);
-        const nextOut = new Array<JSX.Element>(n);
-        for (let j = 0; j < n; j++) nextOut[j] = rows[j]!.value;
-        ran = true;
-        outDirty = false;
-        out = nextOut;
-        if (hasDropErr) deferFlushError(dropErr);
-        return out;
+        return done();
       }
       const next = new Array<Row<T>>(n);
       for (let j = 0; j < start; j++) next[j] = rows[j]!;
@@ -376,14 +374,8 @@ export function For<T>(props: ForProps<T>): JSX.Element {
       // middle of `rows` and `keys`; otherwise fall back to the exact FIFO matcher across the full tail.
       if (end < prevLen - 1 && (start <= end || start <= newEnd)) {
         const delta = new Map<unknown, number>();
-        for (let j = start; j <= end; j++) {
-          const k = rows[j]!.key;
-          delta.set(k, (delta.get(k) ?? 0) + 1);
-        }
-        for (let j = start; j <= newEnd; j++) {
-          const k = keys[j];
-          delta.set(k, (delta.get(k) ?? 0) - 1);
-        }
+        for (let j = start; j <= end; j++) delta.set(rows[j]!.key, (delta.get(rows[j]!.key) ?? 0) + 1);
+        for (let j = start; j <= newEnd; j++) delta.set(keys[j], (delta.get(keys[j]) ?? 0) - 1);
         for (let j = newEnd + 1; j < n; j++) {
           if ((delta.get(keys[j]) ?? 0) !== 0) {
             end = prevLen - 1;
@@ -402,25 +394,18 @@ export function For<T>(props: ForProps<T>): JSX.Element {
             built = j + 1;
           }
         } catch (e) {
-          for (let j = start; j < built; j++) {
-            try {
-              dispose(next[j]!.root);
-            } catch {
-              // Keep the original row error.
-            }
-          }
+          disposeRoots(next, start, built);
           throw e;
         }
       } else if (start > newEnd) {
         // Pure removals.
-        const dropped = dropRange(start, end + 1) as { err: unknown } | null;
-        if (dropped !== null) noteDrop(dropped.err);
+        dropRows(rows, start, end + 1, noteDrop);
       } else if (start === end && start === newEnd) {
         // Single-row slot: preserve SameValueZero parity before replacing.
         if (sameKey(rows[start]!.key, keys[start])) update((next[start] = rows[start]!), list[start]!, start);
         else {
           try {
-            drop(rows[start]!);
+            dropRow(rows[start]!);
           } catch (e) {
             noteDrop(e);
           }
@@ -433,7 +418,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
           }
         }
       } else if (
-        end - start === newEnd - start &&
+        end === newEnd &&
         sameKey(rows[start]!.key, keys[newEnd]) &&
         sameKey(rows[end]!.key, keys[start]) &&
         matchesSame(rows, keys, start + 1, end - 1, rows[start]!.key, rows[end]!.key)
@@ -442,19 +427,11 @@ export function For<T>(props: ForProps<T>): JSX.Element {
         update((next[newEnd] = rows[start]!), list[newEnd]!, newEnd);
         update((next[start] = rows[end]!), list[start]!, start);
         for (let i = start + 1; i < end; i++) update((next[i] = rows[i]!), list[i]!, i);
-      } else if (
-        end - start === newEnd - start &&
-        sameKey(rows[end]!.key, keys[start]) &&
-        matchesShifted(rows, keys, start, end - 1, start + 1, keys[start])
-      ) {
+      } else if (end === newEnd && sameKey(rows[end]!.key, keys[start]) && matchesShifted(rows, keys, start, end - 1, start + 1, keys[start])) {
         // Single-row move earlier (rotate right), unique rotated key: exact FIFO parity without a map.
         update((next[start] = rows[end]!), list[start]!, start);
         for (let i = start; i < end; i++) update((next[i + 1] = rows[i]!), list[i + 1]!, i + 1);
-      } else if (
-        end - start === newEnd - start &&
-        sameKey(rows[start]!.key, keys[newEnd]) &&
-        matchesShifted(rows, keys, start + 1, end, start, keys[newEnd])
-      ) {
+      } else if (end === newEnd && sameKey(rows[start]!.key, keys[newEnd]) && matchesShifted(rows, keys, start + 1, end, start, keys[newEnd])) {
         // Single-row move later (rotate left), unique rotated key: exact FIFO parity without a map.
         for (let i = start; i < end; i++) update((next[i] = rows[i + 1]!), list[i]!, i);
         update((next[newEnd] = rows[start]!), list[newEnd]!, newEnd);
@@ -480,7 +457,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
             } else {
               rows[i] = undefined!;
               try {
-                drop(row);
+                dropRow(row);
               } catch (e) {
                 noteDrop(e);
               }
@@ -495,13 +472,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
           const kept = new Set(rows);
           for (let j = start; j <= newEnd; j++) {
             const r = next[j];
-            if (r !== undefined && !kept.has(r)) {
-              try {
-                dispose(r.root);
-              } catch {
-                // Keep the original row error.
-              }
-            }
+            if (r !== undefined && !kept.has(r)) disposeSafe(r.root);
           }
           rows = rows.filter(Boolean);
           outDirty = true;
@@ -509,13 +480,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
         }
       }
       rows = next;
-      ran = true;
-      const nextOut = new Array<JSX.Element>(n);
-      for (let j = 0; j < n; j++) nextOut[j] = next[j]!.value;
-      outDirty = false;
-      out = nextOut;
-      if (hasDropErr) deferFlushError(dropErr);
-      return out;
+      return done(rowValues(next, n));
     });
   });
   owning(mapped);
@@ -537,8 +502,8 @@ export interface IndexProps<T> {
 export function Index<T>(props: IndexProps<T>): JSX.Element {
   const parent = getOwner();
   const fn = props.children;
-  let rows: { sig: Signal<T>; root: Owner; value: JSX.Element; t: BranchTransitions }[] = [];
-  let fallback: { root: Owner; value: JSX.Element } | null = null;
+  const rows: (RowBase & { sig: Signal<T> })[] = [];
+  let fallback: FallbackSlot | null = null;
   let out: JSX.Element[] = [];
   let outDirty = false;
   let ran = false;
@@ -551,95 +516,37 @@ export function Index<T>(props: IndexProps<T>): JSX.Element {
     return untrack(() => {
       let dropErr: unknown;
       let hasDropErr = false;
+      const noteDrop = (e: unknown) => {
+        if (!hasDropErr) {
+          hasDropErr = true;
+          dropErr = e;
+        }
+      };
       const prevLen = rows.length;
       const common = Math.min(n, prevLen);
-      for (let i = 0; i < common; i++) {
-        const item = items[i]!;
-        rows[i]!.sig.set(typeof item === 'function' ? () => item : item);
-      }
+      for (let i = 0; i < common; i++) setItemSignal(rows[i]!.sig, items[i]!);
       if (n > prevLen) {
         outDirty = true;
         try {
           for (let i = prevLen; i < n; i++) {
-            const root = ownedRoot(parent);
-            const prevOwner = swapOwner(root);
             const sig = signal<T>(items[i]!);
-            let value: JSX.Element;
-            let t: BranchTransitions = null;
-            try {
-              enterBranch(ran);
-              let raw: JSX.Element;
-              try {
-                raw = fn(() => sig.get(), i);
-              } finally {
-                t = exitBranch();
-              }
-              value = settle(raw);
-            } catch (e) {
-              try {
-                dispose(root);
-              } catch {
-                // Keep the original row error.
-              }
-              throw e;
-            } finally {
-              swapOwner(prevOwner);
-            }
-            rows.push({ sig, root, t, value });
+            const row: RowBase & { sig: Signal<T> } = { sig, root: ownedRoot(parent), value: undefined, t: null };
+            initRow(ran, fn, () => sig.get(), i, row);
+            rows.push(row);
           }
         } catch (e) {
-          for (let j = prevLen; j < rows.length; j++) {
-            try {
-              dispose(rows[j]!.root);
-            } catch {
-              // Keep the original row error.
-            }
-          }
+          disposeRoots(rows, prevLen, rows.length);
           rows.length = prevLen;
           throw e;
         }
       } else if (n < prevLen) {
         outDirty = true;
-        for (let i = n; i < prevLen; i++) {
-          const row = rows[i]!;
-          try {
-            if (row.t !== null) leaveBranch(row.t, row.value);
-            dispose(row.root);
-          } catch (e) {
-            if (!hasDropErr) {
-              hasDropErr = true;
-              dropErr = e;
-            }
-          }
-        }
+        dropRows(rows, n, prevLen, noteDrop);
         rows.length = n;
       }
       if (n === 0 && fallback === null && 'fallback' in props) {
-        const root = ownedRoot(parent);
-        const prevOwner = swapOwner(root);
-        let value: JSX.Element;
-        try {
-          value = memo(() => {
-            enterBranch(ran, false);
-            try {
-              return props.fallback;
-            } finally {
-              exitBranch();
-            }
-          });
-          (value as Reader<JSX.Element>)();
-        } catch (e) {
-          try {
-            dispose(root);
-          } catch {
-            // Keep the original fallback error.
-          }
-          throw e;
-        } finally {
-          swapOwner(prevOwner);
-        }
+        fallback = createFallback(parent, props, () => ran);
         outDirty = true;
-        fallback = { root, value };
       } else if (n > 0 && fallback !== null) {
         outDirty = true;
         const prevFallback = fallback;
@@ -647,20 +554,12 @@ export function Index<T>(props: IndexProps<T>): JSX.Element {
         try {
           dispose(prevFallback.root);
         } catch (e) {
-          if (!hasDropErr) {
-            hasDropErr = true;
-            dropErr = e;
-          }
+          noteDrop(e);
         }
       }
       ran = true;
       if (outDirty) {
-        if (n === 0) out = fallback !== null ? [fallback.value] : [];
-        else {
-          const next = new Array<JSX.Element>(n);
-          for (let i = 0; i < n; i++) next[i] = rows[i]!.value;
-          out = next;
-        }
+        out = n === 0 ? (fallback !== null ? [fallback.value] : []) : rowValues(rows, n);
         outDirty = false;
       }
       if (hasDropErr) deferFlushError(dropErr);
@@ -700,37 +599,10 @@ export function Switch(props: { fallback?: JSX.Element; children: JSX.Element })
     for (let i = 0; i < cases.length; i++) if (cases[i]!.when) return i;
     return -1;
   });
-  let ran = false;
-  let prevT: BranchTransitions = null;
-  let prevV: JSX.Element = undefined;
-  return memo(() => {
-    const i = which.get();
-    if (prevT !== null) {
-      const t0 = prevT;
-      const v0 = prevV;
-      prevT = null;
-      prevV = undefined;
-      leaveBranch(t0, v0);
-    }
-    enterBranch(ran);
-    let v: JSX.Element;
-    let t: BranchTransitions = null;
-    try {
-      if (i < 0) v = props.fallback;
-      else
-        v = untrack(() => {
-          const m = cases[i]!;
-          const ch = m.children;
-          return typeof ch === 'function' && !isReader(ch) ? (ch as (v: () => unknown) => JSX.Element)(() => m.when) : (ch as JSX.Element);
-        });
-    } finally {
-      t = exitBranch();
-    }
-    ran = true;
-    prevT = t;
-    prevV = v;
-    return settle(v);
-  });
+  return branchMemo(
+    () => which.get(),
+    (i) => (i < 0 ? props.fallback : untrack(() => resolveChild(cases[i]!.children, () => cases[i]!.when))),
+  );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -739,35 +611,10 @@ export function Switch(props: { fallback?: JSX.Element; children: JSX.Element })
 /** Re-creates its content whenever `when` changes (port of `{#key when}`); intros in it play on each re-creation. */
 export function Key<T>(props: { when: T; children: JSX.Element }): JSX.Element {
   const key = computed(() => props.when);
-  let ran = false;
-  let prevT: BranchTransitions = null;
-  let prevV: JSX.Element = undefined;
-  return memo(() => {
-    key.get();
-    if (prevT !== null) {
-      const t0 = prevT;
-      const v0 = prevV;
-      prevT = null;
-      prevV = undefined;
-      leaveBranch(t0, v0);
-    }
-    enterBranch(ran);
-    let v: JSX.Element;
-    let t: BranchTransitions = null;
-    try {
-      v = untrack(() => {
-        const ch = props.children;
-        // A snippet is created here, inside the branch (its intros play, its outros are this branch's).
-        return typeof ch === 'function' && !isReader(ch) ? (ch as () => JSX.Element)() : ch;
-      });
-    } finally {
-      t = exitBranch();
-    }
-    ran = true;
-    prevT = t;
-    prevV = v;
-    return settle(v);
-  });
+  return branchMemo(
+    () => key.get(),
+    () => untrack(() => resolveChild(props.children)),
+  );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -856,11 +703,7 @@ export function Portal(props: { mount?: Node; children: JSX.Element }): JSX.Elem
         ),
       );
     } catch (e) {
-      try {
-        dispose(child);
-      } catch {
-        // Keep the portal child error.
-      }
+      disposeSafe(child);
       cleanup();
       throw e;
     } finally {

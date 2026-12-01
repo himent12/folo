@@ -21,15 +21,20 @@ type Source = AnyProps | (() => AnyProps | null | undefined) | null | undefined 
 /** Internal marker on reactive props proxies (`mergeProps`, `splitProps`, `defaults`). */
 export const PROXY = Symbol('fw.props');
 const DEEP = Symbol.for('fw.deep');
+const MEMOS = Symbol('fw.memos');
+const JSX_MEMOS = Symbol('fw.jsxMemos');
 
-function isProxy(o: AnyProps): boolean {
+const isInternal = (k: PropertyKey) => k === MEMOS || k === JSX_MEMOS;
+
+/** Internal: whether `o` is a reactive proxy (`mergeProps`, `splitProps`, `defaults`, `deep`, or custom prototype). */
+export function isProxy(o: AnyProps): boolean {
   if (o[PROXY] || o[DEEP]) return true;
   const proto = Object.getPrototypeOf(o);
   return proto !== Object.prototype && proto !== null;
 }
 
-function setDataProp(target: AnyProps, key: PropertyKey, value: unknown): void {
-  if (key !== '__proto__') target[key as string] = value;
+function setDataProp(target: AnyProps, key: PropertyKey, value: unknown, define = false): void {
+  if (!define && key !== '__proto__') target[key as string] = value;
   else Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
@@ -69,6 +74,28 @@ function live(src: AnyProps, key: PropertyKey, d = descriptor(src, key)): Proper
   };
 }
 
+function copyProp(out: AnyProps, src: AnyProps, key: PropertyKey, d = descriptor(src, key), define = false): void {
+  if (d === undefined) setDataProp(out, key, undefined, define);
+  else if (d.get === undefined && d.set === undefined) setDataProp(out, key, d.value, define);
+  else Object.defineProperty(out, key, live(src, key, d));
+}
+
+function copyFallback(out: AnyProps, d: AnyProps, key: PropertyKey): void {
+  const dd = descriptor(d, key)!;
+  if (dd.get === undefined && dd.set === undefined) setDataProp(out, key, dd.value);
+  else Object.defineProperty(out, key, { configurable: true, enumerable: true, get: () => d[key as string] });
+}
+
+function makeSignalView<T>(get: () => T, write: (v: T) => void): Signal<T> {
+  return {
+    get,
+    peek: () => untrack(get),
+    set(v) {
+      write(typeof v === 'function' ? (v as (p: T) => T)(untrack(get)) : v);
+    },
+  };
+}
+
 type Merged<T extends unknown[]> = T extends [infer A, ...infer R] ? Omit<NonFunction<A>, keyof Merged<R>> & Merged<R> : unknown;
 type NonFunction<A> = A extends () => infer O ? NonNullable<O> : NonNullable<A>;
 
@@ -84,15 +111,7 @@ export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
     const out: AnyProps = {};
     for (const s of sources) {
       if (!s) continue;
-      for (const key of Reflect.ownKeys(s)) {
-        if (key === MEMOS || key === JSX_MEMOS) continue;
-        const d = descriptor(s, key)!;
-        if (d.get === undefined && d.set === undefined) {
-          Object.defineProperty(out, key, { value: d.value, writable: true, enumerable: true, configurable: true });
-        } else {
-          Object.defineProperty(out, key, live(s as AnyProps, key, d));
-        }
-      }
+      for (const key of Reflect.ownKeys(s)) if (!isInternal(key)) copyProp(out, s as AnyProps, key, descriptor(s, key), true);
     }
     return out as Merged<T>;
   }
@@ -114,14 +133,12 @@ export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
       if (s) s[key as string] = value;
       return true;
     },
-    has(_, key) {
-      return find(key) !== undefined;
-    },
+    has: (_, key) => find(key) !== undefined,
     ownKeys() {
       const keys = new Set<PropertyKey>();
       for (const s of sources) {
         const o = resolve(s);
-        if (o) for (const k of Reflect.ownKeys(o)) if (k !== MEMOS && k !== JSX_MEMOS) keys.add(k);
+        if (o) for (const k of Reflect.ownKeys(o)) if (!isInternal(k)) keys.add(k);
       }
       return [...keys] as (string | symbol)[];
     },
@@ -148,21 +165,11 @@ export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]):
   if (!isProxy(props)) {
     const parts: AnyProps[] = lists.map((keys) => {
       const part: AnyProps = {};
-      for (const key of keys) {
-        const d = descriptor(props, key);
-        if (d === undefined) setDataProp(part, key, undefined);
-        else if (d.get === undefined && d.set === undefined) setDataProp(part, key, d.value);
-        else Object.defineProperty(part, key, live(props, key, d));
-      }
+      for (const key of keys) copyProp(part, props, key);
       return part;
     });
     const rest: AnyProps = {};
-    for (const key of Reflect.ownKeys(props)) {
-      if (key === MEMOS || key === JSX_MEMOS || excluded.has(key)) continue;
-      const d = descriptor(props, key)!;
-      if (d.get === undefined && d.set === undefined) setDataProp(rest, key, d.value);
-      else Object.defineProperty(rest, key, live(props, key, d));
-    }
+    for (const key of Reflect.ownKeys(props)) if (!isInternal(key) && !excluded.has(key)) copyProp(rest, props, key);
     parts.push(rest);
     return parts;
   }
@@ -175,7 +182,7 @@ export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]):
     get: (_, key) => (key === PROXY ? true : excluded.has(key) ? undefined : readFrom(restProxy, props, key)),
     set: (_, key, value) => ((props[key as string] = value), true),
     has: (_, key) => !excluded.has(key) && key in props,
-    ownKeys: () => Reflect.ownKeys(props).filter((k) => k !== MEMOS && k !== JSX_MEMOS && !excluded.has(k)) as (string | symbol)[],
+    ownKeys: () => Reflect.ownKeys(props).filter((k) => !isInternal(k) && !excluded.has(k)) as (string | symbol)[],
     getOwnPropertyDescriptor: (_, key) => (excluded.has(key) || !(key in props) ? undefined : live(props, key)),
   });
   parts.push(restProxy);
@@ -194,16 +201,12 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
   if (!isProxy(p) && !isProxy(d)) {
     const out: AnyProps = {};
     for (const key of Reflect.ownKeys(p)) {
-      if (key === MEMOS || key === JSX_MEMOS) continue;
+      if (isInternal(key)) continue;
       const dp = descriptor(p, key)!;
       const hasFallback = Object.prototype.hasOwnProperty.call(d, key);
       if (dp.get === undefined && dp.set === undefined) {
         if (dp.value !== undefined || !hasFallback) setDataProp(out, key, dp.value);
-        else {
-          const dd = descriptor(d, key)!;
-          if (dd.get === undefined && dd.set === undefined) setDataProp(out, key, dd.value);
-          else Object.defineProperty(out, key, { configurable: true, enumerable: true, get: () => d[key as string] });
-        }
+        else copyFallback(out, d, key);
       } else if (hasFallback) {
         Object.defineProperty(out, key, {
           configurable: true,
@@ -217,10 +220,7 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
       } else Object.defineProperty(out, key, live(p, key, dp));
     }
     for (const key of Reflect.ownKeys(d)) {
-      if (key === MEMOS || key === JSX_MEMOS || Object.prototype.hasOwnProperty.call(p, key)) continue;
-      const dd = descriptor(d, key)!;
-      if (dd.get === undefined && dd.set === undefined) setDataProp(out, key, dd.value);
-      else Object.defineProperty(out, key, { configurable: true, enumerable: true, get: () => d[key as string] });
+      if (!isInternal(key) && !Object.prototype.hasOwnProperty.call(p, key)) copyFallback(out, d, key);
     }
     return out as WithDefaults<T, D>;
   }
@@ -232,19 +232,10 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
     get: (_, key) => (key === PROXY ? true : read(defProxy, key)),
     set: (_, key, value) => ((p[key as string] = value), true),
     has: (_, key) => key in p || key in d,
-    ownKeys: () => [...new Set([...Reflect.ownKeys(p), ...Reflect.ownKeys(d)])].filter((k) => k !== MEMOS && k !== JSX_MEMOS) as (string | symbol)[],
-    getOwnPropertyDescriptor: (_, key) => {
-      if (!(key in p) && !(key in d)) return undefined;
-      return { ...live(p, key), get: () => read(defProxy, key) };
-    },
+    ownKeys: () => [...new Set([...Reflect.ownKeys(p), ...Reflect.ownKeys(d)])].filter((k) => !isInternal(k)) as (string | symbol)[],
+    getOwnPropertyDescriptor: (_, key) => (!(key in p) && !(key in d) ? undefined : { ...live(p, key), get: () => read(defProxy, key) }),
   });
   return defProxy as WithDefaults<T, D>;
-}
-
-/** Whether `props` has a setter for `key` (the parent bound it: `bind:key={...}`). */
-function isBound(props: object, key: PropertyKey): boolean {
-  const d = Reflect.getOwnPropertyDescriptor(props, key);
-  return !!d?.set;
 }
 
 /**
@@ -255,42 +246,31 @@ function isBound(props: object, key: PropertyKey): boolean {
 export function bindable<T extends object, K extends keyof T>(props: T, key: K, fallback?: Exclude<T[K], undefined>): Signal<Exclude<T[K], undefined>>;
 export function bindable<T extends object, K extends keyof T>(props: T, key: K): Signal<T[K]>;
 export function bindable(props: AnyProps, key: string, fallback?: unknown): Signal<unknown> {
-  const read = () => {
-    const v = props[key];
-    return v === undefined ? fallback : v;
-  };
-  if (isBound(props, key)) {
-    return {
-      get: read,
-      peek: () => untrack(read),
-      set(v) {
-        props[key] = typeof v === 'function' ? (v as (p: unknown) => unknown)(untrack(read)) : v;
+  if (descriptor(props, key)?.set) {
+    return makeSignalView(
+      () => {
+        const v = props[key];
+        return v === undefined ? fallback : v;
       },
-    };
+      (v) => {
+        props[key] = v;
+      },
+    );
   }
   // As Svelte's prop: a local write holds until the parent's value changes, whatever it changes to (A → B → A too).
   // The parent's value is boxed anew each time what it reads changes, so a write holds while the box it was made over
   // is the current one.
   const parent = computed(() => ({ v: props[key] }));
   const local = signal<{ v: unknown; over: { v: unknown } } | null>(null, { equals: false });
-  const get = () => {
-    const p = parent.get();
-    const l = local.get();
-    if (l !== null && l.over === p) return l.v;
-    return p.v === undefined ? fallback : p.v;
-  };
-  return {
-    get,
-    peek: () => untrack(get),
-    set(v) {
-      const next = typeof v === 'function' ? (v as (p: unknown) => unknown)(untrack(get)) : v;
-      local.set({ v: next, over: parent.peek() });
+  return makeSignalView(
+    () => {
+      const p = parent.get();
+      const l = local.get();
+      return l !== null && l.over === p ? l.v : p.v === undefined ? fallback : p.v;
     },
-  };
+    (v) => local.set({ v, over: parent.peek() }),
+  );
 }
-
-const MEMOS = Symbol('fw.memos');
-const JSX_MEMOS = Symbol('fw.jsxMemos');
 
 /**
  * Internal: a component prop memoized as Svelte 5 memoizes non-trivial prop expressions (`$.derived`): the getter
@@ -302,9 +282,15 @@ export function propMemo(holder: object, key: string, fn: () => unknown): unknow
   return (memos[key] ??= computed(fn)).get();
 }
 
+interface SiteRec {
+  run: number;
+  occ: number;
+  list: (Reader<unknown> | undefined)[];
+}
+
 interface JsxSlot {
   cond: Map<Owner | null, { reader: Reader<unknown>; claimedBy: object | null }>;
-  bySite: WeakMap<object, { run: number; occ: number; list: (Reader<unknown> | undefined)[] }>;
+  bySite: WeakMap<object, SiteRec>;
 }
 
 /** Runs `fn` with `activePropOwner` cleared so nested JSX props resolve against their own component owner. */
@@ -317,6 +303,28 @@ function withoutPropOwner<T>(fn: () => T): T {
   } finally {
     activePropOwner = prev;
   }
+}
+
+function nextSiteSlot(bySite: WeakMap<object, SiteRec>, key: object, runId: number): [SiteRec, number] {
+  let rec = bySite.get(key);
+  if (rec === undefined) bySite.set(key, (rec = { run: runId, occ: 0, list: [] }));
+  else if (rec.run !== runId) {
+    rec.run = runId;
+    rec.occ = 0;
+  }
+  return [rec, rec.occ++];
+}
+
+function mountSiteMemo(rec: SiteRec, idx: number, targetOwner: Owner | null, fn: () => unknown): unknown {
+  const created = withoutPropOwner(() =>
+    runWithOwner(targetOwner, () => {
+      const r = memo(fn, { raw: true });
+      rec.list[idx] = r;
+      if (targetOwner !== null) onCleanup(() => { if (rec.list[idx] === r) rec.list[idx] = undefined; });
+      return r;
+    }),
+  );
+  return withoutPropOwner(() => created());
 }
 
 /**
@@ -337,48 +345,20 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
   // Read inside a non-owning computed / cond (`owner === null`): attach to the computed's creation owner or consuming component owner.
   if (site === null) {
     const compOwner = target ?? activePropOwner ?? propOwners.get(holder) ?? null;
-    let idx = 0;
-    let rec: { run: number; occ: number; list: (Reader<unknown> | undefined)[] } | undefined;
     if (computedKey !== null) {
-      rec = slot.bySite.get(computedKey);
-      if (rec === undefined) {
-        rec = { run: runId, occ: 0, list: [] };
-        slot.bySite.set(computedKey, rec);
-      } else if (rec.run !== runId) {
-        rec.run = runId;
-        rec.occ = 0;
+      const [rec, idx] = nextSiteSlot(slot.bySite, computedKey, runId);
+      if (idx > 0) {
+        const existing = rec.list[idx];
+        return existing !== undefined ? withoutPropOwner(() => existing()) : mountSiteMemo(rec, idx, compOwner, fn);
       }
-      idx = rec.occ++;
-    }
-    if (idx > 0 && rec !== undefined) {
-      const existing = rec.list[idx];
-      if (existing !== undefined) return withoutPropOwner(() => existing());
-      const created = withoutPropOwner(() =>
-        runWithOwner(compOwner, () => {
-          const r = memo(fn, { raw: true });
-          rec!.list[idx] = r;
-          if (compOwner !== null) {
-            onCleanup(() => {
-              if (rec!.list[idx] === r) rec!.list[idx] = undefined;
-            });
-          }
-          return r;
-        }),
-      );
-      return withoutPropOwner(() => created());
     }
     let entry = slot.cond.get(compOwner);
     if (entry === undefined) {
       entry = withoutPropOwner(() =>
         runWithOwner(compOwner, () => {
-          const reader = memo(fn, { raw: true });
-          const created = { reader, claimedBy: null as object | null };
+          const created = { reader: memo(fn, { raw: true }), claimedBy: null as object | null };
           slot.cond.set(compOwner, created);
-          if (compOwner !== null) {
-            onCleanup(() => {
-              if (slot.cond.get(compOwner) === created) slot.cond.delete(compOwner);
-            });
-          }
+          if (compOwner !== null) onCleanup(() => { if (slot.cond.get(compOwner) === created) slot.cond.delete(compOwner); });
           return created;
         }),
       );
@@ -387,15 +367,7 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
   }
 
   // Read at a concrete insertion / effect / component site: track occurrence within each evaluation run.
-  let rec = slot.bySite.get(site);
-  if (rec === undefined) {
-    rec = { run: runId, occ: 0, list: [] };
-    slot.bySite.set(site, rec);
-  } else if (rec.run !== runId) {
-    rec.run = runId;
-    rec.occ = 0;
-  }
-  const idx = rec.occ++;
+  const [rec, idx] = nextSiteSlot(slot.bySite, site, runId);
   const existing = rec.list[idx];
   if (existing !== undefined) return withoutPropOwner(() => existing());
 
@@ -411,7 +383,7 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
           runWithOwner(target, () => {
             onCleanup(() => {
               if (entry.claimedBy === claim) entry.claimedBy = null;
-              if (rec!.list[idx] === entry.reader) rec!.list[idx] = undefined;
+              if (rec.list[idx] === entry.reader) rec.list[idx] = undefined;
             });
           });
         }
@@ -420,20 +392,7 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
     }
   }
 
-  // Otherwise create a dedicated owning memo for this insertion occurrence on its stable enclosing owner.
-  const created = withoutPropOwner(() =>
-    runWithOwner(target, () => {
-      const r = memo(fn, { raw: true });
-      rec!.list[idx] = r;
-      if (target !== null) {
-        onCleanup(() => {
-          if (rec!.list[idx] === r) rec!.list[idx] = undefined;
-        });
-      }
-      return r;
-    }),
-  );
-  return withoutPropOwner(() => created());
+  return mountSiteMemo(rec, idx, target, fn);
 }
 
 /** Internal: a memoized spread source (`{...attrs()}` on a component), read lazily. */
@@ -451,13 +410,12 @@ export function bound(name: string, sig: { get(): unknown; set(v: unknown): void
 
 /** A `{get, set}` view of `obj[key]` (for `bind:value={field(form, 'name')}` on a `deep` object or a props object). */
 export function field<T extends object, K extends keyof T>(obj: T, key: K): Signal<T[K]> {
-  return {
-    get: () => obj[key],
-    peek: () => untrack(() => obj[key]),
-    set: (v) => {
-      obj[key] = typeof v === 'function' ? (v as (p: T[K]) => T[K])(untrack(() => obj[key])) : v;
+  return makeSignalView(
+    () => obj[key],
+    (v) => {
+      obj[key] = v;
     },
-  };
+  );
 }
 
 let uid = 1;

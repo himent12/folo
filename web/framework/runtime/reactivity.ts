@@ -34,20 +34,17 @@ export function deep<T>(value: T): T {
     if (s === undefined) keys.set(prop, (s = counter()));
     return s;
   };
+  const bumpProp = (prop: PropertyKey) => {
+    const s = keys.get(prop);
+    if (s) bump(s);
+  };
   const proxy: Record<PropertyKey, unknown> = new Proxy(target, {
     get(t, prop, receiver) {
       if (prop === STATE) return target;
       // Own and missing keys track (an addition notifies); inherited ones (array methods) do not.
       if (isTracking() && (Object.prototype.hasOwnProperty.call(t, prop) || !(prop in t))) key(prop).get();
       const v = Reflect.get(t, prop, receiver);
-      if (isPlain(v) && !(STATE in v)) {
-        const d = Object.getOwnPropertyDescriptor(t, prop);
-        if (d?.writable) {
-          const p = deep(v);
-          t[prop] = p;
-          return p;
-        }
-      }
+      if (isPlain(v) && !(STATE in v) && Object.getOwnPropertyDescriptor(t, prop)?.writable) return (t[prop] = deep(v));
       return v;
     },
     has(t, prop) {
@@ -62,14 +59,9 @@ export function deep<T>(value: T): T {
         const arr = t as unknown as unknown[];
         const oldLen = arr.length;
         arr.length = v as number;
-        const nextLen = arr.length;
-        if (oldLen !== nextLen) {
-          for (let i = nextLen; i < oldLen; i++) {
-            const s = keys.get(String(i));
-            if (s) bump(s);
-          }
-          const s = keys.get('length');
-          if (s) bump(s);
+        if (oldLen !== arr.length) {
+          for (let i = arr.length; i < oldLen; i++) bumpProp(String(i));
+          bumpProp('length');
           bump(version);
         }
         return true;
@@ -77,14 +69,10 @@ export function deep<T>(value: T): T {
       const next = deep(v);
       t[prop] = next;
       if (!had || !Object.is(old, next)) {
-        const s = keys.get(prop);
-        if (s) bump(s);
+        bumpProp(prop);
         if (!had) {
           bump(version);
-          if (isArray) {
-            const s2 = keys.get('length');
-            if (s2) bump(s2);
-          }
+          if (isArray) bumpProp('length');
         }
       }
       return true;
@@ -92,8 +80,7 @@ export function deep<T>(value: T): T {
     deleteProperty(t, prop) {
       if (!Object.prototype.hasOwnProperty.call(t, prop)) return true;
       delete t[prop];
-      const s = keys.get(prop);
-      if (s) bump(s);
+      bumpProp(prop);
       bump(version);
       return true;
     },
@@ -191,6 +178,16 @@ function keySignal<K>(
   return s;
 }
 
+function notifyKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K): void {
+  bumpSlot(keys.get(k));
+  bump(version);
+}
+
+function notifyAll<K>(keys: Map<K, KeySlot>, version: Signal<number>): void {
+  for (const slot of keys.values()) bumpSlot(slot);
+  bump(version);
+}
+
 /** A Map whose reads track and whose writes update readers (port of `SvelteMap`). */
 export class ReactiveMap<K, V> extends Map<K, V> {
   #keys = new Map<K, KeySlot>();
@@ -216,25 +213,18 @@ export class ReactiveMap<K, V> extends Map<K, V> {
     const had = super.has(k);
     const old = super.get(k);
     super.set(k, v);
-    if (!had || !Object.is(old, v)) {
-      bumpSlot(this.#keys.get(k));
-      bump(this.#version);
-    }
+    if (!had || !Object.is(old, v)) notifyKey(this.#keys, this.#version, k);
     return this;
   }
   override delete(k: K): boolean {
     const had = super.delete(k);
-    if (had) {
-      bumpSlot(this.#keys.get(k));
-      bump(this.#version);
-    }
+    if (had) notifyKey(this.#keys, this.#version, k);
     return had;
   }
   override clear(): void {
     if (super.size === 0) return;
     super.clear();
-    for (const slot of this.#keys.values()) bumpSlot(slot);
-    bump(this.#version);
+    notifyAll(this.#keys, this.#version);
   }
   override get size(): number {
     this.#version.get();
@@ -280,24 +270,19 @@ export class ReactiveSet<T> extends Set<T> {
   override add(v: T): this {
     if (!super.has(v)) {
       super.add(v);
-      bumpSlot(this.#keys.get(v));
-      bump(this.#version);
+      notifyKey(this.#keys, this.#version, v);
     }
     return this;
   }
   override delete(v: T): boolean {
     const had = super.delete(v);
-    if (had) {
-      bumpSlot(this.#keys.get(v));
-      bump(this.#version);
-    }
+    if (had) notifyKey(this.#keys, this.#version, v);
     return had;
   }
   override clear(): void {
     if (super.size === 0) return;
     super.clear();
-    for (const slot of this.#keys.values()) bumpSlot(slot);
-    bump(this.#version);
+    notifyAll(this.#keys, this.#version);
   }
   override get size(): number {
     this.#version.get();

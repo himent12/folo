@@ -441,6 +441,14 @@ export function dispose(node: Owner): void {
   disposeTree(node);
 }
 
+function disposeSafe(node: Owner): void {
+  try {
+    dispose(node);
+  } catch {
+    // Keep the primary error.
+  }
+}
+
 /** The current owner (to restore later with `runWithOwner`). */
 export function getOwner(): Owner | null {
   return owner;
@@ -474,11 +482,7 @@ export function createRoot<T>(fn: (dispose: () => void) => T, parent?: Owner | n
   try {
     return runWithOwner(root, () => fn(() => dispose(root)));
   } catch (e) {
-    try {
-      dispose(root);
-    } catch {
-      // Keep the root initializer error.
-    }
+    disposeSafe(root);
     throw e;
   }
 }
@@ -545,11 +549,7 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
       return (!options?.raw && typeof v === 'function' && !isReader(v) ? memo(v as () => unknown) : v) as T;
     } catch (e) {
       if (!dead) {
-        try {
-          dispose(r);
-        } catch {
-          // Keep the original branch error.
-        }
+        disposeSafe(r);
         root = null;
       }
       throw e;
@@ -725,6 +725,20 @@ export function deferFlushError(err: unknown): void {
   recordFlushError(err);
 }
 
+function drain(isUser: boolean): void {
+  const q = isUser ? userQueue : renderQueue;
+  if (q.length === 0) return;
+  if (isUser) userQueue = userSpare;
+  else renderQueue = renderSpare;
+  try {
+    run(q);
+  } finally {
+    const spare = q.length <= MAX_SPARE_QUEUE ? ((q.length = 0), q) : [];
+    if (isUser) userSpare = spare as EffectNode[];
+    else renderSpare = spare;
+  }
+}
+
 /**
  * Runs every pending effect now, in cycles: the DOM bindings (render effects), then user effects; repeats while
  * effects write (port of `flushSync`). Writes otherwise flush on their own in a microtask. Effects run parent before child,
@@ -757,37 +771,9 @@ export function flush(): void {
         throw new Error('fw: effects kept writing what they read (more than 1000 rounds in one flush)');
       }
       // One cycle, as Svelte's flush: the render jobs queued so far, then the user effects queued so far (those of
-      // components the render jobs just created included); what they queue in turn is the next cycle. A page that goes
-      // and the page that comes so settle in one cycle before anything rendered earlier re-runs over the gap between
-      // them (a count one page's cleanup lowers and the next page's effect raises).
-      if (renderQueue.length > 0) {
-        const q = renderQueue;
-        renderQueue = renderSpare;
-        try {
-          run(q);
-        } finally {
-          if (q.length <= MAX_SPARE_QUEUE) {
-            q.length = 0;
-            renderSpare = q;
-          } else {
-            renderSpare = [];
-          }
-        }
-      }
-      if (userQueue.length > 0) {
-        const u = userQueue;
-        userQueue = userSpare;
-        try {
-          run(u);
-        } finally {
-          if (u.length <= MAX_SPARE_QUEUE) {
-            u.length = 0;
-            userSpare = u;
-          } else {
-            userSpare = [];
-          }
-        }
-      }
+      // components the render jobs just created included); what they queue in turn is the next cycle.
+      drain(false);
+      drain(true);
     }
   } finally {
     hasErr = hasFlushError;
@@ -924,11 +910,7 @@ export function runComponent<P>(Comp: (props: P) => JSX.Element, props: P): JSX.
     if (fns !== null) for (let i = 0; i < fns.length; i++) effectNow(fns[i]!);
     return out;
   } catch (e) {
-    try {
-      dispose(o);
-    } catch {
-      // Keep the component's own error.
-    }
+    disposeSafe(o);
     throw e;
   } finally {
     owner = prevOwner;
