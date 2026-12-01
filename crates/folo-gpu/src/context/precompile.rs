@@ -225,7 +225,8 @@ impl GpuContext {
 
     pub(super) fn record_use(&self, key: &KernelKey, kernel: &Kernel) {
         let p = &self.inner.precompile;
-        for r in lock_unpoison(&p.recordings).iter() {
+        let recs = lock_unpoison(&p.recordings);
+        for r in recs.iter() {
             r.used(key);
         }
         kernel.recorded.store(p.generation.load(Ordering::Relaxed), Ordering::Relaxed);
