@@ -1,104 +1,86 @@
-//! Unary, broadcasting binary and fused bias + activation against CPU references.
+//! Unary, broadcasting binary, pow special cases, and fused bias + activation against CPU references.
 
-use super::{Rng, assert_close, gpu};
+use super::{Rng, close, gpu, tensor};
 use crate::kernels::elementwise::broadcast_shape;
-use crate::{BinaryOp, GpuTensor, UnaryOp};
-
-const UNARY: [UnaryOp; 22] = [
-    UnaryOp::Identity,
-    UnaryOp::Exp,
-    UnaryOp::Log,
-    UnaryOp::Sqrt,
-    UnaryOp::Rsqrt,
-    UnaryOp::Neg,
-    UnaryOp::Abs,
-    UnaryOp::Sigmoid,
-    UnaryOp::Silu,
-    UnaryOp::Relu,
-    UnaryOp::Tanh,
-    UnaryOp::Gelu,
-    UnaryOp::LeakyRelu(0.1),
-    UnaryOp::Hardswish,
-    UnaryOp::Hardsigmoid,
-    UnaryOp::Square,
-    UnaryOp::Recip,
-    UnaryOp::Sin,
-    UnaryOp::Cos,
-    UnaryOp::Floor,
-    UnaryOp::Ceil,
-    UnaryOp::Relu6,
-];
-
-/// Inputs in the op's domain: positive for log / sqrt / rsqrt / recip, wide for the activations.
-fn input(op: UnaryOp, rng: &mut Rng, n: usize) -> Vec<f32> {
-    match op {
-        UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Rsqrt | UnaryOp::Recip => rng.vec(n, 0.05, 8.0),
-        UnaryOp::Exp => rng.vec(n, -10.0, 10.0),
-        _ => rng.vec(n, -8.0, 8.0),
-    }
-}
+use crate::{BinaryOp, UnaryOp};
 
 #[test]
 fn unary_ops_match_cpu() {
-    let ctx = gpu!();
-    let mut rng = Rng::new(1);
-    // 1027 elements: the scalar path; 1024: the vec4 path.
+    use UnaryOp::*;
+    let ops = [
+        Identity,
+        Exp,
+        Log,
+        Sqrt,
+        Rsqrt,
+        Neg,
+        Abs,
+        Sigmoid,
+        Silu,
+        Relu,
+        Tanh,
+        Gelu,
+        LeakyRelu(0.1),
+        Hardswish,
+        Hardsigmoid,
+        Square,
+        Recip,
+        Sin,
+        Cos,
+        Floor,
+        Ceil,
+        Relu6,
+    ];
+    let (ctx, mut rng) = (gpu!(), Rng::new(1));
     for n in [1027, 1024, 1] {
-        for op in UNARY {
-            let x = input(op, &mut rng, n);
+        for op in ops {
+            let x = match op {
+                Log | Sqrt | Rsqrt | Recip => rng.vec(n, 0.05, 8.0),
+                Exp => rng.vec(n, -10.0, 10.0),
+                _ => rng.vec(n, -8.0, 8.0),
+            };
             let want: Vec<f32> = x.iter().map(|&v| op.apply(v)).collect();
-            let got = GpuTensor::from_slice(&ctx, &x, &[n]).unwrap().unary(op).unwrap().to_vec().unwrap();
-            // Transcendental builtins are accurate to a few ulp on hardware; sin / cos only promise an absolute
-            // error (WGSL: 2^-11) and software adapters (WARP) are off by ~2e-6 there.
-            let atol = if matches!(op, UnaryOp::Sin | UnaryOp::Cos) { 1e-5 } else { 2e-6 };
-            assert_close(&got, &want, atol, 2e-6, &format!("{op:?} n={n}"));
+            let atol = if matches!(op, Sin | Cos) { 1e-5 } else { 2e-6 };
+            close(&tensor(&ctx, &x, &[n]).unary(op).unwrap().to_vec().unwrap(), &want, atol, 2e-6);
         }
     }
 }
 
 #[test]
 fn unary_extremes_are_finite() {
-    let ctx = gpu!();
-    let x = [-1e4f32, -100.0, -30.0, 0.0, 30.0, 100.0, 1e4];
+    let (ctx, x) = (gpu!(), [-1e4f32, -100.0, -30.0, 0.0, 30.0, 100.0, 1e4]);
     for op in [UnaryOp::Sigmoid, UnaryOp::Silu, UnaryOp::Tanh, UnaryOp::Gelu] {
-        let got = GpuTensor::from_slice(&ctx, &x, &[7]).unwrap().unary(op).unwrap().to_vec().unwrap();
+        let got = tensor(&ctx, &x, &[7]).unary(op).unwrap().to_vec().unwrap();
         let want: Vec<f32> = x.iter().map(|&v| op.apply(v)).collect();
         assert!(got.iter().all(|v| v.is_finite()), "{op:?}: {got:?}");
-        assert_close(&got, &want, 1e-5, 1e-6, &format!("{op:?} extremes"));
+        close(&got, &want, 1e-5, 1e-6);
     }
 }
 
-/// Reference broadcasting binary op.
 fn cpu_binary(op: BinaryOp, a: &[f32], sa: &[usize], b: &[f32], sb: &[usize]) -> (Vec<f32>, Vec<usize>) {
     let out = broadcast_shape(sa, sb).unwrap();
     let r = out.len();
-    let pad = |s: &[usize]| [vec![1; r - s.len()], s.to_vec()].concat();
-    let (pa, pb) = (pad(sa), pad(sb));
-    let n: usize = out.iter().product();
-    let mut res = Vec::with_capacity(n);
-    for i in 0..n {
-        let (mut rem, mut ia, mut ib, mut st_a, mut st_b) = (i, 0, 0, 1, 1);
-        for d in (0..r).rev() {
-            let c = rem % out[d];
-            rem /= out[d];
-            if pa[d] != 1 {
-                ia += c * st_a;
+    let pa = [vec![1; r - sa.len()], sa.to_vec()].concat();
+    let pb = [vec![1; r - sb.len()], sb.to_vec()].concat();
+    let res = (0..out.iter().product())
+        .map(|i| {
+            let (mut rem, mut ia, mut ib, mut st_a, mut st_b) = (i, 0, 0, 1, 1);
+            for d in (0..r).rev() {
+                let c = rem % out[d];
+                rem /= out[d];
+                ia += usize::from(pa[d] != 1) * c * st_a;
+                ib += usize::from(pb[d] != 1) * c * st_b;
+                (st_a, st_b) = (st_a * pa[d], st_b * pb[d]);
             }
-            if pb[d] != 1 {
-                ib += c * st_b;
-            }
-            st_a *= pa[d];
-            st_b *= pb[d];
-        }
-        res.push(op.apply(a[ia], b[ib]));
-    }
+            op.apply(a[ia], b[ib])
+        })
+        .collect();
     (res, out)
 }
 
 #[test]
 fn binary_broadcasting_matches_cpu() {
-    let ctx = gpu!();
-    let mut rng = Rng::new(2);
+    let (ctx, mut rng) = (gpu!(), Rng::new(2));
     let cases: &[(&[usize], &[usize])] = &[
         (&[1000], &[1000]),
         (&[1024], &[1024]),
@@ -121,106 +103,66 @@ fn binary_broadcasting_matches_cpu() {
             let a = rng.vec(sa.iter().product(), -4.0, 4.0);
             let mut b = rng.vec(sb.iter().product(), -4.0, 4.0);
             if op == BinaryOp::Div {
-                b.iter_mut().for_each(|v| *v = if v.abs() < 0.1 { 0.5 } else { *v });
+                b.iter_mut().filter(|v| v.abs() < 0.1).for_each(|v| *v = 0.5);
             }
             let (want, shape) = cpu_binary(op, &a, sa, &b, sb);
-            let ga = GpuTensor::from_slice(&ctx, &a, sa).unwrap();
-            let gb = GpuTensor::from_slice(&ctx, &b, sb).unwrap();
-            let got = ga.binary(op, &gb).unwrap();
+            let got = tensor(&ctx, &a, sa).binary(op, &tensor(&ctx, &b, sb)).unwrap();
             assert_eq!(got.shape(), shape.as_slice());
-            assert_close(&got.to_vec().unwrap(), &want, 1e-6, 1e-6, &format!("{op:?} {sa:?} {sb:?}"));
+            close(&got.to_vec().unwrap(), &want, 1e-6, 1e-6);
         }
     }
-    let ga = GpuTensor::from_slice(&ctx, &[1.0; 6], &[2, 3]).unwrap();
-    let gb = GpuTensor::from_slice(&ctx, &[1.0; 4], &[4]).unwrap();
-    assert!(ga.add(&gb).is_err());
+    assert!(tensor(&ctx, &[1.0; 6], &[2, 3]).add(&tensor(&ctx, &[1.0; 4], &[4])).is_err());
 }
 
 #[test]
 fn pow_follows_powf() {
     let ctx = gpu!();
+    let pow = |x: &[f32], sx: &[usize], y: &[f32], sy: &[usize]| {
+        tensor(&ctx, x, sx).binary(BinaryOp::Pow, &tensor(&ctx, y, sy)).unwrap().to_vec().unwrap()
+    };
     let a = [2.0f32, -2.0, -2.0, -2.0, 0.0, 0.0, 0.0, 3.0, 0.5, -0.5, 4.0, -8.0];
     let b = [3.0f32, 3.0, 2.0, 0.5, 2.0, 0.0, -1.0, 0.0, -2.0, -3.0, 0.5, 1.0 / 3.0];
     let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x.powf(*y)).collect();
-    let ga = GpuTensor::from_slice(&ctx, &a, &[12]).unwrap();
-    let gb = GpuTensor::from_slice(&ctx, &b, &[12]).unwrap();
-    let got = ga.binary(BinaryOp::Pow, &gb).unwrap().to_vec().unwrap();
-    assert_close(&got, &want, 1e-5, 1e-5, "pow");
-    // C99 Annex F special cases must match bit for bit (signed zeros and infinities included).
+    close(&pow(&a, &[12], &b, &[12]), &want, 1e-5, 1e-5);
+
     let (inf, nan) = (f32::INFINITY, f32::NAN);
-    let special = [
-        (-0.0f32, -3.0f32),
-        (-0.0, 3.0),
-        (-0.0, 2.0),
-        (0.0, -2.5),
-        (1.0, inf),
-        (1.0, nan),
-        (nan, 0.0),
-        (nan, -0.0),
-        (nan, 2.0),
-        (2.0, nan),
-        (-1.0, inf),
-        (-1.0, -inf),
-        (0.5, inf),
-        (0.5, -inf),
-        (2.0, inf),
-        (-2.0, -inf),
-        (-inf, 3.0),
-        (-inf, -3.0),
-        (-inf, 2.0),
-        (-inf, -0.5),
-        (inf, -1.0),
-        (inf, 0.5),
-        (-2.0, 0.5),
-        (-8.0, 3.0),
-        (-0.5, -3.0),
+    let xs = [
+        -0.0f32, -0.0, -0.0, 0.0, 1.0, 1.0, nan, nan, nan, 2.0, -1.0, -1.0, 0.5, 0.5, 2.0, -2.0, -inf, -inf,
+        -inf, -inf, inf, inf, -2.0, -8.0, -0.5,
     ];
-    let (xs, ys): (Vec<f32>, Vec<f32>) = special.iter().copied().unzip();
-    let ga = GpuTensor::from_slice(&ctx, &xs, &[xs.len()]).unwrap();
-    let gb = GpuTensor::from_slice(&ctx, &ys, &[ys.len()]).unwrap();
-    let got = ga.binary(BinaryOp::Pow, &gb).unwrap().to_vec().unwrap();
-    for ((x, y), g) in special.iter().zip(&got) {
-        let w = x.powf(*y);
-        let same = if w.is_nan() {
+    let ys = [
+        -3.0f32, 3.0, 2.0, -2.5, inf, nan, 0.0, -0.0, 2.0, nan, inf, -inf, inf, -inf, inf, -inf, 3.0, -3.0,
+        2.0, -0.5, -1.0, 0.5, 0.5, 3.0, -3.0,
+    ];
+    for ((&x, &y), g) in xs.iter().zip(&ys).zip(pow(&xs, &[xs.len()], &ys, &[ys.len()])) {
+        let w = x.powf(y);
+        let ok = if w.is_nan() {
             g.is_nan()
         } else if w == 0.0 || w.is_infinite() {
             g.to_bits() == w.to_bits()
         } else {
             (g - w).abs() <= 1e-5 * w.abs()
         };
-        assert!(same, "pow({x}, {y}): got {g}, want {w}");
+        assert!(ok, "pow({x}, {y}): got {g}, want {w}");
     }
     let mut rng = Rng::new(3);
-    let x = rng.vec(4 * 33, 0.1, 3.0);
-    let e = rng.vec(33, -2.0, 2.0);
-    let (want, _) = cpu_binary(BinaryOp::Pow, &x, &[4, 33], &e, &[33]);
-    let got = GpuTensor::from_slice(&ctx, &x, &[4, 33])
-        .unwrap()
-        .binary(BinaryOp::Pow, &GpuTensor::from_slice(&ctx, &e, &[33]).unwrap())
-        .unwrap();
-    assert_close(&got.to_vec().unwrap(), &want, 1e-5, 1e-5, "pow broadcast");
+    let (x, e) = (rng.vec(4 * 33, 0.1, 3.0), rng.vec(33, -2.0, 2.0));
+    close(&pow(&x, &[4, 33], &e, &[33]), &cpu_binary(BinaryOp::Pow, &x, &[4, 33], &e, &[33]).0, 1e-5, 1e-5);
 }
 
 #[test]
 fn bias_activation_fused() {
-    let ctx = gpu!();
-    let mut rng = Rng::new(4);
-    // NCHW with odd plane size (scalar path) and even (vec4 path), plus [rows, features].
-    for (shape, dim) in [(vec![2, 5, 3, 3], 1), (vec![2, 6, 4, 4], 1), (vec![7, 12], 1), (vec![3, 9], 1)] {
-        let n: usize = shape.iter().product();
-        let x = rng.vec(n, -3.0, 3.0);
-        let c = shape[dim];
-        let inner: usize = shape[dim + 1..].iter().product();
-        let bias = rng.vec(c, -1.0, 1.0);
+    let (ctx, mut rng) = (gpu!(), Rng::new(4));
+    for (shape, dim) in [(&[2usize, 5, 3, 3][..], 1), (&[2, 6, 4, 4], 1), (&[7, 12], 1), (&[3, 9], 1)] {
+        let (n, c, inner): (usize, usize, usize) =
+            (shape.iter().product(), shape[dim], shape[dim + 1..].iter().product());
+        let (x, bias) = (rng.vec(n, -3.0, 3.0), rng.vec(c, -1.0, 1.0));
+        let (gx, gb) = (tensor(&ctx, &x, shape), tensor(&ctx, &bias, &[c]));
         for act in [UnaryOp::Silu, UnaryOp::Relu, UnaryOp::Identity, UnaryOp::LeakyRelu(0.2)] {
-            let want: Vec<f32> = (0..n).map(|i| act.apply(x[i] + bias[(i / inner) % c])).collect();
-            let gx = GpuTensor::from_slice(&ctx, &x, &shape).unwrap();
-            let gb = GpuTensor::from_slice(&ctx, &bias, &[c]).unwrap();
-            let got = gx.bias_act(Some(&gb), dim, act).unwrap().to_vec().unwrap();
-            assert_close(&got, &want, 1e-6, 1e-6, &format!("bias_act {shape:?} {act:?}"));
-            let got = gx.bias_act(None, dim, act).unwrap().to_vec().unwrap();
+            let want_b: Vec<f32> = (0..n).map(|i| act.apply(x[i] + bias[(i / inner) % c])).collect();
             let want: Vec<f32> = x.iter().map(|&v| act.apply(v)).collect();
-            assert_close(&got, &want, 1e-6, 1e-6, &format!("act only {shape:?} {act:?}"));
+            close(&gx.bias_act(Some(&gb), dim, act).unwrap().to_vec().unwrap(), &want_b, 1e-6, 1e-6);
+            close(&gx.bias_act(None, dim, act).unwrap().to_vec().unwrap(), &want, 1e-6, 1e-6);
         }
     }
 }

@@ -1,202 +1,127 @@
-//! Tensor-core conv2d tests: shared fixtures and CPU forward reference, split into [`forward`] and [`backward`].
+//! Tensor-core conv2d tests: shared fixtures, split into [`forward`] and [`backward`].
 
 mod backward;
 mod forward;
 
-use super::coop::{assert_within, bound, upload};
-use super::{Rng, f16_round, traced_splits};
+pub(super) use super::conv::cpu_conv;
+pub(super) use super::coop::coop;
+pub(crate) use backward::cpu_conv_grads;
+
+use super::coop::{assert_within, bound};
+use super::{ConvSpec, Rng, conv_desc, draw, empty, f16_round, traced_splits, upload_tensor};
 use crate::kernels::conv::{self, Conv2dDesc, split};
 use crate::kernels::coop::{self as coop_k, CoopConfig};
-use crate::kernels::pooling::Window2d;
-use crate::{DType, GpuContext, GpuTensor, UnaryOp};
+use crate::{DType, GpuContext as Ctx, UnaryOp};
 
-/// `let (ctx, _guard) = coop!();` — the tensor-core context (as [`super::coop::coop_ctx`]) or an early return.
-macro_rules! coop {
-    () => {
-        match $crate::tests::coop::coop_ctx() {
-            Some(c) => c,
-            None => return,
-        }
-    };
-}
-pub(super) use coop;
-
-pub(super) fn cpu_conv(d: &Conv2dDesc, x: &[f32], w: &[f32], bias: Option<&[f32]>, abs: bool) -> Vec<f32> {
-    let (oh, ow) = d.output().unwrap();
-    let (kh, kw) = d.win.kernel;
-    let (cin_g, cout_g) = (d.c_in / d.groups, d.c_out / d.groups);
-    let mut y = vec![0f32; d.n * d.c_out * oh * ow];
-    for n in 0..d.n {
-        for co in 0..d.c_out {
-            let g = co / cout_g;
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let mut s = 0f64;
-                    for ci in 0..cin_g {
-                        for ky in 0..kh {
-                            for kx in 0..kw {
-                                let iy = (oy * d.win.stride.0 + ky * d.win.dilation.0) as isize
-                                    - d.win.padding.0 as isize;
-                                let ix = (ox * d.win.stride.1 + kx * d.win.dilation.1) as isize
-                                    - d.win.padding.1 as isize;
-                                if iy < 0 || ix < 0 || iy >= d.h as isize || ix >= d.w as isize {
-                                    continue;
-                                }
-                                let xi =
-                                    ((n * d.c_in + g * cin_g + ci) * d.h + iy as usize) * d.w + ix as usize;
-                                let p = x[xi] as f64 * w[((co * cin_g + ci) * kh + ky) * kw + kx] as f64;
-                                s += if abs { p.abs() } else { p };
-                            }
-                        }
-                    }
-                    let i = ((n * d.c_out + co) * oh + oy) * ow + ox;
-                    y[i] = if abs { s as f32 } else { d.act.apply(s as f32 + bias.map_or(0.0, |b| b[co])) };
-                }
-            }
-        }
-    }
-    y
+pub(super) fn cd(c: ConvSpec) -> Conv2dDesc {
+    conv_desc(c, UnaryOp::Silu, DType::F16)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cdesc(
-    n: usize,
-    c_in: usize,
-    h: usize,
-    w: usize,
-    c_out: usize,
-    groups: usize,
-    win: Window2d,
-) -> Conv2dDesc {
-    Conv2dDesc { n, c_in, h, w, c_out, groups, win, act: UnaryOp::Silu, dtype: DType::F16 }
-}
-
-/// Runs `d` on tensor cores: through `conv::conv2d`'s routing (`out == F16`, `cfg == None`) and explicitly.
-pub(super) fn run_conv(
-    ctx: &GpuContext,
+type B = bool;
+type Cfg = Option<CoopConfig>;
+pub(super) fn conv_ref_tol(
     d: &Conv2dDesc,
-    with_bias: bool,
+    x: &[f32],
+    w: &[f32],
+    b: Option<&[f32]>,
     out: DType,
-    cfg: Option<CoopConfig>,
-    seed: u64,
-) {
-    run_conv_split(ctx, d, with_bias, out, cfg, seed, None);
+) -> (Vec<f32>, Vec<f64>) {
+    let (want, sums) = (cpu_conv(d, x, w, b, false), cpu_conv(d, x, w, None, true));
+    let k = d.c_in / d.groups * d.win.kernel.0 * d.win.kernel.1;
+    let bmax = b.map_or(0.0f32, |b| b.iter().fold(0f32, |m, v| m.max(v.abs())));
+    let tol = want.iter().zip(&sums).map(|(&y, &s)| bound(y, s as f64, k, bmax, out)).collect();
+    (want, tol)
 }
-
-/// [`run_conv`] with the routed conv split into `splits` K chunks (`None`: picked from the shape). Returns the
-/// chunks the routed and the explicit conv ran as (0: not run), after checking them against [`split::plan`].
+pub(super) fn run_conv(ctx: &Ctx, d: &Conv2dDesc, b: B, out: DType, cfg: Cfg, seed: u64) {
+    run_conv_split(ctx, d, (b, out, cfg), (seed, None));
+}
 pub(super) fn run_conv_split(
-    ctx: &GpuContext,
+    ctx: &Ctx,
     d: &Conv2dDesc,
-    with_bias: bool,
-    out: DType,
-    cfg: Option<CoopConfig>,
-    seed: u64,
-    splits: Option<usize>,
+    (bias, out, cfg): (B, DType, Cfg),
+    (seed, sp): (u64, Option<usize>),
 ) -> [usize; 2] {
-    let mut rng = Rng::new(seed);
-    let (kh, kw) = d.win.kernel;
-    let x = f16_round(&rng.vec(d.n * d.c_in * d.h * d.w, -1.0, 1.0));
-    let w = f16_round(&rng.vec(d.c_out * (d.c_in / d.groups) * kh * kw, -1.0, 1.0));
-    let mut b = rng.vec(d.c_out, -1.0, 1.0);
-    if out == DType::F16 {
-        b = f16_round(&b);
-    }
-    let want = cpu_conv(d, &x, &w, with_bias.then_some(b.as_slice()), false);
-    let sums = cpu_conv(d, &x, &w, None, true);
-    let k = d.c_in / d.groups * kh * kw;
-    let bmax = if with_bias { b.iter().fold(0f32, |m, v| m.max(v.abs())) } else { 0.0 };
-    let tol: Vec<f64> = want.iter().zip(&sums).map(|(&y, &s)| bound(y, s as f64, k, bmax, out)).collect();
-    let (gx, gw, gb) = (upload(ctx, &x, DType::F16), upload(ctx, &w, DType::F16), upload(ctx, &b, out));
-    let gy = GpuTensor::empty(ctx, &[want.len()], out).unwrap();
-    let bias = with_bias.then(|| gb.raw());
-    let mut chunks = [0; 2];
+    let (mut rng, (kh, kw)) = (Rng::new(seed), d.win.kernel);
+    let x = draw(&mut rng, d.n * d.c_in * d.h * d.w, 1.0, DType::F16);
+    let w = draw(&mut rng, d.c_out * (d.c_in / d.groups) * kh * kw, 1.0, DType::F16);
+    let b = draw(&mut rng, d.c_out, 1.0, out);
+    let (want, tol) = conv_ref_tol(d, &x, &w, bias.then_some(b.as_slice()), out);
+    let (gx, gw) = (upload_tensor(ctx, &x, DType::F16), upload_tensor(ctx, &w, DType::F16));
+    let (gb, gy, mut chunks) = (upload_tensor(ctx, &b, out), empty(ctx, want.len(), out), [0; 2]);
+    let bp = bias.then(|| gb.raw());
     if out == DType::F16 && cfg.is_none() {
-        let plan = conv::ConvPlan { tiles: None, splits };
+        let plan = conv::ConvPlan { tiles: None, splits: sp };
         chunks[0] = traced_splits(ctx, || {
-            conv::conv2d_with_plan(ctx, d, gx.raw(), gw.raw(), bias, gy.raw(), plan).unwrap();
+            conv::conv2d_with_plan(ctx, d, gx.raw(), gw.raw(), bp, gy.raw(), plan).unwrap()
         });
         assert!(ctx.tensor_cores(), "{}", ctx.tensor_cores_status());
-        assert_eq!(
-            chunks[0],
-            planned_splits(d, None, splits),
-            "chunks of routed conv {d:?} splits {splits:?}"
-        );
-        let routed = gy.to_vec().unwrap();
-        assert_within(&routed, &want, &tol, &format!("routed conv {d:?} bias={with_bias} splits {splits:?}"));
+        assert_eq!(chunks[0], planned_splits(d, None, sp));
+        assert_within(&gy.to_vec().unwrap(), &want, &tol, "routed");
     }
     if !d.is_depthwise() {
         chunks[1] = traced_splits(ctx, || {
-            coop_k::conv2d(ctx, d, out, gx.raw(), gw.raw(), bias, gy.raw(), cfg).unwrap();
+            coop_k::conv2d(ctx, d, out, gx.raw(), gw.raw(), bp, gy.raw(), cfg).unwrap()
         });
-        assert_eq!(chunks[1], planned_splits(d, cfg, None), "chunks of coop conv {d:?} cfg {cfg:?}");
-        let got = gy.to_vec().unwrap();
-        assert_within(
-            &got,
-            &want,
-            &tol,
-            &format!("coop conv {d:?} bias={with_bias} out {out:?} cfg {cfg:?}"),
-        );
+        assert_eq!(chunks[1], planned_splits(d, cfg, None));
+        assert_within(&gy.to_vec().unwrap(), &want, &tol, "coop");
     }
     chunks
 }
 
-/// The `K` chunks [`split::plan`] gives the tensor-core implicit GEMM of `d` with `cfg` (picked when `None`) and
-/// `want` chunks requested (1 for the other paths).
 pub(super) fn planned_splits(d: &Conv2dDesc, cfg: Option<CoopConfig>, want: Option<usize>) -> usize {
     if d.is_depthwise() || d.is_pointwise() {
         return 1;
     }
-    let (oh, ow) = d.output().unwrap();
-    let (m, n, k, batch) = gemm_dims(d);
+    let ((oh, ow), (m, n, k, batch)) = (d.output().unwrap(), gemm_dims(d));
     let cfg = cfg.unwrap_or_else(|| picked_config(d));
     let tiles = m.div_ceil(cfg.bm as usize) * n.div_ceil(cfg.bn as usize);
     split::plan(cfg.bk as usize, k, tiles, batch, d.n * d.c_out * oh * ow, want).0
 }
 
-/// `(M, N, K, batch)` of the implicit GEMM of `d`.
 pub(super) fn gemm_dims(d: &Conv2dDesc) -> (usize, usize, usize, usize) {
     let (oh, ow) = d.output().unwrap();
-    let k = d.c_in / d.groups * d.win.kernel.0 * d.win.kernel.1;
-    (d.c_out / d.groups, oh * ow, k, d.n * d.groups)
+    (d.c_out / d.groups, oh * ow, d.c_in / d.groups * d.win.kernel.0 * d.win.kernel.1, d.n * d.groups)
 }
 
-/// The tile config the tensor-core forward conv picks for `d`.
 pub(super) fn picked_config(d: &Conv2dDesc) -> CoopConfig {
     let (m, n, _, batch) = gemm_dims(d);
     coop_k::pick_config_conv_batched(m, n, batch)
 }
 
-/// `x` (`[n, c, hw]`) placed at channel `at` of a larger `[n, big, hw]` buffer of noise: a channel slice.
 pub(super) fn embed(
     x: &[f32],
-    n: usize,
-    c: usize,
-    hw: usize,
-    big: usize,
-    at: usize,
-    rng: &mut Rng,
+    (n, c, hw): (usize, usize, usize),
+    (big, at): (usize, usize),
+    r: &mut Rng,
 ) -> Vec<f32> {
-    let mut out = rng.vec(n * big * hw, -1.0, 1.0);
+    let mut out = r.vec(n * big * hw, -1.0, 1.0);
     for i in 0..n {
-        let (src, dst) = (i * c * hw, (i * big + at) * hw);
-        out[dst..dst + c * hw].copy_from_slice(&x[src..src + c * hw]);
+        out[(i * big + at) * hw..(i * big + at + c) * hw].copy_from_slice(&x[i * c * hw..(i + 1) * c * hw]);
     }
     out
 }
 
-/// `(BM, BN)` of the one tensor-core GEMM that `f` encodes on `ctx`, read from a trace.
 #[track_caller]
-pub(super) fn traced_tile(ctx: &GpuContext, f: impl FnOnce()) -> (u32, u32) {
+pub(super) fn traced_tile<R>(ctx: &Ctx, f: impl FnOnce() -> R) -> (u32, u32) {
     ctx.trace_begin();
-    f();
+    let _ = f();
     let ops = ctx.trace_end();
     let gemms: Vec<_> = ops.iter().filter(|op| op.name.starts_with("coop_gemm")).collect();
-    let names: Vec<_> = ops.iter().map(|op| op.name).collect();
-    assert_eq!(gemms.len(), 1, "one tensor-core GEMM, ran {names:?}");
-    let get = |key: &str| -> u32 {
-        let v = gemms[0].spec.split(' ').find_map(|p| p.strip_prefix(key));
-        v.and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("no {key} in {:?}", gemms[0].spec))
-    };
+    assert_eq!(gemms.len(), 1);
+    let get =
+        |k: &str| gemms[0].spec.split(' ').find_map(|p| p.strip_prefix(k)).unwrap().parse::<u32>().unwrap();
     (get("BM="), get("BN="))
+}
+
+#[track_caller]
+pub(super) fn assert_trace_spec<R>(ctx: &Ctx, f: impl FnOnce() -> R, want: &[&str], idx: usize, sub: &str) {
+    ctx.trace_begin();
+    let _ = f();
+    let ops = ctx.trace_end();
+    assert_eq!(ops.iter().map(|o| o.name).collect::<Vec<_>>(), want);
+    assert!(ops[idx].spec.contains(sub), "missing {sub:?} in {:?}", ops[idx].spec);
+}
+
+pub(super) fn f16_rand(rng: &mut Rng, n: usize) -> Vec<f32> {
+    f16_round(&rng.vec(n, -1.0, 1.0))
 }
