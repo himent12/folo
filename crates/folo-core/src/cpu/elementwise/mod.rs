@@ -124,6 +124,22 @@ pub(super) fn run_strided_rows(plan: &RowPlan<2>, row: impl Fn([usize; 2], usize
     }
 }
 
+/// Copy `src` through `plan` into a pre-sized contiguous slice `out`.
+pub(super) fn copy_strided_with_plan<T: Copy + Send + Sync>(src: &[T], plan: &RowPlan<1>, out: &mut [T]) {
+    let s = plan.inner[0];
+    fill_rows(out, plan, |row, [o]| {
+        if s == 1 {
+            row.copy_from_slice(&src[o..o + row.len()]);
+        } else if s == 0 {
+            row.fill(src[o]);
+        } else {
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = src[o + i * s];
+            }
+        }
+    });
+}
+
 /// Copy `src` through `layout` into a pre-sized contiguous slice `out`.
 pub(super) fn copy_strided_into_slice<T: Copy + Send + Sync>(src: &[T], layout: &Layout, out: &mut [T]) {
     assert_eq!(out.len(), layout.numel(), "copy_strided_into: length mismatch");
@@ -136,18 +152,7 @@ pub(super) fn copy_strided_into_slice<T: Copy + Send + Sync>(src: &[T], layout: 
         return;
     }
     let plan = RowPlan::<1>::new(layout.dims(), [layout.strides()], [layout.offset()]);
-    let s = plan.inner[0];
-    fill_rows(out, &plan, |row, [o]| {
-        if s == 1 {
-            row.copy_from_slice(&src[o..o + row.len()]);
-        } else if s == 0 {
-            row.fill(src[o]);
-        } else {
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = src[o + i * s];
-            }
-        }
-    });
+    copy_strided_with_plan(src, &plan, out);
 }
 
 /// A contiguous copy of the elements of `src` selected by `layout`.
@@ -454,7 +459,10 @@ pub fn silu_backward(x: f32, g: f32) -> f32 {
 
 /// `v[i] = op(v[i] + bias)` in place (`op = None`: just the bias), for fused epilogues.
 pub(crate) fn bias_act_inplace(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) {
-    let go = |v: &mut [f32], f: &dyn Fn(f32) -> f32| v.iter_mut().for_each(|x| *x = f(*x + bias));
+    #[inline(always)]
+    fn go(v: &mut [f32], bias: f32, f: impl Fn(f32) -> f32) {
+        v.iter_mut().for_each(|x| *x = f(*x + bias));
+    }
     if op.is_none() && bias == 0.0 {
         return;
     }
@@ -467,15 +475,15 @@ pub(crate) fn bias_act_inplace(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) {
         return;
     }
     match op {
-        None => go(v, &|x| x),
+        None => go(v, bias, |x| x),
         Some(UnaryOp::Silu) => simd::silu_bias_inplace(v, bias),
-        Some(UnaryOp::Relu) => go(v, &|x| max_num(x, 0.0)),
+        Some(UnaryOp::Relu) => go(v, bias, |x| max_num(x, 0.0)),
         Some(UnaryOp::Sigmoid) => simd::sigmoid_bias_inplace(v, bias),
         Some(UnaryOp::Tanh) => simd_log_tanh::tanh_bias_inplace(v, bias),
-        Some(UnaryOp::LeakyRelu(a)) => go(v, &|x| if x > 0.0 { x } else { a * x }),
-        Some(UnaryOp::Hardswish) => go(v, &hardswish_scalar),
+        Some(UnaryOp::LeakyRelu(a)) => go(v, bias, |x| if x > 0.0 { x } else { a * x }),
+        Some(UnaryOp::Hardswish) => go(v, bias, hardswish_scalar),
         Some(op) => {
-            go(v, &|x| x);
+            go(v, bias, |x| x);
             let y = unary(op, v, &Layout::contiguous(crate::Shape::new(&[v.len()])));
             v.copy_from_slice(&y);
             super::recycle(y);

@@ -285,7 +285,17 @@ mod tests {
             for (name, dl, src, sl) in cases {
                 let (mut got, mut want) = (base_a.clone(), base_a.clone());
                 binary_inplace(op, &mut got, dl, src, sl);
-                super::super::fill_rows_inplace(&mut want, dl, src, sl, |x, y| apply_scalar(op, x, y));
+                let dims = dl.dims();
+                for flat in 0..dl.numel() {
+                    let (mut rem, mut di, mut si) = (flat, dl.offset(), sl.offset());
+                    for (&d, (&ds, &ss)) in dims.iter().zip(dl.strides().iter().zip(sl.strides())).rev() {
+                        let idx = rem % d;
+                        rem /= d;
+                        di += idx * ds;
+                        si += idx * ss;
+                    }
+                    want[di] = apply_scalar(op, want[di], src[si]);
+                }
                 assert_same_slice(&got, &want, &format!("{name} {op:?}"));
             }
         }

@@ -3,7 +3,7 @@
 
 use super::super::pool_alloc::alloc_uninit;
 use super::super::{CHUNK, PAR_MIN, par_chunks, par_for};
-use super::{SendPtr, copy_strided_into_slice};
+use super::{SendPtr, copy_strided_into_slice, copy_strided_with_plan};
 use crate::Layout;
 use crate::layout::RowPlan;
 
@@ -759,7 +759,7 @@ pub(crate) fn copy_strided_f32_into_slice(src: &[f32], layout: &Layout, out: &mu
         );
         return;
     }
-    copy_strided_into_slice(src, layout, out);
+    copy_strided_with_plan(src, &plan, out);
 }
 
 /// [`copy_strided_f32_into_slice`] into a caller-provided `Vec<f32>` of `layout.numel()` elements.

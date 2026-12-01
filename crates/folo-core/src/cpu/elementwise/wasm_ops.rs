@@ -148,23 +148,27 @@ pub(super) fn try_unary_backward_wasm(
 
 /// Wasm SIMD128 fused `v[i] = op(v[i] + bias)` for `None`, `Relu`, `LeakyRelu`, and `Hardswish`.
 pub(super) fn try_bias_act_inplace_wasm(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) -> bool {
-    let bv = f32x4_splat(bias);
-    let run = |v: &mut [f32], vop: &dyn Fn(v128) -> v128, sop: &dyn Fn(f32) -> f32| {
+    #[inline(always)]
+    fn run(v: &mut [f32], bias: f32, vop: impl Fn(v128) -> v128, sop: impl Fn(f32) -> f32) {
+        let bv = f32x4_splat(bias);
         run_inplace_chunks(v, |x| vop(f32x4_add(x, bv)))
             .iter_mut()
             .for_each(|slot| *slot = sop(*slot + bias));
-    };
+    }
     let zero = f32x4_splat(0.0);
     match op {
-        None => run(v, &|x| x, &|s| s),
-        Some(UnaryOp::Relu) => run(v, &|x| f32x4_pmax(zero, x), &|s| max_num(s, 0.0)),
+        None => run(v, bias, |x| x, |s| s),
+        Some(UnaryOp::Relu) => run(v, bias, |x| f32x4_pmax(zero, x), |s| max_num(s, 0.0)),
         Some(UnaryOp::LeakyRelu(a)) => {
             let av = f32x4_splat(a);
-            run(v, &|x| v128_bitselect(x, f32x4_mul(av, x), f32x4_gt(x, zero)), &|s| {
-                if s > 0.0 { s } else { a * s }
-            });
+            run(
+                v,
+                bias,
+                |x| v128_bitselect(x, f32x4_mul(av, x), f32x4_gt(x, zero)),
+                |s| if s > 0.0 { s } else { a * s },
+            );
         }
-        Some(UnaryOp::Hardswish) => run(v, &hardswish4, &hardswish_scalar),
+        Some(UnaryOp::Hardswish) => run(v, bias, hardswish4, hardswish_scalar),
         _ => return false,
     }
     true
