@@ -102,10 +102,9 @@ pub(crate) fn for_each<T: Send>(pool: Option<&Pool>, tasks: Vec<T>, f: &(dyn Fn(
     match pool {
         Some(pool) if tasks.len() > 1 => {
             let queue = Mutex::new(tasks);
-            pool.run(&|| {
-                while let Some(t) = lock(&queue).pop() {
-                    f(t);
-                }
+            pool.run(&|| loop {
+                let Some(t) = lock(&queue).pop() else { break };
+                f(t);
             });
         }
         _ => tasks.into_iter().for_each(f),
@@ -489,6 +488,40 @@ mod tests {
             n.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(n.load(Ordering::Relaxed), pool.threads());
+    }
+
+    #[test]
+    fn for_each_runs_tasks_concurrently() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let pool = Pool::new(1);
+        let gate = (Mutex::new(0usize), Condvar::new());
+        let concurrent = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for_each(Some(&pool), vec![0u8, 1], &|_| {
+            let mut entered = lock(&gate.0);
+            *entered += 1;
+            if *entered >= 2 {
+                concurrent.store(true, Ordering::Relaxed);
+                gate.1.notify_all();
+                return;
+            }
+            while *entered < 2 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, wait) = gate.1.wait_timeout(entered, rem).unwrap_or_else(|e| e.into_inner());
+                entered = g;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+        });
+        assert!(
+            concurrent.load(Ordering::Relaxed),
+            "for_each serialized tasks instead of running concurrently"
+        );
     }
 
     #[test]

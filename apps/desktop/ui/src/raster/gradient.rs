@@ -291,8 +291,14 @@ impl ShadowShape {
                 row_of.push(r);
                 continue;
             }
-            let ys: [f32; 4] = std::array::from_fn(|i| start + step * (i as f32 + 0.5));
-            let wt = ys.map(|y| gaussian(y, sigma) * step);
+            let mut ys = [0f32; 4];
+            let mut wt = [0f32; 4];
+            let mut y = start + step * 0.5;
+            for i in 0..4 {
+                ys[i] = y;
+                wt[i] = gaussian(y, sigma) * step;
+                y += step;
+            }
             let curved = |corner: f32| -> [f32; 4] {
                 std::array::from_fn(|i| {
                     let delta = (hs[1] - corner - (py - ys[i]).abs()).min(0.);
@@ -305,7 +311,9 @@ impl ShadowShape {
                 let c = if x < 0. { &cl } else { &cr };
                 let mut sum = 0.;
                 for i in 0..4 {
-                    sum += 0.5 * (erf((x + c[i]) * k) - erf((x - c[i]) * k)) * wt[i];
+                    let lo = 0.5 + 0.5 * erf((x - c[i]) * k);
+                    let hi = 0.5 + 0.5 * erf((x + c[i]) * k);
+                    sum += (hi - lo) * wt[i];
                 }
                 *a = sum;
             }

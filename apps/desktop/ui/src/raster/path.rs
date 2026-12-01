@@ -382,6 +382,9 @@ mod tests {
             assert_eq!(covered(triangle_coverage(&rect_tris(0., 0., x1, 4.), OPEN, r4)[6]), want);
         }
         let one = tri([(0., 0.), (4., 0.), (0., 4.)]);
+        let reversed = tri([(0., 0.), (0., 4.), (4., 0.)]);
+        assert_eq!(triangle_coverage(&one, OPEN, r4)[0], 0b01_01_01_01);
+        assert_eq!(triangle_coverage(&reversed, OPEN, r4), triangle_coverage(&one, OPEN, r4));
         assert_eq!(triangle_coverage(&one.repeat(4), OPEN, r4)[0], 0xff);
         assert_eq!(triangle_coverage(&one.repeat(2), OPEN, r4)[0], 0b10_10_10_10);
 
@@ -414,7 +417,15 @@ mod tests {
             let (w, h) = (rect.width().max(0) as usize, rect.height().max(0) as usize);
             let (mut bits, clip) = (vec![0u8; w * h], clip.map(fixed));
             for t in tris.as_chunks::<3>().0 {
-                let Some((_, edges)) = tri_setup(t) else { continue };
+                let mut v = t.map(|p| (fixed(p.x.0), fixed(p.y.0)));
+                let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0);
+                if area == 0 {
+                    continue;
+                }
+                if area < 0 {
+                    v.swap(1, 2);
+                }
+                let edges = [Edge::new(v[0], v[1]), Edge::new(v[1], v[2]), Edge::new(v[2], v[0])];
                 for j in rect.y0..rect.y1 {
                     let row = (j - rect.y0) as usize * w;
                     for (k, &(ox, oy)) in SAMPLES.iter().enumerate() {
@@ -424,7 +435,10 @@ mod tests {
                         }
                         for i in rect.x0..rect.x1 {
                             let sx = i as i64 * 256 + 128 + ox;
-                            if sx >= clip[0] && sx < clip[2] && edges.iter().all(|e| e.eval(sx, sy) >= 0) {
+                            if sx >= clip[0]
+                                && sx < clip[2]
+                                && edges.iter().all(|e| e.dx * (sy - e.ay) - e.dy * (sx - e.ax) >= e.min)
+                            {
                                 let b = &mut bits[row + (i - rect.x0) as usize];
                                 if (*b >> (2 * k)) & COUNT_MAX != COUNT_MAX {
                                     *b += 1 << (2 * k);

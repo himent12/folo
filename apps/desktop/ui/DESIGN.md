@@ -172,7 +172,7 @@ except inside an opacity group (below), where it is applied right after paint by
 A full frame is GPUI's pipeline (`window/draw.rs`): render the root view, lay it out with taffy, prepaint,
 paint into a `Scene`, then rasterize and present the damage. Three things keep it cheap without changing a pixel:
 
-- **Opacity groups** (`ui/src/opacity.rs`, `window/paint_animation.rs`, `elements/animation.rs`). An element
+- **Opacity groups** (`ui/src/opacity.rs`, `window/draw.rs`, `elements/animation.rs`). An element
   whose only animated property is its opacity uses `AnimationExt::with_opacity_animation` (the app's breathing
   status dot, its appear fade and its skeleton shimmer). A full frame paints it once inside an opacity group:
   its primitives at their base colours, the scene recording which span of primitives belongs to which group

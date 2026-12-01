@@ -411,14 +411,23 @@ impl DispatchTree {
                 stop.tab_stop && self.tab_stop_last_index.get(&stop.focus_id) == Some(&ix)
             })
         };
-        let pick = |iter: Box<dyn Iterator<Item = usize> + '_>| {
-            if reverse { iter.max_by_key(|&ix| key(ix)) } else { iter.min_by_key(|&ix| key(ix)) }
+        let found = match (anchor, reverse) {
+            (Some(anchor), false) => {
+                candidates().filter(|ix| key(*ix) > key(anchor)).min_by_key(|ix| key(*ix))
+            }
+            (Some(anchor), true) => {
+                candidates().filter(|ix| key(*ix) < key(anchor)).max_by_key(|ix| key(*ix))
+            }
+            (None, _) => None,
         };
-        let after = anchor.and_then(|a| {
-            let ak = key(a);
-            pick(Box::new(candidates().filter(move |&ix| if reverse { key(ix) < ak } else { key(ix) > ak })))
+        let found = found.or_else(|| {
+            if reverse {
+                candidates().max_by_key(|ix| key(*ix))
+            } else {
+                candidates().min_by_key(|ix| key(*ix))
+            }
         });
-        after.or_else(|| pick(Box::new(candidates()))).map(|ix| self.tab_stops[ix].focus_id)
+        found.map(|ix| self.tab_stops[ix].focus_id)
     }
 }
 
