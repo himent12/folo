@@ -88,6 +88,7 @@ fn bn_cpu_ref(
 #[allow(clippy::too_many_arguments)]
 fn check_bn_outputs(
     shape: [usize; 4],
+    dt: DType,
     mean: &Tensor,
     inv: &Tensor,
     y: &Tensor,
@@ -101,6 +102,7 @@ fn check_bn_outputs(
     let c = shape[1];
     assert_close_t(mean, &Tensor::from_slice(&r.mean, [c]).unwrap(), m_tol, m_tol, &format!("{tag} m"));
     assert_close_t(inv, &Tensor::from_slice(&r.inv, [c]).unwrap(), m_tol, m_tol, &format!("{tag} inv"));
+    assert_eq!(y.dtype(), dt, "{tag} y dtype");
     assert_close_t(
         &y.to_dtype(DType::F32).unwrap(),
         &Tensor::from_slice(&r.y, shape).unwrap(),
@@ -108,6 +110,7 @@ fn check_bn_outputs(
         y_tol,
         &format!("{tag} y"),
     );
+    assert_eq!(dx.dtype(), dt, "{tag} dx dtype");
     assert_close_t(
         &dx.to_dtype(DType::F32).unwrap(),
         &Tensor::from_slice(&r.dx, shape).unwrap(),
@@ -191,6 +194,7 @@ fn batch_norm_tiers_strided_and_finite_diff() {
             let tag = format!("bn {label} strided={} portable={portable}", pad_c > 0);
             check_bn_outputs(
                 shape,
+                DType::F32,
                 &out.mean,
                 &out.invstd,
                 &out.y,
@@ -221,9 +225,9 @@ fn batch_norm_tiers_strided_and_finite_diff() {
                     .batch_norm_act_train_backward(&g16_v, &w_g, &b_g, &o16.mean, &o16.invstd, act)
                     .unwrap()
                     .unwrap();
-                assert_eq!((o16.y.dtype(), dx16.dtype()), (DType::F16, DType::F16));
                 check_bn_outputs(
                     shape,
+                    DType::F16,
                     &o16.mean,
                     &o16.invstd,
                     &o16.y,

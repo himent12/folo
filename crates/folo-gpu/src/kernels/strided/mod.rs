@@ -738,10 +738,14 @@ fn move_indexed_impl(
     if mode == 2 && idx.len != n {
         return Err(shape_err(format!("gather: {} indices for {n} outputs", idx.len)));
     }
-    let name = if mode == 1 { "index_select" } else { "gather" };
-    check_buf_elems(x, prod(&[outer, d, inner])?, elem, &format!("{name} input"))?;
-    check_buf_elems(out, n, elem, &format!("{name} output"))?;
-    idx.check(&format!("{name} indices"))?;
+    let (in_lbl, out_lbl, idx_lbl): (&'static str, &'static str, &'static str) = if mode == 1 {
+        ("index_select input", "index_select output", "index_select indices")
+    } else {
+        ("gather input", "gather output", "gather indices")
+    };
+    check_buf_elems(x, prod(&[outer, d, inner])?, elem, in_lbl)?;
+    check_buf_elems(out, n, elem, out_lbl)?;
+    idx.check(idx_lbl)?;
     if n == 0 {
         return Ok(());
     }

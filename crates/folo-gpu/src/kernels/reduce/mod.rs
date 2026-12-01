@@ -45,7 +45,9 @@ fn gen_rows_main(sg: bool) -> String {
          \x20   let nan_v = isnan1(acc); let mask = subgroupBallot(nan_v).x;\n\
          \x20   let nan_lane = select(0u, firstTrailingBit(mask), mask != 0u);\n\
          \x20   let clean = select(acc, identity(), nan_v);\n\
-         \x20   r_sg = select(select(subgroupMin(clean), subgroupMax(clean), OP == 1u), subgroupShuffle(acc, nan_lane), mask != 0u);\n\
+         \x20   var r_clean: f32;\n\
+         \x20   if (OP == 1u) { r_clean = subgroupMax(clean); } else { r_clean = subgroupMin(clean); }\n\
+         \x20   r_sg = select(r_clean, subgroupShuffle(acc, nan_lane), mask != 0u);\n\
          \x20 }\n\
          \x20 if (lane == 0u) { partial[min(sgid, 7u)] = r_sg; }\n  workgroupBarrier();\n\
          \x20 if (lid == 0u && row < rows) {\n\

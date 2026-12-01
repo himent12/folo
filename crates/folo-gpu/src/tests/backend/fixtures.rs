@@ -216,10 +216,15 @@ pub(super) fn check_f16_fwd_bwd<F>(
     let gc = yc.backward_with(&gy.to_dtype(DType::F32).unwrap()).unwrap();
     let gg = yg.backward_with(&gy.to_device(dev).unwrap()).unwrap();
     for (i, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
-        if let (Some(a), Some(b)) = (gc.get(c), gg.get(g)) {
-            assert_eq!(b.dtype(), DType::F16, "{what}: grad {i} dtype");
-            let tol = bwd_tols.get(i).copied().unwrap_or_else(|| *bwd_tols.last().unwrap());
-            assert_close_t(&b.to_dtype(DType::F32).unwrap(), a, tol, tol, &format!("{what} grad {i}"));
+        match (gc.get(c), gg.get(g)) {
+            (Some(a), Some(b)) => {
+                assert!(b.device().is_gpu(), "{what}: grad {i} left the GPU");
+                assert_eq!(b.dtype(), DType::F16, "{what}: grad {i} dtype");
+                let tol = bwd_tols.get(i).copied().unwrap_or_else(|| *bwd_tols.last().unwrap());
+                assert_close_t(&b.to_dtype(DType::F32).unwrap(), a, tol, tol, &format!("{what} grad {i}"));
+            }
+            (None, None) => {}
+            (a, b) => panic!("{what}: grad {i} present on cpu {} / gpu {}", a.is_some(), b.is_some()),
         }
     }
 }

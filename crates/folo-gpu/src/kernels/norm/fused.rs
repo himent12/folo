@@ -92,6 +92,7 @@ pub(super) fn push_wg_sum2(
                  \x20 if (lid == 0u) {{ {on_zero} }}\n"
             );
         } else {
+            debug_assert_eq!(wg, 256);
             let _ = write!(
                 s,
                 "  if (lid == 0u) {{\n\

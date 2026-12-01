@@ -373,9 +373,9 @@ fn arg_reduce_rows_vec4_split_k_and_nan_ties_match_cpu() {
         f.ctx.upload(bytemuck::cast_slice(&[0u32])).unwrap(),
     );
     let tr_sc = f.groups(|| scale_many(&f.ctx, &xs, f1.raw(), f2.raw()).unwrap()).1;
-    assert_eq!((tr_sc[0].1, tr_sc[1].1), ([3, 1, 1], [2, 1, 1]));
+    assert_eq!(tr_sc.iter().map(|t| t.1).collect::<Vec<_>>(), vec![[3, 1, 1], [2, 1, 1]]);
     let tr_un = f.groups(|| unscale_check_many(&f.ctx, &xs, 0.5, flag.raw()).unwrap()).1;
-    assert_eq!((tr_un[0].1, tr_un[1].1), ([3, 1, 1], [2, 1, 1]));
+    assert_eq!(tr_un.iter().map(|t| t.1).collect::<Vec<_>>(), vec![[3, 1, 1], [2, 1, 1]]);
     for (b, n) in ps.iter().zip(lens) {
         let got: Vec<f32> = bytemuck::pod_collect_to_vec(&f.ctx.read(b.raw(), 0, (n * 4) as u64).unwrap());
         assert!(got.iter().all(|&v| (v - 0.7375).abs() < 1e-6), "n={n}: {got:?}");
