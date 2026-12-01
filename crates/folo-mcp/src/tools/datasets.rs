@@ -622,14 +622,14 @@ mod tests {
             gpu_pool: None,
         })
         .unwrap();
-        let (url, srv) = spawn_canned_http(vec![
+        let srv = spawn_canned_http(vec![
             ("200 OK", r#"{"status":"ok","version":"0.1.0","mock":false,"features":[]}"#.into()),
             ("200 OK", sys_body),
         ]);
-        let server = proxy_mcp(&url, home.path(), true);
+        let server = proxy_mcp(&srv.url, home.path(), true);
         let args = json!({ "name": "s", "images": 4, "classes": ["circle"], "imgsz": 64 });
         assert_eq!(call_code(&server, "create_synthetic_dataset", args).await, "path_outside_data_dir");
-        let reqs = srv.join().unwrap();
+        let reqs = srv.finish();
         assert!(reqs[0].starts_with("GET /api/health") && reqs[1].starts_with("GET /api/system"));
     }
 }

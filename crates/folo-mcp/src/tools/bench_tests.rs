@@ -504,15 +504,15 @@ async fn create_benchmark_reports_true_num_classes_above_100() {
         "source_name": "many", "images": 1, "boxes": 1, "class_boxes": vec![0u64; 105],
         "plan": { "conditions": [] }, "seed": 0, "fingerprint": "fp", "entries": 0, "best": null, "active": false
     });
-    let (url, srv) = spawn_canned_http(vec![
+    let srv = spawn_canned_http(vec![
         ("201 Created", bench.to_string()),
         ("200 OK", json!({ "benchmarks": [bench] }).to_string()),
     ]);
-    let s = proxy_mcp_features(&url, home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
+    let s = proxy_mcp_features(&srv.url, home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
     let args = json!({ "name": "many-classes", "dataset_id": "ds_1", "plan": { "conditions": [] } });
     assert_eq!(ok(&s, "create_benchmark", args).await["num_classes"], 105);
     assert_eq!(ok(&s, "list_benchmarks", json!({})).await["items"][0]["num_classes"], 105);
-    srv.join().unwrap();
+    srv.finish();
 }
 
 #[tokio::test]
@@ -539,15 +539,15 @@ async fn start_bench_entry_preserves_score_when_result_fetch_fails() {
         json!([0.7, 0.85]),
     );
     let err_503 = r#"{"error":{"code":"internal","message":"result temporarily unavailable","hint":null}}"#;
-    let (url, srv) = spawn_canned_http(vec![
+    let srv = spawn_canned_http(vec![
         ("201 Created", open),
         ("200 OK", done),
         ("503 Service Unavailable", err_503.into()),
     ]);
-    let s = proxy_mcp_features(&url, home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
+    let s = proxy_mcp_features(&srv.url, home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
     let args = json!({ "benchmark_id": "bn_1", "predictions_file": "preds.jsonl", "name": "ext" });
     let res = ok(&s, "start_bench_entry", args).await;
-    srv.join().unwrap();
+    srv.finish();
     assert_eq!(res["status"], "done");
     assert!((res["score"].as_f64().unwrap() - 78.4).abs() < 1e-4, "{res}");
 }

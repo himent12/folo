@@ -537,19 +537,19 @@ fn fit_val_result(result: &mut ValToolResult) -> bool {
     omitted
 }
 
-/// Reads a regular file up to `max_bytes`, mapping `NotFound` to `path_not_found` and oversize via `on_too_large`.
+fn path_not_found(shown: &str) -> Error {
+    Error::new(http::StatusCode::NOT_FOUND, "path_not_found", format!("{shown} does not exist"))
+}
+
+/// Reads a regular file up to `max_bytes`, mapping metadata errors via `on_meta_err` and oversize via `on_too_large`.
 fn read_bounded_file(
     path: &Path,
     max_bytes: u64,
+    on_meta_err: impl FnOnce(&str, std::io::Error) -> Error,
     on_too_large: impl FnOnce(&str, u64) -> Error,
 ) -> Result<(String, Vec<u8>), Error> {
     let shown = folo_api::json::path(path);
-    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            Error::new(http::StatusCode::NOT_FOUND, "path_not_found", format!("{shown} does not exist"))
-        }
-        _ => Error::internal(format!("reading {shown}: {e}")),
-    })?;
+    let meta = std::fs::metadata(path).map_err(|e| on_meta_err(&shown, e))?;
     if !meta.is_file() {
         return Err(invalid_arguments(format!("{shown} is not a file")));
     }
@@ -562,9 +562,17 @@ fn read_bounded_file(
 
 /// Reads and validates a `ThresholdCalibration` JSON file saved by `folo val --save-thresholds`.
 fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
-    let (shown, bytes) = read_bounded_file(path, MAX_THRESHOLDS_BYTES, |shown, len| {
-        invalid_arguments(format!("{shown} is too large ({len} bytes, max {MAX_THRESHOLDS_BYTES})"))
-    })?;
+    let (shown, bytes) = read_bounded_file(
+        path,
+        MAX_THRESHOLDS_BYTES,
+        |shown, e| match e.kind() {
+            std::io::ErrorKind::NotFound => path_not_found(shown),
+            _ => Error::internal(format!("reading {shown}: {e}")),
+        },
+        |shown, len| {
+            invalid_arguments(format!("{shown} is too large ({len} bytes, max {MAX_THRESHOLDS_BYTES})"))
+        },
+    )?;
     let cal: ThresholdCalibration = serde_json::from_slice(&bytes)
         .map_err(|e| invalid_arguments(format!("{shown} is not valid ThresholdCalibration JSON: {e}")))?;
     cal.validate().map_err(|e| invalid_arguments(format!("{shown}: {e}")))?;
@@ -637,7 +645,12 @@ fn build_predict_options(p: &PredictCommon) -> Result<PredictOptions, Error> {
 
 /// Reads an image file for inference (non-empty, at most 64 MiB).
 fn read_image(path: &Path) -> Result<Vec<u8>, Error> {
-    let (_, bytes) = read_bounded_file(path, MAX_IMAGE_BYTES, |shown, _| too_large(shown))?;
+    let (_, bytes) = read_bounded_file(
+        path,
+        MAX_IMAGE_BYTES,
+        |shown, _| path_not_found(shown),
+        |shown, _| too_large(shown),
+    )?;
     if bytes.is_empty() {
         return Err(invalid_arguments("image must not be empty"));
     }

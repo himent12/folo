@@ -187,3 +187,30 @@ async fn proxied_predict_gates_and_forwards_tile_and_tta_options() {
 
     srv.shutdown().await;
 }
+
+#[test]
+fn read_image_and_read_thresholds_preserve_metadata_error_mappings() {
+    let dir = folo_test_support::TestDir::new("mcp-read-bounded-meta");
+    let missing = dir.join("missing.bin");
+    for err in [super::read_image(&missing).unwrap_err(), super::read_thresholds(&missing).unwrap_err()] {
+        assert_eq!((err.status.as_u16(), err.body.code.as_str()), (404, "path_not_found"));
+        assert!(err.body.message.ends_with("does not exist"), "{}", err.body.message);
+        assert!(err.body.hint.is_none(), "{:?}", err.body.hint);
+    }
+
+    // Embedded NUL causes a non-`NotFound` (`InvalidInput`) `std::fs::metadata` failure on Unix and Windows.
+    let invalid = std::path::Path::new("bad\0path");
+    let img_err = super::read_image(invalid).unwrap_err();
+    assert_eq!((img_err.status.as_u16(), img_err.body.code.as_str()), (404, "path_not_found"));
+    assert_eq!(img_err.body.message, format!("{} does not exist", folo_api::json::path(invalid)));
+    assert!(img_err.body.hint.is_none());
+
+    let thr_err = super::read_thresholds(invalid).unwrap_err();
+    assert_eq!((thr_err.status.as_u16(), thr_err.body.code.as_str()), (500, "internal"));
+    assert!(
+        thr_err.body.message.starts_with(&format!("reading {}:", folo_api::json::path(invalid))),
+        "{}",
+        thr_err.body.message
+    );
+    assert!(thr_err.body.hint.is_none());
+}

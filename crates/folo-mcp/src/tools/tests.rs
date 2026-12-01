@@ -15,7 +15,7 @@ use harness::*;
 pub(super) mod harness {
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use folo_server::Store;
     use serde_json::Value;
@@ -134,7 +134,7 @@ pub(super) mod harness {
                 let _ = tx.send(());
             }
             if let Some(task) = self.task.take() {
-                let _ = task.await;
+                task.await.unwrap().unwrap();
             }
         }
     }
@@ -179,18 +179,77 @@ pub(super) mod harness {
         }
     }
 
-    /// Spawns a one-shot HTTP server serving sequential `(status, json_body)` responses and returning raw requests.
-    pub(in crate::tools) fn spawn_canned_http(
-        responses: Vec<(&'static str, String)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    /// Cancellable one-shot HTTP server serving sequential `(status, json_body)` responses on a background thread.
+    pub(in crate::tools) struct CannedHttp {
+        pub url: String,
+        addr: std::net::SocketAddr,
+        expected: usize,
+        stop: Arc<AtomicBool>,
+        served: Arc<AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<Vec<String>>>,
+    }
+
+    impl CannedHttp {
+        fn cancel_and_join(&mut self) -> Option<std::thread::Result<Vec<String>>> {
+            let handle = self.handle.take()?;
+            self.stop.store(true, Ordering::SeqCst);
+            if self.served.load(Ordering::SeqCst) < self.expected {
+                let _ =
+                    std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(200));
+            }
+            Some(handle.join())
+        }
+
+        /// Stops the listener without waiting for unconsumed responses and returns requests received so far.
+        pub fn stop(mut self) -> Vec<String> {
+            self.cancel_and_join().expect("CannedHttp handle missing").unwrap()
+        }
+
+        /// Stops the listener and asserts that every canned response was consumed before returning the requests.
+        pub fn finish(self) -> Vec<String> {
+            let expected = self.expected;
+            let reqs = self.stop();
+            assert_eq!(
+                reqs.len(),
+                expected,
+                "canned HTTP server expected {expected} request(s), got {}: {reqs:?}",
+                reqs.len()
+            );
+            reqs
+        }
+    }
+
+    impl Drop for CannedHttp {
+        fn drop(&mut self) {
+            let _ = self.cancel_and_join();
+        }
+    }
+
+    /// Spawns a cancellable one-shot HTTP server serving sequential `(status, json_body)` responses.
+    pub(in crate::tools) fn spawn_canned_http(responses: Vec<(&'static str, String)>) -> CannedHttp {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let expected = responses.len();
+        let stop = Arc::new(AtomicBool::new(false));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (stop_bg, served_bg) = (Arc::clone(&stop), Arc::clone(&served));
         let handle = std::thread::spawn(move || {
             let mut requests = Vec::with_capacity(responses.len());
             for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let timeout = Some(std::time::Duration::from_secs(5));
+                let _ = stream.set_read_timeout(timeout);
+                let _ = stream.set_write_timeout(timeout);
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let (mut raw, mut content_len) = (String::new(), 0usize);
                 loop {
@@ -214,6 +273,7 @@ pub(super) mod harness {
                     raw.push_str(&String::from_utf8_lossy(&req_body));
                 }
                 requests.push(raw);
+                served_bg.fetch_add(1, Ordering::SeqCst);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -222,7 +282,7 @@ pub(super) mod harness {
             }
             requests
         });
-        (url, handle)
+        CannedHttp { url, addr, expected, stop, served, handle: Some(handle) }
     }
 
     pub(in crate::tools) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
@@ -705,13 +765,28 @@ async fn train_auto_batch_schema_validation_and_proxy_capability() {
         );
     }
 
-    let (url, srv) = spawn_canned_http(vec![(
+    let srv = spawn_canned_http(vec![(
         "404 Not Found",
         r#"{"error":{"code":"run_not_found","message":"missing","hint":null}}"#.into(),
     )]);
-    let old_http = crate::proxy::HttpStore::new(&url, None).assume_features(vec!["vision_bench".into()]);
+    let old_http = crate::proxy::HttpStore::new(&srv.url, None).assume_features(vec!["vision_bench".into()]);
     let nulls = json!({ "auto_batch": null, "auto_batch_target": null }).as_object().unwrap().clone();
     assert_eq!(old_http.resume_run("run_1", &nulls).unwrap_err().body.code, "run_not_found");
-    let raw = &srv.join().unwrap()[0];
+    let raw = &srv.finish()[0];
     assert!(raw.contains("\"resume_run_id\":\"run_1\"") && !raw.contains("auto_batch"), "{raw}");
+}
+
+#[test]
+fn canned_http_cancels_cleanly_on_early_exit() {
+    let dropped = spawn_canned_http(vec![("200 OK", "{}".into()), ("200 OK", "{}".into())]);
+    drop(dropped);
+
+    let stopped = spawn_canned_http(vec![("200 OK", "{}".into()), ("200 OK", "{}".into())]);
+    assert!(stopped.stop().is_empty());
+
+    let missing_probe = std::panic::catch_unwind(|| {
+        let srv = spawn_canned_http(vec![("200 OK", "{}".into())]);
+        let _ = srv.finish();
+    });
+    assert!(missing_probe.is_err(), "finish() must fail promptly when expected requests were never sent");
 }
