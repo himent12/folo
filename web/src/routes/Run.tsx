@@ -148,7 +148,8 @@ export default function Run() {
   const classes = computed(() => dataset.get()?.classes ?? (recorded.get()?.classes.length ? recorded.get()!.classes : runModel.get()?.classes) ?? NO_CLASSES);
   const evalOn = computed(() => (!datasetGone.get() ? runEvalSource(dataset.get()) : (void live.version, goneEvalOn(datasetName.get() ?? null, live.logs))));
   const splitNotice = computed(() => (evalOn.get() ? fallbackNotice(evalOn.get()!) : null));
-  effect(() => setCrumbs({ label: 'Runs', path: '/runs' }, { label: run.get()?.name ?? id.get() }));
+  const crumbName = computed(() => run.get()?.name ?? id.get());
+  effect(() => setCrumbs({ label: 'Runs', path: '/runs' }, { label: crumbName.get() }));
 
   const stepCount = computed(() => (void live.version, live.steps.length));
   const epochsDone = computed(() => (void live.version, live.epochs.length));

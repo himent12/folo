@@ -413,9 +413,10 @@ describe('runExport, CheckpointCli & Compare export', () => {
 
     click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Make ${runs[1]!.name} the baseline"]`, target)!);
     click(csvBtn);
+    expect(dl.clicked).toHaveLength(1);
     expect(dl.created).toHaveLength(1);
     expect(pendingBlobRevokeCount()).toBe(1);
-    expect(await dl.created[0]!.blob.text()).toContain(`${runs[1]!.name} (baseline)`);
+    expect(await dl.clicked[0]!.blob.text()).toContain(`${runs[1]!.name} (baseline)`);
     revokePendingBlobUrls();
 
     router.go(`/runs/compare?ids=${runs[0]!.id}`, { replace: true }); flushSync();

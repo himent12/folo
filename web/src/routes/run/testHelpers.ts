@@ -21,20 +21,24 @@ export function findControl<T extends HTMLElement = HTMLButtonElement>(root: Par
   return found;
 }
 
-/** Spies on Blob object URLs and `<a download>` clicks with strict filename lookup (restored by teardownRoute). */
+/** Spies on Blob object URLs and `<a download>` clicks with strict filename/href lookup (restored by teardownRoute). */
 export function mockDownloads(prefix = 'blob:test/') {
-  const created: Array<{ blob: Blob; url: string }> = [], revoked: string[] = [], clicked: Array<{ href: string; download: string }> = [];
+  const created: Array<{ blob: Blob; url: string }> = [], revoked: string[] = [], clicked: Array<{ href: string; download: string; blob: Blob }> = [];
   vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => { const url = `${prefix}${created.length}`; created.push({ blob: b as Blob, url }); return url; });
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => revoked.push(u));
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { clicked.push({ href: this.href, download: this.download }); });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    if (!this.hasAttribute('download')) return;
+    const href = this.getAttribute('href') ?? '';
+    const entry = created.find((x) => x.url === href);
+    if (!entry) throw new Error(`Missing blob for download href: ${href}`);
+    clicked.push({ href, download: this.download, blob: entry.blob });
+  });
   return {
     created, revoked, clicked,
     async textOf(download: string): Promise<string> {
       const c = clicked.find((x) => x.download === download);
       if (!c) throw new Error(`Download "${download}" not found among [${clicked.map((x) => x.download).join(', ')}]`);
-      const entry = created.find((x) => x.url === c.href);
-      if (!entry) throw new Error(`Blob for "${download}" (${c.href}) not found`);
-      return entry.blob.text();
+      return c.blob.text();
     },
   };
 }

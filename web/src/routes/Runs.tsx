@@ -497,8 +497,9 @@ css`
     .r-text { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
     .r-name { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
     .r-name .name, .r-val { min-width: 0; font-weight: var(--weight-medium); }
-    .r-meta, .r-cause, .r-age { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+    .r-meta, .r-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
     .r-cause { color: var(--text-secondary); }
+    .r-age { font-size: var(--type-sm-size); color: var(--text-tertiary); }
     .sk .r-text { gap: var(--space-2); }
     .r-end { flex-shrink: 0; display: grid; justify-items: end; gap: 2px; }
     .r-prog { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; transform-origin: left; background: var(--accent-line); }
