@@ -1,97 +1,88 @@
 //! Input dispatch, in the order of GPUI 0.2.2's `window.rs`. Owner tag: `"window"`.
 //!
-//! Mouse events are hit-tested against the rendered frame (the cursor is reset when the hovered set
-//! changes) and dispatched to its mouse listeners in capture (paint order) then bubble (reverse paint
-//! order) phases, honouring `stop_propagation` and `prevent_default`; file drags become an active drag
-//! carrying `ExternalPaths` and the matching mouse events. Key events walk the dispatch tree along the
-//! focus path: first the keymap (bindings under the path's contexts, each action dispatched capture,
-//! bubble, then to the app's global handlers until one is handled), then the key listeners (capture root
-//! to leaf, bubble leaf to root), then, when nothing handled a key that types text, the text goes to the
-//! focused input handler. Window control areas answer the platform's hit test.
+//! Mouse events hit-test against the rendered frame and run capture (paint order) then bubble (reverse
+//! paint order), honouring `stop_propagation` and `prevent_default`. Key events walk the focus path:
+//! keymap bindings first (global/window capture, window/global bubble), then key listeners, then text
+//! input when unhandled on a platform without OS text input.
 
 use std::any::Any;
 
 use crate::{
-    Action, AnyDrag, App, DispatchEventResult, DispatchPhase, ExternalPaths, FileDropEvent, KeyDownEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    ScrollWheelEvent, Window, WindowControlArea,
+    Action, AnyDrag, App, Bounds, DispatchEventResult, DispatchPhase, ExternalPaths, FileDropEvent,
+    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollWheelEvent, Window, WindowControlArea,
     window::{AnyMouseListener, DispatchNodeId, MouseDownEntry, MouseMoveEntry},
 };
 
+fn walk_path(
+    path: &[DispatchNodeId],
+    phase: DispatchPhase,
+    mut f: impl FnMut(DispatchNodeId) -> bool,
+) -> bool {
+    match phase {
+        DispatchPhase::Capture => path.iter().all(|&id| f(id)),
+        DispatchPhase::Bubble => path.iter().rev().all(|&id| f(id)),
+    }
+}
+
+fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
+    match event {
+        PlatformInput::MouseMove(e) => Some(e.position),
+        PlatformInput::MouseDown(e) => Some(e.position),
+        PlatformInput::MouseUp(e) => Some(e.position),
+        PlatformInput::ScrollWheel(e) => Some(e.position),
+        _ => None,
+    }
+}
+
 impl Window {
-    /// The `on_input` callback: updates mouse position and modifiers, then dispatches. The result tells the
-    /// platform whether the event is still unhandled (`propagate`) and whether a handler prevented its
-    /// default (a caption press then stays with the app).
+    fn sync_pressed_button(&mut self, button: Option<MouseButton>) {
+        match button {
+            Some(btn) if !self.pressed_buttons.contains(&btn) => self.pressed_buttons.push(btn),
+            Some(_) => {}
+            None => self.pressed_buttons.clear(),
+        }
+    }
+
+    /// The `on_input` callback: updates mouse/modifier state, translates file drops, then dispatches.
     pub(crate) fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         cx.propagate_event = true;
         self.default_prevented = false;
 
+        match &event {
+            PlatformInput::MouseMove(e) => {
+                self.mouse_position = e.position;
+                self.modifiers = e.modifiers;
+                self.sync_pressed_button(e.pressed_button);
+            }
+            PlatformInput::MouseDown(e) => {
+                self.mouse_position = e.position;
+                self.modifiers = e.modifiers;
+                self.sync_pressed_button(Some(e.button));
+            }
+            PlatformInput::MouseUp(e) => {
+                self.mouse_position = e.position;
+                self.modifiers = e.modifiers;
+                self.pressed_buttons.retain(|b| *b != e.button);
+            }
+            PlatformInput::MouseExited(e) => {
+                self.modifiers = e.modifiers;
+                self.sync_pressed_button(e.pressed_button);
+            }
+            PlatformInput::ModifiersChanged(e) => self.modifiers = e.modifiers,
+            PlatformInput::ScrollWheel(e) => {
+                self.mouse_position = e.position;
+                self.modifiers = e.modifiers;
+            }
+            PlatformInput::FileDrop(_) | PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => {}
+        }
         let event = match event {
-            PlatformInput::MouseMove(event) => {
-                self.mouse_position = event.position;
-                self.modifiers = event.modifiers;
-                match event.pressed_button {
-                    Some(btn) => {
-                        if !self.pressed_buttons.contains(&btn) {
-                            self.pressed_buttons.push(btn);
-                        }
-                    }
-                    None => self.pressed_buttons.clear(),
-                }
-                PlatformInput::MouseMove(event)
-            }
-            PlatformInput::MouseDown(event) => {
-                self.mouse_position = event.position;
-                self.modifiers = event.modifiers;
-                if !self.pressed_buttons.contains(&event.button) {
-                    self.pressed_buttons.push(event.button);
-                }
-                PlatformInput::MouseDown(event)
-            }
-            PlatformInput::MouseUp(event) => {
-                self.mouse_position = event.position;
-                self.modifiers = event.modifiers;
-                self.pressed_buttons.retain(|b| *b != event.button);
-                PlatformInput::MouseUp(event)
-            }
-            PlatformInput::MouseExited(event) => {
-                self.modifiers = event.modifiers;
-                match event.pressed_button {
-                    Some(btn) => {
-                        if !self.pressed_buttons.contains(&btn) {
-                            self.pressed_buttons.push(btn);
-                        }
-                    }
-                    None => self.pressed_buttons.clear(),
-                }
-                PlatformInput::MouseExited(event)
-            }
-            PlatformInput::ModifiersChanged(event) => {
-                self.modifiers = event.modifiers;
-                PlatformInput::ModifiersChanged(event)
-            }
-            PlatformInput::ScrollWheel(event) => {
-                self.mouse_position = event.position;
-                self.modifiers = event.modifiers;
-                PlatformInput::ScrollWheel(event)
-            }
-            PlatformInput::FileDrop(event) => self.translate_file_drop(event, cx),
-            event @ (PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_)) => event,
+            PlatformInput::FileDrop(e) => self.translate_file_drop(e, cx),
+            other => other,
         };
-        // A pointer event inside the viewport means the mouse is over the window (Windows sends no
-        // `MouseExited`, and the hover callback may lag the first move). Checked after translation: a
-        // file dragged in from outside reaches the window only as file-drop events, which became moves
-        // and an up above. Releases or moves reported outside the viewport (such as a cancelled press
-        // clamped to `(-1, -1)`) must not falsely mark the window as hovered.
-        let viewport = crate::Bounds { origin: crate::Point::default(), size: self.viewport_size };
-        let pointer_in_viewport = match &event {
-            PlatformInput::MouseMove(e) => viewport.contains(&e.position),
-            PlatformInput::MouseDown(e) => viewport.contains(&e.position),
-            PlatformInput::MouseUp(e) => viewport.contains(&e.position),
-            PlatformInput::ScrollWheel(e) => viewport.contains(&e.position),
-            _ => false,
-        };
-        if pointer_in_viewport {
+
+        let viewport = Bounds { origin: Point::default(), size: self.viewport_size };
+        if pointer_position(&event).is_some_and(|pos| viewport.contains(&pos)) {
             self.hovered.set(true);
         }
 
@@ -110,13 +101,9 @@ impl Window {
         DispatchEventResult { propagate: cx.propagate_event, default_prevented: self.default_prevented }
     }
 
-    /// GPUI's translation of a file drop: entering starts an active drag of `ExternalPaths` (a left-button
-    /// mouse move), hovering moves, dropping is a left mouse up (the drop listeners take the drag), leaving
-    /// cancels the drag. Leaving (or cancelling) also ends the hover the drag's moves set, as the mouse
-    /// leaving the window does: the platforms report no hover change during a drag, and a real mouse move
-    /// over the window hovers it again.
+    /// Translates a file drop into an active `ExternalPaths` drag and corresponding mouse events.
     fn translate_file_drop(&mut self, event: FileDropEvent, cx: &mut App) -> PlatformInput {
-        let mouse_move = |position| {
+        let drag_move = |position| {
             PlatformInput::MouseMove(MouseMoveEvent {
                 position,
                 pressed_button: Some(MouseButton::Left),
@@ -126,14 +113,12 @@ impl Window {
         match event {
             FileDropEvent::Entered { position, paths } => {
                 self.mouse_position = position;
-                if self.active_drag.is_none() {
-                    self.active_drag = Some(AnyDrag::new(paths));
-                }
-                mouse_move(position)
+                self.active_drag.get_or_insert_with(|| AnyDrag::new(paths));
+                drag_move(position)
             }
             FileDropEvent::Pending { position } => {
                 self.mouse_position = position;
-                mouse_move(position)
+                drag_move(position)
             }
             FileDropEvent::Submit { position } => {
                 cx.activate(true);
@@ -157,7 +142,7 @@ impl Window {
         }
     }
 
-    /// Dispatches a mouse event to the rendered frame's matching mouse listener bucket.
+    /// Dispatches a mouse event to the rendered frame's matching listener bucket.
     pub(crate) fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         let hit_test = self.hit_test_mouse(&self.rendered_frame);
         if hit_test != self.mouse_hit_test {
@@ -165,77 +150,46 @@ impl Window {
             self.reset_cursor_style(cx);
         }
 
-        // The listeners are taken out for the dispatch (they get the window) and put back after.
-        // A draw cannot happen during dispatch (the window is leased), so these are this frame's.
+        // Take the listener bucket out for dispatch (listeners receive `&mut Window`) and restore it.
         if event.is::<MouseDownEvent>() {
-            let mut listeners = std::mem::take(&mut self.rendered_frame.mouse_down_listeners);
-            for entry in &mut listeners {
-                if let MouseDownEntry::Boxed(listener) = entry {
-                    listener(event, DispatchPhase::Capture, self, cx);
-                    if !cx.propagate_event {
-                        break;
+            let mut list = std::mem::take(&mut self.rendered_frame.mouse_down_listeners);
+            self.run_mouse_phases(&mut list, cx, |entry, phase, w, cx| match (phase, entry) {
+                (DispatchPhase::Bubble, MouseDownEntry::Focus { hitbox_id, focus_handle }) => {
+                    if hitbox_id.is_hovered(w) && !w.default_prevented() {
+                        w.focus(focus_handle);
+                        w.prevent_default();
                     }
                 }
-            }
-            if cx.propagate_event {
-                for entry in listeners.iter_mut().rev() {
-                    match entry {
-                        MouseDownEntry::Focus { hitbox_id, focus_handle } => {
-                            if hitbox_id.is_hovered(self) && !self.default_prevented() {
-                                self.focus(focus_handle);
-                                self.prevent_default();
-                            }
-                        }
-                        MouseDownEntry::Boxed(listener) => {
-                            listener(event, DispatchPhase::Bubble, self, cx);
-                            if !cx.propagate_event {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            self.rendered_frame.mouse_down_listeners = listeners;
+                (_, MouseDownEntry::Boxed(f)) => f(event, phase, w, cx),
+                _ => {}
+            });
+            self.rendered_frame.mouse_down_listeners = list;
         } else if event.is::<MouseMoveEvent>() {
-            let mut listeners = std::mem::take(&mut self.rendered_frame.mouse_move_listeners);
-            for entry in &mut listeners {
-                match entry {
-                    MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered } => {
-                        if hitbox_id.is_hovered(self) != *was_hovered {
-                            self.refresh();
-                        }
-                    }
-                    MouseMoveEntry::Boxed(listener) => {
-                        listener(event, DispatchPhase::Capture, self, cx);
-                        if !cx.propagate_event {
-                            break;
-                        }
+            let mut list = std::mem::take(&mut self.rendered_frame.mouse_move_listeners);
+            self.run_mouse_phases(&mut list, cx, |entry, phase, w, cx| match (phase, entry) {
+                (DispatchPhase::Capture, MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered }) => {
+                    if hitbox_id.is_hovered(w) != *was_hovered {
+                        w.refresh();
                     }
                 }
-            }
-            if cx.propagate_event {
-                for entry in listeners.iter_mut().rev() {
-                    if let MouseMoveEntry::Boxed(listener) = entry {
-                        listener(event, DispatchPhase::Bubble, self, cx);
-                        if !cx.propagate_event {
-                            break;
-                        }
-                    }
-                }
-            }
-            self.rendered_frame.mouse_move_listeners = listeners;
-        } else if event.is::<MouseUpEvent>() {
-            let mut listeners = std::mem::take(&mut self.rendered_frame.mouse_up_listeners);
-            self.dispatch_boxed_mouse_listeners(&mut listeners, event, cx);
-            self.rendered_frame.mouse_up_listeners = listeners;
-        } else if event.is::<ScrollWheelEvent>() {
-            let mut listeners = std::mem::take(&mut self.rendered_frame.scroll_wheel_listeners);
-            self.dispatch_boxed_mouse_listeners(&mut listeners, event, cx);
-            self.rendered_frame.scroll_wheel_listeners = listeners;
+                (_, MouseMoveEntry::Boxed(f)) => f(event, phase, w, cx),
+                _ => {}
+            });
+            self.rendered_frame.mouse_move_listeners = list;
         } else {
-            let mut listeners = std::mem::take(&mut self.rendered_frame.other_mouse_listeners);
-            self.dispatch_boxed_mouse_listeners(&mut listeners, event, cx);
-            self.rendered_frame.other_mouse_listeners = listeners;
+            let slot: fn(&mut crate::window::Frame) -> &mut Vec<AnyMouseListener> =
+                if event.is::<MouseUpEvent>() {
+                    |f| &mut f.mouse_up_listeners
+                } else if event.is::<ScrollWheelEvent>() {
+                    |f| &mut f.scroll_wheel_listeners
+                } else {
+                    |f| &mut f.other_mouse_listeners
+                };
+            let mut list = std::mem::take(slot(&mut self.rendered_frame));
+            self.run_mouse_phases(&mut list, cx, |f: &mut AnyMouseListener, phase, w, cx| {
+                f(event, phase, w, cx)
+            });
+            *slot(&mut self.rendered_frame) = list;
         }
 
         if self.active_drag.is_some() {
@@ -248,35 +202,32 @@ impl Window {
         }
     }
 
-    /// Runs capture (forward) then bubble (reverse) over a list of boxed mouse listeners.
-    fn dispatch_boxed_mouse_listeners(
+    fn run_mouse_phases<T>(
         &mut self,
-        listeners: &mut [AnyMouseListener],
-        event: &dyn Any,
+        list: &mut [T],
         cx: &mut App,
+        mut run: impl FnMut(&mut T, DispatchPhase, &mut Window, &mut App),
     ) {
-        for listener in listeners.iter_mut() {
-            listener(event, DispatchPhase::Capture, self, cx);
+        for entry in list.iter_mut() {
+            run(entry, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 return;
             }
         }
-        for listener in listeners.iter_mut().rev() {
-            listener(event, DispatchPhase::Bubble, self, cx);
+        for entry in list.iter_mut().rev() {
+            run(entry, DispatchPhase::Bubble, self, cx);
             if !cx.propagate_event {
                 return;
             }
         }
     }
 
-    /// The dispatch node of the focused element in the rendered frame (the root when nothing is focused).
     fn focus_node(&self) -> Option<DispatchNodeId> {
         let tree = &self.rendered_frame.dispatch_tree;
         self.focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
     }
 
-    /// Dispatches a key event: bindings first, then key listeners (GPUI 0.2.2's `dispatch_key_event`). A
-    /// dirty window is drawn first so the dispatch tree matches the state.
+    /// Dispatches a key event: bindings first, then key listeners (draws first if dirty).
     pub(crate) fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
         if self.dirty.get() {
             self.draw(cx);
@@ -288,34 +239,23 @@ impl Window {
                 return;
             }
         }
-        self.dispatch_key_listeners(event, node, cx);
-    }
-
-    /// Key listeners along the focus path: capture root to leaf, then bubble leaf to root.
-    fn dispatch_key_listeners(&mut self, event: &dyn Any, node: DispatchNodeId, cx: &mut App) {
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
-        for &id in &path {
-            let listeners = self.rendered_frame.dispatch_tree.node(id).key_listeners.clone();
-            for listener in listeners {
-                listener(event, DispatchPhase::Capture, self, cx);
-                if !cx.propagate_event {
-                    return;
+        for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
+            if !walk_path(&path, phase, |id| {
+                for listener in self.rendered_frame.dispatch_tree.node(id).key_listeners.clone() {
+                    listener(event, phase, self, cx);
+                    if !cx.propagate_event {
+                        return false;
+                    }
                 }
-            }
-        }
-        for &id in path.iter().rev() {
-            let listeners = self.rendered_frame.dispatch_tree.node(id).key_listeners.clone();
-            for listener in listeners {
-                listener(event, DispatchPhase::Bubble, self, cx);
-                if !cx.propagate_event {
-                    return;
-                }
+                true
+            }) {
+                return;
             }
         }
     }
 
-    /// Matches `keystroke` against the keymap under the focus path's contexts and dispatches each bound
-    /// action, best match first, until one is handled. Returns whether one was handled.
+    /// Matches `keystroke` under the focus path's contexts and dispatches bound actions until handled.
     pub(crate) fn dispatch_keystroke_bindings(&mut self, keystroke: &Keystroke, cx: &mut App) -> bool {
         let Some(node) = self.focus_node() else { return false };
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
@@ -329,42 +269,35 @@ impl Window {
         false
     }
 
-    /// Sends the key's text to the focused input handler (`replace_text_in_range(None, text)`) when no
-    /// listener or binding handled the key, the key types text (`key_char`) and no modifier other than
-    /// shift is held. Only on a platform without text input of its own
-    /// (`PlatformWindow::inserts_key_text`, the headless one): Win32 and winit type through the OS
-    /// (`WM_CHAR` and the IME, winit's text and IME events), as GPUI's platforms do. The key then
-    /// counts as handled.
+    /// Sends unhandled key text to the focused input handler (for platforms without OS text input).
     pub(crate) fn insert_text_for_key(&mut self, event: &KeyDownEvent, cx: &mut App) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        let m = event.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
             return;
         }
-        let Some(text) = keystroke.key_char.as_deref() else { return };
+        let Some(text) = event.keystroke.key_char.as_deref() else { return };
         let Some(handler) = self.input_handler.clone() else { return };
         handler.0.borrow_mut().replace_text_in_range(None, text, self, cx);
         cx.propagate_event = false;
     }
 
-    /// Dispatches `action` from the focused element (or the root) after the current effects: capture,
-    /// bubble, then global handlers.
+    /// Dispatches `action` from the focused element (or root) after current effects.
     pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) {
         let focus = self.focused_id(cx);
         let handle = self.handle;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let tree = &window.rendered_frame.dispatch_tree;
-                let node = focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id());
-                if let Some(node) = node {
+                if let Some(node) =
+                    focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
+                {
                     window.dispatch_action_on_node(node, action.as_ref(), cx);
                 }
             });
         });
     }
 
-    /// GPUI's `dispatch_action_on_node`: global capture, window capture (root to leaf), window bubble (leaf
-    /// to root; a handler stops propagation unless it calls `cx.propagate()`), then global bubble.
+    /// GPUI's `dispatch_action_on_node`: global capture, window capture, window bubble, global bubble.
     pub(crate) fn dispatch_action_on_node(
         &mut self,
         node: DispatchNodeId,
@@ -373,58 +306,49 @@ impl Window {
     ) {
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
         let action_type = action.as_any().type_id();
+        let dispatch_global = |phase: DispatchPhase, cx: &mut App| -> bool {
+            let Some(listeners) = cx.global_action_listeners.get(&action_type).cloned() else {
+                return true;
+            };
+            let run = |listener: &crate::app::GlobalActionListener, cx: &mut App| {
+                if phase == DispatchPhase::Bubble {
+                    cx.propagate_event = false;
+                }
+                listener(action.as_any(), phase, cx);
+                cx.propagate_event
+            };
+            match phase {
+                DispatchPhase::Capture => listeners.iter().all(|l| run(l, cx)),
+                DispatchPhase::Bubble => listeners.iter().rev().all(|l| run(l, cx)),
+            }
+        };
 
         cx.propagate_event = true;
-        if let Some(listeners) = cx.global_action_listeners.get(&action_type).cloned() {
-            for listener in &listeners {
-                listener(action.as_any(), DispatchPhase::Capture, cx);
-                if !cx.propagate_event {
-                    break;
-                }
-            }
-        }
-        if !cx.propagate_event {
+        if !dispatch_global(DispatchPhase::Capture, cx) {
             return;
         }
-
-        for &id in &path {
-            let listeners = self.rendered_frame.dispatch_tree.node(id).action_listeners.clone();
-            for listener in listeners {
-                if listener.action_type == action_type {
-                    (listener.listener)(action.as_any(), DispatchPhase::Capture, self, cx);
-                    if !cx.propagate_event {
-                        return;
+        for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
+            if !walk_path(&path, phase, |id| {
+                for listener in self.rendered_frame.dispatch_tree.node(id).action_listeners.clone() {
+                    if listener.action_type == action_type {
+                        if phase == DispatchPhase::Bubble {
+                            cx.propagate_event = false;
+                        }
+                        (listener.listener)(action.as_any(), phase, self, cx);
+                        if !cx.propagate_event {
+                            return false;
+                        }
                     }
                 }
+                true
+            }) {
+                return;
             }
         }
-        for &id in path.iter().rev() {
-            let listeners = self.rendered_frame.dispatch_tree.node(id).action_listeners.clone();
-            for listener in listeners {
-                if listener.action_type == action_type {
-                    cx.propagate_event = false;
-                    (listener.listener)(action.as_any(), DispatchPhase::Bubble, self, cx);
-                    if !cx.propagate_event {
-                        return;
-                    }
-                }
-            }
-        }
-
-        if let Some(listeners) = cx.global_action_listeners.get(&action_type).cloned() {
-            for listener in listeners.iter().rev() {
-                cx.propagate_event = false;
-                listener(action.as_any(), DispatchPhase::Bubble, cx);
-                if !cx.propagate_event {
-                    break;
-                }
-            }
-        }
+        let _ = dispatch_global(DispatchPhase::Bubble, cx);
     }
 
-    /// The `on_hover_status_change` callback. Leaving the window clears hover: an empty hit test, and the
-    /// rendered frame's mouse-move listeners run once with it, so hover styles redraw, `on_hover(false)`
-    /// fires and pending tooltips cancel (the platforms send no `MouseExited` for this).
+    /// Leaving the window clears hover via a synthetic mouse-move with an empty hit test.
     pub(crate) fn on_hover_status_change(&mut self, hovered: bool, cx: &mut App) {
         if self.hovered.replace(hovered) == hovered {
             return;
@@ -441,22 +365,19 @@ impl Window {
         self.refresh();
     }
 
-    /// The `on_hit_test_window_control` callback: the control area under the mouse in the rendered frame
-    /// (an area under an occluding element is not reported). Public so that a listener that stops a press
-    /// can leave one on a caption area to the platform.
+    /// Returns the non-occluded window control area under the mouse in the rendered frame.
     pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
         let hit_test = self.rendered_frame.hit_test(self.mouse_position);
         self.rendered_frame
             .window_control_hitboxes
             .iter()
-            .find(|control| hit_test.ids.contains(&control.hitbox.id))
-            .map(|control| control.area)
+            .find(|c| hit_test.ids.contains(&c.hitbox.id))
+            .map(|c| c.area)
     }
 }
 
 impl AnyDrag {
-    /// A drag of external files (GPUI also keeps where it started, for a drag view; file drags have none).
     pub(crate) fn new(paths: ExternalPaths) -> Self {
-        AnyDrag { value: std::sync::Arc::new(paths), value_type: std::any::TypeId::of::<ExternalPaths>() }
+        Self { value: std::sync::Arc::new(paths), value_type: std::any::TypeId::of::<ExternalPaths>() }
     }
 }

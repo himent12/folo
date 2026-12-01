@@ -1,58 +1,133 @@
-//! The CPU tile renderer (`ui/DESIGN.md`, Renderer contract): a `Scene` becomes pixels in a
-//! `Framebuffer`, touching only the 64x64 tiles whose content changed.
-//!
-//! A frame: resolve every primitive once (pixel rectangle, occlusion rectangle, signature), bin them
-//! into tiles, cut each tile's list at its topmost opaque cover, hash it, and compare with last
-//! frame's hash. Only the items the dirty tiles draw are prepared (tables, cached masks), and only the
-//! dirty tiles are drawn: a few on the calling thread, more on the renderer's own pool. Each pixel's
-//! value depends only on the primitives over it, never on how the frame was split, so incremental
-//! frames equal fresh ones byte for byte, for every thread count.
+//! The CPU tile renderer (`ui/DESIGN.md`, Renderer contract): turns a `Scene` into pixels in a
+//! `Framebuffer`, touching only the 64x64 tiles whose content changed. Includes `FrameMut`/`Target`
+//! tile slices and `debug` PNG helpers.
 
 mod blend;
 mod cache;
-pub mod debug;
-mod geom;
 mod gradient;
-mod hash;
 mod image;
 mod items;
 pub(crate) mod path;
-mod pool;
 mod prep;
 mod quad;
-mod quad_eval;
-#[cfg(test)]
-mod quad_tests;
-mod shadow;
 mod sprite;
-mod target;
 mod tiles;
-mod triangles;
 
 pub use cache::{CachedMask, GlyphMask, Mask, MaskCache};
 pub use tiles::TILE as TILE_SIZE;
 
 use crate::{Bounds, DevicePixels, Framebuffer, GlyphBlend, Primitive, Scene};
-use geom::IRect;
-use items::Item;
-use pool::{Pool, for_each};
+use items::{IRect, Item, finish, mix, mix_f4};
 use prep::{Caches, GlyphTables, Prep, Prepared, Use};
 use quad::QuadPrep;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
-use target::FrameMut;
-use tiles::Tiles;
+use std::{
+    marker::PhantomData,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tiles::{Pool, Tiles, for_each};
 
-/// Dirty tiles up to this many are drawn on the calling thread.
+/// PNG files of framebuffers, for tests and tools.
+pub mod debug {
+    use crate::Framebuffer;
+    use anyhow::{Context, Result};
+    use std::path::Path;
+
+    /// Writes `frame` as an RGB PNG.
+    pub fn write_png(frame: &Framebuffer, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let mut bytes = Vec::with_capacity(frame.pixels.len() * 3);
+        for &p in &frame.pixels {
+            bytes.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        }
+        let img =
+            ::image::RgbImage::from_raw(frame.width, frame.height, bytes).context("framebuffer size")?;
+        img.save_with_format(path, ::image::ImageFormat::Png)
+            .with_context(|| format!("write {}", path.display()))
+    }
+
+    /// Reads a PNG (any colour type) into a framebuffer; alpha is dropped.
+    pub fn read_png(path: impl AsRef<Path>) -> Result<Framebuffer> {
+        let path = path.as_ref();
+        let img = ::image::open(path).with_context(|| format!("read {}", path.display()))?.to_rgb8();
+        let (width, height) = img.dimensions();
+        let pixels = img.pixels().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        Ok(Framebuffer { width, height, pixels })
+    }
+}
+
+/// The framebuffer's pixels as a raw base pointer, shared by threads drawing disjoint tiles.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameMut {
+    base: *mut u32,
+    stride: usize,
+    len: usize,
+}
+
+// SAFETY: `FrameMut` is only turned into `Target`s for disjoint tile rectangles (`Renderer::render`
+// hands each dirty tile to exactly one thread), so no two threads touch the same pixel.
+unsafe impl Send for FrameMut {}
+// SAFETY: as above; every write goes to a tile owned by one thread alone.
+unsafe impl Sync for FrameMut {}
+
+impl FrameMut {
+    pub fn new(pixels: &mut [u32], width: u32) -> Self {
+        Self { base: pixels.as_mut_ptr(), stride: width as usize, len: pixels.len() }
+    }
+
+    /// Creates a `Target` for `rect`.
+    ///
+    /// # Safety
+    /// No other live `Target` overlaps `rect`.
+    pub unsafe fn target(&self, rect: IRect) -> Target<'_> {
+        assert!(
+            rect.x0 >= 0
+                && rect.y0 >= 0
+                && rect.x1 as usize <= self.stride
+                && (rect.y1.max(0) as usize).saturating_mul(self.stride) <= self.len,
+            "tile {rect:?} outside the frame"
+        );
+        Target { frame: *self, rect, _owner: PhantomData }
+    }
+}
+
+/// One tile's pixels.
+pub(crate) struct Target<'a> {
+    frame: FrameMut,
+    pub rect: IRect,
+    _owner: PhantomData<&'a mut [u32]>,
+}
+
+impl Target<'_> {
+    /// Pixels `x0..x1` of row `y`, which must lie inside `rect`.
+    #[inline(always)]
+    pub fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
+        assert!(
+            y >= self.rect.y0 && y < self.rect.y1 && x0 >= self.rect.x0 && x1 <= self.rect.x1 && x0 <= x1,
+            "row {y} [{x0}, {x1}) outside tile {:?}",
+            self.rect
+        );
+        let start = y as usize * self.frame.stride + x0 as usize;
+        // SAFETY: the span lies inside `rect` (checked above), inside the frame, and owned by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.frame.base.add(start), (x1 - x0) as usize) }
+    }
+
+    /// Fills the whole tile with `pixel`.
+    pub fn fill(&mut self, pixel: u32) {
+        let r = self.rect;
+        for y in r.y0..r.y1 {
+            self.row(y, r.x0, r.x1).fill(pixel);
+        }
+    }
+}
+
 const INLINE_TILES: usize = 8;
-/// Scenes with at least this many primitives are resolved, binned and hashed on the pool.
 const PARALLEL_FRONT: usize = 6000;
-/// `slot` values of items that `prepare` left to the tiles.
 const LAZY: u32 = u32::MAX;
-/// The high bit of a `slot` marks a glyph table index.
 const GLYPH: u32 = 1 << 31;
-/// The next bit marks an index into the shared quad preparations.
 const QUAD: u32 = 1 << 30;
 
 /// What the last `render` did, for benches and diagnostics.
@@ -78,18 +153,14 @@ pub struct RenderStats {
     pub threads_used: usize,
 }
 
-/// The tile renderer. One per window: it keeps last frame's tile hashes, its caches and its pool.
+/// The tile renderer. One per window: keeps last frame's tile hashes, caches, and thread pool.
 pub struct Renderer {
     tiles: Tiles,
-    /// One per primitive of the scene.
     items: Vec<Item>,
-    /// Per item, when `mark[i] == stamp`: an index into `preps`, `GLYPH | table`, `QUAD | cell`, or
-    /// `LAZY`.
     slot: Vec<u32>,
     mark: Vec<u32>,
     stamp: u32,
     preps: Vec<Prep>,
-    /// Rounded or bordered quads of this frame, each prepared by the first tile that draws it.
     quads: Vec<OnceLock<QuadPrep>>,
     glyphs: GlyphTables,
     dirty: Vec<u32>,
@@ -114,7 +185,7 @@ impl Renderer {
 
     /// A renderer drawing with up to `threads` threads (1: always on the calling thread).
     pub fn with_threads(threads: usize) -> Self {
-        Renderer {
+        Self {
             tiles: Tiles::default(),
             items: Vec::new(),
             slot: Vec::new(),
@@ -141,13 +212,12 @@ impl Renderer {
         &self.stats
     }
 
-    /// Bytes held by the renderer's caches (shadow, path and image copies, glyph and gradient tables).
+    /// Bytes held by the renderer's caches.
     pub fn cache_bytes(&self) -> usize {
         self.caches.bytes()
     }
 
-    /// Bounds the renderer's caches to about `bytes` in all (default 108 MB: shadows 24, paths 16,
-    /// resampled images 64, tables 2 + 2; a frame usually needs a small part of it).
+    /// Bounds the renderer's caches to about `bytes` in all.
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.caches.set_budget(bytes);
     }
@@ -157,15 +227,13 @@ impl Renderer {
         self.tiles.invalidate();
     }
 
-    /// Creates the pool the first time it is needed.
     fn ensure_pool(&mut self) {
         if self.threads > 1 && self.pool.is_none() {
             self.pool = Some(Pool::new(self.threads - 1));
         }
     }
 
-    /// Makes `frame` show `scene`. Returns the rectangles that changed (device px, tile-aligned,
-    /// merged). `frame` must be the buffer the previous call drew, or the call must follow `invalidate`.
+    /// Makes `frame` show `scene`. Returns the rectangles that changed (device px, tile-aligned, merged).
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -174,17 +242,13 @@ impl Renderer {
     ) -> Vec<Bounds<DevicePixels>> {
         let t0 = Instant::now();
         assert_eq!(frame.pixels.len(), frame.width as usize * frame.height as usize, "framebuffer size");
-        if frame.width > tiles::MAX_SIDE || frame.height > tiles::MAX_SIDE {
-            // Far beyond any window: not drawn (the tile maths would not fit its integer types).
+        let oversize = frame.width > tiles::MAX_SIDE || frame.height > tiles::MAX_SIDE;
+        if oversize {
             self.tiles.invalidate();
-            self.dirty.clear();
-            self.stats = RenderStats::default();
-            return Vec::new();
+        } else {
+            self.tiles.resize(frame.width, frame.height);
         }
-        self.tiles.resize(frame.width, frame.height);
-        if self.tiles.len() == 0 {
-            // An empty frame (a minimized or collapsed window): nothing to draw. The grid is empty, so
-            // the next frame of any other size repaints everything.
+        if oversize || self.tiles.len() == 0 {
             self.dirty.clear();
             self.stats = RenderStats::default();
             return Vec::new();
@@ -193,7 +257,6 @@ impl Renderer {
         let prims = &scene.primitives;
         let n = prims.len();
 
-        // Resolve, bin and hash: on the pool for big scenes.
         let parts = if n >= PARALLEL_FRONT { self.threads } else { 1 };
         let mut items = std::mem::take(&mut self.items);
         items.resize(n, Item::default());
@@ -217,10 +280,9 @@ impl Renderer {
         self.items = items;
         let t1 = Instant::now();
 
-        // Prepare what needs the caches, for the items the dirty tiles draw.
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
-            self.mark.iter_mut().for_each(|m| *m = 0);
+            self.mark.fill(0);
             self.stamp = 1;
         }
         if self.mark.len() < n {
@@ -267,7 +329,6 @@ impl Renderer {
                 }
             }
         }
-        // Cache misses (shadow masks, resampled images, path coverage) are made on the pool.
         if !jobs.is_empty() {
             let mut made: Vec<Option<prep::Made>> = (0..jobs.len()).map(|_| None).collect();
             let parallel = jobs.len() > 1 && self.threads > 1;
@@ -279,14 +340,13 @@ impl Renderer {
                 *out = Some(job.run());
             });
             for ((i, job), m) in jobs.drain(..).zip(made) {
-                let p = job.finish(m.expect("every job ran"), &prims[i], &mut self.caches, frame_rect);
+                let p = job.finish(m.expect("every job ran"), &prims[i], &mut self.caches);
                 self.preps.push(p);
                 self.slot[i] = self.preps.len() as u32 - 1;
             }
         }
         let t2 = Instant::now();
 
-        // Draw the dirty tiles.
         let fm = FrameMut::new(&mut frame.pixels, frame.width);
         let inline = self.dirty.len() <= INLINE_TILES || self.threads == 1;
         if !inline {
@@ -313,9 +373,7 @@ impl Renderer {
                 let next = AtomicUsize::new(0);
                 let dirty = &self.dirty;
                 pool.run(&|| {
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&t) = dirty.get(k) else { break };
+                    while let Some(&t) = dirty.get(next.fetch_add(1, Ordering::Relaxed)) {
                         ctx.draw_tile(t as usize, &fm);
                     }
                 });
@@ -339,7 +397,6 @@ impl Renderer {
     }
 }
 
-/// Everything a tile reads while it draws (shared by the threads).
 struct TileCtx<'a> {
     tiles: &'a Tiles,
     items: &'a [Item],
@@ -351,19 +408,14 @@ struct TileCtx<'a> {
 }
 
 impl TileCtx<'_> {
-    /// Draws tile `t`. The caller hands each dirty tile to exactly one thread.
     fn draw_tile(&self, t: usize, fm: &FrameMut) {
         let rect = self.tiles.rect(t);
-        // SAFETY: `rect` is a tile of this frame (inside it), and each tile goes to one thread only,
-        // so no other target overlaps it.
+        // SAFETY: `rect` is inside the frame and handed to one thread only.
         let mut target = unsafe { fm.target(rect) };
         let (entries, occluded) = self.tiles.entries(t);
         if !occluded {
-            // GPUI clears its render target to transparent black; the window is opaque.
             target.fill(0);
         }
-        // Later opaque quads hide what is under them: each item's rectangle is cut by the opaque
-        // cores after it that span it (only pixels that would be overwritten are skipped).
         let mut covers: [(usize, IRect); 8] = [(0, IRect::EMPTY); 8];
         let mut nc = 0;
         for (k, &i) in entries.iter().enumerate().skip(1) {
@@ -384,8 +436,7 @@ impl TileCtx<'_> {
             if r.is_empty() {
                 continue;
             }
-            let slot = self.slot[i];
-            let used = match slot {
+            let used = match self.slot[i] {
                 LAZY => Use::Lazy,
                 s if s & GLYPH != 0 => Use::Glyph(&self.glyphs[(s & !GLYPH) as usize]),
                 s if s & QUAD != 0 => Use::Quad(&self.quads[(s & !QUAD) as usize]),
@@ -396,34 +447,26 @@ impl TileCtx<'_> {
     }
 }
 
-/// `r` without the rows or columns of it that `c` covers from one side to the other.
 fn cut(mut r: IRect, c: &IRect) -> IRect {
+    let trim = |lo: &mut i32, hi: &mut i32, clo: i32, chi: i32| {
+        if clo <= *lo {
+            *lo = (*lo).max(chi);
+        }
+        if chi >= *hi {
+            *hi = (*hi).min(clo);
+        }
+    };
     if c.x0 <= r.x0 && c.x1 >= r.x1 {
-        if c.y0 <= r.y0 {
-            r.y0 = r.y0.max(c.y1);
-        }
-        if c.y1 >= r.y1 {
-            r.y1 = r.y1.min(c.y0);
-        }
+        trim(&mut r.y0, &mut r.y1, c.y0, c.y1);
     }
     if c.y0 <= r.y0 && c.y1 >= r.y1 {
-        if c.x0 <= r.x0 {
-            r.x0 = r.x0.max(c.x1);
-        }
-        if c.x1 >= r.x1 {
-            r.x1 = r.x1.min(c.x0);
-        }
+        trim(&mut r.x0, &mut r.x1, c.x0, c.x1);
     }
     r
 }
 
-/// What the glyph blend contributes to every tile hash (a new blend repaints everything).
 fn blend_salt(b: &GlyphBlend) -> u64 {
-    let mut h = hash::mix(0x7a11, b.apply as u64);
-    h = hash::mix_f2(
-        hash::mix_f2(h, b.gamma_ratios[0], b.gamma_ratios[1]),
-        b.gamma_ratios[2],
-        b.gamma_ratios[3],
-    );
-    hash::finish(hash::mix(h, b.grayscale_enhanced_contrast.to_bits() as u64))
+    let g = b.gamma_ratios;
+    let h = mix_f4(mix(0x7a11, b.apply as u64), g[0], g[1], g[2], g[3]);
+    finish(mix(h, b.grayscale_enhanced_contrast.to_bits() as u64))
 }

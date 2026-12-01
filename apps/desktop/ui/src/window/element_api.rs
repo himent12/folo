@@ -1,11 +1,6 @@
-//! The element-author API on `Window` besides painting: content masks, text style, opacity, element ids and
-//! element state, hitboxes, mouse / key / action listeners, the input handler, cursor styles, tooltips,
-//! deferred draws, element offsets, dispatch nodes. Owner tag: `"window"`. Semantics are GPUI 0.2.2's
-//! `window.rs` (each stack pushes for the call and pops after; `None` leaves the state as it is).
-//!
-//! Performance: element state is looked up by one hash of `(GlobalElementId, TypeId)`; touching it moves it
-//! from the rendered frame's map to the next frame's (no clone, and its box is reused). Listeners are
-//! boxed once per registration into lists that keep capacity across frames.
+//! The element-author API on `Window` besides painting: content masks, text style, opacity, element ids,
+//! element state, hitboxes, listeners, input handler, cursor styles, tooltips, deferred draws, offsets,
+//! dispatch nodes. Owner tag: `"window"`.
 
 use std::{
     any::{Any, TypeId},
@@ -21,7 +16,7 @@ use crate::{
     style::Refineable,
     window::{
         AnyMouseListener, AsElementStateKey, DispatchNodeId, ElementStateKey, ElementStateKeyRef,
-        HitboxEntry, MouseDownEntry, MouseMoveEntry, input_handler::InputHandlerSlot,
+        HitboxEntry, InputHandlerSlot, MouseDownEntry, MouseMoveEntry,
     },
 };
 
@@ -74,13 +69,11 @@ impl Window {
         self.text_style_stack.last().cloned().unwrap_or_default()
     }
 
-    /// Borrows the resolved text style on top of the stack, or `None` when the default applies.
     pub(crate) fn text_style_ref(&self) -> Option<&TextStyle> {
         self.text_style_stack.last()
     }
 
-    /// Runs `f` with colours painted at `opacity` times the current element opacity. Inside an opacity group
-    /// it opens a nested group instead, so the group's colours are faded in the same order (`opacity.rs`).
+    /// Runs `f` with colours painted at `opacity` times the current element opacity.
     pub fn with_element_opacity<R>(&mut self, opacity: Option<f32>, f: impl FnOnce(&mut Self) -> R) -> R {
         let Some(opacity) = opacity else { return f(self) };
         if !self.opacity_group_stack.is_empty() {
@@ -93,7 +86,7 @@ impl Window {
         result
     }
 
-    /// The opacity colours are painted at now (the product of every `with_element_opacity`).
+    /// The opacity colours are painted at now.
     pub fn element_opacity(&self) -> f32 {
         self.element_opacity
     }
@@ -103,8 +96,7 @@ impl Window {
         if offset.x == Pixels::ZERO && offset.y == Pixels::ZERO {
             return f(self);
         }
-        let absolute = self.element_offset() + offset;
-        self.with_absolute_element_offset(absolute, f)
+        self.with_absolute_element_offset(self.element_offset() + offset, f)
     }
 
     /// Runs `f` with the element offset set to `offset`.
@@ -119,8 +111,7 @@ impl Window {
         result
     }
 
-    /// Returns a [`GlobalElementId`] for the current `element_id_stack`, reusing the previous or current
-    /// frame's `Arc<[ElementId]>` when drawing so steady frames avoid allocating per-element ID slices.
+    /// Interns a `GlobalElementId` for the current `element_id_stack` across two frame generations.
     pub(crate) fn intern_global_id(&mut self) -> GlobalElementId {
         let path = self.element_id_stack.as_slice();
         let hash = GlobalElementId::hash_path(path);
@@ -166,114 +157,101 @@ impl Window {
         result
     }
 
-    /// Runs `f` with the element's state of type `S` from the previous frame (`None` the first time) and
-    /// keeps the state it returns for the next frame.
-    pub fn with_element_state<S, R>(
+    fn take_element_state<S: 'static>(
         &mut self,
         global_id: &GlobalElementId,
-        f: impl FnOnce(Option<S>, &mut Self) -> (R, S),
-    ) -> R
-    where
-        S: 'static,
-    {
+    ) -> Option<(ElementStateKey, Box<dyn Any>, S)> {
         let lookup = ElementStateKeyRef { global_id, type_id: TypeId::of::<S>() };
-        let lookup_key: &dyn AsElementStateKey = &lookup;
-        let existing = self
+        let key_ref: &dyn AsElementStateKey = &lookup;
+        let (key, mut boxed) = self
             .next_frame
             .element_states
-            .remove_entry(lookup_key)
-            .or_else(|| self.rendered_frame.element_states.remove_entry(lookup_key));
-        if let Some((key, mut boxed)) = existing {
-            // The box holds an `Option<S>` so it can be reused instead of reallocated.
-            let slot = boxed.downcast_mut::<Option<S>>().expect("element state of the requested type");
-            let state = slot.take().expect("re-entrant with_element_state for one element and type");
-            let (result, state) = f(Some(state), self);
+            .remove_entry(key_ref)
+            .or_else(|| self.rendered_frame.element_states.remove_entry(key_ref))?;
+        let state = boxed
+            .downcast_mut::<Option<S>>()
+            .expect("element state of the requested type")
+            .take()
+            .expect("re-entrant with_element_state for one element and type");
+        Some((key, boxed, state))
+    }
+
+    fn store_element_state<S: 'static>(
+        &mut self,
+        global_id: &GlobalElementId,
+        slot: Option<(ElementStateKey, Box<dyn Any>)>,
+        state: S,
+    ) {
+        if let Some((key, mut boxed)) = slot {
             *boxed.downcast_mut::<Option<S>>().expect("checked above") = Some(state);
             self.next_frame.element_states.insert(key, boxed);
-            result
         } else {
-            let (result, state) = f(None, self);
             self.next_frame
                 .element_states
                 .insert(ElementStateKey(global_id.clone(), TypeId::of::<S>()), Box::new(Some(state)));
-            result
         }
     }
 
-    /// Like `with_optional_element_state`, but omits boxing and storing `S` when `is_empty(&state)` is true.
-    pub(crate) fn with_sparse_element_state<S, R>(
+    /// Runs `f` with the element's state of type `S` from the previous frame and keeps the returned state.
+    pub fn with_element_state<S: 'static, R>(
+        &mut self,
+        global_id: &GlobalElementId,
+        f: impl FnOnce(Option<S>, &mut Self) -> (R, S),
+    ) -> R {
+        let (slot, state) = match self.take_element_state::<S>(global_id) {
+            Some((k, b, s)) => (Some((k, b)), Some(s)),
+            None => (None, None),
+        };
+        let (result, state) = f(state, self);
+        self.store_element_state(global_id, slot, state);
+        result
+    }
+
+    /// Like `with_optional_element_state`, omitting boxing/storage when `is_empty(&state)` is true.
+    pub(crate) fn with_sparse_element_state<S: Default + 'static, R>(
         &mut self,
         global_id: Option<&GlobalElementId>,
         is_empty: impl Fn(&S) -> bool,
         f: impl FnOnce(Option<S>, &mut Self) -> (R, Option<S>),
-    ) -> R
-    where
-        S: Default + 'static,
-    {
+    ) -> R {
         let Some(global_id) = global_id else {
             return f(None, self).0;
         };
-        let lookup = ElementStateKeyRef { global_id, type_id: TypeId::of::<S>() };
-        let lookup_key: &dyn AsElementStateKey = &lookup;
-        let existing = self
-            .next_frame
-            .element_states
-            .remove_entry(lookup_key)
-            .or_else(|| self.rendered_frame.element_states.remove_entry(lookup_key));
-        if let Some((key, mut boxed)) = existing {
-            let slot = boxed.downcast_mut::<Option<S>>().expect("element state of the requested type");
-            let state = slot.take().expect("re-entrant with_element_state for one element and type");
-            let (result, state) = f(Some(state), self);
-            if let Some(state) = state
-                && !is_empty(&state)
-            {
-                *boxed.downcast_mut::<Option<S>>().expect("checked above") = Some(state);
-                self.next_frame.element_states.insert(key, boxed);
-            }
-            result
-        } else {
-            let (result, state) = f(Some(S::default()), self);
-            if let Some(state) = state
-                && !is_empty(&state)
-            {
-                self.next_frame
-                    .element_states
-                    .insert(ElementStateKey(global_id.clone(), TypeId::of::<S>()), Box::new(Some(state)));
-            }
-            result
+        let (slot, state) = match self.take_element_state::<S>(global_id) {
+            Some((k, b, s)) => (Some((k, b)), s),
+            None => (None, S::default()),
+        };
+        let (result, state) = f(Some(state), self);
+        if let Some(state) = state
+            && !is_empty(&state)
+        {
+            self.store_element_state(global_id, slot, state);
         }
+        result
     }
 
-    /// `with_element_state` for an element that may have no id (`f` gets `None` then and keeps nothing).
-    pub fn with_optional_element_state<S, R>(
+    /// `with_element_state` for an element that may have no id.
+    pub fn with_optional_element_state<S: 'static, R>(
         &mut self,
         global_id: Option<&GlobalElementId>,
         f: impl FnOnce(Option<Option<S>>, &mut Self) -> (R, Option<S>),
-    ) -> R
-    where
-        S: 'static,
-    {
-        if let Some(global_id) = global_id {
-            self.with_element_state(global_id, |state, window| {
+    ) -> R {
+        match global_id {
+            Some(global_id) => self.with_element_state(global_id, |state, window| {
                 let (result, state) = f(Some(state), window);
                 (result, state.expect("an element with an id returns its state"))
-            })
-        } else {
-            f(None, self).0
+            }),
+            None => f(None, self).0,
         }
     }
 
-    /// Adds a hitbox (clipped by the content mask) to this frame. Ids grow across frames, as GPUI's, so a
-    /// hitbox of the frame being built is never mistaken for one of the frame on screen.
+    /// Adds a hitbox (clipped by the content mask) to this frame.
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
         let id = HitboxId(self.next_hitbox_id);
         self.next_hitbox_id = self.next_hitbox_id.wrapping_add(1);
         let content_mask = self.content_mask();
         let clipped = bounds.intersect(&content_mask.bounds);
-        // Under `Pixels`'s total order (`f32::total_cmp`), `clipped.contains(p)` can match some
-        // point if and only if both reconstructed intervals are non-inverted (`left <= right` and
-        // `top <= bottom`), preserving edge-touching and signed-zero intersections while dropping
-        // strictly disjoint hitboxes.
+        // Under `Pixels`'s total order, keep non-inverted intervals (including edge-touching / -0.0).
         if clipped.left() <= clipped.right() && clipped.top() <= clipped.bottom() {
             self.next_frame.hitboxes.push(HitboxEntry { id, clipped, behavior });
         }
@@ -300,7 +278,6 @@ impl Window {
         self.set_tooltip_for(tooltip, None)
     }
 
-    /// Asks for a tooltip this frame, bound to the source element's hitbox id.
     pub(crate) fn set_tooltip_for(
         &mut self,
         tooltip: AnyTooltip,
@@ -312,38 +289,35 @@ impl Window {
         id
     }
 
-    /// Adds a mouse listener of event type `Event` for this frame, partitioned by event kind so dispatch
-    /// visits only listeners matching the incoming event.
+    /// Adds a mouse listener of event type `Event` for this frame, partitioned by event kind.
     pub fn on_mouse_event<Event: MouseEvent>(
         &mut self,
         mut handler: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         let listener: AnyMouseListener =
-            Box::new(move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+            Box::new(move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref::<Event>() {
                     handler(event, phase, window, cx)
                 }
             });
-        let event_type = TypeId::of::<Event>();
-        if event_type == TypeId::of::<MouseDownEvent>() {
+        let ty = TypeId::of::<Event>();
+        if ty == TypeId::of::<MouseDownEvent>() {
             self.next_frame.mouse_down_listeners.push(MouseDownEntry::Boxed(listener));
-        } else if event_type == TypeId::of::<MouseUpEvent>() {
+        } else if ty == TypeId::of::<MouseUpEvent>() {
             self.next_frame.mouse_up_listeners.push(listener);
-        } else if event_type == TypeId::of::<MouseMoveEvent>() {
+        } else if ty == TypeId::of::<MouseMoveEvent>() {
             self.next_frame.mouse_move_listeners.push(MouseMoveEntry::Boxed(listener));
-        } else if event_type == TypeId::of::<ScrollWheelEvent>() {
+        } else if ty == TypeId::of::<ScrollWheelEvent>() {
             self.next_frame.scroll_wheel_listeners.push(listener);
         } else {
             self.next_frame.other_mouse_listeners.push(listener);
         }
     }
 
-    /// Registers an inline click-to-focus handler on mouse down (no heap box).
     pub(crate) fn on_mouse_down_focus(&mut self, hitbox_id: HitboxId, focus_handle: FocusHandle) {
         self.next_frame.mouse_down_listeners.push(MouseDownEntry::Focus { hitbox_id, focus_handle });
     }
 
-    /// Registers an inline hover-change refresh watcher on mouse move (no heap box).
     pub(crate) fn on_hover_refresh(&mut self, hitbox_id: HitboxId, was_hovered: bool) {
         self.next_frame.mouse_move_listeners.push(MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered });
     }
@@ -371,8 +345,7 @@ impl Window {
         self.next_frame.dispatch_tree.on_action(action_type, Rc::new(listener));
     }
 
-    /// Records `input_handler` as the text input handler of the element with `focus_handle` if that
-    /// element is focused; it is given to the platform after the frame.
+    /// Records `input_handler` for the focused element's `focus_handle`.
     pub fn handle_input(&mut self, focus_handle: &FocusHandle, input_handler: impl InputHandler, _cx: &App) {
         if focus_handle.is_focused(self) {
             self.next_frame
@@ -394,18 +367,14 @@ impl Window {
         });
     }
 
-    /// Starts a dispatch node for the element being prepainted (Interactivity calls it; ended by
-    /// `pop_dispatch_node`, made current again at paint by `set_active_dispatch_node`).
     pub(crate) fn push_dispatch_node(&mut self) -> DispatchNodeId {
         self.next_frame.dispatch_tree.push_node()
     }
 
-    /// Ends the current node.
     pub(crate) fn pop_dispatch_node(&mut self) {
         self.next_frame.dispatch_tree.pop_node()
     }
 
-    /// Makes `node` current for paint (GPUI's `set_active_node`).
     pub(crate) fn set_active_dispatch_node(&mut self, node: DispatchNodeId) {
         self.next_frame.dispatch_tree.set_active_node(node)
     }
@@ -423,14 +392,12 @@ impl Window {
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
     }
 
-    /// Records `focus_handle` in Tab order (paint, as GPUI's `tab_stops.insert`).
     pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) {
         let (tab_index, tab_stop) = focus_handle.tab_stop_config();
         self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop);
     }
 
-    /// Prevents the default of the event being dispatched (a focusable parent then does not take focus on
-    /// mouse down, and the platform keeps a caption press).
+    /// Prevents the default of the event being dispatched.
     pub fn prevent_default(&mut self) {
         self.default_prevented = true;
     }

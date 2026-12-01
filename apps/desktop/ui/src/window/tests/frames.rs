@@ -1,125 +1,114 @@
-//! Frames: an idle window draws nothing and asks for nothing, a resize repaints at the new size, animation
-//! frames keep the window dirty, scroll handles report and obey, and (manually) what a frame costs.
+//! Frames: idle windows, resizes, animation frames, scroll handles, appearance, text style stack,
+//! deferred draws, GlobalElementId interning, compute_style preservation, no-op callbacks, and frame cost.
 
-use std::time::Instant;
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 use super::*;
 use crate::{
-    InteractiveElement, ParentElement, RequestFrameOptions, ScrollHandle, StatefulInteractiveElement, Styled,
-    div,
+    ElementId, FontFeatures, FontWeight, GlobalElementId, InteractiveElement, Interactivity, ParentElement,
+    RequestFrameOptions, ScrollHandle, StatefulInteractiveElement, Styled, TextAlign, TextStyle,
+    TextStyleRefinement, WindowAppearance, canvas, deferred, div,
 };
 
-fn frame_count(app: &mut HeadlessApp, window: AnyWindowHandle) -> u64 {
-    with_window(app, window, |window, _| window.frame_times.frame)
-}
-
-fn frame_requested(app: &HeadlessApp) -> bool {
-    app.platform().windows.borrow()[0].frame_requested.get()
-}
+const REQ_PRESENT: RequestFrameOptions =
+    RequestFrameOptions { require_presentation: true, force_render: false };
 
 #[test]
-fn an_idle_window_draws_no_frame_and_requests_none() {
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
-    assert!(!app.is_dirty(window));
-    app.platform().windows.borrow()[0].frame_requested.set(false);
-    let drawn = frame_count(&mut app, window);
-    app.run_until_idle();
-    with_window(&mut app, window, |window, cx| window.on_request_frame(RequestFrameOptions::default(), cx));
-    assert_eq!(frame_count(&mut app, window), drawn, "a frame request on a clean window draws nothing");
-    assert!(!frame_requested(&app), "and nothing asks for another");
-    // A mouse move over an element with no hover behaviour costs no frame either.
-    mouse_move(&mut app, window, 50., 50.);
-    assert!(!app.is_dirty(window) && !frame_requested(&app));
-    // A refresh asks the platform exactly once.
-    with_window(&mut app, window, |window, _| {
-        window.refresh();
-        window.refresh();
+fn idle_resize_zero_size_present_and_noop_callbacks() {
+    // Idle window draws/requests nothing; double refresh sets dirty once.
+    let mut w = Win::open_bg(200., 100., color(1));
+    assert!(!w.is_dirty());
+    w.clear_frame_requested();
+    let drawn = w.frame_count();
+    w.app.run_until_idle();
+    w.request_frame(RequestFrameOptions::default());
+    assert_eq!(w.frame_count(), drawn);
+    assert!(!w.frame_requested());
+    w.move_to(50., 50.);
+    assert!(!w.is_dirty() && !w.frame_requested());
+    w.with(|win, _| {
+        win.refresh();
+        win.refresh();
     });
-    assert!(app.is_dirty(window) && frame_requested(&app));
-}
+    assert!(w.is_dirty() && w.frame_requested());
+    w.frame();
 
-#[test]
-fn resize_repaints_at_the_new_size() {
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
-    let drawn = frame_count(&mut app, window);
-    // What both backends do inside a resize: the callback, then at once a frame that must be presented.
-    with_window(&mut app, window, |window, cx| {
-        window.on_resize(size(px(300.), px(120.)), 1.5, cx);
-        let options = RequestFrameOptions { require_presentation: true, force_render: false };
-        window.on_request_frame(options, cx);
-    });
-    assert_eq!(frame_count(&mut app, window), drawn + 1, "drawn once, synchronously");
-    assert_bounds(quad_of(&mut app, window, color(1)), device(0., 0., 300., 120., 1.5));
-    let framebuffer = app.frame(window);
-    assert_eq!((framebuffer.width, framebuffer.height), (450, 180));
-}
+    // Required presentation presents full frame without redrawing.
+    w.app.platform().windows.borrow()[0].last_damage.borrow_mut().clear();
+    let drawn = w.frame_count();
+    w.request_frame(REQ_PRESENT);
+    assert_eq!(w.frame_count(), drawn);
+    let dmg = w.app.platform().windows.borrow()[0].last_damage.borrow().clone();
+    assert_eq!(dmg.len(), 1);
+    assert_eq!((dmg[0].size.width.0, dmg[0].size.height.0), (200, 100));
 
-#[test]
-fn a_window_resized_to_nothing_draws_and_comes_back() {
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
-    let present = |app: &mut HeadlessApp, to: Size<Pixels>| {
-        with_window(app, window, |window, cx| {
-            window.on_resize(to, 1.0, cx);
-            let options = RequestFrameOptions { require_presentation: true, force_render: false };
-            window.on_request_frame(options, cx);
+    // Resize repaints at new size and scale; zero-area sizes draw and recover.
+    let resize_present = |w: &mut Win, to: Size<Pixels>, scale: f32| {
+        w.with(|win, cx| {
+            win.on_resize(to, scale, cx);
+            win.on_request_frame(REQ_PRESENT, cx);
         });
     };
-    // Minimized (both sides zero), then collapsed to one side.
+    let drawn = w.frame_count();
+    resize_present(&mut w, size(px(300.), px(120.)), 1.5);
+    assert_eq!(w.frame_count(), drawn + 1);
+    assert_bounds(w.quad(color(1)), device(0., 0., 300., 120., 1.5));
+    assert_eq!((w.frame().width, w.frame().height), (450, 180));
     for to in [size(px(0.), px(0.)), size(px(200.), px(0.)), size(px(0.), px(100.))] {
-        present(&mut app, to);
-        let framebuffer = app.frame(window);
-        assert_eq!(framebuffer.width * framebuffer.height, 0);
+        resize_present(&mut w, to, 1.0);
+        let fb = w.frame();
+        assert_eq!(fb.width * fb.height, 0);
     }
-    present(&mut app, size(px(200.), px(100.)));
-    let framebuffer = app.frame(window);
-    assert_eq!((framebuffer.width, framebuffer.height), (200, 100));
-    let want = framebuffer.pixel(100, 50);
-    assert!(framebuffer.pixels.iter().all(|&p| p == want), "repainted whole");
+    resize_present(&mut w, size(px(200.), px(100.)), 1.0);
+    let fb = w.frame();
+    assert_eq!((fb.width, fb.height), (200, 100));
+    let want = fb.pixel(100, 50);
+    assert!(fb.pixels.iter().all(|&p| p == want));
+
+    // No-op blur, hover, and active callbacks do not schedule frames.
+    let clear = |w: &mut Win| {
+        w.frame();
+        w.clear_frame_requested();
+    };
+    clear(&mut w);
+    w.with(|win, _| win.blur());
+    assert!(!w.is_dirty() && !w.frame_requested());
+
+    let (init_hov, init_act) = w.with(|win, _| (win.hovered.get(), win.active.get()));
+    clear(&mut w);
+    w.set_hovered(init_hov);
+    assert!(!w.is_dirty() && !w.frame_requested());
+    w.set_hovered(!init_hov);
+    assert!(w.is_dirty());
+
+    clear(&mut w);
+    w.app.platform().set_active(init_act);
+    assert!(!w.is_dirty() && !w.frame_requested());
+    w.app.platform().set_active(!init_act);
+    assert!(w.is_dirty());
 }
 
 #[test]
-fn a_required_presentation_presents_the_whole_frame_even_when_nothing_changed() {
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
-    app.platform().windows.borrow()[0].last_damage.borrow_mut().clear();
-    let drawn = frame_count(&mut app, window);
-    with_window(&mut app, window, |window, cx| {
-        let options = RequestFrameOptions { require_presentation: true, force_render: false };
-        window.on_request_frame(options, cx);
-    });
-    assert_eq!(frame_count(&mut app, window), drawn, "nothing was dirty: no draw");
-    let damage = app.platform().windows.borrow()[0].last_damage.borrow().clone();
-    assert_eq!(damage.len(), 1);
-    assert_eq!((damage[0].size.width.0, damage[0].size.height.0), (200, 100));
-}
-
-#[test]
-fn animation_frames_keep_the_window_dirty_until_they_stop() {
-    let frames_left = Rc::new(std::cell::Cell::new(2));
-    let (mut app, window) = open(size(px(100.), px(100.)), 1.0, {
+fn animation_frames_and_scroll_handle_lifecycle() {
+    let frames_left = Rc::new(Cell::new(2));
+    let mut w = Win::open_1x(100., 100., {
         let frames_left = frames_left.clone();
-        move |window, _| {
+        move |win, _| {
             if frames_left.get() > 0 {
                 frames_left.set(frames_left.get() - 1);
-                window.request_animation_frame();
+                win.request_animation_frame();
             }
             div().size_full().into_any_element()
         }
     });
-    assert!(app.is_dirty(window), "the first frame asked for another");
-    app.frame(window);
-    assert!(app.is_dirty(window));
-    app.frame(window);
-    assert!(!app.is_dirty(window), "no request in the last frame: idle");
-}
+    assert!(w.is_dirty());
+    w.frame();
+    assert!(w.is_dirty());
+    w.frame();
+    assert!(!w.is_dirty());
 
-#[test]
-fn scroll_handle_reports_bounds_and_scrolls_to_items() {
     let handle = ScrollHandle::new();
-    let (mut app, window) = open(size(px(200.), px(100.)), 1.0, {
+    let mut s = Win::open_1x(200., 100., {
         let handle = handle.clone();
         move |_, _| {
             div()
@@ -134,29 +123,22 @@ fn scroll_handle_reports_bounds_and_scrolls_to_items() {
     assert_eq!(handle.max_offset(), size(px(0.), px(200.)));
     assert_eq!(handle.bounds(), Bounds::new(point(px(0.), px(0.)), size(px(200.), px(100.))));
     assert_eq!(handle.bounds_for_item(3).unwrap().origin.y, px(90.));
-    // Item 5 (150..180) into a 100 px view: its bottom aligns with the bottom.
     handle.scroll_to_item(5);
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
+    s.refresh_frame();
     assert_eq!(handle.offset().y, px(-80.));
-    assert_bounds(quad_of(&mut app, window, color(5)), device(0., 70., 200., 30., 1.));
+    assert_bounds(s.quad(color(5)), device(0., 70., 200., 30., 1.));
     handle.scroll_to_bottom();
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
+    s.refresh_frame();
     assert_eq!(handle.offset().y, px(-200.));
     handle.set_offset(point(px(0.), px(50.)));
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
-    assert_eq!(handle.offset().y, px(0.), "clamped at the next prepaint");
+    s.refresh_frame();
+    assert_eq!(handle.offset().y, px(0.));
 }
 
-/// Measures the pipeline on a mid-sized tree: 40 rows of 12 cells (about 530 divs, 480 with hover styles
-/// and listeners). Run with `cargo test -p folo-ui --release --features test-support frame_cost -- --ignored
-/// --nocapture`.
 #[test]
 #[ignore = "measurement: run by hand in release"]
 fn frame_cost_of_a_mid_sized_tree() {
-    let (mut app, window) = open(size(px(1600.), px(1000.)), 1.5, |_, _| {
+    let mut w = Win::open(1600., 1000., 1.5, |_, _| {
         div()
             .size_full()
             .flex()
@@ -180,102 +162,71 @@ fn frame_cost_of_a_mid_sized_tree() {
             .into_any_element()
     });
     for _ in 0..20 {
-        with_window(&mut app, window, |window, _| window.refresh());
-        app.frame(window);
+        w.refresh_frame();
     }
-    let runs = 200;
-    let mut totals = crate::FrameTimes::default();
-    let start = Instant::now();
+    let (runs, mut sums, mut meta, start) = (200u32, [0u32; 7], (0u32, 0u32), Instant::now());
     for _ in 0..runs {
-        with_window(&mut app, window, |window, _| window.refresh());
-        app.frame(window);
-        let t = with_window(&mut app, window, |window, _| window.last_frame_times());
-        totals.build_us += t.build_us;
-        totals.layout_us += t.layout_us;
-        totals.prepaint_us += t.prepaint_us;
-        totals.paint_us += t.paint_us;
-        totals.finish_us += t.finish_us;
-        totals.raster_us += t.raster_us;
-        totals.present_us += t.present_us;
-        totals.primitives = t.primitives;
-        totals.hitboxes = t.hitboxes;
+        w.refresh_frame();
+        let t = w.with(|win, _| win.last_frame_times());
+        for (s, v) in sums.iter_mut().zip([
+            t.build_us,
+            t.layout_us,
+            t.prepaint_us,
+            t.paint_us,
+            t.finish_us,
+            t.raster_us,
+            t.present_us,
+        ]) {
+            *s += v;
+        }
+        meta = (t.primitives, t.hitboxes);
     }
+    let m = sums.map(|v| v / runs);
     let wall = start.elapsed().as_micros() as u32 / runs;
-    let r = runs;
     eprintln!(
-        "mid-sized tree ({} prims, {} hitboxes), mean over {r} frames: build {} layout {} prepaint {} paint {} finish {} raster {} present {} us; wall {} us/frame (harness included)",
-        totals.primitives,
-        totals.hitboxes,
-        totals.build_us / r,
-        totals.layout_us / r,
-        totals.prepaint_us / r,
-        totals.paint_us / r,
-        totals.finish_us / r,
-        totals.raster_us / r,
-        totals.present_us / r,
-        wall,
+        "mid-sized tree ({} prims, {} hitboxes), mean over {runs} frames: build {} layout {} prepaint {} paint {} finish {} raster {} present {} us; wall {wall} us/frame",
+        meta.0, meta.1, m[0], m[1], m[2], m[3], m[4], m[5], m[6],
     );
 }
 
-/// A system appearance change reaches the handler `on_appearance_changed` registered through the
-/// platform's callback (the path Win32's `WM_SETTINGCHANGE` and winit's theme event take), with the
-/// window seeing the new appearance and redrawn; the handler stays registered for the next change,
-/// and a handler that sets the frame's appearance reaches the platform window.
 #[test]
 fn a_system_appearance_change_reaches_the_window_handler() {
-    use crate::WindowAppearance;
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
+    let mut w = Win::open_bg(200., 100., color(1));
     let seen: Rc<RefCell<Vec<WindowAppearance>>> = Rc::default();
-    with_window(&mut app, window, |window, cx| {
-        assert_eq!(window.appearance(), WindowAppearance::Dark, "the headless system starts dark");
+    w.with(|win, cx| {
+        assert_eq!(win.appearance(), WindowAppearance::Dark);
         let seen = seen.clone();
-        window.on_appearance_changed(cx, move |window, _| {
-            let appearance = window.appearance();
+        win.on_appearance_changed(cx, move |win, _| {
+            let appearance = win.appearance();
             seen.borrow_mut().push(appearance);
-            window.set_frame_appearance(Some(appearance));
+            win.set_frame_appearance(Some(appearance));
         });
     });
-    app.frame(window);
-    assert!(!app.is_dirty(window));
-    app.set_system_appearance(WindowAppearance::Light);
+    w.frame();
+    assert!(!w.is_dirty());
+    w.app.set_system_appearance(WindowAppearance::Light);
     assert_eq!(*seen.borrow(), [WindowAppearance::Light]);
-    assert!(app.is_dirty(window), "the window redraws in the new appearance");
-    assert_eq!(app.platform().frame_appearances(), [Some(WindowAppearance::Light)]);
-    assert_eq!(app.read(|cx| cx.window_appearance()), WindowAppearance::Light);
-    // No change, no call; the next change reaches the same handler.
-    app.set_system_appearance(WindowAppearance::Light);
-    app.set_system_appearance(WindowAppearance::Dark);
+    assert!(w.is_dirty());
+    assert_eq!(w.app.platform().frame_appearances(), [Some(WindowAppearance::Light)]);
+    assert_eq!(w.app.read(|cx| cx.window_appearance()), WindowAppearance::Light);
+    w.app.set_system_appearance(WindowAppearance::Light);
+    w.app.set_system_appearance(WindowAppearance::Dark);
     assert_eq!(*seen.borrow(), [WindowAppearance::Light, WindowAppearance::Dark]);
-    assert_eq!(app.platform().frame_appearances(), [Some(WindowAppearance::Dark)]);
+    assert_eq!(w.app.platform().frame_appearances(), [Some(WindowAppearance::Dark)]);
 }
 
 #[test]
 fn text_style_stack_cascades_and_restores_across_nesting() {
-    use std::sync::Arc;
+    assert!(Arc::ptr_eq(&FontFeatures::default().0, &FontFeatures::default().0));
+    assert!(Arc::ptr_eq(&FontFeatures::disable_ligatures().0, &FontFeatures::disable_ligatures().0));
 
-    use crate::{FontFeatures, FontWeight, TextAlign, TextStyle, TextStyleRefinement};
-
-    assert!(
-        Arc::ptr_eq(&FontFeatures::default().0, &FontFeatures::default().0),
-        "default FontFeatures should share a static empty Arc"
-    );
-    assert!(
-        Arc::ptr_eq(&FontFeatures::disable_ligatures().0, &FontFeatures::disable_ligatures().0),
-        "disable_ligatures should share a static Arc"
-    );
-
-    let (mut app, window) = open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().into_any_element());
-    with_window(&mut app, window, |window, _| {
+    let mut w = Win::open_1x(200., 100., |_, _| div().size_full().into_any_element());
+    w.with(|win, _| {
         let default_style = TextStyle::default();
-        assert!(window.text_style_ref().is_none());
-        assert_eq!(window.text_style(), default_style);
-        assert_eq!(window.line_height(), default_style.line_height_in_pixels(window.rem_size()));
-
-        // `None` leaves the stack untouched.
-        window.with_text_style(None, |window| {
-            assert!(window.text_style_ref().is_none());
-        });
+        assert!(win.text_style_ref().is_none());
+        assert_eq!(win.text_style(), default_style);
+        assert_eq!(win.line_height(), default_style.line_height_in_pixels(win.rem_size()));
+        win.with_text_style(None, |win| assert!(win.text_style_ref().is_none()));
 
         let outer = TextStyleRefinement {
             color: Some(color(2)),
@@ -288,33 +239,32 @@ fn text_style_stack_cascades_and_restores_across_nesting() {
             line_height: Some(px(30.).into()),
             ..Default::default()
         };
-        window.with_text_style_ref(Some(&outer), |window| {
-            let outer_resolved = window.text_style_ref().expect("outer pushed").clone();
-            assert_eq!(outer_resolved.color, color(2));
-            assert_eq!(outer_resolved.font_size, px(20.).into());
-            assert_eq!(outer_resolved.text_align, TextAlign::Center);
-            assert_eq!(outer_resolved.font_weight, FontWeight::NORMAL);
-            assert_eq!(window.line_height(), outer_resolved.line_height_in_pixels(window.rem_size()));
-
-            window.with_text_style(Some(inner.clone()), |window| {
-                let inner_resolved = window.text_style();
-                assert_eq!(inner_resolved.color, color(2));
-                assert_eq!(inner_resolved.font_size, px(20.).into());
-                assert_eq!(inner_resolved.text_align, TextAlign::Center);
-                assert_eq!(inner_resolved.font_weight, FontWeight::BOLD);
-                assert_eq!(window.line_height(), px(30.));
+        win.with_text_style_ref(Some(&outer), |win| {
+            let outer_resolved = win.text_style_ref().expect("outer pushed").clone();
+            assert_eq!(
+                (
+                    outer_resolved.color,
+                    outer_resolved.font_size,
+                    outer_resolved.text_align,
+                    outer_resolved.font_weight
+                ),
+                (color(2), px(20.).into(), TextAlign::Center, FontWeight::NORMAL)
+            );
+            assert_eq!(win.line_height(), outer_resolved.line_height_in_pixels(win.rem_size()));
+            win.with_text_style(Some(inner.clone()), |win| {
+                let s = win.text_style();
+                assert_eq!(
+                    (s.color, s.font_size, s.text_align, s.font_weight, win.line_height()),
+                    (color(2), px(20.).into(), TextAlign::Center, FontWeight::BOLD, px(30.))
+                );
             });
-
-            // Popping restores the outer resolved style.
-            assert_eq!(window.text_style(), outer_resolved);
-            assert_eq!(window.line_height(), outer_resolved.line_height_in_pixels(window.rem_size()));
+            assert_eq!(win.text_style(), outer_resolved);
+            assert_eq!(win.line_height(), outer_resolved.line_height_in_pixels(win.rem_size()));
         });
 
-        // Deep nesting beyond SmallVec<[TextStyle; 8]> inline capacity cascades and unwinds cleanly.
-        fn nest(window: &mut Window, depth: usize) {
+        fn nest(win: &mut Window, depth: usize) {
             if depth == 0 {
-                assert_eq!(window.text_style().font_size, px(24.).into());
-                assert_eq!(window.text_style().color, color(9));
+                assert_eq!((win.text_style().font_size, win.text_style().color), (px(24.).into(), color(9)));
                 return;
             }
             let r = TextStyleRefinement {
@@ -322,68 +272,47 @@ fn text_style_stack_cascades_and_restores_across_nesting() {
                 font_size: (depth == 10).then_some(px(24.).into()),
                 ..Default::default()
             };
-            window.with_text_style_ref(Some(&r), |window| nest(window, depth - 1));
+            win.with_text_style_ref(Some(&r), |win| nest(win, depth - 1));
         }
-        nest(window, 10);
-        assert!(window.text_style_ref().is_none());
-        assert_eq!(window.text_style(), default_style);
+        nest(win, 10);
+        assert!(win.text_style_ref().is_none());
+        assert_eq!(win.text_style(), default_style);
     });
 }
 
 #[test]
 fn deferred_draw_inherits_enclosing_text_style_in_prepaint() {
-    use crate::{TextAlign, TextStyle, canvas, deferred};
-
     let observed: Rc<RefCell<Option<TextStyle>>> = Rc::default();
-    let observed_in_canvas = observed.clone();
-    let (mut app, window) = open(size(px(200.), px(100.)), 1.0, move |_, _| {
-        let observed = observed_in_canvas.clone();
+    let obs = observed.clone();
+    let mut w = Win::open_1x(200., 100., move |_, _| {
+        let obs = obs.clone();
         div()
             .size_full()
             .text_color(color(4))
             .text_size(px(19.))
             .text_right()
             .child(deferred(
-                canvas(
-                    move |_bounds, window, _cx| {
-                        *observed.borrow_mut() = Some(window.text_style());
-                    },
-                    |_bounds, (), _window, _cx| {},
-                )
-                .size_full(),
+                canvas(move |_, win, _| *obs.borrow_mut() = Some(win.text_style()), |_, (), _, _| {})
+                    .size_full(),
             ))
             .into_any_element()
     });
     let seen = observed.borrow().clone().expect("deferred canvas prepainted");
-    assert_eq!(seen.color, color(4));
-    assert_eq!(seen.font_size, px(19.).into());
-    assert_eq!(seen.text_align, TextAlign::Right);
-    with_window(&mut app, window, |window, _| {
-        assert!(window.text_style_ref().is_none(), "stack cleared after deferred prepaint");
-    });
+    assert_eq!((seen.color, seen.font_size, seen.text_align), (color(4), px(19.).into(), TextAlign::Right));
+    w.with(|win, _| assert!(win.text_style_ref().is_none()));
 }
 
 #[test]
 fn steady_frame_reuses_global_element_id_arcs_and_evicts_removed_ids() {
-    use std::cell::Cell;
-    use std::sync::Arc;
-
-    use crate::{ElementId, GlobalElementId};
-
     let show_transient = Rc::new(Cell::new(true));
     let seen_ids: Rc<RefCell<Vec<GlobalElementId>>> = Rc::default();
-    let show_in_render = show_transient.clone();
-    let seen_in_render = seen_ids.clone();
-    let (mut app, window) = open(size(px(200.), px(100.)), 1.0, move |window, _| {
-        let seen = seen_in_render.clone();
-        let transient = show_in_render.get();
-        window.with_id("scope", |window| {
-            window.with_global_id(ElementId::from("stable"), |id, _| {
-                seen.borrow_mut().push(id.clone());
-            });
-            if transient {
-                window.with_global_id(ElementId::from("transient"), |id, _| {
-                    seen.borrow_mut().push(id.clone());
+    let (show_r, seen_r) = (show_transient.clone(), seen_ids.clone());
+    let mut w = Win::open_1x(200., 100., move |win, _| {
+        win.with_id("scope", |win| {
+            win.with_global_id(ElementId::from("stable"), |id, _| seen_r.borrow_mut().push(id.clone()));
+            if show_r.get() {
+                win.with_global_id(ElementId::from("transient"), |id, _| {
+                    seen_r.borrow_mut().push(id.clone())
                 });
             }
         });
@@ -396,112 +325,48 @@ fn steady_frame_reuses_global_element_id_arcs_and_evicts_removed_ids() {
 
     let first_stable = seen_ids.borrow()[0].clone();
     assert_eq!(seen_ids.borrow().len(), 2);
-    with_window(&mut app, window, |window, _| {
-        // Pure-ID `div().id("pure-id-only")` stores no empty InteractiveElementState box, while
-        // `clickable` stores its pending_mouse_down state.
-        assert_eq!(window.rendered_frame.element_states.len(), 1);
-    });
+    w.with(|win, _| assert_eq!(win.rendered_frame.element_states.len(), 1));
 
-    // Frame 2: same paths reuse the exact same `Arc<[ElementId]>`.
     seen_ids.borrow_mut().clear();
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
-    let second_stable = seen_ids.borrow()[0].clone();
-    assert!(
-        Arc::ptr_eq(&first_stable.0, &second_stable.0),
-        "steady-state frame should reuse GlobalElementId's Arc<[ElementId]>"
-    );
+    w.refresh_frame();
+    assert!(Arc::ptr_eq(&first_stable.0, &seen_ids.borrow()[0].0));
 
-    // Frame 3: removing `transient` drops it from the interned id map while keeping `stable`.
     show_transient.set(false);
     seen_ids.borrow_mut().clear();
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
-    let third_stable = seen_ids.borrow()[0].clone();
-    assert!(Arc::ptr_eq(&first_stable.0, &third_stable.0));
-    with_window(&mut app, window, |window, _| {
-        let has_transient = window
+    w.refresh_frame();
+    assert!(Arc::ptr_eq(&first_stable.0, &seen_ids.borrow()[0].0));
+    w.with(|win, _| {
+        let has_transient = win
             .rendered_frame
             .element_ids
             .values()
             .flatten()
             .any(|id| id.path().last() == Some(&ElementId::from("transient")));
-        assert!(!has_transient, "removed element ids must be evicted after frame swap");
-
-        // Calling `with_global_id` outside a draw must bypass the frame cache so idle input
-        // callbacks cannot grow `next_frame.element_ids` unboundedly.
-        assert!(window.next_frame.element_ids.is_empty());
-        window.with_global_id(ElementId::from("outside-draw"), |id, _| {
+        assert!(!has_transient);
+        assert!(win.next_frame.element_ids.is_empty());
+        win.with_global_id(ElementId::from("outside-draw"), |id, _| {
             assert_eq!(id.path(), &[ElementId::from("outside-draw")]);
         });
-        assert!(window.next_frame.element_ids.is_empty());
+        assert!(win.next_frame.element_ids.is_empty());
     });
 }
 
 #[test]
 fn compute_style_preserves_existing_interactive_state_across_frame_swap() {
-    use std::cell::Cell;
-
-    use crate::{ElementId, Interactivity};
-
-    let placeholder_frame = Rc::new(Cell::new(false));
-    let placeholder_in_render = placeholder_frame.clone();
-    let (mut app, window) = open(size(px(200.), px(100.)), 1.0, move |window, cx| {
-        if placeholder_in_render.get() {
-            // Render a frame that only calls public `compute_style` with the same element id.
-            window.with_global_id(ElementId::from("clickable"), |global_id, window| {
-                let _ = Interactivity::default().compute_style(Some(global_id), None, window, cx);
+    let placeholder = Rc::new(Cell::new(false));
+    let ph = placeholder.clone();
+    let mut w = Win::open_1x(200., 100., move |win, cx| {
+        if ph.get() {
+            win.with_global_id(ElementId::from("clickable"), |id, win| {
+                let _ = Interactivity::default().compute_style(Some(id), None, win, cx);
             });
             div().size_full().into_any_element()
         } else {
             div().id("clickable").size_full().on_click(|_, _, _| {}).into_any_element()
         }
     });
-
-    with_window(&mut app, window, |window, _| {
-        assert_eq!(window.rendered_frame.element_states.len(), 1);
-    });
-
-    // Frame 2: only `compute_style` touches "clickable"; its non-empty state must survive the swap.
-    placeholder_frame.set(true);
-    with_window(&mut app, window, |window, _| window.refresh());
-    app.frame(window);
-    with_window(&mut app, window, |window, _| {
-        assert_eq!(
-            window.rendered_frame.element_states.len(),
-            1,
-            "compute_style must carry existing non-empty InteractiveElementState into the next frame"
-        );
-    });
-}
-
-#[test]
-fn noop_blur_hover_and_active_callbacks_do_not_schedule_frames() {
-    let (mut app, window) =
-        open(size(px(200.), px(100.)), 1.0, |_, _| div().size_full().bg(color(1)).into_any_element());
-    let clear = |app: &mut HeadlessApp| {
-        app.frame(window);
-        app.platform().windows.borrow()[0].frame_requested.set(false);
-    };
-
-    // Blurring when nothing is focused is a no-op.
-    clear(&mut app);
-    with_window(&mut app, window, |window, _| window.blur());
-    assert!(!app.is_dirty(window) && !frame_requested(&app), "noop blur must not redraw");
-
-    // Duplicate hover status with the same value does not redraw; flipping it does.
-    let initial_hovered = with_window(&mut app, window, |window, _| window.hovered.get());
-    clear(&mut app);
-    with_window(&mut app, window, |window, cx| window.on_hover_status_change(initial_hovered, cx));
-    assert!(!app.is_dirty(window) && !frame_requested(&app), "duplicate hover status must not redraw");
-    with_window(&mut app, window, |window, cx| window.on_hover_status_change(!initial_hovered, cx));
-    assert!(app.is_dirty(window), "changed hover status must redraw");
-
-    // Duplicate active status with unchanged modifiers does not redraw; flipping active does.
-    let initial_active = with_window(&mut app, window, |window, _| window.active.get());
-    clear(&mut app);
-    app.platform().set_active(initial_active);
-    assert!(!app.is_dirty(window) && !frame_requested(&app), "duplicate active status must not redraw");
-    app.platform().set_active(!initial_active);
-    assert!(app.is_dirty(window), "changed active status must redraw");
+    w.with(|win, _| assert_eq!(win.rendered_frame.element_states.len(), 1));
+    placeholder.set(true);
+    w.refresh_frame();
+    w.with(|win, _| assert_eq!(win.rendered_frame.element_states.len(), 1));
 }

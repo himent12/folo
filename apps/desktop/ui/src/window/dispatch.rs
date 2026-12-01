@@ -1,102 +1,253 @@
-//! The key dispatch tree: one node per interactive element, built during prepaint (focus ids) and paint
-//! (key contexts, key / action listeners), as GPUI's `key_dispatch.rs`. Key events and actions walk it
-//! along the focus path (capture root to leaf, then bubble leaf to root). Tab stops are kept here too
-//! (GPUI's `TabStopMap`: every tracked focus handle in paint order, ordered by `tab_index` then paint
-//! order; only `tab_stop` handles are stopped at). Owner tag: `"window"`.
-//!
-//! Performance: nodes, listeners and tab stops live in `Vec`s that keep capacity across frames (`clear`);
-//! the focus id to node map is cleared in place.
+//! Focus (`FocusId`, `FocusHandle`, `WeakFocusHandle`, `FocusMap`, `Focusable`) and the key dispatch
+//! tree + Tab stop map (`DispatchTree`). Owner tag: `"window"`.
 
-use std::{any::TypeId, cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    any::TypeId,
+    cell::RefCell,
+    collections::HashMap,
+    fmt,
+    rc::Rc,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
+use parking_lot::RwLock;
 use smallvec::SmallVec;
 
-use crate::{Action, App, DispatchPhase, FocusId, KeyContext, Keymap, Keystroke, Window};
+use crate::{Action, App, DispatchPhase, KeyContext, Keymap, Keystroke, Window};
 
-/// A node's index in the tree.
+// ── Focus handles & FocusMap ────────────────────────────────────────────────────────────────────────
+
+/// A focus handle's id (process-unique).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FocusId(pub(crate) u64);
+
+impl FocusId {
+    /// Whether this id is the window's focused element.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        window.focus == Some(*self)
+    }
+
+    /// Whether the focused element is this one or a descendant of it in the last frame.
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        window.focused_id(cx).is_some_and(|focused| self.contains(focused, window))
+    }
+
+    /// Whether this element is the focused one or inside it in the last frame.
+    pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
+        window.focused_id(cx).is_some_and(|focused| focused.contains(*self, window))
+    }
+
+    pub(crate) fn contains(&self, other: FocusId, window: &Window) -> bool {
+        window.rendered_frame.dispatch_tree.focus_contains(*self, other)
+    }
+}
+
+pub(crate) struct FocusRef {
+    pub(crate) ref_count: AtomicUsize,
+    pub(crate) tab_stop: bool,
+    pub(crate) tab_index: isize,
+}
+
+/// Every live focus handle (owned by the app, shared with each handle).
+#[derive(Default)]
+pub struct FocusMap {
+    pub(crate) handles: RwLock<HashMap<FocusId, FocusRef>>,
+    pub(crate) next_id: AtomicU64,
+}
+
+/// A focusable handle: track with `.track_focus(&handle)`, focus with `window.focus(&handle)`.
+pub struct FocusHandle {
+    /// The id.
+    pub id: FocusId,
+    pub(crate) handles: Arc<FocusMap>,
+    /// Whether Tab stops here (mirrored in `FocusMap`).
+    pub tab_stop: bool,
+    /// Order among tab stops (lower first; equal ones in tree order).
+    pub tab_index: isize,
+}
+
+impl FocusHandle {
+    pub(crate) fn new(handles: &Arc<FocusMap>) -> Self {
+        let id = FocusId(handles.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        handles
+            .handles
+            .write()
+            .insert(id, FocusRef { ref_count: AtomicUsize::new(1), tab_stop: false, tab_index: 0 });
+        Self { id, handles: handles.clone(), tab_stop: false, tab_index: 0 }
+    }
+
+    pub(crate) fn for_id(id: FocusId, handles: &Arc<FocusMap>) -> Option<Self> {
+        let map = handles.handles.read();
+        let entry = map.get(&id)?;
+        let mut count = entry.ref_count.load(Ordering::SeqCst);
+        while count > 0 {
+            match entry.ref_count.compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    return Some(Self {
+                        id,
+                        handles: handles.clone(),
+                        tab_stop: entry.tab_stop,
+                        tab_index: entry.tab_index,
+                    });
+                }
+                Err(actual) => count = actual,
+            }
+        }
+        None
+    }
+
+    /// Makes the handle a Tab stop (or not).
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        if let Some(e) = self.handles.handles.write().get_mut(&self.id) {
+            e.tab_stop = tab_stop;
+        }
+        self
+    }
+
+    /// Sets its position in Tab order.
+    pub fn tab_index(mut self, tab_index: isize) -> Self {
+        self.tab_index = tab_index;
+        if let Some(e) = self.handles.handles.write().get_mut(&self.id) {
+            e.tab_index = tab_index;
+        }
+        self
+    }
+
+    pub(crate) fn tab_stop_config(&self) -> (isize, bool) {
+        self.handles
+            .handles
+            .read()
+            .get(&self.id)
+            .map_or((self.tab_index, self.tab_stop), |e| (e.tab_index, e.tab_stop))
+    }
+
+    /// A weak handle.
+    pub fn downgrade(&self) -> WeakFocusHandle {
+        WeakFocusHandle { id: self.id, handles: Arc::downgrade(&self.handles) }
+    }
+
+    /// Focuses this handle in `window`.
+    pub fn focus(&self, window: &mut Window) {
+        window.focus(self)
+    }
+
+    /// Whether it is the window's focused handle.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.id.is_focused(window)
+    }
+
+    /// Whether the focused element is this one or inside it.
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.id.contains_focused(window, cx)
+    }
+
+    /// Whether this element is inside the focused one.
+    pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
+        self.id.within_focused(window, cx)
+    }
+}
+
+impl Clone for FocusHandle {
+    fn clone(&self) -> Self {
+        Self::for_id(self.id, &self.handles).expect("a live focus handle has an entry")
+    }
+}
+
+impl Drop for FocusHandle {
+    fn drop(&mut self) {
+        let mut map = self.handles.handles.write();
+        if let Some(e) = map.get(&self.id)
+            && e.ref_count.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+impl PartialEq for FocusHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for FocusHandle {}
+
+impl fmt::Debug for FocusHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FocusHandle").field("id", &self.id).finish()
+    }
+}
+
+/// A focus handle that does not keep its id alive.
+#[derive(Clone)]
+pub struct WeakFocusHandle {
+    pub(crate) id: FocusId,
+    pub(crate) handles: Weak<FocusMap>,
+}
+
+impl WeakFocusHandle {
+    /// A strong handle, if the id is still alive.
+    pub fn upgrade(&self) -> Option<FocusHandle> {
+        FocusHandle::for_id(self.id, &self.handles.upgrade()?)
+    }
+}
+
+/// An entity that has a focus handle (`TextInput`, `FoloApp`).
+pub trait Focusable: 'static {
+    /// Its focus handle.
+    fn focus_handle(&self, cx: &App) -> FocusHandle;
+}
+
+// ── Key dispatch tree & Tab stops ───────────────────────────────────────────────────────────────────
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct DispatchNodeId(pub(crate) usize);
 
-/// A key listener (`on_key_down`, `capture_key_down`, ...): gets the event as `Any`.
 pub(crate) type KeyListener = Rc<dyn Fn(&dyn std::any::Any, DispatchPhase, &mut Window, &mut App)>;
-
-/// An action listener (`on_action`): gets the action as `Any`.
 pub(crate) type ActionListener = Rc<dyn Fn(&dyn std::any::Any, DispatchPhase, &mut Window, &mut App)>;
 
-/// An action listener and the action type it handles.
 #[derive(Clone)]
 pub(crate) struct DispatchActionListener {
-    /// The action's type.
     pub(crate) action_type: TypeId,
-    /// The listener.
     pub(crate) listener: ActionListener,
 }
 
-/// One node.
 #[derive(Default)]
 pub(crate) struct DispatchNode {
-    /// Key listeners in registration order.
     pub(crate) key_listeners: Vec<KeyListener>,
-    /// Action listeners in registration order.
     pub(crate) action_listeners: Vec<DispatchActionListener>,
-    /// The key context it adds, if any.
     pub(crate) context: Option<KeyContext>,
-    /// The focus id it tracks, if any.
     pub(crate) focus_id: Option<FocusId>,
-    /// Its parent.
     pub(crate) parent: Option<DispatchNodeId>,
 }
 
-/// A tracked focus handle in paint order (GPUI's `TabStopNode`, without tab groups: the app uses none).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TabStop {
-    /// The focus id.
     pub(crate) focus_id: FocusId,
-    /// `tab_index` (lower first; ties in paint order).
     pub(crate) tab_index: isize,
-    /// Whether Tab stops here (`FocusHandle::tab_stop`); other handles only anchor the search.
     pub(crate) tab_stop: bool,
 }
 
-/// What matching a keystroke found: the bindings to try, in order, with the context path they matched on.
 pub(crate) struct KeyMatch {
-    /// The actions bound to the keystroke under the focus path's contexts, best first.
     pub(crate) bindings: SmallVec<[Box<dyn Action>; 1]>,
 }
 
-/// The tree.
+/// The key dispatch tree: nodes, contexts, listeners, focus ids, and Tab stops.
+#[derive(Default)]
 pub struct DispatchTree {
-    /// Nodes in creation order (index = id).
     pub(crate) nodes: Vec<DispatchNode>,
-    /// The path of nodes currently being painted.
     pub(crate) node_stack: Vec<DispatchNodeId>,
-    /// The key contexts on the current path.
     pub(crate) context_stack: Vec<KeyContext>,
-    /// Node of each focus id.
     pub(crate) focusable_node_ids: HashMap<FocusId, DispatchNodeId>,
-    /// Tracked focus handles in paint order.
     pub(crate) tab_stops: Vec<TabStop>,
-    /// Last insertion index in `tab_stops` for each `FocusId`, for O(1) deduplication and anchor lookup.
     pub(crate) tab_stop_last_index: HashMap<FocusId, usize>,
-    /// The keymap (shared with the app).
     pub(crate) keymap: Option<Rc<RefCell<Keymap>>>,
 }
 
 impl DispatchTree {
-    /// An empty tree.
-    pub(crate) fn new() -> Self {
-        DispatchTree {
-            nodes: Vec::new(),
-            node_stack: Vec::new(),
-            context_stack: Vec::new(),
-            focusable_node_ids: HashMap::new(),
-            tab_stops: Vec::new(),
-            tab_stop_last_index: HashMap::new(),
-            keymap: None,
-        }
-    }
-
-    /// Empties the tree, keeping capacity.
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
         self.node_stack.clear();
@@ -106,12 +257,10 @@ impl DispatchTree {
         self.tab_stop_last_index.clear();
     }
 
-    /// How many nodes the tree has.
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// Starts a node under the current one (an element's prepaint begins).
     pub(crate) fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
         let node_id = DispatchNodeId(self.nodes.len());
@@ -120,16 +269,14 @@ impl DispatchTree {
         node_id
     }
 
-    /// Ends the current node.
     pub(crate) fn pop_node(&mut self) {
-        let Some(node_id) = self.node_stack.pop() else { return };
-        if self.nodes[node_id.0].context.is_some() {
+        if let Some(node_id) = self.node_stack.pop()
+            && self.nodes[node_id.0].context.is_some()
+        {
             self.context_stack.pop();
         }
     }
 
-    /// Makes `node_id` the current node for paint (GPUI's `set_active_node`): pops back to its parent, or
-    /// rebuilds the stack from the root when the parent is not on it (deferred draws).
     pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) {
         let parent = self.nodes[node_id.0].parent;
         while self.node_stack.last().copied() != parent && !self.node_stack.is_empty() {
@@ -155,7 +302,6 @@ impl DispatchTree {
         }
     }
 
-    /// The current node, if any.
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
     }
@@ -165,7 +311,6 @@ impl DispatchTree {
         Some(&mut self.nodes[id.0])
     }
 
-    /// Sets the current node's key context.
     pub(crate) fn set_key_context(&mut self, context: KeyContext) {
         if let Some(node) = self.active_node() {
             node.context = Some(context.clone());
@@ -173,7 +318,6 @@ impl DispatchTree {
         }
     }
 
-    /// Sets the current node's focus id.
     pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
         if let Some(node_id) = self.active_node_id() {
             self.nodes[node_id.0].focus_id = Some(focus_id);
@@ -181,33 +325,28 @@ impl DispatchTree {
         }
     }
 
-    /// Records a tracked focus handle for Tab order (GPUI's `TabStopMap::insert`, called at paint).
     pub(crate) fn insert_tab_stop(&mut self, focus_id: FocusId, tab_index: isize, tab_stop: bool) {
         let ix = self.tab_stops.len();
         self.tab_stops.push(TabStop { focus_id, tab_index, tab_stop });
         self.tab_stop_last_index.insert(focus_id, ix);
     }
 
-    /// Adds a key listener to the current node.
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
         if let Some(node) = self.active_node() {
             node.key_listeners.push(listener);
         }
     }
 
-    /// Adds an action listener to the current node.
     pub(crate) fn on_action(&mut self, action_type: TypeId, listener: ActionListener) {
         if let Some(node) = self.active_node() {
             node.action_listeners.push(DispatchActionListener { action_type, listener });
         }
     }
 
-    /// The node of `focus_id`, if it was painted.
     pub(crate) fn focusable_node_id(&self, focus_id: FocusId) -> Option<DispatchNodeId> {
         self.focusable_node_ids.get(&focus_id).copied()
     }
 
-    /// Whether `child` is `parent` or inside it in this tree.
     pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
         if parent == child {
             return true;
@@ -223,34 +362,29 @@ impl DispatchTree {
         false
     }
 
-    /// The path from the root to `node`.
     pub(crate) fn dispatch_path(&self, node: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
         let mut path = SmallVec::new();
         let mut current = Some(node);
         while let Some(id) = current {
             path.push(id);
-            current = self.nodes.get(id.0).and_then(|node| node.parent);
+            current = self.nodes.get(id.0).and_then(|n| n.parent);
         }
         path.reverse();
         path
     }
 
-    /// The key contexts on `dispatch_path` (root first).
     pub(crate) fn context_path(&self, dispatch_path: &[DispatchNodeId]) -> SmallVec<[KeyContext; 4]> {
         dispatch_path.iter().filter_map(|id| self.nodes.get(id.0)?.context.clone()).collect()
     }
 
-    /// A node.
     pub(crate) fn node(&self, id: DispatchNodeId) -> &DispatchNode {
         &self.nodes[id.0]
     }
 
-    /// The root node (the window's root element), if any was painted.
     pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
         (!self.nodes.is_empty()).then_some(DispatchNodeId(0))
     }
 
-    /// The bindings for `keystroke` under the contexts of `dispatch_path`, best first.
     pub(crate) fn bindings_for_input(
         &self,
         keystroke: &Keystroke,
@@ -267,12 +401,9 @@ impl DispatchTree {
         KeyMatch { bindings }
     }
 
-    /// The tab stop after (or before, with `reverse`) `focused`, wrapping (GPUI's `TabStopMap::next` /
-    /// `prev`). The order is `(tab_index, paint order)`; a focused handle that is not a tab stop still
-    /// anchors the search; one that was not painted starts from the beginning (or the end).
+    /// The tab stop after (or before, with `reverse`) `focused`, wrapping by `(tab_index, paint_order)`.
     pub(crate) fn next_tab_stop(&self, focused: Option<FocusId>, reverse: bool) -> Option<FocusId> {
         let key = |ix: usize| (self.tab_stops[ix].tab_index, ix);
-        // GPUI looks the focused handle up by id; a handle inserted twice resolves to its last insertion.
         let anchor = focused.and_then(|id| self.tab_stop_last_index.get(&id).copied());
         let candidates = || {
             (0..self.tab_stops.len()).filter(|&ix| {
@@ -305,7 +436,7 @@ mod tests {
     use super::*;
 
     fn tree_with(stops: &[(u64, isize, bool)]) -> DispatchTree {
-        let mut tree = DispatchTree::new();
+        let mut tree = DispatchTree::default();
         for &(id, tab_index, tab_stop) in stops {
             tree.insert_tab_stop(FocusId(id), tab_index, tab_stop);
         }
@@ -314,7 +445,6 @@ mod tests {
 
     #[test]
     fn tab_order_follows_tab_index_then_paint_order_and_wraps() {
-        // GPUI's `test_tab_handles` order: index 0 handles in paint order, then index 1, then 2.
         let tree = tree_with(&[
             (1, 0, true),
             (2, 1, true),
@@ -324,34 +454,31 @@ mod tests {
             (6, 0, true),
             (7, 2, true),
         ]);
-        let mut order = Vec::new();
-        let mut focused = None;
-        for _ in 0..6 {
-            focused = tree.next_tab_stop(focused, false);
-            order.push(focused.unwrap().0);
-        }
-        assert_eq!(order, [1, 6, 2, 3, 7, 1]);
-        let mut back = Vec::new();
-        let mut focused = Some(FocusId(1));
-        for _ in 0..5 {
-            focused = tree.next_tab_stop(focused, true);
-            back.push(focused.unwrap().0);
-        }
-        assert_eq!(back, [7, 3, 2, 6, 1]);
-        // A non-tab-stop handle anchors the search; an unknown one starts over.
+        let step = |start, reverse, n| {
+            let mut f = start;
+            (0..n)
+                .map(|_| {
+                    f = tree.next_tab_stop(f, reverse);
+                    f.unwrap().0
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(step(None, false, 6), [1, 6, 2, 3, 7, 1]);
+        assert_eq!(step(Some(FocusId(1)), true, 5), [7, 3, 2, 6, 1]);
         assert_eq!(tree.next_tab_stop(Some(FocusId(4)), false), Some(FocusId(6)));
         assert_eq!(tree.next_tab_stop(Some(FocusId(99)), false), Some(FocusId(1)));
         assert_eq!(tree.next_tab_stop(Some(FocusId(99)), true), Some(FocusId(7)));
         assert_eq!(tree_with(&[(1, 0, false)]).next_tab_stop(None, false), None);
 
-        // Duplicate insertions of the same FocusHandle resolve to the last occurrence and never
-        // trap focus forward or backward.
         let dup_split = tree_with(&[(1, 0, true), (2, 0, true), (1, 0, true)]);
-        assert_eq!(dup_split.next_tab_stop(None, false), Some(FocusId(2)));
-        assert_eq!(dup_split.next_tab_stop(Some(FocusId(2)), false), Some(FocusId(1)));
-        assert_eq!(dup_split.next_tab_stop(Some(FocusId(1)), false), Some(FocusId(2)));
-        assert_eq!(dup_split.next_tab_stop(Some(FocusId(1)), true), Some(FocusId(2)));
-
+        for (from, rev, want) in [
+            (None, false, 2),
+            (Some(FocusId(2)), false, 1),
+            (Some(FocusId(1)), false, 2),
+            (Some(FocusId(1)), true, 2),
+        ] {
+            assert_eq!(dup_split.next_tab_stop(from, rev), Some(FocusId(want)));
+        }
         let dup_adj = tree_with(&[(1, 0, true), (1, 0, true), (2, 0, true)]);
         assert_eq!(dup_adj.next_tab_stop(Some(FocusId(1)), false), Some(FocusId(2)));
         assert_eq!(dup_adj.next_tab_stop(Some(FocusId(1)), true), Some(FocusId(2)));
@@ -359,7 +486,7 @@ mod tests {
 
     #[test]
     fn paths_contexts_and_active_node() {
-        let mut tree = DispatchTree::new();
+        let mut tree = DispatchTree::default();
         let root = tree.push_node();
         tree.set_focus_id(FocusId(10));
         let a = tree.push_node();
@@ -376,7 +503,6 @@ mod tests {
         assert!(tree.focus_contains(FocusId(10), FocusId(13)));
         assert!(!tree.focus_contains(FocusId(12), FocusId(13)));
 
-        // Paint: contexts follow the active node, siblings pop back to the shared parent.
         tree.set_active_node(root);
         tree.set_key_context(KeyContext(smallvec::smallvec!["Root".into()]));
         tree.set_active_node(a);
@@ -387,7 +513,6 @@ mod tests {
         assert_eq!(tree.node_stack.as_slice(), [root, c]);
         assert_eq!(tree.context_stack.len(), 1);
         assert_eq!(tree.context_path(&tree.dispatch_path(b)).len(), 2);
-        // From an empty stack (a deferred draw), the whole path is rebuilt.
         tree.node_stack.clear();
         tree.context_stack.clear();
         tree.set_active_node(b);

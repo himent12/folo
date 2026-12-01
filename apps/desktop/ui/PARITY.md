@@ -40,30 +40,30 @@ those of `desktop/framework` at ceda8f5f, and five renders of the matrix are byt
 Each is read from GPUI's source (GPUI 0.2.2's `src/platform/windows/shaders.hlsl`, `directx_renderer.rs`,
 `directx_atlas.rs`, `window.rs`, `path_builder.rs`) and pinned by a test.
 
-- **Clip and edge pixels** (`raster/geom.rs`). `SV_ClipDistance` clips the triangles themselves, so a clip
+- **Clip and edge pixels** (`raster/items.rs`). `SV_ClipDistance` clips the triangles themselves, so a clip
   edge is rasterized like any edge: a pixel centre exactly on a left / top edge is in, on a right / bottom
   edge out, after D3D11 snaps positions to 1/256 px (a clip at 1553.5001 is 1553.5). Before, clips kept
   centres on both edges: every 1.5 px card border side (four clipped quads in GPUI's `Style::paint`) drew
-  an extra half-covered column. Tests: `geom::tests::spans_follow_pixel_centres`,
+  an extra half-covered column. Tests: `items::tests::spans_follow_pixel_centres`,
   `tests/raster/exact.rs::clips_follow_the_top_left_rule`.
 - **SVG icons** (`raster/sprite.rs`, `draw_svg`). `monochrome_sprite_fragment` applies the glyph contrast /
   gamma correction to every monochrome sprite: icons get the colour's glyph table, interpolated at the
-  filtered sample. Test: `sprite::tests::svg_samples_get_the_glyph_correction`.
+  filtered sample. Test: `sprite::tests::glyph_lut_correction_and_svg_filtering_match_reference`.
 - **Images** (`raster/image.rs`). An image is a padding-free tile of a zero-initialised atlas sampled
   linearly with WRAP addressing: a magnified image's rim blends with transparent black (a side of 1024 px
   or more spans its own texture and wraps to its opposite edge). Bounds: origin floored, size ceiled (as
-  before). Tests: `image::tests::magnified_edges_blend_with_the_empty_atlas`, `wide_images_wrap`.
-- **Paths** (`path_builder.rs`, `raster/triangles.rs`, `raster/path.rs`). `PathBuilder::build` is GPUI's:
+  before). Test: `image::tests::atlas_edges_wrap_and_premultiply_match_reference`.
+- **Paths** (`path_builder.rs`, `raster/path.rs`). `PathBuilder::build` is GPUI's:
   the lyon path (lyon 1.0.19, tessellation 1.0.23, algorithms 1.0.22, the versions GPUI's lockfile has),
   dashed with lyon's path measurements, tessellated in logical px with u16 indices; the bounds are the
   vertices' box. The renderer samples each triangle at D3D11's standard 4x MSAA positions with the
   top-left rule and 1/256 px snapping, clips per sample, counts the triangles over each sample (a
   translucent stroke blends again where lyon's triangles overlap) and resolves with 8-bit rounding.
   Before: tiny-skia's analytic coverage, SVG's miter limit (lyon bevels only past twice its limit), and
-  bounds that cut miters. Tests: `triangles::tests::*`, `path::tests::*`, `tests/style/path.rs`.
-- **Dashed borders** (`raster/quad_eval.rs`). `max_t * dash_velocity - dash_length` is one `mad` on the GPU,
+  bounds that cut miters. Tests: `path::tests::*`, `tests/style/path.rs`.
+- **Dashed borders** (`raster/quad.rs`). `max_t * dash_velocity - dash_length` is one `mad` on the GPU,
   executed fused: a 21 px side of a 1.5 px dashed box has the dash count the capture shows (two roundings
-  give 3.9999998, one fewer dash). Test: `quad_tests::dashed_side_counts_dashes_like_the_gpu`.
+  give 3.9999998, one fewer dash). Test: `quad::tests::solid_gradient_opaque_core_and_dashed_quads_match_shader`.
 - **Scroll thumbs** (`apps/desktop/src/ui/scroll.rs`). The 800 ms after a scroll are timed on the
   executor's clock, so a shot settles like the real app (the thumb has hidden by the 2.2 s capture).
 - **Unchanged and verified:** quad / border / shadow formulas, `From<Hsla> for Rgba` (equal to the shader's

@@ -1,25 +1,165 @@
-//! Tiles: 64x64 device pixels. Items are binned by their pixel rectangle, each tile's ordered list is
-//! cut at the topmost item that covers it with an opaque colour, the rest is hashed, and the tiles
-//! whose hash changed are the frame's damage.
+//! 64x64 tile binning, occlusion cutting, tile-hash diffing, damage merging, and the renderer's
+//! dedicated worker thread pool (`Pool`).
 
-use super::geom::IRect;
-use super::hash::{finish, mix};
-use super::items::Item;
-use super::pool::{Pool, for_each};
+use super::items::{IRect, Item, finish, mix};
 use crate::{Bounds, DevicePixels, point, size};
-use std::sync::Mutex;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
+};
+
+// ── Dedicated raster thread pool ────────────────────────────────────────────────────────────────────
+
+type Job = dyn Fn() + Sync;
+
+#[derive(Clone, Copy)]
+struct JobPtr(*const Job);
+
+// SAFETY: the pointee is `Sync`, and `Pool::run` keeps it alive until every worker finishes.
+unsafe impl Send for JobPtr {}
+
+#[derive(Default)]
+struct PoolState {
+    generation: u64,
+    job: Option<JobPtr>,
+    active: usize,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+    shutdown: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait<'a, T>(cv: &Condvar, g: std::sync::MutexGuard<'a, T>) -> std::sync::MutexGuard<'a, T> {
+    cv.wait(g).unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<PoolState>,
+    start: Condvar,
+    done: Condvar,
+}
+
+/// Fixed set of parked worker threads running one job at a time.
+pub(crate) struct Pool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Pool {
+    pub fn new(workers: usize) -> Self {
+        let shared = Arc::new(Shared::default());
+        let workers = (0..workers)
+            .map(|i| {
+                let shared = shared.clone();
+                std::thread::Builder::new()
+                    .name(format!("folo-ui-raster-{i}"))
+                    .spawn(move || worker(&shared))
+                    .expect("spawn a raster thread")
+            })
+            .collect();
+        Self { shared, workers }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    pub fn run<'a>(&self, job: &'a (dyn Fn() + Sync + 'a)) {
+        let raw: *const (dyn Fn() + Sync + 'a) = job;
+        // SAFETY: `run` waits until `active == 0` before returning, so workers cannot outlive `'a`.
+        let ptr = JobPtr(unsafe {
+            std::mem::transmute::<*const (dyn Fn() + Sync + 'a), *const (dyn Fn() + Sync + 'static)>(raw)
+        });
+        {
+            let mut s = lock(&self.shared.state);
+            s.job = Some(ptr);
+            s.active = self.workers.len();
+            s.generation += 1;
+        }
+        self.shared.start.notify_all();
+        let mine = catch_unwind(AssertUnwindSafe(job));
+        let mut s = lock(&self.shared.state);
+        while s.active > 0 {
+            s = wait(&self.shared.done, s);
+        }
+        s.job = None;
+        let theirs = s.panic.take();
+        drop(s);
+        if let Err(p) = mine {
+            resume_unwind(p);
+        }
+        if let Some(p) = theirs {
+            resume_unwind(p);
+        }
+    }
+}
+
+pub(crate) fn for_each<T: Send>(pool: Option<&Pool>, tasks: Vec<T>, f: &(dyn Fn(T) + Sync)) {
+    match pool {
+        Some(pool) if tasks.len() > 1 => {
+            let queue = Mutex::new(tasks);
+            pool.run(&|| loop {
+                let Some(t) = lock(&queue).pop() else { break };
+                f(t);
+            });
+        }
+        _ => tasks.into_iter().for_each(f),
+    }
+}
+
+fn worker(shared: &Shared) {
+    let mut seen = 0;
+    loop {
+        let job = {
+            let mut s = lock(&shared.state);
+            while s.generation == seen && !s.shutdown {
+                s = wait(&shared.start, s);
+            }
+            if s.shutdown {
+                return;
+            }
+            seen = s.generation;
+            s.job
+        };
+        let result = match job {
+            // SAFETY: `Pool::run` keeps the job alive until `active` is decremented below.
+            Some(JobPtr(p)) => catch_unwind(AssertUnwindSafe(|| unsafe { (*p)() })),
+            None => Ok(()),
+        };
+        let mut s = lock(&shared.state);
+        if let Err(p) = result {
+            s.panic.get_or_insert(p);
+        }
+        s.active -= 1;
+        if s.active == 0 {
+            shared.done.notify_one();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        lock(&self.shared.state).shutdown = true;
+        self.shared.start.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+// ── Tile grid, binning, diffing & damage merging ────────────────────────────────────────────────────
 
 /// The tile edge in device pixels.
 pub const TILE: i32 = 64;
 
-/// The widest and tallest frame drawn (device px): its pixel coordinates fit `i32`, its tile
-/// coordinates `u16` (`Item::tiles`) and its tile count `i32`. A bigger frame is not drawn.
+/// Maximum drawable frame width/height in device pixels.
 pub const MAX_SIDE: u32 = 1 << 21;
 
-/// The most entries the tile lists hold in all: a 1 GiB list, far beyond any real frame, and well
-/// inside the `u32` that `offsets`, `start` and the cursors index it with (a few full-frame items on a
-/// big frame are millions of entries, so the bound is on entries, not items). Binning keeps the items,
-/// in painter's order, whose entries fit: the rest are not drawn.
+/// Maximum total tile-list entries (~1 GiB, well inside `u32`).
 const MAX_ENTRIES: u64 = 1 << 28;
 
 fn tile_rect(t: usize, cols: i32, width: i32, height: i32) -> IRect {
@@ -27,36 +167,52 @@ fn tile_rect(t: usize, cols: i32, width: i32, height: i32) -> IRect {
     IRect::new(tx * TILE, ty * TILE, ((tx + 1) * TILE).min(width), ((ty + 1) * TILE).min(height))
 }
 
-/// The list's base pointer, shared by the threads that fill disjoint ranges of it.
 struct ListPtr(*mut u32);
-
-// SAFETY: used only by `Tiles::bin`, whose threads write disjoint slots (see there).
+// SAFETY: used only by `Tiles::bin_within`, whose threads write disjoint (tile, part) ranges.
 unsafe impl Sync for ListPtr {}
 
-/// A frame's tile grid and what each tile holds.
+#[inline]
+fn count_items(counts: &mut [u32], items: &[Item], cols: usize) {
+    for it in items {
+        let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
+        for ty in y0..y1 {
+            for c in &mut counts[ty * cols + x0..ty * cols + x1] {
+                *c += 1;
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn scatter_items(list: *mut u32, base: usize, cursor: &mut [u32], items: &[Item], cols: usize) {
+    for (i, it) in items.iter().enumerate() {
+        let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
+        for ty in y0..y1 {
+            for c in &mut cursor[ty * cols + x0..ty * cols + x1] {
+                // SAFETY: caller guarantees disjoint in-bounds slots per (tile, part).
+                unsafe { list.add(*c as usize).write((base + i) as u32) };
+                *c += 1;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Tiles {
     pub cols: i32,
     pub rows: i32,
     width: i32,
     height: i32,
-    /// Last frame's hash of each tile (`None`: unknown, repaint).
     hashes: Vec<Option<u64>>,
-    /// `offsets[t]..offsets[t + 1]` are tile `t`'s entries in `list`.
     offsets: Vec<u32>,
     cursor: Vec<u32>,
-    /// Per part and tile, how many entries the part adds (binning scratch).
     counts: Vec<u32>,
-    /// Item indices, per tile, in painter's order.
     list: Vec<u32>,
-    /// The first entry of each tile that is drawn (entries before it are hidden).
     start: Vec<u32>,
-    /// Whether that first entry covers the tile opaquely (so the tile needs no clear).
     occluded: Vec<bool>,
 }
 
 impl Tiles {
-    /// Sizes the grid for a `width` x `height` frame; forgets every hash when the size changes.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let (w, h) = (width as i32, height as i32);
         if w == self.width && h == self.height && !self.hashes.is_empty() {
@@ -73,64 +229,39 @@ impl Tiles {
         true
     }
 
-    /// Forgets every hash, so the next frame repaints every tile.
     pub fn invalidate(&mut self) {
-        self.hashes.iter_mut().for_each(|h| *h = None);
+        self.hashes.fill(None);
     }
 
     pub fn len(&self) -> usize {
         (self.cols * self.rows) as usize
     }
 
-    /// Tile `t`'s pixels (clipped to the frame).
     pub fn rect(&self, t: usize) -> IRect {
         tile_rect(t, self.cols, self.width, self.height)
     }
 
-    /// Bins `items` (their tile spans lie inside the grid) in `parts` contiguous parts, on `pool`'s
-    /// threads when given: a counting sort, so each tile's list stays in painter's order. Returns how
-    /// many items were binned: all of them, unless they make more than `MAX_ENTRIES` entries, when only
-    /// the first items that fit are (the later ones are not drawn).
     pub fn bin(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>) -> usize {
         self.bin_within(items, parts, pool, MAX_ENTRIES)
     }
 
-    /// `bin` with at most `limit` (at most `u32::MAX`) entries in all.
     fn bin_within(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>, limit: u64) -> usize {
         debug_assert!(limit <= u32::MAX as u64);
-        // Item indices are stored as `u32`, and so are the per-part counts, which never exceed them.
         let items = &items[..items.len().min(u32::MAX as usize)];
         let n = self.len();
         let cols = self.cols as usize;
         let parts = parts.clamp(1, items.len().max(1));
         let chunk = items.len().div_ceil(parts).max(1);
+
         self.counts.clear();
         self.counts.resize(parts * n, 0);
-        // Pass 1: each part counts its items per tile.
         if parts == 1 {
-            let counts = &mut self.counts[..n];
-            for it in items {
-                let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
-                for ty in y0..y1 {
-                    for c in &mut counts[ty * cols + x0..ty * cols + x1] {
-                        *c += 1;
-                    }
-                }
-            }
+            count_items(&mut self.counts[..n], items, cols);
         } else {
             let tasks: Vec<_> = self.counts.chunks_mut(n).zip(items.chunks(chunk)).collect();
-            for_each(pool, tasks, &|(counts, items): (&mut [u32], &[Item])| {
-                for it in items {
-                    let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
-                    for ty in y0..y1 {
-                        for c in &mut counts[ty * cols + x0..ty * cols + x1] {
-                            *c += 1;
-                        }
-                    }
-                }
-            });
+            for_each(pool, tasks, &|(counts, items): (&mut [u32], &[Item])| count_items(counts, items, cols));
         }
-        // Each (tile, part) range starts after the earlier parts' entries of the same tile.
+
         self.offsets.clear();
         self.offsets.resize(n + 1, 0);
         self.cursor.clear();
@@ -143,28 +274,17 @@ impl Tiles {
                 run += self.counts[p * n + t] as u64;
             }
             if run > limit {
-                // Too many entries: bin only the first items that fit. (Each count is at most
-                // `u32::MAX`, so `run` cannot wrap before this check.)
-                let fit = fitting_items(items, limit).min(items.len() - 1);
+                let fit = fitting_items(items, limit).min(items.len().saturating_sub(1));
                 return self.bin_within(&items[..fit], parts, pool, limit);
             }
         }
-        // Every value stored above is at most `run`, which is at most `limit <= u32::MAX`.
         self.offsets[n] = run as u32;
         self.list.clear();
         self.list.resize(run as usize, 0);
-        // Pass 2: each part writes its items into its own ranges.
+
         if parts == 1 {
-            let cursor = &mut self.cursor[..n];
-            for (i, it) in items.iter().enumerate() {
-                let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
-                for ty in y0..y1 {
-                    for c in &mut cursor[ty * cols + x0..ty * cols + x1] {
-                        self.list[*c as usize] = i as u32;
-                        *c += 1;
-                    }
-                }
-            }
+            // SAFETY: single thread, `cursor` ranges partition `0..self.list.len()`.
+            unsafe { scatter_items(self.list.as_mut_ptr(), 0, &mut self.cursor[..n], items, cols) };
         } else {
             let list = ListPtr(self.list.as_mut_ptr());
             let tasks: Vec<_> = self
@@ -176,26 +296,13 @@ impl Tiles {
                 .collect();
             for_each(pool, tasks, &|(base, cursor, items): (usize, &mut [u32], &[Item])| {
                 let list = &list;
-                for (i, it) in items.iter().enumerate() {
-                    let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
-                    for ty in y0..y1 {
-                        for c in &mut cursor[ty * cols + x0..ty * cols + x1] {
-                            // SAFETY: `*c` stays inside this part's range of this tile (pass 1 counted
-                            // exactly these entries, and their total fits `u32` and is the list's length),
-                            // and ranges of different (tile, part) pairs are disjoint, so no other thread
-                            // writes this slot; the list outlives the job.
-                            unsafe { list.0.add(*c as usize).write((base + i) as u32) };
-                            *c += 1;
-                        }
-                    }
-                }
+                // SAFETY: pass 1 counted exact disjoint (tile, part) ranges within `self.list`.
+                unsafe { scatter_items(list.0, base, cursor, items, cols) };
             });
         }
         items.len()
     }
 
-    /// Cuts each tile's list at its occluder, hashes what remains (with `salt`), and puts the tiles
-    /// whose hash changed into `dirty`, ascending. Tiles are split into `parts` ranges for `pool`.
     pub fn diff(
         &mut self,
         items: &[Item],
@@ -207,25 +314,23 @@ impl Tiles {
         let n = self.len();
         let (cols, width, height) = (self.cols, self.width, self.height);
         let (offsets, list) = (&self.offsets, &self.list);
-        if parts <= 1 || pool.is_none() {
-            dirty.clear();
-            for t in 0..n {
-                if diff_tile(
-                    t,
-                    cols,
-                    width,
-                    height,
-                    offsets,
-                    list,
-                    items,
-                    salt,
-                    &mut self.hashes[t],
-                    &mut self.start[t],
-                    &mut self.occluded[t],
-                ) {
-                    dirty.push(t as u32);
+        let diff_slice = |first: usize,
+                          hashes: &mut [Option<u64>],
+                          start: &mut [u32],
+                          occluded: &mut [bool],
+                          out: &mut Vec<u32>| {
+            for (j, ((hash, start), occ)) in
+                hashes.iter_mut().zip(start.iter_mut()).zip(occluded.iter_mut()).enumerate()
+            {
+                let t = first + j;
+                if diff_tile(t, cols, width, height, offsets, list, items, salt, hash, start, occ) {
+                    out.push(t as u32);
                 }
             }
+        };
+        if parts <= 1 || pool.is_none() {
+            dirty.clear();
+            diff_slice(0, &mut self.hashes, &mut self.start, &mut self.occluded, dirty);
             return;
         }
         let chunk = n.div_ceil(parts.max(1)).max(1);
@@ -238,23 +343,11 @@ impl Tiles {
             .enumerate()
             .map(|(k, ((h, s), o))| (k * chunk, h, s, o))
             .collect();
-        for_each(pool, tasks, &|(first, hashes, start, occluded): (
-            usize,
-            &mut [Option<u64>],
-            &mut [u32],
-            &mut [bool],
-        )| {
+        for_each(pool, tasks, &|(first, hashes, start, occluded)| {
             let mut mine = Vec::new();
-            for (j, ((hash, start), occ)) in
-                hashes.iter_mut().zip(start.iter_mut()).zip(occluded.iter_mut()).enumerate()
-            {
-                let t = first + j;
-                if diff_tile(t, cols, width, height, offsets, list, items, salt, hash, start, occ) {
-                    mine.push(t as u32);
-                }
-            }
+            diff_slice(first, hashes, start, occluded, &mut mine);
             if !mine.is_empty() {
-                found.lock().unwrap_or_else(|e| e.into_inner()).push(mine);
+                lock(&found).push(mine);
             }
         });
         let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -265,31 +358,24 @@ impl Tiles {
         }
     }
 
-    /// The items tile `t` draws, in order, and whether the first covers it opaquely.
     pub fn entries(&self, t: usize) -> (&[u32], bool) {
         (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t])
     }
 
-    /// Merges the dirty tiles (in ascending order) into few rectangles: runs along each tile row,
-    /// then runs of equal spans down the rows.
+    /// Merges ascending dirty tiles into rectangles: runs along rows, then matching spans down rows.
     pub fn damage(&self, dirty: &[u32]) -> Vec<Bounds<DevicePixels>> {
-        let mut done: Vec<IRect> = Vec::new();
-        let mut open: Vec<IRect> = Vec::new();
-        let mut next_open: Vec<IRect> = Vec::new();
-        let mut i = 0;
-        let mut ty = -1;
-        let flush_row = |open: &mut Vec<IRect>, next: &mut Vec<IRect>, done: &mut Vec<IRect>| {
-            done.append(open);
-            std::mem::swap(open, next);
-        };
+        let (mut done, mut open, mut next_open): (Vec<IRect>, Vec<IRect>, Vec<IRect>) = Default::default();
+        let (mut i, mut ty) = (0, -1);
         while i < dirty.len() {
             let t = dirty[i] as i32;
             let row = t / self.cols;
             if row != ty {
+                done.append(&mut open);
                 if row != ty + 1 {
-                    done.append(&mut open);
+                    done.append(&mut next_open);
+                } else {
+                    std::mem::swap(&mut open, &mut next_open);
                 }
-                flush_row(&mut open, &mut next_open, &mut done);
                 ty = row;
             }
             let mut j = i;
@@ -299,8 +385,7 @@ impl Tiles {
             {
                 j += 1;
             }
-            let a = self.rect(t as usize);
-            let b = self.rect(dirty[j] as usize);
+            let (a, b) = (self.rect(t as usize), self.rect(dirty[j] as usize));
             let run = IRect::new(a.x0, a.y0, b.x1, a.y1);
             if let Some(k) = open.iter().position(|o| o.x0 == run.x0 && o.x1 == run.x1 && o.y1 == run.y0) {
                 let mut o = open.swap_remove(k);
@@ -324,8 +409,6 @@ impl Tiles {
     }
 }
 
-/// Cuts tile `t`'s list at its topmost occluder, hashes what remains with `salt`, and returns
-/// whether the hash changed.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn diff_tile(
@@ -343,12 +426,10 @@ fn diff_tile(
 ) -> bool {
     let rect = tile_rect(t, cols, width, height);
     let (b, e) = (offsets[t] as usize, offsets[t + 1] as usize);
-    let mut s = b;
-    let mut covered = false;
+    let (mut s, mut covered) = (b, false);
     for k in (b..e).rev() {
         if items[list[k] as usize].opaque.contains(&rect) {
-            s = k;
-            covered = true;
+            (s, covered) = (k, true);
             break;
         }
     }
@@ -359,15 +440,13 @@ fn diff_tile(
     let h = finish(h);
     *start = s as u32;
     *occ = covered;
-    if *hash != Some(h) {
+    let changed = *hash != Some(h);
+    if changed {
         *hash = Some(h);
-        true
-    } else {
-        false
     }
+    changed
 }
 
-/// How many of the first `items` have at most `limit` tile entries in all.
 fn fitting_items(items: &[Item], limit: u64) -> usize {
     let mut total = 0u64;
     for (i, it) in items.iter().enumerate() {
@@ -383,103 +462,133 @@ fn fitting_items(items: &[Item], limit: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// An item over tiles `x0..x1` x `y0..y1`.
     fn item(tiles: [u16; 4]) -> Item {
         Item { tiles, ..Item::default() }
     }
 
     #[test]
-    fn binning_keeps_the_items_whose_entries_fit() {
+    fn pool_runs_every_item_once_and_propagates_panics() {
+        let pool = Pool::new(3);
+        for _ in 0..50 {
+            let (next, sum) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            pool.run(&|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= 100 {
+                    break;
+                }
+                sum.fetch_add(i, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), 4950);
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| pool.run(&|| panic!("boom")))).is_err());
+        let n = AtomicUsize::new(0);
+        pool.run(&|| {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(n.load(Ordering::Relaxed), pool.threads());
+    }
+
+    #[test]
+    fn for_each_runs_tasks_concurrently() {
+        use std::time::{Duration, Instant};
+
+        let pool = Pool::new(1);
+        let gate = (Mutex::new((0usize, false)), Condvar::new());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for_each(Some(&pool), vec![0u8, 1], &|_| {
+            let mut state = lock(&gate.0);
+            state.0 += 1;
+            if state.0 >= 2 {
+                state.1 = true;
+                gate.1.notify_all();
+            } else {
+                while !state.1 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, wait) = gate.1.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+                    state = g;
+                    if wait.timed_out() {
+                        break;
+                    }
+                }
+            }
+            state.0 -= 1;
+        });
+        assert!(lock(&gate.0).1, "for_each serialized tasks instead of running concurrently");
+    }
+
+    #[test]
+    fn binning_keeps_fitting_items_and_catches_huge_entry_counts() {
         let mut t = Tiles::default();
         t.resize(64 * 3, 64 * 2);
-        // Six tiles; each item covers all of them, the empty one none.
         let items = [item([0, 0, 3, 2]), item([0, 0, 0, 0]), item([0, 0, 3, 2]), item([0, 0, 3, 2])];
         for parts in [1, 2, 4] {
-            // Room for 15 entries: the first three items (12), not the fourth.
-            assert_eq!(t.bin_within(&items, parts, None, 15), 3, "{parts} parts");
+            assert_eq!(t.bin_within(&items, parts, None, 15), 3);
             for tile in 0..t.len() {
                 assert_eq!(&t.list[t.offsets[tile] as usize..t.offsets[tile + 1] as usize], &[0, 2]);
             }
             assert_eq!(t.offsets[t.len()], 12);
-            // Exactly at the limit: everything.
             assert_eq!(t.bin_within(&items, parts, None, 18), 4);
             assert_eq!(t.list.len(), 18);
             for tile in 0..t.len() {
                 assert_eq!(&t.list[t.offsets[tile] as usize..t.offsets[tile + 1] as usize], &[0, 2, 3]);
             }
         }
-        // No room at all: nothing is binned, every list is empty.
         assert_eq!(t.bin_within(&items, 1, None, 5), 0);
         assert!(t.list.is_empty());
         assert_eq!(t.bin(&items, 2, None), 4);
-    }
 
-    #[test]
-    fn the_entry_count_of_a_huge_frame_is_caught() {
-        // The review's case: 16,384 tiles (8192 x 8192) under 262,144 full-frame items make exactly
-        // 2^32 entries, which wrapped a `u32` total to 0. Counted in `u64`, it is over even a `u32`
-        // limit, and binning keeps the items within `MAX_ENTRIES`.
         let full = item([0, 0, 128, 128]);
-        let items = vec![full; 262_144];
-        assert_eq!(fitting_items(&items, u32::MAX as u64), 262_143);
-        assert_eq!(fitting_items(&items[..262_143], u32::MAX as u64), 262_143);
-        assert_eq!(fitting_items(&items, MAX_ENTRIES), (MAX_ENTRIES / 16_384) as usize);
+        let huge = vec![full; 262_144];
+        assert_eq!(fitting_items(&huge, u32::MAX as u64), 262_143);
+        assert_eq!(fitting_items(&huge[..262_143], u32::MAX as u64), 262_143);
+        assert_eq!(fitting_items(&huge, MAX_ENTRIES), (MAX_ENTRIES / 16_384) as usize);
     }
 
     #[test]
-    fn damage_merges_runs_and_rows() {
+    fn damage_merges_and_diff_matches_parallel_pool() {
         let mut t = Tiles::default();
         t.resize(64 * 4, 64 * 3 + 10);
-        // Tiles (1,0) (2,0) (1,1) (2,1) form one block; (0,3) is a partial bottom tile.
-        let d = t.damage(&[1, 2, 5, 6, 12]);
-        let r: Vec<_> =
-            d.iter().map(|b| (b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0)).collect();
-        assert_eq!(r.len(), 2, "{r:?}");
-        assert!(r.contains(&(64, 0, 128, 128)));
-        assert!(r.contains(&(0, 192, 64, 10)));
-        // Non-adjacent rows do not merge.
-        let d = t.damage(&[0, 8]);
-        assert_eq!(d.len(), 2);
-    }
+        let r: Vec<_> = t
+            .damage(&[1, 2, 5, 6, 12])
+            .iter()
+            .map(|b| (b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0))
+            .collect();
+        assert_eq!(r.len(), 2);
+        assert!(r.contains(&(64, 0, 128, 128)) && r.contains(&(0, 192, 64, 10)));
+        assert_eq!(t.damage(&[0, 8]).len(), 2);
 
-    #[test]
-    fn diff_single_thread_matches_parallel_pool() {
         let pool = Pool::new(2);
         let items = [
             Item { tiles: [0, 0, 3, 2], opaque: IRect::new(0, 0, 64, 64), sig: 11, ..Item::default() },
             Item { tiles: [1, 0, 3, 2], opaque: IRect::EMPTY, sig: 29, ..Item::default() },
             Item { tiles: [2, 1, 3, 2], opaque: IRect::new(128, 64, 192, 128), sig: 47, ..Item::default() },
         ];
-        let mut single = Tiles::default();
-        let mut parallel = Tiles::default();
+        let (mut single, mut parallel) = (Tiles::default(), Tiles::default());
         single.resize(192, 128);
         parallel.resize(192, 128);
         single.bin(&items, 1, None);
         parallel.bin(&items, 2, Some(&pool));
-
-        let mut d_single = vec![99];
-        let mut d_parallel = vec![99];
-        single.diff(&items, 7, &mut d_single, 1, None);
-        parallel.diff(&items, 7, &mut d_parallel, 2, Some(&pool));
-        assert_eq!(d_single, d_parallel);
-        assert_eq!(d_single, vec![0, 1, 2, 3, 4, 5]);
-        for t in 0..single.len() {
-            assert_eq!(single.entries(t), parallel.entries(t));
+        let (mut ds, mut dp) = (vec![99], vec![99]);
+        single.diff(&items, 7, &mut ds, 1, None);
+        parallel.diff(&items, 7, &mut dp, 2, Some(&pool));
+        assert_eq!(ds, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(ds, dp);
+        for tile in 0..single.len() {
+            assert_eq!(single.entries(tile), parallel.entries(tile));
         }
+        single.diff(&items, 7, &mut ds, 1, None);
+        parallel.diff(&items, 7, &mut dp, 2, Some(&pool));
+        assert!(ds.is_empty() && dp.is_empty());
 
-        // Unchanged second frame produces empty dirty lists on both paths.
-        single.diff(&items, 7, &mut d_single, 1, None);
-        parallel.diff(&items, 7, &mut d_parallel, 2, Some(&pool));
-        assert!(d_single.is_empty());
-        assert!(d_parallel.is_empty());
-
-        // Changing one item's sig dirties only the tiles containing it, in ascending order.
         let mut changed = items;
         changed[2].sig = 999;
-        single.diff(&changed, 7, &mut d_single, 1, None);
-        parallel.diff(&changed, 7, &mut d_parallel, 2, Some(&pool));
-        assert_eq!(d_single, vec![5]);
-        assert_eq!(d_single, d_parallel);
+        single.diff(&changed, 7, &mut ds, 1, None);
+        parallel.diff(&changed, 7, &mut dp, 2, Some(&pool));
+        assert_eq!(ds, vec![5]);
+        assert_eq!(ds, dp);
     }
 }
