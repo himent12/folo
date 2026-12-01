@@ -36,9 +36,6 @@ fn runs_cover_the_text_with_bundled_fonts_only() {
         for f in [geist(400.), geist(600.), font("Geist Mono")] {
             let line = layout(&ts, &f, text, 14.);
             assert_covers(text, &line);
-            let distinct: std::collections::BTreeSet<_> =
-                line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.index)).collect();
-            assert!(distinct.len() * 2 >= text.chars().count());
             assert!(glyph_ids(&line).iter().all(|g| g.0 != 0), "{text:?} in {}: missing glyph", f.family);
             assert!(line.ascent > px(0.) && line.descent > px(0.));
             assert!(line.runs.iter().all(|r| r.glyphs.iter().all(|g| !g.is_emoji)));

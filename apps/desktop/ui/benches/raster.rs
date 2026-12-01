@@ -335,10 +335,18 @@ fn measure(warmup: usize, iters: usize, mut step: impl FnMut(usize)) -> (Duratio
 }
 
 fn measure_full(r: &mut Renderer, s: &Scene, fb: &mut Framebuffer, iters: usize) -> (Duration, Duration) {
-    measure(WARMUP, iters, |_| {
+    for _ in 0..WARMUP {
         r.invalidate();
         r.render(s, BLEND, fb);
-    })
+    }
+    let mut v = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        r.invalidate();
+        let t = Instant::now();
+        r.render(s, BLEND, fb);
+        v.push(t.elapsed());
+    }
+    p50_p95(v)
 }
 
 fn run(name: &str, w: u32, h: u32, a: &Assets) {

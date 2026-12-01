@@ -65,6 +65,9 @@ pub fn assert_covers(text: &str, line: &LineLayout) {
     assert_eq!(line.len, text.len());
     assert!(line.width > px(0.));
     assert!(*indices.last().unwrap() <= text.char_indices().last().unwrap().0);
+    let distinct: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
+    let chars = text.chars().count();
+    assert!(distinct.len() * 2 >= chars, "{text:?}: {} clusters for {chars} chars", distinct.len());
 }
 
 /// Asserts all `SUBPIXEL_VARIANTS_X` subpixel rasterizations of `'l'` are pairwise distinct.

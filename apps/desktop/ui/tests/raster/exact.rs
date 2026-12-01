@@ -1,6 +1,6 @@
 //! Pixels against values computed independently from GPUI's shader formulas.
 
-use crate::scenes::{Rng, TEST_BLEND, dsize, image, plain_quad, rect, scene_of, sp};
+use crate::scenes::{Rng, TEST_CONTRAST, TEST_GAMMA_RATIOS, dsize, image, plain_quad, rect, scene_of, sp};
 use folo_ui::raster::Renderer;
 use folo_ui::*;
 use std::sync::Arc;
@@ -187,14 +187,15 @@ fn glyph_masks_with_and_without_correction() {
     for (i, &v) in values.iter().enumerate() {
         assert_eq!(ch(fb.pixel(4 + i as u32, 4))[0], v as i32);
     }
-    let g = TEST_BLEND.gamma_ratios;
-    let k = TEST_BLEND.grayscale_enhanced_contrast;
-    let fb = render([Primitive::Quad(quad(full(), rgb(0xffffff))), sprite(black())], TEST_BLEND);
+    let fb = render(
+        [Primitive::Quad(quad(full(), rgb(0xffffff))), sprite(black())],
+        GlyphBlend::new(TEST_GAMMA_RATIOS, TEST_CONTRAST),
+    );
     for (i, &v) in values.iter().enumerate() {
         let s = v as f32 / 255.;
-        let contrast = k * (4. * 0.75f32).clamp(0., 1.);
+        let contrast = TEST_CONTRAST * (4. * 0.75f32).clamp(0., 1.);
         let e = s * (contrast + 1.) / (s * contrast + 1.);
-        let a = e + e * (1. - e) * (g[1] * e + g[3]);
+        let a = e + e * (1. - e) * (TEST_GAMMA_RATIOS[1] * e + TEST_GAMMA_RATIOS[3]);
         near(fb.pixel(4 + i as u32, 4), [255. * (1. - a); 3], &format!("mask {v}"));
     }
 }

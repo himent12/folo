@@ -4,9 +4,12 @@ use folo_ui::raster::{Mask, Renderer};
 use folo_ui::*;
 use std::sync::Arc;
 
+/// DirectWrite-like glyph blend inputs used across incremental & exact tests.
+pub const TEST_GAMMA_RATIOS: [f32; 4] = [0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47];
+pub const TEST_CONTRAST: f32 = 1.0;
+
 /// DirectWrite-like glyph blend used across incremental & exact tests.
-pub const TEST_BLEND: GlyphBlend =
-    GlyphBlend::new([0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47], 1.0);
+pub const TEST_BLEND: GlyphBlend = GlyphBlend::new(TEST_GAMMA_RATIOS, TEST_CONTRAST);
 
 /// splitmix64.
 pub struct Rng(pub u64);
