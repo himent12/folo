@@ -18,21 +18,66 @@ use super::reduce::has_avx2_fma;
 use super::reduce::{REDUCE_BLOCK, col_sum_slice, sum_row, sum_sq_diff_row, tree_combine};
 use super::{CHUNK, PAR_MIN, alloc_uninit, alloc_zeroed, par_for};
 
-/// Deterministic number of row blocks for backward parameter-gradient accumulation (`1..=64`), depending
-/// solely on `(outer, d)` and never on the rayon thread count.
-#[inline]
-pub(super) fn bwd_row_blocks(outer: usize, d: usize) -> (usize, usize) {
-    let target = (outer.saturating_mul(d) / CHUNK).clamp(1, 64);
-    let rows_per_block = outer.div_ceil(target).max(1);
-    let n_blocks = outer.div_ceil(rows_per_block);
-    (rows_per_block, n_blocks)
+/// Row-constant coefficients passed into backward write loops.
+#[derive(Clone, Copy)]
+pub(super) struct BwdCoeffs {
+    pub mean: f32,
+    pub rstd: f32,
+    pub c1: f32,
+    pub c2: f32,
 }
 
-/// Pairwise binary-tree sum of `parts` (all of equal length `d`) in a fixed order.
-pub(super) fn tree_sum_vecs(mut parts: Vec<Vec<f32>>) -> Vec<f32> {
+/// Mutable backward output slices for a row or chunk.
+pub(super) struct BwdOuts<'a> {
+    pub dx: &'a mut [f32],
+    pub dw: Option<&'a mut [f32]>,
+    pub db: Option<&'a mut [f32]>,
+}
+
+/// Raw pointers for SIMD backward write kernels.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+#[derive(Clone, Copy)]
+pub(super) struct BwdPtrs {
+    pub x: *const f32,
+    pub g: *const f32,
+    pub w: *const f32,
+    pub dx: *mut f32,
+    pub dw: *mut f32,
+    pub db: *mut f32,
+}
+
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+impl BwdPtrs {
+    #[inline]
+    pub(super) fn new(x: &[f32], g: &[f32], w: Option<&[f32]>, out: &mut BwdOuts<'_>) -> Self {
+        Self {
+            x: x.as_ptr(),
+            g: g.as_ptr(),
+            w: w.map_or(std::ptr::null(), <[f32]>::as_ptr),
+            dx: out.dx.as_mut_ptr(),
+            dw: out.dw.as_deref_mut().map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
+            db: out.db.as_deref_mut().map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
+        }
+    }
+}
+
+#[inline]
+fn run_tasks(n: usize, par: bool, f: &(impl Fn(usize) + Sync)) {
+    if par && n > 1 {
+        par_for(n, f);
+    } else {
+        (0..n).for_each(f);
+    }
+}
+
+#[inline]
+fn chunk_range(c: usize, n_chunks: usize, d: usize) -> (usize, usize) {
+    if n_chunks == 1 { (0, d) } else { (c * REDUCE_BLOCK, ((c + 1) * REDUCE_BLOCK).min(d)) }
+}
+
+fn tree_sum_vecs(mut parts: Vec<Vec<f32>>) -> Vec<f32> {
     while parts.len() > 1 {
-        let half = parts.len().div_ceil(2);
-        let mut next = Vec::with_capacity(half);
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
         let mut it = parts.into_iter();
         while let Some(mut a) = it.next() {
             if let Some(b) = it.next() {
@@ -46,7 +91,12 @@ pub(super) fn tree_sum_vecs(mut parts: Vec<Vec<f32>>) -> Vec<f32> {
 }
 
 /// Pairwise binary-tree sum of `f64` partials in a fixed order (deterministic cold-path fallback).
-pub(super) fn tree_sum_f64(mut v: Vec<f64>) -> f64 {
+#[inline]
+pub(super) fn chunked_sum_f64(row: &[f32], f: impl Fn(&[f32]) -> f64) -> f64 {
+    if row.len() <= REDUCE_BLOCK {
+        return f(row);
+    }
+    let mut v: Vec<f64> = row.chunks(REDUCE_BLOCK).map(f).collect();
     while v.len() > 1 {
         let half = v.len().div_ceil(2);
         for i in 0..half {
@@ -57,34 +107,14 @@ pub(super) fn tree_sum_f64(mut v: Vec<f64>) -> f64 {
     v.pop().unwrap_or(0.0)
 }
 
-/// Cold-path `f64` LayerNorm statistics when `f32` mean/variance overflows or underflows near `eps == 0`.
 #[cold]
 fn ln_stats_f64(row: &[f32], eps: f32) -> (f32, f32) {
     let inv_d = 1.0 / row.len() as f64;
-    let sum_f64 = |f: fn(&[f32], f64) -> f64, m: f64| -> f64 {
-        if row.len() <= REDUCE_BLOCK {
-            return f(row, m);
-        }
-        let parts: Vec<f64> = row.chunks(REDUCE_BLOCK).map(|c| f(c, m)).collect();
-        tree_sum_f64(parts)
-    };
-    let m64 = sum_f64(|c, _| c.iter().map(|&v| v as f64).sum(), 0.0) * inv_d;
+    let m64 = chunked_sum_f64(row, |c| c.iter().map(|&v| v as f64).sum()) * inv_d;
     let m32 = m64 as f32;
-    // Measure squared deviations around the actual rounded `f32` mean used by `ln_apply` and backward.
     let m_use = if m32.is_finite() { m32 as f64 } else { m64 };
-    let v64 = sum_f64(
-        |c, m| {
-            c.iter()
-                .map(|&v| {
-                    let df = v as f64 - m;
-                    df * df
-                })
-                .sum()
-        },
-        m_use,
-    ) * inv_d;
-    let r = (1.0 / (v64 + eps as f64).sqrt()) as f32;
-    (m32, r)
+    let v64 = chunked_sum_f64(row, |c| c.iter().map(|&v| (v as f64 - m_use).powi(2)).sum()) * inv_d;
+    (m32, (1.0 / (v64 + eps as f64).sqrt()) as f32)
 }
 
 #[inline]
@@ -97,178 +127,149 @@ fn ln_row_stats(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
     (m, 1.0 / (v + eps).sqrt())
 }
 
-// ---------- LayerNorm forward ----------
+// ---------- Shared forward apply kernels ----------
 
-#[inline]
-pub(super) fn ln_apply_scalar(
-    x: &[f32],
-    y: &mut [f32],
-    w: Option<&[f32]>,
-    b: Option<&[f32]>,
-    mean: f32,
-    rstd: f32,
-) {
-    match (w, b) {
-        (Some(w), Some(b)) => {
-            for (((&xv, yv), &wv), &bv) in x.iter().zip(y).zip(w).zip(b) {
-                *yv = ((xv - mean) * rstd) * wv + bv;
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_step16_8 {
+    ($n:expr, |$off:ident| $body:block) => {{
+        let mut i = 0usize;
+        while i + 16 <= $n {
+            {
+                let $off = i;
+                $body
             }
-        }
-        (Some(w), None) => {
-            for ((&xv, yv), &wv) in x.iter().zip(y).zip(w) {
-                *yv = ((xv - mean) * rstd) * wv;
+            {
+                let $off = i + 8;
+                $body
             }
+            i += 16;
         }
-        (None, Some(b)) => {
-            for ((&xv, yv), &bv) in x.iter().zip(y).zip(b) {
-                *yv = (xv - mean) * rstd + bv;
-            }
+        if i + 8 <= $n {
+            let $off = i;
+            $body
+            i += 8;
         }
-        (None, None) => {
-            for (&xv, yv) in x.iter().zip(y) {
-                *yv = (xv - mean) * rstd;
-            }
-        }
-    }
+        i
+    }};
 }
 
-/// # Safety
-/// The CPU supports AVX2 and FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn ln_apply_avx2_fma(
-    x: &[f32],
-    y: &mut [f32],
-    w: Option<&[f32]>,
-    b: Option<&[f32]>,
-    mean: f32,
-    rstd: f32,
-) {
+unsafe fn norm_apply_avx2_k<const LN: bool, const W: bool, const B: bool>(
+    x: *const f32,
+    y: *mut f32,
+    w: *const f32,
+    b: *const f32,
+    n: usize,
+    m: f32,
+    r: f32,
+) -> usize {
     use std::arch::x86_64::*;
-    let n = x.len();
-    assert_eq!(y.len(), n);
-    if let Some(w) = w {
-        assert_eq!(w.len(), n);
-    }
-    if let Some(b) = b {
-        assert_eq!(b.len(), n);
-    }
-    let mut i = 0usize;
-    // SAFETY: every vector load/store accesses `i..i+8` (or `i..i+16`) within `0..n`, and AVX2+FMA are enabled.
+    let (vm, vr) = (_mm256_set1_ps(m), _mm256_set1_ps(r));
+    // SAFETY: loops check `off + 8 <= n`, pointer validity guaranteed by caller, AVX2+FMA enabled.
     unsafe {
-        let vm = _mm256_set1_ps(mean);
-        let vr = _mm256_set1_ps(rstd);
-        match (w, b) {
-            (Some(w), Some(b)) => {
-                while i + 16 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let n1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    let y0 = _mm256_fmadd_ps(
-                        n0,
-                        _mm256_loadu_ps(w.as_ptr().add(i)),
-                        _mm256_loadu_ps(b.as_ptr().add(i)),
-                    );
-                    let y1 = _mm256_fmadd_ps(
-                        n1,
-                        _mm256_loadu_ps(w.as_ptr().add(i + 8)),
-                        _mm256_loadu_ps(b.as_ptr().add(i + 8)),
-                    );
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i), y0);
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i + 8), y1);
-                    i += 16;
-                }
-                if i + 8 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let y0 = _mm256_fmadd_ps(
-                        n0,
-                        _mm256_loadu_ps(w.as_ptr().add(i)),
-                        _mm256_loadu_ps(b.as_ptr().add(i)),
-                    );
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i), y0);
-                    i += 8;
-                }
-            }
-            (Some(w), None) => {
-                while i + 16 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let n1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i),
-                        _mm256_mul_ps(n0, _mm256_loadu_ps(w.as_ptr().add(i))),
-                    );
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i + 8),
-                        _mm256_mul_ps(n1, _mm256_loadu_ps(w.as_ptr().add(i + 8))),
-                    );
-                    i += 16;
-                }
-                if i + 8 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i),
-                        _mm256_mul_ps(n0, _mm256_loadu_ps(w.as_ptr().add(i))),
-                    );
-                    i += 8;
-                }
-            }
-            (None, Some(b)) => {
-                while i + 16 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let n1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i),
-                        _mm256_add_ps(n0, _mm256_loadu_ps(b.as_ptr().add(i))),
-                    );
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i + 8),
-                        _mm256_add_ps(n1, _mm256_loadu_ps(b.as_ptr().add(i + 8))),
-                    );
-                    i += 16;
-                }
-                if i + 8 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    _mm256_storeu_ps(
-                        y.as_mut_ptr().add(i),
-                        _mm256_add_ps(n0, _mm256_loadu_ps(b.as_ptr().add(i))),
-                    );
-                    i += 8;
-                }
-            }
-            (None, None) => {
-                while i + 16 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let n1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i), n0);
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i + 8), n1);
-                    i += 16;
-                }
-                if i + 8 <= n {
-                    let n0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    _mm256_storeu_ps(y.as_mut_ptr().add(i), n0);
-                    i += 8;
-                }
-            }
-        }
-    }
-    if i < n {
-        ln_apply_scalar(&x[i..], &mut y[i..], w.map(|s| &s[i..]), b.map(|s| &s[i..]), mean, rstd);
+        avx2_step16_8!(n, |off| {
+            let xv = _mm256_loadu_ps(x.add(off));
+            let nh = if LN { _mm256_mul_ps(_mm256_sub_ps(xv, vm), vr) } else { _mm256_mul_ps(xv, vr) };
+            let out = match (W, B) {
+                (true, true) => _mm256_fmadd_ps(nh, _mm256_loadu_ps(w.add(off)), _mm256_loadu_ps(b.add(off))),
+                (true, false) => _mm256_mul_ps(nh, _mm256_loadu_ps(w.add(off))),
+                (false, true) => _mm256_add_ps(nh, _mm256_loadu_ps(b.add(off))),
+                (false, false) => nh,
+            };
+            _mm256_storeu_ps(y.add(off), out);
+        })
     }
 }
 
 #[inline]
-fn ln_apply(x: &[f32], y: &mut [f32], w: Option<&[f32]>, b: Option<&[f32]>, mean: f32, rstd: f32) {
-    #[cfg(target_arch = "x86_64")]
-    if x.len() >= 8 && has_avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected above.
-        unsafe { ln_apply_avx2_fma(x, y, w, b, mean, rstd) };
-        return;
+fn norm_apply<const LN: bool>(
+    x: &[f32],
+    y: &mut [f32],
+    w: Option<&[f32]>,
+    b: Option<&[f32]>,
+    m: f32,
+    r: f32,
+) {
+    let n = x.len();
+    assert!(y.len() == n && w.is_none_or(|s| s.len() == n) && b.is_none_or(|s| s.len() == n));
+    let done = super::simd_done!(
+        x86: n >= 8 && has_avx2_fma() => {
+            let (xp, yp) = (x.as_ptr(), y.as_mut_ptr());
+            let (wp, bp) =
+                (w.map_or(std::ptr::null(), <[f32]>::as_ptr), b.map_or(std::ptr::null(), <[f32]>::as_ptr));
+            // SAFETY: lengths asserted above, AVX2+FMA detected.
+            unsafe {
+                match (w.is_some(), b.is_some()) {
+                    (true, true) => norm_apply_avx2_k::<LN, true, true>(xp, yp, wp, bp, n, m, r),
+                    (true, false) => norm_apply_avx2_k::<LN, true, false>(xp, yp, wp, bp, n, m, r),
+                    (false, true) => norm_apply_avx2_k::<LN, false, true>(xp, yp, wp, bp, n, m, r),
+                    (false, false) => norm_apply_avx2_k::<LN, false, false>(xp, yp, wp, bp, n, m, r),
+                }
+            }
+        },
+        wasm: n >= 4 => wasm_simd::norm_apply_wasm::<LN>(x, y, w, b, m, r),
+    );
+    for i in done..n {
+        let mut v = if LN { (x[i] - m) * r } else { x[i] * r };
+        if let Some(w) = w {
+            v *= w[i];
+        }
+        if let Some(b) = b {
+            v += b[i];
+        }
+        y[i] = v;
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if x.len() >= 4 {
-        wasm_simd::ln_apply_wasm(x, y, w, b, mean, rstd);
-        return;
+}
+
+/// Shared forward driver for `layer_norm` (`LN = true`) and `rms_norm` (`LN = false`).
+pub(super) fn norm_forward<const LN: bool>(
+    x: &[f32],
+    w: Option<&[f32]>,
+    b: Option<&[f32]>,
+    outer: usize,
+    d: usize,
+    eps: f32,
+    row_stats: impl Fn(&[f32], f32, f32) -> (f32, f32) + Sync,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut y = alloc_uninit(outer * d);
+    let mut mean = if LN { alloc_uninit(outer) } else { Vec::new() };
+    let mut rstd = alloc_uninit(outer);
+    let (inv_d, y_ptr) = (1.0 / d as f32, SendPtr(y.as_mut_ptr()));
+
+    if outer == 1 {
+        let (m, r) = row_stats(x, inv_d, eps);
+        if LN {
+            mean[0] = m;
+        }
+        rstd[0] = r;
+        let n_chunks = if d >= PAR_MIN { d.div_ceil(REDUCE_BLOCK) } else { 1 };
+        run_tasks(n_chunks, d >= PAR_MIN, &|c| {
+            let (s, e) = chunk_range(c, n_chunks, d);
+            // SAFETY: chunk ranges `s..e` are disjoint within `0..d`.
+            let yd = unsafe { std::slice::from_raw_parts_mut(y_ptr.ptr().add(s), e - s) };
+            norm_apply::<LN>(&x[s..e], yd, w.map(|v| &v[s..e]), b.map(|v| &v[s..e]), m, r);
+        });
+        return (y, mean, rstd);
     }
-    ln_apply_scalar(x, y, w, b, mean, rstd);
+
+    let (m_ptr, r_ptr) = (SendPtr(mean.as_mut_ptr()), SendPtr(rstd.as_mut_ptr()));
+    let chunk = if outer * d >= PAR_MIN { (CHUNK / d.max(1)).max(1) } else { outer };
+    run_tasks(outer.div_ceil(chunk), outer * d >= PAR_MIN, &|t| {
+        for o in t * chunk..((t + 1) * chunk).min(outer) {
+            let row = &x[o * d..(o + 1) * d];
+            let (m, r) = row_stats(row, inv_d, eps);
+            // SAFETY: tasks cover disjoint row ranges within `0..outer`.
+            unsafe {
+                norm_apply::<LN>(row, std::slice::from_raw_parts_mut(y_ptr.ptr().add(o * d), d), w, b, m, r);
+                if LN {
+                    *m_ptr.ptr().add(o) = m;
+                }
+                *r_ptr.ptr().add(o) = r;
+            }
+        }
+    });
+    (y, mean, rstd)
 }
 
 /// LayerNorm forward over `[outer, d]`, returning `(y [outer*d], mean [outer], rstd [outer])`.
@@ -281,513 +282,370 @@ pub(crate) fn layer_norm(
     eps: f32,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     assert_eq!(x.len(), outer.checked_mul(d).expect("layer_norm: outer * d overflow"));
-    if let Some(w) = weight {
-        assert_eq!(w.len(), d, "layer_norm: weight length");
-    }
-    if let Some(b) = bias {
-        assert_eq!(b.len(), d, "layer_norm: bias length");
-    }
+    assert!(weight.is_none_or(|w| w.len() == d) && bias.is_none_or(|b| b.len() == d));
     if outer == 0 || d == 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let mut y = alloc_uninit(outer * d);
-    let mut mean = alloc_uninit(outer);
-    let mut rstd = alloc_uninit(outer);
-    let inv_d = 1.0 / d as f32;
-
-    if outer == 1 {
-        let (m, r) = ln_row_stats(x, inv_d, eps);
-        mean[0] = m;
-        rstd[0] = r;
-        if d >= PAR_MIN {
-            let n_chunks = d.div_ceil(REDUCE_BLOCK);
-            let y_ptr = SendPtr(y.as_mut_ptr());
-            par_for(n_chunks, &|c| {
-                let s = c * REDUCE_BLOCK;
-                let e = (s + REDUCE_BLOCK).min(d);
-                // SAFETY: chunk ranges `s..e` are disjoint within `0..d`.
-                let yd = unsafe { std::slice::from_raw_parts_mut(y_ptr.ptr().add(s), e - s) };
-                ln_apply(&x[s..e], yd, weight.map(|w| &w[s..e]), bias.map(|b| &b[s..e]), m, r);
-            });
-        } else {
-            ln_apply(x, &mut y, weight, bias, m, r);
-        }
-        return (y, mean, rstd);
-    }
-
-    let do_row = |o: usize, yd: &mut [f32]| -> (f32, f32) {
-        let row = &x[o * d..(o + 1) * d];
-        let (m, r) = ln_row_stats(row, inv_d, eps);
-        ln_apply(row, yd, weight, bias, m, r);
-        (m, r)
-    };
-    if outer * d >= PAR_MIN {
-        let y_ptr = SendPtr(y.as_mut_ptr());
-        let m_ptr = SendPtr(mean.as_mut_ptr());
-        let r_ptr = SendPtr(rstd.as_mut_ptr());
-        let chunk = (CHUNK / d.max(1)).max(1);
-        let tasks = outer.div_ceil(chunk);
-        par_for(tasks, &|t| {
-            let start = t * chunk;
-            let end = (start + chunk).min(outer);
-            for o in start..end {
-                // SAFETY: tasks cover disjoint row ranges `start..end` within `0..outer`.
-                let yd = unsafe { std::slice::from_raw_parts_mut(y_ptr.ptr().add(o * d), d) };
-                let (m, r) = do_row(o, yd);
-                unsafe {
-                    *m_ptr.ptr().add(o) = m;
-                    *r_ptr.ptr().add(o) = r;
-                }
-            }
-        });
-    } else {
-        for o in 0..outer {
-            let (m, r) = do_row(o, &mut y[o * d..(o + 1) * d]);
-            mean[o] = m;
-            rstd[o] = r;
-        }
-    }
-    (y, mean, rstd)
+    norm_forward::<true>(x, weight, bias, outer, d, eps, ln_row_stats)
 }
 
-// ---------- LayerNorm backward ----------
+// ---------- Shared backward reduction & write kernels ----------
 
-/// Compute `(sum(gw), sum(gw * x_hat), sum(x_hat))` over a block. Tracking `sum(x_hat)` preserves exact
-/// translation invariance `sum(dx) == 0` even when the forward `mean` rounded in `f32`.
+/// Add the remaining `< 16` scalar elements into 16-lane accumulators and collapse in exact `0..16` order.
 #[inline]
-fn ln_bwd_sums_scalar(x: &[f32], g: &[f32], w: Option<&[f32]>, mean: f32, rstd: f32) -> (f32, f32, f32) {
-    let mut a1 = [0.0f32; 16];
-    let mut a2 = [0.0f32; 16];
-    let mut a3 = [0.0f32; 16];
-    let n = x.len();
-    let mut i = 0usize;
-    match w {
-        Some(w) => {
-            while i + 16 <= n {
-                for k in 0..16 {
-                    let xh = (x[i + k] - mean) * rstd;
-                    let gw = g[i + k] * w[i + k];
-                    a1[k] += gw;
-                    a2[k] += gw * xh;
-                    a3[k] += xh;
-                }
-                i += 16;
-            }
-            for k in 0..(n - i) {
-                let xh = (x[i + k] - mean) * rstd;
-                let gw = g[i + k] * w[i + k];
-                a1[k] += gw;
-                a2[k] += gw * xh;
-                a3[k] += xh;
-            }
+pub(super) fn finish_bwd_sums16<const LN: bool, const W: bool>(
+    mut a: [[f32; 16]; 3],
+    x: &[f32],
+    g: &[f32],
+    w: &[f32],
+    mean: f32,
+    rstd: f32,
+) -> (f32, f32, f32) {
+    for k in 0..x.len() {
+        let xh = if LN { (x[k] - mean) * rstd } else { x[k] * rstd };
+        let gw = if W { g[k] * w[k] } else { g[k] };
+        if LN {
+            a[0][k] += gw;
+            a[2][k] += xh;
         }
-        None => {
-            while i + 16 <= n {
-                for k in 0..16 {
-                    let xh = (x[i + k] - mean) * rstd;
-                    let gw = g[i + k];
-                    a1[k] += gw;
-                    a2[k] += gw * xh;
-                    a3[k] += xh;
-                }
-                i += 16;
-            }
-            for k in 0..(n - i) {
-                let xh = (x[i + k] - mean) * rstd;
-                let gw = g[i + k];
-                a1[k] += gw;
-                a2[k] += gw * xh;
-                a3[k] += xh;
-            }
-        }
+        a[1][k] += gw * xh;
     }
     let (mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32);
     for k in 0..16 {
-        c1 += a1[k];
-        c2 += a2[k];
-        c3 += a3[k];
+        if LN {
+            c1 += a[0][k];
+            c3 += a[2][k];
+        }
+        c2 += a[1][k];
     }
     (c1, c2, c3)
 }
 
-/// # Safety
-/// The CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ln_bwd_sums_avx2_fma(
+#[inline(always)]
+fn norm_bwd_sums_scalar_k<const LN: bool, const W: bool>(
     x: &[f32],
     g: &[f32],
-    w: Option<&[f32]>,
+    w: &[f32],
+    mean: f32,
+    rstd: f32,
+) -> (f32, f32, f32) {
+    let (mut a, mut i) = ([[0.0f32; 16]; 3], 0usize);
+    while i + 16 <= x.len() {
+        for k in 0..16 {
+            let xh = if LN { (x[i + k] - mean) * rstd } else { x[i + k] * rstd };
+            let gw = if W { g[i + k] * w[i + k] } else { g[i + k] };
+            if LN {
+                a[0][k] += gw;
+                a[2][k] += xh;
+            }
+            a[1][k] += gw * xh;
+        }
+        i += 16;
+    }
+    finish_bwd_sums16::<LN, W>(a, &x[i..], &g[i..], if W { &w[i..] } else { &[] }, mean, rstd)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_bwd_sums_avx2_k<const LN: bool, const W: bool>(
+    x: &[f32],
+    g: &[f32],
+    w: &[f32],
     mean: f32,
     rstd: f32,
 ) -> (f32, f32, f32) {
     use std::arch::x86_64::*;
-    let n = x.len();
-    assert_eq!(g.len(), n);
-    if let Some(w) = w {
-        assert_eq!(w.len(), n);
-    }
-    let mut a1 = [0.0f32; 16];
-    let mut a2 = [0.0f32; 16];
-    let mut a3 = [0.0f32; 16];
-    let mut i = 0usize;
-    // SAFETY: slice lengths asserted above, loops check `i + 16 <= n`, `a1..a3` hold 16 floats, AVX2+FMA enabled.
+    let (mut a, mut i) = ([[0.0f32; 16]; 3], 0usize);
+    // SAFETY: caller asserted lengths >= x.len(), loops check `i + 16 <= n`, `a` holds `[f32; 16]` rows.
     unsafe {
-        let vm = _mm256_set1_ps(mean);
-        let vr = _mm256_set1_ps(rstd);
-        let mut s1_0 = _mm256_setzero_ps();
-        let mut s1_1 = _mm256_setzero_ps();
-        let mut s2_0 = _mm256_setzero_ps();
-        let mut s2_1 = _mm256_setzero_ps();
-        let mut s3_0 = _mm256_setzero_ps();
-        let mut s3_1 = _mm256_setzero_ps();
-        match w {
-            Some(w) => {
-                while i + 16 <= n {
-                    let xh0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let xh1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    let gw0 =
-                        _mm256_mul_ps(_mm256_loadu_ps(g.as_ptr().add(i)), _mm256_loadu_ps(w.as_ptr().add(i)));
-                    let gw1 = _mm256_mul_ps(
-                        _mm256_loadu_ps(g.as_ptr().add(i + 8)),
-                        _mm256_loadu_ps(w.as_ptr().add(i + 8)),
-                    );
-                    s1_0 = _mm256_add_ps(s1_0, gw0);
-                    s1_1 = _mm256_add_ps(s1_1, gw1);
-                    s2_0 = _mm256_fmadd_ps(gw0, xh0, s2_0);
-                    s2_1 = _mm256_fmadd_ps(gw1, xh1, s2_1);
-                    s3_0 = _mm256_add_ps(s3_0, xh0);
-                    s3_1 = _mm256_add_ps(s3_1, xh1);
-                    i += 16;
+        let (vm, vr, z) = (_mm256_set1_ps(mean), _mm256_set1_ps(rstd), _mm256_setzero_ps());
+        let (mut s1, mut s2, mut s3) = ([z; 2], [z; 2], [z; 2]);
+        while i + 16 <= x.len() {
+            for k in 0..2 {
+                let off = i + k * 8;
+                let xv = _mm256_loadu_ps(x.as_ptr().add(off));
+                let xh = if LN { _mm256_mul_ps(_mm256_sub_ps(xv, vm), vr) } else { _mm256_mul_ps(xv, vr) };
+                let gv = _mm256_loadu_ps(g.as_ptr().add(off));
+                let gw = if W { _mm256_mul_ps(gv, _mm256_loadu_ps(w.as_ptr().add(off))) } else { gv };
+                if LN {
+                    s1[k] = _mm256_add_ps(s1[k], gw);
+                    s3[k] = _mm256_add_ps(s3[k], xh);
                 }
+                s2[k] = _mm256_fmadd_ps(gw, xh, s2[k]);
             }
-            None => {
-                while i + 16 <= n {
-                    let xh0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vm), vr);
-                    let xh1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vm), vr);
-                    let gw0 = _mm256_loadu_ps(g.as_ptr().add(i));
-                    let gw1 = _mm256_loadu_ps(g.as_ptr().add(i + 8));
-                    s1_0 = _mm256_add_ps(s1_0, gw0);
-                    s1_1 = _mm256_add_ps(s1_1, gw1);
-                    s2_0 = _mm256_fmadd_ps(gw0, xh0, s2_0);
-                    s2_1 = _mm256_fmadd_ps(gw1, xh1, s2_1);
-                    s3_0 = _mm256_add_ps(s3_0, xh0);
-                    s3_1 = _mm256_add_ps(s3_1, xh1);
-                    i += 16;
-                }
-            }
+            i += 16;
         }
-        _mm256_storeu_ps(a1.as_mut_ptr(), s1_0);
-        _mm256_storeu_ps(a1.as_mut_ptr().add(8), s1_1);
-        _mm256_storeu_ps(a2.as_mut_ptr(), s2_0);
-        _mm256_storeu_ps(a2.as_mut_ptr().add(8), s2_1);
-        _mm256_storeu_ps(a3.as_mut_ptr(), s3_0);
-        _mm256_storeu_ps(a3.as_mut_ptr().add(8), s3_1);
+        for k in 0..2 {
+            if LN {
+                _mm256_storeu_ps(a[0].as_mut_ptr().add(k * 8), s1[k]);
+                _mm256_storeu_ps(a[2].as_mut_ptr().add(k * 8), s3[k]);
+            }
+            _mm256_storeu_ps(a[1].as_mut_ptr().add(k * 8), s2[k]);
+        }
     }
-    for k in 0..(n - i) {
-        let xh = (x[i + k] - mean) * rstd;
-        let gw = match w {
-            Some(w) => g[i + k] * w[i + k],
-            None => g[i + k],
-        };
-        a1[k] += gw;
-        a2[k] += gw * xh;
-        a3[k] += xh;
-    }
-    let (mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32);
-    for k in 0..16 {
-        c1 += a1[k];
-        c2 += a2[k];
-        c3 += a3[k];
-    }
-    (c1, c2, c3)
+    finish_bwd_sums16::<LN, W>(a, &x[i..], &g[i..], if W { &w[i..] } else { &[] }, mean, rstd)
 }
 
 #[inline]
-fn ln_bwd_sums_block(x: &[f32], g: &[f32], w: Option<&[f32]>, mean: f32, rstd: f32) -> (f32, f32, f32) {
+fn norm_bwd_sums_block<const LN: bool>(
+    x: &[f32],
+    g: &[f32],
+    w: Option<&[f32]>,
+    m: f32,
+    r: f32,
+) -> (f32, f32, f32) {
+    assert!(g.len() == x.len() && w.is_none_or(|s| s.len() == x.len()));
     #[cfg(target_arch = "x86_64")]
     if x.len() >= 16 && has_avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected above.
-        return unsafe { ln_bwd_sums_avx2_fma(x, g, w, mean, rstd) };
+        // SAFETY: lengths asserted above, AVX2+FMA detected.
+        return unsafe {
+            match w {
+                Some(w) => norm_bwd_sums_avx2_k::<LN, true>(x, g, w, m, r),
+                None => norm_bwd_sums_avx2_k::<LN, false>(x, g, &[], m, r),
+            }
+        };
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if x.len() >= 16 {
-        return wasm_simd::ln_bwd_sums_wasm(x, g, w, mean, rstd);
+        return wasm_simd::norm_bwd_sums_wasm::<LN>(x, g, w, m, r);
     }
-    ln_bwd_sums_scalar(x, g, w, mean, rstd)
+    match w {
+        Some(w) => norm_bwd_sums_scalar_k::<LN, true>(x, g, w, m, r),
+        None => norm_bwd_sums_scalar_k::<LN, false>(x, g, &[], m, r),
+    }
 }
 
-/// Returns `(c1_adj, c2_d)` where `c1_adj = mean(gw) - mean(x_hat) * mean(gw * x_hat)` and
-/// `c2_d = mean(gw * x_hat)`, so `dx = rstd * (gw - (c1_adj + x_hat * c2_d))` preserves exact centering.
-fn ln_bwd_coeffs_row(
+fn norm_bwd_coeffs_row<const LN: bool>(
     x: &[f32],
     g: &[f32],
     w: Option<&[f32]>,
-    mean: f32,
-    rstd: f32,
+    m: f32,
+    r: f32,
     inv_d: f32,
     par: bool,
-) -> (f32, f32) {
+) -> BwdCoeffs {
     let d = x.len();
     let (c1, c2, c3) = if d <= REDUCE_BLOCK {
-        ln_bwd_sums_block(x, g, w, mean, rstd)
+        norm_bwd_sums_block::<LN>(x, g, w, m, r)
     } else {
         let n_chunks = d.div_ceil(REDUCE_BLOCK);
-        let mut p1 = vec![0.0f32; n_chunks];
+        let mut p1 = if LN { vec![0.0f32; n_chunks] } else { Vec::new() };
         let mut p2 = vec![0.0f32; n_chunks];
-        let mut p3 = vec![0.0f32; n_chunks];
-        if par {
-            let p1_ptr = SendPtr(p1.as_mut_ptr());
-            let p2_ptr = SendPtr(p2.as_mut_ptr());
-            let p3_ptr = SendPtr(p3.as_mut_ptr());
-            par_for(n_chunks, &|c| {
-                let s = c * REDUCE_BLOCK;
-                let e = (s + REDUCE_BLOCK).min(d);
-                let (c1, c2, c3) = ln_bwd_sums_block(&x[s..e], &g[s..e], w.map(|w| &w[s..e]), mean, rstd);
-                // SAFETY: each `c` writes a distinct slot in `0..n_chunks`.
-                unsafe {
-                    *p1_ptr.ptr().add(c) = c1;
-                    *p2_ptr.ptr().add(c) = c2;
-                    *p3_ptr.ptr().add(c) = c3;
+        let mut p3 = if LN { vec![0.0f32; n_chunks] } else { Vec::new() };
+        let (p1p, p2p, p3p) = (SendPtr(p1.as_mut_ptr()), SendPtr(p2.as_mut_ptr()), SendPtr(p3.as_mut_ptr()));
+        run_tasks(n_chunks, par, &|c| {
+            let (s, e) = (c * REDUCE_BLOCK, ((c + 1) * REDUCE_BLOCK).min(d));
+            let (v1, v2, v3) = norm_bwd_sums_block::<LN>(&x[s..e], &g[s..e], w.map(|v| &v[s..e]), m, r);
+            // SAFETY: each `c` writes a distinct slot in `0..n_chunks`.
+            unsafe {
+                if LN {
+                    *p1p.ptr().add(c) = v1;
+                    *p3p.ptr().add(c) = v3;
                 }
-            });
-        } else {
-            for c in 0..n_chunks {
-                let s = c * REDUCE_BLOCK;
-                let e = (s + REDUCE_BLOCK).min(d);
-                let (c1, c2, c3) = ln_bwd_sums_block(&x[s..e], &g[s..e], w.map(|w| &w[s..e]), mean, rstd);
-                p1[c] = c1;
-                p2[c] = c2;
-                p3[c] = c3;
+                *p2p.ptr().add(c) = v2;
             }
-        }
-        (
-            tree_combine(p1, |a, b| a + b).unwrap_or(0.0),
-            tree_combine(p2, |a, b| a + b).unwrap_or(0.0),
-            tree_combine(p3, |a, b| a + b).unwrap_or(0.0),
-        )
+        });
+        let sum = |v| tree_combine(v, |a, b| a + b).unwrap_or(0.0);
+        (if LN { sum(p1) } else { 0.0 }, sum(p2), if LN { sum(p3) } else { 0.0 })
     };
-    let c1_d = c1 * inv_d;
     let c2_d = c2 * inv_d;
-    let xh_mean = c3 * inv_d;
-    (c1_d - xh_mean * c2_d, c2_d)
+    BwdCoeffs { mean: m, rstd: r, c1: if LN { (c1 * inv_d) - (c3 * inv_d) * c2_d } else { 0.0 }, c2: c2_d }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_bwd_write_avx2_k<const LN: bool, const W: bool, const DW: bool, const DB: bool>(
+    p: BwdPtrs,
+    n: usize,
+    c: BwdCoeffs,
+) -> usize {
+    use std::arch::x86_64::*;
+    let (vm, vr, vc1, vc2) =
+        (_mm256_set1_ps(c.mean), _mm256_set1_ps(c.rstd), _mm256_set1_ps(c.c1), _mm256_set1_ps(c.c2));
+    // SAFETY: loops check `off + 8 <= n`, pointer validity guaranteed by caller, AVX2+FMA enabled.
+    unsafe {
+        avx2_step16_8!(n, |off| {
+            let xv = _mm256_loadu_ps(p.x.add(off));
+            let xh = if LN { _mm256_mul_ps(_mm256_sub_ps(xv, vm), vr) } else { _mm256_mul_ps(xv, vr) };
+            let gv = _mm256_loadu_ps(p.g.add(off));
+            let gw = if W { _mm256_mul_ps(gv, _mm256_loadu_ps(p.w.add(off))) } else { gv };
+            let diff = if LN {
+                _mm256_sub_ps(gw, _mm256_fmadd_ps(xh, vc2, vc1))
+            } else {
+                _mm256_fnmadd_ps(xh, vc2, gw)
+            };
+            _mm256_storeu_ps(p.dx.add(off), _mm256_mul_ps(vr, diff));
+            if DW {
+                let dp = p.dw.add(off);
+                _mm256_storeu_ps(dp, _mm256_fmadd_ps(gv, xh, _mm256_loadu_ps(dp)));
+            }
+            if LN && DB {
+                let bp = p.db.add(off);
+                _mm256_storeu_ps(bp, _mm256_add_ps(_mm256_loadu_ps(bp), gv));
+            }
+        })
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! dispatch_bwd_write_bools {
+    ($w:expr, $dw:expr, $db:expr, $k:ident, $ln:ident, $p:expr, $n:expr, $c:expr) => {
+        match ($w, $dw, $db) {
+            (true, true, true) => $k::<$ln, true, true, true>($p, $n, $c),
+            (true, true, false) => $k::<$ln, true, true, false>($p, $n, $c),
+            (true, false, true) => $k::<$ln, true, false, true>($p, $n, $c),
+            (true, false, false) => $k::<$ln, true, false, false>($p, $n, $c),
+            (false, true, true) => $k::<$ln, false, true, true>($p, $n, $c),
+            (false, true, false) => $k::<$ln, false, true, false>($p, $n, $c),
+            (false, false, true) => $k::<$ln, false, false, true>($p, $n, $c),
+            (false, false, false) => $k::<$ln, false, false, false>($p, $n, $c),
+        }
+    };
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use dispatch_bwd_write_bools;
+
 #[inline]
-pub(super) fn ln_bwd_write_scalar(
+fn norm_bwd_write_scalar<const LN: bool>(
     x: &[f32],
     g: &[f32],
     w: Option<&[f32]>,
-    dx: &mut [f32],
-    mut dw: Option<&mut [f32]>,
-    mut db: Option<&mut [f32]>,
-    mean: f32,
-    rstd: f32,
-    c1_d: f32,
-    c2_d: f32,
+    mut out: BwdOuts<'_>,
+    c: BwdCoeffs,
 ) {
     for i in 0..x.len() {
-        let xh = (x[i] - mean) * rstd;
+        let xh = if LN { (x[i] - c.mean) * c.rstd } else { x[i] * c.rstd };
         let gv = g[i];
-        let gw = match w {
-            Some(w) => gv * w[i],
-            None => gv,
-        };
-        dx[i] = rstd * (gw - (c1_d + xh * c2_d));
-        if let Some(ref mut dw) = dw {
+        let gw = w.map_or(gv, |w| gv * w[i]);
+        out.dx[i] = if LN { c.rstd * (gw - (c.c1 + xh * c.c2)) } else { c.rstd * (gw - xh * c.c2) };
+        if let Some(ref mut dw) = out.dw {
             dw[i] += gv * xh;
         }
-        if let Some(ref mut db) = db {
+        if LN && let Some(ref mut db) = out.db {
             db[i] += gv;
         }
     }
 }
 
-/// Const-specialised, branchless 16-wide AVX2+FMA LayerNorm backward write loop.
-///
-/// # Safety
-/// The CPU supports AVX2 and FMA; `x`, `g`, `dx` hold `n` floats; when `HAS_W`/`HAS_DW`/`HAS_DB` are true,
-/// `w`/`dw`/`db` point to `n` valid floats respectively and `dx`/`dw`/`db` do not alias each other.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ln_bwd_write_kernel<const HAS_W: bool, const HAS_DW: bool, const HAS_DB: bool>(
-    x: *const f32,
-    g: *const f32,
-    w: *const f32,
-    dx: *mut f32,
-    dw: *mut f32,
-    db: *mut f32,
-    n: usize,
-    mean: f32,
-    rstd: f32,
-    c1_d: f32,
-    c2_d: f32,
-) -> usize {
-    use std::arch::x86_64::*;
-    let vm = _mm256_set1_ps(mean);
-    let vr = _mm256_set1_ps(rstd);
-    let vc1 = _mm256_set1_ps(c1_d);
-    let vc2 = _mm256_set1_ps(c2_d);
-    let mut i = 0usize;
-    // SAFETY: loops check `i + 16 <= n` / `i + 8 <= n`, pointer validity is guaranteed by caller, AVX2+FMA enabled.
-    unsafe {
-        while i + 16 <= n {
-            let xh0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.add(i)), vm), vr);
-            let xh1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.add(i + 8)), vm), vr);
-            let gv0 = _mm256_loadu_ps(g.add(i));
-            let gv1 = _mm256_loadu_ps(g.add(i + 8));
-            let (gw0, gw1) = if HAS_W {
-                (
-                    _mm256_mul_ps(gv0, _mm256_loadu_ps(w.add(i))),
-                    _mm256_mul_ps(gv1, _mm256_loadu_ps(w.add(i + 8))),
-                )
-            } else {
-                (gv0, gv1)
-            };
-            let adj0 = _mm256_fmadd_ps(xh0, vc2, vc1);
-            let adj1 = _mm256_fmadd_ps(xh1, vc2, vc1);
-            _mm256_storeu_ps(dx.add(i), _mm256_mul_ps(vr, _mm256_sub_ps(gw0, adj0)));
-            _mm256_storeu_ps(dx.add(i + 8), _mm256_mul_ps(vr, _mm256_sub_ps(gw1, adj1)));
-            if HAS_DW {
-                let dwp = dw.add(i);
-                _mm256_storeu_ps(dwp, _mm256_fmadd_ps(gv0, xh0, _mm256_loadu_ps(dwp)));
-                _mm256_storeu_ps(dwp.add(8), _mm256_fmadd_ps(gv1, xh1, _mm256_loadu_ps(dwp.add(8))));
-            }
-            if HAS_DB {
-                let dbp = db.add(i);
-                _mm256_storeu_ps(dbp, _mm256_add_ps(_mm256_loadu_ps(dbp), gv0));
-                _mm256_storeu_ps(dbp.add(8), _mm256_add_ps(_mm256_loadu_ps(dbp.add(8)), gv1));
-            }
-            i += 16;
-        }
-        if i + 8 <= n {
-            let xh = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.add(i)), vm), vr);
-            let gv = _mm256_loadu_ps(g.add(i));
-            let gw = if HAS_W { _mm256_mul_ps(gv, _mm256_loadu_ps(w.add(i))) } else { gv };
-            let adj = _mm256_fmadd_ps(xh, vc2, vc1);
-            _mm256_storeu_ps(dx.add(i), _mm256_mul_ps(vr, _mm256_sub_ps(gw, adj)));
-            if HAS_DW {
-                let dwp = dw.add(i);
-                _mm256_storeu_ps(dwp, _mm256_fmadd_ps(gv, xh, _mm256_loadu_ps(dwp)));
-            }
-            if HAS_DB {
-                let dbp = db.add(i);
-                _mm256_storeu_ps(dbp, _mm256_add_ps(_mm256_loadu_ps(dbp), gv));
-            }
-            i += 8;
-        }
-    }
-    i
-}
-
-/// # Safety
-/// The CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ln_bwd_write_avx2_fma(
+#[inline]
+fn norm_bwd_write<const LN: bool>(
     x: &[f32],
     g: &[f32],
     w: Option<&[f32]>,
-    dx: &mut [f32],
-    mut dw: Option<&mut [f32]>,
-    mut db: Option<&mut [f32]>,
-    mean: f32,
-    rstd: f32,
-    c1_d: f32,
-    c2_d: f32,
+    #[allow(unused_mut)] mut out: BwdOuts<'_>,
+    c: BwdCoeffs,
 ) {
     let n = x.len();
-    assert_eq!(g.len(), n);
-    assert_eq!(dx.len(), n);
-    if let Some(w) = w {
-        assert_eq!(w.len(), n);
-    }
-    if let Some(ref dw) = dw {
-        assert_eq!(dw.len(), n);
-    }
-    if let Some(ref db) = db {
-        assert_eq!(db.len(), n);
-    }
-    let xp = x.as_ptr();
-    let gp = g.as_ptr();
-    let wp = w.map_or(std::ptr::null(), <[f32]>::as_ptr);
-    let dxp = dx.as_mut_ptr();
-    let dwp = dw.as_deref_mut().map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr);
-    let dbp = db.as_deref_mut().map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr);
-    // SAFETY: lengths asserted above, mutable slices are disjoint by Rust aliasing rules, AVX2+FMA enabled.
-    let i = unsafe {
-        match (w.is_some(), dw.is_some(), db.is_some()) {
-            (true, true, true) => {
-                ln_bwd_write_kernel::<true, true, true>(xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d)
-            }
-            (true, true, false) => {
-                ln_bwd_write_kernel::<true, true, false>(xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d)
-            }
-            (true, false, true) => {
-                ln_bwd_write_kernel::<true, false, true>(xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d)
-            }
-            (true, false, false) => ln_bwd_write_kernel::<true, false, false>(
-                xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d,
-            ),
-            (false, true, true) => {
-                ln_bwd_write_kernel::<false, true, true>(xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d)
-            }
-            (false, true, false) => ln_bwd_write_kernel::<false, true, false>(
-                xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d,
-            ),
-            (false, false, true) => ln_bwd_write_kernel::<false, false, true>(
-                xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d,
-            ),
-            (false, false, false) => ln_bwd_write_kernel::<false, false, false>(
-                xp, gp, wp, dxp, dwp, dbp, n, mean, rstd, c1_d, c2_d,
-            ),
-        }
-    };
-    if i < n {
-        ln_bwd_write_scalar(
-            &x[i..],
-            &g[i..],
-            w.map(|s| &s[i..]),
-            &mut dx[i..],
-            dw.map(|s| &mut s[i..]),
-            db.map(|s| &mut s[i..]),
-            mean,
-            rstd,
-            c1_d,
-            c2_d,
+    assert!(
+        g.len() == n
+            && out.dx.len() == n
+            && w.is_none_or(|s| s.len() == n)
+            && out.dw.as_ref().is_none_or(|s| s.len() == n)
+            && out.db.as_ref().is_none_or(|s| s.len() == n)
+    );
+    let done = super::simd_done!(
+        x86: n >= 8 && has_avx2_fma() => {
+            let (has_w, has_dw, has_db) = (w.is_some(), out.dw.is_some(), LN && out.db.is_some());
+            let ptrs = BwdPtrs::new(x, g, w, &mut out);
+            // SAFETY: lengths asserted above, mutable slices are disjoint by Rust aliasing rules, AVX2+FMA detected.
+            unsafe { dispatch_bwd_write_bools!(has_w, has_dw, has_db, norm_bwd_write_avx2_k, LN, ptrs, n, c) }
+        },
+        wasm: n >= 4 => wasm_simd::norm_bwd_write_wasm::<LN>(x, g, w, &mut out, c),
+    );
+    if done < n {
+        norm_bwd_write_scalar::<LN>(
+            &x[done..],
+            &g[done..],
+            w.map(|v| &v[done..]),
+            BwdOuts {
+                dx: &mut out.dx[done..],
+                dw: out.dw.map(|v| &mut v[done..]),
+                db: out.db.map(|v| &mut v[done..]),
+            },
+            c,
         );
     }
 }
 
+/// Shared backward driver for `layer_norm_backward` (`LN = true`) and `rms_norm_backward` (`LN = false`).
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn ln_bwd_write(
+pub(super) fn norm_backward<const LN: bool>(
     x: &[f32],
-    g: &[f32],
+    grad: &[f32],
     w: Option<&[f32]>,
-    dx: &mut [f32],
-    dw: Option<&mut [f32]>,
-    db: Option<&mut [f32]>,
-    mean: f32,
-    rstd: f32,
-    c1_d: f32,
-    c2_d: f32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if x.len() >= 8 && has_avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected above.
-        unsafe { ln_bwd_write_avx2_fma(x, g, w, dx, dw, db, mean, rstd, c1_d, c2_d) };
-        return;
+    mean: &[f32],
+    rstd: &[f32],
+    outer: usize,
+    d: usize,
+    need_w: bool,
+    need_b: bool,
+) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
+    let need_b = LN && need_b;
+    if outer == 0 || d == 0 {
+        return (Vec::new(), need_w.then(|| alloc_zeroed(d)), need_b.then(|| alloc_zeroed(d)));
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if x.len() >= 4 {
-        wasm_simd::ln_bwd_write_wasm(x, g, w, dx, dw, db, mean, rstd, c1_d, c2_d);
-        return;
+    let (total, inv_d) = (outer * d, 1.0 / d as f32);
+    let mut dx = alloc_uninit(total);
+    let dx_ptr = SendPtr(dx.as_mut_ptr());
+
+    if outer == 1 {
+        let par = d >= PAR_MIN;
+        let c = norm_bwd_coeffs_row::<LN>(x, grad, w, if LN { mean[0] } else { 0.0 }, rstd[0], inv_d, par);
+        let (mut dw, mut db) = (need_w.then(|| alloc_zeroed(d)), need_b.then(|| alloc_zeroed(d)));
+        let (dw_ptr, db_ptr) =
+            (dw.as_mut().map(|v| SendPtr(v.as_mut_ptr())), db.as_mut().map(|v| SendPtr(v.as_mut_ptr())));
+        let n_chunks = if par { d.div_ceil(REDUCE_BLOCK) } else { 1 };
+        run_tasks(n_chunks, par, &|ci| {
+            let (s, e) = chunk_range(ci, n_chunks, d);
+            // SAFETY: chunks `s..e` are disjoint across `0..d`.
+            let out = unsafe {
+                BwdOuts {
+                    dx: std::slice::from_raw_parts_mut(dx_ptr.ptr().add(s), e - s),
+                    dw: dw_ptr.map(|p| std::slice::from_raw_parts_mut(p.ptr().add(s), e - s)),
+                    db: db_ptr.map(|p| std::slice::from_raw_parts_mut(p.ptr().add(s), e - s)),
+                }
+            };
+            norm_bwd_write::<LN>(&x[s..e], &grad[s..e], w.map(|v| &v[s..e]), out, c);
+        });
+        return (dx, dw, db);
     }
-    ln_bwd_write_scalar(x, g, w, dx, dw, db, mean, rstd, c1_d, c2_d);
+
+    let run_rows = |start: usize, end: usize, mut dw_b: Option<&mut [f32]>, mut db_b: Option<&mut [f32]>| {
+        for o in start..end {
+            let s = o * d;
+            let (rx, rg, m, r) = (&x[s..s + d], &grad[s..s + d], if LN { mean[o] } else { 0.0 }, rstd[o]);
+            let c = norm_bwd_coeffs_row::<LN>(rx, rg, w, m, r, inv_d, false);
+            // SAFETY: caller ensures `start..end` owns disjoint rows of `dx`.
+            let dxs = unsafe { std::slice::from_raw_parts_mut(dx_ptr.ptr().add(s), d) };
+            norm_bwd_write::<LN>(
+                rx,
+                rg,
+                w,
+                BwdOuts { dx: dxs, dw: dw_b.as_deref_mut(), db: db_b.as_deref_mut() },
+                c,
+            );
+        }
+    };
+    let rows_per = outer.div_ceil((total / CHUNK).clamp(1, 64)).max(1);
+    let n_blocks = outer.div_ceil(rows_per);
+    if n_blocks == 1 {
+        let (mut dw, mut db) = (need_w.then(|| alloc_zeroed(d)), need_b.then(|| alloc_zeroed(d)));
+        run_rows(0, outer, dw.as_deref_mut(), db.as_deref_mut());
+        return (dx, dw, db);
+    }
+    let mut dw_parts: Vec<Vec<f32>> =
+        if need_w { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
+    let mut db_parts: Vec<Vec<f32>> =
+        if need_b { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
+    let dw_ptrs: Vec<_> = dw_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+    let db_ptrs: Vec<_> = db_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+    run_tasks(n_blocks, total >= PAR_MIN, &|b| {
+        // SAFETY: block `b` owns distinct `dw_parts[b]`, `db_parts[b]`, and rows `b*rows_per..` of `dx`.
+        let dw_b = need_w.then(|| unsafe { std::slice::from_raw_parts_mut(dw_ptrs[b].ptr(), d) });
+        let db_b = need_b.then(|| unsafe { std::slice::from_raw_parts_mut(db_ptrs[b].ptr(), d) });
+        run_rows(b * rows_per, ((b + 1) * rows_per).min(outer), dw_b, db_b);
+    });
+    (dx, need_w.then(|| tree_sum_vecs(dw_parts)), need_b.then(|| tree_sum_vecs(db_parts)))
 }
 
 /// LayerNorm backward over `[outer, d]`, returning `(dx, dweight, dbias)`.
@@ -804,116 +662,12 @@ pub(crate) fn layer_norm_backward(
     need_bias: bool,
 ) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
     let total = outer.checked_mul(d).expect("layer_norm_backward: outer * d overflow");
-    assert_eq!(x.len(), total, "layer_norm_backward: x length");
-    assert_eq!(grad.len(), total, "layer_norm_backward: grad length");
-    assert_eq!(mean.len(), outer, "layer_norm_backward: mean length");
-    assert_eq!(rstd.len(), outer, "layer_norm_backward: rstd length");
-    if let Some(w) = weight {
-        assert_eq!(w.len(), d, "layer_norm_backward: weight length");
-    }
-    if outer == 0 || d == 0 {
-        return (Vec::new(), need_weight.then(|| alloc_zeroed(d)), need_bias.then(|| alloc_zeroed(d)));
-    }
-    let mut dx = alloc_uninit(total);
-    let inv_d = 1.0 / d as f32;
-
-    if outer == 1 {
-        let m = mean[0];
-        let r = rstd[0];
-        let par = d >= PAR_MIN;
-        let (c1_adj, c2_d) = ln_bwd_coeffs_row(x, grad, weight, m, r, inv_d, par);
-        let mut dw = need_weight.then(|| alloc_zeroed(d));
-        let mut db = need_bias.then(|| alloc_zeroed(d));
-        if par {
-            let n_chunks = d.div_ceil(REDUCE_BLOCK);
-            let dx_ptr = SendPtr(dx.as_mut_ptr());
-            let dw_ptr = dw.as_mut().map(|v| SendPtr(v.as_mut_ptr()));
-            let db_ptr = db.as_mut().map(|v| SendPtr(v.as_mut_ptr()));
-            par_for(n_chunks, &|c| {
-                let s = c * REDUCE_BLOCK;
-                let e = (s + REDUCE_BLOCK).min(d);
-                // SAFETY: chunks `s..e` are disjoint across `0..d`.
-                let dxs = unsafe { std::slice::from_raw_parts_mut(dx_ptr.ptr().add(s), e - s) };
-                let dws = dw_ptr.map(|p| unsafe { std::slice::from_raw_parts_mut(p.ptr().add(s), e - s) });
-                let dbs = db_ptr.map(|p| unsafe { std::slice::from_raw_parts_mut(p.ptr().add(s), e - s) });
-                ln_bwd_write(
-                    &x[s..e],
-                    &grad[s..e],
-                    weight.map(|w| &w[s..e]),
-                    dxs,
-                    dws,
-                    dbs,
-                    m,
-                    r,
-                    c1_adj,
-                    c2_d,
-                );
-            });
-        } else {
-            ln_bwd_write(x, grad, weight, &mut dx, dw.as_deref_mut(), db.as_deref_mut(), m, r, c1_adj, c2_d);
-        }
-        return (dx, dw, db);
-    }
-
-    let (rows_per_block, n_blocks) = bwd_row_blocks(outer, d);
-    if n_blocks == 1 {
-        let mut dw = need_weight.then(|| alloc_zeroed(d));
-        let mut db = need_bias.then(|| alloc_zeroed(d));
-        for o in 0..outer {
-            let s = o * d;
-            let (rx, rg) = (&x[s..s + d], &grad[s..s + d]);
-            let (m, r) = (mean[o], rstd[o]);
-            let (c1_adj, c2_d) = ln_bwd_coeffs_row(rx, rg, weight, m, r, inv_d, false);
-            ln_bwd_write(
-                rx,
-                rg,
-                weight,
-                &mut dx[s..s + d],
-                dw.as_deref_mut(),
-                db.as_deref_mut(),
-                m,
-                r,
-                c1_adj,
-                c2_d,
-            );
-        }
-        return (dx, dw, db);
-    }
-
-    let mut dw_parts: Vec<Vec<f32>> =
-        if need_weight { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
-    let mut db_parts: Vec<Vec<f32>> =
-        if need_bias { (0..n_blocks).map(|_| alloc_zeroed(d)).collect() } else { Vec::new() };
-
-    let dx_ptr = SendPtr(dx.as_mut_ptr());
-    let dw_ptrs: Vec<SendPtr<f32>> = dw_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-    let db_ptrs: Vec<SendPtr<f32>> = db_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-
-    let run_block = |b: usize| {
-        let start = b * rows_per_block;
-        let end = (start + rows_per_block).min(outer);
-        // SAFETY: each block `b` owns distinct `dw_parts[b]`, `db_parts[b]`, and rows `start..end` of `dx`.
-        let mut dw_b = need_weight.then(|| unsafe { std::slice::from_raw_parts_mut(dw_ptrs[b].ptr(), d) });
-        let mut db_b = need_bias.then(|| unsafe { std::slice::from_raw_parts_mut(db_ptrs[b].ptr(), d) });
-        for o in start..end {
-            let s = o * d;
-            let (rx, rg) = (&x[s..s + d], &grad[s..s + d]);
-            let (m, r) = (mean[o], rstd[o]);
-            let (c1_adj, c2_d) = ln_bwd_coeffs_row(rx, rg, weight, m, r, inv_d, false);
-            let dxs = unsafe { std::slice::from_raw_parts_mut(dx_ptr.ptr().add(s), d) };
-            ln_bwd_write(rx, rg, weight, dxs, dw_b.as_deref_mut(), db_b.as_deref_mut(), m, r, c1_adj, c2_d);
-        }
-    };
-
-    if outer * d >= PAR_MIN {
-        par_for(n_blocks, &run_block);
-    } else {
-        for b in 0..n_blocks {
-            run_block(b);
-        }
-    }
-
-    let dw = need_weight.then(|| tree_sum_vecs(dw_parts));
-    let db = need_bias.then(|| tree_sum_vecs(db_parts));
-    (dx, dw, db)
+    assert!(
+        x.len() == total
+            && grad.len() == total
+            && mean.len() == outer
+            && rstd.len() == outer
+            && weight.is_none_or(|w| w.len() == d)
+    );
+    norm_backward::<true>(x, grad, weight, mean, rstd, outer, d, need_weight, need_bias)
 }
