@@ -325,7 +325,7 @@ css`
   .about { max-inline-size: var(--measure); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); text-wrap: pretty; }
   .evald { display: grid; justify-items: start; }
   .evald .faint, .latency .faint, .latency :global(.figs) { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .latency { display: grid; justify-items: start; gap: 2px; text-align: left; overflow-wrap: normal; }
+  .details dd.latency { display: grid; justify-items: start; gap: 2px; text-align: left; overflow-wrap: normal; }
   .latency :global(.figs) { color: var(--text-secondary); }
   .classes, .classes-more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
   .classes-more { flex-basis: 100%; }

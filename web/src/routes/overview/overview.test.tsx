@@ -97,6 +97,7 @@ describe('datasetPresence', () => {
     await t3.settle(5000); await t3.ok(['ds_a']);
     expect(t3.at('ds_a')).toBe('registered');
     await t3.settle(5000);
+    expect(t3.at('ds_a')).toBe('registered');
     const polls = t3.calls.length;
     await t3.ok([]);
     expect([t3.at('ds_a'), t3.calls.length]).toEqual(['removed', polls]);

@@ -238,22 +238,19 @@ export default function Model() {
     () => model.data!.head ?? 'o2m', () => (model.data!.run_id ? (model.data!.metrics?.map50 ?? null) : null),
   ];
 
-  const provenance = () => {
-    const ep = weightsEpoch(m(), run(), done());
-    return (
-      <>
-        {m().run_id ? (
-          <>
-            <span>trained by <a class="link" href={href(`/runs/${m().run_id}`)}>{run()?.name ?? m().run_id}</a></span>
-            {ep ? <span>{ep}</span> : null}
-            {lineage.get() && lineage.get()!.kind !== 'scratch' ? <span>fine-tuned from <Lineage origin={lineage.get()!} /></span>
-              : lineage.get()?.kind === 'scratch' ? <span>{FROM_SCRATCH_META}</span> : null}
-          </>
-        ) : m().source === 'published' ? <span title={m().about}>published weights</span> : <span>imported</span>}
-        <span class="faint" title={date(m().created)}>created {ago(m().created)}</span>
-      </>
-    );
-  };
+  const provenance = () => (
+    <>
+      {m().run_id ? (
+        <>
+          <span>trained by <a class="link" href={href(`/runs/${m().run_id}`)}>{run()?.name ?? m().run_id}</a></span>
+          {weightsEpoch(m(), run(), done()) ? <span>{weightsEpoch(m(), run(), done())}</span> : null}
+          {lineage.get() && lineage.get()!.kind !== 'scratch' ? <span>fine-tuned from <Lineage origin={lineage.get()!} /></span>
+            : lineage.get()?.kind === 'scratch' ? <span>{FROM_SCRATCH_META}</span> : null}
+        </>
+      ) : m().source === 'published' ? <span title={m().about}>published weights</span> : <span>imported</span>}
+      <span class="faint" title={date(m().created)}>created {ago(m().created)}</span>
+    </>
+  );
 
   const evalFallback = (skeleton: () => JSX.Element) =>
     unevaluable.get() ? (

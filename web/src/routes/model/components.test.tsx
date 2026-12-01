@@ -6,6 +6,7 @@ import { HttpApi } from '$lib/api/client';
 import { fromModelEval } from '$lib/api/evaluation';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
+import { modelsChanged } from '$lib/api/models';
 import type { Model } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
@@ -15,7 +16,7 @@ import Playground from '../Playground';
 import { parseThresholdsJson } from '../playground/perClassConf';
 import { consumeThresholdHandoff, HANDOFF_TTL_MS, perClassFromUrl, playgroundPath, serializePerClassParam, session, stageThresholdHandoff } from '../playground/session';
 import {
-  click, deferred, findByText, mountView, onTeardown, openRoute, q, qa, resetSubcase, setupHub, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, unmountViews, until,
+  click, deferred, findByText, mountView, onTeardown, openRoute, q, qa, readSource, resetSubcase, setupHub, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, unmountViews, until,
 } from '../routeTestHarness.testing';
 import CheckpointCli from '../run/CheckpointCli';
 import { buildCheckpointCli } from '../run/runExport';
@@ -457,5 +458,25 @@ describe('ExportDialog', () => {
     click(radio('10% f32', quantGroup)); expect(quantPre.textContent).toContain('--max-f32-macs 0.10 --sqnr-threshold 40');
     click(radio('P5 tail', quantGroup)); expect(quantPre.textContent).toBe('folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy p5-tail');
     click(radio('Full int8', quantGroup)); expect(quantPre.textContent).toBe('folo quantize --model D:/folo/models/shapes-n-best.folo --data <dataset> --f32-policy none');
+  });
+});
+
+describe('Model provenance focus & DetailsList latency wrap', () => {
+  it('keeps keyboard focus on the provenance source-run link across model/run refreshes and scopes .details dd.latency', async () => {
+    const api = new MockApi('normal', 0);
+    const baseRun = await api.run((await api.model('m_fast_n')).run_id!);
+    let runName = baseRun.name;
+    vi.spyOn(api, 'run').mockImplementation(async () => ({ ...baseRun, name: runName }));
+    const { target } = openRoute('/models/m_fast_n', () => <ModelPage />, { api, syncHistory: false });
+    const runLink = await until(() => q<HTMLAnchorElement>('header a.link[href*="/runs/"]', target), 'source-run link');
+    await until(() => runLink.textContent === baseRun.name, 'initial run name');
+    runLink.focus();
+    expect(document.activeElement).toBe(runLink);
+    runName = `${baseRun.name} (refreshed)`;
+    modelsChanged();
+    flushSync();
+    await until(() => runLink.textContent === runName, 'refreshed run name');
+    expect([runLink.isConnected, document.activeElement === runLink]).toEqual([true, true]);
+    expect(readSource('src/routes/model/SummaryPanels.tsx')).toMatch(/\.details dd\.latency\s*\{[^}]*overflow-wrap:\s*normal/);
   });
 });
