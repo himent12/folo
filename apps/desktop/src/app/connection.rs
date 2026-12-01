@@ -9,39 +9,54 @@ use crate::api::*;
 use crate::store::*;
 use crate::ui::*;
 
-use super::{FoloApp, ServerMode};
+use super::{FoloApp, ServerMode, set_input};
 
-/// The most refreshes (2 s apart) a failed recovery waits before the next attempt.
 const RECOVER_WAIT_MAX: u32 = 30;
 
-/// A load that failed because the server could not be reached.
 fn unreachable<T>(l: &Load<T>) -> bool {
     l.error().is_some_and(|e| e.code == "server_unreachable")
 }
 
-/// Drops the loads that failed because the server could not be reached: each is asked for again
-/// when its page next needs it.
+fn clear_if_unreachable(err: &mut Option<ApiError>) {
+    if err.as_ref().is_some_and(|e| e.code == "server_unreachable") {
+        *err = None;
+    }
+}
+
+fn reset_if_unreachable<T>(load: &mut Load<T>) {
+    if unreachable(load) {
+        *load = Load::Idle;
+    }
+}
+
 fn forget_unreachable<K, T>(loads: &mut std::collections::HashMap<K, Load<T>>) {
     loads.retain(|_, l| !unreachable(l));
 }
 
-/// Whether two addresses name one server (as typed or as the server reports itself).
-/// Two forms of this machine's address (`localhost`, `127.0.0.1`, `[::1]`) with one port are one server.
+pub(super) fn drop_textures(textures: Vec<Arc<folo_ui::RenderImage>>, cx: &mut Context<FoloApp>) {
+    if !textures.is_empty() {
+        cx.defer(move |cx| {
+            for img in textures {
+                cx.drop_image(img, None);
+            }
+        });
+    }
+}
+
 pub(super) fn same_server(a: &str, b: &str) -> bool {
     use crate::api::http::is_loopback;
     let base = |u: &str| crate::api::http::HttpBackend::new(u).base().to_ascii_lowercase();
     let port = |u: &str| {
         let b = base(u);
-        let authority =
-            b.split_once("://").map_or(b.as_str(), |(_, r)| r).split('/').next().unwrap_or("").to_string();
-        let port = authority.rsplit_once(':').filter(|(_, p)| !p.contains(']')).map(|(_, p)| p.to_string());
-        port.unwrap_or_else(|| if b.starts_with("https://") { "443".into() } else { "80".into() })
+        let auth = b.split_once("://").map_or(b.as_str(), |(_, r)| r).split('/').next().unwrap_or("");
+        auth.rsplit_once(':')
+            .filter(|(_, p)| !p.contains(']'))
+            .map(|(_, p)| p.to_string())
+            .unwrap_or_else(|| if b.starts_with("https://") { "443".into() } else { "80".into() })
     };
     base(a) == base(b) || (is_loopback(a) && is_loopback(b) && port(a) == port(b))
 }
 
-/// Whether two data dirs as servers report them are one folder: `/` and `\` alike, a trailing
-/// separator ignored, and on Windows case too.
 pub(super) fn same_dir(a: &str, b: &str) -> bool {
     let norm = |p: &str| {
         let p = p.replace('\\', "/").trim_end_matches('/').to_string();
@@ -50,19 +65,13 @@ pub(super) fn same_dir(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Who asked for a connection ([`FoloApp::autoconnect`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
-    /// The app starting up (`$FOLO_SERVER` or the default address).
     Launch,
-    /// Connect or Enter in Settings, or picking `folo serve` there.
     Typed,
-    /// The local server stopped answering ([`FoloApp::connection_lost`]).
     Recover,
 }
 
-/// How the app reaches servers: asking an address whether a `folo serve` answers, starting a local one,
-/// and the backend for an address. Real HTTP and processes; the tests put fakes in.
 #[derive(Clone, Copy)]
 pub struct Connector {
     pub probe: fn(&str) -> crate::api::http::Probe,
@@ -77,8 +86,7 @@ impl Default for Connector {
     }
 }
 
-/// Returns `raw` trimmed if it is a valid server address without embedded URL credentials
-/// (`user:pass@host`), so secrets are never written to `desktop.json`.
+/// Returns `raw` trimmed if it is a valid server address without embedded URL credentials.
 pub(crate) fn persistable_server_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !crate::api::http::address_ok(trimmed) {
@@ -86,28 +94,22 @@ pub(crate) fn persistable_server_url(raw: &str) -> Option<String> {
     }
     let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return None;
-    }
-    Some(trimmed.to_string())
+    (!authority.contains('@')).then(|| trimmed.to_string())
 }
 
 impl FoloApp {
-    /// Swap the data source; everything reloads from the new backend.
+    /// Swaps the data source; everything reloads from the new backend.
     pub fn set_backend(&mut self, api: Arc<dyn Backend>, mode: ServerMode, cx: &mut Context<Self>) {
         self.backend_gen += 1;
-        // Estimates and speeds are the old server's (and a pending answer will be dropped).
         self.throughput = Load::Idle;
         self.bench_busy = false;
         self.bench_note = None;
         self.nr_estimate = None;
         self.nr_estimate_last = None;
         self.nr_estimate_gen += 1;
-        // A draft's dataset belongs to the old server, and so do the ids deleted there.
         self.new_run_draft = None;
         self.new_run_last = None;
         self.deleted.clear();
-        // Model ids are per server: loaded local models belong to the old one.
         crate::local::forget_all();
         if !api.local_inference() {
             self.play_target = None;
@@ -124,11 +126,7 @@ impl FoloApp {
         self.stream_lost.clear();
         self.history_retry.clear();
         self.store.clear_pending();
-        // The old server's `/system` answer is dropped (`fetch`): the new one is asked at once.
         self.system_out = false;
-        // Reads still out on the old server never answer here (`fetch` drops them): their tickets
-        // go (the numbers keep counting up, so none is handed out twice). An Open image still on its
-        // way (its picker open) is the old server's too.
         self.ds_reads.clear();
         self.ds_recheck.clear();
         self.issue_reads.clear();
@@ -136,56 +134,47 @@ impl FoloApp {
         self.play_open_seq += 1;
         *self.ds_filter_cache.borrow_mut() = None;
         *self.ds_split_counts.borrow_mut() = None;
-        // A dataset id may name another dataset here (ids are unique per data dir), and a class
-        // index another class: the filters are a view setting, so they go with the old source
-        // (a restart of the same server too) rather than apply where they don't belong.
         self.ds_class = None;
         self.ds_empty_of = None;
         self.ds_format_filter = None;
-        self.ds_search.update(cx, |i, cx| i.set_text("", cx));
-        self.ds_img_search.update(cx, |i, cx| i.set_text("", cx));
         self.ds_img_query.clear();
         self.ds_img_sort = crate::screens::datasets::ImageSort::Default;
         self.ds_img_dataset = None;
         self.ds_scroll_anchor = None;
-        self.run_filter = super::RunFilter::All;
-        self.run_family_filter = None;
-        self.run_arch_filter = None;
-        self.run_search.update(cx, |i, cx| i.set_text("", cx));
+        self.reset_run_filters(super::RunFilter::All, cx);
         self.models_family_filter = None;
         self.models_arch_filter = None;
         self.model_compare.ids.clear();
-        self.model_search.update(cx, |i, cx| i.set_text("", cx));
-        self.bench_search.update(cx, |i, cx| i.set_text("", cx));
-        self.label_search.update(cx, |i, cx| i.set_text("", cx));
         self.model_classes_expanded.clear();
         self.class_table_sort = None;
         self.exporting.clear();
         self.forward_history.clear();
         self.menu_typeahead.clear();
         self.log_filter = super::LogFilter::All;
-        self.log_search.update(cx, |i, cx| i.set_text("", cx));
         self.log_cache.clear();
-        // Ids are only unique per server: cached pixels (and failures) belong to the old one. The
-        // textures are freed after this update, when no window is mid-draw, so every window's atlas
-        // is reached (this often runs inside a click handler).
+        for input in [
+            self.ds_search.clone(),
+            self.ds_img_search.clone(),
+            self.model_search.clone(),
+            self.bench_search.clone(),
+            self.label_search.clone(),
+            self.log_search.clone(),
+            self.play_thresh_json.clone(),
+            self.play_thresh_filter.clone(),
+        ] {
+            set_input(&input, "", cx);
+        }
         let mut textures = self.store.images_px.clear();
         self.store.image_queue.clear();
         textures.extend(self.play_image.take().map(|p| p.image));
-        cx.defer(move |cx| {
-            for img in textures {
-                cx.drop_image(img, None);
-            }
-        });
+        drop_textures(textures, cx);
         self.connecting = None;
         self.hold_loading = false;
-        // Set again by the caller when this is the local server; the reason one didn't start is old.
         self.local_url = None;
         self.connected_url = None;
         self.start_error = None;
         self.reached = false;
         self.store.gpu_util.clear();
-        // The last `/system` answer was the old server's: its GPUs say nothing about this one's.
         self.store.last_gpu_count = None;
         self.play_pred = Load::Idle;
         self.play_pred_pending = false;
@@ -199,33 +188,18 @@ impl FoloApp {
         self.play_thresholds.reset_for_backend();
         self.play_fetched_per_class.clear();
         self.play_thresh_import_seq += 1;
-        self.play_thresh_json.update(cx, |i, cx| i.set_text("", cx));
-        self.play_thresh_filter.update(cx, |i, cx| i.set_text("", cx));
         self.play_compare.reset_for_backend();
         self.clear_play_batch();
         self.retry_all(cx);
     }
 
-    /// Clears stale "could not reach" errors from open dialogs and estimates once the server
-    /// answers again (both on reconnect and when an earlier in-flight call returns
-    /// `server_unreachable` late).
     pub(super) fn clear_unreachable_dialogs(&mut self) {
-        let stale = |e: &Option<ApiError>| e.as_ref().is_some_and(|e| e.code == "server_unreachable");
-        if let Some(f) = self.new_run.as_mut()
-            && stale(&f.error)
-        {
-            f.error = None;
-        }
         if matches!(&self.nr_estimate, Some((_, Load::Failed(e))) if e.code == "server_unreachable") {
-            // The dialog asks again on its next frame.
             self.nr_estimate = None;
         }
-        if let Some(f) = self.synth.as_mut()
-            && stale(&f.error)
-        {
-            f.error = None;
-        }
         for e in [
+            self.new_run.as_mut().map(|f| &mut f.error),
+            self.synth.as_mut().map(|f| &mut f.error),
             self.bench.new_bench.as_mut().map(|f| &mut f.error),
             self.bench.new_loop.as_mut().map(|f| &mut f.error),
             self.bench.design.as_mut().map(|f| &mut f.error),
@@ -240,9 +214,7 @@ impl FoloApp {
         .into_iter()
         .flatten()
         {
-            if stale(e) {
-                *e = None;
-            }
+            clear_if_unreachable(e);
         }
         if let Some(f) = self.cloud.connect.as_mut()
             && matches!(&f.error, Some(crate::cloud::ConnectError::Dialog(e)) if e.code == "server_unreachable")
@@ -251,35 +223,23 @@ impl FoloApp {
         }
     }
 
-    /// The server answers again after it was unreachable: an open dialog's "could not reach"
-    /// error is out of date (its next try may well work), and the estimate is asked for again.
     pub fn reconnected(&mut self, cx: &mut Context<Self>) {
         self.clear_unreachable_dialogs();
-        // The Playground's prediction that couldn't reach it runs again, as Retry would.
-        if self.play_pred.error().is_some_and(|e| e.code == "server_unreachable") {
+        if unreachable(&self.play_pred) {
             self.rerun_predict(cx);
         }
-        if self.play_compare.enabled
-            && self.play_compare.pred_b.error().is_some_and(|e| e.code == "server_unreachable")
-        {
+        if self.play_compare.enabled && unreachable(&self.play_compare.pred_b) {
             self.rerun_predict_b(cx);
         }
-        // A request still out now that fails later (`fetch`) failed while it was away too.
         self.reconnects += 1;
         self.forget_unreachable_loads(cx);
-        // Images that failed while it was away are asked for again (they would stay blank for good).
         self.store.images_px.forget_failed();
-        // Back: read the lists now (the server may have restarted on another data dir).
         self.store.clear_arch_caches();
         self.store.sync_known_archs();
         self.refresh_lists(cx);
         cx.notify();
     }
 
-    /// What a page asked for while the server was away (a dataset and its images, a run's history, a
-    /// model's evaluation, throughput, cloud lists/offers, the benchmarks and their results/images)
-    /// is asked for again when shown: nothing else does, and the page would otherwise keep
-    /// "Could not reach folo serve" until Retry.
     pub(super) fn forget_unreachable_loads(&mut self, cx: &mut Context<Self>) {
         let s = &mut self.store;
         forget_unreachable(&mut s.dataset);
@@ -301,18 +261,10 @@ impl FoloApp {
             }
         });
         forget_unreachable(&mut s.logs);
-        if unreachable(&self.throughput) {
-            self.throughput = Load::Idle;
-        }
-        if unreachable(&self.cloud.providers) {
-            self.cloud.providers = Load::Idle;
-        }
-        if unreachable(&self.cloud.connections) {
-            self.cloud.connections = Load::Idle;
-        }
-        if unreachable(&self.cloud.instances) {
-            self.cloud.instances = Load::Idle;
-        }
+        reset_if_unreachable(&mut self.throughput);
+        reset_if_unreachable(&mut self.cloud.providers);
+        reset_if_unreachable(&mut self.cloud.connections);
+        reset_if_unreachable(&mut self.cloud.instances);
         forget_unreachable(&mut self.cloud.offers);
         let refresh_cloud_instances =
             std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some();
@@ -323,41 +275,27 @@ impl FoloApp {
         forget_unreachable(&mut b.previews);
         b.entry_images.retain(|_, x| !unreachable(&x.page));
         for x in b.entry_images.values_mut() {
-            if x.more_error.as_ref().is_some_and(|e| e.code == "server_unreachable") {
-                x.more_error = None;
-            }
+            clear_if_unreachable(&mut x.more_error);
         }
         if unreachable(&b.list) {
             b.list = Load::Idle;
         } else if b.list.ready().is_some() {
             b.list_stale = true;
         }
-        if unreachable(&b.catalog) {
-            b.catalog = Load::Idle;
-        }
-        if unreachable(&b.agents) {
-            b.agents = Load::Idle;
-        }
-        if unreachable(&b.jobs) {
-            b.jobs = Load::Idle;
-        }
+        reset_if_unreachable(&mut b.catalog);
+        reset_if_unreachable(&mut b.agents);
+        reset_if_unreachable(&mut b.jobs);
         let l = &mut self.label;
         forget_unreachable(&mut l.images);
         forget_unreachable(&mut l.logs);
-        if unreachable(&l.jobs) {
-            l.jobs = Load::Idle;
-        }
-        if unreachable(&l.agents) {
-            l.agents = Load::Idle;
-        }
+        reset_if_unreachable(&mut l.jobs);
+        reset_if_unreachable(&mut l.agents);
         if refresh_cloud_instances && self.cloud_on() {
             self.refresh_instances(cx);
         }
         if self.cloud_on() && self.new_run.as_ref().and_then(|f| f.run_on.as_ref()).is_some() {
             self.sync_compute(cx);
         }
-        // Any later image page that exhausted retries during the outage resumes now that the
-        // server answers again.
         let retry_pages: Vec<String> = self
             .failed_pages
             .iter()
@@ -369,27 +307,29 @@ impl FoloApp {
         }
     }
 
-    /// Connect to a running `folo serve`, or start a local `folo serve` (the real engine, bare
-    /// until datasets and runs are added) when `spawn` is on; when the data dir already has a server,
-    /// connect to that one instead. If neither is reachable, stay on the HTTP backend so the
-    /// unreachable state is shown instead of silent demo data, and keep the reason the local server
-    /// didn't start for the error panels. A server this app started runs until the app quits, whatever
-    /// it connects to later: it may be training. `why` says who asked: a connection that lands
-    /// somewhere else than the address typed in Settings, or one that brings a lost local server back,
-    /// says so.
+    fn install_http_backend(
+        &mut self,
+        url: &str,
+        connector: Connector,
+        is_local: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_backend((connector.backend)(url), ServerMode::Local, cx);
+        if is_local {
+            self.local_url = Some(url.to_string());
+        }
+        self.connected_url = Some(url.to_string());
+    }
+
+    /// Connects to a running `folo serve`, optionally spawning or finding the local server.
     pub fn autoconnect(&mut self, url: String, spawn: bool, why: Reason, cx: &mut Context<Self>) {
         use crate::api::http::{Probe, Spawned};
         let connector = self.connector;
-        // A recovery keeps what is on screen (the server may only be slow); a launch or a switch shows
-        // the pages loading.
         self.hold_loading = why != Reason::Recover;
         if why != Reason::Recover {
-            self.recover_tries = 0;
-            self.recover_wait = 0;
+            self.recovered();
         }
         self.connecting = Some(format!("Connecting to {}", url.trim_start_matches("http://")).into());
-        // Only the newest attempt may install its result; older ones bail out at each step, and a
-        // server an obsolete attempt started is dropped (stopped) with it.
         self.connect_seq += 1;
         let seq = self.connect_seq;
         cx.spawn(async move |this, cx| {
@@ -407,28 +347,17 @@ impl FoloApp {
                         return;
                     }
                     if why == Reason::Recover {
-                        // Still there, only slow (a loaded PC): same server, so nothing is reset (live
-                        // views, drafts); the next refresh that answers reconnects as usual.
                         this.connecting = None;
                         this.recovered();
-                        cx.notify();
-                        return;
+                        return cx.notify();
                     }
-                    this.set_backend((connector.backend)(&url), ServerMode::Local, cx);
-                    // Whether it is the local server (Connect pressed on its address, back from the demo)
-                    // is told by the data dir its `/system` names (`note_data_dir`), not by the address.
-                    this.connected_url = Some(url.clone());
+                    this.install_http_backend(&url, connector, false, cx);
                 })
                 .ok();
                 return;
             }
-            // An address typed in Settings that answers, but not as folo serve (a web page, a proxy's
-            // sign-in, a server's error): it is connected as typed, as with automatic start-up off, so
-            // its own answer says what is wrong there; no local server takes its place under "Nothing
-            // answered". At launch and on a recovery such an answer still falls through to one.
-            let spawn = spawn && !(why == Reason::Typed && found == Probe::Answered);
             let mut spawn_err = None;
-            if spawn {
+            if spawn && !(why == Reason::Typed && found == Probe::Answered) {
                 let go_on = this
                     .update(cx, |this, cx| {
                         if current(this) {
@@ -445,7 +374,6 @@ impl FoloApp {
                     .background_executor()
                     .spawn(async move { (connector.start)(std::time::Duration::from_secs(15)) })
                     .await;
-                // `server-started` only for a new server that said it is listening.
                 folo_ui::trace_point(match &started {
                     Ok(Spawned::Started(_)) => "server-started",
                     Ok(Spawned::Running(_)) => "server-in-use",
@@ -455,7 +383,7 @@ impl FoloApp {
                     Ok(spawned) => {
                         this.update(cx, |this, cx| {
                             if !current(this) {
-                                return; // A started server drops here: the stray server stops.
+                                return;
                             }
                             let (local, started) = match spawned {
                                 Spawned::Started(proc_) => {
@@ -463,21 +391,15 @@ impl FoloApp {
                                     this.server_proc = Some(proc_);
                                     (local, true)
                                 }
-                                // The data dir's server (another window's, or one started by hand): ours stays.
                                 Spawned::Running(local) => (local, false),
                             };
                             this.recovered();
                             if why == Reason::Recover && !started && same_server(&local, &url) {
-                                // The lost server itself answers the data dir's address: it was only
-                                // slow. Same server, nothing is reset.
                                 this.connecting = None;
-                                cx.notify();
-                                return;
+                                return cx.notify();
                             }
-                            this.server_url.update(cx, |i, cx| i.set_text(local.clone(), cx));
-                            this.set_backend((connector.backend)(&local), ServerMode::Local, cx);
-                            this.local_url = Some(local.clone());
-                            this.connected_url = Some(local.clone());
+                            set_input(&this.server_url.clone(), local.clone(), cx);
+                            this.install_http_backend(&local, connector, true, cx);
                             this.said_where(why, &url, &local, started, cx);
                         })
                         .ok();
@@ -492,18 +414,13 @@ impl FoloApp {
                 }
                 let mut say = true;
                 if why == Reason::Recover {
-                    // Not back yet: the same address stays installed (nothing to switch to) and is tried
-                    // again later, waiting longer each time (`connection_lost`); said once.
                     this.connecting = None;
                     this.recover_tries += 1;
                     this.recover_wait = (1u32 << this.recover_tries.min(5)).min(RECOVER_WAIT_MAX);
                     say = this.recover_tries == 1;
                 } else {
-                    this.set_backend((connector.backend)(&url), ServerMode::Local, cx);
-                    this.connected_url = Some(url.clone());
+                    this.install_http_backend(&url, connector, false, cx);
                 }
-                // Say why there is no local server; the pages show the unreachable state, and their
-                // error panels keep the reason after the toast has gone.
                 if let Some(e) = &spawn_err {
                     this.start_error = Some(e.clone().into());
                 }
@@ -523,8 +440,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// After a connection landed on a local server instead of the address asked for: say so when a
-    /// person typed that address, or when the local server had stopped.
     fn said_where(&mut self, why: Reason, asked: &str, local: &str, started: bool, cx: &mut Context<Self>) {
         let host = |u: &str| u.trim().trim_start_matches("http://").trim_end_matches('/').to_string();
         let (title, body) = match why {
@@ -550,17 +465,11 @@ impl FoloApp {
         self.toast(Tone::Info, title, Some(body.into()), cx);
     }
 
-    /// The periodic refresh found the server unreachable (each time it does). When it is the local one
-    /// (started by this app, or another window's found through the data dir) and starting one is on,
-    /// find or start it again, as at launch: else this window would retry a port nobody will ever
-    /// listen on again. One attempt at a time; after a failed one, the next waits for more refreshes.
     pub fn connection_lost(&mut self, cx: &mut Context<Self>) {
         if self.server_mode != ServerMode::Local || !self.spawn_server || self.connecting.is_some() {
             return;
         }
-        let Some(url) = self.local_url.clone() else {
-            return;
-        };
+        let Some(url) = self.local_url.clone() else { return };
         if self.recover_wait > 0 {
             self.recover_wait -= 1;
             return;
@@ -568,38 +477,27 @@ impl FoloApp {
         self.autoconnect(url, true, Reason::Recover, cx);
     }
 
-    /// What `/system` says the connected server serves. The data dir of the local server, once known,
-    /// is how a server reached later through an address (Connect on it, back from the demo) is
-    /// recognised as the local one again: an address alone may since belong to another server.
     pub(super) fn note_data_dir(&mut self, dir: Option<&str>) {
-        let Some(dir) = dir else {
-            return;
-        };
+        let Some(dir) = dir else { return };
         if self.local_url.is_some() {
             match &self.local_dir {
                 None => self.local_dir = Some(dir.to_string()),
-                // Another server now answers the local one's address (it stopped, and the port was
-                // taken): not ours to bring back.
                 Some(ours) if !same_dir(ours, dir) => self.local_url = None,
                 Some(_) => {}
             }
         } else if self.server_mode == ServerMode::Local
             && self.local_dir.as_deref().is_some_and(|ours| same_dir(ours, dir))
-            // Another machine's server may name the same path; only this machine's can be ours.
             && self.connected_url.as_deref().is_some_and(crate::api::http::is_loopback)
         {
             self.local_url = self.connected_url.clone();
         }
     }
 
-    /// The local server answers again: the next loss starts over without waiting.
     pub(super) fn recovered(&mut self) {
         self.recover_tries = 0;
         self.recover_wait = 0;
     }
 
-    /// Settings › Server address › Connect / Enter: remembers a valid credential-free URL in
-    /// `desktop.json` and connects to it.
     pub fn connect_server(&mut self, cx: &mut Context<Self>) {
         let url = self.server_url.read(cx).text().to_string();
         if let Some(saveable) = persistable_server_url(&url) {
@@ -608,12 +506,9 @@ impl FoloApp {
         self.switch_source(ServerMode::Local, cx);
     }
 
-    /// Settings › Data source.
     pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Context<Self>) {
         match mode {
             ServerMode::Mock => {
-                // Cancels any connection attempt still in flight. A server this app started keeps
-                // running (it may be training) until the app quits.
                 self.connect_seq += 1;
                 self.set_backend(
                     Arc::new(crate::api::mock::MockBackend::new(4180, false)),
@@ -623,9 +518,6 @@ impl FoloApp {
             }
             ServerMode::Local => {
                 let url = self.server_url.read(cx).text().to_string();
-                // Only this machine's server can be started here: a typo in another machine's address
-                // must say so, not land on the local data. Nor can an address that isn't one
-                // ("http://127.0.0.1:99999"): it stays as typed and Settings says what is wrong.
                 let spawn = self.spawn_server
                     && crate::api::http::address_ok(&url)
                     && crate::api::http::is_loopback(&url);
@@ -646,10 +538,11 @@ mod url_persist_tests {
             persistable_server_url("https://folo.internal/api"),
             Some("https://folo.internal/api".into())
         );
-        assert_eq!(persistable_server_url("https://user:secret@host:7878"), None);
-        assert_eq!(persistable_server_url("http://token@127.0.0.1:7878"), None);
-        assert_eq!(persistable_server_url("http://127.0.0.1:99999"), None);
-        assert_eq!(persistable_server_url("   "), None);
+        for bad in
+            ["https://user:secret@host:7878", "http://token@127.0.0.1:7878", "http://127.0.0.1:99999", "   "]
+        {
+            assert_eq!(persistable_server_url(bad), None, "{bad}");
+        }
     }
 }
 
@@ -664,16 +557,30 @@ mod reconnect_recovery_tests {
     use folo_ui::AppContext;
 
     fn unreachable_err() -> ApiError {
-        ApiError {
-            status: None,
-            code: "server_unreachable".into(),
-            message: "Could not reach folo serve".into(),
-            hint: None,
-        }
+        ApiError::new("server_unreachable", "Could not reach folo serve")
     }
 
     fn server_err() -> ApiError {
         ApiError { status: Some(500), code: "internal".into(), message: "Internal error".into(), hint: None }
+    }
+
+    fn mk_connect(
+        submitting: bool,
+        error: Option<ConnectError>,
+        cx: &mut folo_ui::Context<crate::app::FoloApp>,
+    ) -> ConnectForm {
+        ConnectForm {
+            id: 1,
+            provider: 0,
+            fields: Vec::new(),
+            name: cx.new(|cx| TextInput::new("", cx)),
+            submitting,
+            error,
+        }
+    }
+
+    fn mk_entry(page: Load<BenchEntryImagePage>, more_error: Option<ApiError>, seq: u64) -> EntryImages {
+        EntryImages { sort: ImageSort::Worst, page, more: false, more_error, seq }
     }
 
     #[test]
@@ -686,120 +593,83 @@ mod reconnect_recovery_tests {
             this.cloud.instances = Load::Failed(unreachable_err());
             this.cloud.offers.insert("c_unreach".into(), Load::Failed(unreachable_err()));
             this.cloud.offers.insert("c_other".into(), Load::Failed(server_err()));
-            this.cloud.connect = Some(ConnectForm {
-                id: 1,
-                provider: 0,
-                fields: Vec::new(),
-                name: cx.new(|cx| TextInput::new("", cx)),
-                submitting: false,
-                error: Some(ConnectError::Dialog(unreachable_err())),
-            });
+            this.cloud.connect = Some(mk_connect(false, Some(ConnectError::Dialog(unreachable_err())), cx));
             this.cloud.disconnect =
                 Some(Confirm { id: "c1".into(), busy: false, error: Some(unreachable_err()) });
             this.cloud.terminate = Some(Confirm { id: "i1".into(), busy: false, error: Some(server_err()) });
             this.bench.jobs = Load::Failed(unreachable_err());
             this.bench.previews.insert("b_unreach".into(), Load::Failed(unreachable_err()));
             this.bench.previews.insert("b_other".into(), Load::Failed(server_err()));
-            this.bench.entry_images.insert(
-                ("b1".into(), "e_fail".into()),
-                EntryImages {
-                    sort: ImageSort::Worst,
-                    page: Load::Failed(unreachable_err()),
-                    more: false,
-                    more_error: None,
-                    seq: 1,
-                },
-            );
+            this.bench
+                .entry_images
+                .insert(("b1".into(), "e_fail".into()), mk_entry(Load::Failed(unreachable_err()), None, 1));
             this.bench.entry_images.insert(
                 ("b1".into(), "e_more".into()),
-                EntryImages {
-                    sort: ImageSort::Worst,
-                    page: Load::Ready(BenchEntryImagePage { images: Vec::new(), total: 10, conf: None }),
-                    more: false,
-                    more_error: Some(unreachable_err()),
-                    seq: 2,
-                },
+                mk_entry(
+                    Load::Ready(BenchEntryImagePage { images: Vec::new(), total: 10, conf: None }),
+                    Some(unreachable_err()),
+                    2,
+                ),
             );
-
             this.reconnected(cx);
-
-            assert!(matches!(this.throughput, Load::Idle));
-            assert!(matches!(this.cloud.providers, Load::Idle));
-            assert!(matches!(this.cloud.connections, Load::Idle));
-            assert!(matches!(this.cloud.instances, Load::Idle));
-            assert!(!this.cloud.offers.contains_key("c_unreach"));
-            assert!(this.cloud.offers.contains_key("c_other"), "non-unreachable offer error preserved");
+            assert!(
+                matches!(this.throughput, Load::Idle)
+                    && matches!(this.cloud.providers, Load::Idle)
+                    && matches!(this.cloud.connections, Load::Idle)
+                    && matches!(this.cloud.instances, Load::Idle)
+                    && matches!(this.bench.jobs, Load::Idle)
+            );
+            assert!(
+                !this.cloud.offers.contains_key("c_unreach")
+                    && this.cloud.offers.contains_key("c_other")
+                    && !this.bench.previews.contains_key("b_unreach")
+                    && this.bench.previews.contains_key("b_other")
+            );
             assert_eq!(this.cloud.connect.as_ref().unwrap().error, None);
             assert_eq!(this.cloud.disconnect.as_ref().unwrap().error, None);
-            assert!(
-                this.cloud.terminate.as_ref().unwrap().error.is_some(),
-                "non-unreachable dialog error preserved"
-            );
-            assert!(matches!(this.bench.jobs, Load::Idle));
-            assert!(!this.bench.previews.contains_key("b_unreach"));
-            assert!(this.bench.previews.contains_key("b_other"), "non-unreachable preview error preserved");
+            assert!(this.cloud.terminate.as_ref().unwrap().error.is_some());
             assert!(!this.bench.entry_images.contains_key(&("b1".into(), "e_fail".into())));
-            let more_entry = this.bench.entry_images.get(&("b1".into(), "e_more".into())).unwrap();
-            assert!(more_entry.more_error.is_none(), "stale unreachable more_error cleared");
+            assert!(
+                this.bench.entry_images.get(&("b1".into(), "e_more".into())).unwrap().more_error.is_none()
+            );
         });
 
-        // When instances were Ready but a later refresh failed (`instances_failed = true`), reconnect
-        // clears the stale failure flag and refreshes the instance list.
         drive(&mut app, window, |this, _, cx| {
             this.cloud.instances = Load::Ready(Vec::new());
             this.cloud.instances_failed = true;
             this.reconnected(cx);
         });
         drive(&mut app, window, |this, _, _| {
-            assert!(!this.cloud.instances_failed, "instances_failed cleared after reconnect refresh");
-            assert!(this.cloud.instances.ready().is_some());
+            assert!(!this.cloud.instances_failed && this.cloud.instances.ready().is_some());
         });
     }
 
     #[test]
     fn late_unreachable_fetch_after_reconnect_clears_cloud_dialog_errors() {
         let (mut app, window) = open();
-
         drive(&mut app, window, |this, _, cx| {
             this.cloud.disconnect = Some(Confirm { id: "c1".into(), busy: true, error: None });
-            this.cloud.connect = Some(ConnectForm {
-                id: 1,
-                provider: 0,
-                fields: Vec::new(),
-                name: cx.new(|cx| TextInput::new("", cx)),
-                submitting: true,
-                error: None,
-            });
-            // Captures `reconnects` before `reconnected()` bumps it; resolves during `drive`'s
-            // `run_until_idle()` after the reconnect has already run.
+            this.cloud.connect = Some(mk_connect(true, None, cx));
             this.fetch(
                 cx,
                 |_| Err::<(), ApiError>(unreachable_err()),
                 |this, r, _| {
                     if let Err(e) = r {
                         if let Some(d) = this.cloud.disconnect.as_mut() {
-                            d.busy = false;
-                            d.error = Some(e.clone());
+                            (d.busy, d.error) = (false, Some(e.clone()));
                         }
                         if let Some(c) = this.cloud.connect.as_mut() {
-                            c.submitting = false;
-                            c.error = Some(ConnectError::Dialog(e));
+                            (c.submitting, c.error) = (false, Some(ConnectError::Dialog(e)));
                         }
                     }
                 },
             );
-            // Server reconnects while the request is still in flight.
             this.reconnected(cx);
         });
-
         drive(&mut app, window, |this, _, _| {
-            let d = this.cloud.disconnect.as_ref().expect("disconnect dialog stays open");
-            assert!(!d.busy, "disconnect becomes available for manual retry");
-            assert_eq!(d.error, None, "late server_unreachable error is cleared after reconnect");
-
-            let c = this.cloud.connect.as_ref().expect("connect dialog stays open");
-            assert!(!c.submitting, "connect becomes available for manual retry");
-            assert_eq!(c.error, None, "late connect server_unreachable error is cleared after reconnect");
+            let d = this.cloud.disconnect.as_ref().unwrap();
+            let c = this.cloud.connect.as_ref().unwrap();
+            assert!(!d.busy && d.error.is_none() && !c.submitting && c.error.is_none());
         });
     }
 }

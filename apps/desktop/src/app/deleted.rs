@@ -1,14 +1,11 @@
-//! What was deleted lately (here or by another client): runs, models and datasets by id, with their
-//! names. A link to one left behind (an earlier toast's Open, Back, the palette) opens its list instead,
-//! saying so. Only the latest few hundred are kept; a link to an older one opens its page, which says
-//! it was not found, as for any id the server doesn't know.
+//! Bounded ring of recently deleted runs, models, and datasets so stale links redirect cleanly.
 
 use std::collections::{HashMap, VecDeque};
 
-/// How many deletions are remembered.
+/// Maximum deletions retained in memory.
 pub const KEEP: usize = 256;
 
-/// The latest [`KEEP`] deletions, oldest first.
+/// Bounded FIFO map of recently deleted item ids to display names.
 #[derive(Default)]
 pub struct Deleted {
     names: HashMap<String, String>,
@@ -16,7 +13,7 @@ pub struct Deleted {
 }
 
 impl Deleted {
-    /// Notes `id` (called `name`) as deleted now; the oldest is forgotten past [`KEEP`].
+    /// Records `id` (named `name`) as deleted, evicting the oldest entry past [`KEEP`].
     pub fn insert(&mut self, id: String, name: String) {
         if self.names.insert(id.clone(), name).is_some() {
             self.order.retain(|i| *i != id);
@@ -29,14 +26,13 @@ impl Deleted {
         }
     }
 
-    /// `id` is listed again (its folder registered again): no longer deleted.
+    /// Removes `id` when re-registered.
     pub fn remove(&mut self, id: &str) {
         if self.names.remove(id).is_some() {
             self.order.retain(|i| i != id);
         }
     }
 
-    /// The name of `id`, if it was deleted lately.
     pub fn get(&self, id: &str) -> Option<&String> {
         self.names.get(id)
     }
@@ -63,21 +59,17 @@ mod tests {
             d.insert(format!("run_{i}"), format!("run {i}"));
         }
         assert_eq!(d.len(), KEEP);
-        // The oldest are forgotten (their links get the ordinary not-found page); the latest stay.
         assert!(d.get("run_0").is_none() && d.get("run_43").is_none());
         assert_eq!(d.get("run_44").map(String::as_str), Some("run 44"));
         assert_eq!(
             d.get(&format!("run_{}", KEEP + 43)).map(String::as_str),
             Some(&*format!("run {}", KEEP + 43))
         );
-        // Deleted again: counted once, as the latest.
         d.insert("run_44".into(), "run 44".into());
         assert_eq!(d.len(), KEEP);
         d.insert("one more".into(), "x".into());
         assert!(d.get("run_44").is_some() && d.get("run_45").is_none());
-        // Listed again: gone from the memory, and its slot with it.
         d.remove("run_44");
-        assert!(d.get("run_44").is_none());
-        assert_eq!(d.len(), KEEP - 1);
+        assert!(d.get("run_44").is_none() && d.len() == KEEP - 1);
     }
 }
