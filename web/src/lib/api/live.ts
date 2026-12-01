@@ -221,13 +221,13 @@ export class LiveRun {
     this.#frame.cancel();
     this.#pendingStep = null;
     untrack(() => {
+      this.run = undefined;
       this.lost = null;
       this.waiting = null;
       this.#server.set(undefined);
       this.#short.set(0);
       this.loading = loading;
       this.error = error;
-      this.run = undefined;
       this.steps = [];
       this.epochs = [];
       this.logs = [];

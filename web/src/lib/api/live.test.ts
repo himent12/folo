@@ -92,6 +92,32 @@ describe('LiveRun ordering', () => {
     expect(live.lost).toBeNull();
   });
 
+  it('does not fire onEnded a second time when an already-completed run returns 404 on reconnect', async () => {
+    const closes = vi.fn();
+    const onEnded = vi.fn();
+    let h: RunEventHandlers = {};
+    const doneSnap: Run = { ...ctx.snapshot, status: 'completed', epoch: 2, epochs: 2, step: 4, best: { epoch: 2, map50_95: 0.3 } };
+    hub.api = {
+      ...hub.api,
+      run: vi.fn(async () => doneSnap),
+      runMetrics: vi.fn(async () => ({ steps: [makeStep(1), makeStep(2)], epochs: [makeEpoch(1), makeEpoch(2)] })),
+      runEvents: (_id, cb) => ((h = cb), closes),
+    } as Api;
+    const { live } = ctx.mount(() => 'run_7d1e', { onEnded });
+    h.connection?.('open');
+    await tick();
+    expect(live.run?.status).toBe('completed');
+    expect(onEnded).toHaveBeenCalledTimes(1);
+
+    const gone = new ApiError(404, 'run_not_found', 'No run with id run_7d1e.');
+    hub.api.run = vi.fn(() => Promise.reject(gone));
+    h.connection?.('reconnecting');
+    await tick();
+    expect([live.error, live.run, live.loading, live.lost]).toEqual([gone, undefined, false, null]);
+    expect(closes).toHaveBeenCalledTimes(1);
+    expect(onEnded).toHaveBeenCalledTimes(1);
+  });
+
   it('lends its run to the shell (streamedRun) while it is up, never while it loads or is lost, nor after unmount', async () => {
     const { live, stop } = ctx.mount();
     expect(streamedRun('run_7d1e')).toBeUndefined();

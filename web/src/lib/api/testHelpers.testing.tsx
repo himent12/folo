@@ -34,14 +34,28 @@ export function teardownApi() {
 
 /** Saves current `hub` state and restores it during `teardownApi()` (after mocks/globals/timers are restored). */
 export function saveHub() {
-  const prev = { api: hub.api, mode: hub.mode, features: hub.features, serverMock: hub.serverMock, demoError: hub.demoError, demoSlow: hub.demoSlow };
+  const prev = {
+    api: hub.api,
+    mode: hub.mode,
+    reason: hub.reason,
+    version: hub.version,
+    features: hub.features,
+    serverMock: hub.serverMock,
+    demoError: hub.demoError,
+    demoSlow: hub.demoSlow,
+    epoch: hub.epoch,
+  };
   onStateTeardown(() => {
+    hub.disconnect();
     hub.api = prev.api;
     hub.mode = prev.mode;
+    hub.reason = prev.reason;
+    hub.version = prev.version;
     hub.features = prev.features;
     hub.serverMock = prev.serverMock;
     hub.demoError = prev.demoError;
     hub.demoSlow = prev.demoSlow;
+    hub.epoch = prev.epoch;
   });
 }
 

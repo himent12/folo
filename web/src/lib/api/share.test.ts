@@ -55,7 +55,9 @@ describe('shareApi', () => {
   it('names the reads a fetcher made, and unwraps', () => {
     const { api } = counting();
     const s = shareApi(api);
-    expect([together(() => (void s.run('r1'), 1)).key, shareApi(api), unshare(s)]).toEqual(['run("r1")', s, api]);
+    expect(together(() => (void s.run('r1'), 1)).key).toBe('run("r1")');
+    expect(shareApi(api)).toBe(s);
+    expect(unshare(s)).toBe(api);
   });
 
   it("passes what a method carries through (a test spy's .mock)", () => {
@@ -189,7 +191,8 @@ describe('reuse', () => {
     expect(reuse(p2, structuredClone(p2))).toBe(p2);
     const next = reuse(p2, { a: [1, 2, { x: 2 }], b: { c: 'd' } });
     expect(next).not.toBe(p2);
-    expect([next.b, next.a[2]]).toEqual([p2.b, { x: 2 }]);
+    expect(next.b).toBe(p2.b);
+    expect(next.a[2]).toEqual({ x: 2 });
     expect(reuse(p2, { a: [1, 2, { x: 1 }] } as typeof p2)).not.toBe(p2);
     expect(reuse(p2, { ...structuredClone(p2), e: 1 } as typeof p2)).not.toBe(p2);
   });

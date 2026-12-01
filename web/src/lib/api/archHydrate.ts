@@ -111,7 +111,8 @@ export class ArchHydrator {
     const p = (async () => {
       const mOk = await this.#probeModel(m.id);
       if (!this.#modelArchs.has(m.id) && m.run_id && !this.#runArchs.has(m.run_id)) {
-        if (mOk && (await this.#probeCli(m.run_id))) this.#hydratedModels.add(m.id);
+        const cliOk = await this.#probeCli(m.run_id);
+        if (mOk && cliOk) this.#hydratedModels.add(m.id);
       } else if (mOk) this.#hydratedModels.add(m.id);
     })().finally(() => this.#pendingModels.delete(m.id));
     this.#pendingModels.set(m.id, p);

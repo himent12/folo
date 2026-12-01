@@ -131,6 +131,21 @@ class Hub {
   /** Stable identifier of the active data source (`'mock'` or server URL). */
   get server(): string { return forcedMock || this.mode === 'mock' ? 'mock' : this.serverUrl; }
 
+  /** Cancels any active handshake, probes, and feature learning, and clears transient failure state. */
+  disconnect(): void {
+    this.#attempt++;
+    this.#ctrl?.abort();
+    this.#ctrl = null;
+    this.#target = null;
+    this.#asks++;
+    this.#unreachable.set(false);
+    this.#refused.set(null);
+    this.#demoError.set(null);
+    this.#demoSlow.set(false);
+    this.#reach.reset(null);
+    this.#access.reset(null);
+  }
+
   /** Connects to the configured server (or `?mock=1`), retrying in the background while unreachable. */
   async connect(): Promise<void> {
     const attempt = ++this.#attempt;
