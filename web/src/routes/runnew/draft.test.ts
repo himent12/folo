@@ -1,68 +1,46 @@
-import { describe, expect, it } from 'vitest';
-import { readDraft, saveDraft, type Draft } from './draft';
+// @vitest-environment happy-dom
+// Draft schema/storage, debounced persistence, initial query prefill, and name-independent server estimate keys.
+import { createRoot, flush, signal } from 'fw';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DRAFT_DEBOUNCE_MS, DRAFT_KEY, parseInitialQuery, parseQueryInt, readDraft, saveDraft, useDraftPersistence, type Draft } from './draft';
+import { estimateKey, withServerCliName } from './estimate';
+import { makeDraft, makeTrainConfig, memoryStorage, teardownRunNew } from './testHelpers';
 
-const KEY = 'folo.runNew.draft';
-
-function memory(): Storage {
-  const m = new Map<string, string>();
-  return {
-    get length() {
-      return m.size;
-    },
-    clear: () => m.clear(),
-    getItem: (k) => m.get(k) ?? null,
-    key: (i) => [...m.keys()][i] ?? null,
-    removeItem: (k) => void m.delete(k),
-    setItem: (k, v) => void m.set(k, v),
-  };
-}
+afterEach(teardownRunNew);
 
 const SERVER = 'http://127.0.0.1:7878';
-
-const draft: Draft = {
+const sampleDraft = makeDraft({
   server: SERVER,
   query: '',
   datasetId: 'ds_shapes',
-  arch: 'folo-s',
-  // Cleared fields, kept as typed.
   epochs: null,
-  batch: '16',
-  imgsz: '640',
-  imgszChosen: false,
-  device: 'auto',
-  optimizer: 'auto',
-  amp: false,
-  e2e: false,
-  lr0: 0.01,
-  seed: '0',
-  seedOver: false,
-  weights: 'none',
   name: 'shapes-s-1',
-  nameEdited: false,
-  augment: { mosaic: 1, mixup: 0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, scale: 0.5, translate: 0.1, close_mosaic: 10 },
-  closeEdited: false,
-  advancedOpen: false,
-  augOpen: false,
-  cloud: { target: 'local', offerId: null, offerChosen: false, hours: null, hoursEdited: false },
-};
+});
 
-describe('New run draft', () => {
-  it('reads back a draft as it was saved', () => {
-    const store = memory();
-    saveDraft(draft, () => store);
-    expect(readDraft(SERVER, () => store)).toEqual(draft);
-  });
+describe('runnew/draft schema and storage', () => {
+  it('reads back a saved draft and drops drafts from other servers or invalid JSON/storage', () => {
+    const { storage } = memoryStorage();
+    saveDraft(sampleDraft, () => storage);
+    expect(readDraft(SERVER, () => storage)).toEqual(sampleDraft);
 
-  it('drops a draft made against another server, or the mock, and removes it', () => {
     for (const other of ['http://127.0.0.1:7979', 'mock']) {
-      const store = memory();
-      saveDraft(draft, () => store);
-      expect(readDraft(other, () => store)).toBeNull();
-      expect(store.getItem(KEY)).toBeNull();
+      const s = memoryStorage().storage;
+      saveDraft(sampleDraft, () => s);
+      expect(readDraft(other, () => s)).toBeNull();
+      expect(s.getItem(DRAFT_KEY)).toBeNull();
     }
+
+    const bad = memoryStorage().storage;
+    bad.setItem(DRAFT_KEY, '{');
+    expect(readDraft(SERVER, () => bad)).toBeNull();
+    expect(bad.getItem(DRAFT_KEY)).toBeNull();
+    expect(
+      readDraft(SERVER, () => {
+        throw new Error('blocked');
+      }),
+    ).toBeNull();
   });
 
-  // review R4: valid JSON of another shape was taken for a draft, and the form threw on it.
   it.each<[string, (d: Draft) => unknown]>([
     ['hsv null', (d) => ({ ...d, augment: { ...d.augment, hsv: null } })],
     ['hsv of two', (d) => ({ ...d, augment: { ...d.augment, hsv: [0.1, 0.2] } })],
@@ -78,22 +56,158 @@ describe('New run draft', () => {
     ['not an object', () => [1, 2]],
     ['null', () => null],
     ['no server', ({ server: _, ...d }) => d],
-  ])('drops a draft with %s, and removes it', (_, change) => {
-    const store = memory();
-    store.setItem(KEY, JSON.stringify(change(draft)));
-    expect(readDraft(SERVER, () => store)).toBeNull();
-    expect(store.getItem(KEY)).toBeNull();
+  ])('drops a draft with %s and removes it', (_, change) => {
+    const { storage } = memoryStorage();
+    storage.setItem(DRAFT_KEY, JSON.stringify(change(sampleDraft)));
+    expect(readDraft(SERVER, () => storage)).toBeNull();
+    expect(storage.getItem(DRAFT_KEY)).toBeNull();
+  });
+});
+
+describe('runnew/draft debounced persistence', () => {
+  it('writes the initial ready draft immediately, then debounces rapid edits into one storage write', () => {
+    vi.useFakeTimers();
+    const mem = memoryStorage();
+    const name = signal('initial');
+    const ready = signal(false);
+    const dispose = createRoot((d) => {
+      useDraftPersistence({ ready: () => ready.get(), build: () => makeDraft({ name: name.get() }), store: () => mem.storage });
+      return d;
+    });
+    flush();
+    expect(mem.writes()).toBe(0);
+    ready.set(true);
+    flush();
+    expect(mem.writes()).toBe(1);
+    expect(JSON.parse(mem.read()!).name).toBe('initial');
+
+    for (const v of ['a', 'ab', 'abc']) {
+      name.set(v);
+      flush();
+    }
+    expect(mem.writes()).toBe(1);
+    vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS - 1);
+    expect(mem.writes()).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(mem.writes()).toBe(2);
+    expect(JSON.parse(mem.read()!).name).toBe('abc');
+    dispose();
   });
 
-  it('drops a draft that is not JSON, and storage that cannot be read', () => {
-    const store = memory();
-    store.setItem(KEY, '{');
-    expect(readDraft(SERVER, () => store)).toBeNull();
-    expect(store.getItem(KEY)).toBeNull();
-    expect(
-      readDraft(SERVER, () => {
-        throw new Error('blocked');
-      }),
-    ).toBeNull();
+  it('flushes pending debounced edits on cleanup unless overwritten externally', () => {
+    vi.useFakeTimers();
+    const mem = memoryStorage();
+    const epochs = signal(100);
+    const dispose = createRoot((d) => {
+      useDraftPersistence({ ready: () => true, build: () => makeDraft({ epochs: epochs.get() }), store: () => mem.storage });
+      return d;
+    });
+    flush();
+    epochs.set(42);
+    flush();
+    expect(mem.writes()).toBe(1);
+    dispose();
+    expect(mem.writes()).toBe(2);
+    expect(JSON.parse(mem.read()!).epochs).toBe(42);
+
+    const epochs2 = signal(50);
+    const dispose2 = createRoot((d) => {
+      useDraftPersistence({ ready: () => true, build: () => makeDraft({ epochs: epochs2.get() }), store: () => mem.storage });
+      return d;
+    });
+    flush();
+    epochs2.set(60);
+    flush();
+    mem.storage.setItem(DRAFT_KEY, '{"external":true}');
+    dispose2();
+    expect(mem.read()).toBe('{"external":true}');
+  });
+
+  it('markStarted cancels pending writes and never clears a newer form’s draft', () => {
+    vi.useFakeTimers();
+    const mem = memoryStorage();
+    const name1 = signal('first');
+    let ctrl1!: ReturnType<typeof useDraftPersistence>;
+    const dispose1 = createRoot((d) => {
+      ctrl1 = useDraftPersistence({ ready: () => true, build: () => makeDraft({ name: name1.get() }), store: () => mem.storage });
+      return d;
+    });
+    flush();
+    expect(mem.read()).not.toBeNull();
+
+    const name2 = signal('second');
+    const dispose2 = createRoot((d) => {
+      useDraftPersistence({ ready: () => true, build: () => makeDraft({ name: name2.get() }), store: () => mem.storage });
+      return d;
+    });
+    flush();
+    name2.set('second-edited');
+    flush();
+
+    ctrl1.markStarted();
+    vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS);
+    expect(JSON.parse(mem.read()!).name).toBe('second-edited');
+    dispose1();
+    dispose2();
+  });
+});
+
+describe('runnew query prefill and serverEstimate name independence', () => {
+  const linkDraft = makeDraft({ query: 'dataset=ds_a', datasetId: 'ds_a', arch: 'folo-m', epochs: 50, weights: 'm_old', name: 'old-name', nameEdited: true });
+
+  it('parses ?weights=, ?dataset=, and ?imgsz= over another link’s draft, while letting an own draft win', () => {
+    const q = new URLSearchParams('dataset=ds_b&imgsz=960&weights=m_fast_n');
+    expect(parseInitialQuery(q, null, linkDraft)).toEqual({
+      fromId: null,
+      datasetId: 'ds_b',
+      arch: 'folo-m',
+      queryImgsz: true,
+      imgsz: '960',
+      imgszChosen: true,
+      queryWeights: 'm_fast_n',
+      weights: 'none',
+    });
+    expect(parseInitialQuery(q, linkDraft, linkDraft)).toEqual({
+      fromId: null,
+      datasetId: 'ds_a',
+      arch: 'folo-m',
+      queryImgsz: false,
+      imgsz: '640',
+      imgszChosen: false,
+      queryWeights: null,
+      weights: 'm_old',
+    });
+    expect(parseInitialQuery(new URLSearchParams('weights=none'), null, linkDraft)).toMatchObject({ queryWeights: null, weights: 'none' });
+    expect(parseInitialQuery(new URLSearchParams('weights=   '), null, null).queryWeights).toBeNull();
+  });
+
+  it('validates integer query overrides against range and step', () => {
+    const q = new URLSearchParams('epochs=40&bad=0&imgsz=960&odd=650&blank=');
+    for (const [key, lo, hi, step, expected] of [
+      ['epochs', 1, 10000, 1, '40'],
+      ['bad', 1, 10000, 1, null],
+      ['imgsz', 64, 4096, 32, '960'],
+      ['odd', 64, 4096, 32, null],
+      ['blank', 1, 100, 1, null],
+    ] as const) {
+      expect(parseQueryInt(q, key, lo, hi, step)).toBe(expected);
+    }
+  });
+
+  it('omits run name from estimateKey and updates --name in server CLI commands without a roundtrip', () => {
+    const cfg = makeTrainConfig();
+    expect(estimateKey(cfg)).toBe(estimateKey({ ...cfg, name: 'completely-different-name' }));
+    expect(estimateKey(cfg)).not.toBe(estimateKey({ ...cfg, epochs: 50 }));
+
+    const base = 'folo train --data D:/x --weights D:/w.folo --name shapes-n';
+    for (const [next, expected] of [
+      ['shapes-n', base],
+      ['custom-run', 'folo train --data D:/x --weights D:/w.folo --name custom-run'],
+      ['my run', "folo train --data D:/x --weights D:/w.folo --name 'my run'"],
+      ['-dash', 'folo train --data D:/x --weights D:/w.folo --name=-dash'],
+      ['', 'folo train --data D:/x --weights D:/w.folo'],
+    ] as const) {
+      expect(withServerCliName(base, 'shapes-n', next)).toBe(expected);
+    }
   });
 });

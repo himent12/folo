@@ -1,4 +1,4 @@
-/** The same run from a terminal, under the Summary: the server's command, else Studio's, one flag a line, copyable. */
+// CLI command preview under Summary: server-built or Studio-built `folo train` command, one flag per line, copyable.
 import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import TriangleAlert from '$icons/triangle-alert';
@@ -8,11 +8,7 @@ import { SHELL, splitCliFlags, trainCommand, withAutoBatch } from '$lib/trainCli
 import Button from '$lib/ui/Button';
 import { toast } from '$lib/ui/toast';
 
-/**
- * The command for New run's settings: the server's (`served`, where it builds one: only it knows its files), else
- * Studio's, from the CLI's own mapping ($lib/trainCli). A fine-tune names the weights file by path; where the server
- * does not report it, a placeholder and a note say what to fill in.
- */
+/** Reactive `folo train` command for New run: prefers server-built command when present, else Studio's builder. */
 export function cliOf(
   config: () => TrainConfig,
   data: () => string,
@@ -21,17 +17,9 @@ export function cliOf(
   maxPreemptRetries?: () => number | null,
   serverUrl?: () => string | null,
 ) {
-  const own = computed(() =>
-    trainCommand(config(), data(), model(), {
-      maxPreemptRetries: maxPreemptRetries?.() ?? null,
-      serverUrl: serverUrl?.() ?? null,
-    }),
-  );
+  const own = computed(() => trainCommand(config(), data(), model(), { maxPreemptRetries: maxPreemptRetries?.() ?? null, serverUrl: serverUrl?.() ?? null }));
   return {
-    parts: computed(() => {
-      const s = served();
-      return s ? splitCliFlags(s) : own.get().parts;
-    }),
+    parts: computed(() => (served() ? splitCliFlags(served()!) : own.get().parts)),
     line: computed(() => served() ?? own.get().line),
     placeholder: computed(() => (served() ? null : own.get().placeholder)),
   };
@@ -41,30 +29,20 @@ export interface CliCommandProps {
   cliParts: string[];
   cli: string;
   cliPlaceholder: string | null;
-  /** True when the selected target is CPU (GPU VRAM auto-batch probing is skipped on CPU). */
   onCpu?: boolean;
-  /** True when training on cloud compute (`--set auto_batch=true` conflicts with `--cloud`). */
   onCloud?: boolean;
-  /** Prefill or linked weights still loading: hold the command until the run's real settings are resolved. */
   pending?: string | null;
-  /** The Seed field holds no seed: held as Start is (lib/seed), never a command that would run with another seed. */
   seedMissing?: boolean;
-  /** Cloud compute or retry policy incomplete/invalid: hold the command so it never drops `--cloud` or `--max-preempt-retries`. */
   cloudBlocked?: string | null;
-  /** Connected server URL targeted by `--server` on cloud CLI commands (displays a `FOLO_TOKEN` hint). */
   cloudServer?: string | null;
 }
 
 export default function CliCommand(props: CliCommandProps) {
-  /** CLI-preview-only toggle for `--set auto_batch=true` (never mutates `POST /api/runs` payload). */
   const autoBatch = signal(false);
   const autoBatchDisabled = computed(() => !!props.onCpu || !!props.onCloud);
   const autoBatchActive = computed(() => autoBatch.get() && !autoBatchDisabled.get());
-  const shown = computed(() =>
-    autoBatchActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli },
-  );
+  const shown = computed(() => (autoBatchActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli }));
 
-  // page-level: the Summary rail's Copy command (the phone sheet holds no copy control).
   async function copy(text: string, done: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -74,10 +52,6 @@ export default function CliCommand(props: CliCommandProps) {
     }
   }
 
-  // A line with a placeholder is a template, not a command: said above it, on its Copy and in the confirmation, so
-  // nothing calls it runnable while it holds "<path to …>".
-  // One flag a line, ended by PowerShell's line continuation (a backtick); a line too long for the rail wraps at a space
-  // and hangs deeper than the flags.
   return (
     <details class="cli">
       <summary>
@@ -134,18 +108,14 @@ export default function CliCommand(props: CliCommandProps) {
               </Index>
             </code>
             <span class="cli-copy">
-              {props.cliPlaceholder ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={Copy}
-                  aria-label="Copy template"
-                  title="Copy template"
-                  onclick={() => copy(shown.get().line, 'Template copied: replace the weights path')}
-                />
-              ) : (
-                <Button size="sm" variant="ghost" icon={Copy} aria-label="Copy command" title="Copy command" onclick={() => copy(shown.get().line, 'Command copied')} />
-              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={Copy}
+                aria-label={props.cliPlaceholder ? 'Copy template' : 'Copy command'}
+                title={props.cliPlaceholder ? 'Copy template' : 'Copy command'}
+                onclick={() => copy(shown.get().line, props.cliPlaceholder ? 'Template copied: replace the weights path' : 'Command copied')}
+              />
             </span>
           </div>
           {autoBatchActive.get() ? (
@@ -154,14 +124,11 @@ export default function CliCommand(props: CliCommandProps) {
             </p>
           ) : null}
           {props.cliPlaceholder ? (
-            <p class="cli-note" id="cli-note">
-              Put the path of {props.cliPlaceholder} on the server in its place: this server does not report it.
-            </p>
+            <p class="cli-note" id="cli-note">Put the path of {props.cliPlaceholder} on the server in its place: this server does not report it.</p>
           ) : null}
           {props.onCloud && props.cloudServer ? (
             <p class="cli-note">
-              Targets <span class="mono">{props.cloudServer}</span>; if this server requires a token, set{' '}
-              <span class="mono">FOLO_TOKEN</span> (or pass <span class="mono">--token</span>).
+              Targets <span class="mono">{props.cloudServer}</span>; if this server requires a token, set <span class="mono">FOLO_TOKEN</span> (or pass <span class="mono">--token</span>).
             </p>
           ) : null}
         </>
@@ -171,131 +138,27 @@ export default function CliCommand(props: CliCommandProps) {
 }
 
 css`
-  .cli {
-    margin-top: calc(-1 * var(--space-1));
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--line-subtle);
-  }
-  .cli summary {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    height: var(--control-md);
-    color: var(--text-secondary);
-    font-size: var(--type-sm-size);
-    font-weight: var(--weight-medium);
-    cursor: pointer;
-    list-style: none;
-    border-radius: var(--radius-sm);
-  }
-  .cli summary::-webkit-details-marker {
-    display: none;
-  }
-  .cli summary :global(svg) {
-    transition: transform var(--dur-fast) var(--ease-standard);
-  }
-  .cli[open] summary :global(svg) {
-    transform: rotate(90deg);
-  }
-  .cli summary:hover {
-    color: var(--text-primary);
-  }
-  .cli summary .faint {
-    font-weight: var(--weight-regular);
-  }
-  /* The shell the command is written for, as ui/Remedy names it. */
-  .cli-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-  }
-  .cli-shell {
-    color: var(--text-tertiary);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-  }
-  .cli-auto {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-  .cli-auto.off {
-    color: var(--text-disabled);
-    cursor: not-allowed;
-  }
-  .cli-auto input {
-    accent-color: var(--accent-solid);
-  }
-  @media (pointer: coarse) {
-    .cli-auto {
-      min-height: 44px;
-    }
-  }
-  .cli-body {
-    position: relative;
-    margin-top: var(--space-1);
-  }
-  .ln {
-    display: block;
-    padding-left: 4ch;
-    text-indent: -4ch;
-  }
-  .ln.cont {
-    padding-left: 6ch;
-  }
-  /* The weights file to fill in, in placeholder ink; its name moves to the next line whole where it fits there. */
-  .ph {
-    color: var(--text-tertiary);
-  }
-  .ph-file {
-    display: inline-block;
-    max-width: 100%;
-    text-indent: 0;
-  }
-  /* "Weights path required": the template's state, above the line it qualifies, its mark in the warning hue. */
-  .cli-req {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-top: var(--space-1);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    font-weight: var(--weight-medium);
-    color: var(--text-primary);
-  }
-  .cli-req > :global(svg) {
-    flex-shrink: 0;
-    color: var(--warning-text);
-  }
-  .cli-note {
-    margin-top: var(--space-2);
-    color: var(--text-tertiary);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-  }
-  .cli-copy {
-    position: absolute;
-    top: var(--space-1);
-    right: var(--space-1);
-  }
-  code {
-    display: block;
-    padding: var(--space-2) var(--space-8) var(--space-2) var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--bg-inset);
-    font-family: var(--font-mono);
-    font-size: var(--type-sm-size);
-    line-height: 18px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
+  .cli { margin-top: calc(-1 * var(--space-1)); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
+  .cli summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
+  .cli summary::-webkit-details-marker { display: none; }
+  .cli summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
+  .cli[open] summary :global(svg) { transform: rotate(90deg); }
+  .cli summary:hover { color: var(--text-primary); }
+  .cli summary .faint { font-weight: var(--weight-regular); }
+  .cli-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-2); }
+  .cli-shell, .cli-note { color: var(--text-tertiary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .cli-note { margin-top: var(--space-2); }
+  .cli-auto { display: inline-flex; align-items: center; gap: 6px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); cursor: pointer; user-select: none; }
+  .cli-auto.off { color: var(--text-disabled); cursor: not-allowed; }
+  .cli-auto input { accent-color: var(--accent-solid); }
+  @media (pointer: coarse) { .cli-auto { min-height: 44px; } }
+  .cli-body { position: relative; margin-top: var(--space-1); }
+  .ln { display: block; padding-left: 4ch; text-indent: -4ch; }
+  .ln.cont { padding-left: 6ch; }
+  .ph { color: var(--text-tertiary); }
+  .ph-file { display: inline-block; max-width: 100%; text-indent: 0; }
+  .cli-req { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-1); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-primary); }
+  .cli-req > :global(svg) { flex-shrink: 0; color: var(--warning-text); }
+  .cli-copy { position: absolute; top: var(--space-1); right: var(--space-1); }
+  code { display: block; padding: var(--space-2) var(--space-8) var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); font-family: var(--font-mono); font-size: var(--type-sm-size); line-height: 18px; color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 `;

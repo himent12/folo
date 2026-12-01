@@ -1,11 +1,15 @@
-// Training estimates for the New run form where the server has none (`run_estimate` missing from /api/system's
-// features) or while its answer loads: docs/BENCHMARKS.md's reference figures, the same ones the server falls back
-// to, carried over to the run's settings the same way (lib/reference.ts). Shown as a range, labelled as reference.
-
+// Training architecture specs, local reference estimation, schedule/short-run math, and debounced server estimates.
+import { effect, signal, untrack, type ReadSignal, type Signal } from 'fw';
+import { ApiError, hub } from '$lib/api/index';
 import { closeMosaicEpochs } from '$lib/api/progress';
-import type { Arch, ArchFamily } from '$lib/api/types';
+import type { Arch, ArchFamily, RunEstimate, TrainConfig } from '$lib/api/types';
 import { e2eMs } from '$lib/benchmarks';
 import { archSpec, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
+import { withoutInexactSeed } from '$lib/seed';
+import { quote } from '$lib/trainCli';
+
+export { oomScale } from '$lib/oom';
+export { closeMosaicEpochs };
 
 export interface ArchRow {
   arch: Arch;
@@ -17,47 +21,46 @@ export interface ArchRow {
   note: string;
 }
 
-// `size` is the letter shown in the model list, uppercase (a lowercase l reads as I or | in Geist).
-// Sizes and latency are measured where docs/BENCHMARKS.md has them (n, s); `ms` is absent otherwise. The other sizes'
-// params and GFLOPs follow docs/MODEL.md's scaling tables (few classes, 640 px).
+const row = (arch: Arch, family: ArchFamily, size: string, note: string, ms?: number): ArchRow => ({
+  arch,
+  family,
+  size,
+  params: archSpec[arch].params,
+  flops: archSpec[arch].gflops,
+  ...(ms !== undefined ? { ms } : {}),
+  note,
+});
+
 export const v1Arches: ArchRow[] = [
-  { arch: 'folo-n', family: 'folo', size: 'N', params: archSpec['folo-n'].params, flops: archSpec['folo-n'].gflops, ms: e2eMs['folo-n'], note: 'Fastest; edge devices, quick tries.' },
-  { arch: 'folo-s', family: 'folo', size: 'S', params: archSpec['folo-s'].params, flops: archSpec['folo-s'].gflops, ms: e2eMs['folo-s'], note: 'The default: fast and accurate.' },
-  { arch: 'folo-m', family: 'folo', size: 'M', params: archSpec['folo-m'].params, flops: archSpec['folo-m'].gflops, note: 'More accuracy on busy scenes.' },
-  { arch: 'folo-l', family: 'folo', size: 'L', params: archSpec['folo-l'].params, flops: archSpec['folo-l'].gflops, note: 'High accuracy; a strong GPU.' },
-  { arch: 'folo-x', family: 'folo', size: 'X', params: archSpec['folo-x'].params, flops: archSpec['folo-x'].gflops, note: 'Best accuracy; the most memory.' },
+  row('folo-n', 'folo', 'N', 'Fastest; edge devices, quick tries.', e2eMs['folo-n']),
+  row('folo-s', 'folo', 'S', 'The default: fast and accurate.', e2eMs['folo-s']),
+  row('folo-m', 'folo', 'M', 'More accuracy on busy scenes.'),
+  row('folo-l', 'folo', 'L', 'High accuracy; a strong GPU.'),
+  row('folo-x', 'folo', 'X', 'Best accuracy; the most memory.'),
 ];
 
 export const v2Arches: ArchRow[] = [
-  { arch: 'folo2-n', family: 'folo2', size: 'N', params: archSpec['folo2-n'].params, flops: archSpec['folo2-n'].gflops, note: 'v2 nano; SPD stem, fast edge detector.' },
-  { arch: 'folo2-s', family: 'folo2', size: 'S', params: archSpec['folo2-s'].params, flops: archSpec['folo2-s'].gflops, note: 'v2 small; stronger small-object recall.' },
-  { arch: 'folo2-m', family: 'folo2', size: 'M', params: archSpec['folo2-m'].params, flops: archSpec['folo2-m'].gflops, note: 'v2 medium; high accuracy on busy scenes.' },
-  { arch: 'folo2-l', family: 'folo2', size: 'L', params: archSpec['folo2-l'].params, flops: archSpec['folo2-l'].gflops, note: 'v2 large; strong GPU, top precision.' },
-  { arch: 'folo2-x', family: 'folo2', size: 'X', params: archSpec['folo2-x'].params, flops: archSpec['folo2-x'].gflops, note: 'v2 extra-large; maximum accuracy.' },
+  row('folo2-n', 'folo2', 'N', 'v2 nano; SPD stem, fast edge detector.'),
+  row('folo2-s', 'folo2', 'S', 'v2 small; stronger small-object recall.'),
+  row('folo2-m', 'folo2', 'M', 'v2 medium; high accuracy on busy scenes.'),
+  row('folo2-l', 'folo2', 'L', 'v2 large; strong GPU, top precision.'),
+  row('folo2-x', 'folo2', 'X', 'v2 extra-large; maximum accuracy.'),
 ];
 
 export const arches: ArchRow[] = [...v1Arches, ...v2Arches];
-
 export const archesForFamily = (family: ArchFamily): ArchRow[] => (family === 'folo2' ? v2Arches : v1Arches);
 
-/**
- * Mixed precision (`amp`) against f32, measured on the training step (docs/BENCHMARKS.md, Mixed-precision training:
- * batch 16 at 640 on an RTX 4080 SUPER): speed for the sizes measured, and the peak memory, about 40% less for both.
- */
+/** Measured mixed-precision speed-up against f32 (docs/BENCHMARKS.md). */
 export const AMP_SPEEDUP: Partial<Record<Arch, number>> = { 'folo-n': 1.24, 'folo-s': 1.61 };
 
 export interface Estimate {
-  /** Batches an epoch (`ceil(N / batch)`); the optimizer steps are fewer when batches accumulate (`warmup`). */
   stepsPerEpoch: number;
-  /** Training images per second with mosaic (the headline rate). */
   imgsPerS: number;
   epochSeconds: number;
   totalSeconds: number;
-  /** The range around `totalSeconds` (docs/API.md's spread for a reference estimate). */
   lowSeconds: number;
   highSeconds: number;
   vramBytes: number;
-  /** As the server's `RunEstimate.phases`: the mosaic epochs, then the close-mosaic ones. */
   phases: { phase: 'mosaic' | 'close_mosaic'; epochs: number; train_imgs_per_s: number; epoch_s: number }[];
   valImages: number;
   valImgsPerS: number;
@@ -65,18 +68,12 @@ export interface Estimate {
 }
 
 export interface EstimateOptions {
-  /** Validation images an epoch (the val split; the training split when it has none, as the trainer does). */
   valImages?: number;
-  /** Epochs without mosaic at the end (already capped at half the run; every epoch when mosaic is 0). */
   closeEpochs?: number;
-  /** Whether this server's device is the reference machine's (an RTX 4080 SUPER, or its i7-14700KF on the CPU). */
   sameMachine?: boolean;
 }
 
-/**
- * The server's reference estimate (docs/API.md, POST /api/runs/estimate): each epoch trains at its phase's rate and
- * validates at the validation rate; the first adds the startup. `amp`: mixed precision on the GPU.
- */
+/** Local reference training time and VRAM estimate (docs/BENCHMARKS.md). */
 export function estimate(arch: Arch, trainImages: number, epochs: number, batch: number, imgsz: number, cpu: boolean, amp = false, opts: EstimateOptions = {}): Estimate {
   const mixed = amp && !cpu;
   const r = referenceRates(arch, imgsz, mixed, cpu);
@@ -106,39 +103,29 @@ export function estimate(arch: Arch, trainImages: number, epochs: number, batch:
   };
 }
 
-/** Lives with the other out-of-memory rules (lib/oom); here for the form's tests. */
-export { oomScale } from '$lib/oom';
-
-/** docs/MODEL.md §8.3: gradients accumulate up to a nominal batch of 64. */
 const NOMINAL_BATCH = 64;
+export const WARMUP_EPOCHS = 3;
+export const SHORT_RUN_STEPS = 200;
 
 export interface Warmup {
-  /** Optimizer steps per epoch (`spe`; the trainer steps once per accumulated window, not per batch). */
   stepsPerEpoch: number;
-  /** Batches accumulated into one optimizer step, `round(64 / batch)` (at least 1). */
   accumulate: number;
-  /** Optimizer steps in the run, `T`. */
   steps: number;
-  /** Warmup steps, `W`. */
   warmup: number;
 }
 
-/** The trainer's default `warmup_epochs` (docs/MODEL.md §8.3); the form does not change it. */
-export const WARMUP_EPOCHS = 3;
-
-/**
- * docs/MODEL.md §8.4 (`folo_nn::sched::warmup_iters_floor` with a new run's `warmup_floor` 0): `W = 0` when
- * `warmup_epochs <= 0`, else `min(round(warmup_epochs · spe), max(epochs − 1, 0) · spe)`.
- */
-export function warmupIters(warmupEpochs: number, epochs: number, spe: number): number {
-  if (!(warmupEpochs > 0)) return 0;
-  return Math.min(Math.round(warmupEpochs * spe), Math.max(epochs - 1, 0) * spe);
+export interface ShortRun extends Warmup {
+  scratch: boolean;
+  warmupHeavy: boolean;
+  epochs: number;
 }
 
-/**
- * The trainer's schedule for a run (docs/MODEL.md §8.3 and §8.4): `nb = ceil(N / batch)` batches an epoch, accumulated
- * `round(64 / batch)` at a time into `spe = ceil(nb / accumulate)` optimizer steps, `W` of them warming up.
- */
+/** Warmup optimizer iterations (docs/MODEL.md §8.4, `warmup_floor = 0`). */
+export function warmupIters(warmupEpochs: number, epochs: number, spe: number): number {
+  return warmupEpochs > 0 ? Math.min(Math.round(warmupEpochs * spe), Math.max(epochs - 1, 0) * spe) : 0;
+}
+
+/** Trainer accumulation & warmup schedule (docs/MODEL.md §8.3–8.4). */
 export function warmup(trainImages: number, epochs: number, batch: number): Warmup {
   const nb = Math.ceil(Math.max(0, trainImages) / Math.max(1, batch));
   const accumulate = Math.max(Math.round(NOMINAL_BATCH / Math.max(1, batch)), 1);
@@ -147,27 +134,7 @@ export function warmup(trainImages: number, epochs: number, batch: number): Warm
   return { stepsPerEpoch: spe, accumulate, steps: e * spe, warmup: warmupIters(WARMUP_EPOCHS, e, spe) };
 }
 
-/** Runs from scratch with fewer optimizer steps than this get a warning (`folo_vision::train::SHORT_RUN_STEPS`). */
-export const SHORT_RUN_STEPS = 200;
-
-export interface ShortRun extends Warmup {
-  /** From scratch with fewer than `SHORT_RUN_STEPS` optimizer steps: expect an mAP near 0. */
-  scratch: boolean;
-  /** Warmup takes more than half the run: the learning rate reaches lr0 only in its second half. */
-  warmupHeavy: boolean;
-  /**
-   * The epochs to suggest: for a short run from scratch the trainer's own, `ceil(200 / spe)` (`SHORT_RUN_STEPS
-   * .div_ceil(spe)` in folo_vision::train::schedule_warnings, so the run page suggests the same), else the fewest that
-   * clear the warmup warning.
-   */
-  epochs: number;
-}
-
-/**
- * The trainer's short-run warnings (`folo_vision::train::schedule_warnings`, docs/MODEL.md §8.4), before the run
- * starts: a run from scratch (`fromScratch`, no start weights) with fewer than 200 optimizer steps, or a warmup longer
- * than half the run. Null when neither applies.
- */
+/** Trainer short-run warnings (`folo_vision::train::schedule_warnings`); null when neither applies. */
 export function shortRun(trainImages: number, epochs: number, batch: number, fromScratch: boolean): ShortRun | null {
   if (!(trainImages > 0) || !Number.isInteger(epochs) || epochs < 1) return null;
   const check = (e: number) => {
@@ -178,29 +145,103 @@ export function shortRun(trainImages: number, epochs: number, batch: number, fro
   if (!now.scratch && !now.warmupHeavy) return null;
   if (now.scratch) return { ...now, epochs: Math.ceil(SHORT_RUN_STEPS / Math.max(1, now.stepsPerEpoch)) };
   let e = epochs + 1;
-  for (; e < 100_000; e++) {
+  while (e < 100_000) {
     const n = check(e);
     if (!n.scratch && !n.warmupHeavy) break;
+    e++;
   }
   return { ...now, epochs: e };
 }
 
-// The trainer's cap of close mosaic, kept with the run's progress (one formula for New run, Run and the mock).
-export { closeMosaicEpochs };
+/** Default close-mosaic count (10 epochs capped at half the run). */
+export const autoCloseMosaic = (epochs: number) => closeMosaicEpochs(10, epochs);
 
-/** Close mosaic's default: the trainer's 10 epochs under its own cap. */
-export function autoCloseMosaic(epochs: number): number {
-  return closeMosaicEpochs(10, epochs);
-}
-
-/**
- * The image size to train at by default: the dataset's own size when every training image shares it and it is
- * smaller than 640 px (training above it only upscales), rounded up to the trainer's multiple of 32; otherwise 640.
- * `sizes` are the training images' `[width, height]`; null when they are not all known.
- */
+/** Default image size: uniform dataset side < 640 rounded up to a multiple of 32, else 640. */
 export function defaultImgsz(sizes: readonly (readonly [number, number])[] | null): number {
   const first = sizes?.[0];
   if (!sizes || !first || sizes.some(([w, h]) => w !== first[0] || h !== first[1])) return 640;
   const side = Math.ceil(Math.max(first[0], first[1]) / 32) * 32;
   return side >= 64 && side < 640 ? side : 640;
+}
+
+/** Serializes estimate-relevant fields of `config` (omitting `name`). */
+export function estimateKey(config: TrainConfig): string {
+  const { name: _name, ...rest } = config;
+  return JSON.stringify(rest);
+}
+
+const formatNameFlag = (name: string) => (name.startsWith('-') ? quote(`--name=${name}`) : `--name ${quote(name)}`);
+
+/** Updates `--name` inside a server-built CLI command when the user edits Run name without re-requesting an estimate. */
+export function withServerCliName(cli: string, sentName: string, currentName: string): string {
+  const want = currentName.trim();
+  const sent = sentName.trim();
+  if (want === sent) return cli;
+  const oldFlag = sent ? formatNameFlag(sent) : null;
+  const newFlag = want ? formatNameFlag(want) : '';
+  if (oldFlag) {
+    const idx = cli.lastIndexOf(oldFlag);
+    if (idx !== -1 && (idx === 0 || cli[idx - 1] === ' ') && (idx + oldFlag.length === cli.length || cli[idx + oldFlag.length] === ' ')) {
+      return [cli.slice(0, idx).trimEnd(), newFlag, cli.slice(idx + oldFlag.length).trimStart()].filter(Boolean).join(' ');
+    }
+  }
+  return newFlag ? `${cli} ${newFlag}` : cli;
+}
+
+/** Debounced `POST /api/runs/estimate` controller; asks immediately on first run and 300 ms after subsequent edits. */
+export function serverEstimate(
+  config: ReadSignal<TrainConfig>,
+  estKey: ReadSignal<string>,
+  possible: () => boolean,
+  ampRefusal: Signal<{ device: string; message: string } | null>,
+) {
+  const served = signal<{ key: string; est: RunEstimate; name: string } | null>(null);
+  const estimating = signal(false);
+  let asked = false;
+  let estSeq = 0;
+
+  effect(() => {
+    const key = estKey.get();
+    const canAsk = possible();
+    const c = untrack(() => config.get());
+    const body = withoutInexactSeed({ ...c, name: c.name || 'estimate' });
+    const seq = ++estSeq;
+    if (!canAsk) {
+      served.set(null);
+      estimating.set(false);
+      return;
+    }
+    if (untrack(() => served.get()?.key) === key) {
+      estimating.set(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    estimating.set(true);
+    const t = setTimeout(
+      () => {
+        asked = true;
+        hub.api.estimateRun(body, ctrl.signal).then(
+          (e) => {
+            if (ctrl.signal.aborted || seq !== estSeq) return;
+            served.set({ key, est: e, name: body.name });
+            estimating.set(false);
+            ampRefusal.set(null);
+          },
+          (err) => {
+            if (ctrl.signal.aborted || seq !== estSeq) return;
+            served.set(null);
+            estimating.set(false);
+            const refused = err instanceof ApiError && err.code === 'not_supported' && body.amp && !body.compute;
+            ampRefusal.set(refused ? { device: body.device, message: err.message } : null);
+          },
+        );
+      },
+      asked ? 300 : 0,
+    );
+    return () => {
+      clearTimeout(t);
+      ctrl.abort();
+    };
+  });
+  return { served, estimating };
 }
