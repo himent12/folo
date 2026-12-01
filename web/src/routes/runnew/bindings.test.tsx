@@ -115,7 +115,9 @@ describe('New run: bindings', () => {
     for (const [raw, expected] of [['9007199254740991', 9007199254740991], [' 007 ', 7], ['4294967296', 4294967296]] as const) {
       typeIn(target, 'input#seed', raw);
       expect(target.querySelector('#seed-error')).toBeNull();
-      if (raw === '4294967296') expect((await start(api, target)).seed).toBe(expected);
+      create.mockClear();
+      expect((await start(api, target)).seed).toBe(expected);
+      await until(() => !target.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled, 'submit idle');
     }
   });
 

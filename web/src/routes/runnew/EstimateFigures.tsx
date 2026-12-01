@@ -178,8 +178,8 @@ css`
   .est dd { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why, .est dd.basis { grid-column: 1 / -1; margin-top: -2px; white-space: normal; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why { text-align: left; }
-  .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
   .est dd.rough, .est dd.steps-why { color: var(--text-secondary); }
+  .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
   .est dd.steps-why { text-wrap: pretty; }
   .est dd.basis, .est dd.sched { overflow: visible; }
   .updating { display: inline-flex; align-items: center; gap: var(--space-1); }

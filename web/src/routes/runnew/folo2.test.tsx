@@ -17,21 +17,21 @@ import { DEFAULT_AUGMENT, isDraft, parseInitialQuery } from './draft';
 import { archesForFamily, estimate } from './estimate';
 import ModelSection, { type ModelSectionState } from './ModelSection';
 import { runNewState } from './state';
-import { cleanErrors, jsonResponse, makeDraft, makeModel, makeRun, makeTrainConfig, mountComponent, onTeardown, teardownRunNew } from './testHelpers';
+import { cleanErrors, jsonResponse, makeDraft, makeModel, makeRun, makeTrainConfig, mountComponent, onTeardown, stubDescriptor, teardownRunNew } from './testHelpers';
 import { formErrors } from './validation';
 
 afterEach(teardownRunNew);
 
 function stubFetch(handler: (url: string) => Response | Promise<Response>) {
   const urls: string[] = [];
-  vi.stubGlobal(
-    'fetch',
-    vi.fn((input: string | URL) => {
+  stubDescriptor(globalThis, 'fetch', {
+    value: vi.fn((input: string | URL) => {
       const url = String(input);
       urls.push(url);
       return handler(url);
     }),
-  );
+    writable: true,
+  });
   return urls;
 }
 

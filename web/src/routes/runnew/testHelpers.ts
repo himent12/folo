@@ -48,6 +48,7 @@ export function teardownRunNew() {
   });
   run(revokePendingBlobUrls);
   run(() => vi.restoreAllMocks());
+  run(() => vi.unstubAllGlobals());
   run(() => vi.useRealTimers());
   run(() => {
     if (typeof sessionStorage !== 'undefined') sessionStorage.clear();
@@ -153,8 +154,8 @@ export function mountHost(): HTMLElement {
 export function mountComponent(fn: () => JSX.Element): { target: HTMLElement; view: Rendered } {
   const target = mountHost();
   const view = render(fn, target);
-  flush();
   onTeardown(() => view.unmount());
+  flush();
   return { target, view };
 }
 
