@@ -500,13 +500,11 @@ pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptio
         }
     }
 
-    let splits: [Vec<(usize, ImageEntry)>; 3] = std::array::from_fn(|i| {
-        pruned.split(Split::ALL[i]).entries().iter().cloned().map(|e| (0usize, e)).collect()
-    });
+    let splits = std::array::from_fn(|i| pruned.split(Split::ALL[i]).entries());
     let prefixes = [String::from("img")];
     let (_, _, renamed_collisions) = write_yolo_splits(
         out,
-        &splits,
+        splits,
         &pruned.classes,
         &prefixes,
         opts.collisions,

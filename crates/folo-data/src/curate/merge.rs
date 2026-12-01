@@ -269,19 +269,43 @@ pub(super) fn check_yolo_split_counts(
     Ok(())
 }
 
+/// Borrowed view of one entry to write into a YOLO split, carrying its source dataset index for collision prefixing.
+pub(super) trait YoloSplitItem: Sync {
+    fn source_index(&self) -> usize;
+    fn entry(&self) -> &ImageEntry;
+}
+
+impl YoloSplitItem for ImageEntry {
+    fn source_index(&self) -> usize {
+        0
+    }
+    fn entry(&self) -> &ImageEntry {
+        self
+    }
+}
+
+impl YoloSplitItem for (usize, ImageEntry) {
+    fn source_index(&self) -> usize {
+        self.0
+    }
+    fn entry(&self) -> &ImageEntry {
+        &self.1
+    }
+}
+
 /// Validates boxes, claims `out`, and writes a clean collision-safe YOLO dataset (`images/`, `labels/`, `data.yaml`).
 /// Returns `(split_counts, total_boxes, renamed_collisions)`.
-pub(super) fn write_yolo_splits(
+pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     out: &Path,
-    splits: &[Vec<(usize, ImageEntry)>; 3],
+    splits: [&[T]; 3],
     classes: &[String],
     prefixes: &[String],
     collisions: CollisionPolicy,
     yaml_header: &str,
 ) -> Result<([usize; 3], usize, usize)> {
     for split in Split::ALL {
-        for (_, e) in &splits[split as usize] {
-            validate_yolo_boxes(e, classes.len())?;
+        for item in splits[split as usize] {
+            validate_yolo_boxes(item.entry(), classes.len())?;
         }
     }
 
@@ -290,7 +314,7 @@ pub(super) fn write_yolo_splits(
     let mut yaml_splits = String::new();
 
     for split in Split::ALL {
-        let items = &splits[split as usize];
+        let items = splits[split as usize];
         if items.is_empty() {
             continue;
         }
@@ -303,23 +327,28 @@ pub(super) fn write_yolo_splits(
         renamed_collisions += split_renames;
 
         if resolved.iter().any(|(stem, _, _)| !stem.is_ascii()) {
-            for ((_, e), (stem, ext, already_renamed)) in items.iter().zip(&resolved) {
-                if write_entry_resolving_os_aliases(e, stem, ext, &img_dir, &lbl_dir)? && !already_renamed {
+            for (item, (stem, ext, already_renamed)) in items.iter().zip(&resolved) {
+                if write_entry_resolving_os_aliases(item.entry(), stem, ext, &img_dir, &lbl_dir)?
+                    && !already_renamed
+                {
                     renamed_collisions += 1;
                 }
             }
         } else {
-            items.par_iter().zip(&resolved).try_for_each(|((_, e), (stem, ext, _))| {
-                copy_exclusive(&e.image, &img_dir.join(format!("{stem}{ext}")))
+            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
+                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))
             })?;
-            items.par_iter().zip(&resolved).try_for_each(|((_, e), (stem, _, _))| {
-                write_exclusive(&lbl_dir.join(format!("{stem}.txt")), format_yolo_labels(&e.boxes).as_bytes())
+            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, _, _))| {
+                write_exclusive(
+                    &lbl_dir.join(format!("{stem}.txt")),
+                    format_yolo_labels(&item.entry().boxes).as_bytes(),
+                )
             })?;
         }
 
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
         split_counts[split as usize] = items.len();
-        boxes += items.iter().map(|(_, e)| e.boxes.len()).sum::<usize>();
+        boxes += items.iter().map(|item| item.entry().boxes.len()).sum::<usize>();
     }
 
     let yaml = format_yolo_yaml(yaml_header, &yaml_splits, classes);
@@ -354,7 +383,7 @@ pub fn write_merged(datasets: &[&LoadedDataset], out: &Path, config: &MergeConfi
     let header = format!("# merged by FOLO from {} datasets", datasets.len());
     let (splits, boxes, renamed_collisions) = write_yolo_splits(
         out,
-        &merged.splits,
+        merged.splits.each_ref().map(Vec::as_slice),
         &merged.classes,
         &merged.prefixes,
         config.collisions,
@@ -401,16 +430,16 @@ fn clean_stem(p: &Path) -> String {
 }
 
 /// Generates collision-free `(stem, ".ext", was_renamed)` tuples for one split, comparing stems case-insensitively.
-pub(super) fn resolve_merge_filenames(
-    items: &[(usize, ImageEntry)],
+pub(super) fn resolve_merge_filenames<T: YoloSplitItem>(
+    items: &[T],
     prefixes: &[String],
     policy: CollisionPolicy,
 ) -> (Vec<(String, String, bool)>, usize) {
     let mut stem_counts: HashMap<String, usize> = HashMap::with_capacity(items.len());
     let raw_stems: Vec<String> = items
         .iter()
-        .map(|(_, e)| {
-            let s = clean_stem(&e.image);
+        .map(|item| {
+            let s = clean_stem(&item.entry().image);
             *stem_counts.entry(s.to_lowercase()).or_insert(0) += 1;
             s
         })
@@ -420,12 +449,14 @@ pub(super) fn resolve_merge_filenames(
     let mut names = Vec::with_capacity(items.len());
     let mut renamed = 0usize;
 
-    for ((ds_idx, e), stem) in items.iter().zip(raw_stems) {
-        let ext = format!(".{}", image_extension(&e.image));
+    for (item, stem) in items.iter().zip(raw_stems) {
+        let ext = format!(".{}", image_extension(&item.entry().image));
         let has_collision = stem_counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1;
         let base = match policy {
-            CollisionPolicy::AlwaysPrefix => format!("{}_{stem}", prefixes[*ds_idx]),
-            CollisionPolicy::PrefixOnCollision if has_collision => format!("{}_{stem}", prefixes[*ds_idx]),
+            CollisionPolicy::AlwaysPrefix => format!("{}_{stem}", prefixes[item.source_index()]),
+            CollisionPolicy::PrefixOnCollision if has_collision => {
+                format!("{}_{stem}", prefixes[item.source_index()])
+            }
             CollisionPolicy::PrefixOnCollision => stem.clone(),
         };
         let mut candidate = base.clone();

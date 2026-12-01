@@ -16,12 +16,22 @@ use std::path::{Component, Path, PathBuf};
 /// becomes `.txt` (`ds/images/train/a.jpg` → `ds/labels/train/a.txt`). Without an `images` component the label sits
 /// next to the image.
 pub fn label_path_for(image: &Path) -> PathBuf {
-    let comps: Vec<_> = image.components().collect();
-    let replace =
-        comps.iter().rposition(|c| c.as_os_str() == OsStr::new("images")).filter(|&i| i + 1 < comps.len());
+    let mut count = 0usize;
+    let mut last_images = None;
+    for (i, c) in image.components().enumerate() {
+        count = i + 1;
+        if c.as_os_str() == OsStr::new("images") {
+            last_images = Some(i);
+        }
+    }
+    let replace = last_images.filter(|&pos| pos + 1 < count);
     let mut out = PathBuf::with_capacity(image.as_os_str().len() + 8);
-    for (i, c) in comps.into_iter().enumerate() {
-        out.push(if Some(i) == replace { OsStr::new("labels") } else { c.as_os_str() });
+    for (i, c) in image.components().enumerate() {
+        if Some(i) == replace {
+            out.push("labels");
+        } else {
+            out.push(c.as_os_str());
+        }
     }
     out.set_extension("txt");
     out
