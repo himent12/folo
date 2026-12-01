@@ -17,7 +17,7 @@ import Benchmarks from '../Benchmarks';
 import { useAddQuery } from './dialogForm';
 import NewBenchDialog from './NewBenchDialog';
 import {
-  button, click, clickBtn, clickRadio, deferred, dlg, goRoute, holdNextUpdateBench, pickOption, pressKey,
+  button, click, clickBtn, clickMenuItem, clickRadio, deferred, dlg, goRoute, holdNextUpdateBench, pickOption, pressKey,
   q, qa, radio, remoteUpdateWeight, settle, stubRouterGo, submitBtn, submitForm, text, typeInput, until, useBenchDom, why,
 } from './testHelpers';
 import { FROZEN } from './words';
@@ -594,6 +594,33 @@ describe('the benchmark page & plan editing', () => {
     click(clear);
     expect([boxes.filter((b) => b.checked).length, boxes[4]!.disabled, q('header button[aria-label="Clear selection"]')]).toEqual([0, false, null]);
     expect(document.activeElement).toBe(lbTab);
+  });
+
+  it('redirects away from "Benchmark not found" if a 404 resync clears the benchmark before DELETE resolves', async () => {
+    let sseHandlers: BenchEventHandlers = {};
+    const realEvents = hub.api.benchEvents.bind(hub.api);
+    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((sseHandlers = h), realEvents(id, h)));
+    await page('/benchmarks/bn_9f03', 12);
+
+    const delGate = deferred<void>();
+    const delSpy = vi.spyOn(hub.api, 'deleteBench').mockImplementation(() => delGate.promise);
+    const goSpy = vi.spyOn(router, 'go');
+
+    await clickMenuItem(env.target, 'More benchmark actions', 'Delete benchmark');
+    clickBtn('Delete benchmark', dlg());
+    expect(delSpy).toHaveBeenCalledWith('bn_9f03');
+
+    vi.spyOn(hub.api, 'bench').mockRejectedValue(new ApiError(404, 'not_found', 'benchmark not found'));
+    sseHandlers.reconnect?.();
+    await settle(6);
+    expect(text()).toContain('Benchmark not found');
+    expect(goSpy).not.toHaveBeenCalled();
+
+    delGate.resolve();
+    await settle(6);
+    expect(goSpy).toHaveBeenCalledWith('/benchmarks', { replace: true });
+    expect(router.location.path).toBe('/benchmarks');
+    expect(text()).not.toContain('Benchmark not found');
   });
 });
 

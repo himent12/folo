@@ -223,7 +223,7 @@ export function CalibrationSection(props: { result: BenchResult; entry: BenchEnt
           </aside>
         </div>
       ) : (
-        <div class="none">
+        <div class="cal-none">
           <p class="n-title">Not measured</p>
           <p class="n-why">{axisWhyNot('calibration', props.entry, props.bench)} The score leaves this axis out and the entry is partial; compare it with other entries on precision, recall and self-labeling.</p>
         </div>
@@ -577,7 +577,7 @@ css`
   .n { margin-left: var(--space-3); }
   .v { color: var(--text-primary); }
   .hint { color: var(--text-secondary); }
-  .none { display: grid; gap: var(--space-1); }
+  .cal-none { display: grid; gap: var(--space-1); }
   .n-title { font-weight: var(--weight-medium); }
   .n-why { color: var(--text-secondary); max-inline-size: var(--measure-dialog); }
   .score { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); gap: var(--space-4) var(--space-8); align-items: start; }
@@ -590,6 +590,7 @@ css`
   .rank, .run-lead, .p-name, .unit, .ci { color: var(--text-secondary); }
   .partial, .complete, .means, .next-h, .next-why { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: var(--measure); }
   .p-word, .nm { font-weight: var(--weight-medium); }
+  .p-word { color: var(--text-primary); }
   .rows { display: grid; min-width: 0; }
   .r { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(120px, 1fr) minmax(0, 1.1fr) 88px 56px; align-items: center; column-gap: var(--space-4); min-height: 48px; padding: var(--space-2) 0; border-top: 1px solid var(--line-subtle); }
   .r.head { min-height: 32px; padding: 0; border-top: 0; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-tertiary); }

@@ -309,10 +309,11 @@ export default function Benchmark() {
       task: async () => {
         await hub.api.deleteBench(b.id);
         return (same, startPath) => {
-          if (same) deleteAct.open.set(false);
+          const onRoute = mounted && router.location.path === startPath;
+          if (same || onRoute) deleteAct.open.set(false);
           // page-level: confirm dialog closed above or moved off this benchmark.
           toast.success(`Deleted ${b.name}`, 'Its images, entries and loops are gone. Models, runs and datasets were not touched.');
-          if (same && router.location.path === startPath) router.go('/benchmarks', { replace: true });
+          if (onRoute) router.go('/benchmarks', { replace: true });
         };
       },
     });
@@ -492,7 +493,7 @@ export default function Benchmark() {
 css`
   .count { font-weight: var(--weight-regular); margin-left: var(--space-1); }
   .cmp-hint { align-self: center; white-space: nowrap; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .link, .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  a.link, .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .about { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3) var(--space-8); margin-top: calc(-1 * var(--space-2)); }
   .desc { max-inline-size: var(--measure-dialog); color: var(--text-secondary); }
   .desc.none { color: var(--text-tertiary); }
