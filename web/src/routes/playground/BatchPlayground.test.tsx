@@ -294,7 +294,8 @@ describe('Playground multi-image batch filmstrip', () => {
     click(cmpBtn);
 
     runBtn.focus(); click(runBtn);
-    expect([runBtn.textContent?.trim(), document.activeElement]).toEqual(['Stop', runBtn]);
+    expect(runBtn.textContent?.trim()).toBe('Stop');
+    expect(document.activeElement).toBe(runBtn);
     vi.spyOn(q<HTMLButtonElement>(strip, 'button[data-batch-idx="0"]'), 'getBoundingClientRect').mockReturnValue(rect(-80, 4, 84));
     strip.scrollLeft = 60;
     ab.calls.at(-1)!.resolve(fakeBatchPred('m_hard_s', 1));
@@ -361,10 +362,20 @@ describe('Playground batch QA filter and summary export', () => {
     click(q<HTMLButtonElement>(target, '[data-qa-filter="with-detections"]'));
     expect(qa(target, '[data-batch-filmstrip] [role="option"]').map((e) => e.getAttribute('data-batch-idx'))).toEqual(['0', '2']);
     nextBtn().focus(); nextBtn().click();
-    await vi.waitFor(() => expect([nextBtn().disabled, document.activeElement]).toEqual([true, target.querySelector('[data-batch-idx="2"]')]));
+    await vi.waitFor(() => {
+      expect(nextBtn().disabled).toBe(true);
+      const thumb2 = target.querySelector('[data-batch-idx="2"]');
+      expect(thumb2).not.toBeNull();
+      expect(document.activeElement).toBe(thumb2);
+    });
     expect(target.querySelector('.src-name')?.textContent).toBe('ccc.png');
     prevBtn().focus(); prevBtn().click();
-    await vi.waitFor(() => expect([prevBtn().disabled, document.activeElement]).toEqual([true, target.querySelector('[data-batch-idx="0"]')]));
+    await vi.waitFor(() => {
+      expect(prevBtn().disabled).toBe(true);
+      const thumb0 = target.querySelector('[data-batch-idx="0"]');
+      expect(thumb0).not.toBeNull();
+      expect(document.activeElement).toBe(thumb0);
+    });
 
     const strip = q(target, '[data-batch-filmstrip]');
     for (const [key, expectedName] of [['End', 'ccc.png'], ['Home', 'a.png'], ['ArrowRight', 'ccc.png']] as const) {
@@ -380,7 +391,10 @@ describe('Playground batch QA filter and summary export', () => {
     const showAllBtn = q<HTMLButtonElement>(target, '[data-batch-empty] button');
     showAllBtn.focus(); click(showAllBtn);
     await Promise.resolve();
-    expect([qa(target, '[data-batch-filmstrip] [role="option"]').length, document.activeElement]).toEqual([3, target.querySelector('[data-qa-filter="all"]')]);
+    expect(qa(target, '[data-batch-filmstrip] [role="option"]')).toHaveLength(3);
+    const allFilter = target.querySelector('[data-qa-filter="all"]');
+    expect(allFilter).not.toBeNull();
+    expect(document.activeElement).toBe(allFilter);
     cleanupPlayground();
 
     const sFail = await setupBatch(async () => { throw new Error('GPU timeout'); });

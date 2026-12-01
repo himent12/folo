@@ -205,6 +205,7 @@ describe('Playground: Local Video Frame Scrubber & Live Webcam', () => {
     expect(s1.target.querySelector('button[aria-label="Export annotated PNG"]')).toBeNull();
     secondPred.resolve(predOf('m_hard_s'));
     await until(() => s1.target.querySelector('button[aria-label="Export annotated PNG"]'), 'Export PNG enabled after stepped frame');
+    expect(s1.target.querySelector('button[aria-label="Export detections JSON"]')).not.toBeNull();
 
     const autoSwitch = q<HTMLInputElement>(bar, 'input[role="switch"]');
     const spaceEv = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
@@ -405,7 +406,8 @@ describe('ByteTrack (FoloTracker) lifecycle, trails, MediaBar UI, and trajectory
 
     const f1 = predFrame(10); pred.set(f1); flushSync();
     await vi.waitFor(() => expect(ctrl.boxesFor(f1)?.[0]?.track_id).toBe(1));
-    expect([document.activeElement, host.querySelector('[data-track-toggle] input[role="switch"]')]).toEqual([toggle, toggle]);
+    expect(document.activeElement).toBe(toggle);
+    expect(host.querySelector('[data-track-toggle] input[role="switch"]')).toBe(toggle);
 
     const f1Dup = predFrame(10); pred.set(f1Dup); iou.set(0.7); maxDet.set(10); flushSync();
     expect([wasm.spy.updates.length, ctrl.boxesFor(f1Dup)?.[0]?.track_id]).toEqual([1, 1]);

@@ -162,11 +162,13 @@ describe('viewState, folo headers, session URLs, json, catalog, and notice focus
     strip.innerHTML = '<p class="title">Prediction failed</p><button>Retry</button>';
     const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus'), into = vi.fn();
     Element.prototype.scrollIntoView = into;
-    const h = focusNotice(strip)!;
-    expect([document.activeElement, h.tabIndex]).toEqual([h, -1]);
+    const h = focusNotice(strip);
+    expect(h).not.toBeNull();
+    expect(document.activeElement).toBe(h);
+    expect(h!.tabIndex).toBe(-1);
     expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
     expect(into).not.toHaveBeenCalled();
-    vi.spyOn(h, 'getBoundingClientRect').mockReturnValue({ top: window.innerHeight + 40, bottom: window.innerHeight + 60, height: 20 } as DOMRect);
+    vi.spyOn(h!, 'getBoundingClientRect').mockReturnValue({ top: window.innerHeight + 40, bottom: window.innerHeight + 60, height: 20 } as DOMRect);
     focusNotice(strip);
     expect(into).toHaveBeenCalledWith({ block: 'nearest' });
 

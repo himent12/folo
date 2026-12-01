@@ -175,7 +175,7 @@ describe('Playground: Compare A/B and Export', () => {
   });
 
   it('shows class-diff breakdown & Compare PNG/JSON exports, and avoids cross-frame stale diffs or unsynced video summaries', async () => {
-    const { target, view } = await openCompare({
+    const { target } = await openCompare({
       path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n&view=split', waitForRows: false,
       predict: async (_input, opts) => makePred(
         opts.model_id === 'm_hard_s'
@@ -303,7 +303,7 @@ describe('Playground Inference Options (SAHI / TTA)', () => {
     const origPredict = api.predict.bind(api);
     api.predict = vi.fn(async (input, opts, sig?: AbortSignal) => (seen.push(opts), signals.push(sig), origPredict(input, opts)));
 
-    const { target, view } = await openPlaygroundSample(pg, { api, mode: 'live', features: ['run_cli', 'predict_options'] });
+    const { target } = await openPlaygroundSample(pg, { api, mode: 'live', features: ['run_cli', 'predict_options'] });
     expect([seen.length, seen[0]?.tile, seen[0]?.tta]).toEqual([1, undefined, undefined]);
 
     const modeGroup = await openInfPanel(target);
@@ -332,7 +332,7 @@ describe('Playground Inference Options (SAHI / TTA)', () => {
     expect(signals[4]!.aborted).toBe(false);
     click(btn(modeGroup, /^Standard$/));
     expect(signals[4]!.aborted).toBe(true);
-    view.unmount();
+    cleanupPlayground();
 
     const sOld = mountPlaygroundView(pg, { mode: 'live', features: ['run_cli'] });
     const g1 = await openInfPanel(sOld.target);
@@ -340,7 +340,7 @@ describe('Playground Inference Options (SAHI / TTA)', () => {
     const note = q(sOld.target, '.inf-note');
     expect(note.textContent).toMatch(/predict_options|does not support SAHI/i);
     expect(g1.getAttribute('aria-describedby')).toContain(note.id);
-    sOld.view.unmount();
+    cleanupPlayground();
 
     const sMock = mountPlaygroundView(pg, { mode: 'live', features: ['run_cli', 'predict_options'], serverMock: true });
     const g2 = await openInfPanel(sMock.target);
@@ -382,8 +382,7 @@ describe('Playground Inference Options (SAHI / TTA)', () => {
     const s3 = mountPlaygroundView(pg, { api, mode: 'live', features: ['run_cli'] });
     await until(() => seen.length === 4, 're-run as standard');
     expect([seen[3]?.tile, seen[3]?.tta]).toEqual([undefined, undefined]);
-    s3.view.unmount();
-    session.set(null);
+    cleanupPlayground();
 
     const denseSahi = makePred(makeDenseBoxes(FETCH.max_det + 200, { step: 0.00001, spread: false, name: 'bolt' }), {
       model_id: 'm_hard_s', image: { width: 640, height: 640 }, inference: { mode: 'sahi', tile_size: 640, overlap: 0.2, full_image: true },
@@ -403,7 +402,7 @@ describe('Playground Inference Options (SAHI / TTA)', () => {
     await sleep(60);
     flushSync();
     expect([seenDense.length, seenDense[1]?.max_det]).toEqual([2, ALL.max_det]);
-    sDense.view.unmount();
+    cleanupPlayground();
 
     const apiCmp = makeLiveApi(['run_cli', 'predict_options']);
     let downloads = 0;
