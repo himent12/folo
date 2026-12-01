@@ -1,43 +1,32 @@
 //! The real store's `/api/system` `capabilities` agree with what a run would get: the trainer's own `amp_support`
 //! for the device `auto` resolves to, the GPU context's tensor-core status (what `folo doctor` prints) and f16.
 //!
-//! Its own test binary: it asks for tensor cores (as `folo serve --tensor-cores` does) before the shared GPU
-//! context exists, which would change every other test in a shared process. Without a GPU, or on an adapter
-//! without tensor cores, it checks the refusal and its reason instead.
+//! Its own test binary: it asks for tensor cores before the shared GPU context exists, which would change every
+//! other test in a shared process.
 
-use std::sync::Arc;
+mod common;
 
-use axum::body::Body;
-use axum::http::Request;
+use common::Http;
 use folo_server::api::*;
-use folo_server::{Options, RealStore, Server};
 use folo_test_support::TestDir;
-use http_body_util::BodyExt;
 use serde_json::Value;
-use tower::ServiceExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn real_capabilities_match_the_trainer() {
-    // Before anything creates the shared context.
     folo_gpu::context::request_tensor_cores();
     let home = TestDir::new("real-system");
-    let app = Server::new(Arc::new(RealStore::open(home.to_path_buf())), Options::default()).router();
-    let system = || async {
-        let res =
-            app.clone().oneshot(Request::get("/api/system").body(Body::empty()).unwrap()).await.unwrap();
-        assert!(res.status().is_success());
-        let raw: Value =
-            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let (app, _) = Http::real(home.to_path_buf());
+    let read = || async {
+        let raw: Value = app.get("/api/system").await;
         let c: Capabilities = serde_json::from_value(raw["capabilities"].clone()).expect("capabilities");
         (raw, c)
     };
-    let (raw, c) = system().await;
+    let (raw, c) = read().await;
     eprintln!("capabilities: {c:?}");
     for k in ["device", "shader_f16", "tensor_cores", "amp"] {
         assert!(raw["capabilities"].get(k).is_some(), "{k} missing: {raw}");
     }
 
-    // The same device a `device: auto` run trains on, and the trainer's answer for it, word for word.
     let device = folo_vision::train::resolve_device("auto").unwrap();
     assert_eq!(c.device, device.to_string());
     match folo_vision::train::amp_support(device) {
@@ -61,15 +50,12 @@ async fn real_capabilities_match_the_trainer() {
             if let Some(why) = &c.tensor_cores.reason {
                 assert_eq!(why, &ctx.tensor_cores_status(), "the status `folo doctor` prints");
             }
-            // Tensor cores were asked for: an adapter that qualifies has them (a failed self-test is a bug).
             let qualifies = folo_gpu::kernels::coop::adapter_unavailable_reason(ctx.adapter()).is_none();
             let no_f16 = std::env::var("FOLO_GPU_NO_F16").is_ok_and(|v| v != "0" && !v.is_empty());
             if qualifies && !no_f16 {
                 assert!(c.tensor_cores.enabled && c.amp.available, "{c:?}");
-                // Reading capabilities changes nothing: tensor cores switched off at run time stay off (and
-                // `amp` stays available, since a run switches them back on).
                 ctx.set_tensor_cores(false);
-                let (_, off) = system().await;
+                let (_, off) = read().await;
                 assert!(!ctx.tensor_cores(), "a GET switched the tensor cores back on");
                 assert!(
                     !off.tensor_cores.enabled && off.tensor_cores.available && off.amp.available,

@@ -1,4 +1,4 @@
-//! The mock's cloud compute (docs/API.md, Mock mode → Cloud): the real providers, one RunPod connection
+//! The mock's cloud compute (docs/API.md, Mock mode -> Cloud): the real providers, one RunPod connection
 //! ([`CONNECTION`]) with a fixed list of offers, and cloud runs whose hand-over and instance are pure functions
 //! of the run's timeline and the clock.
 
@@ -41,16 +41,16 @@ pub enum MockCloud {
 
 impl MockCloud {
     /// [`ENV_MOCK_CLOUD`], or [`MockCloud::On`] when unset or unrecognised.
-    pub fn from_env() -> MockCloud {
+    pub fn from_env() -> Self {
         Self::parse(&std::env::var(ENV_MOCK_CLOUD).unwrap_or_default())
     }
 
     /// Parses an [`ENV_MOCK_CLOUD`] value (case-insensitive).
-    pub fn parse(s: &str) -> MockCloud {
+    pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "none" => MockCloud::NoConnection,
-            "off" => MockCloud::Off,
-            _ => MockCloud::On,
+            "none" => Self::NoConnection,
+            "off" => Self::Off,
+            _ => Self::On,
         }
     }
 }
@@ -59,37 +59,29 @@ pub fn off() -> Error {
     Error::not_implemented("cloud compute").hint(format!("the mock serves it unless {ENV_MOCK_CLOUD}=off"))
 }
 
-fn offer(
-    id: &str,
-    gpu: &str,
-    vram_gib: u64,
-    price: f64,
-    detail: &str,
-    availability: CloudAvailability,
-) -> CloudOffer {
-    CloudOffer {
+pub fn offers() -> Vec<CloudOffer> {
+    use CloudAvailability::{High, Low, Medium, None as Unavail};
+    [
+        ("NVIDIA RTX A4000@community", "RTX A4000", 16, 0.17, "Community Cloud", High),
+        ("NVIDIA GeForce RTX 3090@community", "RTX 3090", 24, 0.22, "Community Cloud", Medium),
+        ("NVIDIA GeForce RTX 4090@community", "RTX 4090", 24, 0.34, "Community Cloud", Low),
+        (SEEDED_OFFER, "RTX 4090", 24, 0.69, "Secure Cloud", High),
+        ("NVIDIA L40S@secure", "L40S", 48, 0.86, "Secure Cloud", Medium),
+        ("NVIDIA A100 80GB PCIe@secure", "A100 PCIe", 80, 1.64, "Secure Cloud", Unavail),
+        ("NVIDIA H100 80GB HBM3@secure", "H100 SXM", 80, 2.99, "Secure Cloud", High),
+    ]
+    .into_iter()
+    .map(|(id, gpu, vram, price, detail, availability)| CloudOffer {
         id: id.into(),
         gpu: gpu.into(),
         gpu_count: 1,
-        vram_bytes: vram_gib << 30,
+        vram_bytes: vram << 30,
         price_per_hour: Some(price),
         region: None,
         detail: Some(detail.into()),
         availability,
-    }
-}
-
-pub fn offers() -> Vec<CloudOffer> {
-    use CloudAvailability::{High, Low, Medium, None};
-    vec![
-        offer("NVIDIA RTX A4000@community", "RTX A4000", 16, 0.17, "Community Cloud", High),
-        offer("NVIDIA GeForce RTX 3090@community", "RTX 3090", 24, 0.22, "Community Cloud", Medium),
-        offer("NVIDIA GeForce RTX 4090@community", "RTX 4090", 24, 0.34, "Community Cloud", Low),
-        offer(SEEDED_OFFER, "RTX 4090", 24, 0.69, "Secure Cloud", High),
-        offer("NVIDIA L40S@secure", "L40S", 48, 0.86, "Secure Cloud", Medium),
-        offer("NVIDIA A100 80GB PCIe@secure", "A100 PCIe", 80, 1.64, "Secure Cloud", None),
-        offer("NVIDIA H100 80GB HBM3@secure", "H100 SXM", 80, 2.99, "Secure Cloud", High),
-    ]
+    })
+    .collect()
 }
 
 pub fn seeded(now: f64) -> CloudConnection {
@@ -129,12 +121,9 @@ pub fn connect(
             continue;
         }
         if f.secret && v.contains("bad") {
-            return Err(Error::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "cloud_auth_failed",
-                format!("{} rejected the {}", provider.name, f.label.to_lowercase()),
-            )
-            .hint("check the credentials in the provider's console, then connect again"));
+            let msg = format!("{} rejected the {}", provider.name, f.label.to_lowercase());
+            return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "cloud_auth_failed", msg)
+                .hint("check the credentials in the provider's console, then connect again"));
         }
         values.insert(f.key.clone(), if f.secret { crate::cloud::redact(v) } else { v.to_string() });
     }
@@ -172,10 +161,10 @@ pub struct SimCloud {
 }
 
 impl SimCloud {
-    pub fn new(run_id: &str, connection_id: &str, offer: CloudOffer, max_hours: f32) -> SimCloud {
+    pub fn new(run_id: &str, connection_id: &str, offer: CloudOffer, max_hours: f32) -> Self {
         let suffix = run_id.strip_prefix("run_").unwrap_or(run_id);
         let h = crate::util::fnv1a(run_id.as_bytes());
-        SimCloud {
+        Self {
             connection_id: connection_id.into(),
             offer,
             max_hours,
@@ -266,10 +255,10 @@ impl SimCloud {
             CloudPhase::Training => "the worker took the run".into(),
             CloudPhase::Collecting => "the run ended on the worker; copying its weights".into(),
             CloudPhase::Releasing => "terminating the instance".into(),
-            CloudPhase::Released => match cost {
-                Some(c) => format!("terminated the instance; it cost about ${c:.2}"),
-                None => "terminated the instance".into(),
-            },
+            CloudPhase::Released => cost.map_or_else(
+                || "terminated the instance".into(),
+                |c| format!("terminated the instance; it cost about ${c:.2}"),
+            ),
             CloudPhase::Unknown => return None,
         })
     }

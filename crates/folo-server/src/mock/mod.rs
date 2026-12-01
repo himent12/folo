@@ -21,12 +21,12 @@ mod throughput;
 mod val;
 mod weights;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{
-    AmpSupport, Capabilities, CloudConnection, CloudInstance, CloudOffer, CloudProvider, Compute, GpuBackend,
-    Model, TensorCoreSupport, TrainConfig,
+    AmpSupport, Capabilities, CloudAvailability, CloudConnection, CloudInstance, CloudOffer, CloudProvider,
+    Compute, GpuBackend, Model, Optimizer, TensorCoreSupport, TrainConfig,
 };
 
 use crate::error::{Error, Result};
@@ -49,7 +49,7 @@ pub struct MockStore {
     retired: RwLock<Vec<(Option<std::path::PathBuf>, folo_api::DatasetFormat, String)>>,
     models: RwLock<Vec<StaticModel>>,
     runs: RwLock<Vec<(Arc<SimRun>, Arc<DatasetEntry>)>>,
-    queue: std::sync::Mutex<Vec<Arc<SimRun>>>,
+    queue: Mutex<Vec<Arc<SimRun>>>,
     weights: weights::MockWeights,
     tensor_cores: MockTensorCores,
     throughput: crate::throughput::Throughput,
@@ -74,32 +74,30 @@ pub enum MockTensorCores {
 
 impl MockTensorCores {
     /// [`ENV_MOCK_TENSOR_CORES`], or [`MockTensorCores::On`] when unset or unrecognised.
-    pub fn from_env() -> MockTensorCores {
+    pub fn from_env() -> Self {
         Self::parse(&std::env::var(ENV_MOCK_TENSOR_CORES).unwrap_or_default())
     }
 
     /// Parses an [`ENV_MOCK_TENSOR_CORES`] value (case-insensitive).
-    pub fn parse(s: &str) -> MockTensorCores {
+    pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "off" => MockTensorCores::Off,
-            "none" | "0" | "false" | "no" => MockTensorCores::None,
-            _ => MockTensorCores::On,
+            "off" => Self::Off,
+            "none" | "0" | "false" | "no" => Self::None,
+            _ => Self::On,
         }
     }
 
     fn backend(self) -> GpuBackend {
-        if self == MockTensorCores::None { GpuBackend::Dx12 } else { GpuBackend::Vulkan }
+        if self == Self::None { GpuBackend::Dx12 } else { GpuBackend::Vulkan }
     }
 
     fn capabilities(self) -> Capabilities {
-        let status = match self {
-            MockTensorCores::On => None,
-            MockTensorCores::Off => Some(folo_gpu::context::TENSOR_CORES_NOT_REQUESTED.to_string()),
-            MockTensorCores::None => {
-                Some(format!("off: {MOCK_GPU} (Dx12) has no cooperative matrices in wgpu"))
-            }
+        let reason = match self {
+            Self::On => None,
+            Self::Off => Some(folo_gpu::context::TENSOR_CORES_NOT_REQUESTED.to_string()),
+            Self::None => Some(format!("off: {MOCK_GPU} (Dx12) has no cooperative matrices in wgpu")),
         };
-        let amp = match &status {
+        let amp = match &reason {
             None => AmpSupport { available: true, reason: None },
             Some(s) => AmpSupport {
                 available: false,
@@ -112,9 +110,9 @@ impl MockTensorCores {
             device: "gpu:0".into(),
             shader_f16: true,
             tensor_cores: TensorCoreSupport {
-                available: self != MockTensorCores::None,
-                enabled: status.is_none(),
-                reason: status,
+                available: self != Self::None,
+                enabled: reason.is_none(),
+                reason,
             },
             amp,
         }
@@ -133,6 +131,14 @@ fn steps_per_epoch(train: u64, batch: u32) -> u64 {
     train.div_ceil(batch.max(1) as u64).max(1)
 }
 
+pub(super) fn run_device(offer: Option<&CloudOffer>, dev: &str) -> String {
+    match (offer, dev) {
+        (Some(o), _) => format!("NVIDIA GeForce {} (vulkan)", o.gpu),
+        (None, "cpu") => "CPU".into(),
+        _ => DEVICE.into(),
+    }
+}
+
 pub(super) fn model_bytes(params: u64, f16: bool) -> u64 {
     params * if f16 { 2 } else { 4 } + 18_432
 }
@@ -143,13 +149,13 @@ fn quality_of(model: &Model) -> f32 {
 
 impl Default for MockStore {
     fn default() -> Self {
-        MockStore::new()
+        Self::new()
     }
 }
 
 impl MockStore {
     /// The tensor-core state `/api/system`'s `capabilities` reports (default: [`MockTensorCores::from_env`]).
-    pub fn with_tensor_cores(mut self, tensor_cores: MockTensorCores) -> MockStore {
+    pub fn with_tensor_cores(mut self, tensor_cores: MockTensorCores) -> Self {
         self.tensor_cores = tensor_cores;
         self
     }
@@ -173,8 +179,8 @@ impl MockStore {
     }
 
     fn offers_of(c: &CloudConnection) -> Vec<CloudOffer> {
-        match c.provider.as_str() {
-            "remote" => vec![CloudOffer {
+        if c.provider == "remote" {
+            return vec![CloudOffer {
                 id: "gpu".into(),
                 gpu: "NVIDIA GeForce RTX 3090".into(),
                 gpu_count: 1,
@@ -182,17 +188,16 @@ impl MockStore {
                 price_per_hour: None,
                 region: None,
                 detail: None,
-                availability: folo_api::CloudAvailability::High,
-            }],
-            _ => cloud::offers(),
+                availability: CloudAvailability::High,
+            }];
         }
+        cloud::offers()
     }
 
     fn cloud_offer(&self, config: &TrainConfig, compute: &Compute) -> Result<CloudOffer> {
         crate::cloud::check_device(config)?;
         crate::cloud::check_limits(compute)?;
-        let c = self.connection(&compute.connection_id)?;
-        crate::cloud::find_offer(MockStore::offers_of(&c), compute)
+        crate::cloud::find_offer(Self::offers_of(&self.connection(&compute.connection_id)?), compute)
     }
 
     fn instances(&self) -> Vec<CloudInstance> {
@@ -248,8 +253,8 @@ impl MockStore {
     }
 
     fn validate(&self, c: &TrainConfig) -> Result<()> {
-        let bad = |field: &str, why: &str| {
-            Err(Error::new(StatusCode::BAD_REQUEST, "invalid_config", format!("{field}: {why}")))
+        let bad = |f: &str, why: &str| {
+            Err(Error::new(StatusCode::BAD_REQUEST, "invalid_config", format!("{f}: {why}")))
         };
         if !(1..=10_000).contains(&c.epochs) {
             return bad("epochs", "must be in 1..=10000");
@@ -257,21 +262,21 @@ impl MockStore {
         if !(1..=1024).contains(&c.batch) {
             return bad("batch", "must be in 1..=1024");
         }
-        if c.imgsz < 32 || c.imgsz > 4096 || !c.imgsz.is_multiple_of(32) {
+        if !(32..=4096).contains(&c.imgsz) || !c.imgsz.is_multiple_of(32) {
             return bad("imgsz", "must be a multiple of 32 in 32..=4096");
         }
         if !(c.lr0.is_finite() && c.lr0 > 0.0 && c.lr0 < 10.0) {
             return bad("lr0", "must be in (0, 10)");
         }
-        if c.optimizer == folo_api::Optimizer::Unknown {
+        if c.optimizer == Optimizer::Unknown {
             return bad("optimizer", "unknown value (this build knows auto, sgd, adamw and musgd)");
         }
-        let gpu_ordinal = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
-        if !(c.device == "auto" || c.device == "cpu" || gpu_ordinal.is_some()) {
+        let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
+        if !(c.device == "auto" || c.device == "cpu" || gpu_ord.is_some()) {
             return bad("device", "must be auto, cpu or gpu:<n>");
         }
         if c.compute.is_none()
-            && let Some(n) = gpu_ordinal
+            && let Some(n) = gpu_ord
             && n != 0
         {
             return Err(Error::new(

@@ -1,6 +1,6 @@
 //! The seeded catalogue: three datasets, the finished runs and their models, and the live run.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use folo_api::{Arch, Compute, Head, Model, ModelPrecision, ModelSource, RunStatus, Splits, TrainConfig};
 
@@ -9,11 +9,13 @@ use crate::util::{fnv1a, parse_rfc3339, rfc3339, unix_now};
 use super::cloud::{self, CONNECTION, MockCloud, SEEDED_OFFER, SimCloud};
 use super::datasets::{DatasetEntry, ProcDataset};
 use super::models::{EvalBasis, StaticModel};
-use super::runs::{Curve, LiveClock, SimRun, Timeline};
+use super::runs::{LiveClock, SimRun, Timeline};
 use super::scene::Theme;
 use super::{
-    CLOUD_RUN, DEVICE, MockStore, MockTensorCores, model_bytes, steps_per_epoch, throughput, weights,
+    CLOUD_RUN, DEVICE, MockStore, MockTensorCores, model_bytes, run_device, steps_per_epoch, throughput,
+    weights,
 };
+use crate::store::RunOptions;
 
 enum End {
     Completed,
@@ -27,21 +29,30 @@ fn default_cfg() -> TrainConfig {
 
 impl MockStore {
     /// Builds the mock catalogue. The live run starts at epoch ~12 so charts have data right away.
-    pub fn new() -> MockStore {
-        MockStore::with_cloud(MockCloud::from_env())
+    pub fn new() -> Self {
+        Self::with_cloud(MockCloud::from_env())
     }
 
     /// [`MockStore::new`] serving `cloud`.
-    pub fn with_cloud(cloud: MockCloud) -> MockStore {
+    pub fn with_cloud(cloud: MockCloud) -> Self {
         use Arch::{L, M, N, S};
         use End::{Completed, Failed, Stopped};
         use Theme::{Fasteners, Shapes, Traffic};
 
         let ds = |id, name, theme, classes: &[&str], (w, h), (tr, va, te), seed, day, broken| {
             let classes = classes.iter().map(|s| (*s).to_string()).collect();
-            let (splits, created) = (Splits { train: tr, val: va, test: te }, format!("2026-10-{day}:00Z"));
+            let splits = Splits { train: tr, val: va, test: te };
             Arc::new(DatasetEntry::Proc(ProcDataset::new(
-                id, name, theme, classes, w, h, splits, seed, created, broken,
+                id,
+                name,
+                theme,
+                classes,
+                w,
+                h,
+                splits,
+                seed,
+                format!("2026-10-{day}:00Z"),
+                broken,
             )))
         };
         let datasets = vec![
@@ -92,54 +103,45 @@ impl MockStore {
         ];
         let seeded_offer = cloud::offers().into_iter().find(|o| o.id == SEEDED_OFFER).expect("seeded offer");
         let (mut runs, mut models) = (Vec::new(), Vec::new());
-        for (id, name, ds, arch, epochs, batch, quality, day, end, mid) in defs {
-            let (entry, meta) = (&datasets[ds], datasets[ds].meta());
+        for (id, name, ds_i, arch, epochs, batch, quality, day, end, mid) in defs {
+            let (entry, meta) = (&datasets[ds_i], datasets[ds_i].meta());
             let compute = (id == CLOUD_RUN && cloud != MockCloud::Off).then(|| Compute {
                 connection_id: CONNECTION.into(),
                 offer_id: SEEDED_OFFER.into(),
                 max_hours: folo_api::DEFAULT_MAX_HOURS,
                 disk_gb: None,
             });
-            let (amp, head) = (id == CLOUD_RUN, if id == "run_1a02" { Head::O2o } else { Head::O2m });
             let config = TrainConfig {
                 name: name.into(),
                 dataset_id: meta.id.clone(),
                 arch,
                 epochs,
                 batch,
-                amp,
-                head,
+                amp: id == CLOUD_RUN,
+                head: if id == "run_1a02" { Head::O2o } else { Head::O2m },
                 compute: compute.clone(),
                 ..default_cfg()
             };
-            let spe = steps_per_epoch(meta.splits.train, batch);
-            let curve = Curve::new(fnv1a(id.as_bytes()), quality, meta.classes.len(), &config, spe);
+            let total_steps = epochs as u64 * steps_per_epoch(meta.splits.train, batch);
             let (status, last_step, error) = match end {
-                Completed => (RunStatus::Completed, curve.total_steps(), None),
+                Completed => (RunStatus::Completed, total_steps, None),
                 Stopped(s) => (RunStatus::Stopped, s, None),
                 Failed(s, e) => (RunStatus::Failed, s, Some(e.to_string())),
             };
             let created = parse_rfc3339(&format!("2026-10-{day}:00Z")).expect("valid date");
-            let device = if compute.is_some() {
-                format!("NVIDIA GeForce {} (vulkan)", seeded_offer.gpu)
-            } else {
-                DEVICE.into()
-            };
-            let mut run = SimRun::new(
+            let device = run_device(compute.is_some().then_some(&seeded_offer), &config.device);
+            let sc =
+                compute.as_ref().map(|c| SimCloud::new(id, CONNECTION, seeded_offer.clone(), c.max_hours));
+            let tl = Timeline::Static { created, status, last_step, error };
+            let run = SimRun::for_dataset(
                 id.into(),
                 config,
-                meta.classes.clone(),
-                spe,
-                curve,
+                meta,
+                (fnv1a(id.as_bytes()), quality),
                 device,
                 mid.map(str::to_string),
-                false,
-                Timeline::Static { created, status, last_step, error },
-            )
-            .resolved_for(meta.splits.train);
-            if let Some(c) = &compute {
-                run = run.with_cloud(SimCloud::new(id, CONNECTION, seeded_offer.clone(), c.max_hours));
-            }
+                (false, tl, RunOptions::default(), sc),
+            );
             if let Some(mid) = mid {
                 let snap = run.snap();
                 let mname =
@@ -174,35 +176,31 @@ impl MockStore {
             arch: S,
             ..default_cfg()
         };
-        let spe = steps_per_epoch(f.meta().splits.train, cfg.batch);
-        let curve = Curve::new(0x3c02, 0.68, 2, &cfg, spe);
         let clock = LiveClock::new(6.0, 3.0, 12.0, true, 3.0 + 12.3 * 6.0);
-        let live = SimRun::new(
+        let live = SimRun::for_dataset(
             "run_3c02".into(),
             cfg,
-            f.meta().classes.clone(),
-            spe,
-            curve,
+            f.meta(),
+            (0x3c02, 0.68),
             DEVICE.into(),
             None,
-            false,
-            Timeline::Live(std::sync::Mutex::new(clock)),
-        )
-        .resolved_for(f.meta().splits.train);
+            (false, Timeline::Live(Mutex::new(clock)), RunOptions::default(), None),
+        );
         runs.push((Arc::new(live), Arc::clone(f)));
 
-        MockStore {
+        Self {
             datasets: RwLock::new(datasets),
             retired: RwLock::default(),
             models: RwLock::new(models),
             runs: RwLock::new(runs),
-            queue: std::sync::Mutex::default(),
+            queue: Mutex::default(),
             weights: weights::MockWeights::new(),
             tensor_cores: MockTensorCores::from_env(),
             throughput: crate::throughput::Throughput::in_memory(throughput::table()),
-            connections: RwLock::new(match cloud {
-                MockCloud::On => vec![cloud::seeded(unix_now())],
-                _ => Vec::new(),
+            connections: RwLock::new(if cloud == MockCloud::On {
+                vec![cloud::seeded(unix_now())]
+            } else {
+                Vec::new()
             }),
             cloud,
         }

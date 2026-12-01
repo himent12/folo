@@ -14,15 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use folo_api::{
-    Arch, CloudInstance, LogLevel, LogLine, Model, ModelMetrics, ModelPrecision, ModelSource, ResolvedTrain,
-    Run, RunCloud, RunEvent, RunMetrics, RunStatus, StatusEvent, Step, TrainConfig, TrainedWith,
+    Arch, CloudInstance, Dataset, LogLevel, LogLine, Model, ModelMetrics, ModelPrecision, ModelSource,
+    ResolvedTrain, Run, RunCloud, RunEvent, RunMetrics, RunStatus, StatusEvent, Step, TrainConfig,
+    TrainedWith,
 };
 use tokio::sync::broadcast;
 
 use super::cloud::SimCloud;
-use super::{model_bytes, r2};
+use super::{model_bytes, r2, steps_per_epoch};
 use crate::store::{
-    AutoBatchOptions, RunSseResync, RunSseStream, RunSseSubscription, SseFrame, Subscription,
+    AutoBatchOptions, RunOptions, RunSseResync, RunSseStream, RunSseSubscription, SseFrame, Subscription,
 };
 use crate::util::{noise, rfc3339, unix_now};
 
@@ -59,7 +60,6 @@ pub fn arch_spec_name(arch_name: &str, fallback: Arch) -> (u64, f64, f32, f64) {
 pub(super) fn r3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
 }
-
 pub(super) fn r4(v: f32) -> f32 {
     (v * 10_000.0).round() / 10_000.0
 }
@@ -168,51 +168,39 @@ const LOST: &str = "the instance was terminated by hand before the run ended; th
                     (resume the run to continue from them)";
 
 impl SimRun {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn for_dataset(
         id: String,
         config: TrainConfig,
-        classes: Vec<String>,
-        spe: u64,
-        curve: Curve,
+        meta: &Dataset,
+        (seed, quality): (u64, f32),
         device: String,
         model_id: Option<String>,
-        user: bool,
-        timeline: Timeline,
-    ) -> SimRun {
-        SimRun {
+        (user, timeline, options, cloud): (bool, Timeline, RunOptions, Option<SimCloud>),
+    ) -> Self {
+        let spe = steps_per_epoch(meta.splits.train, config.batch);
+        let curve = Curve::new(seed, quality, meta.classes.len(), &config, spe);
+        let mut cfg = folo_vision::TrainConfig::from_api_with_arch(&config, options.arch.as_deref())
+            .expect("mock configs are known");
+        cfg.transfer = config.weights.is_some();
+        let resolved = Some(cfg.resolved_train(meta.splits.train as usize, meta.classes.len()));
+        Self {
             id,
             config,
-            classes,
+            classes: meta.classes.clone(),
             spe,
             curve,
             device,
             model_id,
             user,
-            resolved: None,
             timeline,
+            resolved,
             hub: Mutex::default(),
             deleted: AtomicBool::new(false),
             notes: Mutex::default(),
-            cloud: None,
-            auto_batch: AutoBatchOptions::default(),
-            arch_override: None,
+            cloud,
+            auto_batch: options.auto_batch,
+            arch_override: options.arch,
         }
-    }
-
-    pub fn with_auto_batch(mut self, auto_batch: AutoBatchOptions) -> SimRun {
-        self.auto_batch = auto_batch;
-        self
-    }
-
-    pub fn with_arch_override(mut self, arch_override: Option<String>) -> SimRun {
-        self.arch_override = arch_override;
-        self
-    }
-
-    pub fn with_cloud(mut self, cloud: SimCloud) -> SimRun {
-        self.cloud = Some(cloud);
-        self
     }
 
     pub fn cloud(&self) -> Option<&SimCloud> {
@@ -252,15 +240,6 @@ impl SimRun {
         let line = LogLine { t: rfc3339(unix_now()), level, message };
         self.notes.lock().unwrap().push(line.clone());
         self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
-    }
-
-    pub fn resolved_for(mut self, train_images: u64) -> SimRun {
-        let mut cfg =
-            folo_vision::TrainConfig::from_api_with_arch(&self.config, self.arch_override.as_deref())
-                .expect("mock configs are known");
-        cfg.transfer = self.config.weights.is_some();
-        self.resolved = Some(cfg.resolved_train(train_images as usize, self.classes.len()));
-        self
     }
 
     pub fn snap(&self) -> Snap {
@@ -336,7 +315,6 @@ impl SimRun {
         let val = self.curve.val(best);
         let arch_name = self.arch_override.clone().unwrap_or_else(|| self.config.arch.as_str().to_string());
         let (params, flops_640, ..) = arch_spec_name(&arch_name, self.config.arch);
-        let flops_g = r2(flops_640 * (self.config.imgsz as f64 / 640.0).powi(2));
         let model = Model {
             id,
             name,
@@ -344,7 +322,7 @@ impl SimRun {
             imgsz: self.config.imgsz,
             classes,
             params,
-            flops_g,
+            flops_g: r2(flops_640 * (self.config.imgsz as f64 / 640.0).powi(2)),
             bytes: model_bytes(params, false),
             created: rfc3339(snap.finished.unwrap_or(snap.created)),
             run_id: Some(self.id.clone()),
@@ -461,10 +439,9 @@ impl SimRun {
         let resync: RunSseResync = Arc::new(move || {
             let run = weak.upgrade()?;
             let hub = run.hub.lock().unwrap_or_else(|p| p.into_inner());
-            if run.deleted.load(Ordering::SeqCst) {
-                return None;
-            }
-            Some((run.status_event(run.snap().status), hub.sse_tx.as_ref()?.subscribe()))
+            (!run.deleted.load(Ordering::SeqCst))
+                .then(|| Some((run.status_event(run.snap().status), hub.sse_tx.as_ref()?.subscribe())))
+                .flatten()
         });
         RunSseSubscription {
             initial: SseFrame::run(&RunEvent::Status(self.status_event(snap.status))),
@@ -476,7 +453,6 @@ impl SimRun {
     pub fn subscribers(&self) -> usize {
         self.hub.lock().unwrap().receiver_count()
     }
-
     pub fn ticking(&self) -> bool {
         self.hub.lock().unwrap().ticking
     }

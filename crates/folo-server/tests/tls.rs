@@ -16,21 +16,15 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 const SECRET: &str = "tls-worker-secret-99";
-
-fn make_cert(sans: &[&str]) -> (String, String) {
-    let params = rcgen::CertificateParams::new(sans.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
-        .expect("cert params");
-    let key = rcgen::KeyPair::generate().expect("key pair");
-    let cert = params.self_signed(&key).expect("self-signed cert");
-    (cert.pem(), key.serialize_pem())
-}
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdown() {
     let dir = TestDir::new("server-tls-e2e");
-    let (cert_pem, key_pem) = make_cert(&["localhost", "127.0.0.1"]);
-    let cert_path = dir.join("cert.pem");
-    let key_path = dir.join("key.pem");
+    let params = rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let (cert_pem, key_pem) = (params.self_signed(&key).unwrap().pem(), key.serialize_pem());
+    let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
 
@@ -52,43 +46,33 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
             .await
     });
 
-    // 1. Authenticated and unauthenticated HTTPS requests through `folo-client` with the custom CA.
-    let base_for_blocking = base_https.clone();
-    let cert_for_blocking = cert_pem.clone();
+    // 1-3. HTTPS auth, untrusted CA, plaintext client isolation, and stalled TCP client isolation.
+    let (base, cert_copy) = (base_https.clone(), cert_pem.clone());
     tokio::task::spawn_blocking(move || {
-        // Without the custom CA, certificate verification rejects the self-signed cert.
-        let untrusted = folo_client::Client::with_timeouts(
-            &base_for_blocking,
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .token(SECRET);
-        let err = untrusted.get::<Health>("/health").unwrap_err();
-        assert_eq!(err.code(), folo_client::UNREACHABLE, "{err:?}");
+        let untrusted =
+            folo_client::Client::with_timeouts(&base, TIMEOUT, Duration::from_secs(10)).token(SECRET);
+        assert_eq!(untrusted.get::<Health>("/health").unwrap_err().code(), folo_client::UNREACHABLE);
 
-        // With the custom CA, `/api/health` is open while `/api/system` and `/api/datasets` need the token.
         let anon = folo_client::Client::with_tls_ca_pem(
-            &base_for_blocking,
-            Duration::from_secs(5),
+            &base,
+            TIMEOUT,
             Duration::from_secs(10),
-            cert_for_blocking.as_bytes(),
+            cert_copy.as_bytes(),
         )
         .unwrap();
         let health: Health = anon.get("/health").unwrap();
-        assert_eq!(health.status, "ok");
-        assert!(health.mock);
+        assert_eq!((health.status.as_str(), health.mock), ("ok", true));
 
         let unauth = anon.get::<SystemResponse>("/system").unwrap_err();
-        assert_eq!(unauth.status, Some(axum::http::StatusCode::UNAUTHORIZED));
-        assert_eq!(unauth.code(), "unauthorized");
+        assert_eq!(
+            (unauth.status, unauth.code()),
+            (Some(axum::http::StatusCode::UNAUTHORIZED), "unauthorized")
+        );
 
         let authed = anon.token(SECRET);
-        let sys: SystemResponse = authed.get("/system").unwrap();
-        assert!(sys.system.cpu.threads >= 1);
-        let ds: DatasetList = authed.get("/datasets").unwrap();
-        assert!(!ds.datasets.is_empty());
+        assert!(authed.get::<SystemResponse>("/system").unwrap().system.cpu.threads >= 1);
+        assert!(!authed.get::<DatasetList>("/datasets").unwrap().datasets.is_empty());
 
-        // 2. A plaintext HTTP client hitting the TLS listener fails cleanly without crashing the server.
         let mut plain = TcpStream::connect(addr).unwrap();
         plain.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let _ = plain.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -99,30 +83,26 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
             "TLS server must never answer plaintext HTTP with 200"
         );
 
-        // 3. A stalled TCP connection (opens socket, sends nothing) must not block another HTTPS client.
         let _stalled = TcpStream::connect(addr).unwrap();
-        let health_after: Health = authed.get("/health").unwrap();
-        assert_eq!(health_after.status, "ok");
+        assert_eq!(authed.get::<Health>("/health").unwrap().status, "ok");
     })
     .await
     .unwrap();
 
-    // 4. Live SSE stream over HTTPS (`GET /api/runs/run_1a01/events`) streams initial snapshot and closes cleanly
-    //    when shutdown fires.
+    // 4. Live SSE stream over HTTPS streams initial status snapshot and closes cleanly on shutdown.
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let client_cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let server_name = ServerName::from(addr.ip());
-    let mut tls_stream = connector.connect(server_name, tcp).await.unwrap();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut tls_stream = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::from(addr.ip()), tokio::net::TcpStream::connect(addr).await.unwrap())
+        .await
+        .unwrap();
     let req = format!(
         "GET /api/runs/run_1a01/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {SECRET}\r\nAccept: \
          text/event-stream\r\n\r\n"
@@ -131,47 +111,31 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
     tls_stream.flush().await.unwrap();
 
     let mut reader = BufReader::new(tls_stream);
-    let mut status_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line)).await.unwrap().unwrap();
-    assert!(status_line.starts_with("HTTP/1.1 200"), "{status_line:?}");
+    let mut line = String::new();
+    tokio::time::timeout(TIMEOUT, reader.read_line(&mut line)).await.unwrap().unwrap();
+    assert!(line.starts_with("HTTP/1.1 200"), "{line:?}");
 
-    let mut got_sse_content_type = false;
-    let mut got_status_event = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !got_status_event {
-        let mut line = String::new();
+    let (mut got_ct, mut got_status) = (false, false);
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < deadline && !got_status {
+        line.clear();
         let n =
             tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
         assert!(n > 0, "SSE stream closed before initial status event");
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("content-type:") && lower.contains("text/event-stream") {
-            got_sse_content_type = true;
-        }
-        if line.trim() == "event: status" {
-            got_status_event = true;
-        }
+        got_ct |= lower.starts_with("content-type:") && lower.contains("text/event-stream");
+        got_status |= line.trim() == "event: status";
     }
-    assert!(got_sse_content_type, "expected text/event-stream response header");
-    assert!(got_status_event, "expected initial SSE `event: status` frame over HTTPS");
+    assert!(got_ct && got_status, "ct={got_ct} status={got_status}");
 
-    // 5. Trigger graceful shutdown while the SSE stream is open: the stream ends cleanly and `serve_tls` returns.
+    // 5. Graceful shutdown drains the open SSE stream and returns from `serve_tls`.
     let _ = stop_tx.send(());
-    let mut drain = String::new();
-    let eof = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            drain.clear();
-            let n = reader.read_line(&mut drain).await.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
+    let eof = tokio::time::timeout(TIMEOUT, async {
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            line.clear();
         }
     })
     .await;
     assert!(eof.is_ok(), "SSE stream over HTTPS did not close on shutdown");
-
-    let serve_res = tokio::time::timeout(Duration::from_secs(5), serve_task)
-        .await
-        .expect("serve_tls shut down promptly")
-        .unwrap();
-    serve_res.unwrap();
+    tokio::time::timeout(TIMEOUT, serve_task).await.expect("serve_tls shut down promptly").unwrap().unwrap();
 }

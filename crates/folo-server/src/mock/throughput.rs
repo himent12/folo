@@ -23,20 +23,15 @@ fn series(seed: u64, base: f64, spread: f64, count: u64) -> Series {
     s
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row(
-    seed: u64,
-    arch: Arch,
-    imgsz: u32,
-    amp: bool,
-    m: (f64, u64),
-    c: (f64, u64),
-    v: (f64, u64),
-    mem: u64,
-    probes: u64,
-    updated: &str,
-) -> TrainRecord {
-    TrainRecord {
+pub fn table() -> TableFile {
+    use Arch::{N, S};
+    let training = [
+        (0x7c01, N, 640, false, (212., 81), (219., 18), (281., 99), 3_652_000_000, 0, "2026-11-07T21:14:09Z"),
+        (0x3c01, S, 640, false, (108., 54), (0., 0), (146., 54), 6_871_000_000, 0, "2026-11-06T17:40:51Z"),
+        (0x5a03, N, 320, true, (415., 1), (0., 0), (0., 0), 1_103_000_000, 1, "2026-11-08T04:02:33Z"),
+    ]
+    .into_iter()
+    .map(|(seed, arch, imgsz, amp, m, c, v, mem, probes, updated)| TrainRecord {
         key: TrainKey { device: gpu(), arch, imgsz, batch: 16, amp },
         mosaic: series(seed, m.0, 0.04, m.1),
         close_mosaic: series(seed + 1, c.0, 0.03, c.1),
@@ -45,40 +40,11 @@ fn row(
         peak_vram_bytes: Some(mem),
         probes,
         updated: updated.into(),
-    }
-}
-
-pub fn table() -> TableFile {
-    use Arch::{N, S};
+    })
+    .collect();
     TableFile {
         version: 1,
-        training: vec![
-            row(
-                0x7c01,
-                N,
-                640,
-                false,
-                (212., 81),
-                (219., 18),
-                (281., 99),
-                3_652_000_000,
-                0,
-                "2026-11-07T21:14:09Z",
-            ),
-            row(
-                0x3c01,
-                S,
-                640,
-                false,
-                (108., 54),
-                (0., 0),
-                (146., 54),
-                6_871_000_000,
-                0,
-                "2026-11-06T17:40:51Z",
-            ),
-            row(0x5a03, N, 320, true, (415., 1), (0., 0), (0., 0), 1_103_000_000, 1, "2026-11-08T04:02:33Z"),
-        ],
+        training,
         inference: vec![InferRecord {
             key: InferKey {
                 device: gpu(),
