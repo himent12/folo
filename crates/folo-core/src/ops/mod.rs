@@ -154,8 +154,27 @@ pub(crate) fn check_inplace_grad<'a>(
 }
 
 pub(crate) fn all_unique_cells<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> bool {
-    let mut seen = HashSet::new();
-    ts.into_iter().all(|t| seen.insert(Arc::as_ptr(t.cell())))
+    let (mut buf, mut len, mut set) = ([std::ptr::null::<StorageCell>(); 8], 0, None);
+    for t in ts {
+        let p = Arc::as_ptr(t.cell());
+        if let Some(s) = set.as_mut() {
+            if !HashSet::insert(s, p) {
+                return false;
+            }
+        } else if buf[..len].contains(&p) {
+            return false;
+        } else if len < buf.len() {
+            buf[len] = p;
+            len += 1;
+        } else {
+            let mut s: HashSet<*const StorageCell> = buf.into_iter().collect();
+            if !s.insert(p) {
+                return false;
+            }
+            set = Some(s);
+        }
+    }
+    true
 }
 
 /// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `bool`.
@@ -163,9 +182,11 @@ pub(crate) fn with_write_unversioned(
     targets: &[&Tensor],
     f: impl FnOnce(&mut [&mut Storage]) -> Result<()>,
 ) -> Result<bool> {
-    let mut guards: Vec<_> = targets.iter().map(|t| t.cell().write_unversioned()).collect();
-    let mut muts: Vec<&mut Storage> = guards.iter_mut().map(|g| &mut **g).collect();
-    let r = f(&mut muts);
+    let mut guards: SmallVec<[_; 4]> = targets.iter().map(|t| t.cell().write_unversioned()).collect();
+    let r = {
+        let mut muts: SmallVec<[&mut Storage; 4]> = guards.iter_mut().map(|g| &mut **g).collect();
+        f(&mut muts)
+    };
     if !matches!(&r, Err(e) if unsupported(e)) {
         for t in targets {
             t.cell().mark_modified();

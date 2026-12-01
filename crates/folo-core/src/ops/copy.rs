@@ -70,11 +70,13 @@ impl Tensor {
     ) -> Result<Tensor> {
         let op = if is_scatter { "scatter_add" } else { "index_add" };
         let d = self.index_common(dim, idx, op)?;
+        if is_scatter {
+            self.check_match_except_dim(idx, d, op)?;
+        }
         self.check_f32(op)?;
         src.check_f32(op)?;
         self.check_same_device(src, op)?;
         if is_scatter {
-            self.check_match_except_dim(idx, d, op)?;
             check_shape_eq(op, idx.shape(), src.shape())?;
         } else if idx.rank() != 1 || src.shape() != &self.shape().with_dim(d, idx.numel()) {
             return Err(Error::ShapeMismatch { op, lhs: self.shape().clone(), rhs: src.shape().clone() });
@@ -350,18 +352,17 @@ impl Tensor {
         }))
     }
 
-    fn replace_leaf_storage(
-        &self,
-        op: &'static str,
-        alt: &'static str,
-        make: impl FnOnce(&Storage) -> Result<Storage>,
-    ) -> Result<()> {
+    fn check_leaf(&self, op: &'static str, alt: &'static str) -> Result<()> {
         if !self.is_leaf() {
             return Err(Error::Autograd(format!(
                 "{op}: {} is the result of a recorded op; detach it or use {alt}",
                 self.grad_fn_name().unwrap_or("?")
             )));
         }
+        Ok(())
+    }
+
+    fn replace_leaf_storage(&self, make: impl FnOnce(&Storage) -> Result<Storage>) -> Result<()> {
         let cell = self.cell();
         let mut guard = cell.write_unversioned();
         let new = make(&guard)?;
@@ -375,15 +376,14 @@ impl Tensor {
         if device == self.device() {
             return Ok(());
         }
-        self.replace_leaf_storage("to_device_", "to_device", |s| {
-            let dst = backend::backend(device)?;
-            match s {
-                Storage::Cpu(host) => dst.upload(device, host),
-                s => {
-                    let host = backend::backend(s.device())?
-                        .download(backend::View::new(s, &Layout::contiguous(Shape::new(&[s.len()]))))?;
-                    if device.is_cpu() { Ok(Storage::Cpu(host)) } else { dst.upload(device, &host) }
-                }
+        self.check_leaf("to_device_", "to_device")?;
+        let dst = backend::backend(device)?;
+        self.replace_leaf_storage(|s| match s {
+            Storage::Cpu(host) => dst.upload(device, host),
+            s => {
+                let host = backend::backend(s.device())?
+                    .download(backend::View::new(s, &Layout::contiguous(Shape::new(&[s.len()]))))?;
+                if device.is_cpu() { Ok(Storage::Cpu(host)) } else { dst.upload(device, &host) }
             }
         })
     }
@@ -393,7 +393,8 @@ impl Tensor {
         if dtype == self.dtype() {
             return Ok(());
         }
-        self.replace_leaf_storage("to_dtype_", "to_dtype", |s| {
+        self.check_leaf("to_dtype_", "to_dtype")?;
+        self.replace_leaf_storage(|s| {
             backend::backend(s.device())?
                 .cast(backend::View::new(s, &Layout::contiguous(Shape::new(&[s.len()]))), dtype)
         })
@@ -452,15 +453,20 @@ mod tests {
         );
 
         let (x, y) = (ar(0., 16_384., &[4096, 4]), ar(100_000., 132_768., &[4096, 8]));
-        let zv = v1(&Tensor::cat(&[&x, &y, &x], 1)?);
+        let z = Tensor::cat(&[&x, &y, &x], 1)?;
+        assert_eq!(z.dims(), [4096, 16]);
+        let zv = v1(&z);
         for r in [0, 1, 1023, 4095] {
             let row = &zv[r * 16..(r + 1) * 16];
             assert!((0..4).all(|k| row[k] == (r * 4 + k) as f32 && row[12 + k] == (r * 4 + k) as f32));
             assert!((0..8).all(|k| row[4 + k] == (100_000 + r * 8 + k) as f32));
         }
-        let mv =
-            v1(&Tensor::cat(&[&ar(0., 20_000., &[2, 10, 1000]), &ar(50_000., 80_000., &[2, 15, 1000])], 1)?);
-        assert_eq!((mv[0], mv[10_000], mv[25_000], mv[35_000]), (0., 50_000., 10_000., 65_000.));
+        let m = Tensor::cat(&[&ar(0., 20_000., &[2, 10, 1000]), &ar(50_000., 80_000., &[2, 15, 1000])], 1)?;
+        let mv = v1(&m);
+        assert_eq!(
+            (m.dims(), mv[0], mv[10_000], mv[25_000], mv[35_000]),
+            (&[2, 25, 1000][..], 0., 50_000., 10_000., 65_000.)
+        );
 
         let (u1, u2) = (Tensor::from_slice(&[1u8, 2, 3, 4], [2, 2])?, Tensor::from_slice(&[9u8, 8], [2, 1])?);
         assert_eq!(Tensor::cat(&[&u1, &u2], 1)?.to_vec::<u8>()?, [1, 2, 9, 3, 4, 8]);

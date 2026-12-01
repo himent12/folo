@@ -188,7 +188,7 @@ impl Tensor {
             }
         }
         let y = self.conv2d_with(weight, bias, p)?;
-        act.map_or(Ok(y.clone()), |op| y.unary(op))
+        if let Some(op) = act { y.unary(op) } else { Ok(y) }
     }
 
     /// [`Tensor::conv2d_act`] over `Tensor::cat(xs, 1)` without materialising the concatenation when supported.

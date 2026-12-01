@@ -200,11 +200,10 @@ impl Tensor {
     fn conv2d_finish(
         out: Tensor,
         x: &Tensor,
-        w_in: Tensor,
+        w16: Option<Tensor>,
         weight: &Tensor,
         bias: Option<&Tensor>,
         p: Conv2dParams,
-        autocast: bool,
     ) -> Tensor {
         let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![x, weight];
         inputs.extend(bias);
@@ -212,11 +211,12 @@ impl Tensor {
             let (xs, wt, bias_dtype) = (x.clone(), weight.clone(), bias.map(Tensor::dtype));
             move |g| {
                 let g = &g.contiguous()?;
-                let be = g.backend()?;
+                let (be, autocast) = (g.backend()?, w16.is_some());
                 let gx = xs
                     .requires_grad()
                     .then(|| {
-                        let s = with_views_of([g, &w_in], |[gv, wv]| {
+                        let w_in = w16.as_ref().unwrap_or(&wt);
+                        let s = with_views_of([g, w_in], |[gv, wv]| {
                             be.conv2d_backward_input(gv, wv, xs.shape(), &p)
                         })?;
                         Tensor::wrap(s, xs.shape().clone(), "conv2d_backward_input")
@@ -263,11 +263,11 @@ impl Tensor {
             };
             let shape = x.check_conv2d(&w16, b16.as_ref(), p)?;
             let out = Tensor::wrap(x.conv2d_kernel(&w16, b16.as_ref(), p)?, shape, OP)?;
-            return Ok(Self::conv2d_finish(out, &x, w16, weight, bias, *p, true));
+            return Ok(Self::conv2d_finish(out, &x, Some(w16), weight, bias, *p));
         }
         let shape = self.check_conv2d(weight, bias, p)?;
         let out = Tensor::wrap(self.conv2d_kernel(weight, bias, p)?, shape, OP)?;
-        Ok(Self::conv2d_finish(out, self, weight.clone(), weight, bias, *p, false))
+        Ok(Self::conv2d_finish(out, self, None, weight, bias, *p))
     }
 
     fn check_pool(&self, op: &'static str, p: &Pool2dParams) -> Result<[usize; 2]> {

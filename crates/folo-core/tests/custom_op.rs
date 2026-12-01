@@ -54,8 +54,8 @@ fn custom_op_grad_and_semantics() -> Result<()> {
     );
     assert!(matches!(
         Tensor::custom_op("u8_grad", &[&x], x.detach(), |_| Ok(vec![Some(Tensor::from_slice(
-            &[1u8],
-            [1]
+            &[1u8, 1],
+            [2]
         )?)]))?
         .sum_all()?
         .backward(),

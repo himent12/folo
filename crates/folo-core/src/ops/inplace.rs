@@ -53,18 +53,24 @@ impl Tensor {
         self.copy_from(&Tensor::full_with(crate::Shape::scalar(), value as f64, self.dtype(), self.device())?)
     }
 
-    fn cpu_binary_inplace(&self, other: &Tensor, name: &'static str, iop: InplaceOp) -> Result<()> {
-        let lo = other.layout().broadcast_to(self.shape(), name)?;
+    fn cpu_binary_inplace(
+        &self,
+        other: &Tensor,
+        lo: &crate::Layout,
+        name: &'static str,
+        iop: InplaceOp,
+    ) -> Result<()> {
         let sr = other.cell().read();
         let src = sr.as_cpu(name)?.as_f32(name)?;
         let mut dst = self.cell().write();
-        binary_inplace(iop, dst.as_cpu_mut(name)?.as_f32_mut(name)?, self.layout(), src, &lo);
+        binary_inplace(iop, dst.as_cpu_mut(name)?.as_f32_mut(name)?, self.layout(), src, lo);
         Ok(())
     }
 
     fn binary_assign(&self, op: BinaryOp, other: &Tensor, name: &'static str) -> Result<()> {
         self.check_inplace_f32_pair(other, name)?;
         let other = if self.same_storage(other) { other.copy_contiguous()? } else { other.clone() };
+        let lo = other.layout().broadcast_to(self.shape(), name)?;
         if self.device().is_cpu() {
             let iop = match op {
                 BinaryOp::Add => InplaceOp::Add,
@@ -73,7 +79,7 @@ impl Tensor {
                 BinaryOp::Div => InplaceOp::Div,
                 _ => unreachable!(),
             };
-            return self.cpu_binary_inplace(&other, name, iop);
+            return self.cpu_binary_inplace(&other, &lo, name, iop);
         }
         let r = crate::with_no_grad(|| self.binary(op, &other))?;
         self.copy_from(&r)
@@ -83,7 +89,8 @@ impl Tensor {
     pub fn add_scaled_assign(&self, other: &Tensor, alpha: f32) -> Result<()> {
         if self.device().is_cpu() && !self.same_storage(other) {
             self.check_inplace_f32_pair(other, "add_scaled_assign")?;
-            return self.cpu_binary_inplace(other, "add_scaled_assign", InplaceOp::AddScaled(alpha));
+            let lo = other.layout().broadcast_to(self.shape(), "add_scaled_assign")?;
+            return self.cpu_binary_inplace(other, &lo, "add_scaled_assign", InplaceOp::AddScaled(alpha));
         }
         let scaled = crate::with_no_grad(|| other.mul_scalar(alpha))?;
         self.add_assign(&scaled)

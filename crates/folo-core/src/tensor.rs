@@ -302,9 +302,12 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        Ok(output
-            .detach()
-            .maybe_track_out(name, inputs, |_| move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
+        let out = output.detach();
+        if !Self::needs_track(inputs) {
+            return Ok(out);
+        }
+        let saved = smallvec::smallvec![out.saved_cell()];
+        Ok(out.track_saved_cells(name, inputs, saved, move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
     pub(crate) fn track_saved_cells<F>(

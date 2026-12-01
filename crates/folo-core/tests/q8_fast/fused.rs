@@ -19,7 +19,9 @@ fn check_case(
     let (wt, bias) = (rand_vec(rng, o * cin * k * k, -0.35, 0.35), rand_vec(rng, o, -0.4, 0.4));
     let gs_refs: Vec<&[Grid]> = part_grids.iter().map(Vec::as_slice).collect();
     let cv = if decouple {
-        QConv::new_parts(&wt, &bias, (o, cin, k), s, pad, silu, &gs_refs, true)
+        let cv = QConv::new_parts(&wt, &bias, (o, cin, k), s, pad, silu, &gs_refs, true);
+        assert_eq!(cv.num_parts(), part_grids.len(), "{tag} num_parts");
+        cv
     } else {
         let all_g: Vec<Grid> = part_grids.iter().flatten().copied().collect();
         QConv::new(&wt, &bias, (o, cin, k), s, pad, silu, &all_g)
@@ -80,6 +82,7 @@ fn check_split_parity(
     let (_, r_buf, _) = quant_rand(rng, n, o, hw, -0.4, 1.2, &res_g);
     let (wt, bias) = (rand_vec(rng, o * c, -0.25, 0.25), rand_vec(rng, o, -0.2, 0.2));
     let cv = QConv::new_parts(&wt, &bias, (o, c, 1), 1, 0, silu, &[&g0, &g1], true);
+    assert_eq!(cv.num_parts(), 2);
     let pv = [c4(&x_all, 0, c / 4 * hw, c0, z_all[0]), c4(&x_all, c0 / 4 * hw, c / 4 * hw, c1, z_all[c0])];
     let uv = [c4(&x_all, 0, c / 4 * hw, 4, z_all[0]), c4(&x_all, hw, c / 4 * hw, c - 4, z_all[4])];
     let res = has_res.then(|| (c4(&r_buf, 0, o / 4 * hw, o, res_g[0].zero), res_g.as_slice()));

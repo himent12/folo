@@ -160,7 +160,8 @@ impl Tensor {
         {
             return Ok(false);
         }
-        let (b, (guards, ids)) = (first.backend()?, dedup_read_guards(momenta.iter().chain(grads).copied()));
+        let (b, (guards, ids)) =
+            (first.backend()?, dedup_read_guards(momenta.iter().zip(grads).flat_map(|(&m, &g)| [m, g])));
         with_write_unversioned(params, |pw| {
             let mut items: Vec<MuonItem<'_>> = (0..n)
                 .zip(pw.iter_mut())
@@ -168,8 +169,8 @@ impl Tensor {
                     let rows = params[i].dims()[0];
                     MuonItem {
                         param: pg,
-                        momentum: View::new(&guards[ids[i]], momenta[i].layout()),
-                        grad: View::new(&guards[ids[n + i]], grads[i].layout()),
+                        momentum: View::new(&guards[ids[2 * i]], momenta[i].layout()),
+                        grad: View::new(&guards[ids[2 * i + 1]], grads[i].layout()),
                         rows,
                         cols: params[i].numel() / rows.max(1),
                         scale: scales[i],

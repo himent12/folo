@@ -6,8 +6,8 @@ use super::{opt_unsupported, with_views_dyn};
 use crate::backend::{ClassSites, DETECT_RECORD_WORDS, DetectDecode, LetterboxImage, SiteLevel};
 use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
-fn wrap_opt(r: Result<Storage>, shape: Shape, op: &'static str) -> Result<Option<Tensor>> {
-    opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape, op)).transpose()
+fn wrap_opt(r: Result<Storage>, shape: impl FnOnce() -> Shape, op: &'static str) -> Result<Option<Tensor>> {
+    opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape(), op)).transpose()
 }
 
 impl Tensor {
@@ -85,7 +85,7 @@ impl Tensor {
         ts.push(taps);
         let r =
             with_views_dyn(&ts, |v| b.letterbox_rgb8(&v[..k], v[k], geoms, out_hw, pad_value, scale, dtype));
-        wrap_opt(r, Shape::new(&[k, 3, oh, ow]), OP)
+        wrap_opt(r, || Shape::new(&[k, 3, oh, ow]), OP)
     }
 
     /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records; `Ok(None)` if unsupported.
@@ -113,7 +113,7 @@ impl Tensor {
         }
         let be = box_raw.backend()?;
         let r = with_views_dyn(&[box_raw, cls_raw, anchors], |v| be.detect_candidates(v[0], v[1], v[2], p));
-        wrap_opt(r, Shape::new(&[b, 1 + DETECT_RECORD_WORDS * a]), OP)
+        wrap_opt(r, || Shape::new(&[b, 1 + DETECT_RECORD_WORDS * a]), OP)
     }
 
     /// Candidate-first class pass returning `(sites, recs, field)` `U32` tensors; `Ok(None)` if unsupported.
@@ -124,7 +124,7 @@ impl Tensor {
         if nc == 0 || h * w == 0 || p.cap == 0 {
             return Err(Error::invalid_shape(OP, self.shape(), format!("empty level or no slots ({p:?})")));
         }
-        let (fcap, be) = ((9 * p.cap).min(h * w), self.backend()?);
+        let be = self.backend()?;
         let Some((s, r, f)) = opt_unsupported(with_views_dyn(&[self], |v| be.detect_class_sites(v[0], p)))?
         else {
             return Ok(None);
@@ -132,7 +132,7 @@ impl Tensor {
         Ok(Some((
             Tensor::wrap(s, Shape::new(&[b, 1 + p.cap]), OP)?,
             Tensor::wrap(r, Shape::new(&[b, 2 * p.cap]), OP)?,
-            Tensor::wrap(f, Shape::new(&[b, 1 + fcap]), OP)?,
+            Tensor::wrap(f, Shape::new(&[b, 1 + (9 * p.cap).min(h * w)]), OP)?,
         )))
     }
 
@@ -177,6 +177,6 @@ impl Tensor {
                 .collect();
             be.detect_decode_sites(&lv, reg_max)
         });
-        wrap_opt(r, Shape::new(&[b, 2 + DETECT_RECORD_WORDS * slots]), OP)
+        wrap_opt(r, || Shape::new(&[b, 2 + DETECT_RECORD_WORDS * slots]), OP)
     }
 }
