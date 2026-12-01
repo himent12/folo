@@ -12,9 +12,10 @@ export interface TrackSessionSummary { active_tracks: number; unique_tracks: num
 export interface TrackExportPayload { source: string; mode: 'video' | 'webcam'; model_id: string | null; model_name: string | null; summary: TrackSessionSummary; observations: TrackObservation[] }
 
 export const MAX_TRAIL_POINTS = 20, MAX_TRACK_OBSERVATIONS = 10_000, MAX_TRACK_SUMMARIES = 5_000;
-const TRAIL_STALE_FRAMES = 3;
 export const TRACK_CSV_HEADERS = ['frame', 'timestamp_ms', 'track_id', 'class_id', 'class_name', 'confidence', 'x1', 'y1', 'x2', 'y2'] as const;
 export const EMPTY_TRACK_SUMMARY: TrackSessionSummary = { active_tracks: 0, unique_tracks: 0, frames_recorded: 0, observations_recorded: 0, observations_dropped: 0, truncated: false, by_class: [] };
+
+const fix = (v: number, digits: number) => (Number.isFinite(v) ? Number(v.toFixed(digits)) : 0);
 
 export function trackerOptionsForConf(conf: number): FoloTrackOptions {
   const high = Math.max(0, Math.min(1, Number.isFinite(conf) ? conf : 0.25));
@@ -29,18 +30,15 @@ export function formatBoxChipText(box: Pick<ViewBox, 'class' | 'score' | 'track_
 
 export class TrackTrailHistory {
   #entries = new Map<number, { class: number; points: TrackTrailPoint[]; missed: number }>();
-  constructor(readonly maxPoints = MAX_TRAIL_POINTS, readonly staleAfter = TRAIL_STALE_FRAMES) {}
+  constructor(readonly maxPoints = MAX_TRAIL_POINTS, readonly staleAfter = 3) {}
 
   update(boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'x1' | 'y1' | 'x2' | 'y2'>[]): TrackTrail[] {
     const seen = new Set<number>();
     for (const b of boxes) {
       seen.add(b.track_id);
-      const pt = { x: (b.x1 + b.x2) / 2, y: (b.y1 + b.y2) / 2 };
-      const prev = this.#entries.get(b.track_id);
-      if (prev) {
-        prev.class = b.class; prev.missed = 0; prev.points.push(pt);
-        if (prev.points.length > this.maxPoints) prev.points.shift();
-      } else this.#entries.set(b.track_id, { class: b.class, points: [pt], missed: 0 });
+      const pt = { x: (b.x1 + b.x2) / 2, y: (b.y1 + b.y2) / 2 }, prev = this.#entries.get(b.track_id);
+      if (prev) { prev.class = b.class; prev.missed = 0; prev.points.push(pt); if (prev.points.length > this.maxPoints) prev.points.shift(); }
+      else this.#entries.set(b.track_id, { class: b.class, points: [pt], missed: 0 });
     }
     for (const [id, entry] of this.#entries) if (!seen.has(id) && ++entry.missed > this.staleAfter) this.#entries.delete(id);
     const out: TrackTrail[] = [];
@@ -51,8 +49,6 @@ export class TrackTrailHistory {
   clear(): void { this.#entries.clear(); }
 }
 
-const fix = (v: number, digits: number) => (Number.isFinite(v) ? Number(v.toFixed(digits)) : 0);
-
 export class TrackHistoryRecorder {
   #observations: TrackObservation[] = [];
   #seenTracks = new Map<number, { class_id: number; class_name: string; observations: number }>();
@@ -62,12 +58,7 @@ export class TrackHistoryRecorder {
   #trackSummaryCapped = false;
   constructor(readonly maxObservations = MAX_TRACK_OBSERVATIONS, readonly maxTrackSummaries = MAX_TRACK_SUMMARIES) {}
 
-  record(
-    frame: number,
-    timestampMs: number,
-    boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'name' | 'score' | 'x1' | 'y1' | 'x2' | 'y2'>[],
-    classes: readonly string[],
-  ): TrackSessionSummary {
+  record(frame: number, timestampMs: number, boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'name' | 'score' | 'x1' | 'y1' | 'x2' | 'y2'>[], classes: readonly string[]): TrackSessionSummary {
     const safeFrame = Number.isFinite(frame) ? Math.max(0, Math.round(frame)) : this.#framesRecorded + 1;
     const safeTs = Number.isFinite(timestampMs) ? Math.max(0, Math.round(timestampMs)) : 0;
     this.#framesRecorded++;
@@ -109,10 +100,8 @@ export class TrackHistoryRecorder {
   }
 
   clear(): void {
-    this.#observations = [];
-    this.#seenTracks.clear();
-    this.#framesRecorded = this.#activeTracks = this.#droppedObservations = 0;
-    this.#trackSummaryCapped = false;
+    this.#observations = []; this.#seenTracks.clear();
+    this.#framesRecorded = this.#activeTracks = this.#droppedObservations = 0; this.#trackSummaryCapped = false;
   }
 }
 

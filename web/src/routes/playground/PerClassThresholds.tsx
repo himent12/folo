@@ -12,76 +12,42 @@ import { classColor } from '$lib/design/tokens';
 import { downloadText, safeFilename, toJson } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
 import { toast } from '$lib/ui/toast';
-import Swatch from './Swatch';
 import {
-  exportThresholdsJson,
-  formatConfThreshold,
-  parseThresholdsJson,
-  perClassConfCount,
-  perClassConfKey,
-  roundConf,
+  exportThresholdsJson, formatConfThreshold, parseThresholdsJson, perClassConfCount, perClassConfKey, roundConf,
   type PerClassConfMap,
 } from './perClassConf';
+import { Swatch } from './Rail';
 
 export interface PerClassThresholdsProps {
-  classes: string[];
-  globalConf: number;
-  perClassConf: PerClassConfMap;
-  modelId?: string | null;
-  modelName?: string | null;
-  inline?: boolean;
-  onSetClassConf: (classId: number, value: number) => void;
-  onClearClassConf: (classId: number) => void;
-  onResetAll: () => void;
-  onImport: (res: { globalConf: number | null; perClassConf: PerClassConfMap }) => void;
+  classes: string[]; globalConf: number; perClassConf: PerClassConfMap; modelId?: string | null; modelName?: string | null;
+  inline?: boolean; onSetClassConf: (classId: number, value: number) => void; onClearClassConf: (classId: number) => void;
+  onResetAll: () => void; onImport: (res: { globalConf: number | null; perClassConf: PerClassConfMap }) => void;
 }
 
 export default function PerClassThresholds(props: PerClassThresholdsProps) {
-  const open = signal(false);
-  const importOpen = signal(false);
-  const importText = signal('');
-  const importError = signal<string | null>(null);
-  const importNote = signal<string | null>(null);
-  const filterQuery = signal('');
+  const open = signal(false), importOpen = signal(false), importText = signal('');
+  const importError = signal<string | null>(null), importNote = signal<string | null>(null), filterQuery = signal('');
   const jsonInputId = `pc-json-${createUniqueId()}`;
-  let fileInput!: HTMLInputElement;
-
-  const overrideCount = computed(() => perClassConfCount(props.perClassConf));
-
-  let prevModelKey: string | null = null;
-  let prevThreshState: string | null = null;
+  let fileInput!: HTMLInputElement, prevModelKey: string | null = null, prevThreshState: string | null = null;
   let lastImported: { globalConf: number; pccKey: string } | null = null;
 
-  function clearImportFeedback() {
-    importNote.set(null);
-    importError.set(null);
-    lastImported = null;
-  }
+  const overrideCount = computed(() => perClassConfCount(props.perClassConf));
+  const clearImportFeedback = () => { importNote.set(null); importError.set(null); lastImported = null; };
 
   effect(() => {
     const modelKey = `${props.modelId ?? ''}|${props.modelName ?? ''}|${props.classes.join('\0')}`;
-    const curConf = props.globalConf;
-    const curPccKey = perClassConfKey(props.perClassConf);
-    const threshState = `${curConf}|${curPccKey}`;
-    if (prevModelKey !== null && modelKey !== prevModelKey) {
-      clearImportFeedback();
-    } else if (prevThreshState !== null && threshState !== prevThreshState) {
+    const curConf = props.globalConf, curPccKey = perClassConfKey(props.perClassConf), threshState = `${curConf}|${curPccKey}`;
+    if (prevModelKey !== null && modelKey !== prevModelKey) clearImportFeedback();
+    else if (prevThreshState !== null && threshState !== prevThreshState) {
       importError.set(null);
-      if (lastImported && (Math.abs(curConf - lastImported.globalConf) > 1e-6 || curPccKey !== lastImported.pccKey)) {
-        importNote.set(null);
-        lastImported = null;
-      }
+      if (lastImported && (Math.abs(curConf - lastImported.globalConf) > 1e-6 || curPccKey !== lastImported.pccKey)) { importNote.set(null); lastImported = null; }
     }
-    prevModelKey = modelKey;
-    prevThreshState = threshState;
+    prevModelKey = modelKey; prevThreshState = threshState;
   });
 
   const rows = computed(() => {
     const list: { id: number; name: string }[] = props.classes.map((name, id) => ({ id, name }));
-    for (const k of Object.keys(props.perClassConf)) {
-      const id = Number(k);
-      if (Number.isInteger(id) && id >= props.classes.length) list.push({ id, name: `class ${id}` });
-    }
+    for (const k of Object.keys(props.perClassConf)) { const id = Number(k); if (Number.isInteger(id) && id >= props.classes.length) list.push({ id, name: `class ${id}` }); }
     list.sort((a, b) => a.id - b.id);
     const q = filterQuery.get().trim().toLowerCase();
     return q ? list.filter((r) => r.name.toLowerCase().includes(q) || String(r.id) === q) : list;
@@ -89,42 +55,28 @@ export default function PerClassThresholds(props: PerClassThresholdsProps) {
 
   function applyImportText(raw: string) {
     const parsed = parseThresholdsJson(raw, props.classes);
-    if (!parsed.ok) {
-      importError.set(parsed.error);
-      importNote.set(null);
-      return;
-    }
+    if (!parsed.ok) { importError.set(parsed.error); importNote.set(null); return; }
     importError.set(null);
     lastImported = { globalConf: parsed.globalConf ?? props.globalConf, pccKey: perClassConfKey(parsed.perClassConf) };
     props.onImport({ globalConf: parsed.globalConf, perClassConf: parsed.perClassConf });
-    importOpen.set(false);
-    importText.set('');
-    const parts: string[] = [];
-    if (parsed.globalConf !== null) parts.push(`global ${formatConfThreshold(parsed.globalConf)}`);
-    parts.push(`${parsed.appliedCount} ${parsed.appliedCount === 1 ? 'class override' : 'class overrides'}`);
+    importOpen.set(false); importText.set('');
+    const parts = [...(parsed.globalConf !== null ? [`global ${formatConfThreshold(parsed.globalConf)}`] : []), `${parsed.appliedCount} ${parsed.appliedCount === 1 ? 'class override' : 'class overrides'}`];
     const note = parsed.warnings.length ? `${parts.join(', ')} (${parsed.warnings[0]})` : parts.join(', ');
     importNote.set(`Applied ${note}.`);
     toast.success('Thresholds imported', `Applied ${note}.`, undefined, { key: 'playground-thresholds' });
   }
 
   async function onPickFile(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const f = input.files?.[0];
+    const input = e.currentTarget as HTMLInputElement, f = input.files?.[0];
     input.value = '';
     if (!f) return;
-    try {
-      const text = await f.text();
-      importText.set(text);
-      applyImportText(text);
-    } catch {
-      importError.set(`Could not read "${f.name}".`);
-    }
+    try { const text = await f.text(); importText.set(text); applyImportText(text); }
+    catch { importError.set(`Could not read "${f.name}".`); }
   }
 
   function onExportJson() {
     const payload = exportThresholdsJson(props.globalConf, props.perClassConf, props.classes);
-    const ok = downloadText(toJson(payload), safeFilename(`thresholds-${props.modelName || 'playground'}`, 'json'), 'application/json;charset=utf-8', 'playground-thresholds');
-    if (ok) {
+    if (downloadText(toJson(payload), safeFilename(`thresholds-${props.modelName || 'playground'}`, 'json'), 'application/json;charset=utf-8', 'playground-thresholds')) {
       const n = payload.per_class.length;
       toast.success('Thresholds exported', `Saved global ${formatConfThreshold(payload.global.best_conf)} and ${n} ${n === 1 ? 'class override' : 'class overrides'}.`, undefined, { key: 'playground-thresholds' });
     }
@@ -135,8 +87,7 @@ export default function PerClassThresholds(props: PerClassThresholdsProps) {
     if (!trimmed) { clearImportFeedback(); props.onClearClassConf(classId); return; }
     const v = Number(trimmed);
     if (!Number.isFinite(v)) return;
-    clearImportFeedback();
-    props.onSetClassConf(classId, roundConf(v));
+    clearImportFeedback(); props.onSetClassConf(classId, roundConf(v));
   }
 
   return (
@@ -153,26 +104,14 @@ export default function PerClassThresholds(props: PerClassThresholdsProps) {
       {open.get() ? (
         <div class="pc-body">
           <div class="pc-actions">
-            <Button size="sm" variant="ghost" icon={Upload} data-per-class-import-btn onclick={() => { importOpen.set(!importOpen.peek()); importError.set(null); }}>
-              Import JSON
-            </Button>
+            <Button size="sm" variant="ghost" icon={Upload} data-per-class-import-btn onclick={() => { importOpen.set(!importOpen.peek()); importError.set(null); }}>Import JSON</Button>
             <Button size="sm" variant="ghost" icon={ArrowDownToLine} data-per-class-export-btn onclick={onExportJson}>Export JSON</Button>
-            <Button size="sm" variant="ghost" icon={RotateCcw} data-per-class-reset-all disabled={overrideCount.get() === 0} onclick={() => { props.onResetAll(); clearImportFeedback(); }}>
-              Reset all
-            </Button>
+            <Button size="sm" variant="ghost" icon={RotateCcw} data-per-class-reset-all disabled={overrideCount.get() === 0} onclick={() => { props.onResetAll(); clearImportFeedback(); }}>Reset all</Button>
           </div>
-
           {importOpen.get() ? (
             <div class="pc-import" data-per-class-import>
               <label class="sr-only" for={jsonInputId}>Threshold calibration JSON</label>
-              <textarea
-                id={jsonInputId}
-                class="pc-textarea mono"
-                rows={4}
-                placeholder={'{"global":{"best_conf":0.35},"per_class":[{"class":0,"best_conf":0.5}]}\nor {"person": 0.4, "0": 0.6}'}
-                value={importText.get()}
-                oninput={(e) => { importText.set((e.currentTarget as HTMLTextAreaElement).value); importError.set(null); }}
-              />
+              <textarea id={jsonInputId} class="pc-textarea mono" rows={4} placeholder={'{"global":{"best_conf":0.35},"per_class":[{"class":0,"best_conf":0.5}]}\nor {"person": 0.4, "0": 0.6}'} value={importText.get()} oninput={(e) => { importText.set((e.currentTarget as HTMLTextAreaElement).value); importError.set(null); }} />
               {importError.get() ? <p class="pc-err" role="alert" data-per-class-error>{importError.get()}</p> : null}
               <div class="pc-import-row">
                 <Button size="sm" variant="primary" data-per-class-apply onclick={() => applyImportText(importText.peek())}>Apply</Button>
@@ -181,58 +120,22 @@ export default function PerClassThresholds(props: PerClassThresholdsProps) {
               </div>
             </div>
           ) : null}
-
           {importNote.get() ? <p class="pc-note" role="status" data-per-class-status>{importNote.get()}</p> : null}
-
-          {props.classes.length > 8 ? (
-            <input type="search" class="pc-search" placeholder={`Filter ${props.classes.length} classes…`} aria-label="Filter classes" value={filterQuery.get()} oninput={(e) => filterQuery.set((e.currentTarget as HTMLInputElement).value)} />
-          ) : null}
-
+          {props.classes.length > 8 ? <input type="search" class="pc-search" placeholder={`Filter ${props.classes.length} classes…`} aria-label="Filter classes" value={filterQuery.get()} oninput={(e) => filterQuery.set((e.currentTarget as HTMLInputElement).value)} /> : null}
           {rows.get().length === 0 ? (
             <p class="pc-empty">{props.classes.length === 0 ? 'Select a model to customize class thresholds.' : 'No matching classes.'}</p>
           ) : (
             <ul class="pc-list" aria-label="Per-class confidence overrides">
               <For each={rows.get()} key={(r) => r.id}>
                 {(r) => {
-                  const id = () => r().id;
-                  const name = () => r().name;
-                  const hasOv = () => Object.prototype.hasOwnProperty.call(props.perClassConf, id());
+                  const id = () => r().id, name = () => r().name, hasOv = () => Object.prototype.hasOwnProperty.call(props.perClassConf, id());
                   const eff = () => (hasOv() ? props.perClassConf[id()]! : props.globalConf);
                   return (
                     <li class="pc-row" class:overridden={hasOv()} data-class-threshold-row={id()}>
-                      <span class="pc-class">
-                        <Swatch color={classColor(id())} />
-                        <span class="pc-name truncate" title={name()}>{name()}</span>
-                      </span>
-                      <input
-                        type="range"
-                        class="pc-range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        aria-label={`${name()} confidence slider`}
-                        value={String(eff())}
-                        oninput={(e) => { clearImportFeedback(); props.onSetClassConf(id(), roundConf(Number((e.currentTarget as HTMLInputElement).value))); }}
-                      />
-                      <input
-                        type="number"
-                        class="pc-num num"
-                        min={0}
-                        max={1}
-                        step="any"
-                        aria-label={`${name()} confidence threshold`}
-                        placeholder={formatConfThreshold(props.globalConf)}
-                        value={hasOv() ? String(props.perClassConf[id()]!) : ''}
-                        onchange={(e) => onNumCommit(id(), (e.currentTarget as HTMLInputElement).value)}
-                      />
-                      <button
-                        type="button"
-                        class="pc-clear"
-                        disabled={!hasOv()}
-                        aria-label={`Reset ${name()} threshold`}
-                        title={hasOv() ? `Reset to global (${formatConfThreshold(props.globalConf)})` : 'Using global confidence'}
-                        onclick={() => { clearImportFeedback(); props.onClearClassConf(id()); }}
-                      >
+                      <span class="pc-class"><Swatch color={classColor(id())} /><span class="pc-name truncate" title={name()}>{name()}</span></span>
+                      <input type="range" class="pc-range" min={0} max={1} step={0.01} aria-label={`${name()} confidence slider`} value={String(eff())} oninput={(e) => { clearImportFeedback(); props.onSetClassConf(id(), roundConf(Number((e.currentTarget as HTMLInputElement).value))); }} />
+                      <input type="number" class="pc-num num" min={0} max={1} step="any" aria-label={`${name()} confidence threshold`} placeholder={formatConfThreshold(props.globalConf)} value={hasOv() ? String(props.perClassConf[id()]!) : ''} onchange={(e) => onNumCommit(id(), (e.currentTarget as HTMLInputElement).value)} />
+                      <button type="button" class="pc-clear" disabled={!hasOv()} aria-label={`Reset ${name()} threshold`} title={hasOv() ? `Reset to global (${formatConfThreshold(props.globalConf)})` : 'Using global confidence'} onclick={() => { clearImportFeedback(); props.onClearClassConf(id()); }}>
                         <X size={12} strokeWidth={2} aria-hidden="true" />
                       </button>
                     </li>

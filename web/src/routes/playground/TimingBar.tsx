@@ -1,62 +1,39 @@
 /**
- * Where the time of one prediction went: preprocess / inference / postprocess as a stacked bar in neutral shades,
- * plus `PlaygroundTiming` (single-model bar with re-filter time, or stacked A/B comparison timing cards).
+ * Prediction timing breakdown (`TimingBar`) and Playground timing section (`PlaygroundTiming`: single-model bar with
+ * re-filter time, or stacked Model A + B comparison timing cards).
  */
 import { computed, css, For } from 'fw';
 import type { Model, Prediction, Timing } from '$lib/api/types';
 import { ms, num } from '$lib/format';
 import { detectorInfoBadge, inferenceMetaLabel, type BrowserEngine, type DetectorInfo, type WasmPrecision } from '$lib/inference/browser';
 import Skeleton from '$lib/ui/Skeleton';
-import { deviceLabel } from './viewState';
+import { deviceLabel } from './playgroundState';
 
 export interface TimingBarProps {
-  timing: Timing;
-  device: string;
-  cold?: boolean;
-  mode?: string | null;
-  engineBadge?: string | null;
-  precision?: WasmPrecision | null;
-  precisionFallback?: string | null;
+  timing: Timing; device: string; cold?: boolean; mode?: string | null; engineBadge?: string | null;
+  precision?: WasmPrecision | null; precisionFallback?: string | null;
 }
-
 export interface PlaygroundTimingProps {
-  compare: boolean;
-  narrow: boolean;
-  modelA: Model | null;
-  modelB: Model | null;
-  predA: Prediction | null;
-  predB: Prediction | null;
-  predictingA: boolean;
-  predictingB: boolean;
-  resultMsA: number | null;
-  adapter?: string | null;
-  engine?: BrowserEngine | null;
-  engineInfo?: DetectorInfo | null;
+  compare: boolean; narrow: boolean; modelA: Model | null; modelB: Model | null; predA: Prediction | null; predB: Prediction | null;
+  predictingA: boolean; predictingB: boolean; resultMsA: number | null; adapter?: string | null; engine?: BrowserEngine | null; engineInfo?: DetectorInfo | null;
 }
 
 function matchedEngineInfo(pred: Prediction | null, engine: BrowserEngine | null | undefined, fallback: DetectorInfo | null | undefined): DetectorInfo | null {
   if (!pred?.backend) return null;
   const bound = engine?.infoFor(pred);
   if (bound) return bound;
-  if (!fallback) return null;
-  return fallback.backend === pred.backend && (!fallback.modelId || fallback.modelId === pred.model_id) ? fallback : null;
+  return fallback && fallback.backend === pred.backend && (!fallback.modelId || fallback.modelId === pred.model_id) ? fallback : null;
 }
 
 function browserBadgeFor(pred: Prediction | null, info: DetectorInfo | null, model: Model | null): string | null {
   if (!pred?.backend) return null;
   if (info) return detectorInfoBadge(info);
   if (!model) return null;
-  const parts: string[] = [model.arch];
-  if (model.arch.startsWith('folo2-')) parts.push('FOLO v2');
-  if (model.head) parts.push(model.head);
-  return parts.join(' · ');
+  return [model.arch, ...(model.arch.startsWith('folo2-') ? ['FOLO v2'] : []), ...(model.head ? [model.head] : [])].join(' · ');
 }
 
 export default function TimingBar(props: TimingBarProps) {
-  const displayEngineBadge = computed(() => {
-    const b = props.engineBadge;
-    return !b ? null : props.precision === 'int8' ? b.replace(/\s*·\s*INT8$/, '') : b;
-  });
+  const displayEngineBadge = computed(() => (!props.engineBadge ? null : props.precision === 'int8' ? props.engineBadge.replace(/\s*·\s*INT8$/, '') : props.engineBadge));
   const parts = computed(() => [
     { key: 'pre', label: 'Preprocess', what: 'decode, resize', v: props.timing.preprocess_ms, color: 'var(--text-tertiary)' },
     { key: 'inf', label: 'Inference', what: 'the model', v: props.timing.inference_ms, color: 'var(--text-primary)' },
@@ -73,14 +50,8 @@ export default function TimingBar(props: TimingBarProps) {
         {props.cold ? null : <span class="rate num">{num(1000 / total.get(), 0)} img/s</span>}
       </div>
       {props.cold ? <p class="cold">Includes loading the model: the next image runs faster.</p> : null}
-      <div
-        class="bar"
-        role="img"
-        aria-label={`Preprocess ${ms(props.timing.preprocess_ms)}, inference ${ms(props.timing.inference_ms)}, postprocess ${ms(props.timing.postprocess_ms)}`}
-      >
-        <For each={parts.get()} key={(p) => p.key}>
-          {(p) => <span style:flex-grow={p().v / sum.get()} style:background={p().color}></span>}
-        </For>
+      <div class="bar" role="img" aria-label={`Preprocess ${ms(props.timing.preprocess_ms)}, inference ${ms(props.timing.inference_ms)}, postprocess ${ms(props.timing.postprocess_ms)}`}>
+        <For each={parts.get()} key={(p) => p.key}>{(p) => <span style:flex-grow={p().v / sum.get()} style:background={p().color}></span>}</For>
       </div>
       <ul class="legend">
         <For each={parts.get()} key={(p) => p.key}>
@@ -98,10 +69,7 @@ export default function TimingBar(props: TimingBarProps) {
       {displayEngineBadge.get() ? (
         <p class="device engine" data-browser-engine-info>
           <span class="faint">Engine</span>
-          <span class="engine-val">
-            {props.precision === 'int8' ? <span class="prec-pill" data-browser-precision="int8">INT8</span> : null}
-            <span class="mono">{displayEngineBadge.get()}</span>
-          </span>
+          <span class="engine-val">{props.precision === 'int8' ? <span class="prec-pill" data-browser-precision="int8">INT8</span> : null}<span class="mono">{displayEngineBadge.get()}</span></span>
         </p>
       ) : null}
       {props.precisionFallback ? <p class="prec-fallback" data-precision-fallback>{props.precisionFallback}</p> : null}
@@ -110,60 +78,31 @@ export default function TimingBar(props: TimingBarProps) {
   );
 }
 
-/** Playground timing section body: single-model `TimingBar` with re-filter time, or stacked Model A + B cards. */
 export function PlaygroundTiming(props: PlaygroundTimingProps) {
   const infoA = () => matchedEngineInfo(props.predA, props.engine, props.engineInfo);
   const infoB = () => matchedEngineInfo(props.predB, props.engine, props.engineInfo);
   const bar = (pred: () => Prediction, model: () => Model | null, info: () => DetectorInfo | null) => (
-    <TimingBar
-      timing={pred().timing}
-      device={deviceLabel(pred(), info()?.adapter ?? props.adapter)}
-      cold={pred().cold}
-      engineBadge={browserBadgeFor(pred(), info(), model())}
-      precision={info()?.precision ?? null}
-      precisionFallback={info()?.precisionFallback ?? null}
-      mode={inferenceMetaLabel(pred().inference)}
-    />
+    <TimingBar timing={pred().timing} device={deviceLabel(pred(), info()?.adapter ?? props.adapter)} cold={pred().cold} engineBadge={browserBadgeFor(pred(), info(), model())} precision={info()?.precision ?? null} precisionFallback={info()?.precisionFallback ?? null} mode={inferenceMetaLabel(pred().inference)} />
   );
   const abBlock = (side: 'A' | 'B') => {
-    const isB = side === 'B';
-    const pred = () => (isB ? props.predB : props.predA);
-    const model = () => (isB ? props.modelB : props.modelA);
-    const info = () => (isB ? infoB() : infoA());
-    const predicting = () => (isB ? props.predictingB : props.predictingA);
+    const isB = side === 'B', pred = () => (isB ? props.predB : props.predA), model = () => (isB ? props.modelB : props.modelA);
+    const info = () => (isB ? infoB() : infoA()), predicting = () => (isB ? props.predictingB : props.predictingA);
     return (
       <div class="ab-t-block">
         <p class="ab-t-head">{side} · {model()?.name ?? `Model ${side}`}</p>
-        {pred() ? (
-          bar(() => pred()!, model, info)
-        ) : predicting() ? (
-          <div class="t-sk"><Skeleton h="24px" w="50%" /><Skeleton h="8px" /></div>
-        ) : (
-          <p class="hint">Waiting for Model {side}.</p>
-        )}
+        {pred() ? bar(() => pred()!, model, info) : predicting() ? <div class="t-sk"><Skeleton h="24px" w="50%" /><Skeleton h="8px" /></div> : <p class="hint">Waiting for Model {side}.</p>}
       </div>
     );
   };
 
   return (
     <>
-      {props.compare ? (
-        <div class="ab-timing">
-          {abBlock('A')}
-          {abBlock('B')}
-        </div>
-      ) : props.predA ? (
+      {props.compare ? <div class="ab-timing">{abBlock('A')}{abBlock('B')}</div> : props.predA ? (
         <>
           {bar(() => props.predA!, () => props.modelA, infoA)}
-          {!props.narrow && props.resultMsA !== null ? (
-            <p class="refilter num">Thresholds re-filtered in {props.resultMsA < 0.01 ? '<0.01' : props.resultMsA.toFixed(2)} ms</p>
-          ) : null}
+          {!props.narrow && props.resultMsA !== null ? <p class="refilter num">Thresholds re-filtered in {props.resultMsA < 0.01 ? '<0.01' : props.resultMsA.toFixed(2)} ms</p> : null}
         </>
-      ) : props.predictingA ? (
-        <div class="t-sk"><Skeleton h="28px" w="50%" /><Skeleton h="8px" /><Skeleton h="14px" /><Skeleton h="14px" /></div>
-      ) : (
-        <p class="hint">Timing appears after a run.</p>
-      )}
+      ) : props.predictingA ? <div class="t-sk"><Skeleton h="28px" w="50%" /><Skeleton h="8px" /><Skeleton h="14px" /><Skeleton h="14px" /></div> : <p class="hint">Timing appears after a run.</p>}
     </>
   );
 }
