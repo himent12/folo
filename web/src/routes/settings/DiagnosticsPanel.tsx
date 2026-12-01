@@ -12,83 +12,32 @@ import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 import {
-  densityLabel,
-  formatDiagnosticsReport,
-  formatPing,
-  isSystemInfo,
-  mergeFeatures,
-  resolveCpuSimd,
-  resolveDeviceLabel,
-  safePingError,
-  sanitizeServerUrl,
-  serverSummary,
-  type DiagnosticsSnapshot,
-} from './diagnostics';
+  densityLabel, formatDiagnosticsReport, formatPing, isSystemInfo, mergeFeatures, resolveCpuSimd,
+  resolveDeviceLabel, safePingError, sanitizeServerUrl, serverSummary, type DiagnosticsSnapshot,
+} from './capabilities';
+import { Row } from './ConnectionPanel';
 import { isHubConnecting, watchHubReset } from './hubReset';
-import Row from './Row';
 
-export interface DiagnosticsPanelProps {
-  /** Latest `/api/system` payload loaded by Settings, when available. */
-  system?: SystemInfo;
-  /** Latest `/api/system` error (initial or quiet refresh failure), if any. */
-  systemError?: unknown;
-  /** Round-trip latency (ms) of Settings' latest `/api/system` load. */
-  initialPingMs: number | null;
-  /** Incremented each time Settings finishes a `/api/system` load or resets on reconnect. */
-  initialPingSeq: number;
-  /** FOLO Studio package version. */
-  studioVersion: string;
-}
-
-interface ManualPing {
-  seq: number;
-  epoch: number;
-  ms: number | null;
-  error: string | null;
-  errorSafe: string | null;
-  system?: SystemInfo;
-}
-
+export interface DiagnosticsPanelProps { system?: SystemInfo; systemError?: unknown; initialPingMs: number | null; initialPingSeq: number; studioVersion: string; }
+interface ManualPing { seq: number; epoch: number; ms: number | null; error: string | null; errorSafe: string | null; system?: SystemInfo; }
 const errorMessage = (e: unknown): string => (e instanceof Error && e.message.trim() ? e.message.trim() : 'Request failed');
 
 export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
-  const pinging = signal(false);
-  const manual = signal<ManualPing | null>(null);
-  const lastKnown = signal<{ epoch: number; system: SystemInfo } | null>(null);
-  const copied = signal(false);
-  const announcement = signal('');
+  const pinging = signal(false), copied = signal(false), announcement = signal('');
+  const manual = signal<ManualPing | null>(null), lastKnown = signal<{ epoch: number; system: SystemInfo } | null>(null);
+  let unmounted = false, pingToken = 0, pingCtrl: AbortController | null = null, copyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let unmounted = false;
-  let pingToken = 0;
-  let pingCtrl: AbortController | null = null;
-  let copyTimer: ReturnType<typeof setTimeout> | undefined;
-
-  function abortManualPing() {
-    pingToken++;
-    pingCtrl?.abort();
-    pingCtrl = null;
-    pinging.set(false);
-  }
-
-  function announce(message: string) {
-    if (announcement.peek() === message) { announcement.set(''); flush(); }
-    announcement.set(message);
-  }
-
+  const abortManualPing = () => { pingToken++; pingCtrl?.abort(); pingCtrl = null; pinging.set(false); };
+  const announce = (msg: string) => { if (announcement.peek() === msg) { announcement.set(''); flush(); } announcement.set(msg); };
   onCleanup(() => { unmounted = true; abortManualPing(); clearTimeout(copyTimer); });
   watchHubReset(() => { abortManualPing(); manual.set(null); lastKnown.set(null); });
 
-  const activeManual = computed(() => {
-    if (isHubConnecting()) return null;
-    const m = manual.get();
-    return m && m.epoch === hub.epoch && m.seq === props.initialPingSeq ? m : null;
-  });
+  const activeManual = computed(() => { if (isHubConnecting()) return null; const m = manual.get(); return m && m.epoch === hub.epoch && m.seq === props.initialPingSeq ? m : null; });
   const activeSystem = computed(() => {
     if (isHubConnecting()) return undefined;
     const fromManual = activeManual.get()?.system;
     if (fromManual) return fromManual;
-    const cached = lastKnown.get();
-    const valid = isSystemInfo(props.system) ? props.system : undefined;
+    const cached = lastKnown.get(), valid = isSystemInfo(props.system) ? props.system : undefined;
     return props.systemError !== undefined && cached?.epoch === hub.epoch ? cached.system : (valid ?? (cached?.epoch === hub.epoch ? cached.system : undefined));
   });
   const pingMs = computed(() => (isHubConnecting() ? null : (activeManual.get() ? activeManual.get()!.ms : props.initialPingMs)));
@@ -107,55 +56,31 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     return props.system !== undefined && !isSystemInfo(props.system) ? 'Invalid response' : null;
   });
 
-  const device = computed(() => resolveDeviceLabel(activeSystem.get()));
-  const cpuSimd = computed(() => resolveCpuSimd(activeSystem.get()?.cpu_simd));
+  const device = computed(() => resolveDeviceLabel(activeSystem.get())), cpuSimd = computed(() => resolveCpuSimd(activeSystem.get()?.cpu_simd));
   const features = computed(() => mergeFeatures(activeSystem.get()?.features, hub.features));
   const origin = typeof location === 'undefined' ? '' : location.origin;
-  const endpoint = computed(() => sanitizeServerUrl(prefs.serverUrl, origin));
-  const serverLine = computed(() => serverSummary(hub.mode, hub.version, hub.serverMock, hub.offline));
+  const endpoint = computed(() => sanitizeServerUrl(prefs.serverUrl, origin)), serverLine = computed(() => serverSummary(hub.mode, hub.version, hub.serverMock, hub.offline));
   const pingText = computed(() => formatPing(pingMs.get(), pingError.get()));
   const envDesc = computed(() => {
-    const t = prefs.activeTheme;
-    const theme = prefs.theme === 'system' ? `${t.name} (System → ${prefs.resolvedTheme})` : `${t.name} (${prefs.theme})`;
+    const t = prefs.activeTheme, theme = prefs.theme === 'system' ? `${t.name} (System → ${prefs.resolvedTheme})` : `${t.name} (${prefs.theme})`;
     return `Theme: ${theme} · Units: ${prefs.units === 'binary' ? 'Binary' : 'Metric'} · Grid: ${densityLabel(gridView.density)}`;
   });
 
-  function snapshot(): DiagnosticsSnapshot {
-    const d = device.peek();
-    const simd = cpuSimd.peek();
+  const snapshot = (): DiagnosticsSnapshot => {
+    const d = device.peek(), simd = cpuSimd.peek();
     return {
-      studioVersion: props.studioVersion,
-      serverVersion: hub.version,
-      mode: hub.mode,
-      offline: hub.offline,
-      serverMock: hub.serverMock,
-      serverUrl: prefs.serverUrl,
-      origin,
-      deviceId: d.id,
-      deviceSummary: d.summary,
-      cpuSimd: simd ? { kernel: simd.kernel, extensions: simd.extensions } : null,
-      features: features.peek(),
-      pingMs: pingMs.peek(),
-      pingErrorSafe: pingErrorSafe.peek(),
-      themeMode: prefs.theme,
-      resolvedTheme: prefs.resolvedTheme,
-      themeName: prefs.activeTheme.name,
-      themeId: prefs.activeTheme.id,
-      units: prefs.units,
-      gridDensity: gridView.density,
-      gridBoxes: gridView.boxes,
+      studioVersion: props.studioVersion, serverVersion: hub.version, mode: hub.mode, offline: hub.offline, serverMock: hub.serverMock,
+      serverUrl: prefs.serverUrl, origin, deviceId: d.id, deviceSummary: d.summary, cpuSimd: simd ? { kernel: simd.kernel, extensions: simd.extensions } : null,
+      features: features.peek(), pingMs: pingMs.peek(), pingErrorSafe: pingErrorSafe.peek(), themeMode: prefs.theme, resolvedTheme: prefs.resolvedTheme,
+      themeName: prefs.activeTheme.name, themeId: prefs.activeTheme.id, units: prefs.units, gridDensity: gridView.density, gridBoxes: gridView.boxes,
       viewport: typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0 ? `${window.innerWidth}×${window.innerHeight}` : null,
     };
-  }
+  };
 
   async function measurePing() {
     if (isHubConnecting()) return;
     pingCtrl?.abort();
-    const ctrl = new AbortController();
-    pingCtrl = ctrl;
-    const token = ++pingToken;
-    const ep = hub.epoch;
-    const api = hub.api;
+    const ctrl = (pingCtrl = new AbortController()), token = ++pingToken, ep = hub.epoch, api = hub.api;
     const stale = () => unmounted || token !== pingToken || ctrl.signal.aborted || hub.epoch !== ep || isHubConnecting();
     pinging.set(true);
     const t0 = performance.now();
@@ -169,13 +94,10 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       announce(`Server ping ${formatPing(ms)}`);
     } catch (e) {
       if (stale()) return;
-      const safe = safePingError(e);
-      const prevSystem = manual.peek()?.epoch === ep ? manual.peek()?.system : undefined;
+      const safe = safePingError(e), prevSystem = manual.peek()?.epoch === ep ? manual.peek()?.system : undefined;
       manual.set({ seq: props.initialPingSeq, epoch: ep, ms: null, error: errorMessage(e), errorSafe: safe, system: prevSystem });
       announce(`Server ping failed: ${safe}`);
-    } finally {
-      if (!unmounted && token === pingToken) pinging.set(false);
-    }
+    } finally { if (!unmounted && token === pingToken) pinging.set(false); }
   }
 
   async function copyReport() {
@@ -183,15 +105,12 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(formatDiagnosticsReport(snapshot()));
       if (unmounted) return;
-      copied.set(true);
-      announce('Diagnostics copied to clipboard');
+      copied.set(true); announce('Diagnostics copied to clipboard');
       clearTimeout(copyTimer);
       copyTimer = setTimeout(() => { if (!unmounted) { copied.set(false); announcement.set(''); } }, 2000);
     } catch (e) {
       if (unmounted) return;
-      copied.set(false);
-      announce('Could not copy diagnostics');
-      toast.error(e, 'Could not copy diagnostics');
+      copied.set(false); announce('Could not copy diagnostics'); toast.error(e, 'Could not copy diagnostics');
     }
   }
 
@@ -199,41 +118,14 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     <Panel title="Diagnostics" id="diagnostics" divided pad="none">
       <Row
         name="Server & latency"
-        desc={
-          <span class="diag-sub">
-            <Meta>
-              <span class="diag-meta-item"><span class="diag-wrap">{serverLine.get()}</span></span>
-              <span class="diag-meta-item"><span class="mono endpoint diag-wrap">{endpoint.get()}</span></span>
-            </Meta>
-          </span>
-        }
-        control={
-          <div class="ping-ctl">
-            <span class="diag-val num" class:diag-err={!!pingError.get()}>{pingText.get()}</span>
-            <Button size="sm" variant="ghost" icon={RefreshCw} loading={pinging.get()} disabled={hub.mode === 'connecting'} onclick={measurePing}>Ping</Button>
-          </div>
-        }
+        desc={<span class="diag-sub"><Meta><span class="diag-meta-item"><span class="diag-wrap">{serverLine.get()}</span></span><span class="diag-meta-item"><span class="mono endpoint diag-wrap">{endpoint.get()}</span></span></Meta></span>}
+        control={<div class="ping-ctl"><span class="diag-val num" class:diag-err={!!pingError.get()}>{pingText.get()}</span><Button size="sm" variant="ghost" icon={RefreshCw} loading={pinging.get()} disabled={hub.mode === 'connecting'} onclick={measurePing}>Ping</Button></div>}
       />
       <Row fact name="Compute device" desc={<span class="diag-wrap">{device.get().summary}</span>} control={<span class="mono diag-val">{device.get().id}</span>} />
-      {cpuSimd.get() ? (
-        <Row fact name="CPU int8 SIMD" desc={<span class="diag-wrap">{cpuSimd.get()!.detail}</span>} control={<span class="mono diag-val">{cpuSimd.get()!.kernel}</span>} />
-      ) : null}
-      <Row
-        fact
-        name="Server features"
-        desc={
-          features.get().length > 0 ? (
-            <span class="feat-list"><For each={features.get()} key={(f) => f}>{(f) => <code class="feat">{f()}</code>}</For></span>
-          ) : 'None reported by this server.'
-        }
-        control={<span class="num diag-val">{features.get().length}</span>}
-      />
+      {cpuSimd.get() ? <Row fact name="CPU int8 SIMD" desc={<span class="diag-wrap">{cpuSimd.get()!.detail}</span>} control={<span class="mono diag-val">{cpuSimd.get()!.kernel}</span>} /> : null}
+      <Row fact name="Server features" desc={features.get().length > 0 ? <span class="feat-list"><For each={features.get()} key={(f) => f}>{(f) => <code class="feat">{f()}</code>}</For></span> : 'None reported by this server.'} control={<span class="num diag-val">{features.get().length}</span>} />
       <Row fact name="Studio environment" desc={<span class="diag-wrap">{envDesc.get()}</span>} control={<span class="mono diag-val">v{props.studioVersion}</span>} />
-      <Row
-        name="Bug report summary"
-        desc="Plain-text snapshot of server version, latency, capabilities, theme, and density. Credentials, paths, and raw error text are omitted."
-        control={<Button size="sm" icon={copied.get() ? Check : Copy} onclick={copyReport}>{copied.get() ? 'Copied' : 'Copy diagnostics'}</Button>}
-      />
+      <Row name="Bug report summary" desc="Plain-text snapshot of server version, latency, capabilities, theme, and density. Credentials, paths, and raw error text are omitted." control={<Button size="sm" icon={copied.get() ? Check : Copy} onclick={copyReport}>{copied.get() ? 'Copied' : 'Copy diagnostics'}</Button>} />
       <span class="sr-only" role="status" aria-live="polite">{announcement.get()}</span>
     </Panel>
   );

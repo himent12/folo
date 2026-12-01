@@ -31,123 +31,78 @@ import Switch from '$lib/ui/Switch';
 import type { IconType } from '$lib/ui/types';
 import pkg from '../../package.json';
 import Appearance from './settings/Appearance';
-import { capabilityRows, deviceSummary, driverReport, type CapState } from './settings/capabilities';
+import { capabilityRows, deviceSummary, driverReport, isSystemInfo, type CapState } from './settings/capabilities';
 import Cloud from './settings/Cloud';
-import ConnectionPanel from './settings/ConnectionPanel';
-import { isSystemInfo } from './settings/diagnostics';
+import ConnectionPanel, { Row } from './settings/ConnectionPanel';
 import DiagnosticsPanel from './settings/DiagnosticsPanel';
 import { isHubConnecting, watchHubReset } from './settings/hubReset';
-import Row from './settings/Row';
 import { SCROLL_KEYS, sectionAt } from './settings/spy';
 import Throughput from './settings/Throughput';
 
 const capMarks: Record<CapState, IconType> = { on: CircleCheck, off: CircleMinus, none: CircleSlash };
-const paletteKeys = isApple ? '⌘ K' : 'Ctrl K';
+const paletteKeys = isApple ? '⌘ K' : 'Ctrl K', SAMPLE_BYTES = 5_600_000_000, HOLD_MS = 3000;
 const parts = (t: string) => t.split('`').map((text, i) => ({ text, code: i % 2 === 1 }));
-const SAMPLE_BYTES = 5_600_000_000;
-const HOLD_MS = 3000;
 
 export default function Settings() {
   setCrumbs({ label: 'Settings' });
 
-  const initialPingMs = signal<number | null>(null);
-  const initialPingSeq = signal(0);
-  const initialPingEpoch = signal<number | null>(null);
-  watchHubReset((ep, connecting) => {
-    initialPingMs.set(null);
-    if (ep !== initialPingEpoch.peek() || connecting) initialPingEpoch.set(null);
-    initialPingSeq.set(initialPingSeq.peek() + 1);
-  });
+  const initialPingMs = signal<number | null>(null), initialPingSeq = signal(0), initialPingEpoch = signal<number | null>(null);
+  watchHubReset((ep, connecting) => { initialPingMs.set(null); if (ep !== initialPingEpoch.peek() || connecting) initialPingEpoch.set(null); initialPingSeq.set(initialPingSeq.peek() + 1); });
 
   const sys = new Resource(async (s) => {
-    const ep = hub.epoch;
-    const t0 = performance.now();
+    const ep = hub.epoch, t0 = performance.now();
     try {
       const data = await hub.api.system(s);
       if (!isSystemInfo(data)) throw new Error('Invalid /api/system response');
-      if (!s.aborted && hub.epoch === ep && !isHubConnecting()) {
-        initialPingMs.set(performance.now() - t0);
-        initialPingEpoch.set(ep);
-        initialPingSeq.set(initialPingSeq.peek() + 1);
-      }
+      if (!s.aborted && hub.epoch === ep && !isHubConnecting()) { initialPingMs.set(performance.now() - t0); initialPingEpoch.set(ep); initialPingSeq.set(initialPingSeq.peek() + 1); }
       return data;
     } catch (e) {
-      if (!s.aborted && hub.epoch === ep && !isHubConnecting()) {
-        initialPingMs.set(null);
-        initialPingSeq.set(initialPingSeq.peek() + 1);
-      }
+      if (!s.aborted && hub.epoch === ep && !isHubConnecting()) { initialPingMs.set(null); initialPingSeq.set(initialPingSeq.peek() + 1); }
       throw e;
     }
   });
 
-  const caps = computed(() => sys.data?.capabilities);
-  const sysFailed = computed(() => hub.mode !== 'connecting' && sys.error !== undefined && !sys.data);
-  const pool = computed(() => sys.data?.gpu_pool);
-  const capRows = computed(() => (caps.get() ? capabilityRows(caps.get()!, sys.data?.gpus ?? [], sys.data?.cpu_simd) : []));
+  const caps = computed(() => sys.data?.capabilities), sysFailed = computed(() => hub.mode !== 'connecting' && sys.error !== undefined && !sys.data);
+  const pool = computed(() => sys.data?.gpu_pool), capRows = computed(() => (caps.get() ? capabilityRows(caps.get()!, sys.data?.gpus ?? [], sys.data?.cpu_simd) : []));
   const cloud = computed(() => hasCloud(sys.data));
   const sections = computed(() => [
-    { id: 'connection', label: 'Connection' },
-    ...(cloud.get() ? [{ id: 'cloud', label: 'Cloud' }] : []),
-    { id: 'appearance', label: 'Appearance' },
-    { id: 'units', label: 'Units' },
-    { id: 'shortcuts', label: 'Keyboard shortcuts' },
+    { id: 'connection', label: 'Connection' }, ...(cloud.get() ? [{ id: 'cloud', label: 'Cloud' }] : []),
+    { id: 'appearance', label: 'Appearance' }, { id: 'units', label: 'Units' }, { id: 'shortcuts', label: 'Keyboard shortcuts' },
     ...(caps.get() || sysFailed.get() ? [{ id: 'system', label: 'System' }] : []),
     ...(hasFeature(sys.data, 'throughput') ? [{ id: 'throughput', label: 'Throughput' }] : []),
-    { id: 'diagnostics', label: 'Diagnostics' },
-    { id: 'about', label: 'About' },
+    { id: 'diagnostics', label: 'Diagnostics' }, { id: 'about', label: 'About' },
   ]);
-  const report = computed(() => {
-    const [c, d] = [caps.get(), sys.data];
-    return c && d ? driverReport(capRows.get(), c.device, deviceSummary(c, d.gpus, d.cpu.name)) : '';
-  });
+  const report = computed(() => { const c = caps.get(), d = sys.data; return c && d ? driverReport(capRows.get(), c.device, deviceSummary(c, d.gpus, d.cpu.name)) : ''; });
 
-  // Scroll-spy and mobile jump strip.
-  const current = signal('connection');
-  let chosen: string | null = null;
-  const jumpEl = signal<HTMLElement>();
-  let spy = () => {};
+  const current = signal('connection'), jumpEl = signal<HTMLElement>();
+  let chosen: string | null = null, spy = () => {};
   effect(() => {
     let raf = 0;
     const update = () => {
       raf = 0;
       if (chosen) return void current.set(chosen);
-      const jump = jumpEl.peek();
-      const strip = jump?.offsetParent ? jump.getBoundingClientRect().bottom : 48;
-      const tops = sections.peek().flatMap((x) => {
-        const el = document.getElementById(x.id);
-        return el ? [{ id: x.id, top: el.getBoundingClientRect().top }] : [];
-      });
+      const jump = jumpEl.peek(), strip = jump?.offsetParent ? jump.getBoundingClientRect().bottom : 48;
+      const tops = sections.peek().flatMap((x) => { const el = document.getElementById(x.id); return el ? [{ id: x.id, top: el.getBoundingClientRect().top }] : []; });
       current.set(sectionAt(tops, strip + 24) ?? 'connection');
     };
-    void sections.get();
-    void jumpEl.get();
+    void sections.get(); void jumpEl.get();
     spy = update;
     const onscroll = () => { if (!raf) raf = requestAnimationFrame(update); };
     const release = () => { if (chosen !== null) { chosen = null; onscroll(); } };
-    const onkey = (e: KeyboardEvent) => {
-      if (SCROLL_KEYS.has(e.key) && !(e.target as HTMLElement | null)?.closest('input, textarea, select, [role=slider], [role=radiogroup]')) release();
-    };
+    const onkey = (e: KeyboardEvent) => { if (SCROLL_KEYS.has(e.key) && !(e.target as HTMLElement | null)?.closest('input, textarea, select, [role=slider], [role=radiogroup]')) release(); };
     const onpointer = (e: PointerEvent) => e.target === document.documentElement && release();
     const listeners: [string, EventListener, AddEventListenerOptions?][] = [
-      ['scroll', onscroll, { passive: true }],
-      ['resize', onscroll],
-      ['wheel', release, { passive: true }],
-      ['touchmove', release, { passive: true }],
-      ['keydown', onkey as EventListener],
-      ['pointerdown', onpointer as EventListener],
+      ['scroll', onscroll, { passive: true }], ['resize', onscroll], ['wheel', release, { passive: true }],
+      ['touchmove', release, { passive: true }], ['keydown', onkey as EventListener], ['pointerdown', onpointer as EventListener],
     ];
     update();
     for (const [ev, fn, opts] of listeners) window.addEventListener(ev, fn, opts);
-    return () => {
-      cancelAnimationFrame(raf);
-      for (const [ev, fn] of listeners) window.removeEventListener(ev, fn);
-    };
+    return () => { cancelAnimationFrame(raf); for (const [ev, fn] of listeners) window.removeEventListener(ev, fn); };
   });
 
   effect(() => {
     void current.get();
-    const jump = jumpEl.get();
-    const on = jump?.querySelector<HTMLElement>('a.on');
+    const jump = jumpEl.get(), on = jump?.querySelector<HTMLElement>('a.on');
     if (!jump || !on || !jump.offsetParent) return;
     const left = on.offsetLeft - jump.offsetLeft;
     if (left - 48 < jump.scrollLeft || left + on.offsetWidth + 48 > jump.scrollLeft + jump.clientWidth)
@@ -155,8 +110,7 @@ export default function Settings() {
   });
 
   function goTo(id: string, keyboard = false) {
-    chosen = id;
-    current.set(id);
+    chosen = id; current.set(id);
     const el = document.getElementById(id);
     if (!el) return;
     el.scrollIntoView({ block: 'start' });
@@ -167,13 +121,10 @@ export default function Settings() {
   }
 
   const asked = computed(() => (router.route.name === 'settings' ? router.route.query.get('section') : null));
-  let opened: string | null = null;
-  let jumping = 0;
-  let unhold = () => {};
+  let opened: string | null = null, jumping = 0, unhold = () => {};
   function hold(id: string) {
     unhold();
-    const el = document.getElementById(id);
-    const col = el?.parentElement;
+    const el = document.getElementById(id), col = el?.parentElement;
     if (!el || !col || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => (chosen === id ? el.scrollIntoView({ block: 'start' }) : unhold()));
     ro.observe(col);
@@ -187,10 +138,7 @@ export default function Settings() {
     opened = a;
     if (returnedToPosition()) { cancelAnimationFrame(jumping); chosen = null; return; }
     const heading = document.getElementById(`${a}-title`) ?? document.getElementById(a);
-    if (heading) {
-      if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
-      landOn(heading);
-    }
+    if (heading) { if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1'); landOn(heading); }
     jumping = requestAnimationFrame(() => (goTo(a), hold(a)));
   });
   onCleanup(() => { cancelAnimationFrame(jumping); unhold(); });
@@ -199,9 +147,7 @@ export default function Settings() {
     const onSection = (e: Event) => {
       const id = (e as CustomEvent<unknown>).detail;
       if (typeof id !== 'string' || !sections.peek().some((s) => s.id === id)) return;
-      cancelAnimationFrame(jumping);
-      unhold();
-      opened = id;
+      cancelAnimationFrame(jumping); unhold(); opened = id;
       jumping = requestAnimationFrame(() => (goTo(id), hold(id)));
     };
     window.addEventListener('folo:settings-section', onSection);
@@ -213,14 +159,9 @@ export default function Settings() {
 
   function jumpTo(id: string, keyboard: boolean) {
     if (router.route.name !== 'settings' || router.location.name !== 'settings') return;
-    cancelAnimationFrame(jumping);
-    jumping = 0;
-    unhold();
-    opened = id;
-    goTo(id, keyboard);
+    cancelAnimationFrame(jumping); jumping = 0; unhold(); opened = id; goTo(id, keyboard);
     if (router.route.query.get('section') !== id) {
-      const next = new URLSearchParams(router.route.query);
-      next.set('section', id);
+      const next = new URLSearchParams(router.route.query); next.set('section', id);
       router.go(`/settings?${next.toString()}`, { replace: true });
     }
   }
@@ -231,16 +172,8 @@ export default function Settings() {
         <nav class="jump" aria-label="Settings sections" data-scrolls use:fadeScroll ref={jumpEl}>
           <For each={sections.get()} key={(s) => s.id}>
             {(s) => (
-              <a
-                href={href(`/settings?section=${s().id}`)}
-                class:on={current.get() === s().id}
-                aria-current={current.get() === s().id ? 'location' : undefined}
-                onclick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                  e.preventDefault();
-                  jumpTo(s().id, e.detail === 0);
-                }}
-              >
+              <a href={href(`/settings?section=${s().id}`)} class:on={current.get() === s().id} aria-current={current.get() === s().id ? 'location' : undefined}
+                onclick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return; e.preventDefault(); jumpTo(s().id, e.detail === 0); }}>
                 {s().label}
               </a>
             )}
@@ -255,37 +188,14 @@ export default function Settings() {
         <Appearance />
 
         <Panel title="Units" meta="saved in this browser" id="units" divided pad="none">
-          <Row
-            name="File and memory sizes"
-            desc="Binary units match what operating systems and GPU drivers report."
-            control={
-              <Segmented
-                label="Size units"
-                bind:value={units}
-                onchange={(v) => (prefs.units = v)}
-                options={[
-                  { value: 'binary', label: 'Binary', meta: bytes(SAMPLE_BYTES, 'binary') },
-                  { value: 'metric', label: 'Metric', meta: bytes(SAMPLE_BYTES, 'metric') },
-                ]}
-              />
-            }
-          />
+          <Row name="File and memory sizes" desc="Binary units match what operating systems and GPU drivers report."
+            control={<Segmented label="Size units" bind:value={units} onchange={(v) => (prefs.units = v)} options={[{ value: 'binary', label: 'Binary', meta: bytes(SAMPLE_BYTES, 'binary') }, { value: 'metric', label: 'Metric', meta: bytes(SAMPLE_BYTES, 'metric') }]} />} />
         </Panel>
 
         <Panel title="Keyboard shortcuts" meta="saved in this browser" id="shortcuts" divided pad="none">
-          <Row
-            class="has-keys"
-            name={keyPrefs.singleKeys ? <>Press <Kbd keys="?" /> anywhere for all shortcuts</> : 'All shortcuts'}
-            desc="Navigation, the command palette and actions on the current screen."
-            control={<Button onclick={showShortcuts}>Show shortcuts</Button>}
-          />
+          <Row class="has-keys" name={keyPrefs.singleKeys ? <>Press <Kbd keys="?" /> anywhere for all shortcuts</> : 'All shortcuts'} desc="Navigation, the command palette and actions on the current screen." control={<Button onclick={showShortcuts}>Show shortcuts</Button>} />
           <div class="s-row switch-row">
-            <Switch
-              label="Single-key shortcuts"
-              hint={`N, G then a letter, [, ? and J / K / X in lists. Turn off if you use speech input or press keys by accident; ${paletteKeys} and the arrow keys keep working.`}
-              checked={keyPrefs.singleKeys}
-              onchange={(v) => (keyPrefs.singleKeys = v)}
-            />
+            <Switch label="Single-key shortcuts" hint={`N, G then a letter, [, ? and J / K / X in lists. Turn off if you use speech input or press keys by accident; ${paletteKeys} and the arrow keys keep working.`} checked={keyPrefs.singleKeys} onchange={(v) => (keyPrefs.singleKeys = v)} />
           </div>
         </Panel>
 
@@ -293,41 +203,20 @@ export default function Settings() {
           <Panel title="System" id="system" divided pad="none">
             <Row fact name="Default device" desc={deviceSummary(caps.get()!, sys.data!.gpus, sys.data!.cpu.name)} control={<span class="mono device">{caps.get()?.device}</span>} />
             {pool.get() ? (
-              <Row
-                fact
-                class="pool-row"
-                name="FOLO's GPU memory"
-                desc={
-                  <>
-                    <span class="pool num">
-                      <Meta>
-                        <span>{bytes(pool.get()!.live_bytes, prefs.units)} in use</span>
-                        <span>{bytes(pool.get()!.cached_bytes, prefs.units)} cached</span>
-                        <span>peak {bytes(pool.get()!.peak_live_bytes, prefs.units)}</span>
-                      </Meta>
-                    </span>
-                    <span class="pool-note">The peak is since the last run started. Cached memory goes back to the driver when a run ends, and after 30 s without predictions.</span>
-                  </>
-                }
-                control={<span class="mono device">{pool.get()?.device}</span>}
-              />
+              <Row fact class="pool-row" name="FOLO's GPU memory" control={<span class="mono device">{pool.get()?.device}</span>} desc={
+                <>
+                  <span class="pool num"><Meta><span>{bytes(pool.get()!.live_bytes, prefs.units)} in use</span><span>{bytes(pool.get()!.cached_bytes, prefs.units)} cached</span><span>peak {bytes(pool.get()!.peak_live_bytes, prefs.units)}</span></Meta></span>
+                  <span class="pool-note">The peak is since the last run started. Cached memory goes back to the driver when a run ends, and after 30 s without predictions.</span>
+                </>
+              } />
             ) : null}
             <ul class="caps s-rows" aria-label="Capabilities">
               <For each={capRows.get()} key={(c) => c.id}>
                 {(c) => (
                   <li class="cap">
-                    <Row
-                      fact
-                      name={c().label}
-                      desc={<Index each={parts(c().note)}>{(p) => <>{p().code ? <code>{p().text}</code> : p().text}</>}</Index>}
-                      control={
-                        <span class="cap-state" data-state={c().state}>
-                          <Dynamic component={capMarks[c().state]} size={14} strokeWidth={1.75} aria-hidden="true" />
-                          {c().word}
-                        </span>
-                      }
-                      below={c().fix ? <div class="cap-fix"><Remedy cause={c().fix!.say} shell={c().fix!.shell} command={c().fix!.command} /></div> : undefined}
-                    />
+                    <Row fact name={c().label} desc={<Index each={parts(c().note)}>{(p) => <>{p().code ? <code>{p().text}</code> : p().text}</>}</Index>}
+                      control={<span class="cap-state" data-state={c().state}><Dynamic component={capMarks[c().state]} size={14} strokeWidth={1.75} aria-hidden="true" />{c().word}</span>}
+                      below={c().fix ? <div class="cap-fix"><Remedy cause={c().fix!.say} shell={c().fix!.shell} command={c().fix!.command} /></div> : undefined} />
                   </li>
                 )}
               </For>
@@ -335,30 +224,16 @@ export default function Settings() {
             {capRows.get().some((c) => c.raw) ? <div class="s-row report-row"><DriverReport report={report.get()} /></div> : null}
           </Panel>
         ) : sysFailed.get() ? (
-          <Panel title="System" id="system" divided>
-            <ErrorState error={sys.error} retry={() => sys.refresh()} compact hint="The System and Cloud sections show once it loads." />
-          </Panel>
+          <Panel title="System" id="system" divided><ErrorState error={sys.error} retry={() => sys.refresh()} compact hint="The System and Cloud sections show once it loads." /></Panel>
         ) : null}
 
         {hasFeature(sys.data, 'throughput') ? <Throughput benchmark={hasFeature(sys.data, 'benchmark')} /> : null}
-
-        <DiagnosticsPanel
-          system={initialPingEpoch.get() === hub.epoch ? sys.data : undefined}
-          systemError={sys.error ?? sys.stale}
-          initialPingMs={initialPingMs.get()}
-          initialPingSeq={initialPingSeq.get()}
-          studioVersion={pkg.version}
-        />
+        <DiagnosticsPanel system={initialPingEpoch.get() === hub.epoch ? sys.data : undefined} systemError={sys.error ?? sys.stale} initialPingMs={initialPingMs.get()} initialPingSeq={initialPingSeq.get()} studioVersion={pkg.version} />
 
         <Panel title="About" id="about" divided pad="none">
           <dl class="about">
             <div class="s-row fact-row"><dt>FOLO Studio</dt><dd class="num">{pkg.version}</dd></div>
-            <div class="s-row fact-row">
-              <dt>Server</dt>
-              <dd class="num">
-                {hub.mode === 'live' ? <><span class="mono">folo serve</span> {hub.version}</> : hub.mode === 'mock' ? <>Built-in demo {hub.version}</> : '—'}
-              </dd>
-            </div>
+            <div class="s-row fact-row"><dt>Server</dt><dd class="num">{hub.mode === 'live' ? <><span class="mono">folo serve</span> {hub.version}</> : hub.mode === 'mock' ? <>Built-in demo {hub.version}</> : '—'}</dd></div>
             <div class="s-row fact-row"><dt>Documentation</dt><dd>Guides in FOLO's repository</dd></div>
             <div class="s-row fact-row"><dt>Command line</dt><dd class="mono">folo --help</dd></div>
           </dl>
@@ -386,9 +261,7 @@ css`
   .cap-state[data-state='on'] :global(svg) { color: var(--success-text); }
   .cap-state:not([data-state='on']) :global(svg) { color: var(--text-tertiary); }
   .cap :global(code) { white-space: nowrap; font-family: var(--font-mono); color: var(--text-secondary); }
-  @media (hover: none) and (pointer: coarse) {
-    .col :global(.has-keys) { display: none; }
-  }
+  @media (hover: none) and (pointer: coarse) { .col :global(.has-keys) { display: none; } }
   .about dt { color: var(--text-secondary); }
   .about dd { text-align: right; color: var(--text-primary); }
   .jump-bar { display: none; }
@@ -405,17 +278,9 @@ css`
     .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--text-primary); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
     .jump a.on { color: var(--text-primary); }
     .jump a.on::after { transform: scaleX(1); }
-    @media (hover: hover) {
-      .jump a:hover { color: var(--text-primary); }
-    }
+    @media (hover: hover) { .jump a:hover { color: var(--text-primary); } }
     .col :global(section.panel) { scroll-margin-top: calc(44px + var(--space-1)); }
   }
-  @media (max-width: 767px) {
-    .jump-bar { margin: 0 calc(-1 * var(--space-4)); }
-    .jump { padding: 0 var(--space-4); }
-  }
-  @media (max-width: 1023px) and (pointer: coarse) {
-    .jump { height: 52px; }
-    .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); }
-  }
+  @media (max-width: 767px) { .jump-bar { margin: 0 calc(-1 * var(--space-4)); } .jump { padding: 0 var(--space-4); } }
+  @media (max-width: 1023px) and (pointer: coarse) { .jump { height: 52px; } .col :global(section.panel) { scroll-margin-top: calc(52px + var(--space-1)); } }
 `;

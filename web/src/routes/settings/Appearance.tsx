@@ -16,14 +16,11 @@ import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import type { IconType } from '$lib/ui/types';
-import Row from './Row';
+import { Row } from './ConnectionPanel';
 
 const MODES: { value: ThemePref; label: string; icon: IconType }[] = [
-  { value: 'dark', label: 'Dark', icon: Moon },
-  { value: 'light', label: 'Light', icon: Sun },
-  { value: 'system', label: 'System', icon: Monitor },
+  { value: 'dark', label: 'Dark', icon: Moon }, { value: 'light', label: 'Light', icon: Sun }, { value: 'system', label: 'System', icon: Monitor },
 ];
-
 const SLOT: Record<Mode, { name: string; desc: string }> = {
   dark: { name: 'Dark theme', desc: 'Used when the theme is Dark, or System while your system is dark.' },
   light: { name: 'Light theme', desc: 'Used when the theme is Light, or System while your system is light.' },
@@ -44,45 +41,29 @@ export const resultText = (r: ImportResult): string =>
 const themeFacts = (t: Theme): string[] => [t.mode === 'dark' ? 'Dark' : 'Light', ...(t.base !== t.mode ? [`based on ${builtins[t.base].name}`] : [])];
 
 /** Reads and validates picked theme files sequentially so memory holds at most one file at a time. */
-export async function* readPicked(files: readonly File[]): AsyncGenerator<ParsedFile> {
-  for (const f of files) yield await readThemeFile(f);
-}
+export async function* readPicked(files: readonly File[]): AsyncGenerator<ParsedFile> { for (const f of files) yield await readThemeFile(f); }
 
 let importing: Promise<unknown> = Promise.resolve();
 
 /** Serializes theme import picks in selection order and installs validated themes. */
 export function importPicked(files: readonly File[]): Promise<ImportResult[]> {
-  const run = importing.then(async () => {
-    const parsed: ParsedFile[] = [];
-    for await (const r of readPicked(files)) parsed.push(r);
-    return prefs.installThemes(parsed);
-  });
+  const run = importing.then(async () => { const parsed: ParsedFile[] = []; for await (const r of readPicked(files)) parsed.push(r); return prefs.installThemes(parsed); });
   importing = run.catch(() => undefined);
   return run;
 }
 
 export default function Appearance() {
-  const mode = signal<ThemePref>(prefs.theme);
+  const mode = signal<ThemePref>(prefs.theme), results = signal<ImportResult[]>([]);
   effect(() => mode.set(prefs.theme));
-  const results = signal<ImportResult[]>([]);
-  let input: HTMLInputElement | undefined;
-  let importBtn: HTMLElement | undefined;
-  let themesList: HTMLUListElement | undefined;
-  let alive = true;
+  let input: HTMLInputElement | undefined, importBtn: HTMLElement | undefined, themesList: HTMLUListElement | undefined, alive = true;
   onCleanup(() => (alive = false));
 
   async function imported() {
     const files = [...(input?.files ?? [])];
     if (input) input.value = '';
     if (!files.length) return;
-    try {
-      const next = await importPicked(files);
-      if (alive) results.set(next);
-    } catch (e) {
-      if (!alive) return;
-      const why = e instanceof Error ? e.message : String(e);
-      results.set(files.map((f) => ({ file: f.name, ok: false, error: `(file): couldn't import (${why})` })));
-    }
+    try { const next = await importPicked(files); if (alive) results.set(next); }
+    catch (e) { if (alive) results.set(files.map((f) => ({ file: f.name, ok: false, error: `(file): couldn't import (${e instanceof Error ? e.message : String(e)})` }))); }
   }
 
   function removeCustom(id: string, index: number) {
@@ -96,42 +77,27 @@ export default function Appearance() {
   }
 
   const slot = (m: Mode) => {
-    const id = `appearance-${m}`;
-    const value = signal(prefs.slotTheme(m).id);
+    const id = `appearance-${m}`, value = signal(prefs.slotTheme(m).id), room = signal<{ px: number; font: string } | null>(null);
     effect(() => value.set(prefs.slotTheme(m).id));
-    const options = computed(() =>
-      prefs.themesFor(m).map((t) => ({ value: t.id, label: t.name, title: t.description || undefined, group: t.custom ? 'Custom' : undefined })),
-    );
+    const options = computed(() => prefs.themesFor(m).map((t) => ({ value: t.id, label: t.name, title: t.description || undefined, group: t.custom ? 'Custom' : undefined })));
     const pick = (v: string) => { if (v !== prefs.slotTheme(m).id) prefs.useTheme(v); };
-    const room = signal<{ px: number; font: string } | null>(null);
     const measured = (node: HTMLElement) => {
       const measure = () => {
         const s = node.querySelector('select');
         if (!s) return;
-        const cs = getComputedStyle(s);
-        const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const cs = getComputedStyle(s), pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
         room.set({ px: s.clientWidth - pad, font: `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}` });
       };
       const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
-      ro?.observe(node);
-      if (!ro) measure();
+      ro?.observe(node); if (!ro) measure();
       const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
       fonts?.addEventListener?.('loadingdone', measure);
       return { destroy: () => { ro?.disconnect(); fonts?.removeEventListener?.('loadingdone', measure); } };
     };
-    const whole = computed(() => {
-      const r = room.get();
-      const name = options.get().find((o) => o.value === value.get())?.label;
-      return r && name && textWidth(name, r.font) > r.px + 1 ? name : null;
-    });
+    const whole = computed(() => { const r = room.get(), name = options.get().find((o) => o.value === value.get())?.label; return r && name && textWidth(name, r.font) > r.px + 1 ? name : null; });
     return (
-      <Row
-        name={SLOT[m].name}
-        for={id}
-        desc={whole.get() ? <>{SLOT[m].desc} <span class="whole">Chosen: {whole.get()}</span></> : SLOT[m].desc}
-        descId={`${id}-desc`}
-        control={<span class="pick" use:measured><Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={pick} /></span>}
-      />
+      <Row name={SLOT[m].name} for={id} desc={whole.get() ? <>{SLOT[m].desc} <span class="whole">Chosen: {whole.get()}</span></> : SLOT[m].desc} descId={`${id}-desc`}
+        control={<span class="pick" use:measured><Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={pick} /></span>} />
     );
   };
 
@@ -139,37 +105,22 @@ export default function Appearance() {
 
   return (
     <Panel title="Appearance" meta="saved in this browser" id="appearance" divided pad="none">
-      <Row
-        name="Theme"
-        desc={prefs.theme === 'system' ? <>Follows your operating system, currently {prefs.resolvedTheme}.</> : 'Dark or light. The top bar and the command palette switch it too.'}
-        control={<Segmented label="Theme" bind:value={mode} onchange={(v) => (prefs.theme = v)} options={MODES} />}
-      />
+      <Row name="Theme" desc={prefs.theme === 'system' ? <>Follows your operating system, currently {prefs.resolvedTheme}.</> : 'Dark or light. The top bar and the command palette switch it too.'}
+        control={<Segmented label="Theme" bind:value={mode} onchange={(v) => (prefs.theme = v)} options={MODES} />} />
       {slot('dark')}
       {slot('light')}
       <Row
         name="Custom themes"
         desc={<>Theme files (.json) you import, kept in this browser.</>}
-        control={
-          <span ref={(e) => (importBtn = e)}>
-            <input ref={(e) => (input = e)} type="file" accept=".json,application/json" multiple hidden onchange={() => void imported()} />
-            <Button icon={Upload} onclick={() => input?.click()}>Import theme…</Button>
-          </span>
-        }
+        control={<span ref={(e) => (importBtn = e)}><input ref={(e) => (input = e)} type="file" accept=".json,application/json" multiple hidden onchange={() => void imported()} /><Button icon={Upload} onclick={() => input?.click()}>Import theme…</Button></span>}
         below={
           results.get().length || custom.get().length || prefs.themesUnsaved ? (
             <div class="custom">
-              {prefs.themesUnsaved ? (
-                <p class="unsaved" role="status">Couldn't save to this browser's storage; your custom themes last until you close this tab.</p>
-              ) : null}
+              {prefs.themesUnsaved ? <p class="unsaved" role="status">Couldn't save to this browser's storage; your custom themes last until you close this tab.</p> : null}
               {results.get().length ? (
                 <ul class="results" aria-label="Import results" role="status">
                   <For each={results.get()} key={(r) => `${r.file}\u0000${resultText(r)}`}>
-                    {(r) => (
-                      <li class="result" class:bad={!r().ok}>
-                        {r().ok ? <CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" /> : <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}
-                        <span>{resultText(r())}</span>
-                      </li>
-                    )}
+                    {(r) => <li class="result" class:bad={!r().ok}>{r().ok ? <CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" /> : <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}<span>{resultText(r())}</span></li>}
                   </For>
                 </ul>
               ) : null}
@@ -180,12 +131,7 @@ export default function Appearance() {
                       <li class="theme">
                         <div class="t-main">
                           <p class="t-name">{t().name}</p>
-                          <p class="t-meta">
-                            <Meta>
-                              {themeFacts(t()).map((f) => <span>{f}</span>)}
-                              <span class="t-id"><Ident value={t().id} kind="id" /></span>
-                            </Meta>
-                          </p>
+                          <p class="t-meta"><Meta>{themeFacts(t()).map((f) => <span>{f}</span>)}<span class="t-id"><Ident value={t().id} kind="id" /></span></Meta></p>
                         </div>
                         <Button size="sm" aria-label={`Remove ${t().name}`} onclick={() => removeCustom(t().id, idx())}>Remove</Button>
                       </li>
