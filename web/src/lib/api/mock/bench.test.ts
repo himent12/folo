@@ -384,7 +384,8 @@ describe('MockApi vision benchmarks: loops & ranking', () => {
     const starved = await api.benchLoop('bn_5e12', high.id);
     expect(starved.status).toBe('failed');
     const m = /on (\d+) of the pool's 800 images/.exec(starved.error!);
-    expect(m && Number(m[1])).toBeLessThan(10);
+    expect(m, starved.error!).not.toBeNull();
+    expect(Number(m![1])).toBeLessThan(10);
 
     const low = await api.startBenchLoop('bn_5e12', { teacher: 'm_shapes_e5', min_confidence: 0.05, pool });
     await stepUntil(async () => !!(await api.benchLoop('bn_5e12', low.id)).generations[1]?.labels, 20);

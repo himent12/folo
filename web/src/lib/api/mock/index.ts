@@ -108,7 +108,7 @@ export class MockApi extends MockTrainingApi implements Api {
   }
 
   labelEvents(jobId: string, h: LabelEventHandlers): () => void {
-    return this.#pollStream(this.labeling(), h.connection, () => this.state.label.subscribe(jobId, h), () => h.job?.(this.state.label.job(jobId, Date.now())), (now) => this.state.label.tick(jobId, now));
+    return this.#pollStream(this.labeling(), (state) => h.connection?.(state), () => this.state.label.subscribe(jobId, h), () => h.job?.(this.state.label.job(jobId, Date.now())), (now) => this.state.label.tick(jobId, now));
   }
 
   // ---------- vision benchmarks ----------
@@ -165,7 +165,7 @@ export class MockApi extends MockTrainingApi implements Api {
     const enabled = this.benching() && this.scenario !== 'no-throughput';
     return this.#pollStream(
       enabled,
-      h.connection,
+      (state) => h.connection?.(state),
       () => this.#benchState().subscribe(id, h),
       () => h.bench?.(this.#benchState().get(id, Date.now())),
       (now) => this.#benchState().tick(id, now),

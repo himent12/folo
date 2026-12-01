@@ -240,9 +240,12 @@ export class EventHub<H> {
     let set = this.#subs.get(id);
     if (!set) this.#subs.set(id, (set = new Set()));
     set.add(h);
+    let closed = false;
     return () => {
+      if (closed) return;
+      closed = true;
       set.delete(h);
-      if (set.size === 0) this.#subs.delete(id);
+      if (set.size === 0 && this.#subs.get(id) === set) this.#subs.delete(id);
     };
   }
 

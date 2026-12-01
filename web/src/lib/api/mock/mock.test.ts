@@ -3,6 +3,7 @@ import { scheduleWarnings as foundWarnings } from '../../../routes/run/warnings'
 import { image, issues, specs, stats, total } from './datasets';
 import { MockApi, type Scenario } from './index';
 import { epochAt, progressAt, stepAt } from './runs';
+import { EventHub } from './util';
 
 const NOW = Date.parse('2026-11-08T14:30:00Z');
 const mk = (s: Scenario = 'normal') => new MockApi(s, 0);
@@ -208,6 +209,7 @@ describe('mock queue, operating point, metrics reconciliation, and server contra
     expect(await places(api)).toEqual({ run_q7c5: 1, run_q4n2: 2 });
     vi.advanceTimersByTime(250);
     off();
+    expect(logs).toHaveLength(1);
     expect([queue, (await api.runLogs('run_q7c5')).lines.map((l) => l.message)]).toEqual([[{ position: 1, waiting: 2 }], logs]);
 
     const api2 = mk();
@@ -333,5 +335,40 @@ describe('mock queue, operating point, metrics reconciliation, and server contra
     expect((await cn.connectCloud({ provider: 'remote', name: 'Mapped Box', values: { url: 'http://[::ffff:192.168.0.2]:7878', token: '' } })).note).toBeNull();
     for (const url of ['http://gpu.example.com:7878', 'http://172.16.example.com:7878', 'http://169.254.example.com:7878', 'http://10.example.com:7878'])
       expect((await cn.connectCloud({ provider: 'remote', name: url, values: { url, token: '' } })).note).toContain('unencrypted');
+  });
+
+  it('keeps replacement SSE subscribers after closing an old subscription twice and preserves connection receiver', async () => {
+    const hub = new EventHub<(v: string) => void>();
+    const got: string[] = [];
+    const off1 = hub.subscribe('a', (v) => got.push(`1:${v}`));
+    off1();
+    const off2 = hub.subscribe('a', (v) => got.push(`2:${v}`));
+    off1();
+    hub.emit('a', (fn) => fn('ping'));
+    off2();
+    expect(got).toEqual(['2:ping']);
+
+    const api = mk();
+    const logs: string[] = [];
+    const close1 = api.runEvents('run_q7c5', { log: (l) => logs.push(`old:${l.message}`) });
+    close1();
+    const close2 = api.runEvents('run_q7c5', { log: (l) => logs.push(`new:${l.message}`) });
+    close1();
+    await api.moveRun('run_q7c5', { action: 'up' });
+    close2();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/^new:/);
+
+    const seen: string[] = [];
+    const mkHandler = (tag: string) => ({
+      tag,
+      connection(this: { tag: string }, s: 'open' | 'reconnecting') { seen.push(`${this.tag}:${s}`); },
+    });
+    const offLabel = api.labelEvents((await api.labelJobs())[0]!.id, mkHandler('label'));
+    const offBench = api.benchEvents((await api.benches())[0]!.id, mkHandler('bench'));
+    vi.advanceTimersByTime(50);
+    offLabel();
+    offBench();
+    expect(seen).toEqual(['label:open', 'bench:open']);
   });
 });
