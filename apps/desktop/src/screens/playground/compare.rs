@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU64;
 
 use folo_ui::{Bounds, Pixels};
 
+use super::box_class_name;
 use crate::api::{Model, PredictResponse, ScoredBox, Timing};
 use crate::store::Load;
 
@@ -50,8 +51,7 @@ pub enum CompareClassFilter {
     OnlyB,
 }
 
-/// Completed prediction request parameters so stale cached results (old device, IoU, floor, or
-/// per-class overrides) are never reused on re-enable or exported under mismatched thresholds.
+/// Completed prediction request parameters so stale cached results are never reused or exported.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayPredMeta {
     pub image_gen: u64,
@@ -86,7 +86,7 @@ impl PlayPredMeta {
 /// All Model B and comparison state held by `FoloApp` for Playground A/B compare.
 pub struct PlayCompareState {
     pub enabled: bool,
-    /// Completed parameters of Model A's current `play_pred` (set only on `Ok`, cleared on `Err`/reset).
+    /// Completed parameters of Model A's current `play_pred`.
     pub pred_a_meta: Option<PlayPredMeta>,
     /// Model B id; reconciled against the loaded model list just like `play_model`.
     pub model_b: Option<String>,
@@ -98,7 +98,7 @@ pub struct PlayCompareState {
     pub pred_b_pending: bool,
     pub pred_b_dim: bool,
     pub pred_b_for: Option<(u64, String)>,
-    /// Completed parameters of Model B's current `pred_b` (set only on `Ok`, cleared on `Err`/reset).
+    /// Completed parameters of Model B's current `pred_b`.
     pub pred_b_meta: Option<PlayPredMeta>,
     pub pred_b_seq: u64,
     pub fetched_floor_b: f32,
@@ -142,46 +142,35 @@ impl Default for PlayCompareState {
 impl PlayCompareState {
     /// Resets transient prediction and hover state when switching backend sources.
     pub fn reset_for_backend(&mut self) {
-        self.enabled = false;
-        self.pred_a_meta = None;
-        self.model_b = None;
-        self.model_b_run = None;
-        self.model_b_gone = None;
-        self.pred_b = Load::Idle;
-        self.pred_b_pending = false;
-        self.pred_b_dim = false;
-        self.pred_b_for = None;
-        self.pred_b_meta = None;
-        self.fetched_floor_b = 0.05;
-        self.fetched_per_class_b.clear();
-        self.pred_b_seq += 1;
-        let _ = crate::local::Ticket::take(&self.line_b);
-        self.hover_b = None;
-        self.hover_b_from_stage = false;
-        self.side_tab = CompareSideTab::Summary;
-        self.class_filter = CompareClassFilter::All;
+        let (pred_b_seq, line_b, view_b) =
+            (self.pred_b_seq + 1, Arc::clone(&self.line_b), Rc::clone(&self.view_b));
+        let _ = crate::local::Ticket::take(&line_b);
+        *self = Self { pred_b_seq, line_b, view_b, ..Self::default() };
     }
 
     pub fn clear_hover(&mut self) {
-        self.hover_b = None;
-        self.hover_b_from_stage = false;
+        (self.hover_b, self.hover_b_from_stage) = (None, false);
     }
 }
 
 /// Per-class detection comparison row matched by class name.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CompareClassRow {
     pub name: String,
     /// Class index for palette color swatch (prefers Model A's class index, then Model B's).
+    #[serde(skip)]
     pub color_class: u32,
     pub count_a: Option<usize>,
     pub count_b: Option<usize>,
     pub delta: Option<isize>,
     /// Class-diff bucket (`Both`, `OnlyA`, `OnlyB`) when both models are loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<CompareClassStatus>,
     /// Mean confidence of Model A's visible detections in this class (when count_a > 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_score_a: Option<f32>,
     /// Mean confidence of Model B's visible detections in this class (when count_b > 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_score_b: Option<f32>,
 }
 
@@ -198,8 +187,7 @@ pub struct CompareSummary {
     pub cold_a: Option<bool>,
     /// Whether Model B's prediction included a cold start / model warm-up.
     pub cold_b: Option<bool>,
-    /// `latency_a_ms / latency_b_ms` (> 1 means Model B is faster than Model A). Suppressed (`None`)
-    /// whenever either side was a cold start so warm-up overhead is not mistaken for a speed gap.
+    /// `latency_a_ms / latency_b_ms` (> 1 means Model B is faster); suppressed on cold start.
     pub speedup_ratio: Option<f64>,
     pub shared_classes: Vec<String>,
     pub only_a_classes: Vec<String>,
@@ -208,34 +196,22 @@ pub struct CompareSummary {
 }
 
 impl CompareSummary {
-    /// Returns class rows matching `filter` (`All` keeps every row; `Both`/`OnlyA`/`OnlyB`
-    /// require both models loaded and match the row's [`CompareClassStatus`]).
+    /// Returns class rows matching `filter`.
     pub fn filtered_classes(&self, filter: CompareClassFilter) -> Vec<&CompareClassRow> {
-        match filter {
-            CompareClassFilter::All => self.classes.iter().collect(),
-            CompareClassFilter::Both => {
-                self.classes.iter().filter(|r| r.status == Some(CompareClassStatus::Both)).collect()
-            }
-            CompareClassFilter::OnlyA => {
-                self.classes.iter().filter(|r| r.status == Some(CompareClassStatus::OnlyA)).collect()
-            }
-            CompareClassFilter::OnlyB => {
-                self.classes.iter().filter(|r| r.status == Some(CompareClassStatus::OnlyB)).collect()
-            }
-        }
+        let want = match filter {
+            CompareClassFilter::All => return self.classes.iter().collect(),
+            CompareClassFilter::Both => CompareClassStatus::Both,
+            CompareClassFilter::OnlyA => CompareClassStatus::OnlyA,
+            CompareClassFilter::OnlyB => CompareClassStatus::OnlyB,
+        };
+        self.classes.iter().filter(|r| r.status == Some(want)).collect()
     }
 }
 
 /// Picks a sensible default Model B for `model_a`: prefers another model with the same class
-/// list (e.g. `folo-n` vs `folo-s` on the same dataset), then any other distinct model, falling
-/// back to `model_a` in single-model workspaces.
+/// list, then any other distinct model, falling back to `model_a` in single-model workspaces.
 pub fn pick_default_model_b<'a>(model_a: Option<&Model>, models: &'a [Model]) -> Option<&'a Model> {
-    if models.is_empty() {
-        return None;
-    }
-    let Some(a) = model_a else {
-        return models.get(1).or_else(|| models.first());
-    };
+    let Some(a) = model_a else { return models.get(1).or_else(|| models.first()) };
     models
         .iter()
         .find(|m| m.id != a.id && m.classes == a.classes)
@@ -245,125 +221,98 @@ pub fn pick_default_model_b<'a>(model_a: Option<&Model>, models: &'a [Model]) ->
 }
 
 /// Summarizes detection count delta, latency A vs B, and shared/unique class breakdowns.
-/// Pending or failed sides are passed as `None` so unavailable results never fabricate zero counts.
 pub fn summarize_comparison(
     boxes_a: Option<&[&ScoredBox]>,
     boxes_b: Option<&[&ScoredBox]>,
     pred_a: Option<&PredictResponse>,
     pred_b: Option<&PredictResponse>,
 ) -> CompareSummary {
-    let has_a = pred_a.is_some() && boxes_a.is_some();
-    let has_b = pred_b.is_some() && boxes_b.is_some();
-
+    let (has_a, has_b) = (pred_a.is_some() && boxes_a.is_some(), pred_b.is_some() && boxes_b.is_some());
     #[derive(Default)]
-    struct ClassAccum {
-        color_class: u32,
-        count_a: usize,
-        sum_a: f64,
-        fin_a: usize,
-        count_b: usize,
-        sum_b: f64,
-        fin_b: usize,
+    struct SideAcc {
+        count: usize,
+        sum: f64,
+        fin: usize,
     }
-    let mut by_name: BTreeMap<String, ClassAccum> = BTreeMap::new();
-    if let Some(boxes) = boxes_a.filter(|_| has_a) {
-        for b in boxes {
-            let key = if b.name.trim().is_empty() { format!("class {}", b.class) } else { b.name.clone() };
-            let (s, fin) = if b.score.is_finite() { (f64::from(b.score), 1) } else { (0.0, 0) };
-            let entry = by_name
-                .entry(key)
-                .or_insert_with(|| ClassAccum { color_class: b.class, ..Default::default() });
-            entry.count_a += 1;
-            entry.sum_a += s;
-            entry.fin_a += fin;
-        }
-    }
-    if let Some(boxes) = boxes_b.filter(|_| has_b) {
-        for b in boxes {
-            let key = if b.name.trim().is_empty() { format!("class {}", b.class) } else { b.name.clone() };
-            let (s, fin) = if b.score.is_finite() { (f64::from(b.score), 1) } else { (0.0, 0) };
-            let entry = by_name
-                .entry(key)
-                .or_insert_with(|| ClassAccum { color_class: b.class, ..Default::default() });
-            entry.count_b += 1;
-            entry.sum_b += s;
-            entry.fin_b += fin;
-        }
-    }
-
-    let mut shared_classes = Vec::new();
-    let mut only_a_classes = Vec::new();
-    let mut only_b_classes = Vec::new();
-    if has_a && has_b {
-        for (name, acc) in &by_name {
-            match (acc.count_a > 0, acc.count_b > 0) {
-                (true, true) => shared_classes.push(name.clone()),
-                (true, false) => only_a_classes.push(name.clone()),
-                (false, true) => only_b_classes.push(name.clone()),
-                (false, false) => {}
+    let mut by_name: BTreeMap<String, (u32, [SideAcc; 2])> = BTreeMap::new();
+    for (side, boxes) in [(0, boxes_a.filter(|_| has_a)), (1, boxes_b.filter(|_| has_b))] {
+        for b in boxes.into_iter().flatten() {
+            let acc = &mut by_name
+                .entry(box_class_name(b).into_owned())
+                .or_insert_with(|| (b.class, Default::default()))
+                .1[side];
+            acc.count += 1;
+            if b.score.is_finite() {
+                acc.sum += f64::from(b.score);
+                acc.fin += 1;
             }
         }
     }
 
+    let (mut shared_classes, mut only_a_classes, mut only_b_classes) = (Vec::new(), Vec::new(), Vec::new());
     let mut classes: Vec<CompareClassRow> = by_name
         .into_iter()
-        .map(|(name, acc)| {
-            let status = if has_a && has_b {
-                match (acc.count_a > 0, acc.count_b > 0) {
-                    (true, true) => Some(CompareClassStatus::Both),
-                    (true, false) => Some(CompareClassStatus::OnlyA),
-                    (false, true) => Some(CompareClassStatus::OnlyB),
+        .map(|(name, (color_class, [a, b]))| {
+            let status = (has_a && has_b)
+                .then(|| match (a.count > 0, b.count > 0) {
+                    (true, true) => {
+                        shared_classes.push(name.clone());
+                        Some(CompareClassStatus::Both)
+                    }
+                    (true, false) => {
+                        only_a_classes.push(name.clone());
+                        Some(CompareClassStatus::OnlyA)
+                    }
+                    (false, true) => {
+                        only_b_classes.push(name.clone());
+                        Some(CompareClassStatus::OnlyB)
+                    }
                     (false, false) => None,
-                }
-            } else {
-                None
-            };
+                })
+                .flatten();
             CompareClassRow {
                 name,
-                color_class: acc.color_class,
-                count_a: has_a.then_some(acc.count_a),
-                count_b: has_b.then_some(acc.count_b),
-                delta: (has_a && has_b).then_some(acc.count_b as isize - acc.count_a as isize),
+                color_class,
+                count_a: has_a.then_some(a.count),
+                count_b: has_b.then_some(b.count),
+                delta: (has_a && has_b).then_some(b.count as isize - a.count as isize),
                 status,
-                mean_score_a: (has_a && acc.fin_a > 0).then(|| (acc.sum_a / acc.fin_a as f64) as f32),
-                mean_score_b: (has_b && acc.fin_b > 0).then(|| (acc.sum_b / acc.fin_b as f64) as f32),
+                mean_score_a: (has_a && a.fin > 0).then(|| (a.sum / a.fin as f64) as f32),
+                mean_score_b: (has_b && b.fin > 0).then(|| (b.sum / b.fin as f64) as f32),
             }
         })
         .collect();
     classes.sort_by(|x, y| {
-        let dx = x.delta.map_or(-1, isize::abs);
-        let dy = y.delta.map_or(-1, isize::abs);
-        let sx = x.count_a.unwrap_or(0) + x.count_b.unwrap_or(0);
-        let sy = y.count_a.unwrap_or(0) + y.count_b.unwrap_or(0);
-        dy.cmp(&dx).then_with(|| sy.cmp(&sx)).then_with(|| x.name.cmp(&y.name))
+        y.delta
+            .map_or(-1, isize::abs)
+            .cmp(&x.delta.map_or(-1, isize::abs))
+            .then_with(|| {
+                (y.count_a.unwrap_or(0) + y.count_b.unwrap_or(0))
+                    .cmp(&(x.count_a.unwrap_or(0) + x.count_b.unwrap_or(0)))
+            })
+            .then_with(|| x.name.cmp(&y.name))
     });
 
-    let count_a = boxes_a.filter(|_| has_a).map(<[&ScoredBox]>::len);
-    let count_b = boxes_b.filter(|_| has_b).map(<[&ScoredBox]>::len);
-    let count_delta = count_a.zip(count_b).map(|(a, b)| b as isize - a as isize);
-
+    let (count_a, count_b) = (
+        boxes_a.filter(|_| has_a).map(<[&ScoredBox]>::len),
+        boxes_b.filter(|_| has_b).map(<[&ScoredBox]>::len),
+    );
     let latency_a_ms = pred_a.map(|p| p.timing.total_ms).filter(|v| v.is_finite());
     let latency_b_ms = pred_b.map(|p| p.timing.total_ms).filter(|v| v.is_finite());
-    let cold_a = pred_a.map(|p| p.cold);
-    let cold_b = pred_b.map(|p| p.cold);
+    let (cold_a, cold_b) = (pred_a.map(|p| p.cold), pred_b.map(|p| p.cold));
     let any_cold = cold_a.unwrap_or(false) || cold_b.unwrap_or(false);
-    let latency_delta_ms = latency_a_ms.zip(latency_b_ms).map(|(a, b)| b - a);
-    let speedup_ratio = if any_cold {
-        None
-    } else {
-        latency_a_ms.zip(latency_b_ms).filter(|&(a, b)| a > 0.0 && b > 0.0).map(|(a, b)| a / b)
-    };
-
     CompareSummary {
         count_a,
         count_b,
-        count_delta,
+        count_delta: count_a.zip(count_b).map(|(a, b)| b as isize - a as isize),
         latency_a_ms,
         latency_b_ms,
-        latency_delta_ms,
+        latency_delta_ms: latency_a_ms.zip(latency_b_ms).map(|(a, b)| b - a),
         cold_a,
         cold_b,
-        speedup_ratio,
+        speedup_ratio: (!any_cold)
+            .then(|| latency_a_ms.zip(latency_b_ms).filter(|&(a, b)| a > 0.0 && b > 0.0).map(|(a, b)| a / b))
+            .flatten(),
         shared_classes,
         only_a_classes,
         only_b_classes,
@@ -374,38 +323,30 @@ pub fn summarize_comparison(
 /// Formats a signed integer delta (`+3`, `-2`, `0`, or `—` when unavailable).
 pub fn format_signed_delta(delta: Option<isize>) -> String {
     match delta {
-        None => "—".to_string(),
+        None => "—".into(),
         Some(d) if d > 0 => format!("+{d}"),
         Some(d) => d.to_string(),
     }
 }
 
-/// Formats latency comparison between Model A and Model B (`-4.2 ms · B 1.6× faster`, `+8.4 ms`,
-/// or a warm-up notice when either side included a cold start).
+/// Formats latency comparison between Model A and Model B.
 pub fn format_latency_comparison(summary: &CompareSummary) -> String {
-    let Some(delta) = summary.latency_delta_ms else {
-        return "—".to_string();
-    };
+    let Some(delta) = summary.latency_delta_ms else { return "—".into() };
     match (summary.cold_a.unwrap_or(false), summary.cold_b.unwrap_or(false)) {
-        (true, true) => return "Warm-up (A & B)".to_string(),
-        (true, false) => return "Warm-up (A)".to_string(),
-        (false, true) => return "Warm-up (B)".to_string(),
+        (true, true) => return "Warm-up (A & B)".into(),
+        (true, false) => return "Warm-up (A)".into(),
+        (false, true) => return "Warm-up (B)".into(),
         (false, false) => {}
     }
     if delta.abs() < 0.05 {
-        return "Same latency".to_string();
+        return "Same latency".into();
     }
-    let sign = if delta > 0.0 { "+" } else { "-" };
-    let diff = format!("{sign}{:.1} ms", delta.abs());
-    if let Some(ratio) = summary.speedup_ratio {
-        if ratio >= 1.15 {
-            return format!("{diff} · B {ratio:.1}× faster");
-        }
-        if ratio <= 1.0 / 1.15 {
-            return format!("{diff} · A {:.1}× faster", 1.0 / ratio);
-        }
+    let diff = format!("{}{:.1} ms", if delta > 0.0 { "+" } else { "-" }, delta.abs());
+    match summary.speedup_ratio {
+        Some(r) if r >= 1.15 => format!("{diff} · B {r:.1}× faster"),
+        Some(r) if r <= 1.0 / 1.15 => format!("{diff} · A {:.1}× faster", 1.0 / r),
+        _ => diff,
     }
-    diff
 }
 
 /// Two-line Compare PNG pane caption: model identity (`title`) and count/timing (`meta`).
@@ -430,19 +371,18 @@ pub fn compare_pane_caption_parts(
     total_ms: Option<f64>,
     cold: bool,
 ) -> ComparePaneCaption {
-    let title = format!("{side} · {model_name}");
     let meta = match count {
-        None => "unavailable".to_string(),
+        None => "unavailable".into(),
         Some(n) => {
-            let det = if n == 1 { "1 det".to_string() } else { format!("{n} dets") };
-            match total_ms {
-                Some(ms) if ms.is_finite() && cold => format!("{det} · {ms:.1} ms (cold)"),
-                Some(ms) if ms.is_finite() => format!("{det} · {ms:.1} ms"),
-                _ => det,
+            let det = if n == 1 { "1 det".into() } else { format!("{n} dets") };
+            match total_ms.filter(|ms| ms.is_finite()) {
+                Some(ms) if cold => format!("{det} · {ms:.1} ms (cold)"),
+                Some(ms) => format!("{det} · {ms:.1} ms"),
+                None => det,
             }
         }
     };
-    ComparePaneCaption { title, meta }
+    ComparePaneCaption { title: format!("{side} · {model_name}"), meta }
 }
 
 /// Side payload for structured Compare JSON export.
@@ -456,8 +396,6 @@ pub struct CompareSideExport<'a> {
 }
 
 /// Formats Compare A/B predictions and delta summary as pretty-printed JSON.
-/// Each side includes its `cold` warm-up flag, and `comparison` carries `cold_a`/`cold_b`
-/// with `speedup_ratio: null` whenever either side was a cold start.
 #[allow(clippy::too_many_arguments)]
 pub fn compare_detections_json(
     image: &str,
@@ -482,19 +420,6 @@ pub fn compare_detections_json(
         only_b: usize,
     }
     #[derive(serde::Serialize)]
-    struct ClassExport<'a> {
-        name: &'a str,
-        count_a: Option<usize>,
-        count_b: Option<usize>,
-        delta: Option<isize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status: Option<CompareClassStatus>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mean_score_a: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mean_score_b: Option<f32>,
-    }
-    #[derive(serde::Serialize)]
     struct SummaryExport<'a> {
         count_a: Option<usize>,
         count_b: Option<usize>,
@@ -510,7 +435,7 @@ pub fn compare_detections_json(
         shared_classes: &'a [String],
         only_a_classes: &'a [String],
         only_b_classes: &'a [String],
-        classes: Vec<ClassExport<'a>>,
+        classes: &'a [CompareClassRow],
     }
     #[derive(serde::Serialize)]
     struct SideJson<'a> {
@@ -541,7 +466,6 @@ pub fn compare_detections_json(
         a: Option<SideJson<'a>>,
         b: Option<SideJson<'a>>,
     }
-
     fn to_side<'a>(s: &CompareSideExport<'a>) -> SideJson<'a> {
         SideJson {
             model: s.model,
@@ -555,7 +479,7 @@ pub fn compare_detections_json(
         }
     }
 
-    let payload = CompareExport {
+    Ok(serde_json::to_string_pretty(&CompareExport {
         mode: "compare",
         image,
         image_size: ImageDims { width: image_size.0, height: image_size.1 },
@@ -581,24 +505,11 @@ pub fn compare_detections_json(
             shared_classes: &summary.shared_classes,
             only_a_classes: &summary.only_a_classes,
             only_b_classes: &summary.only_b_classes,
-            classes: summary
-                .classes
-                .iter()
-                .map(|c| ClassExport {
-                    name: &c.name,
-                    count_a: c.count_a,
-                    count_b: c.count_b,
-                    delta: c.delta,
-                    status: c.status,
-                    mean_score_a: c.mean_score_a,
-                    mean_score_b: c.mean_score_b,
-                })
-                .collect(),
+            classes: &summary.classes,
         },
         a: a.map(to_side),
         b: b.map(to_side),
-    };
-    Ok(serde_json::to_string_pretty(&payload)?)
+    })?)
 }
 
 #[cfg(test)]
