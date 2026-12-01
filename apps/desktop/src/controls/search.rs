@@ -1,19 +1,18 @@
-//! Inline search field with a leading search icon, focus ring, and a clear button when non-empty.
+//! Inline search field with leading search icon, focus ring, and clear button when non-empty.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Entity, Focusable, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, SharedString, Styled, Window, div, px,
 };
 
 use crate::app::{FoloApp, act, focus_ring};
 use crate::input::TextInput;
 use crate::theme::{radius, size as tsize, theme, ty};
 use crate::ui::icon;
+use crate::ui::ui_ext::LayoutExt;
 
 impl FoloApp {
-    /// A single-line search input for list and log toolbars, with a clear (`×`) button while
-    /// non-empty. `key` prefixes the clear button's focus key (`{key}-clear`).
     pub fn search_field(
         &self,
         key: &str,
@@ -25,29 +24,23 @@ impl FoloApp {
         let t = theme(cx);
         let fh = input.read(cx).focus_handle(cx);
         let ring = self.ring(&fh, window);
-        let has_text = !input.read(cx).text().is_empty();
-        let clear = has_text.then(|| {
-            let to_clear = input.clone();
-            let clear_key = format!("{key}-clear");
-            let clear_ring = self.ring(&self.fh(clear_key.clone(), cx), window);
+        let clear = (!input.read(cx).text().is_empty()).then(|| {
+            let (to_clear, clear_key) = (input.clone(), format!("{key}-clear"));
             let el = div()
                 .id(SharedString::from(clear_key.clone()))
-                .w(px(20.))
-                .h(px(20.))
-                .flex()
+                .size(px(20.))
+                .center()
                 .flex_none()
-                .items_center()
-                .justify_center()
                 .rounded(px(radius::SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_hover))
-                .tooltip(super::tip("Clear search", None))
-                .when(clear_ring, |d| d.child(super::focus_tip(&t, "Clear search", 20.)))
                 .child(icon("icons/x.svg", 12., t.text_tertiary));
-            self.bind(
+            self.bind_with_tip(
                 el,
                 &clear_key,
                 radius::SM,
+                "Clear search",
+                20.,
                 window,
                 cx,
                 act(move |_, w, cx| {
@@ -64,9 +57,8 @@ impl FoloApp {
             .w(px(width))
             .h(px(tsize::CONTROL_MD))
             .px(px(10.))
-            .flex()
+            .row()
             .flex_none()
-            .items_center()
             .gap(px(6.))
             .rounded(px(radius::MD))
             .bg(t.bg_raised)
@@ -75,10 +67,7 @@ impl FoloApp {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, _: &MouseDownEvent, w, cx| {
-                    w.focus(&focus_fh);
-                    cx.notify();
-                }),
+                cx.listener(move |_, _: &MouseDownEvent, w, cx| (w.focus(&focus_fh), cx.notify()).0),
             )
             .when(ring, |d| d.child(focus_ring(&t, radius::MD)))
             .child(icon("icons/search.svg", 14., t.text_tertiary))

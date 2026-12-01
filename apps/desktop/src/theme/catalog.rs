@@ -1,8 +1,4 @@
-//! The themes to pick from and the user's choice (design/THEMES.md, Choosing a theme): the mode
-//! (Dark, Light or System) and, separately, the theme each mode uses. Built-in themes come from
-//! tokens.json in its order; custom ones from `<FOLO_HOME or ~/.folo>/themes/*.json`, after them by
-//! name. A stored id that no longer exists shows the mode's default and stays stored, so installing
-//! that theme again brings it back.
+//! Theme catalog and user selection rules (built-ins in tokens.json order, then custom themes).
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +6,7 @@ use super::custom::{self, CustomTheme};
 use super::tokens::THEMES;
 use super::{Colors, Mode, Theme, ThemeId};
 
-/// The user's mode: Dark, Light, or System (follows the OS appearance live).
+/// User mode preference: Dark, Light, or System (follows OS appearance live).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModePref {
     Dark,
@@ -19,7 +15,7 @@ pub enum ModePref {
 }
 
 impl ModePref {
-    /// `dark`, `light` or `system` (desktop.json's `theme`, `--theme`).
+    /// Parse `"dark"`, `"light"`, or `"system"`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "dark" => Some(Self::Dark),
@@ -47,8 +43,7 @@ impl From<Mode> for ModePref {
     }
 }
 
-/// What the user picked: the mode and the theme of each mode (ids, kept as stored even when no such
-/// theme is installed).
+/// Stored user theme preference: mode and per-mode theme ids (unknown ids stay stored).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemePrefs {
     pub mode: ModePref,
@@ -67,7 +62,7 @@ impl Default for ThemePrefs {
 }
 
 impl ThemePrefs {
-    /// The mode in effect, with the OS's appearance now (`system_dark`) for System.
+    /// Effective mode given current OS appearance (`system_dark`).
     pub fn mode_now(&self, system_dark: bool) -> Mode {
         match self.mode {
             ModePref::Dark => Mode::Dark,
@@ -77,7 +72,7 @@ impl ThemePrefs {
         }
     }
 
-    /// The theme id stored for `mode`.
+    /// Stored theme id for `mode`.
     pub fn slot(&self, mode: Mode) -> &str {
         match mode {
             Mode::Dark => &self.dark,
@@ -85,19 +80,18 @@ impl ThemePrefs {
         }
     }
 
-    /// Picks theme `id` of mode `mode`: it becomes that mode's theme, and the mode switches to it
-    /// unless it is System (then the choice applies whenever that mode is in effect).
+    /// Pick theme `id` for `mode`, switching active mode unless `System`.
     pub fn pick(&mut self, mode: Mode, id: &str) {
-        match mode {
-            Mode::Dark => self.dark = id.to_string(),
-            Mode::Light => self.light = id.to_string(),
-        }
+        *match mode {
+            Mode::Dark => &mut self.dark,
+            Mode::Light => &mut self.light,
+        } = id.to_string();
         if self.mode != ModePref::System {
             self.mode = mode.into();
         }
     }
 
-    /// Ctrl Shift L: the other mode than the one in effect, as an explicit Dark or Light.
+    /// Toggle to the opposite explicit mode (Dark/Light).
     pub fn toggle(&mut self, system_dark: bool) {
         self.mode = match self.mode_now(system_dark) {
             Mode::Dark => ModePref::Light,
@@ -105,8 +99,7 @@ impl ThemePrefs {
         };
     }
 
-    /// `--theme`: a mode (`dark`, `light`, `system`), or a theme id of `catalog` (`midnight`: mode
-    /// Dark with Midnight). `false` when it is neither, and nothing changes.
+    /// Apply `--theme`: a mode name or a theme id in `catalog`. Returns `false` if unrecognized.
     pub fn apply_arg(&mut self, arg: &str, catalog: &Catalog) -> bool {
         if let Some(m) = ModePref::parse(arg) {
             self.mode = m;
@@ -121,7 +114,7 @@ impl ThemePrefs {
     }
 }
 
-/// One theme the user can pick.
+/// One selectable theme entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeEntry {
     pub id: String,
@@ -130,9 +123,9 @@ pub struct ThemeEntry {
     pub description: String,
     pub colors: Colors,
     pub custom: bool,
-    /// A custom theme's base (a built-in id); empty for a built-in.
+    /// Built-in base id for custom themes; empty for built-ins.
     pub base: String,
-    /// The file a custom theme was read from (its name); empty for a built-in.
+    /// Source filename for custom themes; empty for built-ins.
     pub file: String,
 }
 
@@ -142,22 +135,18 @@ impl ThemeEntry {
     }
 }
 
-/// A theme file that wasn't installed, and why.
+/// A custom theme file that failed to load or validate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
-    /// The file's name.
     pub file: String,
-    /// `path: what`, from [`custom::parse`], or why the file couldn't be read.
     pub error: String,
 }
 
-/// The themes to pick from: built-ins in tokens.json's order, then custom ones by name.
+/// Built-in themes in tokens.json order followed by custom themes sorted by name.
 #[derive(Clone, Debug)]
 pub struct Catalog {
     entries: Vec<ThemeEntry>,
-    /// The folder custom themes were read from (`None`: none were read).
     pub folder: Option<PathBuf>,
-    /// The files there that failed, in file name order.
     pub failed: Vec<Failed>,
 }
 
@@ -167,23 +156,21 @@ impl Default for Catalog {
     }
 }
 
-/// A theme file larger than this, 1 MiB (1 048 576 bytes), is refused; at most one byte more is
-/// read (a theme is a few kB; Studio and design/contrast.mjs refuse the same size).
+/// Maximum custom theme file size (1 MiB).
 const MAX_FILE: u64 = 1 << 20;
 
-/// `path` as the platform writes it, one separator throughout: a `FOLO_HOME` of `D:/x` joined with
-/// `themes` reads `D:\x\themes` on Windows, not `D:/x\themes`.
+/// Format `path` with platform separators.
 pub fn display_path(path: &Path) -> String {
     path.components().collect::<PathBuf>().display().to_string()
 }
 
-/// `<FOLO_HOME or ~/.folo>/themes`: where Desktop reads custom themes from.
+/// `<FOLO_HOME or ~/.folo>/themes`.
 pub fn custom_folder() -> PathBuf {
     folo_api::weights::home_dir().join("themes")
 }
 
 impl Catalog {
-    /// The built-in themes alone.
+    /// Built-in themes only.
     pub fn builtin() -> Self {
         let entries = THEMES
             .iter()
@@ -201,13 +188,11 @@ impl Catalog {
         Self { entries, folder: None, failed: Vec::new() }
     }
 
-    /// The built-ins and `custom` (in load order: a later theme with an id already there replaces it).
     #[cfg(test)]
     pub fn with_custom(custom: Vec<CustomTheme>) -> Self {
         Self::with_files(custom.into_iter().map(|t| (String::new(), t)).collect())
     }
 
-    /// [`Self::with_custom`] of themes read from files: `(file name, theme)`.
     fn with_files(custom: Vec<(String, CustomTheme)>) -> Self {
         let mut c = Self::builtin();
         let mut extra: Vec<ThemeEntry> = Vec::new();
@@ -224,17 +209,15 @@ impl Catalog {
                 file,
             });
         }
-        // By lower-cased name, then id, both by code point (design/THEMES.md; Studio's themeCatalog).
+        // Code-point order of lower-cased name, then id (matches Studio's themeCatalog).
         extra.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
         c.entries.extend(extra);
         c
     }
 
-    /// The built-ins and every valid `*.json` in `folder`, read in file name order; a missing folder
-    /// is no custom themes. Small files: fast enough at start, Reload reads it off the UI thread.
+    /// Load built-ins plus every valid `*.json` in `folder` (in filename order).
     pub fn load(folder: &Path) -> Self {
-        let mut themes = Vec::new();
-        let mut failed = Vec::new();
+        let (mut themes, mut failed) = (Vec::new(), Vec::new());
         match std::fs::read_dir(folder) {
             Ok(dir) => {
                 let mut files: Vec<PathBuf> = dir
@@ -266,7 +249,6 @@ impl Catalog {
         &self.entries
     }
 
-    /// The themes of `mode`, in the order they are listed.
     pub fn of_mode(&self, mode: Mode) -> impl Iterator<Item = &ThemeEntry> {
         self.entries.iter().filter(move |e| e.mode == mode)
     }
@@ -275,33 +257,28 @@ impl Catalog {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    /// How many custom themes are installed.
     #[cfg(test)]
     pub fn custom_count(&self) -> usize {
         self.custom().count()
     }
 
-    /// The custom themes, in the order they are listed (by name).
     pub fn custom(&self) -> impl Iterator<Item = &ThemeEntry> {
         self.entries.iter().filter(|e| e.custom)
     }
 
-    /// What a custom theme is, for its line under Settings › Custom themes, as Studio says it:
-    /// `["Dark", "based on Midnight"]`; the base is left out when it is the mode's default.
+    /// Summary tags for a custom theme (`["Dark", "based on Midnight"]`, omitting default bases).
     pub fn facts(&self, e: &ThemeEntry) -> Vec<String> {
-        let mode = match e.mode {
-            Mode::Dark => "Dark",
-            Mode::Light => "Light",
-        };
-        let mut facts = vec![mode.to_string()];
+        let mut facts = vec![match e.mode {
+            Mode::Dark => "Dark".to_string(),
+            Mode::Light => "Light".to_string(),
+        }];
         if let Some(base) = self.get(&e.base).filter(|b| !b.custom && b.id != e.mode.default_theme()) {
             facts.push(format!("based on {}", base.name));
         }
         facts
     }
 
-    /// The theme `prefs` shows for `mode`: its stored id when a theme of that mode has it, else the
-    /// mode's default.
+    /// Entry shown for `mode`: the stored id if present in `mode`, else the mode's default.
     pub fn entry_for(&self, prefs: &ThemePrefs, mode: Mode) -> &ThemeEntry {
         let id = prefs.slot(mode);
         self.of_mode(mode)
@@ -310,20 +287,18 @@ impl Catalog {
             .expect("the default themes are built in")
     }
 
-    /// The theme to show for `prefs` with the OS appearance `system_dark`.
+    /// Resolve `prefs` into the active [`Theme`] given OS appearance `system_dark`.
     pub fn resolve(&self, prefs: &ThemePrefs, system_dark: bool) -> Theme {
         self.entry_for(prefs, prefs.mode_now(system_dark)).theme()
     }
 }
 
-/// Reads and parses one theme file ([`custom::parse_bytes`]), at most [`MAX_FILE`] + 1 bytes of it:
-/// the limit holds at the read itself (a file that grew, or was replaced, after the folder was
-/// listed still costs no more).
+/// Read and parse one theme file, stopping one byte past [`MAX_FILE`].
 pub(super) fn read_theme(path: &Path) -> Result<CustomTheme, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| format!("(file): couldn't read ({e})"))?;
+    let io_err = |e| format!("(file): couldn't read ({e})");
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(|e| format!("(file): couldn't read ({e})"))?;
+    std::fs::File::open(path).map_err(io_err)?.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(io_err)?;
     if bytes.len() as u64 > MAX_FILE {
         return Err("(file): larger than 1 MB; not a theme".into());
     }
@@ -341,6 +316,10 @@ mod tests {
         )
     }
 
+    fn write_file(folder: &Path, name: &str, body: impl AsRef<[u8]>) {
+        std::fs::write(folder.join(name), body).unwrap();
+    }
+
     #[test]
     fn builtins_keep_the_token_order_and_defaults_come_first() {
         let c = Catalog::builtin();
@@ -348,22 +327,18 @@ mod tests {
         assert_eq!(ids, ["dark", "midnight", "dim", "contrast-dark", "light", "paper", "contrast-light"]);
         assert_eq!(c.of_mode(Mode::Dark).next().unwrap().id, "dark");
         assert_eq!(c.of_mode(Mode::Light).next().unwrap().id, "light");
-        // The defaults are the base palettes, untouched.
         assert_eq!(c.get("dark").unwrap().colors, super::super::tokens::theme_dark());
         assert_eq!(Theme::new(Mode::Light).id.as_str(), "light");
     }
 
-    /// Ctrl Shift L, the segmented control and the theme selects (design/THEMES.md, Choosing a theme).
     #[test]
     fn mode_and_slot_rules() {
         let mut p = ThemePrefs::default();
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "dark", "light"));
-        // Picking a light theme while Dark switches to Light (and the other way round).
         p.pick(Mode::Light, "paper");
         assert_eq!((p.mode, p.light.as_str()), (ModePref::Light, "paper"));
         p.pick(Mode::Dark, "midnight");
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "midnight", "paper"));
-        // With System the mode stays; the choice applies when that mode is in effect.
         p.mode = ModePref::System;
         p.pick(Mode::Light, "contrast-light");
         assert_eq!(p.mode, ModePref::System);
@@ -371,7 +346,6 @@ mod tests {
         assert_eq!(c.resolve(&p, true).id.as_str(), "midnight");
         assert_eq!(c.resolve(&p, false).id.as_str(), "contrast-light");
         assert_eq!(c.resolve(&p, false).mode, Mode::Light);
-        // The toggle leaves System for the other mode than the one in effect.
         p.toggle(true);
         assert_eq!(p.mode, ModePref::Light);
         p.toggle(true);
@@ -384,7 +358,6 @@ mod tests {
         let p = ThemePrefs { mode: ModePref::Dark, dark: "gone".into(), light: "midnight".into() };
         let c = Catalog::builtin();
         assert_eq!(c.resolve(&p, false).id.as_str(), "dark");
-        // A theme of the other mode in a slot doesn't apply there either.
         assert_eq!(c.entry_for(&p, Mode::Light).id, "light");
         assert_eq!(p.dark, "gone", "kept, so installing it again brings it back");
         let back = Catalog::with_custom(vec![custom::parse(&custom("gone", "Gone", "dark")).unwrap()]);
@@ -397,12 +370,12 @@ mod tests {
         let c = Catalog::with_custom(vec![custom::parse(&custom("night", "Night", "dark")).unwrap()]);
         let mut p = ThemePrefs { mode: ModePref::System, ..Default::default() };
         assert!(p.apply_arg("midnight", &c));
-        assert_eq!((p.mode, p.dark.as_str()), (ModePref::Dark, "midnight"), "mode Dark with Midnight");
+        assert_eq!((p.mode, p.dark.as_str()), (ModePref::Dark, "midnight"));
         assert!(p.apply_arg("paper", &c));
         assert_eq!((p.mode, p.light.as_str(), p.dark.as_str()), (ModePref::Light, "paper", "midnight"));
         assert!(p.apply_arg("system", &c));
         assert_eq!(p.mode, ModePref::System);
-        assert!(p.apply_arg("night", &c), "an installed custom theme");
+        assert!(p.apply_arg("night", &c));
         assert_eq!((p.mode, p.dark.as_str()), (ModePref::Dark, "night"));
         let before = p.clone();
         assert!(!p.apply_arg("bogus", &c));
@@ -413,18 +386,21 @@ mod tests {
     fn the_folder_loads_valid_files_and_names_the_failed_ones() {
         let dir = TestDir::new("desktop-themes");
         let folder = dir.path().join("themes");
-        assert_eq!(Catalog::load(&folder).custom_count(), 0, "no folder: no custom themes, no error");
+        assert_eq!(Catalog::load(&folder).custom_count(), 0);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("b.json"), custom("zeta", "Zeta", "light")).unwrap();
-        std::fs::write(folder.join("a.JSON"), custom("alpha", "alpha", "dark")).unwrap();
-        // Same id as a.JSON, read after it: replaces it.
-        std::fs::write(folder.join("c.json"), custom("alpha", "Alpha two", "dark")).unwrap();
-        std::fs::write(folder.join("d.json"), r##"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "color": {"bg": {"ap": "#000000"}}}"##).unwrap();
-        std::fs::write(folder.join("e.json"), "{ nope").unwrap();
-        std::fs::write(folder.join("notes.txt"), "not a theme").unwrap();
+        write_file(&folder, "b.json", custom("zeta", "Zeta", "light"));
+        write_file(&folder, "a.JSON", custom("alpha", "alpha", "dark"));
+        write_file(&folder, "c.json", custom("alpha", "Alpha two", "dark"));
+        write_file(
+            &folder,
+            "d.json",
+            r##"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "color": {"bg": {"ap": "#000000"}}}"##,
+        );
+        write_file(&folder, "e.json", "{ nope");
+        write_file(&folder, "notes.txt", "not a theme");
         let c = Catalog::load(&folder);
         let ids: Vec<&str> = c.entries().iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids[7..], ["alpha", "zeta"], "custom themes after the built-ins, by name");
+        assert_eq!(ids[7..], ["alpha", "zeta"]);
         assert_eq!(c.get("alpha").unwrap().name, "Alpha two");
         assert_eq!(c.custom_count(), 2);
         assert_eq!(c.of_mode(Mode::Dark).last().unwrap().id, "alpha");
@@ -436,19 +412,21 @@ mod tests {
             ]
         );
         assert_eq!(c.folder.as_deref(), Some(folder.as_path()));
-        // Each custom theme keeps its file (the later one when two share an id) and says what it is.
-        let files = (c.get("alpha").unwrap().file.as_str(), c.get("zeta").unwrap().file.as_str());
-        assert_eq!(files, ("c.json", "b.json"));
-        assert_eq!(c.facts(c.get("zeta").unwrap()), ["Light"], "the mode's default base goes unsaid");
-        let night = r##"{"folo_theme": 1, "id": "n", "name": "N", "mode": "dark", "base": "midnight"}"##;
-        std::fs::write(folder.join("f.json"), night).unwrap();
+        assert_eq!(
+            (c.get("alpha").unwrap().file.as_str(), c.get("zeta").unwrap().file.as_str()),
+            ("c.json", "b.json")
+        );
+        assert_eq!(c.facts(c.get("zeta").unwrap()), ["Light"]);
+        write_file(
+            &folder,
+            "f.json",
+            r##"{"folo_theme": 1, "id": "n", "name": "N", "mode": "dark", "base": "midnight"}"##,
+        );
         let c = Catalog::load(&folder);
         assert_eq!(c.facts(c.get("n").unwrap()), ["Dark", "based on Midnight"]);
         assert_eq!(c.custom().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["alpha", "n", "zeta"]);
     }
 
-    /// The same names as Studio's test (web/src/lib/design/themes.test.ts): code point order of the
-    /// lower-cased names, ties by id; no locale collation.
     #[test]
     fn custom_themes_sort_by_code_point_as_in_studio() {
         let names = ["😀 Smile", "\u{FF21}pple", "éclair", "Ember", "apple", "Same", "same"];
@@ -467,17 +445,17 @@ mod tests {
         let dir = TestDir::new("desktop-themes-edge");
         let folder = dir.path().join("themes");
         std::fs::create_dir_all(&folder).unwrap();
-        // PowerShell 5.1's `Set-Content -Encoding utf8` writes a byte order mark.
-        std::fs::write(folder.join("bom.json"), format!("\u{feff}{}", custom("bom", "Bom", "dark"))).unwrap();
-        // Valid JSON padded past the limit: refused by size, not parsed.
-        let big = format!("{}{}", custom("big", "Big", "dark"), " ".repeat(MAX_FILE as usize));
-        std::fs::write(folder.join("big.json"), big).unwrap();
-        // Exactly the limit is read.
+        write_file(&folder, "bom.json", format!("\u{feff}{}", custom("bom", "Bom", "dark")));
+        write_file(
+            &folder,
+            "big.json",
+            format!("{}{}", custom("big", "Big", "dark"), " ".repeat(MAX_FILE as usize)),
+        );
         let mut edge = custom("edge", "Edge", "dark");
         edge.push_str(&" ".repeat(MAX_FILE as usize - edge.len()));
         assert_eq!(edge.len() as u64, MAX_FILE);
-        std::fs::write(folder.join("edge.json"), edge).unwrap();
-        std::fs::write(folder.join("system.json"), custom("system", "System", "dark")).unwrap();
+        write_file(&folder, "edge.json", edge);
+        write_file(&folder, "system.json", custom("system", "System", "dark"));
         let c = Catalog::load(&folder);
         assert_eq!(c.custom().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["bom", "edge"]);
         assert_eq!(
@@ -487,14 +465,11 @@ mod tests {
                 Failed { file: "system.json".into(), error: "id: \"system\" is reserved".into() },
             ]
         );
-        // So `--theme system` always means the mode.
         let mut p = ThemePrefs::default();
         assert!(p.apply_arg("system", &c));
         assert_eq!(p.mode, ModePref::System);
     }
 
-    /// A file that can't be read says so as the JS readers do: `(file): couldn't read (…)`. A folder
-    /// stands in for it (Windows refuses to open one, Linux to read one).
     #[test]
     fn an_unreadable_file_says_so_as_the_js_readers_do() {
         let dir = TestDir::new("desktop-theme-unreadable");
@@ -505,10 +480,6 @@ mod tests {
     #[test]
     fn folders_show_in_the_platform_form() {
         let shown = display_path(&Path::new("D:/folo-build/x").join("themes"));
-        if cfg!(windows) {
-            assert_eq!(shown, r"D:\folo-build\x\themes");
-        } else {
-            assert_eq!(shown, "D:/folo-build/x/themes");
-        }
+        assert_eq!(shown, if cfg!(windows) { r"D:\folo-build\x\themes" } else { "D:/folo-build/x/themes" });
     }
 }

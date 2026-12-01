@@ -1,10 +1,28 @@
-//! Text on a canvas: painting a label and measuring text.
+//! Canvas text painting, width measurement, and ellipsis fitting.
 
 use std::sync::Arc;
 
-use folo_ui::{App, Hsla, Pixels, Point, SharedString, TextRun, Window, point, px};
+use folo_ui::{
+    App, Font, FontFeatures, Hsla, Pixels, Point, ShapedLine, SharedString, TextRun, Window, point, px,
+};
 
-use crate::theme::SANS;
+use crate::theme::{MONO, SANS};
+
+fn tnum_sans() -> Font {
+    Font { features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])), ..folo_ui::font(SANS) }
+}
+
+fn shape(window: &mut Window, text: &str, size_px: f32, font: Font, color: Hsla) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None)
+}
 
 pub fn paint_text(
     window: &mut Window,
@@ -15,55 +33,23 @@ pub fn paint_text(
     size_px: f32,
     align_right: bool,
 ) -> Pixels {
-    let run = TextRun {
-        len: text.len(),
-        font: folo_ui::Font {
-            features: folo_ui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
-            ..folo_ui::font(SANS)
-        },
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line =
-        window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None);
+    let line = shape(window, text, size_px, tnum_sans(), color);
     let w = line.width;
     let o = if align_right { point(origin.x - w, origin.y) } else { origin };
     let _ = line.paint(o, px(size_px + 4.), window, cx);
     w
 }
 
-/// The width of `text` in Geist Mono at `size_px` (file names and paths), fallbacks included.
+/// Width of `text` in Geist Mono at `size_px` (with fallbacks).
 pub fn mono_width(window: &mut Window, text: &str, size_px: f32) -> Pixels {
-    let run = TextRun {
-        len: text.len(),
-        font: folo_ui::font(crate::theme::MONO),
-        color: folo_ui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None).width
+    shape(window, text, size_px, folo_ui::font(MONO), folo_ui::black()).width
 }
 
 pub fn text_width(window: &mut Window, text: &str, size_px: f32) -> Pixels {
-    let run = TextRun {
-        len: text.len(),
-        font: folo_ui::Font {
-            features: folo_ui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
-            ..folo_ui::font(SANS)
-        },
-        color: folo_ui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None).width
+    shape(window, text, size_px, tnum_sans(), folo_ui::black()).width
 }
 
-/// Fits `text` inside `max_w` (trimming with `"…"` when too wide), or returns `None` when not
-/// even a single character plus `"…"` fits.
+/// Fit `text` inside `max_w` (trimming with `"…"` if needed), or `None` if nothing fits.
 pub fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: Pixels) -> Option<String> {
     if max_w <= px(0.) || text.is_empty() {
         return None;
@@ -79,20 +65,12 @@ pub fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: Pixels) 
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let end = boundaries.get(mid).copied().unwrap_or(text.len());
-        let cand = format!("{}…", text[..end].trim_end());
-        if text_width(window, &cand, size_px) <= max_w {
+        if text_width(window, &format!("{}…", text[..end].trim_end()), size_px) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    if lo == 0 {
-        return None;
-    }
-    let end = boundaries.get(lo).copied().unwrap_or(text.len());
-    let prefix = text[..end].trim_end();
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(format!("{prefix}…"))
+    let prefix = (lo > 0).then(|| text[..boundaries.get(lo).copied().unwrap_or(text.len())].trim_end())?;
+    (!prefix.is_empty()).then(|| format!("{prefix}…"))
 }

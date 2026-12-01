@@ -1,10 +1,4 @@
 //! The active theme, built from `design/tokens.json` (shared with FOLO Studio; design/THEMES.md).
-//!
-//! `build.rs` turns the token file into [`tokens`]: a `Colors` constructor per built-in theme, the
-//! `THEMES` table, setters by token path, and the type scale, spacing, radii, sizes and motion
-//! constants. This module adds the runtime pieces: the active [`Theme`] as a folo-ui global, colour
-//! helpers and the class palette; [`catalog`] the themes to pick from and the mode / slot rules;
-//! [`custom`] the custom theme files.
 
 use folo_ui::{App, BoxShadow, Global, Hsla, Rgba, point, px};
 
@@ -31,18 +25,17 @@ pub fn rgba32(v: u32) -> Hsla {
     folo_ui::rgba(v).into()
 }
 
+/// Replace `c`'s alpha with `a`.
 pub fn alpha(c: Hsla, a: f32) -> Hsla {
     Hsla { a, ..c }
 }
 
-/// `c` at `f` of its own opacity (for translucent tokens such as `line.*`, where [`alpha`] would
-/// replace their alpha and make them opaque).
+/// Scale `c`'s own opacity by `f` (for translucent tokens such as `line.*`).
 pub fn fade(c: Hsla, f: f32) -> Hsla {
     Hsla { a: c.a * f, ..c }
 }
 
-/// Composite `top` over `base` (both may be translucent), for painting token overlays such as
-/// `bg_hover` where a solid colour is needed (canvas fills, rings over images).
+/// Composite `top` over `base` (both may be translucent).
 pub fn over(base: Hsla, top: Hsla) -> Hsla {
     let (b, t): (Rgba, Rgba) = (base.into(), top.into());
     let a = t.a + b.a * (1.0 - t.a);
@@ -53,7 +46,7 @@ pub fn over(base: Hsla, top: Hsla) -> Hsla {
     Rgba { r: ch(t.r, b.r), g: ch(t.g, b.g), b: ch(t.b, b.b), a }.into()
 }
 
-/// A resolved mode: what the app shows now (the user's choice, with System, is a [`ModePref`]).
+/// A resolved mode: what the app shows now (`ModePref` holds the user's choice, including System).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Dark,
@@ -61,8 +54,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The mode's default theme: `dark` or `light`, the first of its mode in tokens.json (build.rs
-    /// checks).
+    /// The mode's default theme id (`"dark"` or `"light"`).
     pub fn default_theme(self) -> &'static str {
         match self {
             Mode::Dark => "dark",
@@ -70,14 +62,13 @@ impl Mode {
         }
     }
 
-    /// `dark` or `light`.
+    /// `"dark"` or `"light"`.
     pub fn as_str(self) -> &'static str {
         self.default_theme()
     }
 }
 
-/// A theme id kept inline, so [`Theme`] stays `Copy`: ids are 1 to 40 of `a-z`, `0-9` and `-`
-/// (design/THEMES.md).
+/// Inline ASCII theme id (1–40 chars of `a-z`, `0-9`, `-`), keeping [`Theme`] `Copy`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ThemeId {
     len: u8,
@@ -87,8 +78,7 @@ pub struct ThemeId {
 impl ThemeId {
     pub const MAX: usize = 40;
 
-    /// `None` unless `id` is a well-formed theme id: 1 to 40 of a-z, 0-9 and -, starting with a letter or digit
-    /// (so `--theme <id>` can never read as a flag).
+    /// Returns `None` unless `id` is 1–40 of `a-z`, `0-9`, `-`, starting with a letter or digit.
     pub fn new(id: &str) -> Option<Self> {
         let ok = !id.is_empty()
             && id.len() <= Self::MAX
@@ -102,7 +92,6 @@ impl ThemeId {
     }
 
     pub fn as_str(&self) -> &str {
-        // Only ASCII is ever stored (`new`).
         std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default()
     }
 }
@@ -113,8 +102,7 @@ impl std::fmt::Debug for ThemeId {
     }
 }
 
-/// The active theme: its mode (shadows and the few mode-dependent rules follow it), its id and its
-/// palette.
+/// The active theme: resolved mode, theme id, and colour palette.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub mode: Mode,
@@ -137,13 +125,13 @@ pub enum Surface {
 }
 
 impl Theme {
-    /// The mode's default theme (Dark or Light).
+    /// The mode's default built-in theme (Dark or Light).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(mode: Mode) -> Self {
         Self::builtin(mode.default_theme()).expect("tokens.json has the default themes (build.rs checks)")
     }
 
-    /// The built-in theme `id`.
+    /// Look up a built-in theme by `id`.
     pub fn builtin(id: &str) -> Option<Self> {
         let b = tokens::THEMES.iter().find(|b| b.id == id)?;
         Some(Self { mode: b.mode, id: ThemeId::new(b.id)?, c: (b.colors)() })
@@ -153,9 +141,7 @@ impl Theme {
         self.mode == Mode::Dark
     }
 
-    /// Class `i`'s colour for the surface it sits on: the palette as is on a photo (boxes, chips),
-    /// the stroke shade on a panel (bars, curves, legends), so it keeps 3:1 there. Every class
-    /// mark outside the image renderer goes through here (a test holds the line).
+    /// Class `i`'s colour for `surface`: raw palette on photos, darkened stroke on light panels.
     pub fn class_on(&self, i: u32, surface: Surface) -> Hsla {
         match surface {
             Surface::Photo => self.class(i),
@@ -163,35 +149,24 @@ impl Theme {
         }
     }
 
-    /// A class colour for thin strokes on a panel: the photo palette as is in dark mode, darkened
-    /// in light mode so lines keep ≥ 3:1 against white.
+    /// Class colour for thin strokes on a panel (darkened in light mode for ≥ 3:1 contrast).
     pub fn class_stroke(&self, i: u32) -> Hsla {
         let c = self.class(i);
         if self.is_dark() { c } else { over(c, alpha(rgba32(0x000000FF), 0.38)) }
     }
 
-    /// Near-black or white text, whichever reads better on `bg` (WCAG contrast).
+    /// Near-black or white text, whichever has higher WCAG contrast on `bg`.
     pub fn readable_on(&self, bg: Hsla) -> Hsla {
-        let lum = |c: Hsla| {
-            let c: Rgba = c.into();
-            let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
-        };
-        let l = lum(bg);
-        let dark = rgba32(0x0A0B0DFF);
-        let light = rgba32(0xFFFFFFFF);
-        if (l + 0.05) / (lum(dark) + 0.05) >= (lum(light) + 0.05) / (l + 0.05) { dark } else { light }
+        let (dark, light) = (rgba32(0x0A0B0DFF), rgba32(0xFFFFFFFF));
+        if contrast(bg, dark) >= contrast(bg, light) { dark } else { light }
     }
 
-    /// The accent for non-text fills on surfaces (progress, live dots, slider tracks). Lime on
-    /// white is too pale (< 3:1), so light mode uses the olive `accent.line`.
+    /// Accent colour for non-text fills (olive `accent.line` in light mode for ≥ 3:1 contrast).
     pub fn accent_fill(&self) -> Hsla {
         if self.is_dark() { self.accent_solid } else { self.accent_line }
     }
 
-    /// Text on [`Self::accent_fill`] (the getting-started step numbers): `accent.on`, or in light mode
-    /// `text.inverse` when that reads better on the olive. High contrast light darkens `accent.line`
-    /// until `accent.on` holds only 3.56:1 on it, white 5.4:1; Light and Paper keep `accent.on`.
+    /// Text on [`Self::accent_fill`]: `accent.on`, or `text.inverse` in light mode when more readable.
     pub fn on_accent_fill(&self) -> Hsla {
         let fill = self.accent_fill();
         if !self.is_dark() && contrast(self.text_inverse, fill) > contrast(self.accent_on, fill) {
@@ -206,7 +181,12 @@ impl Theme {
         rgba32(tokens::CLASS_PALETTE[i as usize % tokens::CLASS_PALETTE.len()])
     }
 
-    fn shadow(layers: &[(f32, f32, f32, f32, u32)]) -> Vec<BoxShadow> {
+    fn shadow(
+        &self,
+        dark: &[(f32, f32, f32, f32, u32)],
+        light: &[(f32, f32, f32, f32, u32)],
+    ) -> Vec<BoxShadow> {
+        let layers = if self.is_dark() { dark } else { light };
         layers
             .iter()
             .map(|&(x, y, blur, spread, c)| BoxShadow {
@@ -220,33 +200,32 @@ impl Theme {
 
     /// Elevation for menus, popovers, the palette and dialogs.
     pub fn shadow_lg(&self) -> Vec<BoxShadow> {
-        Self::shadow(if self.is_dark() { tokens::shadow::DARK_LG } else { tokens::shadow::LIGHT_LG })
+        self.shadow(tokens::shadow::DARK_LG, tokens::shadow::LIGHT_LG)
     }
 
     pub fn shadow_md(&self) -> Vec<BoxShadow> {
-        Self::shadow(if self.is_dark() { tokens::shadow::DARK_MD } else { tokens::shadow::LIGHT_MD })
+        self.shadow(tokens::shadow::DARK_MD, tokens::shadow::LIGHT_MD)
     }
 
     pub fn shadow_sm(&self) -> Vec<BoxShadow> {
-        Self::shadow(if self.is_dark() { tokens::shadow::DARK_SM } else { tokens::shadow::LIGHT_SM })
+        self.shadow(tokens::shadow::DARK_SM, tokens::shadow::LIGHT_SM)
     }
 
-    /// Loss components (box, cls, dfl, total), per design/README: box = series 1, cls = series 4
-    /// (dashed), dfl = series 3 (teal, dotted: far from box's amber), total = text.primary (thicker).
+    /// Loss component colours `(box, cls, dfl, total)`.
     pub fn loss_colors(&self) -> [Hsla; 4] {
         let s = self.chart_series;
         [s[1], s[4], s[3], self.text_primary]
     }
 }
 
-/// The WCAG relative luminance of `c` (alpha ignored).
+/// WCAG relative luminance of `c` (alpha ignored).
 pub fn luminance(c: Hsla) -> f32 {
     let c: Rgba = c.into();
     let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
 }
 
-/// The WCAG contrast ratio of two opaque colours.
+/// WCAG contrast ratio of two opaque colours.
 pub fn contrast(a: Hsla, b: Hsla) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
@@ -263,7 +242,6 @@ pub fn theme(cx: &App) -> Theme {
 mod tests {
     use super::*;
 
-    /// Every built-in theme: each holds the design's pairings (design/THEMES.md).
     fn all_builtin() -> Vec<Theme> {
         tokens::THEMES.iter().map(|b| Theme::builtin(b.id).unwrap()).collect()
     }
@@ -283,8 +261,6 @@ mod tests {
 
     #[test]
     fn control_line_meets_3_to_1_on_every_surface() {
-        // WCAG 1.4.11: a line that is the only mark of a control (switch track, slider rail,
-        // input border) needs 3:1 against what it sits on.
         for t in all_builtin() {
             for (name, bg) in [
                 ("app", t.bg_app),
@@ -299,12 +275,6 @@ mod tests {
         }
     }
 
-    /// Status text (success, warning, danger, info, and accent text) is ≥ 4.5:1 (WCAG AA) on every
-    /// surface it sits on, in every built-in theme: each plain surface (inset included), those
-    /// under a hover or selection, and its own tint (the muted fill of badges, banners and the
-    /// Danger button) over the surfaces tints are drawn on. Inset only carries the danger tint
-    /// (error rows of the run log). Every failing pair is reported, so a token change names what it
-    /// broke. design/contrast.mjs checks the same compositions (7:1 in the high contrast themes).
     #[test]
     fn status_text_meets_aa_on_every_surface_and_tint() {
         let mut failures = Vec::new();
@@ -327,15 +297,15 @@ mod tests {
             ];
             for (name, text, tint) in statuses {
                 for (where_, bg) in surfaces {
-                    let mut pairs = vec![(where_.to_string(), bg)];
-                    if where_ != "inset" || name == "danger" {
-                        pairs.push((format!("{where_}+{name} tint"), over(bg, tint)));
-                    }
-                    for (on, fill) in pairs {
+                    let mut check = |on: &str, fill: Hsla| {
                         let c = contrast(text, fill);
                         if c < 4.5 {
                             failures.push(format!("{:?} {name} text on {on}: {c:.2}:1", t.id));
                         }
+                    };
+                    check(where_, bg);
+                    if where_ != "inset" || name == "danger" {
+                        check(&format!("{where_}+{name} tint"), over(bg, tint));
                     }
                 }
             }
@@ -343,8 +313,6 @@ mod tests {
         assert!(failures.is_empty(), "status text below 4.5:1:\n{}", failures.join("\n"));
     }
 
-    /// The step numbers on the accent fill read at 4.5:1 in every theme, and the default Light keeps
-    /// `accent.on` (its look unchanged).
     #[test]
     fn text_on_the_accent_fill_reads_in_every_theme() {
         for t in all_builtin() {
@@ -359,9 +327,7 @@ mod tests {
 
     #[test]
     fn over_composites() {
-        let base = rgba32(0x000000FF);
-        let top = rgba32(0xFFFFFF80);
-        let r: Rgba = over(base, top).into();
+        let r: Rgba = over(rgba32(0x000000FF), rgba32(0xFFFFFF80)).into();
         assert!((r.r - 0.502).abs() < 0.01 && (r.a - 1.0).abs() < 1e-4);
     }
 }

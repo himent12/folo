@@ -1,4 +1,4 @@
-//! Focus and activation: making an element a Tab stop that a click, Enter and Space activate.
+//! Focus and activation: making an element a Tab stop activatable by click, Enter and Space.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -6,8 +6,15 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window,
 };
 
+use super::tooltip::{focus_tip, tip};
 use crate::app::{Action, FoloApp, focus_ring};
 use crate::theme::theme;
+
+/// True when Ctrl, Alt, or Platform modifier is held on `ev`.
+pub(super) fn has_cmd_mods(ev: &KeyDownEvent) -> bool {
+    let m = &ev.keystroke.modifiers;
+    m.control || m.alt || m.platform
+}
 
 impl FoloApp {
     /// Make `el` focusable and activatable by click, Enter and Space.
@@ -24,8 +31,26 @@ impl FoloApp {
         self.bind_ring(el, key, radius_px, t.focus, window, cx, action)
     }
 
-    /// [`Self::bind`] with a custom ring colour (accent-filled controls ring in the text colour,
-    /// since a lime ring around a lime button reads as a thicker button, not focus).
+    /// [`Self::bind`] plus a hover tooltip and matching keyboard focus tip.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_with_tip(
+        &self,
+        el: Stateful<Div>,
+        key: &str,
+        radius_px: f32,
+        tip_text: &'static str,
+        below: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+        action: Action,
+    ) -> Stateful<Div> {
+        let t = theme(cx);
+        let ring = self.ring(&self.fh(key.to_string(), cx), window);
+        let el = el.tooltip(tip(tip_text, None)).when(ring, |d| d.child(focus_tip(&t, tip_text, below)));
+        self.bind(el, key, radius_px, window, cx, action)
+    }
+
+    /// [`Self::bind`] with a custom focus ring colour.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_ring(
         &self,
@@ -45,24 +70,16 @@ impl FoloApp {
         el.track_focus(&fh)
             .relative()
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                // Enter and Space act on the press (below): the release's keyboard click would act twice.
                 if ev.is_keyboard() {
                     return;
                 }
-                // The clicked control takes focus first (keys then act on it, not on whatever had
-                // focus before); the action may still move focus on, as dialogs do.
                 window.focus(&click_fh);
                 on_click(this, window, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                let m = &ev.keystroke.modifiers;
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    && !m.control
-                    && !m.alt
-                    && !m.platform
-                {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !has_cmd_mods(ev) {
                     action(this, window, cx);
                     cx.stop_propagation();
                     cx.notify();

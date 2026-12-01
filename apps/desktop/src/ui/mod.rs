@@ -1,7 +1,4 @@
 //! Stateless building blocks: type, surfaces, badges, metrics, progress, placeholders.
-//!
-//! Interactive controls that need focus handles live on the app (`controls/`); everything
-//! here is a pure function of the theme and its arguments.
 
 mod cloud;
 mod format;
@@ -44,3 +41,67 @@ pub use surface::{chart_section, empty_state, panel, panel_header, progress, sel
 pub use text::{
     Ellipsis, StyledExt, caption, icon, inline_link, kbd, meta_row, overline, path_text, rich, shortcut, text,
 };
+
+pub(crate) mod ui_ext {
+    use crate::theme::Theme;
+    use folo_ui::{Styled, px};
+
+    pub(crate) trait LayoutExt: Styled + Sized {
+        fn row(self) -> Self {
+            self.flex().items_center()
+        }
+        fn col(self) -> Self {
+            self.flex().flex_col()
+        }
+        fn center(self) -> Self {
+            self.flex().items_center().justify_center()
+        }
+        fn inset_fill(self) -> Self {
+            self.absolute().top_0().left_0().size_full()
+        }
+        fn overlay_box(self, t: &Theme, r: f32) -> Self {
+            self.rounded(px(r)).bg(t.bg_overlay).border_1().border_color(t.line_default)
+        }
+    }
+
+    impl<T: Styled> LayoutExt for T {}
+}
+
+#[cfg(test)]
+pub(super) fn open_headless<V: folo_ui::Render + 'static>(
+    scale: f32,
+    fonts: bool,
+    make: impl FnOnce(&mut folo_ui::Context<V>) -> V,
+) -> (folo_ui::HeadlessApp, folo_ui::AnyWindowHandle, folo_ui::Entity<V>) {
+    use folo_ui::{
+        AppContext, Bounds, HeadlessApp, HeadlessOptions, TextBackend, WindowBounds, WindowOptions, point,
+        px, size,
+    };
+    let window_size = size(px(200.), px(120.));
+    let mut app = HeadlessApp::new(HeadlessOptions {
+        size: window_size,
+        scale_factor: scale,
+        text: TextBackend::Native,
+    });
+    let mut view = None;
+    let window = app.update(|cx| {
+        if fonts {
+            cx.text_system()
+                .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
+                .expect("bundled fonts load");
+        }
+        cx.set_global(crate::theme::Theme::new(crate::theme::Mode::Dark));
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), window_size))),
+            ..Default::default()
+        };
+        cx.open_window(opts, |_, cx| {
+            let e = cx.new(make);
+            view = Some(e.clone());
+            e
+        })
+        .expect("open window")
+        .into()
+    });
+    (app, window, view.expect("the view"))
+}

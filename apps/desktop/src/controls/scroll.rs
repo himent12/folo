@@ -1,4 +1,4 @@
-//! Scroll chrome: the draggable thumb and the edge fades.
+//! Scroll chrome: draggable overlay thumb and top/bottom edge fades.
 
 use folo_ui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px,
@@ -8,8 +8,7 @@ use crate::app::FoloApp;
 use crate::theme::theme;
 
 impl FoloApp {
-    /// A scroll thumb for a scroll container: drawn from its handle, draggable, and a click on
-    /// the track jumps there. Place it after the container inside a relative parent.
+    /// Draggable overlay scroll thumb (click on track jumps to pointer).
     pub fn scrollbar(&self, handle: folo_ui::ScrollHandle, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let paint = handle.clone();
@@ -25,7 +24,6 @@ impl FoloApp {
                 cx.listener(move |this, ev: &folo_ui::MouseDownEvent, _, cx| {
                     let Some(g) = crate::ui::ThumbGeo::of(&handle) else { return };
                     if ev.position.y < g.y || ev.position.y > g.y + g.thumb {
-                        // Track click: centre the thumb on the pointer.
                         let travel = (g.h - g.thumb).max(px(1.));
                         let at = ((ev.position.y - g.top - g.thumb / 2.) / travel).clamp(0., 1.);
                         handle.set_offset(folo_ui::point(handle.offset().x, -(g.max * at)));
@@ -44,15 +42,14 @@ impl FoloApp {
             .child(
                 folo_ui::canvas(
                     |_, _, _| (),
-                    move |_, _, window, cx| crate::ui::paint_thumb(&t, &paint, hot, window, cx),
+                    move |_, _, w, cx| crate::ui::paint_thumb(&t, &paint, hot, w, cx),
                 )
                 .size_full(),
             )
             .into_any_element()
     }
 
-    /// A scroll area's chrome, for the `relative` parent of its scrolling element: the edge fades
-    /// (`ui::scroll_edges`) and the overlay thumb. Every scroll area, the page included, uses it.
+    /// Edge fades plus overlay scroll thumb for a `relative` scroll container wrapper.
     pub fn scroll_chrome(
         &self,
         handle: folo_ui::ScrollHandle,
