@@ -1,23 +1,4 @@
-//! Kernel lists: the kernels (name and specialisation constants, in order of first use) one kind of run compiled,
-//! kept on disk beside the pipeline cache so the next run of that kind compiles them all up front on worker threads
-//! instead of one by one as its first step meets them ([`crate::GpuContext::precompile`], docs/GPU.md, Pipeline
-//! cache).
-//!
-//! A list lives in the pipeline cache folder ([`crate::set_pipeline_cache_dir`]) as
-//! `kernels-<backend>-<vendor>-<device>-<kind hash>-<shape hash>.list`. The kind names what decides most kernels
-//! (`folo train` passes the command, model, precision, head, optimizer and class count), the shape what decides the
-//! rest (image size and batch: tile sizes and bounds checks follow the tensor shapes). With no list for its shape, a
-//! run uses the most recently written list of its kind, which shares most kernels. A list has the pipeline cache's
-//! header: a magic, a format version, an identity (folo-gpu's version, the adapter and the kind, but not the
-//! driver), the payload length and a checksum; a file
-//! whose header does not match, whose checksum is wrong or that is larger than [`MAX_FILE`] is ignored. The payload
-//! is text, one kernel per line (`name flags NAME=<type><value> ...`); a line this build cannot use (a malformed
-//! one, a kernel this build does not have, or constants no call site sets: `kernels::bounds`) is skipped. A list
-//! is only ever a hint: a missing, stale or corrupt one means compiling lazily, as without it.
-//!
-//! Writes are atomic (`pipeline_cache::write_atomic`). A folder holding more than [`MAX_LISTS`] lists loses the
-//! least recently written ones when a list is written.
-// Precompile and kernel lists are native only (no threads in the browser); in wasm32 builds most of this is unused.
+//! Recorded kernel lists (`kernels-*.list`) used by [`crate::GpuContext::precompile`] to warm pipelines.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables))]
 
 use std::collections::HashSet;
@@ -26,16 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::kernels::bounds::{MAX_INT, precompilable};
+use crate::lock_unpoison;
 use crate::pipeline::{KernelKey, Spec};
 use crate::pipeline_cache::{checksum, decode_as, encode_as, make_folder, remove_stale_tmp, write_atomic};
 
-/// A list file larger than this is ignored, and a list that would be larger is cut at the last whole line.
+/// Maximum list file size in bytes.
 pub const MAX_FILE: u64 = 1 << 20;
-/// Kernels kept in one list (the first ones used).
+/// Maximum kernels recorded in one list.
 pub const MAX_ENTRIES: usize = 4096;
-/// Lists kept in one folder; writing one deletes the least recently written beyond this.
+/// Maximum list files kept per folder.
 pub const MAX_LISTS: usize = 64;
-/// Distinct specialisation-constant names read from lists in one process (each is kept for the process).
 const MAX_NAMES: usize = 1024;
 
 const MAGIC: &[u8; 8] = b"FOLOKLST";
@@ -43,34 +24,30 @@ const FORMAT: u32 = 1;
 const PREFIX: &str = "kernels-";
 const SUFFIX: &str = ".list";
 
-/// The file name of `kind`'s lists on the adapter `info`, up to the shape hash.
 fn kind_prefix(info: &wgpu::AdapterInfo, kind: &str) -> String {
     let backend = format!("{:?}", info.backend).to_ascii_lowercase();
     format!("{PREFIX}{backend}-{:04x}-{:04x}-{:016x}-", info.vendor, info.device, checksum(kind.as_bytes()))
 }
 
-/// The list file for runs of `kind` at `shape` on the adapter `info`, in `dir`.
 pub(crate) fn path_for(dir: &Path, info: &wgpu::AdapterInfo, kind: &str, shape: &str) -> PathBuf {
     dir.join(format!("{}{:016x}{SUFFIX}", kind_prefix(info, kind), checksum(shape.as_bytes())))
 }
 
-/// The other lists of `kind` in `dir` (other shapes), most recently written first.
-pub(crate) fn neighbours(dir: &Path, info: &wgpu::AdapterInfo, kind: &str, exact: &Path) -> Vec<PathBuf> {
-    let prefix = kind_prefix(info, kind);
+fn list_files(dir: &Path, prefix: &str) -> Vec<(std::time::SystemTime, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) && n.ends_with(SUFFIX)))
-        .filter(|e| e.path() != exact)
+    rd.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix) && n.ends_with(SUFFIX)))
         .filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path())))
-        .collect();
+        .collect()
+}
+
+pub(crate) fn neighbours(dir: &Path, info: &wgpu::AdapterInfo, kind: &str, exact: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<_> =
+        list_files(dir, &kind_prefix(info, kind)).into_iter().filter(|(_, p)| p != exact).collect();
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// What a list must have been written for: folo-gpu's version, the adapter and the kind. Unlike the pipeline
-/// cache, not the driver: a list names kernels, not compiled code, so it stays useful after a driver update, which
-/// is when the driver's own cache is cold and compiling takes longest.
 pub(crate) fn identity_for(info: &wgpu::AdapterInfo, kind: &str) -> String {
     format!(
         "folo-gpu {}; {:?} {:04x}:{:04x} {}; kernels {kind}",
@@ -82,11 +59,9 @@ pub(crate) fn identity_for(info: &wgpu::AdapterInfo, kind: &str) -> String {
     )
 }
 
-/// `name` as a `&'static str`: specialisation-constant names are `'static` in [`Spec`]. Each distinct name read from
-/// a list is kept once for the process, at most [`MAX_NAMES`] of them (then `None`).
 fn intern(name: &str) -> Option<&'static str> {
     static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut guard = NAMES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = lock_unpoison(&NAMES);
     let names = guard.get_or_insert_with(HashSet::new);
     if let Some(n) = names.get(name) {
         return Some(n);
@@ -99,17 +74,6 @@ fn intern(name: &str) -> Option<&'static str> {
     Some(n)
 }
 
-/// One list line for `key`.
-fn encode_line(key: &KernelKey, out: &mut String) {
-    out.push_str(key.name);
-    out.push(' ');
-    key.spec.encode_fields(out);
-    out.push('\n');
-}
-
-/// The kernel of one list line, when the line is well formed, this build has the kernel and its constants are
-/// ones a call site sets (`kernels::bounds`: every integer at most [`MAX_INT`] in magnitude, and the kernel's own
-/// bounds where its source grows with a constant).
 fn decode_line(line: &str) -> Option<KernelKey> {
     let mut fields = line.split(' ');
     let name = fields.next()?;
@@ -118,14 +82,15 @@ fn decode_line(line: &str) -> Option<KernelKey> {
     precompilable(def.name, &spec).then_some(KernelKey { name: def.name, spec })
 }
 
-/// The list file's text for `keys` (at most [`MAX_ENTRIES`], and cut so the file stays under [`MAX_FILE`]).
 pub(crate) fn encode(keys: &[KernelKey], identity: &str) -> Vec<u8> {
     let budget = MAX_FILE as usize - identity.len() - 64;
-    let mut text = String::new();
-    let mut line = String::new();
+    let (mut text, mut line) = (String::new(), String::new());
     for k in keys.iter().take(MAX_ENTRIES) {
         line.clear();
-        encode_line(k, &mut line);
+        line.push_str(k.name);
+        line.push(' ');
+        k.spec.encode_fields(&mut line);
+        line.push('\n');
         if text.len() + line.len() > budget {
             break;
         }
@@ -134,27 +99,22 @@ pub(crate) fn encode(keys: &[KernelKey], identity: &str) -> Vec<u8> {
     encode_as(MAGIC, FORMAT, text.as_bytes(), identity)
 }
 
-/// The kernels of a list file written for `identity`, in order, without duplicates and lines this build cannot
-/// use; `None` when the file is not a valid list for `identity`.
 pub(crate) fn decode(file: &[u8], identity: &str) -> Option<Vec<KernelKey>> {
     let text = std::str::from_utf8(decode_as(MAGIC, FORMAT, file, identity)?).ok()?;
     let mut seen = HashSet::new();
     Some(text.lines().take(MAX_ENTRIES).filter_map(decode_line).filter(|k| seen.insert(k.clone())).collect())
 }
 
-/// The payload of a valid list file (tests).
 #[cfg(test)]
 pub(crate) fn decode_payload_for_test(file: &[u8], identity: &str) -> Vec<u8> {
     decode_as(MAGIC, FORMAT, file, identity).expect("a valid list").to_vec()
 }
 
-/// A list file holding `text` as it is (tests).
 #[cfg(test)]
 pub(crate) fn encode_text_for_test(text: &str, identity: &str) -> Vec<u8> {
     encode_as(MAGIC, FORMAT, text.as_bytes(), identity)
 }
 
-/// The list at `path` (empty when it is missing, too large or not valid for `identity`).
 pub(crate) fn read(path: &Path, identity: &str) -> Vec<KernelKey> {
     remove_stale_tmp(path);
     std::fs::metadata(path)
@@ -165,8 +125,6 @@ pub(crate) fn read(path: &Path, identity: &str) -> Vec<KernelKey> {
         .unwrap_or_default()
 }
 
-/// Writes the list for `keys` to `path` atomically, then deletes the least recently written lists of the folder
-/// beyond [`MAX_LISTS`].
 pub(crate) fn write(path: &Path, identity: &str, keys: &[KernelKey]) -> std::io::Result<()> {
     write_atomic(path, &encode(keys, identity))?;
     if let Some(dir) = path.parent() {
@@ -175,17 +133,8 @@ pub(crate) fn write(path: &Path, identity: &str, keys: &[KernelKey]) -> std::io:
     Ok(())
 }
 
-/// Deletes the least recently written list files in `dir` beyond `keep`.
 fn prune(dir: &Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut lists: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX)))
-        .filter_map(|e| {
-            let m = e.metadata().ok().filter(|m| m.is_file())?;
-            Some((m.modified().ok()?, e.path()))
-        })
-        .collect();
+    let mut lists = list_files(dir, PREFIX);
     if lists.len() <= keep {
         return;
     }
@@ -195,20 +144,12 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
-/// One recording in a context (a kind and shape): the kernels used since [`crate::GpuContext::precompile`]
-/// started it, in order of their first use in it (also kernels the context had compiled before), and the set its
-/// file holds. It is written when it holds a kernel the file does not have (so a run that stopped early, using
-/// fewer kernels than the list, keeps the longer list): by the process's one saver thread once no kernel was
-/// added for a second (so 1-2 s after the last one), by [`crate::save_pipeline_caches`], and when the context
-/// drops it (with the context, or as one of more than `MAX_RECORDINGS` in a context).
 pub(crate) struct Recording {
     pub tag: String,
     path: PathBuf,
     identity: String,
     state: Mutex<RecState>,
-    /// Serialises writes (the saver thread, [`save_all`] and drop).
     writing: Mutex<()>,
-    /// `RecState::changes` at the saver's last look.
     looked: AtomicU64,
 }
 
@@ -217,15 +158,11 @@ struct RecState {
     used: Vec<KernelKey>,
     seen: HashSet<KernelKey>,
     on_disk: HashSet<KernelKey>,
-    /// Kernels added since the list was read or last written that the file does not have.
     new: usize,
-    /// Kernels added in all (the saver writes once this stops changing).
     changes: u64,
-    /// Written for the last time ([`Recording::retire`]): records and writes nothing more.
     retired: bool,
 }
 
-/// Every live recording of the process, and whether the saver thread runs.
 struct Open {
     recs: Vec<Weak<Recording>>,
     saver: bool,
@@ -234,7 +171,6 @@ struct Open {
 static OPEN: Mutex<Open> = Mutex::new(Open { recs: Vec::new(), saver: false });
 
 impl Open {
-    /// The live recordings (the dead ones are forgotten).
     fn live(&mut self) -> Vec<Arc<Recording>> {
         self.recs.retain(|w| w.strong_count() > 0);
         self.recs.iter().filter_map(Weak::upgrade).collect()
@@ -242,7 +178,6 @@ impl Open {
 }
 
 impl Recording {
-    /// A recording for `tag` written to `path`, starting from the kernels `on_disk` that file holds.
     pub fn open(tag: &str, path: PathBuf, identity: String, on_disk: &[KernelKey]) -> Arc<Self> {
         make_folder(&path);
         let rec = Arc::new(Self {
@@ -253,7 +188,7 @@ impl Recording {
             writing: Mutex::new(()),
             looked: AtomicU64::new(0),
         });
-        let mut open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
+        let mut open = lock_unpoison(&OPEN);
         open.recs.retain(|w| w.strong_count() > 0);
         open.recs.push(Arc::downgrade(&rec));
         #[cfg(not(target_arch = "wasm32"))]
@@ -263,9 +198,8 @@ impl Recording {
         rec
     }
 
-    /// Notes a use of `key`: the first one in this recording adds it.
     pub fn used(&self, key: &KernelKey) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock_unpoison(&self.state);
         if s.retired || s.used.len() >= MAX_ENTRIES || s.seen.contains(key) {
             return;
         }
@@ -277,52 +211,44 @@ impl Recording {
         s.changes += 1;
     }
 
-    /// For the saver: writes the list when no kernel was added since its last look.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn look(&self) {
-        let n = self.state.lock().unwrap_or_else(|p| p.into_inner()).changes;
+        let n = lock_unpoison(&self.state).changes;
         if self.looked.swap(n, Ordering::Relaxed) == n {
             self.save();
         }
     }
 
-    /// Writes what the file lacks one last time; afterwards the recording records and writes nothing, so a holder
-    /// of a reference (the saver thread, a drop) can never write an older list over the file of a recording that
-    /// reopened the same path. Its context calls it under the lock that reopening takes.
     pub fn retire(&self) {
         self.save();
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock_unpoison(&self.state);
         s.retired = true;
         s.new = 0;
     }
 
-    /// Writes the list when it holds a kernel the file does not have. Errors are ignored (the list is a hint).
     pub fn save(&self) {
-        let _w = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let _w = lock_unpoison(&self.writing);
         let keys = {
-            let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let s = lock_unpoison(&self.state);
             if s.new == 0 {
                 return;
             }
             s.used.clone()
         };
         if write(&self.path, &self.identity, &keys).is_ok() {
-            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            // Kernels first used while the file was written are not in it.
+            let mut s = lock_unpoison(&self.state);
             s.new = s.used.len() - keys.len();
             s.on_disk = keys.into_iter().collect();
         }
     }
 
-    /// The list file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The kernels recorded so far, in order (tests).
     #[cfg(test)]
     pub fn keys(&self) -> Vec<KernelKey> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).used.clone()
+        lock_unpoison(&self.state).used.clone()
     }
 }
 
@@ -332,24 +258,19 @@ impl Drop for Recording {
     }
 }
 
-/// Writes every live recording that has kernels its file does not have (`folo` calls this through
-/// [`crate::save_pipeline_caches`] when a command ends).
 pub(crate) fn save_all() {
-    let open = OPEN.lock().unwrap_or_else(|p| p.into_inner()).live();
+    let open = lock_unpoison(&OPEN).live();
     for r in open {
         r.save();
     }
 }
 
-/// Starts the process's saver thread: once a second it writes each live recording to which no kernel was added
-/// since the second before; it ends when no recording is left (the next [`Recording::open`] starts another).
-/// Whether it started.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_saver() -> bool {
     let run = || loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let live = {
-            let mut open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
+            let mut open = lock_unpoison(&OPEN);
             let live = open.live();
             if live.is_empty() {
                 open.saver = false;
@@ -372,9 +293,6 @@ mod tests {
         KernelKey { name, spec }
     }
 
-    /// A save after the list's folder was removed (a test's folder, a cache the user deleted) fails instead of making
-    /// the folder again: a recording's last save can come from another thread after its owner is gone, which left
-    /// `folo-gpu-precompile-*` test folders behind on CI.
     #[test]
     fn a_late_save_never_makes_a_removed_folder_again() {
         let root = folo_test_support::TestDir::new("gpu-late-save");
@@ -415,8 +333,6 @@ mod tests {
         assert_eq!(names, ["gemm BM=64", "unary OP=-2", "optim_many MODE=1 J=3 NS=2"]);
     }
 
-    /// A valid list may still name constants no call site sets: every integer is bounded, and every kernel whose
-    /// source grows with a constant is bounded to what its call sites set, before anything is generated.
     #[test]
     fn constants_no_call_site_sets_are_skipped() {
         let text = "conv_split_finish - S=u4294967295\nconv_split_finish - S=u9\nconv_split_finish - S=u4\n\
@@ -481,7 +397,6 @@ mod tests {
         rec.used(&key("gemm", Spec::new().u32("BM", 64)));
         rec.retire();
         assert_eq!(read(&path, "id").len(), 1, "retiring writes what the file lacks");
-        // A recording that reopened the path owns the file now: the retired one adds and writes nothing.
         std::fs::remove_file(&path).unwrap();
         rec.used(&key("unary", Spec::new().u32("OP", 1)));
         rec.save();

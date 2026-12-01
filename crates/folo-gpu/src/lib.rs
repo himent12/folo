@@ -1,39 +1,8 @@
 //! FOLO's GPU compute layer on [wgpu](https://wgpu.rs): Vulkan, DX12 and Metal natively, WebGPU in the browser.
 //!
-//! The crate has four layers:
-//!
-//! - **Device** — [`GpuContext`] picks an adapter (high-performance by default, overridable with
-//!   `FOLO_GPU_ADAPTER` / `FOLO_GPU_BACKEND`), creates the device and queue with the features and limits FOLO
-//!   needs (`shader-f16` when present, the adapter's full storage-buffer and workgroup-memory limits), and owns
-//!   a size-class [buffer pool](pool), a pipeline cache keyed by kernel + specialisation constants and an open
-//!   command batch: kernels encode dispatches into one compute pass and are submitted together on
-//!   [`GpuContext::flush`] / [`GpuContext::sync`], before uploads and on readback.
-//! - **Kernels** — [`kernels`]: WGSL compute kernels with Rust entry points that take raw `wgpu::Buffer`s and
-//!   explicit sizes (elementwise, broadcasting binary ops, reductions, softmax, tiled GEMM, conv2d, pooling,
-//!   upsample, concat, permute, casts).
-//! - **Tensors** — [`GpuTensor`]: a buffer + shape + dtype handle with methods that validate shapes, allocate
-//!   outputs from the pool and call the kernel layer.
-//! - **folo-core backend** — [`backend`]: [`GpuBackend`] implements `folo_core::backend::Backend` over the
-//!   kernel layer; [`init`] registers it as `Device::Gpu(0)` so folo-core tensors (and autograd) run on the GPU.
-//!
-//! The kernel layer is deliberately independent of [`GpuTensor`] so the folo-core backend drives it with its
-//! own storage type (see `docs/GPU.md`).
-//!
-//! # Map
-//! - [`context`]: [`GpuContext`] (adapter, device, queue, command batch, forward plans, precompile, readback).
-//! - [`pool`]: the size-class buffer pool ([`GpuBuffer`], [`PoolStats`]).
-//! - [`memory_budget`]: live & peak memory watermarks ([`PeakMemory`]), hardware [`MemoryLimits`],
-//!   [`MemoryUsage`], [`MemoryBudget`], and [`HeadroomEstimate`].
-//! - `pipeline.rs` (crate-private): kernel definitions, specialisation constants, the parameter block and the WGSL
-//!   prelude every kernel is compiled with; [`pipeline_cache`]: compiled pipelines kept on disk.
-//! - `kernel_list.rs` (crate-private): the kernel lists [`GpuContext::precompile`] records and compiles.
-//! - [`kernels`]: the Rust entry points; their WGSL is in `src/shaders/` or generated in Rust.
-//! - [`backend`]: [`GpuBackend`], folo-core's `Backend` over the kernel layer.
-//! - [`tensor`]: the tensor-level API, [`GpuTensor`].
-//! - [`detect`]: the task-aligned assigner and detection loss on folo-core GPU tensors.
-//! - [`profile`]: per-kernel timings (`FOLO_GPU_PROFILE=1`); [`dtype`], [`error`]: element types and errors.
-//!
-//! `crates/folo-gpu/README.md` maps an op to its shader, entry point, backend method and test.
+//! Layers: [`context`] ([`GpuContext`]), [`kernels`] (raw-buffer WGSL entry points), [`tensor`] ([`GpuTensor`]),
+//! and [`backend`] ([`GpuBackend`], implementing `folo_core::backend::Backend`). See `docs/GPU.md` and
+//! `crates/folo-gpu/README.md` for the full module map.
 //!
 //! ```no_run
 //! use folo_gpu::{GpuContext, GpuTensor};
@@ -79,6 +48,11 @@ pub use pool::{GpuBuffer, PoolStats};
 pub use tensor::GpuTensor;
 /// The write-only view of mapped staging memory that [`GpuContext::upload_with`] hands its `fill` closure.
 pub use wgpu::WriteOnly;
+
+/// Locks `m`, recovering the inner value if a previous holder panicked.
+pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[cfg(test)]
 mod tests;

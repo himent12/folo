@@ -1,17 +1,5 @@
-//! The task-aligned assigner (docs/MODEL.md §7.3) and the detection loss (§7.4) on folo-core GPU tensors, so a
-//! training step never downloads the head outputs.
-//!
-//! [`assign`] runs the assigner kernels of [`crate::kernels::detect`] on the raw head outputs; [`detection_loss`]
-//! adds the fused classification (BCE) and box (CIoU + DFL) terms and returns the total as a folo-core custom op
-//! whose backward is two more kernels, plus a small `stats` tensor (the reported items, the positive count and
-//! the target score sum). Nothing here waits for the GPU: the caller reads `stats` once (the loss's only
-//! readback).
-//!
-//! The math follows folo-vision's host implementation step by step (`folo_vision::assign` and
-//! `folo_vision::loss`), with the transcendental functions written out in plain arithmetic (see
-//! `shaders/detect_common.wgsl`), so decisions agree with the CPU and values agree to float rounding.
-//! Differences: the positives are listed per gt slot (`[B, G, K]`), not per anchor, and the sums run in a
-//! different (but fixed) order.
+//! Task-aligned assigner ([`assign`]), detection loss ([`detection_loss`]), multi-label candidates, and DFL stats
+//! on folo-core GPU tensors.
 
 use std::sync::Arc;
 
@@ -29,16 +17,15 @@ pub use crate::kernels::detect::{CANDIDATE_RECORD_WORDS, MAX_REG_MAX, MAX_TOPK, 
 pub struct TalSettings {
     /// Candidates kept per gt (at most [`MAX_TOPK`]).
     pub topk: usize,
-    /// Positives each gt keeps after conflict resolution (its highest-metric ones; folo-vision's
-    /// `TalConfig::topk2`); `None` keeps them all.
+    /// Positives each gt keeps after conflict resolution; `None` keeps all.
     pub topk2: Option<usize>,
-    /// Exponent of the score in the alignment metric.
+    /// Score exponent in the alignment metric.
     pub alpha: f32,
-    /// Exponent of the IoU in the alignment metric.
+    /// IoU exponent in the alignment metric.
     pub beta: f32,
     /// Inside-box margin and normaliser epsilon.
     pub eps: f32,
-    /// Candidate boxes widen sides shorter than this (pixels).
+    /// Minimum candidate box side length (pixels).
     pub min_box_size: f32,
     /// Epsilon-free TAL target normalization.
     pub eps_free: bool,
@@ -46,10 +33,10 @@ pub struct TalSettings {
     pub nwd_weight: f32,
 }
 
-/// Which classification loss [`detection_loss`] uses.
+/// Classification loss family for [`detection_loss`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClsLossKind {
-    /// Standard BCE-with-logits (or MAL when `mal_gamma > 0`, default).
+    /// Standard BCE-with-logits (or MAL when `mal_gamma > 0`).
     #[default]
     Bce,
     /// Varifocal Loss (`VFL`).
@@ -58,7 +45,7 @@ pub enum ClsLossKind {
     Qfl,
 }
 
-/// Which box regression geometry loss [`detection_loss`] uses.
+/// Box regression geometry loss for [`detection_loss`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoxLossKind {
     /// Complete IoU (default).
@@ -75,13 +62,13 @@ pub enum BoxLossKind {
 pub struct LossSettings {
     /// DFL bins per side.
     pub reg_max: usize,
-    /// Weights of the box, classification and DFL terms.
+    /// Weights of the box, classification, and DFL terms.
     pub gains: [f32; 3],
     /// Assigner settings.
     pub tal: TalSettings,
     /// Matchability-Aware Loss exponent on background (`0.0` = plain BCE).
     pub mal_gamma: f32,
-    /// Classification loss family (`Bce`, `Vfl`, or `Qfl`).
+    /// Classification loss family.
     pub cls_loss: ClsLossKind,
     /// Negative weight `α > 0` for `Vfl`.
     pub vfl_alpha: f32,
@@ -91,7 +78,7 @@ pub struct LossSettings {
     pub qfl_beta: f32,
     /// Scale-adaptive NWD blending weight in box loss (`0.0` = pure CIoU).
     pub nwd_weight: f32,
-    /// Box regression geometry loss (`Ciou`, `Rpiou`, or `Saeiou`).
+    /// Box regression geometry loss.
     pub box_loss: BoxLossKind,
     /// High-IoU focusing slope `β` in `[0, 1]` for `Rpiou` / `Saeiou`.
     pub rpiou_beta: f32,
@@ -105,16 +92,16 @@ pub struct LossSettings {
     pub dfl_crps_weight: f32,
 }
 
-/// The anchors: points in grid units and the stride of each.
+/// Anchors: points in grid units and per-anchor strides (pixels).
 #[derive(Clone, Copy, Debug)]
 pub struct AnchorTable<'a> {
     /// `(x, y)` in grid units.
     pub points: &'a [[f32; 2]],
-    /// Stride of each anchor (pixels).
+    /// Stride per anchor (pixels).
     pub strides: &'a [f32],
 }
 
-/// The ground truth of one image: `xyxy` boxes in input pixels and their classes.
+/// Ground truth of one image: `xyxy` boxes in input pixels and class labels.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageGt<'a> {
     /// Boxes.
@@ -123,13 +110,13 @@ pub struct ImageGt<'a> {
     pub labels: &'a [u32],
 }
 
-/// The assigner's result on the device.
+/// Assigner result on the device.
 pub struct Assignment {
-    /// Sizes.
+    /// Sizes and loss parameters.
     pub desc: DetectDesc,
-    /// `[B, G, K, 3]` u32: per gt slot its top-k `(anchor or u32::MAX, m bits, u bits)`.
+    /// `[B, G, K, 3]` u32: per gt slot top-k `(anchor or u32::MAX, m bits, u bits)`.
     pub picks: Tensor,
-    /// `[B, G, K, 2]` u32: `(t bits or 0, 1 if the pick is a final positive)`.
+    /// `[B, G, K, 2]` u32: `(t bits or 0, 1 if final positive)`.
     pub slots: Tensor,
     /// `[2, B, A]` u32: per anchor `label + 1` (0 = background), then `t` bits.
     pub dense: Tensor,
@@ -137,18 +124,15 @@ pub struct Assignment {
     misc: Tensor,
 }
 
-/// What [`detection_loss`] returns.
+/// Result of [`detection_loss`].
 pub struct DeviceLoss {
-    /// `B · (box + cls + dfl)`, rank 0, differentiable with respect to both head outputs. NaN if a head value
-    /// was not finite.
+    /// `B · (box + cls + dfl)`, rank 0, differentiable with respect to both head outputs.
     pub total: Tensor,
-    /// `[12]` f32: total, box, cls, dfl (the reported items), positives, Σ t, non-finite flag, then the backward
-    /// scales (see `shaders/det_combine.wgsl`). A copy: the backward reads its own, private buffers, which the
-    /// caller cannot reach (use [`assign`] to inspect an assignment).
+    /// `[12]` f32: total, box, cls, dfl, positives, Σ t, non-finite flag, and backward scales.
     pub stats: Tensor,
 }
 
-/// Whether `device` is served by a folo-gpu context (so [`assign`] and [`detection_loss`] can run there).
+/// Whether `device` is served by a folo-gpu context.
 pub fn supported(device: Device) -> bool {
     context_for(device).is_some()
 }
@@ -157,14 +141,19 @@ fn err(msg: impl Into<String>) -> Error {
     Error::InvalidArgument { op: "folo_gpu::detect", msg: msg.into() }
 }
 
+fn check_f32(name: &str, v: f32, ok: bool, desc: &str) -> Result<()> {
+    if !(v.is_finite() && ok) {
+        return Err(err(format!("{name} {v} must be finite and {desc}")));
+    }
+    Ok(())
+}
+
 pub(crate) fn gpu(e: crate::GpuError) -> Error {
     Error::Backend { backend: BACKEND_NAME, msg: e.to_string() }
 }
 
-/// A tensor with its elements dense from byte 0 and its buffer.
 pub(crate) type DenseInput = (Tensor, wgpu::Buffer);
 
-/// A tensor with its elements dense from byte 0 (a copy when needed) and its buffer.
 pub(crate) fn dense(t: &Tensor) -> Result<DenseInput> {
     let t = t.detach();
     let t = if dense_buffer(&t).is_some() {
@@ -177,6 +166,15 @@ pub(crate) fn dense(t: &Tensor) -> Result<DenseInput> {
     };
     let b = dense_buffer(&t).ok_or_else(|| err("tensor is not on a folo-gpu device"))?;
     Ok((t, b))
+}
+
+/// Validates upstream gradient device, casts to `F32` if needed, and returns a dense buffer.
+pub(crate) fn prep_upstream_grad(g: &Tensor, device: Device, op: &'static str) -> Result<DenseInput> {
+    if g.device() != device {
+        return Err(Error::DeviceMismatch { op, lhs: device, rhs: g.device() });
+    }
+    let g = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
+    dense(&g)
 }
 
 pub(crate) struct Buffers {
@@ -257,16 +255,13 @@ fn check(
     if tal.topk2 == Some(0) {
         return Err(err("topk2 must be at least 1"));
     }
-    if !(tal.nwd_weight.is_finite() && (0.0..=1.0).contains(&tal.nwd_weight)) {
-        return Err(err(format!("tal.nwd_weight {} must be finite and in [0, 1]", tal.nwd_weight)));
-    }
+    check_f32("tal.nwd_weight", tal.nwd_weight, (0.0..=1.0).contains(&tal.nwd_weight), "in [0, 1]")?;
     Ok(DetectDesc {
         b,
         a,
         nc,
         g: gts.iter().map(|g| g.boxes.len()).max().unwrap_or(0),
         k: tal.topk,
-        // A second filter at least as wide as the first keeps everything.
         k2: tal.topk2.filter(|&k2| k2 < tal.topk).unwrap_or(0),
         reg_max,
         alpha: tal.alpha,
@@ -291,12 +286,10 @@ fn check(
     })
 }
 
-/// The per-step GT tail of `meta` (after the cached `3 * A` anchor words): boxes, labels and counts.
 fn gt_tail_words(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Vec<u32> {
     let base = d.gt_box_offset();
     let mut tail = vec![0u32; d.meta_words() - base];
-    let label_off = d.gt_label_offset() - base;
-    let count_off = d.gt_count_offset() - base;
+    let (label_off, count_off) = (d.gt_label_offset() - base, d.gt_count_offset() - base);
     for (i, g) in gts.iter().enumerate() {
         for (j, (bx, &l)) in g.boxes.iter().zip(g.labels).enumerate() {
             let slot = i * d.g + j;
@@ -323,8 +316,7 @@ fn assign_impl(
     let device = box_raw.device();
     let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
     let bufs = Buffers { ctx, device };
-    let (bt, box_buf) = dense(box_raw)?;
-    let (ct, cls_buf) = dense(cls_raw)?;
+    let ((bt, box_buf), (ct, cls_buf)) = (dense(box_raw)?, dense(cls_raw)?);
     let anchor_bytes = (d.gt_box_offset() * 4) as u64;
     let total_words = d.meta_words();
     let anchor_buf = bufs.ctx.cached_anchors(anchors.points, anchors.strides).map_err(gpu)?;
@@ -344,13 +336,10 @@ fn assign_impl(
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
     k::assign(&bufs.ctx, &d, &box_buf, &cls_buf, &meta_raw, &pd, &pick, &own, &slot, &dense_b, &misc_b)
         .map_err(gpu)?;
-    let asg = Assignment { desc: d, picks, slots, dense: dense_t, meta, misc };
-    Ok((bufs, asg, (bt, box_buf), (ct, cls_buf)))
+    Ok((bufs, Assignment { desc: d, picks, slots, dense: dense_t, meta, misc }, (bt, box_buf), (ct, cls_buf)))
 }
 
-/// Run the task-aligned assigner on the raw head outputs (`box_raw [B, 4·reg_max, A]`, `cls_raw [B, nc, A]`,
-/// both on a folo-gpu device), the anchors and each image's ground truth. Errors on shape mismatches, a label
-/// `>= nc`, or `topk` outside `1..=MAX_TOPK`.
+/// Runs the task-aligned assigner on raw head outputs (`box_raw`, `cls_raw`) on a folo-gpu device.
 pub fn assign(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -362,7 +351,6 @@ pub fn assign(
     Ok(assign_impl(box_raw, cls_raw, anchors, gts, reg_max, tal)?.1)
 }
 
-/// Everything the backward reads, kept alive by the custom op.
 struct Saved {
     ctx: GpuContext,
     device: Device,
@@ -379,15 +367,11 @@ struct Saved {
 impl Saved {
     fn backward(&self, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let d = &self.desc;
-        if g.device() != self.device {
-            return Err(Error::DeviceMismatch { op: "folo_gpu::detect", lhs: self.device, rhs: g.device() });
-        }
-        // The kernels read the upstream gradient as f32 (a seed may be f16).
-        let g = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
-        let (_g, gbuf) = dense(&g)?;
+        let (_g, gbuf) = prep_upstream_grad(g, self.device, "folo_gpu::detect")?;
         let buf = |t: &Tensor| dense_buffer(t).ok_or_else(|| err("saved tensor is not dense"));
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let (dbox, dbox_b) = bufs.alloc(DType::F32, &[d.b, 4 * d.reg_max, d.a], true)?;
+        let stats_b = buf(&self.stats)?;
         k::box_terms(
             &self.ctx,
             d,
@@ -397,28 +381,18 @@ impl Saved {
             &buf(&self.picks)?,
             &buf(&self.slots)?,
             &dbox_b,
-            &buf(&self.stats)?,
+            &stats_b,
             &gbuf,
         )
         .map_err(gpu)?;
         let (dcls, dcls_b) = bufs.alloc(DType::F32, &[d.b, d.nc, d.a], false)?;
-        k::bce_backward(
-            &self.ctx,
-            d,
-            &buf(&self.cls_raw)?,
-            &buf(&self.dense)?,
-            &buf(&self.stats)?,
-            &gbuf,
-            &dcls_b,
-        )
-        .map_err(gpu)?;
-        // No gradient for the saved assignment buffers (inputs only so autograd checks their storage versions).
+        k::bce_backward(&self.ctx, d, &buf(&self.cls_raw)?, &buf(&self.dense)?, &stats_b, &gbuf, &dcls_b)
+            .map_err(gpu)?;
         Ok(vec![Some(dbox), Some(dcls), None, None, None, None])
     }
 }
 
-/// The detection loss of docs/MODEL.md §7 on the device: [`assign`], then the classification, box and DFL terms
-/// and their weighted, batch-scaled total. See [`DeviceLoss`]; read `stats` for the values.
+/// Runs the fused detection loss on a folo-gpu device (`assign` + cls/box/DFL forward + custom backward).
 pub fn detection_loss(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -429,8 +403,7 @@ pub fn detection_loss(
     Ok(detection_loss_with_assignment(box_raw, cls_raw, anchors, gts, s)?.0)
 }
 
-/// [`detection_loss`], also returning the device [`Assignment`] so distillation (`bckd_gamma`, `gt_verify`)
-/// can reuse it without running the assigner twice.
+/// [`detection_loss`], also returning the device [`Assignment`] for reuse by distillation.
 pub fn detection_loss_with_assignment(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -438,35 +411,19 @@ pub fn detection_loss_with_assignment(
     gts: &[ImageGt<'_>],
     s: &LossSettings,
 ) -> Result<(DeviceLoss, Assignment)> {
-    if !(s.mal_gamma.is_finite() && (0.0..=5.0).contains(&s.mal_gamma)) {
-        return Err(err(format!("mal_gamma {} must be finite and in [0, 5]", s.mal_gamma)));
-    }
-    if !(s.nwd_weight.is_finite() && (0.0..=1.0).contains(&s.nwd_weight)) {
-        return Err(err(format!("nwd_weight {} must be finite and in [0, 1]", s.nwd_weight)));
-    }
-    if !(s.rpiou_beta.is_finite() && (0.0..=1.0).contains(&s.rpiou_beta)) {
-        return Err(err(format!("rpiou_beta {} must be finite and in [0, 1]", s.rpiou_beta)));
-    }
-    if !(s.rpiou_kappa.is_finite() && s.rpiou_kappa > 0.0) {
-        return Err(err(format!("rpiou_kappa {} must be finite and > 0", s.rpiou_kappa)));
-    }
-    if !(s.rpiou_delta.is_finite() && s.rpiou_delta > 0.0) {
-        return Err(err(format!("rpiou_delta {} must be finite and > 0", s.rpiou_delta)));
-    }
-    if !(s.dfl_ot_weight.is_finite() && s.dfl_ot_weight >= 0.0) {
-        return Err(err(format!("dfl_ot_weight {} must be finite and >= 0", s.dfl_ot_weight)));
-    }
-    if !(s.dfl_crps_weight.is_finite() && s.dfl_crps_weight >= 0.0) {
-        return Err(err(format!("dfl_crps_weight {} must be finite and >= 0", s.dfl_crps_weight)));
-    }
-    if !(s.vfl_alpha.is_finite() && s.vfl_alpha > 0.0) {
-        return Err(err(format!("vfl_alpha {} must be finite and > 0", s.vfl_alpha)));
-    }
-    if !(s.vfl_gamma.is_finite() && s.vfl_gamma >= 0.0) {
-        return Err(err(format!("vfl_gamma {} must be finite and >= 0", s.vfl_gamma)));
-    }
-    if !(s.qfl_beta.is_finite() && (s.qfl_beta == 0.0 || s.qfl_beta >= 1.0)) {
-        return Err(err(format!("qfl_beta {} must be finite and 0 or >= 1", s.qfl_beta)));
+    for (name, v, ok, desc) in [
+        ("mal_gamma", s.mal_gamma, (0.0..=5.0).contains(&s.mal_gamma), "in [0, 5]"),
+        ("nwd_weight", s.nwd_weight, (0.0..=1.0).contains(&s.nwd_weight), "in [0, 1]"),
+        ("rpiou_beta", s.rpiou_beta, (0.0..=1.0).contains(&s.rpiou_beta), "in [0, 1]"),
+        ("rpiou_kappa", s.rpiou_kappa, s.rpiou_kappa > 0.0, "> 0"),
+        ("rpiou_delta", s.rpiou_delta, s.rpiou_delta > 0.0, "> 0"),
+        ("dfl_ot_weight", s.dfl_ot_weight, s.dfl_ot_weight >= 0.0, ">= 0"),
+        ("dfl_crps_weight", s.dfl_crps_weight, s.dfl_crps_weight >= 0.0, ">= 0"),
+        ("vfl_alpha", s.vfl_alpha, s.vfl_alpha > 0.0, "> 0"),
+        ("vfl_gamma", s.vfl_gamma, s.vfl_gamma >= 0.0, ">= 0"),
+        ("qfl_beta", s.qfl_beta, s.qfl_beta == 0.0 || s.qfl_beta >= 1.0, "0 or >= 1"),
+    ] {
+        check_f32(name, v, ok, desc)?;
     }
     if s.cls_loss != ClsLossKind::Bce && s.mal_gamma != 0.0 {
         return Err(err(format!(
@@ -476,29 +433,31 @@ pub fn detection_loss_with_assignment(
     }
     let (bufs, asg, (box_t, box_buf), (cls_t, cls_buf)) =
         assign_impl(box_raw, cls_raw, anchors, gts, s.reg_max, &s.tal)?;
-    let mut d = asg.desc;
-    d.mal_gamma = s.mal_gamma;
     let (cls_kind, cls_p0, cls_p1) = match s.cls_loss {
-        ClsLossKind::Bce => (0u32, 0.0, 0.0),
-        ClsLossKind::Vfl => (1u32, s.vfl_alpha, s.vfl_gamma),
-        ClsLossKind::Qfl => (2u32, s.qfl_beta, 0.0),
+        ClsLossKind::Bce => (0, 0.0, 0.0),
+        ClsLossKind::Vfl => (1, s.vfl_alpha, s.vfl_gamma),
+        ClsLossKind::Qfl => (2, s.qfl_beta, 0.0),
     };
-    d.cls_loss_kind = cls_kind;
-    d.cls_param0 = cls_p0;
-    d.cls_param1 = cls_p1;
-    d.box_nwd_weight = s.nwd_weight;
-    d.box_loss_kind = match s.box_loss {
-        BoxLossKind::Ciou => 0,
-        BoxLossKind::Rpiou => 1,
-        BoxLossKind::Saeiou => 2,
+    let d = DetectDesc {
+        mal_gamma: s.mal_gamma,
+        cls_loss_kind: cls_kind,
+        cls_param0: cls_p0,
+        cls_param1: cls_p1,
+        box_nwd_weight: s.nwd_weight,
+        box_loss_kind: match s.box_loss {
+            BoxLossKind::Ciou => 0,
+            BoxLossKind::Rpiou => 1,
+            BoxLossKind::Saeiou => 2,
+        },
+        rpiou_beta: s.rpiou_beta,
+        rpiou_kappa: s.rpiou_kappa,
+        rpiou_delta: s.rpiou_delta,
+        dfl_ot_weight: s.dfl_ot_weight,
+        dfl_crps_weight: s.dfl_crps_weight,
+        box_gain: s.gains[0],
+        dfl_gain: s.gains[2],
+        ..asg.desc
     };
-    d.rpiou_beta = s.rpiou_beta;
-    d.rpiou_kappa = s.rpiou_kappa;
-    d.rpiou_delta = s.rpiou_delta;
-    d.dfl_ot_weight = s.dfl_ot_weight;
-    d.dfl_crps_weight = s.dfl_crps_weight;
-    d.box_gain = s.gains[0];
-    d.dfl_gain = s.gains[2];
     let ctx = &bufs.ctx;
     let raw = |t: &Tensor| dense_buffer(t).ok_or_else(|| err("assignment tensor is not dense"));
     let (dense_b, misc_b, slot_b, pick_b, meta_b) =
@@ -511,6 +470,8 @@ pub fn detection_loss_with_assignment(
     let (stats, stats_b) = bufs.alloc(DType::F32, &[12], false)?;
     let (total, total_b) = bufs.alloc(DType::F32, &[], false)?;
     k::combine(ctx, &d, s.gains, &part, &terms, &slot_b, &misc_b, &stats_b, &total_b).map_err(gpu)?;
+    let (public, public_b) = bufs.alloc(DType::F32, &[12], false)?;
+    ctx.copy(&stats_b, 0, &public_b, 0, 48);
     let saved = Arc::new(Saved {
         ctx: ctx.clone(),
         device: bufs.device,
@@ -521,27 +482,18 @@ pub fn detection_loss_with_assignment(
         picks: asg.picks.clone(),
         slots: asg.slots.clone(),
         dense: asg.dense.clone(),
-        stats: stats.clone(),
+        stats,
     });
-    // Pass the publicly returned assignment tensors as no-grad inputs so autograd checks their storage versions
-    // and refuses backward if a caller mutates them in place after forward.
     let total = Tensor::custom_op(
         "detection_loss_gpu",
         &[box_raw, cls_raw, &asg.meta, &asg.picks, &asg.slots, &asg.dense],
         total,
         move |g| saved.backward(g),
     )?;
-    // The caller gets a copy of the stats, so nothing it does to them can change the backward.
-    let (public, public_b) = bufs.alloc(DType::F32, &[12], false)?;
-    ctx.copy(&stats_b, 0, &public_b, 0, 48);
     Ok((DeviceLoss { total, stats: public }, asg))
 }
 
-/// The multi-label candidates of a decoded head (validation's NMS input) on the device, so only they are
-/// downloaded: `decoded` is f32 `[B, 4 + nc, A]` (`x1, y1, x2, y2`, then the class scores, channel-major) on a
-/// folo-gpu device; the result is u32 `[B, 1 + 3 · cap]` ([`crate::kernels::detect::multi_label_candidates`]:
-/// per image the count of `(anchor, class)` pairs with a score `> conf`, then up to `cap` records `(anchor, class,
-/// score bits)` in any order). Nothing waits for the GPU.
+/// Extracts multi-label NMS candidates (`score > conf`) from decoded `[B, 4 + nc, A]` f32 on a folo-gpu device.
 pub fn multi_label_candidates(decoded: &Tensor, conf: f32, cap: usize) -> Result<Tensor> {
     let [b, rows, a] = *decoded.dims() else {
         return Err(err(format!("candidates: decoded must be [B, 4 + nc, A], got {:?}", decoded.dims())));
@@ -558,17 +510,13 @@ pub fn multi_label_candidates(decoded: &Tensor, conf: f32, cap: usize) -> Result
     Ok(out)
 }
 
-/// Fused single-pass per-anchor DFL statistics on a folo-gpu device: `box_raw [B, 4·rm, A]` (`F32` or `F16`)
-/// → `F32 [B, ch, A]` (`ch = (want_moments ? 8 : 0) + (want_ent ? 1 : 0)`). Returns `Ok(None)` when `box_raw`
-/// is not on a folo-gpu device or `rm > MAX_REG_MAX`.
+/// Fused single-pass per-anchor DFL statistics: `box_raw [B, 4·rm, A]` (`F32`/`F16`) → `F32 [B, ch, A]`.
 pub fn dfl_stats(box_raw: &Tensor, rm: usize, want_moments: bool, want_ent: bool) -> Result<Option<Tensor>> {
     if rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent) {
         return Ok(None);
     }
     let device = box_raw.device();
-    let Some(ctx) = context_for(device) else {
-        return Ok(None);
-    };
+    let Some(ctx) = context_for(device) else { return Ok(None) };
     let [b, rows, a] = *box_raw.dims() else {
         return Err(err(format!("dfl_stats: box_raw must be [B, 4*rm, A], got {:?}", box_raw.dims())));
     };
@@ -633,20 +581,29 @@ mod tests {
 
     fn small_fixture(dev: Device, reg_max: usize) -> SmallFixture {
         let mut pts = Vec::new();
-        let mut strides = Vec::new();
         for y in 0..4 {
             for x in 0..4 {
                 pts.push([x as f32 + 0.5, y as f32 + 0.5]);
-                strides.push(8.0);
             }
         }
-        let a = pts.len();
+        let strides = vec![8.0; pts.len()];
         let mut rng = folo_core::rng::Rng::seed(1234);
-        let bx = Tensor::rand_uniform([1, 4 * reg_max, a], -1.0, 1.5, &mut rng).to_device(dev).unwrap();
-        let cx = Tensor::rand_uniform([1, 3, a], -2.0, 1.0, &mut rng).to_device(dev).unwrap();
-        let gt_boxes = vec![[4.0, 4.0, 28.0, 28.0]];
-        let gt_labels = vec![1u32];
-        SmallFixture { bx, cx, pts, strides, gt_boxes, gt_labels }
+        let bx =
+            Tensor::rand_uniform([1, 4 * reg_max, pts.len()], -1.0, 1.5, &mut rng).to_device(dev).unwrap();
+        let cx = Tensor::rand_uniform([1, 3, pts.len()], -2.0, 1.0, &mut rng).to_device(dev).unwrap();
+        SmallFixture { bx, cx, pts, strides, gt_boxes: vec![[4.0, 4.0, 28.0, 28.0]], gt_labels: vec![1u32] }
+    }
+
+    impl SmallFixture {
+        fn anchors(&self) -> AnchorTable<'_> {
+            AnchorTable { points: &self.pts, strides: &self.strides }
+        }
+        fn gts(&self) -> [ImageGt<'_>; 1] {
+            [ImageGt { boxes: &self.gt_boxes, labels: &self.gt_labels }]
+        }
+        fn leaves(&self) -> (Tensor, Tensor) {
+            (self.bx.detach().requires_grad_(), self.cx.detach().requires_grad_())
+        }
     }
 
     #[test]
@@ -654,38 +611,32 @@ mod tests {
         let dev = dev!();
         let reg_max = 8;
         let f = small_fixture(dev, reg_max);
-        let (bx, cx) = (&f.bx, &f.cx);
-        let anchors = AnchorTable { points: &f.pts, strides: &f.strides };
-        let gts = [ImageGt { boxes: &f.gt_boxes, labels: &f.gt_labels }];
+        let (anchors, gts) = (f.anchors(), f.gts());
         let mut cfg = default_settings(reg_max);
 
-        // 1. `mal_gamma > 5.0` is rejected; `mal_gamma == 5.0` is accepted.
         cfg.mal_gamma = 5.1;
-        assert!(detection_loss(bx, cx, &anchors, &gts, &cfg).is_err());
+        assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &cfg).is_err());
         cfg.mal_gamma = 5.0;
-        assert!(detection_loss(bx, cx, &anchors, &gts, &cfg).is_ok());
+        assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &cfg).is_ok());
         cfg.mal_gamma = 0.0;
 
-        // 2. Wrong-device upstream gradient returns `Error::DeviceMismatch`.
-        let b_leaf = bx.detach().requires_grad_();
-        let c_leaf = cx.detach().requires_grad_();
+        let (b_leaf, c_leaf) = f.leaves();
         let loss = detection_loss(&b_leaf, &c_leaf, &anchors, &gts, &cfg).unwrap();
-        let cpu_g = Tensor::scalar(2.0f32);
-        assert!(matches!(loss.total.backward_with(&cpu_g), Err(Error::DeviceMismatch { .. })));
+        assert!(matches!(
+            loss.total.backward_with(&Tensor::scalar(2.0f32)),
+            Err(Error::DeviceMismatch { .. })
+        ));
 
-        // 3. F16 upstream gradient matches F32 upstream gradient.
         if folo_core::backend::computes_f16(dev) {
-            let b32 = bx.detach().requires_grad_();
-            let c32 = cx.detach().requires_grad_();
-            let l32 = detection_loss(&b32, &c32, &anchors, &gts, &cfg).unwrap();
+            let (b32, c32) = f.leaves();
             let g32 = Tensor::scalar(2.5f32).to_device(dev).unwrap();
-            let gr32 = l32.total.backward_with(&g32).unwrap();
+            let gr32 =
+                detection_loss(&b32, &c32, &anchors, &gts, &cfg).unwrap().total.backward_with(&g32).unwrap();
 
-            let b16 = bx.detach().requires_grad_();
-            let c16 = cx.detach().requires_grad_();
-            let l16 = detection_loss(&b16, &c16, &anchors, &gts, &cfg).unwrap();
+            let (b16, c16) = f.leaves();
             let g16 = g32.to_dtype(DType::F16).unwrap();
-            let gr16 = l16.total.backward_with(&g16).unwrap();
+            let gr16 =
+                detection_loss(&b16, &c16, &anchors, &gts, &cfg).unwrap().total.backward_with(&g16).unwrap();
 
             assert_close_t(gr16.get(&b16).unwrap(), gr32.get(&b32).unwrap(), 1e-5, 1e-5, "detect f16 g dbox");
             assert_close_t(gr16.get(&c16).unwrap(), gr32.get(&c32).unwrap(), 1e-5, 1e-5, "detect f16 g dcls");
@@ -697,58 +648,30 @@ mod tests {
         let dev = dev!();
         let reg_max = 8;
         let f = small_fixture(dev, reg_max);
-        let (bx, cx) = (&f.bx, &f.cx);
-        let anchors = AnchorTable { points: &f.pts, strides: &f.strides };
-        let gts = [ImageGt { boxes: &f.gt_boxes, labels: &f.gt_labels }];
-
-        let cases: &[(&str, LossSettings)] = &[
-            (
-                "rpiou",
-                LossSettings {
-                    box_loss: BoxLossKind::Rpiou,
-                    gains: [7.5, 0.5, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "saeiou",
-                LossSettings {
-                    box_loss: BoxLossKind::Saeiou,
-                    gains: [7.5, 0.5, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "ot_dfl",
-                LossSettings { dfl_ot_weight: 0.5, gains: [0.0, 0.5, 1.5], ..default_settings(reg_max) },
-            ),
-            (
-                "crps_dfl",
-                LossSettings { dfl_crps_weight: 0.5, gains: [0.0, 0.5, 1.5], ..default_settings(reg_max) },
-            ),
+        let (anchors, gts) = (f.anchors(), f.gts());
+        let base = default_settings(reg_max);
+        let cases = [
+            ("rpiou", LossSettings { box_loss: BoxLossKind::Rpiou, gains: [7.5, 0.5, 0.0], ..base }),
+            ("saeiou", LossSettings { box_loss: BoxLossKind::Saeiou, gains: [7.5, 0.5, 0.0], ..base }),
+            ("ot_dfl", LossSettings { dfl_ot_weight: 0.5, gains: [0.0, 0.5, 1.5], ..base }),
+            ("crps_dfl", LossSettings { dfl_crps_weight: 0.5, gains: [0.0, 0.5, 1.5], ..base }),
         ];
 
-        for &(label, ref cfg) in cases {
+        for (label, cfg) in &cases {
             for &bad_g in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                let b_leaf = bx.detach().requires_grad_();
-                let c_leaf = cx.detach().requires_grad_();
+                let (b_leaf, c_leaf) = f.leaves();
                 let loss = detection_loss(&b_leaf, &c_leaf, &anchors, &gts, cfg).unwrap();
-                let stats = loss.stats.to_vec::<f32>().unwrap();
-                assert!(stats[4] > 0.0, "{label}: expected positive anchors");
+                assert!(loss.stats.to_vec::<f32>().unwrap()[4] > 0.0, "{label}: expected positive anchors");
                 let g_bad = Tensor::scalar(bad_g).to_device(dev).unwrap();
-                let gr = loss.total.backward_with(&g_bad).unwrap();
-                let dbox = gr.get(&b_leaf).unwrap().to_vec::<f32>().unwrap();
-                let non_finite_count = dbox.iter().filter(|v| !v.is_finite()).count();
+                let dbox =
+                    loss.total.backward_with(&g_bad).unwrap().get(&b_leaf).unwrap().to_vec::<f32>().unwrap();
                 assert!(
-                    non_finite_count > 0,
+                    dbox.iter().any(|v| !v.is_finite()),
                     "{label} g={bad_g}: expected non-finite box gradients, got all finite (max={})",
                     dbox.iter().fold(0.0f32, |m, v| m.max(v.abs()))
                 );
                 if bad_g.is_nan() {
-                    assert!(
-                        dbox.iter().any(|v| v.is_nan()),
-                        "{label} g=NaN: expected NaN gradients, got none"
-                    );
+                    assert!(dbox.iter().any(|v| v.is_nan()), "{label} g=NaN: expected NaN gradients");
                 }
             }
         }
@@ -758,17 +681,11 @@ mod tests {
     fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
         let dev = dev!();
         let reg_max = 8;
-        let pts = vec![[2.5f32, 2.5]];
-        let strides = vec![8.0f32];
+        let (pts, strides) = (vec![[2.5f32, 2.5]], vec![8.0f32]);
         let anchors = AnchorTable { points: &pts, strides: &strides };
-        let gt_boxes = vec![[2.0f32, 2.0, 38.0, 38.0]];
-        let gt_labels = vec![0u32];
+        let (gt_boxes, gt_labels) = (vec![[2.0f32, 2.0, 38.0, 38.0]], vec![0u32]);
         let gts = [ImageGt { boxes: &gt_boxes, labels: &gt_labels }];
 
-        // 1. Sharp DFL distribution: bin 2 has logit 30.0, bin 3 has logit 0.0, others -100.0.
-        // p[3] ~ exp(-30) ~ 9.3576e-14, so `d = 2 + p[3]` rounds to `2.0` in f32 and naive `f32(2) - d`
-        // cancels to 0.0! With the dominant-bin-centered split Jacobian, S-AEIoU gives non-zero grad at bin 2
-        // that equals `-grad[bin 3]` (since `sum_k dL/dx_k == 0` for softmax!).
         let mut bx_data = vec![-100.0f32; 4 * reg_max];
         for side in 0..4 {
             bx_data[side * reg_max + 2] = 30.0;
@@ -778,18 +695,24 @@ mod tests {
             Tensor::from_vec(bx_data, [1, 4 * reg_max, 1]).unwrap().to_device(dev).unwrap().requires_grad_();
         let cx =
             Tensor::from_slice(&[1.0f32, -1.0], [1, 2, 1]).unwrap().to_device(dev).unwrap().requires_grad_();
+        let base = default_settings(reg_max);
         let cfg = LossSettings {
             box_loss: BoxLossKind::Saeiou,
             gains: [7.5, 0.0, 0.0],
-            tal: TalSettings { topk: 1, ..default_settings(reg_max).tal },
-            ..default_settings(reg_max)
+            tal: TalSettings { topk: 1, ..base.tal },
+            ..base
         };
-        let loss = detection_loss(&bx, &cx, &anchors, &gts, &cfg).unwrap();
-        let gr = loss.total.backward().unwrap();
-        let dbox = gr.get(&bx).unwrap().to_vec::<f32>().unwrap();
+        let dbox = detection_loss(&bx, &cx, &anchors, &gts, &cfg)
+            .unwrap()
+            .total
+            .backward()
+            .unwrap()
+            .get(&bx)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
         for side in 0..4 {
-            let g2 = dbox[side * reg_max + 2];
-            let g3 = dbox[side * reg_max + 3];
+            let (g2, g3) = (dbox[side * reg_max + 2], dbox[side * reg_max + 3]);
             assert!(g2.is_finite() && g2.abs() > 1e-16, "side {side}: sharp S-AEIoU g2 cancelled to {g2}");
             assert!(g3.is_finite() && g3.abs() > 1e-16, "side {side}: sharp S-AEIoU g3 cancelled to {g3}");
             assert!(
@@ -798,73 +721,30 @@ mod tests {
             );
         }
 
-        // 2. Focal specialization parity for MAL (gamma=1,2), VFL (gamma=1,2), and QFL (beta=1,2) vs finite diff.
         let f2 = small_fixture(dev, reg_max);
-        let (cx2, pts2, strides2, gt_boxes2, gt_labels2) =
-            (&f2.cx, &f2.pts, &f2.strides, &f2.gt_boxes, &f2.gt_labels);
-        let bx2 = Tensor::zeros_with([1, 4 * reg_max, pts2.len()], DType::F32, dev).unwrap();
-        let anc2 = AnchorTable { points: pts2, strides: strides2 };
-        let gts2 = [ImageGt { boxes: gt_boxes2, labels: gt_labels2 }];
+        let bx2 = Tensor::zeros_with([1, 4 * reg_max, f2.pts.len()], DType::F32, dev).unwrap();
+        let anc2 = AnchorTable { points: &f2.pts, strides: &f2.strides };
+        let gts2 = [ImageGt { boxes: &f2.gt_boxes, labels: &f2.gt_labels }];
+        let cls_cfg = |cls_loss, mal_gamma, vfl_gamma, qfl_beta| LossSettings {
+            cls_loss,
+            mal_gamma,
+            vfl_gamma,
+            qfl_beta,
+            gains: [0.0, 1.0, 0.0],
+            ..base
+        };
         let focal_cases = [
-            (
-                "mal_g1",
-                LossSettings {
-                    cls_loss: ClsLossKind::Bce,
-                    mal_gamma: 1.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "mal_g2",
-                LossSettings {
-                    cls_loss: ClsLossKind::Bce,
-                    mal_gamma: 2.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "vfl_g1",
-                LossSettings {
-                    cls_loss: ClsLossKind::Vfl,
-                    vfl_gamma: 1.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "vfl_g2",
-                LossSettings {
-                    cls_loss: ClsLossKind::Vfl,
-                    vfl_gamma: 2.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "qfl_b1",
-                LossSettings {
-                    cls_loss: ClsLossKind::Qfl,
-                    qfl_beta: 1.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
-            (
-                "qfl_b2",
-                LossSettings {
-                    cls_loss: ClsLossKind::Qfl,
-                    qfl_beta: 2.0,
-                    gains: [0.0, 1.0, 0.0],
-                    ..default_settings(reg_max)
-                },
-            ),
+            ("mal_g1", cls_cfg(ClsLossKind::Bce, 1.0, base.vfl_gamma, base.qfl_beta)),
+            ("mal_g2", cls_cfg(ClsLossKind::Bce, 2.0, base.vfl_gamma, base.qfl_beta)),
+            ("vfl_g1", cls_cfg(ClsLossKind::Vfl, 0.0, 1.0, base.qfl_beta)),
+            ("vfl_g2", cls_cfg(ClsLossKind::Vfl, 0.0, 2.0, base.qfl_beta)),
+            ("qfl_b1", cls_cfg(ClsLossKind::Qfl, 0.0, base.vfl_gamma, 1.0)),
+            ("qfl_b2", cls_cfg(ClsLossKind::Qfl, 0.0, base.vfl_gamma, 2.0)),
         ];
-        let a2 = pts2.len();
-        let base_cls = cx2.to_vec::<f32>().unwrap();
+        let a2 = f2.pts.len();
+        let base_cls = f2.cx.to_vec::<f32>().unwrap();
         for (label, cfg) in focal_cases {
-            let c_leaf = cx2.detach().requires_grad_();
+            let c_leaf = f2.cx.detach().requires_grad_();
             let (loss, asg) = detection_loss_with_assignment(&bx2, &c_leaf, &anc2, &gts2, &cfg).unwrap();
             let stats = loss.stats.to_vec::<f32>().unwrap();
             let dense = asg.dense.to_vec::<u32>().unwrap();
@@ -877,34 +757,23 @@ mod tests {
                     let x = base_cls[idx] as f64;
                     let t =
                         if dense[a] == (c + 1) as u32 { f32::from_bits(dense[a2 + a]) as f64 } else { 0.0 };
-                    let p = 1.0 / (1.0 + (-x).exp());
-                    let q = 1.0 / (1.0 + x.exp());
+                    let (p, q) = (1.0 / (1.0 + (-x).exp()), 1.0 / (1.0 + x.exp()));
                     let sp = x.max(0.0) + (-x.abs()).exp().ln_1p();
-                    let (elem, gx) = match cfg.cls_loss {
-                        ClsLossKind::Bce => {
-                            let g = cfg.mal_gamma as f64;
-                            if t == 0.0 {
-                                (p.powf(g) * sp, p.powf(g) * (g * q * sp + p))
-                            } else {
-                                (sp - x * t, p - t)
-                            }
-                        }
-                        ClsLossKind::Vfl => {
-                            let (al, g) = (cfg.vfl_alpha as f64, cfg.vfl_gamma as f64);
-                            if t == 0.0 {
-                                (al * p.powf(g) * sp, al * p.powf(g) * (g * q * sp + p))
-                            } else {
-                                (t * (sp - x * t), t * (p - t))
-                            }
-                        }
-                        ClsLossKind::Qfl => {
-                            let b = cfg.qfl_beta as f64;
-                            if t == 0.0 {
-                                (p.powf(b) * sp, p.powf(b) * (b * q * sp + p))
-                            } else {
-                                let diff = p - t;
+                    let (elem, gx) = if t == 0.0 {
+                        let (al, g) = match cfg.cls_loss {
+                            ClsLossKind::Bce => (1.0, cfg.mal_gamma as f64),
+                            ClsLossKind::Vfl => (cfg.vfl_alpha as f64, cfg.vfl_gamma as f64),
+                            ClsLossKind::Qfl => (1.0, cfg.qfl_beta as f64),
+                        };
+                        (al * p.powf(g) * sp, al * p.powf(g) * (g * q * sp + p))
+                    } else {
+                        let bce = sp - x * t;
+                        match cfg.cls_loss {
+                            ClsLossKind::Bce => (bce, p - t),
+                            ClsLossKind::Vfl => (t * bce, t * (p - t)),
+                            ClsLossKind::Qfl => {
+                                let (b, diff) = (cfg.qfl_beta as f64, p - t);
                                 let d = diff.abs();
-                                let bce = sp - x * t;
                                 let db = b * d.powf(b - 1.0) * diff.signum();
                                 (d.powf(b) * bce, d.powf(b) * diff + db * p * q * bce)
                             }

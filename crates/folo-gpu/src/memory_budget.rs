@@ -1,28 +1,28 @@
-//! Deterministic GPU memory visibility, peak-watermark tracking, and VRAM budget / headroom estimation.
-//!
-//! [`MemoryLimits`], [`MemoryUsage`], [`MemoryBudget`], and [`HeadroomEstimate`] separate pure budget math from
-//! live `wgpu` handles so callers (trainers, auto-batch sizers, `/api/system`, diagnostics) can inspect pool
-//! pressure, estimate headroom for upcoming allocations or batch sizes, and format actionable out-of-memory /
-//! device-limit messages — and every calculation is unit-tested deterministically without requiring a GPU.
+//! Pure GPU memory budget, peak-watermark tracking, headroom estimation, and limit diagnostics.
 
 use std::fmt;
 
 use crate::context::Capabilities;
 use crate::pool::{PoolStats, size_class};
 
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
 /// Live and peak buffer-pool allocation bytes captured atomically under the pool lock.
-///
-/// Returned by [`crate::GpuContext::peak_memory`] (read-only) and [`crate::GpuContext::take_peak_memory`]
-/// (capture and reset peak watermarks in one critical section).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeakMemory {
-    /// Bytes in pooled buffers currently lent out.
+    /// Bytes currently lent out.
     pub live_bytes: u64,
-    /// Bytes in pooled buffers currently sitting in free lists for reuse.
+    /// Bytes sitting in free lists.
     pub cached_bytes: u64,
-    /// Highest [`Self::live_bytes`] observed since creation or the last peak reset.
+    /// Highest [`Self::live_bytes`] since creation or last peak reset.
     pub peak_live_bytes: u64,
-    /// Highest `live_bytes + cached_bytes` observed since creation or the last peak reset.
+    /// Highest `live_bytes + cached_bytes` since creation or last peak reset.
     pub peak_held_bytes: u64,
 }
 
@@ -48,14 +48,10 @@ impl PeakMemory {
     }
 }
 
-/// Hardware allocation limits and total dedicated VRAM backing a [`MemoryBudget`].
-///
-/// Constructible directly from [`wgpu::Limits`], from [`Capabilities`] + [`crate::AdapterSummary::memory_bytes`],
-/// or with explicit numbers in deterministic unit tests.
+/// Hardware per-buffer limits and optional dedicated VRAM total backing a [`MemoryBudget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryLimits {
-    /// Total dedicated / device-local VRAM in bytes when reported by the backend (`Some` on native Vulkan,
-    /// `None` where the backend cannot query it, such as DX12, Metal, or browser WebGPU).
+    /// Total dedicated VRAM in bytes when reported by the backend (`None` where unavailable).
     pub dedicated_bytes: Option<u64>,
     /// Maximum size of a single GPU buffer (`wgpu::Limits::max_buffer_size`).
     pub max_buffer_size: u64,
@@ -64,7 +60,7 @@ pub struct MemoryLimits {
 }
 
 impl MemoryLimits {
-    /// Creates explicit limits (`dedicated_bytes: Some(0)` is normalized to `None`).
+    /// Creates explicit limits (`Some(0)` is normalized to `None`).
     pub const fn new(
         dedicated_bytes: Option<u64>,
         max_buffer_size: u64,
@@ -82,23 +78,15 @@ impl MemoryLimits {
         Self::new(dedicated_bytes, limits.max_buffer_size, limits.max_storage_buffer_binding_size)
     }
 
-    /// Builds [`MemoryLimits`] from FOLO's [`Capabilities`] and [`crate::AdapterSummary::memory_bytes`]
-    /// (`0` becomes `None`).
+    /// Builds [`MemoryLimits`] from [`Capabilities`] and [`crate::AdapterSummary::memory_bytes`].
     pub const fn from_capabilities(caps: &Capabilities, dedicated_bytes: u64) -> Self {
-        let dedicated = if dedicated_bytes == 0 { None } else { Some(dedicated_bytes) };
-        Self::new(dedicated, caps.max_buffer_size, caps.max_storage_buffer_binding_size)
+        Self::new(Some(dedicated_bytes), caps.max_buffer_size, caps.max_storage_buffer_binding_size)
     }
 
     /// Effective per-buffer allocation ceiling in bytes for `kind`.
     pub const fn single_buffer_limit(&self, kind: AllocationKind) -> u64 {
         match kind {
-            AllocationKind::Storage => {
-                if self.max_buffer_size < self.max_storage_buffer_binding_size {
-                    self.max_buffer_size
-                } else {
-                    self.max_storage_buffer_binding_size
-                }
-            }
+            AllocationKind::Storage => min_u64(self.max_buffer_size, self.max_storage_buffer_binding_size),
             AllocationKind::Buffer => self.max_buffer_size,
         }
     }
@@ -107,10 +95,9 @@ impl MemoryLimits {
 /// Snapshot of current and peak GPU memory held by a [`crate::GpuContext`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
-    /// Buffer pool counters (live, cached, peak live, peak held, need, hits/misses).
+    /// Buffer pool counters.
     pub pool: PoolStats,
-    /// Bytes exclusively owned by cached forward plans (intermediate buffers adopted out of or created outside
-    /// the pool, plus plan uniform buffers — strictly disjoint from `pool`).
+    /// Bytes exclusively owned by cached forward plans (disjoint from `pool`).
     pub plan_bytes: u64,
     /// Bytes held by cached device-resident anchor tables.
     pub anchor_bytes: u64,
@@ -118,20 +105,14 @@ pub struct MemoryUsage {
     pub staging_bytes: u64,
     /// Bytes held by open command-batch uniform arena chunks.
     pub uniform_bytes: u64,
-    /// Aggregate allocated bytes reported by wgpu's allocator, if supported by the backend.
-    ///
-    /// Note: `wgpu::AllocatorReport` aggregates all wgpu memory blocks (both device-local and host-visible)
-    /// without per-heap flags, so this figure may include live host-visible staging or readback buffers.
+    /// Aggregate allocated bytes reported by wgpu's allocator, if supported.
     pub device_allocated_bytes: Option<u64>,
-    /// Aggregate reserved memory-block bytes reported by wgpu's allocator, if supported by the backend.
-    ///
-    /// Note: includes unused suballocator slack inside driver memory blocks as well as both device-local and
-    /// host-visible blocks.
+    /// Aggregate reserved memory-block bytes reported by wgpu's allocator, if supported.
     pub device_reserved_bytes: Option<u64>,
 }
 
 impl MemoryUsage {
-    /// Creates a [`MemoryUsage`] from pool counters alone (zero auxiliary caches, no driver allocator report).
+    /// Creates a [`MemoryUsage`] from pool counters alone.
     pub const fn from_pool(pool: PoolStats) -> Self {
         Self {
             pool,
@@ -159,10 +140,7 @@ impl MemoryUsage {
         self.pool.live_bytes.saturating_add(self.uniform_bytes)
     }
 
-    /// Tracked device-resident bytes held across the pool, plan-exclusive allocations, anchor cache, and uniform
-    /// chunks.
-    ///
-    /// Excludes host-visible `staging_bytes` (which is counted in [`Self::reclaimable_bytes`]).
+    /// Tracked device-resident bytes across pool, plans, anchors, and uniform chunks (excludes host staging).
     pub const fn tracked_held_bytes(&self) -> u64 {
         self.pool_held_bytes()
             .saturating_add(self.plan_bytes)
@@ -170,11 +148,7 @@ impl MemoryUsage {
             .saturating_add(self.uniform_bytes)
     }
 
-    /// Disjoint cached bytes that [`crate::GpuContext::release_memory`] can reclaim without dropping live tensors
-    /// (`pool.cached_bytes + plan_bytes + anchor_bytes + staging_bytes`).
-    ///
-    /// Because host-visible `staging_bytes` is included here and omitted from [`Self::tracked_held_bytes`], this
-    /// value can exceed `tracked_held_bytes()` when upload staging dominates.
+    /// Disjoint cached bytes [`crate::GpuContext::release_memory`] can reclaim without dropping live tensors.
     pub const fn reclaimable_bytes(&self) -> u64 {
         self.pool
             .cached_bytes
@@ -183,72 +157,53 @@ impl MemoryUsage {
             .saturating_add(self.staging_bytes)
     }
 
-    /// Best conservative estimate of committed non-reclaimable live bytes.
-    ///
-    /// When wgpu reports `device_allocated_bytes`, strictly disjoint cached pool buffers, plan-exclusive
-    /// allocations, cached anchor tables, and idle mapped upload staging buffers are subtracted so reclaimable
-    /// caches are not miscounted as unavailable VRAM, while any untracked live allocations on the same device
-    /// still count against headroom. Because `wgpu::AllocatorReport` aggregates device-local and host-visible
-    /// allocations, active host-visible buffers (such as live `Staged` or pooled `MAP_READ` buffers) may still
-    /// contribute conservatively to this figure.
+    /// Conservative estimate of committed non-reclaimable live bytes.
     pub const fn effective_live_bytes(&self) -> u64 {
         let tracked = self.tracked_live_bytes();
         match self.device_allocated_bytes {
-            Some(alloc) => {
-                let wgpu_live = alloc.saturating_sub(self.reclaimable_bytes());
-                if wgpu_live > tracked { wgpu_live } else { tracked }
-            }
+            Some(alloc) => max_u64(alloc.saturating_sub(self.reclaimable_bytes()), tracked),
             None => tracked,
         }
     }
 
-    /// Best estimate of currently allocated bytes including reusable caches (`pool.cached`, plans, anchors),
-    /// excluding unused suballocator slack inside `device_reserved_bytes`.
+    /// Best estimate of currently allocated bytes including reusable caches, excluding unused driver block slack.
     pub const fn effective_allocated_bytes(&self) -> u64 {
         let tracked = self.tracked_held_bytes();
         match self.device_allocated_bytes {
-            Some(alloc) if alloc > tracked => alloc,
-            _ => tracked,
+            Some(alloc) => max_u64(alloc, tracked),
+            None => tracked,
         }
     }
 
-    /// Best estimate of total bytes currently held from the driver, including reusable pool caches and unused
-    /// driver allocator block slack.
+    /// Best estimate of total bytes held from the driver, including reusable caches and unused block slack.
     pub const fn effective_reserved_bytes(&self) -> u64 {
-        let tracked = self.tracked_held_bytes();
         let driver = match (self.device_allocated_bytes, self.device_reserved_bytes) {
-            (Some(a), Some(r)) => {
-                if r > a {
-                    r
-                } else {
-                    a
-                }
-            }
+            (Some(a), Some(r)) => max_u64(a, r),
             (Some(a), None) => a,
             (None, Some(r)) => r,
             (None, None) => 0,
         };
-        if driver > tracked { driver } else { tracked }
+        max_u64(driver, self.tracked_held_bytes())
     }
 }
 
-/// Whether an allocation will be bound as a compute storage buffer or used only as a plain/staging buffer.
+/// Whether an allocation is bound as a compute storage buffer or used only as a plain/staging buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocationKind {
     /// Storage buffer (`STORAGE`), bounded by `min(max_buffer_size, max_storage_buffer_binding_size)`.
     Storage,
-    /// Non-storage buffer (e.g. staging or copy-only buffer), bounded by `max_buffer_size`.
+    /// Non-storage buffer (staging/copy), bounded by `max_buffer_size`.
     Buffer,
 }
 
 /// Specific reason an allocation is rejected by [`MemoryBudget::estimate_headroom`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadroomBlocker {
-    /// Single allocation exceeds `wgpu::Limits::max_storage_buffer_binding_size`.
+    /// Exceeds `wgpu::Limits::max_storage_buffer_binding_size`.
     ExceedsStorageBindingLimit,
-    /// Single allocation exceeds `wgpu::Limits::max_buffer_size`.
+    /// Exceeds `wgpu::Limits::max_buffer_size`.
     ExceedsMaxBufferSize,
-    /// Allocation exceeds remaining usable device VRAM even after accounting for reusable caches.
+    /// Exceeds remaining usable VRAM even after reclaiming caches.
     ExceedsDeviceMemory,
 }
 
@@ -257,29 +212,25 @@ pub enum HeadroomBlocker {
 pub struct HeadroomEstimate {
     /// Raw requested byte count.
     pub requested_bytes: u64,
-    /// Size-class (or 4-byte aligned near-limit) allocation size, or `None` if alignment itself overflows or
-    /// exceeds the single-buffer limit.
+    /// Aligned allocation size, or `None` if alignment overflows or exceeds the single-buffer limit.
     pub aligned_bytes: Option<u64>,
-    /// Allocation class checked (`Storage` vs `Buffer`).
+    /// Allocation class checked.
     pub kind: AllocationKind,
-    /// Applicable per-buffer device limit in bytes for `kind`.
+    /// Applicable per-buffer limit in bytes for `kind`.
     pub single_buffer_limit: u64,
-    /// Adapter's `wgpu::Limits::max_buffer_size` in bytes (reported when `ExceedsMaxBufferSize` triggers).
+    /// Adapter's `wgpu::Limits::max_buffer_size` in bytes.
     pub max_buffer_size: u64,
-    /// Usable VRAM remaining above committed live usage before this allocation (`None` when VRAM total is unknown).
+    /// Usable VRAM remaining above committed live usage (`None` when VRAM total is unknown).
     pub available_vram_bytes: Option<u64>,
-    /// Usable VRAM remaining above allocated live+cached bytes without reclaiming cached buffers (`None` when
-    /// unknown).
+    /// Usable VRAM remaining above live + cached bytes without reclaiming (`None` when unknown).
     pub available_without_reclaim_bytes: Option<u64>,
-    /// Cached bytes that `release_memory()` / `trim_pool()` can reclaim without touching live tensors.
+    /// Cached bytes reclaimable without touching live tensors.
     pub reclaimable_bytes: u64,
-    /// Whether the allocation fits within both per-buffer limits and known usable VRAM.
+    /// Whether the allocation fits within per-buffer limits and known usable VRAM.
     pub fits: bool,
-    /// True when the allocation fits overall, reclaimable caches are non-empty, and the allocation exceeds the
-    /// remaining VRAM above currently allocated live + cached buffers (so pool reuse/eviction or
-    /// `GpuContext::release_memory()` will be needed).
+    /// True when the allocation fits overall but exceeds VRAM remaining without cache reclaim/eviction.
     pub needs_reclaim: bool,
-    /// Why the allocation does not fit, if `!fits`.
+    /// Blocker if `!fits`.
     pub blocker: Option<HeadroomBlocker>,
 }
 
@@ -293,20 +244,22 @@ impl fmt::Display for HeadroomEstimate {
             Some(a) if a != self.requested_bytes => format!(" (aligned {a} B / {})", fmt_bytes(a)),
             _ => String::new(),
         };
+        write!(
+            f,
+            "{kind_label} of {} bytes ({}){aligned} ",
+            self.requested_bytes,
+            fmt_bytes(self.requested_bytes)
+        )?;
         match self.blocker {
             Some(HeadroomBlocker::ExceedsStorageBindingLimit) => write!(
                 f,
-                "{kind_label} of {} bytes ({}){aligned} exceeds max_storage_buffer_binding_size ({} bytes / {})",
-                self.requested_bytes,
-                fmt_bytes(self.requested_bytes),
+                "exceeds max_storage_buffer_binding_size ({} bytes / {})",
                 self.single_buffer_limit,
                 fmt_bytes(self.single_buffer_limit),
             ),
             Some(HeadroomBlocker::ExceedsMaxBufferSize) => write!(
                 f,
-                "{kind_label} of {} bytes ({}){aligned} exceeds max_buffer_size ({} bytes / {})",
-                self.requested_bytes,
-                fmt_bytes(self.requested_bytes),
+                "exceeds max_buffer_size ({} bytes / {})",
                 self.max_buffer_size,
                 fmt_bytes(self.max_buffer_size),
             ),
@@ -314,23 +267,13 @@ impl fmt::Display for HeadroomEstimate {
                 let avail = self.available_vram_bytes.unwrap_or(0);
                 write!(
                     f,
-                    "{kind_label} of {} bytes ({}){aligned} exceeds estimated remaining VRAM ({} bytes / {}; \
-                     reclaimable cache {})",
-                    self.requested_bytes,
-                    fmt_bytes(self.requested_bytes),
-                    avail,
+                    "exceeds estimated remaining VRAM ({avail} bytes / {}; reclaimable cache {})",
                     fmt_bytes(avail),
                     fmt_bytes(self.reclaimable_bytes),
                 )
             }
             None => {
-                write!(
-                    f,
-                    "{kind_label} of {} bytes ({}){aligned} fits (limit {})",
-                    self.requested_bytes,
-                    fmt_bytes(self.requested_bytes),
-                    fmt_bytes(self.single_buffer_limit),
-                )?;
+                write!(f, "fits (limit {})", fmt_bytes(self.single_buffer_limit))?;
                 if let Some(avail) = self.available_vram_bytes {
                     write!(f, "; estimated free VRAM {}", fmt_bytes(avail))?;
                     if self.needs_reclaim {
@@ -350,12 +293,12 @@ pub struct MemoryBudget {
     pub limits: MemoryLimits,
     /// Snapshot of current and peak memory usage.
     pub usage: MemoryUsage,
-    /// Safety reserve kept aside from dedicated VRAM for driver/OS/desktop overhead.
+    /// Safety reserve kept aside from dedicated VRAM for driver/OS overhead.
     pub reserve_bytes: u64,
 }
 
 impl MemoryBudget {
-    /// Creates a [`MemoryBudget`] with zero safety reserve (exact hardware limits).
+    /// Creates a [`MemoryBudget`] with zero safety reserve.
     pub const fn new(limits: MemoryLimits, usage: MemoryUsage) -> Self {
         Self { limits, usage, reserve_bytes: 0 }
     }
@@ -366,18 +309,17 @@ impl MemoryBudget {
         self
     }
 
-    /// Sets the safety reserve as a fraction of dedicated VRAM (clamped to `[0.0, 1.0]`; `0` when VRAM is unknown).
+    /// Sets the safety reserve as a fraction of dedicated VRAM (clamped to `[0.0, 1.0]`).
     pub fn with_reserve_fraction(mut self, fraction: f64) -> Self {
         let clamped = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
         self.reserve_bytes = self
             .limits
             .dedicated_bytes
-            .map(|total| ((total as f64) * clamped).round().clamp(0.0, total as f64) as u64)
-            .unwrap_or(0);
+            .map_or(0, |total| ((total as f64) * clamped).round().clamp(0.0, total as f64) as u64);
         self
     }
 
-    /// Usable dedicated VRAM after subtracting [`Self::reserve_bytes`], or `None` when total VRAM is unknown.
+    /// Usable dedicated VRAM after subtracting [`Self::reserve_bytes`], or `None` when VRAM is unknown.
     pub const fn usable_vram_bytes(&self) -> Option<u64> {
         match self.limits.dedicated_bytes {
             Some(total) => Some(total.saturating_sub(self.reserve_bytes)),
@@ -385,8 +327,7 @@ impl MemoryBudget {
         }
     }
 
-    /// Estimated free VRAM available for new live allocations (assuming cached pool buffers can be reused or
-    /// evicted), or `None` when total VRAM is unknown.
+    /// Estimated free VRAM available for new live allocations (assuming caches can be evicted).
     pub const fn free_vram_bytes(&self) -> Option<u64> {
         match self.usable_vram_bytes() {
             Some(usable) => Some(usable.saturating_sub(self.usage.effective_live_bytes())),
@@ -394,11 +335,7 @@ impl MemoryBudget {
         }
     }
 
-    /// Estimated free VRAM above currently allocated live + cached buffers without evicting cached buffers or
-    /// calling `release_memory()`, or `None` when total VRAM is unknown.
-    ///
-    /// Uses [`MemoryUsage::effective_allocated_bytes`] rather than `effective_reserved_bytes` so unused suballocator
-    /// slack inside existing driver blocks is not treated as requiring cache eviction.
+    /// Estimated free VRAM above live + cached bytes without evicting cached buffers.
     pub const fn free_without_reclaim_bytes(&self) -> Option<u64> {
         match self.usable_vram_bytes() {
             Some(usable) => Some(usable.saturating_sub(self.usage.effective_allocated_bytes())),
@@ -406,55 +343,40 @@ impl MemoryBudget {
         }
     }
 
-    /// Fraction of dedicated VRAM currently used by live allocations (`effective_live_bytes / dedicated_bytes`),
-    /// or `None` when total VRAM is unknown.
+    /// Fraction of dedicated VRAM currently used by live allocations.
     pub fn utilization(&self) -> Option<f64> {
         let total = self.limits.dedicated_bytes?;
         (total > 0).then(|| self.usage.effective_live_bytes() as f64 / total as f64)
     }
 
-    /// Fraction of dedicated VRAM reached at the buffer pool's live peak (`peak_live_bytes / dedicated_bytes`),
-    /// or `None` when total VRAM is unknown.
+    /// Fraction of dedicated VRAM reached at the buffer pool's live peak.
     pub fn peak_utilization(&self) -> Option<f64> {
         let total = self.limits.dedicated_bytes?;
         (total > 0).then(|| self.usage.pool.peak_live_bytes as f64 / total as f64)
     }
 
-    /// Computes the aligned allocation size `GpuContext` uses for `requested_bytes` under `kind`, or `None` when
-    /// `requested_bytes` or its required 4-byte copy alignment exceeds the per-buffer device limit.
+    /// Aligned allocation size `GpuContext` uses for `requested_bytes` under `kind`, or `None` if over limit.
     pub fn aligned_bytes(&self, requested_bytes: u64, kind: AllocationKind) -> Option<u64> {
         aligned_within_limit(requested_bytes, self.limits.single_buffer_limit(kind))
     }
 
-    /// Evaluates whether a single allocation of `requested_bytes` fits within per-buffer `wgpu::Limits` and
-    /// estimated remaining VRAM.
+    /// Evaluates whether a single allocation of `requested_bytes` fits within limits and remaining VRAM.
     pub fn estimate_headroom(&self, requested_bytes: u64, kind: AllocationKind) -> HeadroomEstimate {
         let single_buffer_limit = self.limits.single_buffer_limit(kind);
         let aligned = aligned_within_limit(requested_bytes, single_buffer_limit);
         let available_vram_bytes = self.free_vram_bytes();
         let available_without_reclaim_bytes = self.free_without_reclaim_bytes();
         let reclaimable_bytes = self.usage.reclaimable_bytes();
-
-        let limit_blocker = if aligned.is_none() {
-            Some(match kind {
-                AllocationKind::Storage
-                    if self.limits.max_storage_buffer_binding_size < self.limits.max_buffer_size =>
-                {
-                    let fits_buf =
-                        aligned_within_limit(requested_bytes, self.limits.max_buffer_size).is_some();
-                    if fits_buf {
-                        HeadroomBlocker::ExceedsStorageBindingLimit
-                    } else {
-                        HeadroomBlocker::ExceedsMaxBufferSize
-                    }
-                }
-                AllocationKind::Storage => HeadroomBlocker::ExceedsMaxBufferSize,
-                AllocationKind::Buffer => HeadroomBlocker::ExceedsMaxBufferSize,
-            })
-        } else {
-            None
-        };
-
+        let limit_blocker = aligned.is_none().then(|| {
+            if kind == AllocationKind::Storage
+                && self.limits.max_storage_buffer_binding_size < self.limits.max_buffer_size
+                && aligned_within_limit(requested_bytes, self.limits.max_buffer_size).is_some()
+            {
+                HeadroomBlocker::ExceedsStorageBindingLimit
+            } else {
+                HeadroomBlocker::ExceedsMaxBufferSize
+            }
+        });
         let effective_need = aligned.unwrap_or(requested_bytes);
         let blocker = limit_blocker.or_else(|| {
             available_vram_bytes
@@ -465,7 +387,6 @@ impl MemoryBudget {
         let needs_reclaim = fits
             && reclaimable_bytes > 0
             && available_without_reclaim_bytes.is_some_and(|avail| effective_need > avail);
-
         HeadroomEstimate {
             requested_bytes,
             aligned_bytes: aligned,
@@ -486,18 +407,7 @@ impl MemoryBudget {
         self.estimate_headroom(requested_bytes, kind).fits
     }
 
-    /// Estimates the largest batch size that fits within BOTH:
-    /// - remaining usable VRAM (`fixed_bytes + batch * per_sample_bytes <= free_vram_bytes`), when dedicated VRAM
-    ///   is known, and
-    /// - the single storage-buffer limit (verifying `aligned_bytes(batch * max_single_tensor_per_sample, Storage)`
-    ///   succeeds under the same alignment rule as `GpuContext::alloc`), when `max_single_tensor_per_sample > 0`.
-    ///
-    /// `fixed_bytes` and `per_sample_bytes` are aggregate byte totals; callers should include any desired pool
-    /// size-class rounding overhead (at most 25% per buffer) or safety margin via
-    /// [`Self::with_reserve_bytes`] / [`Self::with_reserve_fraction`].
-    ///
-    /// Returns `None` when neither constraint bounds the batch size (that is, `(per_sample_bytes == 0 || VRAM is
-    /// unknown)` and `max_single_tensor_per_sample == 0`). Returns `Some(0)` when even batch 1 does not fit.
+    /// Estimates the largest batch size fitting within remaining VRAM and the single storage-buffer limit.
     pub fn estimate_max_batch(
         &self,
         fixed_bytes: u64,
@@ -526,9 +436,7 @@ impl MemoryBudget {
         cap.map(|b| usize::try_from(b).unwrap_or(usize::MAX))
     }
 
-    /// Formats an actionable error diagnostic when an allocation exceeds a device limit (or fails near an OOM
-    /// boundary), including which limit was exceeded, pool live/cached/peak watermarks, and VRAM headroom when
-    /// known.
+    /// Formats an actionable error diagnostic for an allocation that exceeds a device limit or VRAM headroom.
     pub fn format_limit_diagnostic(&self, requested_bytes: u64, kind: AllocationKind) -> String {
         let est = self.estimate_headroom(requested_bytes, kind);
         let pool = self.usage.pool;
@@ -548,8 +456,7 @@ impl MemoryBudget {
     }
 }
 
-/// Rounds `requested_bytes` up to its pool size class (falling back to 4-byte copy alignment right near `limit`),
-/// returning `None` if `requested_bytes` or its required alignment exceeds `limit`.
+/// Rounds `requested_bytes` up to its pool size class (or 4-byte alignment near `limit`), or `None` if over `limit`.
 pub(crate) fn aligned_within_limit(requested_bytes: u64, limit: u64) -> Option<u64> {
     if requested_bytes > limit {
         return None;
@@ -564,7 +471,6 @@ pub(crate) fn aligned_within_limit(requested_bytes: u64, limit: u64) -> Option<u
     (aligned <= limit).then_some(aligned)
 }
 
-/// Formats a byte count cleanly (`B`, `KiB`, `MiB`, `GiB`) for diagnostics.
 fn fmt_bytes(bytes: u64) -> String {
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
@@ -633,49 +539,38 @@ mod tests {
             device_reserved_bytes: Some(15 * GIB),
             ..MemoryUsage::default()
         };
-        // Reserve 1 GiB -> 15 GiB usable, 13 GiB live -> 2 GiB free (0 without reclaim).
         let budget = MemoryBudget::new(sample_limits(), usage).with_reserve_bytes(GIB);
         assert_eq!(budget.usable_vram_bytes(), Some(15 * GIB));
         assert_eq!(budget.free_vram_bytes(), Some(2 * GIB));
         assert_eq!(budget.free_without_reclaim_bytes(), Some(0));
 
-        // 1 GiB storage fits, but needs cache reclaim/eviction.
         let ok = budget.estimate_headroom(GIB, AllocationKind::Storage);
-        assert!(ok.fits);
-        assert!(ok.needs_reclaim);
-        assert_eq!(ok.blocker, None);
-        assert_eq!(ok.aligned_bytes, Some(GIB));
+        assert!(ok.fits && ok.needs_reclaim && ok.blocker.is_none() && ok.aligned_bytes == Some(GIB));
 
-        // 2.5 GiB storage exceeds max_storage_buffer_binding_size (2 GiB), while <= max_buffer_size (4 GiB).
         let storage_over = budget.estimate_headroom(2 * GIB + 512 * MIB, AllocationKind::Storage);
-        assert!(!storage_over.fits);
-        assert_eq!(storage_over.blocker, Some(HeadroomBlocker::ExceedsStorageBindingLimit));
+        assert!(
+            !storage_over.fits && storage_over.blocker == Some(HeadroomBlocker::ExceedsStorageBindingLimit)
+        );
         assert!(storage_over.to_string().contains("max_storage_buffer_binding_size"), "{storage_over}");
 
-        // 5 GiB plain buffer AND 5 GiB storage buffer both exceed max_buffer_size (4 GiB) and must report 4 GiB
-        // (not the 2 GiB storage binding limit) as max_buffer_size.
         let buf_over = budget.estimate_headroom(5 * GIB, AllocationKind::Buffer);
-        assert!(!buf_over.fits);
-        assert_eq!(buf_over.blocker, Some(HeadroomBlocker::ExceedsMaxBufferSize));
+        assert!(!buf_over.fits && buf_over.blocker == Some(HeadroomBlocker::ExceedsMaxBufferSize));
         assert!(
             buf_over.to_string().contains("max_buffer_size") && buf_over.to_string().contains("4.00 GiB"),
             "{buf_over}"
         );
         let storage_over_max = budget.estimate_headroom(5 * GIB, AllocationKind::Storage);
-        assert!(!storage_over_max.fits);
-        assert_eq!(storage_over_max.blocker, Some(HeadroomBlocker::ExceedsMaxBufferSize));
-        let storage_over_msg = storage_over_max.to_string();
         assert!(
-            storage_over_msg.contains("max_buffer_size")
-                && storage_over_msg.contains("4.00 GiB")
-                && !storage_over_msg.contains("2.00 GiB"),
-            "{storage_over_msg}"
+            !storage_over_max.fits && storage_over_max.blocker == Some(HeadroomBlocker::ExceedsMaxBufferSize)
+        );
+        let msg = storage_over_max.to_string();
+        assert!(
+            msg.contains("max_buffer_size") && msg.contains("4.00 GiB") && !msg.contains("2.00 GiB"),
+            "{msg}"
         );
 
-        // 3 GiB plain buffer is within max_buffer_size (4 GiB) but exceeds 2 GiB remaining VRAM.
         let vram_over = budget.estimate_headroom(3 * GIB, AllocationKind::Buffer);
-        assert!(!vram_over.fits);
-        assert_eq!(vram_over.blocker, Some(HeadroomBlocker::ExceedsDeviceMemory));
+        assert!(!vram_over.fits && vram_over.blocker == Some(HeadroomBlocker::ExceedsDeviceMemory));
         assert!(vram_over.to_string().contains("remaining VRAM"), "{vram_over}");
     }
 
@@ -685,7 +580,6 @@ mod tests {
             pool: PoolStats { live_bytes: 2 * GIB, cached_bytes: 8 * GIB, ..PoolStats::default() },
             plan_bytes: 128 * MIB,
             anchor_bytes: 64 * MIB,
-            // 1 GiB untracked external buffer on the same device: 2 + 8 + 0.125 + 0.0625 + 1 = 11.1875 GiB.
             device_allocated_bytes: Some(11 * GIB + 192 * MIB),
             device_reserved_bytes: Some(12 * GIB),
             ..MemoryUsage::default()
@@ -697,7 +591,6 @@ mod tests {
         assert_eq!(budget.free_vram_bytes(), Some(13 * GIB));
         assert_eq!(budget.free_without_reclaim_bytes(), Some(4 * GIB + 832 * MIB));
 
-        // Unused suballocator slack inside device_reserved_bytes with zero cache must NOT report needs_reclaim.
         let slack_only = MemoryUsage {
             pool: PoolStats { live_bytes: 512 * MIB, cached_bytes: 0, ..PoolStats::default() },
             device_allocated_bytes: Some(512 * MIB),
@@ -706,30 +599,23 @@ mod tests {
         };
         let small = MemoryBudget::new(MemoryLimits::new(Some(GIB), GIB, GIB), slack_only);
         let est = small.estimate_headroom(256 * MIB, AllocationKind::Storage);
-        assert!(est.fits);
-        assert!(!est.needs_reclaim, "unused driver block slack should not claim cache reclaim: {est}");
+        assert!(est.fits && !est.needs_reclaim, "unused driver block slack should not claim reclaim: {est}");
         assert_eq!(est.available_without_reclaim_bytes, Some(512 * MIB));
     }
 
     #[test]
     fn estimate_max_batch_respects_vram_reserve_and_single_tensor_limit() {
         let usage = MemoryUsage::from_pool(PoolStats { live_bytes: 2 * GIB, ..PoolStats::default() });
-        // 16 GiB * 10% reserve = 1.6 GiB -> 14.4 GiB usable -> 12.4 GiB free.
         let budget = MemoryBudget::new(sample_limits(), usage).with_reserve_fraction(0.10);
-        // Fixed 1 GiB, 512 MiB/sample -> VRAM allows floor(11.4 GiB / 0.5 GiB) = 22.
         assert_eq!(budget.estimate_max_batch(GIB, 512 * MIB, 0), Some(22));
-        // If one tensor is 256 MiB/sample, 2 GiB storage limit caps batch at 8.
         assert_eq!(budget.estimate_max_batch(GIB, 512 * MIB, 256 * MIB), Some(8));
-        // Fixed exceeds free VRAM -> 0, even when per_sample_bytes == 0.
         assert_eq!(budget.estimate_max_batch(20 * GIB, 512 * MIB, 64 * MIB), Some(0));
         assert_eq!(budget.estimate_max_batch(20 * GIB, 0, 64 * MIB), Some(0));
 
-        // Unknown dedicated VRAM: single-tensor limit still bounds batch; zero single-tensor returns None.
         let unknown = MemoryBudget::new(MemoryLimits::new(None, 4 * GIB, 2 * GIB), usage);
         assert_eq!(unknown.estimate_max_batch(GIB, 512 * MIB, 0), None);
         assert_eq!(unknown.estimate_max_batch(GIB, 512 * MIB, 512 * MIB), Some(4));
 
-        // Alignment-aware single-tensor bound: 1021 B rounds to 1024 B > 1022 B limit, so even batch 1 must fail.
         let tight = MemoryBudget::new(MemoryLimits::new(None, 1022, 1022), MemoryUsage::default());
         assert_eq!(tight.estimate_max_batch(0, 0, 1021), Some(0));
         assert_eq!(tight.estimate_max_batch(0, 0, 510), Some(2));
@@ -745,13 +631,10 @@ mod tests {
         assert_eq!(budget.aligned_bytes(u64::MAX, AllocationKind::Storage), None);
         assert_eq!(budget.aligned_bytes(u64::MAX - 1, AllocationKind::Buffer), None);
 
-        // Even with an unbounded u64::MAX limit, unaligned > 2^62 requests must still respect 4-byte copy alignment.
         assert_eq!(aligned_within_limit(u64::MAX, u64::MAX), None);
         assert_eq!(aligned_within_limit((1 << 62) + 1, u64::MAX), Some((1 << 62) + 4));
 
-        // Non-multiple-of-4 limit: 1021 bytes rounds to 1024 > 1022, rejected cleanly.
-        let tight = MemoryLimits::new(None, 1022, 1022);
-        let b2 = MemoryBudget::new(tight, MemoryUsage::default());
+        let b2 = MemoryBudget::new(MemoryLimits::new(None, 1022, 1022), MemoryUsage::default());
         assert_eq!(b2.aligned_bytes(1020, AllocationKind::Storage), Some(1020));
         assert_eq!(b2.aligned_bytes(1021, AllocationKind::Storage), None);
 

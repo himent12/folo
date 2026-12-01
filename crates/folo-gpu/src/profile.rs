@@ -1,31 +1,20 @@
-//! Per-kernel GPU timings for profiling (`FOLO_GPU_PROFILE=1`).
-//!
-//! With the variable set (or [`crate::GpuOptions::profile`]) and an adapter that has timestamp queries inside passes
-//! and encoders, a context writes a timestamp before and after every dispatch, buffer copy and clear, resolves them
-//! when the batch is submitted (waiting for the GPU there, so a profiled run is slower end to end) and adds the
-//! differences up per label:
-//! the caller's [`scope`] tag, if one is set on the encoding thread, then the kernel name. Read the totals with
-//! [`crate::GpuContext::profile_take`]. Without the variable none of this exists: no feature is requested, no
-//! query is written and [`scope`] does not run its closure.
+//! Per-kernel GPU timestamp profiling (`FOLO_GPU_PROFILE=1`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Environment variable that turns per-kernel timing on for contexts created afterwards (`FOLO_GPU_PROFILE=1`).
+/// Environment variable enabling per-kernel timestamp profiling (`FOLO_GPU_PROFILE=1`).
 pub const ENV_PROFILE: &str = "FOLO_GPU_PROFILE";
-
-/// Timed commands per submission: two queries each, and wgpu allows 4096 queries per set.
 pub(crate) const MAX_TIMED: u32 = 2048;
 
-/// Set once a profiling context exists, so [`scope`] costs one load otherwise.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TAG: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Clears the thread's tag when dropped, if this scope set it.
+/// Clears the thread's profile tag when dropped, if this scope set it.
 pub struct Scope(bool);
 
 impl Drop for Scope {
@@ -36,8 +25,7 @@ impl Drop for Scope {
     }
 }
 
-/// Tags the dispatches this thread encodes until the guard is dropped (the outermost scope wins). `label` only
-/// runs while a profiling context exists.
+/// Tags dispatches encoded on this thread until dropped (outermost scope wins; no-op unless profiling).
 pub fn scope(label: impl FnOnce() -> String) -> Scope {
     if !ENABLED.load(Ordering::Relaxed) {
         return Scope(false);
@@ -55,11 +43,11 @@ pub fn scope(label: impl FnOnce() -> String) -> Scope {
 /// One row of [`crate::GpuContext::profile_take`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileRow {
-    /// `tag/kernel` (or the kernel name alone, `copy`, `clear`).
+    /// `tag/kernel` (or the kernel name alone).
     pub label: String,
     /// Commands timed under this label.
     pub count: u64,
-    /// Their GPU time in milliseconds.
+    /// Total GPU time in milliseconds.
     pub ms: f64,
 }
 
@@ -73,14 +61,12 @@ pub(crate) struct Profiler {
 }
 
 impl Profiler {
-    /// The features a profiling device needs.
     pub fn features() -> wgpu::Features {
         wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
     }
 
-    /// Whether `adapter` can profile.
     pub fn supported(adapter: &wgpu::Adapter) -> bool {
         adapter.features().contains(Self::features())
     }
@@ -116,7 +102,6 @@ impl Profiler {
         }
     }
 
-    /// Registers the next timed command and returns its first query index (the second is the next one).
     pub fn begin(&mut self, kernel: &str) -> u32 {
         let label = TAG.with(|t| match t.borrow().as_deref() {
             Some(tag) => format!("{tag}/{kernel}"),
@@ -126,7 +111,6 @@ impl Profiler {
         2 * (self.labels.len() as u32 - 1)
     }
 
-    /// Encodes the resolve of this batch's queries; `None` when nothing was timed.
     pub fn resolve(&self, enc: &mut wgpu::CommandEncoder) -> Option<u64> {
         let n = self.labels.len() as u32;
         if n == 0 {
@@ -138,8 +122,6 @@ impl Profiler {
         Some(bytes)
     }
 
-    /// Reads the resolved timestamps of the batch just submitted and adds them to the totals. `wait` waits for the
-    /// GPU and says whether it succeeded; when it did not (a lost device), the batch's timings are dropped.
     pub fn collect(&mut self, bytes: u64, wait: impl FnOnce() -> bool) {
         let slice = self.read.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -148,19 +130,17 @@ impl Profiler {
         {
             let ticks: Vec<u64> = view.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
             for (label, t) in self.labels.drain(..).zip(ticks.as_chunks::<2>().0) {
-                let ms = t[1].saturating_sub(t[0]) as f64 * self.period * 1e-6;
                 let e = self.totals.entry(label).or_default();
                 e.0 += 1;
-                e.1 += ms;
+                e.1 += t[1].saturating_sub(t[0]) as f64 * self.period * 1e-6;
             }
         }
         self.labels.clear();
         self.read.unmap();
     }
 
-    /// The totals so far, largest first, and a reset.
     pub fn take(&mut self) -> Vec<ProfileRow> {
-        let mut rows: Vec<ProfileRow> =
+        let mut rows: Vec<_> =
             self.totals.drain().map(|(label, (count, ms))| ProfileRow { label, count, ms }).collect();
         rows.sort_by(|a, b| b.ms.total_cmp(&a.ms).then_with(|| a.label.cmp(&b.label)));
         rows

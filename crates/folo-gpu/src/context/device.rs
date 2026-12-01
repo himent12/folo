@@ -1,5 +1,4 @@
-//! Adapter selection and device creation: [`AdapterSummary`], [`GpuContext::enumerate`], the constructors, the
-//! process-wide shared context and the tensor-core self-test at creation.
+//! Adapter selection, device creation, [`AdapterSummary`], and the process-wide shared context.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
@@ -10,18 +9,20 @@ use super::NO_BLOCKING;
 use super::SHARED_INIT;
 use super::{
     Capabilities, DEFAULT_FLUSH_INTERVAL, ENV_ADAPTER, ENV_FLUSH_EVERY, GpuContext, GpuOptions, Inner,
-    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_NOT_REQUESTED,
+    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_NOT_REQUESTED, env_flag,
 };
 use crate::error::{GpuError, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::lock_unpoison;
 use crate::pool::BufferPool;
 use crate::profile::Profiler;
 
-/// What `folo doctor` prints about an adapter.
+/// Adapter summary reported by `folo doctor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterSummary {
     /// Index in [`GpuContext::enumerate`] order (usable as `FOLO_GPU_ADAPTER`).
     pub index: usize,
-    /// Adapter name as reported by the driver.
+    /// Adapter name reported by the driver.
     pub name: String,
     /// PCI vendor id.
     pub vendor: u32,
@@ -35,19 +36,17 @@ pub struct AdapterSummary {
     pub driver: String,
     /// Driver version / info string.
     pub driver_info: String,
-    /// Whether the adapter supports `shader-f16`.
+    /// Whether `shader-f16` is supported.
     pub shader_f16: bool,
-    /// Whether the adapter offers the 16×16×16 f16 → f32 cooperative matrices the tensor-core kernels need
-    /// (wgpu's experimental `EXPERIMENTAL_COOPERATIVE_MATRIX`; native Vulkan / Metal only).
+    /// Whether 16×16×16 f16 → f32 cooperative matrices are supported.
     pub tensor_cores: bool,
-    /// Dedicated memory in bytes: the largest device-local heap on Vulkan (on an integrated GPU, the share of system
-    /// memory it may use); 0 where wgpu offers no way to ask (DX12, Metal, the browser).
+    /// Largest device-local heap on Vulkan in bytes, or `0` where unavailable.
     pub memory_bytes: u64,
     /// Largest buffer in bytes.
     pub max_buffer_size: u64,
     /// Largest storage buffer binding in bytes.
     pub max_storage_buffer_binding_size: u64,
-    /// Workgroup (shared) memory in bytes.
+    /// Workgroup storage in bytes.
     pub max_compute_workgroup_storage_size: u32,
     /// Invocations per workgroup.
     pub max_compute_invocations_per_workgroup: u32,
@@ -57,8 +56,7 @@ pub struct AdapterSummary {
 
 impl AdapterSummary {
     fn new(index: usize, adapter: &wgpu::Adapter) -> Self {
-        let i = adapter.get_info();
-        let l = adapter.limits();
+        let (i, l) = (adapter.get_info(), adapter.limits());
         Self {
             index,
             name: i.name,
@@ -80,18 +78,13 @@ impl AdapterSummary {
     }
 }
 
-/// [`AdapterSummary::memory_bytes`]: wgpu's own adapter info has no memory size, so it is read from the Vulkan
-/// physical device behind the adapter (`vkGetPhysicalDeviceMemoryProperties`).
 fn device_memory(adapter: &wgpu::Adapter) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
-    // SAFETY: the guard is dropped at the end of this block and only the physical device's memory properties are read
-    // through it: nothing is created, destroyed or used by the GPU.
+    // SAFETY: only reads physical device memory properties while `adapter` keeps the instance alive.
     if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
-        // SAFETY: `raw_physical_device` belongs to `raw_instance`, which outlives the call (the adapter holds it).
         let props = unsafe {
             a.shared_instance().raw_instance().get_physical_device_memory_properties(a.raw_physical_device())
         };
-        /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
         const DEVICE_LOCAL: u32 = 0x1;
         return props
             .memory_heaps_as_slice()
@@ -107,11 +100,11 @@ fn device_memory(adapter: &wgpu::Adapter) -> u64 {
 
 impl std::fmt::Display for AdapterSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The memory size where the backend tells it (Vulkan); nothing said where it cannot (0).
         let memory = match self.memory_bytes {
             0 => String::new(),
             b => format!("memory {:.1} GiB; ", b as f64 / (1u64 << 30) as f64),
         };
+        let yn = |b| if b { "yes" } else { "no" };
         write!(
             f,
             "[{}] {} ({}, {}) driver {} {}; {memory}shader-f16 {}; tensor cores {}; max buffer {} MiB, storage binding \
@@ -122,8 +115,8 @@ impl std::fmt::Display for AdapterSummary {
             self.device_type,
             self.driver,
             self.driver_info,
-            if self.shader_f16 { "yes" } else { "no" },
-            if self.tensor_cores { "yes" } else { "no" },
+            yn(self.shader_f16),
+            yn(self.tensor_cores),
             self.max_buffer_size >> 20,
             self.max_storage_buffer_binding_size >> 20,
             self.max_compute_workgroup_storage_size >> 10,
@@ -155,7 +148,6 @@ fn adapter_score(a: &wgpu::Adapter, power: wgpu::PowerPreference) -> (u32, u32) 
         (wgpu::DeviceType::Other, _) => 1,
         (wgpu::DeviceType::Cpu, _) => 0,
     };
-    // Vulkan's generated SPIR-V is the fastest path on NVIDIA / AMD in our GEMM benchmarks.
     let backend = match info.backend {
         wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::BrowserWebGpu => 3,
         wgpu::Backend::Dx12 => 2,
@@ -165,14 +157,16 @@ fn adapter_score(a: &wgpu::Adapter, power: wgpu::PowerPreference) -> (u32, u32) 
 }
 
 impl GpuContext {
-    /// Lists the adapters visible with `options.backends` (ignores the adapter filter). Empty in the browser,
-    /// where WebGPU hands out one adapter on request instead of enumerating.
+    /// Lists adapters visible with `options.backends` (empty in the browser).
     pub fn enumerate(options: &GpuOptions) -> Vec<AdapterSummary> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let inst = instance(options.backends.unwrap_or_else(default_backends));
-            let adapters = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()));
-            adapters.iter().enumerate().map(|(i, a)| AdapterSummary::new(i, a)).collect()
+            pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()))
+                .iter()
+                .enumerate()
+                .map(|(i, a)| AdapterSummary::new(i, a))
+                .collect()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -181,27 +175,23 @@ impl GpuContext {
         }
     }
 
-    /// Creates a context with [`GpuOptions::from_env`]. Blocks; in the browser use [`GpuContext::new_async`].
+    /// Creates a context with [`GpuOptions::from_env`] (blocking; use [`Self::new_async`] in the browser).
     pub fn new() -> Result<Self> {
         Self::with_options(&GpuOptions::from_env())
     }
 
-    /// [`GpuContext::new`] without blocking (the only way to create a context in the browser).
+    /// Non-blocking [`GpuContext::new`].
     pub async fn new_async() -> Result<Self> {
         Self::with_options_async(&GpuOptions::from_env()).await
     }
 
-    /// The process-wide shared context, created on first use with [`GpuOptions::from_env`].
-    ///
-    /// Tests and the folo-core backend use this so the device is created once. In the browser it cannot be
-    /// created here (that would block): it returns the context [`GpuContext::shared_async`] created, or an
-    /// error before that.
+    /// Process-wide shared context (blocking on native; returns the already-created context in the browser).
     pub fn shared() -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let r = match SHARED.get() {
             Some(r) => r,
             None => {
-                let _creating = SHARED_INIT.lock().unwrap_or_else(|p| p.into_inner());
+                let _creating = lock_unpoison(&SHARED_INIT);
                 SHARED.get_or_init(|| Self::new().map_err(|e| e.reason()))
             }
         };
@@ -210,9 +200,8 @@ impl GpuContext {
         r.clone().map_err(GpuError::NoAdapter)
     }
 
-    /// [`GpuContext::shared`] without blocking: creates the shared context on first use.
+    /// Non-blocking [`GpuContext::shared`].
     pub async fn shared_async() -> Result<Self> {
-        // Natively the blocking form is the same (and serialised with `request_tensor_cores`).
         #[cfg(not(target_arch = "wasm32"))]
         {
             Self::shared()
@@ -223,12 +212,11 @@ impl GpuContext {
                 return r.clone().map_err(GpuError::NoAdapter);
             }
             let created = Self::new_async().await.map_err(|e| e.reason());
-            // Two concurrent first calls may both create a device; the first one stored wins.
             SHARED.get_or_init(|| created).clone().map_err(GpuError::NoAdapter)
         }
     }
 
-    /// Creates a context with explicit options. Blocks; in the browser use [`GpuContext::with_options_async`].
+    /// Creates a context with explicit options (blocking; use [`Self::with_options_async`] in the browser).
     pub fn with_options(options: &GpuOptions) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -241,13 +229,11 @@ impl GpuContext {
         }
     }
 
-    /// [`GpuContext::with_options`] without blocking.
+    /// Non-blocking [`GpuContext::with_options`].
     pub async fn with_options_async(options: &GpuOptions) -> Result<Self> {
-        let backends = options.backends.unwrap_or_else(default_backends);
-        let inst = instance(backends);
+        let inst = instance(options.backends.unwrap_or_else(default_backends));
         let adapters = inst.enumerate_adapters(wgpu::Backends::all()).await;
         let (index, adapter) = if adapters.is_empty() {
-            // The browser backend does not enumerate; ask for one.
             if options.adapter.is_some() {
                 return Err(GpuError::NoAdapter("adapter filter given but no adapters enumerate".into()));
             }
@@ -286,16 +272,18 @@ impl GpuContext {
     async fn from_adapter(index: usize, adapter: wgpu::Adapter, options: &GpuOptions) -> Result<Self> {
         let summary = AdapterSummary::new(index, &adapter);
         let limits = adapter.limits();
-        let mut problems = Vec::new();
-        if limits.max_storage_buffers_per_shader_stage < 4 {
-            problems.push("fewer than 4 storage buffers per stage");
-        }
-        if limits.max_compute_workgroup_storage_size < 16 * 1024 {
-            problems.push("less than 16 KiB workgroup storage");
-        }
-        if limits.max_compute_invocations_per_workgroup < 256 || limits.max_compute_workgroup_size_x < 256 {
-            problems.push("fewer than 256 invocations per workgroup");
-        }
+        let problems: Vec<&str> = [
+            (limits.max_storage_buffers_per_shader_stage < 4, "fewer than 4 storage buffers per stage"),
+            (limits.max_compute_workgroup_storage_size < 16 * 1024, "less than 16 KiB workgroup storage"),
+            (
+                limits.max_compute_invocations_per_workgroup < 256
+                    || limits.max_compute_workgroup_size_x < 256,
+                "fewer than 256 invocations per workgroup",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(bad, msg)| bad.then_some(msg))
+        .collect();
         if !problems.is_empty() {
             return Err(GpuError::Requirements(format!("{}: {}", summary.name, problems.join(", "))));
         }
@@ -303,7 +291,6 @@ impl GpuContext {
         if options.enable_f16 && adapter.features().contains(wgpu::Features::SHADER_F16) {
             features |= wgpu::Features::SHADER_F16;
         }
-        // Native only: wgpu 30.0.1's WebGPU backend omits `SUBGROUP` and BatchNorm also needs WGSL `subgroup_id`.
         #[cfg(not(target_arch = "wasm32"))]
         if adapter.features().contains(wgpu::Features::SUBGROUP) {
             features |= wgpu::Features::SUBGROUP;
@@ -325,8 +312,7 @@ impl GpuContext {
                     false
                 }
             };
-        // Ask for everything the adapter offers: big storage buffers and the full workgroup memory.
-        let request = |features: wgpu::Features, coop: bool| {
+        let request = |features, coop| {
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("folo-gpu"),
                 required_features: features,
@@ -348,7 +334,6 @@ impl GpuContext {
                     dq
                 }
                 Err(e) => {
-                    // Fall back to a device without cooperative matrices rather than failing.
                     status = format!("off: the device refused cooperative matrices ({e})");
                     request(features, false).await.map_err(|e| GpuError::RequestDevice(e.to_string()))?
                 }
@@ -373,7 +358,6 @@ impl GpuContext {
         let dl = device.limits();
         let caps = Capabilities {
             shader_f16: device.features().contains(wgpu::Features::SHADER_F16),
-            // Set below once the self-test passes.
             coop_f16: false,
             subgroups: device.features().contains(wgpu::Features::SUBGROUP),
             subgroup_size: summary.subgroup_size,
@@ -390,15 +374,14 @@ impl GpuContext {
         let pipeline_cache = cache_file
             .filter(|_| device.features().contains(wgpu::Features::PIPELINE_CACHE))
             .map(|path| crate::pipeline_cache::DiskCache::open(&device, &adapter.get_info(), path));
-        let dummy = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("folo-gpu dummy"),
-            size: 256,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let dummy = super::device_buf(&device, "folo-gpu dummy", 256, wgpu::BufferUsages::STORAGE, false);
         let pool = BufferPool::default();
         let retired = pool.retired_flag();
         let env_flush = std::env::var(ENV_FLUSH_EVERY).ok().and_then(|v| v.parse::<u32>().ok());
+        let wait_spin_ns = std::env::var(super::ENV_WAIT_SPIN_US)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(super::DEFAULT_WAIT_SPIN.as_nanos() as u64, |us| us.saturating_mul(1000));
         let ctx = Self {
             inner: Arc::new(Inner {
                 adapter,
@@ -413,11 +396,7 @@ impl GpuContext {
                 errors,
                 lost,
                 dummy,
-                dispatches: AtomicU64::new(0),
-                submissions: AtomicU64::new(0),
-                bind_groups: AtomicU64::new(0),
-                spin_waits: AtomicU64::new(0),
-                blocked_waits: AtomicU64::new(0),
+                stats: Default::default(),
                 tensor_cores: AtomicBool::new(false),
                 tensor_cores_status: Mutex::new(status),
                 experimental: coop,
@@ -428,13 +407,7 @@ impl GpuContext {
                     env_flush.unwrap_or(DEFAULT_FLUSH_INTERVAL).clamp(1, MAX_DISPATCHES_PER_BATCH),
                 ),
                 flush_every_override: AtomicBool::new(env_flush.is_some()),
-                wait_spin_ns: AtomicU64::new(
-                    std::env::var(super::ENV_WAIT_SPIN_US)
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .map(|us| us.saturating_mul(1000))
-                        .unwrap_or(super::DEFAULT_WAIT_SPIN.as_nanos() as u64),
-                ),
+                wait_spin_ns: AtomicU64::new(wait_spin_ns),
                 profiler,
                 pipeline_cache,
                 cache_dir: options.pipeline_cache_dir.clone(),
@@ -443,21 +416,17 @@ impl GpuContext {
                 anchors: Mutex::default(),
                 static_cache: Mutex::default(),
                 plan_epoch: AtomicU64::new(0),
-                plans_on: AtomicBool::new(
-                    !std::env::var(super::ENV_NO_PLAN).is_ok_and(|v| v != "0" && !v.is_empty()),
-                ),
+                plans_on: AtomicBool::new(!env_flag(super::ENV_NO_PLAN)),
                 #[cfg(test)]
                 pipeline_sets: AtomicU64::new(0),
             }),
         };
-        if std::env::var(super::ENV_NO_BIND_CACHE).is_ok_and(|v| v != "0" && !v.is_empty()) {
+        if env_flag(super::ENV_NO_BIND_CACHE) {
             ctx.set_bind_cache(false);
         }
         if !coop {
             return Ok(ctx);
         }
-        // The kernels must agree with a CPU reference on this device before they are trusted. The test runs
-        // the tensor-core path explicitly, so `caps.coop_f16` is still false here.
         let tested = crate::kernels::coop::self_test(&ctx);
         let mut inner = Arc::into_inner(ctx.inner).expect("the context is not shared during creation");
         match tested {
@@ -468,7 +437,6 @@ impl GpuContext {
                 Ok(Self { inner: Arc::new(inner) })
             }
             Err(e) => {
-                // The experimental device may be broken (or lost); replace it with a plain one.
                 let adapter = inner.adapter.clone();
                 drop(inner);
                 let plain = GpuOptions { tensor_cores: false, ..options.clone() };
@@ -485,7 +453,6 @@ impl GpuContext {
 mod tests {
     use super::AdapterSummary;
 
-    /// `folo doctor` prints each adapter's memory size when the backend reports one, and nothing about it otherwise.
     #[test]
     fn an_adapter_line_names_its_memory_when_known() {
         let mut a = AdapterSummary {

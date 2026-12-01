@@ -1,16 +1,4 @@
 //! [`GpuContext`]: adapter selection, device + queue, buffer pool, pipeline cache and command batching.
-//!
-//! - `mod.rs`: [`GpuContext`], [`GpuOptions`], [`Capabilities`], the `FOLO_GPU_*` environment variables and the
-//!   shared context.
-//! - `device.rs`: adapter selection and device creation ([`AdapterSummary`], [`GpuContext::enumerate`]).
-//! - `memory.rs`: allocation from the buffer pool and uploads.
-//! - `batch.rs`: the open command batch: `GpuContext::kernel` (compile or fetch a pipeline) and
-//!   `GpuContext::dispatch`, which encode into it, and its submission.
-//! - `binds.rs`: the bind-group cache.
-//! - `readback.rs`: reading buffers back to the host; `wait.rs`: [`GpuContext::sync`] and device-loss handling.
-//! - `plan.rs`: frozen dispatch lists and forward plans ([`Frozen`]).
-//! - `precompile.rs`: [`GpuContext::precompile`], compiling a recorded kernel list on worker threads.
-//! - `trace.rs`: recording a pass's operations ([`TracedOp`]) and the per-kernel timestamps.
 
 mod batch;
 pub(crate) mod binds;
@@ -27,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 #[cfg(doc)]
 use crate::error::GpuError;
+use crate::lock_unpoison;
 use crate::pipeline::{Kernel, KernelKey, Params};
 use crate::pool::BufferPool;
 use crate::profile::Profiler;
@@ -36,38 +25,52 @@ pub use plan::{Frozen, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH, MAX_PLANS};
 pub(crate) use plan::{Plan, PlanOutput};
 pub use readback::Readback;
 
-/// A stable id of a buffer for the bind-group cache (see `context/binds.rs`).
+/// Stable id of a buffer for the bind-group cache.
 pub(crate) fn buffer_id(buf: &wgpu::Buffer) -> u64 {
     binds::id_of(buf)
 }
 
-/// Environment variable that picks the adapter: an index into [`GpuContext::enumerate`] or a case-insensitive
-/// substring of the adapter name (for example `FOLO_GPU_ADAPTER=4080` or `FOLO_GPU_ADAPTER=1`).
+pub(super) fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Environment variable picking the adapter by index or name substring.
 pub const ENV_ADAPTER: &str = "FOLO_GPU_ADAPTER";
-/// Environment variable that restricts the backends: a comma-separated list of `vulkan`, `dx12`, `metal`,
-/// `webgpu` (for example `FOLO_GPU_BACKEND=dx12`).
+/// Environment variable restricting backends (comma-separated: `vulkan`, `dx12`, `metal`, `webgpu`).
 pub const ENV_BACKEND: &str = "FOLO_GPU_BACKEND";
-/// Environment variable that disables f16 kernels even when the adapter has `shader-f16` (`FOLO_GPU_NO_F16=1`).
+/// Environment variable disabling f16 kernels (`FOLO_GPU_NO_F16=1`).
 pub const ENV_NO_F16: &str = "FOLO_GPU_NO_F16";
-/// Environment variable that opts into the tensor-core (cooperative-matrix) f16 kernels
-/// (`FOLO_GPU_TENSOR_CORES=1`); see [`GpuOptions::tensor_cores`].
+/// Environment variable opting into tensor-core f16 kernels (`FOLO_GPU_TENSOR_CORES=1`).
 pub const ENV_TENSOR_CORES: &str = "FOLO_GPU_TENSOR_CORES";
-
-/// [`GpuContext::tensor_cores_status`] of a context created without [`GpuOptions::tensor_cores`].
+/// [`GpuContext::tensor_cores_status`] when tensor cores were not requested.
 pub const TENSOR_CORES_NOT_REQUESTED: &str = "off (not requested: FOLO_GPU_TENSOR_CORES=1 or --tensor-cores)";
+/// Environment variable disabling the bind-group cache (`FOLO_GPU_NO_BIND_CACHE=1`).
+pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
+/// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
+pub const ENV_NO_PLAN: &str = "FOLO_GPU_NO_PLAN";
+/// Environment variable overriding [`GpuContext::set_flush_interval`].
+pub const ENV_FLUSH_EVERY: &str = "FOLO_GPU_FLUSH_EVERY";
+/// Default dispatches encoded before auto-submitting the open batch.
+pub const DEFAULT_FLUSH_INTERVAL: u32 = 64;
+/// Largest flush interval.
+pub const MAX_DISPATCHES_PER_BATCH: u32 = 1024;
+/// Environment variable overriding [`GpuContext::set_wait_spin`] in microseconds.
+pub const ENV_WAIT_SPIN_US: &str = "FOLO_GPU_WAIT_SPIN_US";
+/// Default spin duration before blocking on a GPU wait.
+pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Set by [`request_tensor_cores`]: contexts built from [`GpuOptions::from_env`] opt in even without
-/// [`ENV_TENSOR_CORES`].
+const FIRST_DISPATCHES_PER_BATCH: u32 = 16;
+const STAGING_KEEP: usize = 4;
+const MAX_ANCHOR_CACHE: usize = 8;
+const UNIFORM_CHUNK: u64 = 64 * 1024;
+
 static TENSOR_CORES_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// Held while the shared context is created and while [`request_tensor_cores`] looks at it, so a request either
-/// lands before the options are read or sees the finished context.
 static SHARED_INIT: Mutex<()> = Mutex::new(());
 
-/// Asks for tensor cores in every context later built from [`GpuOptions::from_env`], including the process-wide
-/// [`GpuContext::shared`] one (what `--tensor-cores` on the CLI and the server option call). It only has an effect
-/// before that context is created: returns `false` when the shared context already exists without them.
+/// Opts future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]) into tensor cores.
+/// Returns `false` if the shared context already exists without them.
 pub fn request_tensor_cores() -> bool {
-    let _creating = SHARED_INIT.lock().unwrap_or_else(|p| p.into_inner());
+    let _creating = lock_unpoison(&SHARED_INIT);
     TENSOR_CORES_REQUESTED.store(true, Ordering::Relaxed);
     match SHARED.get() {
         Some(Ok(c)) => c.caps().coop_f16,
@@ -76,59 +79,22 @@ pub fn request_tensor_cores() -> bool {
     }
 }
 
-/// Environment variable that turns the bind-group cache off in contexts created afterwards
-/// (`FOLO_GPU_NO_BIND_CACHE=1`, for A/B runs; see [`GpuContext::set_bind_cache`]).
-pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
-/// Environment variable that turns forward plans off in contexts created afterwards (`FOLO_GPU_NO_PLAN=1`, for A/B
-/// runs; see [`GpuContext::set_forward_plans`]).
-pub const ENV_NO_PLAN: &str = "FOLO_GPU_NO_PLAN";
-/// Environment variable that overrides the flush interval ([`GpuContext::set_flush_interval`]) of contexts created
-/// afterwards, for experiments (`FOLO_GPU_FLUSH_EVERY=1024`).
-pub const ENV_FLUSH_EVERY: &str = "FOLO_GPU_FLUSH_EVERY";
-/// Dispatches encoded before the open batch is submitted on its own, by default. Small batches keep the GPU busy:
-/// it starts on a batch while the host encodes the next, instead of waiting for one long submission. 64 made the
-/// folo-n training step about 20% faster than 1024 (docs/GPU.md, Command batching); 16 is slower again, because
-/// every submission costs host time.
-pub const DEFAULT_FLUSH_INTERVAL: u32 = 64;
-/// Largest flush interval.
-pub const MAX_DISPATCHES_PER_BATCH: u32 = 1024;
-/// Environment variable that overrides the wait spin ([`GpuContext::set_wait_spin`]) of contexts created
-/// afterwards, in microseconds (`FOLO_GPU_WAIT_SPIN_US=0` blocks at once).
-pub const ENV_WAIT_SPIN_US: &str = "FOLO_GPU_WAIT_SPIN_US";
-/// How long a wait polls the device before it blocks, by default.
-pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
-/// Dispatches before the first submission after the device was idle (or the flush interval, when that is smaller).
-/// The limit then doubles with every submission up to the flush interval, so the GPU starts on the head of a pass
-/// while the host still encodes the rest (a synchronised batch-1 forward otherwise spends a third of its latency
-/// encoding and submitting before the GPU has anything to do).
-const FIRST_DISPATCHES_PER_BATCH: u32 = 16;
-/// Idle staging buffers [`GpuContext::upload_with`] keeps mapped for reuse.
-const STAGING_KEEP: usize = 4;
-/// Cached device-resident anchor tables kept for [`crate::detect`] (least recently used evicted first).
-const MAX_ANCHOR_CACHE: usize = 8;
-/// Size of one uniform arena chunk (256 parameter slots).
-const UNIFORM_CHUNK: u64 = 64 * 1024;
-
 /// How to pick and configure the adapter.
 #[derive(Clone, Debug)]
 pub struct GpuOptions {
-    /// Adapter filter: an index into [`GpuContext::enumerate`] or a name substring. `None` picks the best one.
+    /// Adapter filter (index into [`GpuContext::enumerate`] or name substring).
     pub adapter: Option<String>,
-    /// Backends to consider. `None` means Vulkan, Metal, DX12 and browser WebGPU.
+    /// Backends to consider (`None` = Vulkan, Metal, DX12, browser WebGPU).
     pub backends: Option<wgpu::Backends>,
-    /// Power preference used to rank adapters when no filter is given.
+    /// Power preference when no filter is given.
     pub power_preference: wgpu::PowerPreference,
-    /// Request `shader-f16` when the adapter has it.
+    /// Request `shader-f16` when supported.
     pub enable_f16: bool,
-    /// Opt into the tensor-core f16 GEMM and conv kernels (wgpu's experimental cooperative matrices, see
-    /// [`crate::kernels::coop`]). They are used only when the adapter reports 16×16×16 f16 → f32 cooperative
-    /// matrices and `shader-f16`, and a start-up self-test on the device passes; otherwise the context keeps the
-    /// regular kernels and [`GpuContext::tensor_cores_status`] says why.
+    /// Opt into experimental cooperative-matrix tensor-core f16 kernels.
     pub tensor_cores: bool,
-    /// Time every kernel ([`crate::profile`]), when the adapter has timestamp queries inside passes.
+    /// Enable per-kernel timestamp profiling ([`crate::profile`]).
     pub profile: bool,
-    /// Folder of the persistent pipeline cache ([`crate::pipeline_cache`]); `None` keeps it off. Defaults to
-    /// [`crate::set_pipeline_cache_dir`]'s folder.
+    /// Persistent pipeline cache folder (`None` disables it).
     pub pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
@@ -147,8 +113,7 @@ impl Default for GpuOptions {
 }
 
 impl GpuOptions {
-    /// Defaults overridden by [`ENV_ADAPTER`], [`ENV_BACKEND`], [`ENV_NO_F16`], [`ENV_TENSOR_CORES`] (or
-    /// [`request_tensor_cores`]) and [`crate::profile::ENV_PROFILE`].
+    /// Defaults overridden by `FOLO_GPU_*` environment variables and [`request_tensor_cores`].
     pub fn from_env() -> Self {
         let mut o = Self::default();
         if let Ok(a) = std::env::var(ENV_ADAPTER)
@@ -159,17 +124,16 @@ impl GpuOptions {
         if let Ok(b) = std::env::var(ENV_BACKEND) {
             o.backends = parse_backends(&b);
         }
-        if std::env::var(ENV_NO_F16).is_ok_and(|v| v != "0" && !v.is_empty()) {
+        if env_flag(ENV_NO_F16) {
             o.enable_f16 = false;
         }
-        o.tensor_cores = TENSOR_CORES_REQUESTED.load(Ordering::Relaxed)
-            || std::env::var(ENV_TENSOR_CORES).is_ok_and(|v| v != "0" && !v.is_empty());
-        o.profile = std::env::var(crate::profile::ENV_PROFILE).is_ok_and(|v| v != "0" && !v.is_empty());
+        o.tensor_cores = TENSOR_CORES_REQUESTED.load(Ordering::Relaxed) || env_flag(ENV_TENSOR_CORES);
+        o.profile = env_flag(crate::profile::ENV_PROFILE);
         o
     }
 }
 
-/// Parses `vulkan,dx12,...` into [`wgpu::Backends`]; `None` for an empty or unrecognised list.
+/// Parses `vulkan,dx12,...` into [`wgpu::Backends`]; `None` if empty or unrecognised.
 pub fn parse_backends(s: &str) -> Option<wgpu::Backends> {
     let mut b = wgpu::Backends::empty();
     for part in s.split(',').map(|p| p.trim().to_ascii_lowercase()) {
@@ -188,14 +152,13 @@ pub fn parse_backends(s: &str) -> Option<wgpu::Backends> {
 /// Device capabilities the kernels consult.
 #[derive(Clone, Copy, Debug)]
 pub struct Capabilities {
-    /// f16 kernels are available (`shader-f16` enabled on the device).
+    /// f16 kernels available (`shader-f16` enabled).
     pub shader_f16: bool,
-    /// The device was created with cooperative matrices and passed the tensor-core self-test, so the f16 GEMM
-    /// and conv kernels can run on tensor cores (see [`GpuContext::tensor_cores`] for the run-time switch).
+    /// Cooperative-matrix f16 kernels enabled and self-tested.
     pub coop_f16: bool,
-    /// Compute-shader subgroup operations (`enable subgroups;`) are enabled on the device.
+    /// Compute-shader subgroup operations enabled.
     pub subgroups: bool,
-    /// Subgroup (warp / wave) size range `(min, max)` reported by the adapter.
+    /// Subgroup (warp / wave) size range `(min, max)`.
     pub subgroup_size: (u32, u32),
     /// Largest buffer in bytes.
     pub max_buffer_size: u64,
@@ -223,18 +186,13 @@ struct UniformChunk {
 struct Batch {
     encoder: Option<wgpu::CommandEncoder>,
     pass: Option<wgpu::ComputePass<'static>>,
-    /// [`Kernel::pipeline_id`] currently bound on `pass`, cleared whenever `pass` ends.
     last_pipeline: Option<u64>,
     dispatches: u32,
-    /// Dispatches at which the open batch is submitted (see [`FIRST_DISPATCHES_PER_BATCH`]).
     limit: u32,
     chunks: Vec<UniformChunk>,
-    /// Index of the chunk being filled and the byte cursor in it.
     chunk: usize,
     cursor: u64,
-    /// Bind groups of earlier dispatches, for reuse.
     binds: binds::BindCache,
-    /// Dropped [`Staged`] buffers whose copies live in `encoder` and will be re-mapped right after submission.
     pending_staging_remap: Vec<(wgpu::Buffer, u64)>,
 }
 
@@ -255,6 +213,25 @@ impl Default for Batch {
     }
 }
 
+#[derive(Default)]
+struct Counters {
+    dispatches: AtomicU64,
+    submissions: AtomicU64,
+    bind_groups: AtomicU64,
+    spin_waits: AtomicU64,
+    blocked_waits: AtomicU64,
+}
+
+pub(super) fn device_buf(
+    device: &wgpu::Device,
+    label: &'static str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+    mapped_at_creation: bool,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation })
+}
+
 struct Inner {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -262,73 +239,43 @@ struct Inner {
     summary: AdapterSummary,
     caps: Capabilities,
     pool: Arc<Mutex<BufferPool>>,
-    /// The pool's [`BufferPool::retired_flag`]: set when the pool let a buffer go that cached bind groups may hold.
     retired: Arc<AtomicBool>,
     kernels: RwLock<binds::FxHashMap<KernelKey, Arc<Kernel>>>,
     batch: Mutex<Batch>,
     errors: Arc<Mutex<Vec<String>>>,
-    /// Set once the device is lost (by wgpu's device-lost callback, or by a poll that failed fatally).
     lost: Arc<Mutex<Option<String>>>,
     dummy: wgpu::Buffer,
-    dispatches: AtomicU64,
-    submissions: AtomicU64,
-    bind_groups: AtomicU64,
-    spin_waits: AtomicU64,
-    blocked_waits: AtomicU64,
-    /// Tensor-core kernels in use (only ever true when `caps.coop_f16`); cleared by
-    /// [`GpuContext::set_tensor_cores`] or when a tensor-core kernel fails to build.
+    stats: Counters,
     tensor_cores: AtomicBool,
-    /// `"on"`, or why tensor cores are off.
     tensor_cores_status: Mutex<String>,
-    /// The device was created with wgpu's experimental cooperative matrices (see [`GpuContext::device`]).
     experimental: bool,
-    /// Set while [`GpuContext::trace_begin`] records dispatches into `trace`.
     tracing: AtomicBool,
     trace: Mutex<Vec<TracedOp>>,
-    /// Mapped, idle staging buffers of [`GpuContext::upload_with`], ready for the next upload.
     staging: Arc<Mutex<StagingFree>>,
-    /// Dispatches after which the open batch is submitted on its own ([`GpuContext::set_flush_interval`]).
     flush_every: AtomicU32,
-    /// Whether `flush_every` was explicitly overridden via [`ENV_FLUSH_EVERY`] or [`GpuContext::set_flush_interval`].
     flush_every_override: AtomicBool,
-    /// How long a wait polls the device before it blocks, in nanoseconds ([`GpuContext::set_wait_spin`]).
     wait_spin_ns: AtomicU64,
-    /// Per-kernel timestamp queries (`FOLO_GPU_PROFILE=1`, see [`crate::profile`]).
     profiler: Option<Mutex<Profiler>>,
-    /// Compiled pipelines kept on disk between processes ([`crate::pipeline_cache`]).
     pipeline_cache: Option<Arc<crate::pipeline_cache::DiskCache>>,
-    /// The pipeline cache folder, also where kernel lists live ([`GpuContext::precompile`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     cache_dir: Option<std::path::PathBuf>,
-    /// Kernels compiled ahead on worker threads and the kernel lists being recorded.
     precompile: precompile::Precompile,
-    /// Recorded forward plans ([`crate::ForwardPlans`]).
     plans: Mutex<plan::PlanStore>,
-    /// Device-resident anchor tables cached across training steps (`detect.rs`), cleared on `release_memory`.
     anchors: Mutex<AnchorCache>,
-    /// Downstream static GPU caches (e.g. letterbox taps, decode constants) cleared on `release_memory`.
     static_cache: Mutex<StaticCache>,
-    /// Bumped by changes that retire every plan (see `context/plan.rs`).
     plan_epoch: AtomicU64,
-    /// Forward plans are on ([`GpuContext::set_forward_plans`]).
     plans_on: AtomicBool,
-    /// Number of `ComputePass::set_pipeline` calls encoded (for tests verifying pipeline dedup).
     #[cfg(test)]
     pipeline_sets: AtomicU64,
 }
 
-/// The idle staging buffers shared by [`GpuContext::upload_with`] and [`GpuContext::stage`].
 #[derive(Default)]
 struct StagingFree {
     bufs: Vec<wgpu::Buffer>,
-    /// Number of staging buffers currently awaiting a `map_async(Write)` callback.
     in_flight: usize,
-    /// Bumped by [`GpuContext::release_memory`]: a buffer whose re-map was requested before the bump is dropped
-    /// when the map completes instead of joining `bufs`.
     generation: u64,
 }
 
-/// One cached device-resident anchor table (`3 * A` packed `(x, y, stride)` words).
 struct AnchorEntry {
     key: u64,
     words: Vec<u32>,
@@ -336,32 +283,25 @@ struct AnchorEntry {
     used: u64,
 }
 
-/// Small LRU cache of static anchor tables on the device (cleared by [`GpuContext::release_memory`]).
 #[derive(Default)]
 struct AnchorCache {
     entries: Vec<AnchorEntry>,
     tick: u64,
 }
 
-/// One downstream static cached value tied to this context's `release_memory` lifecycle.
 struct StaticCacheEntry {
     namespace: u8,
     key: Vec<u64>,
     value: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// Small per-namespace LRU cache of downstream static GPU values (cleared by [`GpuContext::release_memory`]).
 #[derive(Default)]
 struct StaticCache {
     entries: Vec<StaticCacheEntry>,
-    /// Bumped by [`GpuContext::release_memory`]: a miss whose `make()` was in flight during a release skips
-    /// inserting so it cannot repopulate and pin buffers after the release.
     generation: u64,
 }
 
-/// Host data in a pooled staging buffer, made by [`GpuContext::stage`] (on any thread) and copied to the device
-/// with [`GpuContext::upload_staged`]. Dropping returns the underlying buffer to the context's staging pool once
-/// any encoded copy reading it has been submitted (unless a trace captured the buffer handle).
+/// Host data in a pooled staging buffer made by [`GpuContext::stage`] and uploaded via [`GpuContext::upload_staged`].
 pub struct Staged {
     buf: Option<wgpu::Buffer>,
     len: u64,
@@ -379,10 +319,7 @@ impl Drop for Staged {
         }
         let Some(inner) = self.ctx.upgrade() else { return };
         let ctx = GpuContext { inner };
-        if ctx.is_lost() {
-            return;
-        }
-        if ctx.inner.staging.lock().expect("staging lock").generation != self.generation {
+        if ctx.is_lost() || ctx.inner.staging.lock().expect("staging lock").generation != self.generation {
             return;
         }
         if self.uploaded.load(Ordering::Acquire) {
@@ -408,16 +345,14 @@ impl Staged {
     }
 }
 
-/// One operation recorded by [`GpuContext::trace_begin`]: a kernel dispatch or a buffer copy, with everything
-/// needed to encode it again ([`GpuContext::replay`]). Profiling tools replay each operation of a forward pass
-/// on its own to see where the GPU time goes.
+/// One operation recorded by [`GpuContext::trace_begin`], replayable with [`GpuContext::replay`].
 #[derive(Clone)]
 pub struct TracedOp {
-    /// Kernel name, or `"copy"` for a buffer copy.
+    /// Kernel name, or `"copy"` / `"clear"`.
     pub name: &'static str,
-    /// The kernel's specialisation constants (empty for a copy).
+    /// Specialisation constants description (empty for copy/clear).
     pub spec: String,
-    /// Workgroups dispatched (`[bytes / 4, 1, 1]` for a copy).
+    /// Workgroups dispatched (`[bytes / 4, 1, 1]` for copy/clear).
     pub groups: [u32; 3],
     kind: TracedKind,
 }
@@ -429,27 +364,22 @@ enum TracedKind {
     Clear { buf: wgpu::Buffer, bytes: u64 },
 }
 
-/// Work counters since the context was created (see [`GpuContext::work_stats`]).
+/// Work counters since context creation ([`GpuContext::work_stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkStats {
     /// Compute dispatches encoded.
     pub dispatches: u64,
     /// Command buffers submitted to the queue.
     pub submissions: u64,
-    /// Bind groups created; the other dispatches reused a cached one (see [`GpuContext::bind_cache_len`]).
+    /// Bind groups created (others reused the cache).
     pub bind_groups: u64,
-    /// Waits for the GPU ([`GpuContext::sync`], readbacks) that ended while polling, within the wait spin
-    /// ([`GpuContext::set_wait_spin`]).
+    /// Waits satisfied during spin polling.
     pub spin_waits: u64,
-    /// Waits that blocked in the driver: the wait spin is zero, or the GPU was still busy when it ran out.
+    /// Waits that blocked in the driver.
     pub blocked_waits: u64,
 }
 
 /// A wgpu device and queue plus FOLO's buffer pool, pipeline cache and command batch.
-///
-/// Cheap to clone (an `Arc` inside) and `Send + Sync` on native targets. Kernels encode into an open batch;
-/// the batch is submitted when it grows large, before uploads and readbacks, and on [`GpuContext::flush`] /
-/// [`GpuContext::sync`].
 #[derive(Clone)]
 pub struct GpuContext {
     inner: Arc<Inner>,
@@ -461,39 +391,32 @@ impl std::fmt::Debug for GpuContext {
     }
 }
 
-/// The context behind [`GpuContext::shared`] (set by the first `shared` / `shared_async` call).
 static SHARED: OnceLock<std::result::Result<GpuContext, String>> = OnceLock::new();
 
-/// The error the blocking entry points return in the browser, where nothing may block the page's thread.
 #[cfg(target_arch = "wasm32")]
 const NO_BLOCKING: &str = "blocking GPU calls are not available in the browser; use the async variants \
      (GpuContext::shared_async, folo_gpu::init_async, folo_gpu::download_async)";
 
 impl GpuContext {
-    /// Whether the f16 GEMM and conv kernels currently run on tensor cores (see [`GpuOptions::tensor_cores`]).
+    /// Whether f16 GEMM and conv kernels currently run on tensor cores.
     pub fn tensor_cores(&self) -> bool {
         self.inner.tensor_cores.load(Ordering::Relaxed)
     }
 
-    /// Turns the tensor-core kernels on or off for later dispatches (A/B comparisons in one process). Turning
-    /// them on has no effect unless [`Capabilities::coop_f16`] (and not after a tensor-core kernel failed to
-    /// build); returns whether they are now on.
+    /// Toggles tensor-core kernels at run time (no-op unless [`Capabilities::coop_f16`] is active).
     pub fn set_tensor_cores(&self, on: bool) -> bool {
         let status = self.inner.tensor_cores_status.lock().expect("status lock");
         let on = on && self.inner.caps.coop_f16 && *status == "on";
-        // Plans are keyed by the switch, so they need not be retired.
         self.inner.tensor_cores.store(on, Ordering::Relaxed);
         on
     }
 
-    /// Whether [`GpuContext::set_tensor_cores`]`(true)` would turn the tensor-core kernels on (they are on, or
-    /// were only switched off at run time), without changing anything.
+    /// Whether [`GpuContext::set_tensor_cores`]`(true)` can enable tensor-core kernels.
     pub fn can_enable_tensor_cores(&self) -> bool {
         self.inner.caps.coop_f16 && *self.inner.tensor_cores_status.lock().expect("status lock") == "on"
     }
 
-    /// `"on"`, or why the tensor-core kernels are off (not requested, unsupported adapter, failed self-test, a
-    /// kernel that did not build, or switched off with [`GpuContext::set_tensor_cores`]).
+    /// `"on"`, or why tensor-core kernels are off.
     pub fn tensor_cores_status(&self) -> String {
         let status = self.inner.tensor_cores_status.lock().expect("status lock").clone();
         if status == "on" && !self.tensor_cores() {
@@ -502,7 +425,6 @@ impl GpuContext {
         status
     }
 
-    /// Turns tensor cores off for good after a tensor-core kernel failed to build, recording why.
     pub(crate) fn disable_tensor_cores(&self, why: String) {
         let mut status = self.inner.tensor_cores_status.lock().expect("status lock");
         self.inner.tensor_cores.store(false, Ordering::Relaxed);
@@ -525,40 +447,30 @@ impl GpuContext {
         &self.inner.adapter
     }
 
-    /// The wgpu device, for work outside FOLO's kernels. `None` on a context with tensor cores: its device has
-    /// wgpu's experimental cooperative matrices enabled, which arbitrary shaders could use without the bounds and
-    /// uniformity guarantees FOLO's own kernels keep (see `kernels::coop::experimental_opt_in`), so it is only
-    /// reachable through the `unsafe` [`GpuContext::device_unchecked`].
+    /// The wgpu device, or `None` when experimental cooperative matrices are enabled (use [`Self::device_unchecked`]).
     pub fn device(&self) -> Option<&wgpu::Device> {
         (!self.inner.experimental).then_some(&self.inner.device)
     }
 
-    /// The wgpu device, also on a context with tensor cores.
+    /// The wgpu device, including when experimental cooperative matrices are enabled.
     ///
     /// # Safety
-    ///
-    /// Shaders created on the returned device must not use `enable wgpu_cooperative_matrix;` unless they meet the
-    /// conditions of `kernels::coop::experimental_opt_in` (cooperative loads and stores in bounds of workgroup
-    /// arrays, never storage buffers; cooperative operations in uniform control flow). Everything else wgpu
-    /// offers is as safe as on any device.
+    /// Shaders must not use `enable wgpu_cooperative_matrix;` unless they uphold `kernels::coop::experimental_opt_in`.
     pub unsafe fn device_unchecked(&self) -> &wgpu::Device {
         &self.inner.device
     }
 
-    /// The device for this crate's tests.
     #[cfg(test)]
     pub(crate) fn wgpu_device(&self) -> &wgpu::Device {
         &self.inner.device
     }
 
-    /// Destroys the device, as a driver reset would (for testing device-loss handling): every later wait fails
-    /// with [`GpuError::DeviceLost`].
+    /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
     pub fn destroy_device(&self) {
         self.inner.device.destroy();
     }
 
-    /// Whether the device was created with wgpu's experimental cooperative matrices (even if the self-test then
-    /// turned tensor cores off; a failed self-test replaces the device, so this is then `false`).
+    /// Whether the device was created with experimental cooperative matrices enabled.
     pub fn experimental_features(&self) -> bool {
         self.inner.experimental
     }
@@ -568,46 +480,53 @@ impl GpuContext {
         &self.inner.queue
     }
 
-    /// A small storage buffer bound where a kernel's optional input is absent (never written).
     pub(crate) fn dummy(&self) -> &wgpu::Buffer {
         &self.inner.dummy
     }
 
-    /// Submit the open batch on its own once it holds `dispatches` dispatches (clamped to
-    /// `1..=`[`MAX_DISPATCHES_PER_BATCH`]; the default is [`DEFAULT_FLUSH_INTERVAL`], or [`ENV_FLUSH_EVERY`]).
+    /// Auto-submit the open batch after `dispatches` dispatches (clamped to `1..=MAX_DISPATCHES_PER_BATCH`).
     pub fn set_flush_interval(&self, dispatches: u32) {
         self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed);
         self.inner.flush_every_override.store(true, Ordering::Relaxed);
     }
 
-    /// The current flush interval ([`GpuContext::set_flush_interval`]).
+    /// Current flush interval ([`GpuContext::set_flush_interval`]).
     pub fn flush_interval(&self) -> u32 {
         self.inner.flush_every.load(Ordering::Relaxed)
     }
 
-    /// How long a wait for the GPU ([`GpuContext::sync`], a readback) polls the device before it blocks in the
-    /// driver (the default is [`DEFAULT_WAIT_SPIN`], or [`ENV_WAIT_SPIN_US`]); zero blocks at once.
+    /// How long GPU waits spin-poll before blocking in the driver (`0` blocks immediately).
     pub fn set_wait_spin(&self, spin: std::time::Duration) {
         self.inner.wait_spin_ns.store(spin.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
     }
 
-    /// The current wait spin ([`GpuContext::set_wait_spin`]).
+    /// Current wait spin duration ([`GpuContext::set_wait_spin`]).
     pub fn wait_spin(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.inner.wait_spin_ns.load(Ordering::Relaxed))
     }
 
-    /// Dispatch, submission and wait counters (benchmarks use the difference across a pass).
+    pub(super) fn create_buf(
+        &self,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        mapped: bool,
+    ) -> wgpu::Buffer {
+        device_buf(&self.inner.device, label, size, usage, mapped)
+    }
+
+    /// Dispatch, submission, bind-group, and wait counters.
     pub fn work_stats(&self) -> WorkStats {
+        let s = &self.inner.stats;
         WorkStats {
-            dispatches: self.inner.dispatches.load(Ordering::Relaxed),
-            submissions: self.inner.submissions.load(Ordering::Relaxed),
-            bind_groups: self.inner.bind_groups.load(Ordering::Relaxed),
-            spin_waits: self.inner.spin_waits.load(Ordering::Relaxed),
-            blocked_waits: self.inner.blocked_waits.load(Ordering::Relaxed),
+            dispatches: s.dispatches.load(Ordering::Relaxed),
+            submissions: s.submissions.load(Ordering::Relaxed),
+            bind_groups: s.bind_groups.load(Ordering::Relaxed),
+            spin_waits: s.spin_waits.load(Ordering::Relaxed),
+            blocked_waits: s.blocked_waits.load(Ordering::Relaxed),
         }
     }
 
-    /// Number of `ComputePass::set_pipeline` calls encoded (for tests).
     #[cfg(test)]
     pub(crate) fn pipeline_sets(&self) -> u64 {
         self.inner.pipeline_sets.load(Ordering::Relaxed)
