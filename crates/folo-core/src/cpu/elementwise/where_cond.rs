@@ -1,25 +1,26 @@
 //! Conditional selection (`where_cond`) for `F32` and `U8` masks, with AVX2 (`x86_64`) and Wasm SIMD128
 //! (`wasm32 +simd128`) fast paths.
 
-#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
-use super::fill_rows;
+use super::{fill_rows, par_or_serial};
 use crate::Layout;
-#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
+use crate::cpu::CHUNK;
 use crate::cpu::pool_alloc::alloc_uninit;
-#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
-use crate::cpu::{CHUNK, PAR_MIN, par_chunks};
-#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
 use crate::layout::RowPlan;
 
-/// `cond != 0 ? a : b` with three strided operands of the output shape.
-#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
-pub(crate) fn where3<C: Copy + Send + Sync>(
+/// Generic strided `cond ? a : b` dispatcher shared by scalar, AVX2, and Wasm SIMD128 paths.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn where3_with<C: Copy + Send + Sync>(
     c: &[C],
     lc: &Layout,
     a: &[f32],
     la: &Layout,
     b: &[f32],
     lb: &Layout,
+    k111: impl Fn(&[C], &[f32], &[f32], &mut [f32]) + Sync,
+    k110: impl Fn(&[C], &[f32], f32, &mut [f32]) + Sync,
+    k101: impl Fn(&[C], f32, &[f32], &mut [f32]) + Sync,
+    k100: impl Fn(&[C], f32, f32, &mut [f32]) + Sync,
     truthy: impl Fn(C) -> bool + Sync,
 ) -> Vec<f32> {
     let n = la.numel();
@@ -31,17 +32,10 @@ pub(crate) fn where3<C: Copy + Send + Sync>(
         (lc.contiguous_range(), la.contiguous_range(), lb.contiguous_range())
     {
         let (c, a, b) = (&c[rc], &a[ra], &b[rb]);
-        let piece = |k: usize, o: &mut [f32]| {
+        par_or_serial(&mut out, |k, o| {
             let r = k * CHUNK..k * CHUNK + o.len();
-            for (((o, &cv), &av), &bv) in o.iter_mut().zip(&c[r.clone()]).zip(&a[r.clone()]).zip(&b[r]) {
-                *o = if truthy(cv) { av } else { bv };
-            }
-        };
-        if n >= PAR_MIN {
-            par_chunks(&mut out, CHUNK, &piece);
-        } else {
-            piece(0, &mut out);
-        }
+            k111(&c[r.clone()], &a[r.clone()], &b[r], o);
+        });
         return out;
     }
     let plan = RowPlan::<3>::new(
@@ -53,38 +47,11 @@ pub(crate) fn where3<C: Copy + Send + Sync>(
     fill_rows(&mut out, &plan, |row, [oc, oa, ob]| {
         let len = row.len();
         match (sc, sa, sb) {
-            (1, 1, 1) => {
-                for (((r, &cv), &av), &bv) in
-                    row.iter_mut().zip(&c[oc..oc + len]).zip(&a[oa..oa + len]).zip(&b[ob..ob + len])
-                {
-                    *r = if truthy(cv) { av } else { bv };
-                }
-            }
-            (1, 1, 0) => {
-                let bv = b[ob];
-                for ((r, &cv), &av) in row.iter_mut().zip(&c[oc..oc + len]).zip(&a[oa..oa + len]) {
-                    *r = if truthy(cv) { av } else { bv };
-                }
-            }
-            (1, 0, 1) => {
-                let av = a[oa];
-                for ((r, &cv), &bv) in row.iter_mut().zip(&c[oc..oc + len]).zip(&b[ob..ob + len]) {
-                    *r = if truthy(cv) { av } else { bv };
-                }
-            }
-            (1, 0, 0) => {
-                let (av, bv) = (a[oa], b[ob]);
-                for (r, &cv) in row.iter_mut().zip(&c[oc..oc + len]) {
-                    *r = if truthy(cv) { av } else { bv };
-                }
-            }
-            (0, 1, 1) => {
-                if truthy(c[oc]) {
-                    row.copy_from_slice(&a[oa..oa + len]);
-                } else {
-                    row.copy_from_slice(&b[ob..ob + len]);
-                }
-            }
+            (1, 1, 1) => k111(&c[oc..oc + len], &a[oa..oa + len], &b[ob..ob + len], row),
+            (1, 1, 0) => k110(&c[oc..oc + len], &a[oa..oa + len], b[ob], row),
+            (1, 0, 1) => k101(&c[oc..oc + len], a[oa], &b[ob..ob + len], row),
+            (1, 0, 0) => k100(&c[oc..oc + len], a[oa], b[ob], row),
+            (0, 1, 1) => row.copy_from_slice(if truthy(c[oc]) { &a[oa..oa + len] } else { &b[ob..ob + len] }),
             (0, 1, 0) => {
                 if truthy(c[oc]) {
                     row.copy_from_slice(&a[oa..oa + len]);
@@ -99,9 +66,7 @@ pub(crate) fn where3<C: Copy + Send + Sync>(
                     row.copy_from_slice(&b[ob..ob + len]);
                 }
             }
-            (0, 0, 0) => {
-                row.fill(if truthy(c[oc]) { a[oa] } else { b[ob] });
-            }
+            (0, 0, 0) => row.fill(if truthy(c[oc]) { a[oa] } else { b[ob] }),
             _ => {
                 for (i, r) in row.iter_mut().enumerate() {
                     *r = if truthy(c[oc + i * sc]) { a[oa + i * sa] } else { b[ob + i * sb] };
@@ -110,6 +75,42 @@ pub(crate) fn where3<C: Copy + Send + Sync>(
         }
     });
     out
+}
+
+/// `cond != 0 ? a : b` with three strided operands of the output shape.
+#[cfg(any(not(all(target_arch = "wasm32", target_feature = "simd128")), test))]
+pub(crate) fn where3<C: Copy + Send + Sync>(
+    c: &[C],
+    lc: &Layout,
+    a: &[f32],
+    la: &Layout,
+    b: &[f32],
+    lb: &Layout,
+    truthy: impl Fn(C) -> bool + Sync,
+) -> Vec<f32> {
+    where3_with(
+        c,
+        lc,
+        a,
+        la,
+        b,
+        lb,
+        |c, a, b, o| {
+            o.iter_mut()
+                .zip(c)
+                .zip(a)
+                .zip(b)
+                .for_each(|(((r, &cv), &av), &bv)| *r = if truthy(cv) { av } else { bv })
+        },
+        |c, a, bv, o| {
+            o.iter_mut().zip(c).zip(a).for_each(|((r, &cv), &av)| *r = if truthy(cv) { av } else { bv })
+        },
+        |c, av, b, o| {
+            o.iter_mut().zip(c).zip(b).for_each(|((r, &cv), &bv)| *r = if truthy(cv) { av } else { bv })
+        },
+        |c, av, bv, o| o.iter_mut().zip(c).for_each(|(r, &cv)| *r = if truthy(cv) { av } else { bv }),
+        &truthy,
+    )
 }
 
 /// `cond != 0.0 ? a : b` for `F32` conditions, using AVX2 on `x86_64` or Wasm SIMD128 on `wasm32`.
