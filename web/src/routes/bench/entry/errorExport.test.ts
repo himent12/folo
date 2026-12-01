@@ -24,7 +24,8 @@ const IMAGES = [
 
 afterEach(() => {
   revokePendingBlobUrls();
-  for (const t of toast.items) toast.dismiss(t.id);
+  for (const t of [...toast.items]) toast.dismiss(t.id);
+  toast.hold(false);
   vi.restoreAllMocks();
 });
 

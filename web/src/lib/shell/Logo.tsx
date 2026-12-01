@@ -1,4 +1,4 @@
-// The FOLO logo: the wordmark with the product name, or the mark alone (design/README.md, Logo).
+// FOLO Studio logo: wordmark + product name lockup, or compact square mark.
 import { css, defaults } from 'fw';
 
 export interface LogoProps {
@@ -7,10 +7,7 @@ export interface LogoProps {
   product?: string;
 }
 
-/**
- * The FOLO logo (design/logo.svg, design/logo-wordmark.svg). With `wordmark`, "folo" drawn with its last o as the
- * accent dot, then the product name; without, the mark alone: the f and the dot, `size` px square.
- */
+/** Renders the FOLO wordmark lockup (`wordmark: true`) or standalone mark (`wordmark: false`). */
 export default function Logo(props: LogoProps) {
   const p = defaults(props, { size: 20, wordmark: true, product: 'Studio' });
   return (
@@ -36,24 +33,8 @@ export default function Logo(props: LogoProps) {
 }
 
 css`
-  .logo {
-    display: inline-flex;
-    align-items: center;
-    color: var(--text-primary);
-  }
-  /* The product name sits on the wordmark's baseline (the SVG's bottom edge, less the round letters' overshoot). */
-  .lockup {
-    align-items: baseline;
-    gap: var(--space-1-5);
-  }
-  .dot {
-    fill: var(--accent-solid);
-  }
-  .product {
-    color: var(--text-tertiary);
-    font-size: var(--type-md-size);
-    font-weight: var(--weight-regular);
-    line-height: 1;
-    white-space: nowrap;
-  }
+  .logo { display: inline-flex; align-items: center; color: var(--text-primary); }
+  .lockup { align-items: baseline; gap: var(--space-1-5); }
+  .dot { fill: var(--accent-solid); }
+  .product { color: var(--text-tertiary); font-size: var(--type-md-size); font-weight: var(--weight-regular); line-height: 1; white-space: nowrap; }
 `;

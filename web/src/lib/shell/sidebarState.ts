@@ -1,7 +1,4 @@
-// Sidebar state. Below the desktop tier (tablets and laptops) the sidebar collapses to icons on its own, so content
-// keeps its width; toggling it there opens it for this session only and leaves the saved preference (which is about
-// desktop windows) alone. Phones have no sidebar (the tab bar).
-
+// Responsive sidebar collapse state: auto-collapses below desktop without overwriting desktop preference.
 import { computed, signal } from 'fw';
 import { media } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
@@ -11,29 +8,16 @@ class SidebarState {
   #opened = signal(false);
   #collapsed = computed(() => (this.narrow ? !this.opened : prefs.sidebarCollapsed));
 
-  get narrow(): boolean {
-    return this.#narrow.get();
-  }
-  set narrow(v: boolean) {
-    this.#narrow.set(v);
-  }
-  get opened(): boolean {
-    return this.#opened.get();
-  }
-  set opened(v: boolean) {
-    this.#opened.set(v);
-  }
-  get collapsed(): boolean {
-    return this.#collapsed.get();
-  }
+  get narrow(): boolean { return this.#narrow.get(); }
+  set narrow(v: boolean) { this.#narrow.set(v); }
+  get opened(): boolean { return this.#opened.get(); }
+  set opened(v: boolean) { this.#opened.set(v); }
+  get collapsed(): boolean { return this.#collapsed.get(); }
 
   constructor() {
     if (typeof matchMedia === 'undefined') return;
     const mq = matchMedia(media.upToDesktop);
-    mq.addEventListener('change', () => {
-      this.narrow = mq.matches;
-      this.opened = false;
-    });
+    mq.addEventListener('change', () => ((this.narrow = mq.matches), (this.opened = false)));
   }
 
   toggle() {

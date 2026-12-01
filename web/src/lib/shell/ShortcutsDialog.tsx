@@ -1,4 +1,4 @@
-// The keyboard shortcuts dialog: every shortcut, by group.
+// Keyboard shortcuts reference dialog grouped by section, splitting disabled single-key shortcuts when turned off.
 import { bindable, computed, css, For } from 'fw';
 import { isApple } from '$lib/keys';
 import Dialog from '$lib/ui/Dialog';
@@ -8,11 +8,6 @@ import { shortcutList } from './shortcuts';
 
 export default function ShortcutsDialog(props: { open?: boolean }) {
   const open = bindable(props, 'open', false);
-
-  /**
-   * Off in Settings: the single keys leave their groups for one section of their own, marked as such; a row whose
-   * action also has keys that always work (`also`: J K and ↓ ↑) stays in its group with those.
-   */
   const working = computed(() =>
     keyPrefs.singleKeys
       ? shortcutList
@@ -22,8 +17,6 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
   const groups = computed(() => [...new Set(working.get().map((s) => s.group))]);
   const paletteKeys = isApple ? '⌘ K' : 'Ctrl K';
 
-  // Every group (General to Datasets): two columns where the dialog is wide, one on phones; the body scrolls with a
-  // shadow at whichever edge has more (ui/Dialog).
   return (
     <Dialog
       bind:open={open}
@@ -48,12 +41,7 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
                       <span>{s().label}</span>
                       <span class="keys">
                         <Kbd keys={s().keys} />
-                        {s().also ? (
-                          <>
-                            <span class="or">or</span>
-                            <Kbd keys={s().also ?? ''} />
-                          </>
-                        ) : null}
+                        {s().also ? <><span class="or">or</span><Kbd keys={s().also ?? ''} /></> : null}
                       </span>
                     </li>
                   )}
@@ -69,10 +57,7 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
               <For each={off.get()} key={(s) => s.keys + s.label}>
                 {(s) => (
                   <li>
-                    <span>
-                      {s().label}
-                      <span class="sr-only">, disabled in Settings</span>
-                    </span>
+                    <span>{s().label}<span class="sr-only">, disabled in Settings</span></span>
                     <Kbd keys={s().keys} off />
                   </li>
                 )}
@@ -86,57 +71,17 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
 }
 
 css`
-  /* A reference card, not a page: 640 px, two columns of 13 px rows, a group never split across them. */
-  :global(dialog.shortcuts.lg) {
-    width: min(640px, calc(100vw - 32px));
-  }
-  .groups {
-    columns: 260px 2;
-    column-gap: var(--space-6);
-    /* Each group's own bottom space would add to the dialog's padding after the last one. */
-    margin-bottom: calc(-1 * var(--space-5));
-  }
-  section {
-    break-inside: avoid;
-    padding-bottom: var(--space-5);
-  }
-  h3 {
-    margin-bottom: var(--space-2);
-  }
-  ul {
-    display: grid;
-  }
-  li {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-    min-height: 32px;
-    border-bottom: 1px solid var(--line-subtle);
-    font-size: var(--type-base-size);
-    line-height: var(--type-base-line);
-    color: var(--text-primary);
-  }
-  .keys {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-shrink: 0;
-  }
-  .or {
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-  }
-  li:last-child {
-    border-bottom: 0;
-  }
-  /* Keys that do nothing now: tertiary labels and outlined caps, a step back from the working ones in both themes. */
-  .off li {
-    color: var(--text-tertiary);
-  }
+  :global(dialog.shortcuts.lg) { width: min(640px, calc(100vw - 32px)); }
+  .groups { columns: 260px 2; column-gap: var(--space-6); margin-bottom: calc(-1 * var(--space-5)); }
+  section { break-inside: avoid; padding-bottom: var(--space-5); }
+  h3 { margin-bottom: var(--space-2); }
+  ul { display: grid; }
+  li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-height: 32px; border-bottom: 1px solid var(--line-subtle); font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); }
+  .keys { display: inline-flex; align-items: center; gap: var(--space-2); flex-shrink: 0; }
+  .or { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  li:last-child { border-bottom: 0; }
+  .off li { color: var(--text-tertiary); }
   @media (max-width: 767px) {
-    :global(dialog.shortcuts.lg) {
-      width: 100%;
-    }
+    :global(dialog.shortcuts.lg) { width: 100%; }
   }
 `;

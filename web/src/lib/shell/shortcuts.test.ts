@@ -1,32 +1,24 @@
 // @vitest-environment happy-dom
-// Single-key shortcuts can be turned off (WCAG 2.1.4): the global keys and the list letters stop, Mod+K, the arrows
-// and the Settings button that opens the shortcuts dialog keep working. The choice persists in localStorage.
+// Single-key shortcuts preference (WCAG 2.1.4), Escape detail-page back navigation, G-chord state/guards, and shortcutList.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { router } from '$lib/router';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { rowNav } from '$lib/ui/rowNav';
 import { backPath, G_CHORD_MS, gChord, installShortcuts, shortcutList, showShortcuts } from './shortcuts';
+import { fireKey, hostEl, onShellTeardown, stubMatchMedia, teardownShell } from './testHelpers.testing';
 
-const key = (k: string, init: KeyboardEventInit = {}, el: EventTarget = window) =>
-  el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }));
-
-let uninstall: () => void;
+const key = (k: string, init: KeyboardEventInit = {}, el: EventTarget = window) => fireKey(el, k, init);
 const palette = vi.fn();
 const shortcuts = vi.fn();
 const onGChord = vi.fn();
+let uninstall!: () => void;
 
 beforeEach(() => {
-  palette.mockReset();
-  shortcuts.mockReset();
-  onGChord.mockReset();
+  palette.mockReset(); shortcuts.mockReset(); onGChord.mockReset();
   uninstall = installShortcuts({ palette, shortcuts, gChord: onGChord });
+  onShellTeardown(() => uninstall());
 });
-afterEach(() => {
-  uninstall();
-  keyPrefs.singleKeys = true;
-  document.body.innerHTML = '';
-  vi.useRealTimers();
-});
+afterEach(teardownShell);
 
 describe('single-key shortcuts preference', () => {
   it('is on by default and persists when turned off', () => {
@@ -39,116 +31,65 @@ describe('single-key shortcuts preference', () => {
 
   it('on: ? opens the shortcuts and N starts a run', () => {
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    key('?');
-    expect(shortcuts).toHaveBeenCalledOnce();
-    key('n');
-    expect(go).toHaveBeenCalledWith('/runs/new');
-    go.mockRestore();
+    key('?'); expect(shortcuts).toHaveBeenCalledOnce();
+    key('n'); expect(go).toHaveBeenCalledWith('/runs/new');
   });
 
   it('touch-only devices get no shortcuts reference: ? does nothing', () => {
-    const mm = vi.spyOn(window, 'matchMedia').mockImplementation(
-      (q: string) => ({ matches: q.includes('hover: none'), media: q, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList,
-    );
-    key('?');
-    showShortcuts();
+    stubMatchMedia((q) => q.includes('hover: none'));
+    key('?'); showShortcuts();
     expect(shortcuts).not.toHaveBeenCalled();
-    mm.mockRestore();
   });
 
   it('off: ?, N and G sequences do nothing; Mod+K still opens the palette', () => {
     keyPrefs.singleKeys = false;
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    key('?');
-    key('n');
-    key('g');
-    key('r');
+    for (const k of ['?', 'n', 'g', 'r']) key(k);
     expect(shortcuts).not.toHaveBeenCalled();
     expect(go).not.toHaveBeenCalled();
-    key('k', { ctrlKey: true });
-    expect(palette).toHaveBeenCalledOnce();
-    // The Settings button still opens the shortcuts dialog.
-    showShortcuts();
-    expect(shortcuts).toHaveBeenCalledOnce();
-    go.mockRestore();
+    key('k', { ctrlKey: true }); expect(palette).toHaveBeenCalledOnce();
+    showShortcuts(); expect(shortcuts).toHaveBeenCalledOnce();
   });
 
   it('off: list rows ignore J / K / X but keep the arrow keys', () => {
-    const t = document.createElement('table');
+    const t = hostEl('table');
     t.innerHTML = `<tbody>${[0, 1, 2].map((i) => `<tr data-row data-id="r${i}"><td>r${i}</td></tr>`).join('')}</tbody>`;
-    document.body.appendChild(t);
     const rows = [...t.querySelectorAll<HTMLTableRowElement>('tr')];
-    const toggle = vi.fn();
-    const nav = rowNav(t, { toggle });
+    const toggle = vi.fn(), nav = rowNav(t, { toggle });
+    onShellTeardown(() => nav.destroy());
     keyPrefs.singleKeys = false;
-    // J with nothing focused does not enter the list.
-    key('j');
-    expect(document.activeElement).not.toBe(rows[0]);
+    key('j'); expect(document.activeElement).not.toBe(rows[0]);
     rows[0]!.focus();
-    key('j', {}, rows[0]!);
-    expect(document.activeElement).toBe(rows[0]);
-    key('x', {}, rows[0]!);
-    expect(toggle).not.toHaveBeenCalled();
-    key('ArrowDown', {}, rows[0]!);
-    expect(document.activeElement).toBe(rows[1]);
-    nav.destroy();
+    key('j', {}, rows[0]!); expect(document.activeElement).toBe(rows[0]);
+    key('x', {}, rows[0]!); expect(toggle).not.toHaveBeenCalled();
+    key('ArrowDown', {}, rows[0]!); expect(document.activeElement).toBe(rows[1]);
   });
-
 });
 
 describe('Escape on a detail page', () => {
   it('goes back to the list when nothing on the page is using it', () => {
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    const route = vi.spyOn(router, 'route', 'get').mockReturnValue({ name: 'run', params: { id: 'r' }, query: new URLSearchParams(), path: '/runs/r' });
-    key('Escape');
-    expect(go).toHaveBeenCalledWith('/runs');
+    vi.spyOn(router, 'route', 'get').mockReturnValue({ name: 'run', params: { id: 'r' }, query: new URLSearchParams(), path: '/runs/r' });
+    key('Escape'); expect(go).toHaveBeenCalledWith('/runs');
     go.mockClear();
-    // A focused control keeps its own Escape.
-    const b = document.createElement('button');
-    document.body.appendChild(b);
-    b.focus();
-    key('Escape', {}, b);
-    expect(go).not.toHaveBeenCalled();
+
+    const b = hostEl('button'); b.focus();
+    key('Escape', {}, b); expect(go).not.toHaveBeenCalled();
     b.remove();
 
-    // An open fallback info popover keeps Escape from navigating back even when focus is at rest.
-    const pop = document.createElement('div');
-    pop.className = 'info-pop open';
-    document.body.appendChild(pop);
-    key('Escape');
-    expect(go).not.toHaveBeenCalled();
+    const pop = hostEl('div'); pop.className = 'info-pop open';
+    key('Escape'); expect(go).not.toHaveBeenCalled();
     pop.remove();
 
-    // A native Popover API popover (:popover-open) also keeps Escape from navigating back.
-    const nativePop = document.createElement('div');
-    nativePop.setAttribute('popover', 'auto');
-    document.body.appendChild(nativePop);
+    const nativePop = hostEl('div'); nativePop.setAttribute('popover', 'auto');
     const origQs = document.querySelector.bind(document);
-    const qsSpy = vi.spyOn(document, 'querySelector').mockImplementation((sel: string) =>
-      sel === '[popover]:popover-open' ? nativePop : origQs(sel),
-    );
-    try {
-      key('Escape');
-      expect(go).not.toHaveBeenCalled();
-    } finally {
-      qsSpy.mockRestore();
-      nativePop.remove();
-    }
-
-    route.mockRestore();
-    go.mockRestore();
+    vi.spyOn(document, 'querySelector').mockImplementation((sel: string) => (sel === '[popover]:popover-open' ? nativePop : origQs(sel)));
+    key('Escape'); expect(go).not.toHaveBeenCalled();
   });
 
   it('knows where each detail page goes back to', () => {
     expect(['run', 'run-compare', 'model', 'dataset', 'label-jobs', 'label-job', 'runs', 'settings'].map((name) => backPath({ name }))).toEqual([
-      '/runs',
-      '/runs',
-      '/models',
-      '/datasets',
-      '/datasets',
-      '/datasets/label',
-      null,
-      null,
+      '/runs', '/runs', '/models', '/datasets', '/datasets', '/datasets/label', null, null,
     ]);
   });
 });
@@ -158,95 +99,48 @@ describe('G-chord navigation state and guards', () => {
     vi.useFakeTimers();
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
     expect(gChord.get()).toBe(false);
-
-    key('g');
-    expect(gChord.get()).toBe(true);
-    expect(onGChord).toHaveBeenCalledTimes(1);
-    // Holding g (repeat) does not re-fire onGChord.
-    key('g', { repeat: true });
-    expect(onGChord).toHaveBeenCalledTimes(1);
-    // Modifier press before second key does not cancel the chord.
-    key('Shift', { shiftKey: true });
-    expect(gChord.get()).toBe(true);
-
-    key('R', { shiftKey: true });
-    expect(gChord.get()).toBe(false);
+    key('g'); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([true, 1]);
+    key('g', { repeat: true }); expect(onGChord).toHaveBeenCalledTimes(1);
+    key('Shift', { shiftKey: true }); expect(gChord.get()).toBe(true);
+    key('R', { shiftKey: true }); expect(gChord.get()).toBe(false);
     expect(go).toHaveBeenCalledWith('/runs');
-    go.mockRestore();
   });
 
   it('cancels gChord on timeout, Escape (without navigating back), blur, and uninstall', () => {
     vi.useFakeTimers();
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    const route = vi.spyOn(router, 'route', 'get').mockReturnValue({ name: 'run', params: { id: 'r' }, query: new URLSearchParams(), path: '/runs/r' });
+    vi.spyOn(router, 'route', 'get').mockReturnValue({ name: 'run', params: { id: 'r' }, query: new URLSearchParams(), path: '/runs/r' });
 
-    // Timeout
-    key('g');
-    expect(gChord.get()).toBe(true);
-    vi.advanceTimersByTime(G_CHORD_MS);
-    expect(gChord.get()).toBe(false);
+    key('g'); expect(gChord.get()).toBe(true);
+    vi.advanceTimersByTime(G_CHORD_MS); expect(gChord.get()).toBe(false);
 
-    // Escape cancels chord without triggering detail-page back navigation.
-    key('g');
-    expect(gChord.get()).toBe(true);
-    key('Escape');
-    expect(gChord.get()).toBe(false);
-    expect(go).not.toHaveBeenCalled();
+    key('g'); expect(gChord.get()).toBe(true);
+    key('Escape'); expect(gChord.get()).toBe(false); expect(go).not.toHaveBeenCalled();
 
-    // Window blur cancels chord.
-    key('g');
-    expect(gChord.get()).toBe(true);
-    window.dispatchEvent(new Event('blur'));
-    expect(gChord.get()).toBe(false);
+    key('g'); expect(gChord.get()).toBe(true);
+    window.dispatchEvent(new Event('blur')); expect(gChord.get()).toBe(false);
 
-    // Uninstall while armed clears chord cleanly.
-    key('g');
-    expect(gChord.get()).toBe(true);
-    uninstall();
-    expect(gChord.get()).toBe(false);
-    // Re-install so afterEach uninstall stays a clean teardown.
-    uninstall = installShortcuts({ palette, shortcuts, gChord: onGChord });
-
-    route.mockRestore();
-    go.mockRestore();
+    key('g'); expect(gChord.get()).toBe(true);
+    uninstall(); expect(gChord.get()).toBe(false);
   });
 
   it('never arms gChord or invokes onGChord while typing, modified (including Shift+G), in an open dialog, or with singleKeys off', () => {
-    const input = document.body.appendChild(document.createElement('input'));
-    input.focus();
-    key('g', {}, input);
-    expect(gChord.get()).toBe(false);
-    expect(onGChord).not.toHaveBeenCalled();
+    const input = hostEl('input'); input.focus();
+    key('g', {}, input); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]);
     input.remove();
 
-    key('g', { ctrlKey: true });
-    expect(gChord.get()).toBe(false);
-    expect(onGChord).not.toHaveBeenCalled();
+    key('g', { ctrlKey: true }); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]);
+    key('G', { shiftKey: true }); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]);
 
-    key('G', { shiftKey: true });
-    expect(gChord.get()).toBe(false);
-    expect(onGChord).not.toHaveBeenCalled();
-
-    const dlg = document.body.appendChild(document.createElement('dialog'));
-    dlg.setAttribute('open', '');
-    key('g');
-    expect(gChord.get()).toBe(false);
-    expect(onGChord).not.toHaveBeenCalled();
-    // Ctrl+K is also suppressed over unrelated open modal dialogs, but works when Shortcuts or Palette is open.
-    key('k', { ctrlKey: true });
-    expect(palette).not.toHaveBeenCalled();
-    dlg.className = 'shortcuts';
-    key('k', { ctrlKey: true });
-    expect(palette).toHaveBeenCalledTimes(1);
-    dlg.className = 'palette';
-    key('k', { ctrlKey: true });
-    expect(palette).toHaveBeenCalledTimes(2);
+    const dlg = hostEl('dialog'); dlg.setAttribute('open', '');
+    key('g'); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]);
+    key('k', { ctrlKey: true }); expect(palette).not.toHaveBeenCalled();
+    dlg.className = 'shortcuts'; key('k', { ctrlKey: true }); expect(palette).toHaveBeenCalledTimes(1);
+    dlg.className = 'palette'; key('k', { ctrlKey: true }); expect(palette).toHaveBeenCalledTimes(2);
     dlg.remove();
 
     keyPrefs.singleKeys = false;
-    key('g');
-    expect(gChord.get()).toBe(false);
-    expect(onGChord).not.toHaveBeenCalled();
+    key('g'); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]);
   });
 });
 

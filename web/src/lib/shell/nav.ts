@@ -1,12 +1,11 @@
-// The app's sections: the sidebar, the phone tab bar, the palette's navigation and the G shortcuts all read
-// `mainNav` and `settingsNav`.
-import LayoutDashboard from '$icons/layout-dashboard';
-import Images from '$icons/images';
+// App navigation sections shared by Sidebar, TabBar, CommandPalette, and G-chord shortcuts.
 import Activity from '$icons/activity';
 import Box from '$icons/box';
-import Target from '$icons/target';
+import Images from '$icons/images';
+import LayoutDashboard from '$icons/layout-dashboard';
 import ScanEye from '$icons/scan-eye';
 import Settings from '$icons/settings';
+import Target from '$icons/target';
 import type { IconType } from '$lib/ui/types';
 
 export interface NavItem {
@@ -16,11 +15,7 @@ export interface NavItem {
   icon: IconType;
   /** Two-key "go to" shortcut, e.g. "G R". */
   keys: string;
-  /**
-   * Not a tab of its own in the phone tab bar: five tabs is what 320 px holds with their names whole (a sixth cut
-   * "Benchmarks" and "Playground"). The section lives under this tab instead, which is current while it is open, and
-   * the tab's list leads to it with a strip of the two (PhoneSections), as labeling lives under Datasets.
-   */
+  /** Parent phone tab id when this section shares a tab in the 5-slot phone bar. */
   tabUnder?: string;
 }
 
@@ -33,12 +28,10 @@ export const mainNav: NavItem[] = [
   { id: 'playground', label: 'Playground', path: '/playground', icon: ScanEye, keys: 'G P' },
 ];
 
-/** The phone tab bar's sections. */
+/** Top-level phone tab bar items. */
 export const tabNav: NavItem[] = mainNav.filter((n) => !n.tabUnder);
 
-/** The phone tab a section is shown under: its own, or the one it lives under (`tabUnder`). */
-export function tabOf(section: string): string {
-  return mainNav.find((n) => n.id === section)?.tabUnder ?? section;
-}
+/** Phone tab id that hosts `section` (either itself or its `tabUnder` parent). */
+export const tabOf = (section: string): string => mainNav.find((n) => n.id === section)?.tabUnder ?? section;
 
 export const settingsNav: NavItem = { id: 'settings', label: 'Settings', path: '/settings', icon: Settings, keys: 'G S' };
