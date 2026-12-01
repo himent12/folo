@@ -1,11 +1,12 @@
-//! WGSL generator for the tiled GEMM and implicit-GEMM convolution kernels.
+//! WGSL generator for the tiled GEMM and implicit-GEMM convolution kernels, plus shared WGSL emitters reused
+//! by [`crate::kernels::coop::shader`].
 
 use std::fmt::Write as _;
 
 use crate::kernels::{UNARY_FN, conv, gemm_cat};
 use crate::pipeline::Spec;
 
-fn wgsl_ty(f16: bool, vec: bool) -> &'static str {
+pub(crate) fn wgsl_ty(f16: bool, vec: bool) -> &'static str {
     match (f16, vec) {
         (false, false) => "f32",
         (false, true) => "vec4<f32>",
@@ -14,724 +15,616 @@ fn wgsl_ty(f16: bool, vec: bool) -> &'static str {
     }
 }
 
-/// How one operand tile is fetched: `inner` units along the contiguous direction per `outer` line.
+/// Computes `(inner, total)` load units for a `(rows, cols)` tile with `(vec, trans)`.
+pub(crate) fn load_dims(vec: bool, trans: bool, rows: u32, cols: u32) -> (u32, u32) {
+    let inner = if trans { rows } else { cols };
+    if vec { (inner / 4, rows * cols / 4) } else { (inner, rows * cols) }
+}
+
+/// Column-broadcast bias expression `vec4<f32>(...)` for `BIAS_KIND == 2`.
+pub(crate) fn bias_col_vec4(arr: &str, check_n: bool) -> String {
+    let b = |k: u32| {
+        if check_n {
+            format!("f32({arr}[offBias + min(col + {k}u, N - 1u)])")
+        } else {
+            format!("f32({arr}[offBias + col + {k}u])")
+        }
+    };
+    format!("vec4<f32>({}, {}, {}, {})", b(0), b(1), b(2), b(3))
+}
+
+/// Decoded specialisation options shared by [`gen_gemm`] and [`crate::kernels::coop::shader::gen_coop`].
+pub(crate) struct CommonSpec {
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub va: bool,
+    pub vb: bool,
+    pub vc: bool,
+    pub ta: bool,
+    pub tb: bool,
+    pub check_m: bool,
+    pub check_n: bool,
+    pub check_k: bool,
+    pub mode: u32,
+    pub phase: bool,
+    pub subpixel: bool,
+    pub per_img: bool,
+    pub split: bool,
+    pub tap_mask: bool,
+    pub dx_tap_mask: bool,
+    pub phase_tap_mask: bool,
+    pub sites: bool,
+    pub bias: u32,
+    pub cat: u32,
+}
+
+impl CommonSpec {
+    pub(crate) fn decode(spec: &Spec, def_bk: u32) -> Self {
+        let (check, mode) = (spec.get_bool("CHECK"), spec.get_u32("CONV_MODE", 0));
+        let phase = mode == 2 && spec.get_bool("PHASE");
+        let taps = spec.get_u32("KH", 1).saturating_mul(spec.get_u32("KW", 1));
+        let ptaps = spec.get_u32("PTH", 1).saturating_mul(spec.get_u32("PTW", 1));
+        Self {
+            bm: spec.get_u32("BM", 128),
+            bn: spec.get_u32("BN", 128),
+            bk: spec.get_u32("BK", def_bk),
+            va: spec.get_bool("VEC_A"),
+            vb: spec.get_bool("VEC_B"),
+            vc: spec.get_bool("VEC_C"),
+            ta: spec.get_bool("TRANS_A"),
+            tb: spec.get_bool("TRANS_B"),
+            check_m: check || spec.get_bool("CHECK_M"),
+            check_n: check || spec.get_bool("CHECK_N"),
+            check_k: check || spec.get_bool("CHECK_K"),
+            mode,
+            phase,
+            subpixel: mode == 1 && spec.get_bool("SUBPIXEL"),
+            per_img: mode == 3 && spec.get_bool("PER_IMG"),
+            split: spec.get_bool("SPLIT"),
+            tap_mask: mode == 1 && (1..=32).contains(&taps),
+            dx_tap_mask: mode == 2
+                && !phase
+                && spec.get_u32("SH", 1) == 1
+                && spec.get_u32("SW", 1) == 1
+                && (1..=32).contains(&taps),
+            phase_tap_mask: phase && (1..=32).contains(&ptaps),
+            sites: mode == 1 && spec.get_bool("SITES"),
+            bias: spec.get_u32("BIAS_KIND", 0),
+            cat: spec.get_u32("CAT", 1),
+        }
+    }
+}
+
+/// Emits shared `UNARY_FN`, optional `PHASE_PIXEL`, storage bindings, and optional `CAT`/`SITES` helpers.
+pub(crate) fn emit_bindings(
+    s: &mut String,
+    c: &CommonSpec,
+    prefix: &str,
+    names: [&str; 4],
+    tys: [&str; 4],
+    cat_b_ty: &str,
+) {
+    s.push_str(UNARY_FN);
+    if c.phase {
+        s.push_str(conv::PHASE_PIXEL);
+    }
+    let _ = writeln!(
+        s,
+        "{prefix}@group(0) @binding(1) var<storage, read> {}: array<{}>;\n\
+         @group(0) @binding(2) var<storage, read> {}: array<{}>;\n\
+         @group(0) @binding(3) var<storage, read> {}: array<{}>;\n\
+         @group(0) @binding(4) var<storage, read_write> {}: array<{}>;",
+        names[0], tys[0], names[1], tys[1], names[2], tys[2], names[3], tys[3]
+    );
+    if c.cat > 1 {
+        s.push_str(&gemm_cat::cat_source(c.cat, names[1], cat_b_ty, c.vb));
+    }
+    if c.sites {
+        s.push_str(conv::SITES_BINDING);
+    }
+}
+
+pub(crate) fn emit_header_offsets(s: &mut String, c: &CommonSpec) {
+    let split_hdr = if c.split {
+        "  let S = pu(28u); let zz = wid.z / S; let sidx = wid.z % S; let b1 = zz / pu(6u); let b2 = zz % pu(6u);\n\
+         \x20 let kbeg = sidx * pu(29u); let K = min(pu(2u), kbeg + pu(29u));\n\
+         \x20 let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u) + sidx * pu(30u);\n"
+    } else {
+        "  let b1 = wid.z / pu(6u); let b2 = wid.z % pu(6u); let kbeg = 0u; let K = pu(2u);\n\
+         \x20 let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u);\n"
+    };
+    let _ = writeln!(
+        s,
+        "  let M = pu(0u); let N = pu(1u); let lda = pu(3u); let ldb = pu(4u); let ldc = pu(5u);\n{split_hdr}\
+         \x20 let offA = pu(8u) + b1 * pu(9u) + b2 * pu(10u); let offB = pu(11u) + b1 * pu(12u) + b2 * pu(13u);\n\
+         \x20 let offBias = pu(18u) + b1 * pu(19u) + b2 * pu(20u);\n  let m0 = wid.y * {}u; let n0 = wid.x * {}u;",
+        c.bm, c.bn
+    );
+    if c.sites {
+        s.push_str(conv::SITES_LIVE);
+    }
+}
+
+pub(crate) fn emit_conv_setup(
+    s: &mut String,
+    c: &CommonSpec,
+    spec: &Spec,
+    b_inner: &str,
+    base_var: &str,
+    wb: Option<&conv::WgradPlan>,
+) {
+    let (kh, kw, dh, dw) =
+        (spec.get_u32("KH", 1), spec.get_u32("KW", 1), spec.get_u32("DH", 1), spec.get_u32("DW", 1));
+    match c.mode {
+        1 => {
+            s.push_str("  let IH = pu(24u); let IW = pu(25u); let OW = pu(27u);\n");
+            s.push_str(&conv::forward_column(b_inner, c.sites));
+            if c.tap_mask {
+                s.push_str(&conv::tap_mask_setup(
+                    kh,
+                    kw,
+                    dh,
+                    dw,
+                    ("cih0", "ciw0", "+", "IH", "IW"),
+                    base_var,
+                    "let IHW = IH * IW; let DHIW = DH * IW;",
+                ));
+            }
+        }
+        2 if c.phase => {
+            let _ = writeln!(
+                s,
+                "  let OH = pu(26u); let OW = pu(27u); let WR = pu(33u); let cj = n0 + {b_inner}; let cjok = cj < N;\n  let ca = pi(30u) + i32(cj / WR); let cb = pi(31u) + i32(cj % WR);"
+            );
+            if c.phase_tap_mask {
+                s.push_str(&conv::tap_mask_setup(
+                    spec.get_u32("PTH", 1),
+                    spec.get_u32("PTW", 1),
+                    1,
+                    1,
+                    ("ca", "cb", "-", "OH", "OW"),
+                    "pbase",
+                    "let OHW = OH * OW;",
+                ));
+            }
+        }
+        2 => {
+            let _ = writeln!(
+                s,
+                "  let IW = pu(25u); let OH = pu(26u); let OW = pu(27u); let cj = n0 + {b_inner}; let cjok = cj < N;\n  let cih = i32(cj / IW) + PH; let ciw = i32(cj % IW) + PW;"
+            );
+            if c.dx_tap_mask {
+                s.push_str(&conv::tap_mask_setup(
+                    kh,
+                    kw,
+                    dh,
+                    dw,
+                    ("cih", "ciw", "-", "OH", "OW"),
+                    base_var,
+                    "let OHW = OH * OW; let DHOW = DH * OW;",
+                ));
+            }
+        }
+        3 => {
+            s.push_str(&conv::weight_grad_dims(spec));
+            if !c.per_img {
+                s.push_str("  let SAN = pu(32u); let SBN = pu(33u);\n");
+            }
+            if let Some(wb) = wb {
+                let _ = writeln!(s, "  let wl = tid % {0}u; let wq = tid / {0}u;", wb.run);
+                s.push_str(&conv::wgrad_b_setup(wb, c.per_img));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn guarded_assign(c1: Option<&str>, c2: Option<&str>, dst: &str, val: &str, zero: &str) -> String {
+    match (c1, c2) {
+        (Some(a), Some(b)) => {
+            format!("    if ({a} && {b}) {{ {dst} = {val}; }} else {{ {dst} = {zero}; }}\n")
+        }
+        (Some(a), None) | (None, Some(a)) => {
+            format!("    if ({a}) {{ {dst} = {val}; }} else {{ {dst} = {zero}; }}\n")
+        }
+        (None, None) => format!("    {dst} = {val};\n"),
+    }
+}
+
+fn plain_idx(
+    vec: bool,
+    trans: bool,
+    (off, ld, r0, r_lim, c0, c_lim): (&str, &str, &str, &str, &str, &str),
+    (o, i): (&str, &str),
+) -> (String, String, String) {
+    let (ro, ci) = if trans { (c0, r0) } else { (r0, c0) };
+    let idx = if vec {
+        format!("({off} / 4u) + ({ro} + {o}) * ({ld} / 4u) + (({ci} >> 2u) + {i})")
+    } else {
+        format!("{off} + ({ro} + {o}) * {ld} + {ci} + {i}")
+    };
+    let i_sc = if vec { format!("{i} * 4u") } else { i.into() };
+    if trans {
+        (idx, format!("{r0} + {i_sc} < {r_lim}"), format!("{c0} + {o} < {c_lim}"))
+    } else {
+        (idx, format!("{r0} + {o} < {r_lim}"), format!("{c0} + {i_sc} < {c_lim}"))
+    }
+}
+
+fn wrap_cast(cast: &str, e: String) -> String {
+    if cast.is_empty() { e } else { format!("{cast}({e})") }
+}
+
+pub(crate) fn a_load_stmt(
+    c: &CommonSpec,
+    (o, i): (&str, &str),
+    (arr, dst, cast, zero): (&str, &str, &str, &str),
+) -> String {
+    let (idx, m_c, k_c) = if c.mode == 3 && !c.per_img && !c.ta {
+        let (k_off, div4) = if c.va { (format!("k0 + {i} * 4u"), "/ 4u") } else { (format!("k0 + {i}"), "") };
+        (
+            format!("(offA + (({k_off}) / OHOW) * SAN + (m0 + {o}) * OHOW + ({k_off}) % OHOW) {div4}"),
+            format!("m0 + {o} < M"),
+            format!("{k_off} < K"),
+        )
+    } else {
+        plain_idx(c.va, c.ta, ("offA", "lda", "m0", "M", "k0", "K"), (o, i))
+    };
+    guarded_assign(
+        c.check_m.then_some(m_c.as_str()),
+        c.check_k.then_some(k_c.as_str()),
+        dst,
+        &wrap_cast(cast, format!("{arr}[{idx}]")),
+        zero,
+    )
+}
+
+pub(crate) fn b_load_stmt(
+    c: &CommonSpec,
+    (o, i): (&str, &str),
+    (arr, base, dst, cast, zero): (&str, &str, &str, &str, &str),
+) -> String {
+    let kcheck = if c.check_k { "k < K && " } else { "" };
+    match c.mode {
+        1 if c.tap_mask => conv::tap_mask_load(
+            (arr, base, dst, cast, zero, o),
+            ("KH * KW", "ch * IHW + (r / KW) * DHIW + (r % KW) * DW"),
+            c.check_k,
+        ),
+        1 => format!(
+            "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
+             \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
+             \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{ {dst} = {}; }} else {{ {dst} = {zero}; }} }}\n",
+            wrap_cast(cast, format!("{arr}[offB + (ci * IH + u32(ih)) * IW + u32(iw)]"))
+        ),
+        2 if c.phase_tap_mask => conv::tap_mask_load(
+            (arr, "pbase", dst, cast, zero, o),
+            ("PTH * PTW", "ch * OHW - (r / PTW) * OW - (r % PTW)"),
+            c.check_k,
+        ),
+        2 if c.phase => format!(
+            "    {{ let k = k0 + {o}; let co = k / (PTH * PTW); let r = k % (PTH * PTW); let oh = ca - i32(r / PTW); let ow = cb - i32(r % PTW); var v = {zero};\n\
+             \x20     if (cjok && {kcheck}oh >= 0 && ow >= 0 && oh < i32(OH) && ow < i32(OW)) {{ v = {}; }} {dst} = v; }}\n",
+            wrap_cast(cast, format!("{arr}[offB + (co * OH + u32(oh)) * OW + u32(ow)]"))
+        ),
+        2 if c.dx_tap_mask => conv::tap_mask_load(
+            (arr, base, dst, cast, zero, o),
+            ("KH * KW", "ch * OHW - (r / KW) * DHOW - (r % KW) * DW"),
+            c.check_k,
+        ),
+        2 => format!(
+            "    {{ let k = k0 + {o}; let co = k / (KH * KW); let r = k % (KH * KW); let th = cih - i32((r / KW) * DH); let tw = ciw - i32((r % KW) * DW); var v = {zero};\n\
+             \x20     if (cjok && {kcheck}th >= 0 && tw >= 0) {{ let uh = u32(th); let uw = u32(tw); if (uh % SH == 0u && uw % SW == 0u && uh / SH < OH && uw / SW < OW) {{ v = {}; }} }} {dst} = v; }}\n",
+            wrap_cast(cast, format!("{arr}[offB + (co * OH + uh / SH) * OW + uw / SW]"))
+        ),
+        _ => {
+            let (idx, k_c, n_c) = plain_idx(c.vb, c.tb, ("offB", "ldb", "k0", "K", "n0", "N"), (o, i));
+            let fetch = match (c.cat > 1, c.vb) {
+                (true, true) => format!("cat_b(k0 + {o}, (n0 >> 2u) + {i}, b1)"),
+                (true, false) => format!("cat_b(k0 + {o}, n0 + {i}, b1)"),
+                (false, _) => format!("{arr}[{idx}]"),
+            };
+            guarded_assign(
+                c.check_k.then_some(k_c.as_str()),
+                c.check_n.then_some(n_c.as_str()),
+                dst,
+                &wrap_cast(cast, fetch),
+                zero,
+            )
+        }
+    }
+}
+
+pub(crate) fn emit_c_store(
+    s: &mut String,
+    (ind, arr, v_expr): (&str, &str, &str),
+    s_cast: impl Fn(usize) -> String,
+    (vc, check_n, phase): (bool, bool, bool),
+) {
+    if vc {
+        let (g, e) = if check_n { ("if (col < N) { ", " }") } else { ("", "") };
+        let _ = writeln!(s, "{ind}{g}{arr}[(offC + row * ldc + col) / 4u] = {v_expr};{e}");
+        return;
+    }
+    if phase {
+        let _ = writeln!(s, "{ind}var pp = ppix_at(col);");
+    }
+    for c in 0..4 {
+        let at = if phase { "ppix_off(pp)".into() } else { format!("col + {c}u") };
+        let (g, e) = if check_n { (format!("if (col + {c}u < N) {{ "), " }") } else { (String::new(), "") };
+        let _ = writeln!(s, "{ind}{g}{arr}[offC + row * ldc + {at}] = {};{e}", s_cast(c));
+        if phase && c < 3 {
+            let _ = writeln!(s, "{ind}ppix_next(&pp);");
+        }
+    }
+}
+
 struct Plan {
     vec: bool,
-    /// Units (vec4 or scalar) along the contiguous direction of the tile.
     inner: u32,
-    /// Units per thread.
     count: u32,
-    /// Outer lines advanced per unit step.
     step: u32,
 }
-
-fn plan(units_inner: u32, total_units: u32, threads: u32, vec: bool) -> Plan {
-    Plan { vec, inner: units_inner, count: total_units / threads, step: threads / units_inner }
+fn plan(vec: bool, trans: bool, rows: u32, cols: u32, threads: u32) -> Plan {
+    let (inner, total) = load_dims(vec, trans, rows, cols);
+    Plan { vec, inner, count: total / threads, step: threads / inner }
 }
 
-/// Decoded specialisation options shared by the code-emission helpers.
-struct GenCfg {
-    bm: u32,
-    bn: u32,
-    bk: u32,
-    tm: u32,
-    tn: u32,
-    wgx: u32,
-    wgy: u32,
-    ta: bool,
-    tb: bool,
-    vc: bool,
-    check_m: bool,
-    check_n: bool,
-    check_k: bool,
-    mode: u32,
-    phase: bool,
-    subpixel: bool,
-    per_img: bool,
-    split: bool,
-    tap_mask: bool,
-    dx_tap_mask: bool,
-    phase_tap_mask: bool,
-    sites: bool,
-    bias: u32,
-    cat: u32,
-    c_f16: bool,
-    as_vec: bool,
-    bs_vec: bool,
-    pa: Plan,
-    pb: Plan,
+fn emit_wg_store(
+    st: &mut String,
+    p: &Plan,
+    (arr, reg, i_var, o_var): (&str, &str, &str, &str),
+    k0s: u32,
+    (row_is_inner, tile_vec): (bool, bool),
+) {
+    for u in 0..p.count {
+        let o = format!("({o_var} + {}u)", u * p.step);
+        match (p.vec, row_is_inner, tile_vec) {
+            (true, false, true) => {
+                let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{u}];");
+            }
+            (true, false, false) => {
+                for k in 0..4 {
+                    let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var} * 4u + {k}u] = {reg}[{u}][{k}];");
+                }
+            }
+            (true, true, _) => {
+                for k in 0..4 {
+                    let _ = writeln!(st, "    {arr}[{k0s}u + {i_var} * 4u + {k}u][{o}] = {reg}[{u}][{k}];");
+                }
+            }
+            (false, false, _) => {
+                let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{}][{}];", u / 4, u % 4);
+            }
+            (false, true, _) => {
+                let _ = writeln!(st, "    {arr}[{k0s}u + {i_var}][{o}] = {reg}[{}][{}];", u / 4, u % 4);
+            }
+        }
+    }
 }
 
 pub(crate) fn gen_gemm(spec: &Spec) -> String {
-    let bm = spec.get_u32("BM", 128);
-    let bn = spec.get_u32("BN", 128);
-    let bk = spec.get_u32("BK", 16);
-    let tm = spec.get_u32("TM", 8);
-    let tn = spec.get_u32("TN", 8);
-    let (va, vb, vc) = (spec.get_bool("VEC_A"), spec.get_bool("VEC_B"), spec.get_bool("VEC_C"));
-    let (ta, tb) = (spec.get_bool("TRANS_A"), spec.get_bool("TRANS_B"));
-    let check = spec.get_bool("CHECK");
-    let check_m = check || spec.get_bool("CHECK_M");
-    let check_n = check || spec.get_bool("CHECK_N");
-    let check_k = check || spec.get_bool("CHECK_K");
-    // 0 = plain GEMM, 1 = conv forward, 2 = conv input gradient, 3 = conv weight gradient.
-    let mode = spec.get_u32("CONV_MODE", 0);
-    let conv_mode = mode != 0;
-    // Input gradient of one stride phase (`conv`'s stride-phase decomposition).
-    let phase = mode == 2 && spec.get_bool("PHASE");
-    // Fused 2×2 sub-pixel stride-2 input gradient (`CONV_MODE` 1 with 2×2 pixel-shuffle epilogue).
-    let subpixel = mode == 1 && spec.get_bool("SUBPIXEL");
-    // Per-image weight gradient (`CONV_MODE` 3 with `b1 = n`, `K = OH·OW`: drops `/ OHOW` and `% OHOW`).
-    let per_img = mode == 3 && spec.get_bool("PER_IMG");
-    let split = spec.get_bool("SPLIT");
-    // Forward, stride-1 dX, and stride-phase dX windows of at most 32 taps keep a per-column tap mask (`vm`).
-    let (kh_n, kw_n) = (spec.get_u32("KH", 1), spec.get_u32("KW", 1));
-    let (sh_n, sw_n) = (spec.get_u32("SH", 1), spec.get_u32("SW", 1));
-    let (dh_n, dw_n) = (spec.get_u32("DH", 1), spec.get_u32("DW", 1));
-    let (pth_n, ptw_n) = (spec.get_u32("PTH", 1), spec.get_u32("PTW", 1));
-    let taps = kh_n.saturating_mul(kw_n);
-    let ptaps = pth_n.saturating_mul(ptw_n);
-    let tap_mask = mode == 1 && taps > 0 && taps <= 32;
-    let dx_tap_mask = mode == 2 && !phase && sh_n == 1 && sw_n == 1 && taps > 0 && taps <= 32;
-    let phase_tap_mask = phase && ptaps > 0 && ptaps <= 32;
-    let sites = mode == 1 && spec.get_bool("SITES");
-    let bias = spec.get_u32("BIAS_KIND", 0);
-    // `CAT` > 1: `B` is that many row blocks in separate buffers (`gemm_cat`; plain GEMM, `B` not transposed).
-    let cat = spec.get_u32("CAT", 1);
-    let f16 = spec.is_f16();
-    // `OUT_F32`: f16 operands but an f32 `C` (the weight gradient's f32 partial slabs / f32 result).
-    let c_f16 = f16 && !spec.get_bool("OUT_F32");
-    let wgx = bn / tn;
-    let wgy = bm / tm;
+    let c = CommonSpec::decode(spec, 16);
+    let (tm, tn, f16) = (spec.get_u32("TM", 8), spec.get_u32("TN", 8), spec.is_f16());
+    let (c_f16, wgx, wgy, conv_mode) = (f16 && !spec.get_bool("OUT_F32"), c.bn / tn, c.bm / tm, c.mode != 0);
     let threads = wgx * wgy;
-    let (bm4, bn4) = (bm / 4, bn / 4);
-
-    // Operand tile fetch plans (see the module docs for the layouts).
-    let pa = match (va, ta) {
-        (true, false) => plan(bk / 4, bm * bk / 4, threads, true),
-        (true, true) => plan(bm4, bm * bk / 4, threads, true),
-        (false, false) => plan(bk, bm * bk, threads, false),
-        (false, true) => plan(bm, bm * bk, threads, false),
-    };
-    let pb = match (vb, tb) {
-        (true, false) => plan(bn4, bn * bk / 4, threads, true),
-        (true, true) => plan(bk / 4, bn * bk / 4, threads, true),
-        (false, false) => plan(bn, bn * bk, threads, false),
-        (false, true) => plan(bk, bn * bk, threads, false),
-    };
-    // Workgroup tiles use `vec4<f32>` only when one invocation writes all four lanes; otherwise scalar `f32`
-    // avoids WGSL multi-invocation lane writes to the same `vec4` before the barrier. `WG_PAD` adds one vec4
-    // (4 floats, `2 · BK · 16` bytes) per `Bs` row on `CONV_MODE` 3 so its stores stay free of bank conflicts.
-    let (as_vec, bs_vec) = (pa.vec && ta, mode == 0 && pb.vec && !tb);
-    let wg_pad = mode == 3 && spec.get_bool("WG_PAD");
-
-    let g = GenCfg {
-        bm,
-        bn,
-        bk,
-        tm,
-        tn,
-        wgx,
-        wgy,
-        ta,
-        tb,
-        vc,
-        check_m,
-        check_n,
-        check_k,
-        mode,
-        phase,
-        subpixel,
-        per_img,
-        split,
-        tap_mask,
-        dx_tap_mask,
-        phase_tap_mask,
-        sites,
-        bias,
-        cat,
-        c_f16,
-        as_vec,
-        bs_vec,
-        pa,
-        pb,
-    };
-
-    let mut s = String::with_capacity(32 * 1024);
-    s.push_str(UNARY_FN);
-    if phase {
-        s.push_str(conv::PHASE_PIXEL);
-    }
-    let _ = writeln!(s, "@group(0) @binding(1) var<storage, read> A: array<{}>;", wgsl_ty(f16, va));
-    let _ =
-        writeln!(s, "@group(0) @binding(2) var<storage, read> B: array<{}>;", wgsl_ty(f16, vb && !conv_mode));
-    s.push_str("@group(0) @binding(3) var<storage, read> BIAS: array<T>;\n");
-    let _ = writeln!(s, "@group(0) @binding(4) var<storage, read_write> C: array<{}>;", wgsl_ty(c_f16, vc));
-    if cat > 1 {
-        s.push_str(&gemm_cat::cat_source(cat, "B", wgsl_ty(f16, vb), vb));
-    }
-    if sites {
-        s.push_str(conv::SITES_BINDING);
-    }
-    let (at, aw) = if as_vec { ("vec4<f32>", bm4) } else { ("f32", bm + 1) };
-    let b_pad = if wg_pad {
+    let pa = plan(c.va, c.ta, c.bm, c.bk, threads);
+    let pb = plan(c.vb, c.tb, c.bk, c.bn, threads);
+    let (as_vec, bs_vec) = (pa.vec && c.ta, !conv_mode && pb.vec && !c.tb);
+    let b_pad = if c.mode == 3 && spec.get_bool("WG_PAD") {
         4
-    } else if tb || mode == 3 {
+    } else if c.tb || c.mode == 3 {
         1
     } else {
         0
     };
-    let (bt, bw) = if bs_vec { ("vec4<f32>", bn4) } else { ("f32", bn + b_pad) };
-    let _ = writeln!(s, "var<workgroup> As: array<array<{at}, {aw}>, {}>;", 2 * bk);
-    let _ = writeln!(s, "var<workgroup> Bs: array<array<{bt}, {bw}>, {}>;", 2 * bk);
-    let _ = writeln!(s, "@compute @workgroup_size({wgx}, {wgy}, 1)");
-    s.push_str(
-        "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid3: vec3<u32>) {\n",
+    let (at, aw) = if as_vec { ("vec4<f32>", c.bm / 4) } else { ("f32", c.bm + 1) };
+    let (bt, bw) = if bs_vec { ("vec4<f32>", c.bn / 4) } else { ("f32", c.bn + b_pad) };
+
+    let mut s = String::with_capacity(32 * 1024);
+    emit_bindings(
+        &mut s,
+        &c,
+        "",
+        ["A", "B", "BIAS", "C"],
+        [wgsl_ty(f16, c.va), wgsl_ty(f16, c.vb && !conv_mode), "T", wgsl_ty(c_f16, c.vc)],
+        wgsl_ty(f16, c.vb),
     );
-    let _ = writeln!(s, "  let tid = lid3.y * {wgx}u + lid3.x;");
-    if wgx == 16 && wgy == 4 {
-        s.push_str(
-            "  let warp = tid >> 5u; let lane = tid & 31u;\n\
-             \x20 let ty = lane >> 3u; let tx = warp * 8u + (lane & 7u);\n",
-        );
+    let tx_ty = if wgx == 16 && wgy == 4 {
+        "  let warp = tid >> 5u; let lane = tid & 31u; let ty = lane >> 3u; let tx = warp * 8u + (lane & 7u);\n"
     } else if wgx == 16 && wgy >= 8 && wgy.is_multiple_of(4) {
-        s.push_str(
-            "  let warp = tid >> 5u; let lane = tid & 31u;\n\
-             \x20 let ty = (warp >> 1u) * 4u + (lane >> 3u); let tx = (warp & 1u) * 8u + (lane & 7u);\n",
-        );
+        "  let warp = tid >> 5u; let lane = tid & 31u; let ty = (warp >> 1u) * 4u + (lane >> 3u); let tx = (warp & 1u) * 8u + (lane & 7u);\n"
     } else {
-        s.push_str("  let tx = lid3.x; let ty = lid3.y;\n");
+        "  let tx = lid3.x; let ty = lid3.y;\n"
+    };
+    let _ = writeln!(
+        s,
+        "var<workgroup> As: array<array<{at}, {aw}>, {}>;\nvar<workgroup> Bs: array<array<{bt}, {bw}>, {}>;\n\
+         @compute @workgroup_size({wgx}, {wgy}, 1)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid3: vec3<u32>) {{\n\
+         \x20 let tid = lid3.y * {wgx}u + lid3.x;\n{tx_ty}",
+        2 * c.bk,
+        2 * c.bk
+    );
+    emit_header_offsets(&mut s, &c);
+    let _ = writeln!(
+        s,
+        "  let ai = tid % {}u; let ao = tid / {}u; let bi = tid % {}u; let bo = tid / {}u;",
+        pa.inner, pa.inner, pb.inner, pb.inner
+    );
+    let wb =
+        (c.mode == 3).then(|| conv::wgrad_b_units(threads, c.bk, c.bn, spec.get_u32("WG_RUN", c.bk.min(16))));
+    emit_conv_setup(&mut s, &c, spec, "bi", "cbase", wb.as_ref());
+    let _ = writeln!(
+        s,
+        "  var ra: array<vec4<f32>, {}>; var rb: array<vec4<f32>, {}>;",
+        pa.count.div_ceil(if pa.vec { 1 } else { 4 }).max(1),
+        pb.count.div_ceil(if pb.vec { 1 } else { 4 }).max(1)
+    );
+    for i in 0..tm {
+        for j in 0..tn / 4 {
+            let _ = writeln!(s, "  var acc_{i}_{j} = vec4<f32>(0.0);");
+        }
     }
-    // Runs of 16 pixels where the tile is that deep (two 32-byte sectors per column and load).
-    let wb = (mode == 3).then(|| conv::wgrad_b_units(threads, bk, bn, spec.get_u32("WG_RUN", bk.min(16))));
+    for i in (0..tm / 4).filter(|_| !as_vec) {
+        let _ = writeln!(s, "  let ac{i} = (ty + {}u) * 4u;", i * wgy);
+    }
+    for j in (0..tn / 4).filter(|_| !bs_vec) {
+        let _ = writeln!(s, "  let bc{j} = (tx + {}u) * 4u;", j * wgx);
+    }
+    let _ = writeln!(
+        s,
+        "  let nt = select(0u, (K - kbeg + BK - 1u) / BK, {});",
+        if c.sites { "kbeg < K && n0 < live" } else { "kbeg < K" }
+    );
+
+    let mut load = String::new();
+    let reg_slot = |vec: bool, u: u32, r: &str| {
+        if vec { format!("{r}[{u}]") } else { format!("{r}[{}][{}]", u / 4, u % 4) }
+    };
+    let cast_zero = |vec: bool| if vec { ("vec4<f32>", "vec4<f32>(0.0)") } else { ("f32", "0.0") };
+    let (ac, az) = cast_zero(pa.vec);
+    for u in 0..pa.count {
+        let dst = reg_slot(pa.vec, u, "ra");
+        load.push_str(&a_load_stmt(&c, (&format!("(ao + {}u)", u * pa.step), "ai"), ("A", &dst, ac, az)));
+    }
     if let Some(wb) = &wb {
-        let _ = writeln!(s, "  let wl = tid % {0}u; let wq = tid / {0}u;", wb.run);
+        load.push_str(&conv::wgrad_b_load(
+            wb,
+            "B",
+            |u| format!("rb[{}][{}]", u / 4, u % 4),
+            "f32",
+            "0.0",
+            c.per_img,
+            (c.check_k, c.check_n),
+        ));
     }
-    emit_prologue(&mut s, &g, spec, wb.as_ref(), (kh_n, kw_n, dh_n, dw_n, pth_n, ptw_n));
+    let (bc, bz) = cast_zero(pb.vec && !conv_mode);
+    for u in (0..pb.count).filter(|_| c.mode != 3) {
+        let dst = reg_slot(pb.vec, u, "rb");
+        load.push_str(&b_load_stmt(
+            &c,
+            (&format!("(bo + {}u)", u * pb.step), "bi"),
+            ("B", "cbase", &dst, bc, bz),
+        ));
+    }
 
-    let load = emit_loads(&g, wb.as_ref());
-    let store0 = emit_stores(&g, wb.as_ref(), 0);
-    let store1 = emit_stores(&g, wb.as_ref(), 1);
-    let compute0 = emit_compute(&g, 0);
-    let compute1 = emit_compute(&g, 1);
+    let store = |sb: u32| -> String {
+        let (mut st, k0s) = (String::new(), sb * c.bk);
+        emit_wg_store(&mut st, &pa, ("As", "ra", "ai", "ao"), k0s, (!c.ta, as_vec));
+        for (u, (run, w)) in wb.iter().flat_map(|wb| wb.units.iter().map(move |w| (wb.run, w))).enumerate() {
+            let _ =
+                writeln!(st, "    Bs[{k0s}u + {} * {run}u + wl][{}] = rb[{}][{}];", w.kq, w.jj, u / 4, u % 4);
+        }
+        if c.mode != 3 {
+            emit_wg_store(&mut st, &pb, ("Bs", "rb", "bi", "bo"), k0s, (c.tb, bs_vec));
+        }
+        st
+    };
 
-    // --- main loop: two K tiles per iteration so every workgroup-memory buffer index is a constant ----------
-    // Guarded by `nt > 0u` (workgroup-uniform) so K == 0 or empty split chunks never touch A/B or synchronize.
-    // `workgroupBarrier()` sits inside `if (more)` so the final tile skips a redundant trailing barrier.
-    s.push_str("  if (nt > 0u) {\n");
-    let _ = writeln!(s, "    {{\n      let k0 = kbeg;\n{load}    }}");
-    let _ = writeln!(s, "    {{\n{store0}    }}");
-    s.push_str("    workgroupBarrier();\n");
-    s.push_str("    for (var t = 0u; t < nt; t += 2u) {\n");
+    let compute = |sb: u32| -> String {
+        let mut out = String::new();
+        let read4 = |a: &str, r: u32, col: &str| {
+            format!(
+                "vec4<f32>({a}[{r}u][{col}], {a}[{r}u][{col} + 1u], {a}[{r}u][{col} + 2u], {a}[{r}u][{col} + 3u])"
+            )
+        };
+        for kk in 0..c.bk {
+            let r = sb * c.bk + kk;
+            out.push_str("    {\n");
+            for i in 0..tm / 4 {
+                let v = if as_vec {
+                    format!("As[{r}u][ty + {}u]", i * wgy)
+                } else {
+                    read4("As", r, &format!("ac{i}"))
+                };
+                let _ = writeln!(out, "      let a{i} = {v};");
+            }
+            for j in 0..tn / 4 {
+                let v = if bs_vec {
+                    format!("Bs[{r}u][tx + {}u]", j * wgx)
+                } else {
+                    read4("Bs", r, &format!("bc{j}"))
+                };
+                let _ = writeln!(out, "      let b{j} = {v};");
+            }
+            for i in 0..tm / 4 {
+                for q in 0..4 {
+                    for j in 0..tn / 4 {
+                        let _ = writeln!(
+                            out,
+                            "      acc_{0}_{j} = fma(vec4<f32>(a{i}[{q}]), b{j}, acc_{0}_{j});",
+                            i * 4 + q
+                        );
+                    }
+                }
+            }
+            out.push_str("    }\n");
+        }
+        out
+    };
+
     let _ = writeln!(
         s,
-        "     {{\n      let more = t + 1u < nt;\n      if (more) {{\n      let k0 = kbeg + (t + 1u) * BK;\n{load}      }}\n{compute0}\
-         \x20     if (more) {{\n{store1}        workgroupBarrier();\n      }}\n     }}"
+        "  if (nt > 0u) {{\n    {{ let k0 = kbeg;\n{load}    }}\n    {{\n{}    }}\n    workgroupBarrier();\n    for (var t = 0u; t < nt; t += 2u) {{",
+        store(0)
     );
-    let _ = writeln!(
-        s,
-        "     if (t + 1u < nt) {{\n      let more = t + 2u < nt;\n      if (more) {{\n      let k0 = kbeg + (t + 2u) * BK;\n{load}      }}\n{compute1}\
-         \x20     if (more) {{\n{store0}        workgroupBarrier();\n      }}\n     }}"
-    );
+    for (cur, nxt, step, guard) in [(0, 1, 1, ""), (1, 0, 2, "if (t + 1u < nt) ")] {
+        let _ = writeln!(
+            s,
+            "     {guard}{{\n      let more = t + {step}u < nt;\n      if (more) {{ let k0 = kbeg + (t + {step}u) * BK;\n{load}      }}\n{}      if (more) {{\n{}        workgroupBarrier();\n      }}\n     }}",
+            compute(cur),
+            store(nxt)
+        );
+    }
     s.push_str("    }\n  }\n\n");
 
-    if g.sites {
+    if c.sites {
         s.push_str("  if (n0 < live) {\n");
     }
-    emit_epilogue(&mut s, &g);
-    if g.sites {
+    if c.subpixel {
+        s.push_str(&conv::subpixel_epilogue_gemm(tm, tn, wgx, wgy, c.vc, c_f16));
+    } else {
+        s.push_str("  let alpha = pf(7u); let act_alpha = pf(17u);\n");
+        for i in 0..tm / 4 {
+            for r in 0..4 {
+                let row_i = i * 4 + r;
+                let _ = writeln!(
+                    s,
+                    "  {{ let row = m0 + ({}u + ty) * 4u + {r}u; {}{{",
+                    i * wgy,
+                    if c.check_m { "if (row < M) " } else { "" }
+                );
+                for j in 0..tn / 4 {
+                    let _ = writeln!(
+                        s,
+                        "    {{ let col = n0 + ({}u + tx) * 4u; var v = acc_{row_i}_{j} * alpha;",
+                        j * wgx
+                    );
+                    match c.bias {
+                        1 => s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n"),
+                        2 => {
+                            let _ = writeln!(s, "      v += {};", bias_col_vec4("BIAS", c.check_n));
+                        }
+                        _ => {}
+                    }
+                    s.push_str("      v = unary4(ACT, v, act_alpha);\n");
+                    emit_c_store(
+                        &mut s,
+                        ("      ", "C", if c_f16 { "vec4<f16>(v)" } else { "v" }),
+                        |k| if c_f16 { format!("f16(v[{k}])") } else { format!("v[{k}]") },
+                        (c.vc, c.check_n, c.phase),
+                    );
+                    s.push_str("    }\n");
+                }
+                s.push_str("  } }\n");
+            }
+        }
+    }
+    if c.sites {
         s.push_str("  }\n");
     }
     s.push_str("}\n");
     s
-}
-
-fn emit_prologue(
-    s: &mut String,
-    g: &GenCfg,
-    spec: &Spec,
-    wb: Option<&conv::WgradPlan>,
-    (kh_n, kw_n, dh_n, dw_n, pth_n, ptw_n): (u32, u32, u32, u32, u32, u32),
-) {
-    s.push_str(
-        "  let M = pu(0u); let N = pu(1u);\n\
-         let lda = pu(3u); let ldb = pu(4u); let ldc = pu(5u);\n",
-    );
-    if g.split {
-        // wid.z = batch index * S + chunk; chunk `sidx` covers k in [kbeg, kbeg + KS) and writes its own C slab.
-        s.push_str(
-            "  let S = pu(28u); let zz = wid.z / S; let sidx = wid.z % S;\n\
-             let b1 = zz / pu(6u); let b2 = zz % pu(6u);\n\
-             let kbeg = sidx * pu(29u); let K = min(pu(2u), kbeg + pu(29u));\n\
-             let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u) + sidx * pu(30u);\n",
-        );
-    } else {
-        s.push_str(
-            "  let b1 = wid.z / pu(6u); let b2 = wid.z % pu(6u);\n\
-             let kbeg = 0u; let K = pu(2u);\n\
-             let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u);\n",
-        );
-    }
-    s.push_str(
-        "  let offA = pu(8u) + b1 * pu(9u) + b2 * pu(10u);\n\
-         let offB = pu(11u) + b1 * pu(12u) + b2 * pu(13u);\n\
-         let offBias = pu(18u) + b1 * pu(19u) + b2 * pu(20u);\n",
-    );
-    let _ = writeln!(s, "  let m0 = wid.y * {}u; let n0 = wid.x * {}u;", g.bm, g.bn);
-    if g.sites {
-        s.push_str(conv::SITES_LIVE);
-    }
-    match g.mode {
-        // Forward gather: B[k][j] = X[ci][oh*SH - PH + kh*DH][ow*SW - PW + kw*DW].
-        1 => s.push_str("  let IH = pu(24u); let IW = pu(25u); let OW = pu(27u);\n"),
-        // Input gradient: B[k = (co, kh, kw)][j = (ih, iw)] = G[co][(ih + PH - kh*DH) / SH][(iw + PW - kw*DW) / SW]
-        // where the divisions are exact and in range, else 0.
-        2 => {
-            s.push_str("  let IH = pu(24u); let IW = pu(25u); let OH = pu(26u); let OW = pu(27u);\n");
-            if g.phase {
-                s.push_str("  let WR = pu(33u);\n");
-            }
-        }
-        // Weight gradient: k = (n, oh, ow) (or `(oh, ow)` per image when `PER_IMG`); column = (ci, kh, kw).
-        3 => {
-            s.push_str(&conv::weight_grad_dims(spec));
-            if !g.per_img {
-                s.push_str("  let SAN = pu(32u); let SBN = pu(33u);\n");
-            }
-        }
-        _ => {}
-    }
-    // Per-thread tile coordinates for the loads.
-    let _ = writeln!(s, "  let ai = tid % {}u; let ao = tid / {}u;", g.pa.inner, g.pa.inner);
-    let _ = writeln!(s, "  let bi = tid % {}u; let bo = tid / {}u;", g.pb.inner, g.pb.inner);
-    // One B column per thread for the whole K loop, so its index math is done once.
-    match g.mode {
-        1 => {
-            s.push_str(&conv::forward_column("bi", g.sites));
-            if g.tap_mask {
-                s.push_str(&conv::fwd_tap_mask_setup(kh_n, kw_n, dh_n, dw_n, "cbase"));
-            }
-        }
-        2 if g.phase => {
-            s.push_str(
-                "  let cj = n0 + bi; let cjok = cj < N;\n\
-                 let ca = pi(30u) + i32(cj / WR); let cb = pi(31u) + i32(cj % WR);\n",
-            );
-            if g.phase_tap_mask {
-                s.push_str(&conv::phase_tap_mask_setup(pth_n, ptw_n, "pbase"));
-            }
-        }
-        2 => {
-            s.push_str(
-                "  let cj = n0 + bi; let cjok = cj < N;\n\
-                 let cih = i32(cj / IW) + PH; let ciw = i32(cj % IW) + PW;\n",
-            );
-            if g.dx_tap_mask {
-                s.push_str(&conv::dx_tap_mask_setup(kh_n, kw_n, dh_n, dw_n, "cbase"));
-            }
-        }
-        3 => {
-            if let Some(wb) = wb {
-                s.push_str(&conv::wgrad_b_setup(wb, g.per_img));
-            }
-        }
-        _ => {}
-    }
-    let _ = writeln!(
-        s,
-        "  var ra: array<vec4<f32>, {}>;",
-        g.pa.count.div_ceil(if g.pa.vec { 1 } else { 4 }).max(1)
-    );
-    let _ = writeln!(
-        s,
-        "  var rb: array<vec4<f32>, {}>;",
-        g.pb.count.div_ceil(if g.pb.vec { 1 } else { 4 }).max(1)
-    );
-    for i in 0..g.tm {
-        for j in 0..g.tn / 4 {
-            let _ = writeln!(s, "  var acc_{i}_{j} = vec4<f32>(0.0);");
-        }
-    }
-    for i in (0..g.tm / 4).filter(|_| !g.as_vec) {
-        let _ = writeln!(s, "  let ac{i} = (ty + {}u) * 4u;", i * g.wgy);
-    }
-    for j in (0..g.tn / 4).filter(|_| !g.bs_vec) {
-        let _ = writeln!(s, "  let bc{j} = (tx + {}u) * 4u;", j * g.wgx);
-    }
-    if g.sites {
-        s.push_str("  let nt = select(0u, (K - kbeg + BK - 1u) / BK, kbeg < K && n0 < live);\n");
-    } else {
-        s.push_str("  let nt = select(0u, (K - kbeg + BK - 1u) / BK, kbeg < K);\n");
-    }
-}
-
-/// Emits the global → register loads for one `K` tile at `k0`.
-fn emit_loads(g: &GenCfg, wb: Option<&conv::WgradPlan>) -> String {
-    let mut load = String::new();
-    for u in 0..g.pa.count {
-        let o = format!("(ao + {}u)", u * g.pa.step);
-        let (reg, comp) = if g.pa.vec {
-            (format!("ra[{u}]"), String::new())
-        } else {
-            (format!("ra[{}]", u / 4), format!("[{}]", u % 4))
-        };
-        let (idx, m_cond, k_cond) = match (g.pa.vec, g.ta) {
-            // Weight gradient: k = (n, pixel) folds the batch into K; `PER_IMG` takes the linear path below.
-            (true, false) if g.mode == 3 && !g.per_img => (
-                format!(
-                    "(offA + ((k0 + ai * 4u) / OHOW) * SAN + (m0 + {o}) * OHOW + (k0 + ai * 4u) % OHOW) / 4u"
-                ),
-                format!("m0 + {o} < M"),
-                "k0 + ai * 4u < K".to_string(),
-            ),
-            (false, false) if g.mode == 3 && !g.per_img => (
-                format!("offA + ((k0 + ai) / OHOW) * SAN + (m0 + {o}) * OHOW + (k0 + ai) % OHOW"),
-                format!("m0 + {o} < M"),
-                "k0 + ai < K".to_string(),
-            ),
-            (true, false) => (
-                format!("(offA / 4u) + (m0 + {o}) * (lda / 4u) + ((k0 >> 2u) + ai)"),
-                format!("m0 + {o} < M"),
-                "k0 + ai * 4u < K".to_string(),
-            ),
-            (true, true) => (
-                format!("(offA / 4u) + (k0 + {o}) * (lda / 4u) + ((m0 >> 2u) + ai)"),
-                "m0 + ai * 4u < M".to_string(),
-                format!("k0 + {o} < K"),
-            ),
-            (false, false) => (
-                format!("offA + (m0 + {o}) * lda + k0 + ai"),
-                format!("m0 + {o} < M"),
-                "k0 + ai < K".to_string(),
-            ),
-            (false, true) => (
-                format!("offA + (k0 + {o}) * lda + m0 + ai"),
-                "m0 + ai < M".to_string(),
-                format!("k0 + {o} < K"),
-            ),
-        };
-        let val = if g.pa.vec { format!("vec4<f32>(A[{idx}])") } else { format!("f32(A[{idx}])") };
-        let zero = if g.pa.vec { "vec4<f32>(0.0)" } else { "0.0" };
-        match (g.check_m, g.check_k) {
-            (true, true) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({m_cond} && {k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (true, false) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({m_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (false, true) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (false, false) => {
-                let _ = writeln!(load, "    {reg}{comp} = {val};");
-            }
-        }
-    }
-    if let Some(wb) = wb {
-        let reg = |u: usize| format!("rb[{}][{}]", u / 4, u % 4);
-        load.push_str(&conv::wgrad_b_load(wb, "B", reg, "f32", "0.0", g.per_img, (g.check_k, g.check_n)));
-    }
-    let kcheck = if g.check_k { "k < K && " } else { "" };
-    for u in 0..g.pb.count {
-        let o = format!("(bo + {}u)", u * g.pb.step);
-        let (reg, comp) = if g.pb.vec {
-            (format!("rb[{u}]"), String::new())
-        } else {
-            (format!("rb[{}]", u / 4), format!("[{}]", u % 4))
-        };
-        let dst = format!("{reg}{comp}");
-        match g.mode {
-            1 if g.tap_mask => {
-                load.push_str(&conv::fwd_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check_k));
-                continue;
-            }
-            1 => {
-                // Unit (k = k0 + o, j = cj): gather from the image.
-                let _ = writeln!(
-                    load,
-                    "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
-                     \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
-                     \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{\n\
-                     \x20       {dst} = f32(B[offB + (ci * IH + u32(ih)) * IW + u32(iw)]);\n\
-                     \x20     }} else {{ {dst} = 0.0; }} }}"
-                );
-                continue;
-            }
-            2 if g.phase_tap_mask => {
-                load.push_str(&conv::phase_tap_mask_load("B", "pbase", &dst, "f32", "0.0", &o, g.check_k));
-                continue;
-            }
-            2 if g.phase => {
-                // Unit (k = (co, th, tw), j = phase pixel (a, b)): output pixel (BH + a - th, BW + b - tw).
-                let _ = writeln!(
-                    load,
-                    "    {{ let k = k0 + {o}; let co = k / (PTH * PTW); let r = k % (PTH * PTW);\n\
-                     \x20     let oh = ca - i32(r / PTW); let ow = cb - i32(r % PTW);\n\
-                     \x20     var v = 0.0;\n\
-                     \x20     if (cjok && {kcheck}oh >= 0 && ow >= 0 && oh < i32(OH) && ow < i32(OW)) {{\n\
-                     \x20       v = f32(B[offB + (co * OH + u32(oh)) * OW + u32(ow)]);\n\
-                     \x20     }}\n\
-                     \x20     {dst} = v; }}"
-                );
-                continue;
-            }
-            2 if g.dx_tap_mask => {
-                load.push_str(&conv::dx_tap_mask_load("B", "cbase", &dst, "f32", "0.0", &o, g.check_k));
-                continue;
-            }
-            2 => {
-                // Unit (k = (co, kh, kw), j = input pixel): the output pixel that read it, if any.
-                let _ = writeln!(
-                    load,
-                    "    {{ let k = k0 + {o}; let co = k / (KH * KW); let r = k % (KH * KW);\n\
-                     \x20     let th = cih - i32((r / KW) * DH); let tw = ciw - i32((r % KW) * DW);\n\
-                     \x20     var v = 0.0;\n\
-                     \x20     if (cjok && {kcheck}th >= 0 && tw >= 0) {{\n\
-                     \x20       let uh = u32(th); let uw = u32(tw);\n\
-                     \x20       if (uh % SH == 0u && uw % SW == 0u && uh / SH < OH && uw / SW < OW) {{\n\
-                     \x20         v = f32(B[offB + (co * OH + uh / SH) * OW + uw / SW]);\n\
-                     \x20       }}\n\
-                     \x20     }}\n\
-                     \x20     {reg}{comp} = v; }}"
-                );
-                continue;
-            }
-            // Loaded above (`wgrad_b_load`).
-            3 => continue,
-            _ => {}
-        }
-        let (idx, k_cond, n_cond) = match (g.pb.vec, g.tb) {
-            (true, false) => (
-                format!("(offB / 4u) + (k0 + {o}) * (ldb / 4u) + ((n0 >> 2u) + bi)"),
-                format!("k0 + {o} < K"),
-                "n0 + bi * 4u < N".to_string(),
-            ),
-            (true, true) => (
-                format!("(offB / 4u) + (n0 + {o}) * (ldb / 4u) + ((k0 >> 2u) + bi)"),
-                "k0 + bi * 4u < K".to_string(),
-                format!("n0 + {o} < N"),
-            ),
-            (false, false) => (
-                format!("offB + (k0 + {o}) * ldb + n0 + bi"),
-                format!("k0 + {o} < K"),
-                "n0 + bi < N".to_string(),
-            ),
-            (false, true) => (
-                format!("offB + (n0 + {o}) * ldb + k0 + bi"),
-                "k0 + bi < K".to_string(),
-                format!("n0 + {o} < N"),
-            ),
-        };
-        let fetch = match (g.cat > 1, g.pb.vec) {
-            (true, true) => format!("cat_b(k0 + {o}, (n0 >> 2u) + bi, b1)"),
-            (true, false) => format!("cat_b(k0 + {o}, n0 + bi, b1)"),
-            (false, _) => format!("B[{idx}]"),
-        };
-        let val = if g.pb.vec { format!("vec4<f32>({fetch})") } else { format!("f32({fetch})") };
-        let zero = if g.pb.vec { "vec4<f32>(0.0)" } else { "0.0" };
-        match (g.check_k, g.check_n) {
-            (true, true) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({k_cond} && {n_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (true, false) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({k_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (false, true) => {
-                let _ = writeln!(
-                    load,
-                    "    if ({n_cond}) {{ {reg}{comp} = {val}; }} else {{ {reg}{comp} = {zero}; }}"
-                );
-            }
-            (false, false) => {
-                let _ = writeln!(load, "    {reg}{comp} = {val};");
-            }
-        }
-    }
-    load
-}
-
-/// Emits register → workgroup-memory stores for double-buffer half `sb`.
-///
-/// Tiles are 2-D arrays (`As[k][m/4]` / `As[k][m]`): with the buffer index and `k` constant and the column
-/// index loop-invariant, the index clamps naga adds for workgroup arrays fold or hoist out of the main loop.
-fn emit_stores(g: &GenCfg, wb: Option<&conv::WgradPlan>, sb: u32) -> String {
-    let mut st = String::new();
-    let k0s = sb * g.bk;
-    for u in 0..g.pa.count {
-        let o = format!("(ao + {}u)", u * g.pa.step);
-        let (x, y) = (u / 4, u % 4);
-        match (g.pa.vec, g.ta) {
-            (true, false) => {
-                for c in 0..4 {
-                    let _ = writeln!(st, "    As[{k0s}u + ai * 4u + {c}u][{o}] = ra[{u}][{c}];");
-                }
-            }
-            (true, true) => {
-                let _ = writeln!(st, "    As[{k0s}u + {o}][ai] = ra[{u}];");
-            }
-            (false, false) => {
-                let _ = writeln!(st, "    As[{k0s}u + ai][{o}] = ra[{x}][{y}];");
-            }
-            (false, true) => {
-                let _ = writeln!(st, "    As[{k0s}u + {o}][ai] = ra[{x}][{y}];");
-            }
-        }
-    }
-    for (u, w) in wb.iter().flat_map(|wb| wb.units.iter().map(move |w| (wb.run, w))).enumerate() {
-        let row = format!("{k0s}u + {} * {}u + wl", w.1.kq, w.0);
-        let _ = writeln!(st, "    Bs[{row}][{}] = rb[{}][{}];", w.1.jj, u / 4, u % 4);
-    }
-    for u in (0..g.pb.count).filter(|_| g.mode != 3) {
-        let o = format!("(bo + {}u)", u * g.pb.step);
-        let (x, y) = (u / 4, u % 4);
-        match (g.pb.vec, g.tb) {
-            (true, false) if g.bs_vec => {
-                let _ = writeln!(st, "    Bs[{k0s}u + {o}][bi] = rb[{u}];");
-            }
-            (true, false) => {
-                for c in 0..4 {
-                    let _ = writeln!(st, "    Bs[{k0s}u + {o}][bi * 4u + {c}u] = rb[{u}][{c}];");
-                }
-            }
-            (true, true) => {
-                for c in 0..4 {
-                    let _ = writeln!(st, "    Bs[{k0s}u + bi * 4u + {c}u][{o}] = rb[{u}][{c}];");
-                }
-            }
-            (false, false) => {
-                let _ = writeln!(st, "    Bs[{k0s}u + {o}][bi] = rb[{x}][{y}];");
-            }
-            (false, true) => {
-                let _ = writeln!(st, "    Bs[{k0s}u + bi][{o}] = rb[{x}][{y}];");
-            }
-        }
-    }
-    st
-}
-
-/// Emits the unrolled inner `BK` FMA step on double-buffer half `sb`.
-///
-/// The k loop is unrolled here rather than left to the driver: naga guards every WGSL loop with an
-/// iteration counter (infinite-loop protection), which blocks the driver's unrolling and costs 20-70%.
-fn emit_compute(g: &GenCfg, sb: u32) -> String {
-    let read4 = |a: &str, r: u32, col: &str| {
-        format!(
-            "vec4<f32>({a}[{r}u][{col}], {a}[{r}u][{col} + 1u], {a}[{r}u][{col} + 2u], {a}[{r}u][{col} + 3u])"
-        )
-    };
-    let mut c = String::new();
-    for kk in 0..g.bk {
-        let r = sb * g.bk + kk;
-        c.push_str("    {\n");
-        for i in 0..g.tm / 4 {
-            let v = if g.as_vec {
-                format!("As[{r}u][ty + {}u]", i * g.wgy)
-            } else {
-                read4("As", r, &format!("ac{i}"))
-            };
-            let _ = writeln!(c, "      let a{i} = {v};");
-        }
-        for j in 0..g.tn / 4 {
-            let v = if g.bs_vec {
-                format!("Bs[{r}u][tx + {}u]", j * g.wgx)
-            } else {
-                read4("Bs", r, &format!("bc{j}"))
-            };
-            let _ = writeln!(c, "      let b{j} = {v};");
-        }
-        for i in 0..g.tm / 4 {
-            for q in 0..4 {
-                for j in 0..g.tn / 4 {
-                    let acc = format!("acc_{}_{j}", i * 4 + q);
-                    let _ = writeln!(c, "      {acc} = fma(vec4<f32>(a{i}[{q}]), b{j}, {acc});");
-                }
-            }
-        }
-        c.push_str("    }\n");
-    }
-    c
-}
-
-/// Emits the alpha / bias / activation / store epilogue.
-fn emit_epilogue(s: &mut String, g: &GenCfg) {
-    if g.subpixel {
-        s.push_str(&conv::subpixel_epilogue_gemm(g.tm, g.tn, g.wgx, g.wgy, g.vc, g.c_f16));
-        return;
-    }
-    s.push_str("  let alpha = pf(7u); let act_alpha = pf(17u);\n");
-    for i in 0..g.tm / 4 {
-        for r in 0..4 {
-            let row_i = i * 4 + r;
-            let _ = writeln!(s, "  {{\n    let row = m0 + ({}u + ty) * 4u + {r}u;", i * g.wgy);
-            if g.check_m {
-                s.push_str("    if (row < M) {\n");
-            } else {
-                s.push_str("    {\n");
-            }
-            for j in 0..g.tn / 4 {
-                let _ = writeln!(s, "    {{\n      let col = n0 + ({}u + tx) * 4u;", j * g.wgx);
-                let _ = writeln!(s, "      var v = acc_{row_i}_{j} * alpha;");
-                match g.bias {
-                    1 => s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n"),
-                    2 if g.check_n => s.push_str(
-                        "      v += vec4<f32>(f32(BIAS[offBias + min(col, N - 1u)]), f32(BIAS[offBias + min(col + 1u, N - 1u)]),\n\
-                         \x20                f32(BIAS[offBias + min(col + 2u, N - 1u)]), f32(BIAS[offBias + min(col + 3u, N - 1u)]));\n",
-                    ),
-                    2 => s.push_str(
-                        "      v += vec4<f32>(f32(BIAS[offBias + col]), f32(BIAS[offBias + col + 1u]),\n\
-                         \x20                f32(BIAS[offBias + col + 2u]), f32(BIAS[offBias + col + 3u]));\n",
-                    ),
-                    _ => {}
-                }
-                s.push_str("      v = unary4(ACT, v, act_alpha);\n");
-                if g.vc {
-                    let cast = if g.c_f16 { "vec4<f16>(v)" } else { "v" };
-                    if g.check_n {
-                        let _ = writeln!(
-                            s,
-                            "      if (col < N) {{ C[(offC + row * ldc + col) / 4u] = {cast}; }}"
-                        );
-                    } else {
-                        let _ = writeln!(s, "      C[(offC + row * ldc + col) / 4u] = {cast};");
-                    }
-                } else {
-                    if g.phase {
-                        s.push_str("      var pp = ppix_at(col);\n");
-                    }
-                    for c in 0..4 {
-                        let cast = if g.c_f16 { format!("f16(v[{c}])") } else { format!("v[{c}]") };
-                        let at = if g.phase { "ppix_off(pp)".to_string() } else { format!("col + {c}u") };
-                        if g.check_n {
-                            let _ = writeln!(
-                                s,
-                                "      if (col + {c}u < N) {{ C[offC + row * ldc + {at}] = {cast}; }}"
-                            );
-                        } else {
-                            let _ = writeln!(s, "      C[offC + row * ldc + {at}] = {cast};");
-                        }
-                        if g.phase && c < 3 {
-                            s.push_str("      ppix_next(&pp);\n");
-                        }
-                    }
-                }
-                s.push_str("    }\n");
-            }
-            s.push_str("    }\n  }\n");
-        }
-    }
 }

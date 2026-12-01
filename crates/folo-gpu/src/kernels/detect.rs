@@ -1,154 +1,95 @@
-//! Detection kernels: the task-aligned assigner (docs/MODEL.md §7.3) and the fused detection loss (§7.4) on raw
-//! buffers. [`crate::detect`] wraps them for folo-core tensors (with the loss's backward as a custom op).
-//!
-//! Buffers (all dense from byte 0, `B` images, `A` anchors, `NC` classes, `G` gt slots per image, `K = topk`,
-//! `R = reg_max`):
-//! - `box_raw [B, 4R, A]`, `cls_raw [B, NC, A]` f32: the head outputs.
-//! - `meta` (u32 words, f32 by bit pattern): the anchors `(x, y, stride)` (grid units) at word 0, then the gt
-//!   boxes `[B, G, 4]` (xyxy input pixels) at [`DetectDesc::gt_box_offset`], labels `[B, G]`, counts `[B]`.
-//! - `pd [B, A, 4]` f32: decoded boxes (pixels). `pick [B, G, K, 3]`: per gt its top-k `(anchor or NONE, m, u)`.
-//!   `own [2, B, A]`: the step-4 owner (max `u` bits, then the complemented gt index). `slot [B, G, K, 2]`:
-//!   `(t or 0, positive)`. `dense [2, B, A]`: `(label + 1 or 0, t)` per anchor. `misc [4]`: bit 0 of word 0 is
-//!   set when a head value is not finite.
-//! - Loss: `part` (BCE partial sums), `terms [B·G·K, 5]`, `stats [12]` f32 and `total [1]` (see
-//!   `shaders/det_combine.wgsl`).
+//! Detection kernels: the task-aligned assigner (docs/MODEL.md §7.3) and fused detection loss (§7.4) on raw
+//! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
-use super::use_subgroups;
+use super::{check_buf, prod, use_subgroups};
+use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
+use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 const COMMON: &str = include_str!("../shaders/detect_common.wgsl");
 
-const BCE_FWD_MAIN_SUBGROUPS: &str = r#"
-var<workgroup> ACC: array<f32, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32,
-        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {
-    let r = det_bce_thread(wid, lid);
-    if (subgroupAny(r.y != 0.0) && lane == 0u) { atomicOr(&MISC[0], 1u); }
-    let r_sg = subgroupAdd(r.x);
-    let sg = min(sgid, 7u);
-    if (lane == 0u) { ACC[sg] = r_sg; }
-    workgroupBarrier();
-    if (lid == 0u) {
-        PART[wid.y * pu(2u) + wid.x] =
-            ((ACC[0] + ACC[1]) + (ACC[2] + ACC[3])) + ((ACC[4] + ACC[5]) + (ACC[6] + ACC[7]));
-    }
+/// `4 / π²` as the CPU CIoU computes it in f32.
+pub(crate) fn v_k() -> f32 {
+    4.0 / (std::f32::consts::PI * std::f32::consts::PI)
 }
-"#;
 
-const BCE_FWD_MAIN_PORTABLE: &str = r#"
-var<workgroup> ACC: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let r = det_bce_thread(wid, lid);
-    if (r.y != 0.0) { atomicOr(&MISC[0], 1u); }
-    ACC[lid] = r.x;
-    workgroupBarrier();
-    for (var step = 128u; step > 0u; step = step >> 1u) {
-        if (lid < step) { ACC[lid] = ACC[lid] + ACC[lid + step]; }
-        workgroupBarrier();
-    }
-    if (lid == 0u) { PART[wid.y * pu(2u) + wid.x] = ACC[0]; }
+/// Shared WGSL prelude (`V_K`, optional extra declarations, and `detect_common.wgsl`).
+pub(crate) fn common_prelude(extra: &str) -> String {
+    let vk = v_k();
+    format!("const V_K: f32 = {vk:?}f;\n{extra}{COMMON}")
 }
-"#;
 
-const COMBINE_MAIN_SUBGROUPS: &str = r#"
-var<workgroup> S: array<vec4<f32>, 8>;
-var<workgroup> NF: array<f32, 8>;
-var<workgroup> OT: array<vec2<f32>, 8>;
-var<workgroup> CRPS: array<f32, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) lid: u32,
-        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {
-    let dfl_ot_w = pf(6u);
-    let dfl_crps_w = pf(7u);
-    let t = det_combine_thread(lid, dfl_ot_w, dfl_crps_w);
-    let s_sg = vec4<f32>(
-        subgroupAdd(t.s.x),
-        subgroupAdd(t.s.y),
-        subgroupAdd(t.s.z),
-        subgroupAdd(t.s.w),
-    );
-    let nf_sg = subgroupAdd(t.nf);
-    let crps_sg = subgroupAdd(t.crps);
-    var ot = t.ot;
-    if (dfl_ot_w > 0.0) {
-        for (var off = 16u; off > 0u; off = off >> 1u) {
-            let ox = subgroupShuffleDown(ot.x, off);
-            let oy = subgroupShuffleDown(ot.y, off);
-            if (lane < off) { ot = add_split(ot, vec2<f32>(ox, oy)); }
-        }
-    }
-    let sg = min(sgid, 7u);
-    if (lane == 0u) {
-        S[sg] = s_sg;
-        NF[sg] = nf_sg;
-        OT[sg] = ot;
-        CRPS[sg] = crps_sg;
-    }
-    workgroupBarrier();
-    if (lid == 0u) {
-        let r = ((S[0] + S[1]) + (S[2] + S[3])) + ((S[4] + S[5]) + (S[6] + S[7]));
-        let nf_sum = ((NF[0] + NF[1]) + (NF[2] + NF[3])) + ((NF[4] + NF[5]) + (NF[6] + NF[7]));
-        let crps_sum = ((CRPS[0] + CRPS[1]) + (CRPS[2] + CRPS[3])) + ((CRPS[4] + CRPS[5]) + (CRPS[6] + CRPS[7]));
-        var ot_sum = vec2<f32>(0.0, 0.0);
-        if (dfl_ot_w > 0.0) {
-            ot_sum = add_split(
-                add_split(add_split(OT[0], OT[1]), add_split(OT[2], OT[3])),
-                add_split(add_split(OT[4], OT[5]), add_split(OT[6], OT[7])),
-            );
-        }
-        det_combine_finish(r, nf_sum, ot_sum, crps_sum, dfl_ot_w, dfl_crps_w);
-    }
+fn tree8(a: &str) -> String {
+    format!("(({a}[0] + {a}[1]) + ({a}[2] + {a}[3])) + (({a}[4] + {a}[5]) + ({a}[6] + {a}[7]))")
 }
-"#;
 
-const COMBINE_MAIN_PORTABLE: &str = r#"
-var<workgroup> S: array<vec4<f32>, 256>;
-var<workgroup> NF: array<f32, 256>;
-var<workgroup> OT: array<vec2<f32>, 256>;
-var<workgroup> CRPS: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) lid: u32) {
-    let dfl_ot_w = pf(6u);
-    let dfl_crps_w = pf(7u);
-    let t = det_combine_thread(lid, dfl_ot_w, dfl_crps_w);
-    S[lid] = t.s;
-    NF[lid] = t.nf;
-    OT[lid] = t.ot;
-    CRPS[lid] = t.crps;
-    workgroupBarrier();
-    for (var step = 128u; step > 0u; step = step >> 1u) {
-        if (lid < step) {
-            S[lid] = S[lid] + S[lid + step];
-            NF[lid] = NF[lid] + NF[lid + step];
-            if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); }
-            if (dfl_crps_w > 0.0) { CRPS[lid] = CRPS[lid] + CRPS[lid + step]; }
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u) {
-        det_combine_finish(S[0], NF[0], OT[0], CRPS[0], dfl_ot_w, dfl_crps_w);
-    }
+fn wg256_reduce(
+    shader: &str,
+    sg: bool,
+    decls: &[(&str, &str)],
+    head_args: &str,
+    init: &str,
+    (sg_body, port_body): (&str, &str),
+) -> String {
+    let n = if sg { 8 } else { 256 };
+    let wg_decls: String =
+        decls.iter().map(|(k, ty)| format!("var<workgroup> {k}: array<{ty}, {n}>; ")).collect();
+    let sg_args =
+        if sg { ", @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32" } else { "" };
+    let body = if sg { sg_body } else { port_body };
+    format!(
+        "{}{shader}\n{wg_decls}\n@compute @workgroup_size(256)\nfn main({head_args}@builtin(local_invocation_index) lid: u32{sg_args}) {{\n{init}{body}}}\n",
+        common_prelude("")
+    )
 }
-"#;
 
 fn gen_bce_fwd(spec: &Spec) -> String {
-    let vk = v_k();
-    let main = if spec.is_subgroups() { BCE_FWD_MAIN_SUBGROUPS } else { BCE_FWD_MAIN_PORTABLE };
-    format!("const V_K: f32 = {vk:?}f;\n{COMMON}{}{main}", include_str!("../shaders/det_bce_fwd.wgsl"))
+    let sg_body = format!(
+        "  if (subgroupAny(r.y != 0.0) && lane == 0u) {{ atomicOr(&MISC[0], 1u); }}\n\
+         \x20 let r_sg = subgroupAdd(r.x); if (lane == 0u) {{ ACC[min(sgid, 7u)] = r_sg; }}\n\
+         \x20 workgroupBarrier();\n  if (lid == 0u) {{ PART[wid.y * pu(2u) + wid.x] = {}; }}\n",
+        tree8("ACC")
+    );
+    let port_body = "  if (r.y != 0.0) { atomicOr(&MISC[0], 1u); }\n  ACC[lid] = r.x; workgroupBarrier();\n\
+        \x20 for (var step = 128u; step > 0u; step = step >> 1u) { if (lid < step) { ACC[lid] = ACC[lid] + ACC[lid + step]; } workgroupBarrier(); }\n\
+        \x20 if (lid == 0u) { PART[wid.y * pu(2u) + wid.x] = ACC[0]; }\n";
+    wg256_reduce(
+        include_str!("../shaders/det_bce_fwd.wgsl"),
+        spec.is_subgroups(),
+        &[("ACC", "f32")],
+        "@builtin(workgroup_id) wid: vec3<u32>, ",
+        "  let r = det_bce_thread(wid, lid);\n",
+        (&sg_body, port_body),
+    )
 }
 
 fn gen_combine(spec: &Spec) -> String {
-    let vk = v_k();
-    let main = if spec.is_subgroups() { COMBINE_MAIN_SUBGROUPS } else { COMBINE_MAIN_PORTABLE };
-    format!("const V_K: f32 = {vk:?}f;\n{COMMON}{}{main}", include_str!("../shaders/det_combine.wgsl"))
+    let sg_body = format!(
+        "  let s_sg = vec4<f32>(subgroupAdd(t.s.x), subgroupAdd(t.s.y), subgroupAdd(t.s.z), subgroupAdd(t.s.w));\n\
+         \x20 let nf_sg = subgroupAdd(t.nf); let crps_sg = subgroupAdd(t.crps); var ot = t.ot;\n\
+         \x20 if (dfl_ot_w > 0.0) {{ for (var off = 16u; off > 0u; off = off >> 1u) {{ let ox = subgroupShuffleDown(ot.x, off); let oy = subgroupShuffleDown(ot.y, off); if (lane < off) {{ ot = add_split(ot, vec2<f32>(ox, oy)); }} }} }}\n\
+         \x20 let sg = min(sgid, 7u); if (lane == 0u) {{ S[sg] = s_sg; NF[sg] = nf_sg; OT[sg] = ot; CRPS[sg] = crps_sg; }}\n\
+         \x20 workgroupBarrier();\n  if (lid == 0u) {{\n\
+         \x20   let r = {}; let nf_sum = {}; let crps_sum = {}; var ot_sum = vec2<f32>(0.0, 0.0);\n\
+         \x20   if (dfl_ot_w > 0.0) {{ ot_sum = add_split(add_split(add_split(OT[0], OT[1]), add_split(OT[2], OT[3])), add_split(add_split(OT[4], OT[5]), add_split(OT[6], OT[7]))); }}\n\
+         \x20   det_combine_finish(r, nf_sum, ot_sum, crps_sum, dfl_ot_w, dfl_crps_w);\n  }}\n",
+        tree8("S"),
+        tree8("NF"),
+        tree8("CRPS")
+    );
+    let port_body = "  S[lid] = t.s; NF[lid] = t.nf; OT[lid] = t.ot; CRPS[lid] = t.crps; workgroupBarrier();\n\
+        \x20 for (var step = 128u; step > 0u; step = step >> 1u) { if (lid < step) { S[lid] += S[lid + step]; NF[lid] += NF[lid + step]; if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); } if (dfl_crps_w > 0.0) { CRPS[lid] += CRPS[lid + step]; } } workgroupBarrier(); }\n\
+        \x20 if (lid == 0u) { det_combine_finish(S[0], NF[0], OT[0], CRPS[0], dfl_ot_w, dfl_crps_w); }\n";
+    wg256_reduce(
+        include_str!("../shaders/det_combine.wgsl"),
+        spec.is_subgroups(),
+        &[("S", "vec4<f32>"), ("NF", "f32"), ("OT", "vec2<f32>"), ("CRPS", "f32")],
+        "",
+        "  let dfl_ot_w = pf(6u); let dfl_crps_w = pf(7u); let t = det_combine_thread(lid, dfl_ot_w, dfl_crps_w);\n",
+        (&sg_body, port_body),
+    )
 }
 
 macro_rules! detect_kernel {
@@ -156,11 +97,7 @@ macro_rules! detect_kernel {
         static $id: KernelDef = KernelDef {
             name: $name,
             storage: &[$(Access::$acc),*],
-            source: Source::Generated(|_| {
-                // The shortest decimal that round-trips, so WGSL parses back the same f32.
-                let vk = v_k();
-                format!("const V_K: f32 = {vk:?}f;\n{COMMON}{}", include_str!(concat!("../shaders/", $file)))
-            }),
+            source: Source::Generated(|_| format!("{}{}", common_prelude(""), include_str!(concat!("../shaders/", $file)))),
         };
     };
 }
@@ -181,20 +118,21 @@ static COMBINE: KernelDef = KernelDef {
     storage: &[Access::Read, Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
     source: Source::Generated(gen_combine),
 };
+static CANDIDATES: KernelDef = KernelDef {
+    name: "det_candidates",
+    storage: &[Access::Read, Access::ReadWrite],
+    source: Source::Static(include_str!("../shaders/det_candidates.wgsl")),
+};
+detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
 
 /// Largest `reg_max` (DFL bins per side) the loss kernels take.
 pub const MAX_REG_MAX: usize = 32;
-
 /// Largest `topk` the assigner kernels take.
 pub const MAX_TOPK: usize = 64;
-
 /// Anchors per BCE workgroup (4 per thread).
 const BCE_CHUNK: usize = 1024;
-
-/// `4 / π²` as the CPU CIoU computes it in f32.
-pub(crate) fn v_k() -> f32 {
-    4.0 / (std::f32::consts::PI * std::f32::consts::PI)
-}
+/// Words per record of [`multi_label_candidates`]: `(anchor, class, score bits)`.
+pub const CANDIDATE_RECORD_WORDS: usize = 3;
 
 /// Problem sizes and settings of one assigner + loss call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,28 +143,27 @@ pub struct DetectDesc {
     pub a: usize,
     /// Classes.
     pub nc: usize,
-    /// Gt slots per image (the largest gt count of the batch).
+    /// Gt slots per image.
     pub g: usize,
     /// Candidates kept per gt (`topk`, at most [`MAX_TOPK`]).
     pub k: usize,
-    /// Positives each gt keeps after conflict resolution, its highest-metric ones (`topk2`, the one-to-one
-    /// assignment of docs/MODEL.md §6.6); `0` keeps them all.
+    /// Positives each gt keeps after conflict resolution (`topk2`; `0` keeps all).
     pub k2: usize,
     /// DFL bins per side.
     pub reg_max: usize,
-    /// Exponent of the score in the alignment metric.
+    /// Alignment score exponent.
     pub alpha: f32,
-    /// Exponent of the IoU in the alignment metric.
+    /// Alignment IoU exponent.
     pub beta: f32,
     /// Inside-box margin and normaliser epsilon.
     pub eps: f32,
-    /// Candidate boxes widen sides shorter than this (pixels).
+    /// Minimum candidate box side (pixels).
     pub min_box_size: f32,
-    /// Epsilon-free TAL target normalization (`m_max > 0 ? m * u_max / m_max : 0`).
+    /// Epsilon-free TAL target normalization.
     pub eps_free: bool,
-    /// Scale-adaptive NWD blending weight in TAL (`0.0` = legacy CIoU).
+    /// Scale-adaptive NWD blending weight in TAL.
     pub tal_nwd_weight: f32,
-    /// Matchability-Aware Loss exponent on background (`0.0` = plain BCE).
+    /// Matchability-Aware Loss exponent on background.
     pub mal_gamma: f32,
     /// Classification loss kind (`0` = BCE/MAL, `1` = VFL, `2` = QFL).
     pub cls_loss_kind: u32,
@@ -234,23 +171,23 @@ pub struct DetectDesc {
     pub cls_param0: f32,
     /// Secondary classification loss parameter (`vfl_gamma`).
     pub cls_param1: f32,
-    /// Scale-adaptive NWD blending weight in box loss (`0.0` = pure CIoU).
+    /// Scale-adaptive NWD blending weight in box loss.
     pub box_nwd_weight: f32,
     /// Box geometry loss kind (`0` = CIoU, `1` = R-PIoU, `2` = S-AEIoU).
     pub box_loss_kind: u32,
-    /// High-IoU focusing slope `β` in `[0, 1]` for R-PIoU / S-AEIoU.
+    /// High-IoU focusing slope `β` for R-PIoU / S-AEIoU.
     pub rpiou_beta: f32,
-    /// Edge-penalty sharpness `κ > 0` for R-PIoU / S-AEIoU.
+    /// Edge-penalty sharpness `κ` for R-PIoU / S-AEIoU.
     pub rpiou_kappa: f32,
-    /// Grid-unit GT-size floor `δ₀ > 0` for R-PIoU / S-AEIoU.
+    /// Grid-unit GT-size floor `δ₀` for R-PIoU / S-AEIoU.
     pub rpiou_delta: f32,
-    /// Weight `λ_ot >= 0` of the 1D optimal-transport cumulative tail-barrier DFL term.
+    /// 1D optimal-transport DFL weight `λ_ot`.
     pub dfl_ot_weight: f32,
-    /// Weight `λ_crps >= 0` of the closed-form 1D excess CRPS DFL term.
+    /// 1D excess CRPS DFL weight `λ_crps`.
     pub dfl_crps_weight: f32,
-    /// Box loss gain (passed into `det_box` backward for exponent-split scaling).
+    /// Box loss gain (for exponent-split backward scaling).
     pub box_gain: f32,
-    /// DFL loss gain (passed into `det_box` backward for exponent-split OT-DFL scaling).
+    /// DFL loss gain (for exponent-split OT-DFL backward scaling).
     pub dfl_gain: f32,
 }
 
@@ -259,84 +196,63 @@ impl DetectDesc {
     pub fn gt_box_offset(&self) -> usize {
         3 * self.a
     }
-
     /// Word offset of the gt labels in `meta`.
     pub fn gt_label_offset(&self) -> usize {
         self.gt_box_offset() + 4 * self.b * self.g
     }
-
     /// Word offset of the per-image gt counts in `meta`.
     pub fn gt_count_offset(&self) -> usize {
         self.gt_label_offset() + self.b * self.g
     }
-
     /// Words of `meta`.
     pub fn meta_words(&self) -> usize {
         self.gt_count_offset() + self.b
     }
-
     /// Pick slots, `B · G · K`.
     pub fn slots(&self) -> usize {
         self.b * self.g * self.k
     }
-
     /// BCE partial sums written by [`bce_forward`].
     pub fn bce_partials(&self) -> usize {
         self.b * self.nc * self.a.div_ceil(BCE_CHUNK)
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.k == 0 || self.k > MAX_TOPK {
+        if !(1..=MAX_TOPK).contains(&self.k) {
             return Err(shape_err(format!("detect: topk {} must be in 1..={MAX_TOPK}", self.k)));
         }
         if !(2..=MAX_REG_MAX).contains(&self.reg_max) {
             return Err(shape_err(format!("detect: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)));
         }
-        let b_nc = self.b.checked_mul(self.nc).ok_or_else(|| shape_err("detect: b * nc overflow"))?;
+        let ov = || shape_err("detect: problem size overflow");
+        let mul = |ds: &[usize]| prod(ds).map_err(|_| ov());
+        let b_nc = mul(&[self.b, self.nc])?;
         if self.g > 65535 || self.b > 65535 || b_nc > 65535 {
             return Err(shape_err(format!(
                 "detect: {} images x {} gts x {} classes exceed one dispatch",
                 self.b, self.g, self.nc
             )));
         }
-        let bg = self.b.checked_mul(self.g).ok_or_else(|| shape_err("detect: b * g overflow"))?;
-        let meta = self
-            .a
-            .checked_mul(3)
-            .and_then(|v| bg.checked_mul(5).and_then(|w| v.checked_add(w)))
+        let bg = mul(&[self.b, self.g])?;
+        let meta = mul(&[self.a, 3])?
+            .checked_add(mul(&[bg, 5])?)
             .and_then(|v| v.checked_add(self.b))
-            .ok_or_else(|| shape_err("detect: meta size overflow"))?;
-        let box_words = self
-            .b
-            .checked_mul(4)
-            .and_then(|v| v.checked_mul(self.reg_max))
-            .and_then(|v| v.checked_mul(self.a))
-            .ok_or_else(|| shape_err("detect: box buffer size overflow"))?;
-        let cls_words =
-            b_nc.checked_mul(self.a).ok_or_else(|| shape_err("detect: cls buffer size overflow"))?;
-        let pick_words = bg
-            .checked_mul(self.k)
-            .and_then(|v| v.checked_mul(3))
-            .ok_or_else(|| shape_err("detect: pick buffer size overflow"))?;
-        let terms_words = bg
-            .checked_mul(self.k)
-            .and_then(|v| v.checked_mul(5))
-            .ok_or_else(|| shape_err("detect: terms buffer size overflow"))?;
-        let words = meta.max(box_words).max(cls_words).max(pick_words).max(terms_words);
+            .ok_or_else(ov)?;
+        let words =
+            [meta, mul(&[self.b, 4, self.reg_max, self.a])?, mul(&[b_nc, self.a])?, mul(&[bg, self.k, 5])?]
+                .into_iter()
+                .max()
+                .unwrap();
         if words >= u32::MAX as usize / 4 {
             return Err(shape_err("detect: problem too large for 32-bit indexing"));
         }
         Ok(())
     }
 
-    /// `(workgroup size, alpha is 0.5, beta as an integer or 0)` of the top-k kernel: the largest power-of-two
-    /// workgroup up to 128 whose lists (`WG · K` entries of 12 bytes) and three per-thread words fit in
-    /// `max_storage` bytes of workgroup memory.
     fn topk_spec(&self, max_storage: u32) -> Result<Spec> {
-        let bytes = |wg: usize| wg * self.k * 12 + wg * 12;
         let wg = [128usize, 64, 32, 16, 8, 4, 2, 1]
             .into_iter()
-            .find(|&wg| bytes(wg) <= max_storage as usize)
+            .find(|&wg| wg * (self.k + 1) * 12 <= max_storage as usize)
             .ok_or_else(|| {
                 shape_err(format!(
                     "detect: topk {} does not fit {max_storage} bytes of workgroup memory",
@@ -353,8 +269,23 @@ impl DetectDesc {
     }
 }
 
+fn push_uz(mut p: Params, vs: &[usize]) -> Result<Params> {
+    for &v in vs {
+        p = p.uz(v)?;
+    }
+    Ok(p)
+}
+
+fn push_f(p: Params, vs: &[f32]) -> Params {
+    vs.iter().copied().fold(p, Params::f)
+}
+
+fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
+    Ok(p.uz(d.b * d.a)?.f(d.mal_gamma).u(d.cls_loss_kind).f(d.cls_param0).f(d.cls_param1))
+}
+
 /// The assigner: decode, top-k per gt, conflict resolution and soft targets. `own`, `dense` and `misc` must be
-/// zeroed by the caller (they are encoded in order after the clears).
+/// zeroed by the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn assign(
     ctx: &GpuContext,
@@ -374,35 +305,33 @@ pub fn assign(
     if ba == 0 {
         return Ok(());
     }
-    let r = Spec::new().u32("R", d.reg_max as u32);
-    let k = ctx.kernel(&DECODE, r)?;
-    let p = Params::new().uz(ba)?.uz(d.a)?;
-    ctx.dispatch(&k, &[box_raw, meta, pd, misc], &p, ctx.grid_1d(ba as u64, 256)?)?;
+    let k = ctx.kernel(&DECODE, Spec::new().u32("R", d.reg_max as u32))?;
+    ctx.dispatch(
+        &k,
+        &[box_raw, meta, pd, misc],
+        &Params::new().uz(ba)?.uz(d.a)?,
+        ctx.grid_1d(ba as u64, 256)?,
+    )?;
     if d.slots() == 0 {
         return Ok(());
     }
     let k = ctx.kernel(&TOPK, d.topk_spec(ctx.caps().max_workgroup_storage)?)?;
-    let p = Params::new()
-        .uz(d.a)?
-        .uz(d.nc)?
-        .uz(d.g)?
-        .uz(d.gt_box_offset())?
-        .uz(d.gt_label_offset())?
-        .uz(d.gt_count_offset())?
-        .f(d.eps)
-        .f(d.min_box_size)
-        .f(d.alpha)
-        .f(d.beta)
-        .f(d.tal_nwd_weight);
+    let p = push_f(
+        push_uz(
+            Params::new(),
+            &[d.a, d.nc, d.g, d.gt_box_offset(), d.gt_label_offset(), d.gt_count_offset()],
+        )?,
+        &[d.eps, d.min_box_size, d.alpha, d.beta, d.tal_nwd_weight],
+    );
     ctx.dispatch(&k, &[pd, cls_raw, meta, pick], &p, [d.g as u32, d.b as u32, 1])?;
-    let p = Params::new().uz(d.slots())?.uz(d.a)?.uz(d.g)?.uz(ba)?;
+    let p = push_uz(Params::new(), &[d.slots(), d.a, d.g, ba])?;
+    let sgrid = ctx.grid_1d(d.slots() as u64, 256)?;
     for mode in 0..2 {
         let k = ctx.kernel(&OWNER, Spec::new().u32("MODE", mode).u32("K", d.k as u32))?;
-        ctx.dispatch(&k, &[pick, own], &p, ctx.grid_1d(d.slots() as u64, 256)?)?;
+        ctx.dispatch(&k, &[pick, own], &p, sgrid)?;
     }
     let k = ctx.kernel(&TARGETS, Spec::new().u32("K", d.k as u32).u32("K2", d.k2 as u32))?;
-    let p =
-        Params::new().uz(d.a)?.uz(d.g)?.uz(ba)?.uz(d.gt_label_offset())?.f(d.eps).u(u32::from(d.eps_free));
+    let p = push_uz(Params::new(), &[d.a, d.g, ba, d.gt_label_offset()])?.f(d.eps).u(u32::from(d.eps_free));
     ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])
 }
 
@@ -417,15 +346,7 @@ pub fn bce_forward(
 ) -> Result<()> {
     let chunks = d.a.div_ceil(BCE_CHUNK);
     let k = ctx.kernel(&BCE_FWD, Spec::new().subgroups(use_subgroups(ctx)))?;
-    let p = Params::new()
-        .uz(d.a)?
-        .uz(d.nc)?
-        .uz(chunks)?
-        .uz(d.b * d.a)?
-        .f(d.mal_gamma)
-        .u(d.cls_loss_kind)
-        .f(d.cls_param0)
-        .f(d.cls_param1);
+    let p = cls_loss_params(Params::new().uz(d.a)?.uz(d.nc)?.uz(chunks)?, d)?;
     ctx.dispatch(&k, &[cls_raw, dense, part, misc], &p, [chunks as u32, (d.b * d.nc) as u32, 1])
 }
 
@@ -442,21 +363,12 @@ pub fn bce_backward(
 ) -> Result<()> {
     let n = d.b * d.nc * d.a;
     let k = ctx.kernel(&BCE_BWD, Spec::new())?;
-    let p = Params::new()
-        .uz(d.a)?
-        .uz(d.nc)?
-        .uz(n)?
-        .uz(d.b * d.a)?
-        .f(d.mal_gamma)
-        .u(d.cls_loss_kind)
-        .f(d.cls_param0)
-        .f(d.cls_param1);
+    let p = cls_loss_params(Params::new().uz(d.a)?.uz(d.nc)?.uz(n)?, d)?;
     ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
-/// The box terms: `backward = false` writes the per-slot `(box, dfl)` terms into `out`; `backward = true` writes
-/// the gradient with respect to `box_raw` into `out` (`[B, 4R, A]`, zeroed by the caller), reading the scales in
-/// `stats` and the upstream gradient `grad`.
+/// The box terms: `backward = false` writes per-slot `(box, dfl)` terms; `backward = true` writes `box_raw`
+/// gradients into `out` (zeroed by the caller).
 #[allow(clippy::too_many_arguments)]
 pub fn box_terms(
     ctx: &GpuContext,
@@ -473,28 +385,29 @@ pub fn box_terms(
     if d.slots() == 0 {
         return Ok(());
     }
-    let spec = Spec::new().u32("R", d.reg_max as u32).u32("K", d.k as u32).u32("MODE", backward as u32);
-    let k = ctx.kernel(&BOX, spec)?;
-    let hi = d.reg_max as f32 - 1.0 - 0.01;
-    let p = Params::new()
-        .uz(d.slots())?
-        .uz(d.a)?
-        .uz(d.g)?
-        .uz(d.gt_box_offset())?
-        .f(hi)
-        .f(d.box_nwd_weight)
-        .u(d.box_loss_kind)
-        .f(d.rpiou_beta)
-        .f(d.rpiou_kappa)
-        .f(d.rpiou_delta)
-        .f(d.dfl_ot_weight)
-        .f(d.box_gain)
-        .f(d.dfl_gain)
-        .f(d.dfl_crps_weight);
+    let k = ctx.kernel(
+        &BOX,
+        Spec::new().u32("R", d.reg_max as u32).u32("K", d.k as u32).u32("MODE", backward as u32),
+    )?;
+    let p = push_f(
+        push_uz(Params::new(), &[d.slots(), d.a, d.g, d.gt_box_offset()])?
+            .f(d.reg_max as f32 - 1.0 - 0.01)
+            .f(d.box_nwd_weight)
+            .u(d.box_loss_kind),
+        &[
+            d.rpiou_beta,
+            d.rpiou_kappa,
+            d.rpiou_delta,
+            d.dfl_ot_weight,
+            d.box_gain,
+            d.dfl_gain,
+            d.dfl_crps_weight,
+        ],
+    );
     ctx.dispatch(&k, &[box_raw, meta, pick, slot, out, stats, grad], &p, ctx.grid_1d(d.slots() as u64, 64)?)
 }
 
-/// The final reduction into `stats` and `total` (see the module docs).
+/// The final reduction into `stats` and `total`.
 #[allow(clippy::too_many_arguments)]
 pub fn combine(
     ctx: &GpuContext,
@@ -508,27 +421,14 @@ pub fn combine(
     total: &wgpu::Buffer,
 ) -> Result<()> {
     let k = ctx.kernel(&COMBINE, Spec::new().subgroups(use_subgroups(ctx)))?;
-    let p = Params::new()
-        .uz(d.bce_partials())?
-        .uz(d.slots())?
-        .f(d.b as f32)
-        .f(gains[0])
-        .f(gains[1])
-        .f(gains[2])
-        .f(d.dfl_ot_weight)
-        .f(d.dfl_crps_weight);
+    let p = push_f(
+        Params::new().uz(d.bce_partials())?.uz(d.slots())?,
+        &[d.b as f32, gains[0], gains[1], gains[2], d.dfl_ot_weight, d.dfl_crps_weight],
+    );
     ctx.dispatch(&k, &[part, terms, slot, misc, stats, total], &p, [1, 1, 1])
 }
 
-static CANDIDATES: KernelDef = KernelDef {
-    name: "det_candidates",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(include_str!("../shaders/det_candidates.wgsl")),
-};
-detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
-
-/// Fused single-pass per-anchor DFL statistics: `box_raw [B, 4·rm, A]` (`f32` or `f16`) → `out [B, ch, A]`
-/// (`f32`, `ch = (want_moments ? 8 : 0) + (want_ent ? 1 : 0)`).
+/// Fused single-pass per-anchor DFL statistics: `box_raw [B, 4·rm, A]` → `out [B, ch, A]`.
 #[allow(clippy::too_many_arguments)]
 pub fn dfl_stats(
     ctx: &GpuContext,
@@ -539,33 +439,31 @@ pub fn dfl_stats(
     rm: usize,
     want_moments: bool,
     want_ent: bool,
-    dtype: crate::DType,
+    dtype: DType,
 ) -> Result<()> {
-    crate::kernels::gemm::check_dtype(ctx, dtype, "dfl_stats")?;
+    check_dtype(ctx, dtype, "dfl_stats")?;
     if anchors == 0 || rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent) {
         return Err(shape_err("dfl_stats: invalid reg_max, anchors, or flags"));
     }
     let ch = (if want_moments { 8 } else { 0 }) + usize::from(want_ent);
-    let overflow = || shape_err("dfl_stats: too large");
-    let ba = batch.checked_mul(anchors).ok_or_else(overflow)?;
-    let in_elems = ba.checked_mul(4 * rm).ok_or_else(overflow)?;
-    let out_elems = ba.checked_mul(ch).ok_or_else(overflow)?;
-    if in_elems.max(out_elems) > u32::MAX as usize {
-        return Err(overflow());
+    let ov = || shape_err("dfl_stats: too large");
+    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
+    let (in_e, out_e) = (prod(&[ba, 4 * rm]).map_err(|_| ov())?, prod(&[ba, ch]).map_err(|_| ov())?);
+    if in_e.max(out_e) > u32::MAX as usize {
+        return Err(ov());
     }
-    super::check_buf(box_raw, in_elems, dtype, "dfl_stats box_raw")?;
-    super::check_buf(out, out_elems, crate::DType::F32, "dfl_stats output")?;
+    check_buf(box_raw, in_e, dtype, "dfl_stats box_raw")?;
+    check_buf(out, out_e, DType::F32, "dfl_stats output")?;
     if batch == 0 {
         return Ok(());
     }
     let spec = Spec::new()
-        .f16(dtype == crate::DType::F16)
+        .f16(dtype == DType::F16)
         .u32("R", rm as u32)
         .bool("MOMENTS", want_moments)
         .bool("ENT", want_ent);
     let k = ctx.kernel(&DFL_STATS, spec)?;
-    let p = Params::new().uz(ba)?.uz(anchors)?;
-    ctx.dispatch(&k, &[box_raw, out], &p, ctx.grid_1d(ba as u64, 256)?)
+    ctx.dispatch(&k, &[box_raw, out], &Params::new().uz(ba)?.uz(anchors)?, ctx.grid_1d(ba as u64, 256)?)
 }
 
 /// Words of one image's region in the output of [`multi_label_candidates`]: a count, then `cap` records.
@@ -573,14 +471,8 @@ pub fn candidate_region_words(cap: usize) -> usize {
     1 + CANDIDATE_RECORD_WORDS * cap
 }
 
-/// Words per record of [`multi_label_candidates`]: `(anchor, class, score bits)`.
-pub const CANDIDATE_RECORD_WORDS: usize = 3;
-
-/// The multi-label candidates of decoded detections: `decoded` is f32 `[B, 4 + nc, A]` (boxes, then class scores,
-/// channel-major), `out` u32 `[B, 1 + 3 · cap]`. Per image: the number of `(anchor, class)` pairs whose score is
-/// `> conf` (all of them, also past `cap`), then the first `cap` of them as `(anchor, class, score bits)` in
-/// arrival order (any order: the host sorts). The scores are copied, not recomputed, so they are the decoded
-/// values bit for bit. `out` is cleared first.
+/// Multi-label candidates of decoded detections (`decoded [B, 4 + nc, A]` → `out u32 [B, 1 + 3·cap]`).
+/// Clears `out` first.
 #[allow(clippy::too_many_arguments)]
 pub fn multi_label_candidates(
     ctx: &GpuContext,
@@ -595,16 +487,15 @@ pub fn multi_label_candidates(
     if anchors == 0 || nc == 0 || cap == 0 {
         return Err(shape_err("multi_label_candidates: empty head or capacity"));
     }
-    let overflow = || shape_err("multi_label_candidates: too large");
-    let ba = batch.checked_mul(anchors).ok_or_else(overflow)?;
-    let dec = ba.checked_mul(4 + nc).ok_or_else(overflow)?;
-    let words = batch.checked_mul(candidate_region_words(cap)).ok_or_else(overflow)?;
-    // Every index the shader forms must fit in u32.
+    let ov = || shape_err("multi_label_candidates: too large");
+    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
+    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
+    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
     if dec.max(words) > u32::MAX as usize {
-        return Err(overflow());
+        return Err(ov());
     }
-    super::check_buf(decoded, dec, crate::DType::F32, "candidates decoded")?;
-    super::check_buf(out, words, crate::DType::F32, "candidates output")?;
+    check_buf(decoded, dec, DType::F32, "candidates decoded")?;
+    check_buf(out, words, DType::F32, "candidates output")?;
     if batch == 0 {
         return Ok(());
     }
@@ -653,15 +544,12 @@ mod tests {
         }
     }
 
-    /// The top-k workgroup shrinks until its lists fit the adapter's workgroup memory (16 KiB is the minimum FOLO
-    /// accepts), and every topk up to MAX_TOPK fits it.
     #[test]
     fn topk_workgroup_fits_workgroup_memory() {
         for (k, storage, want) in
             [(10, 48 * 1024, 128), (10, 16 * 1024, 64), (64, 16 * 1024, 16), (17, 49152, 128)]
         {
-            let spec = desc(k).topk_spec(storage).unwrap();
-            let wg = spec.get_u32("WG", 0) as usize;
+            let wg = desc(k).topk_spec(storage).unwrap().get_u32("WG", 0) as usize;
             assert_eq!(wg, want, "k {k}, {storage} bytes");
             assert!(wg * k * 12 + wg * 12 <= storage as usize);
         }

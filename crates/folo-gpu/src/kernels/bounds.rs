@@ -1,28 +1,21 @@
-//! What a kernel list may ask a generator for (`crate::kernel_list`). A list is checksummed, but nothing stops a
-//! valid one (from another build, or a bug) from naming constants no call site sets, and some generators' output
-//! grows with a constant: `conv_split_finish` with `S = 4294967295` would emit billions of statements, an
-//! allocation failure no `catch_unwind` stops. So every integer constant read from a list is bounded
-//! ([`MAX_INT`], in `Spec::decode_fields`), and every kernel whose source or unrolled loops scale with a constant
-//! is bounded to what its call sites set ([`precompilable`]) before a worker is given it. A kernel outside its
-//! bound is still compiled lazily when a run asks for it; only the list skips it.
-// Precompile and kernel lists are native only (no threads in the browser); in wasm32 builds most of this is unused.
+//! What a kernel list may ask a generator for (`crate::kernel_list`). Every integer constant read from a list
+//! is bounded ([`MAX_INT`], in `Spec::decode_fields`), and every kernel whose source or unrolled loops scale
+//! with a constant is bounded to what its call sites set ([`precompilable`]). Out-of-bound entries are skipped
+//! during precompile and still compile lazily if a run asks for them.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables))]
 
-use crate::pipeline::Spec;
+use crate::pipeline::{Spec, SpecVal};
 
-/// Largest magnitude of an integer constant read from a kernel list. Call sites set much less: the largest are
-/// spatial sizes (the weight gradient's `SP_IH` .. `SP_OW`, at most the image size, so `imgsz 4096` still fits
-/// sixteen times over) and channel ratios.
+/// Largest magnitude of an integer constant read from a kernel list.
 pub(crate) const MAX_INT: u32 = 1 << 16;
 
-/// Whether a kernel list may schedule kernel `name` with `spec`: for every generator whose output or unrolled
-/// loops grow with a constant, that constant within what the kernel's call sites set (the generators' defaults
-/// for absent ones). Every other kernel only has the [`MAX_INT`] bound of the list's decoder.
+/// Whether a kernel list may schedule kernel `name` with `spec`.
 pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     use super::detect::{MAX_REG_MAX, MAX_TOPK};
-    use super::elementwise::MAX_RANK;
-    let u = |n: &str, default: u32| spec.get_u32(n, default) as usize;
-    let rank = u("RANK", 0) <= MAX_RANK;
+    let u = |n: &str, def: u32| spec.get_u32(n, def) as usize;
+    let rank = u("RANK", 0) <= super::elementwise::MAX_RANK;
+    let cat_fits = (1..=super::gemm_cat::MAX_CAT_PARTS).contains(&u("CAT", 1));
+    let eb_fits = [1, 2, 4, 8].contains(&spec.get_u32("EB", 4));
     match name {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
@@ -35,7 +28,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 tm: spec.get_u32("TM", 8),
                 tn: spec.get_u32("TN", 8),
             };
-            cfg.valid() && cat_fits(spec) && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
+            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
         }
         "coop_gemm" | "coop_gemm_cat" | "coop_gemm_sites" => {
             let cfg = super::coop::CoopConfig {
@@ -45,30 +38,26 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 wgm: spec.get_u32("WGM", 2),
                 wgn: spec.get_u32("WGN", 4),
             };
-            cfg.valid() && cat_fits(spec) && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8))
+            cfg.valid() && cat_fits && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8))
         }
         "ew1" | "ew2" | "ew3" => rank && (1..=4).contains(&u("KIND", 1)) && u("BCAST", 0) < 8,
         "binary" => rank && u("BCAST", 0) < 4,
-        "permute" => rank,
-        "move" => rank && eb_fits(spec) && u("MODE", 0) <= 2,
+        "permute" | "scatter_vec4" => rank,
+        "move" => rank && eb_fits && u("MODE", 0) <= 2,
         "move_vec4" => rank && u("MODE", 0) <= 1,
-        "scatter" => rank && eb_fits(spec),
-        "scatter_vec4" => rank,
+        "scatter" => rank && eb_fits,
         "strided_transpose" => {
-            let eb = spec.get_u32("EB", 4);
-            eb == 4 || eb == 8 || (eb == 2 && spec.is_f16())
+            matches!(spec.get_u32("EB", 4), 4 | 8) || (spec.get_u32("EB", 4) == 2 && spec.is_f16())
         }
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0)) && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
         }
         "det_dfl_stats" => {
-            use crate::pipeline::SpecVal;
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (1..=MAX_REG_MAX).contains(&(r as usize)))
                 && matches!(spec.get("MOMENTS"), Some(SpecVal::Bool(_)))
                 && matches!(spec.get("ENT"), Some(SpecVal::Bool(_)))
         }
         "detect" | "sites_decode" => {
-            use crate::pipeline::SpecVal;
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (r as usize) <= MAX_REG_MAX)
         }
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
@@ -80,502 +69,201 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
-        // The multi-tensor kernels (`J` tensors) are only found through their resolvers, which bound `J`.
         _ => true,
     }
-}
-
-/// `CAT`: the row blocks of a concatenated `B` (`super::gemm_cat`).
-fn cat_fits(spec: &Spec) -> bool {
-    (1..=super::gemm_cat::MAX_CAT_PARTS).contains(&(spec.get_u32("CAT", 1) as usize))
-}
-
-/// `EB`: the element bytes of the strided copies.
-fn eb_fits(spec: &Spec) -> bool {
-    [1, 2, 4, 8].contains(&spec.get_u32("EB", 4))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    macro_rules! sp {
+        (@ $s:expr;) => { $s };
+        (@ $s:expr; f16 $(, $($r:tt)*)?) => { sp!(@ $s.f16(true); $($($r)*)?) };
+        (@ $s:expr; sg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(true); $($($r)*)?) };
+        (@ $s:expr; nosg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(false); $($($r)*)?) };
+        (@ $s:expr; $k:ident = true $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), true); $($($r)*)?) };
+        (@ $s:expr; $k:ident = false $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), false); $($($r)*)?) };
+        (@ $s:expr; $k:ident = i($v:expr) $(, $($r:tt)*)?) => { sp!(@ $s.i32(stringify!($k), $v); $($($r)*)?) };
+        (@ $s:expr; $k:ident = $v:expr $(, $($r:tt)*)?) => { sp!(@ $s.u32(stringify!($k), $v); $($($r)*)?) };
+        ($($t:tt)*) => { sp!(@ Spec::new(); $($t)*) };
+    }
+
     #[test]
     fn call_site_constants_fit_and_others_do_not() {
         let ok = [
+            ("conv2d_depthwise", sp!(KH = 3, KW = 3, SW = 2, DH = 1, DW = 1)),
             (
                 "conv2d_depthwise",
-                Spec::new().u32("KH", 3).u32("KW", 3).u32("SW", 2).u32("DH", 1).u32("DW", 1),
+                sp!(KH = 7, KW = 7, SH = 1, SW = 1, DH = 1, DW = 1, TILED = true, VEC4_OUT = true),
             ),
+            ("conv2d_depthwise", sp!(KH = 31, KW = 31, SW = 1, DH = 1, DW = 1)),
+            ("conv2d_depthwise_grad", sp!(KH = 7, KW = 7, MODE = 1, VEC4 = true, sg)),
+            ("conv2d_depthwise_grad", sp!(KH = 7, KW = 7, MODE = 0, VX4 = true)),
             (
-                "conv2d_depthwise",
-                Spec::new()
-                    .u32("KH", 7)
-                    .u32("KW", 7)
-                    .u32("SH", 1)
-                    .u32("SW", 1)
-                    .u32("DH", 1)
-                    .u32("DW", 1)
-                    .bool("TILED", true)
-                    .bool("VEC4_OUT", true),
-            ),
-            (
-                "norm_fwd",
-                Spec::new()
-                    .bool("RMS", false)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("CACHE", true)
-                    .subgroups(true),
-            ),
-            (
-                "norm_bwd_dx",
-                Spec::new().bool("RMS", true).bool("HAS_W", true).bool("VEC4", true).bool("CACHE", true),
-            ),
-            ("norm_bwd_dwb", Spec::new().bool("RMS", false).bool("VEC4", true)),
-            ("norm_bwd_param", Spec::new().bool("RMS", true).bool("VEC4", false).u32("MODE", 0)),
-            ("softmax_bwd_rows", Spec::new().bool("LOG", false).bool("VEC4", true).bool("CACHE", true)),
-            ("softmax_bwd_cols", Spec::new().bool("LOG", true).bool("VEC4", true).f16(true)),
-            (
-                "conv2d_depthwise",
-                Spec::new().u32("KH", 31).u32("KW", 31).u32("SW", 1).u32("DH", 1).u32("DW", 1),
+                "conv2d_depthwise_grad",
+                sp!(KH = 5, KW = 5, SH = 1, SW = 1, DH = 1, DW = 1, MODE = 0, TILED = true, VEC4_OUT = true),
             ),
             (
                 "conv2d_depthwise_grad",
-                Spec::new().u32("KH", 7).u32("KW", 7).u32("MODE", 1).bool("VEC4", true).subgroups(true),
+                sp!(KH = 3, KW = 3, SH = 2, SW = 2, DH = 1, DW = 1, MODE = 0, S2 = true, VEC2_OUT = true),
             ),
-            ("conv2d_depthwise_grad", Spec::new().u32("KH", 7).u32("KW", 7).u32("MODE", 0).bool("VX4", true)),
-            (
-                "conv2d_depthwise_grad",
-                Spec::new()
-                    .u32("KH", 5)
-                    .u32("KW", 5)
-                    .u32("SH", 1)
-                    .u32("SW", 1)
-                    .u32("DH", 1)
-                    .u32("DW", 1)
-                    .u32("MODE", 0)
-                    .bool("TILED", true)
-                    .bool("VEC4_OUT", true),
-            ),
-            (
-                "conv2d_depthwise_grad",
-                Spec::new()
-                    .u32("KH", 3)
-                    .u32("KW", 3)
-                    .u32("SH", 2)
-                    .u32("SW", 2)
-                    .u32("DH", 1)
-                    .u32("DW", 1)
-                    .u32("MODE", 0)
-                    .bool("S2", true)
-                    .bool("VEC2_OUT", true),
-            ),
-            ("bn_fused_fwd", Spec::new().u32("REGS", 0).u32("WG", 512).bool("VEC4", true).subgroups(true)),
-            ("bn_fused_fwd", Spec::new().u32("REGS", 4).u32("WG", 512).bool("VEC4", true).subgroups(true)),
-            (
-                "bn_fused_bwd",
-                Spec::new()
-                    .u32("REGS", 0)
-                    .u32("WG", 512)
-                    .bool("VEC4", true)
-                    .bool("STRIDED", true)
-                    .subgroups(false),
-            ),
-            ("bn_fused_bwd", Spec::new().u32("REGS", 8).u32("WG", 256).bool("VEC4", true).subgroups(false)),
-            (
-                "arg_reduce_rows",
-                Spec::new().bool("MAX", true).u32("MODE", 1).bool("VEC4", true).subgroups(true),
-            ),
-            ("reduce_var_rows", Spec::new().u32("MODE", 1).bool("VEC4", true).subgroups(true)),
-            ("reduce_var_cols", Spec::new().bool("VEC4", true).bool("SMALL", true)),
-            ("scatter_add_vec4", Spec::new().bool("IDX64", true)),
-            ("gather_vec4", Spec::new().bool("IDX64", true)),
-            ("index_add_vec4", Spec::new().bool("IDX64", false)),
-            ("max_pool2d", Spec::new().bool("S2_VEC4", true).f16(true)),
-            ("conv2d_depthwise_grad", Spec::new().u32("KH", 99).u32("KW", 99).u32("MODE", 0)),
-            ("upsample_2x_vec4", Spec::new().f16(true)),
-            ("max_pool2d", Spec::new().bool("TILED", true).u32("KH", 5).u32("KW", 5).f16(true)),
-            (
-                "max_pool2d",
-                Spec::new()
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 256)
-                    .u32("KH", 5)
-                    .u32("KW", 5)
-                    .f16(true),
-            ),
-            (
-                "max_pool2d",
-                Spec::new().bool("PLANE_VEC4", true).u32("PLANE_CAP", 512).u32("KH", 5).u32("KW", 5),
-            ),
-            ("max_pool2d", Spec::new().bool("TILED_VEC4", true).u32("KH", 3).u32("KW", 7).f16(false)),
-            ("pool_idx", Spec::new().u32("MODE", 0).bool("TILED", true).u32("KH", 5).u32("KW", 5)),
-            (
-                "pool_idx",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 256)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            (
-                "pool_idx",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 512)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            ("pool_idx", Spec::new().u32("MODE", 0).bool("TILED_VEC4", true).u32("KH", 7).u32("KW", 3)),
-            ("pool_bw_idx", Spec::new().u32("MODE", 1).bool("TILED", true).u32("KH", 3).u32("KW", 3)),
-            (
-                "pool_bw_idx",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 256)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            (
-                "pool_bw_idx",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 512)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            ("pool_bw_idx", Spec::new().u32("MODE", 1).bool("TILED_VEC4", true).u32("KH", 3).u32("KW", 5)),
-            ("letterbox_prefilter", Spec::new()),
-            ("letterbox", Spec::new().bool("PREFILTER", false).bool("PACKED_SRC", true).bool("VEC4", true)),
-            ("pool_2x2_s2_vec4", Spec::new().f16(true)),
-            ("avg_2x2_s2_bwd_vec4", Spec::new().f16(true)),
-            ("adaptive_gap_bwd", Spec::new().bool("VEC4", true)),
-            ("conv_split_finish", Spec::new().u32("S", 8)),
-            ("gemm", Spec::new().u32("BM", 64).u32("BN", 128).u32("BK", 16).u32("TM", 4).u32("TN", 8)),
-            (
-                "gemm_cat",
-                Spec::new().u32("BM", 64).u32("BN", 64).u32("BK", 16).u32("TM", 4).u32("TN", 4).u32("CAT", 4),
-            ),
-            (
-                "gemm_sites",
-                Spec::new()
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("BK", 16)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .bool("SITES", true),
-            ),
-            ("coop_gemm", Spec::new().u32("BM", 16).u32("BN", 256).u32("BK", 32).u32("WGM", 1).u32("WGN", 8)),
-            (
-                "coop_gemm_sites",
-                Spec::new()
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("BK", 32)
-                    .u32("WGM", 2)
-                    .u32("WGN", 2)
-                    .bool("SITES", true),
-            ),
-            (
-                "coop_gemm",
-                Spec::new()
-                    .u32("BM", 16)
-                    .u32("BN", 32)
-                    .u32("BK", 32)
-                    .u32("WGM", 1)
-                    .u32("WGN", 2)
-                    .u32("WG_RUN", 16)
-                    .bool("B_COL", true),
-            ),
-            ("conv2d_wgrad_reduce", Spec::new().bool("FLAT", true)),
-            ("conv2d_wgrad_reduce", Spec::new().bool("FLAT", false).subgroups(true)),
-            ("ew2", Spec::new().u32("KIND", 3).u32("RANK", 8)),
-            ("move", Spec::new().u32("EB", 2).u32("MODE", 1).u32("RANK", 0)),
-            ("move_vec4", Spec::new().u32("MODE", 1).u32("RANK", 0)),
-            ("scatter_vec4", Spec::new().u32("RANK", 8)),
-            ("strided_transpose", Spec::new().u32("EB", 4)),
-            ("strided_transpose", Spec::new().u32("EB", 2).f16(true)),
-            ("cast_f16_vec4", Spec::new().bool("TO_F16", true)),
-            ("cast_u8_vec4", Spec::new().bool("TO_F16", true)),
-            ("u8_to_float_scale", Spec::new().bool("VEC4", true).f16(true)),
-            ("rgb8_hwc_to_chw_norm", Spec::new().bool("VEC4", true)),
-            ("letterbox", Spec::new().bool("PREFILTER", false).bool("PACKED_SRC", false).bool("VEC4", false)),
-            ("tal_topk", Spec::new().u32("K", 64).u32("WG", 16)),
-            ("det_box", Spec::new().u32("R", 16).u32("K", 10)),
-            ("det_dfl_stats", Spec::new().f16(true).u32("R", 16).bool("MOMENTS", true).bool("ENT", true)),
-            ("detect", Spec::new().f16(true).u32("R", 16)),
-            ("sites_decode", Spec::new().f16(false).u32("R", 16)),
-            ("det_bce_fwd", Spec::new().subgroups(true)),
-            ("det_combine", Spec::new().subgroups(true)),
-            ("reduce_rows", Spec::new().u32("OP", 0).bool("VEC4", true).subgroups(true)),
-            ("reduce_cols", Spec::new().u32("OP", 0).bool("SPLIT", true).bool("VEC4", true)),
-            (
-                "optim",
-                Spec::new().u32("MODE", 2).bool("FLAG", true).bool("NESTEROV", false).bool("VEC4", true),
-            ),
-            ("unscale_check", Spec::new().bool("VEC4", true).subgroups(true)),
-            ("muon_s8", Spec::new()),
+            ("conv2d_depthwise_grad", sp!(KH = 99, KW = 99, MODE = 0)),
+            ("norm_fwd", sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, sg)),
+            ("norm_bwd_dx", sp!(RMS = true, HAS_W = true, VEC4 = true, CACHE = true)),
+            ("norm_bwd_dwb", sp!(RMS = false, VEC4 = true)),
+            ("norm_bwd_param", sp!(RMS = true, VEC4 = false, MODE = 0)),
+            ("softmax_bwd_rows", sp!(LOG = false, VEC4 = true, CACHE = true)),
+            ("softmax_bwd_cols", sp!(LOG = true, VEC4 = true, f16)),
+            ("bn_fused_fwd", sp!(REGS = 0, WG = 512, VEC4 = true, sg)),
+            ("bn_fused_fwd", sp!(REGS = 4, WG = 512, VEC4 = true, sg)),
+            ("bn_fused_bwd", sp!(REGS = 0, WG = 512, VEC4 = true, STRIDED = true, nosg)),
+            ("bn_fused_bwd", sp!(REGS = 8, WG = 256, VEC4 = true, nosg)),
+            ("max_pool2d", sp!(S2_VEC4 = true, f16)),
+            ("max_pool2d", sp!(TILED = true, KH = 5, KW = 5, f16)),
+            ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5, f16)),
+            ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 512, KH = 5, KW = 5)),
+            ("max_pool2d", sp!(TILED_VEC4 = true, KH = 3, KW = 7)),
+            ("pool_idx", sp!(MODE = 0, TILED = true, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 512, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 0, TILED_VEC4 = true, KH = 7, KW = 3)),
+            ("pool_bw_idx", sp!(MODE = 1, TILED = true, KH = 3, KW = 3)),
+            ("pool_bw_idx", sp!(MODE = 1, PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5)),
+            ("pool_bw_idx", sp!(MODE = 1, PLANE_VEC4 = true, PLANE_CAP = 512, KH = 5, KW = 5)),
+            ("pool_bw_idx", sp!(MODE = 1, TILED_VEC4 = true, KH = 3, KW = 5)),
+            ("letterbox", sp!(PREFILTER = false, PACKED_SRC = true, VEC4 = true)),
+            ("letterbox", sp!(PREFILTER = false, PACKED_SRC = false, VEC4 = false)),
+            ("coop_gemm", sp!(BM = 16, BN = 256, BK = 32, WGM = 1, WGN = 8)),
+            ("coop_gemm", sp!(BM = 16, BN = 32, BK = 32, WGM = 1, WGN = 2, WG_RUN = 16, B_COL = true)),
+            ("conv2d_wgrad_reduce", sp!(FLAT = true)),
+            ("conv2d_wgrad_reduce", sp!(FLAT = false, sg)),
+            ("strided_transpose", sp!(EB = 4)),
+            ("strided_transpose", sp!(EB = 2, f16)),
+            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, DIAG_BIAS = true)),
             (
                 "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("DIAG_BIAS", true),
+                sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S8 = true, INPLACE_SR = true),
             ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("S8", true)
-                    .bool("INPLACE_SR", true),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 2)
-                    .u32("BM", 64)
-                    .u32("BN", 128)
-                    .u32("TM", 4)
-                    .u32("TN", 8)
-                    .u32("DEPTH", 16),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 2)
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 16)
-                    .bool("S4", true),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("DBUF", true),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("S4", true),
-            ),
-            ("unary", Spec::new().u32("OP", 40)),
+            ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 128, TM = 4, TN = 8, DEPTH = 16)),
+            ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16, S4 = true)),
+            ("muon_gemm", sp!(MODE = 0, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, DBUF = true)),
+            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S4 = true)),
+            ("arg_reduce_rows", sp!(MAX = true, MODE = 1, VEC4 = true, sg)),
+            ("reduce_var_rows", sp!(MODE = 1, VEC4 = true, sg)),
+            ("reduce_var_cols", sp!(VEC4 = true, SMALL = true)),
+            ("scatter_add_vec4", sp!(IDX64 = true)),
+            ("gather_vec4", sp!(IDX64 = true)),
+            ("index_add_vec4", sp!(IDX64 = false)),
+            ("upsample_2x_vec4", sp!(f16)),
+            ("letterbox_prefilter", sp!()),
+            ("pool_2x2_s2_vec4", sp!(f16)),
+            ("avg_2x2_s2_bwd_vec4", sp!(f16)),
+            ("adaptive_gap_bwd", sp!(VEC4 = true)),
+            ("conv_split_finish", sp!(S = 8)),
+            ("gemm", sp!(BM = 64, BN = 128, BK = 16, TM = 4, TN = 8)),
+            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 4)),
+            ("gemm_sites", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, SITES = true)),
+            ("coop_gemm_sites", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, SITES = true)),
+            ("ew2", sp!(KIND = 3, RANK = 8)),
+            ("move", sp!(EB = 2, MODE = 1, RANK = 0)),
+            ("move_vec4", sp!(MODE = 1, RANK = 0)),
+            ("scatter_vec4", sp!(RANK = 8)),
+            ("cast_f16_vec4", sp!(TO_F16 = true)),
+            ("cast_u8_vec4", sp!(TO_F16 = true)),
+            ("u8_to_float_scale", sp!(VEC4 = true, f16)),
+            ("rgb8_hwc_to_chw_norm", sp!(VEC4 = true)),
+            ("tal_topk", sp!(K = 64, WG = 16)),
+            ("det_box", sp!(R = 16, K = 10)),
+            ("det_dfl_stats", sp!(f16, R = 16, MOMENTS = true, ENT = true)),
+            ("detect", sp!(f16, R = 16)),
+            ("sites_decode", sp!(R = 16)),
+            ("det_bce_fwd", sp!(sg)),
+            ("det_combine", sp!(sg)),
+            ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
+            ("reduce_cols", sp!(OP = 0, SPLIT = true, VEC4 = true)),
+            ("optim", sp!(MODE = 2, FLAG = true, NESTEROV = false, VEC4 = true)),
+            ("unscale_check", sp!(VEC4 = true, sg)),
+            ("muon_s8", sp!()),
+            ("unary", sp!(OP = 40)),
         ];
-        for (name, spec) in &ok {
-            assert!(precompilable(name, spec), "{name} {}", spec.describe());
-        }
         let bad = [
-            ("conv_split_finish", Spec::new().u32("S", u32::MAX)),
-            ("conv_split_finish", Spec::new().u32("S", 9)),
-            ("max_pool2d", Spec::new().bool("TILED", true).u32("KH", 8).u32("KW", 5)),
-            ("max_pool2d", Spec::new().bool("TILED", true).u32("KH", 1).u32("KW", 3)),
-            ("max_pool2d", Spec::new().bool("TILED", true).i32("KH", 5).u32("KW", 5)),
-            (
-                "max_pool2d",
-                Spec::new().bool("PLANE_VEC4", true).u32("PLANE_CAP", 256).u32("KH", 4).u32("KW", 5),
-            ),
-            (
-                "max_pool2d",
-                Spec::new().bool("PLANE_VEC4", true).u32("PLANE_CAP", 1024).u32("KH", 5).u32("KW", 5),
-            ),
-            ("max_pool2d", Spec::new().bool("PLANE_VEC4", true).u32("KH", 5).u32("KW", 5)),
-            ("max_pool2d", Spec::new().bool("TILED_VEC4", true).u32("KH", 2).u32("KW", 5)),
-            ("pool", Spec::new().bool("TILED", true).u32("MODE", 0).u32("KH", 5).u32("KW", 5)),
-            ("pool", Spec::new().bool("TILED", true).u32("MODE", 2).u32("KH", 5).u32("KW", 5)),
-            (
-                "pool",
-                Spec::new()
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 256)
-                    .u32("MODE", 0)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            ("pool_idx", Spec::new().u32("MODE", 0).bool("TILED", true).u32("KH", 8).u32("KW", 5)),
-            ("pool_idx", Spec::new().u32("MODE", 1).bool("TILED", true).u32("KH", 5).u32("KW", 5)),
-            ("pool_idx", Spec::new().u32("MODE", 0).bool("TILED", true).i32("KH", 5).u32("KW", 5)),
-            (
-                "pool_idx",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 128)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            ("pool_idx", Spec::new().u32("MODE", 1).bool("TILED_VEC4", true).u32("KH", 5).u32("KW", 5)),
-            ("pool_bw_idx", Spec::new().u32("MODE", 0).bool("TILED", true).u32("KH", 3).u32("KW", 3)),
-            ("pool_bw_idx", Spec::new().u32("MODE", 2).bool("TILED", true).u32("KH", 3).u32("KW", 3)),
-            (
-                "pool_bw_idx",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .bool("PLANE_VEC4", true)
-                    .u32("PLANE_CAP", 256)
-                    .u32("KH", 5)
-                    .u32("KW", 5),
-            ),
-            ("pool_bw_idx", Spec::new().u32("MODE", 1).bool("TILED_VEC4", true).u32("KH", 6).u32("KW", 5)),
-            ("conv2d_depthwise", Spec::new().u32("KH", 65536).u32("KW", 65536)),
-            ("conv2d_depthwise", Spec::new().u32("KH", 3).u32("KW", 3).u32("SW", 65536)),
-            ("conv2d_depthwise", Spec::new().u32("KH", 3).u32("KW", 0)),
-            (
-                "conv2d_depthwise",
-                Spec::new().u32("KH", 8).u32("KW", 3).u32("SH", 1).u32("SW", 1).bool("TILED", true),
-            ),
-            (
-                "conv2d_depthwise",
-                Spec::new().u32("KH", 3).u32("KW", 3).u32("SH", 2).u32("SW", 1).bool("TILED", true),
-            ),
-            (
-                "conv2d_depthwise",
-                Spec::new().u32("KH", 1).u32("KW", 3).u32("SH", 1).u32("SW", 1).bool("TILED", true),
-            ),
-            ("conv2d_depthwise_grad", Spec::new().u32("KH", 8).u32("KW", 8).u32("MODE", 1)),
-            ("conv2d_depthwise_grad", Spec::new().u32("KH", 8).u32("KW", 8).u32("MODE", 0).bool("VX4", true)),
-            ("conv2d_depthwise_grad", Spec::new().u32("KH", 0).u32("KW", 3).u32("MODE", 0).bool("VX4", true)),
-            (
-                "conv2d_depthwise_grad",
-                Spec::new()
-                    .u32("KH", 8)
-                    .u32("KW", 3)
-                    .u32("SH", 1)
-                    .u32("SW", 1)
-                    .u32("MODE", 0)
-                    .bool("TILED", true),
-            ),
-            (
-                "conv2d_depthwise_grad",
-                Spec::new()
-                    .u32("KH", 3)
-                    .u32("KW", 3)
-                    .u32("SH", 1)
-                    .u32("SW", 1)
-                    .u32("MODE", 0)
-                    .bool("S2", true),
-            ),
-            ("bn_fused_fwd", Spec::new().u32("REGS", 16)),
-            ("bn_fused_bwd", Spec::new().u32("REGS", 2)),
-            ("bn_fused_bwd", Spec::new().u32("REGS", 8).u32("WG", 512)),
-            ("bn_fused_fwd", Spec::new().u32("REGS", 4).u32("WG", 128)),
-            ("arg_reduce_rows", Spec::new().u32("MODE", 3)),
-            ("reduce_var_rows", Spec::new().u32("MODE", 3)),
-            ("gemm", Spec::new().u32("BM", 65536)),
-            ("gemm_sites", Spec::new().u32("BM", 65536)),
-            ("gemm", Spec::new().u32("TM", 0)),
-            (
-                "gemm_cat",
-                Spec::new().u32("BM", 64).u32("BN", 64).u32("BK", 16).u32("TM", 4).u32("TN", 4).u32("CAT", 5),
-            ),
-            (
-                "gemm",
-                Spec::new()
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("BK", 16)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("WG_RUN", 0),
-            ),
-            ("coop_gemm", Spec::new().u32("BK", 65536)),
-            ("coop_gemm_sites", Spec::new().u32("BK", 65536)),
-            ("ew1", Spec::new().u32("RANK", 9)),
-            ("move", Spec::new().u32("EB", 0)),
-            ("move_vec4", Spec::new().u32("MODE", 2)),
-            ("move_vec4", Spec::new().u32("RANK", 9)),
-            ("scatter", Spec::new().u32("RANK", 65536)),
-            ("scatter_vec4", Spec::new().u32("RANK", 9)),
-            ("strided_transpose", Spec::new().u32("EB", 1)),
-            ("strided_transpose", Spec::new().u32("EB", 2)),
-            ("tal_topk", Spec::new().u32("K", 65)),
-            ("tal_targets", Spec::new().u32("K", 10).u32("K2", 65536)),
-            ("det_box", Spec::new().u32("R", 33)),
-            ("det_dfl_stats", Spec::new()),
-            ("det_dfl_stats", Spec::new().u32("R", 16)),
-            ("det_dfl_stats", Spec::new().u32("R", 0).bool("MOMENTS", true).bool("ENT", true)),
-            ("det_dfl_stats", Spec::new().u32("R", 33).bool("MOMENTS", true).bool("ENT", true)),
-            ("detect", Spec::new()),
-            ("detect", Spec::new().u32("R", 33)),
-            ("sites_decode", Spec::new()),
-            ("sites_decode", Spec::new().u32("R", 33)),
-            ("muon_gemm", Spec::new().u32("MODE", 3)),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 0)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("S8", true),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .u32("BM", 32)
-                    .u32("BN", 32)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 32)
-                    .bool("S4", true)
-                    .bool("S8", true),
-            ),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 2)
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 16)
-                    .bool("DIAG_BIAS", true),
-            ),
-            ("muon_gemm", Spec::new().u32("MODE", 0).u32("BM", 64).u32("BN", 128).u32("TM", 4).u32("TN", 8)),
-            (
-                "muon_gemm",
-                Spec::new()
-                    .u32("MODE", 1)
-                    .u32("BM", 64)
-                    .u32("BN", 64)
-                    .u32("TM", 4)
-                    .u32("TN", 4)
-                    .u32("DEPTH", 16),
-            ),
-            ("muon_gemm", Spec::new().u32("MODE", 2).u32("BM", 32).u32("BN", 32).u32("TM", 8).u32("TN", 8)),
+            ("conv_split_finish", sp!(S = u32::MAX)),
+            ("conv_split_finish", sp!(S = 9)),
+            ("max_pool2d", sp!(TILED = true, KH = 8, KW = 5)),
+            ("max_pool2d", sp!(TILED = true, KH = 1, KW = 3)),
+            ("max_pool2d", sp!(TILED = true, KH = i(5), KW = 5)),
+            ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 256, KH = 4, KW = 5)),
+            ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 1024, KH = 5, KW = 5)),
+            ("max_pool2d", sp!(PLANE_VEC4 = true, KH = 5, KW = 5)),
+            ("max_pool2d", sp!(TILED_VEC4 = true, KH = 2, KW = 5)),
+            ("pool", sp!(TILED = true, MODE = 0, KH = 5, KW = 5)),
+            ("pool", sp!(TILED = true, MODE = 2, KH = 5, KW = 5)),
+            ("pool", sp!(PLANE_VEC4 = true, PLANE_CAP = 256, MODE = 0, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 0, TILED = true, KH = 8, KW = 5)),
+            ("pool_idx", sp!(MODE = 1, TILED = true, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 0, TILED = true, KH = i(5), KW = 5)),
+            ("pool_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 128, KH = 5, KW = 5)),
+            ("pool_idx", sp!(MODE = 1, TILED_VEC4 = true, KH = 5, KW = 5)),
+            ("pool_bw_idx", sp!(MODE = 0, TILED = true, KH = 3, KW = 3)),
+            ("pool_bw_idx", sp!(MODE = 2, TILED = true, KH = 3, KW = 3)),
+            ("pool_bw_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5)),
+            ("pool_bw_idx", sp!(MODE = 1, TILED_VEC4 = true, KH = 6, KW = 5)),
+            ("conv2d_depthwise", sp!(KH = 65536, KW = 65536)),
+            ("conv2d_depthwise", sp!(KH = 3, KW = 3, SW = 65536)),
+            ("conv2d_depthwise", sp!(KH = 3, KW = 0)),
+            ("conv2d_depthwise", sp!(KH = 8, KW = 3, SH = 1, SW = 1, TILED = true)),
+            ("conv2d_depthwise", sp!(KH = 3, KW = 3, SH = 2, SW = 1, TILED = true)),
+            ("conv2d_depthwise", sp!(KH = 1, KW = 3, SH = 1, SW = 1, TILED = true)),
+            ("conv2d_depthwise_grad", sp!(KH = 8, KW = 8, MODE = 1)),
+            ("conv2d_depthwise_grad", sp!(KH = 8, KW = 8, MODE = 0, VX4 = true)),
+            ("conv2d_depthwise_grad", sp!(KH = 0, KW = 3, MODE = 0, VX4 = true)),
+            ("conv2d_depthwise_grad", sp!(KH = 8, KW = 3, SH = 1, SW = 1, MODE = 0, TILED = true)),
+            ("conv2d_depthwise_grad", sp!(KH = 3, KW = 3, SH = 1, SW = 1, MODE = 0, S2 = true)),
+            ("bn_fused_fwd", sp!(REGS = 16)),
+            ("bn_fused_fwd", sp!(REGS = 4, WG = 128)),
+            ("bn_fused_bwd", sp!(REGS = 2)),
+            ("bn_fused_bwd", sp!(REGS = 8, WG = 512)),
+            ("gemm", sp!(BM = 65536)),
+            ("gemm", sp!(TM = 0)),
+            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, WG_RUN = 0)),
+            ("move_vec4", sp!(MODE = 2)),
+            ("move_vec4", sp!(RANK = 9)),
+            ("strided_transpose", sp!(EB = 1)),
+            ("strided_transpose", sp!(EB = 2)),
+            ("det_dfl_stats", sp!()),
+            ("det_dfl_stats", sp!(R = 16)),
+            ("det_dfl_stats", sp!(R = 0, MOMENTS = true, ENT = true)),
+            ("det_dfl_stats", sp!(R = 33, MOMENTS = true, ENT = true)),
+            ("detect", sp!()),
+            ("detect", sp!(R = 33)),
+            ("sites_decode", sp!()),
+            ("sites_decode", sp!(R = 33)),
+            ("muon_gemm", sp!(MODE = 3)),
+            ("muon_gemm", sp!(MODE = 0, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S8 = true)),
+            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S4 = true, S8 = true)),
+            ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16, DIAG_BIAS = true)),
+            ("muon_gemm", sp!(MODE = 0, BM = 64, BN = 128, TM = 4, TN = 8)),
+            ("muon_gemm", sp!(MODE = 1, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16)),
+            ("muon_gemm", sp!(MODE = 2, BM = 32, BN = 32, TM = 8, TN = 8)),
+            ("arg_reduce_rows", sp!(MODE = 3)),
+            ("reduce_var_rows", sp!(MODE = 3)),
+            ("gemm_sites", sp!(BM = 65536)),
+            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 5)),
+            ("coop_gemm", sp!(BK = 65536)),
+            ("coop_gemm_sites", sp!(BK = 65536)),
+            ("ew1", sp!(RANK = 9)),
+            ("move", sp!(EB = 0)),
+            ("scatter", sp!(RANK = 65536)),
+            ("scatter_vec4", sp!(RANK = 9)),
+            ("tal_topk", sp!(K = 65)),
+            ("tal_targets", sp!(K = 10, K2 = 65536)),
+            ("det_box", sp!(R = 33)),
         ];
-        for (name, spec) in &bad {
-            assert!(!precompilable(name, spec), "{name} {}", spec.describe());
+        for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
+            for (n, s) in cases {
+                assert_eq!(precompilable(n, s), want, "{n} {}", s.describe());
+            }
         }
     }
 }

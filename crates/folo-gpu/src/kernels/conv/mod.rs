@@ -1,33 +1,5 @@
-//! 2-D convolution, NCHW, with stride, padding, dilation, groups and fused bias + activation.
-//!
-//! Three paths:
-//! - **1×1, stride 1, no padding**: a plain batched GEMM per (image, group): `Y[n,g] = W[g] · X[n,g]`, with
-//!   `vec4` loads when `H·W` is a multiple of 4.
-//! - **Depthwise** (`groups == C_in`, `C_out` a multiple of `C_in`): a direct kernel, four adjacent outputs of a
-//!   row per thread (the GEMM view would have a single row per group).
-//! - **Everything else**: implicit GEMM. `M = C_out/groups`, `N = OH·OW`, `K = C_in/groups·KH·KW`; the GEMM
-//!   generator's `CONV` mode gathers the `B` tile straight from the image (each thread keeps one output pixel
-//!   for the whole K loop, so the index math is a few constant divisions per element), so no im2col buffer is
-//!   ever written. Weight `[C_out, C_in/groups, KH, KW]` is the row-major `A` matrix of each group as is.
-//!
-//! Gradients ([`conv2d_backward_input`], [`conv2d_backward_weight`]) reuse the same machinery:
-//! - **Input gradient**: fused 2×2 sub-pixel conv (`CONV_MODE` 1 with `SUBPIXEL` over `conv2d_subpixel_pack`) for
-//!   3×3 stride-2 dilation-1 convs (always on tensor cores, up to `C_in/groups <= 32` on regular kernels),
-//!   tap-masked stride phases (`CONV_MODE` 2 with `PHASE`) for other strided convs, tap-masked transposed conv
-//!   (`CONV_MODE` 2) for stride-1 convs, a transposed-A GEMM for 1×1 convs, and a direct depthwise kernel.
-//! - **Weight gradient**: division-free contiguous `vec4` per-image split-K `A·Bᵀ` GEMM (`CONV_MODE` 0, `TRANS_B`)
-//!   for 1×1 stride-1 unpadded convs, implicit GEMM (`CONV_MODE` 3, with `PER_IMG` per-image split-K and hoisted
-//!   column decoding when splits cover `N`) for windowed convs, `conv2d_wgrad_reduce` (`vec4` partial-slab sum),
-//!   and a direct depthwise kernel.
-//!
-//! Gradients take f32 or f16 operands (f32 accumulation either way; mixed-precision training). With tensor cores
-//! on, f16 input and weight gradients run on [`coop`](crate::kernels::coop) (narrow `M <= 16, N <= 32` stems take
-//! `C16X32`, shallow `M <= 16` weights take `C16X64`, `3→32` stems take `C32X32`, and `M <= 32, N <= 192` take
-//! `C32X64`), and the weight gradient can be written as f32 directly ([`conv2d_backward_weight_as`]).
-//!
-//! Files: `forward.rs` the forward ([`conv2d`], [`conv2d_cat`]); `split.rs` its split-K; `sites.rs` the forward
-//! at listed output pixels ([`conv2d_sites`]); `input_grad.rs` and `weight_grad.rs` the gradients;
-//! `depthwise.rs` the WGSL generators of the direct depthwise kernels (from `shaders/depthwise.wgsl`).
+//! 2-D convolution, NCHW, with stride, padding, dilation, groups and fused bias + activation, plus input and
+//! weight gradients.
 
 mod depthwise;
 mod forward;
@@ -41,16 +13,15 @@ pub use forward::{
 };
 pub use input_grad::conv2d_backward_input;
 pub(crate) use input_grad::{
-    PHASE_PIXEL, Phase, dx_tap_mask_load, dx_tap_mask_setup, phase_tap_mask_load, phase_tap_mask_setup,
-    subpixel_epilogue_coop, subpixel_epilogue_gemm,
+    PHASE_PIXEL, Phase, subpixel_epilogue_coop, subpixel_epilogue_gemm, subpixel_spec_params,
 };
 pub use sites::conv2d_sites;
-pub(crate) use sites::{SITES_BINDING, SITES_LIVE, forward_column, fwd_tap_mask_load, fwd_tap_mask_setup};
+pub(crate) use sites::{SITES_BINDING, SITES_LIVE, forward_column, tap_mask_load, tap_mask_setup};
 #[cfg(test)]
-pub(crate) use weight_grad::{LAST_ROUTE, WgradRoute};
+pub(crate) use weight_grad::{LAST_ROUTE, WgradRoute, finish_wgrad};
 pub(crate) use weight_grad::{
-    WgradPlan, can_pointwise_wgrad, finish_wgrad, plan_pointwise_wgrad, plan_wgrad_per_img, weight_grad_dims,
-    weight_grad_spec, wgrad_b_load, wgrad_b_setup, wgrad_b_units,
+    WgradPlan, can_pointwise_wgrad, plan_wgrad_launch, weight_grad_dims, wgrad_b_load, wgrad_b_setup,
+    wgrad_b_units, wgrad_dispatch_and_finish,
 };
 pub use weight_grad::{conv2d_backward_weight, conv2d_backward_weight_as};
 
@@ -64,17 +35,14 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &weight_grad::WGRAD_REDUCE,
 ];
 
-/// Whether a kernel list may ask for the direct depthwise forward with `spec` (`kernels::bounds`).
 pub(crate) fn depthwise_fits(spec: &Spec) -> bool {
     depthwise::forward_fits(spec)
 }
 
-/// Whether a kernel list may ask for the direct depthwise gradients with `spec` (`kernels::bounds`).
 pub(crate) fn depthwise_grad_fits(spec: &Spec) -> bool {
     depthwise::grad_fits(spec, weight_grad::MAX_DEPTHWISE_TAPS)
 }
 
-/// Whether a kernel list may ask for the split-K finish with `spec` (`kernels::bounds`).
 pub(crate) fn split_fits(spec: &Spec) -> bool {
     split::finish_fits(spec)
 }
@@ -138,8 +106,7 @@ impl Conv2dDesc {
         self.win.check_limits()
     }
 
-    /// [`Conv2dDesc::check_buffers`] for an input at `x`'s element `offset` with images `n_stride` elements apart
-    /// (each image's `C_in·H·W` contiguous).
+    /// Validates strided input, weight, bias, and output buffers and returns `(OH, OW)`.
     pub(crate) fn check_input_buffers(
         &self,
         input: (&wgpu::Buffer, usize, usize),
@@ -147,17 +114,18 @@ impl Conv2dDesc {
         bias: Option<&wgpu::Buffer>,
         y: &wgpu::Buffer,
     ) -> Result<(usize, usize)> {
-        let (oh, ow) = self.check_operands(input, weight, bias)?;
+        let (oh, ow) = self.check_operands(input, weight, bias, self.dtype)?;
         check_buf(y, prod(&[self.n, self.c_out, oh, ow])?, self.dtype, "conv2d output")?;
         Ok((oh, ow))
     }
 
-    /// [`Conv2dDesc::check_input_buffers`] without the output.
+    /// Validates strided input, weight, and optional bias (`bias_dt`) buffers and returns `(OH, OW)`.
     pub(crate) fn check_operands(
         &self,
         (x, offset, n_stride): (&wgpu::Buffer, usize, usize),
         weight: &wgpu::Buffer,
         bias: Option<&wgpu::Buffer>,
+        bias_dt: DType,
     ) -> Result<(usize, usize)> {
         self.validate()?;
         let (oh, ow) = self.output()?;
@@ -168,9 +136,8 @@ impl Conv2dDesc {
                 "conv2d: images {n_stride} elements apart overlap ({image} each)"
             )));
         }
-        // An empty batch (or empty images) reads nothing.
         let last = match self.n.checked_sub(1) {
-            Some(last_image) if image > 0 => last_image
+            Some(last_img) if image > 0 => last_img
                 .checked_mul(n_stride)
                 .and_then(|v| v.checked_add(offset)?.checked_add(image))
                 .ok_or_else(|| shape_err("conv2d: input extent overflows"))?,
@@ -184,13 +151,12 @@ impl Conv2dDesc {
             "conv2d weight",
         )?;
         if let Some(b) = bias {
-            check_buf(b, self.c_out, self.dtype, "conv2d bias")?;
+            check_buf(b, self.c_out, bias_dt, "conv2d bias")?;
         }
         Ok((oh, ow))
     }
 
-    /// Checks the operand buffers (input, weight and the `dtype` input storage; output and bias as `out`) and
-    /// returns `(OH, OW)`.
+    /// Checks dense operand buffers (input/weight as `self.dtype`; output/bias as `out`) and returns `(OH, OW)`.
     pub(crate) fn check_buffers(
         &self,
         x: &wgpu::Buffer,
@@ -199,31 +165,17 @@ impl Conv2dDesc {
         y: &wgpu::Buffer,
         out: DType,
     ) -> Result<(usize, usize)> {
-        self.validate()?;
-        let (oh, ow) = self.output()?;
-        let (kh, kw) = self.win.kernel;
-        check_buf(x, prod(&[self.n, self.c_in, self.h, self.w])?, self.dtype, "conv2d input")?;
-        check_buf(
-            weight,
-            prod(&[self.c_out, self.c_in / self.groups, kh, kw])?,
-            self.dtype,
-            "conv2d weight",
-        )?;
+        let img = prod(&[self.c_in, self.h, self.w])?;
+        let (oh, ow) = self.check_operands((x, 0, img), weight, bias, out)?;
         check_buf(y, prod(&[self.n, self.c_out, oh, ow])?, out, "conv2d output")?;
-        if let Some(b) = bias {
-            check_buf(b, self.c_out, out, "conv2d bias")?;
-        }
         Ok((oh, ow))
     }
 
-    /// The forward conv as a batched GEMM over `(image, group)`: `M = C_out/groups`, `N = OH·OW`,
-    /// `K = C_in/groups·KH·KW`, the weight as `A`, the image as `B` (gathered for non-1×1 kernels), a row bias.
+    /// Forward conv as a batched GEMM over `(image, group)`.
     pub(crate) fn gemm_view(&self, oh: usize, ow: usize, bias: bool) -> GemmDesc {
         let (kh, kw) = self.win.kernel;
         let (cin_g, cout_g) = (self.c_in / self.groups, self.c_out / self.groups);
-        let k_dim = cin_g * kh * kw;
-        let hw_in = self.h * self.w;
-        let hw_out = oh * ow;
+        let (k_dim, hw_in, hw_out) = (cin_g * kh * kw, self.h * self.w, oh * ow);
         let mut g = GemmDesc::new(cout_g, hw_out, k_dim, false, false, self.n);
         g.batch = (self.n, self.groups);
         g.lda = k_dim;
@@ -254,18 +206,16 @@ fn check_grad_desc(ctx: &GpuContext, d: &Conv2dDesc) -> Result<(usize, usize)> {
     d.output()
 }
 
-/// Whether an f16 gradient of `d` runs on tensor cores: the context has them on, and the conv is not depthwise
-/// (those have direct kernels).
 fn coop_grad(ctx: &GpuContext, d: &Conv2dDesc) -> bool {
     d.dtype == DType::F16 && ctx.tensor_cores() && !d.is_depthwise()
 }
 
-fn conv_spec(spec: Spec, d: &Conv2dDesc) -> Spec {
-    let (kh, kw) = d.win.kernel;
+/// Appends the conv window constants (`KH, KW, SH, SW, DH, DW, PH, PW`) to `spec`.
+pub(crate) fn conv_spec(spec: Spec, d: &Conv2dDesc) -> Spec {
     let mut spec = spec;
     for (name, v) in [
-        ("KH", kh as u32),
-        ("KW", kw as u32),
+        ("KH", d.win.kernel.0 as u32),
+        ("KW", d.win.kernel.1 as u32),
         ("SH", d.win.stride.0 as u32),
         ("SW", d.win.stride.1 as u32),
         ("DH", d.win.dilation.0 as u32),
