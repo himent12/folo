@@ -81,11 +81,11 @@ pub(crate) fn validate_checkpoint(
         )));
     }
     let resume_epoch = done.min(u32::MAX as u64) as u32;
-    let best = ckpt.best.fitness.filter(|f| f.is_finite()).and_then(|f| {
+    let best = ckpt.best.fitness.map(|f| f as f32).filter(|f| f.is_finite()).and_then(|map50_95| {
         u32::try_from(ckpt.best.epoch + 1)
             .ok()
             .filter(|&ep| ep <= resume_epoch)
-            .map(|epoch| BestEpoch { epoch, map50_95: f as f32 })
+            .map(|epoch| BestEpoch { epoch, map50_95 })
     });
     let auto_batch = ckpt_cfg
         .as_ref()
@@ -510,5 +510,43 @@ mod tests {
         assert_eq!(err.body.code, "invalid_config");
         assert!(err.body.message.contains("auto_batch"), "{}", err.body.message);
         store.shutdown();
+    }
+
+    #[test]
+    fn validate_checkpoint_ignores_f32_overflowing_fitness() {
+        use folo_core::rng::Rng;
+        use folo_nn::io::{
+            BestState, CheckpointParts, FileKind, Metadata, ModelConfig, RngState, save_checkpoint,
+        };
+        use folo_nn::optim::{Sgd, StandardGroups};
+        use folo_nn::{DecayKind, Linear, LrSchedule};
+
+        let dir = TestDir::new("resume-validate-f32-overflow");
+        let path = dir.join("last.folo");
+        let mut rng = Rng::seed(0);
+        let model = Linear::new(2, 2, true, &mut rng);
+        let optim = Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap();
+        let sched = LrSchedule::new(DecayKind::Cosine, 5, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
+        let meta =
+            Metadata::new(FileKind::Checkpoint, ModelConfig::new("n", 1).unwrap(), vec!["box".into()], 64)
+                .unwrap();
+        let rng_state = RngState { seed: 0, streams: [("data".to_string(), Rng::seed(0))].into() };
+        let train_cfg = serde_json::json!({ "epochs": 5 });
+        let parts = CheckpointParts {
+            model: &model,
+            ema: None,
+            optimizer: &optim,
+            schedule: &sched,
+            rng: &rng_state,
+            epoch: 2,
+            best: BestState { fitness: Some(1e100), epoch: 0 },
+            train_config: &train_cfg,
+        };
+        save_checkpoint(&path, &meta, &parts).unwrap();
+
+        let file = crate::engine::read_model_file(&path).unwrap();
+        let validated = super::validate_checkpoint(&file, "m_1", "last", Some(5)).unwrap();
+        assert_eq!(validated.resume_epoch, 2);
+        assert_eq!(validated.best, None);
     }
 }

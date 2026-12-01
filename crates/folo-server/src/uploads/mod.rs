@@ -206,7 +206,7 @@ impl Uploads {
 
     /// Validates `name` and `kind`/`format` (`400 invalid_body`) before checking persisted fingerprints.
     pub fn check_target(req: &CreateUpload) -> Result<()> {
-        check_field("name", &req.name)?;
+        check_field("name", req.name.trim())?;
         if req.kind == UploadKind::Model && req.format != DatasetFormat::Auto {
             return Err(bad_body("format only applies to kind dataset"));
         }

@@ -248,10 +248,10 @@ fn enrich_yolo_dangling_symlinks(
     push_dangling(report, reported, dangling_other, CheckKind::Other, FIX_LINK);
 }
 
-fn scan_coco_json_dir(
+fn scan_coco_json_dir<F: Fn(&Path) -> bool>(
     dir: &Path,
     found: &mut Vec<(PathBuf, String)>,
-    select: impl Fn(&[PathBuf], &Path) -> bool,
+    make_select: impl FnOnce(&[PathBuf]) -> F,
 ) {
     if let Some(msg) = dangling_link_message(dir) {
         found.push((dir.to_path_buf(), msg));
@@ -262,11 +262,12 @@ fn scan_coco_json_dir(
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| has_ext(p, "json")).collect();
-    for p in &entries {
-        if select(&entries, p)
-            && let Some(msg) = dangling_link_message(p)
+    let select = make_select(&entries);
+    for p in entries {
+        if select(&p)
+            && let Some(msg) = dangling_link_message(&p)
         {
-            found.push((p.clone(), msg));
+            found.push((p, msg));
         }
     }
 }
@@ -279,21 +280,25 @@ fn file_name_str(p: &Path) -> &str {
 /// `root`, following `folo-data`'s COCO discovery rules.
 pub fn coco_dangling_annotation_links(root: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
-    scan_coco_json_dir(&root.join("annotations"), &mut found, |all, p| {
-        let has_inst = all.iter().any(|q| file_name_str(q).starts_with("instances"));
-        let name = file_name_str(p);
-        if has_inst {
-            name.starts_with("instances")
-        } else {
-            !name.starts_with("captions") && !name.starts_with("person_keypoints")
+    scan_coco_json_dir(&root.join("annotations"), &mut found, |entries| {
+        let has_inst = entries.iter().any(|q| file_name_str(q).starts_with("instances"));
+        move |p| {
+            let name = file_name_str(p);
+            if has_inst {
+                name.starts_with("instances")
+            } else {
+                !name.starts_with("captions") && !name.starts_with("person_keypoints")
+            }
         }
     });
     for dir in
         std::iter::once(root.to_path_buf()).chain(["train", "val", "valid", "test"].map(|s| root.join(s)))
     {
-        scan_coco_json_dir(&dir, &mut found, |_, p| {
-            let n = file_name_str(p).to_ascii_lowercase();
-            n.contains("coco") || n.starts_with("instances") || n.contains("annotations")
+        scan_coco_json_dir(&dir, &mut found, |_| {
+            |p: &Path| {
+                let n = file_name_str(p).to_ascii_lowercase();
+                n.contains("coco") || n.starts_with("instances") || n.contains("annotations")
+            }
         });
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));

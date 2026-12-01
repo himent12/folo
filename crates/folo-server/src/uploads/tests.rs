@@ -218,11 +218,11 @@ fn check_rejects_bad_names_and_blank_or_control_fingerprints() {
     assert_eq!((trimmed.id.as_str(), trimmed.content), ("m_trimmed", None));
     assert_eq!((padded.id.as_str(), padded.content), ("m_padded", None));
 
-    let mut req = create_req(UploadKind::Model, "  ok  ");
+    let mut req = create_req(UploadKind::Model, "\tmodel\n");
     req.fingerprint = Some("  fp-exact  ".into());
     let u = uploads.create(&req).unwrap();
     let done = uploads.finish(&u.id).unwrap();
-    assert_eq!((done.name(), done.fingerprint()), ("ok", Some("  fp-exact  ")));
+    assert_eq!((done.name(), done.fingerprint()), ("model", Some("  fp-exact  ")));
     drop(done);
     uploads.shutdown();
 }
