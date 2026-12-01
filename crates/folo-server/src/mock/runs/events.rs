@@ -8,7 +8,7 @@ use folo_api::{CloudPhase, Epoch, LogLevel, LogLine, QueueEvent, RunEvent, RunSt
 use crate::mock::cloud::PHASE_S;
 use crate::util::{rfc3339, unix_now};
 
-use super::{SimRun, Snap, TICK, Timeline};
+use super::{SimRun, Snap, TICK};
 
 impl SimRun {
     fn log(&self, (level, message): (LogLevel, String)) -> RunEvent {
@@ -17,16 +17,18 @@ impl SimRun {
 
     fn msg_start(&self) -> (LogLevel, String) {
         let c = &self.config;
-        let message = format!(
-            "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
-            c.arch.as_str(),
-            self.device,
-            c.epochs,
-            c.batch,
-            c.imgsz,
-            self.spe
-        );
-        (LogLevel::Info, message)
+        (
+            LogLevel::Info,
+            format!(
+                "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
+                c.arch.as_str(),
+                self.device,
+                c.epochs,
+                c.batch,
+                c.imgsz,
+                self.spe
+            ),
+        )
     }
 
     fn msg_stopping() -> (LogLevel, String) {
@@ -34,8 +36,7 @@ impl SimRun {
     }
 
     fn msg_epoch(&self, ep: &Epoch) -> Vec<(LogLevel, String)> {
-        let e = ep.epoch;
-        let l = &ep.train_loss;
+        let (e, l) = (ep.epoch, &ep.train_loss);
         let mut out = vec![(
             LogLevel::Info,
             format!(
@@ -56,12 +57,14 @@ impl SimRun {
         match snap.status {
             RunStatus::Completed => {
                 let best = self.curve.best(self.epochs_done(snap));
-                let message = format!(
-                    "training complete: best epoch {} (mAP50-95 {:.3})",
-                    best.map_or(0, |b| b.epoch),
-                    best.map_or(0.0, |b| b.map50_95)
-                );
-                Some((LogLevel::Info, message))
+                Some((
+                    LogLevel::Info,
+                    format!(
+                        "training complete: best epoch {} (mAP50-95 {:.3})",
+                        best.map_or(0, |b| b.epoch),
+                        best.map_or(0.0, |b| b.map50_95)
+                    ),
+                ))
             }
             RunStatus::Stopped => {
                 Some((LogLevel::Info, format!("stopped at step {}; last checkpoint kept", snap.step)))
@@ -78,17 +81,10 @@ impl SimRun {
         }
     }
 
-    /// Log history of the current cycle, oldest first: the same lines the event stream sends, stamped with the
-    /// simulated times they happened at.
     pub fn logs(&self) -> Vec<LogLine> {
-        let snap = self.snap();
-        let per_epoch = match &self.timeline {
-            Timeline::Static { .. } => self.curve.real_epoch_s(),
-            Timeline::Live(c) => c.lock().unwrap().epoch_s,
-        };
+        let (snap, per_epoch) = (self.snap(), self.epoch_s());
         let line = |t: f64, (level, message): (LogLevel, String)| LogLine { t: rfc3339(t), level, message };
         let mut out = Vec::new();
-        // Training lines only exist once it started; a stop (even while queued) and the end are logged regardless.
         if let Some(started) = snap.started {
             out.push(line(started, self.msg_start()));
             for e in 1..=self.epochs_done(&snap) {
@@ -104,25 +100,15 @@ impl SimRun {
             out.push(line(t, m));
         }
         out.extend(self.cloud_lines(&snap).into_iter().map(|(t, m)| line(t, (LogLevel::Info, m))));
-        // Queue moves, merged in by time (the sort is stable, so lines of the same second keep their order).
         out.extend(self.notes.lock().unwrap().iter().cloned());
         out.sort_by(|a, b| a.t.cmp(&b.t));
         out
     }
 
-    /// A cloud run's phase lines up to `snap`, with the times their phases began: before the training at the fixed
-    /// steps of [`PHASE_S`], then when it starts, ends (or is stopped) and the run is released.
     fn cloud_lines(&self, snap: &Snap) -> Vec<(f64, String)> {
         let (Some(c), Some(cloud)) = (&self.cloud, self.cloud_at(snap)) else { return Vec::new() };
-        let epoch_s = match &self.timeline {
-            Timeline::Static { .. } => self.curve.real_epoch_s(),
-            Timeline::Live(clock) => clock.lock().unwrap().epoch_s(),
-        };
-        let trained = snap.started.map(|s| s + self.config.epochs as f64 * epoch_s);
-        let releasing = match snap.stop_requested {
-            Some(stop) => Some(stop),
-            None => trained.map(|t| t + PHASE_S),
-        };
+        let trained = snap.started.map(|s| s + self.config.epochs as f64 * self.epoch_s());
+        let releasing = snap.stop_requested.or_else(|| trained.map(|t| t + PHASE_S));
         let until = snap.finished.unwrap_or(snap.at);
         [
             (CloudPhase::Provisioning, Some(snap.created)),
@@ -141,7 +127,6 @@ impl SimRun {
         .collect()
     }
 
-    /// Events describing the change from `prev` to `now`.
     fn diff(&self, prev: &Snap, now: &Snap) -> Vec<RunEvent> {
         let mut out = Vec::new();
         let status = |s: &Snap| RunEvent::Status(self.status_event(s.status));
@@ -160,8 +145,6 @@ impl SimRun {
         {
             out.push(RunEvent::Queue(QueueEvent { position, waiting }));
         }
-        // A cloud run's hand-over: a line when its phase changes, its state whenever it changed (progress moves in
-        // tenths, the cost in cents).
         if let (Some(c), Some(before), Some(after)) = (&self.cloud, self.cloud_at(&prev), self.cloud_at(now))
             && before != after
         {
@@ -183,8 +166,7 @@ impl SimRun {
         if now.step > prev.step {
             out.push(RunEvent::Step(self.curve.step(now.step, now.eta_s.unwrap_or(0.0).round())));
         }
-        let (done_prev, done_now) = (self.epochs_done(&prev), self.epochs_done(now));
-        for e in done_prev + 1..=done_now {
+        for e in self.epochs_done(&prev) + 1..=self.epochs_done(now) {
             let ep = self.curve.epoch(e, self.epoch_duration(e));
             out.extend(self.msg_epoch(&ep).into_iter().map(|m| self.log(m)));
             out.push(RunEvent::Epoch(ep));
@@ -197,17 +179,13 @@ impl SimRun {
     }
 }
 
-/// Publishes a live run's events while it has subscribers; exits when the last one disconnects.
 pub(super) async fn ticker(run: Arc<SimRun>, mut last: Snap) {
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        // Hold `hub` across `snap`, `diff`, and `broadcast` (matching `subscribe`'s `hub -> clock` order) so
-        // lag-resync snapshots and fresh tail subscriptions never observe events out of order.
         let mut hub = run.hub.lock().unwrap();
-        let alive = !run.deleted.load(Ordering::SeqCst);
-        if alive && hub.receiver_count() > 0 {
+        if !run.deleted.load(Ordering::SeqCst) && hub.receiver_count() > 0 {
             let now = run.snap();
             let events = run.diff(&last, &now);
             last = now;

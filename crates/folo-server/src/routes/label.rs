@@ -1,22 +1,21 @@
 //! `/api/label`: labeling jobs, their images, runs, logs and live events, and exported datasets.
 
-use std::collections::VecDeque;
 use std::convert::Infallible;
 
-use axum::Json;
-use axum::extract::{FromRequest, Multipart, Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use folo_api::{
-    CreateLabelJob, ImportLabelImages, LabelAgentList, LabelDatasetRequest, LabelEvent, LabelImage,
-    LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJob, LabelJobList, LabelReviewResult,
-    ReviewLabelImages, RunLogs, StartLabeling, UpdateLabelImage, UpdateLabelJob,
+    CreateLabelJob, ImportLabelImages, LabelAgentList, LabelDatasetRequest, LabelEvent, LabelImagePage,
+    LabelImageStatus, LabelImagesAdded, LabelJobList, ReviewLabelImages, RunLogs, StartLabeling,
+    UpdateLabelImage, UpdateLabelJob,
 };
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::Stream;
 use serde::Deserialize;
 use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
 use crate::error::{ApiJson, ApiPath, ApiQuery, Error, Result};
@@ -26,62 +25,60 @@ use crate::store::SseFrame;
 use super::datasets::serve_image;
 use super::inference::{field_err, is_multipart};
 use super::{
-    DEFAULT_LIMIT, DEFAULT_LOG_LINES, KEEP_ALIVE, LogsParams, MAX_LIMIT, MAX_LOG_LINES, ThumbParams, blocking,
+    DEFAULT_LOG_LINES, LogsParams, MAX_LOG_LINES, MAX_UPLOAD_BYTES, Path1, Path2, St, ThumbParams, bad_query,
+    clamp_thumb, json, page_limit, resync_sse_frames, sse_response,
 };
 
-// ---- agent labeling ------------------------------------------------------------------------------------------------
-
-pub(super) async fn label_agents(State(st): State<AppState>) -> Result<Json<LabelAgentList>> {
-    // Probing runs each CLI's `--version`.
-    Ok(Json(LabelAgentList { agents: blocking(&st, |s| Ok(s.labeler()?.agents())).await? }))
+pub(super) fn routes() -> Router<AppState> {
+    let base = "/label/jobs";
+    Router::new()
+        .route(
+            "/label/agents",
+            get(handler!(json | s | Ok(LabelAgentList { agents: s.labeler()?.agents() }))),
+        )
+        .route(
+            base,
+            get(handler!(sync | s | Ok(LabelJobList { jobs: s.labeler()?.list() })))
+                .post(handler!(created |s, r: CreateLabelJob| s.labeler()?.create(r))),
+        )
+        .route(
+            "/label/jobs/{id}",
+            get(handler!(sync | s, id | s.labeler()?.get(id)))
+                .put(handler!(json |s, id, r: UpdateLabelJob| s.labeler()?.update(id, r)))
+                .delete(handler!(no_content | s, id | s.labeler()?.delete(id))),
+        )
+        .route(
+            "/label/jobs/{id}/images",
+            get(label_images).post(add_label_images).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/label/jobs/{id}/images/{image_id}",
+            get(label_image)
+                .put(handler!(json |s, id, i, r: UpdateLabelImage| s.labeler()?.update_image(id, i, r)))
+                .delete(handler!(no_content | s, id, i | s.labeler()?.delete_image(id, i))),
+        )
+        .route(
+            "/label/jobs/{id}/start",
+            post(handler!(json |s, id, r: StartLabeling| s.labeler()?.start(id, r))),
+        )
+        .route("/label/jobs/{id}/stop", post(handler!(sync | s, id | s.labeler()?.stop(id))))
+        .route(
+            "/label/jobs/{id}/review",
+            post(handler!(json |s, id, r: ReviewLabelImages| s.labeler()?.review(id, &r))),
+        )
+        .route("/label/jobs/{id}/events", get(label_events))
+        .route("/label/jobs/{id}/logs", get(label_logs))
+        .route(
+            "/label/jobs/{id}/dataset",
+            post(handler!(created |s, id, r: LabelDatasetRequest| s.label_dataset(id, r))),
+        )
 }
 
-pub(super) async fn label_jobs(State(st): State<AppState>) -> Result<Json<LabelJobList>> {
-    Ok(Json(LabelJobList { jobs: st.store.labeler()?.list() }))
-}
-
-pub(super) async fn create_label_job(
-    State(st): State<AppState>,
-    ApiJson(req): ApiJson<CreateLabelJob>,
-) -> Result<Response> {
-    let job = blocking(&st, move |s| s.labeler()?.create(req)).await?;
-    Ok((StatusCode::CREATED, Json(job)).into_response())
-}
-
-pub(super) async fn label_job(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<LabelJob>> {
-    Ok(Json(st.store.labeler()?.get(&id)?))
-}
-
-pub(super) async fn update_label_job(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(req): ApiJson<UpdateLabelJob>,
-) -> Result<Json<LabelJob>> {
-    Ok(Json(blocking(&st, move |s| s.labeler()?.update(&id, req)).await?))
-}
-
-pub(super) async fn delete_label_job(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<StatusCode> {
-    blocking(&st, move |s| s.labeler()?.delete(&id)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /api/label/jobs/{id}/images`: multipart uploads (one `image` part per file), or JSON naming a folder on
-/// the server's machine.
-pub(super) async fn add_label_images(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-    req: Request,
-) -> Result<Json<LabelImagesAdded>> {
+async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Json<LabelImagesAdded>> {
     st.store.labeler()?.get(&id)?;
     if !is_multipart(&req) {
         let ApiJson(body) = ApiJson::<ImportLabelImages>::from_request(req, &st).await?;
-        return Ok(Json(blocking(&st, move |s| s.labeler()?.add_folder(&id, &body.path)).await?));
+        return json(&st, move |s| s.labeler()?.add_folder(&id, &body.path)).await;
     }
     let mut mp = Multipart::from_request(req, &st).await?;
     let mut uploads = Vec::new();
@@ -96,34 +93,35 @@ pub(super) async fn add_label_images(
     if uploads.is_empty() {
         return Err(field_err("image", "missing (send one `image` file part per image)"));
     }
-    Ok(Json(blocking(&st, move |s| s.labeler()?.add_uploads(&id, uploads)).await?))
+    json(&st, move |s| s.labeler()?.add_uploads(&id, uploads)).await
 }
 
 #[derive(Deserialize)]
-pub(super) struct LabelImagesParams {
+struct LabelImagesParams {
     status: Option<String>,
     reviewed: Option<bool>,
-    /// Comma-separated image ids.
     ids: Option<String>,
-    /// An absolute path on the server's machine (only compared, never stored).
     path: Option<String>,
     #[serde(default)]
     offset: u64,
     limit: Option<u64>,
 }
 
-pub(super) async fn label_images(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+async fn label_images(
+    State(st): St,
+    ApiPath(id): Path1,
     ApiQuery(p): ApiQuery<LabelImagesParams>,
 ) -> Result<Json<LabelImagePage>> {
-    let status = match p.status.as_deref() {
-        None => None,
-        Some(s) => Some(LabelImageStatus::parse(s).ok_or_else(|| {
-            Error::new(StatusCode::BAD_REQUEST, "invalid_query", format!("unknown image status '{s}'"))
-                .hint("status is one of pending, labeling, labeled, failed")
-        })?),
-    };
+    let status = p
+        .status
+        .as_deref()
+        .map(|s| {
+            LabelImageStatus::parse(s).ok_or_else(|| {
+                bad_query(format!("unknown image status '{s}'"))
+                    .hint("status is one of pending, labeling, labeled, failed")
+            })
+        })
+        .transpose()?;
     let ids =
         p.ids.map(|ids| ids.split(',').map(str::trim).filter(|i| !i.is_empty()).map(String::from).collect());
     let q = crate::label::LabelImageQuery {
@@ -132,140 +130,60 @@ pub(super) async fn label_images(
         ids,
         path: p.path.map(std::path::PathBuf::from),
         offset: p.offset,
-        limit: p.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
+        limit: page_limit(p.limit),
     };
     if q.path.is_some() {
-        // Resolving `path` and every image's file touches the disk.
-        return Ok(Json(blocking(&st, move |s| s.labeler()?.query(&id, &q)).await?));
+        return json(&st, move |s| s.labeler()?.query(&id, &q)).await;
     }
     Ok(Json(st.store.labeler()?.query(&id, &q)?))
 }
 
-pub(super) async fn label_image(
-    State(st): State<AppState>,
-    ApiPath((id, image_id)): ApiPath<(String, String)>,
+async fn label_image(
+    State(st): St,
+    ApiPath((id, image_id)): Path2,
     ApiQuery(p): ApiQuery<ThumbParams>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let thumb = p.thumb.map(|t| t.clamp(16, 2048));
+    let thumb = clamp_thumb(p.thumb);
     serve_image(&st, &headers, move |s| s.labeler()?.image(&id, &image_id, thumb)).await
 }
 
-pub(super) async fn update_label_image(
-    State(st): State<AppState>,
-    ApiPath((id, image_id)): ApiPath<(String, String)>,
-    ApiJson(req): ApiJson<UpdateLabelImage>,
-) -> Result<Json<LabelImage>> {
-    Ok(Json(blocking(&st, move |s| s.labeler()?.update_image(&id, &image_id, req)).await?))
-}
-
-pub(super) async fn review_label_images(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(req): ApiJson<ReviewLabelImages>,
-) -> Result<Json<LabelReviewResult>> {
-    Ok(Json(blocking(&st, move |s| s.labeler()?.review(&id, &req)).await?))
-}
-
-pub(super) async fn delete_label_image(
-    State(st): State<AppState>,
-    ApiPath((id, image_id)): ApiPath<(String, String)>,
-) -> Result<StatusCode> {
-    blocking(&st, move |s| s.labeler()?.delete_image(&id, &image_id)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn start_labeling(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(req): ApiJson<StartLabeling>,
-) -> Result<Json<LabelJob>> {
-    Ok(Json(blocking(&st, move |s| s.labeler()?.start(&id, req)).await?))
-}
-
-pub(super) async fn stop_labeling(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<LabelJob>> {
-    Ok(Json(st.store.labeler()?.stop(&id)?))
-}
-
-pub(super) async fn label_logs(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+async fn label_logs(
+    State(st): St,
+    ApiPath(id): Path1,
     ApiQuery(p): ApiQuery<LogsParams>,
 ) -> Result<Json<RunLogs>> {
     let limit = p.limit.unwrap_or(DEFAULT_LOG_LINES).clamp(1, MAX_LOG_LINES);
-    // A labeling job's log has no cursor: `total` stays 0, which is left out of the answer.
-    let lines = blocking(&st, move |s| s.labeler()?.logs(&id, limit)).await?;
-    Ok(Json(RunLogs { lines, total: 0 }))
+    json(&st, move |s| Ok(RunLogs { lines: s.labeler()?.logs(&id, limit)?, total: 0 })).await
 }
 
-fn label_sse_frames<F>(
+fn label_sse_frames(
     initial: SseFrame,
     rx: broadcast::Receiver<SseFrame>,
-    resync: F,
-) -> impl Stream<Item = SseFrame>
-where
-    F: Fn() -> Option<(SseFrame, broadcast::Receiver<SseFrame>)> + Send + 'static,
-{
-    let mut pending = VecDeque::with_capacity(2);
-    pending.push_back(initial);
-    stream::unfold((pending, rx, resync), |(mut pending, mut rx, resync)| async move {
-        if let Some(frame) = pending.pop_front() {
-            return Some((frame, (pending, rx, resync)));
-        }
-        match rx.recv().await {
-            Ok(frame) => Some((frame, (pending, rx, resync))),
-            Err(RecvError::Closed) => None,
-            Err(RecvError::Lagged(_)) => {
-                // Atomically snapshot the job and advance to a tail-positioned receiver so stale buffered
-                // `job`/`image` frames never overwrite the resync snapshot or race with the client's reload.
-                let (job_frame, new_rx) = resync()?;
-                rx = new_rx;
-                pending.push_back(job_frame);
-                Some((SseFrame::label(&LabelEvent::Reload), (pending, rx, resync)))
-            }
-        }
+    resync: impl Fn() -> Option<(SseFrame, broadcast::Receiver<SseFrame>)> + Send + 'static,
+) -> impl Stream<Item = SseFrame> {
+    resync_sse_frames(initial, rx, move |_, _, pending| {
+        let (job_frame, new_rx) = resync()?;
+        pending.push_back(SseFrame::label(&LabelEvent::Reload));
+        pending.push_back(job_frame);
+        Some(Some(new_rx))
     })
 }
 
-/// `GET /api/label/jobs/{id}/events`: a `job` event, then live pre-serialized events until the client disconnects,
-/// the job is deleted or the server shuts down. A subscriber that falls behind receives a `reload` event followed
-/// by a fresh `job` snapshot from the live tail.
-pub(super) async fn label_events(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+async fn label_events(
+    State(st): St,
+    ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     let (initial, rx, job) = st.store.labeler()?.subscribe_sse(&id)?;
-    let mut shutdown = st.shutdown.subscribe();
-    let stopped = async move {
-        let _ = shutdown.wait_for(|v| *v).await;
-    };
-    let events = label_sse_frames(initial, rx, move || Labeler::resync_sse(&job))
-        .map(|frame| Ok(frame.to_sse()))
-        .take_until(stopped);
-    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("keep-alive")))
-}
-
-pub(super) async fn label_dataset(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(req): ApiJson<LabelDatasetRequest>,
-) -> Result<Response> {
-    let ds = blocking(&st, move |s| s.label_dataset(&id, req)).await?;
-    Ok((StatusCode::CREATED, Json(ds)).into_response())
+    Ok(sse_response(&st, label_sse_frames(initial, rx, move || Labeler::resync_sse(&job))))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use folo_api::{LabelCounts, LabelJobStatus, LabelUsage, LogLevel, LogLine};
-    use tokio::sync::{Notify, broadcast};
+    use folo_api::{LabelCounts, LabelJob, LabelJobStatus, LabelUsage, LogLevel, LogLine};
 
     use super::*;
+    use crate::routes::test_util::{assert_closed, assert_shared_sse, verify_sse_lag_resync};
 
     fn sample_job(name: &str, labeled: u64) -> LabelJob {
         LabelJob {
@@ -284,79 +202,33 @@ mod tests {
 
     #[tokio::test]
     async fn label_sse_lag_resyncs_to_live_tail_without_stale_buffered_frames() {
-        let (tx, rx1) = broadcast::channel::<SseFrame>(2);
-        let rx2 = tx.subscribe();
-        let initial = SseFrame::label(&LabelEvent::Job(Box::new(sample_job("before", 0))));
-        let _ = tx.send(SseFrame::label(&LabelEvent::Job(Box::new(sample_job("mid-1", 1)))));
-        let _ = tx.send(SseFrame::label(&LabelEvent::Job(Box::new(sample_job("mid-2", 1)))));
-        let _ = tx.send(SseFrame::label(&LabelEvent::Log(LogLine {
-            t: "2026-01-01T00:00:00Z".into(),
-            level: LogLevel::Info,
-            message: "stale-1".into(),
-        })));
-        let _ = tx.send(SseFrame::label(&LabelEvent::Job(Box::new(sample_job("stale-job", 1)))));
-
-        let resynced = Arc::new(AtomicUsize::new(0));
-        let ready = Arc::new(Notify::new());
-        let tx_slot = Arc::new(std::sync::Mutex::new(Some(tx.clone())));
-        let make_resync = || {
-            let tx_slot = tx_slot.clone();
-            let resynced = resynced.clone();
-            let ready = ready.clone();
-            move || {
-                let sub = tx_slot.lock().unwrap().as_ref()?.subscribe();
-                if resynced.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                    ready.notify_one();
-                }
-                Some((SseFrame::label(&LabelEvent::Job(Box::new(sample_job("after", 2)))), sub))
-            }
+        let job = |n, l| SseFrame::label(&LabelEvent::Job(Box::new(sample_job(n, l))));
+        let log = |m: &str| {
+            SseFrame::label(&LabelEvent::Log(LogLine {
+                t: "2026-01-01T00:00:00Z".into(),
+                level: LogLevel::Info,
+                message: m.into(),
+            }))
         };
-
-        let post = tokio::spawn({
-            let tx_slot = tx_slot.clone();
-            let ready = ready.clone();
-            async move {
-                ready.notified().await;
-                if let Some(tx) = tx_slot.lock().unwrap().take() {
-                    let _ = tx.send(SseFrame::label(&LabelEvent::Log(LogLine {
-                        t: "2026-01-01T00:00:01Z".into(),
-                        level: LogLevel::Info,
-                        message: "fresh".into(),
-                    })));
-                }
-            }
-        });
-        drop(tx);
-
-        let (frames1, frames2): (Vec<SseFrame>, Vec<SseFrame>) = tokio::join!(
-            label_sse_frames(initial.clone(), rx1, make_resync()).collect(),
-            label_sse_frames(initial, rx2, make_resync()).collect(),
-        );
-        post.await.unwrap();
-
-        assert_eq!(
-            frames1.iter().map(|f| f.event).collect::<Vec<_>>(),
-            ["job", "reload", "job", "log"],
-            "stale buffered job/log frames must not arrive after reload + resync snapshot"
-        );
-        let resync: LabelJob = serde_json::from_str(&frames1[2].data).unwrap();
-        assert_eq!((resync.name.as_str(), resync.counts.labeled), ("after", 2));
-        assert!(frames1[3].data.contains("fresh"));
-        assert!(Arc::ptr_eq(&frames1[3].data, &frames2[3].data));
-
-        // Deletion while lagged closes the stream cleanly without emitting stale buffered frames.
-        let (tx_del, rx_del) = broadcast::channel::<SseFrame>(1);
-        let _ = tx_del.send(SseFrame::new("log", "{}"));
-        let _ = tx_del.send(SseFrame::new("log", "{}"));
-        drop(tx_del);
-        let del: Vec<SseFrame> = label_sse_frames(
-            SseFrame::label(&LabelEvent::Job(Box::new(sample_job("before", 0)))),
-            rx_del,
-            || None,
+        let frames = verify_sse_lag_resync(
+            2,
+            job("before", 0),
+            vec![job("mid-1", 1), job("mid-2", 1), log("stale-1"), job("stale-job", 1)],
+            log("fresh"),
+            |initial, rx, sub| {
+                label_sse_frames(initial, rx, move || {
+                    Some((
+                        SseFrame::label(&LabelEvent::Job(Box::new(sample_job("after", 2)))),
+                        sub.as_ref()?()?,
+                    ))
+                })
+            },
         )
-        .collect()
         .await;
-        assert_eq!(del.iter().map(|f| f.event).collect::<Vec<_>>(), ["job"]);
+        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["job", "reload", "job", "log"]);
+        let resync: LabelJob = serde_json::from_str(&frames[2].data).unwrap();
+        assert_eq!((resync.name.as_str(), resync.counts.labeled), ("after", 2));
+        assert!(frames[3].data.contains("fresh"));
     }
 
     #[tokio::test]
@@ -371,31 +243,20 @@ mod tests {
                 path: None,
             })
             .unwrap();
-
-        let (init1, mut rx1, weak) = labeler.subscribe_sse(&job.id).unwrap();
-        let (_, mut rx2, _) = labeler.subscribe_sse(&job.id).unwrap();
-        assert_eq!(init1.event, "job");
-        let (snap, mut rx3) = Labeler::resync_sse(&weak).expect("alive job resyncs");
-        assert_eq!(snap.event, "job");
-
+        let (init, rx1, weak) = labeler.subscribe_sse(&job.id).unwrap();
+        let (_, rx2, _) = labeler.subscribe_sse(&job.id).unwrap();
+        let (snap, rx3) = Labeler::resync_sse(&weak).expect("alive job resyncs");
+        assert_eq!((init.event, snap.event), ("job", "job"));
+        let mut rxs = [rx1, rx2, rx3];
         labeler
             .update(
                 &job.id,
                 UpdateLabelJob { name: Some("cats-v2".into()), classes: None, instructions: None },
             )
             .unwrap();
-        let f1 = rx1.recv().await.unwrap();
-        let f2 = rx2.recv().await.unwrap();
-        let f3 = rx3.recv().await.unwrap();
-        assert_eq!(f1.event, "job");
-        assert!(f1.data.contains("cats-v2"));
-        assert!(Arc::ptr_eq(&f1.data, &f2.data), "concurrent subscribers share one Arc<str>");
-        assert!(Arc::ptr_eq(&f1.data, &f3.data), "resynced subscriber shares the same Arc<str>");
-
+        assert_shared_sse(&mut rxs, "job", "cats-v2").await;
         labeler.delete(&job.id).unwrap();
         assert!(Labeler::resync_sse(&weak).is_none());
-        assert!(matches!(rx1.recv().await, Err(broadcast::error::RecvError::Closed)));
-        assert!(matches!(rx2.recv().await, Err(broadcast::error::RecvError::Closed)));
-        assert!(matches!(rx3.recv().await, Err(broadcast::error::RecvError::Closed)));
+        assert_closed(rxs).await;
     }
 }

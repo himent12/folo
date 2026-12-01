@@ -9,7 +9,6 @@ use crate::util::unix_now;
 use super::{Curve, LiveClock, STOP_S, Snap};
 
 impl LiveClock {
-    /// A clock that started `offset_s` seconds ago.
     pub fn new(epoch_s: f64, queue_s: f64, hold_s: f64, looping: bool, offset_s: f64) -> LiveClock {
         let now = Instant::now();
         let origin = now.checked_sub(Duration::from_secs_f64(offset_s)).unwrap_or(now);
@@ -30,19 +29,11 @@ impl LiveClock {
         }
     }
 
-    /// The same clock, `running` for `tail_s` more seconds after the last epoch (a cloud run's collecting and
-    /// releasing).
     pub fn with_tail(mut self, tail_s: f64) -> LiveClock {
         self.tail_s = tail_s;
         self
     }
 
-    /// Seconds per epoch.
-    pub fn epoch_s(&self) -> f64 {
-        self.epoch_s
-    }
-
-    /// When a started run frees the training slot.
     pub(super) fn ends_at(&self, curve: &Curve) -> Instant {
         let end = match self.stop_at {
             Some(sa) => sa + STOP_S,
@@ -51,7 +42,6 @@ impl LiveClock {
         self.origin + Duration::from_secs_f64(end.max(0.0))
     }
 
-    /// The clock as if `d` had passed: its origin and the planned starts it knows move back by `d`.
     pub(super) fn pass(&mut self, d: Duration) {
         self.origin -= d;
         self.origin_wall -= d.as_secs_f64();
@@ -89,17 +79,19 @@ impl LiveClock {
                 queue: None,
                 at: self.origin_wall + t,
             };
-            let started = (t >= self.queue_s).then_some(self.origin_wall + self.queue_s);
+            let started_at = |at: f64| (at >= self.queue_s).then_some(self.origin_wall + self.queue_s);
             if let Some(lost) = self.lost_at.filter(|&l| t >= l) {
-                // A stop before the loss ended the training then: it never starts, or steps on, after the stop.
                 let ended = self.stop_at.map_or(lost, |sa| sa.min(lost));
-                let started = (ended >= self.queue_s).then_some(self.origin_wall + self.queue_s);
-                let finished = Some(self.origin_wall + lost);
-                return Snap { status: RunStatus::Failed, step: steps_at(ended), started, finished, ..base };
+                return Snap {
+                    status: RunStatus::Failed,
+                    step: steps_at(ended),
+                    started: started_at(ended),
+                    finished: Some(self.origin_wall + lost),
+                    ..base
+                };
             }
             if let Some(sa) = self.stop_at {
-                let started = (sa >= self.queue_s).then_some(self.origin_wall + self.queue_s);
-                let step = steps_at(sa);
+                let (started, step) = (started_at(sa), steps_at(sa));
                 if t < sa + STOP_S {
                     return Snap { status: RunStatus::Stopping, step, started, ..base };
                 }
@@ -107,8 +99,13 @@ impl LiveClock {
                     self.advance(sa + STOP_S + self.hold_s);
                     continue;
                 }
-                let finished = Some(self.origin_wall + sa + STOP_S);
-                return Snap { status: RunStatus::Stopped, step, started, finished, ..base };
+                return Snap {
+                    status: RunStatus::Stopped,
+                    step,
+                    started,
+                    finished: Some(self.origin_wall + sa + STOP_S),
+                    ..base
+                };
             }
             if t < self.queue_s {
                 let queue = self.queue.as_ref().map(|(ahead, all)| {
@@ -117,16 +114,27 @@ impl LiveClock {
                 });
                 return Snap { queue, ..base };
             }
+            let started = started_at(t);
             if t < run_end {
-                let step = steps_at(t);
-                return Snap { status: RunStatus::Running, step, started, eta_s: Some(run_end - t), ..base };
+                return Snap {
+                    status: RunStatus::Running,
+                    step: steps_at(t),
+                    started,
+                    eta_s: Some(run_end - t),
+                    ..base
+                };
             }
             if self.looping && t >= run_end + self.hold_s {
                 self.advance(run_end + self.hold_s);
                 continue;
             }
-            let finished = Some(self.origin_wall + run_end);
-            return Snap { status: RunStatus::Completed, step: total, started, finished, ..base };
+            return Snap {
+                status: RunStatus::Completed,
+                step: total,
+                started,
+                finished: Some(self.origin_wall + run_end),
+                ..base
+            };
         }
     }
 }

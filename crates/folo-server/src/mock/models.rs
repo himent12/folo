@@ -1,5 +1,4 @@
-//! Mock model output: fake detections and evaluations (PR curves, confusion matrix) consistent with a run's
-//! metrics.
+//! Mock model output: fake detections and evaluations (PR curves, confusion matrix) consistent with a run's metrics.
 
 use folo_api::{BBox, ClassMetrics, Model, ModelEval, PrCurve, ScoredBox, Split};
 
@@ -9,8 +8,7 @@ use crate::util::{Rng, fnv1a, noise};
 use super::datasets::DatasetEntry;
 use super::runs::{self, SimRun};
 
-/// Fake detections: the truth, jittered and occasionally missed or mislabelled, plus a few false positives. Better
-/// `quality` (0..1) gives tighter boxes, higher scores and fewer mistakes.
+/// Fake detections: the truth, jittered and occasionally missed or mislabelled, plus a few false positives.
 pub(super) fn fake_detections(
     truth: &[BBox],
     w: u32,
@@ -30,8 +28,7 @@ pub(super) fn fake_detections(
         if !r.chance(0.35 + 0.63 * quality) {
             continue;
         }
-        let (bw, bh) = (t.x2 - t.x1, t.y2 - t.y1);
-        let j = (1.0 - quality) * 0.22 + 0.015;
+        let ((bw, bh), j) = ((t.x2 - t.x1, t.y2 - t.y1), (1.0 - quality) * 0.22 + 0.015);
         let mut class = t.class;
         if classes.len() > 1 && r.chance((1.0 - quality) * 0.25) {
             class = r.below(classes.len() as u64) as u32;
@@ -83,24 +80,19 @@ pub(super) struct StaticModel {
     pub(super) basis: EvalBasis,
 }
 
-/// What a model's mock evaluation is derived from.
 #[derive(Clone)]
 pub(super) struct EvalBasis {
     per_class: Vec<ClassMetrics>,
-    /// The confidence the per-class precision and recall are taken at.
     best_f1_conf: Option<f32>,
-    /// Validation instances per class.
     counts: Vec<u64>,
     images: u32,
     seed: u64,
-    /// The evaluated dataset's id and name, the split evaluated and why, when it is not `val`.
     dataset: (String, String),
-    split: folo_api::Split,
+    split: Split,
     split_fallback: Option<folo_api::SplitFallback>,
 }
 
 impl EvalBasis {
-    /// From a run's best epoch and its dataset's validation split (train when there is none).
     pub(super) fn new(run: &SimRun, ds: &DatasetEntry) -> EvalBasis {
         let best = run.curve.best(run.epochs_done(&run.snap())).map_or(1, |b| b.epoch);
         let split = if ds.meta().splits.val > 0 { Split::Val } else { Split::Train };
@@ -112,24 +104,20 @@ impl EvalBasis {
                 *c += 1;
             }
         }
-        let val = run.curve.val(best);
-        let meta = ds.meta();
-        let used = if split == Split::Val { folo_api::Split::Val } else { folo_api::Split::Train };
+        let (val, meta) = (run.curve.val(best), ds.meta());
         EvalBasis {
             best_f1_conf: val.best_f1_conf,
             per_class: val.per_class,
             counts,
             images: page.total as u32,
             seed: fnv1a(run.id.as_bytes()),
-            split: used,
-            split_fallback: (used != folo_api::Split::Val).then(|| {
-                folo_api::SplitFallback::empty_split(folo_api::Split::Val, used, &meta.name, page.total)
-            }),
+            split,
+            split_fallback: (split != Split::Val)
+                .then(|| folo_api::SplitFallback::empty_split(Split::Val, split, &meta.name, page.total)),
             dataset: (meta.id.clone(), meta.name.clone()),
         }
     }
 
-    /// PR curves, confusion matrix and per-class metrics, consistent with each other.
     pub(super) fn eval(&self) -> ModelEval {
         let n = self.per_class.len();
         let recall: Vec<f32> = (0..=100).map(|i| i as f32 / 100.0).collect();
@@ -137,8 +125,6 @@ impl EvalBasis {
         let pr = per_class
             .iter_mut()
             .map(|m| {
-                // A wiggled `1 - r^k` envelope; its mean grows with k, so bisect k until the curve's AP is the class
-                // mAP50 the run reported for this epoch (the model page and the run page then agree).
                 let curve = |k: f32| {
                     let mut p: Vec<f32> = recall
                         .iter()
@@ -153,11 +139,11 @@ impl EvalBasis {
                     }
                     p
                 };
-                let mean = |p: &[f32]| p.iter().sum::<f32>() / p.len() as f32;
                 let (mut lo, mut hi) = (1e-3f32, 1e3f32);
                 for _ in 0..60 {
                     let mid = (lo * hi).sqrt();
-                    if mean(&curve(mid)) < m.map50 { lo = mid } else { hi = mid }
+                    let p = curve(mid);
+                    if p.iter().sum::<f32>() / (p.len() as f32) < m.map50 { lo = mid } else { hi = mid }
                 }
                 let precision: Vec<f32> = curve((lo * hi).sqrt()).into_iter().map(runs::r4).collect();
                 let ap50 = runs::r4(precision.iter().sum::<f32>() / precision.len() as f32);
@@ -165,7 +151,6 @@ impl EvalBasis {
                 PrCurve { class: m.class, recall: recall.clone(), precision, ap50 }
             })
             .collect();
-        // Rows: truth (+ background), columns: prediction (+ background).
         let mut confusion = vec![vec![0u32; n + 1]; n + 1];
         for (c, m) in self.per_class.iter().enumerate() {
             let total = self.counts.get(c).copied().unwrap_or(0) as f32;
@@ -173,7 +158,6 @@ impl EvalBasis {
             let wrong = ((total - tp) * 0.3).round();
             confusion[c][c] = tp as u32;
             if n > 1 && wrong > 0.0 {
-                // Spread the confusions over the other classes with deterministic weights.
                 let others: Vec<usize> = (0..n).filter(|&j| j != c).collect();
                 let w: Vec<f32> =
                     others.iter().map(|&j| 1.2 + noise(&[self.seed, c as u64, j as u64, 7])).collect();
@@ -193,11 +177,8 @@ impl EvalBasis {
             confusion[c][n] = (total as u32).saturating_sub(assigned);
         }
         for (j, m) in self.per_class.iter().enumerate() {
-            // precision = tp / column total, so the column holds tp / p predictions: tp, the confusions from other
-            // classes, and false positives on background. Confusions beyond that budget move back to "missed".
             let tp = confusion[j][j];
-            let p = m.precision.clamp(0.05, 1.0);
-            let budget = ((tp as f32 / p).round() as u32).saturating_sub(tp);
+            let budget = ((tp as f32 / m.precision.clamp(0.05, 1.0)).round() as u32).saturating_sub(tp);
             let from_others: u32 = (0..n).filter(|&c| c != j).map(|c| confusion[c][j]).sum();
             if from_others > budget {
                 let mut excess = from_others - budget;
@@ -211,10 +192,8 @@ impl EvalBasis {
             let from_others: u32 = (0..n).filter(|&c| c != j).map(|c| confusion[c][j]).sum();
             confusion[n][j] = budget - from_others;
         }
-        // Report the precision / recall the matrix actually implies, so every view of the eval agrees.
         for (c, m) in per_class.iter_mut().enumerate() {
-            let row: u32 = confusion[c].iter().sum();
-            let col: u32 = (0..=n).map(|r| confusion[r][c]).sum();
+            let (row, col): (u32, u32) = (confusion[c].iter().sum(), (0..=n).map(|r| confusion[r][c]).sum());
             if row > 0 {
                 m.recall = runs::r4(confusion[c][c] as f32 / row as f32);
             }
@@ -222,7 +201,6 @@ impl EvalBasis {
                 m.precision = runs::r4(confusion[c][c] as f32 / col as f32);
             }
         }
-        // The real evaluator's confusion thresholds (docs/METRICS.md §7).
         let thresholds = folo_vision::EvalConfig::default();
         ModelEval {
             pr,
@@ -244,38 +222,32 @@ impl EvalBasis {
 mod eval_tests {
     use super::*;
 
-    fn basis(per_class: &[(f32, f32)], counts: &[u64]) -> EvalBasis {
-        let per_class = per_class
-            .iter()
-            .enumerate()
-            .map(|(c, &(precision, recall))| ClassMetrics {
-                class: c as u32,
-                map50: 0.7,
-                map50_95: 0.5,
-                precision,
-                recall,
-            })
-            .collect();
-        EvalBasis {
-            per_class,
+    fn check(per_class: &[(f32, f32)], counts: &[u64]) {
+        let b = EvalBasis {
+            per_class: per_class
+                .iter()
+                .enumerate()
+                .map(|(c, &(precision, recall))| ClassMetrics {
+                    class: c as u32,
+                    map50: 0.7,
+                    map50_95: 0.5,
+                    precision,
+                    recall,
+                })
+                .collect(),
             best_f1_conf: Some(0.3),
             counts: counts.to_vec(),
             images: 10,
             seed: 1,
             dataset: ("ds_t".into(), "t".into()),
-            split: folo_api::Split::Val,
+            split: Split::Val,
             split_fallback: None,
-        }
-    }
-
-    /// Row sums equal instance counts and `per_class` precision / recall match the matrix.
-    fn check(b: &EvalBasis) {
-        let ev = b.eval();
-        let n = b.per_class.len();
+        };
+        let (ev, n) = (b.eval(), b.per_class.len());
         for c in 0..n {
             assert_eq!(ev.confusion[c].iter().map(|&v| v as u64).sum::<u64>(), b.counts[c], "row {c}");
-            let row: u32 = ev.confusion[c].iter().sum();
-            let col: u32 = (0..=n).map(|r| ev.confusion[r][c]).sum();
+            let (row, col): (u32, u32) =
+                (ev.confusion[c].iter().sum(), (0..=n).map(|r| ev.confusion[r][c]).sum());
             let tp = ev.confusion[c][c] as f32;
             if row > 0 {
                 assert!((ev.per_class[c].recall - tp / row as f32).abs() < 1e-3);
@@ -289,11 +261,10 @@ mod eval_tests {
 
     #[test]
     fn confusion_is_consistent() {
-        // Balanced, imbalanced (a rare class that receives many confusions), zero-count and single-class cases.
-        check(&basis(&[(0.9, 0.85), (0.8, 0.7), (0.7, 0.6)], &[400, 380, 390]));
-        check(&basis(&[(0.6, 0.4), (0.95, 0.9), (0.5, 0.3)], &[5000, 3, 1200]));
-        check(&basis(&[(0.9, 0.8), (0.9, 0.8)], &[100, 0]));
-        check(&basis(&[(0.05, 0.02)], &[50]));
-        check(&basis(&[(1.0, 1.0), (0.01, 0.01)], &[1, 1]));
+        check(&[(0.9, 0.85), (0.8, 0.7), (0.7, 0.6)], &[400, 380, 390]);
+        check(&[(0.6, 0.4), (0.95, 0.9), (0.5, 0.3)], &[5000, 3, 1200]);
+        check(&[(0.9, 0.8), (0.9, 0.8)], &[100, 0]);
+        check(&[(0.05, 0.02)], &[50]);
+        check(&[(1.0, 1.0), (0.01, 0.01)], &[1, 1]);
     }
 }

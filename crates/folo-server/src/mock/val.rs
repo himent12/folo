@@ -1,11 +1,10 @@
-//! Mock validation (`POST /api/val`, the MCP `val` tool): deterministic metrics derived from the model's own
-//! metrics, per class jittered by class name, so the same model on the same split always scores the same.
+//! Mock validation (`POST /api/val`, the MCP `val` tool): deterministic metrics derived from the model's metrics.
 
 use axum::http::StatusCode;
 use folo_api::{ClassMetrics, Split, ValMetrics, ValReport, ValRequest, ValTiming};
 
 use super::runs::{arch_spec, r3, r4};
-use super::{MockStore, quality_of};
+use super::{MockStore, quality_of, r2};
 use crate::error::{Error, Result};
 use crate::store::{
     ClassThreshold, ImageDiagnostics, OperatingPoint, Store, ThresholdCalibration, ValDiagConfig,
@@ -13,21 +12,6 @@ use crate::store::{
 };
 use crate::util::{fnv1a, noise};
 
-/// See the module docs.
-pub(super) fn val(store: &MockStore, req: ValRequest) -> Result<ValReport> {
-    val_extended(store, req, None).map(|v| v.report)
-}
-
-/// [`val`] with deterministic synthetic per-image error diagnostics when `diag` is `Some`.
-pub(super) fn val_with_diagnostics(
-    store: &MockStore,
-    req: ValRequest,
-    diag: Option<ValDiagConfig>,
-) -> Result<(ValReport, Option<ValDiagnostics>)> {
-    val_extended(store, req, diag).map(|v| (v.report, v.diagnostics))
-}
-
-/// [`val`] returning report, optional diagnostics, and calibrated per-class F1 thresholds.
 pub(super) fn val_extended(
     store: &MockStore,
     req: ValRequest,
@@ -45,8 +29,7 @@ pub(super) fn val_extended(
     {
         return bad(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}"));
     }
-    let model = store.get_model(&req.model_id)?;
-    let ds = store.dataset(&req.dataset_id)?;
+    let (model, ds) = (store.get_model(&req.model_id)?, store.dataset(&req.dataset_id)?);
     let meta = ds.meta();
     let images = match req.split {
         Split::Train => meta.splits.train,
@@ -54,14 +37,13 @@ pub(super) fn val_extended(
         Split::Test => meta.splits.test,
     };
     if images == 0 {
-        let msg = format!("dataset '{}' has no {} images", meta.id, req.split.as_str());
-        return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg));
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_dataset",
+            format!("dataset '{}' has no {} images", meta.id, req.split.as_str()),
+        ));
     }
-    let imgsz = req.imgsz.unwrap_or(model.imgsz);
-    let base = model.metrics;
-    let q = quality_of(&model);
-    // Training images score a little higher, a size far from the training size a little lower, and a high
-    // confidence threshold cuts recall.
+    let (imgsz, base, q) = (req.imgsz.unwrap_or(model.imgsz), model.metrics, quality_of(&model));
     let split_gain = if req.split == Split::Train { 1.06 } else { 1.0 };
     let size_gain = 1.0 - 0.15 * ((imgsz as f32 / model.imgsz as f32).ln().abs()).min(1.0);
     let conf_gain = 1.0 - 0.4 * req.conf.clamp(0.0, 1.0);
@@ -96,14 +78,13 @@ pub(super) fn val_extended(
         map50_95: mean(|c| c.map50_95),
         precision: mean(|c| c.precision),
         recall: mean(|c| c.recall),
-        // Detections below the NMS `conf` never count, so the operating point is at least that.
         best_f1_conf: (!per_class.is_empty())
             .then(|| r3(base.and_then(|m| m.best_f1_conf).unwrap_or(0.3).max(req.conf).min(1.0))),
         per_class,
     };
     let (.., inf_ms) = arch_spec(model.arch);
-    let per_image_ms = ((inf_ms * (imgsz as f64 / 640.0).powi(2) + 1.1) * 100.0).round() / 100.0;
-    let total_s = ((per_image_ms * images as f64 / 1000.0) * 100.0).round() / 100.0;
+    let per_image_ms = r2(inf_ms * (imgsz as f64 / 640.0).powi(2) + 1.1);
+    let total_s = r2(per_image_ms * images as f64 / 1000.0);
     let report = ValReport {
         model_id: model.id,
         dataset_id: meta.id.clone(),
@@ -128,12 +109,10 @@ fn mock_thresholds(report: &ValReport, seed: u64, min_conf: f32) -> ThresholdCal
         .per_class
         .iter()
         .map(|c| {
-            let jitter = 0.08 * noise(&[seed, u64::from(c.class) ^ 0x9e37]);
-            let best_conf = r3((global_conf + jitter).clamp(floor, 1.0));
-            let precision = c.precision.clamp(0.0, 1.0);
-            let recall = c.recall.clamp(0.0, 1.0);
-            let truths = (report.images.max(1) * 2) / report.val.per_class.len().max(1) as u64;
-            let truths = truths.max(1);
+            let best_conf =
+                r3((global_conf + 0.08 * noise(&[seed, u64::from(c.class) ^ 0x9e37])).clamp(floor, 1.0));
+            let (precision, recall) = (c.precision.clamp(0.0, 1.0), c.recall.clamp(0.0, 1.0));
+            let truths = ((report.images.max(1) * 2) / report.val.per_class.len().max(1) as u64).max(1);
             let preds = ((truths as f32) * (recall / precision.max(0.05))).round().max(0.0) as u64;
             ClassThreshold {
                 class: c.class,
@@ -154,31 +133,35 @@ fn mock_thresholds(report: &ValReport, seed: u64, min_conf: f32) -> ThresholdCal
     let global = if per_class.is_empty() {
         OperatingPoint::default()
     } else {
-        let p = report.val.precision.clamp(0.0, 1.0);
-        let r = report.val.recall.clamp(0.0, 1.0);
+        let (p, r) = (report.val.precision.clamp(0.0, 1.0), report.val.recall.clamp(0.0, 1.0));
         OperatingPoint { best_conf: global_conf, best_f1: f1_of(p, r), precision: p, recall: r }
     };
     ThresholdCalibration { global, per_class, macro_f1 }
 }
 
 fn mock_diagnostics(report: &ValReport, seed: u64, cfg: ValDiagConfig) -> ValDiagnostics {
-    let n = report.images.min(32) as usize;
-    let split = report.split.as_str();
+    let (n, split) = (report.images.min(32) as usize, report.split.as_str());
     let mut diags = Vec::with_capacity(n);
-    let (mut num_truths, mut num_preds, mut tp_all, mut fp_all, mut fn_all) = (0u64, 0u64, 0u64, 0u64, 0u64);
-    let (mut loc_all, mut cls_all, mut dup_all, mut bg_all, mut failing) = (0u64, 0u64, 0u64, 0u64, 0u64);
-    let (mut f1_sum, mut iou_weighted) = (0.0f64, 0.0f64);
+    let mut s = ValDiagnosticsSummary {
+        num_truths: 0,
+        num_preds: 0,
+        tp: 0,
+        fp: 0,
+        fn_count: 0,
+        localization_errors: 0,
+        class_confusions: 0,
+        duplicate_errors: 0,
+        background_fp: 0,
+        mean_f1: 0.0,
+        mean_tp_iou: 0.0,
+    };
+    let (mut failing, mut f1_sum, mut iou_weighted) = (0u64, 0.0f64, 0.0f64);
     for i in 0..n {
         let h = fnv1a(format!("{seed}:{split}:{i}").as_bytes());
-        let tp = ((h & 3) + 1) as u32;
-        let fn_count = ((h >> 2) % 3) as u32;
-        let loc = ((h >> 5) % 2) as u32;
-        let cls = ((h >> 7) % 2) as u32;
-        let dup = ((h >> 9) % 2) as u32;
-        let bg = ((h >> 11) % 2) as u32;
+        let (tp, fn_count) = (((h & 3) + 1) as u32, ((h >> 2) % 3) as u32);
+        let (loc, cls, dup, bg) =
+            (((h >> 5) % 2) as u32, ((h >> 7) % 2) as u32, ((h >> 9) % 2) as u32, ((h >> 11) % 2) as u32);
         let fp = loc + cls + dup + bg;
-        let truths = tp + fn_count;
-        let preds = tp + fp;
         let f1 = if 2 * tp + fp + fn_count == 0 {
             1.0
         } else {
@@ -192,8 +175,8 @@ fn mock_diagnostics(report: &ValReport, seed: u64, cfg: ValDiagConfig) -> ValDia
         let d = ImageDiagnostics {
             image_index: i as u64,
             image_id: Some(format!("images/{split}/{split}_{i:04}.jpg")),
-            num_truths: truths,
-            num_preds: preds,
+            num_truths: tp + fn_count,
+            num_preds: tp + fp,
             tp,
             fp,
             fn_count,
@@ -204,43 +187,29 @@ fn mock_diagnostics(report: &ValReport, seed: u64, cfg: ValDiagConfig) -> ValDia
             f1,
             mean_tp_iou,
         };
-        num_truths += u64::from(d.num_truths);
-        num_preds += u64::from(d.num_preds);
-        tp_all += u64::from(d.tp);
-        fp_all += u64::from(d.fp);
-        fn_all += u64::from(d.fn_count);
-        loc_all += u64::from(d.localization_errors);
-        cls_all += u64::from(d.class_confusions);
-        dup_all += u64::from(d.duplicate_errors);
-        bg_all += u64::from(d.background_fp);
-        if d.total_errors() > 0 {
-            failing += 1;
-        }
+        s.num_truths += u64::from(d.num_truths);
+        s.num_preds += u64::from(d.num_preds);
+        s.tp += u64::from(d.tp);
+        s.fp += u64::from(d.fp);
+        s.fn_count += u64::from(d.fn_count);
+        s.localization_errors += u64::from(d.localization_errors);
+        s.class_confusions += u64::from(d.class_confusions);
+        s.duplicate_errors += u64::from(d.duplicate_errors);
+        s.background_fp += u64::from(d.background_fp);
+        failing += u64::from(d.total_errors() > 0);
         f1_sum += f64::from(d.f1);
         iou_weighted += f64::from(d.mean_tp_iou) * f64::from(d.tp);
         diags.push(d);
     }
-    let mean_f1 = if diags.is_empty() { 1.0 } else { (f1_sum / diags.len() as f64) as f32 };
-    let mean_tp_iou = if tp_all > 0 { (iou_weighted / tp_all as f64) as f32 } else { 0.0 };
+    s.mean_f1 = if diags.is_empty() { 1.0 } else { (f1_sum / diags.len() as f64) as f32 };
+    s.mean_tp_iou = if s.tp > 0 { (iou_weighted / s.tp as f64) as f32 } else { 0.0 };
     ValDiagnostics {
         conf: cfg.conf,
         tp_iou: cfg.tp_iou,
         bg_iou: cfg.bg_iou,
         images_diagnosed: diags.len() as u64,
         failing_images: failing,
-        summary: ValDiagnosticsSummary {
-            num_truths,
-            num_preds,
-            tp: tp_all,
-            fp: fp_all,
-            fn_count: fn_all,
-            localization_errors: loc_all,
-            class_confusions: cls_all,
-            duplicate_errors: dup_all,
-            background_fp: bg_all,
-            mean_f1,
-            mean_tp_iou,
-        },
+        summary: s,
         worst_images: folo_vision::eval::worst_images(&diags, cfg.worst).into_iter().cloned().collect(),
     }
 }
