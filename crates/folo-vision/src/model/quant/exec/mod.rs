@@ -175,11 +175,16 @@ impl<'a> Int8<'a> {
                     .zip(out2[..total].par_chunks_exact_mut(hw))
                     .zip(out3[..total].par_chunks_exact_mut(hw))
                     .enumerate()
-                    .for_each(|(ig, ((o1, o2), o3))| {
-                        attn_simd::with_stack_or_heap::<u32, 1024, _>(hw, 0, |tmp| {
-                            run_plane(tmp, ig, o1, o2, o3)
-                        });
-                    });
+                    .for_each_init(
+                        || (hw > 1024).then(|| vec![0u32; hw]),
+                        |heap, (ig, ((o1, o2), o3))| match heap {
+                            Some(tmp) => run_plane(tmp, ig, o1, o2, o3),
+                            None => {
+                                let mut stack = [0u32; 1024];
+                                run_plane(&mut stack[..hw], ig, o1, o2, o3);
+                            }
+                        },
+                    );
             } else {
                 attn_simd::with_stack_or_heap::<u32, 1024, _>(hw, 0, |tmp| {
                     out1[..total]

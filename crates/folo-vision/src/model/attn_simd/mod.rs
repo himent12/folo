@@ -24,8 +24,8 @@ pub(crate) fn with_stack_or_heap<T: Copy, const N: usize, R>(
     init: T,
     f: impl FnOnce(&mut [T]) -> R,
 ) -> R {
-    let mut stack = [init; N];
     if len <= N {
+        let mut stack = [init; N];
         f(&mut stack[..len])
     } else {
         let mut heap = vec![init; len];

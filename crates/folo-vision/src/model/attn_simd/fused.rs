@@ -75,13 +75,12 @@ pub(crate) fn fused_attn_o_bnhd(
             |buf, (idx, dst)| run_tile(buf, idx / tph, (idx % tph) * tile_q, dst),
         );
     } else if work >= 500_000 {
-        let tiles: Vec<_> = out_slice
-            .chunks_exact_mut(n * hd)
-            .enumerate()
-            .flat_map(|(hi, ho)| {
-                ho.chunks_mut(tile_q * hd).enumerate().map(move |(ti, d)| (hi, ti * tile_q, d))
-            })
-            .collect();
+        let mut tiles = Vec::with_capacity(total_heads * n.div_ceil(tile_q));
+        for (hi, ho) in out_slice.chunks_exact_mut(n * hd).enumerate() {
+            for (ti, dst) in ho.chunks_mut(tile_q * hd).enumerate() {
+                tiles.push((hi, ti * tile_q, dst));
+            }
+        }
         tiles.into_par_iter().for_each_init(
             || Vec::with_capacity(tile_q * n),
             |buf, (hi, q0, dst)| run_tile(buf, hi, q0, dst),

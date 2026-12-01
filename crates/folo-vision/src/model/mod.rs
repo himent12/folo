@@ -633,7 +633,21 @@ macro_rules! impl_detector_common {
                 ($weight).dtype()
             }
 
-            /// Move every weight and buffer to `device` in place.
+            /// Move every weight and BatchNorm buffer to `device` in place (folo-nn's [`folo_nn::Module::to_device`]):
+            /// tensor identities, names, `requires_grad` and the train/eval and fused state are kept, so an optimizer
+            /// or EMA built over this model stays valid. Inputs must be on the same device; `forward` then runs
+            /// entirely there, and the outputs live there too.
+            ///
+            /// ```no_run
+            /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+            /// use folo_vision::model::{FoloModel, ModelConfig};
+            /// let dev = folo_gpu::init()?; // Device::Gpu(0)
+            /// let mut model = FoloModel::new(ModelConfig::new("n", 80)?)?;
+            /// model.to_device(dev)?;
+            /// model.fuse()?; // fused Conv + bias + SiLU kernels on the GPU
+            /// # Ok(())
+            /// # }
+            /// ```
             pub fn to_device(&mut self, device: folo_core::Device) -> folo_nn::Result<()> {
                 folo_nn::Module::to_device(self, device)
             }
