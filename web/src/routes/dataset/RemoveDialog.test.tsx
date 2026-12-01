@@ -5,7 +5,7 @@ import type { Run } from '$lib/api/types';
 import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import RemoveDialog, { runsImpact, writtenByServer } from './RemoveDialog';
-import { button, click, deferred, q, until, useDatasetDom } from './testHelpers';
+import { button, clearToasts, click, deferred, q, until, useDatasetDom } from './testHelpers';
 
 const mockRun = (name: string, status: Run['status'], dataset_id: string) => ({ name, status, config: { dataset_id } }) as Run;
 
@@ -108,7 +108,7 @@ describe('RemoveDialog', () => {
     for (const interrupt of [() => hub.epoch++, () => (hub.mode = 'connecting')]) {
       hub.mode = 'mock';
       goSpy.mockClear();
-      toast.items = [];
+      clearToasts();
       const g = deferred();
       vi.spyOn(env.api, 'deleteDataset').mockImplementationOnce(() => g.promise);
       env.open(RemoveDialog, { open: true, dataset: { ...userDs, id: 'ds_ep' } });

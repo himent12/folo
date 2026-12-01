@@ -227,8 +227,17 @@ export class ImagePager {
 
   #evict(keep?: number): void {
     while (this.#pages.size > this.maxPages) {
-      const keys = [...this.#pages.keys()];
-      const oldest = keys.find((p) => p !== keep && !this.#pageUpdaters.has(p)) ?? keys.find((p) => p !== keep);
+      let oldest: number | undefined;
+      let fallback: number | undefined;
+      for (const p of this.#pages.keys()) {
+        if (p === keep) continue;
+        if (!this.#pageUpdaters.has(p)) {
+          oldest = p;
+          break;
+        }
+        fallback ??= p;
+      }
+      oldest ??= fallback;
       if (oldest === undefined) break;
       const dropped = this.#pages.get(oldest);
       this.#pages.delete(oldest);

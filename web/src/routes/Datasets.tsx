@@ -562,15 +562,17 @@ css`
   @media (max-width: 767px) {
     .lt-sort { flex-basis: 100%; }
     .lt-sort :global(.select) { flex: 1; width: auto; }
-    .cards { display: none; }
-  }
-  @media (min-width: 768px) {
-    .phone-list { display: none; }
   }
   .cards {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
     gap: var(--space-4);
+  }
+  @media (min-width: 768px) {
+    .phone-list { display: none; }
+  }
+  @media (max-width: 767px) {
+    .cards { display: none; }
   }
   .state { display: flex; flex-direction: column; }
   .rows { display: block; }

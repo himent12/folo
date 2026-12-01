@@ -20,7 +20,7 @@ export interface DatasetDomEnv {
   unmount(): void;
 }
 
-const clearToasts = () => {
+export const clearToasts = () => {
   for (const t of [...toast.items]) toast.dismiss(t.id);
   toast.hold(false);
 };

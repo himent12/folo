@@ -7,7 +7,7 @@ import type { Dataset } from '$lib/api/types';
 import { router } from '$lib/router';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import { toast } from '$lib/ui/toast';
-import { button, click, deferred, pressKey, q, qa, submitForm, typeInput, until, useDatasetDom } from '../dataset/testHelpers';
+import { button, clearToasts, click, deferred, pressKey, q, qa, submitForm, typeInput, until, useDatasetDom } from '../dataset/testHelpers';
 import AddDatasetDialog from './AddDatasetDialog';
 import { pendingGeneration } from './changes';
 
@@ -52,7 +52,7 @@ describe('AddDatasetDialog', () => {
     expect(toast.items[0]).toMatchObject({ tone: 'info', title: 'Already registered as shapes' });
     expect(go).toHaveBeenCalledWith('/datasets/ds_shapes');
 
-    toast.items = [];
+    clearToasts();
     go = await register('D:/data/shapes-hard');
     expect(toast.items[0]?.title).toBe('Already registered as shapes-hard');
     expect(go).toHaveBeenCalledWith('/datasets/ds_shapes_hard');
@@ -60,7 +60,7 @@ describe('AddDatasetDialog', () => {
     env.open(AddDatasetDialog, { open: true });
     typeInput(pathInput(), '"D:\\data\\shapes"');
     expect(q<HTMLInputElement>('input[id$="-name"]').placeholder).toBe('shapes');
-    toast.items = [];
+    clearToasts();
     go = await register(' "D:\\data\\shapes" ', [{ id: 'ds_fasteners', name: 'fasteners' }]);
     expect(go).toHaveBeenCalledWith('/datasets/ds_shapes');
     expect(toast.items[0]).toMatchObject({ tone: 'success', title: 'Dataset registered' });
@@ -112,7 +112,7 @@ describe('AddDatasetDialog', () => {
     expect(q('.err').textContent).toContain('Label them first: an agent can draw the boxes in Label images.');
     expect(q('.err a')?.getAttribute('href')).toBe('#/datasets/label');
 
-    toast.items = [];
+    clearToasts();
     const ds = await env.api.dataset('ds_shapes');
     create.mockResolvedValueOnce({ ...ds, id: 'ds_new', name: 'bccd', splits: { train: 0, val: 0, test: 72 } });
     await register('D:/data/bccd/annotations/instances_test.json', [{ id: 'ds_shapes', name: 'shapes' }]);

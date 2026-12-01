@@ -244,9 +244,9 @@ describe('ImagePager', () => {
       total: 300,
       prefix: () => 'alpha',
       onRead: async () => {
-        calls++;
-        if (calls === 1) await g1.promise;
-        if (calls === 2) await g2.promise;
+        const my = ++calls;
+        if (my === 1) await g1.promise;
+        else if (my === 2) await g2.promise;
       },
     });
     const rf = new ImagePager('ds_reload_find', undefined, 0);
