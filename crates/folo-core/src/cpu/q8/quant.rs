@@ -150,7 +150,13 @@ mod tests {
         let k = w.len() / o.max(1);
         let (mut q, mut scales) = (vec![0i8; w.len()], vec![0f32; o]);
         for r in 0..o {
-            scales[r] = quantize_row_scalar(&w[r * k..(r + 1) * k], &mut q[r * k..(r + 1) * k]);
+            let row = &w[r * k..(r + 1) * k];
+            let m = row.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s = if m > 0.0 { m / 127.0 } else { 1.0 };
+            scales[r] = s;
+            for (d, &v) in q[r * k..(r + 1) * k].iter_mut().zip(row) {
+                *d = (v / s).round().clamp(-127.0, 127.0) as i8;
+            }
         }
         (q, scales)
     }

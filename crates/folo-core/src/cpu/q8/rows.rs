@@ -151,6 +151,7 @@ pub(super) fn image_rows(xs: &[C4<'_>], img: usize, h: usize, w: usize, cv: &QCo
             }
             &srcs_stack[..groups]
         } else {
+            srcs_heap.reserve(groups);
             srcs_heap.extend(iter);
             &srcs_heap
         }

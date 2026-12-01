@@ -31,19 +31,30 @@ macro_rules! define_3x3_strip_isa {
                 unsafe {
                     let (mut p0, mut p1, mut p2) = (slots[0].add(col), slots[1].add(col), slots[2].add(col));
                     let mut ap = a;
-                    for _ in 0..groups {
-                        for base in [p0, p1, p2] {
-                            let taps = if IS_S2 {
-                                let od = base.add(ev_w);
-                                [od, base, od.add(1)]
+                    macro_rules! tap {
+                        ($bp:expr, $aoff:expr) => {
+                            load_and_dp_256!($dp_mode, _mm256_loadu_si256, VECS, z, $bp, ap.add(($aoff) * MR), c);
+                        };
+                    }
+                    macro_rules! row {
+                        ($base:expr, $aoff:expr) => {
+                            if IS_S2 {
+                                let od = ($base).add(ev_w);
+                                tap!(od, $aoff);
+                                tap!($base, $aoff + 1);
+                                tap!(od.add(1), $aoff + 2);
                             } else {
-                                [base, base.add(1), base.add(2)]
-                            };
-                            for (k, tp) in taps.into_iter().enumerate() {
-                                load_and_dp_256!($dp_mode, _mm256_loadu_si256, VECS, z, tp, ap.add(k * MR), c);
+                                tap!($base, $aoff);
+                                tap!(($base).add(1), $aoff + 1);
+                                tap!(($base).add(2), $aoff + 2);
                             }
-                            ap = ap.wrapping_add(3 * MR);
-                        }
+                        };
+                    }
+                    for _ in 0..groups {
+                        row!(p0, 0);
+                        row!(p1, 3);
+                        row!(p2, 6);
+                        ap = ap.wrapping_add(9 * MR);
                         p0 = p0.wrapping_add(group_stride);
                         p1 = p1.wrapping_add(group_stride);
                         p2 = p2.wrapping_add(group_stride);
