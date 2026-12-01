@@ -3,11 +3,11 @@
 //! handling, `--confine`, the blocking pool, the hints in MCP words and the one-line summaries.
 
 use base64::Engine as _;
-use folo_api::{LabelDatasetRequest, LabelJobStatus, LabelOutcome, StartLabeling};
-use http::StatusCode;
+use folo_api::{LabelDatasetRequest, LabelOutcome, StartLabeling};
 use rmcp::model::ContentBlock;
 
-use super::results::{Output, fit_page, out, page_of_window, page_window, short};
+use super::curate::not_supported;
+use super::results::{Output, enum_word, fit_page, out, page_of_window, page_window, short};
 use crate::errors::{Error, invalid_arguments};
 use crate::label::hints::{self, Front};
 use crate::label::{BoxEdit, Labels, looks_absolute};
@@ -61,12 +61,12 @@ impl Inner {
     /// the confinement cannot check there).
     fn confine_reads(&self, doing: &str) -> Result<(), Error> {
         if self.opts.confine && self.labels.is_remote() {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_supported",
-                format!("{doing} is not available with --confine through `folo serve` (it reads image files there)"),
-            )
-            .hint("run `folo mcp --confine` on the data dir itself (no server), or without --confine"));
+            return Err(not_supported(
+                format!(
+                    "{doing} is not available with --confine through `folo serve` (it reads image files there)"
+                ),
+                "run `folo mcp --confine` on the data dir itself (no server), or without --confine",
+            ));
         }
         Ok(())
     }
@@ -177,7 +177,7 @@ impl Inner {
         let id = a.job_id;
         let r = self.labels(move |l| l.stop_run(&id)).await?;
         let summary =
-            format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, status_name(r.status));
+            format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, enum_word(r.status));
         out(&r, summary)
     }
 
@@ -193,7 +193,7 @@ impl Inner {
         let mut summary = format!(
             "{} {}: {}/{} labeled, {} failed, {} reviewed",
             r.id,
-            status_name(r.status),
+            enum_word(r.status),
             c.labeled,
             c.images,
             c.failed,
@@ -316,13 +316,5 @@ impl Inner {
             r.dataset_id
         );
         out(&r, summary)
-    }
-}
-
-fn status_name(s: LabelJobStatus) -> &'static str {
-    match s {
-        LabelJobStatus::Idle => "idle",
-        LabelJobStatus::Running => "running",
-        LabelJobStatus::Stopping => "stopping",
     }
 }

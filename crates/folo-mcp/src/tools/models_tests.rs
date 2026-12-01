@@ -1,346 +1,70 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::Options;
 use crate::proxy::HttpStore;
-use crate::server::FoloMcp;
+use crate::tools::tests::harness::{
+    CountingListener, LoopbackServer, call_code, call_ok, json_merge, mock_mcp, png_bytes, proxy_mcp,
+    proxy_mcp_features,
+};
 use folo_server::Store;
 
-/// `list_models`, `list_runs`, `list_label_jobs`, `list_benchmarks`, `val`, and `predict_batch` validate
-/// paging and argument ranges before hitting the store or proxy server, keeping embedded and `--server`
-/// error codes identical even when the server is unreachable.
+/// `list_models`, `list_runs`, `list_label_jobs`, `list_benchmarks`, `val`, `export`, `filter_dataset`,
+/// `predict`, and `predict_batch` validate paging and argument ranges before hitting the store or proxy server.
 #[tokio::test]
 async fn tools_validate_paging_and_args_before_proxy_access() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_bg = Arc::clone(&hits);
-    let accept = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            hits_bg.fetch_add(1, Ordering::SeqCst);
-            drop(stream);
-        }
-    });
-    let http = Arc::new(HttpStore::new(&url, None));
+    let listener = CountingListener::start().await;
     let home = folo_test_support::TestDir::new("mcp-upfront-validation");
-    let opts = Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let server = FoloMcp::new(http.clone(), Some(http), opts);
+    let server = proxy_mcp(&listener.url, home.path(), false);
 
-    let bad_page = || PageArgs { limit: Some(0), cursor: None };
-    let bad_cursor = || PageArgs { limit: Some(10), cursor: Some("bogus".into()) };
-    assert_eq!(server.inner.list_models(bad_page()).await.err().unwrap().body.code, "invalid_arguments");
-    assert_eq!(server.inner.list_models(bad_cursor()).await.err().unwrap().body.code, "invalid_arguments");
-    assert_eq!(
-        server
-            .inner
-            .list_runs(ListRunsArgs { status: None, limit: Some(0), cursor: None })
-            .await
-            .err()
-            .unwrap()
-            .body
-            .code,
-        "invalid_arguments"
-    );
-    assert_eq!(server.inner.list_label_jobs(bad_page()).await.err().unwrap().body.code, "invalid_arguments");
-    assert_eq!(server.inner.list_benchmarks(bad_page()).await.err().unwrap().body.code, "invalid_arguments");
-
-    // `val` rejects bad `imgsz` before touching the proxy.
-    let val_err = server
-        .inner
-        .val(
-            ValArgs {
-                model_id: "m_1".into(),
-                dataset_id: "ds_1".into(),
-                split: folo_api::Split::Val,
-                imgsz: Some(33),
-                conf: 0.001,
-                iou: 0.7,
-                diagnostics: false,
-                worst: None,
-                diag_conf: None,
-                diag_tp_iou: None,
-                diag_bg_iou: None,
-            },
-            &mut Progress::none(),
-        )
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(val_err.body.code, "invalid_arguments");
-
-    // `export` rejects conflicting `dynamic` / `dynamic_batch` and non-ONNX axis flags before hitting proxy.
-    for (format, dynamic, dynamic_batch) in [
-        (folo_api::ExportFormat::Onnx, true, Some(false)),
-        (folo_api::ExportFormat::FoloF16, false, Some(false)),
+    for (tool, args) in [
+        ("list_models", json!({ "limit": 0 })),
+        ("list_models", json!({ "limit": 10, "cursor": "bogus" })),
+        ("list_runs", json!({ "limit": 0 })),
+        ("list_label_jobs", json!({ "limit": 0 })),
+        ("list_benchmarks", json!({ "limit": 0 })),
+        ("val", json!({ "model_id": "m_1", "dataset_id": "ds_1", "imgsz": 33 })),
+        ("export", json!({ "model_id": "m_1", "format": "onnx", "dynamic": true, "dynamic_batch": false })),
+        ("export", json!({ "model_id": "m_1", "format": "folo-f16", "dynamic_batch": false })),
+        ("filter_dataset", json!({ "dataset_id": "ds_1", "name": "filtered", "min_width": 0 })),
+        ("predict_batch", json!({ "model_id": "m_missing", "paths": [] })),
+        ("predict_batch", json!({ "model_id": "m_missing" })),
+        ("predict_batch", json!({ "model_id": "m_missing", "paths": ["a.jpg"], "glob": "*.jpg" })),
     ] {
-        let exp_err = server
-            .inner
-            .export(ExportArgs {
-                model_id: "m_1".into(),
-                format,
-                decode: false,
-                dynamic,
-                dynamic_batch,
-                dynamic_hw: None,
-                half: false,
-            })
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(exp_err.body.code, "invalid_arguments");
+        assert_eq!(call_code(&server, tool, args).await, "invalid_arguments", "{tool}");
     }
 
-    // `filter_dataset` rejects zero image dimension bounds upfront before hitting proxy.
-    let filter_err = server
-        .inner
-        .filter_dataset(FilterDatasetArgs {
-            dataset_id: "ds_1".into(),
-            name: "filtered".into(),
-            format: None,
-            include_classes: None,
-            exclude_classes: None,
-            normalize: ClassNormalizeMode::Exact,
-            compact_classes: false,
-            splits: None,
-            min_box_area: None,
-            max_box_area: None,
-            min_box_width_px: None,
-            min_box_height_px: None,
-            max_box_width_px: None,
-            max_box_height_px: None,
-            min_width: Some(0),
-            min_height: None,
-            max_width: None,
-            max_height: None,
-            drop_empty_images: false,
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(filter_err.body.code, "invalid_arguments");
-
-    // `predict_batch` rejects empty paths, both paths+glob, or neither before looking up `model_id`.
-    for (paths, glob) in
-        [(Some(vec![]), None), (None, None), (Some(vec!["a.jpg".into()]), Some("*.jpg".into()))]
-    {
-        let err = server
-            .inner
-            .predict_batch(
-                PredictBatchArgs {
-                    model_id: "m_missing".into(),
-                    paths,
-                    glob,
-                    conf: Some(0.25),
-                    iou: 0.7,
-                    tile: None,
-                    tile_overlap: None,
-                    tile_full_image: None,
-                    tta: false,
-                    tta_scales: None,
-                    tta_hflip: None,
-                    thresholds_path: None,
-                    per_class_conf: None,
-                },
-                &mut Progress::none(),
-            )
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.body.code, "invalid_arguments");
-    }
-
-    // `predict` rejects blank `model_id`, empty `image_base64`, blank `dataset_id`/`image_id`, and invalid
-    // `tile`/`tta` combinations identically on both embedded and proxied backends before hitting the store.
-    let embedded = FoloMcp::new(
-        Arc::new(folo_server::MockStore::new()),
-        None,
-        Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
+    let embedded = mock_mcp(home.path(), false);
     for backend in [&server, &embedded] {
         for args in [
-            PredictArgs {
-                model_id: "   ".into(),
-                image_path: None,
-                image_base64: Some("AAAA".into()),
-                dataset_id: None,
-                image_id: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: None,
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: false,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            PredictArgs {
-                model_id: "m_1".into(),
-                image_path: None,
-                image_base64: Some("".into()),
-                dataset_id: None,
-                image_id: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: None,
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: false,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            PredictArgs {
-                model_id: "m_1".into(),
-                image_path: None,
-                image_base64: None,
-                dataset_id: Some("  ".into()),
-                image_id: Some("img_1".into()),
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: None,
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: false,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            PredictArgs {
-                model_id: "m_1".into(),
-                image_path: None,
-                image_base64: Some("AAAA".into()),
-                dataset_id: None,
-                image_id: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: Some(640),
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: true,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            PredictArgs {
-                model_id: "m_1".into(),
-                image_path: None,
-                image_base64: Some("AAAA".into()),
-                dataset_id: None,
-                image_id: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: None,
-                tile_overlap: Some(0.2),
-                tile_full_image: None,
-                tta: false,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            PredictArgs {
-                model_id: "m_1".into(),
-                image_path: None,
-                image_base64: Some("AAAA".into()),
-                dataset_id: None,
-                image_id: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                max_det: 10,
-                tile: None,
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: false,
-                tta_scales: Some(vec![1.0]),
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
+            json!({ "model_id": "   ", "image_base64": "AAAA" }),
+            json!({ "model_id": "m_1", "image_base64": "" }),
+            json!({ "model_id": "m_1", "dataset_id": "  ", "image_id": "img_1" }),
+            json!({ "model_id": "m_1", "image_base64": "AAAA", "tile": 640, "tta": true }),
+            json!({ "model_id": "m_1", "image_base64": "AAAA", "tile_overlap": 0.2 }),
+            json!({ "model_id": "m_1", "image_base64": "AAAA", "tta_scales": [1.0] }),
         ] {
-            let err = backend.inner.predict(args).await.err().unwrap();
-            assert_eq!(err.body.code, "invalid_arguments");
+            assert_eq!(call_code(backend, "predict", args).await, "invalid_arguments");
         }
     }
 
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "invalid arguments must never hit the proxy server");
-    accept.abort();
-    let _ = accept.await;
+    assert_eq!(listener.hits(), 0, "invalid arguments must never hit the proxy server");
+    listener.stop().await;
 
-    // `predict_batch` records the same `invalid_arguments` failure code for a zero-byte file across both
-    // embedded and proxied backends (never hitting the server with an empty multipart `image`).
     let empty_img = home.join("empty.jpg");
     std::fs::write(&empty_img, b"").unwrap();
-    let model_id = folo_server::MockStore::new().list_models().unwrap()[0].id.clone();
-    let mock_server = folo_server::Server::new(Arc::new(folo_server::MockStore::new()), Default::default());
-    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_url = format!("http://{}", http_listener.local_addr().unwrap());
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let http_task = tokio::spawn(mock_server.serve(http_listener, async move {
-        let _ = stop_rx.await;
-    }));
-    let proxied_live = FoloMcp::new(
-        Arc::new(HttpStore::new(&http_url, None)),
-        Some(Arc::new(HttpStore::new(&http_url, None))),
-        Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
+    let mock_store: Arc<dyn Store> = Arc::new(folo_server::MockStore::new());
+    let model_id = mock_store.list_models().unwrap()[0].id.clone();
+    let srv = LoopbackServer::start(mock_store).await;
+    let proxied_live = proxy_mcp(&srv.url, home.path(), false);
+    let args = json!({ "model_id": model_id, "paths": [empty_img.to_string_lossy()] });
     for backend in [&embedded, &proxied_live] {
-        let res = backend
-            .inner
-            .predict_batch(
-                PredictBatchArgs {
-                    model_id: model_id.clone(),
-                    paths: Some(vec![empty_img.to_string_lossy().into_owned()]),
-                    glob: None,
-                    conf: Some(0.25),
-                    iou: 0.7,
-                    tile: None,
-                    tile_overlap: None,
-                    tile_full_image: None,
-                    tta: false,
-                    tta_scales: None,
-                    tta_hflip: None,
-                    thresholds_path: None,
-                    per_class_conf: None,
-                },
-                &mut Progress::none(),
-            )
-            .await
-            .unwrap();
-        let failed = res.value["failed"].as_array().unwrap();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0]["code"], "invalid_arguments");
+        let failed = call_ok(backend, "predict_batch", args.clone()).await["failed"].clone();
+        assert_eq!(
+            (failed.as_array().unwrap().len(), failed[0]["code"].as_str()),
+            (1, Some("invalid_arguments"))
+        );
     }
-    let _ = stop_tx.send(());
-    let _ = http_task.await;
+    srv.shutdown().await;
 }
 
 /// Blank or dot-only resource IDs (`""`, `"."`, `".."`) return the same `<resource>_not_found` error across
@@ -348,110 +72,40 @@ async fn tools_validate_paging_and_args_before_proxy_access() {
 #[tokio::test]
 async fn proxied_blank_and_dot_resource_ids_match_embedded_not_found() {
     let home = folo_test_support::TestDir::new("mcp-blank-id-parity");
-    let mock_server = folo_server::Server::new(Arc::new(folo_server::MockStore::new()), Default::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(mock_server.serve(listener, async move {
-        let _ = stop_rx.await;
-    }));
-    let embedded = FoloMcp::new(
-        Arc::new(folo_server::MockStore::new()),
-        None,
-        Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
-    let http = Arc::new(HttpStore::new(&url, None));
-    let proxied = FoloMcp::new(
-        http.clone(),
-        Some(http),
-        Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
+    let srv = LoopbackServer::start(Arc::new(folo_server::MockStore::new())).await;
+    let embedded = mock_mcp(home.path(), false);
+    let proxied = proxy_mcp(&srv.url, home.path(), false);
 
     let real_store = Arc::new(folo_server::RealStore::open(home.join("real")).device("cpu"));
-    let real_srv = folo_server::Server::new(real_store, Default::default());
-    let rl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let rurl = format!("http://{}", rl.local_addr().unwrap());
-    let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
-    let rtask = tokio::spawn(real_srv.serve(rl, async move {
-        let _ = rrx.await;
-    }));
-    let rhttp = Arc::new(HttpStore::new(&rurl, None));
-    let benches = crate::bench::Benchmarks::Http(rhttp.clone());
-    let labels = crate::label::Labels::Http(rhttp);
+    let real_srv = LoopbackServer::start(real_store.clone()).await;
+    let rhttp = Arc::new(HttpStore::new(&real_srv.url, None));
+    let (benches, labels) =
+        (crate::bench::Benchmarks::Http(rhttp.clone()), crate::label::Labels::Http(rhttp));
 
     for bad in ["", ".", ".."] {
         for backend in [&embedded, &proxied] {
-            assert_eq!(
-                backend
-                    .inner
-                    .get_dataset(DatasetIdArgs { dataset_id: bad.into() })
-                    .await
-                    .err()
-                    .unwrap()
-                    .body
-                    .code,
-                "dataset_not_found",
-                "get_dataset({bad:?})"
-            );
-            assert_eq!(
-                backend
-                    .inner
-                    .run_status(RunStatusArgs { run_id: bad.into(), log_lines: 0 })
-                    .await
-                    .err()
-                    .unwrap()
-                    .body
-                    .code,
-                "run_not_found",
-                "run_status({bad:?})"
-            );
-            assert_eq!(
-                backend
-                    .inner
-                    .export(ExportArgs {
-                        model_id: bad.into(),
-                        format: folo_api::ExportFormat::Onnx,
-                        decode: false,
-                        dynamic: false,
-                        dynamic_batch: None,
-                        dynamic_hw: None,
-                        half: false,
-                    })
-                    .await
-                    .err()
-                    .unwrap()
-                    .body
-                    .code,
-                "model_not_found",
-                "export({bad:?})"
-            );
+            for (tool, args, want) in [
+                ("get_dataset", json!({ "dataset_id": bad }), "dataset_not_found"),
+                ("run_status", json!({ "run_id": bad, "log_lines": 0 }), "run_not_found"),
+                ("export", json!({ "model_id": bad, "format": "onnx" }), "model_not_found"),
+            ] {
+                assert_eq!(call_code(backend, tool, args).await, want, "{tool}({bad:?})");
+            }
         }
-        let b = benches.clone();
-        let bad_s = bad.to_string();
-        let b_err = tokio::task::spawn_blocking(move || b.get(&bad_s)).await.unwrap().unwrap_err();
-        assert_eq!(b_err.body.code, "bench_not_found", "bench.get({bad:?})");
-        let l = labels.clone();
-        let bad_s = bad.to_string();
-        let l_err = tokio::task::spawn_blocking(move || l.job(&bad_s)).await.unwrap().unwrap_err();
-        assert_eq!(l_err.body.code, "label_job_not_found", "labels.job({bad:?})");
+        let (b, l, s1, s2) = (benches.clone(), labels.clone(), bad.to_string(), bad.to_string());
+        assert_eq!(
+            tokio::task::spawn_blocking(move || b.get(&s1)).await.unwrap().unwrap_err().body.code,
+            "bench_not_found"
+        );
+        assert_eq!(
+            tokio::task::spawn_blocking(move || l.job(&s2)).await.unwrap().unwrap_err().body.code,
+            "label_job_not_found"
+        );
     }
 
-    let _ = rtx.send(());
-    let _ = rtask.await;
-    let _ = stop_tx.send(());
-    let _ = task.await;
+    real_srv.shutdown().await;
+    real_store.shutdown();
+    srv.shutdown().await;
 }
 
 /// Proxied `predict` refuses `tile`/`tta` against an older server without `predict_options` (`not_implemented`),
@@ -469,231 +123,94 @@ async fn proxied_predict_gates_and_forwards_tile_and_tta_options() {
         .images[0]
         .id
         .clone();
-    let mock_server = folo_server::Server::new(mock_store, Default::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(mock_server.serve(listener, async move {
-        let _ = stop_rx.await;
-    }));
-    let opts = Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
+    let srv = LoopbackServer::start(mock_store).await;
+    let ds_base = json!({ "model_id": model_id, "dataset_id": ds_id, "image_id": image_id, "max_det": 10 });
 
     // 1. Older server without `predict_options`: refused with `not_implemented`.
-    let old_http = Arc::new(HttpStore::new(&url, None).assume_features(vec![]));
-    let old_mcp = FoloMcp::new(old_http.clone(), Some(old_http), opts.clone());
-    let err = old_mcp
-        .inner
-        .predict(PredictArgs {
-            model_id: model_id.clone(),
-            image_path: None,
-            image_base64: None,
-            dataset_id: Some(ds_id.clone()),
-            image_id: Some(image_id.clone()),
-            conf: Some(0.25),
-            iou: 0.7,
-            max_det: 10,
-            tile: Some(320),
-            tile_overlap: Some(0.2),
-            tile_full_image: Some(true),
-            tta: false,
-            tta_scales: None,
-            tta_hflip: None,
-            thresholds_path: None,
-            per_class_conf: None,
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err.body.code, "not_implemented");
+    let old_mcp = proxy_mcp_features(&srv.url, home.path(), false, &[]);
+    let tiled_req =
+        json_merge(ds_base.clone(), json!({ "tile": 320, "tile_overlap": 0.2, "tile_full_image": true }));
+    assert_eq!(call_code(&old_mcp, "predict", tiled_req).await, "not_implemented");
 
-    // 2. Current server announcing `predict_options`: forwards `tile` (JSON) and `tta` (multipart).
-    let live_http = Arc::new(HttpStore::new(&url, None));
-    let live_mcp = FoloMcp::new(live_http.clone(), Some(live_http), opts);
-    let tiled = live_mcp
-        .inner
-        .predict(PredictArgs {
-            model_id: model_id.clone(),
-            image_path: None,
-            image_base64: None,
-            dataset_id: Some(ds_id.clone()),
-            image_id: Some(image_id.clone()),
-            conf: Some(0.25),
-            iou: 0.7,
-            max_det: 10,
-            tile: Some(320),
-            tile_overlap: Some(0.2),
-            tile_full_image: Some(false),
-            tta: false,
-            tta_scales: None,
-            tta_hflip: None,
-            thresholds_path: None,
-            per_class_conf: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(tiled.value["model_id"], model_id);
+    // 2. Current server: forwards `tile` (JSON) and `tta` (multipart) and enforces model-dependent bounds.
+    let live_mcp = proxy_mcp(&srv.url, home.path(), false);
+    let tiled = call_ok(
+        &live_mcp,
+        "predict",
+        json_merge(ds_base.clone(), json!({ "tile": 320, "tile_overlap": 0.2, "tile_full_image": false })),
+    )
+    .await;
+    assert_eq!(tiled["model_id"], model_id);
+    let bad_tta = json_merge(ds_base, json!({ "tta": true, "tta_scales": [200.0], "tta_hflip": false }));
+    assert_eq!(call_code(&live_mcp, "predict", bad_tta).await, "invalid_config");
 
-    // JSON path reaches the server with `tta` and triggers model-dependent `invalid_config` (scale > 8192).
-    let json_bad = live_mcp
-        .inner
-        .predict(PredictArgs {
-            model_id: model_id.clone(),
-            image_path: None,
-            image_base64: None,
-            dataset_id: Some(ds_id),
-            image_id: Some(image_id),
-            conf: Some(0.25),
-            iou: 0.7,
-            max_det: 10,
-            tile: None,
-            tile_overlap: None,
-            tile_full_image: None,
-            tta: true,
-            tta_scales: Some(vec![200.0]),
-            tta_hflip: Some(false),
-            thresholds_path: None,
-            per_class_conf: None,
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(json_bad.body.code, "invalid_config");
-
-    let img = folo_data::Image::new(32, 32, [128, 128, 128]);
-    let png = folo_data::encode(&img, folo_data::ImageFormat::Png).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-    let tta = live_mcp
-        .inner
-        .predict(PredictArgs {
-            model_id: model_id.clone(),
-            image_path: None,
-            image_base64: Some(b64.clone()),
-            dataset_id: None,
-            image_id: None,
-            conf: Some(0.25),
-            iou: 0.7,
-            max_det: 10,
-            tile: None,
-            tile_overlap: None,
-            tile_full_image: None,
-            tta: true,
-            tta_scales: Some(vec![1.0]),
-            tta_hflip: Some(true),
-            thresholds_path: None,
-            per_class_conf: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(tta.value["model_id"], model_id);
-
-    // Multipart path forwards `tile` and rejects excessive tile grids (> MAX_PREDICT_TILES).
-    let mp_bad = live_mcp
-        .inner
-        .predict(PredictArgs {
-            model_id: model_id.clone(),
-            image_path: None,
-            image_base64: Some(b64),
-            dataset_id: None,
-            image_id: None,
-            conf: Some(0.25),
-            iou: 0.7,
-            max_det: 10,
-            tile: Some(1),
-            tile_overlap: Some(0.0),
-            tile_full_image: Some(false),
-            tta: false,
-            tta_scales: None,
-            tta_hflip: None,
-            thresholds_path: None,
-            per_class_conf: None,
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(mp_bad.body.code, "invalid_config");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes(32, 32, [128, 128, 128]));
+    let b64_base = json!({ "model_id": model_id, "image_base64": b64, "max_det": 10 });
+    let tta_req =
+        json_merge(b64_base.clone(), json!({ "tta": true, "tta_scales": [1.0], "tta_hflip": true }));
+    assert_eq!(call_ok(&live_mcp, "predict", tta_req).await["model_id"], model_id);
+    let bad_tile = json_merge(b64_base, json!({ "tile": 1, "tile_overlap": 0.0, "tile_full_image": false }));
+    assert_eq!(call_code(&live_mcp, "predict", bad_tile).await, "invalid_config");
 
     // `predict_batch` rejects model-incompatible `tta_scales` upfront before reading images.
-    let batch_bad = live_mcp
-        .inner
-        .predict_batch(
-            PredictBatchArgs {
-                model_id: model_id.clone(),
-                paths: Some(vec!["does-not-exist.png".into()]),
-                glob: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                tile: None,
-                tile_overlap: None,
-                tile_full_image: None,
-                tta: true,
-                tta_scales: Some(vec![200.0]),
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            &mut Progress::none(),
-        )
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(batch_bad.body.code, "invalid_arguments");
+    assert_eq!(
+        call_code(&live_mcp, "predict_batch", json!({ "model_id": model_id, "paths": ["does-not-exist.png"], "tta": true, "tta_scales": [200.0] })).await,
+        "invalid_arguments"
+    );
 
-    // Mixed `predict_batch`: one oversized image triggering per-image `invalid_config` (tile limit) is recorded
-    // in `failed` without discarding valid images before or after it.
-    let small_a = home.join("small_a.png");
-    let huge = home.join("huge.png");
-    let small_b = home.join("small_b.png");
-    let small_png =
-        folo_data::encode(&folo_data::Image::new(32, 32, [64, 64, 64]), folo_data::ImageFormat::Png).unwrap();
-    let huge_png =
-        folo_data::encode(&folo_data::Image::new(640, 640, [64, 64, 64]), folo_data::ImageFormat::Png)
-            .unwrap();
+    // Mixed `predict_batch`: per-image `invalid_config` recorded in `failed` while valid images succeed.
+    let (small_a, huge, small_b) =
+        (home.join("small_a.png"), home.join("huge.png"), home.join("small_b.png"));
+    let small_png = png_bytes(32, 32, [64, 64, 64]);
     std::fs::write(&small_a, &small_png).unwrap();
-    std::fs::write(&huge, &huge_png).unwrap();
+    std::fs::write(&huge, png_bytes(640, 640, [64, 64, 64])).unwrap();
     std::fs::write(&small_b, &small_png).unwrap();
-    let mixed = live_mcp
-        .inner
-        .predict_batch(
-            PredictBatchArgs {
-                model_id,
-                paths: Some(vec![
-                    small_a.to_string_lossy().into_owned(),
-                    huge.to_string_lossy().into_owned(),
-                    small_b.to_string_lossy().into_owned(),
-                ]),
-                glob: None,
-                conf: Some(0.25),
-                iou: 0.7,
-                tile: Some(32),
-                tile_overlap: Some(0.0),
-                tile_full_image: Some(false),
-                tta: false,
-                tta_scales: None,
-                tta_hflip: None,
-                thresholds_path: None,
-                per_class_conf: None,
-            },
-            &mut Progress::none(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(mixed.value["processed"], 2, "{}", mixed.value);
-    assert_eq!(mixed.value["failed_total"], 1, "{}", mixed.value);
-    assert_eq!(mixed.value["failed"][0]["code"], "invalid_config", "{}", mixed.value);
-    let uri = mixed.value["details_uri"].as_str().unwrap();
-    let batch_id = uri.strip_prefix("folo://predictions/").unwrap();
+    let paths: Vec<_> =
+        [&small_a, &huge, &small_b].iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let mixed = call_ok(
+        &live_mcp,
+        "predict_batch",
+        json!({ "model_id": model_id, "paths": paths, "tile": 32, "tile_overlap": 0.0, "tile_full_image": false }),
+    )
+    .await;
+    assert_eq!((mixed["processed"].as_u64(), mixed["failed_total"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(mixed["failed"][0]["code"], "invalid_config", "{mixed}");
+    let batch_id = mixed["details_uri"].as_str().unwrap().strip_prefix("folo://predictions/").unwrap();
     let parsed = live_mcp.inner.batches.lock().unwrap().get(batch_id).unwrap();
     let imgs = parsed["images"].as_array().unwrap();
     assert_eq!(imgs.len(), 3);
-    assert!(imgs[0]["error"].is_null() && imgs[2]["error"].is_null(), "{parsed}");
-    assert_eq!(imgs[1]["error"]["code"], "invalid_config", "{parsed}");
+    assert!(
+        imgs[0]["error"].is_null()
+            && imgs[2]["error"].is_null()
+            && imgs[1]["error"]["code"] == "invalid_config"
+    );
 
-    let _ = stop_tx.send(());
-    let _ = task.await;
+    srv.shutdown().await;
+}
+
+#[test]
+fn read_image_and_read_thresholds_preserve_metadata_error_mappings() {
+    let dir = folo_test_support::TestDir::new("mcp-read-bounded-meta");
+    let missing = dir.join("missing.bin");
+    for err in [super::read_image(&missing).unwrap_err(), super::read_thresholds(&missing).unwrap_err()] {
+        assert_eq!((err.status.as_u16(), err.body.code.as_str()), (404, "path_not_found"));
+        assert!(err.body.message.ends_with("does not exist"), "{}", err.body.message);
+        assert!(err.body.hint.is_none(), "{:?}", err.body.hint);
+    }
+
+    // Embedded NUL causes a non-`NotFound` (`InvalidInput`) `std::fs::metadata` failure on Unix and Windows.
+    let invalid = std::path::Path::new("bad\0path");
+    let img_err = super::read_image(invalid).unwrap_err();
+    assert_eq!((img_err.status.as_u16(), img_err.body.code.as_str()), (404, "path_not_found"));
+    assert_eq!(img_err.body.message, format!("{} does not exist", folo_api::json::path(invalid)));
+    assert!(img_err.body.hint.is_none());
+
+    let thr_err = super::read_thresholds(invalid).unwrap_err();
+    assert_eq!((thr_err.status.as_u16(), thr_err.body.code.as_str()), (500, "internal"));
+    assert!(
+        thr_err.body.message.starts_with(&format!("reading {}:", folo_api::json::path(invalid))),
+        "{}",
+        thr_err.body.message
+    );
+    assert!(thr_err.body.hint.is_none());
 }

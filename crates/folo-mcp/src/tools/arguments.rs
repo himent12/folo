@@ -7,21 +7,34 @@ use serde_json::Value;
 use super::results::{MAX_NAME_CHARS, short};
 use crate::errors::{Error, invalid_arguments};
 
-/// The object schema `s` stands for: itself, its `$ref` target in `root`'s `$defs`, or the object branch of an
-/// `anyOf` / `oneOf` (how schemars writes `Option<T>`).
-fn object_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
-    if s.contains_key("properties") {
-        return Some(s);
+/// Resolves a schema through `$ref` and `anyOf`/`oneOf`/`allOf` branches until `direct` matches.
+fn resolve_schema<'a>(
+    s: &'a JsonObject,
+    root: &'a JsonObject,
+    direct: fn(&'a JsonObject, &'a JsonObject) -> Option<&'a JsonObject>,
+) -> Option<&'a JsonObject> {
+    if let Some(found) = direct(s, root) {
+        return Some(found);
     }
-    if let Some(r) = s.get("$ref").and_then(Value::as_str) {
-        let name = r.rsplit('/').next()?;
+    if let Some(name) = s.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
         let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
-        return object_schema(defs.get(name)?.as_object()?, root);
+        return resolve_schema(defs.get(name)?.as_object()?, root, direct);
     }
-    ["anyOf", "oneOf", "allOf"].iter().filter_map(|k| s.get(*k)?.as_array()).flatten().find_map(|b| {
-        let b = b.as_object()?;
-        object_schema(b, root)
-    })
+    ["anyOf", "oneOf", "allOf"]
+        .iter()
+        .filter_map(|k| s.get(*k)?.as_array())
+        .flatten()
+        .find_map(|b| resolve_schema(b.as_object()?, root, direct))
+}
+
+/// The object schema `s` stands for (directly, via `$ref`, or inside `anyOf`/`oneOf`/`allOf`).
+fn object_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
+    resolve_schema(s, root, |o, _| o.contains_key("properties").then_some(o))
+}
+
+/// The object schema for items of an array schema `s`.
+fn array_item_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
+    resolve_schema(s, root, |o, r| object_schema(o.get("items")?.as_object()?, r))
 }
 
 /// Common wrong names for tool arguments, and what they are called here.
@@ -194,23 +207,6 @@ fn did_you_mean<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
         return Some(m);
     }
     closest_match(key, known)
-}
-
-/// The object schema for items of an array schema `s` (directly, via `$ref`, or inside `anyOf`/`oneOf`/`allOf`).
-fn array_item_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
-    if let Some(items) = s.get("items").and_then(Value::as_object) {
-        return object_schema(items, root);
-    }
-    if let Some(r) = s.get("$ref").and_then(Value::as_str) {
-        let name = r.rsplit('/').next()?;
-        let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
-        return array_item_schema(defs.get(name)?.as_object()?, root);
-    }
-    ["anyOf", "oneOf", "allOf"]
-        .iter()
-        .filter_map(|k| s.get(*k)?.as_array())
-        .flatten()
-        .find_map(|b| array_item_schema(b.as_object()?, root))
 }
 
 /// The first argument (dotted path for nested objects and arrays of objects) that `schema` does not declare, as

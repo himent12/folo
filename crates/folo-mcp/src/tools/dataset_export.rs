@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 
 use folo_api::{Split, Splits};
 use folo_data::convert::{CocoExportOptions, CocoImageMode, export_coco};
-use folo_data::{DataError, LoadedDataset, OpenOptions, open_with};
-use folo_server::Store;
+use folo_data::{DataError, LoadedDataset};
 use http::StatusCode;
 
-use super::curate::{check_unreadable_splits, data_error, slug, to_data_format, to_data_split};
-use super::results::{Output, out};
+use super::curate::{allocate_unique_dir, data_error, open_checked, slug, to_data_format, to_data_split};
+use super::results::{Output, enum_word, out};
 use crate::errors::{Error, invalid_arguments};
 use crate::paths::PathPolicy;
 use crate::server::Inner;
@@ -41,38 +40,6 @@ fn from_coco_image_mode(m: CocoImageMode) -> DatasetExportImageMode {
     }
 }
 
-/// Picks and creates a fresh empty directory under `<base>/exports/<slug>-coco[-N]`.
-fn allocate_export_dir(
-    base: &Path,
-    name: &str,
-    confine_policy: Option<&PathPolicy>,
-) -> Result<PathBuf, Error> {
-    let root = base.join("exports");
-    if let Some(paths) = confine_policy {
-        check_export_out_inside(paths, &root)?;
-    }
-    std::fs::create_dir_all(&root)
-        .map_err(|e| Error::internal(format!("creating {}: {e}", folo_api::json::path(&root))))?;
-    if let Some(paths) = confine_policy {
-        check_export_out_inside(paths, &root)?;
-    }
-    let stem = format!("{}-coco", slug(name));
-    for n in 1u32..10_000 {
-        let candidate = if n == 1 { root.join(&stem) } else { root.join(format!("{stem}-{n}")) };
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(Error::internal(format!("creating {}: {e}", folo_api::json::path(&candidate))));
-            }
-        }
-    }
-    Err(Error::internal(format!(
-        "could not allocate a unique export folder under {}",
-        folo_api::json::path(&root)
-    )))
-}
-
 /// Enforces `--confine` on a caller-supplied export destination with a write-specific hint.
 fn check_export_out_inside(paths: &PathPolicy, dir: &Path) -> Result<(), Error> {
     paths.check_dir_inside(dir).map_err(|err| {
@@ -87,9 +54,15 @@ fn check_export_out_inside(paths: &PathPolicy, dir: &Path) -> Result<(), Error> 
     })
 }
 
-/// Checks that `dir` is not equal to or inside the input dataset (used before creating `<write_root>/exports`
-/// when `out` is omitted, while still allowing disjoint sibling folders under `exports/`).
-fn check_dir_not_inside_input(dir: &Path, input: &Path, ds: &LoadedDataset) -> Result<(), Error> {
+/// Checks that `dir` does not lie inside (or, when `forbid_parent` is true, enclose) the input dataset or its
+/// source folders, reusing `paths::resolve_nonexistent` so Windows `\\?\` prefixes, `..` traversals, symlinks,
+/// and junctions resolve identically to `std::fs::canonicalize`.
+fn check_no_input_overlap(
+    dir: &Path,
+    input: &Path,
+    ds: &LoadedDataset,
+    forbid_parent: bool,
+) -> Result<(), Error> {
     let Some(canon_out) =
         std::fs::canonicalize(dir).ok().or_else(|| crate::paths::resolve_nonexistent(dir, 0))
     else {
@@ -103,42 +76,22 @@ fn check_dir_not_inside_input(dir: &Path, input: &Path, ds: &LoadedDataset) -> R
     };
     for p in ds.sources.iter().map(PathBuf::as_path).chain([ds.root.as_path(), input_dir.as_path()]) {
         if let Ok(canon_in) = std::fs::canonicalize(p)
-            && canon_out.starts_with(&canon_in)
+            && (canon_out.starts_with(&canon_in) || (forbid_parent && canon_in.starts_with(&canon_out)))
         {
-            return Err(invalid_arguments(format!(
-                "default export folder ({}) lies inside the input dataset ({}); pass an explicit `out` outside it",
-                folo_api::json::path(dir),
-                folo_api::json::path(p)
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Checks that `out_dir` does not overlap the input dataset or its source folders, reusing `paths::resolve_nonexistent`
-/// so Windows `\\?\` prefixes, `..` traversals, case-insensitive ancestors, symlinks, and junctions all resolve
-/// identically to `std::fs::canonicalize` on the dataset paths.
-fn check_output_outside_input(out_dir: &Path, input: &Path, ds: &LoadedDataset) -> Result<(), Error> {
-    let Some(canon_out) =
-        std::fs::canonicalize(out_dir).ok().or_else(|| crate::paths::resolve_nonexistent(out_dir, 0))
-    else {
-        return Ok(());
-    };
-    let input_dir: PathBuf = if input.is_dir() {
-        input.to_path_buf()
-    } else {
-        let abs = folo_data::paths::normalize(input);
-        abs.parent().map_or(abs.clone(), Path::to_path_buf)
-    };
-    for p in ds.sources.iter().map(PathBuf::as_path).chain([ds.root.as_path(), input_dir.as_path()]) {
-        if let Ok(canon_in) = std::fs::canonicalize(p)
-            && (canon_out.starts_with(&canon_in) || canon_in.starts_with(&canon_out))
-        {
-            return Err(invalid_arguments(format!(
-                "out ({}) overlaps the input dataset ({}); pick a separate output folder",
-                folo_api::json::path(out_dir),
-                folo_api::json::path(p)
-            )));
+            let msg = if forbid_parent {
+                format!(
+                    "out ({}) overlaps the input dataset ({}); pick a separate output folder",
+                    folo_api::json::path(dir),
+                    folo_api::json::path(p)
+                )
+            } else {
+                format!(
+                    "default export folder ({}) lies inside the input dataset ({}); pass an explicit `out` outside it",
+                    folo_api::json::path(dir),
+                    folo_api::json::path(p)
+                )
+            };
+            return Err(invalid_arguments(msg));
         }
     }
     Ok(())
@@ -186,45 +139,6 @@ fn export_error(e: DataError) -> Error {
 }
 
 impl Inner {
-    /// Resolves the write root `data_dir` for `dataset_export` without checking `<data_dir>/datasets` or touching
-    /// disk in `--mock` / remote proxy modes.
-    async fn export_write_root(&self) -> Result<PathBuf, Error> {
-        let Some(proxy) = &self.proxy else {
-            if self.blocking(|s| Ok(s.is_mock())).await? {
-                return Err(Error::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_supported",
-                    "dataset_export writes dataset files and is not supported in --mock mode",
-                )
-                .hint("run `folo mcp` without --mock"));
-            }
-            return Ok(self.opts.data_dir.clone());
-        };
-        let proxy = proxy.clone();
-        let fallback = self.paths.data_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<PathBuf, Error> {
-            if !crate::confine::is_local_url(proxy.base()) {
-                return Err(Error::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_supported",
-                    format!("dataset_export is not available through remote server {}", proxy.base()),
-                )
-                .hint("run `folo mcp` locally without --server, or run `folo dataset` on the server host"));
-            }
-            if proxy.is_mock() {
-                return Err(Error::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_supported",
-                    "dataset_export writes dataset files and is not supported against a --mock server",
-                )
-                .hint("run against a real `folo serve` (without --mock) or embedded `folo mcp`"));
-            }
-            Ok(proxy.remote_data_dir()?.map(PathBuf::from).unwrap_or(fallback))
-        })
-        .await
-        .map_err(super::join)?
-    }
-
     pub(super) async fn dataset_export(&self, a: DatasetExportArgs) -> Result<Output, Error> {
         let DatasetExportFormat::Coco = a.format;
         let explicit_out = match a.out {
@@ -233,33 +147,30 @@ impl Inner {
                     return Err(invalid_arguments("out must not be empty"));
                 }
                 let p = Path::new(&raw);
-                let resolved = if p.is_absolute() { p.to_path_buf() } else { self.paths.data_dir.join(p) };
-                Some(resolved)
+                Some(if p.is_absolute() { p.to_path_buf() } else { self.paths.data_dir.join(p) })
             }
             None => None,
         };
-        let write_root = self.export_write_root().await?;
+        let write_root = self.local_write_root("dataset_export", None).await?;
         let (ds, path) = self.resolve_local_dataset("dataset_export", &a.dataset_id).await?;
-        let src_fmt = to_data_format(ds.format);
-        let ds_name = ds.name.clone();
+        let (src_fmt, ds_name) = (to_data_format(ds.format), ds.name.clone());
         let confine_paths = self.confinement.active().then(|| self.paths.clone());
-        let splits: Vec<folo_data::Split> =
-            a.splits.unwrap_or_default().into_iter().map(to_data_split).collect();
-        let image_mode = to_coco_image_mode(a.images);
-        let opts =
-            CocoExportOptions { splits, images: image_mode, pretty: a.pretty, description: a.description };
+        let opts = CocoExportOptions {
+            splits: a.splits.unwrap_or_default().into_iter().map(to_data_split).collect(),
+            images: to_coco_image_mode(a.images),
+            pretty: a.pretty,
+            description: a.description,
+        };
 
         let report =
             tokio::task::spawn_blocking(move || -> Result<folo_data::convert::CocoExportReport, Error> {
                 if let (Some(dir), Some(paths)) = (explicit_out.as_ref(), confine_paths.as_ref()) {
                     check_export_out_inside(paths, dir)?;
                 }
-                let loaded = open_with(&path, &OpenOptions { format: src_fmt, verify_images: true })
-                    .map_err(export_error)?;
-                check_unreadable_splits(&loaded, &path)?;
+                let loaded = open_checked(&path, src_fmt, export_error)?;
                 let (out_dir, cleanup_on_err) = match explicit_out {
                     Some(dir) => {
-                        check_output_outside_input(&dir, &path, &loaded)?;
+                        check_no_input_overlap(&dir, &path, &loaded, true)?;
                         // Use the resolved `..`-free path so `create_dir_all` can never create a stray
                         // missing intermediate directory outside `--data-dir` or inside the source dataset.
                         let write_dir = std::fs::canonicalize(&dir)
@@ -271,9 +182,18 @@ impl Inner {
                         (write_dir, false)
                     }
                     None => {
-                        check_dir_not_inside_input(&write_root.join("exports"), &path, &loaded)?;
-                        let dir = allocate_export_dir(&write_root, &ds_name, confine_paths.as_ref())?;
-                        if let Err(err) = check_output_outside_input(&dir, &path, &loaded) {
+                        let exports_root = write_root.join("exports");
+                        check_no_input_overlap(&exports_root, &path, &loaded, false)?;
+                        let dir = allocate_unique_dir(
+                            &exports_root,
+                            &format!("{}-coco", slug(&ds_name)),
+                            "export ",
+                            |r| match confine_paths.as_ref() {
+                                Some(paths) => check_export_out_inside(paths, r),
+                                None => Ok(()),
+                            },
+                        )?;
+                        if let Err(err) = check_no_input_overlap(&dir, &path, &loaded, true) {
                             let _ = std::fs::remove_dir_all(&dir);
                             return Err(err);
                         }
@@ -318,16 +238,12 @@ impl Inner {
             boxes: report.boxes,
             exported_splits,
         };
-        let mode_str = match res.images {
-            DatasetExportImageMode::Copy => "copy",
-            DatasetExportImageMode::Link => "link",
-            DatasetExportImageMode::Reference => "reference",
-        };
         let summary = format!(
-            "exported {} to {} as COCO ({mode_str}): {total_images} images (train {}, val {}, test {}), {} boxes, \
+            "exported {} to {} as COCO ({}): {total_images} images (train {}, val {}, test {}), {} boxes, \
              {} categories",
             a.dataset_id,
             res.path,
+            enum_word(res.images),
             res.splits.train,
             res.splits.val,
             res.splits.test,

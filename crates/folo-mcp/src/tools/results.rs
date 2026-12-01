@@ -66,6 +66,24 @@ pub(super) fn json_len<T: Serialize>(v: &T) -> usize {
     serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
 }
 
+/// Serializes a string-represented enum variant to its wire name.
+pub(super) fn enum_word<T: Serialize>(v: T) -> String {
+    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// Repeatedly calls `shrink` until `value` fits within `budget` JSON bytes, returning how many times it shrunk.
+pub(super) fn trim_to_budget<T: Serialize>(
+    value: &mut T,
+    budget: usize,
+    mut shrink: impl FnMut(&mut T) -> bool,
+) -> usize {
+    let mut steps = 0;
+    while json_len(value) > budget && shrink(value) {
+        steps += 1;
+    }
+    steps
+}
+
 /// `(offset, limit)` of a page request.
 pub(super) fn page_window(cursor: Option<&str>, limit: Option<u32>) -> Result<(u64, u64), Error> {
     let offset = match cursor {

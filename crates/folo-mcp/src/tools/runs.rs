@@ -12,11 +12,16 @@ use serde_json::Value;
 
 use super::arguments::{check_name_at, parse_args};
 use super::results::{
-    MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, json_len, out, page_of_window, page_window, short,
+    MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, enum_word, json_len, out, page_of_window, page_window, short,
+    trim_to_budget,
 };
 use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
 use crate::types::*;
+
+fn invalid_config(msg: impl Into<String>) -> Error {
+    Error::new(http::StatusCode::BAD_REQUEST, "invalid_config", msg)
+}
 
 /// A run as a list item: names and the error cut so every item is small.
 fn run_summary(mut r: Run) -> Run {
@@ -27,6 +32,16 @@ fn run_summary(mut r: Run) -> Run {
 }
 
 impl Inner {
+    /// Tracks embedded local runs so they are stopped on disconnect; proxied and cloud runs outlive the session.
+    fn track_local_run(&self, run: &Run) {
+        if self.proxy.is_none() && run.config.compute.is_none() {
+            let mut created = self.created_runs.lock().unwrap();
+            if !created.contains(&run.id) {
+                created.push(run.id.clone());
+            }
+        }
+    }
+
     pub(crate) async fn train(&self, mut args: JsonObject) -> Result<Output, Error> {
         // Resuming takes the arguments as given: the other fields must match the run's config or be omitted, so
         // they are not filled with TrainConfig's defaults (and `dataset_id` may be left out).
@@ -39,22 +54,14 @@ impl Inner {
         if let Some(Value::String(s)) = args.get("batch") {
             if s == "auto" {
                 if args.get("auto_batch").and_then(Value::as_bool) == Some(false) {
-                    return Err(Error::new(
-                        http::StatusCode::BAD_REQUEST,
-                        "invalid_config",
-                        "batch: \"auto\" conflicts with auto_batch: false",
-                    ));
+                    return Err(invalid_config("batch: \"auto\" conflicts with auto_batch: false"));
                 }
                 batch_was_auto = true;
                 args.remove("batch");
             } else {
-                return Err(Error::new(
-                    http::StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    format!(
-                        "invalid train config: batch must be an integer in 1..=1024 or \"auto\", got \"{s}\""
-                    ),
-                ));
+                return Err(invalid_config(format!(
+                    "invalid train config: batch must be an integer in 1..=1024 or \"auto\", got \"{s}\""
+                )));
             }
         }
         // An explicit `arch` next to `weights` (a fine-tune takes the weights' architecture, as `folo train --weights`
@@ -62,13 +69,8 @@ impl Inner {
         let explicit_arch = args.get("arch").and_then(|v| v.as_str()).map(str::to_string);
         let mut arch_override = None;
         if let Some(raw) = &explicit_arch {
-            let (api_arch, ov) = parse_arch_override(raw).map_err(|e| {
-                Error::new(
-                    http::StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    format!("invalid train config: {}", e.body.message),
-                )
-            })?;
+            let (api_arch, ov) = parse_arch_override(raw)
+                .map_err(|e| invalid_config(format!("invalid train config: {}", e.body.message)))?;
             if ov.is_some() {
                 args.insert("arch".into(), Value::String(api_arch.as_str().to_string()));
                 arch_override = ov;
@@ -101,13 +103,9 @@ impl Inner {
             if let Some(arch) = explicit_arch
                 && model_arch != arch
             {
-                return Err(Error::new(
-                    http::StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    format!(
-                        "arch is {arch}, but the weights {w} are {model_arch}: a fine-tune takes the weights' architecture",
-                    ),
-                )
+                return Err(invalid_config(format!(
+                    "arch is {arch}, but the weights {w} are {model_arch}: a fine-tune takes the weights' architecture",
+                ))
                 .hint("leave `arch` out when `weights` is set (or set it to the weights' arch)"));
             }
             if model_arch.starts_with("folo2-") {
@@ -123,11 +121,7 @@ impl Inner {
             .blocking(move |s| s.create_run_with_options(a.config, options))
             .await
             .map_err(|e| self.amp_hint(e, false))?;
-        // Embedded runs end with this process, so they are stopped on disconnect; proxied runs belong to the
-        // `folo serve` (and Studio) and outlive the session, and so do cloud runs, which train without this process.
-        if self.proxy.is_none() && run.config.compute.is_none() {
-            self.created_runs.lock().unwrap().push(run.id.clone());
-        }
+        self.track_local_run(&run);
         let arch_label = summary_arch.as_deref().unwrap_or_else(|| run.config.arch.as_str());
         let summary = format!(
             "started {} ({}): {} on {}, {} epochs{auto_note}{spot_note}; follow it with run_status or folo://runs/{}",
@@ -173,12 +167,7 @@ impl Inner {
         let rid = id.clone();
         let run =
             self.blocking(move |s| s.resume_run(&rid, &args)).await.map_err(|e| self.amp_hint(e, true))?;
-        if self.proxy.is_none() && run.config.compute.is_none() {
-            let mut created = self.created_runs.lock().unwrap();
-            if !created.contains(&run.id) {
-                created.push(run.id.clone());
-            }
-        }
+        self.track_local_run(&run);
         let summary = format!(
             "resuming {} ({}) after epoch {} of {}; follow it with run_status or folo://runs/{}",
             run.id, run.name, run.epoch, run.epochs, run.id
@@ -217,9 +206,14 @@ impl Inner {
             warnings,
             log,
         };
-        while json_len(&r) > MAX_RESULT_BYTES && !r.log.is_empty() {
-            r.log.remove(0);
-        }
+        trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| {
+            if r.log.is_empty() {
+                false
+            } else {
+                r.log.remove(0);
+                true
+            }
+        });
         if json_len(&r) > MAX_RESULT_BYTES
             && let Some(e) = r.last_epoch.as_mut()
         {
@@ -243,21 +237,19 @@ impl Inner {
         }
         let all: Vec<Run> = all.into_iter().map(run_summary).collect();
         let page = page_of_window(all, offset, limit);
-        let summary = format!("{} of {} runs", page.items.len(), page.total);
-        out(&page, summary)
+        out(&page, format!("{} of {} runs", page.items.len(), page.total))
     }
 
     pub(super) async fn stop_run(&self, a: RunIdArgs) -> Result<Output, Error> {
         let run = self.blocking(move |s| s.stop_run(&a.run_id)).await?;
-        out(&run, format!("{}: {}", run.id, run.status_str()))
+        out(&run, format!("{}: {}", run.id, enum_word(run.status)))
     }
 
     pub(super) async fn reorder_run(&self, a: ReorderRunArgs) -> Result<Output, Error> {
         let mv = QueueMove::parse(QueueRequest { action: a.action, position: a.position })?;
         let run = self.blocking(move |s| s.move_run(&a.run_id, mv)).await?;
-        let place = run
-            .queue_position
-            .map_or_else(|| run.status_str().to_string(), |p| format!("queue position {p}"));
+        let place =
+            run.queue_position.map_or_else(|| enum_word(run.status), |p| format!("queue position {p}"));
         let summary = format!("{}: {place}", run.id);
         out(
             &ReorderResult { run_id: run.id, status: run.status, queue_position: run.queue_position },
@@ -322,20 +314,6 @@ impl Inner {
     }
 }
 
-trait StatusStr {
-    fn status_str(&self) -> String;
-}
-
-impl StatusStr for Run {
-    fn status_str(&self) -> String {
-        serde_json::to_value(self.status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default()
-    }
-}
-
-/// One line describing a run.
 /// Log lines `run_status` reads for its `warnings` (the server's `/logs` maximum).
 const WARNING_SCAN_LINES: usize = 5000;
 
@@ -359,8 +337,15 @@ pub(super) fn log_warnings(log: &[LogLine]) -> Vec<String> {
 }
 
 fn run_line(r: &Run, preemption: Option<&CloudPreemptionSummary>) -> String {
-    let mut s =
-        format!("{} ({}): {}, epoch {}/{}, step {}", r.id, r.name, r.status_str(), r.epoch, r.epochs, r.step);
+    let mut s = format!(
+        "{} ({}): {}, epoch {}/{}, step {}",
+        r.id,
+        r.name,
+        enum_word(r.status),
+        r.epoch,
+        r.epochs,
+        r.step
+    );
     if let Some(p) = preemption {
         if p.recovering {
             s.push_str(&format!(", spot recovery in progress (preemptions {}/{})", p.retries, p.max_retries));
