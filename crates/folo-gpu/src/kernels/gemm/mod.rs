@@ -1,24 +1,8 @@
-//! Tiled GEMM: `C = alpha · op(A) · op(B) (+ bias) → act`, batched, with transposed variants and f16 storage.
-//!
-//! One WGSL generator ([`shader`]) covers every variant. A workgroup computes a `BM × BN` tile of `C`; each
-//! thread owns a `TM × TN` block held in registers as `vec4<f32>` accumulators. `K` is walked in steps of `BK`:
-//! the next `A` and `B` tiles are fetched from global memory into registers while the current tiles in workgroup
-//! memory are consumed (double-buffered workgroup memory, one barrier per step). Tiles are stored `k`-major
-//! (`As[k][m]`, `Bs[k][n]`) so the inner loop reads `vec4`s of both operands. Global loads are `vec4` when the
-//! leading dimension and offsets allow it; bounds checks are compiled out when `M`, `N`, `K` are tile
-//! multiples. The same generator also does implicit-GEMM convolution (see [`super::conv`]): `CONV_MODE` 1
-//! gathers `B` straight from an NCHW image (forward), 2 gathers it from the output gradient with the
-//! transposed-conv rule (input gradient), and 3 gathers an im2col-transposed image tile while reading `A` from
-//! the output gradient across the batch (weight gradient). `SPLIT` splits `K` into chunks, one per extra
-//! workgroup layer, each writing its own partial result (split-K; the caller sums the partials). `SITES` (with
-//! `CONV_MODE` 1) computes the forward conv at listed output pixels only (see [`super::conv::conv2d_sites`]).
-//!
-//! Layout:
-//! - [`config`]: `GemmDesc`, `GemmBias`, `BatchStrides`, `TileConfig` and tile selection.
-//! - [`shader`]: WGSL source generator for plain GEMM, concatenated `B`, and implicit-GEMM convolutions.
+//! Tiled GEMM: `C = alpha · op(A) · op(B) (+ bias) → act`, batched, with transposed variants, f16 storage,
+//! concatenated `B` (`gemm_cat`), and implicit-GEMM convolutions (`conv`).
 
 mod config;
-mod shader;
+pub(crate) mod shader;
 
 pub(crate) use config::check_config;
 pub use config::{BatchStrides, GemmBias, GemmDesc, TileConfig, pick_config, pick_config_conv};
@@ -36,8 +20,6 @@ pub(crate) static GEMM: KernelDef = KernelDef {
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
     source: Source::Generated(gen_gemm),
 };
-
-/// [`GEMM`] with `B` in up to [`super::gemm_cat::MAX_CAT_PARTS`] buffers (`CAT`; unused parts bind the dummy).
 pub(crate) static GEMM_CAT: KernelDef = KernelDef {
     name: "gemm_cat",
     storage: &[
@@ -51,15 +33,13 @@ pub(crate) static GEMM_CAT: KernelDef = KernelDef {
     ],
     source: Source::Generated(gen_gemm),
 };
-
-/// [`GEMM`] as the forward conv at listed output pixels (`CONV_MODE` 1 with `SITES`; binding 5 is the list).
 pub(crate) static GEMM_SITES: KernelDef = KernelDef {
     name: "gemm_sites",
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
     source: Source::Generated(gen_gemm),
 };
 
-/// Highest element index (exclusive) a strided batched matrix operand touches (0 when it touches none).
+/// Highest element index (exclusive) a strided batched matrix operand touches (0 when empty).
 pub(crate) fn extent(
     s: &BatchStrides,
     batch: (usize, usize),
@@ -80,6 +60,14 @@ pub(crate) fn extent(
     .ok_or_else(|| GpuError::Limit(format!("gemm operand extent overflows ({s:?}, {rows}x{cols}, ld {ld})")))
 }
 
+pub(crate) fn bias_code(b: GemmBias) -> u32 {
+    match b {
+        GemmBias::None => 0,
+        GemmBias::Row => 1,
+        GemmBias::Col => 2,
+    }
+}
+
 pub(crate) fn base_spec(d: &GemmDesc, cfg: TileConfig) -> Spec {
     Spec::new()
         .u32("BM", cfg.bm)
@@ -88,41 +76,60 @@ pub(crate) fn base_spec(d: &GemmDesc, cfg: TileConfig) -> Spec {
         .u32("TM", cfg.tm)
         .u32("TN", cfg.tn)
         .u32("ACT", d.act.code())
-        .u32(
-            "BIAS_KIND",
-            match d.bias {
-                GemmBias::None => 0,
-                GemmBias::Row => 1,
-                GemmBias::Col => 2,
-            },
-        )
+        .u32("BIAS_KIND", bias_code(d.bias))
         .f16(d.dtype == DType::F16)
 }
 
+/// Appends `VEC_{A,B,C}`, `TRANS_{A,B}`, `CHECK_{M,N,K}`, and `CONV_MODE` to `spec` (shared by regular GEMM,
+/// implicit-GEMM conv, and tensor-core dispatchers).
+pub(crate) fn matmul_spec(
+    spec: Spec,
+    d: &GemmDesc,
+    (bm, bn, bk): (u32, u32, u32),
+    (va, vb, vc): (bool, bool, bool),
+    conv_mode: u32,
+) -> Spec {
+    spec.bool("VEC_A", va)
+        .bool("VEC_B", vb)
+        .bool("VEC_C", vc)
+        .bool("TRANS_A", d.trans_a)
+        .bool("TRANS_B", d.trans_b)
+        .bool("CHECK_M", !d.m.is_multiple_of(bm as usize))
+        .bool("CHECK_N", !d.n.is_multiple_of(bn as usize))
+        .bool("CHECK_K", !d.k.is_multiple_of(bk as usize) || d.k == 0)
+        .u32("CONV_MODE", conv_mode)
+}
+
+/// `(vec_a, vec_b, vec_c)` 4-element vector-load eligibility for plain GEMM `d`.
+pub(crate) fn vec_flags(d: &GemmDesc) -> (bool, bool, bool) {
+    let va = d.lda.is_multiple_of(4) && d.a.aligned4() && if d.trans_a { d.m } else { d.k }.is_multiple_of(4);
+    let vb = d.ldb.is_multiple_of(4) && d.b.aligned4() && if d.trans_b { d.k } else { d.n }.is_multiple_of(4);
+    let vc = d.ldc.is_multiple_of(4) && d.c.aligned4() && d.n.is_multiple_of(4);
+    (va, vb, vc)
+}
+
+/// Workgroup grid `[ceil(n/bn), ceil(m/bm), layers]` with `u32` (and optional `max_z`) checks.
+pub(crate) fn grid_mn(m: usize, n: usize, bm: u32, bn: u32, layers: usize, max_z: usize) -> Result<[u32; 3]> {
+    Ok([
+        u32::try_from(n.div_ceil(bn as usize)).map_err(|_| GpuError::Limit("gemm N too large".into()))?,
+        u32::try_from(m.div_ceil(bm as usize)).map_err(|_| GpuError::Limit("gemm M too large".into()))?,
+        u32::try_from(layers)
+            .ok()
+            .filter(|&z| (z as usize) <= max_z)
+            .ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?,
+    ])
+}
+
 pub(crate) fn gemm_params(d: &GemmDesc) -> Result<Params> {
-    let p = Params::new()
-        .uz(d.m)?
-        .uz(d.n)?
-        .uz(d.k)?
-        .uz(d.lda)?
-        .uz(d.ldb)?
-        .uz(d.ldc)?
-        .uz(d.batch.1)?
-        .f(d.alpha)
-        .uz(d.a.offset)?
-        .uz(d.a.outer)?
-        .uz(d.a.inner)?
-        .uz(d.b.offset)?
-        .uz(d.b.outer)?
-        .uz(d.b.inner)?
-        .uz(d.c.offset)?
-        .uz(d.c.outer)?
-        .uz(d.c.inner)?
-        .f(d.act.alpha())
-        .uz(d.bias_strides.offset)?
-        .uz(d.bias_strides.outer)?
-        .uz(d.bias_strides.inner)?;
-    Ok(p)
+    let mut p = Params::new();
+    for v in [d.m, d.n, d.k, d.lda, d.ldb, d.ldc, d.batch.1] {
+        p = p.uz(v)?;
+    }
+    p = p.f(d.alpha);
+    for s in [d.a, d.b, d.c] {
+        p = p.uz(s.offset)?.uz(s.outer)?.uz(s.inner)?;
+    }
+    p.f(d.act.alpha()).uz(d.bias_strides.offset)?.uz(d.bias_strides.outer)?.uz(d.bias_strides.inner)
 }
 
 pub(crate) fn check_dtype(ctx: &GpuContext, dtype: DType, _op: &'static str) -> Result<()> {
@@ -130,6 +137,48 @@ pub(crate) fn check_dtype(ctx: &GpuContext, dtype: DType, _op: &'static str) -> 
         return Err(GpuError::Unsupported("shader-f16"));
     }
     Ok(())
+}
+
+/// Validates leading dimensions, batch, and A/B/C/bias buffer extents; returns `Ok(None)` when output is empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_gemm_buffers<'a>(
+    ctx: &'a GpuContext,
+    d: &GemmDesc,
+    ab_dt: DType,
+    out_dt: DType,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    bias: Option<&'a wgpu::Buffer>,
+    c: &wgpu::Buffer,
+) -> Result<Option<&'a wgpu::Buffer>> {
+    let (ar, ac) = if d.trans_a { (d.k, d.m) } else { (d.m, d.k) };
+    let (br, bc) = if d.trans_b { (d.n, d.k) } else { (d.k, d.n) };
+    if d.lda < ac || d.ldb < bc || d.ldc < d.n {
+        return Err(shape_err(format!("gemm: leading dimensions too small in {d:?}")));
+    }
+    if d.batch.1 == 0 {
+        return Err(shape_err("gemm: inner batch count must be non-zero"));
+    }
+    if d.m == 0 || d.n == 0 || d.batch.0 == 0 {
+        return Ok(None);
+    }
+    check_buf(a, extent(&d.a, d.batch, ar, ac, d.lda)?, ab_dt, "gemm A")?;
+    check_buf(b, extent(&d.b, d.batch, br, bc, d.ldb)?, ab_dt, "gemm B")?;
+    check_buf(c, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, out_dt, "gemm C")?;
+    let bias_len = match d.bias {
+        GemmBias::None => 0,
+        GemmBias::Row => d.m,
+        GemmBias::Col => d.n,
+    };
+    let bias_buf = match (d.bias, bias) {
+        (GemmBias::None, _) => ctx.dummy(),
+        (_, Some(bb)) => {
+            check_buf(bb, extent(&d.bias_strides, d.batch, 1, bias_len, bias_len)?, out_dt, "gemm bias")?;
+            bb
+        }
+        (_, None) => return Err(shape_err("gemm: bias kind set but no bias buffer")),
+    };
+    Ok(Some(bias_buf))
 }
 
 /// Encodes a GEMM described by `d`. `bias` is required when `d.bias != GemmBias::None`.
@@ -157,8 +206,6 @@ pub fn gemm_with_config(
     gemm_impl(ctx, d, a, b, bias, c, Some(cfg))
 }
 
-/// [`gemm`] (`cfg == None`: tensor cores for f16 when the context has them on, else a picked tile config) or
-/// [`gemm_with_config`].
 fn gemm_impl(
     ctx: &GpuContext,
     d: &GemmDesc,
@@ -172,32 +219,8 @@ fn gemm_impl(
     if let Some(cfg) = cfg {
         check_config(ctx, cfg)?;
     }
-    let (ar, ac) = if d.trans_a { (d.k, d.m) } else { (d.m, d.k) };
-    let (br, bc) = if d.trans_b { (d.n, d.k) } else { (d.k, d.n) };
-    if d.lda < ac || d.ldb < bc || d.ldc < d.n {
-        return Err(shape_err(format!("gemm: leading dimensions too small in {d:?}")));
-    }
-    if d.batch.1 == 0 {
-        return Err(shape_err("gemm: inner batch count must be non-zero"));
-    }
-    if d.m == 0 || d.n == 0 || d.batch.0 == 0 {
+    let Some(bias_buf) = validate_gemm_buffers(ctx, d, d.dtype, d.dtype, a, b, bias, c)? else {
         return Ok(());
-    }
-    check_buf(a, extent(&d.a, d.batch, ar, ac, d.lda)?, d.dtype, "gemm A")?;
-    check_buf(b, extent(&d.b, d.batch, br, bc, d.ldb)?, d.dtype, "gemm B")?;
-    check_buf(c, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, d.dtype, "gemm C")?;
-    let bias_len = match d.bias {
-        GemmBias::None => 0,
-        GemmBias::Row => d.m,
-        GemmBias::Col => d.n,
-    };
-    let bias_buf = match (d.bias, bias) {
-        (GemmBias::None, _) => ctx.dummy(),
-        (_, Some(bb)) => {
-            check_buf(bb, extent(&d.bias_strides, d.batch, 1, bias_len, bias_len)?, d.dtype, "gemm bias")?;
-            bb
-        }
-        (_, None) => return Err(shape_err("gemm: bias kind set but no bias buffer")),
     };
     if cfg.is_none()
         && d.k > 0
@@ -215,34 +238,16 @@ fn gemm_impl(
             cfg
         }
     };
-    let vec_a = d.lda.is_multiple_of(4)
-        && d.a.aligned4()
-        && if d.trans_a { d.m.is_multiple_of(4) } else { d.k.is_multiple_of(4) };
-    let vec_b = d.ldb.is_multiple_of(4)
-        && d.b.aligned4()
-        && if d.trans_b { d.k.is_multiple_of(4) } else { d.n.is_multiple_of(4) };
-    let vec_c = d.ldc.is_multiple_of(4) && d.c.aligned4() && d.n.is_multiple_of(4);
-    let spec = base_spec(d, cfg)
-        .bool("VEC_A", vec_a)
-        .bool("VEC_B", vec_b)
-        .bool("VEC_C", vec_c)
-        .bool("TRANS_A", d.trans_a)
-        .bool("TRANS_B", d.trans_b)
-        .bool("CHECK_M", !d.m.is_multiple_of(cfg.bm as usize))
-        .bool("CHECK_N", !d.n.is_multiple_of(cfg.bn as usize))
-        .bool("CHECK_K", !d.k.is_multiple_of(cfg.bk as usize) || d.k == 0)
-        .u32("CONV_MODE", 0);
+    let spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0);
     let k = ctx.kernel(&GEMM, spec)?;
-    let groups = [
-        d.n.div_ceil(cfg.bn as usize) as u32,
-        d.m.div_ceil(cfg.bm as usize) as u32,
-        d.batch
-            .0
-            .checked_mul(d.batch.1)
-            .and_then(|b| u32::try_from(b).ok())
-            .ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?,
-    ];
-    ctx.dispatch(&k, &[a, b, bias_buf, c], &gemm_params(d)?, groups)
+    let batch =
+        d.batch.0.checked_mul(d.batch.1).ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?;
+    ctx.dispatch(
+        &k,
+        &[a, b, bias_buf, c],
+        &gemm_params(d)?,
+        grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
+    )
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).

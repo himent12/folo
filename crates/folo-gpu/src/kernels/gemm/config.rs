@@ -39,8 +39,7 @@ impl BatchStrides {
     }
 }
 
-/// A full GEMM description. Matrices are row-major with leading dimensions `lda`, `ldb`, `ldc`; `A` is
-/// `M × K` (`K × M` when `trans_a`), `B` is `K × N` (`N × K` when `trans_b`), `C` is `M × N`.
+/// A full GEMM description. Matrices are row-major with leading dimensions `lda`, `ldb`, `ldc`.
 #[derive(Clone, Debug)]
 pub struct GemmDesc {
     /// Rows of `C`.
@@ -67,7 +66,7 @@ pub struct GemmDesc {
     pub b: BatchStrides,
     /// Batch addressing of `C`.
     pub c: BatchStrides,
-    /// Batch addressing of the bias (offset of the first bias element per batch).
+    /// Batch addressing of the bias.
     pub bias_strides: BatchStrides,
     /// Scale applied to `A · B`.
     pub alpha: f32,
@@ -92,7 +91,6 @@ impl GemmDesc {
             ldb: if trans_b { k } else { n },
             ldc: n,
             batch: (batch, 1),
-            // Saturating: an absurd size then fails the extent check instead of wrapping.
             a: BatchStrides::packed(m.saturating_mul(k)),
             b: BatchStrides::packed(k.saturating_mul(n)),
             c: BatchStrides::packed(m.saturating_mul(n)),
@@ -104,7 +102,7 @@ impl GemmDesc {
         }
     }
 
-    /// Floating-point operations (2·M·N·K per batch).
+    /// Floating-point operations (`2 · M · N · K` per batch).
     pub fn flops(&self) -> f64 {
         2.0 * self.m as f64 * self.n as f64 * self.k as f64 * (self.batch.0 * self.batch.1) as f64
     }
@@ -126,57 +124,47 @@ pub struct TileConfig {
 }
 
 impl TileConfig {
-    /// 128×128 tiles, depth 16, 8×8 outputs per thread, 256 threads (~32.3 KiB padded workgroup memory).
-    pub const LARGE_BK16: TileConfig = TileConfig { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8 };
-    /// 128×128 tiles, depth 8, 8×8 outputs per thread, 256 threads (~16.1 KiB padded workgroup memory).
-    pub const LARGE: TileConfig = TileConfig { bm: 128, bn: 128, bk: 8, tm: 8, tn: 8 };
-    /// 64×128 tiles, depth 16, 4×8 per thread, 256 threads: mid-size problems and `M <= 64`.
-    pub const MEDIUM: TileConfig = TileConfig { bm: 64, bn: 128, bk: 16, tm: 4, tn: 8 };
-    /// 64×64 tiles, depth 16, 4×4 per thread, 256 threads: small problems that would leave SMs idle.
-    pub const SMALL: TileConfig = TileConfig { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 };
+    /// 128×128 tiles, depth 16, 8×8 outputs per thread, 256 threads (~32.3 KiB padded).
+    pub const LARGE_BK16: Self = Self { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8 };
+    /// 128×128 tiles, depth 8, 8×8 outputs per thread, 256 threads (~16.1 KiB padded).
+    pub const LARGE: Self = Self { bm: 128, bn: 128, bk: 8, tm: 8, tn: 8 };
+    /// 64×128 tiles, depth 16, 4×8 per thread, 256 threads.
+    pub const MEDIUM: Self = Self { bm: 64, bn: 128, bk: 16, tm: 4, tn: 8 };
+    /// 64×64 tiles, depth 16, 4×4 per thread, 256 threads.
+    pub const SMALL: Self = Self { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 };
     /// 64×64 tiles, depth 8, 8×4 per thread, 128 threads (~8.1 KiB padded): fallback for 16 KiB devices.
-    pub(crate) const SMALL_16K: TileConfig = TileConfig { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 };
-    /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40.5 KiB padded): `M <= 32` (convs with 17–32 output
-    /// channels), where 64-row tiles leave half the rows empty.
-    pub const ROWS32: TileConfig = TileConfig { bm: 32, bn: 128, bk: 32, tm: 4, tn: 4 };
-    /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36.5 KiB padded): `M <= 16` (a 16-channel stem).
-    pub const ROWS16: TileConfig = TileConfig { bm: 16, bn: 128, bk: 32, tm: 4, tn: 4 };
+    pub(crate) const SMALL_16K: Self = Self { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 };
+    /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40.5 KiB padded): `M <= 32`.
+    pub const ROWS32: Self = Self { bm: 32, bn: 128, bk: 32, tm: 4, tn: 4 };
+    /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36.5 KiB padded): `M <= 16`.
+    pub const ROWS16: Self = Self { bm: 16, bn: 128, bk: 32, tm: 4, tn: 4 };
 
     pub(crate) fn threads(&self) -> u32 {
         (self.bm / self.tm) * (self.bn / self.tn)
     }
 
-    /// Upper bound on workgroup storage bytes including the +1 scalar bank-conflict row padding on `As` and `Bs`.
+    /// Upper bound on workgroup storage bytes including +1 scalar bank-conflict row padding on `As` and `Bs`.
     pub(crate) fn workgroup_bytes(&self) -> u32 {
         2 * self.bk * (self.bm + 1 + self.bn + 1) * 4
     }
 
-    /// Whether the generator supports this configuration: every dimension non-zero and at most 256, thread
-    /// tiles that divide the workgroup tile exactly (otherwise outputs would be skipped), multiples of 4 for
-    /// the vec4 accumulators, at most 256 threads, and tile loads that divide evenly among the threads.
+    /// Whether the generator supports this configuration.
     pub fn valid(&self) -> bool {
-        let dims = [self.bm, self.bn, self.bk, self.tm, self.tn];
-        if dims.iter().any(|&d| d == 0 || d > 256) {
-            return false;
-        }
-        if !self.bm.is_multiple_of(self.tm)
-            || !self.bn.is_multiple_of(self.tn)
-            || !self.tm.is_multiple_of(4)
-            || !self.tn.is_multiple_of(4)
-            || !self.bk.is_multiple_of(4)
+        let Self { bm, bn, bk, tm, tn } = *self;
+        if [bm, bn, bk, tm, tn].iter().any(|&d| d == 0 || d > 256)
+            || !bm.is_multiple_of(tm)
+            || !bn.is_multiple_of(tn)
+            || !tm.is_multiple_of(4)
+            || !tn.is_multiple_of(4)
+            || !bk.is_multiple_of(4)
         {
             return false;
         }
         let t = self.threads();
         t <= 256
-            && t.is_multiple_of(self.bk / 4)
-            && t.is_multiple_of(self.bk)
-            && t.is_multiple_of(self.bm / 4)
-            && t.is_multiple_of(self.bn / 4)
-            && t.is_multiple_of(self.bm)
-            && t.is_multiple_of(self.bn)
-            && (self.bm * self.bk / 4).is_multiple_of(t)
-            && (self.bn * self.bk / 4).is_multiple_of(t)
+            && [bk / 4, bk, bm / 4, bn / 4, bm, bn].iter().all(|&d| t.is_multiple_of(d))
+            && (bm * bk / 4).is_multiple_of(t)
+            && (bn * bk / 4).is_multiple_of(t)
     }
 }
 
@@ -189,9 +177,6 @@ pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
 }
 
 /// Picks a tile config from the problem size and the device's workgroup memory.
-///
-/// The largest tile wins as long as it still yields enough workgroups to fill the GPU (measured on an RTX
-/// 4080 SUPER: 64+ workgroups) and does not waste more than a quarter of its rows on a short `M`.
 pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     let max_wg = ctx.caps().max_workgroup_storage;
     let batch = d.batch.0.saturating_mul(d.batch.1);
@@ -211,8 +196,7 @@ pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
 }
 
-/// [`pick_config`] for the forward convolutions, with the narrow [`TileConfig::ROWS16`] / [`TileConfig::ROWS32`]
-/// tiles for `M <= 16` / `M <= 32` (output channels per group) when they still give 64+ workgroups.
+/// [`pick_config`] for forward convolutions, adding [`TileConfig::ROWS16`] / [`TileConfig::ROWS32`] for small `M`.
 pub fn pick_config_conv(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     let batch = d.batch.0.saturating_mul(d.batch.1);
     let narrow = match d.m {
