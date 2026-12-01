@@ -8,10 +8,7 @@ const SHORT = /^this run takes only (\d+) optimizer steps? \((\d+) epochs? × (\
 const WARMUP = /^warmup takes (\d+) of the run's (\d+) optimizer steps?\b/;
 const ROUND_EPOCHS = [10, 20, 30, 50, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000];
 
-/** Minimum optimizer steps a from-scratch run needs to learn (`folo_vision::train::SHORT_RUN_STEPS`). */
 export const SHORT_RUN_STEPS = 200;
-
-/** Best mAP50-95 threshold above which a warned short run is considered to have learned. */
 export const LEARNED_MAP = 0.2;
 
 const isScheduleWarn = (l: LogLine) => l.level === 'warn' && SCHEDULE.some((re) => re.test(l.message));
@@ -39,25 +36,17 @@ export function suggestedEpochs(warnings: readonly string[], epochs: number): nu
   const min = minimumEpochs(warnings);
   if (min === null) return null;
   const want = Math.max(min, 2 * epochs);
-  return ROUND_EPOCHS.find((n) => n >= want) ?? ROUND_EPOCHS[ROUND_EPOCHS.length - 1]!;
+  return ROUND_EPOCHS.find((n) => n >= want) ?? ROUND_EPOCHS.at(-1)!;
 }
 
 /** Callout title for schedule warnings. */
-export function scheduleTitle(warnings: readonly string[], learned = false): string {
-  if (!warnings.some((w) => SHORT.test(w))) return 'Mostly warmup:';
-  return learned ? 'More epochs would likely improve this:' : 'Too short to learn:';
-}
+export const scheduleTitle = (warnings: readonly string[], learned = false): string =>
+  !warnings.some((w) => SHORT.test(w)) ? 'Mostly warmup:' : learned ? 'More epochs would likely improve this:' : 'Too short to learn:';
 
 /** One-line cause summarizing the primary schedule warning. */
 export function shortCause(warnings: readonly string[]): string {
-  for (const w of warnings) {
-    const s = SHORT.exec(w);
-    if (s) return count(Number(s[1]), 'optimizer step');
-  }
-  for (const w of warnings) {
-    const m = WARMUP.exec(w);
-    if (m) return `warmup takes ${num(Number(m[1]))} of ${count(Number(m[2]), 'optimizer step')}`;
-  }
+  for (const w of warnings) { const s = SHORT.exec(w); if (s) return count(Number(s[1]), 'optimizer step'); }
+  for (const w of warnings) { const m = WARMUP.exec(w); if (m) return `warmup takes ${num(Number(m[1]))} of ${count(Number(m[2]), 'optimizer step')}`; }
   return '';
 }
 
@@ -75,14 +64,10 @@ export function plain(message: string, learned = false): string {
 
 /** Formats semicolon-separated engine clauses as capitalised sentences. */
 export function sentences(message: string): string {
-  const body = message
-    .trim()
-    .split(/;\s+/)
-    .map((s) => {
-      const clean = s.replace(/[.\s]+$/, '');
-      return clean.charAt(0).toUpperCase() + clean.slice(1);
-    })
-    .join('. ');
+  const body = message.trim().split(/;\s+/).map((s) => {
+    const clean = s.replace(/[.\s]+$/, '');
+    return clean.charAt(0).toUpperCase() + clean.slice(1);
+  }).join('. ');
   return body ? `${body}.` : '';
 }
 
@@ -92,7 +77,6 @@ export class WarningsLog {
   #kept: { line: LogLine; at: number }[] = [];
   #out: string[] = [];
 
-  /** Returns the current schedule warnings matching `scheduleWarnings(log.items)`. */
   sync(log: AppendLog<LogLine>): string[] {
     const r = log.read(this.#cursor);
     this.#cursor = r.cursor;
@@ -103,17 +87,11 @@ export class WarningsLog {
     } else if (r.dropped) {
       let n = 0;
       while (n < this.#kept.length && this.#kept[n]!.at < r.cursor.start) n++;
-      if (n) {
-        this.#kept.splice(0, n);
-        changed = true;
-      }
+      if (n) (this.#kept.splice(0, n), (changed = true));
     }
     let at = r.cursor.end - r.added.length;
     for (const line of r.added) {
-      if (isScheduleWarn(line)) {
-        this.#kept.push({ line, at });
-        changed = true;
-      }
+      if (isScheduleWarn(line)) (this.#kept.push({ line, at }), (changed = true));
       at++;
     }
     if (changed) {

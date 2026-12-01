@@ -1,10 +1,15 @@
-// Stop-run / remove-queued confirmation dialogs and shared `RunConfirmDialog` action harness.
+// Destructive run confirmation dialogs (`StopRun`, `RemoveQueuedDialog`, `DeleteRun`) and shared wording helpers.
 import CircleStop from '$icons/circle-stop';
+import Trash from '$icons/trash-2';
 import X from '$icons/x';
-import { onCleanup, signal } from 'fw';
+import { computed, effect, onCleanup, signal } from 'fw';
 import { hub } from '$lib/api/index';
+import { modelsChanged } from '$lib/api/models';
 import { runsChanged } from '$lib/api/runs';
-import type { Run } from '$lib/api/types';
+import type { Model, Run } from '$lib/api/types';
+import { bytes } from '$lib/format';
+import { prefs } from '$lib/prefs';
+import { router } from '$lib/router';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import { DialogStatus } from '$lib/ui/feedback';
@@ -32,16 +37,26 @@ export function stoppedToast(r: Pick<Run, 'name' | 'cloud' | 'epoch' | 'status'>
     `${stopped ? 'Stopped' : 'Stopping'} ${r.name}`,
     r.cloud && r.epoch === 0
       ? 'Its instance is released; nothing had trained yet.'
-      : done
-        ? `The checkpoint from epoch ${done} is kept.`
-        : stopped
-          ? undefined
-          : 'No epoch had finished yet. Unless one finishes before it stops, nothing is saved.',
+      : done ? `The checkpoint from epoch ${done} is kept.` : stopped ? undefined : 'No epoch had finished yet. Unless one finishes before it stops, nothing is saved.',
   );
 }
 
 /** Finished epochs for a run in list view (where `epoch` is in-progress while active). */
 export const finishedEpochs = (r: Pick<Run, 'status' | 'epoch'>) => (r.status === 'running' || r.status === 'stopping' ? Math.max(0, r.epoch - 1) : r.epoch);
+
+/** Models saved directly from `run`'s weights that are deleted alongside the run. */
+export const runModels = (run: Pick<Run, 'id'>, models: readonly Model[]) =>
+  models.filter((m) => m.run_id === run.id && (m.source ?? 'run') === 'run');
+
+/** Confirmation description and button label for deleting `run` given fetched `models`. */
+export function deleteWords(run: Pick<Run, 'id'>, models: readonly Model[] | undefined, units: 'binary' | 'metric' = 'binary') {
+  if (!models) return { description: "Deletes the run and its metric history. Its weights and models are deleted too. This can't be undone.", button: 'Delete run' };
+  const mine = runModels(run, models);
+  if (!mine.length) return { description: "Deletes the run and its metric history. It has no saved weights. This can't be undone.", button: 'Delete run' };
+  const size = bytes(mine.reduce((a, m) => a + m.bytes, 0), units);
+  const n = mine.length === 1 ? '1 model' : `${mine.length} models`;
+  return { description: `Deletes the run, its metric history and its weights on disk: ${n} (${mine.map((m) => m.name).join(', ')}), ${size}. This can't be undone.`, button: `Delete run and ${n}` };
+}
 
 /** Shared destructive confirmation dialog managing busy state, dismissal lock, mounted guard, and error fallback. */
 export function RunConfirmDialog<T extends Pick<Run, 'id' | 'name'>>(props: {
@@ -66,13 +81,7 @@ export function RunConfirmDialog<T extends Pick<Run, 'id' | 'name'>>(props: {
     const targetId = cur.id;
     busy.set(true);
     try {
-      await props.onconfirm(
-        cur,
-        () => {
-          if (mounted && props.run?.id === targetId) props.onclose();
-        },
-        () => mounted,
-      );
+      await props.onconfirm(cur, () => { if (mounted && props.run?.id === targetId) props.onclose(); }, () => mounted);
     } catch (e) {
       const msg = props.errorMsg(cur);
       // page-level: falls back to toast only when the confirm dialog is no longer open for this run.
@@ -104,12 +113,7 @@ export function RunConfirmDialog<T extends Pick<Run, 'id' | 'name'>>(props: {
   );
 }
 
-export interface StopRunProps {
-  run: Run | null;
-  onclose: () => void;
-  onstopped?: (run: Run) => void;
-}
-
+export interface StopRunProps { run: Run | null; onclose: () => void; onstopped?: (run: Run) => void; }
 export default function StopRun(props: StopRunProps) {
   return (
     <RunConfirmDialog
@@ -149,6 +153,47 @@ export function RemoveQueuedDialog(props: { run: Run | null; onclose: () => void
         close();
         removedToast(r);
         if (isMounted()) props.onremoved?.();
+      }}
+    />
+  );
+}
+
+export interface DeleteRunProps { run: Pick<Run, 'id' | 'name'> | null; onclose: () => void; ondeleted?: (run: Pick<Run, 'id' | 'name'>) => void; }
+/** Confirmation dialog for deleting a finished run and its saved models. */
+export function DeleteRun(props: DeleteRunProps) {
+  const models = signal<readonly Model[] | undefined>(undefined);
+  const runId = computed(() => props.run?.id ?? null);
+  effect(() => {
+    const id = runId.get();
+    models.set(undefined);
+    if (!id) return;
+    const ctrl = new AbortController();
+    hub.api.models(ctrl.signal).then((m) => !ctrl.signal.aborted && models.set(m), () => {});
+    return () => ctrl.abort();
+  });
+  const words = computed(() => (props.run ? deleteWords(props.run, models.get(), prefs.units) : null));
+
+  return (
+    <RunConfirmDialog
+      run={props.run}
+      onclose={props.onclose}
+      title={(r) => `Delete ${r.name}?`}
+      description={() => words.get()?.description}
+      cancelLabel="Cancel"
+      confirmLabel={() => words.get()?.button ?? 'Delete run'}
+      icon={Trash}
+      errorMsg={() => 'Could not delete the run'}
+      onconfirm={async (r, close, isMounted) => {
+        const startPath = router.location.path;
+        const known = models.peek();
+        const gone = known ? runModels(r, known).length : undefined;
+        await hub.api.deleteRun(r.id);
+        runsChanged();
+        modelsChanged();
+        close();
+        // page-level: the confirm dialog closed above before toasting.
+        toast.success(`Deleted ${r.name}`, gone ? `Its weights and ${gone === 1 ? 'model are' : `${gone} models are`} gone too.` : undefined);
+        if (isMounted() && router.location.path === startPath) props.ondeleted?.(r);
       }}
     />
   );

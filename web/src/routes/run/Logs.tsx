@@ -15,23 +15,10 @@ import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { tooltip } from '$lib/ui/tooltip';
 
-export interface LogsProps {
-  log: AppendLog<LogLine>;
-  version: number;
-  live: boolean;
-  earlier?: number;
-}
+export interface LogsProps { log: AppendLog<LogLine>; version: number; live: boolean; earlier?: number; }
+export interface LogPiece { text: string; space?: boolean; long?: boolean; }
 
-/** Token piece of a log message indicating whitespace or long breakable spans. */
-export interface LogPiece {
-  text: string;
-  space?: boolean;
-  long?: boolean;
-}
-
-/** Character length threshold above which a token may break mid-word on narrow lines. */
 export const LONG = 32;
-
 const VALUE_RE = /^[-+]?(\d[\d.,:/]*|\.\d+)(e[-+]?\d+)?[a-z%]*[,;)]?$/i;
 const KEY_RE = /^[(]?[a-z][\w.\-/]*[:=]?$/i;
 const FLAG_RE = /^--?[a-z][\w-]*$/i;
@@ -42,10 +29,7 @@ export function logPieces(message: string): LogPiece[] {
   const out: LogPiece[] = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i]!;
-    if (/^\s+$/.test(p)) {
-      out.push({ text: p, space: true });
-      continue;
-    }
+    if (/^\s+$/.test(p)) { out.push({ text: p, space: true }); continue; }
     const next = parts[i + 2];
     const pair = parts[i + 1] === ' ' && next !== undefined && ((FLAG_RE.test(p) && !next.startsWith('-')) || (KEY_RE.test(p) && !FLAG_RE.test(p) && VALUE_RE.test(next)));
     const text = pair ? `${p} ${next}` : p;
@@ -56,14 +40,8 @@ export function logPieces(message: string): LogPiece[] {
 }
 
 const order: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
-const SHOWN = 500;
-const INSET = 8;
-const ANNOUNCE_MS = 10_000;
-
-interface Kept {
-  line: LogLine;
-  at: number;
-}
+const SHOWN = 500, INSET = 8, ANNOUNCE_MS = 10_000;
+interface Kept { line: LogLine; at: number; }
 
 function dropBefore(list: Kept[], start: number) {
   let n = 0;
@@ -77,25 +55,13 @@ export class LevelIndex {
   #cursor: LogCursor | null = null;
   warnUp: Kept[] = [];
   errors: Kept[] = [];
-
-  get cursor(): LogCursor | null {
-    return this.#cursor;
-  }
-
+  get cursor(): LogCursor | null { return this.#cursor; }
   sync(log: AppendLog<LogLine>): void {
-    if (log !== this.#log) {
-      this.#log = log;
-      this.#cursor = null;
-    }
+    if (log !== this.#log) (this.#log = log, (this.#cursor = null));
     const r = log.read(this.#cursor);
     this.#cursor = r.cursor;
-    if (r.reset) {
-      this.warnUp = [];
-      this.errors = [];
-    } else if (r.dropped) {
-      dropBefore(this.warnUp, r.cursor.start);
-      dropBefore(this.errors, r.cursor.start);
-    }
+    if (r.reset) (this.warnUp = [], (this.errors = []));
+    else if (r.dropped) (dropBefore(this.warnUp, r.cursor.start), dropBefore(this.errors, r.cursor.start));
     let at = r.cursor.end - r.added.length;
     for (const line of r.added) {
       const o = order[line.level];
@@ -104,13 +70,8 @@ export class LevelIndex {
       at++;
     }
   }
-
-  get warn(): number {
-    return this.warnUp.length - this.errors.length;
-  }
-  get error(): number {
-    return this.errors.length;
-  }
+  get warn(): number { return this.warnUp.length - this.errors.length; }
+  get error(): number { return this.errors.length; }
 }
 
 const lastLines = (list: Kept[], n: number) => list.slice(-n).map((k) => k.line);
@@ -158,33 +119,24 @@ export default function Logs(props: LogsProps) {
 
   const index = new LevelIndex();
   const counts = computed(
-    () => {
-      void props.version;
-      index.sync(props.log);
-      return { held: props.log.length, earlier: props.earlier ?? 0, warn: index.warn, error: index.error };
-    },
+    () => (void props.version, index.sync(props.log), { held: props.log.length, earlier: props.earlier ?? 0, warn: index.warn, error: index.error }),
     { equals: (a, b) => a.held === b.held && a.earlier === b.earlier && a.warn === b.warn && a.error === b.error },
   );
   const total = () => counts.get().held + counts.get().earlier;
 
-  let shownKey = '';
-  let shownLog: AppendLog<LogLine> | null = null;
+  let shownKey = '', shownLog: AppendLog<LogLine> | null = null;
   let shownState: { lines: LogLine[]; matched: number } = { lines: [], matched: 0 };
   const filtered = computed(() => {
     void props.version;
-    const ct = counts.get();
-    const lv = level.get();
-    const q = needle.get();
-    const n = cap.get();
-    const c = index.cursor;
+    const ct = counts.get(), lv = level.get(), q = needle.get(), n = cap.get(), c = index.cursor;
     const key = c ? `${c.gen}|${c.start}|${c.end}|${lv}|${n}|${q}` : `${lv}|${n}|${q}`;
     if (key !== shownKey || shownLog !== props.log) {
-      shownKey = key;
-      shownLog = props.log;
+      shownKey = key; shownLog = props.log;
       if (!q) {
-        const lines = lv === 'all' ? props.log.items.slice(-n) : lastLines(lv === 'warn' ? index.warnUp : index.errors, n);
-        const matched = lv === 'all' ? ct.held : lv === 'warn' ? ct.warn + ct.error : ct.error;
-        shownState = { lines, matched };
+        shownState = {
+          lines: lv === 'all' ? props.log.items.slice(-n) : lastLines(lv === 'warn' ? index.warnUp : index.errors, n),
+          matched: lv === 'all' ? ct.held : lv === 'warn' ? ct.warn + ct.error : ct.error,
+        };
       } else {
         const src = lv === 'all' ? props.log.items : (lv === 'warn' ? index.warnUp : index.errors).map((k) => k.line);
         const matchedLines = src.filter((line) => matchesNeedle(line, q));
@@ -203,15 +155,11 @@ export default function Logs(props: LogsProps) {
   const hasEarlier = computed(() => counts.get().earlier > 0);
   const searchStatus = signal('');
   effect(() => {
-    const q = needle.get();
-    const lv = level.get();
+    const q = needle.get(), lv = level.get();
     if (!q) return searchStatus.set('');
-    void hasMatches.get();
-    void hasEarlier.get();
+    void hasMatches.get(); void hasEarlier.get();
     untrack(() => {
-      const m = filtered.get().matched;
-      const ct = counts.get();
-      const raw = query.peek().trim();
+      const m = filtered.get().matched, ct = counts.get(), raw = query.peek().trim();
       const scope = lv !== 'all' ? ` at ${lv} level` : '';
       const older = ct.earlier ? ` (${lineCount(ct.earlier)} earlier are in log.jsonl)` : '';
       searchStatus.set(m ? `${m === 1 ? '1 line matches' : `${lineCount(m)} match`} "${raw}"${scope}${older}.` : `No log lines match "${raw}"${scope}${older}.`);
@@ -224,20 +172,14 @@ export default function Logs(props: LogsProps) {
     try {
       await navigator.clipboard.writeText(lines.map((l) => `${clock(l.t)} ${l.level} ${l.message}`).join('\n'));
       notify.success('Logs copied', lineCount(lines.length));
-    } catch (e) {
-      notify.error(e, 'Could not copy the log lines');
-    }
+    } catch (e) { notify.error(e, 'Could not copy the log lines'); }
   }
 
-  let pad = 0;
-  let pinEl: HTMLDivElement | undefined;
+  let pad = 0, pinEl: HTMLDivElement | undefined;
   function pin() {
     const el = box.peek();
     if (!el) return;
-    if (el !== pinEl) {
-      pinEl = el;
-      pad = 0;
-    }
+    if (el !== pinEl) (pinEl = el, (pad = 0));
     const end = el.scrollHeight - pad - el.clientHeight;
     let next = 0;
     if (end > 0) {
@@ -275,31 +217,25 @@ export default function Logs(props: LogsProps) {
     }
   });
   effect(() => {
-    const el = box.get();
-    const content = inner.get();
+    const el = box.get(), content = inner.get();
     if (!el || !content) return;
     let frame = 0;
     const ro = new ResizeObserver(() => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => follow.peek() && pin());
     });
-    ro.observe(el);
-    ro.observe(content);
+    ro.observe(el); ro.observe(content);
     return () => (cancelAnimationFrame(frame), ro.disconnect());
   });
 
-  function onscroll() {
-    const el = box.peek();
-    if (el) follow.set(el.scrollHeight - el.scrollTop - el.clientHeight < 24);
-  }
+  const onscroll = () => { const el = box.peek(); if (el) follow.set(el.scrollHeight - el.scrollTop - el.clientHeight < 24); };
 
   const announce = signal(false);
   const said = signal('');
   let heard: LogLine | undefined;
   const lineText = (l: LogLine) => (l.level === 'info' ? l.message : `${l.level}: ${l.message}`);
   function flushSaid() {
-    const logs = props.log.items;
-    const at = heard ? logs.lastIndexOf(heard) : -1;
+    const logs = props.log.items, at = heard ? logs.lastIndexOf(heard) : -1;
     const min = level.peek() === 'all' ? 0 : order[level.peek() as 'warn' | 'error'];
     const since = at >= 0 || !heard ? logs.slice(at + 1) : logs.filter((l) => l.t > heard!.t);
     const fresh = since.filter((l) => order[l.level] >= min);
@@ -310,10 +246,7 @@ export default function Logs(props: LogsProps) {
   }
   effect(() => {
     if (!announce.get() || !props.live) return;
-    untrack(() => {
-      heard = props.log.items.at(-1);
-      said.set('');
-    });
+    untrack(() => { heard = props.log.items.at(-1); said.set(''); });
     const t = setInterval(flushSaid, ANNOUNCE_MS);
     return () => clearInterval(t);
   });
@@ -322,14 +255,7 @@ export default function Logs(props: LogsProps) {
     <>
       {props.live ? (
         <span class="announce" use:tooltip={announce.get() ? 'Stop announcing new lines' : 'Announce new lines'}>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={announce.get() ? Volume2 : VolumeOff}
-            aria-pressed={announce.get()}
-            aria-label="Announce new lines"
-            onclick={() => announce.set(!announce.peek())}
-          />
+          <Button size="sm" variant="ghost" icon={announce.get() ? Volume2 : VolumeOff} aria-pressed={announce.get()} aria-label="Announce new lines" onclick={() => announce.set(!announce.peek())} />
         </span>
       ) : null}
       <Segmented
@@ -354,9 +280,7 @@ export default function Logs(props: LogsProps) {
           <div class="toolbar">
             <Input class="search" size="sm" type="search" icon={Search} placeholder="Search logs" aria-label="Search logs" bind:value={query} />
             {needle.get() ? <span class="matches">{lineCount(filtered.get().matched)}</span> : null}
-            <Button class="copy" size="sm" variant="ghost" icon={Copy} disabled={shown.get().length === 0} onclick={copyVisible}>
-              Copy visible
-            </Button>
+            <Button class="copy" size="sm" variant="ghost" icon={Copy} disabled={shown.get().length === 0} onclick={copyVisible}>Copy visible</Button>
           </div>
           <div class="log" ref={box} onscroll={onscroll} role="log" aria-live="off" aria-label="Training log" tabindex={0}>
             <div ref={inner}>
@@ -365,9 +289,7 @@ export default function Logs(props: LogsProps) {
                   {before.get().hidden ? (
                     <>
                       {lineCount(before.get().hidden + (needle.get() ? 0 : before.get().older))} earlier{' '}
-                      <Button size="sm" variant="ghost" onclick={() => cap.set(Infinity)}>
-                        Show {before.get().older ? lineCount(before.get().hidden) : 'them'}
-                      </Button>
+                      <Button size="sm" variant="ghost" onclick={() => cap.set(Infinity)}>Show {before.get().older ? lineCount(before.get().hidden) : 'them'}</Button>
                       {needle.get() && before.get().older ? ` (${lineCount(before.get().older)} older are in the run folder's log.jsonl).` : null}
                     </>
                   ) : needle.get() ? (
@@ -385,9 +307,7 @@ export default function Logs(props: LogsProps) {
                     class="empty"
                     use:preserveEmptyFocus
                     onfocusin={() => (emptyFocused = true)}
-                    onfocusout={(e) => {
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) emptyFocused = false;
-                    }}
+                    onfocusout={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) emptyFocused = false; }}
                   >
                     <p>
                       {needle.get()
@@ -397,16 +317,7 @@ export default function Logs(props: LogsProps) {
                         : `No log lines${level.get() !== 'all' ? ` at ${level.get()} level` : ''} yet.`}
                     </p>
                     {needle.get() || level.get() !== 'all' ? (
-                      <Button
-                        size="sm"
-                        onclick={() => {
-                          batch(() => {
-                            query.set('');
-                            level.set('all');
-                          });
-                          box.peek()?.focus({ preventScroll: true });
-                        }}
-                      >
+                      <Button size="sm" onclick={() => { batch(() => { query.set(''); level.set('all'); }); box.peek()?.focus({ preventScroll: true }); }}>
                         Clear filters
                       </Button>
                     ) : null}
@@ -429,11 +340,7 @@ export default function Logs(props: LogsProps) {
           <p class="sr-only" role="status">{announce.get() && props.live ? said.get() : ''}</p>
           <p class="sr-only" aria-live="polite" aria-atomic="true">{searchStatus.get()}</p>
           {!follow.get() ? (
-            <div class="jump">
-              <Button size="sm" icon={ArrowDownToLine} onclick={() => (follow.set(true), pin(), box.peek()?.focus({ preventScroll: true }))}>
-                Follow
-              </Button>
-            </div>
+            <div class="jump"><Button size="sm" icon={ArrowDownToLine} onclick={() => (follow.set(true), pin(), box.peek()?.focus({ preventScroll: true }))}>Follow</Button></div>
           ) : null}
         </div>
       )}
@@ -442,16 +349,7 @@ export default function Logs(props: LogsProps) {
 }
 
 css`
-  .earlier {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin: 0;
-    padding: 0 var(--space-4) var(--space-2);
-    color: var(--text-tertiary);
-    font-size: var(--type-sm-size);
-    scroll-snap-align: start;
-  }
+  .earlier { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: 0 var(--space-4) var(--space-2); color: var(--text-tertiary); font-size: var(--type-sm-size); scroll-snap-align: start; }
   .announce { display: inline-flex; }
   .wrap { position: relative; flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
   .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--bg-panel); }
@@ -459,30 +357,13 @@ css`
   .matches { font-size: var(--type-sm-size); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
   .toolbar :global(.copy) { margin-left: auto; }
   .log {
-    position: relative;
-    flex: 1 1 auto;
-    height: var(--log-h, 300px);
-    overflow: auto;
+    position: relative; flex: 1 1 auto; height: var(--log-h, 300px); overflow: auto;
     padding: var(--space-2) 0 calc(var(--space-2) + var(--tail, 0px));
-    scroll-snap-type: y proximity;
-    scroll-padding-top: var(--space-2);
-    background: var(--bg-inset);
-    border-top: 1px solid var(--line-subtle);
-    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-    font-family: var(--font-mono);
-    font-size: var(--type-sm-size);
-    line-height: 18px;
+    scroll-snap-type: y proximity; scroll-padding-top: var(--space-2);
+    background: var(--bg-inset); border-top: 1px solid var(--line-subtle); border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+    font-family: var(--font-mono); font-size: var(--type-sm-size); line-height: 18px;
   }
-  .log::before {
-    content: '';
-    position: sticky;
-    top: calc(-1 * var(--space-2));
-    z-index: 1;
-    display: block;
-    height: var(--space-2);
-    margin: calc(-1 * var(--space-2)) 0 0;
-    background: var(--bg-inset);
-  }
+  .log::before { content: ''; position: sticky; top: calc(-1 * var(--space-2)); z-index: 1; display: block; height: var(--space-2); margin: calc(-1 * var(--space-2)) 0 0; background: var(--bg-inset); }
   .log:focus-visible { outline-offset: -2px; }
   .line { display: flex; align-items: baseline; gap: var(--space-3); padding: 0 var(--space-4); scroll-snap-align: start; }
   .m { white-space: pre-wrap; color: var(--text-secondary); min-width: 0; }

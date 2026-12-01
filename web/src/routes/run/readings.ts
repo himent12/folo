@@ -1,19 +1,13 @@
 // Run reading helpers: mosaic-off text, LR formatting, step epochs, failure summaries, and removed-dataset eval split.
-import type { EvalSource } from '$lib/evaluated';
 import type { LogLine, Run } from '$lib/api/types';
+import type { EvalSource } from '$lib/evaluated';
 import { lr as fmtLr } from '$lib/format';
 
 const PLAIN: Record<string, string> = { '⁻': '−', '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9' };
 
 /** Hatched progress-rail caption (`cap`) and tooltip/accessible description (`full`) for the close-mosaic tail. */
 export function mosaicOffText(
-  n: number,
-  epochs: number,
-  epoch: number,
-  live: boolean,
-  early = false,
-  ended: 'stopped' | 'failed' | null = null,
-  trained = epoch,
+  n: number, epochs: number, epoch: number, live: boolean, early = false, ended: 'stopped' | 'failed' | null = null, trained = epoch,
 ): { cap: string; full: string } {
   const from = epochs - n;
   const last = `${n} ${n === 1 ? 'epoch' : 'epochs'}`;
@@ -52,9 +46,7 @@ export function stepEpoch(status: string, observed: number, finished: number): s
 }
 
 /** Finished epoch count (`Run.epoch` is in-progress while active or failed). */
-export function epochsDone(status: string, epoch: number): number {
-  return status === 'completed' || status === 'stopped' ? epoch : Math.max(0, epoch - 1);
-}
+export const epochsDone = (status: string, epoch: number): number => (status === 'completed' || status === 'stopped' ? epoch : Math.max(0, epoch - 1));
 
 /** Loss term definitions shown behind the loss chart info popover. */
 export const LOSS_TERMS: [term: string, means: string][] = [
@@ -71,7 +63,7 @@ export function scoreDelta(now: number, prev: number): string {
   return d === 0 ? 'no change' : `${d > 0 ? '▲' : '▼'} ${Math.abs(d).toFixed(3)}`;
 }
 
-/** Epoch in which a run failed (derived from steps when server reports last finished epoch), or null before step 1. */
+/** Epoch in which a run failed, or null before step 1. */
 export function failedEpoch(run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): number | null {
   const fromSteps = run.steps_per_epoch > 0 && run.step > 0 ? Math.ceil(run.step / run.steps_per_epoch) : 0;
   const e = Math.max(run.epoch, fromSteps);
@@ -79,10 +71,10 @@ export function failedEpoch(run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>
 }
 
 /** Failure callout title (`Failed in epoch N` or `Failed before training started`). */
-export function failedTitle(run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): string {
+export const failedTitle = (run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): string => {
   const e = failedEpoch(run);
   return e === null ? 'Failed before training started' : `Failed in epoch ${e}`;
-}
+};
 
 const STATIC_FAILURES: Record<string, string> = {
   training_failed: 'Training diverged or produced no usable batch.',
