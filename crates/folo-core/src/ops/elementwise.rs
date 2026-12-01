@@ -1,99 +1,106 @@
 //! Elementwise unary and broadcasting binary ops.
 
-use super::grads;
+use super::{grads, with_views_of};
 use crate::backend::{BinaryOp, UnaryOp};
 use crate::{DType, Error, Result, Shape, Tensor};
 
-macro_rules! unary_fns {
-    ($($(#[$m:meta])* $name:ident => $op:expr;)*) => {
+macro_rules! forward_ops {
+    (
+        unary { $($un:ident => $uo:expr, $ud:literal;)* }
+        scalar { $($sn:ident($sa:ident: f32) => $so:expr, $sd:literal;)* }
+        binary { $($bn:ident => $bo:ident, $bd:literal;)* }
+        cmp_scalar { $($cn:ident => $co:ident, $cd:literal;)* }
+    ) => {
         impl Tensor {
-            $(
-                $(#[$m])*
-                pub fn $name(&self) -> Result<Tensor> {
-                    self.unary($op)
-                }
-            )*
+            $(#[doc = $ud] pub fn $un(&self) -> Result<Tensor> { self.unary($uo) })*
+            $(#[doc = $sd] pub fn $sn(&self, $sa: f32) -> Result<Tensor> { self.unary($so) })*
+            $(#[doc = $bd] pub fn $bn(&self, other: &Tensor) -> Result<Tensor> { self.binary(BinaryOp::$bo, other) })*
+            $(#[doc = $cd] pub fn $cn(&self, c: f32) -> Result<Tensor> { self.$co(&self.scalar_like(c)?) })*
         }
     };
 }
 
-unary_fns! {
-    /// `-x`.
-    neg => UnaryOp::Neg;
-    /// `|x|`.
-    abs => UnaryOp::Abs;
-    /// `e^x`.
-    exp => UnaryOp::Exp;
-    /// Natural logarithm.
-    log => UnaryOp::Log;
-    /// Square root.
-    sqrt => UnaryOp::Sqrt;
-    /// `1 / sqrt(x)`.
-    rsqrt => UnaryOp::Rsqrt;
-    /// `1 / x`.
-    recip => UnaryOp::Recip;
-    /// `x * x`.
-    square => UnaryOp::Square;
-    /// Sine.
-    sin => UnaryOp::Sin;
-    /// Cosine.
-    cos => UnaryOp::Cos;
-    /// Hyperbolic tangent.
-    tanh => UnaryOp::Tanh;
-    /// Arctangent.
-    atan => UnaryOp::Atan;
-    /// Arcsine (NaN outside `[-1, 1]`; the gradient is infinite at `+-1`).
-    asin => UnaryOp::Asin;
-    /// Arccosine (NaN outside `[-1, 1]`; the gradient is infinite at `+-1`).
-    acos => UnaryOp::Acos;
-    /// The error function.
-    erf => UnaryOp::Erf;
-    /// `1 / (1 + e^-x)`.
-    sigmoid => UnaryOp::Sigmoid;
-    /// `x * sigmoid(x)` (a.k.a. swish).
-    silu => UnaryOp::Silu;
-    /// `max(x, 0)`.
-    relu => UnaryOp::Relu;
-    /// `x * relu6(x + 3) / 6`.
-    hardswish => UnaryOp::Hardswish;
-    /// `ln(1 + e^x)`, stable for large `|x|`.
-    softplus => UnaryOp::Softplus;
-    /// Round down (zero gradient).
-    floor => UnaryOp::Floor;
-    /// Round up (zero gradient).
-    ceil => UnaryOp::Ceil;
-    /// Round half away from zero (zero gradient).
-    round => UnaryOp::Round;
-    /// -1, 0 or 1 (zero gradient).
-    sign => UnaryOp::Sign;
+forward_ops! {
+    unary {
+        neg => UnaryOp::Neg, "`-x`.";
+        abs => UnaryOp::Abs, "`|x|`.";
+        exp => UnaryOp::Exp, "`e^x`.";
+        log => UnaryOp::Log, "Natural logarithm.";
+        sqrt => UnaryOp::Sqrt, "Square root.";
+        rsqrt => UnaryOp::Rsqrt, "`1 / sqrt(x)`.";
+        recip => UnaryOp::Recip, "`1 / x`.";
+        square => UnaryOp::Square, "`x * x`.";
+        sin => UnaryOp::Sin, "Sine.";
+        cos => UnaryOp::Cos, "Cosine.";
+        tanh => UnaryOp::Tanh, "Hyperbolic tangent.";
+        atan => UnaryOp::Atan, "Arctangent.";
+        asin => UnaryOp::Asin, "Arcsine (NaN outside `[-1, 1]`).";
+        acos => UnaryOp::Acos, "Arccosine (NaN outside `[-1, 1]`).";
+        erf => UnaryOp::Erf, "Error function.";
+        sigmoid => UnaryOp::Sigmoid, "`1 / (1 + e^-x)`.";
+        silu => UnaryOp::Silu, "`x * sigmoid(x)`.";
+        relu => UnaryOp::Relu, "`max(x, 0)`.";
+        hardswish => UnaryOp::Hardswish, "`x * relu6(x + 3) / 6`.";
+        softplus => UnaryOp::Softplus, "`ln(1 + e^x)`, stable for large `|x|`.";
+        floor => UnaryOp::Floor, "Round down (zero gradient).";
+        ceil => UnaryOp::Ceil, "Round up (zero gradient).";
+        round => UnaryOp::Round, "Round half away from zero (zero gradient).";
+        sign => UnaryOp::Sign, "`-1`, `0`, or `1` (zero gradient).";
+    }
+    scalar {
+        leaky_relu(slope: f32) => UnaryOp::LeakyRelu(slope), "`x` for `x > 0`, else `slope * x`.";
+        powf(p: f32) => UnaryOp::PowScalar(p), "`x^p` for scalar `p`.";
+        add_scalar(c: f32) => UnaryOp::AddScalar(c), "`x + c`.";
+        sub_scalar(c: f32) => UnaryOp::AddScalar(-c), "`x - c`.";
+        mul_scalar(c: f32) => UnaryOp::MulScalar(c), "`x * c`.";
+        div_scalar(c: f32) => UnaryOp::DivScalar(c), "`x / c`.";
+        rsub_scalar(c: f32) => UnaryOp::RSubScalar(c), "`c - x`.";
+        rdiv_scalar(c: f32) => UnaryOp::RDivScalar(c), "`c / x`.";
+        maximum_scalar(c: f32) => UnaryOp::MaxScalar(c), "`max(x, c)`.";
+        minimum_scalar(c: f32) => UnaryOp::MinScalar(c), "`min(x, c)`.";
+    }
+    binary {
+        add => Add, "`self + other` with broadcasting.";
+        sub => Sub, "`self - other` with broadcasting.";
+        mul => Mul, "`self * other` with broadcasting.";
+        div => Div, "`self / other` with broadcasting.";
+        pow => Pow, "`self ^ other` with broadcasting.";
+        maximum => Maximum, "Elementwise maximum (ties split gradient evenly).";
+        minimum => Minimum, "Elementwise minimum (ties split gradient evenly).";
+        atan2 => Atan2, "`atan2(y = self, x = other)` with broadcasting (0 gradient at origin).";
+        eq => Eq, "`self == other` as a 0/1 mask.";
+        ne => Ne, "`self != other` as a 0/1 mask.";
+        gt => Gt, "`self > other` as a 0/1 mask.";
+        ge => Ge, "`self >= other` as a 0/1 mask.";
+        lt => Lt, "`self < other` as a 0/1 mask.";
+        le => Le, "`self <= other` as a 0/1 mask.";
+    }
+    cmp_scalar {
+        eq_scalar => eq, "`self == c` as a 0/1 mask.";
+        gt_scalar => gt, "`self > c` as a 0/1 mask.";
+        ge_scalar => ge, "`self >= c` as a 0/1 mask.";
+        lt_scalar => lt, "`self < c` as a 0/1 mask.";
+        le_scalar => le, "`self <= c` as a 0/1 mask.";
+    }
 }
 
 impl Tensor {
-    /// Apply an elementwise op (`F32`, or `F16` on backends that compute in it; the result has the input's
-    /// dtype).
+    /// Apply an elementwise op (`F32`, or `F16` on `F16`-capable backends).
     pub fn unary(&self, op: UnaryOp) -> Result<Tensor> {
-        self.check_float(op.name())?;
+        let name = op.name();
+        self.check_float(name)?;
         let b = self.backend()?;
-        let s = self.with_view(|v| b.unary(op, v))?;
-        let out = Tensor::wrap(s, self.shape().clone(), op.name())?;
-        if !Tensor::needs_track(&[self]) {
-            return Ok(out);
-        }
-        let x = self.clone();
-        Ok(out.track(op.name(), &[self], move |g| Ok(grads![Some(x.unary_grad(op, g)?)])))
+        let out = Tensor::wrap(self.with_view(|v| b.unary(op, v))?, self.shape().clone(), name)?;
+        Ok(out.maybe_track(name, &[self], || {
+            let x = self.clone();
+            move |g| Ok(grads![Some(x.unary_grad(op, g)?)])
+        }))
     }
 
-    /// `g * op'(self)`, without autograd.
     pub(crate) fn unary_grad(&self, op: UnaryOp, g: &Tensor) -> Result<Tensor> {
         let b = self.backend()?;
-        let s =
-            super::with_views([self, g], [self.layout(), g.layout()], |[x, g]| b.unary_backward(op, x, g))?;
+        let s = with_views_of([self, g], |[x, g]| b.unary_backward(op, x, g))?;
         Tensor::wrap(s, self.shape().clone(), op.name())
-    }
-
-    /// `x` for `x > 0`, else `slope * x`.
-    pub fn leaky_relu(&self, slope: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::LeakyRelu(slope))
     }
 
     /// `min(max(x, lo), hi)`.
@@ -104,53 +111,7 @@ impl Tensor {
         self.unary(UnaryOp::Clamp(lo, hi))
     }
 
-    /// `x^p` for a scalar exponent.
-    pub fn powf(&self, p: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::PowScalar(p))
-    }
-
-    /// `x + c`.
-    pub fn add_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::AddScalar(c))
-    }
-
-    /// `x - c`.
-    pub fn sub_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::AddScalar(-c))
-    }
-
-    /// `x * c`.
-    pub fn mul_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::MulScalar(c))
-    }
-
-    /// `x / c`.
-    pub fn div_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::DivScalar(c))
-    }
-
-    /// `c - x`.
-    pub fn rsub_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::RSubScalar(c))
-    }
-
-    /// `c / x`.
-    pub fn rdiv_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::RDivScalar(c))
-    }
-
-    /// `max(x, c)`.
-    pub fn maximum_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::MaxScalar(c))
-    }
-
-    /// `min(x, c)`.
-    pub fn minimum_scalar(&self, c: f32) -> Result<Tensor> {
-        self.unary(UnaryOp::MinScalar(c))
-    }
-
-    /// Apply a broadcasting binary op (`F32`, or `F16` on backends that compute in it; both operands have the
-    /// same dtype, and so does the result). Comparisons return 0/1 masks without gradient.
+    /// Apply a broadcasting binary op (comparisons produce 0/1 masks without gradient).
     pub fn binary(&self, op: BinaryOp, other: &Tensor) -> Result<Tensor> {
         let name = op.name();
         self.check_same_device(other, name)?;
@@ -160,14 +121,16 @@ impl Tensor {
         let (shape, s) =
             self.with_broadcast(other, name, |shape, va, vb| Ok((shape.clone(), b.binary(op, va, vb)?)))?;
         let out = Tensor::wrap(s, shape, name)?;
-        if op.is_comparison() || !Tensor::needs_track(&[self, other]) {
+        if op.is_comparison() {
             return Ok(out);
         }
-        let (x, y) = (self.clone(), other.clone());
-        Ok(out.track(name, &[self, other], move |g| binary_backward(op, &x, &y, g)))
+        Ok(out.maybe_track(name, &[self, other], || {
+            let (x, y) = (self.clone(), other.clone());
+            move |g| binary_backward(op, &x, &y, g)
+        }))
     }
 
-    /// Sum `self` (a broadcast result) down to `shape`: the reverse of broadcasting.
+    /// Sum `self` (a broadcast result) down to `shape` (reverse of broadcasting).
     pub fn sum_to(&self, shape: &Shape) -> Result<Tensor> {
         if self.shape() == shape {
             return Ok(self.clone());
@@ -182,106 +145,9 @@ impl Tensor {
         s.reshape(shape)
     }
 
-    /// `self + other` with broadcasting.
-    pub fn add(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Add, other)
-    }
-
-    /// `self - other` with broadcasting.
-    pub fn sub(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Sub, other)
-    }
-
-    /// `self * other` with broadcasting.
-    pub fn mul(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Mul, other)
-    }
-
-    /// `self / other` with broadcasting.
-    pub fn div(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Div, other)
-    }
-
-    /// `self ^ other` with broadcasting.
-    pub fn pow(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Pow, other)
-    }
-
-    /// Elementwise maximum (ties split the gradient evenly).
-    pub fn maximum(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Maximum, other)
-    }
-
-    /// Elementwise minimum (ties split the gradient evenly).
-    pub fn minimum(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Minimum, other)
-    }
-
-    /// `atan2(self, other)` with broadcasting: the angle of the point `(x = other, y = self)` in `[-pi, pi]`.
-    /// The gradient at the origin is taken as 0.
-    pub fn atan2(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Atan2, other)
-    }
-
-    /// `self == other` as a 0/1 `F32` mask.
-    pub fn eq(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Eq, other)
-    }
-
-    /// `self != other` as a 0/1 `F32` mask.
-    pub fn ne(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Ne, other)
-    }
-
-    /// `self > other` as a 0/1 `F32` mask.
-    pub fn gt(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Gt, other)
-    }
-
-    /// `self >= other` as a 0/1 `F32` mask.
-    pub fn ge(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Ge, other)
-    }
-
-    /// `self < other` as a 0/1 `F32` mask.
-    pub fn lt(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Lt, other)
-    }
-
-    /// `self <= other` as a 0/1 `F32` mask.
-    pub fn le(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary(BinaryOp::Le, other)
-    }
-
-    /// A rank-0 tensor holding `v` on this tensor's device, in its dtype when that is a float (else `F32`).
     pub(crate) fn scalar_like(&self, v: f32) -> Result<Tensor> {
-        let dtype = if self.dtype().is_float() { self.dtype() } else { DType::F32 };
-        Tensor::full_with(Shape::scalar(), v as f64, dtype, self.device())
-    }
-
-    /// `self == c` as a 0/1 `F32` mask.
-    pub fn eq_scalar(&self, c: f32) -> Result<Tensor> {
-        self.eq(&self.scalar_like(c)?)
-    }
-
-    /// `self > c` as a 0/1 `F32` mask.
-    pub fn gt_scalar(&self, c: f32) -> Result<Tensor> {
-        self.gt(&self.scalar_like(c)?)
-    }
-
-    /// `self >= c` as a 0/1 `F32` mask.
-    pub fn ge_scalar(&self, c: f32) -> Result<Tensor> {
-        self.ge(&self.scalar_like(c)?)
-    }
-
-    /// `self < c` as a 0/1 `F32` mask.
-    pub fn lt_scalar(&self, c: f32) -> Result<Tensor> {
-        self.lt(&self.scalar_like(c)?)
-    }
-
-    /// `self <= c` as a 0/1 `F32` mask.
-    pub fn le_scalar(&self, c: f32) -> Result<Tensor> {
-        self.le(&self.scalar_like(c)?)
+        let dt = if self.dtype().is_float() { self.dtype() } else { DType::F32 };
+        Tensor::full_with(Shape::scalar(), v as f64, dt, self.device())
     }
 }
 
@@ -291,74 +157,60 @@ fn binary_backward(
     b: &Tensor,
     g: &Tensor,
 ) -> Result<smallvec::SmallVec<[Option<Tensor>; 2]>> {
-    let (sa, sb) = (a.shape(), b.shape());
-    let (need_a, need_b) = (a.requires_grad(), b.requires_grad());
-    let side = |need: bool, f: &dyn Fn() -> Result<Tensor>, s: &Shape| -> Result<Option<Tensor>> {
-        if need { Ok(Some(f()?.sum_to(s)?)) } else { Ok(None) }
-    };
+    let ((sa, sb), (need_a, need_b)) = ((a.shape(), b.shape()), (a.requires_grad(), b.requires_grad()));
+    macro_rules! side {
+        ($need:expr, $s:expr, $e:expr) => {
+            if $need { Some(($e)?.sum_to($s)?) } else { None }
+        };
+    }
     Ok(match op {
-        BinaryOp::Add => grads![side(need_a, &|| Ok(g.clone()), sa)?, side(need_b, &|| Ok(g.clone()), sb)?],
-        BinaryOp::Sub => grads![side(need_a, &|| Ok(g.clone()), sa)?, side(need_b, &|| g.neg(), sb)?],
-        BinaryOp::Mul => grads![side(need_a, &|| g.mul(b), sa)?, side(need_b, &|| g.mul(a), sb)?],
+        BinaryOp::Add => grads![side!(need_a, sa, Ok(g.clone())), side!(need_b, sb, Ok(g.clone()))],
+        BinaryOp::Sub => grads![side!(need_a, sa, Ok(g.clone())), side!(need_b, sb, g.neg())],
+        BinaryOp::Mul => grads![side!(need_a, sa, g.mul(b)), side!(need_b, sb, g.mul(a))],
         BinaryOp::Div => {
-            // d/db (a / b) = -(a / b) / b: dividing twice avoids squaring b (which under/overflows).
-            grads![side(need_a, &|| g.div(b), sa)?, side(need_b, &|| g.mul(&a.div(b)?)?.div(b)?.neg(), sb)?]
+            grads![side!(need_a, sa, g.div(b)), side!(need_b, sb, g.mul(&a.div(b)?)?.div(b)?.neg())]
         }
         BinaryOp::Pow => grads![
-            side(
+            side!(
                 need_a,
-                &|| {
-                    // d/da a^b = b a^(b-1), taken as 0 where b == 0 (a^0 is constant even at a = 0).
-                    let d = g.mul(b)?.mul(&a.pow(&b.sub_scalar(1.0)?)?)?;
-                    b.eq_scalar(0.0)?.where_cond(&a.scalar_like(0.0)?, &d)
-                },
-                sa
-            )?,
-            side(
-                need_b,
-                &|| {
-                    // d/db a^b = a^b ln a, taken as 0 where a <= 0.
-                    let pos = a.gt_scalar(0.0)?;
-                    let safe = pos.where_cond(a, &a.scalar_like(1.0)?)?;
-                    let ln = pos.where_cond(&safe.log()?, &a.scalar_like(0.0)?)?;
-                    g.mul(&a.pow(b)?)?.mul(&ln)
-                },
-                sb
-            )?
+                sa,
+                b.eq_scalar(0.0)?
+                    .where_cond(&a.scalar_like(0.0)?, &g.mul(b)?.mul(&a.pow(&b.sub_scalar(1.0)?)?)?)
+            ),
+            side!(need_b, sb, {
+                let pos = a.gt_scalar(0.0)?;
+                let ln =
+                    pos.where_cond(&pos.where_cond(a, &a.scalar_like(1.0)?)?.log()?, &a.scalar_like(0.0)?)?;
+                g.mul(&a.pow(b)?)?.mul(&ln)
+            })
         ],
         BinaryOp::Atan2 => {
             let (ga, gb) = atan2_grads(a, b, g)?;
-            grads![side(need_a, &|| Ok(ga.clone()), sa)?, side(need_b, &|| Ok(gb.clone()), sb)?]
+            grads![side!(need_a, sa, Ok(ga)), side!(need_b, sb, Ok(gb))]
         }
         BinaryOp::Maximum | BinaryOp::Minimum => {
-            let wins = if op == BinaryOp::Maximum { a.gt(b)? } else { a.lt(b)? };
-            let ties = a.eq(b)?.mul_scalar(0.5)?;
-            let wa = wins.add(&ties)?;
-            grads![side(need_a, &|| g.mul(&wa), sa)?, side(need_b, &|| g.mul(&wa.rsub_scalar(1.0)?), sb)?]
+            let wa =
+                if op == BinaryOp::Maximum { a.gt(b)? } else { a.lt(b)? }.add(&a.eq(b)?.mul_scalar(0.5)?)?;
+            grads![side!(need_a, sa, g.mul(&wa)), side!(need_b, sb, g.mul(&wa.rsub_scalar(1.0)?))]
         }
         _ => grads![None, None],
     })
 }
 
-/// `(g x / r^2, -g y / r^2)` for `atan2(y = a, x = b)` with `r^2 = x^2 + y^2`, both 0 at the origin, at the
-/// shape of `g` (the broadcast output).
-///
-/// No order of `f32` operations keeps every representable result for inputs and gradients near both ends of
-/// the range, so the CPU evaluates the formula in `f64` (exact squares, one rounding at the end). Other devices
-/// use `f32` ops on inputs scaled by `m = max(|x|, |y|)`, which avoids overflowing the squares.
 fn atan2_grads(a: &Tensor, b: &Tensor, g: &Tensor) -> Result<(Tensor, Tensor)> {
     let shape = g.shape().clone();
     if g.device().is_cpu() {
-        let y = a.broadcast_to(&shape)?.to_vec::<f32>()?;
-        let x = b.broadcast_to(&shape)?.to_vec::<f32>()?;
-        let gv = g.to_vec::<f32>()?;
+        let (y, x, gv) = (
+            a.broadcast_to(&shape)?.to_vec::<f32>()?,
+            b.broadcast_to(&shape)?.to_vec::<f32>()?,
+            g.to_vec::<f32>()?,
+        );
         let (mut ga, mut gb) = (vec![0f32; gv.len()], vec![0f32; gv.len()]);
         for i in 0..gv.len() {
-            let (yv, xv, g) = (y[i] as f64, x[i] as f64, gv[i] as f64);
+            let (yv, xv, gv) = (y[i] as f64, x[i] as f64, gv[i] as f64);
             let r2 = xv * xv + yv * yv;
             if r2 != 0.0 {
-                ga[i] = (g * xv / r2) as f32;
-                gb[i] = (-g * yv / r2) as f32;
+                (ga[i], gb[i]) = ((gv * xv / r2) as f32, (-gv * yv / r2) as f32);
             }
         }
         return Ok((Tensor::from_vec(ga, shape.clone())?, Tensor::from_vec(gb, shape)?));
@@ -367,173 +219,118 @@ fn atan2_grads(a: &Tensor, b: &Tensor, g: &Tensor) -> Result<(Tensor, Tensor)> {
     let origin = m.eq_scalar(0.0)?;
     let m = origin.where_cond(&a.scalar_like(1.0)?, &m)?;
     let (ys, xs) = (a.div(&m)?, b.div(&m)?);
-    let r2 = ys.square()?.add(&xs.square()?)?;
-    let r2 = origin.where_cond(&a.scalar_like(1.0)?, &r2)?;
+    let r2 = origin.where_cond(&a.scalar_like(1.0)?, &ys.square()?.add(&xs.square()?)?)?;
     let part = |s: &Tensor| g.mul(s)?.div(&r2)?.div(&m);
     Ok((part(&xs)?, part(&ys)?.neg()?))
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::Tensor;
+    use crate::{Grads, Result, Tensor};
 
     fn t(v: &[f32], s: &[usize]) -> Tensor {
         Tensor::from_slice(v, s).unwrap()
     }
-
-    #[test]
-    fn broadcasting_binary() {
-        let a = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
-        let b = t(&[10.0, 20.0, 30.0], &[3]);
-        assert_eq!(a.add(&b).unwrap().to_vec::<f32>().unwrap(), vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]);
-        let c = t(&[1.0, 2.0], &[2, 1]);
-        assert_eq!(a.mul(&c).unwrap().to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 8.0, 10.0, 12.0]);
-        // Non-contiguous lhs.
-        let at = a.t().unwrap(); // [3,2]
-        let d = t(&[1.0, -1.0], &[2]);
-        assert_eq!(at.mul(&d).unwrap().to_vec::<f32>().unwrap(), vec![1.0, -4.0, 2.0, -5.0, 3.0, -6.0]);
-        let e = a.sub(&t(&[1.0, 2.0], &[2])).unwrap_err().to_string();
-        assert!(e.contains("sub") && e.contains("[2, 3]") && e.contains("[2]"), "{e}");
-        let outer = t(&[1.0, 2.0], &[2, 1]).add(&t(&[10.0, 20.0, 30.0], &[1, 3])).unwrap();
-        assert_eq!(outer.dims(), &[2, 3]);
-        assert_eq!(outer.to_vec::<f32>().unwrap(), vec![11.0, 21.0, 31.0, 12.0, 22.0, 32.0]);
+    fn leaf1(v: f32) -> Tensor {
+        t(&[v], &[1]).requires_grad_()
+    }
+    fn v1(x: &Tensor) -> Vec<f32> {
+        x.to_vec::<f32>().unwrap()
+    }
+    fn gi(g: &Grads, x: &Tensor) -> f64 {
+        g.get(x).unwrap().item::<f32>().unwrap() as f64
+    }
+    fn close(got: Tensor, want: &[f32]) {
+        let a = v1(&got);
+        assert!(a.iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-5), "{a:?} vs {want:?}");
     }
 
     #[test]
-    fn unary_values() {
-        let x = t(&[-2.0, -0.5, 0.0, 0.5, 2.0], &[5]);
-        let close = |a: Vec<f32>, b: Vec<f32>| {
-            for (x, y) in a.iter().zip(&b) {
-                assert!((x - y).abs() < 1e-5, "{a:?} vs {b:?}");
-            }
-        };
-        close(x.relu().unwrap().to_vec().unwrap(), vec![0.0, 0.0, 0.0, 0.5, 2.0]);
-        close(x.leaky_relu(0.1).unwrap().to_vec().unwrap(), vec![-0.2, -0.05, 0.0, 0.5, 2.0]);
-        let sig: Vec<f32> = [-2.0f32, -0.5, 0.0, 0.5, 2.0].iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
-        close(x.sigmoid().unwrap().to_vec().unwrap(), sig.clone());
-        let silu: Vec<f32> = [-2.0f32, -0.5, 0.0, 0.5, 2.0].iter().zip(&sig).map(|(v, s)| v * s).collect();
-        close(x.silu().unwrap().to_vec().unwrap(), silu);
-        close(
-            x.hardswish().unwrap().to_vec().unwrap(),
-            vec![-2.0 / 6.0, -0.5 * 2.5 / 6.0, 0.0, 0.5 * 3.5 / 6.0, 2.0 * 5.0 / 6.0],
-        );
-        close(
-            x.softplus().unwrap().to_vec().unwrap(),
-            [-2.0f32, -0.5, 0.0, 0.5, 2.0].iter().map(|v| v.exp().ln_1p()).collect(),
-        );
-        close(x.clamp(-1.0, 1.0).unwrap().to_vec().unwrap(), vec![-1.0, -0.5, 0.0, 0.5, 1.0]);
-        close(
-            x.abs().unwrap().sqrt().unwrap().to_vec().unwrap(),
-            [2.0f32, 0.5, 0.0, 0.5, 2.0].iter().map(|v| v.sqrt()).collect(),
-        );
-        close(
-            x.tanh().unwrap().to_vec().unwrap(),
-            [-2.0f32, -0.5, 0.0, 0.5, 2.0].iter().map(|v| v.tanh()).collect(),
-        );
-        close(x.gt_scalar(0.0).unwrap().to_vec().unwrap(), vec![0.0, 0.0, 0.0, 1.0, 1.0]);
-        close(x.le(&t(&[0.0], &[1])).unwrap().to_vec().unwrap(), vec![1.0, 1.0, 1.0, 0.0, 0.0]);
-        close(
-            x.mul_scalar(2.0).unwrap().add_scalar(1.0).unwrap().to_vec().unwrap(),
-            vec![-3.0, 0.0, 1.0, 2.0, 5.0],
-        );
-        close(x.rsub_scalar(1.0).unwrap().to_vec().unwrap(), vec![3.0, 1.5, 1.0, 0.5, -1.0]);
-        close(x.maximum(&t(&[0.25], &[])).unwrap().to_vec().unwrap(), vec![0.25, 0.25, 0.25, 0.5, 2.0]);
-        close(x.square().unwrap().to_vec().unwrap(), vec![4.0, 0.25, 0.0, 0.25, 4.0]);
-        close(x.exp().unwrap().log().unwrap().to_vec().unwrap(), vec![-2.0, -0.5, 0.0, 0.5, 2.0]);
+    fn broadcasting_unary_and_parallel() -> Result<()> {
+        let a = t(&[1., 2., 3., 4., 5., 6.], &[2, 3]);
+        assert_eq!(v1(&a.add(&t(&[10., 20., 30.], &[3]))?), [11., 22., 33., 14., 25., 36.]);
+        assert_eq!(v1(&a.mul(&t(&[1., 2.], &[2, 1]))?), [1., 2., 3., 8., 10., 12.]);
+        assert_eq!(v1(&a.t()?.mul(&t(&[1., -1.], &[2]))?), [1., -4., 2., -5., 3., -6.]);
+        let e = a.sub(&t(&[1., 2.], &[2])).unwrap_err().to_string();
+        assert!(e.contains("sub") && e.contains("[2, 3]") && e.contains("[2]"), "{e}");
+        let outer = t(&[1., 2.], &[2, 1]).add(&t(&[10., 20., 30.], &[1, 3]))?;
+        assert_eq!((outer.dims(), v1(&outer)), (&[2, 3][..], vec![11., 21., 31., 12., 22., 32.]));
+
         let v = [-2.0f32, -0.5, 0.0, 0.5, 2.0];
-        close(x.atan().unwrap().to_vec().unwrap(), v.iter().map(|v| v.atan()).collect());
+        let (x, sig) = (t(&v, &[5]), v.map(|z| 1.0 / (1.0 + (-z).exp())));
+        close(x.relu()?, &[0., 0., 0., 0.5, 2.]);
+        close(x.leaky_relu(0.1)?, &[-0.2, -0.05, 0., 0.5, 2.]);
+        close(x.sigmoid()?, &sig);
+        close(x.silu()?, &std::array::from_fn::<f32, 5, _>(|i| v[i] * sig[i]));
+        close(x.hardswish()?, &[-2. / 6., -0.5 * 2.5 / 6., 0., 0.5 * 3.5 / 6., 2. * 5. / 6.]);
+        close(x.softplus()?, &v.map(|z| z.exp().ln_1p()));
+        close(x.clamp(-1., 1.)?, &[-1., -0.5, 0., 0.5, 1.]);
+        close(x.abs()?.sqrt()?, &v.map(|z| z.abs().sqrt()));
+        close(x.tanh()?, &v.map(f32::tanh));
+        close(x.gt_scalar(0.)?, &[0., 0., 0., 1., 1.]);
+        close(x.le(&t(&[0.], &[1]))?, &[1., 1., 1., 0., 0.]);
+        close(x.mul_scalar(2.)?.add_scalar(1.)?, &[-3., 0., 1., 2., 5.]);
+        close(x.rsub_scalar(1.)?, &[3., 1.5, 1., 0.5, -1.]);
+        close(x.maximum(&t(&[0.25], &[]))?, &[0.25, 0.25, 0.25, 0.5, 2.]);
+        close(x.square()?, &[4., 0.25, 0., 0.25, 4.]);
+        close(x.exp()?.log()?, &v);
+        close(x.atan()?, &v.map(f32::atan));
+        close(x.mul_scalar(0.4)?.asin()?, &v.map(|z| (z * 0.4).asin()));
+        close(x.mul_scalar(0.4)?.acos()?, &v.map(|z| (z * 0.4).acos()));
+        close(x.floor()?, &[-2., -1., 0., 0., 2.]);
+        close(x.ceil()?, &[-2., 0., 0., 1., 2.]);
+        close(x.round()?, &[-2., -1., 0., 1., 2.]);
+        close(x.sign()?, &[-1., -1., 0., 1., 1.]);
+        close(x.erf()?, &[-0.995_322_3, -0.520_499_9, 0., 0.520_499_9, 0.995_322_3]);
         close(
-            x.mul_scalar(0.4).unwrap().asin().unwrap().to_vec().unwrap(),
-            v.iter().map(|v| (v * 0.4).asin()).collect(),
+            t(&[1., 1., -1., -1., 0., 2.], &[6]).atan2(&t(&[1., -1., -1., 1., -3., 0.], &[6]))?,
+            &[(1f32, 1f32), (1., -1.), (-1., -1.), (-1., 1.), (0., -3.), (2., 0.)].map(|(a, b)| a.atan2(b)),
         );
-        close(
-            x.mul_scalar(0.4).unwrap().acos().unwrap().to_vec().unwrap(),
-            v.iter().map(|v| (v * 0.4).acos()).collect(),
-        );
-        close(x.floor().unwrap().to_vec().unwrap(), vec![-2.0, -1.0, 0.0, 0.0, 2.0]);
-        close(x.ceil().unwrap().to_vec().unwrap(), vec![-2.0, -0.0, 0.0, 1.0, 2.0]);
-        close(x.round().unwrap().to_vec().unwrap(), vec![-2.0, -1.0, 0.0, 1.0, 2.0]);
-        close(x.sign().unwrap().to_vec().unwrap(), vec![-1.0, -1.0, 0.0, 1.0, 1.0]);
-        // erf(0.5) and erf(2) to 7 digits (Abramowitz & Stegun table 7.1).
-        close(
-            x.erf().unwrap().to_vec().unwrap(),
-            vec![-0.995_322_3, -0.520_499_9, 0.0, 0.520_499_9, 0.995_322_3],
-        );
-        // atan2(y, x) over the four quadrants and the axes.
-        let y = t(&[1.0, 1.0, -1.0, -1.0, 0.0, 2.0], &[6]);
-        let xx = t(&[1.0, -1.0, -1.0, 1.0, -3.0, 0.0], &[6]);
-        let want: Vec<f32> =
-            [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0), (0.0, -3.0), (2.0, 0.0)]
-                .iter()
-                .map(|(y, x)| y.atan2(*x))
-                .collect();
-        close(y.atan2(&xx).unwrap().to_vec().unwrap(), want);
-        // Gradients stay finite and accurate where x^2 + y^2 would under- or overflow, and are 0 at the origin.
         for v in [1e-30f32, 1e-20, 1.0, 1e20, 3e38] {
-            let (yv, xv) = (t(&[v], &[1]).requires_grad_(), t(&[v], &[1]).requires_grad_());
-            let g = yv.atan2(&xv).unwrap().sum_all().unwrap().backward().unwrap();
-            let want = 0.5 / v as f64;
-            for (got, sign) in [(g.get(&yv).unwrap(), 1.0), (g.get(&xv).unwrap(), -1.0)] {
-                let got = got.item::<f32>().unwrap() as f64;
-                assert!((got - sign * want).abs() <= 1e-6 * want, "atan2 grad at {v}: {got}");
-            }
+            let (yv, xv) = (leaf1(v), leaf1(v));
+            let (g, want) = (yv.atan2(&xv)?.sum_all()?.backward()?, 0.5 / v as f64);
+            assert!((gi(&g, &yv) - want).abs() <= 1e-6 * want && (gi(&g, &xv) + want).abs() <= 1e-6 * want);
         }
-        // Unequal magnitudes, a large upstream gradient, a subnormal input on an axis (reference in f64).
         let tiny = f32::from_bits(1);
         for (yv, xv, gv) in [
             (1e-30f32, 1e-20f32, 1e20f32),
-            (1e-39, 0.0, 1.0),
-            (3.0, -4e30, 1e-10),
-            (-2e-38, 5e-39, 1.0),
+            (1e-39, 0., 1.),
+            (3., -4e30, 1e-10),
+            (-2e-38, 5e-39, 1.),
             (tiny, tiny, tiny),
             (1e-40, 1e-30, 1e-38),
             (1e30, -1e-30, 3e38),
         ] {
-            let (y, x) = (t(&[yv], &[1]).requires_grad_(), t(&[xv], &[1]).requires_grad_());
-            let g = y.atan2(&x).unwrap().backward_with(&t(&[gv], &[1])).unwrap();
-            let (y64, x64, g64) = (yv as f64, xv as f64, gv as f64);
+            let (y, x) = (leaf1(yv), leaf1(xv));
+            let (g, (y64, x64, g64)) =
+                (y.atan2(&x)?.backward_with(&t(&[gv], &[1]))?, (yv as f64, xv as f64, gv as f64));
             let r2 = y64 * y64 + x64 * x64;
-            for (got, want) in [(g.get(&y).unwrap(), g64 * x64 / r2), (g.get(&x).unwrap(), -g64 * y64 / r2)] {
-                let got = got.item::<f32>().unwrap() as f64;
-                let want32 = want as f32 as f64; // the f32-representable answer (0, subnormal or inf included)
-                let ok = got == want32 || (got - want).abs() <= 1e-6 * want.abs() + 1e-44;
-                assert!(ok, "atan2 grad at ({yv}, {xv}) * {gv}: {got} vs {want}");
+            for (got, want) in [(gi(&g, &y), g64 * x64 / r2), (gi(&g, &x), -g64 * y64 / r2)] {
+                assert!(got == want as f32 as f64 || (got - want).abs() <= 1e-6 * want.abs() + 1e-44);
             }
         }
-        // atan's 1 / (1 + x^2) must not overflow for large |x| (true value g / x^2).
         let xa = t(&[1e20, -3e15, 0.5], &[3]).requires_grad_();
-        let g = xa.atan().unwrap().backward_with(&t(&[1e20, 1.0, 2.0], &[3])).unwrap();
-        close(g.get(&xa).unwrap().to_vec().unwrap(), vec![1e-20, (1.0 / 9e30f64) as f32, 1.6]);
-        let gv = g.get(&xa).unwrap().to_vec::<f32>().unwrap();
-        assert!((gv[0] / 1e-20 - 1.0).abs() < 1e-6 && (gv[1] as f64 * 9e30 - 1.0).abs() < 1e-5, "{gv:?}");
-        // erf's derivative times a huge upstream gradient stays finite when the result is.
+        let ga = xa.atan()?.backward_with(&t(&[1e20, 1.0, 2.0], &[3]))?.get(&xa).unwrap().clone();
+        let gv = v1(&ga);
+        close(ga, &[1e-20, (1.0 / 9e30f64) as f32, 1.6]);
+        assert!((gv[0] / 1e-20 - 1.0).abs() < 1e-6 && (gv[1] as f64 * 9e30 - 1.0).abs() < 1e-5);
         for xv in [1.0f32, 11.0] {
-            let xe = t(&[xv], &[1]).requires_grad_();
-            let g = xe.erf().unwrap().backward_with(&t(&[3.2e38], &[1])).unwrap();
+            let xe = leaf1(xv);
+            let got = gi(&xe.erf()?.backward_with(&t(&[3.2e38], &[1]))?, &xe);
             let want = 3.2e38f64 * std::f64::consts::FRAC_2_SQRT_PI * (-(xv as f64).powi(2)).exp();
-            let got = g.get(&xe).unwrap().item::<f32>().unwrap() as f64;
-            assert!((got - want).abs() <= 1e-6 * want, "erf grad at {xv}: {got} vs {want}");
+            assert!((got - want).abs() <= 1e-6 * want);
         }
-        let (yv, xv) = (t(&[0.0], &[1]).requires_grad_(), t(&[0.0], &[1]).requires_grad_());
-        let g = yv.atan2(&xv).unwrap().sum_all().unwrap().backward().unwrap();
-        assert_eq!(g.get(&yv).unwrap().item::<f32>().unwrap(), 0.0);
-        assert_eq!(g.get(&xv).unwrap().item::<f32>().unwrap(), 0.0);
-        assert!(Tensor::from_slice(&[1u8], [1]).unwrap().exp().is_err());
-    }
+        let (yv, xv) = (leaf1(0.), leaf1(0.));
+        let g = yv.atan2(&xv)?.sum_all()?.backward()?;
+        assert_eq!((gi(&g, &yv), gi(&g, &xv)), (0., 0.));
+        assert!(Tensor::from_slice(&[1u8], [1])?.exp().is_err());
 
-    #[test]
-    fn large_parallel_paths_match_small() {
         let mut rng = crate::rng::Rng::seed(3);
-        let a = Tensor::randn([64, 1024], 0.0, 1.0, &mut rng);
-        let b = Tensor::randn([1024], 0.0, 1.0, &mut rng);
-        let r = a.add(&b).unwrap().to_vec::<f32>().unwrap();
-        let av = a.to_vec::<f32>().unwrap();
-        let bv = b.to_vec::<f32>().unwrap();
-        for (i, v) in r.iter().enumerate() {
-            assert_eq!(*v, av[i] + bv[i % 1024]);
-        }
-        let s = a.t().unwrap().silu().unwrap().t().unwrap().to_vec::<f32>().unwrap();
-        let s2 = a.silu().unwrap().to_vec::<f32>().unwrap();
-        assert_eq!(s, s2);
+        let (pa, pb) =
+            (Tensor::randn([64, 1024], 0.0, 1.0, &mut rng), Tensor::randn([1024], 0.0, 1.0, &mut rng));
+        let (r, av, bv) = (v1(&pa.add(&pb)?), v1(&pa), v1(&pb));
+        assert!(r.iter().enumerate().all(|(i, &val)| val == av[i] + bv[i % 1024]));
+        assert_eq!(v1(&pa.t()?.silu()?.t()?), v1(&pa.silu()?));
+        Ok(())
     }
 }
