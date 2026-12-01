@@ -8,8 +8,8 @@ mod macros;
 pub use fluent::*;
 
 use macros::{
-    border_methods, border_scale, fixed_setters, margin_methods, padding_methods, position_methods,
-    rounded_methods, size_methods, value_setters,
+    border_scales, delegate_setters, fixed_setters, length_scales, rounded_scales, spacing_and_size_methods,
+    text_fixed_setters, value_setters,
 };
 
 use crate::{
@@ -21,180 +21,193 @@ use crate::{
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
 
+macro_rules! style_field_setters {
+    (style $( $doc:literal $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr; )*) => {$(
+        #[doc = concat!("Sets ", $doc, ".")]
+        fn $name(mut self, $arg: $ty) -> Self {
+            self.style().$field = Some($val);
+            self
+        }
+    )*};
+    (text $( $doc:literal $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr; )*) => {$(
+        #[doc = concat!("Sets ", $doc, ".")]
+        fn $name(mut self, $arg: $ty) -> Self {
+            self.text_style().get_or_insert_with(Default::default).$field = Some($val);
+            self
+        }
+    )*};
+}
+
+macro_rules! underline_thickness_setters {
+    ($( $name:ident = $px:expr ),* $(,)?) => {$(
+        #[doc = concat!("A ", stringify!($px), " px underline.")]
+        fn $name(mut self) -> Self {
+            underline_of(&mut self).thickness = px($px);
+            self
+        }
+    )*};
+}
+
+macro_rules! flex_shorthands {
+    ($( $(#[$doc:meta])* $name:ident = ($grow:expr, $shrink:expr, $basis:expr); )*) => {$(
+        $(#[$doc])*
+        fn $name(mut self) -> Self {
+            let style = self.style();
+            style.flex_grow = Some($grow);
+            style.flex_shrink = Some($shrink);
+            style.flex_basis = Some($basis);
+            self
+        }
+    )*};
+}
+
 /// An element whose style can be set with GPUI's utility methods.
 pub trait Styled: Sized {
     /// The element's style refinement, which every method writes into.
     fn style(&mut self) -> &mut StyleRefinement;
 
-    size_methods!();
-    rounded_methods!();
-    margin_methods!();
-    padding_methods!();
-    position_methods!();
-    border_methods!();
+    spacing_and_size_methods!();
 
-    /// Draws the element (the default).
-    fn visible(mut self) -> Self {
-        self.style().visibility = Some(Visibility::Visible);
-        self
+    fixed_setters! {
+        [visibility] { visible = Visibility::Visible, invisible = Visibility::Hidden }
+        [position] { relative = Position::Relative, absolute = Position::Absolute }
+        [overflow.x, overflow.y] { overflow_hidden = Overflow::Hidden }
+        [overflow.x] { overflow_x_hidden = Overflow::Hidden }
+        [overflow.y] { overflow_y_hidden = Overflow::Hidden }
+        [border_style] { border_dashed = BorderStyle::Dashed }
+        [box_shadow] { shadow_none = Vec::new() }
+        [display] { block = Display::Block, flex = Display::Flex, grid = Display::Grid, hidden = Display::None }
+        [flex_direction] {
+            flex_col = FlexDirection::Column,
+            flex_col_reverse = FlexDirection::ColumnReverse,
+            flex_row = FlexDirection::Row,
+            flex_row_reverse = FlexDirection::RowReverse,
+        }
+        [flex_grow] { flex_grow = 1_f32 }
+        [flex_shrink] { flex_shrink = 1_f32, flex_shrink_0 = 0_f32 }
+        [flex_wrap] { flex_wrap = FlexWrap::Wrap, flex_wrap_reverse = FlexWrap::WrapReverse, flex_nowrap = FlexWrap::NoWrap }
+        [align_items] {
+            items_start = AlignItems::FlexStart,
+            items_end = AlignItems::FlexEnd,
+            items_center = AlignItems::Center,
+            items_baseline = AlignItems::Baseline,
+        }
+        [justify_content] {
+            justify_start = JustifyContent::Start,
+            justify_end = JustifyContent::End,
+            justify_center = JustifyContent::Center,
+            justify_between = JustifyContent::SpaceBetween,
+            justify_around = JustifyContent::SpaceAround,
+        }
+        [align_content] {
+            content_center = AlignContent::Center,
+            content_start = AlignContent::FlexStart,
+            content_end = AlignContent::FlexEnd,
+            content_between = AlignContent::SpaceBetween,
+            content_around = AlignContent::SpaceAround,
+            content_evenly = AlignContent::SpaceEvenly,
+            content_stretch = AlignContent::Stretch,
+        }
     }
 
-    /// Lays the element out but does not draw it.
-    fn invisible(mut self) -> Self {
-        self.style().visibility = Some(Visibility::Hidden);
-        self
+    flex_shorthands! {
+        /// Grows and shrinks as needed, ignoring its initial size (`flex: 1 1 0%`).
+        flex_1 = (1., 1., relative(0.).into());
+        /// Grows and shrinks from its initial size (`flex: 1 1 auto`).
+        flex_auto = (1., 1., Length::Auto);
+        /// Shrinks but does not grow (`flex: 0 1 auto`).
+        flex_initial = (0., 1., Length::Auto);
+        /// Neither grows nor shrinks (`flex: none`, i.e. `0 0 auto`).
+        flex_none = (0., 0., Length::Auto);
     }
 
-    /// Positions the element relative to where the layout puts it.
-    fn relative(mut self) -> Self {
-        self.style().position = Some(Position::Relative);
-        self
+    delegate_setters! {
+        cursor {
+            cursor_default = CursorStyle::Arrow,
+            cursor_pointer = CursorStyle::PointingHand,
+            cursor_text = CursorStyle::IBeam,
+            cursor_move = CursorStyle::ClosedHand,
+            cursor_not_allowed = CursorStyle::OperationNotAllowed,
+            cursor_context_menu = CursorStyle::ContextualMenu,
+            cursor_crosshair = CursorStyle::Crosshair,
+            cursor_vertical_text = CursorStyle::IBeamCursorForVerticalLayout,
+            cursor_alias = CursorStyle::DragLink,
+            cursor_copy = CursorStyle::DragCopy,
+            cursor_no_drop = CursorStyle::OperationNotAllowed,
+            cursor_grab = CursorStyle::OpenHand,
+            cursor_grabbing = CursorStyle::ClosedHand,
+            cursor_ew_resize = CursorStyle::ResizeLeftRight,
+            cursor_ns_resize = CursorStyle::ResizeUpDown,
+            cursor_nesw_resize = CursorStyle::ResizeUpRightDownLeft,
+            cursor_nwse_resize = CursorStyle::ResizeUpLeftDownRight,
+            cursor_col_resize = CursorStyle::ResizeColumn,
+            cursor_row_resize = CursorStyle::ResizeRow,
+            cursor_n_resize = CursorStyle::ResizeUp,
+            cursor_e_resize = CursorStyle::ResizeRight,
+            cursor_s_resize = CursorStyle::ResizeDown,
+            cursor_w_resize = CursorStyle::ResizeLeft,
+        }
+        shadow {
+            shadow_2xs = vec![shadow_layer(0.05, 1., 0., 0.)],
+            shadow_xs = vec![shadow_layer(0.05, 1., 2., 0.)],
+            shadow_sm = vec![shadow_layer(0.1, 1., 3., 0.), shadow_layer(0.1, 1., 2., -1.)],
+            shadow_md = vec![shadow_layer(0.1, 4., 6., -1.), shadow_layer(0.1, 2., 4., -2.)],
+            shadow_lg = vec![shadow_layer(0.1, 10., 15., -3.), shadow_layer(0.1, 4., 6., -4.)],
+            shadow_xl = vec![shadow_layer(0.1, 20., 25., -5.), shadow_layer(0.1, 8., 10., -6.)],
+            shadow_2xl = vec![shadow_layer(0.25, 25., 50., -12.)],
+        }
+        text_align {
+            text_left = TextAlign::Left,
+            text_center = TextAlign::Center,
+            text_right = TextAlign::Right,
+        }
+        text_size {
+            text_xs = rems(0.75),
+            text_sm = rems(0.875),
+            text_base = rems(1.0),
+            text_lg = rems(1.125),
+            text_xl = rems(1.25),
+            text_2xl = rems(1.5),
+            text_3xl = rems(1.875),
+        }
     }
 
-    /// Positions the element relative to its closest positioned ancestor.
-    fn absolute(mut self) -> Self {
-        self.style().position = Some(Position::Absolute);
-        self
+    text_fixed_setters! {
+        whitespace_normal: white_space = WhiteSpace::Normal;
+        whitespace_nowrap: white_space = WhiteSpace::Nowrap;
+        text_ellipsis: text_overflow = TextOverflow::Truncate(ELLIPSIS);
+        italic: font_style = FontStyle::Italic;
+        not_italic: font_style = FontStyle::Normal;
+        underline: underline = UnderlineStyle { thickness: px(1.), ..Default::default() };
+        line_through: strikethrough = StrikethroughStyle { thickness: px(1.), ..Default::default() };
     }
 
-    /// Clips overflowing content on both axes.
-    fn overflow_hidden(mut self) -> Self {
-        self.style().overflow.x = Some(Overflow::Hidden);
-        self.style().overflow.y = Some(Overflow::Hidden);
-        self
+    underline_thickness_setters!(
+        text_decoration_0 = 0.,
+        text_decoration_1 = 1.,
+        text_decoration_2 = 2.,
+        text_decoration_4 = 4.,
+        text_decoration_8 = 8.,
+    );
+
+    style_field_setters! { style
+        "the cursor shown over this element" cursor(cursor: CursorStyle) => mouse_cursor = cursor;
+        "the box shadow layers" shadow(shadows: Vec<BoxShadow>) => box_shadow = shadows;
+        "the initial main-axis size" flex_basis(basis: impl Into<Length>) => flex_basis = basis.into();
+        "the opacity of this element and its children" opacity(opacity: f32) => opacity = opacity;
+        "the number of grid columns" grid_cols(cols: u16) => grid_cols = cols;
+        "the number of grid rows" grid_rows(rows: u16) => grid_rows = rows;
     }
 
-    /// Clips overflowing content horizontally.
-    fn overflow_x_hidden(mut self) -> Self {
-        self.style().overflow.x = Some(Overflow::Hidden);
-        self
-    }
-
-    /// Clips overflowing content vertically.
-    fn overflow_y_hidden(mut self) -> Self {
-        self.style().overflow.y = Some(Overflow::Hidden);
-        self
-    }
-
-    /// Sets the cursor shown over this element.
-    fn cursor(mut self, cursor: CursorStyle) -> Self {
-        self.style().mouse_cursor = Some(cursor);
-        self
-    }
-
-    /// The `default` cursor.
-    fn cursor_default(self) -> Self {
-        self.cursor(CursorStyle::Arrow)
-    }
-
-    /// The `pointer` cursor.
-    fn cursor_pointer(self) -> Self {
-        self.cursor(CursorStyle::PointingHand)
-    }
-
-    /// The `text` cursor.
-    fn cursor_text(self) -> Self {
-        self.cursor(CursorStyle::IBeam)
-    }
-
-    /// The `move` cursor.
-    fn cursor_move(self) -> Self {
-        self.cursor(CursorStyle::ClosedHand)
-    }
-
-    /// The `not-allowed` cursor.
-    fn cursor_not_allowed(self) -> Self {
-        self.cursor(CursorStyle::OperationNotAllowed)
-    }
-
-    /// The `context-menu` cursor.
-    fn cursor_context_menu(self) -> Self {
-        self.cursor(CursorStyle::ContextualMenu)
-    }
-
-    /// The `crosshair` cursor.
-    fn cursor_crosshair(self) -> Self {
-        self.cursor(CursorStyle::Crosshair)
-    }
-
-    /// The `vertical-text` cursor.
-    fn cursor_vertical_text(self) -> Self {
-        self.cursor(CursorStyle::IBeamCursorForVerticalLayout)
-    }
-
-    /// The `alias` cursor.
-    fn cursor_alias(self) -> Self {
-        self.cursor(CursorStyle::DragLink)
-    }
-
-    /// The `copy` cursor.
-    fn cursor_copy(self) -> Self {
-        self.cursor(CursorStyle::DragCopy)
-    }
-
-    /// The `no-drop` cursor.
-    fn cursor_no_drop(self) -> Self {
-        self.cursor(CursorStyle::OperationNotAllowed)
-    }
-
-    /// The `grab` cursor.
-    fn cursor_grab(self) -> Self {
-        self.cursor(CursorStyle::OpenHand)
-    }
-
-    /// The `grabbing` cursor.
-    fn cursor_grabbing(self) -> Self {
-        self.cursor(CursorStyle::ClosedHand)
-    }
-
-    /// The `ew-resize` cursor.
-    fn cursor_ew_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeLeftRight)
-    }
-
-    /// The `ns-resize` cursor.
-    fn cursor_ns_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeUpDown)
-    }
-
-    /// The `nesw-resize` cursor.
-    fn cursor_nesw_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeUpRightDownLeft)
-    }
-
-    /// The `nwse-resize` cursor.
-    fn cursor_nwse_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeUpLeftDownRight)
-    }
-
-    /// The `col-resize` cursor.
-    fn cursor_col_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeColumn)
-    }
-
-    /// The `row-resize` cursor.
-    fn cursor_row_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeRow)
-    }
-
-    /// The `n-resize` cursor.
-    fn cursor_n_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeUp)
-    }
-
-    /// The `e-resize` cursor.
-    fn cursor_e_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeRight)
-    }
-
-    /// The `s-resize` cursor.
-    fn cursor_s_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeDown)
-    }
-
-    /// The `w-resize` cursor.
-    fn cursor_w_resize(self) -> Self {
-        self.cursor(CursorStyle::ResizeLeft)
+    style_field_setters! { text
+        "how overflowing text is truncated" text_overflow(overflow: TextOverflow) => text_overflow = overflow;
+        "the text alignment" text_align(align: TextAlign) => text_align = align;
+        "the text color (cascades to children)" text_color(color: impl Into<Hsla>) => color = color.into();
+        "the font weight (cascades to children)" font_weight(weight: FontWeight) => font_weight = weight;
+        "the text background color (cascades to children)" text_bg(bg: impl Into<Hsla>) => background_color = bg.into();
+        "the font size (cascades to children)" text_size(size: impl Into<AbsoluteLength>) => font_size = size.into();
+        "the font family (cascades to children)" font_family(family_name: impl Into<SharedString>) => font_family = family_name.into();
+        "the line height (cascades to children)" line_height(line_height: impl Into<DefiniteLength>) => line_height = line_height.into();
     }
 
     /// No cursor (GPUI's signature takes, and ignores, a cursor style).
@@ -203,135 +216,15 @@ pub trait Styled: Sized {
     }
 
     /// Sets the border color.
-    fn border_color<C>(mut self, border_color: C) -> Self
-    where
-        C: Into<Hsla>,
-    {
+    fn border_color<C: Into<Hsla>>(mut self, border_color: C) -> Self {
         self.style().border_color = Some(border_color.into());
         self
     }
 
-    /// Sets the border style to dashed.
-    fn border_dashed(mut self) -> Self {
-        self.style().border_style = Some(BorderStyle::Dashed);
+    /// Sets the background fill.
+    fn bg<F: Into<Fill>>(mut self, fill: F) -> Self {
+        self.style().background = Some(fill.into());
         self
-    }
-
-    /// Sets the box shadow layers.
-    fn shadow(mut self, shadows: Vec<BoxShadow>) -> Self {
-        self.style().box_shadow = Some(shadows);
-        self
-    }
-
-    /// Clears the box shadow.
-    fn shadow_none(mut self) -> Self {
-        self.style().box_shadow = Some(Vec::new());
-        self
-    }
-
-    /// Tailwind's `shadow-2xs`.
-    fn shadow_2xs(self) -> Self {
-        self.shadow(vec![shadow_layer(0.05, 1., 0., 0.)])
-    }
-
-    /// Tailwind's `shadow-xs`.
-    fn shadow_xs(self) -> Self {
-        self.shadow(vec![shadow_layer(0.05, 1., 2., 0.)])
-    }
-
-    /// Tailwind's `shadow-sm`.
-    fn shadow_sm(self) -> Self {
-        self.shadow(vec![shadow_layer(0.1, 1., 3., 0.), shadow_layer(0.1, 1., 2., -1.)])
-    }
-
-    /// Tailwind's `shadow-md`.
-    fn shadow_md(self) -> Self {
-        self.shadow(vec![shadow_layer(0.1, 4., 6., -1.), shadow_layer(0.1, 2., 4., -2.)])
-    }
-
-    /// Tailwind's `shadow-lg`.
-    fn shadow_lg(self) -> Self {
-        self.shadow(vec![shadow_layer(0.1, 10., 15., -3.), shadow_layer(0.1, 4., 6., -4.)])
-    }
-
-    /// Tailwind's `shadow-xl`.
-    fn shadow_xl(self) -> Self {
-        self.shadow(vec![shadow_layer(0.1, 20., 25., -5.), shadow_layer(0.1, 8., 10., -6.)])
-    }
-
-    /// Tailwind's `shadow-2xl`.
-    fn shadow_2xl(self) -> Self {
-        self.shadow(vec![shadow_layer(0.25, 25., 50., -12.)])
-    }
-
-    /// Block layout.
-    fn block(mut self) -> Self {
-        self.style().display = Some(Display::Block);
-        self
-    }
-
-    /// Flex layout.
-    fn flex(mut self) -> Self {
-        self.style().display = Some(Display::Flex);
-        self
-    }
-
-    /// Grid layout.
-    fn grid(mut self) -> Self {
-        self.style().display = Some(Display::Grid);
-        self
-    }
-
-    /// Not laid out or drawn (`display: none`).
-    fn hidden(mut self) -> Self {
-        self.style().display = Some(Display::None);
-        self
-    }
-
-    /// Text wraps normally.
-    fn whitespace_normal(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).white_space = Some(WhiteSpace::Normal);
-        self
-    }
-
-    /// Text does not wrap.
-    fn whitespace_nowrap(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).white_space = Some(WhiteSpace::Nowrap);
-        self
-    }
-
-    /// Overflowing text is truncated with an ellipsis (…).
-    fn text_ellipsis(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).text_overflow =
-            Some(TextOverflow::Truncate(ELLIPSIS));
-        self
-    }
-
-    /// Sets how overflowing text is truncated.
-    fn text_overflow(mut self, overflow: TextOverflow) -> Self {
-        self.text_style().get_or_insert_with(Default::default).text_overflow = Some(overflow);
-        self
-    }
-
-    /// Sets the text alignment.
-    fn text_align(mut self, align: TextAlign) -> Self {
-        self.text_style().get_or_insert_with(Default::default).text_align = Some(align);
-        self
-    }
-
-    /// Left-aligned text.
-    fn text_left(self) -> Self {
-        self.text_align(TextAlign::Left)
-    }
-
-    /// Centered text.
-    fn text_center(self) -> Self {
-        self.text_align(TextAlign::Center)
-    }
-
-    /// Right-aligned text.
-    fn text_right(self) -> Self {
-        self.text_align(TextAlign::Right)
     }
 
     /// One line of text, clipped, truncated with an ellipsis.
@@ -341,161 +234,8 @@ pub trait Styled: Sized {
 
     /// Shows at most `lines` lines of text, then truncates (and clips overflow).
     fn line_clamp(mut self, lines: usize) -> Self {
-        let text_style = self.text_style().get_or_insert_with(Default::default);
-        text_style.line_clamp = Some(lines);
+        self.text_style().get_or_insert_with(Default::default).line_clamp = Some(lines);
         self.overflow_hidden()
-    }
-
-    /// Column flex direction.
-    fn flex_col(mut self) -> Self {
-        self.style().flex_direction = Some(FlexDirection::Column);
-        self
-    }
-
-    /// Reversed column flex direction.
-    fn flex_col_reverse(mut self) -> Self {
-        self.style().flex_direction = Some(FlexDirection::ColumnReverse);
-        self
-    }
-
-    /// Row flex direction.
-    fn flex_row(mut self) -> Self {
-        self.style().flex_direction = Some(FlexDirection::Row);
-        self
-    }
-
-    /// Reversed row flex direction.
-    fn flex_row_reverse(mut self) -> Self {
-        self.style().flex_direction = Some(FlexDirection::RowReverse);
-        self
-    }
-
-    /// Grows and shrinks as needed, ignoring its initial size (`flex: 1 1 0%`).
-    fn flex_1(mut self) -> Self {
-        self.style().flex_grow = Some(1.);
-        self.style().flex_shrink = Some(1.);
-        self.style().flex_basis = Some(relative(0.).into());
-        self
-    }
-
-    /// Grows and shrinks from its initial size (`flex: 1 1 auto`).
-    fn flex_auto(mut self) -> Self {
-        self.style().flex_grow = Some(1.);
-        self.style().flex_shrink = Some(1.);
-        self.style().flex_basis = Some(Length::Auto);
-        self
-    }
-
-    /// Shrinks but does not grow (`flex: 0 1 auto`).
-    fn flex_initial(mut self) -> Self {
-        self.style().flex_grow = Some(0.);
-        self.style().flex_shrink = Some(1.);
-        self.style().flex_basis = Some(Length::Auto);
-        self
-    }
-
-    /// Neither grows nor shrinks (`flex: none`, i.e. `0 0 auto`).
-    fn flex_none(mut self) -> Self {
-        self.style().flex_grow = Some(0.);
-        self.style().flex_shrink = Some(0.);
-        self.style().flex_basis = Some(Length::Auto);
-        self
-    }
-
-    /// Sets the initial main-axis size.
-    fn flex_basis(mut self, basis: impl Into<Length>) -> Self {
-        self.style().flex_basis = Some(basis.into());
-        self
-    }
-
-    /// Grows into free space.
-    fn flex_grow(mut self) -> Self {
-        self.style().flex_grow = Some(1.);
-        self
-    }
-
-    /// Shrinks when space is short.
-    fn flex_shrink(mut self) -> Self {
-        self.style().flex_shrink = Some(1.);
-        self
-    }
-
-    /// Never shrinks.
-    fn flex_shrink_0(mut self) -> Self {
-        self.style().flex_shrink = Some(0.);
-        self
-    }
-
-    /// Children wrap onto several lines.
-    fn flex_wrap(mut self) -> Self {
-        self.style().flex_wrap = Some(FlexWrap::Wrap);
-        self
-    }
-
-    /// Children wrap in reverse.
-    fn flex_wrap_reverse(mut self) -> Self {
-        self.style().flex_wrap = Some(FlexWrap::WrapReverse);
-        self
-    }
-
-    /// Children stay on one line.
-    fn flex_nowrap(mut self) -> Self {
-        self.style().flex_wrap = Some(FlexWrap::NoWrap);
-        self
-    }
-
-    /// Children at the start of the cross axis.
-    fn items_start(mut self) -> Self {
-        self.style().align_items = Some(AlignItems::FlexStart);
-        self
-    }
-
-    /// Children at the end of the cross axis.
-    fn items_end(mut self) -> Self {
-        self.style().align_items = Some(AlignItems::FlexEnd);
-        self
-    }
-
-    /// Children centered on the cross axis.
-    fn items_center(mut self) -> Self {
-        self.style().align_items = Some(AlignItems::Center);
-        self
-    }
-
-    /// Children aligned on their baselines.
-    fn items_baseline(mut self) -> Self {
-        self.style().align_items = Some(AlignItems::Baseline);
-        self
-    }
-
-    /// Children at the start of the main axis.
-    fn justify_start(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::Start);
-        self
-    }
-
-    /// Children at the end of the main axis.
-    fn justify_end(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::End);
-        self
-    }
-
-    /// Children centered on the main axis.
-    fn justify_center(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::Center);
-        self
-    }
-
-    /// Children spread with equal space between them.
-    fn justify_between(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::SpaceBetween);
-        self
-    }
-
-    /// Children spread with equal space around each.
-    fn justify_around(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::SpaceAround);
-        self
     }
 
     /// Lines of content in their default position (unsets `align_content`).
@@ -504,145 +244,9 @@ pub trait Styled: Sized {
         self
     }
 
-    /// Lines of content centered on the cross axis.
-    fn content_center(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::Center);
-        self
-    }
-
-    /// Lines of content at the start of the cross axis.
-    fn content_start(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::FlexStart);
-        self
-    }
-
-    /// Lines of content at the end of the cross axis.
-    fn content_end(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::FlexEnd);
-        self
-    }
-
-    /// Lines of content with equal space between them.
-    fn content_between(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::SpaceBetween);
-        self
-    }
-
-    /// Lines of content with equal space around each.
-    fn content_around(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::SpaceAround);
-        self
-    }
-
-    /// Lines of content with equal space between and at the edges.
-    fn content_evenly(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::SpaceEvenly);
-        self
-    }
-
-    /// Lines of content stretched to fill the cross axis.
-    fn content_stretch(mut self) -> Self {
-        self.style().align_content = Some(AlignContent::Stretch);
-        self
-    }
-
-    /// Sets the background fill.
-    fn bg<F>(mut self, fill: F) -> Self
-    where
-        F: Into<Fill>,
-    {
-        self.style().background = Some(fill.into());
-        self
-    }
-
     /// The text style this element sets for its children (created on first write).
     fn text_style(&mut self) -> &mut Option<TextStyleRefinement> {
         &mut self.style().text
-    }
-
-    /// Sets the text color (cascades to children).
-    fn text_color(mut self, color: impl Into<Hsla>) -> Self {
-        self.text_style().get_or_insert_with(Default::default).color = Some(color.into());
-        self
-    }
-
-    /// Sets the font weight (cascades to children).
-    fn font_weight(mut self, weight: FontWeight) -> Self {
-        self.text_style().get_or_insert_with(Default::default).font_weight = Some(weight);
-        self
-    }
-
-    /// Sets the text background color (cascades to children).
-    fn text_bg(mut self, bg: impl Into<Hsla>) -> Self {
-        self.text_style().get_or_insert_with(Default::default).background_color = Some(bg.into());
-        self
-    }
-
-    /// Sets the font size (cascades to children).
-    fn text_size(mut self, size: impl Into<AbsoluteLength>) -> Self {
-        self.text_style().get_or_insert_with(Default::default).font_size = Some(size.into());
-        self
-    }
-
-    /// Font size 0.75 rem.
-    fn text_xs(self) -> Self {
-        self.text_size(rems(0.75))
-    }
-
-    /// Font size 0.875 rem.
-    fn text_sm(self) -> Self {
-        self.text_size(rems(0.875))
-    }
-
-    /// Font size 1 rem.
-    fn text_base(self) -> Self {
-        self.text_size(rems(1.0))
-    }
-
-    /// Font size 1.125 rem.
-    fn text_lg(self) -> Self {
-        self.text_size(rems(1.125))
-    }
-
-    /// Font size 1.25 rem.
-    fn text_xl(self) -> Self {
-        self.text_size(rems(1.25))
-    }
-
-    /// Font size 1.5 rem.
-    fn text_2xl(self) -> Self {
-        self.text_size(rems(1.5))
-    }
-
-    /// Font size 1.875 rem.
-    fn text_3xl(self) -> Self {
-        self.text_size(rems(1.875))
-    }
-
-    /// Italic text.
-    fn italic(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).font_style = Some(FontStyle::Italic);
-        self
-    }
-
-    /// Upright text.
-    fn not_italic(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).font_style = Some(FontStyle::Normal);
-        self
-    }
-
-    /// A 1 px underline.
-    fn underline(mut self) -> Self {
-        let style = self.text_style().get_or_insert_with(Default::default);
-        style.underline = Some(UnderlineStyle { thickness: px(1.), ..Default::default() });
-        self
-    }
-
-    /// A 1 px line through the text.
-    fn line_through(mut self) -> Self {
-        let style = self.text_style().get_or_insert_with(Default::default);
-        style.strikethrough = Some(StrikethroughStyle { thickness: px(1.), ..Default::default() });
-        self
     }
 
     /// Removes the underline (cascades to children).
@@ -669,86 +273,23 @@ pub trait Styled: Sized {
         self
     }
 
-    /// A 0 px underline.
-    fn text_decoration_0(mut self) -> Self {
-        underline_of(&mut self).thickness = px(0.);
-        self
-    }
-
-    /// A 1 px underline.
-    fn text_decoration_1(mut self) -> Self {
-        underline_of(&mut self).thickness = px(1.);
-        self
-    }
-
-    /// A 2 px underline.
-    fn text_decoration_2(mut self) -> Self {
-        underline_of(&mut self).thickness = px(2.);
-        self
-    }
-
-    /// A 4 px underline.
-    fn text_decoration_4(mut self) -> Self {
-        underline_of(&mut self).thickness = px(4.);
-        self
-    }
-
-    /// An 8 px underline.
-    fn text_decoration_8(mut self) -> Self {
-        underline_of(&mut self).thickness = px(8.);
-        self
-    }
-
-    /// Sets the font family (cascades to children).
-    fn font_family(mut self, family_name: impl Into<SharedString>) -> Self {
-        self.text_style().get_or_insert_with(Default::default).font_family = Some(family_name.into());
-        self
-    }
-
     /// Sets the whole font: family, features, weight, style and fallbacks (cascades to children).
     fn font(mut self, font: Font) -> Self {
         let Font { family, features, fallbacks, weight, style } = font;
-        let text_style = self.text_style().get_or_insert_with(Default::default);
-        text_style.font_family = Some(family);
-        text_style.font_features = Some(features);
-        text_style.font_weight = Some(weight);
-        text_style.font_style = Some(style);
-        text_style.font_fallbacks = fallbacks;
-        self
-    }
-
-    /// Sets the line height (cascades to children).
-    fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
-        self.text_style().get_or_insert_with(Default::default).line_height = Some(line_height.into());
-        self
-    }
-
-    /// Sets the opacity of this element and its children.
-    fn opacity(mut self, opacity: f32) -> Self {
-        self.style().opacity = Some(opacity);
-        self
-    }
-
-    /// Sets the number of grid columns.
-    fn grid_cols(mut self, cols: u16) -> Self {
-        self.style().grid_cols = Some(cols);
-        self
-    }
-
-    /// Sets the number of grid rows.
-    fn grid_rows(mut self, rows: u16) -> Self {
-        self.style().grid_rows = Some(rows);
+        let ts = self.text_style().get_or_insert_with(Default::default);
+        ts.font_family = Some(family);
+        ts.font_features = Some(features);
+        ts.font_weight = Some(weight);
+        ts.font_style = Some(style);
+        ts.font_fallbacks = fallbacks;
         self
     }
 }
 
-/// The element's underline style, created (default) on first write.
 fn underline_of<S: Styled>(styled: &mut S) -> &mut UnderlineStyle {
-    let style = styled.text_style().get_or_insert_with(Default::default);
-    style.underline.get_or_insert_with(Default::default)
+    styled.text_style().get_or_insert_with(Default::default).underline.get_or_insert_with(Default::default)
 }
 
-/// One black box-shadow layer of GPUI's Tailwind shadows.
 fn shadow_layer(alpha: f32, y: f32, blur: f32, spread: f32) -> BoxShadow {
     BoxShadow {
         color: hsla(0., 0., 0., alpha),

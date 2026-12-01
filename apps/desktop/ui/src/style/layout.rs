@@ -93,7 +93,7 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
-/// How children that overflow their container affect layout (and, for painting, whether they are clipped).
+/// How children that overflow their container affect layout (and whether they are clipped).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum Overflow {
     /// Content-based automatic minimum size; overflow contributes to the parent's scroll region.
@@ -107,7 +107,7 @@ pub enum Overflow {
     Scroll,
 }
 
-/// What an element's `inset` is relative to (CSS `position`; `Relative` is the default, unlike CSS).
+/// What an element's `inset` is relative to (`Relative` is the default, unlike CSS).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum Position {
     /// Relative to where the layout puts the element; does not move other elements.
@@ -117,84 +117,24 @@ pub enum Position {
     Absolute,
 }
 
-impl From<AlignItems> for taffy::style::AlignItems {
-    fn from(value: AlignItems) -> Self {
-        match value {
-            AlignItems::Start => Self::Start,
-            AlignItems::End => Self::End,
-            AlignItems::FlexStart => Self::FlexStart,
-            AlignItems::FlexEnd => Self::FlexEnd,
-            AlignItems::Center => Self::Center,
-            AlignItems::Baseline => Self::Baseline,
-            AlignItems::Stretch => Self::Stretch,
+macro_rules! impl_to_taffy_enum {
+    ($( $name:ident { $($variant:ident),+ $(,)? } )*) => {$(
+        impl From<$name> for taffy::style::$name {
+            fn from(value: $name) -> Self {
+                match value {
+                    $( $name::$variant => Self::$variant, )+
+                }
+            }
         }
-    }
+    )*};
 }
 
-impl From<AlignContent> for taffy::style::AlignContent {
-    fn from(value: AlignContent) -> Self {
-        match value {
-            AlignContent::Start => Self::Start,
-            AlignContent::End => Self::End,
-            AlignContent::FlexStart => Self::FlexStart,
-            AlignContent::FlexEnd => Self::FlexEnd,
-            AlignContent::Center => Self::Center,
-            AlignContent::Stretch => Self::Stretch,
-            AlignContent::SpaceBetween => Self::SpaceBetween,
-            AlignContent::SpaceEvenly => Self::SpaceEvenly,
-            AlignContent::SpaceAround => Self::SpaceAround,
-        }
-    }
-}
-
-impl From<Display> for taffy::style::Display {
-    fn from(value: Display) -> Self {
-        match value {
-            Display::Block => Self::Block,
-            Display::Flex => Self::Flex,
-            Display::Grid => Self::Grid,
-            Display::None => Self::None,
-        }
-    }
-}
-
-impl From<FlexWrap> for taffy::style::FlexWrap {
-    fn from(value: FlexWrap) -> Self {
-        match value {
-            FlexWrap::NoWrap => Self::NoWrap,
-            FlexWrap::Wrap => Self::Wrap,
-            FlexWrap::WrapReverse => Self::WrapReverse,
-        }
-    }
-}
-
-impl From<FlexDirection> for taffy::style::FlexDirection {
-    fn from(value: FlexDirection) -> Self {
-        match value {
-            FlexDirection::Row => Self::Row,
-            FlexDirection::Column => Self::Column,
-            FlexDirection::RowReverse => Self::RowReverse,
-            FlexDirection::ColumnReverse => Self::ColumnReverse,
-        }
-    }
-}
-
-impl From<Overflow> for taffy::style::Overflow {
-    fn from(value: Overflow) -> Self {
-        match value {
-            Overflow::Visible => Self::Visible,
-            Overflow::Clip => Self::Clip,
-            Overflow::Hidden => Self::Hidden,
-            Overflow::Scroll => Self::Scroll,
-        }
-    }
-}
-
-impl From<Position> for taffy::style::Position {
-    fn from(value: Position) -> Self {
-        match value {
-            Position::Relative => Self::Relative,
-            Position::Absolute => Self::Absolute,
-        }
-    }
+impl_to_taffy_enum! {
+    AlignItems { Start, End, FlexStart, FlexEnd, Center, Baseline, Stretch }
+    AlignContent { Start, End, FlexStart, FlexEnd, Center, Stretch, SpaceBetween, SpaceEvenly, SpaceAround }
+    Display { Block, Flex, Grid, None }
+    FlexWrap { NoWrap, Wrap, WrapReverse }
+    FlexDirection { Row, Column, RowReverse, ColumnReverse }
+    Overflow { Visible, Clip, Hidden, Scroll }
+    Position { Relative, Absolute }
 }

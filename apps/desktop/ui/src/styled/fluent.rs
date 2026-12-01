@@ -1,6 +1,5 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/util.rs (FluentBuilder)
-//! `FluentBuilder`: conditional steps in a builder chain. GPUI implements it for every `IntoElement`
-//! (the element layer adds that blanket impl).
+//! `FluentBuilder`: conditional steps in a builder chain.
 
 /// Conditional and mapped steps for builder chains (`map`, `when`, `when_some`, …).
 pub trait FluentBuilder {

@@ -31,36 +31,21 @@ refineable! {
     /// The properties that style text (they cascade from an element to its children).
     #[derive(Clone, Debug, PartialEq)]
     pub struct TextStyle / #[derive(Clone, Debug, Default, PartialEq)] TextStyleRefinement {
-        /// The color of the text.
-        plain color: Hsla,
-        /// The font family.
-        plain font_family: SharedString,
-        /// The font features.
-        plain font_features: FontFeatures,
-        /// The fallback fonts.
-        opt font_fallbacks: FontFallbacks,
-        /// The font size, in pixels or rems.
-        plain font_size: AbsoluteLength,
-        /// The line height, in pixels or a fraction of the font size.
-        plain line_height: DefiniteLength,
-        /// The font weight.
-        plain font_weight: FontWeight,
-        /// The font style.
-        plain font_style: FontStyle,
-        /// The background color of the text.
-        opt background_color: Hsla,
-        /// The underline.
-        opt underline: UnderlineStyle,
-        /// The strikethrough.
-        opt strikethrough: StrikethroughStyle,
-        /// How to handle whitespace.
-        plain white_space: WhiteSpace,
-        /// Truncate the text if it overflows the element.
-        opt text_overflow: TextOverflow,
-        /// How the text is aligned within the element.
-        plain text_align: TextAlign,
-        /// The number of lines to show before truncating.
-        opt line_clamp: usize,
+        "The color of the text." plain color: Hsla,
+        "The font family." plain font_family: SharedString,
+        "The font features." plain font_features: FontFeatures,
+        "The fallback fonts." opt font_fallbacks: FontFallbacks,
+        "The font size, in pixels or rems." plain font_size: AbsoluteLength,
+        "The line height, in pixels or a fraction of the font size." plain line_height: DefiniteLength,
+        "The font weight." plain font_weight: FontWeight,
+        "The font style." plain font_style: FontStyle,
+        "The background color of the text." opt background_color: Hsla,
+        "The underline." opt underline: UnderlineStyle,
+        "The strikethrough." opt strikethrough: StrikethroughStyle,
+        "How to handle whitespace." plain white_space: WhiteSpace,
+        "Truncate the text if it overflows the element." opt text_overflow: TextOverflow,
+        "How the text is aligned within the element." plain text_align: TextAlign,
+        "The number of lines to show before truncating." opt line_clamp: usize,
     }
 }
 
@@ -102,15 +87,9 @@ impl TextStyle {
         if let Some(factor) = style.fade_out {
             self.color.fade_out(factor);
         }
-        if let Some(background_color) = style.background_color {
-            self.background_color = Some(background_color);
-        }
-        if let Some(underline) = style.underline {
-            self.underline = Some(underline);
-        }
-        if let Some(strikethrough) = style.strikethrough {
-            self.strikethrough = Some(strikethrough);
-        }
+        self.background_color = style.background_color.or(self.background_color);
+        self.underline = style.underline.or(self.underline);
+        self.strikethrough = style.strikethrough.or(self.strikethrough);
         self
     }
 
@@ -183,7 +162,7 @@ impl Hash for HighlightStyle {
         self.background_color.hash(state);
         self.underline.hash(state);
         self.strikethrough.hash(state);
-        state.write_u32(u32::from_be_bytes(self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default()));
+        state.write_u32(u32::from_be_bytes(self.fade_out.map(f32::to_be_bytes).unwrap_or_default()));
     }
 }
 
@@ -197,14 +176,7 @@ impl HighlightStyle {
     #[must_use]
     pub fn highlight(self, other: HighlightStyle) -> Self {
         Self {
-            color: other
-                .color
-                .map(
-                    |other_color| {
-                        if let Some(color) = self.color { color.blend(other_color) } else { other_color }
-                    },
-                )
-                .or(self.color),
+            color: other.color.map(|c| self.color.map_or(c, |base| base.blend(c))).or(self.color),
             font_weight: other.font_weight.or(self.font_weight),
             font_style: other.font_style.or(self.font_style),
             background_color: other.background_color.or(self.background_color),
@@ -212,11 +184,7 @@ impl HighlightStyle {
             strikethrough: other.strikethrough.or(self.strikethrough),
             fade_out: other
                 .fade_out
-                .map(|source_fade| {
-                    self.fade_out
-                        .map(|dest_fade| (dest_fade * (1. + source_fade)).clamp(0., 1.))
-                        .unwrap_or(source_fade)
-                })
+                .map(|src| self.fade_out.map_or(src, |dst| (dst * (1. + src)).clamp(0., 1.)))
                 .or(self.fade_out),
         }
     }
@@ -242,26 +210,14 @@ impl From<&TextStyle> for HighlightStyle {
     }
 }
 
-impl From<Hsla> for HighlightStyle {
-    fn from(color: Hsla) -> Self {
-        Self { color: Some(color), ..Default::default() }
-    }
+macro_rules! highlight_from {
+    ($( $src:ty => $field:ident ),+ $(,)?) => {$(
+        impl From<$src> for HighlightStyle {
+            fn from(value: $src) -> Self {
+                Self { $field: Some(value.into()), ..Default::default() }
+            }
+        }
+    )+};
 }
 
-impl From<FontWeight> for HighlightStyle {
-    fn from(font_weight: FontWeight) -> Self {
-        Self { font_weight: Some(font_weight), ..Default::default() }
-    }
-}
-
-impl From<FontStyle> for HighlightStyle {
-    fn from(font_style: FontStyle) -> Self {
-        Self { font_style: Some(font_style), ..Default::default() }
-    }
-}
-
-impl From<Rgba> for HighlightStyle {
-    fn from(color: Rgba) -> Self {
-        Self { color: Some(color.into()), ..Default::default() }
-    }
-}
+highlight_from!(Hsla => color, Rgba => color, FontWeight => font_weight, FontStyle => font_style);

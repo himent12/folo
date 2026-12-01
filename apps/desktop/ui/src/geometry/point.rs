@@ -3,7 +3,7 @@
 
 use super::*;
 use std::fmt::{self, Debug, Display};
-use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Sub, SubAssign};
+use std::ops::{AddAssign, Mul, Sub, SubAssign};
 
 /// A point in a 2D cartesian space.
 #[derive(Default, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,31 +25,9 @@ impl<T: Clone + Debug + Default + PartialEq> Point<T> {
     pub const fn new(x: T, y: T) -> Self {
         Self { x, y }
     }
-
-    /// Transforms the point to a `Point<U>` by applying the given function to both coordinates.
-    #[must_use]
-    pub fn map<U: Clone + Debug + Default + PartialEq>(&self, f: impl Fn(T) -> U) -> Point<U> {
-        Point { x: f(self.x.clone()), y: f(self.y.clone()) }
-    }
 }
 
-impl<T: Clone + Debug + Default + PartialEq> Along for Point<T> {
-    type Unit = T;
-
-    fn along(&self, axis: Axis) -> T {
-        match axis {
-            Axis::Horizontal => self.x.clone(),
-            Axis::Vertical => self.y.clone(),
-        }
-    }
-
-    fn apply_along(&self, axis: Axis, f: impl FnOnce(T) -> T) -> Point<T> {
-        match axis {
-            Axis::Horizontal => Point { x: f(self.x.clone()), y: self.y.clone() },
-            Axis::Vertical => Point { x: self.x.clone(), y: f(self.y.clone()) },
-        }
-    }
-}
+impl_vec2_ops!(Point { x, y });
 
 impl<T: Clone + Debug + Default + PartialEq + Negate> Negate for Point<T> {
     fn negate(self) -> Self {
@@ -58,8 +36,7 @@ impl<T: Clone + Debug + Default + PartialEq + Negate> Negate for Point<T> {
 }
 
 impl Point<Pixels> {
-    /// Scales the point by a given factor, which is typically derived from the resolution
-    /// of a target display to ensure proper sizing of UI elements.
+    /// Scales the point by a given factor.
     pub fn scale(&self, factor: f32) -> Point<ScaledPixels> {
         Point { x: self.x.scale(factor), y: self.y.scale(factor) }
     }
@@ -70,55 +47,23 @@ impl Point<Pixels> {
     }
 }
 
-impl<T> Point<T>
-where
-    T: Sub<T, Output = T> + Clone + Debug + Default + PartialEq,
-{
-    /// Get the position of this point, relative to the given origin
+impl<T: Sub<T, Output = T> + Clone + Debug + Default + PartialEq> Point<T> {
+    /// Get the position of this point, relative to the given origin.
     pub fn relative_to(&self, origin: &Point<T>) -> Point<T> {
         point(self.x.clone() - origin.x.clone(), self.y.clone() - origin.y.clone())
     }
 }
 
-impl<T, Rhs> Mul<Rhs> for Point<T>
-where
-    T: Mul<Rhs, Output = T> + Clone + Debug + Default + PartialEq,
-    Rhs: Clone + Debug,
+impl<T: Mul<Rhs, Output = T> + Clone + Debug + Default + PartialEq, Rhs: Clone + Debug> Mul<Rhs>
+    for Point<T>
 {
     type Output = Point<T>;
-
     fn mul(self, rhs: Rhs) -> Self::Output {
         Point { x: self.x * rhs.clone(), y: self.y * rhs }
     }
 }
 
-impl<T, S> MulAssign<S> for Point<T>
-where
-    T: Mul<S, Output = T> + Clone + Debug + Default + PartialEq,
-    S: Clone,
-{
-    fn mul_assign(&mut self, rhs: S) {
-        self.x = self.x.clone() * rhs.clone();
-        self.y = self.y.clone() * rhs;
-    }
-}
-
-impl<T, S> Div<S> for Point<T>
-where
-    T: Div<S, Output = T> + Clone + Debug + Default + PartialEq,
-    S: Clone,
-{
-    type Output = Self;
-
-    fn div(self, rhs: S) -> Self::Output {
-        Self { x: self.x / rhs.clone(), y: self.y / rhs }
-    }
-}
-
-impl<T> Point<T>
-where
-    T: PartialOrd + Clone + Debug + Default + PartialEq,
-{
+impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Point<T> {
     /// Returns a new point with the maximum values of each dimension from `self` and `other`.
     pub fn max(&self, other: &Self) -> Self {
         Point {
@@ -153,24 +98,10 @@ impl<T: Clone + Debug + Default + PartialEq + Display> Display for Point<T> {
     }
 }
 
-impl<T: Clone + Debug + Default + PartialEq + Add<Output = T>> Add for Point<T> {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Point { x: self.x + rhs.x, y: self.y + rhs.y }
-    }
-}
-
 impl<T: Clone + Debug + Default + PartialEq + AddAssign> AddAssign for Point<T> {
     fn add_assign(&mut self, rhs: Self) {
         self.x += rhs.x;
         self.y += rhs.y;
-    }
-}
-
-impl<T: Clone + Debug + Default + PartialEq + Sub<Output = T>> Sub for Point<T> {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Point { x: self.x - rhs.x, y: self.y - rhs.y }
     }
 }
 
