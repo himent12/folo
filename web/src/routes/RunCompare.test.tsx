@@ -10,6 +10,11 @@ import { emaSetting } from './run/resolved';
 import RunCompare, { COMPARE_POLL_MS } from './RunCompare';
 
 const env = useModelDom();
+const resetSubcase = () => {
+  env.unmount();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+};
 const chipText = (name: string) => qa('.chip', env.target).find((el) => el.textContent?.includes(name))?.textContent ?? '';
 const chipButtons = () => qa<HTMLButtonElement>('.chip button.key', env.target);
 const tableBaseline = (table: Element) => table.querySelector('thead .base-tag')?.closest('th')?.querySelector('.th-name')?.textContent;
@@ -223,16 +228,19 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const readMetrics = env.api.runMetrics.bind(env.api);
     const state = { training, gate, fail: 0, epoch: 2, deleted: false };
     const runsSpy = vi.spyOn(env.api, 'runs').mockImplementation(async (...a) => {
+      const training = state.training;
       const list = (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other!.id));
-      return list.map((r) => (state.training && r.id === done!.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r));
+      return list.map((r) => (training && r.id === done!.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r));
     });
     vi.spyOn(env.api, 'runMetrics').mockImplementation(async (id, ...rest) => {
+      const training = state.training;
+      const epoch = state.epoch;
       const held = id === done!.id ? state.gate : null;
       if (id === done!.id && state.fail > 0) { state.fail--; throw new ApiError(500, 'internal', 'the metrics could not be read'); }
       if (id === other!.id && state.deleted) throw new ApiError(404, 'run_not_found', 'no such run');
       const m = await readMetrics(id, ...rest);
       if (held) await held;
-      return state.training && id === done!.id ? { ...m, epochs: m.epochs.slice(0, state.epoch - 1) } : m;
+      return training && id === done!.id ? { ...m, epochs: m.epochs.slice(0, epoch - 1) } : m;
     });
     vi.useFakeTimers();
     openCompare([done!.id, other!.id]);
@@ -253,8 +261,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(t1.chip()).toContain(t1.last);
 
     // 2. Completion observed while first metrics answer is still in flight.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     const gate = deferred();
     const t2 = await trainingCompare(gate.promise);
     await tickFake();
@@ -268,8 +275,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(t2.chip()).toContain(t2.last);
 
     // 3. Failed refresh shows stale note and recovers automatically next poll.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     const t3 = await trainingCompare();
     await tickFake();
     t3.state.training = false;
@@ -281,8 +287,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(t3.chip()).toContain(t3.last);
 
     // 4. Sibling deleted mid-training: surviving run still follows to completion.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     const t4 = await trainingCompare();
     await tickFake();
     t4.state.epoch = 3;
@@ -325,8 +330,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(reads).toBe(2);
 
     // Idle stop + visibilitychange resume + stop again.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     const t = await trainingCompare(null, false);
     await tickFake();
     expect(t.chip()).not.toContain('live');
@@ -368,8 +372,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(runsSpy.mock.calls.length).toBe(afterSync);
 
     // Healthy live run advances while sibling fails 500 persistently, then recovers.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     const fullA = (await env.api.runMetrics(a!.id)).epochs;
     const fullB = (await env.api.runMetrics(b!.id)).epochs;
     const st = { training: true, epoch: 2, failB: true };
@@ -394,6 +397,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     await tickFake(COMPARE_POLL_MS);
     expect(env.target.querySelector('.stale-note')).toBeNull();
     expect(chipText(b!.name)).toContain(metric(fullB.at(-1)!.val.map50_95));
+    expect(chipText(a!.name)).toContain(metric(fullA.at(-1)!.val.map50_95));
   });
 });
 
@@ -410,6 +414,7 @@ describe('Compare: slot reclamation, partial/total metrics recovery, 404 loop gu
     click(q<HTMLButtonElement>('button', notice));
     expect(env.target.querySelector('[data-missing-runs]')).toBeNull();
 
+    env.unmount();
     const [a] = await nonQueuedRuns(1);
     openCompare([a!.id, 'gone_1', 'gone_2', 'gone_3']);
     await until(() => env.target.querySelector('[data-missing-runs]'), 'missing notice');
@@ -449,8 +454,7 @@ describe('Compare: slot reclamation, partial/total metrics recovery, 404 loop gu
     expect(chipText(b!.name)).toContain(metric(fullB.at(-1)!.val.map50_95));
 
     // Total initial failure -> ErrorState Retry.
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetSubcase();
     let failAll = true;
     vi.spyOn(env.api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       if (failAll) throw new ApiError(500, 'internal', 'all metrics down');
@@ -464,7 +468,7 @@ describe('Compare: slot reclamation, partial/total metrics recovery, 404 loop gu
     await until(() => env.target.querySelector('.swap') && !env.target.textContent?.includes("Could not load these runs' metrics"), 'recovered');
 
     // Confirmed 404 while runs refresh is held must not loop runMetrics.
-    vi.restoreAllMocks();
+    resetSubcase();
     let runsCall = 0;
     const heldRefresh = deferred();
     vi.spyOn(env.api, 'runs').mockImplementation(async (...rest) => {
@@ -523,7 +527,7 @@ describe('Compare: slot reclamation, partial/total metrics recovery, 404 loop gu
     expect(cells[1]).toContain(`ep ${b!.best?.epoch}`);
 
     // By-progress crosshair tolerance and cursor reset on X axis switch.
-    vi.restoreAllMocks();
+    resetSubcase();
     const listRuns = env.api.runs.bind(env.api);
     const ep = (base: Awaited<ReturnType<typeof realMetrics>>['epochs'][number], epoch: number, m: number) => ({
       ...base, epoch, val: { ...base.val, map50: m, map50_95: m, precision: 0.5, recall: 0.5, per_class: [], best_f1_conf: 0.5 },
@@ -551,7 +555,7 @@ describe('Compare: slot reclamation, partial/total metrics recovery, 404 loop gu
     expect(q('.chips-head .at', env.target).textContent).toContain('Latest');
 
     // Phone sheet does not reopen after resizing phone -> tablet -> phone.
-    vi.restoreAllMocks();
+    resetSubcase();
     openCompare([a!.id, b!.id], 768);
     await until(() => env.target.querySelector('.c-head'), 'tablet layout');
     setViewportWidth(env, 390);

@@ -5,6 +5,7 @@ import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { Model } from '$lib/api/types';
+import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import ExportDialog, { type ExportDialogProps } from './ExportDialog';
 import { asServer, btn, captureDownloads, click, deferred, makeModel, q, qa, radio, SYS, until, useModelDom } from './testHelpers';
@@ -50,6 +51,10 @@ describe('ExportDialog', () => {
     expect(get).toHaveBeenCalledWith('m_x');
     expect(exp).not.toHaveBeenCalled();
     expect(dlCap.files.map((f) => f.filename)).toEqual(['shapes-n-best-f16.folo']);
+    expect(pendingBlobRevokeCount()).toBe(1);
+    revokePendingBlobUrls();
+    expect(pendingBlobRevokeCount()).toBe(0);
+    expect(dlCap.revoked).toHaveLength(1);
     expect(button('Download')).toBeUndefined();
     expect(q('.done', dlg()).textContent).toContain('Nothing was written on the server.');
   });

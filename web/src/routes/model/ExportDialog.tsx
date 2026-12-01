@@ -11,6 +11,7 @@ import type { ExportFormat, ExportResult, Model, OnnxSwitches } from '$lib/api/t
 import { bytes } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
+import { scheduleBlobRevoke } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
@@ -214,9 +215,14 @@ export default function ExportDialog(props: ExportDialogProps) {
       }
       if (api.mock) return;
       const url = URL.createObjectURL(f);
-      const a = Object.assign(document.createElement('a'), { href: url, download: f.name, rel: 'noopener' });
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      try {
+        const a = Object.assign(document.createElement('a'), { href: url, download: f.name, rel: 'noopener' });
+        a.click();
+      } catch (e) {
+        URL.revokeObjectURL(url);
+        throw e;
+      }
+      scheduleBlobRevoke(url, 60_000);
       if (!ownsUi || !open.peek()) {
         toast.success(`Downloaded ${f.name}`, bytes(f.size, prefs.units));
         endedClosed(m.name, ownsUi);

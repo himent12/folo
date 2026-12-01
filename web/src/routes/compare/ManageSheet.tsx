@@ -63,6 +63,8 @@ export default function ManageSheet(props: ManageSheetProps) {
 }
 
 css`
+  i[data-pattern='dash'] { mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px); border-radius: 0; }
+  i[data-pattern='dot'] { mask-image: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 5px); border-radius: 0; }
   .m-list { display: grid; margin: 0 calc(-1 * var(--space-2)); }
   .m-row {
     display: grid;
@@ -83,8 +85,6 @@ css`
     background: var(--c);
     box-shadow: inset 0 0 0 1px var(--chart-swatch-edge);
   }
-  i[data-pattern='dash'] { mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px); border-radius: 0; }
-  i[data-pattern='dot'] { mask-image: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 5px); border-radius: 0; }
   .m-what { display: grid; min-width: 0; }
   .m-name { font-weight: var(--weight-medium); overflow-wrap: break-word; }
   .m-from { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); overflow-wrap: anywhere; }

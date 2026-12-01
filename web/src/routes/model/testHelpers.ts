@@ -64,12 +64,14 @@ export function useModelDom(opts: { scenario?: Scenario; latency?: number } = {}
     cleanups = [];
     const prevApi = hub.api;
     const prevMode = hub.mode;
+    const prevEpoch = hub.epoch;
     api = new MockApi(opts.scenario ?? 'normal', opts.latency ?? 0);
     hub.api = api;
     hub.mode = 'mock';
     cleanups.push(() => {
       hub.api = prevApi;
       hub.mode = prevMode;
+      hub.epoch = prevEpoch;
     });
     clearToasts();
     if (!HTMLDialogElement.prototype.showModal) {
