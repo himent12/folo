@@ -248,9 +248,10 @@ pub(super) fn run_acp_checked(
     } else {
         proc.finish_gracefully(&out_done, &stderr_tail.done);
     }
-    let pipes_closed = join_bounded(in_t, &in_done, EXIT_DRAIN)
-        && join_bounded(out_t, &out_done, EXIT_DRAIN)
-        && join_bounded(err_t, &stderr_tail.done, EXIT_DRAIN);
+    let in_closed = join_bounded(in_t, &in_done, EXIT_DRAIN);
+    let out_closed = join_bounded(out_t, &out_done, EXIT_DRAIN);
+    let err_closed = join_bounded(err_t, &stderr_tail.done, EXIT_DRAIN);
+    let pipes_closed = in_closed && out_closed && err_closed;
     AcpRunCheck {
         result: out.result,
         pipes_closed,

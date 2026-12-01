@@ -231,7 +231,7 @@ impl AcpSession<'_> {
                         self.s.reply_text.push_str(t);
                     }
                 }
-                Some("usage_update") => self.s.usage.observe(u, true),
+                Some("usage_update") => self.s.usage.observe_usage_update(u),
                 Some("tool_call" | "tool_call_update") => {
                     return Err(self.abort_policy("Antigravity attempted to invoke a tool in labeling mode"));
                 }
@@ -336,10 +336,10 @@ impl AcpSession<'_> {
                 .unwrap()
                 .saturating_duration_since(now);
             if rem.is_zero() {
-                if cancel_dl.is_some_and(|e| now >= e) {
+                if cancel_dl.is_some() {
                     return Err(self.cancel_err());
                 }
-                if exit_dl.is_some_and(|e| now >= e) {
+                if exit_dl.is_some() {
                     return Err(self.exit_err(true));
                 }
                 self.send_cancel();
@@ -359,7 +359,7 @@ impl AcpSession<'_> {
                 Ok(StdoutLine::Line(line)) => {
                     if let Some(resp) = self.handle_line(&line, Some(id), collect, cancelling)? {
                         if collect && let Some(res) = resp.get("result") {
-                            self.s.usage.observe(res, false);
+                            self.s.usage.observe_prompt_result(res);
                         }
                         if cancelling {
                             return Err(self.cancel_err());

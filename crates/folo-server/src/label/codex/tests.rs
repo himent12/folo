@@ -130,10 +130,10 @@ fn the_command_attaches_the_images_and_switches_the_tools_off() {
     ] {
         assert!(cfg.contains(&key));
     }
-    assert!(cfg.iter().any(|c| c.starts_with("model_instructions_file='")
-        && c.ends_with("instructions.md'")
-        && !c.contains('\\')));
-    assert!(cfg.iter().any(|c| c.starts_with("model_catalog_json='") && c.ends_with("models.json'")));
+    let instructions = cfg.iter().find(|c| c.starts_with("model_instructions_file='")).unwrap();
+    assert!(instructions.ends_with("instructions.md'") && !instructions.contains('\\'), "{instructions}");
+    let catalog = cfg.iter().find(|c| c.starts_with("model_catalog_json='")).unwrap();
+    assert!(catalog.ends_with("models.json'"), "{catalog}");
     assert!(args.iter().all(|a| !a.contains('"') && !a.contains('\n')));
     assert_eq!(
         (toml_string("D:/data/x.md").as_str(), toml_string(r#"C:/O'Brien/a "b".md"#).as_str()),

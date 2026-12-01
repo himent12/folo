@@ -140,7 +140,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
         );
         let prompt = match mode {
             FakeMode::Clean => format!(
-                "{spawn}\nprintf '{CHUNK_JSON}\\n'\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":512,\"outputTokens\":32}}}}}}\\n' \"$id\""
+                "{spawn}\nprintf '%s\\n' '{CHUNK_JSON}'\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":512,\"outputTokens\":32}}}}}}\\n' \"$id\""
             ),
             FakeMode::EarlyExit => format!("{spawn}\nprintf 'early crash\\n' >&2; exit 1"),
             FakeMode::Wedged => "touch wedged; sleep 120".into(),

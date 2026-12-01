@@ -15,7 +15,26 @@ pub(super) const LABEL_AGENT_NAME: &str = "folo-labeler";
 pub(super) const LABEL_CLI_DIR: &str = "folo-label";
 
 const LABEL_AGENT_MD: &str = "---\nname: folo-labeler\ndescription: FOLO single-turn image labeler with native tools and customizations disabled.\nmainAgent: true\nsubagent: false\ntools:\n  - send_message\ncommandExecutionPolicy: \"off\"\ninheritMcp: false\ninheritCustomizations: false\n---\nDo not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.\n";
-const STRICT_SETTINGS_JSON: &str = r#"{"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}
+const STRICT_SETTINGS_JSON: &str = r#"{
+  "agentMode": "",
+  "toolPermission": "strict",
+  "allowNonWorkspaceAccess": false,
+  "enableTerminalSandbox": true,
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": [
+      "read_file(*)",
+      "write_file(*)",
+      "command(*)",
+      "unsandboxed(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)"
+    ]
+  }
+}
 "#;
 const RESTRICTED_MODES: &[&str] =
     &["strict", "default", "request-review", "request_review", "ask", "read-only", "read_only", "plan"];
@@ -86,7 +105,12 @@ fn write_strict_settings(home: &Path) -> Result<(), AgentError> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| AgentError::Unavailable(format!("creating isolated Antigravity settings dir: {e}")))?;
     let path = dir.join("settings.json");
-    if std::fs::read_to_string(&path).is_ok_and(|s| s == STRICT_SETTINGS_JSON) {
+    if std::fs::read_to_string(&path).is_ok_and(|s| {
+        s == STRICT_SETTINGS_JSON
+            || serde_json::from_str::<Value>(&s).is_ok_and(|v| {
+                v == serde_json::from_str::<Value>(STRICT_SETTINGS_JSON).expect("strict settings JSON")
+            })
+    }) {
         return Ok(());
     }
     let tmp = dir.join(format!(
@@ -292,25 +316,31 @@ impl UsageTracker {
         self.tokens[..4].iter().any(Option::is_some) || self.cost_usd.is_some()
     }
 
-    pub(super) fn observe(&mut self, v: &Value, direct: bool) {
-        self.observe_cost(&v["cost"]);
-        if direct {
-            self.observe_obj(v);
+    pub(super) fn observe_usage_update(&mut self, update: &Value) {
+        self.observe_cost(&update["cost"]);
+        self.observe_obj(update);
+        if let Some(meta) = update.get("_meta") {
+            self.observe_obj(meta);
+            self.observe_meta_usage(meta);
         }
-        if let Some(u) = v.get("usage") {
+    }
+
+    pub(super) fn observe_prompt_result(&mut self, result: &Value) {
+        if let Some(u) = result.get("usage") {
             self.observe_obj(u);
         }
-        if let Some(meta) = v.get("_meta") {
-            if direct {
-                self.observe_obj(meta);
-            }
+        self.observe_cost(&result["cost"]);
+        if let Some(meta) = result.get("_meta") {
+            self.observe_meta_usage(meta);
             self.observe_cost(&meta["cost"]);
-            for obj in [meta.get("usage"), meta.get("antigravity").and_then(|a| a.get("usage"))]
-                .into_iter()
-                .flatten()
-            {
-                self.observe_obj(obj);
-            }
+        }
+    }
+
+    fn observe_meta_usage(&mut self, meta: &Value) {
+        for obj in
+            [meta.get("usage"), meta.get("antigravity").and_then(|a| a.get("usage"))].into_iter().flatten()
+        {
+            self.observe_obj(obj);
         }
     }
 

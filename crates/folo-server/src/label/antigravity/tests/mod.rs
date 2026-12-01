@@ -213,7 +213,7 @@ fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
                     upd(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking..." } })),
                     upd(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[" } })),
                     upd(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"image\":1,\"boxes\":[]}]}" } })),
-                    upd(json!({ "sessionUpdate": "usage_update", "used": 9999, "size": 1000000, "inputTokens": 1200, "outputTokens": 85, "thoughtTokens": 40, "totalTokens": 1325, "cost": { "amount": 0.0042, "currency": "USD" } })),
+                    upd(json!({ "sessionUpdate": "usage_update", "used": 9999, "size": 1000000, "inputTokens": 1200, "outputTokens": 85, "thoughtTokens": 40, "totalTokens": 1325, "cost": { "amount": 0.0042, "currency": "USD" }, "usage": { "inputTokens": 7777 }, "_meta": { "cost": { "amount": 9.99, "currency": "USD" } } })),
                     rpc(id, json!({ "stopReason": "end_turn", "usage": { "cachedReadTokens": 300 } })),
                 ] { let _ = tx.send(l); }
             }

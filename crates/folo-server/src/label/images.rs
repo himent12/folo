@@ -18,7 +18,7 @@ use crate::util::fnv1a;
 
 use super::job::{Job, Record, State, stem_key, unique_file_name};
 use super::validate::check_boxes;
-use super::{Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
+use super::{BULK_IMAGES, Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
 
 const NOT_IMAGE: &str = "not a JPEG, PNG, BMP or WebP file";
 const UNREADABLE_IMAGE: &str = "not a readable image";
@@ -322,9 +322,13 @@ impl Labeler {
                 );
                 return Err(e);
             }
-            let updated: Vec<LabelImage> =
-                changed.iter().map(|(id, _, _)| Ok(state.image(state.record(id)?))).collect::<Result<_>>()?;
-            job.emit_images(&updated);
+            if changed.len() > BULK_IMAGES {
+                job.emit(LabelEvent::Reload);
+            } else {
+                for (id, _, _) in &changed {
+                    job.emit(LabelEvent::Image(state.image(state.record(id)?)));
+                }
+            }
             job.emit_job(&state);
         }
         let to_review = state
