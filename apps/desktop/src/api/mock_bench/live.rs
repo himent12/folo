@@ -19,13 +19,14 @@ fn diff_items<T: Clone + PartialEq>(
     items: &[T],
     id_of: impl Fn(&T) -> &str,
     wrap: impl Fn(Box<T>) -> BenchEvent,
-    out: &mut Vec<BenchEvent>,
+    updates: &mut Vec<BenchEvent>,
+    removed: &mut Vec<BenchEvent>,
 ) {
     for item in items {
         let id = id_of(item);
         if seen.get(id).and_then(Option::as_ref) != Some(item) {
             seen.insert(id.into(), Some(item.clone()));
-            out.push(wrap(Box::new(item.clone())));
+            updates.push(wrap(Box::new(item.clone())));
         }
     }
     let gone: Vec<String> = seen
@@ -35,7 +36,7 @@ fn diff_items<T: Clone + PartialEq>(
         .collect();
     for id in gone {
         seen.insert(id.clone(), None);
-        out.push(BenchEvent::Removed(BenchRemoved { id }));
+        removed.push(BenchEvent::Removed(BenchRemoved { id }));
     }
 }
 
@@ -77,9 +78,10 @@ impl MockBench {
                     break;
                 }
                 let Ok((bench_snap, entries, loops)) = read_snap(&this) else { break };
-                let mut out = Vec::new();
-                diff_items(&mut seen, &entries, |e| &e.id, BenchEvent::Entry, &mut out);
-                diff_items(&mut seen_loops, &loops, |l| &l.id, BenchEvent::Loop, &mut out);
+                let (mut out, mut removed) = (Vec::new(), Vec::new());
+                diff_items(&mut seen, &entries, |e| &e.id, BenchEvent::Entry, &mut out, &mut removed);
+                diff_items(&mut seen_loops, &loops, |l| &l.id, BenchEvent::Loop, &mut out, &mut removed);
+                out.extend(removed);
                 if seen_bench.as_ref() != Some(&bench_snap) {
                     seen_bench = Some(bench_snap.clone());
                     out.push(BenchEvent::Bench(Box::new(bench_snap)));

@@ -12,22 +12,21 @@ use super::{
     BenchCtx, BenchFixture, BenchImgSource, MockBench, bad, err, find_bench, find_bench_mut, snapshot_bench,
 };
 
-fn validate_bench_meta<'a>(
-    name: &'a str,
-    desc: &str,
-    plan: &Option<BenchPlan>,
-) -> ApiResult<(&'a str, BenchPlan)> {
+fn validate_bench_text<'a>(name: &'a str, desc: &str) -> ApiResult<&'a str> {
     let name = name.trim();
     ensure!(
         !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control),
         bad("Benchmark name must be 1 to 100 printable characters.")
     );
     ensure!(desc.chars().count() <= 4000, bad("Description must be at most 4,000 characters."));
-    let plan = match plan {
-        Some(p) => folo_bench::check_plan(p).map_err(bad)?,
-        None => folo_bench::default_plan(),
-    };
-    Ok((name, plan))
+    Ok(name)
+}
+
+fn resolve_bench_plan(plan: &Option<BenchPlan>) -> ApiResult<BenchPlan> {
+    match plan {
+        Some(p) => folo_bench::check_plan(p).map_err(bad),
+        None => Ok(folo_bench::default_plan()),
+    }
 }
 
 pub(super) fn make_bench_fixture(
@@ -72,9 +71,10 @@ impl MockBench {
     }
 
     pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
-        let (name, plan) = validate_bench_meta(&req.name, &req.description, &req.plan)?;
+        let name = validate_bench_text(&req.name, &req.description)?;
         let max_images = req.max_images.unwrap_or(500);
         ensure!((1..=5000).contains(&max_images), bad("max_images must be between 1 and 5,000."));
+        let plan = resolve_bench_plan(&req.plan)?;
         self.with(ctx, |d, _, now| {
             let (source, sname, classes, pool) = resolve_source(&req.source, ctx.0, &d.jobs, Split::Val)?;
             ensure!(!pool.is_empty(), err("invalid_dataset", "The chosen source has no images."));
@@ -93,7 +93,7 @@ impl MockBench {
     }
 
     pub fn create_generated(&self, req: &CreateGeneratedBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
-        let (name, plan) = validate_bench_meta(&req.name, &req.description, &req.plan)?;
+        let name = validate_bench_text(&req.name, &req.description)?;
         let spec = folo_bench::GeneratedSourceSpec {
             images: req.source.images,
             classes: req.source.classes.clone(),
@@ -102,6 +102,7 @@ impl MockBench {
             vary_aspect: req.source.vary_aspect,
         };
         let classes = spec.to_synthetic_config().map_err(bad)?.class_names().to_vec();
+        let plan = resolve_bench_plan(&req.plan)?;
         let (nc, sname) = (classes.len() as u32, spec.display_name());
         const ASPECTS: [(u32, u32); 5] = [(1, 1), (4, 3), (3, 4), (16, 9), (3, 2)];
         let imgs: Vec<BenchImgSource> = (0..spec.images)

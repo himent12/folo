@@ -707,8 +707,12 @@ mod tests {
             store.apply(&run.id, ev);
         }
         store.install_logs(&run.id, history);
-        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(60)) {
-            store.apply(&run.id, ev);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(ev) => store.apply(&run.id, ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(e) => panic!("the stream did not end: {e}"),
+            }
         }
         let log: Vec<&str> =
             store.logs[&run.id].ready().unwrap().lines.iter().map(|l| l.message.as_str()).collect();

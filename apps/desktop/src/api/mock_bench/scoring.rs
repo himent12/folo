@@ -51,9 +51,10 @@ pub(super) fn synth_detections(
             rng.range(0.15, 0.85) * im.height as f32,
             rng.range(18.0, 52.0),
         );
+        let score = if entry.scored { rng.range(floor.max(0.28), 0.72) } else { 1.0 };
         out.push(BenchDetection {
             class: rng.below(im.classes.max(1)),
-            score: if entry.scored { rng.range(floor.max(0.28), 0.72) } else { 1.0 },
+            score,
             x1: (cx - r).max(0.0),
             y1: (cy - r).max(0.0),
             x2: (cx + r).min(im.width as f32),
@@ -123,12 +124,13 @@ pub(super) fn score_external_entry(
     for pc in &b.bench.plan.conditions {
         let Some(cond) = Condition::parse(&pc.condition) else { continue };
         for &sev in &pc.severities {
-            let by_img: HashMap<&str, &[BenchDetection]> = predictions
+            let recs: Vec<&BenchPrediction> = predictions
                 .iter()
                 .filter(|p| p.condition.as_deref() == Some(pc.condition.as_str()) && p.severity == Some(sev))
-                .map(|r| (r.image.as_str(), r.boxes.as_slice()))
                 .collect();
-            if by_img.len() == b.images.len() {
+            if recs.len() == b.images.len() {
+                let by_img: HashMap<&str, &[BenchDetection]> =
+                    recs.into_iter().map(|r| (r.image.as_str(), r.boxes.as_slice())).collect();
                 let vsamples =
                     build_samples(&b.images, &by_img, (cond == Condition::Distance).then_some(sev));
                 variant_runs.push((cond, sev, folo_bench::score::map(&vsamples, nc, scored)));
@@ -191,11 +193,8 @@ pub(super) fn synthesize_result(
                 return None;
             }
             let unk = missing_lc.contains(&cname.to_lowercase());
-            let cm = if unk {
-                0.0
-            } else {
-                (map * (1.0 + 0.08 * rng.normal() - 0.02 * i as f32)).clamp(0.04, 0.98)
-            };
+            let jitter = 1.0 + 0.08 * rng.normal() - 0.02 * i as f32;
+            let cm = if unk { 0.0 } else { (map * jitter).clamp(0.04, 0.98) };
             Some(BenchClassAccuracy {
                 class: i as u32,
                 truths,

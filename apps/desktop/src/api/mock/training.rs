@@ -403,7 +403,8 @@ impl MockBackend {
         let spe = (ds.ds.splits.train / config.batch.max(1) as u64).max(1);
         let lr0 = resolve(&config, ds.ds.splits.train, ds.ds.classes.len()).lr0 as f32;
         let curve = Curve::new(hash(&id), &config, spe, lr0, 0.66, 380.0, ds.ds.classes.len() as u32);
-        let (now, now_str) = (self.sim_now(), time::format(self.sim_now()));
+        let now = self.sim_now();
+        let now_str = time::format(now);
         let rds = Some(RunDataset { name: ds.ds.name.clone(), classes: ds.ds.classes.clone() });
         let mut f = RunFixture::new(id.clone(), config, RunStatus::Running, now_str.clone(), spe, curve, rds);
         f.run.started = Some(now_str);

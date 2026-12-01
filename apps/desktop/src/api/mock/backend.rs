@@ -371,11 +371,11 @@ impl Backend for MockBackend {
 
     fn stop_run(&self, id: &str) -> ApiResult<Run> {
         self.check()?;
-        let now = time::format(self.sim_now());
         let run = {
             let mut runs = self.runs.lock().unwrap();
             let f = find_run_mut(&mut runs, id)?;
             ensure!(Self::snapshot(f).status.is_active(), err("run_not_active", "This run is not running"));
+            let now = time::format(self.sim_now());
             if let Some(sim) = f.cloud.as_mut() {
                 sim.ended = Some((sim.elapsed(), Ended::Stopped));
                 f.logs.push(log_line(
