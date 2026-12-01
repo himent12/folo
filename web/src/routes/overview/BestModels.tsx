@@ -1,12 +1,8 @@
-/**
- * Overview's Best models (design/UNIFIED.md §4 Overview, beside Recent runs): single-line rows as Desktop's, one per
- * comparable group (lib/scoreSummary: a score ranks only against scores on the same dataset and split): Dataset, Best
- * model, mAP50-95. A split other than validation is named after the dataset. The model's name is never cut while the
- * dataset has room: the dataset column takes what the name and the score leave. What the list leaves out is its foot.
- */
+/** Overview's Best models table: one single-line row per comparable dataset/split group plus unranked footnote. */
 import ArrowRight from '$icons/arrow-right';
 import Box from '$icons/box';
 import { css, For } from 'fw';
+import type { Resource } from '$lib/api/resource';
 import type { Model } from '$lib/api/types';
 import { metric } from '$lib/format';
 import { href, router } from '$lib/router';
@@ -17,14 +13,13 @@ import ErrorState from '$lib/ui/ErrorState';
 import Panel from '$lib/ui/Panel';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
-import type { Resource } from '$lib/api/resource';
 
 export interface BestModelsProps {
   models: Resource<Model[]>;
-  /** The ranking has what it needs (every model's run and dataset, or the reason it cannot). */
+  /** Whether every model's run and dataset are available (or failed). */
   ready: boolean;
   top: { m: Model; ctx: ScoreContext }[];
-  /** What the list leaves out (./bestNote), or nothing. */
+  /** Footnote explaining what the list leaves out, or null/empty. */
   note: string | null;
 }
 
@@ -44,16 +39,11 @@ export default function BestModels(props: BestModelsProps) {
       title="Best models"
       pad="none"
       id="best-models"
-      actions={() => (
-        <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/models')}>
-          All models
-        </Button>
-      )}
+      actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/models')}>All models</Button>}
     >
       {models.error && !models.data ? (
         <ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" />
       ) : !props.ready ? (
-        // The loaded rows at their height.
         <div class="wrap">
           <table class="table" aria-busy="true" aria-label="Loading models">
             {head()}
@@ -61,17 +51,9 @@ export default function BestModels(props: BestModelsProps) {
               <For each={[0, 1, 2, 3]} key={(i) => i}>
                 {() => (
                   <tr aria-hidden="true">
-                    <td>
-                      <Skeleton w="min(72px, 100%)" h="12px" />
-                    </td>
-                    <td class="w-min">
-                      <Skeleton w="112px" h="12px" />
-                    </td>
-                    <td class="r">
-                      <span class="end">
-                        <Skeleton w="40px" h="12px" />
-                      </span>
-                    </td>
+                    <td><Skeleton w="min(72px, 100%)" h="12px" /></td>
+                    <td class="w-min"><Skeleton w="112px" h="12px" /></td>
+                    <td class="r"><span class="end"><Skeleton w="40px" h="12px" /></span></td>
                   </tr>
                 )}
               </For>
@@ -94,15 +76,9 @@ export default function BestModels(props: BestModelsProps) {
                       return (
                         <tr class="link" onclick={() => router.go(`/models/${t().m.id}`)}>
                           <td class="ds">
-                            {/* Only the name is ever cut (a free-text name, whole in the tooltip); the split tag is a fact. */}
                             <span class="ds-line" use:tooltip={evalOn()}>
                               <span class="ds-name">{t().ctx.datasetName}</span>
-                              {tag() ? (
-                                <span class="m-tag" data-fact>
-                                  <span class="sep">{' · '}</span>
-                                  {tag()}
-                                </span>
-                              ) : null}
+                              {tag() ? <span class="m-tag" data-fact><span class="sep">{' · '}</span>{tag()}</span> : null}
                             </span>
                           </td>
                           <td class="w-min">
@@ -110,10 +86,7 @@ export default function BestModels(props: BestModelsProps) {
                               {t().m.name}
                             </a>
                           </td>
-                          <td class="r num">
-                            <span class="sr-only">mAP50-95 </span>
-                            {metric(t().m.metrics?.map50_95)}
-                          </td>
+                          <td class="r num"><span class="sr-only">mAP50-95 </span>{metric(t().m.metrics?.map50_95)}</td>
                         </tr>
                       );
                     }}
@@ -122,13 +95,7 @@ export default function BestModels(props: BestModelsProps) {
               </table>
             </div>
           ) : null}{' '}
-          {props.note ? (
-            // What the list leaves out (./overview/bestNote): the datasets past the sixth (ranked, not shown),
-            // weights trained elsewhere, models whose split is unknown.
-            <p class="unranked" class:alone={!props.top.length}>
-              {props.note}
-            </p>
-          ) : null}
+          {props.note ? <p class="unranked" class:alone={!props.top.length}>{props.note}</p> : null}
         </>
       )}
     </Panel>
@@ -136,79 +103,20 @@ export default function BestModels(props: BestModelsProps) {
 }
 
 css`
-  /* The name takes its own width (a 1 % column) and the dataset about a third, giving way first: it shrinks to what the
-     name and the score leave; the name is cut only where the panel cannot hold it beside a 64 px dataset and the
-     score. On a wide panel the score's column takes the rest. */
-  .wrap {
-    container-type: inline-size;
-  }
-  .w-ds {
-    width: 36%;
-  }
-  .w-min {
-    width: 1%;
-    white-space: nowrap;
-  }
-  .cut {
-    display: block;
-    width: 0;
-    min-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .ds-line {
-    display: flex;
-    width: 0;
-    min-width: 100%;
-    white-space: nowrap;
-  }
-  .ds-name {
-    min-width: 0;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .name.cut {
-    width: auto;
-    min-width: 0;
-    max-width: calc(100cqw - 176px);
-    font-weight: var(--weight-medium);
-    color: var(--text-primary);
-  }
-  .end {
-    display: flex;
-    justify-content: flex-end;
-  }
-  .r.num {
-    font-weight: var(--weight-medium);
-    color: var(--text-primary);
-  }
-  /* The dataset is the row's context, not its name: secondary and regular (the name is the model's). */
-  .ds {
-    color: var(--text-secondary);
-    font-weight: var(--weight-regular);
-  }
-  .m-tag {
-    flex: none;
-    color: var(--text-tertiary);
-  }
-  /* A narrow panel (a 1280 px window's third, a phone): the split goes under the dataset's name, never cut after it;
-     the name itself stays on one line, cut last with its whole name in the tooltip. */
+  .wrap { container-type: inline-size; }
+  .w-ds { width: 36%; }
+  .w-min { width: 1%; white-space: nowrap; }
+  .cut { display: block; width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ds-line { display: flex; width: 0; min-width: 100%; white-space: nowrap; }
+  .ds-name { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .name.cut { width: auto; min-width: 0; max-width: calc(100cqw - 176px); font-weight: var(--weight-medium); color: var(--text-primary); }
+  .end { display: flex; justify-content: flex-end; }
+  .r.num { font-weight: var(--weight-medium); color: var(--text-primary); }
+  .ds { color: var(--text-secondary); font-weight: var(--weight-regular); }
+  .m-tag { flex: none; color: var(--text-tertiary); }
   @container (max-width: 479.98px) {
-    .ds-line {
-      flex-direction: column;
-    }
-    .sep {
-      display: none;
-    }
+    .ds-line { flex-direction: column; }
+    .sep { display: none; }
   }
-  /* The list's foot: on the panel's bottom edge (the body is a flex column, ui/Panel), so a panel stretched to Recent
-     runs' height ends on its note, never on 70 px of nothing under it. */
-  .unranked {
-    margin-top: auto;
-    padding: var(--space-3) var(--space-4);
-    font-size: var(--type-sm-size);
-    color: var(--text-secondary);
-  }
+  .unranked { margin-top: auto; padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
 `;
