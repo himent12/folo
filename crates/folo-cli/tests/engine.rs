@@ -1,15 +1,7 @@
-//! `folo train / val / predict / export` end to end with `--json` on a tiny synthetic dataset, and the pretrained
-//! weights plumbing (`export --format weights`, `weights list`, names in `--weights` / `--model`, `val --coco`).
+//! `folo train / val / predict / export` end to end with `--json` on a tiny synthetic dataset,
+//! pretrained weights plumbing, quantization, stop/resume, and FOLO v2-Iso parity.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-
-use folo_data::ImageFormat;
-use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_test_support::{ChildGuard, TestDir};
-use serde_json::Value;
-
+mod common;
 #[path = "engine/infer.rs"]
 mod infer;
 #[path = "engine/s12_features.rs"]
@@ -25,12 +17,25 @@ mod score;
 #[path = "engine/weights.rs"]
 mod weights;
 
-/// Runs `folo` with `args`; engine commands get `--device cpu` (their `auto` would pick a GPU when there is one).
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use common::{
+    argv, assert_match, edit_folo_meta, folo_cmd, run_cmd_json, s, save_tiny_model, varr, vs, vstr,
+    wait_exit_within, write_synth_yolo,
+};
+use folo_test_support::{ChildGuard, TestDir};
+use serde_json::{Value, json};
+
+const UNSTOPPED_EPOCHS: &str = "1000";
+const STOP_DEADLINE: Duration = Duration::from_secs(600);
+
 fn folo(args: &[&str]) -> (i32, Vec<Value>, String) {
     folo_with(args, None)
 }
 
-/// [`folo`] with `FOLO_WEIGHTS_DIR` (the `folo weights` cache) set to `cache`.
 fn folo_with(args: &[&str], cache: Option<&Path>) -> (i32, Vec<Value>, String) {
     let mut cmd = folo_cmd();
     cmd.args(args);
@@ -40,28 +45,38 @@ fn folo_with(args: &[&str], cache: Option<&Path>) -> (i32, Vec<Value>, String) {
     if matches!(args.first(), Some(&"train" | &"val" | &"predict")) && !args.contains(&"--device") {
         cmd.args(["--device", "cpu"]);
     }
-    let out = cmd.output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let lines = stdout
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}")))
-        .collect();
-    (out.status.code().unwrap(), lines, String::from_utf8(out.stderr).unwrap())
+    run_cmd_json(&mut cmd)
 }
 
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
+fn run_ok(prefix: &[&str], flags: &str) -> Vec<Value> {
+    let mut a = argv(prefix, flags);
+    a.push("--json");
+    let (code, lines, stderr) = folo(&a);
+    assert_eq!(code, 0, "{a:?}: {stderr}");
+    lines
 }
 
-/// A 1-epoch run of `folo train --json` on a 12-image synthetic dataset (4 val images), trained once for the tests
-/// that run at the same time; its folder goes when the last of them lets go.
+fn run_last(prefix: &[&str], flags: &str) -> Value {
+    run_ok(prefix, flags).pop().unwrap()
+}
+
+fn run_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
+    let mut a = argv(prefix, flags);
+    a.push("--json");
+    let (code, lines, stderr) = folo(&a);
+    let e = lines.last().unwrap_or_else(|| panic!("{a:?}: {stderr}"))["error"].clone();
+    assert_eq!((code, e["code"].as_str()), (exit, Some(want)), "{a:?}: {e}");
+    e
+}
+
+fn first_file(dir: &Path) -> PathBuf {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_file()).unwrap()
+}
+
 struct TinyRun {
     root: TestDir,
-    /// The dataset (YOLO, classes circle and square).
     data: PathBuf,
-    /// The run folder.
     run: PathBuf,
-    /// `folo train`'s exit code, records and stderr.
     train: (i32, Vec<Value>, String),
 }
 
@@ -72,39 +87,11 @@ fn tiny_run() -> Arc<TinyRun> {
         return run;
     }
     let root = TestDir::new("cli-engine");
-    // A space in the folder name: the hints that print it must quote it (#314).
-    let data = root.join("shapes set");
-    let cfg = SyntheticConfig {
-        images: 12,
-        classes: vec!["circle".into(), "square".into()],
-        imgsz: 64,
-        seed: 5,
-        vary_aspect: false,
-        val_fraction: 4.0 / 12.0,
-        ..SyntheticConfig::default()
-    };
-    write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
-    let project = root.join("runs");
-    let train = folo(&[
-        "train",
-        "--json",
-        "--data",
-        s(&data),
-        "--imgsz",
-        "64",
-        "--batch",
-        "4",
-        "--epochs",
-        "1",
-        "--workers",
-        "2",
-        "--close-mosaic",
-        "1",
-        "--project",
-        s(&project),
-        "--name",
-        "tiny",
-    ]);
+    // Space in folder name: hints that print it must quote it (#314).
+    let (data, project) = (root.join("shapes set"), root.join("runs"));
+    write_synth_yolo(&data, 12, 64, &["circle", "square"], 5, 4.0 / 12.0);
+    let fl = "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --name tiny";
+    let train = folo(&argv(&["train", "--data", s(&data), "--project", s(&project)], fl));
     let run = Arc::new(TinyRun { run: project.join("tiny"), data, root, train });
     *shared = Arc::downgrade(&run);
     run
@@ -115,404 +102,225 @@ fn train_val_predict_export_with_json() {
     let tiny = tiny_run();
     let (root, data, run) = (&tiny.root, &tiny.data, &tiny.run);
     let project = root.join("runs");
-    // A GPU this machine does not have, checked at the end: `folo train` looks at the GPUs first, which takes a
-    // while, so it runs alongside the rest.
     let nogpu = {
-        let args = [s(data), s(&project)].map(String::from);
-        std::thread::spawn(move || {
-            let [data, project] = &args;
-            let args = ["--imgsz", "64", "--device", "gpu:7", "--project", project, "--name", "nogpu"];
-            folo(&[&["train", "--json", "--data", data][..], &args].concat())
-        })
+        let (d, p) = (s(data).to_string(), s(&project).to_string());
+        let fl = "--json --imgsz 64 --device gpu:7 --name nogpu";
+        std::thread::spawn(move || folo(&argv(&["train", "--data", &d, "--project", &p], fl)))
     };
-    // train: JSON lines, one record per event, a final `done` record.
+
     let (code, lines, stderr) = &tiny.train;
-    assert_eq!(*code, 0, "{stderr}");
-    assert!(stderr.contains("epoch 1/1"), "epoch summaries go to stderr: {stderr}");
-    let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
-    assert_eq!(events.first(), Some(&"status"));
-    assert_eq!(lines[0]["status"], "running");
+    assert!(*code == 0 && stderr.contains("epoch 1/1"), "{stderr}");
+    let events: Vec<&str> = lines.iter().map(|l| vs(&l["event"])).collect();
+    assert_eq!((events.first(), &lines[0]["status"]), (Some(&"status"), &json!("running")));
     assert_eq!(events.iter().filter(|e| **e == "epoch").count(), 1);
     assert!(events.contains(&"step") && events.contains(&"log"));
     let done = lines.last().unwrap();
-    assert_eq!(done["event"], "done");
-    assert_eq!(done["status"], "completed");
-    assert_eq!(done["epochs_completed"], 1);
+    assert_match(done, json!({"event": "done", "status": "completed", "epochs_completed": 1}));
     for f in
         ["config.json", "metrics.jsonl", "weights/last.folo", "weights/best.folo", "samples/epoch_001.json"]
     {
         assert!(run.join(f).is_file(), "{f} missing");
     }
     let best = run.join("weights/best.folo");
+    let (bs, ds) = (s(&best), s(data));
+    assert!(!vs(&done["run_dir"]).contains('\\') && !vs(&done["weights"]["best"]).contains('\\'));
+    lines.iter().for_each(assert_no_f32_noise);
 
-    // JSON paths use `/` and floats carry no f32 -> f64 noise.
-    assert!(!done["run_dir"].as_str().unwrap().contains('\\'), "{done}");
-    assert!(!done["weights"]["best"].as_str().unwrap().contains('\\'), "{done}");
-    for l in lines {
-        assert_no_f32_noise(l);
-    }
-
-    // resume a finished run: refused like MCP's, with the command that trains further.
-    let (code, lines, _) = folo(&["train", "--json", "--resume", s(&run.join("weights/last.folo"))]);
-    assert_eq!(code, 1);
-    let e = &lines.last().unwrap()["error"];
-    assert_eq!(e["code"], "run_not_resumable");
-    assert!(
-        e["hint"].as_str().unwrap().contains("--model") && e["hint"].as_str().unwrap().contains("best.folo")
-    );
-    // ... in double quotes when its path has a space, so the command pastes as it is (#314).
-    let spaced = root.join("run with space/weights");
-    std::fs::create_dir_all(&spaced).unwrap();
-    for f in ["last.folo", "best.folo"] {
-        std::fs::copy(run.join("weights").join(f), spaced.join(f)).unwrap();
-    }
+    // Resume a finished run: refused with shell-safe quoting (#314).
+    let e = run_err(&["train", "--resume", s(&run.join("weights/last.folo"))], "", 1, "run_not_resumable");
+    assert!(vs(&e["hint"]).contains("--model") && vs(&e["hint"]).contains("best.folo"));
+    let copy_weights = |folder: &str| {
+        let dst = root.join(folder);
+        std::fs::create_dir_all(&dst).unwrap();
+        for f in ["last.folo", "best.folo"] {
+            std::fs::copy(run.join("weights").join(f), dst.join(f)).unwrap();
+        }
+        dst
+    };
+    use folo_api::json::path as jp;
+    let spaced = copy_weights("run with space/weights");
     let (code, lines, stderr) = folo(&["train", "--json", "--resume", s(&spaced.join("last.folo"))]);
-    assert_eq!(code, 1, "{stderr}");
     let cmd = format!(
         "folo train --model \"{}\" --data \"{}\" --epochs <n>",
-        folo_api::json::path(spaced.join("best.folo")),
-        folo_api::json::path(data)
+        jp(spaced.join("best.folo")),
+        jp(data)
     );
-    assert!(lines.last().unwrap()["error"]["hint"].as_str().unwrap().ends_with(&cmd), "{lines:?}");
-    assert!(stderr.contains(&cmd), "{stderr}");
-    // ... and never with a path a shell would change inside the quotes: a placeholder, and the path after it.
-    let dollar = root.join("run$HOME/weights");
-    std::fs::create_dir_all(&dollar).unwrap();
-    for f in ["last.folo", "best.folo"] {
-        std::fs::copy(run.join("weights").join(f), dollar.join(f)).unwrap();
-    }
-    let (code, lines, stderr) = folo(&["train", "--json", "--resume", s(&dollar.join("last.folo"))]);
-    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        code == 1 && vs(&lines.last().unwrap()["error"]["hint"]).ends_with(&cmd) && stderr.contains(&cmd)
+    );
+    let dollar = copy_weights("run$HOME/weights");
     let hint = format!(
-        "folo train --model <model> --data \"{}\" --epochs <n>. In place of <model>, paste this path quoted for your \
-         shell: {}",
-        folo_api::json::path(data),
-        folo_api::json::path(dollar.join("best.folo"))
+        "folo train --model <model> --data \"{}\" --epochs <n>. In place of <model>, paste this path quoted for your shell: {}",
+        jp(data),
+        jp(dollar.join("best.folo"))
     );
-    assert!(lines.last().unwrap()["error"]["hint"].as_str().unwrap().ends_with(&hint), "{lines:?}");
+    let e = run_err(&["train", "--resume", s(&dollar.join("last.folo"))], "", 1, "run_not_resumable");
+    assert!(vs(&e["hint"]).ends_with(&hint), "{e}");
 
-    // val: one object with the metrics.
-    let (code, lines, stderr) =
-        folo(&["val", "--json", "--model", s(&best), "--data", s(data), "--workers", "1"]);
-    assert_eq!(code, 0, "{stderr}");
+    // val
+    let lines = run_ok(&["val", "--model", bs, "--data", ds], "--workers 1");
     assert_eq!(lines.len(), 1);
-    let v = &lines[0];
-    assert_eq!(
-        (v["imgsz"].as_u64(), v["images"].as_u64(), v["split"].as_str()),
-        (Some(64), Some(4), Some("val"))
+    assert_match(
+        &lines[0],
+        json!({"imgsz": 64, "images": 4, "split": "val", "device": "cpu", "score": "none"}),
     );
-    assert!(v["map50"].as_f64().unwrap() >= 0.0 && v["per_class"].is_array());
-    assert_eq!(v["device"], "cpu");
-    assert_eq!(v["score"], "none", "the score rule is recorded, off by default");
+    assert!(lines[0]["map50"].as_f64().unwrap() >= 0.0 && lines[0]["per_class"].is_array());
 
-    // predict: one record per image plus `done`; --save writes annotated copies.
-    let saved = root.join("pred");
-    let images = data.join("images/val");
-    let (code, lines, stderr) =
-        folo(&["predict", "--json", "--model", s(&best), s(&images), "--conf", "0.01", "--save", s(&saved)]);
-    assert_eq!(code, 0, "{stderr}");
+    // predict + `--save`
+    let (saved, images) = (root.join("pred"), data.join("images/val"));
+    let lines = run_ok(&["predict", "--model", bs, s(&images), "--save", s(&saved)], "--conf 0.01");
     let preds: Vec<&Value> = lines.iter().filter(|l| l["event"] == "prediction").collect();
     assert_eq!(preds.len(), 4);
     for p in &preds {
-        assert_eq!((p["image"]["width"].as_u64(), p["image"]["height"].as_u64()), (Some(64), Some(64)));
-        assert!(p["timing"]["total_ms"].as_f64().unwrap() > 0.0);
-        for b in p["boxes"].as_array().unwrap() {
-            assert!(["circle", "square"].contains(&b["name"].as_str().unwrap()));
-            assert!(b["score"].as_f64().unwrap() >= 0.01);
+        assert_match(p, json!({"image": {"width": 64, "height": 64}}));
+        assert!(p["timing"]["total_ms"].as_f64().unwrap() > 0.0 && PathBuf::from(vs(&p["saved"])).is_file());
+        for b in varr(&p["boxes"]) {
+            assert!(["circle", "square"].contains(&vs(&b["name"])) && b["score"].as_f64().unwrap() >= 0.01);
         }
-        assert!(PathBuf::from(p["saved"].as_str().unwrap()).is_file());
     }
     let done = lines.last().unwrap();
-    assert_eq!(done["event"], "done");
-    assert!(!done["saved_to"].as_str().unwrap().contains('\\'), "{done}");
-    // Timings are rounded to 0.1 µs, so they print with at most 4 decimals (no f64 noise).
+    assert_match(done, json!({"event": "done", "first_timing": preds[0]["timing"]}));
+    assert!(!vs(&done["saved_to"]).contains('\\'));
+    let rest: f64 = preds[1..].iter().map(|p| p["timing"]["total_ms"].as_f64().unwrap()).sum();
+    assert!((done["mean_timing"]["total_ms"].as_f64().unwrap() - rest / 3.0).abs() < 1e-3);
     let timings = preds.iter().map(|p| &p["timing"]).chain([&done["mean_timing"], &done["first_timing"]]);
-    // The first image (pipeline warm-up) is reported apart and left out of the mean.
-    assert_eq!(done["first_timing"], preds[0]["timing"], "{done}");
-    if preds.len() > 1 {
-        let rest: f64 = preds[1..].iter().map(|p| p["timing"]["total_ms"].as_f64().unwrap()).sum();
-        let mean = done["mean_timing"]["total_ms"].as_f64().unwrap();
-        assert!((mean - rest / (preds.len() - 1) as f64).abs() < 1e-3, "{done}");
-    }
     for (k, v) in timings.flat_map(|t| t.as_object().unwrap()) {
-        let decimals = v.to_string().split_once('.').map_or(0, |(_, d)| d.len());
-        assert!(v.as_f64().unwrap() >= 0.0 && decimals <= 4, "{k}: {v}");
+        let decs = v.to_string().split_once('.').map_or(0, |(_, d)| d.len());
+        assert!(v.as_f64().unwrap() >= 0.0 && decs <= 4, "{k}: {v}");
     }
-    // --save never overwrites a source, and same-named sources get distinct outputs.
-    let (code, lines, _) =
-        folo(&["predict", "--json", "--model", s(&best), s(&images), "--save", s(&images)]);
-    assert_eq!(code, 2);
-    assert_eq!(lines.last().unwrap()["error"]["code"], "usage");
-    let other = root.join("other");
+
+    run_err(&["predict", "--model", bs, s(&images), "--save", s(&images)], "", 2, "usage");
+    let (other, both) = (root.join("other"), root.join("pred2"));
     std::fs::create_dir_all(&other).unwrap();
     std::fs::copy(images.join("000008.png"), other.join("000008.png")).unwrap();
-    let both = root.join("pred2");
-    let (code, _, stderr) = folo(&[
-        "predict",
-        "--json",
-        "--model",
-        s(&best),
-        s(&images.join("000008.png")),
-        s(&other),
-        "--save",
-        s(&both),
-    ]);
-    assert_eq!(code, 0, "{stderr}");
+    let img8 = images.join("000008.png");
+    run_ok(&["predict", "--model", bs, s(&img8), s(&other), "--save", s(&both)], "");
     assert!(both.join("000008.png").is_file() && both.join("000008_2.png").is_file());
-    let (code, lines, _) = folo(&["val", "--json", "--model", s(&best), "--data", s(data), "--conf", "2"]);
-    assert_eq!(code, 2);
-    assert_eq!(lines.last().unwrap()["error"]["code"], "invalid_config");
+    run_err(&["val", "--model", bs, "--data", ds], "--conf 2", 2, "invalid_config");
 
-    // export: a fused f16 weights file that predicts again.
+    // export: fused f16, auto-numbered defaults, concurrent exports, invalid weights, ONNX.
     let out = root.join("tiny-f16.folo");
-    let (code, lines, stderr) = folo(&["export", "--json", "--model", s(&best), "--output", s(&out)]);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!((lines[0]["dtype"].as_str(), lines[0]["source"].as_str()), (Some("f16"), Some("ema")));
-    assert!(lines[0]["bytes"].as_u64().unwrap() < std::fs::metadata(&best).unwrap().len() / 4);
-    let (code, _, stderr) = folo(&["predict", "--json", "--model", s(&out), s(&images.join("000008.png"))]);
-    assert_eq!(code, 0, "{stderr}");
-    // Without --output the default name is never overwritten (as MCP `export`); an existing --output is refused.
-    let (code, first, stderr) = folo(&["export", "--json", "--model", s(&best)]);
-    assert_eq!(code, 0, "{stderr}");
-    let (code, second, stderr) = folo(&["export", "--json", "--model", s(&best)]);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(first[0]["path"].as_str().unwrap().ends_with("weights/best-f16.folo"), "{}", first[0]);
-    assert!(second[0]["path"].as_str().unwrap().ends_with("weights/best-f16-2.folo"), "{}", second[0]);
-    let (code, lines, _) = folo(&["export", "--json", "--model", s(&best), "--output", s(&out)]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("output_exists")));
-    // Concurrent exports claim distinct files.
-    let racers: Vec<_> = (0..4)
+    let r = run_last(&["export", "--model", bs, "--output", s(&out)], "");
+    assert_match(&r, json!({"dtype": "f16", "source": "ema"}));
+    assert!(r["bytes"].as_u64().unwrap() < std::fs::metadata(&best).unwrap().len() / 4);
+    run_ok(&["predict", "--model", s(&out), s(&img8)], "");
+    assert!(vs(&run_last(&["export", "--model", bs], "")["path"]).ends_with("weights/best-f16.folo"));
+    assert!(vs(&run_last(&["export", "--model", bs], "")["path"]).ends_with("weights/best-f16-2.folo"));
+    run_err(&["export", "--model", bs, "--output", s(&out)], "", 1, "output_exists");
+
+    let mut paths: Vec<String> = (0..4)
         .map(|_| {
-            let best = best.clone();
-            std::thread::spawn(move || folo(&["export", "--json", "--model", s(&best)]))
+            let b = best.clone();
+            std::thread::spawn(move || vstr(&run_last(&["export", "--model", s(&b)], "")["path"]))
         })
-        .collect();
-    let mut paths: Vec<String> = racers
+        .collect::<Vec<_>>()
         .into_iter()
-        .map(|h| {
-            let (code, lines, stderr) = h.join().unwrap();
-            assert_eq!(code, 0, "{stderr}");
-            lines[0]["path"].as_str().unwrap().to_string()
-        })
+        .map(|h| h.join().unwrap())
         .collect();
     paths.sort();
     paths.dedup();
     assert_eq!(paths.len(), 4, "{paths:?}");
-    // Something that is not a weights file says so.
-    let (code, lines, _) = folo(&["export", "--json", "--model", s(&data.join("data.yaml"))]);
-    assert_eq!(code, 1);
-    let e = &lines[0]["error"];
-    assert_eq!(e["code"], "invalid_weights");
-    assert!(e["message"].as_str().unwrap().contains("is not a .folo weights file"), "{e}");
-    // ONNX: `<name>.onnx` next to the input at the model's imgsz, raw head outputs by default.
-    let (code, lines, stderr) = folo(&["export", "--json", "--model", s(&best), "--format", "onnx"]);
-    assert_eq!(code, 0, "{stderr}");
-    let r = &lines[0];
-    assert!(r["path"].as_str().unwrap().ends_with("best.onnx"), "{r}");
+
+    let e = run_err(&["export", "--model", s(&data.join("data.yaml"))], "", 1, "invalid_weights");
+    assert!(vs(&e["message"]).contains("is not a .folo weights file"));
+
+    let r = run_last(&["export", "--model", bs], "--format onnx");
+    assert!(vs(&r["path"]).ends_with("best.onnx"));
+    assert_match(&r, json!({"format": "onnx", "opset": 17, "imgsz": 64}));
+    assert_eq!(r["inputs"][0], json!({"name": "images", "dtype": "float", "shape": [1, 3, 64, 64]}));
     assert_eq!(
-        (r["format"].as_str(), r["opset"].as_i64(), r["imgsz"].as_i64()),
-        (Some("onnx"), Some(17), Some(64))
+        (&r["outputs"][0]["shape"], &r["outputs"][1]["name"]),
+        (&json!([1, 64, 84]), &json!("cls_raw"))
     );
-    assert_eq!(
-        r["inputs"][0],
-        serde_json::json!({ "name": "images", "dtype": "float", "shape": [1, 3, 64, 64] })
-    );
-    assert_eq!(r["outputs"][0]["shape"], serde_json::json!([1, 64, 84]));
-    assert_eq!(r["outputs"][1]["name"], "cls_raw");
-    assert_eq!(std::fs::metadata(r["path"].as_str().unwrap()).unwrap().len(), r["bytes"].as_u64().unwrap());
-    let (code, lines, stderr) = folo(&[
-        "export",
-        "--json",
-        "--model",
-        s(&best),
-        "--format",
-        "onnx",
-        "--half",
-        "--decode",
-        "--dynamic",
-    ]);
-    assert_eq!(code, 0, "{stderr}");
-    let r = &lines[0];
-    assert!(r["path"].as_str().unwrap().ends_with("best-decoded-f16.onnx"), "{r}");
-    assert_eq!(
-        r["outputs"][0],
-        serde_json::json!({
-            "name": "detections", "dtype": "float16", "shape": ["batch", "anchors", 6]
-        })
-    );
-    // ONNX-only flags with a .folo format, --batch with --dynamic and a bad --imgsz are usage errors.
-    for bad in [
-        &["--half"][..],
-        &["--format", "onnx", "--dynamic", "--batch", "2"],
-        &["--format", "onnx", "--imgsz", "100"],
-    ] {
-        let mut args = vec!["export", "--json", "--model", s(&best)];
-        args.extend(bad);
-        let (code, lines, _) = folo(&args);
-        assert_eq!(code, 2, "{bad:?}");
-        assert_eq!(lines.last().unwrap()["error"]["code"], "usage", "{bad:?}");
+    assert_eq!(std::fs::metadata(vs(&r["path"])).unwrap().len(), r["bytes"].as_u64().unwrap());
+
+    let r = run_last(&["export", "--model", bs], "--format onnx --half --decode --dynamic");
+    assert!(vs(&r["path"]).ends_with("best-decoded-f16.onnx"));
+    let det = json!({"name": "detections", "dtype": "float16", "shape": ["batch", "anchors", 6]});
+    assert_eq!(r["outputs"][0], det);
+    for bad in ["--half", "--format onnx --dynamic --batch 2", "--format onnx --imgsz 100"] {
+        run_err(&["export", "--model", bs], bad, 2, "usage");
     }
 
-    // export never touches its input, even when the input is named like the writer's temporary file.
+    // Export never touches input (`.tmp` or `..`); predict never writes through hardlinks or collides on case.
     let decoy = root.join("decoy.folo.tmp");
     std::fs::copy(&best, &decoy).unwrap();
     let before = std::fs::read(&decoy).unwrap();
-    let (code, _, stderr) =
-        folo(&["export", "--json", "--model", s(&decoy), "--output", s(&root.join("decoy.folo"))]);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(std::fs::read(&decoy).unwrap(), before, "the input stays byte-identical");
-    // export never replaces its input, even through another spelling of the same path.
-    let rel = run.join("weights/../weights/best.folo");
-    let (code, lines, _) = folo(&["export", "--json", "--model", s(&best), "--output", s(&rel)]);
-    assert_eq!(code, 2);
-    assert_eq!(lines.last().unwrap()["error"]["code"], "usage");
-    // A --save destination hard-linked to a source is replaced, never written through.
-    let linked = root.join("linked");
-    std::fs::create_dir_all(&linked).unwrap();
-    let src = root.join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::copy(images.join("000009.png"), src.join("h.png")).unwrap();
+    run_ok(&["export", "--model", s(&decoy), "--output", s(&root.join("decoy.folo"))], "");
+    assert_eq!(std::fs::read(&decoy).unwrap(), before);
+    run_err(
+        &["export", "--model", bs, "--output", s(&run.join("weights/../weights/best.folo"))],
+        "",
+        2,
+        "usage",
+    );
+
+    let (linked, src, upper, lower, cased) =
+        (root.join("linked"), root.join("src"), root.join("upper"), root.join("lower"), root.join("pred3"));
+    for d in [&linked, &src, &upper, &lower] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let img9 = images.join("000009.png");
+    std::fs::copy(&img9, src.join("h.png")).unwrap();
     std::fs::hard_link(src.join("h.png"), linked.join("h.png")).unwrap();
     let before = std::fs::read(src.join("h.png")).unwrap();
-    let (code, _, stderr) = folo(&["predict", "--json", "--model", s(&best), s(&src), "--save", s(&linked)]);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(std::fs::read(src.join("h.png")).unwrap(), before, "the source stays byte-identical");
-    // Same-named sources that differ only in case get distinct outputs too.
-    let upper = root.join("upper");
-    std::fs::create_dir_all(&upper).unwrap();
-    std::fs::copy(images.join("000009.png"), upper.join("A.png")).unwrap();
-    let lower = root.join("lower");
-    std::fs::create_dir_all(&lower).unwrap();
-    std::fs::copy(images.join("000009.png"), lower.join("a.png")).unwrap();
-    let cased = root.join("pred3");
-    let (code, lines, stderr) =
-        folo(&["predict", "--json", "--model", s(&best), s(&upper), s(&lower), "--save", s(&cased)]);
-    assert_eq!(code, 0, "{stderr}");
+    run_ok(&["predict", "--model", bs, s(&src), "--save", s(&linked)], "");
+    assert_eq!(std::fs::read(src.join("h.png")).unwrap(), before);
+
+    std::fs::copy(&img9, upper.join("A.png")).unwrap();
+    std::fs::copy(&img9, lower.join("a.png")).unwrap();
+    let lines = run_ok(&["predict", "--model", bs, s(&upper), s(&lower), "--save", s(&cased)], "");
     let saved: Vec<String> =
         lines.iter().filter_map(|l| l["saved"].as_str().map(str::to_lowercase)).collect();
-    assert_eq!(saved.len(), 2);
-    assert_ne!(saved[0], saved[1]);
+    assert!(saved.len() == 2 && saved[0] != saved[1]);
 
-    // a negative number reaches the range check (not a clap parse error).
-    let (code, lines, _) =
-        folo(&["train", "--json", "--data", s(data), "--lr0", "-1", "--project", s(&project)]);
-    assert_eq!((code, lines.last().unwrap()["error"]["code"].as_str()), (2, Some("invalid_config")));
-    // a bad config is a usage error and leaves no run folder behind.
-    let (code, lines, _) = folo(&[
-        "train",
-        "--json",
-        "--data",
-        s(data),
-        "--imgsz",
-        "100",
-        "--project",
-        s(&project),
-        "--name",
-        "bad",
-    ]);
-    assert_eq!(code, 2);
-    assert_eq!(lines.last().unwrap()["error"]["code"], "invalid_config");
+    run_err(&["train", "--data", ds, "--project", s(&project)], "--lr0 -1", 2, "invalid_config");
+    run_err(
+        &["train", "--data", ds, "--project", s(&project)],
+        "--imgsz 100 --name bad",
+        2,
+        "invalid_config",
+    );
     assert!(!project.join("bad").exists());
-    // a GPU this machine does not have: device_not_found naming what it has, and no run folder either.
+
     let (code, lines, _) = nogpu.join().unwrap();
-    assert_eq!(code, 3);
     let e = &lines.last().unwrap()["error"];
-    assert_eq!(e["code"], "device_not_found");
-    assert!(e["hint"].as_str().unwrap().contains("cpu"), "{e}");
+    assert!(code == 3 && e["code"] == "device_not_found" && vs(&e["hint"]).contains("cpu"));
     assert!(!project.join("nogpu").exists());
 }
 
-/// `folo quantize`, then `val` / `predict --precision int8` with the file it writes, and the refusals.
 #[test]
 fn quantize_then_int8_val_and_predict() {
     let tiny = tiny_run();
     assert_eq!(tiny.train.0, 0, "{}", tiny.train.2);
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let out = tiny.root.join("tiny-int8.folo");
-    let (code, lines, stderr) = folo(&[
-        "quantize",
-        "--json",
-        "--model",
-        s(&best),
-        "--data",
-        s(data),
-        "--images",
-        "6",
-        "--output",
-        s(&out),
-    ]);
-    assert_eq!(code, 0, "{stderr}");
-    let r = &lines[0];
-    assert_eq!(
-        (r["images"].as_u64(), r["method"].as_str(), r["tail"].as_f64()),
-        (Some(6), Some("percentile"), Some(1e-4))
-    );
+    let (data, best, out) =
+        (&tiny.data, tiny.run.join("weights/best.folo"), tiny.root.join("tiny-int8.folo"));
+    let (bs, ds, os) = (s(&best), s(data), s(&out));
+    let r = run_last(&["quantize", "--model", bs, "--data", ds, "--output", os], "--images 6");
+    assert_match(&r, json!({"images": 6, "method": "percentile", "tail": 1e-4}));
     assert!(r["boundaries"].as_u64().unwrap() > 50, "{r}");
-    // An existing --output is refused before calibrating.
-    let (code, lines, _) =
-        folo(&["quantize", "--json", "--model", s(&best), "--data", s(data), "--output", s(&out)]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("output_exists")));
-    // So is an --imgsz the model cannot take (and --method mse runs).
-    let (code, lines, _) =
-        folo(&["quantize", "--json", "--model", s(&best), "--data", s(data), "--imgsz", "100"]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+
+    run_err(&["quantize", "--model", bs, "--data", ds, "--output", os], "", 1, "output_exists");
+    run_err(&["quantize", "--model", bs, "--data", ds], "--imgsz 100", 2, "usage");
+
     let mse = out.with_file_name("mse-int8.folo");
-    let (code, lines, stderr) = folo(&[
-        "quantize",
-        "--json",
-        "--model",
-        s(&best),
-        "--data",
-        s(data),
-        "--images",
-        "2",
-        "--method",
-        "mse",
-        "--output",
-        s(&mse),
-    ]);
-    assert_eq!(
-        (code, lines[0]["method"].as_str(), lines[0]["tail"].as_f64()),
-        (0, Some("mse"), None),
-        "{stderr}"
-    );
+    let r =
+        run_last(&["quantize", "--model", bs, "--data", ds, "--output", s(&mse)], "--images 2 --method mse");
+    assert_eq!((r["method"].as_str(), r["tail"].as_f64()), (Some("mse"), None));
 
-    let (code, lines, stderr) =
-        folo(&["val", "--json", "--model", s(&out), "--data", s(data), "--precision", "int8"]);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!((lines[0]["dtype"].as_str(), lines[0]["device"].as_str()), (Some("int8"), Some("cpu")));
-    let image = data.join("images/val").read_dir().unwrap().next().unwrap().unwrap().path();
-    let (code, lines, stderr) =
-        folo(&["predict", "--json", "--model", s(&out), "--precision", "int8", s(&image)]);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(lines[0]["dtype"], "int8");
-    // The same file runs in f32 without the flag.
-    let (code, lines, stderr) =
-        folo(&["predict", "--json", "--model", s(&out), "--device", "cpu", s(&image)]);
-    assert_eq!((code, lines[0]["dtype"].as_str()), (0, Some("f32")), "{stderr}");
+    let v = run_last(&["val", "--model", os, "--data", ds], "--precision int8");
+    assert_match(&v, json!({"dtype": "int8", "device": "cpu"}));
+    let image = first_file(&data.join("images/val"));
+    let is = s(&image);
+    assert_eq!(run_ok(&["predict", "--model", os, is], "--precision int8")[0]["dtype"], "int8");
+    assert_eq!(run_ok(&["predict", "--model", os, is], "--device cpu")[0]["dtype"], "f32");
 
-    // Weights without a calibration, a GPU device, and --half with --precision are refused.
-    let (code, lines, _) =
-        folo(&["predict", "--json", "--model", s(&best), "--precision", "int8", s(&image)]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("invalid_weights")));
-    assert!(lines[0]["error"]["hint"].as_str().unwrap().contains("folo quantize"), "{}", lines[0]);
-    let (code, lines, _) = folo(&[
-        "predict",
-        "--json",
-        "--model",
-        s(&out),
-        "--precision",
-        "int8",
-        "--device",
-        "gpu:0",
-        s(&image),
-    ]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
-    let (code, _, _) = folo(&["predict", "--model", s(&out), "--precision", "f16", "--half", s(&image)]);
-    assert_eq!(code, 2);
+    let e = run_err(&["predict", "--model", bs, is], "--precision int8", 1, "invalid_weights");
+    assert!(vs(&e["hint"]).contains("folo quantize"));
+    run_err(&["predict", "--model", os, is], "--precision int8 --device gpu:0", 2, "usage");
+    assert_eq!(folo(&["predict", "--model", os, "--precision", "f16", "--half", is]).0, 2);
 }
 
-/// Every float that is exactly an f32 prints as the f32 does (no `0.009999999776482582`).
 fn assert_no_f32_noise(v: &Value) {
     match v {
         Value::Number(n) if n.is_f64() => {
@@ -527,26 +335,14 @@ fn assert_no_f32_noise(v: &Value) {
     }
 }
 
-/// Epochs of the runs the stop tests stop: far more than a run can finish before its stop lands, however fast
-/// training gets (the tests stop every run after its first epoch).
-const UNSTOPPED_EPOCHS: &str = "1000";
-
-/// Runs `folo train` with `args` (and `--json`), sends `folo stop` to `run` when the first `epoch` record arrives,
-/// and returns every record once the process has exited successfully. A run still going [`STOP_DEADLINE`] after it
-/// started fails the test (the guard kills the process), so a trainer that ignores the stop cannot hang it.
 fn train_until_stopped(args: &[&str], run: &Path) -> Vec<Value> {
-    use std::io::BufRead;
-    use std::time::{Duration, Instant};
     let deadline = Instant::now() + STOP_DEADLINE;
-    let mut child: ChildGuard = folo_cmd()
-        .args(["train", "--json"])
+    let mut c = folo_cmd();
+    c.args(["train", "--json"])
         .args(args)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap()
-        .into();
-    // Lines arrive on a channel so the wait for the next one can time out; the reader ends when the process does.
+        .stderr(std::process::Stdio::null());
+    let mut child: ChildGuard = c.spawn().unwrap().into();
     let (tx, rx) = std::sync::mpsc::channel();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -556,260 +352,123 @@ fn train_until_stopped(args: &[&str], run: &Path) -> Vec<Value> {
             }
         }
     });
-    let mut records = Vec::new();
-    let mut asked = false;
-    loop {
-        let line = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "folo train {args:?} still running {STOP_DEADLINE:?} after it started (stop sent: {asked}); killed"
-            ),
-        };
+    let (mut records, mut asked) = (Vec::new(), false);
+    while let Ok(line) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(l) => Ok(l),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("train {args:?} timed out (stop={asked})"),
+    } {
         let v: Value = serde_json::from_str(&line).unwrap();
         if v["event"] == "epoch" && !asked {
-            let (code, lines, stderr) = folo(&["stop", "--json", s(run)]);
-            assert_eq!(code, 0, "{stderr}");
-            assert_eq!(lines[0]["event"], "stop_requested");
+            assert_eq!(run_last(&["stop", s(run)], "")["event"], "stop_requested");
             asked = true;
         }
         records.push(v);
     }
-    // Its output is closed; it should be gone at once.
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "folo train {args:?} closed its output but did not exit; killed");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert!(status.success(), "{status}");
+    let st = wait_exit_within(&mut child, deadline.saturating_duration_since(Instant::now()));
+    assert!(st.expect("did not exit").success());
     records
 }
 
-/// How long [`train_until_stopped`] lets a run take, start to exit: only one that ignores the stop reaches it.
-const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// `folo stop` ends a running `folo train` after its current batch (status `stopped`); `--resume` then refuses a
-/// changed setting, and `--json-events epoch` leaves the step records out.
 #[test]
 fn stop_resume_and_epoch_only_records() {
     let root = TestDir::new("cli-stop");
-    let data = root.join("shapes");
-    let cfg = SyntheticConfig {
-        images: 16,
-        classes: vec!["circle".into(), "square".into()],
-        imgsz: 64,
-        vary_aspect: false,
-        val_fraction: 0.25,
-        ..SyntheticConfig::default()
-    };
-    write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
-    let project = root.join("runs");
+    let (data, project) = (root.join("shapes"), root.join("runs"));
+    write_synth_yolo(&data, 16, 64, &["circle", "square"], 42, 0.25);
     let run = project.join("long");
-    let records = train_until_stopped(
-        &["--device", "cpu", "--data", s(&data), "--imgsz", "64", "--batch", "4", "--epochs"]
-            .into_iter()
-            .chain([UNSTOPPED_EPOCHS, "--workers", "1", "--project", s(&project), "--name", "long"])
-            .collect::<Vec<_>>(),
-        &run,
-    );
+    let fl = format!("--device cpu --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --workers 1 --name long");
+    let records = train_until_stopped(&argv(&["--data", s(&data), "--project", s(&project)], &fl), &run);
     let done = records.last().unwrap();
-    assert_eq!(done["event"], "done");
-    assert_eq!(done["status"], "stopped", "{done}");
     let finished = done["epochs_completed"].as_u64().unwrap();
-    assert!(finished >= 1, "{done}");
-    assert!(!run.join("stop").exists(), "the stop file is consumed");
-    // The run ended: nothing to stop.
-    let (code, lines, _) = folo(&["stop", "--json", s(&run)]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("run_not_active")));
+    assert_match(done, json!({"event": "done", "status": "stopped"}));
+    assert!(finished >= 1 && !run.join("stop").exists());
+    run_err(&["stop", s(&run)], "", 1, "run_not_active");
     assert!(!run.join("stop").exists());
-    // folo stop on something that is not a run.
-    let (code, lines, _) = folo(&["stop", "--json", s(&data)]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (3, Some("run_not_found")));
+    run_err(&["stop", s(&data)], "", 3, "run_not_found");
 
-    // A changed setting is refused, naming the flag; a repeated one is fine.
     let last = run.join("weights/last.folo");
-    let (code, lines, _) = folo(&["train", "--json", "--resume", s(&last), "--epochs", "9"]);
-    assert_eq!(code, 2);
-    let e = &lines.last().unwrap()["error"];
-    assert_eq!(e["code"], "invalid_config");
-    let want = format!("--epochs 9 differs from the run's {UNSTOPPED_EPOCHS}");
-    assert!(e["message"].as_str().unwrap().contains(&want), "{e}");
-    let lines = train_until_stopped(
-        &["--resume", s(&last), "--epochs", UNSTOPPED_EPOCHS, "--batch", "4", "--json-events", "epoch"],
-        &run,
-    );
-    assert!(lines.iter().all(|l| l["event"] != "step"), "no step records");
+    let e = run_err(&["train", "--resume", s(&last)], "--epochs 9", 2, "invalid_config");
+    assert!(vs(&e["message"]).contains(&format!("--epochs 9 differs from the run's {UNSTOPPED_EPOCHS}")));
+    let fl = format!("--epochs {UNSTOPPED_EPOCHS} --batch 4 --json-events epoch");
+    let lines = train_until_stopped(&argv(&["--resume", s(&last)], &fl), &run);
     let done = lines.last().unwrap();
-    assert_eq!(done["status"], "stopped", "{done}");
-    // The resume went on from the checkpoint: at least one more epoch.
-    assert!(done["epochs_completed"].as_u64().unwrap() > finished, "{done}");
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(lines.iter().all(|l| l["event"] != "step") && done["status"] == "stopped");
+    assert!(done["epochs_completed"].as_u64().unwrap() > finished);
 }
 
-/// `--format` picks the labels of a folder that has both YOLO (`data.yaml`) and COCO (`annotations/`) labels, and a
-/// resume reads the folder the same way without repeating it (the checkpoint keeps it).
 #[test]
 fn format_picks_the_labels_and_resume_keeps_it() {
     let root = TestDir::new("cli-format");
-    let data = root.join("both");
-    let cfg = SyntheticConfig {
-        images: 16,
-        classes: vec!["circle".into(), "square".into()],
-        imgsz: 64,
-        vary_aspect: false,
-        val_fraction: 0.25,
-        ..SyntheticConfig::default()
-    };
-    write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
-    // The same images as COCO, next to the YOLO labels, with one class renamed so the two read differently.
-    let conv = root.join("conv");
-    let (code, _, stderr) = folo(&["dataset", "convert", s(&data), s(&conv), "--to", "coco", "--json"]);
-    assert_eq!(code, 0, "{stderr}");
+    let (data, conv, project) = (root.join("both"), root.join("conv"), root.join("runs"));
+    write_synth_yolo(&data, 16, 64, &["circle", "square"], 42, 0.25);
+    run_ok(&["dataset", "convert", s(&data), s(&conv)], "--to coco");
     std::fs::create_dir_all(data.join("annotations")).unwrap();
     for e in std::fs::read_dir(conv.join("annotations")).unwrap().flatten() {
-        let text = std::fs::read_to_string(e.path()).unwrap().replace("\"circle\"", "\"ring\"");
-        std::fs::write(data.join("annotations").join(e.file_name()), text).unwrap();
+        let txt = std::fs::read_to_string(e.path()).unwrap().replace("\"circle\"", "\"ring\"");
+        std::fs::write(data.join("annotations").join(e.file_name()), txt).unwrap();
     }
-    let project = root.join("runs");
     let run = project.join("coco");
-    // Runs `folo train` with `args` and stops it after its first epoch; returns the final record.
-    let train_one_epoch = |args: &[&str]| {
-        let all: Vec<&str> =
-            ["--device", "cpu", "--workers", "1"].into_iter().chain(args.iter().copied()).collect();
-        train_until_stopped(&all, &run).pop().unwrap()
+    let train_one = |prefix: &[&str], flags: &str| {
+        let a = argv(&[&["--device", "cpu", "--workers", "1"][..], prefix].concat(), flags);
+        train_until_stopped(&a, &run).pop().unwrap()
     };
-    let last = train_one_epoch(&[
-        "--data",
-        s(&data),
-        "--format",
-        "coco",
-        "--imgsz",
-        "64",
-        "--batch",
-        "4",
-        "--epochs",
-        UNSTOPPED_EPOCHS,
-        "--project",
-        s(&project),
-        "--name",
-        "coco",
-    ]);
-    assert_eq!(last["status"], "stopped", "{last}");
-    let config: Value =
+    let fl = format!("--format coco --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --name coco");
+    assert_eq!(train_one(&["--data", s(&data), "--project", s(&project)], &fl)["status"], "stopped");
+    let cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("config.json")).unwrap()).unwrap();
-    assert_eq!(config["classes"], serde_json::json!(["ring", "square"]), "read as COCO");
-    // A checkpoint from before `data_format` (auto): resumed once with --format coco, which its later checkpoints
-    // keep, so the next resume needs no --format either.
+    assert_eq!(cfg["classes"], json!(["ring", "square"]));
+
     let ckpt = run.join("weights/last.folo");
-    set_train_key(&ckpt, "data_format", serde_json::json!("auto"));
-    let last = train_one_epoch(&["--resume", s(&ckpt), "--format", "coco"]);
-    assert_eq!(last["status"], "stopped", "{last}");
-    // Resumed without --format: still COCO (as auto, the folder reads as YOLO, with another class list).
-    let last = train_one_epoch(&["--resume", s(&ckpt)]);
-    assert_eq!(last["status"], "stopped", "{last}");
-    let _ = std::fs::remove_dir_all(&root);
+    set_train_key(&ckpt, "data_format", json!("auto"));
+    assert_eq!(train_one(&["--resume", s(&ckpt)], "--format coco")["status"], "stopped");
+    assert_eq!(train_one(&["--resume", s(&ckpt)], "")["status"], "stopped");
 }
 
-/// `--resume` without `--device` keeps the run's device, as it keeps `--format` and `--workers`: it used to resume
-/// on `auto` (the GPU, for a run started with `--device cpu`). A stored device this machine lacks (`gpu:7`) makes
-/// that visible on any machine; `--device cpu` still overrides it.
 #[test]
 fn resume_keeps_the_runs_device() {
     let root = TestDir::new("cli-resume-device");
-    let data = root.join("shapes");
-    let cfg = SyntheticConfig { images: 8, imgsz: 64, val_fraction: 0.25, ..SyntheticConfig::default() };
-    write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
-    let project = root.join("runs");
+    let (data, project) = (root.join("shapes"), root.join("runs"));
+    write_synth_yolo(&data, 8, 64, &["circle", "square", "triangle"], 42, 0.25);
     let run = project.join("dev");
-    // Stopped after its first epoch (a changed `epochs` would not match the checkpoint's schedule).
-    let first = train_until_stopped(
-        &["--device", "cpu", "--workers", "1", "--data", s(&data), "--imgsz", "64", "--batch", "4"]
-            .into_iter()
-            .chain(["--epochs", UNSTOPPED_EPOCHS, "--project", s(&project), "--name", "dev"])
-            .collect::<Vec<_>>(),
-        &run,
-    );
-    assert_eq!(first.last().unwrap()["status"], "stopped");
+    let fl = format!("--device cpu --workers 1 --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --name dev");
+    let r = train_until_stopped(&argv(&["--data", s(&data), "--project", s(&project)], &fl), &run);
+    assert_eq!(r.last().unwrap()["status"], "stopped");
     let ckpt = run.join("weights/last.folo");
-    set_train_key(&ckpt, "device", serde_json::json!("gpu:7"));
-    // Not through `folo()`, which adds --device cpu.
-    let resume = |extra: &[&str]| {
-        let out = folo_cmd()
-            .args(["train", "--json", "--resume", s(&ckpt), "--json-events", "epoch"])
-            .args(extra)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let last: Value = serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap();
-        (out.status.code().unwrap(), last)
-    };
-    let (code, last) = resume(&[]);
-    assert_eq!((code, &last["error"]["code"]), (3, &serde_json::json!("device_not_found")), "{last}");
-    // `--device cpu` overrides it: the run goes on (stopped again after an epoch).
-    let lines =
-        train_until_stopped(&["--resume", s(&ckpt), "--device", "cpu", "--json-events", "epoch"], &run);
-    let last = lines.last().unwrap();
-    assert_eq!(last["status"], "stopped", "{last}");
-    assert!(lines.iter().any(|l| l["event"] == "epoch"), "it trained");
-    let _ = std::fs::remove_dir_all(&root);
+    set_train_key(&ckpt, "device", json!("gpu:7"));
+
+    let mut c = folo_cmd();
+    c.args(["train", "--json", "--resume", s(&ckpt), "--json-events", "epoch"]);
+    let (code, lines, _) = run_cmd_json(&mut c);
+    assert_eq!((code, lines.last().unwrap()["error"]["code"].as_str()), (3, Some("device_not_found")));
+
+    let lines = train_until_stopped(&argv(&["--resume", s(&ckpt)], "--device cpu --json-events epoch"), &run);
+    assert!(lines.last().unwrap()["status"] == "stopped" && lines.iter().any(|l| l["event"] == "epoch"));
 }
 
-/// Sets `key` of the `folo.train` config stored in the checkpoint at `path` (its header only; the tensor data, whose
-/// offsets are relative to the end of the header, is kept).
 fn set_train_key(path: &Path, key: &str, value: Value) {
-    let bytes = std::fs::read(path).unwrap();
-    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    let mut header: Value = serde_json::from_slice(&bytes[8..8 + n]).unwrap();
-    let meta = header["__metadata__"].as_object_mut().unwrap();
-    let mut train: Value = serde_json::from_str(meta["folo.train"].as_str().unwrap()).unwrap();
-    train[key] = value;
-    meta.insert("folo.train".into(), Value::String(train.to_string()));
-    let mut h = serde_json::to_vec(&header).unwrap();
-    while !h.len().is_multiple_of(8) {
-        h.push(b' ');
-    }
-    let mut out = (h.len() as u64).to_le_bytes().to_vec();
-    out.extend_from_slice(&h);
-    out.extend_from_slice(&bytes[8 + n..]);
-    std::fs::write(path, out).unwrap();
+    edit_folo_meta(path, |meta| {
+        let mut train: Value = serde_json::from_str(vs(&meta["folo.train"])).unwrap();
+        train[key] = value;
+        meta.insert("folo.train".into(), Value::String(train.to_string()));
+    });
 }
 
-/// An out-of-range value's hint names the command it came from (`folo describe predict --json`, not always
-/// `train`'s).
 #[test]
 fn invalid_config_hints_name_the_command() {
     let root = TestDir::new("cli-config-hints");
-    let data = root.join("shapes");
-    let cfg =
-        SyntheticConfig { images: 4, imgsz: 32, seed: 2, val_fraction: 0.5, ..SyntheticConfig::default() };
-    write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
-    let model = root.join("m.folo");
-    let classes = cfg.classes.len();
-    folo_vision::model::FoloModel::new(folo_vision::model::ModelConfig::new("n", classes).unwrap())
-        .unwrap()
-        .save(&model)
-        .unwrap();
-    let runs = root.join("runs");
-    let image = data.join("images/train").read_dir().unwrap().next().unwrap().unwrap().path();
-    let cases: [(&str, Vec<&str>); 3] = [
-        ("predict", vec!["predict", "--json", "--model", s(&model), "--conf", "2", s(&image)]),
-        ("val", vec!["val", "--json", "--model", s(&model), "--data", s(&data), "--imgsz", "100"]),
-        ("train", vec!["train", "--json", "--data", s(&data), "--imgsz", "100", "--project", s(&runs)]),
-    ];
-    for (command, args) in cases {
-        let (code, lines, stderr) = folo(&args);
-        let e = &lines.last().unwrap_or_else(|| panic!("{command}: {stderr}"))["error"];
-        assert_eq!((code, e["code"].as_str()), (2, Some("invalid_config")), "{command}: {e}");
-        let hint = e["hint"].as_str().unwrap_or_default();
-        assert!(hint.contains(&format!("folo describe {command} --json")), "{command}: {hint}");
+    let (data, model, runs) = (root.join("shapes"), root.join("m.folo"), root.join("runs"));
+    write_synth_yolo(&data, 4, 32, &["circle", "square", "triangle"], 2, 0.5);
+    save_tiny_model(&model, &["circle", "square", "triangle"], None, 1);
+    let image = first_file(&data.join("images/train"));
+    for (cmd, prefix, flags) in [
+        ("predict", vec!["predict", "--model", s(&model), s(&image)], "--conf 2"),
+        ("val", vec!["val", "--model", s(&model), "--data", s(&data)], "--imgsz 100"),
+        ("train", vec!["train", "--data", s(&data), "--project", s(&runs)], "--imgsz 100"),
+    ] {
+        let e = run_err(&prefix, flags, 2, "invalid_config");
+        assert!(
+            e["hint"].as_str().unwrap_or_default().contains(&format!("folo describe {cmd} --json")),
+            "{e}"
+        );
     }
-}
-
-/// A `folo` command with the on-disk caches off (`FOLO_NO_CACHE`), so tests never write into the user's home.
-fn folo_cmd() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_folo"));
-    c.env("FOLO_NO_CACHE", "1");
-    c
 }
