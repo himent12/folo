@@ -34,16 +34,12 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
 import Logs from './run/Logs';
-import AddImagesDialog from './label/AddImagesDialog';
-import AgentPanel from './label/AgentPanel';
-import { AgentChoice } from './label/agentChoice';
-import DatasetDialog from './label/DatasetDialog';
+import { AgentPanel } from './label/AgentFields';
+import { AgentChoice, Instructions } from './label/agentChoice';
+import { AddImagesDialog, DatasetDialog, JobDialog } from './label/Dialogs';
 import Editor from './label/Editor';
 import ImagesArea, { inFilter, type Show } from './label/ImagesArea';
-import { Instructions } from './label/instructions';
-import JobDialog from './label/JobDialog';
-import { labelUnavailable } from './label/support';
-import Unsupported from './label/Unsupported';
+import { labelUnavailable, Unsupported } from './label/support';
 import { Uploads } from './label/UploadStatus';
 import { images as imagesText, jobStatus, toLabel } from './label/words';
 
@@ -51,10 +47,7 @@ const TILES = Array.from({ length: 12 }, (_, i) => i);
 
 export default function LabelJob() {
   const id = computed(() => router.route.params.id ?? '');
-  const show = computed<Show>(() => {
-    const s = router.route.query.get('show');
-    return s === 'pending' || s === 'review' || s === 'reviewed' || s === 'failed' ? s : 'all';
-  });
+  const show = computed<Show>(() => { const s = router.route.query.get('show'); return s === 'pending' || s === 'review' || s === 'reviewed' || s === 'failed' ? s : 'all'; });
   const imageParam = computed(() => router.route.query.get('image'));
 
   const system = new Resource((s) => hub.api.system(s));
@@ -63,39 +56,29 @@ export default function LabelJob() {
   const live = new LiveLabelJob(() => (noLabel.get() ? null : id.get() || null));
   const choice = new AgentChoice(() => agents.data);
   const uploads = new Uploads(() => id.get(), live);
-  const job = computed(() => live.job);
-  const j = () => job.get()!;
+  const job = computed(() => live.job), j = () => job.get()!;
   const running = computed(() => isActive(job.get()));
   const unsupported = computed(() => labelUnavailable(system.data, live.error));
 
   ownCreateAction();
-  effect(() => {
-    setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() });
-  });
+  effect(() => { setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
 
   // Editor history: opening from grid pushes an entry so Back/Close agree; stepping replaces; direct links replace on close.
   const from = entryState<string>('labeljob.from');
   const view = (path: string, q: URLSearchParams | string) => `${path}?${q}`;
-  let backingEntry: number | null = null;
-  let backTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearBacking = () => {
-    backingEntry = null;
-    clearTimeout(backTimer);
-    backTimer = undefined;
-  };
+  let backingEntry: number | null = null, backTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearBacking = () => { backingEntry = null; clearTimeout(backTimer); backTimer = undefined; };
   onCleanup(router.onEntry(clearBacking));
   onCleanup(clearBacking);
   onWindow('popstate', () => { if (backingEntry !== null && router.entry === backingEntry) clearBacking(); });
 
   function setQuery(patch: Record<string, string | null>, push = false, replaceOnly = false) {
     if (router.location.name !== 'label-job' || router.location.params.id !== id.peek()) return;
-    const before = router.route.query.toString();
-    const q = new URLSearchParams(router.route.query);
+    const before = router.route.query.toString(), q = new URLSearchParams(router.route.query);
     for (const [k, v] of Object.entries(patch)) v === null ? q.delete(k) : q.set(k, v);
     const s = q.toString();
     if (s === before) return;
-    const at = router.route.path;
-    const path = `/datasets/label/${encodeURIComponent(id.peek())}${s ? `?${s}` : ''}`;
+    const at = router.route.path, path = `/datasets/label/${encodeURIComponent(id.peek())}${s ? `?${s}` : ''}`;
     if (push) {
       clearBacking();
       const was = router.entry;
@@ -103,9 +86,7 @@ export default function LabelJob() {
       if (router.entry !== was) from.set(view(at, before));
     } else if (!replaceOnly && from.get() === view(at, s)) {
       if (backingEntry === router.entry) return;
-      backingEntry = router.entry;
-      clearTimeout(backTimer);
-      backTimer = setTimeout(clearBacking, 200);
+      backingEntry = router.entry; clearTimeout(backTimer); backTimer = setTimeout(clearBacking, 200);
       history.back();
     } else {
       clearBacking();
@@ -128,35 +109,20 @@ export default function LabelJob() {
     });
   });
 
-  // ---------- instructions ----------
-  const instructions = new Instructions(
-    () => live.job,
-    (jobId, text) => live.act(() => hub.api.updateLabelJob(jobId, { instructions: text })),
-  );
-  effect(() => {
-    const server = job.get()?.instructions ?? '';
-    untrack(() => instructions.sync(server));
-  });
-  effect(() => {
-    if (instructions.text.length <= INSTRUCTIONS_MAX && instructions.error?.startsWith('At most')) instructions.error = null;
-  });
+  const instructions = new Instructions(() => live.job, (jobId, text) => live.act(() => hub.api.updateLabelJob(jobId, { instructions: text })));
+  effect(() => { const server = job.get()?.instructions ?? ''; untrack(() => instructions.sync(server)); });
+  effect(() => { if (instructions.text.length <= INSTRUCTIONS_MAX && instructions.error?.startsWith('At most')) instructions.error = null; });
 
-  // ---------- runs & destructive job actions ----------
   let mounted = true;
   onCleanup(() => { mounted = false; });
   const sameJob = (jobId: string, epoch: number) => mounted && job.peek()?.id === jobId && hub.epoch === epoch;
 
-  const starting = signal(false);
-  const startError = signal<unknown>(undefined);
-  const againOpen = signal(false);
-  const againStatus = new DialogStatus();
+  const starting = signal(false), startError = signal<unknown>(undefined), againOpen = signal(false), againStatus = new DialogStatus();
   async function start(scope: 'unlabeled' | 'all' = 'unlabeled') {
-    const req = choice.request();
-    const cur = job.peek();
+    const req = choice.request(), cur = job.peek();
     if (!cur || !req || starting.peek()) return;
     const jobId = cur.id, epoch = hub.epoch, fromAgain = againOpen.peek();
-    starting.set(true);
-    startError.set(undefined);
+    starting.set(true); startError.set(undefined);
     try {
       if (!(await instructions.save())) return;
       if (!sameJob(jobId, epoch) || hub.mode === 'connecting' || router.location.name !== 'label-job' || router.location.params.id !== jobId) return;
@@ -165,20 +131,13 @@ export default function LabelJob() {
     } catch (e) {
       if (sameJob(jobId, epoch) && fromAgain && againOpen.peek()) againStatus.error(e, 'Could not start the agent');
       else if (sameJob(jobId, epoch)) startError.set(e);
+      // page-level: navigated away or dialog closed before failure.
       else if (hub.epoch === epoch) toast.error(e, 'Could not start the agent');
-    } finally {
-      starting.set(false);
-    }
+    } finally { starting.set(false); }
   }
 
-  const stopOpen = signal(false);
-  const stopBusy = signal(false);
-  const stopStatus = new DialogStatus();
-  const editOpen = signal(false);
-  const deleteOpen = signal(false);
-  const deleteBusy = signal(false);
-  const deleteStatus = new DialogStatus();
-
+  const stopOpen = signal(false), stopBusy = signal(false), stopStatus = new DialogStatus();
+  const editOpen = signal(false), deleteOpen = signal(false), deleteBusy = signal(false), deleteStatus = new DialogStatus();
   async function runConfirmed(
     dlgOpen: typeof stopOpen, busy: typeof stopBusy, status: DialogStatus, errTitle: string,
     fn: (cur: NonNullable<ReturnType<typeof job.peek>>, epoch: number, startPath: string) => Promise<void>,
@@ -187,15 +146,12 @@ export default function LabelJob() {
     if (!cur || busy.peek()) return;
     const jobId = cur.id, epoch = hub.epoch, startPath = router.location.path;
     busy.set(true);
-    try {
-      await fn(cur, epoch, startPath);
-    } catch (e) {
+    try { await fn(cur, epoch, startPath); }
+    catch (e) {
       if (sameJob(jobId, epoch) && dlgOpen.peek()) status.error(e, errTitle);
       // page-level: dialog already closed or navigated away before the request failed.
       else if (hub.epoch === epoch) toast.error(e, errTitle);
-    } finally {
-      busy.set(false);
-    }
+    } finally { busy.set(false); }
   }
   const stop = () => runConfirmed(stopOpen, stopBusy, stopStatus, 'Could not stop the agent', async (cur, epoch) => {
     await live.act(() => hub.api.stopLabeling(cur.id));
@@ -204,52 +160,33 @@ export default function LabelJob() {
   const remove = () => runConfirmed(deleteOpen, deleteBusy, deleteStatus, 'Could not delete the job', async (cur, epoch, startPath) => {
     await hub.api.deleteLabelJob(cur.id);
     if (sameJob(cur.id, epoch)) deleteOpen.set(false);
+    // page-level: deleteOpen closed above (or unmounted) before showing the toast.
     if (hub.epoch === epoch) toast.success(`Deleted ${cur.name}`, 'Images from folders and datasets made from it were not touched.');
     if (mounted && router.location.path === startPath && hub.epoch === epoch) router.go('/datasets/label', { replace: true });
   });
 
-  // ---------- dataset export & presence ----------
   const datasetOpen = signal(false);
   function created(ds: Dataset) {
     void datasets.refresh();
     // page-level: DatasetDialog closed before calling this; the toast offers the new dataset.
-    toast.success('Dataset created', `${ds.name} · ${imagesText(ds.splits.train + ds.splits.val + ds.splits.test)}`, {
-      label: 'Open dataset',
-      run: () => router.go(`/datasets/${ds.id}`),
-    });
+    toast.success('Dataset created', `${ds.name} · ${imagesText(ds.splits.train + ds.splits.val + ds.splits.test)}`, { label: 'Open dataset', run: () => router.go(`/datasets/${ds.id}`) });
   }
   const madeId = computed(() => job.get()?.dataset_id ?? null);
   const datasets = datasetsFor(() => (unsupported.get() || live.error ? [] : job.get() ? [madeId.get()] : undefined));
   const presence = datasetPresence(datasets, () => [madeId.get()]);
   const madeDataset = computed(() => (madeId.get() ? datasets.data?.find((d) => d.id === madeId.get()) : undefined));
   const made = computed<'none' | DatasetPresence>(() => (madeId.get() ? presence(madeId.get()) : 'none'));
-  const removedWhere = computed(() =>
-    system.data?.data_dir
-      ? `Its files stay in ${system.data.data_dir}/datasets unless they were deleted with it.`
-      : 'Its files stay on disk unless they were deleted with it.',
-  );
+  const removedWhere = computed(() => system.data?.data_dir ? `Its files stay in ${system.data.data_dir}/datasets unless they were deleted with it.` : 'Its files stay on disk unless they were deleted with it.');
 
-  // ---------- adding images & header ----------
   let fileInput: HTMLInputElement | undefined;
-  const addOpen = signal(false);
-  const addTab = signal<'upload' | 'folder'>('upload');
+  const addOpen = signal(false), addTab = signal<'upload' | 'folder'>('upload');
   const openAdd = (tab: 'upload' | 'folder') => (addTab.set(tab), addOpen.set(true));
-  function onfiles(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    void uploads.files([...(input.files ?? [])]);
-    input.value = '';
-  }
+  function onfiles(e: Event) { const input = e.currentTarget as HTMLInputElement; void uploads.files([...(input.files ?? [])]); input.value = ''; }
 
   const phone = new MediaQuery(media.phone, false);
-  const datasetWhy = computed(() => {
-    const cur = job.get();
-    return !cur ? null : running.get() ? 'Wait for the agent to finish' : cur.counts.labeled === 0 ? 'Label an image first' : null;
-  });
+  const datasetWhy = computed(() => { const cur = job.get(); return !cur ? null : running.get() ? 'Wait for the agent to finish' : cur.counts.labeled === 0 ? 'Label an image first' : null; });
   const datasetNext = computed(() => !!job.get() && !datasetWhy.get() && job.get()!.counts.images > 0 && toLabel(job.get()!) === 0);
-  const editItems: MenuItem[] = [
-    { label: 'Edit job', icon: Pencil, onclick: () => editOpen.set(true) },
-    { label: 'Delete job', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) },
-  ];
+  const editItems: MenuItem[] = [{ label: 'Edit job', icon: Pencil, onclick: () => editOpen.set(true) }, { label: 'Delete job', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) }];
   const phoneItems = computed<MenuItem[]>(() => [
     ...(!datasetNext.get() && !datasetWhy.get() ? [{ label: 'Create dataset', icon: Database, onclick: () => datasetOpen.set(true) }] : []),
     { label: 'Add images', icon: ImagePlus, onclick: () => openAdd('upload') },
@@ -270,30 +207,21 @@ export default function LabelJob() {
   return (
     <>
       <input ref={(e) => (fileInput = e)} type="file" accept="image/jpeg,image/png,image/bmp,image/webp" multiple hidden onchange={onfiles} />
-
       {unsupported.get() ? (
         <Page title="Label images"><Unsupported /></Page>
       ) : live.error ? (
         <Page title="Labeling job" actions={() => <Button icon={ArrowLeft} href={href('/datasets/label')}>All labeling jobs</Button>}>
-          {live.error instanceof ApiError && live.error.status === 404 ? (
-            <ErrorState error={live.error} title="Labeling job not found" />
-          ) : (
-            <ErrorState error={live.error} title="Could not load this labeling job" retry={() => live.retry()} />
-          )}
+          {live.error instanceof ApiError && live.error.status === 404
+            ? <ErrorState error={live.error} title="Labeling job not found" />
+            : <ErrorState error={live.error} title="Could not load this labeling job" retry={() => live.retry()} />}
         </Page>
       ) : !job.get() || !st.get() ? (
         <div class="sk-page" aria-busy="true" aria-label="Loading labeling job">
-          <div class="sk-head">
-            <Skeleton w="64px" h="18px" />
-            <Skeleton w="220px" h="24px" />
-            <Skeleton w="300px" h="14px" />
-          </div>
+          <div class="sk-head"><Skeleton w="64px" h="18px" /><Skeleton w="220px" h="24px" /><Skeleton w="300px" h="14px" /></div>
           <div class="work">
             <div class="sk-main">
               <Skeleton h="28px" r="var(--radius-md)" />
-              <div class="sk-tiles">
-                <For each={TILES}>{() => <Skeleton h="auto" r="var(--radius-md)" class="sk-tile" image />}</For>
-              </div>
+              <div class="sk-tiles"><For each={TILES}>{() => <Skeleton h="auto" r="var(--radius-md)" class="sk-tile" image />}</For></div>
             </div>
             <div class="sk-rail"><Skeleton h="520px" r="var(--radius-lg)" /></div>
           </div>
@@ -301,8 +229,7 @@ export default function LabelJob() {
       ) : (
         <>
           <Page
-            title={j().name}
-            inlineActions
+            title={j().name} inlineActions
             lead={() => (
               <>
                 <StatusBadge plain state={st.get()!} lastKnown={live.lost !== null ? lastKnown(st.get()!.label, live.lost, now.current) : undefined} />
@@ -318,24 +245,16 @@ export default function LabelJob() {
                 {made.get() !== 'none' ? (
                   <span data-made>
                     made{' '}
-                    {made.get() === 'registered' ? (
-                      <a class="link" href={href(`/datasets/${madeId.get()}`)}>{madeDataset.get()?.name ?? 'a dataset'}</a>
-                    ) : made.get() === 'removed' ? (
-                      <span title={`The dataset made from this job is no longer registered in FOLO. ${removedWhere.get()}`}>a dataset, since removed from FOLO</span>
-                    ) : (
-                      'a dataset'
-                    )}
+                    {made.get() === 'registered' ? <a class="link" href={href(`/datasets/${madeId.get()}`)}>{madeDataset.get()?.name ?? 'a dataset'}</a>
+                      : made.get() === 'removed' ? <span title={`The dataset made from this job is no longer registered in FOLO. ${removedWhere.get()}`}>a dataset, since removed from FOLO</span>
+                      : 'a dataset'}
                   </span>
                 ) : null}
                 <span class="faint">created {ago(j().created)}</span>
-                {datasetWhy.get() && !running.get() ? (
-                  <span class="faint" data-gate-why>Create dataset: {datasetWhy.get()!.toLowerCase()}</span>
-                ) : null}
+                {datasetWhy.get() && !running.get() ? <span class="faint" data-gate-why>Create dataset: {datasetWhy.get()!.toLowerCase()}</span> : null}
               </Meta>
             )}
-            subPhone={() => (
-              <span class="num">{j().counts.images ? `${num(j().counts.labeled)} of ${imagesText(j().counts.images)} labeled` : 'No images yet'}</span>
-            )}
+            subPhone={() => <span class="num">{j().counts.images ? `${num(j().counts.labeled)} of ${imagesText(j().counts.images)} labeled` : 'No images yet'}</span>}
             actions={() => (
               <>
                 {phone.current ? (
@@ -346,11 +265,7 @@ export default function LabelJob() {
                 ) : (
                   <>
                     <Gate reason={datasetWhy.get()}>
-                      {(why) => (
-                        <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>
-                          Create dataset
-                        </Button>
-                      )}
+                      {(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}
                     </Gate>
                     <Menu label="More job actions" items={editItems} />
                   </>
@@ -364,8 +279,7 @@ export default function LabelJob() {
                   jobId={j().id} classes={j().classes} images={live.images} show={show.get()} uploads={uploads}
                   onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
                   onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())}
-                  onbrowse={() => fileInput?.click()}
-                  onadd={openAdd}
+                  onbrowse={() => fileInput?.click()} onadd={openAdd}
                 />
               </div>
               <aside class="rail" aria-label="Agent and log">
@@ -389,37 +303,19 @@ export default function LabelJob() {
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => live.act(() => hub.api.updateLabelJob(j().id, change))} />
 
           <Dialog
-            bind:open={stopOpen} onbeforeclose={() => !stopBusy.peek()} size="sm" status={stopStatus}
-            title={`Stop labeling ${j().name}?`}
+            bind:open={stopOpen} onbeforeclose={() => !stopBusy.peek()} size="sm" status={stopStatus} title={`Stop labeling ${j().name}?`}
             description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays."
-            footer={() => (
-              <>
-                <Button disabled={stopBusy.get()} onclick={() => !stopBusy.peek() && stopOpen.set(false)}>Keep labeling</Button>
-                <Button variant="destructive" icon={Square} loading={stopBusy.get()} onclick={stop}>Stop</Button>
-              </>
-            )}
+            footer={() => (<><Button disabled={stopBusy.get()} onclick={() => !stopBusy.peek() && stopOpen.set(false)}>Keep labeling</Button><Button variant="destructive" icon={Square} loading={stopBusy.get()} onclick={stop}>Stop</Button></>)}
           />
           <Dialog
-            bind:open={againOpen} onbeforeclose={() => !starting.peek()} size="sm" status={againStatus}
-            title={`Label all ${imagesText(j().counts.images)} again?`}
+            bind:open={againOpen} onbeforeclose={() => !starting.peek()} size="sm" status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`}
             description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`}
-            footer={() => (
-              <>
-                <Button disabled={starting.get()} onclick={() => !starting.peek() && againOpen.set(false)}>Cancel</Button>
-                <Button variant="destructive" icon={RotateCw} loading={starting.get()} onclick={() => start('all')}>Label all again</Button>
-              </>
-            )}
+            footer={() => (<><Button disabled={starting.get()} onclick={() => !starting.peek() && againOpen.set(false)}>Cancel</Button><Button variant="destructive" icon={RotateCw} loading={starting.get()} onclick={() => start('all')}>Label all again</Button></>)}
           />
           <Dialog
-            bind:open={deleteOpen} onbeforeclose={() => !deleteBusy.peek()} size="sm" status={deleteStatus}
-            title={`Delete ${j().name}?`}
+            bind:open={deleteOpen} onbeforeclose={() => !deleteBusy.peek()} size="sm" status={deleteStatus} title={`Delete ${j().name}?`}
             description="Removes the job, its uploaded images and its labels. Images added from a folder stay on disk, and datasets made from this job are not touched."
-            footer={() => (
-              <>
-                <Button disabled={deleteBusy.get()} onclick={() => !deleteBusy.peek() && deleteOpen.set(false)}>Cancel</Button>
-                <Button variant="destructive" icon={Trash} loading={deleteBusy.get()} onclick={remove}>Delete job</Button>
-              </>
-            )}
+            footer={() => (<><Button disabled={deleteBusy.get()} onclick={() => !deleteBusy.peek() && deleteOpen.set(false)}>Cancel</Button><Button variant="destructive" icon={Trash} loading={deleteBusy.get()} onclick={remove}>Delete job</Button></>)}
           />
         </>
       )}

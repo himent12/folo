@@ -20,19 +20,14 @@ export function leftOutText(names: readonly string[]): string {
   return `Only ${num(CLASSES_MAX)} classes fit: ${list} ${names.length === 1 ? 'was' : 'were'} not added.`;
 }
 
-export function modelLabel(model: string | null, agent: LabelAgent | undefined): string {
-  if (!model) return 'Default model';
-  return agent?.models.find((m) => m.id === model)?.label ?? model;
-}
+export const modelLabel = (model: string | null, agent: LabelAgent | undefined): string =>
+  !model ? 'Default model' : (agent?.models.find((m) => m.id === model)?.label ?? model);
 
-export function runAgent(run: LabelRun, agents: readonly LabelAgent[] | undefined): [string, string] {
-  return [AGENT_NAME[run.agent], modelLabel(run.model, agents?.find((a) => a.id === run.agent))];
-}
+export const runAgent = (run: LabelRun, agents: readonly LabelAgent[] | undefined): [string, string] =>
+  [AGENT_NAME[run.agent], modelLabel(run.model, agents?.find((a) => a.id === run.agent))];
 
-export function tokens(n: number): string {
-  if (n < 1000) return num(n);
-  return n < 1e6 ? `${num(n / 1000, n < 1e5 ? 1 : 0)}k` : `${num(n / 1e6, 1)}M`;
-}
+export const tokens = (n: number): string =>
+  n < 1000 ? num(n) : n < 1e6 ? `${num(n / 1000, n < 1e5 ? 1 : 0)}k` : `${num(n / 1e6, 1)}M`;
 
 export function usageFacts(u: LabelUsage): string[] {
   if (u.calls === 0) return [];

@@ -3,11 +3,8 @@ import { signal } from 'fw';
 
 /** Bumped by dataset actions that alter the list (register, generate, remove). */
 export const datasetChanges = signal(0);
-
 /** Signals that the registered dataset list changed. */
-export function datasetsChanged() {
-  datasetChanges.set(datasetChanges.peek() + 1);
-}
+export const datasetsChanged = () => datasetChanges.set(datasetChanges.peek() + 1);
 
 /** An in-flight dataset generation or folder registration persisted in sessionStorage across reloads. */
 export interface Generation {
@@ -41,25 +38,17 @@ function listenForLeave(): void {
     clearTimeout(stay);
     stay = setTimeout(stayed, 3000);
   });
-  window.addEventListener('pagehide', () => {
-    clearTimeout(stay);
-    leaving = true;
-  });
+  window.addEventListener('pagehide', () => { clearTimeout(stay); leaving = true; });
   window.addEventListener('pageshow', stayed);
 }
 
 export const pageLeaving = () => leaving;
-
 /** Runs `f` if a page that looked like unloading stays after all. */
-export function whenStaying(f: () => void): void {
-  held.push(f);
-}
+export const whenStaying = (f: () => void): void => void held.push(f);
 
 export function generationStarted(g: Generation): void {
   listenForLeave();
-  try {
-    sessionStorage.setItem(KEY, JSON.stringify(g));
-  } catch {}
+  try { sessionStorage.setItem(KEY, JSON.stringify(g)); } catch {}
 }
 
 /** Clears `g` from sessionStorage unless superseded by a newer generation. */
@@ -75,14 +64,8 @@ export function generationEnded(g: Generation): void {
 export function pendingGeneration(server: string, now = Date.now()): Generation | null {
   try {
     const g = JSON.parse(sessionStorage.getItem(KEY) ?? 'null') as Generation | null;
-    const valid =
-      g &&
-      g.server === server &&
-      typeof g.name === 'string' &&
-      typeof g.since === 'number' &&
-      Array.isArray(g.ids) &&
-      (g.path === undefined || typeof g.path === 'string') &&
-      (g.what === undefined || typeof g.what === 'string');
+    const valid = g && g.server === server && typeof g.name === 'string' && typeof g.since === 'number' && Array.isArray(g.ids)
+      && (g.path === undefined || typeof g.path === 'string') && (g.what === undefined || typeof g.what === 'string');
     if (valid && now - g.since < GIVE_UP_MS) return g;
   } catch {}
   return null;

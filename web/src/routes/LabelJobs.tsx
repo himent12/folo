@@ -26,10 +26,9 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
-import JobDialog from './label/JobDialog';
+import { JobDialog } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
-import { labelUnavailable } from './label/support';
-import Unsupported from './label/Unsupported';
+import { labelUnavailable, Unsupported } from './label/support';
 import { jobStatus, runAgent } from './label/words';
 
 const COLS = 7;
@@ -42,20 +41,13 @@ export default function LabelJobs() {
 
   const system = new Resource((s) => hub.api.system(s));
   const saw501 = signal(false);
-  effect(() => {
-    void hub.epoch;
-    void hub.back;
-    saw501.set(false);
-  });
+  effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
   const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
   const jobs = new Resource<LabelJob[] | undefined>(
-    (s) =>
-      noLabel.get()
-        ? Promise.resolve(undefined)
-        : hub.api.labelJobs(s).catch((e) => {
-            if (e instanceof ApiError && e.status === 501 && e.code === 'not_implemented') saw501.set(true);
-            throw e;
-          }),
+    (s) => noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => {
+      if (e instanceof ApiError && e.status === 501 && e.code === 'not_implemented') saw501.set(true);
+      throw e;
+    }),
     { poll: 5000 },
   );
   const agents = new Resource((s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelAgents(s)));
@@ -73,17 +65,13 @@ export default function LabelJobs() {
       router.go(`/datasets/label${s ? `?${s}` : ''}`, { replace: true });
     });
   });
-  effect(() => {
-    if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false);
-  });
+  effect(() => { if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false); });
 
-  // Status filter and search query live in the URL query (./label/listState) so Back, reload, and shared links restore them.
   const back = untrack(() => returnQuery(router.entry, router.route.query));
   if (back !== null) router.go(`/datasets/label?${back}`, { replace: true });
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
   const start = readState(startQuery);
-  const query = signal(start.q);
-  const filter = signal<Filter>(start.filter);
+  const query = signal(start.q), filter = signal<Filter>(start.filter);
   const norm = (q: URLSearchParams) => writeState(readState(q));
   let written = norm(startQuery);
   onCleanup(() => { if (router.location.name === 'label-job') leftForLabelJob(router.entry, written); });
@@ -95,32 +83,22 @@ export default function LabelJobs() {
     router.go(`/datasets/label${full ? `?${full}` : ''}`, { replace: true });
   });
   effect(() => {
-    const r = router.route;
-    const loc = router.location;
+    const r = router.route, loc = router.location;
     if (r.name !== 'label-jobs' || loc.name !== 'label-jobs') return;
     const urlState = norm(loc.query);
     if (urlState === written && urlState === writeState({ filter: filter.peek(), q: query.peek() })) return;
     const st = readState(loc.query);
-    written = urlState;
-    filter.set(st.filter);
-    query.set(st.q);
+    written = urlState; filter.set(st.filter); query.set(st.q);
   });
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
-  const counts = computed(
-    () => {
-      const c = { all: 0, active: 0, failed: 0, idle: 0 };
-      for (const j of jobs.data ?? []) {
-        c.all++;
-        c[filterOf(j)]++;
-      }
-      return c;
-    },
-    { equals: (a, b) => a.all === b.all && a.active === b.active && a.failed === b.failed && a.idle === b.idle },
-  );
+  const counts = computed(() => {
+    const c = { all: 0, active: 0, failed: 0, idle: 0 };
+    for (const j of jobs.data ?? []) { c.all++; c[filterOf(j)]++; }
+    return c;
+  }, { equals: (a, b) => a.all === b.all && a.active === b.active && a.failed === b.failed && a.idle === b.idle });
   const shown = computed(() => {
-    const q = query.get().trim().toLowerCase();
-    const f = filter.get();
+    const q = query.get().trim().toLowerCase(), f = filter.get();
     return (jobs.data ?? []).filter((j) => (f === 'all' || filterOf(j) === f) && (!q || `${j.name} ${j.classes.join(' ')}`.toLowerCase().includes(q)));
   });
   const totals = computed(() => ({
@@ -132,40 +110,27 @@ export default function LabelJobs() {
   const hasData = computed(() => (jobs.data ? jobs.data.length > 0 : !jobs.error));
   const hasRows = computed(() => (jobs.data ? shown.get().length > 0 : !jobs.error));
   const phone = new MediaQuery(media.phone, false);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const clearSeq = signal(0);
-  const filterStatus = signal('');
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), clearSeq = signal(0), filterStatus = signal('');
   const jobsReady = computed(() => jobs.data !== undefined);
-  let hasFiltered = false;
-  let lastClear = 0;
+  let hasFiltered = false, lastClear = 0;
   effect(() => {
-    const f = filter.get();
-    const q = query.get().trim();
-    const active = f !== 'all' || q.length > 0;
-    const c = clearSeq.get();
-    const ready = jobsReady.get();
-    const cleared = c !== lastClear;
+    const f = filter.get(), q = query.get().trim(), active = f !== 'all' || q.length > 0;
+    const c = clearSeq.get(), ready = jobsReady.get(), cleared = c !== lastClear;
     lastClear = c;
     if (active || cleared) hasFiltered = true;
     if (!hasFiltered || !ready) return;
     filterStatus.set(untrack(() => {
       const all = jobs.data;
       if (!all) return '';
-      const n = shown.get().length;
-      const noun = all.length === 1 ? 'labeling job' : 'labeling jobs';
+      const n = shown.get().length, noun = all.length === 1 ? 'labeling job' : 'labeling jobs';
       const summary = n < all.length ? `Showing ${n} of ${all.length} ${noun}.` : `Showing all ${all.length} ${noun}.`;
       return cleared ? `Cleared labeling job filters. ${summary}` : summary;
     }));
   });
 
   function clearFilters() {
-    clearSeq.set(clearSeq.peek() + 1);
-    query.set('');
-    filter.set('all');
-    queueMicrotask(() => {
-      const input = searchEl.peek();
-      if (input && input.isConnected && !input.disabled) input.focus();
-    });
+    clearSeq.set(clearSeq.peek() + 1); query.set(''); filter.set('all');
+    queueMicrotask(() => { const input = searchEl.peek(); if (input?.isConnected && !input.disabled) input.focus(); });
   }
 
   return (
@@ -178,31 +143,19 @@ export default function LabelJobs() {
           <>
             {!unsupported.get() ? (
               <Gate reason={offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null}>
-                {(why) => (
-                  <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>
-                    {phone.current ? 'New job' : 'New labeling job'}
-                  </Button>
-                )}
+                {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>{phone.current ? 'New job' : 'New labeling job'}</Button>}
               </Gate>
             ) : null}
           </>
         )}
       >
-        {unsupported.get() ? (
-          <Unsupported />
-        ) : (
+        {unsupported.get() ? <Unsupported /> : (
           <>
             <div class="list-toolbar">
               <div class="lt-filter">
                 <Segmented
-                  label="Filter labeling jobs by status"
-                  bind:value={filter}
-                  disabled={!hasData.get()}
-                  options={STATUS_FILTERS.map(([value, label]) => ({
-                    value,
-                    label,
-                    meta: jobs.data?.length ? String(counts.get()[value]) : undefined,
-                  }))}
+                  label="Filter labeling jobs by status" bind:value={filter} disabled={!hasData.get()}
+                  options={STATUS_FILTERS.map(([value, label]) => ({ value, label, meta: jobs.data?.length ? String(counts.get()[value]) : undefined }))}
                 />
               </div>
               <div class="lt-search">
@@ -220,12 +173,7 @@ export default function LabelJobs() {
                           <a href={href(`/datasets/label/${j().id}`)}>
                             <span class="m-main">
                               <span class="name truncate">{j().name}</span>
-                              <span class="m-meta num">
-                                <Meta>
-                                  <span>{num(j().counts.labeled)} of {num(j().counts.images)} labeled</span>
-                                  <span>{ago(j().created)}</span>
-                                </Meta>
-                              </span>
+                              <span class="m-meta num"><Meta><span>{num(j().counts.labeled)} of {num(j().counts.images)} labeled</span><span>{ago(j().created)}</span></Meta></span>
                             </span>
                             <span class="m-side"><StatusBadge plain state={jobStatus(j())} /></span>
                           </a>
@@ -237,12 +185,7 @@ export default function LabelJobs() {
                   <ul class="rows" aria-hidden="true">
                     <For each={[0, 1, 2]}>
                       {() => (
-                        <li>
-                          <span class="row-sk">
-                            <span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="45%" h="10px" /></span>
-                            <Skeleton w="64px" h="12px" />
-                          </span>
-                        </li>
+                        <li><span class="row-sk"><span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="45%" h="10px" /></span><Skeleton w="64px" h="12px" /></span></li>
                       )}
                     </For>
                   </ul>
@@ -268,21 +211,11 @@ export default function LabelJobs() {
                         <TableState cols={COLS}><ErrorState error={jobs.error} title="Could not load labeling jobs" retry={() => jobs.refresh()} /></TableState>
                       ) : jobs.data?.length === 0 ? (
                         <TableState cols={COLS}>
-                          <EmptyState
-                            icon={Tags}
-                            title="No labeling jobs yet"
-                            description="Add images, name the classes, and Claude Code, Codex or Antigravity draws the boxes for you to review."
-                            actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New labeling job</Button>}
-                          />
+                          <EmptyState icon={Tags} title="No labeling jobs yet" description="Add images, name the classes, and Claude Code, Codex or Antigravity draws the boxes for you to review." actions={() => <Button icon={Plus} onclick={() => creating.set(true)}>New labeling job</Button>} />
                         </TableState>
                       ) : jobs.data && shown.get().length === 0 ? (
                         <TableState cols={COLS}>
-                          <EmptyState
-                            icon={Search}
-                            title="No labeling jobs match"
-                            description={emptySummary.get()}
-                            actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>}
-                          />
+                          <EmptyState icon={Search} title="No labeling jobs match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
                         </TableState>
                       ) : !jobs.data ? (
                         <For each={[0, 1, 2]}>
@@ -302,30 +235,21 @@ export default function LabelJobs() {
                         <For each={shown.get()} key={(j) => j.id}>
                           {(j) => (
                             <tr class="link" data-row data-id={j().id} aria-label={j().name} onclick={() => router.go(`/datasets/label/${j().id}`)}>
-                              <td class="name-cell">
-                                <a class="name truncate" href={href(`/datasets/label/${j().id}`)} onclick={(e) => e.stopPropagation()} title={j().name}>{j().name}</a>
-                              </td>
+                              <td class="name-cell"><a class="name truncate" href={href(`/datasets/label/${j().id}`)} onclick={(e) => e.stopPropagation()} title={j().name}>{j().name}</a></td>
                               <td class="r num muted">{num(j().counts.images)}</td>
                               <td>
                                 <span class="lab">
                                   <span class="num">{num(j().counts.labeled)}</span>
-                                  <Progress
-                                    value={j().counts.images ? j().counts.labeled / j().counts.images : 0}
-                                    tone={filterOf(j()) === 'active' ? 'accent' : 'neutral'}
-                                    label={`${num(j().counts.labeled)} of ${counted(j().counts.images, 'image')} labeled`}
-                                  />
+                                  <Progress value={j().counts.images ? j().counts.labeled / j().counts.images : 0} tone={filterOf(j()) === 'active' ? 'accent' : 'neutral'} label={`${num(j().counts.labeled)} of ${counted(j().counts.images, 'image')} labeled`} />
                                 </span>
                               </td>
                               <td><StatusBadge plain state={jobStatus(j())} /></td>
                               <td class="hide-md agent-cell">
                                 {j().run ? (
                                   <Meta line title={runAgent(j().run!, agents.data)[1]}>
-                                    <span>{runAgent(j().run!, agents.data)[0]}</span>
-                                    <span>{runAgent(j().run!, agents.data)[1]}</span>
+                                    <span>{runAgent(j().run!, agents.data)[0]}</span><span>{runAgent(j().run!, agents.data)[1]}</span>
                                   </Meta>
-                                ) : (
-                                  <NoValue label="no run yet" />
-                                )}
+                                ) : <NoValue label="no run yet" />}
                               </td>
                               <td class="r faint hide-md">{ago(j().created)}</td>
                               <td class="hide-lg rest" aria-hidden="true"></td>
@@ -341,10 +265,7 @@ export default function LabelJobs() {
             {jobs.data && shown.get().length ? (
               <p class="list-foot num">
                 <Meta>
-                  <span>
-                    {shown.get().length < jobs.data!.length ? `${shown.get().length} of ${jobs.data!.length}` : shown.get().length}{' '}
-                    {jobs.data!.length === 1 ? 'job' : 'jobs'}
-                  </span>
+                  <span>{shown.get().length < jobs.data!.length ? `${shown.get().length} of ${jobs.data!.length}` : shown.get().length} {jobs.data!.length === 1 ? 'job' : 'jobs'}</span>
                   <span>{counted(totals.get().images, 'image')}</span>
                   <span>{num(totals.get().labeled)} labeled</span>
                 </Meta>
@@ -354,7 +275,6 @@ export default function LabelJobs() {
           </>
         )}
       </Page>
-
       <JobDialog bind:open={creating} />
     </>
   );
