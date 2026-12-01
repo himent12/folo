@@ -47,7 +47,7 @@ export function readOf(request: string | undefined): string | null {
   const m = /^GET \/api\/(.+)$/.exec(request ?? '');
   if (!m) return null;
   const parts = m[1]!.split('/'), last = parts[parts.length - 1]!, before = parts[parts.length - 2];
-  return LISTS[last]?.[0] ?? (before && LISTS[before]?.[1]) ?? PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
+  return LISTS[last]?.[0] ?? (before ? LISTS[before]?.[1] : undefined) ?? PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
 }
 
 export interface ErrorStateProps { error: unknown; retry?: () => void; title?: string; compact?: boolean; actions?: JSX.Element; hint?: string; }

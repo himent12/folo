@@ -28,7 +28,16 @@ export default function Segmented<T extends string>(props: SegmentedProps<T>) {
       <For each={p.options} key={(o) => o.value}>
         {(o, idx) => {
           const on = () => o().value === value.get();
-          return o().disabled && o().tip ? (<><span class="tip" use:tooltip={o().tip}>{option(o, on, idx)}</span><span class="sr-only" id={`${uid}-${o().value}-why`}>{o().tip}</span></>) : option(o, on, idx);
+          return (
+            <>
+              {o().disabled && o().tip ? (
+                <>
+                  <span class="tip" use:tooltip={o().tip}>{option(o, on, idx)}</span>
+                  <span class="sr-only" id={`${uid}-${o().value}-why`}>{o().tip}</span>
+                </>
+              ) : option(o, on, idx)}
+            </>
+          );
         }}
       </For>
     </div>

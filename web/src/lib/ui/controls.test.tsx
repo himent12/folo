@@ -13,7 +13,7 @@ import Input from './Input';
 import { describedBy } from './internal';
 import { motion, reducedMotion } from './motion';
 import { isOffline, OFFLINE_REASON } from './offline';
-import Segmented from './Segmented';
+import Segmented, { type SegmentedOption } from './Segmented';
 import Select from './Select';
 import Slider from './Slider';
 import Switch from './Switch';
@@ -121,6 +121,62 @@ describe('Segmented & Tabs', () => {
     const ev = signal('');
     const t2 = mountUi(() => <Tabs label="Empty" bind:value={ev} tabs={[]} />);
     expect([fireKey(t2.target.querySelector('[role="tablist"]')!, 'ArrowRight').defaultPrevented, ev.get()]).toEqual([false, '']);
+  });
+
+  it('reactively swaps disabled+tip wrapper and sr-only description on the same keyed option value', () => {
+    const opts = signal<SegmentedOption<'server' | 'webgpu' | 'cpu'>[]>([
+      { value: 'server', label: 'Server' },
+      { value: 'webgpu', label: 'WebGPU', disabled: true, tip: 'No WebGPU in this browser' },
+      { value: 'cpu', label: 'CPU' },
+    ]);
+    const val = signal<'server' | 'webgpu' | 'cpu'>('server');
+    const onchange = vi.fn();
+    const view = mountUi(() => <Segmented label="Run on" bind:value={val} onchange={onchange} options={opts.get()} />);
+    const radios = () => [...view.target.querySelectorAll<HTMLButtonElement>('button[role="radio"]')];
+
+    const why1 = radios()[1]!.getAttribute('aria-describedby');
+    expect(why1).toMatch(/-webgpu-why$/);
+    expect([
+      view.target.querySelector('.tip > button[role="radio"]') === radios()[1],
+      radios()[1]!.disabled,
+      document.getElementById(why1!)?.classList.contains('sr-only'),
+      document.getElementById(why1!)?.textContent,
+    ]).toEqual([true, true, true, 'No WebGPU in this browser']);
+
+    // disabled+tip -> enabled on same key: .tip wrapper and sr-only removed, button clickable.
+    opts.set([
+      { value: 'server', label: 'Server' },
+      { value: 'webgpu', label: 'WebGPU' },
+      { value: 'cpu', label: 'CPU' },
+    ]);
+    flush();
+    expect([
+      view.target.querySelector('.tip'),
+      view.target.querySelector('.sr-only'),
+      radios()[1]!.disabled,
+      radios()[1]!.hasAttribute('aria-describedby'),
+    ]).toEqual([null, null, false, false]);
+    radios()[1]!.click();
+    flush();
+    expect(val.get()).toBe('webgpu');
+    expect(onchange).toHaveBeenCalledWith('webgpu');
+
+    // enabled -> disabled+tip on same key: .tip wrapper and #uid-val-why sr-only description mounted.
+    opts.set([
+      { value: 'server', label: 'Server' },
+      { value: 'webgpu', label: 'WebGPU', disabled: true, tip: 'GPU busy' },
+      { value: 'cpu', label: 'CPU' },
+    ]);
+    flush();
+    const why2 = radios()[1]!.getAttribute('aria-describedby');
+    expect(why2).toMatch(/-webgpu-why$/);
+    const desc2 = document.getElementById(why2!);
+    expect([
+      view.target.querySelector('.tip > button[role="radio"]') === radios()[1],
+      radios()[1]!.disabled,
+      desc2?.classList.contains('sr-only'),
+      desc2?.textContent,
+    ]).toEqual([true, true, true, 'GPU busy']);
   });
 });
 

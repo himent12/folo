@@ -93,9 +93,11 @@ describe('tooltip', () => {
 
     vi.useFakeTimers();
     const u1 = hostEl('button'), u2 = hostEl('button');
-    const tu1 = attach(u1, 'Active tip'), tu2 = attach(u2, 'Other tip');
-    hover(u1); tu2.update(null);
-    expect([isShown(), u1.getAttribute('aria-describedby')]).toEqual([true, 'folo-tooltip']);
+    const tu1 = attach(u1, { text: 'Theme: Midnight (dark)', side: 'bottom' }), tu2 = attach(u2, 'Other tip');
+    hover(u1);
+    expect([isShown(), tipEl()!.textContent, u1.getAttribute('aria-describedby')]).toEqual([true, 'Theme: Midnight (dark)', 'folo-tooltip']);
+    tu2.update(null);
+    expect([isShown(), tipEl()!.textContent, u1.getAttribute('aria-describedby')]).toEqual([true, 'Theme: Midnight (dark)', 'folo-tooltip']);
     tu1.update({ text: 'Theme: Light', side: 'bottom' });
     expect([isShown(), tipEl()!.textContent, u1.getAttribute('aria-describedby')]).toEqual([true, 'Theme: Light', 'folo-tooltip']);
     tu1.update(null);
@@ -128,10 +130,12 @@ describe('tooltip', () => {
     expect([isShown(), tip.textContent, ha.getAttribute('aria-describedby'), hb.getAttribute('aria-describedby')]).toEqual([true, 'Second', 'hint-a', 'folo-tooltip']);
     fireKey(document, 'Escape'); unhover(tip); hover(hb);
     expect([isShown(), hb.getAttribute('aria-describedby')]).toEqual([true, 'folo-tooltip']);
-    hover(ha); expect([tip.hidden, tip.textContent]).toEqual([false, 'First']);
+    hover(ha); expect([isShown(), tip.hidden, tip.textContent]).toEqual([true, false, 'First']);
     tha.destroy(); ha.remove();
     expect([isShown(), tip.hidden, tip.textContent]).toEqual([false, true, '']);
-    hover(hb); fireKey(document, 'Escape');
+    hover(hb);
+    expect([isShown(), tip.hidden, tip.textContent]).toEqual([true, false, 'Second']);
+    fireKey(document, 'Escape');
     expect([isShown(), tip.hidden, tip.textContent]).toEqual([false, true, '']);
     const baseCss = readFileSync(resolve(import.meta.dirname, '../design/base.css'), 'utf8');
     expect(baseCss.match(/\.folo-tooltip\s*\{([^}]*)\}/)?.[1] ?? '').toMatch(/\bdisplay:\s*none\b/);

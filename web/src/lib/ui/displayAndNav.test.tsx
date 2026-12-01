@@ -68,7 +68,7 @@ describe('ErrorState', () => {
     expect(agent.lines()).toContain('Server hint: Run_status (GET /api/runs/{id}) has its state.');
     agent.done();
 
-    for (const [req, title] of [['GET /api/runs', 'Could not load runs'], ['GET /api/runs/run_1', 'Could not load this run'], ['GET /api/runs/run_1/metrics', "Could not load the run's metrics"], ['GET /api/label/jobs', 'Could not load labeling jobs'], ['GET /api/system', 'Could not load the system information']]) {
+    for (const [req, title] of [['GET /api/runs', 'Could not load runs'], ['GET /api/runs/run_1', 'Could not load this run'], ['GET /api/runs/run_1/metrics', "Could not load the run's metrics"], ['GET /api/label/jobs', 'Could not load labeling jobs'], ['GET /api/system', 'Could not load the system information'], ['GET /api//system', 'Could not load the system information']]) {
       const r = show({ error: new ApiError(500, 'internal', 'boom', null, req) });
       expect(r.text('.title')).toBe(title); expect(r.lines()).toEqual(['internal · HTTP 500', req]); r.done();
     }
@@ -113,10 +113,17 @@ describe('rowNav', () => {
     t2.rows[1]!.focus(); fireKey(t2.rows[1]!, 'x'); expect(toggle).toHaveBeenCalledWith(t2.rows[1]);
     const link = t2.rows[1]!.querySelector('a')!;
     link.focus(); expect(fireKey(link, 'k').defaultPrevented).toBe(false); expect(document.activeElement).toBe(link);
+    teardownUi(); forgetRows();
+
+    const t3 = table(2);
+    attachNav(t3.t);
     (document.activeElement as HTMLElement | null)?.blur();
-    fireKey(document.body, 'j'); expect(document.activeElement).toBe(t2.rows[1]);
+    fireKey(document.body, 'j'); expect(document.activeElement).toBe(t3.rows[0]);
     const input = hostEl('input'); input.focus(); fireKey(input, 'j'); expect(document.activeElement).toBe(input);
-    input.blur(); const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); fireKey(document.body, 'j'); expect(document.activeElement).not.toBe(t2.rows[0]);
+    input.blur(); const beforeModal = document.activeElement;
+    const dlg = hostEl('dialog'); dlg.setAttribute('open', '');
+    const modalEv = fireKey(document.body, 'j');
+    expect([modalEv.defaultPrevented, document.activeElement, t3.rows.includes(document.activeElement as HTMLTableRowElement)]).toEqual([false, beforeModal, false]);
     teardownUi(); forgetRows();
 
     location.hash = '#/runs';
