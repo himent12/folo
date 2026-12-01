@@ -92,6 +92,26 @@ fn class_local_diou_owners(
     own
 }
 
+fn cap_candidates<T>(items: &mut Vec<T>, max: usize, cand_of: impl Fn(&T) -> Cand) {
+    if items.len() <= max {
+        return;
+    }
+    if max == 0 {
+        items.clear();
+        return;
+    }
+    let key = |c: Cand| if c.score.is_nan() { f32::NEG_INFINITY } else { c.score };
+    items.select_nth_unstable_by(max - 1, |a, b| {
+        let (ca, cb) = (cand_of(a), cand_of(b));
+        key(cb).total_cmp(&key(ca)).then(ca.idx.cmp(&cb.idx)).then(ca.class.cmp(&cb.class))
+    });
+    items.truncate(max);
+    items.sort_unstable_by_key(|t| {
+        let c = cand_of(t);
+        (c.idx, c.class)
+    });
+}
+
 fn finish(
     mut cands: Vec<Cand>,
     cfg: &NmsConfig,
@@ -100,21 +120,30 @@ fn finish(
 ) -> Vec<Detection> {
     let use_score_rule = cfg.score != ScoreRule::None && !cfg.nms_kind.is_soft();
     let calibrated = use_score_rule && cfg.score.is_calibrated();
-    if cfg.nms_kind.is_soft() || calibrated {
-        cands.retain(|c| c.score.is_finite() && (!calibrated || bbox_of(c.idx).is_finite()));
-    }
-    if cands.len() > cfg.max_candidates {
-        if cfg.max_candidates == 0 {
-            return Vec::new();
+    let (cands, boxes): (Vec<Cand>, Vec<Xyxy>) = if calibrated {
+        let mut valid: Vec<(Cand, Xyxy)> = cands
+            .into_iter()
+            .filter_map(|c| {
+                if !c.score.is_finite() {
+                    return None;
+                }
+                let bx = bbox_of(c.idx);
+                bx.is_finite().then_some((c, bx))
+            })
+            .collect();
+        cap_candidates(&mut valid, cfg.max_candidates, |&(c, _)| c);
+        valid.into_iter().unzip()
+    } else {
+        if cfg.nms_kind.is_soft() {
+            cands.retain(|c| c.score.is_finite());
         }
-        let key = |c: &Cand| if c.score.is_nan() { f32::NEG_INFINITY } else { c.score };
-        cands.select_nth_unstable_by(cfg.max_candidates - 1, |a, b| {
-            key(b).total_cmp(&key(a)).then(a.idx.cmp(&b.idx)).then(a.class.cmp(&b.class))
-        });
-        cands.truncate(cfg.max_candidates);
-        cands.sort_unstable_by_key(|c| (c.idx, c.class));
+        cap_candidates(&mut cands, cfg.max_candidates, |&c| c);
+        let boxes = cands.iter().map(|c| bbox_of(c.idx)).collect();
+        (cands, boxes)
+    };
+    if cands.is_empty() {
+        return Vec::new();
     }
-    let boxes: Vec<Xyxy> = cands.iter().map(|c| bbox_of(c.idx)).collect();
     let scores: Vec<f32> = cands.iter().map(|c| c.score).collect();
     let classes: Vec<u32> = cands.iter().map(|c| c.class).collect();
     let want_owner = cfg.fusion.wants_owner() || (!cfg.agnostic && calibrated);

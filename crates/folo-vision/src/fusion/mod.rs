@@ -453,7 +453,7 @@ fn dfl_repulse_scores_impl(
                     let o = overlap(&bb, ba, cb) as f64;
                     if o > 0.0 {
                         let o2 = o * o;
-                        z[grp[u]] += gamma * (1.0 - gate * o2 * o2).max(DFL_REPULSE_FLOOR).ln();
+                        z[grp[u]] += gamma * (1.0 - gate * (o2 * o2)).max(DFL_REPULSE_FLOOR).ln();
                     }
                 }
             }
@@ -567,7 +567,7 @@ pub fn fuse_boxes_sebf(
             }
             let b1 = weighted_avg(&members, boxes, b.to_array().map(|v| v as f64), |j, o0, p, _| {
                 let o2 = (o0 as f64) * (o0 as f64);
-                let base = scores[j] as f64 * o2 * o2;
+                let base = scores[j] as f64 * (o2 * o2);
                 p.map(|pe| {
                     let pe = pe as f64;
                     if pe.is_finite() && pe > 0.0 { base * pe } else { 0.0 }
@@ -582,7 +582,8 @@ pub fn fuse_boxes_sebf(
             let c2 = [cw * cw, ch * ch, cw * cw, ch * ch];
             let b2 = weighted_avg(&members, boxes, b1, |j, _, p, x| {
                 let o1 = if j == k { 1.0 } else { overlap(&b1_xyxy, b1_area, &boxes[j]) as f64 };
-                let base = scores[j] as f64 * (o1 * o1) * (o1 * o1);
+                let o1_2 = o1 * o1;
+                let base = scores[j] as f64 * (o1_2 * o1_2);
                 std::array::from_fn(|e| {
                     let pe = p[e] as f64;
                     if !pe.is_finite() || pe <= 0.0 {

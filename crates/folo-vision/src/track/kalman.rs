@@ -30,7 +30,7 @@ impl Kalman1D {
     #[inline]
     fn predict(&mut self, q_std_pos: f64, q_std_vel: f64) {
         self.pos += self.vel;
-        self.p00 += 2.0 * self.p01 + self.p11 + q_std_pos * q_std_pos;
+        self.p00 = self.p00 + 2.0 * self.p01 + self.p11 + q_std_pos * q_std_pos;
         self.p01 += self.p11;
         self.p11 += q_std_vel * q_std_vel;
     }

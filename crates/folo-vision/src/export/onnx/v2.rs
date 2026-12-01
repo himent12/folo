@@ -312,10 +312,12 @@ impl Graph {
         };
         let (br, cr): (Vec<&str>, Vec<&str>) =
             (boxes.iter().map(String::as_str).collect(), classes.iter().map(String::as_str).collect());
+        let box_raw = self.concat(names[0], &br, 2);
+        let cls_raw = self.concat(names[1], &cr, 2);
         let iou_raw = h.has_iou_head.then(|| {
             let ir: Vec<&str> = ious.iter().map(String::as_str).collect();
             self.concat(names[2], &ir, 2)
         });
-        Ok((self.concat(names[0], &br, 2), self.concat(names[1], &cr, 2), iou_raw))
+        Ok((box_raw, cls_raw, iou_raw))
     }
 }

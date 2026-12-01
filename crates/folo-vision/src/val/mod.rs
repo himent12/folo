@@ -456,7 +456,16 @@ fn download_with_aux(primary: &[&Tensor], aux: DflAuxOutputs) -> Result<(Vec<Ten
         return Ok((host, aux.finish_with_stats(stats_raw)?));
     }
     let aux = aux.download()?;
-    let host = primary.iter().map(|t| t.to_device(Device::Cpu)).collect::<folo_core::Result<_>>()?;
+    let host = primary
+        .iter()
+        .map(|t| {
+            if t.device().is_cpu() {
+                Ok((*t).clone())
+            } else {
+                Tensor::from_storage(folo_core::Storage::Cpu(t.to_cpu_storage()?), t.shape().clone())
+            }
+        })
+        .collect::<folo_core::Result<_>>()?;
     Ok((host, aux))
 }
 
@@ -484,44 +493,42 @@ impl Post<'_> {
             Outputs::Host(images) => run_images(images, &aux.download()?),
             Outputs::Device(t, a) => {
                 let (host, aux) = download_with_aux(&[&t], aux)?;
-                let all = host[0].to_vec::<f32>()?;
-                if mode == HeadMode::O2m {
-                    all.par_chunks_exact(a * (4 + nc))
-                        .enumerate()
-                        .map(|(i, rows)| {
-                            crate::nms::non_max_suppression_rows_with_inputs(
-                                rows,
-                                aux.inputs(i),
-                                nc,
-                                &cfg.nms,
-                            )
-                        })
-                        .collect()
-                } else {
-                    run_images(crate::model::HeadOutput::split_decoded(&all, a, nc), &aux)
-                }
+                host[0].with_f32_slice(|all| {
+                    if mode == HeadMode::O2m {
+                        all.par_chunks_exact(a * (4 + nc))
+                            .enumerate()
+                            .map(|(i, rows)| {
+                                crate::nms::non_max_suppression_rows_with_inputs(
+                                    rows,
+                                    aux.inputs(i),
+                                    nc,
+                                    &cfg.nms,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        run_images(crate::model::HeadOutput::split_decoded(all, a, nc), &aux)
+                    }
+                })?
             }
             Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
                 let (host, aux) = download_with_aux(&[&decoded, &iou_raw], aux)?;
-                let (all, iou_vals) = (host[0].to_vec::<f32>()?, host[1].to_vec::<f32>()?);
-                let mut images = crate::model::HeadOutput::split_decoded(&all, a, nc);
-                for ((_, scores), iou_img) in images.iter_mut().zip(iou_vals.chunks_exact(a)) {
-                    fuse_cls_iou_scores(scores, iou_img, nc, DEFAULT_IOU_FUSION_ALPHA);
-                }
-                run_images(images, &aux)
+                host[0].with_f32_slice(|all| {
+                    host[1].with_f32_slice(|iou_vals| {
+                        let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
+                        for ((_, scores), iou_img) in images.iter_mut().zip(iou_vals.chunks_exact(a)) {
+                            fuse_cls_iou_scores(scores, iou_img, nc, DEFAULT_IOU_FUSION_ALPHA);
+                        }
+                        run_images(images, &aux)
+                    })
+                })??
             }
             Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a } => {
                 let (host, aux) = download_with_aux(&[&pairs, &boxes], aux)?;
-                self.pairs_nms_host(
-                    &host[0].to_vec::<u32>()?,
-                    &host[1].to_vec::<f32>()?,
-                    &decoded,
-                    cap,
-                    a,
-                    nc,
-                    &cfg.nms,
-                    &aux,
-                )?
+                let words = host[0].to_vec::<u32>()?;
+                host[1].with_f32_slice(|boxes_host| {
+                    self.pairs_nms_host(&words, boxes_host, &decoded, cap, a, nc, &cfg.nms, &aux)
+                })??
             }
         };
         for (i, dets) in dets.into_iter().enumerate() {

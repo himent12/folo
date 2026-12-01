@@ -52,30 +52,28 @@ fn check_against_serial(
         for (i, img) in pred.images.iter().enumerate() {
             let meta = &batch.meta[i];
             ev.add_image(&clipped_to_image(&img.detections, meta), &truths[i]);
+            let unmap = |b: &Xyxy| {
+                let [x1, y1, x2, y2] = meta.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
+                Xyxy::new(x1, y1, x2, y2)
+            };
             if index < vc.samples {
                 samples.push(ValSample {
                     index: meta.index,
                     file: None,
                     width: meta.orig_size[0],
                     height: meta.orig_size[1],
-                    truth: truths[i]
-                        .iter()
-                        .map(|t| Truth { bbox: unmap_box(meta, &t.bbox), class: t.class })
-                        .collect(),
+                    truth: truths[i].iter().map(|t| Truth { bbox: unmap(&t.bbox), class: t.class }).collect(),
                     pred: img
                         .detections
                         .iter()
                         .filter(|d| d.score >= vc.sample_conf)
-                        .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
+                        .map(|d| Detection { bbox: unmap(&d.bbox), ..*d })
                         .collect(),
                 });
             }
             kept.push((
                 meta.index,
-                img.detections
-                    .iter()
-                    .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
-                    .collect::<Vec<_>>(),
+                img.detections.iter().map(|d| Detection { bbox: unmap(&d.bbox), ..*d }).collect::<Vec<_>>(),
             ));
             index += 1;
         }

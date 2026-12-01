@@ -326,9 +326,12 @@ impl CocoEval {
                             if m != usize::MAX && !s.gt_ignored[m] && s.gt_ignored[g] {
                                 break;
                             }
-                            if row[g] >= best {
-                                (best, m) = (row[g], g);
+                            let v = row[g];
+                            if v < best {
+                                continue;
                             }
+                            best = v;
+                            m = g;
                         }
                         if m != usize::MAX {
                             s.gt_matched[m] = true;

@@ -170,7 +170,8 @@ fn suppress_iou_scalar(
         }
         let inter = (b.x2.min(x2) - b.x1.max(x1)).max(0.0) * (b.y2.min(y2) - b.y1.max(y1)).max(0.0);
         let union = ba + soa.area[k] - inter;
-        if union > 0.0 && inter / union > iou_thr {
+        let ov = if union > 0.0 { inter / union } else { 0.0 };
+        if ov > iou_thr {
             sup[k] = true;
             if let Some(ref mut o) = own {
                 o[k] = kp;
