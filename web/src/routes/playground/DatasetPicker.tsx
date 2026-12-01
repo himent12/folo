@@ -1,7 +1,6 @@
 /**
- * Pick an image from a registered dataset: dataset + split, then a page of thumbnails. A tile is never blank without a
- * reason: while it loads it is the viewfinder skeleton (detect/DatasetImage), and an image with no boxes (a background
- * example, often a plain surface) says "No boxes" on it, so it never reads as a tile that failed to load (round 27).
+ * Pick an image from a registered dataset: dataset + split, then a page of thumbnails. Background images with no
+ * boxes show a "No boxes" badge so they never read as failed tiles.
  */
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
@@ -22,40 +21,29 @@ import Skeleton from '$lib/ui/Skeleton';
 
 export interface DatasetPickerProps {
   open?: boolean;
-  /** `at`: the image's place in its split (a link finds it again with one request). */
   onpick: (d: Dataset, img: Img, at: number) => void;
   onclose?: () => void;
-  /** Classes of the selected model: a dataset with the same classes is shown first. */
   prefer?: readonly string[];
 }
 
 const PAGE = 24;
-/** The twelve placeholder tiles while a page loads. */
 const TWELVE = Array.from({ length: 12 });
 const SPLITS: Split[] = ['val', 'train', 'test'];
 
 export default function DatasetPicker(props: DatasetPickerProps) {
   const p = defaults(props, { prefer: [] as readonly string[] });
   const open = bindable(props, 'open', false);
-
   const datasets = new Resource((s) => (open.get() ? hub.api.datasets(s) : Promise.resolve(null)));
-
   const chosen = signal<string | null>(null);
   const split = signal<Split>('val');
   const offset = signal(0);
 
   const list = computed(() => datasets.data ?? []);
   const preferKey = computed(() => p.prefer.join('|'));
-  const ds = computed(
-    () => list.get().find((d) => d.id === chosen.get()) ?? list.get().find((d) => d.classes.join('|') === preferKey.get()) ?? list.get()[0] ?? null,
-  );
+  const ds = computed(() => list.get().find((d) => d.id === chosen.get()) ?? list.get().find((d) => d.classes.join('|') === preferKey.get()) ?? list.get()[0] ?? null);
   const dsId = computed(() => ds.get()?.id ?? null);
-  const splitN = computed(() => {
-    const d = ds.get();
-    return d ? d.splits[split.get()] : 0;
-  });
+  const splitN = computed(() => { const d = ds.get(); return d ? d.splits[split.get()] : 0; });
 
-  // When the dataset changes, start at its first page and on a split it actually has (val, else train, else test).
   effect(() => {
     const d = ds.get();
     if (!d) return;
@@ -69,8 +57,7 @@ export default function DatasetPicker(props: DatasetPickerProps) {
     const id = dsId.get();
     const sp = split.get();
     const off = offset.get();
-    if (!id || !open.get()) return Promise.resolve(null);
-    return hub.api.datasetImages(id, { split: sp, offset: off, limit: PAGE }, s);
+    return id && open.get() ? hub.api.datasetImages(id, { split: sp, offset: off, limit: PAGE }, s) : Promise.resolve(null);
   });
 
   function pick(img: Img) {
@@ -95,28 +82,10 @@ export default function DatasetPicker(props: DatasetPickerProps) {
       footer={() => (
         <>
           <span class="range num">
-            {splitN.get() ? (
-              <>
-                {num(offset.get() + 1)}–{num(Math.min(splitN.get(), offset.get() + PAGE))} of {num(splitN.get())}
-              </>
-            ) : null}
+            {splitN.get() ? <>{num(offset.get() + 1)}–{num(Math.min(splitN.get(), offset.get() + PAGE))} of {num(splitN.get())}</> : null}
           </span>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={ChevronLeft}
-            aria-label="Previous page"
-            disabled={offset.get() === 0}
-            onclick={() => offset.set(Math.max(0, offset.get() - PAGE))}
-          />
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={ChevronRight}
-            aria-label="Next page"
-            disabled={offset.get() + PAGE >= splitN.get()}
-            onclick={() => offset.set(offset.get() + PAGE)}
-          />
+          <Button size="sm" variant="ghost" icon={ChevronLeft} aria-label="Previous page" disabled={offset.get() === 0} onclick={() => offset.set(Math.max(0, offset.get() - PAGE))} />
+          <Button size="sm" variant="ghost" icon={ChevronRight} aria-label="Next page" disabled={offset.get() + PAGE >= splitN.get()} onclick={() => offset.set(offset.get() + PAGE)} />
         </>
       )}
     >
@@ -133,16 +102,11 @@ export default function DatasetPicker(props: DatasetPickerProps) {
                 value={ds.get()?.id ?? ''}
                 options={list.get().map((d) => ({ value: d.id, label: d.name }))}
                 disabled={!list.get().length}
-                onchange={(v) => {
-                  chosen.set(v);
-                  offset.set(0);
-                }}
+                onchange={(v) => { chosen.set(v); offset.set(0); }}
               />
             </div>
             <Segmented label="Split" size="sm" bind:value={split} options={splits.get()} onchange={() => offset.set(0)} />
           </div>
-
-          {/* Errors show even with an older page retained, so a stale page of another dataset is never pickable. */}
           {images.error ? (
             <ErrorState error={images.error} retry={() => images.refresh()} compact />
           ) : (
@@ -152,28 +116,9 @@ export default function DatasetPicker(props: DatasetPickerProps) {
               ) : (
                 <For each={images.data?.images ?? []} key={(img) => img.id}>
                   {(img) => (
-                    <button
-                      type="button"
-                      class="thumb"
-                      onclick={() => pick(img())}
-                      aria-label={`Use ${img().file}${img().boxes.length ? '' : ', no boxes'}`}
-                      title={img().file}
-                    >
-                      <DatasetImage
-                        datasetId={ds.get()?.id ?? ''}
-                        imageId={img().id}
-                        width={img().width}
-                        height={img().height}
-                        thumb={192}
-                        classes={ds.get()?.classes ?? []}
-                        fit="cover"
-                        compact
-                      />
-                      {!img().boxes.length ? (
-                        <span class="bare" aria-hidden="true">
-                          No boxes
-                        </span>
-                      ) : null}
+                    <button type="button" class="thumb" onclick={() => pick(img())} aria-label={`Use ${img().file}${img().boxes.length ? '' : ', no boxes'}`} title={img().file}>
+                      <DatasetImage datasetId={ds.get()?.id ?? ''} imageId={img().id} width={img().width} height={img().height} thumb={192} classes={ds.get()?.classes ?? []} fit="cover" compact />
+                      {!img().boxes.length ? <span class="bare" aria-hidden="true">No boxes</span> : null}
                     </button>
                   )}
                 </For>
@@ -187,67 +132,18 @@ export default function DatasetPicker(props: DatasetPickerProps) {
 }
 
 css`
-  .bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-    margin-bottom: var(--space-3);
-    flex-wrap: wrap;
-  }
-  .ds-select {
-    width: 220px;
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: var(--space-2);
-  }
-  .grid :global(.thumb-sk) {
-    aspect-ratio: 1;
-  }
-  .thumb {
-    position: relative;
-    aspect-ratio: 1;
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-    box-shadow: 0 0 0 1px var(--line-subtle);
-    transition: box-shadow var(--dur-fast) var(--ease-standard);
-  }
-  .thumb:hover {
-    box-shadow: 0 0 0 1px var(--text-tertiary);
-  }
-  .thumb:focus-visible {
-    outline-offset: 2px;
-  }
-  /* A background example's mark, as the image chips are drawn: on a scrim, at the tile's bottom left. */
-  .bare {
-    position: absolute;
-    left: 4px;
-    bottom: 4px;
-    padding: 0 var(--space-1);
-    border-radius: var(--radius-xs);
-    background: var(--bg-scrim);
-    color: var(--text-primary);
-    font-size: var(--type-sm-size);
-    line-height: 18px;
-    pointer-events: none;
-  }
-  :global([data-theme='light']) .bare {
-    background: color-mix(in srgb, var(--bg-overlay) 88%, transparent);
-  }
-  .range {
-    margin-right: auto;
-    align-self: center;
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-  }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
+  .ds-select { width: 220px; }
+  .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); }
+  .grid :global(.thumb-sk) { aspect-ratio: 1; }
+  .thumb { position: relative; aspect-ratio: 1; border-radius: var(--radius-sm); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
+  .thumb:hover { box-shadow: 0 0 0 1px var(--text-tertiary); }
+  .thumb:focus-visible { outline-offset: 2px; }
+  .bare { position: absolute; left: 4px; bottom: 4px; padding: 0 var(--space-1); border-radius: var(--radius-xs); background: var(--bg-scrim); color: var(--text-primary); font-size: var(--type-sm-size); line-height: 18px; pointer-events: none; }
+  :global([data-theme='light']) .bare { background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); }
+  .range { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   @media (max-width: 767px) {
-    .grid {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
-    .ds-select {
-      width: 100%;
-    }
+    .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .ds-select { width: 100%; }
   }
 `;

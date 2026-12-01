@@ -1,8 +1,8 @@
 /**
- * The thresholds' sliders in their three homes: the rail's Thresholds section (from 1024 px; each explanation a
- * tooltip), the Thresholds panel's Overlap and Max detections (below 1024 px; each explanation a hint under it), and
- * the phone sheet's or the tablet popover's body.
+ * Threshold sliders in their three homes (desktop rail, narrow panels, and phone sheet / tablet popover)
+ * plus `DisplayToggles` (Labels, Scores, Ground truth).
  */
+import Check from '$icons/check';
 import { bindable, css } from 'fw';
 import Slider from '$lib/ui/Slider';
 import { tooltip } from '$lib/ui/tooltip';
@@ -21,18 +21,20 @@ interface SliderValues {
   maxDet?: number;
 }
 
+const noNms = (inline?: boolean) => (
+  <p class="no-nms" class:inline={!!inline}>
+    <span>Overlap (IoU)</span>
+    <span class="faint">Not used · end-to-end model</span>
+  </p>
+);
+
 /** Overlap and Max detections, with their hints (the Thresholds panel), or inline (a sheet's rows). */
 export function SecondarySliders(props: SliderValues & { inline: boolean; o2o?: boolean }) {
   const iou = bindable(props, 'iou', DEFAULTS.iou);
   const maxDet = bindable(props, 'maxDet', DEFAULTS.maxDet);
   return (
     <>
-      {props.o2o ? (
-        <p class="no-nms" class:inline={props.inline}>
-          <span>Overlap (IoU)</span>
-          <span class="faint">Not used · end-to-end model</span>
-        </p>
-      ) : (
+      {props.o2o ? noNms(props.inline) : (
         <div title={NMS_TIP}>
           <Slider inline={props.inline} label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} hint={IOU_HINT} />
         </div>
@@ -42,10 +44,7 @@ export function SecondarySliders(props: SliderValues & { inline: boolean; o2o?: 
   );
 }
 
-/**
- * The rail's thresholds: each explanation a tooltip on its slider. An end-to-end model has no NMS: its Overlap row
- * says so instead of offering a control that changes nothing.
- */
+/** The rail's thresholds: each explanation a tooltip on its slider. */
 export function RailThresholds(props: SliderValues & { o2o: boolean; perClassThresholds?: (() => JSX.Element) | null }) {
   const conf = bindable(props, 'conf', DEFAULTS.conf);
   const iou = bindable(props, 'iou', DEFAULTS.iou);
@@ -53,29 +52,18 @@ export function RailThresholds(props: SliderValues & { o2o: boolean; perClassThr
   return (
     <>
       <div class="r-sliders">
-        <span use:tooltip={CONF_HINT}>
-          <Slider label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} />
-        </span>
-        {props.o2o ? (
-          <p class="no-nms">
-            <span>Overlap (IoU)</span>
-            <span class="faint">Not used · end-to-end model</span>
-          </p>
-        ) : (
-          <span use:tooltip={`${IOU_HINT} ${NMS_TIP}`}>
-            <Slider label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} />
-          </span>
+        <span use:tooltip={CONF_HINT}><Slider label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} /></span>
+        {props.o2o ? noNms(false) : (
+          <span use:tooltip={`${IOU_HINT} ${NMS_TIP}`}><Slider label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} /></span>
         )}
-        <span use:tooltip={MAX_HINT}>
-          <Slider label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} />
-        </span>
+        <span use:tooltip={MAX_HINT}><Slider label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} /></span>
       </div>
       {props.perClassThresholds ? props.perClassThresholds() : null}
     </>
   );
 }
 
-/** The phone sheet's every threshold, or the tablet popover's Max detections; then per-class overrides, inference options and what is drawn on the image. */
+/** Phone sheet / tablet popover body: thresholds, per-class overrides, inference options, and display toggles. */
 export function MoreBody(
   props: SliderValues & {
     tablet: boolean;
@@ -93,12 +81,7 @@ export function MoreBody(
       <div class="more-sliders">
         {props.tablet ? (
           <>
-            {props.o2o ? (
-              <p class="no-nms inline">
-                <span>Overlap (IoU)</span>
-                <span class="faint">Not used · end-to-end model</span>
-              </p>
-            ) : null}
+            {props.o2o ? noNms(true) : null}
             <Slider inline label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} />
           </>
         ) : (
@@ -115,48 +98,53 @@ export function MoreBody(
   );
 }
 
+export interface DisplayTogglesProps {
+  labels?: boolean;
+  scores?: boolean;
+  truth?: boolean;
+  dataset: boolean;
+}
+
+/** What is drawn on the image: Labels, Scores and (a dataset image) Ground truth. */
+export function DisplayToggles(props: DisplayTogglesProps) {
+  const labels = bindable(props, 'labels', true);
+  const scores = bindable(props, 'scores', true);
+  const truth = bindable(props, 'truth', false);
+  const toggle = (label: string, on: () => boolean, set: (v: boolean) => void) => (
+    <button type="button" class="tog" class:on={on()} aria-pressed={on()} onclick={() => set(!on())}>
+      <span class="tog-box" aria-hidden="true">{on() ? <Check size={10} strokeWidth={3} /> : null}</span>
+      {label}
+    </button>
+  );
+  return (
+    <>
+      {toggle('Labels', () => labels.get(), (v) => labels.set(v))}
+      {toggle('Scores', () => scores.get(), (v) => scores.set(v))}
+      {props.dataset ? toggle('Ground truth', () => truth.get(), (v) => truth.set(v)) : null}
+    </>
+  );
+}
+
 css`
-  .r-sliders {
-    display: grid;
-    gap: var(--space-4);
+  .r-sliders { display: grid; gap: var(--space-4); }
+  .r-sliders > span { display: block; }
+  .r-sliders :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
+  .no-nms { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .no-nms.inline { align-items: center; min-height: 44px; }
+  .sheet-body { overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--space-4) var(--space-3); }
+  .more-sliders :global(.slider.inline) { grid-template-columns: 112px minmax(0, 1fr) 48px; min-height: 44px; }
+  .more-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 44px; margin-left: calc(-1 * var(--space-2)); }
+  .tog {
+    display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding: 0 var(--space-2);
+    border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap;
+    transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
   }
-  .r-sliders > span {
-    display: block;
-  }
-  /* Threshold values are numbers, not code: sans with tabular numerals. */
-  .r-sliders :global(output.val) {
-    font-family: var(--font-sans);
-    font-variant-numeric: tabular-nums;
-  }
-  .no-nms {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: var(--space-2);
-    font-size: var(--type-sm-size);
-    color: var(--text-secondary);
-  }
-  .no-nms.inline {
-    align-items: center;
-    min-height: 44px;
-  }
-  .sheet-body {
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 0 var(--space-4) var(--space-3);
-  }
-  /* One label column and one value column: every track (the pinned Confidence, the sheet's three) starts and ends at
-     the same x. */
-  .more-sliders :global(.slider.inline) {
-    grid-template-columns: 112px minmax(0, 1fr) 48px;
-    min-height: 44px;
-  }
-  .more-toggles {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
-    min-height: 44px;
-    margin-left: calc(-1 * var(--space-2));
+  .tog:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .tog.on { color: var(--text-primary); }
+  .tog-box { display: grid; place-items: center; width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px var(--line-control); }
+  .tog.on .tog-box { background: var(--text-primary); color: var(--text-inverse); box-shadow: none; }
+  :global(.show) .tog:first-child { margin-left: calc(-1 * var(--space-2)); }
+  @media (pointer: coarse) {
+    :global(.more-toggles) .tog { height: 44px; }
   }
 `;

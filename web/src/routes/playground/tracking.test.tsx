@@ -11,7 +11,7 @@ import { pendingBlobRevokeCount, revokePendingBlobUrls, toCsv } from '$lib/table
 import { toast } from '$lib/ui/toast';
 import { drawAnnotations } from './export';
 import MediaBar from './MediaBar';
-import PlaygroundTiming from './PlaygroundTiming';
+import { PlaygroundTiming } from './TimingBar';
 import ResultsPanel from './ResultsPanel';
 import {
   cleanupPlayground,

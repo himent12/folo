@@ -6,14 +6,6 @@ export default function Swatch(props: { color: string }) {
 }
 
 css`
-  .sw {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    flex-shrink: 0;
-  }
-  /* Class marks keep the palette hue in both themes; a hairline edge holds pale hues on light surfaces. */
-  :global([data-theme='light']) .sw {
-    box-shadow: inset 0 0 0 1px #0a0e1433;
-  }
+  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+  :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
 `;
