@@ -1,13 +1,12 @@
 //! A run's log panel: its lines, level and search filters, truncation notice, keyboard scrolling and copying.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::{RunDivExt, flex_panel, hbetween, hstack, hwrap, nbsp_count, scroll_key_offset};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
 use crate::app::{FoloApp, LogFilter, act};
 use crate::controls::Btn;
@@ -16,24 +15,23 @@ use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
-/// Maximum matching lines rendered in the scrollback at once (tail window).
 pub(crate) const LOG_DISPLAY_CAP: usize = 300;
+const LOG_LINE: f32 = 21.;
+const LOG_H: f32 = 372.;
 
-/// Cached per-run log level counts and filtered line indices, invalidated when the run, log
-/// revision, line buffer identity, level filter, or search query changes. Avoids per-frame O(N)
-/// lowercase string allocations while scrolling or repainting a run page.
+type BufKey = (String, u64, usize, usize);
+
 #[derive(Default)]
 pub(crate) struct LogFilterCache {
-    counts_key: Option<(String, u64, usize, usize)>,
+    counts_key: Option<BufKey>,
     counts: (usize, usize),
-    filter_key: Option<(String, u64, usize, usize, LogFilter, String)>,
+    filter_key: Option<(BufKey, LogFilter, String)>,
     indices: Vec<usize>,
     #[cfg(test)]
     recomputes: usize,
 }
 
 impl LogFilterCache {
-    /// Ensures cached level counts and filtered line indices match the given inputs.
     pub(crate) fn ensure(
         &mut self,
         run_id: &str,
@@ -42,22 +40,15 @@ impl LogFilterCache {
         filter: LogFilter,
         query: &str,
     ) {
-        let ptr = lines.as_ptr() as usize;
-        let len = lines.len();
-        let counts_hit = self
-            .counts_key
-            .as_ref()
-            .is_some_and(|(id, rev, p, l)| id == run_id && *rev == log_rev && *p == ptr && *l == len);
-        if !counts_hit {
+        let (ptr, len) = (lines.as_ptr() as usize, lines.len());
+        let matches_buf = |k: &BufKey| k.0 == run_id && k.1 == log_rev && k.2 == ptr && k.3 == len;
+        if !self.counts_key.as_ref().is_some_and(matches_buf) {
             self.counts = level_counts(lines);
-            self.counts_key = Some((run_id.to_string(), log_rev, ptr, len));
+            self.counts_key = Some((run_id.into(), log_rev, ptr, len));
         }
-        let filter_hit = self.filter_key.as_ref().is_some_and(|(id, rev, p, l, f, q)| {
-            id == run_id && *rev == log_rev && *p == ptr && *l == len && *f == filter && q == query
-        });
-        if !filter_hit {
+        if !self.filter_key.as_ref().is_some_and(|(b, f, q)| matches_buf(b) && *f == filter && q == query) {
             self.indices = filter_log_indices(lines, filter, query);
-            self.filter_key = Some((run_id.to_string(), log_rev, ptr, len, filter, query.to_string()));
+            self.filter_key = Some(((run_id.into(), log_rev, ptr, len), filter, query.into()));
             #[cfg(test)]
             {
                 self.recomputes += 1;
@@ -68,23 +59,25 @@ impl LogFilterCache {
     pub(crate) fn counts(&self) -> (usize, usize) {
         self.counts
     }
-
     pub(crate) fn indices(&self) -> &[usize] {
         &self.indices
     }
-
     pub(crate) fn clear(&mut self) {
-        self.counts_key = None;
-        self.counts = (0, 0);
-        self.filter_key = None;
+        (self.counts_key, self.counts, self.filter_key) = (None, (0, 0), None);
         self.indices.clear();
     }
 }
 
+fn level_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "DBG",
+        LogLevel::Info => "INF",
+        LogLevel::Warn => "WRN",
+        LogLevel::Error => "ERR",
+    }
+}
+
 impl FoloApp {
-    /// The log panel. `beside`: it sits beside Config, so its scrollback takes the row's height
-    /// (at least its usual 372 px, or 220 px when sharing the column with Checkpoint CLI); stacked,
-    /// it is 372 px tall.
     pub(super) fn logs_panel(
         &mut self,
         r: &Run,
@@ -97,7 +90,6 @@ impl FoloApp {
         let filter = self.log_filter;
         let query = self.log_search.read(cx).text().to_string();
         let filtered = filter != LogFilter::All || !query.trim().is_empty();
-        // The scrollback is one Tab stop: arrows step a line, Page Up/Down a screen, Home/End the ends.
         let log_fh = self.fh("log-scroll", cx);
         let log_ring = self.ring(&log_fh, window);
         if log_ring {
@@ -108,108 +100,86 @@ impl FoloApp {
             self.log_cache.ensure(&r.id, self.store.log_rev, &hist.lines, filter, &query);
         }
         let logs_failed = self.store.logs.get(&r.id).is_some_and(|l| l.error().is_some());
-        let retry_anchor = match self.passing_stop("run-logs-retry", logs_failed, cx) {
-            Some(fh) if !logs_failed => Some(div().track_focus(&fh)),
-            _ => None,
-        };
+        let retry_anchor = self.passing_anchor("run-logs-retry", logs_failed, cx);
+
         let (notice, copy_btn, warns, errors, body) = match self.store.logs.get(&r.id) {
             Some(Load::Ready(hist)) => {
-                let total_in_buf = hist.lines.len();
-                let dropped = hist.dropped;
+                let (total_in_buf, dropped) = (hist.lines.len(), hist.dropped);
                 let (warns, errors) = self.log_cache.counts();
                 let shown = self.log_cache.indices();
                 let matched = shown.len();
                 let start = matched.saturating_sub(LOG_DISPLAY_CAP);
-                let displayed = matched - start;
-                let notice = truncation_notice(total_in_buf, dropped, matched, displayed, filtered);
-                let copy_btn = if total_in_buf == 0 {
-                    None
-                } else if matched == 0 {
-                    Some(
-                        self.button_disabled(
-                            "log-copy",
-                            "Copy matching",
-                            Btn::Secondary,
-                            Some("icons/copy.svg"),
-                            "No matching log lines to copy",
-                            window,
-                            cx,
-                        )
-                        .into_any_element(),
-                    )
-                } else {
-                    let rid = r.id.clone();
-                    let label = if filtered { "Copy matching" } else { "Copy log" };
-                    let tip_msg = if filtered {
-                        format!("Copy {}", counted(matched as u64, "matching log line", "matching log lines"))
-                    } else if dropped > 0 {
-                        format!(
-                            "Copy the latest {}",
-                            counted(matched as u64, "loaded log line", "loaded log lines")
-                        )
-                    } else {
-                        format!("Copy {}", counted(matched as u64, "log line", "log lines"))
-                    };
-                    Some(
-                        self.button(
-                            "log-copy",
-                            label,
-                            Btn::Secondary,
-                            Some("icons/copy.svg"),
-                            window,
-                            cx,
-                            act(move |this, _, cx| this.copy_log(&rid, cx)),
-                        )
-                        .tooltip(crate::controls::tip(tip_msg, None))
-                        .into_any_element(),
-                    )
-                };
+                let notice = truncation_notice(total_in_buf, dropped, matched, matched - start, filtered);
                 let empty_msg =
                     empty_log_message(total_in_buf, dropped, r.status.is_active(), filter, &query);
-                let clear_btn = (total_in_buf > 0 && matched == 0).then(|| {
-                    self.button(
-                        "log-clear-filters",
-                        "Clear filters",
-                        Btn::Secondary,
-                        None,
-                        window,
-                        cx,
-                        act(|this, w, cx| {
+                let (copy_btn, clear_btn) = {
+                    let mut ui = self.ui_ctx(window, cx);
+                    let copy = if total_in_buf == 0 {
+                        None
+                    } else if matched == 0 {
+                        Some(
+                            ui.dis(
+                                "log-copy",
+                                "Copy matching",
+                                Btn::Secondary,
+                                Some("icons/copy.svg"),
+                                "No matching log lines to copy",
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        let rid = r.id.clone();
+                        let label = if filtered { "Copy matching" } else { "Copy log" };
+                        let tip_msg = if filtered {
+                            format!(
+                                "Copy {}",
+                                counted(matched as u64, "matching log line", "matching log lines")
+                            )
+                        } else if dropped > 0 {
+                            format!(
+                                "Copy the latest {}",
+                                counted(matched as u64, "loaded log line", "loaded log lines")
+                            )
+                        } else {
+                            format!("Copy {}", counted(matched as u64, "log line", "log lines"))
+                        };
+                        Some(
+                            ui.sec_tip(
+                                "log-copy",
+                                label,
+                                Some("icons/copy.svg"),
+                                tip_msg,
+                                move |this, _, cx| this.copy_log(&rid, cx),
+                            )
+                            .into_any_element(),
+                        )
+                    };
+                    let clear = (total_in_buf > 0 && matched == 0).then(|| {
+                        ui.sec("log-clear-filters", "Clear filters", None, |this, w, cx| {
                             this.log_filter = LogFilter::All;
                             this.log_search.update(cx, |i, cx| i.set_text("", cx));
                             this.log_follow = true;
                             this.log_scroll.scroll_to_bottom();
                             w.focus(&this.log_search.read(cx).focus_handle(cx));
                             cx.notify();
-                        }),
-                    )
-                });
+                        })
+                    });
+                    (copy, clear)
+                };
                 let scroll = div()
                     .relative()
                     .flex_1()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .child(
                         div()
                             .id("log-scroll")
                             .track_focus(&log_fh)
                             .on_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
-                                let s = &this.log_scroll;
-                                let (y, max) = (-s.offset().y, s.max_offset().height);
-                                let page = (s.bounds().size.height - px(LOG_LINE)).max(px(LOG_LINE));
-                                let to = match ev.keystroke.key.as_str() {
-                                    "up" => y - px(LOG_LINE),
-                                    "down" => y + px(LOG_LINE),
-                                    "pageup" => y - page,
-                                    "pagedown" => y + page,
-                                    "home" => px(0.),
-                                    "end" => max,
-                                    _ => return,
+                                let Some((to, max)) =
+                                    scroll_key_offset(&this.log_scroll, LOG_LINE, &ev.keystroke.key)
+                                else {
+                                    return;
                                 };
-                                let to = to.clamp(px(0.), max);
-                                s.set_offset(folo_ui::point(s.offset().x, -to));
-                                // The key decides following now (a reflow before the next frame
-                                // could otherwise hide the move).
                                 this.log_follow = max - to < px(8.);
                                 this.log_last_y = to;
                                 cx.stop_propagation();
@@ -226,49 +196,38 @@ impl FoloApp {
                             .py(px(10.))
                             .when(shown.is_empty(), |d| {
                                 d.child(
-                                    div()
-                                        .px(px(16.))
-                                        .py(px(4.))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(10.))
+                                    hwrap(10.)
+                                        .pad_xy(16., 4.)
                                         .child(text(ty::SM, t.text_tertiary).child(empty_msg))
                                         .children(clear_btn),
                                 )
                             })
                             .children(shown[start..].iter().map(|&idx| {
                                 let l = &hist.lines[idx];
-                                let (tag, color) = match l.level {
-                                    LogLevel::Debug => ("DBG", t.text_tertiary),
-                                    LogLevel::Info => ("INF", t.text_tertiary),
-                                    LogLevel::Warn => ("WRN", t.warning_text),
-                                    LogLevel::Error => ("ERR", t.danger_text),
+                                let color = match l.level {
+                                    LogLevel::Debug | LogLevel::Info => t.text_tertiary,
+                                    LogLevel::Warn => t.warning_text,
+                                    LogLevel::Error => t.danger_text,
                                 };
                                 let clock = time::parse(&l.t).map(time::local_clock).unwrap_or_default();
                                 div()
                                     .flex()
                                     .gap(px(12.))
-                                    .px(px(16.))
-                                    .py(px(2.))
+                                    .pad_xy(16., 2.)
                                     .font_family(crate::theme::MONO)
                                     .text_size(px(ty::SM.size))
                                     .line_height(px(17.))
                                     .when(l.level == LogLevel::Error, |d| d.bg(t.danger_muted))
                                     .child(div().flex_none().text_color(t.text_tertiary).child(clock))
-                                    .child(div().flex_none().w(px(24.)).text_color(color).child(tag))
+                                    .child(div().w_fix(24.).text_color(color).child(level_tag(l.level)))
                                     .child(
-                                        // Long entries wrap under the message column, so nothing is clipped.
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .grow_min0()
                                             .text_color(if l.level == LogLevel::Debug {
                                                 t.text_tertiary
                                             } else {
                                                 t.text_secondary
                                             })
-                                            // Fields wrap as whole units, a space apart; a field
-                                            // longer than the column still wraps inside itself.
                                             .flex()
                                             .flex_wrap()
                                             .gap_x(px(7.))
@@ -282,55 +241,29 @@ impl FoloApp {
                                     )
                             })),
                     )
-                    // Lines above the window fade at its top; at the start of the log, none do.
                     .children(log_chrome)
                     .when(log_ring, |d| d.child(crate::app::focus_ring(&t, radius::SM)))
                     .into_any_element();
                 (notice, copy_btn, warns, errors, scroll)
             }
             Some(Load::Failed(e)) => {
-                let msg = e.message.clone();
-                let rid = r.id.clone();
-                let retry = self.button(
-                    "run-logs-retry",
-                    "Retry",
-                    Btn::Secondary,
-                    Some("icons/refresh-cw.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.retry_logs(&rid, cx)),
-                );
-                (
-                    None,
-                    None,
-                    0,
-                    0,
-                    div()
-                        .p(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(text(ty::SM, t.danger_text).flex_1().min_w_0().whitespace_normal().child(msg))
-                        .child(retry)
-                        .into_any_element(),
-                )
+                let (msg, rid) = (e.message.clone(), r.id.clone());
+                let body =
+                    self.ui_ctx(window, cx)
+                        .retry_row(&t, "run-logs-retry", msg, move |this, _, cx| this.retry_logs(&rid, cx));
+                (None, None, 0, 0, body)
             }
             _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).into_any_element()),
         };
-        // Follow the tail; scrolling up pauses it, scrolling back to the bottom resumes. Decided
-        // only when the offset moved, so a reflow (a wrapped line after a resize) doesn't pause it.
+
         let switched = self.log_run.as_deref() != Some(r.id.as_str());
         if switched {
-            self.log_run = Some(r.id.clone());
-            self.log_follow = true;
-            self.log_last_y = -self.log_scroll.offset().y;
+            (self.log_run, self.log_follow, self.log_last_y) =
+                (Some(r.id.clone()), true, -self.log_scroll.offset().y);
         }
         let (y, max) = (-self.log_scroll.offset().y, self.log_scroll.max_offset().height);
         if !switched && y != self.log_last_y {
-            // Tighter than one keyboard line (21 px), so a single Up press pauses following.
-            self.log_follow = max - y < px(8.);
-            self.log_last_y = y;
+            (self.log_follow, self.log_last_y) = (max - y < px(8.), y);
         }
         let rev = self.store.log_rev;
         if self.log_follow && (switched || rev != self.log_seen || max - y >= px(8.)) {
@@ -338,39 +271,31 @@ impl FoloApp {
         }
         self.log_seen = rev;
         let at_bottom = self.log_follow;
-        // A count reads in tertiary after its label (the no-break space marks it).
-        let count = |label: &str, n: usize| format!("{label}\u{a0}{}", crate::ui::int(n as u64));
+
         let filters = [LogFilter::All, LogFilter::Warn, LogFilter::Error];
-        let levels = self.segmented(
+        let (warn_lbl, err_lbl) =
+            (nbsp_count("Warn", int(warns as u64)), nbsp_count("Error", int(errors as u64)));
+        let levels = self.ui_ctx(window, cx).seg(
             "log-level",
-            &["All", &count("Warn", warns), &count("Error", errors)],
+            &["All", &warn_lbl, &err_lbl],
             filters.iter().position(|f| *f == filter).unwrap_or(0),
-            window,
-            cx,
-            Rc::new(move |this, i, _, _| {
+            move |this, i, _, _| {
                 this.log_filter = filters[i];
-                // A new filter starts at the newest lines, following.
                 this.log_follow = true;
                 this.log_scroll.scroll_to_bottom();
-            }),
+            },
         );
         let search = self.search_field("log-search", self.log_search.clone(), 210., window, cx);
         let follow = if r.status != RunStatus::Running {
             div().into_any_element()
         } else if at_bottom {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
+            hstack(6.)
                 .child(dot(t.accent_fill(), 6., true, "log-live"))
                 .child(text(ty::SM, t.text_tertiary).child("Following"))
                 .into_any_element()
         } else {
-            let el = div()
+            let el = hstack(4.)
                 .id("log-resume")
-                .flex()
-                .items_center()
-                .gap(px(4.))
                 .px(px(6.))
                 .h(px(20.))
                 .rounded(px(radius::SM))
@@ -393,38 +318,19 @@ impl FoloApp {
             )
             .into_any_element()
         };
-        let toolbar = div()
-            .px(px(16.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(t.line_subtle)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(levels)
-            .child(search);
-        panel(&t)
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
+        let toolbar = hbetween(8.).pad_xy(16., 8.).rule_b(&t).child(levels).child(search);
+
+        flex_panel(&t)
             .overflow_hidden()
-            .child(
-                panel_header(&t, "Logs")
-                    .child(div().flex().items_center().gap(px(12.)).child(follow).children(copy_btn)),
-            )
+            .child(panel_header(&t, "Logs").child(hstack(12.).child(follow).children(copy_btn)))
             .child(toolbar)
             .children(retry_anchor)
             .when_some(notice, |d, msg| {
                 d.child(
                     div()
                         .id("log-truncation-notice")
-                        .px(px(16.))
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(t.line_subtle)
+                        .pad_xy(16., 6.)
+                        .rule_b(&t)
                         .bg(t.bg_panel)
                         .flex()
                         .items_start()
@@ -434,17 +340,13 @@ impl FoloApp {
                             12.,
                             t.text_tertiary,
                         )))
-                        .child(
-                            text(ty::SM, t.text_tertiary).flex_1().min_w_0().whitespace_normal().child(msg),
-                        ),
+                        .child(text(ty::SM, t.text_tertiary).grow_min0().whitespace_normal().child(msg)),
                 )
             })
             .child(body)
             .into_any_element()
     }
 
-    /// Puts the run's currently filtered log lines on the clipboard, one line per entry as shown
-    /// (local time, level, message).
     pub(crate) fn copy_log(&mut self, id: &str, cx: &mut Context<Self>) {
         let query = self.log_search.read(cx).text().to_string();
         let filtered = self.log_filter != LogFilter::All || !query.trim().is_empty();
@@ -459,37 +361,30 @@ impl FoloApp {
             return;
         }
         let shown: Vec<&LogLine> = indices.iter().map(|&i| &hist.lines[i]).collect();
-        let text = format_log_lines(&shown);
-        let n = shown.len() as u64;
-        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(text));
+        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(format_log_lines(&shown)));
         let label = if filtered {
-            counted(n, "matching log line", "matching log lines")
+            counted(shown.len() as u64, "matching log line", "matching log lines")
         } else {
-            counted(n, "log line", "log lines")
+            counted(shown.len() as u64, "log line", "log lines")
         };
         self.toast(Tone::Neutral, format!("Copied {label}"), None, cx);
     }
 }
 
-/// Formats log lines for the clipboard (local time, level tag, message).
 pub(crate) fn format_log_lines(lines: &[&LogLine]) -> String {
     lines
         .iter()
         .map(|l| {
-            let clock = time::parse(&l.t).map(time::local_clock).unwrap_or_default();
-            let level = match l.level {
-                LogLevel::Debug => "DBG",
-                LogLevel::Info => "INF",
-                LogLevel::Warn => "WRN",
-                LogLevel::Error => "ERR",
-            };
-            format!("{clock} {level} {}\n", l.message)
+            format!(
+                "{} {} {}\n",
+                time::parse(&l.t).map(time::local_clock).unwrap_or_default(),
+                level_tag(l.level),
+                l.message
+            )
         })
         .collect()
 }
 
-/// Whether `q` (trimmed, lowercased) matches `level`'s severity token (`ERROR`/`ERR`, `WARN`/`WRN`,
-/// `INFO`/`INF`, `DEBUG`/`DBG`).
 fn level_matches_query(level: LogLevel, q: &str) -> bool {
     match level {
         LogLevel::Debug => matches!(q, "dbg" | "debug"),
@@ -499,11 +394,9 @@ fn level_matches_query(level: LogLevel, q: &str) -> bool {
     }
 }
 
-/// Indices into `lines` matching `filter` and optional case-insensitive search across severity
-/// level tokens and message text (with `/` / `\` path normalization).
 pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
-    let q_slash = if q.contains('\\') { Some(q.replace('\\', "/")) } else { None };
+    let q_slash = q.contains('\\').then(|| q.replace('\\', "/"));
     let q_norm = q_slash.as_deref().unwrap_or(&q);
     lines
         .iter()
@@ -516,22 +409,19 @@ pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &s
                 return Some(i);
             }
             let lower = l.message.to_lowercase();
-            let hit = lower.contains(&q)
+            (lower.contains(&q)
                 || (q_slash.is_some() && lower.contains(q_norm))
-                || (lower.contains('\\') && lower.replace('\\', "/").contains(q_norm));
-            hit.then_some(i)
+                || (lower.contains('\\') && lower.replace('\\', "/").contains(q_norm)))
+            .then_some(i)
         })
         .collect()
 }
 
-/// Filters log lines by severity level and optional case-insensitive substring search.
 #[cfg(test)]
 pub(crate) fn filter_log_lines<'a>(lines: &'a [LogLine], filter: LogFilter, query: &str) -> Vec<&'a LogLine> {
     filter_log_indices(lines, filter, query).into_iter().map(|i| &lines[i]).collect()
 }
 
-/// Empty-state message for the log scrollback, distinguishing 0-line logs from filter/search misses
-/// and scoping level-only misses to the loaded history when earlier lines were omitted.
 pub(crate) fn empty_log_message(
     total_lines: usize,
     dropped: u64,
@@ -558,8 +448,6 @@ pub(crate) fn empty_log_message(
     }
 }
 
-/// Banner text when earlier log lines are omitted by the server limit, the client ring buffer, or
-/// the 300-line display tail window.
 pub(crate) fn truncation_notice(
     buf_len: usize,
     dropped: u64,
@@ -567,75 +455,59 @@ pub(crate) fn truncation_notice(
     displayed: usize,
     filtered: bool,
 ) -> Option<String> {
-    let hidden_display = matched.saturating_sub(displayed) as u64;
+    let hidden = matched.saturating_sub(displayed) as u64;
     if filtered {
-        if hidden_display > 0 && dropped > 0 {
-            Some(format!(
+        match (hidden > 0, dropped > 0) {
+            (true, true) => Some(format!(
                 "Showing the latest {} of {} matching lines ({} earlier omitted from history).",
                 int(displayed as u64),
                 int(matched as u64),
                 int(dropped)
-            ))
-        } else if hidden_display > 0 {
-            Some(format!(
+            )),
+            (true, false) => Some(format!(
                 "Showing the latest {} of {} matching lines.",
                 int(displayed as u64),
                 int(matched as u64)
-            ))
-        } else if dropped > 0 {
-            Some(format!(
+            )),
+            (false, true) => Some(format!(
                 "Filtered over the latest {} lines ({} earlier omitted from history).",
                 int(buf_len as u64),
                 int(dropped)
-            ))
-        } else {
-            None
+            )),
+            (false, false) => None,
         }
     } else {
-        let omitted = dropped.saturating_add(hidden_display);
-        if omitted > 0 {
-            let total = dropped.saturating_add(buf_len as u64);
-            Some(format!(
+        let omitted = dropped.saturating_add(hidden);
+        (omitted > 0).then(|| {
+            format!(
                 "Showing the latest {} of {} lines ({} earlier omitted).",
                 int(displayed as u64),
-                int(total),
+                int(dropped.saturating_add(buf_len as u64)),
                 int(omitted)
-            ))
-        } else {
-            None
-        }
+            )
+        })
     }
 }
 
-/// A log message as shown: Windows paths with `/`, split into its " · " fields, each but the
-/// first led by its dot (a wrapped line starts "· mAP50 0.745" instead of ending on "·").
-/// Rows lay the fields out unbroken in a wrapping row, so a long entry breaks between fields,
-/// never inside "mAP50 0.745" (the line wrapper breaks before any non-word character, so a
-/// no-break space can't hold a pair together).
 fn log_fields(s: &str) -> Vec<String> {
-    let s = slash_paths(s);
-    s.split(" · ").enumerate().map(|(i, f)| if i > 0 { format!("· {f}") } else { f.to_string() }).collect()
+    slash_paths(s)
+        .split(" · ")
+        .enumerate()
+        .map(|(i, f)| if i > 0 { format!("· {f}") } else { f.into() })
+        .collect()
 }
 
-/// `D:\data\x.folo` → `D:/data/x.folo`: only whitespace-separated words that start with a drive
-/// (a letter, `:`, a separator) change, so a Unix path or escaped text with `\` keeps it.
 fn slash_paths(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.into();
+    }
     let drive = |w: &str| {
         let b = w.trim_start_matches(['"', '\'', '(']).as_bytes();
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
     };
-    if !s.contains('\\') {
-        return s.to_string();
-    }
-    s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.to_string() }).collect()
+    s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.into() }).collect()
 }
 
-/// One log line with its padding: an arrow key's scroll step in the log.
-const LOG_LINE: f32 = 21.;
-/// The scrollback's height stacked, and its least beside Config.
-const LOG_H: f32 = 372.;
-
-/// Whether the level filter shows a line: Warn shows warnings and errors, Error errors alone.
 fn shows(filter: LogFilter, level: LogLevel) -> bool {
     match filter {
         LogFilter::All => true,
@@ -644,7 +516,6 @@ fn shows(filter: LogFilter, level: LogLevel) -> bool {
     }
 }
 
-/// The log's warnings and its errors, as the filter's counts say them.
 fn level_counts(lines: &[LogLine]) -> (usize, usize) {
     let n = |lv: LogLevel| lines.iter().filter(|l| l.level == lv).count();
     (n(LogLevel::Warn), n(LogLevel::Error))
@@ -654,148 +525,116 @@ fn level_counts(lines: &[LogLine]) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_level_filter_shows_warnings_and_up_or_errors_alone_and_counts_each() {
-        let line = |level| LogLine { t: String::new(), level, message: String::new() };
-        let lines =
-            [LogLevel::Info, LogLevel::Warn, LogLevel::Debug, LogLevel::Error, LogLevel::Warn].map(line);
-        assert_eq!(level_counts(&lines), (2, 1));
-        let n = |f| lines.iter().filter(|l| shows(f, l.level)).count();
-        assert_eq!((n(LogFilter::All), n(LogFilter::Warn), n(LogFilter::Error)), (5, 3, 1));
+    fn ln(level: LogLevel, message: &str) -> LogLine {
+        LogLine { t: String::new(), level, message: message.into() }
     }
 
     #[test]
-    fn search_and_level_filters_combine_and_match_normalized_windows_paths() {
+    fn filter_counts_search_and_cache() {
+        let lvl = [LogLevel::Info, LogLevel::Warn, LogLevel::Debug, LogLevel::Error, LogLevel::Warn]
+            .map(|l| ln(l, ""));
+        assert_eq!(level_counts(&lvl), (2, 1));
+        assert_eq!(
+            (
+                lvl.iter().filter(|l| shows(LogFilter::All, l.level)).count(),
+                lvl.iter().filter(|l| shows(LogFilter::Warn, l.level)).count(),
+                lvl.iter().filter(|l| shows(LogFilter::Error, l.level)).count()
+            ),
+            (5, 3, 1)
+        );
+
         let lines = vec![
-            LogLine {
-                t: String::new(),
-                level: LogLevel::Info,
-                message: "loaded weights from C:\\Program Files\\FOLO\\models\\best.folo".into(),
-            },
-            LogLine { t: String::new(), level: LogLevel::Warn, message: "lr warmup spike detected".into() },
-            LogLine {
-                t: String::new(),
-                level: LogLevel::Error,
-                message: "GPU Out Of Memory during batch 16".into(),
-            },
+            ln(LogLevel::Info, "loaded weights from C:\\Program Files\\FOLO\\models\\best.folo"),
+            ln(LogLevel::Warn, "lr warmup spike detected"),
+            ln(LogLevel::Error, "GPU Out Of Memory during batch 16"),
         ];
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "C:/Program Files/FOLO/models").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "C:\\Program Files\\FOLO").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "out of memory").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::Warn, "WARMUP").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::Error, "warmup").len(), 0);
-        // Severity level tokens match case-insensitively without false positives on short substrings.
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "ERROR").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "err").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "WARN").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "wrn").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "INFO").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::All, "inf").len(), 1);
-        assert_eq!(filter_log_lines(&lines, LogFilter::Error, "INFO").len(), 0);
-        // Searching for "in" does not match Info lines whose message lacks "in".
-        let plain = vec![LogLine { t: String::new(), level: LogLevel::Info, message: "epoch 1 done".into() }];
-        assert_eq!(filter_log_lines(&plain, LogFilter::All, "in").len(), 0);
-    }
+        for (f, q, want) in [
+            (LogFilter::All, "C:/Program Files/FOLO/models", 1),
+            (LogFilter::All, "C:\\Program Files\\FOLO", 1),
+            (LogFilter::All, "out of memory", 1),
+            (LogFilter::Warn, "WARMUP", 1),
+            (LogFilter::Error, "warmup", 0),
+            (LogFilter::All, "ERROR", 1),
+            (LogFilter::All, "err", 1),
+            (LogFilter::All, "WARN", 1),
+            (LogFilter::All, "wrn", 1),
+            (LogFilter::All, "INFO", 1),
+            (LogFilter::All, "inf", 1),
+            (LogFilter::Error, "INFO", 0),
+        ] {
+            assert_eq!(filter_log_lines(&lines, f, q).len(), want, "{f:?} {q:?}");
+        }
+        assert_eq!(filter_log_lines(&[ln(LogLevel::Info, "epoch 1 done")], LogFilter::All, "in").len(), 0);
 
-    #[test]
-    fn log_filter_cache_reuses_results_until_key_changes() {
-        let mut lines = vec![
-            LogLine { t: String::new(), level: LogLevel::Info, message: "epoch 1".into() },
-            LogLine { t: String::new(), level: LogLevel::Warn, message: "slow io".into() },
-            LogLine { t: String::new(), level: LogLevel::Error, message: "oom".into() },
-        ];
+        let mut cl =
+            vec![ln(LogLevel::Info, "epoch 1"), ln(LogLevel::Warn, "slow io"), ln(LogLevel::Error, "oom")];
         let mut cache = LogFilterCache::default();
-        cache.ensure("run_1", 1, &lines, LogFilter::All, "ERROR");
-        assert_eq!(cache.counts(), (1, 1));
-        assert_eq!(cache.indices(), &[2]);
+        cache.ensure("run_1", 1, &cl, LogFilter::All, "ERROR");
+        assert_eq!((cache.counts(), cache.indices(), cache.recomputes), ((1, 1), &[2][..], 1));
+        cache.ensure("run_1", 1, &cl, LogFilter::All, "ERROR");
         assert_eq!(cache.recomputes, 1);
-
-        // Identical key: cache hit, no recompute.
-        cache.ensure("run_1", 1, &lines, LogFilter::All, "ERROR");
-        assert_eq!(cache.recomputes, 1);
-
-        // Query change recomputes indices but keeps level counts.
-        cache.ensure("run_1", 1, &lines, LogFilter::Warn, "");
-        assert_eq!(cache.indices(), &[1, 2]);
-        assert_eq!(cache.recomputes, 2);
-
-        // Filter change recomputes.
-        cache.ensure("run_1", 1, &lines, LogFilter::Error, "");
-        assert_eq!(cache.indices(), &[2]);
-        assert_eq!(cache.recomputes, 3);
-
-        // New log revision recomputes counts and indices.
-        lines.push(LogLine { t: String::new(), level: LogLevel::Error, message: "cuda fail".into() });
-        cache.ensure("run_1", 2, &lines, LogFilter::Error, "");
-        assert_eq!(cache.counts(), (1, 2));
-        assert_eq!(cache.indices(), &[2, 3]);
-        assert_eq!(cache.recomputes, 4);
-
-        // Different run with same rev invalidates cache.
-        cache.ensure("run_2", 2, &lines, LogFilter::Error, "");
+        cache.ensure("run_1", 1, &cl, LogFilter::Warn, "");
+        assert_eq!((cache.indices(), cache.recomputes), (&[1, 2][..], 2));
+        cache.ensure("run_1", 1, &cl, LogFilter::Error, "");
+        assert_eq!((cache.indices(), cache.recomputes), (&[2][..], 3));
+        cl.push(ln(LogLevel::Error, "cuda fail"));
+        cache.ensure("run_1", 2, &cl, LogFilter::Error, "");
+        assert_eq!((cache.counts(), cache.indices(), cache.recomputes), ((1, 2), &[2, 3][..], 4));
+        cache.ensure("run_2", 2, &cl, LogFilter::Error, "");
         assert_eq!(cache.recomputes, 5);
     }
 
     #[test]
-    fn empty_log_messages_distinguish_zero_lines_from_filters_and_search() {
-        assert_eq!(empty_log_message(0, 0, true, LogFilter::All, ""), "No log entries yet.");
-        assert_eq!(empty_log_message(0, 0, false, LogFilter::All, ""), "No log entries in this run.");
+    fn empty_messages_notices_fields_and_windows_paths() {
+        for (total, dropped, active, f, q, want) in [
+            (0, 0, true, LogFilter::All, "", "No log entries yet."),
+            (0, 0, false, LogFilter::All, "", "No log entries in this run."),
+            (10, 0, true, LogFilter::Warn, "", "No warnings or errors in this run's log."),
+            (10, 50, true, LogFilter::Warn, "", "No warnings or errors in the loaded log lines."),
+            (10, 0, true, LogFilter::Error, "", "No errors in this run's log."),
+            (10, 50, true, LogFilter::Error, "", "No errors in the loaded log lines."),
+            (10, 0, true, LogFilter::All, "oom", "No log lines match your search."),
+            (10, 0, true, LogFilter::Warn, "oom", "No warnings or errors match your search."),
+            (10, 0, true, LogFilter::Error, "oom", "No errors match your search."),
+        ] {
+            assert_eq!(empty_log_message(total, dropped, active, f, q), want);
+        }
+        for (buf, dropped, matched, disp, filt, want) in [
+            (50, 0, 50, 50, false, None),
+            (500, 0, 500, 300, false, Some("Showing the latest 300 of 500 lines (200 earlier omitted).")),
+            (
+                1000,
+                400,
+                1000,
+                300,
+                false,
+                Some("Showing the latest 300 of 1,400 lines (1,100 earlier omitted)."),
+            ),
+            (
+                1000,
+                400,
+                12,
+                12,
+                true,
+                Some("Filtered over the latest 1,000 lines (400 earlier omitted from history)."),
+            ),
+            (1000, 0, 450, 300, true, Some("Showing the latest 300 of 450 matching lines.")),
+            (
+                1000,
+                200,
+                450,
+                300,
+                true,
+                Some("Showing the latest 300 of 450 matching lines (200 earlier omitted from history)."),
+            ),
+        ] {
+            assert_eq!(truncation_notice(buf, dropped, matched, disp, filt).as_deref(), want);
+        }
         assert_eq!(
-            empty_log_message(10, 0, true, LogFilter::Warn, ""),
-            "No warnings or errors in this run's log."
+            log_fields("epoch 32/100 · mAP50-95 0.594 · mAP50 0.745 · 14.3 s"),
+            ["epoch 32/100", "· mAP50-95 0.594", "· mAP50 0.745", "· 14.3 s"]
         );
-        assert_eq!(
-            empty_log_message(10, 50, true, LogFilter::Warn, ""),
-            "No warnings or errors in the loaded log lines."
-        );
-        assert_eq!(empty_log_message(10, 0, true, LogFilter::Error, ""), "No errors in this run's log.");
-        assert_eq!(
-            empty_log_message(10, 50, true, LogFilter::Error, ""),
-            "No errors in the loaded log lines."
-        );
-        assert_eq!(empty_log_message(10, 0, true, LogFilter::All, "oom"), "No log lines match your search.");
-        assert_eq!(
-            empty_log_message(10, 0, true, LogFilter::Warn, "oom"),
-            "No warnings or errors match your search."
-        );
-        assert_eq!(empty_log_message(10, 0, true, LogFilter::Error, "oom"), "No errors match your search.");
-    }
-
-    #[test]
-    fn truncation_notice_reports_display_window_and_dropped_history() {
-        assert_eq!(truncation_notice(50, 0, 50, 50, false), None);
-        assert_eq!(
-            truncation_notice(500, 0, 500, 300, false).as_deref(),
-            Some("Showing the latest 300 of 500 lines (200 earlier omitted).")
-        );
-        assert_eq!(
-            truncation_notice(1000, 400, 1000, 300, false).as_deref(),
-            Some("Showing the latest 300 of 1,400 lines (1,100 earlier omitted).")
-        );
-        assert_eq!(
-            truncation_notice(1000, 400, 12, 12, true).as_deref(),
-            Some("Filtered over the latest 1,000 lines (400 earlier omitted from history).")
-        );
-        assert_eq!(
-            truncation_notice(1000, 0, 450, 300, true).as_deref(),
-            Some("Showing the latest 300 of 450 matching lines.")
-        );
-        assert_eq!(
-            truncation_notice(1000, 200, 450, 300, true).as_deref(),
-            Some("Showing the latest 300 of 450 matching lines (200 earlier omitted from history).")
-        );
-    }
-
-    #[test]
-    fn log_lines_break_between_fields() {
-        let f = super::log_fields("epoch 32/100 · mAP50-95 0.594 · mAP50 0.745 · 14.3 s");
-        assert_eq!(f, ["epoch 32/100", "· mAP50-95 0.594", "· mAP50 0.745", "· 14.3 s"]);
-        assert_eq!(super::log_fields("loaded 3 classes"), ["loaded 3 classes"]);
-    }
-
-    #[test]
-    fn windows_paths_only() {
-        use super::slash_paths;
+        assert_eq!(log_fields("loaded 3 classes"), ["loaded 3 classes"]);
         assert_eq!(
             slash_paths("transferred 417 of 417 tensors from D:/folo/data\\models\\n.folo"),
             "transferred 417 of 417 tensors from D:/folo/data/models/n.folo"
