@@ -239,7 +239,14 @@ fn parse_preempt_logs(logs: &[LogLine]) -> ParsedPreemptLog {
                     out.max_retries = Some(m);
                 }
             }
-            out.backoff_s = suffix.split_once("after ").and_then(|(_, r)| leading_f32(r));
+            match suffix.split_once("after ") {
+                Some((_, r)) => {
+                    if let Some(s) = leading_f32(r) {
+                        out.backoff_s = Some(s);
+                    }
+                }
+                None => out.backoff_s = None,
+            }
         } else if active && (msg.starts_with("the worker took the run as ") || msg.starts_with("epoch ")) {
             out.confirmed_resumed_after_preempt = true;
         }
@@ -432,6 +439,25 @@ mod tests {
             (SpotRecoveryState::Recovered, "Recovered · 2/3 used".into())
         );
         assert!(rec.header_badge().is_some_and(|(_, l, t)| l == "Spot recovered (2/3)" && t == Tone::Info));
+
+        let malformed = [
+            logs[0].clone(),
+            log_at(
+                "2026-11-08T07:21:00Z",
+                LogLevel::Warn,
+                "worker preempted or lost (spot reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 15, attempt 3/3 after .s backoff)",
+            ),
+        ];
+        assert_eq!(spot_recovery_status(&r, &c, true, Some(&malformed), None).backoff_s, Some(10.0));
+        let omitted = [
+            logs[0].clone(),
+            log_at(
+                "2026-11-08T07:22:00Z",
+                LogLevel::Warn,
+                "worker preempted or lost (spot reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 15, attempt 3/3)",
+            ),
+        ];
+        assert_eq!(spot_recovery_status(&r, &c, true, Some(&omitted), None).backoff_s, None);
     }
 
     #[test]

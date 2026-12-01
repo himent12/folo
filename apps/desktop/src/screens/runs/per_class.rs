@@ -23,10 +23,11 @@ pub(super) struct ClassRow {
 }
 
 pub(super) fn class_rows(epochs: &[Epoch]) -> Vec<ClassRow> {
-    super::export::build_latest_per_class(epochs, &[])
-        .into_iter()
-        .map(|r| ClassRow { class: r.class, ap: r.map50_95, delta: r.delta_prev })
-        .collect()
+    super::export::latest_per_class_ranked(
+        epochs,
+        |c, delta| ClassRow { class: c.class, ap: c.map50_95, delta },
+        |r| (r.ap, r.class),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]

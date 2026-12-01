@@ -5,7 +5,10 @@ use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use super::{RunDivExt, hwrap, vstack};
-use crate::api::{Dataset, Epoch, Model, ModelSource, Run};
+use crate::api::{
+    BestEpoch, ClassMetrics, Dataset, Epoch, Loss, Model, ModelSource, ResolvedTrain, Run, RunStatus,
+    TrainConfig,
+};
 use crate::app::{FoloApp, act, export_default_dir, picked_save};
 use crate::screens::playground::write_export_bytes;
 use crate::theme::{radius, theme, ty};
@@ -60,28 +63,47 @@ fn class_name(classes: &[String], id: u32) -> String {
     classes.get(id as usize).cloned().unwrap_or_else(|| format!("class {id}"))
 }
 
-/// Computes the latest epoch's per-class AP table sorted by AP50-95 descending (ties by class id).
-pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> {
+/// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),
+/// pairing each class with its AP50-95 delta against the previous epoch when present.
+pub(super) fn latest_per_class_ranked<T>(
+    epochs: &[Epoch],
+    mut build: impl FnMut(&ClassMetrics, Option<f32>) -> T,
+    mut key: impl FnMut(&T) -> (f32, u32),
+) -> Vec<T> {
     let Some(last) = epochs.last().filter(|e| !e.val.per_class.is_empty()) else { return Vec::new() };
     let prev = epochs.len().checked_sub(2).map(|i| &epochs[i].val.per_class);
-    let mut rows: Vec<RunPerClassExportRow> = last
+    let mut rows: Vec<T> = last
         .val
         .per_class
         .iter()
-        .map(|c| RunPerClassExportRow {
+        .map(|c| {
+            let delta =
+                prev.and_then(|p| p.iter().find(|x| x.class == c.class)).map(|p| c.map50_95 - p.map50_95);
+            build(c, delta)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let ((ap_a, cls_a), (ap_b, cls_b)) = (key(a), key(b));
+        ap_b.total_cmp(&ap_a).then(cls_a.cmp(&cls_b))
+    });
+    rows
+}
+
+/// Computes the latest epoch's per-class AP table sorted by AP50-95 descending (ties by class id).
+pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> {
+    latest_per_class_ranked(
+        epochs,
+        |c, delta_prev| RunPerClassExportRow {
             class: c.class,
             name: class_name(classes, c.class),
             map50_95: c.map50_95,
             map50: c.map50,
             precision: c.precision,
             recall: c.recall,
-            delta_prev: prev
-                .and_then(|p| p.iter().find(|x| x.class == c.class))
-                .map(|p| c.map50_95 - p.map50_95),
-        })
-        .collect();
-    rows.sort_by(|a, b| b.map50_95.total_cmp(&a.map50_95).then(a.class.cmp(&b.class)));
-    rows
+            delta_prev,
+        },
+        |r| (r.map50_95, r.class),
+    )
 }
 
 fn push_csv_f32s(out: &mut String, vals: &[Option<f32>]) {
@@ -148,41 +170,105 @@ pub fn build_run_metrics_json(
     classes: &[String],
     dataset_name: Option<&str>,
 ) -> anyhow::Result<String> {
-    let ep_json: Vec<serde_json::Value> = epochs
-        .iter()
-        .map(|e| {
-            let mut val = serde_json::json!({
-                "map50": e.val.map50, "map50_95": e.val.map50_95, "precision": e.val.precision, "recall": e.val.recall,
-            });
-            if let Some(c) = e.val.best_f1_conf {
-                val["best_f1_conf"] = serde_json::json!(c);
-            }
-            let pc: Vec<_> = e
-                .val
-                .per_class
-                .iter()
-                .map(|c| serde_json::json!({
-                    "class": c.class, "name": class_name(classes, c.class),
-                    "map50": c.map50, "map50_95": c.map50_95, "precision": c.precision, "recall": c.recall,
-                }))
-                .collect();
-            serde_json::json!({ "epoch": e.epoch, "duration_s": e.duration_s, "train_loss": &e.train_loss, "val": val, "per_class": pc })
-        })
-        .collect();
-    let payload = serde_json::json!({
-        "run": {
-            "id": &r.id, "name": &r.name, "status": r.status, "device": &r.device,
-            "dataset_id": &r.config.dataset_id,
-            "dataset_name": dataset_name.or_else(|| r.dataset.as_ref().map(|d| d.name.as_str())),
-            "model_id": r.model_id.as_deref(), "created": &r.created,
-            "started": r.started.as_deref(), "finished": r.finished.as_deref(),
-            "epoch": r.epoch, "epochs": r.epochs, "best": r.best.as_ref(),
+    #[derive(serde::Serialize)]
+    struct RunMeta<'a> {
+        id: &'a str,
+        name: &'a str,
+        status: RunStatus,
+        device: &'a str,
+        dataset_id: &'a str,
+        dataset_name: Option<&'a str>,
+        model_id: Option<&'a str>,
+        created: &'a str,
+        started: Option<&'a str>,
+        finished: Option<&'a str>,
+        epoch: u32,
+        epochs: u32,
+        best: Option<&'a BestEpoch>,
+    }
+    #[derive(serde::Serialize)]
+    struct ValExport {
+        map50: f32,
+        map50_95: f32,
+        precision: f32,
+        recall: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        best_f1_conf: Option<f32>,
+    }
+    #[derive(serde::Serialize)]
+    struct ClassExport {
+        class: u32,
+        name: String,
+        map50: f32,
+        map50_95: f32,
+        precision: f32,
+        recall: f32,
+    }
+    #[derive(serde::Serialize)]
+    struct EpochExport<'a> {
+        epoch: u32,
+        duration_s: f64,
+        train_loss: &'a Loss,
+        val: ValExport,
+        per_class: Vec<ClassExport>,
+    }
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        run: RunMeta<'a>,
+        config: &'a TrainConfig,
+        resolved: Option<&'a ResolvedTrain>,
+        epochs: Vec<EpochExport<'a>>,
+        latest_per_class: Vec<RunPerClassExportRow>,
+    }
+
+    let payload = Payload {
+        run: RunMeta {
+            id: &r.id,
+            name: &r.name,
+            status: r.status,
+            device: &r.device,
+            dataset_id: &r.config.dataset_id,
+            dataset_name: dataset_name.or_else(|| r.dataset.as_ref().map(|d| d.name.as_str())),
+            model_id: r.model_id.as_deref(),
+            created: &r.created,
+            started: r.started.as_deref(),
+            finished: r.finished.as_deref(),
+            epoch: r.epoch,
+            epochs: r.epochs,
+            best: r.best.as_ref(),
         },
-        "config": &r.config,
-        "resolved": r.resolved.as_ref(),
-        "epochs": ep_json,
-        "latest_per_class": build_latest_per_class(epochs, classes),
-    });
+        config: &r.config,
+        resolved: r.resolved.as_ref(),
+        epochs: epochs
+            .iter()
+            .map(|e| EpochExport {
+                epoch: e.epoch,
+                duration_s: e.duration_s,
+                train_loss: &e.train_loss,
+                val: ValExport {
+                    map50: e.val.map50,
+                    map50_95: e.val.map50_95,
+                    precision: e.val.precision,
+                    recall: e.val.recall,
+                    best_f1_conf: e.val.best_f1_conf,
+                },
+                per_class: e
+                    .val
+                    .per_class
+                    .iter()
+                    .map(|c| ClassExport {
+                        class: c.class,
+                        name: class_name(classes, c.class),
+                        map50: c.map50,
+                        map50_95: c.map50_95,
+                        precision: c.precision,
+                        recall: c.recall,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        latest_per_class: build_latest_per_class(epochs, classes),
+    };
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
@@ -599,6 +685,16 @@ mod tests {
             .filter_map(|r| r["name"].as_str())
             .collect();
         assert!(names.contains(&"=HYPERLINK(\"http://example.com\")"), "{names:?}");
+
+        let mut ep = metrics.epochs[0].clone();
+        ep.val.map50 = 0.1_f32;
+        ep.val.best_f1_conf = None;
+        if let Some(c) = ep.val.per_class.first_mut() {
+            c.map50 = 0.1_f32;
+        }
+        let compact = build_run_metrics_json(&run, &[ep], &ds.classes, Some(&ds.name)).unwrap();
+        assert!(compact.contains("\"map50\": 0.1,") && !compact.contains("0.10000000149011612"), "{compact}");
+        assert!(!compact.contains("\"best_f1_conf\""), "{compact}");
     }
 
     #[test]
