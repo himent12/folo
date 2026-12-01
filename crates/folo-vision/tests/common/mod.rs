@@ -1,5 +1,7 @@
-//! Shared helpers for tests and benches: a tiny seeded RNG and random boxes.
+//! Shared helpers for tests and benches: a tiny seeded RNG, random boxes, and GPU test helpers.
 #![allow(dead_code)]
+
+pub mod gpu;
 
 use folo_vision::Xyxy;
 
