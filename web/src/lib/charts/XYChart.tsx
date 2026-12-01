@@ -1,9 +1,8 @@
 // Benchmark XY plot: lines, dots, interval whiskers, bands, reference lines, labelled marks, count strip, and synced cursor readout.
 import { scaleLinear } from 'd3-scale';
 import { bindable, computed, css, defaults, effect, For, Index, signal } from 'fw';
-import { useReadingHint } from './hint';
-import { seriesText } from './ink';
-import { sameMargin, sameNums, samePair, stepCursorKey, usePlotPointer } from './pin';
+import { seriesText } from './lineAxes';
+import { sameMargin, sameNums, samePair, stepCursorKey, usePlotPointer, useReadingHint } from './pin';
 import { spokenAt, type XYMark, type XYPoint, type XYRef, type XYSeries, type XYStrip } from './xy';
 
 export interface XYChartProps {
@@ -38,16 +37,10 @@ const fmt = (v: number) => String(v);
 export default function XYChart(props: XYChartProps) {
   const p = defaults(props, { xFormat: fmt, yFormat: fmt, height: 240, refs: [] as XYRef[], band: null, marks: [] as XYMark[], strip: null, highlight: null });
   const cursor = bindable(props, 'cursor', null);
-  const width = signal(0);
-  const readoutH = signal(0);
-  const xDom = computed(() => p.xDomain, { equals: samePair });
-  const yDom = computed(() => p.yDomain, { equals: samePair });
+  const width = signal(0), readoutH = signal(0);
+  const xDom = computed(() => p.xDomain, { equals: samePair }), yDom = computed(() => p.yDomain, { equals: samePair });
   const stops = computed(
-    () =>
-      (p.stops
-        ? p.stops.filter(Number.isFinite)
-        : [...new Set(p.series.flatMap((s) => s.points.filter((q) => Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y)).map((q) => q.x)))]
-      ).sort((a, b) => a - b),
+    () => (p.stops ? p.stops.filter(Number.isFinite) : [...new Set(p.series.flatMap((s) => s.points.filter((q) => Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y)).map((q) => q.x)))]).sort((a, b) => a - b),
     { equals: sameNums },
   );
   const hasStops = computed(() => stops.get().length > 0);
@@ -67,27 +60,15 @@ export default function XYChart(props: XYChartProps) {
   const pathCache = new Map<string, { points: readonly XYPoint[]; d: string }>();
   let pathScaleKey = '';
   const paths = computed(() => {
-    const xx = x.get();
-    const yy = y.get();
-    const [yLo, yHi] = yDom.get();
-    const [xLo, xHi] = xDom.get();
-    const mg = m.get();
+    const xx = x.get(), yy = y.get(), [yLo, yHi] = yDom.get(), [xLo, xHi] = xDom.get(), mg = m.get();
     const key = `${xLo},${xHi}|${yLo},${yHi}|${width.get()}|${p.height}|${mg.left},${mg.right},${mg.top},${mg.bottom}`;
-    if (key !== pathScaleKey) {
-      pathScaleKey = key;
-      pathCache.clear();
-    }
-    const out = new Map<string, string>();
-    const seen = new Set<string>();
+    if (key !== pathScaleKey) (pathScaleKey = key, pathCache.clear());
+    const out = new Map<string, string>(), seen = new Set<string>();
     for (const s of p.series) {
       seen.add(s.id);
       const cached = pathCache.get(s.id);
-      if (cached && cached.points === s.points) {
-        out.set(s.id, cached.d);
-        continue;
-      }
-      let d = '';
-      let pen = false;
+      if (cached && cached.points === s.points) { out.set(s.id, cached.d); continue; }
+      let d = '', pen = false;
       for (const q of s.points) {
         if (!Number.isFinite(q.x) || q.y === null || !Number.isFinite(q.y)) { pen = false; continue; }
         d += `${pen ? 'L' : 'M'}${xx(q.x).toFixed(1)} ${yy(Math.max(yLo, Math.min(yHi, q.y))).toFixed(1)}`;
@@ -103,10 +84,8 @@ export default function XYChart(props: XYChartProps) {
   const ordered = computed(() => [...p.series].sort((a, b) => Number(a.id === p.highlight) - Number(b.id === p.highlight) || Number(!!a.pattern) - Number(!!b.pattern)));
   const stripMax = computed(() => (p.strip ? Math.max(1, ...p.strip.items.map((i) => (Number.isFinite(i.v) && i.v > 0 ? i.v : 0))) : 1));
   const nearestStop = (px: number) => {
-    const st = stops.peek();
-    const xx = x.peek();
-    if (!st.length) return null;
-    return st.reduce((best, s) => (Math.abs(xx(s) - px) < Math.abs(xx(best) - px) ? s : best));
+    const st = stops.peek(), xx = x.peek();
+    return st.length ? st.reduce((best, s) => (Math.abs(xx(s) - px) < Math.abs(xx(best) - px) ? s : best)) : null;
   };
 
   const spoken = signal('');
@@ -132,35 +111,29 @@ export default function XYChart(props: XYChartProps) {
   effect(() => { void width.get(); void p.height; void readoutH.get(); ptr.rectCache.clear(); });
   effect(() => {
     const c = cursor.get();
-    if (c === null) { spoken.set(''); ptr.pinned.set(false); }
-    else if (!stops.get().includes(c)) { spoken.set(''); ptr.pinned.set(false); cursor.set(null); }
+    if (c === null) (spoken.set(''), ptr.pinned.set(false));
+    else if (!stops.get().includes(c)) (spoken.set(''), ptr.pinned.set(false), cursor.set(null));
   });
 
   function onkeydown(e: KeyboardEvent) {
-    const st = stops.peek();
-    const c = cursor.peek();
-    const idx = c === null ? -1 : st.indexOf(c);
+    const st = stops.peek(), c = cursor.peek(), idx = c === null ? -1 : st.indexOf(c);
     const res = stepCursorKey(e, { count: st.length, current: idx < 0 ? null : idx, shiftStep: 10, active: c !== null || ptr.pinned.peek() });
     if (res === null) return;
-    if (res === 'clear') { cursor.set(null); ptr.pinned.set(false); spoken.set(''); return; }
+    if (res === 'clear') return (cursor.set(null), ptr.pinned.set(false), spoken.set(''));
     cursor.set(st[res]!);
     spoken.set(spokenAt(st[res]!, { series: p.series, table: p.table, xFormat: p.xFormat, yFormat: p.yFormat, xLabel: p.xLabel, speak: p.speak }));
   }
 
   const at = (s: XYSeries, v: number) => s.points.find((q) => q.x === v && Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y));
   const markPos = (k: XYMark) => {
-    const px = x.get()(k.x);
-    const py = y.get()(clampY(k.y));
-    const side = k.side ?? 'right';
+    const px = x.get()(k.x), py = y.get()(clampY(k.y)), side = k.side ?? 'right';
     const [dx, dy, anchor] = side === 'left' ? [-9, 0, 'end'] : side === 'above' ? [0, -12, 'middle'] : side === 'below' ? [0, 15, 'middle'] : [9, 0, 'start'];
     return { px, py, tx: px + dx, ty: py + dy, anchor: anchor as 'start' | 'middle' | 'end' };
   };
   const refGeo = (r: XYRef) => {
-    const mg = m.get();
-    const right = width.get() - mg.right;
+    const mg = m.get(), right = width.get() - mg.right;
     if (r.axis === 'diagonal') {
-      const lo = Math.max(xDom.get()[0], yDom.get()[0]);
-      const hi = Math.min(xDom.get()[1], yDom.get()[1]);
+      const lo = Math.max(xDom.get()[0], yDom.get()[0]), hi = Math.min(xDom.get()[1], yDom.get()[1]);
       return { x1: x.get()(lo), y1: y.get()(lo), x2: x.get()(hi), y2: y.get()(hi), tx: x.get()(hi) - 4, ty: y.get()(hi) + 14, anchor: 'end' as const };
     }
     if (r.axis === 'y') {
@@ -211,12 +184,7 @@ export default function XYChart(props: XYChartProps) {
             <Index each={p.refs}>
               {(r) => {
                 const g = () => refGeo(r());
-                return (
-                  <>
-                    <line class="ref" x1={g().x1} y1={g().y1} x2={g().x2} y2={g().y2} />
-                    {r().label ? <text class="ref-label" x={g().tx} y={g().ty} text-anchor={g().anchor}>{r().label}</text> : null}
-                  </>
-                );
+                return (<><line class="ref" x1={g().x1} y1={g().y1} x2={g().x2} y2={g().y2} />{r().label ? <text class="ref-label" x={g().tx} y={g().ty} text-anchor={g().anchor}>{r().label}</text> : null}</>);
               }}
             </Index>
             {p.strip ? (
@@ -267,10 +235,7 @@ export default function XYChart(props: XYChartProps) {
               </For>
             </g>
             <Index each={p.marks}>
-              {(k) => {
-                const q = () => markPos(k());
-                return <g class="mark"><circle class="ring" cx={q().px} cy={q().py} r="5" /><text x={q().tx} y={q().ty} dy="0.32em" text-anchor={q().anchor}>{k().label}</text></g>;
-              }}
+              {(k) => { const q = () => markPos(k()); return <g class="mark"><circle class="ring" cx={q().px} cy={q().py} r="5" /><text x={q().tx} y={q().ty} dy="0.32em" text-anchor={q().anchor}>{k().label}</text></g>; }}
             </Index>
             {cursor.get() !== null ? (
               <>

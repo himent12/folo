@@ -4,7 +4,6 @@ import Spinner from './Spinner';
 import type { IconType } from './types';
 
 export interface ButtonProps extends Omit<ElementProps<'button'>, 'children'> {
-  /** `danger` is the quiet destructive control on a page; `destructive` is the solid confirm inside a dialog. */
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'destructive';
   size?: 'sm' | 'md' | 'lg';
   icon?: IconType;
@@ -20,7 +19,6 @@ export default function Button(props: ButtonProps) {
   const [, rest] = splitProps(p, ['variant', 'size', 'icon', 'iconRight', 'href', 'loading', 'block', 'disabled', 'children', 'class', 'type']);
   const iconSize = computed(() => (p.size === 'lg' ? 16 : 14));
   const cls = computed(() => `btn ${p.variant} ${p.size} ${p.block ? 'block' : ''} ${p.children ? '' : 'square'} ${p.class}`);
-
   const inner = () => (
     <>
       {p.loading ? <Spinner size={iconSize.get()} /> : p.icon ? <Dynamic component={p.icon} size={iconSize.get()} strokeWidth={1.75} aria-hidden="true" /> : null}
@@ -28,27 +26,17 @@ export default function Button(props: ButtonProps) {
       {p.iconRight ? <Dynamic component={p.iconRight} size={iconSize.get()} strokeWidth={1.75} aria-hidden="true" /> : null}
     </>
   );
-
   return (
     <>
-      {p.href && !p.disabled && !p.loading ? (
-        <a href={p.href} class={cls.get()} {...(rest as Record<string, unknown>)}>{inner()}</a>
-      ) : (
-        <button type={p.type} class={cls.get()} disabled={p.disabled || p.loading} aria-busy={p.loading || undefined} {...rest}>{inner()}</button>
-      )}
+      {p.href && !p.disabled && !p.loading
+        ? <a href={p.href} class={cls.get()} {...(rest as Record<string, unknown>)}>{inner()}</a>
+        : <button type={p.type} class={cls.get()} disabled={p.disabled || p.loading} aria-busy={p.loading || undefined} {...rest}>{inner()}</button>}
     </>
   );
 }
 
 css`
-  .btn {
-    --h: var(--control-md);
-    display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1-5);
-    height: var(--h); padding: 0 var(--space-3); border-radius: var(--radius-md);
-    font-size: var(--type-base-size); font-weight: var(--weight-medium); line-height: 1;
-    white-space: nowrap; user-select: none; border: 1px solid transparent; flex-shrink: 0;
-    transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-instant) var(--ease-standard);
-  }
+  .btn { --h: var(--control-md); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1-5); height: var(--h); padding: 0 var(--space-3); border-radius: var(--radius-md); font-size: var(--type-base-size); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; user-select: none; border: 1px solid transparent; flex-shrink: 0; transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-instant) var(--ease-standard); }
   .btn:active:not(:disabled) { transform: translateY(0.5px); }
   .btn:focus-visible { border-radius: var(--radius-md); }
   .sm { --h: var(--control-sm); padding: 0 var(--space-2); font-size: var(--type-sm-size); border-radius: var(--radius-sm); gap: var(--space-1); }
@@ -70,12 +58,7 @@ css`
   :global([data-theme='light']) .primary { border-color: var(--line-default); background-clip: padding-box; box-shadow: 0 1px 2px #0a0e1414; }
   .btn:disabled:not(.ghost, [aria-busy='true']) { background: var(--bg-raised); border-color: var(--line-control); color: var(--text-disabled); box-shadow: none; }
   .ghost:disabled:not([aria-busy='true']) { color: var(--text-disabled); }
-  @media (pointer: coarse) {
-    .btn { position: relative; }
-    .btn::after { content: ''; position: absolute; inset: min(0px, calc((var(--h) - 44px) / 2)) auto; left: 50%; width: max(100%, 44px); translate: -50% 0; }
-    .btn.square { --h: 44px; }
-    .btn.square::after { display: none; }
-  }
+  @media (pointer: coarse) { .btn { position: relative; } .btn::after { content: ''; position: absolute; inset: min(0px, calc((var(--h) - 44px) / 2)) auto; left: 50%; width: max(100%, 44px); translate: -50% 0; } .btn.square { --h: 44px; } .btn.square::after { display: none; } }
   .label { display: inline-flex; align-items: center; gap: var(--space-1-5); }
   @media (max-width: 767px) {
     :global(.cta-row) .btn { --h: 44px; padding: 0 var(--space-4); font-size: var(--type-lg-size); border-radius: var(--radius-md); }

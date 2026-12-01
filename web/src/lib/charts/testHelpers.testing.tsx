@@ -9,9 +9,7 @@ export const makeRect = (left: number, top: number, width: number, height: numbe
 
 /** Creates a per-test DOM/mock environment with throw-safe LIFO teardown. */
 export function createChartEnv() {
-  const views: Rendered[] = [];
-  const cleanups: (() => void)[] = [];
-  const targets: HTMLElement[] = [];
+  const views: Rendered[] = [], cleanups: (() => void)[] = [], targets: HTMLElement[] = [];
   const defer = (fn: () => void) => { cleanups.push(fn); };
 
   function patchProp<T extends object>(obj: T, prop: PropertyKey, desc: PropertyDescriptor) {
@@ -45,9 +43,7 @@ export function createChartEnv() {
         if (prev) Object.defineProperty(HTMLElement.prototype, 'clientWidth', prev);
         else Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth');
       }
-    } else {
-      runMount();
-    }
+    } else runMount();
     return { target, view: views[views.length - 1]!, svg: target.querySelector<SVGSVGElement>('svg[aria-roledescription=chart]')! };
   }
 
@@ -70,24 +66,24 @@ export function createChartEnv() {
   return { mount, defer, patchProp, withBlocker, teardown };
 }
 
-export function sendKey(el: EventTarget, key: string, init: KeyboardEventInit = {}) {
+export const sendKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}) => {
   const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
   el.dispatchEvent(ev);
   flush();
   return ev;
-}
-export async function sendKeyAsync(el: EventTarget, key: string, init: KeyboardEventInit = {}) {
+};
+export const sendKeyAsync = async (el: EventTarget, key: string, init: KeyboardEventInit = {}) => {
   const ev = sendKey(el, key, init);
   await tick();
   await tick();
   return ev;
-}
-export function sendPtr(el: EventTarget, type: string, init: PointerEventInit = {}) {
+};
+export const sendPtr = (el: EventTarget, type: string, init: PointerEventInit = {}) => {
   el.dispatchEvent(new PointerEvent(type, { bubbles: true, ...init }));
   flush();
-}
-export function tapAt(el: EventTarget, clientX: number, clientY = 50) {
+};
+export const tapAt = (el: EventTarget, clientX: number, clientY = 50) => {
   el.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', clientX, clientY, bubbles: true }));
   el.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', clientX, clientY, bubbles: true }));
   flush();
-}
+};
