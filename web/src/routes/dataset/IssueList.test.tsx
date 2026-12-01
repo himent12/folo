@@ -1,102 +1,134 @@
 // @vitest-environment happy-dom
-import { flush as flushSync } from 'fw';
-import { render } from '../../../framework/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
-import IssueList from './IssueList';
+import { describe, expect, it, vi } from 'vitest';
+import type { DatasetIssue, DatasetIssuesQuery } from '$lib/api/types';
+import IssueList, { issueAuditTag, issueCaption, kindLabel, loadIssues, loadKinds } from './IssueList';
+import { click, q, qa, until, useDatasetDom } from './testHelpers';
 
-/** Port of `mount(C, { target, props })`: renders into `target`; `unmount(c)` is `c.unmount()`. */
-const mount = <P extends object>(C: (p: P) => JSX.Element, o: { target: HTMLElement; props: P }) => render(() => C(o.props), o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
-
-let target: HTMLElement;
-let c: ReturnType<typeof mount> | undefined;
-let api: MockApi;
-
-async function until<T>(get: () => T | null | undefined | false, what: string): Promise<T> {
-  let v: T | null | undefined | false = undefined;
-  await vi.waitFor(
-    () => {
-      flushSync();
-      v = get();
-      if (!v) throw new Error(`still waiting for ${what}`);
+describe('issues helpers', () => {
+  const all: DatasetIssue[] = [
+    ...Array.from({ length: 1500 }, (_, i): DatasetIssue => ({ kind: 'empty_image', severity: 'info', file: `images/train/${String(i).padStart(6, '0')}.png`, line: null, message: 'no boxes' })),
+    { kind: 'broken_label', severity: 'error', file: 'labels/val/000002.txt', line: 3, message: 'bad' },
+    { kind: 'class_overflow', severity: 'error', file: 'labels/val/000001.txt', line: 1, message: 'bad' },
+  ];
+  const oldApi = {
+    async datasetIssues(_id: string, q: DatasetIssuesQuery) {
+      const m = all.filter((i) => !q.kind || i.kind === q.kind);
+      const off = q.offset ?? 0;
+      return { total: m.length, issues: m.slice(off, off + Math.min(1000, q.limit ?? 100)) };
     },
-    { timeout: 3000, interval: 10 },
-  );
-  return v as T;
-}
+  };
 
-const rows = () => [...target.querySelectorAll('li')];
-const radios = () => [...target.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+  it('pages through legacy servers, caps results, and merges selected kinds in dataset order', async () => {
+    const err = await loadIssues(oldApi, 'ds', 'error');
+    expect([err.total, err.counts, err.byKind, err.list.map((i) => i.file)]).toEqual([
+      2, undefined, { broken_label: 1, class_overflow: 1 }, ['labels/val/000001.txt', 'labels/val/000002.txt'],
+    ]);
+    const capped = await loadIssues(oldApi, 'ds', 'info', 1200);
+    expect([capped.total, capped.list.length]).toEqual([1500, 1200]);
 
-beforeEach(() => {
-  api = new MockApi('normal', 0);
-  hub.api = api;
-  hub.mode = 'mock';
-  target = document.createElement('div');
-  document.body.appendChild(target);
+    const withImage = {
+      async datasetIssues(id: string, q: DatasetIssuesQuery) {
+        return q.kind === 'corrupt_image'
+          ? { total: 1, issues: [{ kind: 'corrupt_image' as const, severity: 'error' as const, file: 'images/fake.jpg', line: null, message: 'cannot decode' }] }
+          : oldApi.datasetIssues(id, q);
+      },
+    };
+    const sub = await loadKinds(withImage, 'ds', 'error', ['broken_label', 'class_overflow']);
+    expect([sub.total, sub.list.map((i) => i.kind), sub.byKind]).toEqual([2, ['class_overflow', 'broken_label'], { broken_label: 1, class_overflow: 1 }]);
+  });
+
+  it('queries modern servers with ?severity= and ?kind= and passes counts through', async () => {
+    const issues: DatasetIssue[] = [
+      { kind: 'broken_label', severity: 'error', file: 'labels/a.txt', line: 3, message: 'bad', fix: 'delete line 3' },
+      { kind: 'clipped_box', severity: 'warning', file: 'labels/b.txt', line: 1, message: 'clipped', fix: 'clip the box on line 1 to the image' },
+      { kind: 'duplicate_image', severity: 'warning', file: 'images/c.png', line: null, message: 'same bytes as images/a.png', fix: 'remove this copy' },
+      { kind: 'empty_image', severity: 'info', file: 'images/d.png', line: null, message: 'no boxes' },
+    ];
+    const counts = { error: 1, warning: 2, info: 1, by_kind: { broken_label: 1, clipped_box: 1, duplicate_image: 1, empty_image: 1 } };
+    const queries: DatasetIssuesQuery[] = [];
+    const server = {
+      async datasetIssues(_id: string, q: DatasetIssuesQuery) {
+        queries.push(q);
+        const m = issues.filter((i) => (!q.kind || i.kind === q.kind) && (!q.severity || i.severity === q.severity));
+        return { total: m.length, issues: m.slice(q.offset ?? 0), counts };
+      },
+    };
+
+    const w = await loadIssues(server, 'ds', 'warning');
+    expect([queries, w.total, w.list.map((i) => i.fix), w.counts, w.byKind]).toEqual([
+      [{ severity: 'warning', offset: 0, limit: 1000 }], 2, ['remove this copy', 'clip the box on line 1 to the image'], counts, { clipped_box: 1, duplicate_image: 1 },
+    ]);
+    queries.length = 0;
+    const clipped = await loadIssues(server, 'ds', 'warning', 2000, undefined, 'clipped_box');
+    expect([queries, clipped.list.length, clipped.byKind]).toEqual([[{ kind: 'clipped_box', offset: 0, limit: 1000 }], 1, { clipped_box: 1, duplicate_image: 1 }]);
+  });
+
+  it('formats captions, audit tags, and known/unknown kind labels', () => {
+    expect(issueCaption('error', 3)).toBe('3 errors: these files are left out of training until fixed.');
+    expect(issueCaption('warning', 1)).toBe('1 warning: training still uses these files.');
+    expect(issueCaption('warning', 2, 'clipped_box')).toBe('2 clipped box warnings: training still uses these files.');
+    expect(issueCaption('info', 1200)).toBe('1,200 notes: nothing to fix.');
+    expect(issueCaption('error', 0)).toBeNull();
+
+    for (const [issue, want] of [
+      [{ kind: 'duplicate_image', message: 'perceptual split leakage (train, val, dHash max distance 4): near-duplicate of images/train/01.jpg' }, 'Perceptual leakage'],
+      [{ kind: 'duplicate_image', message: 'split leakage (train, val): same bytes as images/train/01.jpg' }, 'Split leakage'],
+      [{ kind: 'duplicate_image', message: 'perceptual near-duplicate of images/train/01.jpg (dHash max distance 2)' }, 'Near-duplicate'],
+      [{ kind: 'duplicate_image', message: 'same bytes as images/train/01.jpg' }, null],
+      [{ kind: 'duplicate_image', message: 'same bytes as images/train/split leakage/perceptual_dhash.jpg' }, null],
+      [{ kind: 'clipped_box', message: 'split leakage (train, val): comment' }, null],
+    ] as const) {
+      expect(issueAuditTag(issue as Pick<DatasetIssue, 'kind' | 'message'>)).toBe(want);
+    }
+    expect([kindLabel('duplicate_image'), kindLabel('near_duplicate_image'), kindLabel('toString')]).toEqual(['Duplicate image', 'Near duplicate image', 'ToString']);
+  });
 });
 
-afterEach(() => {
-  if (c) unmount(c);
-  c = undefined;
-  target.remove();
-});
+describe('IssueList component', () => {
+  const env = useDatasetDom();
+  const rows = () => qa('li', env.target);
+  const radios = () => qa<HTMLButtonElement>('[role="radio"]', env.target);
 
-describe('IssueList', () => {
-  it('lists each issue with its fix, counts every severity from the server, and asks it for one severity when the filter moves', async () => {
-    c = mount(IssueList, { target, props: { datasetId: 'ds_shapes_hard', path: 'D:/data/shapes-hard', severity: 'error' } });
-    await until(() => rows().length === 3, 'the three errors');
+  it('lists issues with fixes, filters by severity, falls back on legacy servers, and quotes PowerShell CLI paths', async () => {
+    env.open(IssueList, { datasetId: 'ds_shapes_hard', path: 'D:/data/shapes-hard', severity: 'error' });
+    await until(() => rows().length === 3, 'three errors');
     for (const li of rows()) expect(li.querySelector('.fix')?.textContent).toMatch(/delete line \d+$/);
-    const counts = await until(() => (radios()[0]?.querySelector('.meta') ? radios().map((b) => b.textContent?.replace(/\s+/g, '')) : null), 'the counts');
-    expect(counts[0]).toBe('Errors3');
-    expect(counts[1]).toBe('Warnings3');
-    expect(counts[2]).toMatch(/^Notes\d+$/);
-    // Three kinds of error: a sub-filter by check type (not a second severity filter) lists them with their counts.
-    expect([...target.querySelectorAll('select option')].map((o) => o.textContent).slice(1)).toEqual(['Broken label · 1', 'Class out of range · 1', 'Box out of range · 1']);
+    const sevCounts = await until(() => (radios()[0]?.querySelector('.meta') ? radios().map((b) => b.textContent?.replace(/\s+/g, '')) : null), 'counts');
+    expect([sevCounts[0], sevCounts[1]]).toEqual(['Errors3', 'Warnings3']);
+    expect(sevCounts[2]).toMatch(/^Notes\d+$/);
+    expect(qa('select option', env.target).map((o) => o.textContent).slice(1)).toEqual(['Broken label · 1', 'Class out of range · 1', 'Box out of range · 1']);
 
-    const read = vi.spyOn(api, 'datasetIssues');
-    radios()[1]!.click();
-    await until(() => (rows().length === 3 && rows().every((li) => li.querySelector('.fix')?.textContent?.includes('clip') || li.querySelector('.fix')?.textContent?.includes('remove this copy')) ? true : null), 'the warnings');
+    const read = vi.spyOn(env.api, 'datasetIssues');
+    click(radios()[1]!);
+    await until(() => rows().length === 3 && rows().every((li) => /clip|remove this copy/.test(li.querySelector('.fix')?.textContent ?? '')), 'warnings');
     expect(read.mock.calls[0]?.[1]).toEqual({ severity: 'warning', offset: 0, limit: 1000 });
-    // The caption names exactly the rows shown.
-    expect(target.querySelector('.caption')?.textContent).toMatch(/^3 warnings/);
-    // Notes (infos) have no fix.
-    radios()[2]!.click();
-    await until(() => (rows().length > 0 && rows()[0]?.querySelector('.msg')?.textContent === 'no boxes (a background image)' ? true : null), 'the notes');
-    expect(target.querySelector('.fix')).toBeNull();
-  });
+    expect(q('.caption', env.target)?.textContent).toMatch(/^3 warnings/);
 
-  it('falls back to reading kind by kind when the server sends no counts', async () => {
-    const real = api.datasetIssues.bind(api);
-    const read = vi.spyOn(api, 'datasetIssues').mockImplementation(async (id, q) => {
-      const { counts: _, ...older } = await real(id, q);
-      // An older server ignores ?severity=.
-      return q.severity && !q.kind ? await real(id, {}).then(({ counts: _c, ...o }) => o) : older;
+    click(radios()[2]!);
+    await until(() => rows().length > 0 && rows()[0]?.querySelector('.msg')?.textContent === 'no boxes (a background image)', 'notes');
+    expect(q('.fix', env.target)).toBeNull();
+
+    // Legacy server without counts falls back to kind-by-kind reads.
+    read.mockRestore();
+    const real = env.api.datasetIssues.bind(env.api);
+    const legacy = vi.spyOn(env.api, 'datasetIssues').mockImplementation(async (id, qObj) => {
+      const { counts: _, ...older } = await real(id, qObj);
+      return qObj.severity && !qObj.kind ? (({ counts: _c, ...o }) => o)(await real(id, {})) : older;
     });
-    c = mount(IssueList, { target, props: { datasetId: 'ds_shapes_hard', path: 'D:/data/shapes-hard', severity: 'error' } });
-    await until(() => rows().length === 3, 'the errors');
-    expect(read.mock.calls.some(([, q]) => q.kind === 'broken_label')).toBe(true);
+    env.open(IssueList, { datasetId: 'ds_shapes_hard', path: 'D:/data/shapes-hard', severity: 'error' });
+    await until(() => rows().length === 3, 'legacy errors');
+    expect(legacy.mock.calls.some(([, qObj]) => qObj.kind === 'broken_label')).toBe(true);
     expect(radios()[0]?.querySelector('.meta')).toBeNull();
-    expect(target.querySelectorAll('select option')).toHaveLength(4);
-  });
-});
+    expect(qa('select option', env.target)).toHaveLength(4);
 
-describe('IssueList: the dataset check command', () => {
-  // The path was double-quoted only when it had a space, so `D:/O'Brien/data` went bare (PowerShell reads the `'` as
-  // the start of a string) and a `$` inside double quotes was expanded. Studio quotes its commands for PowerShell
-  // (lib/trainCli `quote`, as the train command and the server's own).
-  const command = () => target.querySelector('pre code')?.textContent;
-  for (const [path, want] of [
-    ["D:/O'Brien/data", "folo dataset check 'D:/O''Brien/data' --fix-dry-run --json"],
-    ['D:/My Datasets/$shapes', "folo dataset check 'D:/My Datasets/$shapes' --fix-dry-run --json"],
-    ['D:/data/shapes-hard', 'folo dataset check D:/data/shapes-hard --fix-dry-run --json'],
-  ] as const) {
-    it(`quotes ${path} for PowerShell`, async () => {
-      c = mount(IssueList, { target, props: { datasetId: 'ds_shapes_hard', path, severity: 'error' } });
-      flushSync();
-      expect(command()).toBe(want);
-    });
-  }
+    // PowerShell command quoting
+    for (const [path, want] of [
+      ["D:/O'Brien/data", "folo dataset check 'D:/O''Brien/data' --fix-dry-run --json"],
+      ['D:/My Datasets/$shapes', "folo dataset check 'D:/My Datasets/$shapes' --fix-dry-run --json"],
+      ['D:/data/shapes-hard', 'folo dataset check D:/data/shapes-hard --fix-dry-run --json'],
+    ] as const) {
+      env.open(IssueList, { datasetId: 'ds_shapes_hard', path, severity: 'error' });
+      expect(q('pre code', env.target)?.textContent).toBe(want);
+    }
+  });
 });

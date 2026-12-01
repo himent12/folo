@@ -1,58 +1,30 @@
 // @vitest-environment happy-dom
-// DisplayMenu Escape handling from inside the popover and from its trigger, with focus return and stopPropagation.
-import { flush, tick } from 'fw';
-import { render } from '../../../framework/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'fw';
+import { describe, expect, it, vi } from 'vitest';
 import DisplayMenu from './DisplayMenu';
-
-let target: HTMLElement;
-
-beforeEach(() => {
-  target = document.createElement('div');
-  document.body.appendChild(target);
-});
-
-afterEach(() => {
-  target.remove();
-});
+import { click, pressKey, q, useDatasetDom } from './testHelpers';
 
 describe('DisplayMenu keyboard accessibility', () => {
+  const env = useDatasetDom();
+
   it('closes on Escape from both the popover and the trigger button, returns focus, and stops propagation', async () => {
     const windowEsc = vi.fn();
-    const onWinKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') windowEsc();
-    };
+    const onWinKey = (e: KeyboardEvent) => e.key === 'Escape' && windowEsc();
     window.addEventListener('keydown', onWinKey);
-    const view = render(() => <DisplayMenu boxes={true} density="m" onboxes={() => {}} ondensity={() => {}} />, target);
-    try {
-      const trigger = target.querySelector<HTMLButtonElement>('button.trigger')!;
-      trigger.click();
+    env.onCleanup(() => window.removeEventListener('keydown', onWinKey));
+
+    env.open(DisplayMenu, { boxes: true, density: 'm', onboxes: () => {}, ondensity: () => {} });
+    const trigger = q<HTMLButtonElement>('button.trigger', env.target);
+
+    for (const fromTrigger of [false, true]) {
+      click(trigger);
       await tick();
-      flush();
       expect(trigger.getAttribute('aria-expanded')).toBe('true');
-      const pop = target.querySelector<HTMLElement>('.pop')!;
+      const pop = q('.pop', env.target);
       expect(pop).not.toBeNull();
-
-      // Escape from inside the popover closes it, returns focus to trigger, and does not bubble to window shortcuts.
-      pop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      flush();
-      expect(trigger.getAttribute('aria-expanded')).toBe('false');
-      expect(document.activeElement).toBe(trigger);
-      expect(windowEsc).not.toHaveBeenCalled();
-
-      // Re-open, Shift+Tab back to trigger, and press Escape on the trigger itself.
-      trigger.click();
-      await tick();
-      flush();
-      trigger.focus();
-      trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      flush();
-      expect(trigger.getAttribute('aria-expanded')).toBe('false');
-      expect(document.activeElement).toBe(trigger);
-      expect(windowEsc).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener('keydown', onWinKey);
-      view.unmount();
+      if (fromTrigger) trigger.focus();
+      pressKey(fromTrigger ? trigger : pop, 'Escape');
+      expect([trigger.getAttribute('aria-expanded'), document.activeElement === trigger, windowEsc.mock.calls.length]).toEqual(['false', true, 0]);
     }
   });
 });
