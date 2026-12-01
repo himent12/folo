@@ -1,7 +1,4 @@
-//! Wire types for `docs/API.md`: the shared `folo-api` crate, plus small client-side helpers.
-//!
-//! The desktop app uses the same serde types as `folo-server`, so a contract change is a compile
-//! error here rather than a runtime surprise.
+//! Wire types for `docs/API.md` re-exported from `folo-api`, plus small client-side helpers.
 
 pub use folo_api::{
     AmpSupport, BenchmarkReport, BenchmarkRequest, Capabilities, CliCommand, Confidence, EstimateBasis,
@@ -38,22 +35,9 @@ pub use folo_api::{
     CostEstimate, RunCloud, TransferProgress,
 };
 
-/// Display helpers for wire enums.
+/// Display labels for wire enums.
 pub trait Label {
     fn label(&self) -> &'static str;
-}
-
-impl Label for RunStatus {
-    fn label(&self) -> &'static str {
-        match self {
-            RunStatus::Queued => "Queued",
-            RunStatus::Running => "Running",
-            RunStatus::Stopping => "Stopping",
-            RunStatus::Stopped => "Stopped",
-            RunStatus::Completed => "Completed",
-            RunStatus::Failed => "Failed",
-        }
-    }
 }
 
 impl Label for Split {
@@ -62,176 +46,63 @@ impl Label for Split {
     }
 }
 
-impl Label for DatasetFormat {
-    fn label(&self) -> &'static str {
-        match self {
-            DatasetFormat::Auto => "Auto",
-            DatasetFormat::Yolo => "YOLO",
-            DatasetFormat::Coco => "COCO",
+macro_rules! impl_label {
+    ($( $ty:ident { $( $var:ident => $text:literal ),+ $(,)? } )+) => {$(
+        impl Label for $ty {
+            fn label(&self) -> &'static str {
+                match self { $( $ty::$var => $text ),+ }
+            }
         }
-    }
+    )+};
 }
 
-impl Label for GpuBackend {
-    fn label(&self) -> &'static str {
-        match self {
-            GpuBackend::Vulkan => "Vulkan",
-            GpuBackend::Dx12 => "DX12",
-            GpuBackend::Metal => "Metal",
-        }
+impl_label! {
+    RunStatus {
+        Queued => "Queued", Running => "Running", Stopping => "Stopping",
+        Stopped => "Stopped", Completed => "Completed", Failed => "Failed",
     }
-}
-
-/// A cloud run's phase in the words people see (docs/CLOUD.md).
-impl Label for CloudPhase {
-    fn label(&self) -> &'static str {
-        match self {
-            CloudPhase::Provisioning => "Provisioning",
-            CloudPhase::Booting => "Booting",
-            CloudPhase::Syncing => "Uploading data",
-            CloudPhase::Training => "Training",
-            CloudPhase::Collecting => "Collecting weights",
-            CloudPhase::Releasing => "Releasing",
-            CloudPhase::Released => "Released",
-            // A newer server's phase: say so plainly instead of guessing which one it is.
-            CloudPhase::Unknown => "In progress",
-        }
+    DatasetFormat { Auto => "Auto", Yolo => "YOLO", Coco => "COCO" }
+    GpuBackend { Vulkan => "Vulkan", Dx12 => "DX12", Metal => "Metal" }
+    CloudPhase {
+        Provisioning => "Provisioning", Booting => "Booting", Syncing => "Uploading data",
+        Training => "Training", Collecting => "Collecting weights", Releasing => "Releasing",
+        Released => "Released", Unknown => "In progress",
     }
-}
-
-impl Label for CloudInstanceStatus {
-    fn label(&self) -> &'static str {
-        match self {
-            CloudInstanceStatus::Launching => "Launching",
-            CloudInstanceStatus::Starting => "Starting",
-            CloudInstanceStatus::Running => "Running",
-            CloudInstanceStatus::Terminating => "Terminating",
-            CloudInstanceStatus::Terminated => "Terminated",
-            CloudInstanceStatus::Lost => "Lost",
-            CloudInstanceStatus::Unknown => "Unknown",
-        }
+    CloudInstanceStatus {
+        Launching => "Launching", Starting => "Starting", Running => "Running",
+        Terminating => "Terminating", Terminated => "Terminated", Lost => "Lost", Unknown => "Unknown",
     }
-}
-
-impl Label for Optimizer {
-    fn label(&self) -> &'static str {
-        match self {
-            Optimizer::Auto => "auto",
-            Optimizer::Sgd => "sgd",
-            Optimizer::Adamw => "adamw",
-            Optimizer::Musgd => "musgd",
-            Optimizer::Unknown => "unknown",
-        }
+    Optimizer { Auto => "auto", Sgd => "sgd", Adamw => "adamw", Musgd => "musgd", Unknown => "unknown" }
+    BenchEntryStatus {
+        Queued => "Queued", Running => "Running", Stopping => "Stopping",
+        Done => "Done", Failed => "Failed", Stopped => "Stopped",
     }
-}
-
-impl Label for BenchEntryStatus {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchEntryStatus::Queued => "Queued",
-            BenchEntryStatus::Running => "Running",
-            BenchEntryStatus::Stopping => "Stopping",
-            BenchEntryStatus::Done => "Done",
-            BenchEntryStatus::Failed => "Failed",
-            BenchEntryStatus::Stopped => "Stopped",
-        }
+    BenchLoopStatus {
+        Running => "Running", Stopping => "Stopping", Done => "Done", Failed => "Failed", Stopped => "Stopped",
     }
-}
-
-impl Label for BenchLoopStatus {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchLoopStatus::Running => "Running",
-            BenchLoopStatus::Stopping => "Stopping",
-            BenchLoopStatus::Done => "Done",
-            BenchLoopStatus::Failed => "Failed",
-            BenchLoopStatus::Stopped => "Stopped",
-        }
+    BenchLoopPhase { Benchmarking => "Benchmarking", Labeling => "Labeling", Training => "Training" }
+    BenchLoopVerdict { Improved => "Improved", Held => "Held", Regressed => "Regressed" }
+    BenchConditionGroup {
+        Light => "Light", Blur => "Blur", Noise => "Noise",
+        Medium => "Medium", Digital => "Digital", Geometry => "Geometry",
     }
-}
-
-impl Label for BenchLoopPhase {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchLoopPhase::Benchmarking => "Benchmarking",
-            BenchLoopPhase::Labeling => "Labeling",
-            BenchLoopPhase::Training => "Training",
-        }
-    }
-}
-
-impl Label for BenchLoopVerdict {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchLoopVerdict::Improved => "Improved",
-            BenchLoopVerdict::Held => "Held",
-            BenchLoopVerdict::Regressed => "Regressed",
-        }
-    }
-}
-
-impl Label for BenchConditionGroup {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchConditionGroup::Light => "Light",
-            BenchConditionGroup::Blur => "Blur",
-            BenchConditionGroup::Noise => "Noise",
-            BenchConditionGroup::Medium => "Medium",
-            BenchConditionGroup::Digital => "Digital",
-            BenchConditionGroup::Geometry => "Geometry",
-        }
-    }
-}
-
-impl Label for BenchReadiness {
-    fn label(&self) -> &'static str {
-        match self {
-            BenchReadiness::Ready => "Ready to self-label",
-            BenchReadiness::Partial => "Partly ready",
-            BenchReadiness::NotReady => "Not ready",
-        }
-    }
-}
-
-impl Label for LabelEffort {
-    fn label(&self) -> &'static str {
-        match self {
-            LabelEffort::Low => "Low",
-            LabelEffort::Medium => "Medium",
-            LabelEffort::High => "High",
-        }
-    }
+    BenchReadiness { Ready => "Ready to self-label", Partial => "Partly ready", NotReady => "Not ready" }
+    LabelEffort { Low => "Low", Medium => "Medium", High => "High" }
 }
 
 /// Derived values of a run.
 pub trait RunExt {
-    /// Fraction of all training steps done, 0..=1.
     fn progress(&self) -> f32;
-    /// Epochs at the end trained without mosaic, as the engine runs them: the server's resolved
-    /// value, else `augment.close_mosaic` capped at half the run (docs/MODEL.md §8.4); every epoch
-    /// when mosaic is off.
     fn close_mosaic_epochs(&self) -> u32;
-    /// A cloud run that hasn't reached training yet (provisioning, booting, uploading): it waits on
-    /// its instance, not in the training queue.
     fn cloud_pending(&self) -> Option<&RunCloud>;
-    /// A checkpoint to continue from: a model, or a validated best epoch. A run stopped or failed
-    /// before its first epoch ended has none, so it starts again rather than resumes (as in Studio).
     fn can_continue(&self) -> bool;
-    /// A run waiting in this machine's queue that never started: Remove from queue deletes it
-    /// (docs/API.md, `DELETE /api/runs/{id}`). A resumed run waiting to continue is stopped instead,
-    /// and keeps what it trained.
     fn never_started(&self) -> bool;
-    /// A stopped run's title, in Studio's words: a stop the server's shutdown or restart made
-    /// (`error_code: "interrupted"`) is never said as the user's own.
     fn stopped_title(&self) -> String;
-    /// What a stopped run kept, in Studio's words.
     fn stopped_detail(&self) -> &'static str;
-    /// The epoch a failed run failed in: the one its last step was in (an older server reports the
-    /// last finished epoch), as Studio's `failedEpoch` counts it, so both apps name the same one.
     fn failed_epoch(&self) -> u32;
 }
 
-/// `close_mosaic` as the engine applies it to `epochs` (capped at half the run).
+/// `close_mosaic` capped at half the run, matching `folo-vision`.
 pub fn capped_close_mosaic(close_mosaic: u32, epochs: u32) -> u32 {
     close_mosaic.min(epochs / 2)
 }
@@ -258,10 +129,10 @@ impl RunExt for Run {
     }
 
     fn cloud_pending(&self) -> Option<&RunCloud> {
-        // Named, not compared: a newer server's phase (`Unknown`) has no known place in the order.
-        let handing_over =
-            |p: CloudPhase| matches!(p, CloudPhase::Provisioning | CloudPhase::Booting | CloudPhase::Syncing);
-        self.cloud.as_ref().filter(|c| self.status == RunStatus::Queued && handing_over(c.phase))
+        self.cloud.as_ref().filter(|c| {
+            self.status == RunStatus::Queued
+                && matches!(c.phase, CloudPhase::Provisioning | CloudPhase::Booting | CloudPhase::Syncing)
+        })
     }
 
     fn can_continue(&self) -> bool {
@@ -292,18 +163,14 @@ impl RunExt for Run {
     }
 }
 
-/// The run on this machine that holds the training device (running or stopping), other than
-/// `except`. Cloud runs train elsewhere and never hold it.
+/// Local run currently holding the training device (running or stopping), other than `except`.
 pub fn training_now<'a>(runs: &'a [Run], except: &str) -> Option<&'a Run> {
     runs.iter().find(|r| {
         r.id != except && r.cloud.is_none() && matches!(r.status, RunStatus::Running | RunStatus::Stopping)
     })
 }
 
-/// Whether a run the server just accepted waits for others rather than training at once.
-/// `POST /api/runs` answers `queued` either way (docs/API.md), so its status alone can't say: it
-/// waits behind a place past the first, a run holding the device, or (a server without queue
-/// places, or a run whose trainer is being built) another queued run on this machine.
+/// Whether a newly queued run waits behind another run rather than starting immediately.
 pub fn waits_to_start(run: &Run, runs: &[Run]) -> bool {
     run.status == RunStatus::Queued
         && (run.queue_position.is_some_and(|p| p > 1)
@@ -333,17 +200,13 @@ mod tests {
     #[test]
     fn a_failed_run_names_the_epoch_its_last_step_was_in() {
         use crate::api::Backend;
-        let api = crate::api::mock::MockBackend::new(4200, true);
-        let base = api.run("run_a19f").unwrap();
+        let base = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
         let failed = |epoch: u32, step: u64, steps_per_epoch: u64| {
             Run { status: RunStatus::Failed, epoch, step, steps_per_epoch, ..base.clone() }.failed_epoch()
         };
-        // An older server reports the last finished epoch (2) for a run that failed 30 steps into epoch 3.
         assert_eq!(failed(2, 130, 50), 3);
-        // A server that reports the epoch in progress, and a failure on an epoch's last step.
         assert_eq!(failed(3, 130, 50), 3);
         assert_eq!(failed(2, 100, 50), 2);
-        // Before the first step, and without a step count.
         assert_eq!(failed(0, 0, 50), 0);
         assert_eq!(failed(4, 0, 0), 4);
     }
@@ -351,8 +214,7 @@ mod tests {
     #[test]
     fn a_stopped_run_says_what_it_kept_and_who_stopped_it() {
         use crate::api::Backend;
-        let api = crate::api::mock::MockBackend::new(4200, true);
-        let base = api.run("run_a19f").unwrap();
+        let base = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
         let stopped = |started: bool, best: bool, code: Option<&str>| Run {
             status: RunStatus::Stopped,
             started: started.then(|| "2026-11-08T06:00:02Z".into()),
@@ -377,7 +239,6 @@ mod tests {
             stopped(false, false, Some("interrupted")).stopped_title(),
             "Interrupted: the server stopped before it started"
         );
-        // Only a run that never started leaves the queue by being deleted.
         let queued = Run { status: RunStatus::Queued, ..before.clone() };
         assert!(queued.never_started());
         assert!(!Run { started: kept.started.clone(), ..queued }.never_started());
@@ -418,18 +279,13 @@ mod tests {
             ..new.clone()
         };
         let done = other("run_d", RunStatus::Completed, None);
-        // The server's first answer is always `queued`, at the front: with nothing else on the
-        // device it trains at once.
         assert!(!waits_to_start(&new, &[new.clone(), done.clone()]));
-        // Behind a run that trains, or one whose trainer is being built.
         let busy = other("run_b", RunStatus::Running, None);
         assert!(waits_to_start(&new, &[new.clone(), busy.clone()]));
         assert_eq!(training_now(&[new.clone(), busy], "run_a").map(|r| r.id.as_str()), Some("run_b"));
         assert!(waits_to_start(&new, &[new.clone(), other("run_c", RunStatus::Queued, None)]));
-        // Past the first place.
         let second = Run { queue_position: Some(2), ..new.clone() };
         assert!(waits_to_start(&second, std::slice::from_ref(&second)));
-        // A run that already trains (a later status) never "waits".
         assert!(!waits_to_start(&Run { status: RunStatus::Running, ..new.clone() }, &[new, done]));
     }
 }

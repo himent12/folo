@@ -1,5 +1,4 @@
-//! The transport: HTTP agents, path encoding, and the JSON requests and error decoding every call
-//! goes through.
+//! HTTP transport: agents, path encoding, JSON/byte requests, paging, and error decoding.
 
 use std::time::Duration;
 
@@ -10,16 +9,13 @@ use crate::api::*;
 
 use super::HttpBackend;
 
-/// The scheme of a request to an address that isn't one: ureq knows only http and https, so it
-/// fails such a request before a lookup or a connect.
+/// Unroutable scheme for invalid addresses so ureq rejects them before DNS or connect.
 pub(super) const NOT_SENT: &str = "folo-not-sent";
 
-/// The most of a body [`json`] reads unless told otherwise: ureq's own default.
+/// Default response body cap for error/health JSON reads (10 MiB).
 pub(super) const BODY_LIMIT: u64 = 10 << 20;
 
-/// A JSON body as `T`: read whole (at most `limit` bytes), then parsed from the bytes. ureq's `read_json` would
-/// compile two parsers of every response type, one over a slice and one over the socket, and parsing a slice is
-/// the faster one; those copies were most of the HTTP client's machine code (and build time).
+/// Decode JSON from a buffered slice so serde compiles one parser per response type (faster builds).
 pub(super) fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ureq::Error> {
     let bytes = body.with_config().limit(limit).read_to_vec()?;
     serde_json::from_slice(&bytes).map_err(ureq::Error::Json)
@@ -34,11 +30,7 @@ pub(super) fn agent(timeout: Option<Duration>) -> ureq::Agent {
         .into()
 }
 
-/// An agent for event streams: the handshake (connect, response headers) is bounded by `headers`, and
-/// every read of the body by `silence`. The server sends a keep-alive every 15 s (docs/API.md), so a
-/// stream that says nothing for longer has a dead link under it (a stuck proxy, a sleeping laptop, a
-/// NAT that forgot it): the read fails and the reader ends, instead of blocking for good while its
-/// page waits for events that never come.
+/// SSE agent: bounds connect/headers by `headers` and per-read silence by `silence`.
 pub(super) fn stream_agent(headers: Duration, silence: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -49,10 +41,7 @@ pub(super) fn stream_agent(headers: Duration, silence: Duration) -> ureq::Agent 
         .into()
 }
 
-/// A server message or hint as a sentence, as Studio shows them (`web/src/lib/format.ts`,
-/// `sentence`): a capital first letter and a closing full stop ("the dataset has no training
-/// images" → "The dataset has no training images."). One that starts with an identifier in
-/// backticks keeps its case: it is a name, not a word.
+/// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
 pub(super) fn sentence(s: &str) -> String {
     let t = s.trim();
     let mut chars = t.chars();
@@ -67,15 +56,14 @@ pub(super) fn sentence(s: &str) -> String {
     out
 }
 
-/// A server started with `--token` (every `/api` call but `/api/health` answers `401 unauthorized`): the app
-/// has no way to send a token, so it says what works instead.
+/// Error for a `folo serve --token` server (FOLO Desktop cannot send a bearer token).
 pub(crate) fn needs_token() -> ApiError {
     ApiError::new("unauthorized", "This server needs a token").with_hint(
         "It was started with `folo serve --token`, and FOLO Desktop can't send one. Start it without `--token`, or connect to another server.",
     )
 }
 
-/// A 4xx or 5xx answer without FOLO's error JSON (none, or not whole).
+/// 4xx/5xx response without a valid FOLO error body.
 pub(super) fn status_error(status: u16) -> ApiError {
     match status {
         401 => needs_token(),
@@ -83,9 +71,8 @@ pub(super) fn status_error(status: u16) -> ApiError {
     }
 }
 
-/// FOLO's error JSON as an [`ApiError`], its words as sentences.
+/// Convert FOLO error JSON into an [`ApiError`] with sentence-formatted text.
 pub(super) fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError {
-    // `folo serve --token`: the server's words are for an HTTP client that can send one.
     if b.error.code == "unauthorized" {
         return needs_token();
     }
@@ -97,7 +84,7 @@ pub(super) fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError {
     }
 }
 
-/// Percent-encode one path segment (ids are opaque strings).
+/// Percent-encode one path segment.
 pub(super) fn seg(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -110,11 +97,7 @@ pub(super) fn seg(s: &str) -> String {
     out
 }
 
-/// Whether an address as typed in Settings (the scheme optional) names an HTTP server: http or
-/// https, a host (a bracketed one a real IPv6 address), and a port from 1 to 65535 when one is
-/// typed. ureq refuses any other scheme before sending a byte, and quietly sends to port 80 when
-/// the typed port isn't a number it can use ("http://127.0.0.1:99999", ":abc", a bare ":"); the
-/// URI parser counts a bracketed host's colons but doesn't read it ("[:::]", "[1::2::3]").
+/// Whether `typed` names a valid `http`/`https` server (valid host/IPv6 and optional port 1..=65535).
 pub(crate) fn address_ok(typed: &str) -> bool {
     let typed = typed.trim();
     let url = if typed.contains("://") { typed.to_string() } else { format!("http://{typed}") };
@@ -125,7 +108,6 @@ pub(crate) fn address_ok(typed: &str) -> bool {
     })
 }
 
-/// A host as the URI parser gives it: not empty, and `[v6]` an IPv6 address.
 fn host_ok(host: &str) -> bool {
     match host.strip_prefix('[') {
         Some(v6) => v6.strip_suffix(']').is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok()),
@@ -133,10 +115,8 @@ fn host_ok(host: &str) -> bool {
     }
 }
 
-/// The port of an authority (`user@host:port`, `[v6]:port`): none typed, or one from 1 to 65535.
 fn port_ok(authority: &str) -> bool {
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    // An IPv6 host has its own colons, inside the brackets.
     let after_host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
         None => host_port.find(':').map_or("", |i| &host_port[i..]),
@@ -152,8 +132,6 @@ fn port_ok(authority: &str) -> bool {
 }
 
 impl HttpBackend {
-    /// Every request's URL. For an address that isn't one, a scheme ureq turns down before it
-    /// connects: "http://127.0.0.1:99999" as typed would go to port 80 (review round 2).
     pub(super) fn url(&self, path: &str) -> String {
         match &self.not_an_address {
             Some(_) => format!("{NOT_SENT}:///api{path}"),
@@ -161,11 +139,7 @@ impl HttpBackend {
         }
     }
 
-    /// Nothing answered: said for a person (ureq's own words, "timeout: connect" for a refused port on
-    /// Windows, would read as a fault of the server).
     pub(super) fn unreachable(&self, _e: &ureq::Error) -> ApiError {
-        // Garbage typed in Settings ("abc def", "http://", "foo://x:1") never left the app: say so,
-        // not that a server is down.
         if let Some(typed) = &self.not_an_address {
             let what = if typed.is_empty() { "An empty address".to_string() } else { typed.clone() };
             return ApiError::new("server_unreachable", format!("{what} {NOT_AN_ADDRESS}"))
@@ -175,7 +149,6 @@ impl HttpBackend {
             .with_hint("Start it with `folo serve`, or switch to the built-in demo in Settings.")
     }
 
-    /// Whether the address names an HTTP server, so a request can be sent to it at all.
     #[cfg(test)]
     pub(super) fn address_ok(&self) -> bool {
         self.not_an_address.is_none()
@@ -185,7 +158,7 @@ impl HttpBackend {
         self.base.trim_start_matches("http://").trim_start_matches("https://").to_string()
     }
 
-    /// The address as scheme, host and port, for the log: a pasted URL's path, query or user can hold a token.
+    /// Scheme + host + port only (never logs path, query, or userinfo, which may contain tokens).
     pub(super) fn origin(&self) -> String {
         let uri = self.base.parse::<ureq::http::Uri>().ok();
         let (scheme, host) =
@@ -194,10 +167,6 @@ impl HttpBackend {
         format!("{scheme}://{host}{port}")
     }
 
-    /// `/api/health` answered `status` without FOLO's shape (see `health`): a web page (another
-    /// server, a sign-in page or a proxy's error page, or folo serve's own Studio page when a path
-    /// follows the port, "http://127.0.0.1:7878/subpath"), another JSON, or nothing. Retrying can't
-    /// help; the address is what to check, and with a path after the port, the address without it.
     pub(super) fn not_folo(&self, status: u16) -> ApiError {
         eprintln!("{}", self.not_folo_log(status));
         let authority = self.base.find("://").map_or(0, |i| i + 3);
@@ -213,37 +182,43 @@ impl HttpBackend {
             .with_hint(hint)
     }
 
-    /// [`Self::not_folo`]'s log line: the origin, the status and a fixed reason. Nothing of the
-    /// answer: a proxy's error page or JSON can quote the request, a pasted `?token=` with it.
     pub(super) fn not_folo_log(&self, status: u16) -> String {
         format!("folo-desktop: {} answered HTTP {status}, not as a FOLO server", self.origin())
     }
 
-    /// Turn a response into `T`, or the API's error body into an [`ApiError`].
+    /// Decode a >=400 HTTP response into an [`ApiError`].
+    pub(super) fn error_response(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiError {
+        let status = resp.status().as_u16();
+        match json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).ok() {
+            Some(b) => server_error(b, status),
+            None => status_error(status),
+        }
+    }
+
+    /// Reject >=400 responses via [`Self::error_response`], passing successful responses through.
+    pub(super) fn check_status(
+        &self,
+        resp: ureq::http::Response<ureq::Body>,
+    ) -> ApiResult<ureq::http::Response<ureq::Body>> {
+        if resp.status().as_u16() >= 400 { Err(self.error_response(resp)) } else { Ok(resp) }
+    }
+
     pub(super) fn decode<T: DeserializeOwned>(
         &self,
         mut resp: ureq::http::Response<ureq::Body>,
     ) -> ApiResult<T> {
         let status = resp.status().as_u16();
         if status >= 400 {
-            let body: Option<folo_api::ErrorBody> = json(resp.body_mut(), BODY_LIMIT).ok();
-            return Err(match body {
-                Some(b) => server_error(b, status),
-                None => status_error(status),
-            });
+            return Err(self.error_response(resp));
         }
         if status == 204 {
-            // Parsed from bytes, as every body is: one parser of `T`, not a second over a `&str`.
             return serde_json::from_slice(b"null").map_err(|e| ApiError::new("bad_response", e.to_string()));
         }
         json(resp.body_mut(), 256 << 20)
             .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: "))
     }
 
-    /// A response body that didn't read. The link breaking under it (the server went away, a proxy
-    /// cut it, a read timed out: a body shorter than it announced) is the server being out of reach,
-    /// as a request that got no answer is, so reconnecting asks for it again; a body that arrived
-    /// whole but isn't what was asked for (not JSON, the wrong shape, too big) is a bad response.
+    /// Transport interruption while reading a body maps to `server_unreachable`; malformed bodies to `bad_response`.
     pub(super) fn body_failed(&self, e: ureq::Error, what: &str) -> ApiError {
         match e {
             ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => {
@@ -253,9 +228,21 @@ impl HttpBackend {
         }
     }
 
+    fn finish<T: DeserializeOwned>(
+        &self,
+        res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> ApiResult<T> {
+        self.decode(res.map_err(|e| self.unreachable(&e))?)
+    }
+
     pub(super) fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        let resp = self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(self.agent.get(&self.url(path)).call())
+    }
+
+    pub(super) fn get_bytes(&self, path: &str, limit: u64) -> ApiResult<Vec<u8>> {
+        let mut resp =
+            self.check_status(self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?)?;
+        resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| self.body_failed(e, ""))
     }
 
     pub(super) fn get_with_header<T: DeserializeOwned>(
@@ -270,43 +257,54 @@ impl HttpBackend {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let body = self.decode(resp)?;
-        Ok((body, hdr))
+        Ok((self.decode(resp)?, hdr))
+    }
+
+    /// Fetch up to `limit` (default 100) items across server pages capped at 1000 each.
+    pub(super) fn paged<P: DeserializeOwned, T>(
+        &self,
+        offset: u32,
+        limit: u32,
+        mut make_path: impl FnMut(u64, u64) -> String,
+        mut split: impl FnMut(P) -> (u64, Vec<T>),
+    ) -> ApiResult<(u64, Vec<T>)> {
+        let want = if limit == 0 { 100 } else { limit } as u64;
+        let mut items = Vec::new();
+        let mut total;
+        let mut cur = offset as u64;
+        loop {
+            let chunk = (want - items.len() as u64).min(1000);
+            let (t, page_items) = split(self.get::<P>(&make_path(cur, chunk))?);
+            total = t;
+            let n = page_items.len() as u64;
+            items.extend(page_items);
+            cur += n;
+            if n == 0 || items.len() as u64 >= want || cur >= total {
+                break;
+            }
+        }
+        Ok((total, items))
     }
 
     pub(super) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        let resp = self.agent.post(&self.url(path)).send_json(body).map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(self.agent.post(&self.url(path)).send_json(body))
     }
 
-    /// A POST that may legitimately take minutes (indexing a large folder, writing images).
+    /// POST with a 10-minute timeout for slow server operations (indexing, image generation, val).
     pub(super) fn post_slow<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        let resp = agent(Some(Duration::from_secs(600)))
-            .post(&self.url(path))
-            .send_json(body)
-            .map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(agent(Some(Duration::from_secs(600))).post(&self.url(path)).send_json(body))
     }
 
     pub(super) fn post_empty<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        let resp = self
-            .agent
-            .post(&self.url(path))
-            .header("Content-Type", "application/json")
-            .send("{}")
-            .map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(self.agent.post(&self.url(path)).header("Content-Type", "application/json").send("{}"))
     }
 
     pub(super) fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        let resp = self.agent.put(&self.url(path)).send_json(body).map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(self.agent.put(&self.url(path)).send_json(body))
     }
 
-    /// A DELETE: `204` decodes as `()`, a body as `T`.
     pub(super) fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        let resp = self.agent.delete(&self.url(path)).call().map_err(|e| self.unreachable(&e))?;
-        self.decode(resp)
+        self.finish(self.agent.delete(&self.url(path)).call())
     }
 }
 

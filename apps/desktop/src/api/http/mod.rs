@@ -1,9 +1,7 @@
-//! [`Backend`] over HTTP + SSE against `folo serve` (docs/API.md), and a launcher for a local
-//! `folo serve`.
+//! [`Backend`] over HTTP + SSE against `folo serve` (docs/API.md), and a local server launcher.
 
 mod images;
 mod inference;
-mod label;
 mod refused;
 mod server;
 mod streams;
@@ -23,10 +21,7 @@ pub(crate) use transport::address_ok;
 pub(crate) use transport::needs_token;
 use transport::{BODY_LIMIT, agent, json, seg, server_error, status_error, stream_agent};
 
-/// How long an event stream may take to send its response headers.
 const STREAM_HANDSHAKE: Duration = Duration::from_secs(5);
-/// How long an open event stream may say nothing (not even the server's 15 s keep-alive) before it is
-/// taken for dead: three keep-alives missed.
 const STREAM_SILENCE: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
@@ -39,15 +34,8 @@ struct ArchCache {
 pub struct HttpBackend {
     base: String,
     agent: ureq::Agent,
-    /// No overall timeout (SSE streams stay open for the life of a run), but the handshake is
-    /// bounded (connect and response headers), and so is a silence on an open stream.
     stream_agent: ureq::Agent,
-    /// The address as typed when it names no HTTP server ("abc def", "http://", "foo://x"):
-    /// nothing is sent, and errors say so.
     not_an_address: Option<String>,
-    /// Canonical architecture strings (`"folo2-*"`) learned from `create_run_with_arch`, `run_cli`,
-    /// or `GET /api/models/{id}`'s `x-folo-arch` header, guarded by a clear generation so pre-clear
-    /// in-flight responses never repopulate stale entries.
     arch_cache: Mutex<ArchCache>,
 }
 
@@ -58,12 +46,8 @@ impl HttpBackend {
     }
 
     fn with_stream_limits(base: &str, handshake: Duration, silence: Duration) -> Self {
-        // As typed or pasted in Settings: surrounding whitespace (a copied line's end) and a
-        // missing scheme ("127.0.0.1:7878") would otherwise make every request fail.
         let typed = base.trim();
-        // Judged as typed: trimming "http://" to "http:" and adding a scheme would make it a host.
         let not_an_address = (!transport::address_ok(typed)).then(|| typed.to_string());
-        // Left as typed then, so ureq turns it down before a lookup ("http:///api" has no host).
         let base = match &not_an_address {
             Some(typed) => typed.clone(),
             None if typed.contains("://") => typed.trim_end_matches('/').to_string(),
@@ -78,10 +62,50 @@ impl HttpBackend {
         }
     }
 
-    /// The server's address as requests use it (scheme added, no trailing `/`).
+    /// Server base address with scheme added and no trailing `/`.
     pub fn base(&self) -> &str {
         &self.base
     }
+
+    fn with_arch_body(config: &TrainConfig, arch: &str) -> ApiResult<serde_json::Value> {
+        let mut body = serde_json::to_value(config)
+            .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("arch".into(), serde_json::Value::String(arch.into()));
+        }
+        Ok(body)
+    }
+
+    fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) {
+        let mut cache = self.arch_cache.lock().unwrap();
+        if cache.generation == cache_gen {
+            if let Some(rid) = run_id {
+                cache.runs.insert(rid, arch.clone());
+            }
+            if let Some(mid) = model_id {
+                cache.models.insert(mid, arch);
+            }
+        }
+    }
+}
+
+macro_rules! http_routes {
+    (@body $self:ident, get($path:expr)) => { $self.get($path) };
+    (@body $self:ident, get_field($path:expr, $wrap:ty, $field:ident)) => {
+        $self.get::<$wrap>($path).map(|l| l.$field)
+    };
+    (@body $self:ident, post($path:expr, $body:expr)) => { $self.post($path, $body) };
+    (@body $self:ident, post_slow($path:expr, $body:expr)) => { $self.post_slow($path, $body) };
+    (@body $self:ident, post_empty($path:expr)) => { $self.post_empty($path) };
+    (@body $self:ident, put($path:expr, $body:expr)) => { $self.put($path, $body) };
+    (@body $self:ident, delete($path:expr)) => { $self.delete($path) };
+    ($( fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty => $kind:ident ( $($args:tt)+ ); )+) => {
+        $(
+            fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> {
+                http_routes!(@body $self, $kind($($args)+))
+            }
+        )+
+    };
 }
 
 impl Backend for HttpBackend {
@@ -93,21 +117,26 @@ impl Backend for HttpBackend {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
     }
 
+    fn local_inference(&self) -> bool {
+        true
+    }
+
+    fn is_remote(&self) -> bool {
+        self.not_an_address.is_none() && !is_loopback(&self.base)
+    }
+
     fn health(&self) -> ApiResult<Health> {
         let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| self.unreachable(&e))?;
         let status = resp.status().as_u16();
-        // An answer is folo serve's exactly when its body has FOLO's shape: on a 2xx a healthy health
-        // (`status: "ok"`, as Studio's `isHealth`), on any other status its error JSON. Such an answer
-        // reads as every call's; anything else came from something else at the address (#349).
-        let body = match resp.status().is_success() {
-            true => json::<Health>(resp.body_mut(), BODY_LIMIT).map(Ok),
-            false => json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).map(Err),
+        let body = if resp.status().is_success() {
+            json::<Health>(resp.body_mut(), BODY_LIMIT).map(Ok)
+        } else {
+            json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).map(Err)
         };
         match body {
             Ok(Ok(h)) if h.status == "ok" => Ok(h),
             Ok(Ok(_)) => Err(self.not_folo(status)),
             Ok(Err(b)) => Err(server_error(b, status)),
-            // A body cut off midway was never read whole, so it has no shape to judge: as on any call.
             Err(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed)
                 if status >= 400 =>
             {
@@ -120,32 +149,68 @@ impl Backend for HttpBackend {
         }
     }
 
-    fn system(&self) -> ApiResult<SystemResponse> {
-        self.get("/system")
-    }
+    http_routes! {
+        fn system(&self) -> SystemResponse => get("/system");
+        fn datasets(&self) -> Vec<Dataset> => get_field("/datasets", folo_api::DatasetList, datasets);
+        fn dataset(&self, id: &str) -> Dataset => get(&format!("/datasets/{}", seg(id)));
+        fn models(&self) -> Vec<Model> => get_field("/models", folo_api::ModelList, models);
+        fn model_eval(&self, id: &str) -> ModelEval => get(&format!("/models/{}/eval", seg(id)));
+        fn runs(&self) -> Vec<Run> => get_field("/runs", folo_api::RunList, runs);
+        fn run(&self, id: &str) -> Run => get(&format!("/runs/{}", seg(id)));
+        fn create_run(&self, config: TrainConfig) -> Run => post("/runs", &config);
+        fn stop_run(&self, id: &str) -> Run => post_empty(&format!("/runs/{}/stop", seg(id)));
+        fn delete_run(&self, id: &str) -> () => delete(&format!("/runs/{}", seg(id)));
+        fn delete_dataset(&self, id: &str, files: bool) -> () => delete(&format!("/datasets/{}{}", seg(id), if files { "?files=true" } else { "" }));
+        fn estimate_run(&self, config: &TrainConfig) -> RunEstimate => post("/runs/estimate", config);
+        fn throughput(&self) -> ThroughputTable => get("/system/throughput");
+        fn benchmark(&self, req: &BenchmarkRequest) -> BenchmarkReport => post("/system/benchmark", req);
+        fn queue_run(&self, id: &str, req: QueueRequest) -> Run => post(&format!("/runs/{}/queue", seg(id)), &req);
+        fn register_dataset(&self, req: &RegisterDataset) -> Dataset => post_slow("/datasets", req);
+        fn synth_dataset(&self, req: &SyntheticDataset) -> Dataset => post_slow("/datasets/synthetic", req);
+        fn dataset_issues(&self, id: &str) -> IssuePage => get(&format!("/datasets/{}/issues?limit=1", seg(id)));
+        fn metrics(&self, id: &str) -> RunMetrics => get(&format!("/runs/{}/metrics", seg(id)));
+        fn logs(&self, id: &str) -> RunLogs => get(&format!("/runs/{}/logs?limit=1000", seg(id)));
 
-    fn datasets(&self) -> ApiResult<Vec<Dataset>> {
-        self.get::<folo_api::DatasetList>("/datasets").map(|l| l.datasets)
-    }
+        fn cloud_providers(&self) -> Vec<CloudProvider> => get_field("/cloud/providers", folo_api::CloudProviderList, providers);
+        fn cloud_connections(&self) -> Vec<CloudConnection> => get_field("/cloud/connections", folo_api::CloudConnectionList, connections);
+        fn connect_cloud(&self, req: &ConnectCloud) -> CloudConnection => post("/cloud/connections", req);
+        fn check_cloud(&self, id: &str) -> CloudConnection => post_empty(&format!("/cloud/connections/{}/check", seg(id)));
+        fn disconnect_cloud(&self, id: &str) -> () => delete(&format!("/cloud/connections/{}", seg(id)));
+        fn cloud_offers(&self, connection: &str, refresh: bool) -> CloudOfferList => get(&format!("/cloud/connections/{}/offers{}", seg(connection), if refresh { "?refresh=true" } else { "" }));
+        fn cloud_instances(&self) -> Vec<CloudInstance> => get_field("/cloud/instances", folo_api::CloudInstanceList, instances);
+        fn terminate_instance(&self, id: &str) -> CloudInstance => delete(&format!("/cloud/instances/{}", seg(id)));
 
-    fn dataset(&self, id: &str) -> ApiResult<Dataset> {
-        self.get(&format!("/datasets/{}", seg(id)))
-    }
+        fn bench_catalog(&self) -> BenchCatalog => get("/bench/catalog");
+        fn benches(&self) -> Vec<Bench> => get_field("/bench/benchmarks", BenchList, benchmarks);
+        fn create_bench(&self, req: &CreateBench) -> Bench => post_slow("/bench/benchmarks", req);
+        fn create_generated_bench(&self, req: &CreateGeneratedBench) -> Bench => post_slow("/bench/benchmarks", req);
+        fn update_bench(&self, id: &str, req: &UpdateBench) -> Bench => put(&format!("/bench/benchmarks/{}", seg(id)), req);
+        fn delete_bench(&self, id: &str) -> () => delete(&format!("/bench/benchmarks/{}", seg(id)));
+        fn design_bench(&self, id: &str, req: &DesignBench) -> BenchDesign => post_slow(&format!("/bench/benchmarks/{}/design", seg(id)), req);
+        fn bench_entries(&self, id: &str) -> Vec<BenchEntry> => get_field(&format!("/bench/benchmarks/{}/entries", seg(id)), BenchEntryList, entries);
+        fn bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => get(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
+        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries", seg(id)), req);
+        fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/predictions", seg(id), seg(entry_id)), req);
+        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/finish", seg(id), seg(entry_id)), &serde_json::json!({}));
+        fn bench_result(&self, id: &str, entry_id: &str) -> BenchResult => get(&format!("/bench/benchmarks/{}/entries/{}/result", seg(id), seg(entry_id)));
+        fn bench_entry_images(&self, id: &str, entry_id: &str, sort: &str, offset: u32, limit: u32) -> BenchEntryImagePage => get(&format!("/bench/benchmarks/{}/entries/{}/images?sort={}&offset={offset}&limit={limit}", seg(id), seg(entry_id), seg(sort)));
+        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_empty(&format!("/bench/benchmarks/{}/entries/{}/stop", seg(id), seg(entry_id)));
+        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
+        fn bench_loops(&self, id: &str) -> Vec<BenchLoop> => get_field(&format!("/bench/benchmarks/{}/loops", seg(id)), BenchLoopList, loops);
+        fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> BenchLoop => post(&format!("/bench/benchmarks/{}/loops", seg(id)), req);
+        fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => post_empty(&format!("/bench/benchmarks/{}/loops/{}/stop", seg(id), seg(loop_id)));
+        fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/loops/{}", seg(id), seg(loop_id)));
 
-    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
-        self.images_for(id, q)
-    }
-
-    fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        self.image_for(dataset_id, image_id, thumb)
-    }
-
-    fn models(&self) -> ApiResult<Vec<Model>> {
-        self.get::<folo_api::ModelList>("/models").map(|l| l.models)
-    }
-
-    fn model_eval(&self, id: &str) -> ApiResult<ModelEval> {
-        self.get(&format!("/models/{}/eval", seg(id)))
+        fn label_agents(&self) -> Vec<LabelAgent> => get_field("/label/agents", LabelAgentList, agents);
+        fn label_jobs(&self) -> Vec<LabelJob> => get_field("/label/jobs", LabelJobList, jobs);
+        fn delete_label_job(&self, id: &str) -> () => delete(&format!("/label/jobs/{}", seg(id)));
+        fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => post_slow(&format!("/label/jobs/{}/images", seg(id)), req);
+        fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => put(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), req);
+        fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => delete(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)));
+        fn start_labeling(&self, id: &str, req: &StartLabeling) -> LabelJob => post(&format!("/label/jobs/{}/start", seg(id)), req);
+        fn stop_labeling(&self, id: &str) -> LabelJob => post_empty(&format!("/label/jobs/{}/stop", seg(id)));
+        fn label_logs(&self, id: &str) -> RunLogs => get(&format!("/label/jobs/{}/logs?limit=500", seg(id)));
+        fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
     }
 
     fn val_thresholds(
@@ -155,18 +220,17 @@ impl Backend for HttpBackend {
         split: Split,
     ) -> ApiResult<Option<folo_vision::ThresholdCalibration>> {
         #[derive(Serialize)]
-        struct ValBody<'a> {
+        struct Body<'a> {
             model_id: &'a str,
             dataset_id: &'a str,
             split: Split,
         }
         #[derive(serde::Deserialize)]
-        struct ValThresholdsResp {
+        struct Resp {
             #[serde(default)]
             thresholds: Option<folo_vision::ThresholdCalibration>,
         }
-        let resp: ValThresholdsResp = self.post_slow("/val", &ValBody { model_id, dataset_id, split })?;
-        Ok(resp.thresholds)
+        Ok(self.post_slow::<_, Resp>("/val", &Body { model_id, dataset_id, split })?.thresholds)
     }
 
     fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
@@ -193,28 +257,23 @@ impl Backend for HttpBackend {
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             half: bool,
         }
-        let both_dynamic = opts.dynamic_batch && opts.dynamic_hw;
-        let body = OnnxExportBody {
-            format: folo_api::ExportFormat::Onnx,
-            decode: opts.decode,
-            dynamic: both_dynamic,
-            dynamic_batch: (!both_dynamic && opts.dynamic_batch).then_some(true),
-            dynamic_hw: (!both_dynamic && opts.dynamic_hw).then_some(true),
-            half: opts.half,
-        };
-        self.post(&format!("/models/{}/export", seg(id)), &body)
-    }
-
-    fn is_remote(&self) -> bool {
-        self.not_an_address.is_none() && !is_loopback(&self.base)
+        let both = opts.dynamic_batch && opts.dynamic_hw;
+        self.post(
+            &format!("/models/{}/export", seg(id)),
+            &OnnxExportBody {
+                format: folo_api::ExportFormat::Onnx,
+                decode: opts.decode,
+                dynamic: both,
+                dynamic_batch: (!both && opts.dynamic_batch).then_some(true),
+                dynamic_hw: (!both && opts.dynamic_hw).then_some(true),
+                half: opts.half,
+            },
+        )
     }
 
     fn export_download_url(&self, id: &str, format: &str) -> Option<String> {
-        if self.not_an_address.is_some() {
-            return None;
-        }
         let q = if format == "onnx" { "onnx" } else { "f16" };
-        Some(self.url(&format!("/models/{}/weights?format={q}", seg(id))))
+        self.not_an_address.is_none().then(|| self.url(&format!("/models/{}/weights?format={q}", seg(id))))
     }
 
     fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> {
@@ -224,29 +283,18 @@ impl Backend for HttpBackend {
         if opts.format != "onnx" {
             return self.export_download_url(id, opts.format);
         }
-        // `GET /api/models/{id}/weights?format=onnx` only supports uniform `dynamic=true` (both axes).
         if opts.dynamic_batch != opts.dynamic_hw {
             return None;
         }
         let mut url = self.url(&format!("/models/{}/weights?format=onnx", seg(id)));
-        if opts.decode {
-            url.push_str("&decode=true");
-        }
-        if opts.dynamic_batch && opts.dynamic_hw {
-            url.push_str("&dynamic=true");
-        }
-        if opts.half {
-            url.push_str("&half=true");
+        for (flag, q) in
+            [(opts.decode, "&decode=true"), (opts.dynamic_batch, "&dynamic=true"), (opts.half, "&half=true")]
+        {
+            if flag {
+                url.push_str(q);
+            }
         }
         Some(url)
-    }
-
-    fn runs(&self) -> ApiResult<Vec<Run>> {
-        self.get::<folo_api::RunList>("/runs").map(|l| l.runs)
-    }
-
-    fn run(&self, id: &str) -> ApiResult<Run> {
-        self.get(&format!("/runs/{}", seg(id)))
     }
 
     fn model_arch(&self, id: &str) -> ApiResult<Option<String>> {
@@ -261,13 +309,7 @@ impl Backend for HttpBackend {
             self.get_with_header::<Model>(&format!("/models/{}", seg(id)), "x-folo-arch")?;
         if let Some(arch) = header.as_deref().and_then(crate::arch::ModelArch::parse) {
             let s = arch.as_str().to_string();
-            let mut cache = self.arch_cache.lock().unwrap();
-            if cache.generation == cache_gen {
-                cache.models.insert(id.to_string(), s.clone());
-                if let Some(run_id) = model.run_id {
-                    cache.runs.insert(run_id, s.clone());
-                }
-            }
+            self.cache_arch(cache_gen, model.run_id, Some(id.to_string()), s.clone());
             return Ok(Some(s));
         }
         Ok(None)
@@ -285,57 +327,12 @@ impl Backend for HttpBackend {
         cache.models.clear();
     }
 
-    fn create_run(&self, config: TrainConfig) -> ApiResult<Run> {
-        self.post("/runs", &config)
-    }
-
     fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> ApiResult<Run> {
-        let Some(arch) = arch_override else {
-            return self.create_run(config);
-        };
+        let Some(arch) = arch_override else { return self.create_run(config) };
         let cache_gen = self.arch_cache.lock().unwrap().generation;
-        let mut body = serde_json::to_value(&config)
-            .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?;
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("arch".into(), serde_json::Value::String(arch.into()));
-        }
-        let run: Run = self.post("/runs", &body)?;
-        let mut cache = self.arch_cache.lock().unwrap();
-        if cache.generation == cache_gen {
-            cache.runs.insert(run.id.clone(), arch.into());
-            if let Some(mid) = &run.model_id {
-                cache.models.insert(mid.clone(), arch.into());
-            }
-        }
+        let run: Run = self.post("/runs", &Self::with_arch_body(&config, arch)?)?;
+        self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
         Ok(run)
-    }
-
-    fn stop_run(&self, id: &str) -> ApiResult<Run> {
-        self.post_empty(&format!("/runs/{}/stop", seg(id)))
-    }
-
-    fn delete_run(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/runs/{}", seg(id)))
-    }
-
-    fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> {
-        self.delete(&format!("/datasets/{}{}", seg(id), if files { "?files=true" } else { "" }))
-    }
-
-    fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
-        let cache_gen = self.arch_cache.lock().unwrap().generation;
-        let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?;
-        if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) {
-            let mut cache = self.arch_cache.lock().unwrap();
-            if cache.generation == cache_gen {
-                cache.runs.insert(id.to_string(), arch.as_str().to_string());
-            }
-        }
-        Ok(cmd)
-    }
-
-    fn estimate_run(&self, config: &TrainConfig) -> ApiResult<RunEstimate> {
-        self.post("/runs/estimate", config)
     }
 
     fn estimate_run_with_arch(
@@ -343,27 +340,19 @@ impl Backend for HttpBackend {
         config: &TrainConfig,
         arch_override: Option<&str>,
     ) -> ApiResult<RunEstimate> {
-        let Some(arch) = arch_override else {
-            return self.estimate_run(config);
-        };
-        let mut body = serde_json::to_value(config)
-            .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?;
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("arch".into(), serde_json::Value::String(arch.into()));
+        match arch_override {
+            None => self.estimate_run(config),
+            Some(arch) => self.post("/runs/estimate", &Self::with_arch_body(config, arch)?),
         }
-        self.post("/runs/estimate", &body)
     }
 
-    fn throughput(&self) -> ApiResult<ThroughputTable> {
-        self.get("/system/throughput")
-    }
-
-    fn benchmark(&self, req: &BenchmarkRequest) -> ApiResult<BenchmarkReport> {
-        self.post("/system/benchmark", req)
-    }
-
-    fn queue_run(&self, id: &str, req: QueueRequest) -> ApiResult<Run> {
-        self.post(&format!("/runs/{}/queue", seg(id)), &req)
+    fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
+        let cache_gen = self.arch_cache.lock().unwrap().generation;
+        let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?;
+        if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) {
+            self.cache_arch(cache_gen, Some(id.to_string()), None, arch.as_str().to_string());
+        }
+        Ok(cmd)
     }
 
     fn resume_run(&self, id: &str) -> ApiResult<Run> {
@@ -374,77 +363,12 @@ impl Backend for HttpBackend {
         self.post("/runs", &Resume { resume_run_id: id })
     }
 
-    fn register_dataset(&self, req: &RegisterDataset) -> ApiResult<Dataset> {
-        self.post_slow("/datasets", req)
+    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
+        self.images_for(id, q)
     }
 
-    fn synth_dataset(&self, req: &SyntheticDataset) -> ApiResult<Dataset> {
-        self.post_slow("/datasets/synthetic", req)
-    }
-
-    fn dataset_issues(&self, id: &str) -> ApiResult<IssuePage> {
-        self.get(&format!("/datasets/{}/issues?limit=1", seg(id)))
-    }
-
-    fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>> {
-        self.get::<folo_api::CloudProviderList>("/cloud/providers").map(|l| l.providers)
-    }
-
-    fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>> {
-        self.get::<folo_api::CloudConnectionList>("/cloud/connections").map(|l| l.connections)
-    }
-
-    fn connect_cloud(&self, req: &ConnectCloud) -> ApiResult<CloudConnection> {
-        self.post("/cloud/connections", req)
-    }
-
-    fn check_cloud(&self, id: &str) -> ApiResult<CloudConnection> {
-        self.post_empty(&format!("/cloud/connections/{}/check", seg(id)))
-    }
-
-    fn disconnect_cloud(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/cloud/connections/{}", seg(id)))
-    }
-
-    fn cloud_offers(&self, connection: &str, refresh: bool) -> ApiResult<CloudOfferList> {
-        let query = if refresh { "?refresh=true" } else { "" };
-        self.get(&format!("/cloud/connections/{}/offers{query}", seg(connection)))
-    }
-
-    fn cloud_instances(&self) -> ApiResult<Vec<CloudInstance>> {
-        self.get::<folo_api::CloudInstanceList>("/cloud/instances").map(|l| l.instances)
-    }
-
-    fn terminate_instance(&self, id: &str) -> ApiResult<CloudInstance> {
-        self.delete(&format!("/cloud/instances/{}", seg(id)))
-    }
-
-    fn bench_catalog(&self) -> ApiResult<BenchCatalog> {
-        self.get("/bench/catalog")
-    }
-
-    fn benches(&self) -> ApiResult<Vec<Bench>> {
-        self.get::<BenchList>("/bench/benchmarks").map(|l| l.benchmarks)
-    }
-
-    fn create_bench(&self, req: &CreateBench) -> ApiResult<Bench> {
-        self.post_slow("/bench/benchmarks", req)
-    }
-
-    fn create_generated_bench(&self, req: &CreateGeneratedBench) -> ApiResult<Bench> {
-        self.post_slow("/bench/benchmarks", req)
-    }
-
-    fn update_bench(&self, id: &str, req: &UpdateBench) -> ApiResult<Bench> {
-        self.put(&format!("/bench/benchmarks/{}", seg(id)), req)
-    }
-
-    fn delete_bench(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/bench/benchmarks/{}", seg(id)))
-    }
-
-    fn design_bench(&self, id: &str, req: &DesignBench) -> ApiResult<BenchDesign> {
-        self.post_slow(&format!("/bench/benchmarks/{}/design", seg(id)), req)
+    fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
+        self.image_for(dataset_id, image_id, thumb)
     }
 
     fn bench_images(
@@ -471,166 +395,52 @@ impl Backend for HttpBackend {
         self.bench_image_for(id, image_id, condition, thumb)
     }
 
-    fn bench_entries(&self, id: &str) -> ApiResult<Vec<BenchEntry>> {
-        self.get::<BenchEntryList>(&format!("/bench/benchmarks/{}/entries", seg(id))).map(|l| l.entries)
-    }
-
-    fn bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
-        self.get(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)))
-    }
-
-    fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> {
-        self.post_slow(&format!("/bench/benchmarks/{}/entries", seg(id)), req)
-    }
-
-    fn send_bench_predictions(
-        &self,
-        id: &str,
-        entry_id: &str,
-        req: &BenchPredictions,
-    ) -> ApiResult<BenchEntry> {
-        self.post_slow(&format!("/bench/benchmarks/{}/entries/{}/predictions", seg(id), seg(entry_id)), req)
-    }
-
-    fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
-        let empty = serde_json::json!({});
-        self.post_slow(&format!("/bench/benchmarks/{}/entries/{}/finish", seg(id), seg(entry_id)), &empty)
-    }
-
-    fn bench_result(&self, id: &str, entry_id: &str) -> ApiResult<BenchResult> {
-        self.get(&format!("/bench/benchmarks/{}/entries/{}/result", seg(id), seg(entry_id)))
-    }
-
-    fn bench_entry_images(
-        &self,
-        id: &str,
-        entry_id: &str,
-        sort: &str,
-        offset: u32,
-        limit: u32,
-    ) -> ApiResult<BenchEntryImagePage> {
-        self.get(&format!(
-            "/bench/benchmarks/{}/entries/{}/images?sort={}&offset={offset}&limit={limit}",
-            seg(id),
-            seg(entry_id),
-            seg(sort)
-        ))
-    }
-
-    fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
-        self.post_empty(&format!("/bench/benchmarks/{}/entries/{}/stop", seg(id), seg(entry_id)))
-    }
-
-    fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> {
-        self.delete(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)))
-    }
-
-    fn bench_loops(&self, id: &str) -> ApiResult<Vec<BenchLoop>> {
-        self.get::<BenchLoopList>(&format!("/bench/benchmarks/{}/loops", seg(id))).map(|l| l.loops)
-    }
-
-    fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> ApiResult<BenchLoop> {
-        self.post(&format!("/bench/benchmarks/{}/loops", seg(id)), req)
-    }
-
-    fn stop_bench_loop(&self, id: &str, loop_id: &str) -> ApiResult<BenchLoop> {
-        self.post_empty(&format!("/bench/benchmarks/{}/loops/{}/stop", seg(id), seg(loop_id)))
-    }
-
-    fn delete_bench_loop(&self, id: &str, loop_id: &str) -> ApiResult<()> {
-        self.delete(&format!("/bench/benchmarks/{}/loops/{}", seg(id), seg(loop_id)))
-    }
-
     fn bench_events(&self, id: &str) -> ApiResult<BenchSubscription> {
-        self.bench_events_for(id)
-    }
-
-    fn label_agents(&self) -> ApiResult<Vec<LabelAgent>> {
-        self.get::<LabelAgentList>("/label/agents").map(|l| l.agents)
-    }
-
-    fn label_jobs(&self) -> ApiResult<Vec<LabelJob>> {
-        self.get::<LabelJobList>("/label/jobs").map(|l| l.jobs)
+        self.sse_stream(&format!("/bench/benchmarks/{}/events", seg(id)), BenchEvent::from_sse, |_| false)
     }
 
     fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> {
-        self.create_label_job_for(req)
-    }
-
-    fn delete_label_job(&self, id: &str) -> ApiResult<()> {
-        self.delete_label_job_for(id)
-    }
-
-    fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> ApiResult<LabelImagesAdded> {
-        self.import_label_images_for(id, req)
+        if req.path.is_some() { self.post_slow("/label/jobs", req) } else { self.post("/label/jobs", req) }
     }
 
     fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> {
-        self.label_images_for(id, offset, limit)
+        let base = format!("/label/jobs/{}/images", seg(id));
+        let (total, images) = self.paged(
+            offset,
+            limit,
+            |cur, chunk| format!("{base}?offset={cur}&limit={chunk}"),
+            |p: LabelImagePage| (p.total, p.images),
+        )?;
+        Ok(LabelImagePage { total, images })
     }
 
     fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        self.label_image_for(job_id, image_id, thumb)
-    }
-
-    fn update_label_image(
-        &self,
-        job_id: &str,
-        image_id: &str,
-        req: &UpdateLabelImage,
-    ) -> ApiResult<LabelImage> {
-        self.update_label_image_for(job_id, image_id, req)
-    }
-
-    fn delete_label_image(&self, job_id: &str, image_id: &str) -> ApiResult<()> {
-        self.delete_label_image_for(job_id, image_id)
-    }
-
-    fn start_labeling(&self, id: &str, req: &StartLabeling) -> ApiResult<LabelJob> {
-        self.start_labeling_for(id, req)
-    }
-
-    fn stop_labeling(&self, id: &str) -> ApiResult<LabelJob> {
-        self.stop_labeling_for(id)
-    }
-
-    fn label_logs(&self, id: &str) -> ApiResult<RunLogs> {
-        self.label_logs_for(id)
+        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
+        Ok(ImageData::Encoded(self.get_bytes(
+            &format!("/label/jobs/{}/images/{}{q}", seg(job_id), seg(image_id)),
+            images::IMAGE_LIMIT,
+        )?))
     }
 
     fn label_events(&self, id: &str) -> ApiResult<LabelSubscription> {
-        self.label_events_for(id)
-    }
-
-    fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> ApiResult<Dataset> {
-        self.create_label_dataset_for(id, req)
-    }
-
-    fn local_inference(&self) -> bool {
-        true
+        self.sse_stream(&format!("/label/jobs/{}/events", seg(id)), LabelEvent::from_sse, |_| false)
     }
 
     fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> {
         self.model_weights_for(id, etag)
     }
 
-    fn metrics(&self, id: &str) -> ApiResult<RunMetrics> {
-        self.get(&format!("/runs/{}/metrics", seg(id)))
-    }
-
     fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
-        match epoch {
-            Some(e) => self.get(&format!("/runs/{}/samples?epoch={e}", seg(id))),
-            None => self.get(&format!("/runs/{}/samples", seg(id))),
-        }
-    }
-
-    fn logs(&self, id: &str) -> ApiResult<RunLogs> {
-        self.get(&format!("/runs/{}/logs?limit=1000", seg(id)))
+        let q = epoch.map_or(String::new(), |e| format!("?epoch={e}"));
+        self.get(&format!("/runs/{}/samples{q}", seg(id)))
     }
 
     fn events(&self, id: &str) -> ApiResult<Subscription> {
-        self.events_for(id)
+        self.sse_stream(
+            &format!("/runs/{}/events", seg(id)),
+            RunEvent::from_sse,
+            |ev| matches!(ev, RunEvent::Status(s) if !s.status.is_active()),
+        )
     }
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {

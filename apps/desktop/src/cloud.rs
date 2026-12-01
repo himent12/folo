@@ -1,10 +1,7 @@
-//! Cloud compute (docs/CLOUD.md) on the app's side: the state Settings › Cloud, New run's Run on
-//! and a cloud run's page share (connections, instances and offers as the server has them, the
-//! Connect dialog and the two confirmations), the actions on it, and the rules those surfaces agree
-//! on: which offer New run preselects, what Stop after defaults to, and the `compute` a form sends.
+//! Cloud compute state, actions, and shared rules for Settings › Cloud, New run, and cloud runs.
 //!
-//! Credentials only ever live in the Connect dialog's masked inputs: they are sent once and dropped
-//! with the dialog, and nothing here logs, toasts or copies them.
+//! Credentials live only in the Connect dialog's masked inputs, are sent once, and are never logged,
+//! toasted, or copied.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,66 +13,45 @@ use crate::input::TextInput;
 use crate::store::Load;
 use crate::ui::Tone;
 
-/// Everything cloud the app holds, reset with the data source.
+/// Cloud state held by the app, reset when switching data sources.
 #[derive(Default)]
 pub struct CloudState {
-    /// `GET /api/cloud/providers`: what a connection can be made to, and the fields each takes.
     pub providers: Load<Vec<CloudProvider>>,
     pub connections: Load<Vec<CloudConnection>>,
     pub instances: Load<Vec<CloudInstance>>,
-    /// Each connection's offers, by connection id.
     pub offers: HashMap<String, Load<CloudOfferList>>,
-    /// Connections a Check is out for.
     pub checking: HashSet<String>,
     pub connect: Option<ConnectForm>,
     pub disconnect: Option<Confirm>,
     pub terminate: Option<Confirm>,
-    /// Bumped on every opening of the Connect dialog: a late answer only touches its own dialog.
     pub connect_seq: u64,
-    /// Instance ids of cloud runs that the installed instance list covers (the run was known when
-    /// that read was asked): a row missing for one of these is gone from the ledger, not new.
     pub asked_for: HashSet<String>,
-    /// Instance-list reads asked for, and the newest whose answer is installed: an older answer
-    /// landing later is dropped, so it can't put back a list that lacks a newer instance.
     pub instances_seq: u64,
     pub instances_shown: u64,
-    /// The newest instance-list read that landed failed (the list shown may be out of date).
     pub instances_failed: bool,
 }
 
-/// The Connect dialog.
 pub struct ConnectForm {
     pub id: u64,
-    /// The chosen provider, an index into [`CloudState::providers`].
     pub provider: usize,
-    /// One input per field of the provider, in its order (secret ones masked). Switching the
-    /// provider makes new ones, so nothing typed for one provider reaches another.
     pub fields: Vec<Entity<TextInput>>,
-    /// The connection's optional name.
     pub name: Entity<TextInput>,
     pub submitting: bool,
     pub error: Option<ConnectError>,
 }
 
-/// Where a failed Connect is shown.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnectError {
-    /// Under the field at this index (a missing value, a rejected key).
     Field(usize, String),
-    /// For the dialog as a whole: the server's message and hint.
     Dialog(ApiError),
 }
 
-/// A confirmation about one connection or instance: Disconnect, Terminate.
 pub struct Confirm {
     pub id: String,
-    /// The request is out.
     pub busy: bool,
-    /// The server's refusal, shown in the dialog (`409 connection_in_use`).
     pub error: Option<ApiError>,
 }
 
-/// The control of New run's compute choice a server error is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ComputeField {
     RunOn,
@@ -83,13 +59,9 @@ pub enum ComputeField {
     StopAfter,
 }
 
-/// The offer New run preselects: the cheapest one that can start now with at least `need` bytes of
-/// GPU memory, or, without an estimate, the cheapest that can start. When none is that large, the
-/// one with the most memory (the cheapest of those), so the "won't fit" warning stands against the
-/// nearest miss.
+/// Preselected offer: cheapest startable offer meeting `need` VRAM, else cheapest startable with max VRAM.
 pub fn pick_offer(offers: &[CloudOffer], need: Option<u64>) -> Option<&CloudOffer> {
     let open = || offers.iter().filter(|o| o.availability != CloudAvailability::None);
-    // Compute that isn't billed (a server of yours) is the cheapest there is.
     let cheapest = |fits: &dyn Fn(&CloudOffer) -> bool| {
         open()
             .filter(|o| fits(o))
@@ -102,17 +74,13 @@ pub fn pick_offer(offers: &[CloudOffer], need: Option<u64>) -> Option<&CloudOffe
     })
 }
 
-/// The offers in the order New run's GPU menu lists them: those that can start now, then those with none in
-/// stock, each group as the server sent it (cheapest first). A provider's catalogue is mostly out of stock at its
-/// cheap end (RunPod: a dozen of the first twenty), and a menu that opens on rows that can't be picked reads as
-/// broken.
+/// GPU menu order: startable offers first, out-of-stock offers after.
 pub fn menu_order(offers: &[CloudOffer]) -> Vec<&CloudOffer> {
     let none = |o: &&CloudOffer| o.availability == CloudAvailability::None;
     offers.iter().filter(|o| !none(o)).chain(offers.iter().filter(none)).collect()
 }
 
-/// Stop after's default: the high end of the time estimate × 1.5 plus half an hour, rounded up to
-/// a whole hour, at least 1; 12 (the API's default) until an estimate exists.
+/// Default `max_hours` from the high end of the estimate (`ceil(high * 1.5 + 0.5h)`, clamped `[1, MAX]`).
 pub fn default_max_hours(est_high_s: Option<f64>) -> f32 {
     match est_high_s {
         Some(s) => ((s / 3600. * 1.5 + 0.5).ceil().max(1.) as f32).min(folo_api::MAX_MAX_HOURS),
@@ -120,7 +88,7 @@ pub fn default_max_hours(est_high_s: Option<f64>) -> f32 {
     }
 }
 
-/// Stop after as typed: hours from 0.25 to 720.
+/// Parse user-typed hours (`0.25..=720`, optional trailing `h`).
 pub fn parse_hours(s: &str) -> Option<f32> {
     s.trim()
         .trim_end_matches('h')
@@ -130,8 +98,6 @@ pub fn parse_hours(s: &str) -> Option<f32> {
         .filter(|h| (folo_api::MIN_MAX_HOURS..=folo_api::MAX_MAX_HOURS).contains(h))
 }
 
-/// The `compute` a New run form sends: only while the server has the `cloud` feature and the form
-/// has a connection and one of its offers chosen; otherwise the run trains on this machine.
 pub fn form_compute(
     cloud: bool,
     run_on: Option<&str>,
@@ -147,14 +113,11 @@ pub fn form_compute(
     })
 }
 
-/// The field a server message is about (`400 invalid_body` names it by key or label), if one is.
 pub fn field_named(fields: &[CloudField], message: &str) -> Option<usize> {
     let m = message.to_lowercase();
     fields.iter().position(|f| m.contains(&f.key.to_lowercase()) || m.contains(&f.label.to_lowercase()))
 }
 
-/// The control a refused cloud run belongs on: the offer (gone, or the provider says no), the
-/// connection (gone), or the time limit (out of range); `None` for the form's general error.
 pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
     match e.code.as_str() {
         "offer_not_found" | "cloud_refused" => Some(ComputeField::Gpu),
@@ -164,26 +127,20 @@ pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
     }
 }
 
-/// Where a refused Connect shows: credentials the provider rejects at the first secret field ("RunPod
-/// rejected this key."), a field the server names (`invalid_body`) under that field, anything else
-/// for the dialog with the server's message and hint.
 pub fn connect_error(provider: &CloudProvider, e: ApiError) -> ConnectError {
     match (e.code.as_str(), provider.fields.iter().position(|f| f.secret)) {
         ("cloud_auth_failed", Some(i)) => {
             let label = &provider.fields[i].label;
-            let what =
-                if label.to_lowercase().ends_with("key") { "key".to_string() } else { in_sentence(label) };
+            let what = if label.to_lowercase().ends_with("key") { "key".into() } else { in_sentence(label) };
             ConnectError::Field(i, format!("{} rejected this {what}.", provider.name))
         }
-        ("invalid_body", _) => match field_named(&provider.fields, &e.message) {
-            Some(i) => ConnectError::Field(i, e.message),
-            None => ConnectError::Dialog(e),
-        },
+        ("invalid_body", _) => field_named(&provider.fields, &e.message)
+            .map_or(ConnectError::Dialog(e.clone()), |i| ConnectError::Field(i, e.message)),
         _ => ConnectError::Dialog(e),
     }
 }
 
-/// A field label inside a sentence: "the API key", "the token" (an initialism keeps its capitals).
+/// Lowercase a leading capitalized word while preserving initialisms ("API key", "token").
 pub fn in_sentence(label: &str) -> String {
     let mut chars = label.chars();
     match (chars.next(), chars.next()) {
@@ -194,14 +151,21 @@ pub fn in_sentence(label: &str) -> String {
     }
 }
 
+fn released_id(c: &RunCloud) -> Option<&String> {
+    c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released)
+}
+
+fn reset_if_failed<T>(load: &mut Load<T>) {
+    if load.error().is_some() {
+        *load = Load::Idle;
+    }
+}
+
 impl FoloApp {
-    /// The server has the `cloud` feature: without it nothing cloud renders and no request
-    /// carries `compute`.
     pub fn cloud_on(&self) -> bool {
         self.store.features.iter().any(|f| f == folo_api::FEATURE_CLOUD)
     }
 
-    /// Loads what Settings › Cloud and New run need, once each (servers with `cloud`).
     pub fn ensure_cloud(&mut self, cx: &mut Context<Self>) {
         if !self.cloud_on() {
             return;
@@ -224,17 +188,10 @@ impl FoloApp {
         self.fetch(cx, |api| api.cloud_connections(), |this, r, _| this.cloud.connections = r.into());
     }
 
-    /// Retries whichever cloud lists failed (`providers`, `connections`, `instances`).
     pub fn retry_cloud(&mut self, cx: &mut Context<Self>) {
-        if self.cloud.providers.error().is_some() {
-            self.cloud.providers = Load::Idle;
-        }
-        if self.cloud.connections.error().is_some() {
-            self.cloud.connections = Load::Idle;
-        }
-        if self.cloud.instances.error().is_some() {
-            self.cloud.instances = Load::Idle;
-        }
+        reset_if_failed(&mut self.cloud.providers);
+        reset_if_failed(&mut self.cloud.connections);
+        reset_if_failed(&mut self.cloud.instances);
         let refresh_failed =
             std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some();
         self.ensure_cloud(cx);
@@ -244,9 +201,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Reloads the instance list in place (no loading state once it has one).
     pub fn refresh_instances(&mut self, cx: &mut Context<Self>) {
-        // The cloud runs known now: an answer covers them (a run seen later isn't).
         let covered = self.run_instance_ids();
         self.cloud.instances_seq += 1;
         let seq = self.cloud.instances_seq;
@@ -254,7 +209,6 @@ impl FoloApp {
             cx,
             |api| api.cloud_instances(),
             move |this, r, _| {
-                // Older than the list shown: it may lack an instance the shown one has.
                 if seq <= this.cloud.instances_shown {
                     return;
                 }
@@ -267,7 +221,6 @@ impl FoloApp {
                     }
                     Err(e) => {
                         this.cloud.instances_failed = true;
-                        // A refresh that fails keeps the list there is.
                         if this.cloud.instances.ready().is_none() {
                             this.cloud.instances = Load::Failed(e);
                         }
@@ -277,13 +230,16 @@ impl FoloApp {
         );
     }
 
-    /// Every cloud run's instance id.
     fn run_instance_ids(&self) -> Vec<String> {
-        let runs = self.store.runs.ready().into_iter().flatten();
-        runs.filter_map(|r| r.cloud.as_ref()?.instance_id.clone()).collect()
+        self.store
+            .runs
+            .ready()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.cloud.as_ref()?.instance_id.clone())
+            .collect()
     }
 
-    /// Settings shows the section as the server has it now (also when going back to it).
     pub fn reload_cloud(&mut self) {
         if !self.cloud.connections.is_loading() {
             self.cloud.connections = Load::Idle;
@@ -293,28 +249,16 @@ impl FoloApp {
         }
     }
 
-    /// Forgets everything cloud (a new data source, or Retry).
     pub fn clear_cloud(&mut self) {
-        let seq = self.cloud.connect_seq;
-        // Instance reads still out are the old source's: they land older than anything new.
-        let reads = self.cloud.instances_seq;
-        self.cloud = CloudState {
-            connect_seq: seq,
-            instances_seq: reads,
-            instances_shown: reads,
-            ..CloudState::default()
-        };
+        let (connect_seq, reads) = (self.cloud.connect_seq, self.cloud.instances_seq);
+        self.cloud =
+            CloudState { connect_seq, instances_seq: reads, instances_shown: reads, ..Default::default() };
     }
 
-    /// Whether an instance may still cost money: the list then refreshes every 5 s.
     pub fn instance_alive(&self) -> bool {
         self.cloud.instances.ready().is_some_and(|l| l.iter().any(|i| i.status.is_alive()))
     }
 
-    /// Whether a cloud run's instance is missing from the instance list and no successful read
-    /// since the run was known covered it (a run created after the list was read, here or
-    /// elsewhere): the list is read again until one does. The ledger drops instances that ended
-    /// over 7 days ago, so once a read covered an id, its missing row is final, not asked for forever.
     pub fn instances_missing(&self) -> bool {
         let Some(list) = self.cloud.instances.ready() else { return false };
         self.run_instance_ids()
@@ -322,35 +266,24 @@ impl FoloApp {
             .any(|id| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id))
     }
 
-    /// A released cloud run's instance in the ledger (`GET /api/cloud/instances`), which keeps its
-    /// cost counting until the provider confirms the termination. `None` before the release, for a
-    /// run without an instance (a remote server), or while the ledger has no row for it.
     pub fn released_instance(&self, c: &RunCloud) -> Option<&CloudInstance> {
-        let id = c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released)?;
+        let id = released_id(c)?;
         self.cloud.instances.ready()?.iter().find(|i| &i.id == id)
     }
 
-    /// Nothing the ledger said confirms a released run's instance is gone or tells its cost: no list
-    /// yet (loading, or every read failed), or its row missing from one that didn't cover it (the
-    /// run was new). Its release and cost stay provisional until a read covers it.
     pub fn released_instance_unverified(&self, c: &RunCloud) -> bool {
-        let Some(id) = c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released) else {
-            return false;
-        };
+        let Some(id) = released_id(c) else { return false };
         match self.cloud.instances.ready() {
             Some(list) => !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id),
             None => true,
         }
     }
 
-    /// [`Self::released_instance_unverified`] because a read failed (not while one is on its way):
-    /// the panel then says it couldn't check.
     pub fn released_instance_unknown(&self, c: &RunCloud) -> bool {
         self.released_instance_unverified(c)
             && (self.cloud.instances_failed || self.cloud.instances.error().is_some())
     }
 
-    /// A connection's offers, fetched once per connection (`refresh` asks the provider again).
     pub fn ensure_offers(&mut self, connection: &str, refresh: bool, cx: &mut Context<Self>) {
         if !refresh && self.cloud.offers.get(connection).is_some_and(|l| !l.needs_fetch()) {
             return;
@@ -367,21 +300,17 @@ impl FoloApp {
         );
     }
 
-    /// Keeps New run's compute choice whole: the chosen connection's offers loading, an offer
-    /// preselected (or the one a cloud run's config asked for), and Stop after following the
-    /// estimate until it is typed. A connection or offer that no longer exists (or can't be used)
-    /// falls back to this machine, with a note.
     pub fn sync_compute(&mut self, cx: &mut Context<Self>) {
         let Some(conn) = self.new_run.as_ref().and_then(|f| f.run_on.clone()).filter(|_| self.cloud_on())
         else {
             return;
         };
-        let usable = self
+        if self
             .cloud
             .connections
             .ready()
-            .map(|l| l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok));
-        if usable == Some(false) {
+            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
+        {
             self.compute_falls_back("Its cloud connection is gone or not working");
             return;
         }
@@ -411,50 +340,38 @@ impl FoloApp {
         let hours = default_max_hours(high);
         if !f.hours_edited && hours != f.max_hours {
             f.max_hours = hours;
-            let input = f.hours_input.clone();
-            input.update(cx, |i, cx| i.set_text(crate::ui::hours_value(hours), cx));
+            f.hours_input.clone().update(cx, |i, cx| i.set_text(crate::ui::hours_value(hours), cx));
         }
     }
 
-    /// New run trains on this machine after all, saying why (`why` ends where ": …" follows).
     fn compute_falls_back(&mut self, why: &str) {
         if let Some(f) = self.new_run.as_mut() {
-            f.run_on = None;
-            f.offer = None;
-            f.want_offer = None;
+            (f.run_on, f.offer, f.want_offer) = (None, None, None);
             f.note = Some(format!("{why}: this run trains on this machine. Run on picks another."));
         }
     }
 
-    /// A provider's display name ("RunPod"), from the server's list; its id until that is in.
     pub fn provider_name(&self, id: &str) -> String {
         self.cloud
             .providers
             .ready()
             .and_then(|ps| ps.iter().find(|p| p.id == id))
-            .map_or(id.to_string(), |p| p.name.clone())
+            .map_or(id.into(), |p| p.name.clone())
     }
 
     pub fn connection(&self, id: &str) -> Option<&CloudConnection> {
         self.cloud.connections.ready()?.iter().find(|c| c.id == id)
     }
 
-    /// Where a cloud run trains, as its header says it: "RunPod · RTX 4090", then the worker's
-    /// device once it reports one ("RunPod · RTX 4090 · Vulkan").
     pub fn cloud_device(&self, r: &Run, c: &RunCloud) -> String {
-        let provider = self.provider_name(&c.provider);
-        // Until the worker reports its device (and for good on a run that failed before training)
-        // the server says "<offer's GPU> at <provider>": the provider is already named, so the GPU
-        // once.
-        let placeholder = format!("{} at ", c.offer.gpu);
-        if r.device.is_empty() || r.device.starts_with(&placeholder) {
-            format!("{provider} · {}", crate::ui::device_label(&c.offer.gpu))
+        let dev = if r.device.is_empty() || r.device.starts_with(&format!("{} at ", c.offer.gpu)) {
+            &c.offer.gpu
         } else {
-            format!("{provider} · {}", crate::ui::device_label(&r.device))
-        }
+            &r.device
+        };
+        format!("{} · {}", self.provider_name(&c.provider), crate::ui::device_label(dev))
     }
 
-    /// Checks a connection's credentials again; the row shows the answer.
     pub fn check_connection(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.cloud.checking.insert(id.clone()) {
             return;
@@ -476,7 +393,6 @@ impl FoloApp {
                         {
                             *slot = c;
                         }
-                        // Its offers may read differently now (a key that works again).
                         this.cloud.offers.remove(&key);
                     }
                     Err(e) => {
@@ -487,7 +403,6 @@ impl FoloApp {
         );
     }
 
-    /// Opens the Connect dialog on the first provider, its first field focused.
     pub fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() || self.cloud.providers.ready().is_none_or(|p| p.is_empty()) {
             return;
@@ -510,11 +425,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Chooses the provider: a fresh input per field (masked for secrets), the name's placeholder
-    /// its name. Nothing typed for the previous provider is kept.
     pub fn set_connect_provider(&mut self, i: usize, cx: &mut Context<Self>) {
-        // Keep the provider locked while a credential check is in flight so a delayed answer
-        // cannot land on a different provider's fields.
         if self.cloud.connect.as_ref().is_some_and(|f| f.submitting) {
             return;
         }
@@ -531,10 +442,7 @@ impl FoloApp {
             .collect();
         let name = cx.new(|cx| TextInput::new(p.name.clone(), cx));
         if let Some(form) = self.cloud.connect.as_mut() {
-            form.provider = i;
-            form.fields = fields;
-            form.name = name;
-            form.error = None;
+            (form.provider, form.fields, form.name, form.error) = (i, fields, name, None);
         }
         cx.notify();
     }
@@ -545,18 +453,13 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Sends the dialog's values to the server, which checks them with the provider. Required
-    /// fields are checked here first; the server's refusal lands on the field it is about.
     pub fn submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(provider) =
             self.cloud.connect.as_ref().and_then(|f| self.cloud.providers.ready()?.get(f.provider)).cloned()
         else {
             return;
         };
-        let Some(form) = self.cloud.connect.as_mut() else { return };
-        if form.submitting {
-            return;
-        }
+        let Some(form) = self.cloud.connect.as_mut().filter(|f| !f.submitting) else { return };
         let values: Vec<String> = form.fields.iter().map(|i| i.read(cx).text().trim().to_string()).collect();
         if let Some(i) = provider.fields.iter().zip(&values).position(|(f, v)| f.required && v.is_empty()) {
             form.error = Some(ConnectError::Field(i, format!("{} is required.", provider.fields[i].label)));
@@ -575,10 +478,8 @@ impl FoloApp {
                 .map(|(f, v)| (f.key.clone(), v))
                 .collect(),
         };
-        form.submitting = true;
-        form.error = None;
-        let form_id = form.id;
-        let submitted_provider = form.provider;
+        (form.submitting, form.error) = (true, None);
+        let (form_id, submitted_provider) = (form.id, form.provider);
         cx.notify();
         self.fetch(
             cx,
@@ -595,13 +496,12 @@ impl FoloApp {
                 match r {
                     Ok(c) => {
                         this.cloud.connect = None;
-                        // Back to whatever opened the dialog, on the next frame (needs a window).
                         this.restore_pending = true;
                         this.toast(Tone::Success, format!("Connected {}", c.name), None, cx);
                         if let Some(list) = this.cloud.connections.ready_mut() {
-                            list.push(c);
+                            list.push(c)
                         } else {
-                            this.load_connections(cx);
+                            this.load_connections(cx)
                         }
                     }
                     Err(e) => {
@@ -613,120 +513,110 @@ impl FoloApp {
         );
     }
 
-    /// Asks before forgetting a connection's credentials; the safe choice has focus.
-    pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_confirm(
+        &mut self,
+        slot: fn(&mut CloudState) -> &mut Option<Confirm>,
+        id: String,
+        cancel_key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.remember_focus(window, cx);
-        self.cloud.disconnect = Some(Confirm { id, busy: false, error: None });
-        window.focus(&self.fh("cd-cancel", cx));
+        *slot(&mut self.cloud) = Some(Confirm { id, busy: false, error: None });
+        window.focus(&self.fh(cancel_key, cx));
         cx.notify();
     }
 
-    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.cloud.disconnect.as_mut().filter(|c| !c.busy) else { return };
-        c.busy = true;
-        c.error = None;
+    fn run_confirm<T: Send + 'static>(
+        &mut self,
+        slot: fn(&mut CloudState) -> &mut Option<Confirm>,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
+        on_ok: impl FnOnce(&mut Self, &str, T, &mut Context<Self>) + 'static,
+    ) {
+        let Some(c) = slot(&mut self.cloud).as_mut().filter(|c| !c.busy) else { return };
+        (c.busy, c.error) = (true, None);
         let id = c.id.clone();
-        let name = self.connection(&id).map_or(id.clone(), |c| c.name.clone());
         cx.notify();
+        let call_id = id.clone();
         self.fetch(
             cx,
-            {
-                let id = id.clone();
-                move |api| api.disconnect_cloud(&id)
-            },
-            move |this, r, cx| {
-                let mine = this.cloud.disconnect.as_ref().is_some_and(|c| c.id == id);
-                match r {
-                    Ok(()) => {
-                        if mine {
-                            this.cloud.disconnect = None;
-                            this.restore_pending = true;
-                        }
-                        if let Some(list) = this.cloud.connections.ready_mut() {
-                            list.retain(|c| c.id != id);
-                        }
-                        this.cloud.offers.remove(&id);
-                        this.toast(Tone::Neutral, format!("Disconnected {name}"), None, cx);
+            move |api| call(api, &call_id),
+            move |this, r, cx| match r {
+                Ok(val) => {
+                    if slot(&mut this.cloud).as_ref().is_some_and(|c| c.id == id) {
+                        *slot(&mut this.cloud) = None;
+                        this.restore_pending = true;
                     }
-                    Err(e) if mine => {
-                        if let Some(c) = this.cloud.disconnect.as_mut() {
-                            c.busy = false;
-                            c.error = Some(e);
-                        }
+                    on_ok(this, &id, val, cx);
+                }
+                Err(e) => {
+                    if let Some(c) = slot(&mut this.cloud).as_mut().filter(|c| c.id == id) {
+                        (c.busy, c.error) = (false, Some(e));
+                    } else {
+                        this.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
                     }
-                    Err(e) => this.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx),
                 }
             },
         );
     }
 
-    /// Asks before terminating an instance; the safe choice has focus.
+    pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
+    }
+
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .cloud
+            .disconnect
+            .as_ref()
+            .map(|c| self.connection(&c.id).map_or(c.id.clone(), |x| x.name.clone()))
+            .unwrap_or_default();
+        self.run_confirm(
+            |c| &mut c.disconnect,
+            cx,
+            |api, id| api.disconnect_cloud(id),
+            move |this, id, (), cx| {
+                if let Some(list) = this.cloud.connections.ready_mut() {
+                    list.retain(|c| c.id != id);
+                }
+                this.cloud.offers.remove(id);
+                this.toast(Tone::Neutral, format!("Disconnected {name}"), None, cx);
+            },
+        );
+    }
+
     pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.remember_focus(window, cx);
-        self.cloud.terminate = Some(Confirm { id, busy: false, error: None });
-        window.focus(&self.fh("ct-cancel", cx));
-        cx.notify();
+        self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
     }
 
     pub fn terminate(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.cloud.terminate.as_mut().filter(|c| !c.busy) else { return };
-        c.busy = true;
-        c.error = None;
-        let id = c.id.clone();
-        cx.notify();
-        self.fetch(
+        self.run_confirm(
+            |c| &mut c.terminate,
             cx,
-            {
-                let id = id.clone();
-                move |api| api.terminate_instance(&id)
-            },
-            move |this, r, cx| {
-                let mine = this.cloud.terminate.as_ref().is_some_and(|c| c.id == id);
-                match r {
-                    Ok(inst) => {
-                        if mine {
-                            this.cloud.terminate = None;
-                            this.restore_pending = true;
-                        }
-                        let what = format!("{} at {}", inst.offer.gpu, this.provider_name(&inst.provider));
-                        let title = if inst.status.is_alive() {
-                            format!("Terminating the {what}")
-                        } else {
-                            format!("Terminated the {what}")
-                        };
-                        if let Some(slot) = this
-                            .cloud
-                            .instances
-                            .ready_mut()
-                            .and_then(|l| l.iter_mut().find(|i| i.id == inst.id))
-                        {
-                            *slot = inst;
-                        }
-                        this.toast(Tone::Neutral, title, None, cx);
-                        // Its run fails: the list says so without waiting for the next refresh.
-                        this.refresh_runs(cx);
-                    }
-                    Err(e) if mine => {
-                        if let Some(c) = this.cloud.terminate.as_mut() {
-                            c.busy = false;
-                            c.error = Some(e);
-                        }
-                    }
-                    Err(e) => this.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx),
+            |api, id| api.terminate_instance(id),
+            |this, _, inst, cx| {
+                let verb = if inst.status.is_alive() { "Terminating" } else { "Terminated" };
+                let title =
+                    format!("{verb} the {} at {}", inst.offer.gpu, this.provider_name(&inst.provider));
+                if let Some(slot) =
+                    this.cloud.instances.ready_mut().and_then(|l| l.iter_mut().find(|i| i.id == inst.id))
+                {
+                    *slot = inst;
                 }
+                this.toast(Tone::Neutral, title, None, cx);
+                this.refresh_runs(cx);
             },
         );
     }
 
     pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cloud.disconnect = None;
-        self.cloud.terminate = None;
+        (self.cloud.disconnect, self.cloud.terminate) = (None, None);
         self.restore_focus(window);
         cx.notify();
     }
 }
 
-/// How far one phase of a cloud run got, as its panel marks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhaseState {
     Done,
@@ -736,15 +626,8 @@ pub enum PhaseState {
     Skipped,
 }
 
-/// Each phase of a cloud run with its state, as Studio marks them (`web/src/lib/cloud.ts`,
-/// `phaseStates`). Live, the phases before the current one are done. Once released, the phases
-/// before the one its hand-over ended in (`RunCloud::ended_in`) are done, that one failed (a
-/// failed run), skipped (stopped before training) or done, and the later ones never reached; a
-/// server that doesn't say (`None`, older servers) has every phase done. `unconfirmed`: the
-/// provider hasn't confirmed its instance's termination (the run stops waiting after a minute), so
-/// releasing is still under way and released still to come.
+/// Phase progression for a cloud run panel, matching Studio's `phaseStates`.
 pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase, PhaseState)> {
-    // A newer server's phase has no known place among these: it is the one step, current.
     if c.phase == CloudPhase::Unknown {
         return vec![(CloudPhase::Unknown, PhaseState::Now)];
     }
@@ -752,20 +635,18 @@ pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase
         return CloudPhase::ALL
             .iter()
             .map(|&p| {
-                let s = if p < c.phase {
-                    PhaseState::Done
-                } else if p == c.phase {
-                    PhaseState::Now
-                } else {
-                    PhaseState::Next
-                };
-                (p, s)
+                (
+                    p,
+                    match p.cmp(&c.phase) {
+                        std::cmp::Ordering::Less => PhaseState::Done,
+                        std::cmp::Ordering::Equal => PhaseState::Now,
+                        std::cmp::Ordering::Greater => PhaseState::Next,
+                    },
+                )
             })
             .collect();
     }
     let failed = r.status == RunStatus::Failed;
-    // Ended while collecting but not by the copy back (a copy that failed, or the instance gone
-    // while it copied, docs/CLOUD.md): training is what failed, the copy is done.
     let collected = c.ended_in == Some(CloudPhase::Collecting)
         && failed
         && !matches!(r.error_code.as_deref(), Some("cloud_sync_failed" | "cloud_instance_lost"));
@@ -795,10 +676,6 @@ pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase
         .collect()
 }
 
-/// The one line of trouble a cloud run's panel shows, as Studio's (`CloudPanel.tsx`): the worker
-/// silent since a moment (`unanswered_since`), else a released run's instance not confirmed
-/// terminated (`unconfirmed`), else the ledger not read (`unknown`). The mark, the words, and
-/// whether they lead to Settings › Cloud.
 pub fn panel_warning(
     c: &RunCloud,
     unconfirmed: bool,
@@ -806,42 +683,40 @@ pub fn panel_warning(
     now: i64,
 ) -> Option<(&'static str, String, bool)> {
     if let Some(since) = c.unanswered_since.as_deref().and_then(time::parse) {
-        let words = format!(
-            "The worker has not answered since {}. FOLO keeps asking; the run may still be training or waiting there.",
-            time::local_deadline(since, now)
-        );
-        Some(("icons/wifi-off.svg", words, false))
+        Some((
+            "icons/wifi-off.svg",
+            format!(
+                "The worker has not answered since {}. FOLO keeps asking; the run may still be training or waiting there.",
+                time::local_deadline(since, now)
+            ),
+            false,
+        ))
     } else if unconfirmed {
-        let words = "Termination not confirmed: the instance may still be billed.".to_string();
-        Some(("icons/triangle-alert.svg", words, true))
-    } else if unknown {
         Some((
             "icons/triangle-alert.svg",
-            "Could not check that the instance is terminated.".to_string(),
+            "Termination not confirmed: the instance may still be billed.".into(),
             true,
         ))
+    } else if unknown {
+        Some(("icons/triangle-alert.svg", "Could not check that the instance is terminated.".into(), true))
     } else {
         None
     }
 }
 
-/// A cloud run's cost in its panel. A released run's is its instance's own from the ledger, which
-/// keeps counting while the termination isn't confirmed ("so far" then); without the ledger's row,
-/// the run's own, "so far" until released, and also after when the ledger couldn't be read
-/// (`unknown`: nothing says the instance stopped costing). No price: not billed.
 pub fn panel_cost(c: &RunCloud, instance: Option<&CloudInstance>, unknown: bool) -> String {
     let released = c.phase == CloudPhase::Released && !unknown;
     match instance {
         Some(i) => match i.cost_usd {
-            None => "not billed".to_string(),
+            None => "not billed".into(),
             Some(usd) if i.status.is_alive() => format!("{} so far", crate::ui::fmt_cost(usd)),
             Some(usd) => crate::ui::fmt_cost(usd),
         },
         None => match (c.cost_usd, c.offer.price_per_hour) {
-            (_, None) => "not billed".to_string(),
+            (_, None) => "not billed".into(),
             (Some(usd), _) if released => crate::ui::fmt_cost(usd),
             (Some(usd), _) => format!("{} so far", crate::ui::fmt_cost(usd)),
-            (None, Some(_)) => "—".to_string(),
+            (None, Some(_)) => "—".into(),
         },
     }
 }
@@ -866,7 +741,7 @@ mod tests {
     #[test]
     fn the_cheapest_offer_that_fits_and_can_start_is_preselected() {
         use CloudAvailability as A;
-        let offers = vec![
+        let offers = [
             offer("4090-community", 24, Some(0.34), A::None),
             offer("a4000", 16, Some(0.17), A::High),
             offer("4090", 24, Some(0.69), A::High),
@@ -874,15 +749,11 @@ mod tests {
             offer("a100", 80, Some(1.64), A::Medium),
         ];
         let pick = |need: Option<u64>| pick_offer(&offers, need).map(|o| o.id.as_str());
-        // Without an estimate: the cheapest that can start.
-        assert_eq!(pick(None), Some("a4000"));
-        // 20 GiB needed: the 16 GiB card is out, the cheaper 4090 has none in stock.
-        assert_eq!(pick(Some(20 << 30)), Some("3090"));
-        assert_eq!(pick(Some(40 << 30)), Some("a100"));
-        // More than any offer has: the largest that can start, the nearest miss (the form warns).
-        assert_eq!(pick(Some(200 << 30)), Some("a100"));
-        // A server's own GPU has no price: it is the cheapest.
-        let own = vec![offer("own", 16, None, A::Unknown), offer("4090", 24, Some(0.69), A::High)];
+        assert_eq!(
+            (pick(None), pick(Some(20 << 30)), pick(Some(40 << 30)), pick(Some(200 << 30))),
+            (Some("a4000"), Some("3090"), Some("a100"), Some("a100"))
+        );
+        let own = [offer("own", 16, None, A::Unknown), offer("4090", 24, Some(0.69), A::High)];
         assert_eq!(pick_offer(&own, None).map(|o| o.id.as_str()), Some("own"));
         assert!(pick_offer(&[offer("x", 24, Some(1.), A::None)], None).is_none());
     }
@@ -890,34 +761,42 @@ mod tests {
     #[test]
     fn the_gpu_menu_lists_what_can_start_first() {
         use CloudAvailability as A;
-        let offers = vec![
+        let offers = [
             offer("a2000", 6, Some(0.12), A::None),
             offer("3080ti", 12, Some(0.18), A::Low),
             offer("a4500", 20, Some(0.19), A::None),
             offer("3090", 24, Some(0.22), A::Unknown),
             offer("a40", 48, Some(0.59), A::Medium),
         ];
-        let ids: Vec<&str> = menu_order(&offers).iter().map(|o| o.id.as_str()).collect();
-        assert_eq!(ids, ["3080ti", "3090", "a40", "a2000", "a4500"]);
+        assert_eq!(
+            menu_order(&offers).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["3080ti", "3090", "a40", "a2000", "a4500"]
+        );
         assert!(menu_order(&[]).is_empty());
     }
 
     #[test]
     fn stop_after_defaults_from_the_estimate() {
-        assert_eq!(default_max_hours(None), 12.);
-        // 0.5 h at the high end: 0.75 + 0.5 = 1.25, rounded up to 2.
-        assert_eq!(default_max_hours(Some(1800.)), 2.);
-        // A few minutes: at least 1.
-        assert_eq!(default_max_hours(Some(60.)), 1.);
-        // 5 h: 7.5 + 0.5 = 8.
-        assert_eq!(default_max_hours(Some(5. * 3600.)), 8.);
-        // Never past the API's limit.
-        assert_eq!(default_max_hours(Some(1e7)), 720.);
-        assert_eq!(parse_hours(" 12 "), Some(12.));
-        assert_eq!(parse_hours("0.5h"), Some(0.5));
-        assert_eq!(parse_hours("0.1"), None);
-        assert_eq!(parse_hours("721"), None);
-        assert_eq!(parse_hours("soon"), None);
+        assert_eq!(
+            (
+                default_max_hours(None),
+                default_max_hours(Some(1800.)),
+                default_max_hours(Some(60.)),
+                default_max_hours(Some(5. * 3600.)),
+                default_max_hours(Some(1e7))
+            ),
+            (12., 2., 1., 8., 720.)
+        );
+        assert_eq!(
+            (
+                parse_hours(" 12 "),
+                parse_hours("0.5h"),
+                parse_hours("0.1"),
+                parse_hours("721"),
+                parse_hours("soon")
+            ),
+            (Some(12.), Some(0.5), None, None, None)
+        );
     }
 
     #[test]
@@ -927,9 +806,9 @@ mod tests {
             (c.connection_id.as_str(), c.offer_id.as_str(), c.max_hours, c.disk_gb),
             ("cc_1", "o_1", 8., None)
         );
-        assert!(form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none(), "feature off");
-        assert!(form_compute(true, None, Some("o_1"), 8.).is_none(), "this machine");
-        assert!(form_compute(true, Some("cc_1"), None, 8.).is_none(), "no offer yet");
+        assert!(form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none());
+        assert!(form_compute(true, None, Some("o_1"), 8.).is_none());
+        assert!(form_compute(true, Some("cc_1"), None, 8.).is_none());
     }
 
     #[test]
@@ -939,17 +818,20 @@ mod tests {
         let req = |key: &str| ConnectCloud {
             provider: "runpod".into(),
             name: String::new(),
-            values: [("api_key".to_string(), key.to_string())].into(),
+            values: [("api_key".into(), key.into())].into(),
         };
-        let rejected = api.connect_cloud(&req("rpa_bad_1234")).unwrap_err();
         assert_eq!(
-            connect_error(&runpod, rejected),
+            connect_error(&runpod, api.connect_cloud(&req("rpa_bad_1234")).unwrap_err()),
             ConnectError::Field(0, "RunPod rejected this key.".into())
         );
-        let missing = api.connect_cloud(&req(" ")).unwrap_err();
-        assert!(matches!(connect_error(&runpod, missing), ConnectError::Field(0, _)));
-        let down = ApiError::new("cloud_unavailable", "RunPod did not answer");
-        assert!(matches!(connect_error(&runpod, down), ConnectError::Dialog(_)));
+        assert!(matches!(
+            connect_error(&runpod, api.connect_cloud(&req(" ")).unwrap_err()),
+            ConnectError::Field(0, _)
+        ));
+        assert!(matches!(
+            connect_error(&runpod, ApiError::new("cloud_unavailable", "RunPod did not answer")),
+            ConnectError::Dialog(_)
+        ));
     }
 
     #[test]
@@ -963,27 +845,23 @@ mod tests {
             Some(ComputeField::StopAfter)
         );
         assert_eq!(compute_error_field(&e("invalid_config", "epochs must be 1..=10000")), None);
-        let fields = vec![
-            CloudField {
-                key: "url".into(),
-                label: "Server URL".into(),
-                secret: false,
-                required: true,
-                placeholder: None,
-                help: None,
-            },
-            CloudField {
-                key: "token".into(),
-                label: "Token".into(),
-                secret: true,
-                required: true,
-                placeholder: None,
-                help: None,
-            },
-        ];
-        assert_eq!(field_named(&fields, "Token is missing"), Some(1));
-        assert_eq!(field_named(&fields, "url: not a URL"), Some(0));
-        assert_eq!(field_named(&fields, "something else"), None);
+        let field = |key: &str, label: &str, secret: bool| CloudField {
+            key: key.into(),
+            label: label.into(),
+            secret,
+            required: true,
+            placeholder: None,
+            help: None,
+        };
+        let fields = [field("url", "Server URL", false), field("token", "Token", true)];
+        assert_eq!(
+            (
+                field_named(&fields, "Token is missing"),
+                field_named(&fields, "url: not a URL"),
+                field_named(&fields, "something else")
+            ),
+            (Some(1), Some(0), None)
+        );
         assert_eq!((in_sentence("Token"), in_sentence("API key")), ("token".into(), "API key".into()));
     }
 }
