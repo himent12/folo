@@ -164,10 +164,11 @@ export function useTracking(input: UseTrackingInput) {
       for (const t of tracked) activeTrackedClasses.add(t.class);
       const boxes: PredictBox[] = tracked.map((t) => ({ class: t.class, name: cls[t.class] ?? t.name, score: t.score, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, track_id: t.track_id }));
       const meta = input.frameMeta?.();
+      fallbackFrame++;
       trackedFrame.set({ pred: p, frameKey: fk, threshKey: curThreshKey(), boxes });
       trails.set(trailHistory.update(tracked));
       activeCount.set(tracked.length);
-      summary.set(trackHistory.record(meta ? meta.frame : ++fallbackFrame, meta ? meta.timestampMs : 0, tracked, cls));
+      summary.set(trackHistory.record(meta ? meta.frame : fallbackFrame, meta ? meta.timestampMs : 0, tracked, cls));
     });
   });
 

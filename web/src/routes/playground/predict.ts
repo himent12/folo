@@ -28,9 +28,13 @@ export type PredictErrorKind = 'drop-local' | 'weights-missing' | 'error';
 /** Whether `file` starts like a .folo (safetensors) file. Reads its first 9 bytes only. */
 export async function looksLikeFolo(file: Blob): Promise<boolean> {
   if (file.size < 10) return false;
-  const head = new DataView(await file.slice(0, 9).arrayBuffer());
-  const n = head.getBigUint64(0, true);
-  return n >= 2n && n <= 100_000_000n && 8n + n <= BigInt(file.size) && head.getUint8(8) === 0x7b;
+  try {
+    const head = new DataView(await file.slice(0, 9).arrayBuffer());
+    const n = head.getBigUint64(0, true);
+    return n >= 2n && n <= 100_000_000n && 8n + n <= BigInt(file.size) && head.getUint8(8) === 0x7b;
+  } catch {
+    return false;
+  }
 }
 
 /** Inspects a local `.folo` file's safetensors JSON header for embedded `folo.quant` INT8 metadata. */

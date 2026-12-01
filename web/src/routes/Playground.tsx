@@ -365,7 +365,7 @@ export default function Playground() {
     badFile.set(null);
   });
   // Focus moves to the notice's heading as it appears, so it is announced and its actions are next in tab order. The
-  // move never scrolls the page, and the heading keeps focus while the notice stays (./playground/noticeFocus).
+  // move never scrolls the page, and the heading keeps focus while the notice stays (./playground/viewState).
   const noticeEl = signal<HTMLElement>();
   effect(() => {
     const el = noticeEl.get();

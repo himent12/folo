@@ -215,6 +215,7 @@ export function dispatchPrediction(r: {
   });
   const finishErr = (kind: PredictErrorKind, e: unknown) => {
     if (r.ctrl.signal.aborted) return;
+    r.onSettled?.();
     r.pred.set(null);
     r.predSourceKey.set(null);
     r.onFailure(kind, e);
@@ -233,10 +234,12 @@ export function dispatchPrediction(r: {
     },
     (e: unknown) => {
       if (r.ctrl.signal.aborted) return;
-      r.onSettled?.();
       const sync = classifyPredictErrorSync(e, r.on, r.file, r.precision);
       if (sync !== 'check-folo') return finishErr(sync, e);
-      void looksLikeFolo(r.file!).then((ok) => finishErr(ok ? 'error' : 'drop-local', e));
+      void looksLikeFolo(r.file!).then(
+        (ok) => finishErr(ok ? 'error' : 'drop-local', e),
+        () => finishErr('drop-local', e),
+      );
     },
   );
 }

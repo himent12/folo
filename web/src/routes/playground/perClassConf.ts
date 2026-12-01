@@ -153,7 +153,7 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
   const perClassConf: PerClassConfMap = {}, seen = new Set<number>(), unknown: string[] = [];
   for (const [k, v] of Object.entries(root)) {
     if (!isFiniteUnit(v)) return { ok: false, error: `Threshold for "${k}" must be a finite number in [0, 1].` };
-    if (!classes.includes(k) && /^[+-]?\d+(?:\.\d+)?$/.test(k.trim()) && parseClassId(k) === null) return { ok: false, error: `Invalid class ID "${k}": must be a non-negative integer or class name.` };
+    if (!classes.includes(k) && /^[+-]?\d+(?:\.\d+)?$/.test(k.trim()) && !CANONICAL_INT.test(k)) return { ok: false, error: `Invalid class ID "${k}": must be a non-negative integer or class name.` };
     const r = resolveClassKey(k, classes);
     if ('unknown' in r) { unknown.push(r.unknown); continue; }
     if ('ambiguous' in r) return { ok: false, error: `Class name "${r.ambiguous}" matches multiple classes; use numeric class IDs.` };

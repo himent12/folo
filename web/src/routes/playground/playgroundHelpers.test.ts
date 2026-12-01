@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// Consolidated unit tests for small Playground helpers: folo.ts, session.ts, json.ts, vanished.ts, and noticeFocus.ts.
+// Consolidated unit tests for Playground helpers in predict.ts, session.ts, json.ts, useModelCatalog.ts, and viewState.ts.
 import { createRoot, flush as flushSync, signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub } from '$lib/api/index';
@@ -31,6 +31,8 @@ describe('folo helpers', () => {
     for (const bad of [jpeg, safetensors('{"a":1}', 0, 4096), safetensors('["a"]'), new Blob(['tiny'])]) {
       expect(await looksLikeFolo(bad)).toBe(false);
     }
+    const unreadable = { size: 16, slice: () => ({ arrayBuffer: () => Promise.reject(new Error('unreadable')) }) } as unknown as Blob;
+    expect(await looksLikeFolo(unreadable)).toBe(false);
 
     expect(await hasFoloQuantMetadata(safetensors('{"__metadata__":{"folo.arch":"folo2-n","folo.quant":"{\\"version\\":1}"}}'))).toBe(true);
     expect(await hasFoloQuantMetadata(safetensors('{"__metadata__":{"folo.arch":"folo2-n"}}'))).toBe(false);
@@ -144,7 +146,7 @@ describe('vanished & missing model notifications', () => {
   });
 });
 
-describe('noticeFocus & holdNoticeFocus', () => {
+describe('focusNotice & holdNoticeFocus', () => {
   const mountStrip = () => {
     const strip = document.createElement('div');
     strip.innerHTML = '<p class="title">Prediction failed</p><button>Retry</button>';
