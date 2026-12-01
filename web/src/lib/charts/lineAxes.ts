@@ -1,25 +1,25 @@
-/**
- * A line chart's axes (LineChart): the data's extents, the ticks and their labels, the margins around the plot, and
- * the x mark's place. Pure functions of the chart's props and size; the component derives from them.
- */
+// Line-chart axis extents, ticks, margins, x-marks/events/future placement, and direct end-label layout.
 import { ticks as niceTicks } from './downsample';
 import { capTicks, logTicks, MAX_TICKS, stepDecimals } from './domain';
-import { KEY_W, labelWidth } from './endLabels';
-import { GUTTER_MAX, LEAD } from './lineEndLabels';
-import { endShown, type Future, type Series, type XMark } from './lineSeries';
+import { KEY_W, LABEL_GAP, labelWidth, leaderOf, type memoPlaceEndLabels } from './endLabels';
+import { LIVE_GROW } from './endMarks';
+import { seriesText } from './ink';
+import { endShown, endText, type Future, type Series, type XMark } from './lineSeries';
 
-/** The space around the plot, px: tick labels, captions and the end labels' column. */
 export interface Margin {
   top: number;
   right: number;
   bottom: number;
   left: number;
 }
-
-/** A scale from data to pixels (d3's linear or log scale). */
 export type Scale = (v: number) => number;
 
-/** The x extent: the caller's domain, else the lines' finite min to max x (one x widened by one either side). */
+/** Horizontal leader offset (px) when gutter labels fan out. */
+export const LEAD = 14;
+/** Maximum gutter width (px) reserved for direct end labels. */
+export const GUTTER_MAX = 196;
+
+/** X extent from explicit domain or finite series bounds. */
 export function xExtentOf(xDomain: [number, number] | undefined, visible: Series[]): [number, number] {
   if (xDomain && Number.isFinite(xDomain[0]) && Number.isFinite(xDomain[1])) return xDomain;
   let lo = Infinity;
@@ -30,11 +30,10 @@ export function xExtentOf(xDomain: [number, number] | undefined, visible: Series
       if (p.x < lo) lo = p.x;
       if (p.x > hi) hi = p.x;
     }
-  if (!Number.isFinite(lo)) return [0, 1];
-  return lo === hi ? [lo - 1, hi + 1] : [lo, hi];
+  return !Number.isFinite(lo) ? [0, 1] : lo === hi ? [lo - 1, hi + 1] : [lo, hi];
 }
 
-/** The y extent: the caller's domain, else the values with 8 % padding (from 0 when that is close), a log axis wider. */
+/** Y extent from explicit domain or padded finite values (positive-only on log scale). */
 export function yExtentOf(yDomain: [number, number] | undefined, visible: Series[], yLog: boolean): [number, number] {
   if (yDomain) return yDomain;
   let lo = Infinity;
@@ -51,16 +50,13 @@ export function yExtentOf(yDomain: [number, number] | undefined, visible: Series
   return [lo >= 0 && lo - pad < 0 ? 0 : lo - pad, hi + pad];
 }
 
-/** The y ticks: the caller's within the extent, else 3–5 nice ones (a log axis's decades). */
+/** Y ticks within `yExtent` (explicit, log 1-2-5, or capped linear nice steps). */
 export function yTicksOf(yTickProp: number[] | undefined, yExtent: [number, number], yLog: boolean, yTicks: number): number[] {
   if (yTickProp) return yTickProp.filter((t) => t >= yExtent[0] - 1e-9 && t <= yExtent[1] + 1e-9);
-  // 3–5 ticks in nice steps (./domain): more gridlines read as a texture, not a scale.
-  if (yLog) return logTicks(yExtent[0], yExtent[1]);
-  return capTicks(yExtent[0], yExtent[1], Math.min(yTicks, MAX_TICKS));
+  return yLog ? logTicks(yExtent[0], yExtent[1]) : capTicks(yExtent[0], yExtent[1], Math.min(yTicks, MAX_TICKS));
 }
 
-// Decimals follow the tick step, so a 0..6 axis reads "0 2 4 6", a 0..1 axis "0 0.5 1" and quarter steps
-// "0.25 0.50"; a fitted domain's own decimals win (`yDecimals`), as its ticks may skip steps; log ticks use 3 digits.
+/** Default y tick formatter derived from explicit decimals, log precision, or tick step. */
 export function yFormatOf(yFormatProp: ((y: number) => string) | undefined, yLog: boolean, yTickValues: number[], yDecimals: number | undefined): (v: number) => string {
   if (yFormatProp) return yFormatProp;
   if (yLog) return (v: number) => String(+v.toPrecision(3));
@@ -69,7 +65,7 @@ export function yFormatOf(yFormatProp: ((y: number) => string) | undefined, yLog
   return (v: number) => v.toFixed(d);
 }
 
-/** The margins: room for the y tick labels, the captions and an x mark's label, and the end labels' column. */
+/** Plot margins accounting for y ticks, captions, header band, and direct end-label gutter. */
 export function marginOf(
   yTickValues: number[],
   yFormat: (v: number) => string,
@@ -83,25 +79,18 @@ export function marginOf(
   xLabel: string | undefined,
 ): Margin {
   const longest = Math.max(...yTickValues.map((v) => yFormat(v).length), 1);
-  // ~7 px per character at 11 px Geist (tabular digits); end labels are 12 px, measured (textWidth).
-  // Plus room for a leader, when labels are moved apart (LEAD).
-  // A line that ends inside the plot may be labelled in the column, keyed by its swatch (KEY_W) before its name.
-  const key = (s: Series) => ((s.points.at(-1)?.x ?? Infinity) < xExtent[1] ? KEY_W : 0);
-  const widest = Math.max(0, ...series.map((s) => [endShown(s), s] as const).map(([t, s]) => (t === null ? 0 : textWidth(t) + key(s))));
-  // The gutter column holds the widest label whole.
+  const widest = Math.max(
+    0,
+    ...series.map((s) => {
+      const t = endShown(s);
+      return t === null ? 0 : textWidth(t) + ((s.points.at(-1)?.x ?? Infinity) < xExtent[1] ? KEY_W : 0);
+    }),
+  );
   const labelW = showEnds ? Math.min(GUTTER_MAX, widest + 6) + LEAD - 6 : 0;
-  const left = Math.ceil(longest * 7) + 14;
-  // An x-axis title gets its own line under the tick labels; a y-axis name or the band of an x mark's or the future's
-  // label one above the plot, unless the y caption fits over the top tick (capInPlot).
-  return { top: (yLabel && !capInPlot) || band ? 24 : 8, right: 12 + labelW, bottom: xLabel ? 36 : 22, left };
+  return { top: (yLabel && !capInPlot) || band ? 24 : 8, right: 12 + labelW, bottom: xLabel ? 36 : 22, left: Math.ceil(longest * 7) + 14 };
 }
 
-/**
- * A y caption ("y from 0.40", the zoom note) sits right over its axis's top tick label, never a row higher with the
- * plot's headroom between them: where the domain leaves at least a line (16 px) above the top tick, the caption goes
- * there and the plot keeps the row. Linear axes only; the band of an x mark's (or the future's) label keeps the row
- * above the plot.
- */
+/** True when a linear y-axis caption fits inside the headroom above the highest y tick. */
 export function capInPlotOf(
   yLabel: string | undefined,
   band: boolean,
@@ -113,12 +102,10 @@ export function capInPlotOf(
 ): boolean {
   if (!yLabel || band || yLog || !yTickValues.length) return false;
   const span = yExtent[1] - yExtent[0];
-  const room = span > 0 ? ((yExtent[1] - Math.max(...yTickValues)) / span) * (height - 8 - (xLabel ? 36 : 22)) : 0;
-  return room >= 16;
+  return span > 0 && ((yExtent[1] - Math.max(...yTickValues)) / span) * (height - 8 - (xLabel ? 36 : 22)) >= 16;
 }
 
-/** The x ticks: whole numbers where they fit (`xInteger`), else nice steps, ending on a fixed domain's end. */
-// When the x domain is fixed (e.g. 0..epochs), prefer a tick step that lands exactly on the end.
+/** X ticks: integer steps when `xInteger` fits, else nice ticks landing on fixed domains when possible. */
 export function xTicksOf(width: number, xTicks: number, xExtent: [number, number], xInteger: boolean, xDomain: [number, number] | undefined): number[] {
   const want = Math.max(2, Math.min(xTicks, Math.floor(width / 70)));
   const [lo, hi] = xExtent;
@@ -127,16 +114,23 @@ export function xTicksOf(width: number, xTicks: number, xExtent: [number, number
     for (let v = Math.ceil(lo); v <= Math.floor(hi); v++) out.push(v);
     if (out.length >= 2) return out;
   }
-  if (!xDomain) return niceTicks(lo, hi, want);
-  for (let c = want; c >= 2; c--) {
-    const t = niceTicks(lo, hi, c);
-    if (t[t.length - 1] === hi) return t;
+  if (xDomain) {
+    for (let c = want; c >= 2; c--) {
+      const t = niceTicks(lo, hi, c);
+      if (t[t.length - 1] === hi) return t;
+    }
   }
   return niceTicks(lo, hi, want);
 }
 
-// The x mark: its line, its span hatched along the axis to the end of the domain, and its label above the plot beside
-// the line (on its left when the right has no room).
+const bandClearOfMark = (x0: number, w: number, mark: { tx: number; anchor: string; label: string } | null) => {
+  if (!mark) return true;
+  const mw = labelWidth(mark.label);
+  const m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
+  return x0 + w + 6 <= m0 || m0 + mw + 6 <= x0;
+};
+
+/** X phase mark geometry (e.g. "mosaic off") when strictly inside `xExtent`. */
 export function markOf(xMark: XMark | undefined, xExtent: [number, number], x: Scale, width: number, margin: Margin) {
   if (!xMark || !(xMark.x > xExtent[0] && xMark.x < xExtent[1])) return null;
   const px = x(xMark.x);
@@ -145,11 +139,7 @@ export function markOf(xMark: XMark | undefined, xExtent: [number, number], x: S
   return { px, end, label: xMark.label, tx: before ? px - 4 : px + 4, anchor: before ? 'end' : 'start' };
 }
 
-/**
- * An event on x (a failed run's "failed during epoch 3"): a hairline at `x`, which may be the domain's end, where the
- * line stopped, and its label in the band above the plot beside it (on its left when the right has no room). Where it
- * would touch the x mark's label it goes inside the plot's top, as the future's does (both 12 px captions; 6 px apart).
- */
+/** X event annotation geometry (e.g. failed epoch), dropping inside the plot top if it would collide with `mark`. */
 export function eventOf(
   xEvent: XMark | undefined,
   mark: { tx: number; anchor: string; label: string } | null,
@@ -160,25 +150,14 @@ export function eventOf(
 ) {
   if (!xEvent || !(xEvent.x > xExtent[0] && xEvent.x <= xExtent[1])) return null;
   const px = x(xEvent.x);
-  const end = width - margin.right;
   const w = labelWidth(xEvent.label);
-  const before = px + 4 + w > end;
+  const before = px + 4 + w > width - margin.right;
   const tx = before ? px - 4 : px + 4;
-  let inBand = true;
-  if (mark) {
-    const mw = labelWidth(mark.label);
-    const m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
-    const e0 = before ? tx - w : tx;
-    inBand = e0 + w + 6 <= m0 || m0 + mw + 6 <= e0;
-  }
+  const inBand = bandClearOfMark(before ? tx - w : tx, w, mark);
   return { px, label: xEvent.label, tx, anchor: before ? 'end' : 'start', ty: inBand ? margin.top - 8 : margin.top + 14 };
 }
 
-/**
- * The future's shade (a live run's epochs still to train): from the latest point to the end of the plot, its label
- * after the rule in the band above the plot, or inside the plot's top where the x mark's label already holds that
- * spot (both are 12 px captions; 6 px between them).
- */
+/** Untrained future region geometry and ETA label position. */
 export function futureOf(
   future: Future | undefined,
   mark: { tx: number; anchor: string; label: string } | null,
@@ -195,11 +174,68 @@ export function futureOf(
   const label = future.label ?? '';
   const w = label ? labelWidth(label) : 0;
   const tx = Math.max(margin.left, Math.min(px + 6, end - w - 4));
-  let inBand = true;
-  if (mark && label) {
-    const mw = labelWidth(mark.label);
-    const m0 = mark.anchor === 'end' ? mark.tx - mw : mark.tx;
-    inBand = tx + w + 6 <= m0 || m0 + mw + 6 <= tx;
-  }
+  const inBand = !label || bandClearOfMark(tx, w, mark);
   return { px, end, top: margin.top, bottom: height - margin.bottom, label, tx, ty: inBand ? margin.top - 8 : margin.top + 14 };
+}
+
+/** Leader start radius (px) just outside a series' end mark (and merged best ring, if any). */
+export function endRadius(id: string, endDots: boolean, receding: boolean, highlight: string | null, visible: Series[], merges: (string | null)[]): number {
+  if (!endDots) return 3;
+  const r = receding && id === highlight ? 4 : 3;
+  const mark = visible.find((s) => s.id === id)?.end === 'live' ? r + LIVE_GROW : r;
+  return (merges.includes(id) ? mark + 3.75 : mark) + 2;
+}
+
+/** Places direct end labels against the target y scale (`yTo`) via `placeEnds`. */
+export function placedEndsOf(
+  showEnds: boolean,
+  visible: Series[],
+  x: Scale,
+  yTo: Scale,
+  textWidth: (t: string) => number,
+  highlight: string | null,
+  margin: Margin,
+  width: number,
+  height: number,
+  placeEnds: ReturnType<typeof memoPlaceEndLabels>,
+) {
+  if (!showEnds) return [];
+  const points = visible
+    .flatMap((s, curve) => {
+      if (endText(s) === null) return [];
+      const p = s.points[s.points.length - 1];
+      const py = p && Number.isFinite(p.y) ? yTo(p.y) : NaN;
+      const label = endShown(s)!;
+      return p && Number.isFinite(py) ? [{ id: s.id, label, x: x(p.x), y: py, curve, w: textWidth(label) }] : [];
+    })
+    .sort((a, b) => Number(b.id === highlight) - Number(a.id === highlight) || a.x - b.x);
+  const curves = visible.map((s) =>
+    s.points.flatMap((p) => {
+      if (!Number.isFinite(p.y)) return [];
+      const py = yTo(p.y);
+      return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : [];
+    }),
+  );
+  return placeEnds(points, curves, { x0: margin.left, y0: margin.top, x1: width - 2, y1: height - margin.bottom }, 2, width - margin.right, { gap: LABEL_GAP, lead: LEAD });
+}
+
+/** Decorates placed end labels with eased y positions, swatch keys, text inks, and leaders. */
+export function endsOf(visible: Series[], placedEnds: ReturnType<typeof placedEndsOf>, y: Scale, receding: boolean, highlight: string | null, endR: (id: string) => number) {
+  const byId = new Map(visible.map((s) => [s.id, s]));
+  return placedEnds.map((p) => {
+    const s = byId.get(p.id);
+    const rawAy = s ? y(s.points[s.points.length - 1]?.y ?? NaN) : p.ay;
+    const ay = Number.isFinite(rawAy) ? rawAy : p.ay;
+    const e = { ...p, y: p.y + ay - p.ay, ay };
+    const dim = receding && e.id !== highlight;
+    const base = s?.color ?? 'var(--text-secondary)';
+    return {
+      ...e,
+      key: e.detached && s ? s : null,
+      tx: e.detached && s ? e.x + KEY_W : e.x,
+      color: dim ? 'var(--text-tertiary)' : base,
+      text: dim ? 'var(--text-tertiary)' : seriesText(base),
+      lead: leaderOf(e, endR(e.id)),
+    };
+  });
 }
