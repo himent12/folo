@@ -1,31 +1,135 @@
-//! The packed-panel micro-kernel, `C (+)= A_panel · B_panel` on one `MR x NR` block: a portable version and an
-//! AVX2/FMA one chosen at run time, and the block stores (with the [`RegEpi`] epilogue) every kernel shares.
+//! The packed-panel micro-kernel (`C (+)= A_panel · B_panel` on one `MR x NR` block), the strided-B
+//! micro-kernel, shared AVX2/FMA micro-kernel macros and block stores, and `gemm_packed_a_strided_b_serial`.
 
-use std::sync::OnceLock;
-
-#[cfg(target_arch = "x86_64")]
-use super::RegAct;
 use super::{KC, MR, NR, RegEpi};
+#[cfg(target_arch = "x86_64")]
+use crate::backend::UnaryOp;
 
 pub(super) type Kernel =
     unsafe fn(usize, *const f32, *const f32, *mut f32, usize, usize, usize, bool, Option<&RegEpi>);
 
-pub(super) fn kernel() -> Kernel {
-    static K: OnceLock<Kernel> = OnceLock::new();
-    *K.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return kernel_avx2_entry as Kernel;
-            }
+/// Define a `OnceLock`-cached AVX2+FMA / portable micro-kernel triplet (dispatcher + portable + AVX2/FMA).
+macro_rules! define_microkernel {
+    (
+        $vis:vis fn $getter:ident() -> $ty:ty;
+        entry: $entry:ident, avx2: $avx2:ident, generic: $gvis:vis $generic:ident;
+        args: ($($arg:ident: $aty:ty),*);
+        generic_body: $gbody:block
+        avx2_body: $abody:block
+    ) => {
+        $vis fn $getter() -> $ty {
+            static K: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            *K.get_or_init(|| {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                    return $entry as $ty;
+                }
+                $generic as $ty
+            })
         }
-        kernel_generic as Kernel
-    })
-}
 
-/// True in a wasm build with SIMD128 (`+simd128`, as scripts/build-wasm.sh builds): LLVM vectorises
-/// the portable micro-kernel to it. A hand-written SIMD128 kernel measured the same (~20 GFLOP/s on one thread), so
-/// there is none.
+        #[cfg(target_arch = "x86_64")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $entry($($arg: $aty),*) {
+            // SAFETY: only selected after runtime detection of avx2 and fma; pointer contract forwarded.
+            unsafe { $avx2($($arg),*) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        $gvis unsafe fn $generic($($arg: $aty),*) $gbody
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $avx2($($arg: $aty),*) $abody
+    };
+}
+pub(super) use define_microkernel;
+
+/// Emit a 4x K-unrolled AVX2/FMA micro-kernel with specialized 2x16, 4x16, and 6x16 register tiles.
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_microkernel_body {
+    (@step $p:expr, $k:expr, |$pb:ident, $kb:ident| $load_b:expr, |$pa:ident, $ka:ident, $ra:ident| $load_a:expr, [$(($c0:ident, $c1:ident, $ri:literal)),+]) => {{
+        let ($pb, $kb) = ($p, $k);
+        let (b0, b1) = $load_b;
+        $({
+            let ($pa, $ka, $ra) = ($p, $k, $ri);
+            let av = $load_a;
+            $c0 = std::arch::x86_64::_mm256_fmadd_ps(av, b0, $c0);
+            $c1 = std::arch::x86_64::_mm256_fmadd_ps(av, b1, $c1);
+        })+
+    }};
+    (@tile $kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+     load_b: |$pb:ident, $kb:ident| $load_b:expr,
+     load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
+     adv4: $adv4:block, adv1: $adv1:block,
+     rows: [$(($c0:ident, $c1:ident, $ri:literal)),+]) => {{
+        $(let (mut $c0, mut $c1) = (std::arch::x86_64::_mm256_setzero_ps(), std::arch::x86_64::_mm256_setzero_ps());)+
+        let (k4, mut p) = ($kc / 4 * 4, 0usize);
+        while p < k4 {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p, 0, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p + 1, 1, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p + 2, 2, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p + 3, 3, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
+            $adv4
+            p += 4;
+        }
+        while p < $kc {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p, 0, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
+            $adv1
+            p += 1;
+        }
+        $crate::cpu::gemm::kernel::store_block_avx2(&[$([$c0, $c1]),+], $c, $ldc, $mr, $nr, $acc, $epi);
+    }};
+    ($kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+     load_b: |$pb:ident, $kb:ident| $load_b:expr,
+     load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
+     adv4: $adv4:block, adv1: $adv1:block) => {{
+        if $mr == 0 || $nr == 0 {
+            return;
+        }
+        if $mr <= 2 {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
+        } else if $mr <= 4 {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);
+        } else {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3), (c40, c41, 4), (c50, c51, 5)]);
+        }
+    }};
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2_microkernel_body;
+
+define_microkernel!(
+    pub(super) fn kernel() -> Kernel;
+    entry: kernel_avx2_entry, avx2: kernel_avx2, generic: pub(super) kernel_generic;
+    args: (kc: usize, a: *const f32, b: *const f32, c: *mut f32, ldc: usize, mr: usize, nr: usize, acc: bool, epi: Option<&RegEpi>);
+    generic_body: {
+        // SAFETY: caller guarantees `kc * MR` at `a`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
+        unsafe {
+            let (a, b) = (std::slice::from_raw_parts(a, kc * MR), std::slice::from_raw_parts(b, kc * NR));
+            run_generic_kernel(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
+                rank1_update(tile, a[p * MR..][..MR].try_into().unwrap(), b[p * NR..][..NR].try_into().unwrap());
+            });
+        }
+    }
+    avx2_body: {
+        use std::arch::x86_64::*;
+        let (mut ap, mut bp) = (a, b);
+        // SAFETY: caller guarantees `kc * MR` at `a`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
+        unsafe {
+            avx2_microkernel_body!(
+                kc, c, ldc, mr, nr, acc, epi,
+                load_b: |_p, k| (_mm256_loadu_ps(bp.add(k * NR)), _mm256_loadu_ps(bp.add(k * NR + 8))),
+                load_a: |_p, k, r| _mm256_broadcast_ss(&*ap.add(k * MR + r)),
+                adv4: { ap = ap.add(4 * MR); bp = bp.add(4 * NR); },
+                adv1: { ap = ap.add(MR); bp = bp.add(NR); }
+            );
+        }
+    }
+);
+
+/// True in a wasm build with SIMD128 (`+simd128`): LLVM vectorises the portable micro-kernel to it.
 pub fn uses_simd128() -> bool {
     cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
 }
@@ -42,61 +146,31 @@ pub fn uses_avx2() -> bool {
     }
 }
 
-/// Portable micro-kernel: `C[0..mr, 0..nr] (+)= A_panel * B_panel` (accumulate if `acc_c`, else overwrite),
-/// then `epi` on the result.
+/// Portable `MR x NR` micro-kernel loop: runs `step(p, &mut acc)` for `0..kc`, then stores into `c`.
 ///
 /// # Safety
-/// `a` points to `kc * MR` floats, `b` to `kc * NR` floats, and `c` to an `mr x nr` block with row stride
-/// `ldc` that nobody else accesses concurrently.
+/// `c` points to an `mr x nr` block with row stride `ldc` owned exclusively by the caller.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn kernel_generic(
+pub(super) unsafe fn run_generic_kernel(
     kc: usize,
-    a: *const f32,
-    b: *const f32,
     c: *mut f32,
     ldc: usize,
     mr: usize,
     nr: usize,
     acc_c: bool,
     epi: Option<&RegEpi>,
+    mut step: impl FnMut(usize, &mut [[f32; NR]; MR]),
 ) {
-    // SAFETY: guaranteed by the caller.
-    let (a, b) = unsafe { (std::slice::from_raw_parts(a, kc * MR), std::slice::from_raw_parts(b, kc * NR)) };
     let mut acc = [[0f32; NR]; MR];
     for p in 0..kc {
-        let bv: &[f32; NR] = b[p * NR..p * NR + NR].try_into().unwrap();
-        let av: &[f32; MR] = a[p * MR..p * MR + MR].try_into().unwrap();
-        for i in 0..MR {
-            for j in 0..NR {
-                acc[i][j] += av[i] * bv[j];
-            }
-        }
+        step(p, &mut acc);
     }
-    // SAFETY: the caller owns the mr x nr block at `c`.
-    unsafe { store_block_generic(&mut acc, c, ldc, mr, nr, acc_c, epi) }
-}
-
-/// Store a finished `MR x NR` register block into the `mr x nr` block at `c`: `C (+)= acc`, then `epi`.
-///
-/// # Safety
-/// As [`kernel_generic`] for `c`.
-#[inline]
-pub(super) unsafe fn store_block_generic(
-    acc: &mut [[f32; NR]; MR],
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    nr: usize,
-    acc_c: bool,
-    epi: Option<&RegEpi>,
-) {
     for (i, row) in acc.iter_mut().enumerate().take(mr) {
         let row = &mut row[..nr];
         if acc_c {
-            for (j, v) in row.iter_mut().enumerate() {
-                // SAFETY: (i, j) is inside the block the caller owns.
-                *v += unsafe { *c.add(i * ldc + j) };
-            }
+            // SAFETY: `(i, j)` is inside the `mr x nr` block owned by the caller.
+            row.iter_mut().enumerate().for_each(|(j, v)| *v += unsafe { *c.add(i * ldc + j) });
         }
         if let Some(e) = epi {
             e.apply_row(i, row);
@@ -106,203 +180,45 @@ pub(super) unsafe fn store_block_generic(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_avx2_entry(
-    kc: usize,
-    a: *const f32,
-    b: *const f32,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    nr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    // SAFETY: only selected after runtime detection of avx2 and fma; pointer contract forwarded.
-    unsafe { kernel_avx2(kc, a, b, c, ldc, mr, nr, acc, epi) }
-}
-
-/// AVX2/FMA micro-kernel with 4x K-unrolling (preserving exact sequential K accumulation order) and
-/// specialized 2x16 (`mr <= 2`), 4x16 (`mr <= 4`), and 6x16 (`mr <= 6`) register tiles.
-///
-/// # Safety
-/// As [`kernel_generic`], and the CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_avx2(
-    kc: usize,
-    a: *const f32,
-    b: *const f32,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    nr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    use std::arch::x86_64::*;
-    if mr == 0 || nr == 0 {
-        return;
-    }
-    let mut ap = a;
-    let mut bp = b;
-    let k4 = kc / 4;
-    let kr = kc % 4;
-
-    // SAFETY: the caller guarantees `kc * MR` floats at `a`, `kc * NR` floats at `b`, and owns `mr x nr` at `c`.
-    unsafe {
-        if mr <= 2 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step2 {
-                ($k:expr) => {{
-                    let b0 = _mm256_loadu_ps(bp.add($k * NR));
-                    let b1 = _mm256_loadu_ps(bp.add($k * NR + 8));
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                }};
-            }
-            for _ in 0..k4 {
-                step2!(0);
-                step2!(1);
-                step2!(2);
-                step2!(3);
-                ap = ap.add(4 * MR);
-                bp = bp.add(4 * NR);
-            }
-            for _ in 0..kr {
-                step2!(0);
-                ap = ap.add(MR);
-                bp = bp.add(NR);
-            }
-            let rows = [[c00, c01], [c10, c11]];
-            store_block_avx2(&rows, c, ldc, mr, nr, acc, epi);
-            return;
+/// Rank-1 outer product update `acc[i][j] += av[i] * bv[j]` on an `MR x NR` tile.
+#[inline(always)]
+pub(super) fn rank1_update(acc: &mut [[f32; NR]; MR], av: &[f32; MR], bv: &[f32; NR]) {
+    for i in 0..MR {
+        for j in 0..NR {
+            acc[i][j] += av[i] * bv[j];
         }
-        if mr <= 4 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step4 {
-                ($k:expr) => {{
-                    let b0 = _mm256_loadu_ps(bp.add($k * NR));
-                    let b1 = _mm256_loadu_ps(bp.add($k * NR + 8));
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                    let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                    c20 = _mm256_fmadd_ps(a2, b0, c20);
-                    c21 = _mm256_fmadd_ps(a2, b1, c21);
-                    let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                    c30 = _mm256_fmadd_ps(a3, b0, c30);
-                    c31 = _mm256_fmadd_ps(a3, b1, c31);
-                }};
-            }
-            for _ in 0..k4 {
-                step4!(0);
-                step4!(1);
-                step4!(2);
-                step4!(3);
-                ap = ap.add(4 * MR);
-                bp = bp.add(4 * NR);
-            }
-            for _ in 0..kr {
-                step4!(0);
-                ap = ap.add(MR);
-                bp = bp.add(NR);
-            }
-            let rows = [[c00, c01], [c10, c11], [c20, c21], [c30, c31]];
-            store_block_avx2(&rows, c, ldc, mr, nr, acc, epi);
-            return;
-        }
-        let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c40, mut c41) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c50, mut c51) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        macro_rules! step6 {
-            ($k:expr) => {{
-                let b0 = _mm256_loadu_ps(bp.add($k * NR));
-                let b1 = _mm256_loadu_ps(bp.add($k * NR + 8));
-                let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                c00 = _mm256_fmadd_ps(a0, b0, c00);
-                c01 = _mm256_fmadd_ps(a0, b1, c01);
-                let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                c10 = _mm256_fmadd_ps(a1, b0, c10);
-                c11 = _mm256_fmadd_ps(a1, b1, c11);
-                let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                c20 = _mm256_fmadd_ps(a2, b0, c20);
-                c21 = _mm256_fmadd_ps(a2, b1, c21);
-                let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                c30 = _mm256_fmadd_ps(a3, b0, c30);
-                c31 = _mm256_fmadd_ps(a3, b1, c31);
-                let a4 = _mm256_broadcast_ss(&*ap.add($k * MR + 4));
-                c40 = _mm256_fmadd_ps(a4, b0, c40);
-                c41 = _mm256_fmadd_ps(a4, b1, c41);
-                let a5 = _mm256_broadcast_ss(&*ap.add($k * MR + 5));
-                c50 = _mm256_fmadd_ps(a5, b0, c50);
-                c51 = _mm256_fmadd_ps(a5, b1, c51);
-            }};
-        }
-        for _ in 0..k4 {
-            step6!(0);
-            step6!(1);
-            step6!(2);
-            step6!(3);
-            ap = ap.add(4 * MR);
-            bp = bp.add(4 * NR);
-        }
-        for _ in 0..kr {
-            step6!(0);
-            ap = ap.add(MR);
-            bp = bp.add(NR);
-        }
-        let rows = [[c00, c01], [c10, c11], [c20, c21], [c30, c31], [c40, c41], [c50, c51]];
-        store_block_avx2(&rows, c, ldc, mr, nr, acc, epi);
     }
 }
 
-/// `epi` on row `i` of a finished block, in registers: `+ bias[i]`, then the fused activation matching
-/// [`crate::cpu::elementwise::bias_act_inplace`] bit for bit.
+/// Apply bias + fused activation (`None`, `Silu`, `Relu`, `LeakyRelu`, `Hardswish`) in AVX2 registers,
+/// matching [`crate::cpu::elementwise::bias_act_inplace`] bit for bit.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-fn finish_avx2(v: std::arch::x86_64::__m256, epi: Option<&RegEpi>, i: usize) -> std::arch::x86_64::__m256 {
+pub(crate) fn apply_bias_act_avx2(
+    v: std::arch::x86_64::__m256,
+    act: Option<UnaryOp>,
+    bv: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
-    match epi {
-        None => v,
-        Some(e) => {
-            let x = _mm256_add_ps(v, _mm256_set1_ps(e.bias[i]));
-            match e.act {
-                RegAct::None => x,
-                RegAct::Silu => crate::cpu::elementwise::silu8(x),
-                // `vmaxps(x, +0.0)` returns `x > +0.0 ? x : +0.0`, matching `f32::max(x, 0.0)` on all values
-                // including `-0.0` and `NaN`.
-                RegAct::Relu => _mm256_max_ps(x, _mm256_setzero_ps()),
-                RegAct::LeakyRelu(a) => {
-                    let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(x, _mm256_setzero_ps());
-                    let neg = _mm256_mul_ps(_mm256_set1_ps(a), x);
-                    _mm256_blendv_ps(neg, x, pos)
-                }
-                // `vminps(6.0, vmaxps(0.0, y))` preserves NaN and matches `y.clamp(0.0, 6.0)` bit for bit.
-                RegAct::Hardswish => {
-                    let y = _mm256_add_ps(x, _mm256_set1_ps(3.0));
-                    let c = _mm256_min_ps(_mm256_set1_ps(6.0), _mm256_max_ps(_mm256_setzero_ps(), y));
-                    _mm256_mul_ps(_mm256_mul_ps(x, c), _mm256_set1_ps(1.0 / 6.0))
-                }
-            }
+    let x = _mm256_add_ps(v, bv);
+    match act {
+        None => x,
+        Some(UnaryOp::Silu) => crate::cpu::elementwise::silu8(x),
+        // `vmaxps(x, +0.0)` returns `x > +0.0 ? x : +0.0`, matching `f32::max(x, 0.0)` on `-0.0` and `NaN`.
+        Some(UnaryOp::Relu) => _mm256_max_ps(x, _mm256_setzero_ps()),
+        Some(UnaryOp::LeakyRelu(a)) => {
+            let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(x, _mm256_setzero_ps());
+            let neg = _mm256_mul_ps(_mm256_set1_ps(a), x);
+            _mm256_blendv_ps(neg, x, pos)
         }
+        // `vminps(6.0, vmaxps(0.0, y))` preserves NaN and matches `y.clamp(0.0, 6.0)` bit for bit.
+        Some(UnaryOp::Hardswish) => {
+            let y = _mm256_add_ps(x, _mm256_set1_ps(3.0));
+            let c = _mm256_min_ps(_mm256_set1_ps(6.0), _mm256_max_ps(_mm256_setzero_ps(), y));
+            _mm256_mul_ps(_mm256_mul_ps(x, c), _mm256_set1_ps(1.0 / 6.0))
+        }
+        _ => unreachable!("apply_bias_act_avx2 called for unfused activation"),
     }
 }
 
@@ -324,6 +240,10 @@ pub(super) unsafe fn store_block_avx2(
 ) {
     use std::arch::x86_64::*;
     assert!(mr <= rows.len() && mr <= MR && nr <= NR);
+    let finish = |v: __m256, i: usize| match epi {
+        None => v,
+        Some(e) => apply_bias_act_avx2(v, e.act, _mm256_set1_ps(e.bias[i])),
+    };
     // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
     unsafe {
         if nr == NR {
@@ -334,247 +254,72 @@ pub(super) unsafe fn store_block_avx2(
                     v0 = _mm256_add_ps(_mm256_loadu_ps(cp), v0);
                     v1 = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), v1);
                 }
-                _mm256_storeu_ps(cp, finish_avx2(v0, epi, i));
-                _mm256_storeu_ps(cp.add(8), finish_avx2(v1, epi, i));
+                _mm256_storeu_ps(cp, finish(v0, i));
+                _mm256_storeu_ps(cp.add(8), finish(v1, i));
             }
         } else {
-            // A ragged block goes through a full-width row buffer, so its values see the same lanes.
             let mut tmp = [0f32; NR];
             let t = tmp.as_mut_ptr();
             for (i, r) in rows.iter().enumerate().take(mr) {
+                let cp = c.add(i * ldc);
                 let (mut v0, mut v1) = (r[0], r[1]);
                 if acc {
-                    std::ptr::copy_nonoverlapping(c.add(i * ldc), t, nr);
+                    std::ptr::copy_nonoverlapping(cp, t, nr);
                     v0 = _mm256_add_ps(_mm256_loadu_ps(t), v0);
                     v1 = _mm256_add_ps(_mm256_loadu_ps(t.add(8)), v1);
                 }
-                _mm256_storeu_ps(t, finish_avx2(v0, epi, i));
-                _mm256_storeu_ps(t.add(8), finish_avx2(v1, epi, i));
-                std::ptr::copy_nonoverlapping(t, c.add(i * ldc), nr);
+                _mm256_storeu_ps(t, finish(v0, i));
+                _mm256_storeu_ps(t.add(8), finish(v1, i));
+                std::ptr::copy_nonoverlapping(t, cp, nr);
             }
         }
     }
 }
 
-/// Micro-kernel over packed A (`kc x MR`) and row-strided B (`kc x NR` with row stride `ldb`), no epilogue:
-/// `C[0..mr, 0..NR] (+)= A_panel * B_strided`. Exact same sequential K FMA order as [`Kernel`].
+/// Micro-kernel over packed A (`kc x MR`) and row-strided B (`kc x NR` with row stride `ldb`), no epilogue.
 pub(super) type StridedBKernel =
     unsafe fn(usize, *const f32, *const f32, usize, *mut f32, usize, usize, bool);
 
-pub(super) fn strided_b_kernel() -> StridedBKernel {
-    static K: OnceLock<StridedBKernel> = OnceLock::new();
-    *K.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return strided_b_kernel_avx2_entry as StridedBKernel;
-            }
-        }
-        strided_b_kernel_generic as StridedBKernel
-    })
-}
-
-/// Portable [`StridedBKernel`].
-///
-/// # Safety
-/// `a` points to `kc * MR` floats; for every `0 <= p < kc`, `b.add(p * ldb)` is readable for `NR` floats;
-/// `c` points to an `mr x NR` block with row stride `ldc` that nobody else accesses concurrently.
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn strided_b_kernel_generic(
-    kc: usize,
-    a: *const f32,
-    b: *const f32,
-    ldb: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc_c: bool,
-) {
-    let mut acc = [[0f32; NR]; MR];
-    for p in 0..kc {
-        // SAFETY: guaranteed by the caller.
-        let (av, bv) = unsafe {
-            (std::slice::from_raw_parts(a.add(p * MR), MR), std::slice::from_raw_parts(b.add(p * ldb), NR))
-        };
-        for i in 0..MR {
-            for j in 0..NR {
-                acc[i][j] += av[i] * bv[j];
-            }
+define_microkernel!(
+    pub(super) fn strided_b_kernel() -> StridedBKernel;
+    entry: strided_b_kernel_avx2_entry, avx2: strided_b_kernel_avx2, generic: pub(super) strided_b_kernel_generic;
+    args: (kc: usize, a: *const f32, b: *const f32, ldb: usize, c: *mut f32, ldc: usize, mr: usize, acc: bool);
+    generic_body: {
+        // SAFETY: caller guarantees `kc * MR` at `a`, `NR` at `b + p * ldb` for `p < kc`, and owns `mr x NR` at `c`.
+        unsafe {
+            run_generic_kernel(kc, c, ldc, mr, NR, acc, None, |p, tile| {
+                rank1_update(
+                    tile,
+                    std::slice::from_raw_parts(a.add(p * MR), MR).try_into().unwrap(),
+                    std::slice::from_raw_parts(b.add(p * ldb), NR).try_into().unwrap(),
+                );
+            });
         }
     }
-    // SAFETY: the caller owns the mr x NR block at `c`.
-    unsafe { store_block_generic(&mut acc, c, ldc, mr, NR, acc_c, None) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn strided_b_kernel_avx2_entry(
-    kc: usize,
-    a: *const f32,
-    b: *const f32,
-    ldb: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-) {
-    // SAFETY: only selected after runtime detection of avx2 and fma; pointer contract forwarded.
-    unsafe { strided_b_kernel_avx2(kc, a, b, ldb, c, ldc, mr, acc) }
-}
-
-/// AVX2/FMA [`StridedBKernel`]: 4x K-unrolled (exact sequential K order matching [`kernel_avx2`]) with
-/// specialized 2x16, 4x16, and 6x16 register tiles, stepping `b` by constant stride `+ldb`.
-///
-/// # Safety
-/// As [`strided_b_kernel_generic`], and the CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn strided_b_kernel_avx2(
-    kc: usize,
-    a: *const f32,
-    b: *const f32,
-    ldb: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-) {
-    use std::arch::x86_64::*;
-    if mr == 0 {
-        return;
-    }
-    let mut ap = a;
-    let mut bp = b;
-    let k4 = kc / 4;
-    let kr = kc % 4;
-    // SAFETY: the caller guarantees `kc * MR` floats at `a`, `NR` floats at `b + p * ldb` for `p < kc`, and
-    // owns `mr x NR` at `c`. `wrapping_add` avoids one-past-the-end UB on the final K step.
-    unsafe {
-        if mr <= 2 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step2 {
-                ($k:expr) => {{
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
+    avx2_body: {
+        use std::arch::x86_64::*;
+        let (mut ap, mut bp) = (a, b);
+        // SAFETY: caller guarantees `kc * MR` at `a`, `NR` at `b + p * ldb`, and owns `mr x NR` at `c`.
+        // `wrapping_add` avoids one-past-the-end UB on the final K step.
+        unsafe {
+            avx2_microkernel_body!(
+                kc, c, ldc, mr, NR, acc, None,
+                load_b: |_p, _k| {
+                    let (b0, b1) = (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(8)));
                     bp = bp.wrapping_add(ldb);
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                }};
-            }
-            for _ in 0..k4 {
-                step2!(0);
-                step2!(1);
-                step2!(2);
-                step2!(3);
-                ap = ap.add(4 * MR);
-            }
-            for _ in 0..kr {
-                step2!(0);
-                ap = ap.add(MR);
-            }
-            let rows = [[c00, c01], [c10, c11]];
-            store_block_avx2(&rows, c, ldc, mr, NR, acc, None);
-            return;
+                    (b0, b1)
+                },
+                load_a: |_p, k, r| _mm256_broadcast_ss(&*ap.add(k * MR + r)),
+                adv4: { ap = ap.add(4 * MR); },
+                adv1: { ap = ap.add(MR); }
+            );
         }
-        if mr <= 4 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step4 {
-                ($k:expr) => {{
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-                    bp = bp.wrapping_add(ldb);
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                    let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                    c20 = _mm256_fmadd_ps(a2, b0, c20);
-                    c21 = _mm256_fmadd_ps(a2, b1, c21);
-                    let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                    c30 = _mm256_fmadd_ps(a3, b0, c30);
-                    c31 = _mm256_fmadd_ps(a3, b1, c31);
-                }};
-            }
-            for _ in 0..k4 {
-                step4!(0);
-                step4!(1);
-                step4!(2);
-                step4!(3);
-                ap = ap.add(4 * MR);
-            }
-            for _ in 0..kr {
-                step4!(0);
-                ap = ap.add(MR);
-            }
-            let rows = [[c00, c01], [c10, c11], [c20, c21], [c30, c31]];
-            store_block_avx2(&rows, c, ldc, mr, NR, acc, None);
-            return;
-        }
-        let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c40, mut c41) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c50, mut c51) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        macro_rules! step6 {
-            ($k:expr) => {{
-                let b0 = _mm256_loadu_ps(bp);
-                let b1 = _mm256_loadu_ps(bp.add(8));
-                bp = bp.wrapping_add(ldb);
-                let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                c00 = _mm256_fmadd_ps(a0, b0, c00);
-                c01 = _mm256_fmadd_ps(a0, b1, c01);
-                let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                c10 = _mm256_fmadd_ps(a1, b0, c10);
-                c11 = _mm256_fmadd_ps(a1, b1, c11);
-                let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                c20 = _mm256_fmadd_ps(a2, b0, c20);
-                c21 = _mm256_fmadd_ps(a2, b1, c21);
-                let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                c30 = _mm256_fmadd_ps(a3, b0, c30);
-                c31 = _mm256_fmadd_ps(a3, b1, c31);
-                let a4 = _mm256_broadcast_ss(&*ap.add($k * MR + 4));
-                c40 = _mm256_fmadd_ps(a4, b0, c40);
-                c41 = _mm256_fmadd_ps(a4, b1, c41);
-                let a5 = _mm256_broadcast_ss(&*ap.add($k * MR + 5));
-                c50 = _mm256_fmadd_ps(a5, b0, c50);
-                c51 = _mm256_fmadd_ps(a5, b1, c51);
-            }};
-        }
-        for _ in 0..k4 {
-            step6!(0);
-            step6!(1);
-            step6!(2);
-            step6!(3);
-            ap = ap.add(4 * MR);
-        }
-        for _ in 0..kr {
-            step6!(0);
-            ap = ap.add(MR);
-        }
-        let rows = [[c00, c01], [c10, c11], [c20, c21], [c30, c31], [c40, c41], [c50, c51]];
-        store_block_avx2(&rows, c, ldc, mr, NR, acc, None);
     }
-}
+);
 
 /// `C = A * B` on the calling thread for Winograd tile-block GEMMs: `a_packed` holds `m.div_ceil(MR)` MR-packed
-/// panels of layout `[m.div_ceil(MR)][k][MR]`, `b` is row-major `k x n` with row stride `ldb` (`n` a multiple
-/// of `NR`), and `c` is row-major `m x n` with row stride `ldc`, overwritten. No epilogue.
-///
-/// When `ldb == NR` (and hence `n == NR`), `b` is already a packed B panel and dispatches directly to
-/// [`kernel`]; otherwise [`strided_b_kernel`] steps `b` by constant `+ldb`. Both preserve exact `KC`-blocked
-/// sequential K FMA order, so results are bitwise identical across all `ldb` and thread counts.
+/// panels (`[m.div_ceil(MR)][k][MR]`), `b` is row-major `k x n` with row stride `ldb` (`n` a multiple of `NR`),
+/// and `c` is row-major `m x n` with row stride `ldc`, overwritten. No epilogue.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_packed_a_strided_b_serial(
     m: usize,
@@ -604,30 +349,9 @@ pub(crate) fn gemm_packed_a_strided_b_serial(
     let b_need = (k - 1).checked_mul(ldb).and_then(|v| v.checked_add(n));
     assert!(b_need.is_some_and(|e| e <= b.len()), "gemm_packed_a_strided_b_serial: short B");
     let (ap_base, bp_base, cp_base) = (a_packed.as_ptr(), b.as_ptr(), c.as_mut_ptr());
-    if ldb == NR {
-        // `n` is a nonzero multiple of `NR` and `n <= ldb == NR`, so `n == NR` and `b` is already packed.
-        debug_assert_eq!(n, NR);
-        let kern = kernel();
-        let mut kb = 0;
-        while kb < k {
-            let kc = KC.min(k - kb);
-            // SAFETY: `kb + kc <= k` and `b.len() >= k * NR`.
-            let bp = unsafe { bp_base.add(kb * NR) };
-            let mut i = 0;
-            while i < m {
-                let mr = MR.min(m - i);
-                // SAFETY: panel `i / MR` holds `k * MR` floats; `c[i..i + mr, 0..NR]` is inside `c`.
-                unsafe {
-                    let ap = ap_base.add((i / MR) * k * MR + kb * MR);
-                    kern(kc, ap, bp, cp_base.add(i * ldc), ldc, mr, NR, kb != 0, None);
-                }
-                i += MR;
-            }
-            kb += KC;
-        }
-        return;
-    }
-    let sbkern = strided_b_kernel();
+    let packed_b = ldb == NR;
+    let kern = if packed_b { Some(kernel()) } else { None };
+    let sbkern = if !packed_b { Some(strided_b_kernel()) } else { None };
     let mut kb = 0;
     while kb < k {
         let kc = KC.min(k - kb);
@@ -641,7 +365,12 @@ pub(crate) fn gemm_packed_a_strided_b_serial(
                 // SAFETY: panel `i / MR` holds `k * MR` floats; `c[i..i + mr, j..j + NR]` is inside `c`.
                 unsafe {
                     let ap = ap_base.add((i / MR) * k * MR + kb * MR);
-                    sbkern(kc, ap, bp, ldb, cp_base.add(i * ldc + j), ldc, mr, kb != 0);
+                    let cp = cp_base.add(i * ldc + j);
+                    if let Some(kfn) = kern {
+                        kfn(kc, ap, bp, cp, ldc, mr, NR, kb != 0, None);
+                    } else {
+                        sbkern.unwrap()(kc, ap, bp, ldb, cp, ldc, mr, kb != 0);
+                    }
                 }
                 i += MR;
             }

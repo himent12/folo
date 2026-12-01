@@ -1,37 +1,19 @@
 //! GEMM with a B read in place through row pointers ([`gemm_rows`], the shifted-rows convolution's B, never
-//! packed): the 6x16 micro-kernel with each B row loaded from its own pointer, and its tiled driver.
-
-use std::sync::OnceLock;
+//! packed): the 6x16 micro-kernels reading B rows through pointers, and the tiled driver.
 
 use super::arows::arows_kernel;
-use super::blocked::{pack_lhs_panels, plan_tiles, with_aligned_scratch};
+use super::blocked::{lhs_superblock_k, run_lhs_superblocks, with_aligned_scratch, zero_and_epi};
 #[cfg(target_arch = "x86_64")]
-use super::kernel::store_block_avx2;
-use super::kernel::{kernel, store_block_generic};
-use super::{ARows, BiasAct, KC, MR, NR, Operand, PACK_BUDGET, PAR_FLOPS, RegEpi};
+use super::kernel::avx2_microkernel_body;
+use super::kernel::{define_microkernel, kernel, rank1_update, run_generic_kernel};
+use super::{BiasAct, KC, MR, NR, Operand, PAR_FLOPS, RegEpi};
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::par_for;
 
-/// Micro-kernel over a B read in place: `C[0..mr, 0..NR] (+)= A_panel * B` where row `p` of B is the `NR`
-/// floats at `rows[p] + j`, then the epilogue.
+/// Micro-kernel over a B read in place: `C[0..mr, 0..NR] (+)= A_panel * B` where row `p` of B is `rows[p] + j`.
 type RowsKernel =
     unsafe fn(usize, *const f32, *const *const f32, usize, *mut f32, usize, usize, bool, Option<&RegEpi>);
 
-fn rows_kernel() -> RowsKernel {
-    static K: OnceLock<RowsKernel> = OnceLock::new();
-    *K.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return rows_kernel_avx2_entry as RowsKernel;
-            }
-        }
-        rows_kernel_generic as RowsKernel
-    })
-}
-
-/// [`RowsKernel`] with A read in place too: row `i` of A is the `kc` floats at `a[i]` (rows past `mr` repeat
-/// row 0 and are not stored). The same FMAs in the same order as [`RowsKernel`], so the same results.
+/// [`RowsKernel`] with A read in place too: row `i` of A is the `kc` floats at `a[i]`.
 pub(super) type RowsAKernel = unsafe fn(
     usize,
     &[*const f32; MR],
@@ -44,425 +26,68 @@ pub(super) type RowsAKernel = unsafe fn(
     Option<&RegEpi>,
 );
 
-pub(super) fn rows_a_kernel() -> RowsAKernel {
-    static K: OnceLock<RowsAKernel> = OnceLock::new();
-    *K.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return rows_a_kernel_avx2_entry as RowsAKernel;
-            }
-        }
-        rows_a_kernel_generic as RowsAKernel
-    })
-}
-
-/// Portable [`RowsAKernel`].
-///
-/// # Safety
-/// Every `a[i]` points to `kc` floats; otherwise as [`rows_kernel_generic`].
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn rows_a_kernel_generic(
-    kc: usize,
-    a: &[*const f32; MR],
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc_c: bool,
-    epi: Option<&RegEpi>,
-) {
-    let mut acc = [[0f32; NR]; MR];
-    for p in 0..kc {
-        // SAFETY: guaranteed by the caller.
-        let bv = unsafe { std::slice::from_raw_parts((*rows.add(p)).add(j), NR) };
-        for i in 0..MR {
-            // SAFETY: guaranteed by the caller.
-            let av = unsafe { *a[i].add(p) };
-            for jj in 0..NR {
-                acc[i][jj] += av * bv[jj];
-            }
+define_microkernel!(
+    fn rows_kernel() -> RowsKernel;
+    entry: rows_kernel_avx2_entry, avx2: rows_kernel_avx2, generic: rows_kernel_generic;
+    args: (kc: usize, a: *const f32, rows: *const *const f32, j: usize, c: *mut f32, ldc: usize, mr: usize, acc: bool, epi: Option<&RegEpi>);
+    generic_body: {
+        // SAFETY: caller guarantees `kc * MR` at `a`, `kc` row ptrs readable for `j + NR`, and owns `mr x NR` at `c`.
+        unsafe {
+            run_generic_kernel(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
+                rank1_update(
+                    tile,
+                    std::slice::from_raw_parts(a.add(p * MR), MR).try_into().unwrap(),
+                    std::slice::from_raw_parts((*rows.add(p)).add(j), NR).try_into().unwrap(),
+                );
+            });
         }
     }
-    // SAFETY: the caller owns the mr x NR block at `c`.
-    unsafe { store_block_generic(&mut acc, c, ldc, mr, NR, acc_c, epi) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_a_kernel_avx2_entry(
-    kc: usize,
-    a: &[*const f32; MR],
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    // SAFETY: only selected after runtime detection of avx2 and fma; pointer contract forwarded.
-    unsafe { rows_a_kernel_avx2(kc, a, rows, j, c, ldc, mr, acc, epi) }
-}
-
-/// AVX2/FMA [`RowsAKernel`]: 4x K-unrolled (exact sequential K order) with specialized 2x16, 4x16, and 6x16
-/// register tiles.
-///
-/// # Safety
-/// As [`rows_a_kernel_generic`], and the CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_a_kernel_avx2(
-    kc: usize,
-    a: &[*const f32; MR],
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    use std::arch::x86_64::*;
-    if mr == 0 {
-        return;
-    }
-    let [a0p, a1p, a2p, a3p, a4p, a5p] = *a;
-    let k4 = kc / 4 * 4;
-    // SAFETY: the caller guarantees `kc` floats at every `a[i]`, `kc` row pointers each readable for `j + NR`
-    // floats, and owns the `mr x NR` block at `c`.
-    unsafe {
-        if mr <= 2 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step2 {
-                ($p:expr) => {{
-                    let bp = (*rows.add($p)).add(j);
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-                    let a0 = _mm256_broadcast_ss(&*a0p.add($p));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*a1p.add($p));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                }};
-            }
-            let mut p = 0;
-            while p < k4 {
-                step2!(p);
-                step2!(p + 1);
-                step2!(p + 2);
-                step2!(p + 3);
-                p += 4;
-            }
-            while p < kc {
-                step2!(p);
-                p += 1;
-            }
-            let out = [[c00, c01], [c10, c11]];
-            store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
-            return;
-        }
-        if mr <= 4 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step4 {
-                ($p:expr) => {{
-                    let bp = (*rows.add($p)).add(j);
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-                    let a0 = _mm256_broadcast_ss(&*a0p.add($p));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*a1p.add($p));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                    let a2 = _mm256_broadcast_ss(&*a2p.add($p));
-                    c20 = _mm256_fmadd_ps(a2, b0, c20);
-                    c21 = _mm256_fmadd_ps(a2, b1, c21);
-                    let a3 = _mm256_broadcast_ss(&*a3p.add($p));
-                    c30 = _mm256_fmadd_ps(a3, b0, c30);
-                    c31 = _mm256_fmadd_ps(a3, b1, c31);
-                }};
-            }
-            let mut p = 0;
-            while p < k4 {
-                step4!(p);
-                step4!(p + 1);
-                step4!(p + 2);
-                step4!(p + 3);
-                p += 4;
-            }
-            while p < kc {
-                step4!(p);
-                p += 1;
-            }
-            let out = [[c00, c01], [c10, c11], [c20, c21], [c30, c31]];
-            store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
-            return;
-        }
-        let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c40, mut c41) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c50, mut c51) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        macro_rules! step6 {
-            ($p:expr) => {{
-                let bp = (*rows.add($p)).add(j);
-                let b0 = _mm256_loadu_ps(bp);
-                let b1 = _mm256_loadu_ps(bp.add(8));
-                let a0 = _mm256_broadcast_ss(&*a0p.add($p));
-                c00 = _mm256_fmadd_ps(a0, b0, c00);
-                c01 = _mm256_fmadd_ps(a0, b1, c01);
-                let a1 = _mm256_broadcast_ss(&*a1p.add($p));
-                c10 = _mm256_fmadd_ps(a1, b0, c10);
-                c11 = _mm256_fmadd_ps(a1, b1, c11);
-                let a2 = _mm256_broadcast_ss(&*a2p.add($p));
-                c20 = _mm256_fmadd_ps(a2, b0, c20);
-                c21 = _mm256_fmadd_ps(a2, b1, c21);
-                let a3 = _mm256_broadcast_ss(&*a3p.add($p));
-                c30 = _mm256_fmadd_ps(a3, b0, c30);
-                c31 = _mm256_fmadd_ps(a3, b1, c31);
-                let a4 = _mm256_broadcast_ss(&*a4p.add($p));
-                c40 = _mm256_fmadd_ps(a4, b0, c40);
-                c41 = _mm256_fmadd_ps(a4, b1, c41);
-                let a5 = _mm256_broadcast_ss(&*a5p.add($p));
-                c50 = _mm256_fmadd_ps(a5, b0, c50);
-                c51 = _mm256_fmadd_ps(a5, b1, c51);
-            }};
-        }
-        let mut p = 0;
-        while p < k4 {
-            step6!(p);
-            step6!(p + 1);
-            step6!(p + 2);
-            step6!(p + 3);
-            p += 4;
-        }
-        while p < kc {
-            step6!(p);
-            p += 1;
-        }
-        let out = [[c00, c01], [c10, c11], [c20, c21], [c30, c31], [c40, c41], [c50, c51]];
-        store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
-    }
-}
-
-/// Portable [`RowsKernel`].
-///
-/// # Safety
-/// `a` points to `kc * MR` floats; `rows` to `kc` pointers each readable for `j + NR` floats; `c` to an
-/// `mr x NR` block with row stride `ldc` that nobody else accesses concurrently.
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_kernel_generic(
-    kc: usize,
-    a: *const f32,
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc_c: bool,
-    epi: Option<&RegEpi>,
-) {
-    let mut acc = [[0f32; NR]; MR];
-    for p in 0..kc {
-        // SAFETY: guaranteed by the caller.
-        let (av, bv) = unsafe {
-            (
-                std::slice::from_raw_parts(a.add(p * MR), MR),
-                std::slice::from_raw_parts((*rows.add(p)).add(j), NR),
-            )
-        };
-        for i in 0..MR {
-            for jj in 0..NR {
-                acc[i][jj] += av[i] * bv[jj];
-            }
+    avx2_body: {
+        use std::arch::x86_64::*;
+        let mut ap = a;
+        // SAFETY: caller guarantees `kc * MR` at `a`, `kc` row ptrs readable for `j + NR`, and owns `mr x NR` at `c`.
+        unsafe {
+            avx2_microkernel_body!(
+                kc, c, ldc, mr, NR, acc, epi,
+                load_b: |p, _k| { let bp = (*rows.add(p)).add(j); (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(8))) },
+                load_a: |_p, k, r| _mm256_broadcast_ss(&*ap.add(k * MR + r)),
+                adv4: { ap = ap.add(4 * MR); },
+                adv1: { ap = ap.add(MR); }
+            );
         }
     }
-    // SAFETY: the caller owns the mr x NR block at `c`.
-    unsafe { store_block_generic(&mut acc, c, ldc, mr, NR, acc_c, epi) }
-}
+);
 
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_kernel_avx2_entry(
-    kc: usize,
-    a: *const f32,
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    // SAFETY: only selected after runtime detection of avx2 and fma; pointer contract forwarded.
-    unsafe { rows_kernel_avx2(kc, a, rows, j, c, ldc, mr, acc, epi) }
-}
-
-/// AVX2/FMA [`RowsKernel`]: 4x K-unrolled (exact sequential K order) with specialized 2x16, 4x16, and 6x16
-/// register tiles.
-///
-/// # Safety
-/// As [`rows_kernel_generic`], and the CPU supports AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_kernel_avx2(
-    kc: usize,
-    a: *const f32,
-    rows: *const *const f32,
-    j: usize,
-    c: *mut f32,
-    ldc: usize,
-    mr: usize,
-    acc: bool,
-    epi: Option<&RegEpi>,
-) {
-    use std::arch::x86_64::*;
-    if mr == 0 {
-        return;
+define_microkernel!(
+    pub(super) fn rows_a_kernel() -> RowsAKernel;
+    entry: rows_a_kernel_avx2_entry, avx2: rows_a_kernel_avx2, generic: pub(super) rows_a_kernel_generic;
+    args: (kc: usize, a: &[*const f32; MR], rows: *const *const f32, j: usize, c: *mut f32, ldc: usize, mr: usize, acc: bool, epi: Option<&RegEpi>);
+    generic_body: {
+        // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc` row ptrs readable for `j + NR`, and `c`.
+        unsafe {
+            run_generic_kernel(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
+                let av = std::array::from_fn(|i| *a[i].add(p));
+                rank1_update(tile, &av, std::slice::from_raw_parts((*rows.add(p)).add(j), NR).try_into().unwrap());
+            });
+        }
     }
-    let mut ap = a;
-    let k4 = kc / 4 * 4;
-    // SAFETY: the caller guarantees `kc * MR` floats at `a`, `kc` row pointers each readable for `j + NR`
-    // floats, and owns the `mr x NR` block at `c`.
-    unsafe {
-        if mr <= 2 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step2 {
-                ($p:expr, $k:expr) => {{
-                    let bp = (*rows.add($p)).add(j);
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                }};
-            }
-            let mut p = 0;
-            while p < k4 {
-                step2!(p, 0);
-                step2!(p + 1, 1);
-                step2!(p + 2, 2);
-                step2!(p + 3, 3);
-                ap = ap.add(4 * MR);
-                p += 4;
-            }
-            while p < kc {
-                step2!(p, 0);
-                ap = ap.add(MR);
-                p += 1;
-            }
-            let out = [[c00, c01], [c10, c11]];
-            store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
-            return;
+    avx2_body: {
+        use std::arch::x86_64::*;
+        let ap = *a;
+        // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc` row ptrs readable for `j + NR`, and `c`.
+        unsafe {
+            avx2_microkernel_body!(
+                kc, c, ldc, mr, NR, acc, epi,
+                load_b: |p, _k| { let bp = (*rows.add(p)).add(j); (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(8))) },
+                load_a: |p, _k, r| _mm256_broadcast_ss(&*ap[r].add(p)),
+                adv4: {},
+                adv1: {}
+            );
         }
-        if mr <= 4 {
-            let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            macro_rules! step4 {
-                ($p:expr, $k:expr) => {{
-                    let bp = (*rows.add($p)).add(j);
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-                    let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-                    let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-                    let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                    c20 = _mm256_fmadd_ps(a2, b0, c20);
-                    c21 = _mm256_fmadd_ps(a2, b1, c21);
-                    let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                    c30 = _mm256_fmadd_ps(a3, b0, c30);
-                    c31 = _mm256_fmadd_ps(a3, b1, c31);
-                }};
-            }
-            let mut p = 0;
-            while p < k4 {
-                step4!(p, 0);
-                step4!(p + 1, 1);
-                step4!(p + 2, 2);
-                step4!(p + 3, 3);
-                ap = ap.add(4 * MR);
-                p += 4;
-            }
-            while p < kc {
-                step4!(p, 0);
-                ap = ap.add(MR);
-                p += 1;
-            }
-            let out = [[c00, c01], [c10, c11], [c20, c21], [c30, c31]];
-            store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
-            return;
-        }
-        let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c40, mut c41) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut c50, mut c51) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        macro_rules! step6 {
-            ($p:expr, $k:expr) => {{
-                let bp = (*rows.add($p)).add(j);
-                let b0 = _mm256_loadu_ps(bp);
-                let b1 = _mm256_loadu_ps(bp.add(8));
-                let a0 = _mm256_broadcast_ss(&*ap.add($k * MR));
-                c00 = _mm256_fmadd_ps(a0, b0, c00);
-                c01 = _mm256_fmadd_ps(a0, b1, c01);
-                let a1 = _mm256_broadcast_ss(&*ap.add($k * MR + 1));
-                c10 = _mm256_fmadd_ps(a1, b0, c10);
-                c11 = _mm256_fmadd_ps(a1, b1, c11);
-                let a2 = _mm256_broadcast_ss(&*ap.add($k * MR + 2));
-                c20 = _mm256_fmadd_ps(a2, b0, c20);
-                c21 = _mm256_fmadd_ps(a2, b1, c21);
-                let a3 = _mm256_broadcast_ss(&*ap.add($k * MR + 3));
-                c30 = _mm256_fmadd_ps(a3, b0, c30);
-                c31 = _mm256_fmadd_ps(a3, b1, c31);
-                let a4 = _mm256_broadcast_ss(&*ap.add($k * MR + 4));
-                c40 = _mm256_fmadd_ps(a4, b0, c40);
-                c41 = _mm256_fmadd_ps(a4, b1, c41);
-                let a5 = _mm256_broadcast_ss(&*ap.add($k * MR + 5));
-                c50 = _mm256_fmadd_ps(a5, b0, c50);
-                c51 = _mm256_fmadd_ps(a5, b1, c51);
-            }};
-        }
-        let mut p = 0;
-        while p < k4 {
-            step6!(p, 0);
-            step6!(p + 1, 1);
-            step6!(p + 2, 2);
-            step6!(p + 3, 3);
-            ap = ap.add(4 * MR);
-            p += 4;
-        }
-        while p < kc {
-            step6!(p, 0);
-            ap = ap.add(MR);
-            p += 1;
-        }
-        let out = [[c00, c01], [c10, c11], [c20, c21], [c30, c31], [c40, c41], [c50, c51]];
-        store_block_avx2(&out, c, ldc, mr, NR, acc, epi);
     }
-}
+);
 
-/// The B operand of [`gemm_rows`]: `B[kk, j] = *rows[kk].add(j)` for `j < n`, each row readable for `n`
-/// floats.
+/// The B operand of [`gemm_rows`]: `B[kk, j] = *rows[kk].add(j)` for `j < n`, each row readable for `n` floats.
 pub(crate) struct RowPtrs<'a> {
     pub rows: &'a [*const f32],
     pub n: usize,
@@ -472,7 +97,7 @@ pub(crate) struct RowPtrs<'a> {
 unsafe impl Sync for RowPtrs<'_> {}
 
 /// How the columns of [`gemm_rows`]' C land in the output: column `j = y * wp + x` is output column
-/// `y * ow + x` when `x < ow`, and dropped otherwise (the padding columns of a shifted-rows convolution).
+/// `y * ow + x` when `x < ow`, and dropped otherwise.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColumnMap {
     pub wp: usize,
@@ -480,11 +105,7 @@ pub(crate) struct ColumnMap {
 }
 
 /// `out = A * B` for an `m x k` A and a `k x n` B given by row pointers (read in place, never packed), with
-/// C's columns mapped into `out` (row stride `map.ow * (n / map.wp)`) by `map`. `epi` applies to every
-/// finished output element once, as in [`gemm_ex`]. Tiles, K order and therefore results are those of
-/// `gemm_blocked`: each element is summed over `KC` blocks in order by one task, whatever `threads` is.
-///
-/// [`gemm_ex`]: super::gemm_ex
+/// C's columns mapped into `out` (row stride `map.ow * (n / map.wp)`) by `map`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_rows<A: Operand>(
     m: usize,
@@ -504,181 +125,106 @@ pub(crate) fn gemm_rows<A: Operand>(
         return;
     }
     if k == 0 {
-        for i in 0..m {
-            let row = &mut out[i * ldo..(i + 1) * ldo];
-            row.fill(0.0);
-            if let Some(e) = epi {
-                e.apply(i, row);
-            }
-        }
+        zero_and_epi(m, ldo, out, ldo, false, epi);
         return;
     }
     let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
-    let (kern, rkern) = (kernel(), rows_kernel());
-    let (akern, rakern) = (arows_kernel(), rows_a_kernel());
-    // A read in place (a conv's weights) is never packed: one K super-block.
-    let ain = ARows::of(a, m, k);
-    let pm = m.div_ceil(MR);
+    let (kern, rkern, akern, rakern) = (kernel(), rows_kernel(), arows_kernel(), rows_a_kernel());
     let reg = epi.filter(BiasAct::in_kernel);
-    let blocks_fit = (PACK_BUDGET / (pm * MR * KC)).max(1);
-    let ks = if ain.is_some() { k } else { (blocks_fit * KC).min(k.div_ceil(KC) * KC) };
-    let g = plan_tiles(m, n, k, threads);
-    let (tm, tn) = g.tiles();
-    let parallel = threads > 1 && tm * tn > 1;
     let optr = SendPtr(out.as_mut_ptr());
-    let a_len = if ain.is_some() { 0 } else { pm * MR * ks };
-    // The C tiles of one K super-block live in task-local buffers between super-blocks only when K needs
-    // more than one; then they are kept in `cbuf` (one per tile).
-    let multi = k > ks;
-    let mut cbuf = if multi { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
+    let (_, ks) = lhs_superblock_k(a, m, k, k);
+    let mut cbuf = if k > ks { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
     let cbase = SendPtr(cbuf.as_mut_ptr());
-    with_aligned_scratch(a_len, |pa_all| {
-        let mut s0 = 0;
-        while s0 < k {
-            let ksz = ks.min(k - s0);
-            let (first, last) = (s0 == 0, s0 + ksz == k);
-            let pa = &mut pa_all[..a_len.min(pm * MR * ksz)];
-            if ain.is_none() {
-                let pack_a = |(p, dst): (usize, &mut [f32])| {
-                    a.pack(p * MR, MR.min(m - p * MR), s0, ksz, MR, dst);
-                };
-                pack_lhs_panels(pa, MR * ksz, parallel, pack_a);
-            }
-            let pa = &*pa;
-            let tile = |t: usize| {
-                let (ti, tj) = (t / tn, t % tn);
-                let (i0, i1) = (ti * g.mc, ((ti + 1) * g.mc).min(m));
-                let (j0, j1) = (tj * g.nc, ((tj + 1) * g.nc).min(n));
-                let (th, tw) = (i1 - i0, j1 - j0);
-                // Whole-value uses, so the closure captures the `Sync` wrappers rather than their raw fields.
-                let (b, optr, cbase, ain) = (b, &optr, &cbase, &ain);
-                // `ct` is this tile's C block (row stride `ldc`); only this task touches it.
-                // Only borrow a scratch buffer for the ragged right edge when `tw` is not a multiple of `NR`,
-                // avoiding a 16 KiB stack zero-fill + `__chkstk` probe on every tile task.
-                let edge_len = if tw.is_multiple_of(NR) { 0 } else { KC.min(ksz) * NR };
-                let run = |ct: *mut f32, ldc: usize| {
-                    with_aligned_scratch(edge_len, |edge| {
-                        let mut kb = 0;
-                        while kb < ksz {
-                            let kc = KC.min(ksz - kb);
-                            let acc = !first || kb != 0;
-                            let finished = last && kb + kc == ksz;
-                            let rows = &b.rows[s0 + kb..s0 + kb + kc];
-                            let mut j = j0;
-                            while j < j1 {
-                                let nr = NR.min(j1 - j);
-                                if nr < NR {
-                                    // The ragged last panel: copy its rows so no load runs past them.
-                                    debug_assert!(edge.len() >= kc * NR);
-                                    for (p, r) in rows.iter().enumerate() {
-                                        // SAFETY: row `r` is readable for `n` floats and j + nr <= n.
-                                        let src = unsafe { std::slice::from_raw_parts(r.add(j), nr) };
-                                        edge[p * NR..p * NR + nr].copy_from_slice(src);
-                                        edge[p * NR + nr..(p + 1) * NR].fill(0.0);
+    run_lhs_superblocks(m, n, 0..k, a, threads, |sb, i0, i1, j0, j1| {
+        let (th, tw) = (i1 - i0, j1 - j0);
+        let (b, optr, cbase) = (b, &optr, &cbase);
+        let edge_len = if tw.is_multiple_of(NR) { 0 } else { KC.min(sb.ksz) * NR };
+        let run = |ct: *mut f32, ldc: usize| {
+            with_aligned_scratch(edge_len, |edge| {
+                let mut kb = 0;
+                while kb < sb.ksz {
+                    let kc = KC.min(sb.ksz - kb);
+                    let acc = !sb.first || kb != 0;
+                    let finished = sb.last && kb + kc == sb.ksz;
+                    let rows = &b.rows[sb.s0 + kb..sb.s0 + kb + kc];
+                    let mut j = j0;
+                    while j < j1 {
+                        let nr = NR.min(j1 - j);
+                        if nr < NR {
+                            debug_assert!(edge.len() >= kc * NR);
+                            for (p, r) in rows.iter().enumerate() {
+                                // SAFETY: row `r` is readable for `n` floats and `j + nr <= n`.
+                                let src = unsafe { std::slice::from_raw_parts(r.add(j), nr) };
+                                edge[p * NR..p * NR + nr].copy_from_slice(src);
+                                edge[p * NR + nr..(p + 1) * NR].fill(0.0);
+                            }
+                        }
+                        let mut i = i0;
+                        while i < i1 {
+                            let mr = MR.min(i1 - i);
+                            let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
+                            let re = re.as_ref();
+                            // SAFETY: full panels read `rows[p] + j..j + NR`; ragged reads `edge`; tile owned.
+                            unsafe {
+                                let cp = ct.add((i - i0) * ldc + (j - j0));
+                                if let Some(ar) = sb.ain {
+                                    let ap = ar.panel(i, mr, sb.s0 + kb);
+                                    if nr == NR {
+                                        rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
+                                    } else {
+                                        akern(kc, &ap, edge.as_ptr(), cp, ldc, mr, nr, acc, re);
+                                    }
+                                } else {
+                                    let ap = &sb.pa[(i / MR) * MR * sb.ksz + kb * MR..];
+                                    debug_assert!(ap.len() >= kc * MR);
+                                    if nr == NR {
+                                        rkern(kc, ap.as_ptr(), rows.as_ptr(), j, cp, ldc, mr, acc, re);
+                                    } else {
+                                        kern(kc, ap.as_ptr(), edge.as_ptr(), cp, ldc, mr, nr, acc, re);
                                     }
                                 }
-                                let mut i = i0;
-                                while i < i1 {
-                                    let mr = MR.min(i1 - i);
-                                    let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
-                                    let re = re.as_ref();
-                                    // SAFETY: full panels read rows[p] + j..j + NR, inside each row (j + NR <= n);
-                                    // the ragged one reads `edge`; the C block [i..i + mr, j..j + NR] is inside
-                                    // this task's own tile.
-                                    unsafe {
-                                        let cp = ct.add((i - i0) * ldc + (j - j0));
-                                        if let Some(ar) = ain {
-                                            // The rows i..i + mr of A hold K elements s0 + kb..s0 + kb + kc.
-                                            let ap = ar.panel(i, mr, s0 + kb);
-                                            if nr == NR {
-                                                rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
-                                            } else {
-                                                akern(kc, &ap, edge.as_ptr(), cp, ldc, mr, nr, acc, re);
-                                            }
-                                        } else {
-                                            // `apanel` holds kc * MR floats.
-                                            let apanel = &pa[(i / MR) * MR * ksz + kb * MR..];
-                                            debug_assert!(apanel.len() >= kc * MR);
-                                            if nr == NR {
-                                                rkern(
-                                                    kc,
-                                                    apanel.as_ptr(),
-                                                    rows.as_ptr(),
-                                                    j,
-                                                    cp,
-                                                    ldc,
-                                                    mr,
-                                                    acc,
-                                                    re,
-                                                );
-                                            } else {
-                                                kern(
-                                                    kc,
-                                                    apanel.as_ptr(),
-                                                    edge.as_ptr(),
-                                                    cp,
-                                                    ldc,
-                                                    mr,
-                                                    nr,
-                                                    acc,
-                                                    re,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    i += MR;
-                                }
-                                j += NR;
                             }
-                            kb += KC;
+                            i += MR;
                         }
-                    });
-                };
-                let emit = |ct: *const f32, ldc: usize| {
-                    for i in i0..i1 {
-                        // SAFETY: row i, columns j0..j1 of the tile, written by `run` above.
-                        let crow = unsafe { std::slice::from_raw_parts(ct.add((i - i0) * ldc), tw) };
-                        let mut y = j0 / map.wp;
-                        while y * map.wp < j1 {
-                            let (s, e) = ((y * map.wp).max(j0), (y * map.wp + map.ow).min(j1));
-                            if s < e {
-                                let o0 = y * map.ow + (s - y * map.wp);
-                                // SAFETY: output columns o0..o0 + (e - s) of row i belong to this tile only
-                                // (the column map is injective), and lie inside `out` (asserted above).
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(optr.0.add(i * ldo + o0), e - s)
-                                };
-                                dst.copy_from_slice(&crow[s - j0..e - j0]);
-                                if let (Some(e), None) = (epi, reg) {
-                                    e.apply(i, dst);
-                                }
-                            }
-                            y += 1;
-                        }
+                        j += NR;
                     }
-                };
-                if multi {
-                    // Tile (ti, tj) owns rows i0..i1, columns j0..j1 of `cbuf` (row stride n).
-                    // SAFETY: i0 * n + j0 is inside `cbuf` (m x n).
-                    let ct = unsafe { cbase.0.add(i0 * n + j0) };
-                    run(ct, n);
-                    if last {
-                        emit(ct, n);
-                    }
-                } else {
-                    with_aligned_scratch(th * tw, |buf| {
-                        let ct = buf.as_mut_ptr();
-                        run(ct, tw);
-                        emit(ct, tw);
-                    });
+                    kb += KC;
                 }
-            };
-            if parallel {
-                par_for(tm * tn, &tile);
-            } else {
-                (0..tm * tn).for_each(tile);
+            });
+        };
+        let emit = |ct: *const f32, ldc: usize| {
+            for i in i0..i1 {
+                // SAFETY: row `i`, columns `j0..j1` of the tile, written by `run` above.
+                let crow = unsafe { std::slice::from_raw_parts(ct.add((i - i0) * ldc), tw) };
+                let mut y = j0 / map.wp;
+                while y * map.wp < j1 {
+                    let (s, e) = ((y * map.wp).max(j0), (y * map.wp + map.ow).min(j1));
+                    if s < e {
+                        let o0 = y * map.ow + (s - y * map.wp);
+                        // SAFETY: injective column map inside `out`, owned exclusively by this tile.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(optr.0.add(i * ldo + o0), e - s) };
+                        dst.copy_from_slice(&crow[s - j0..e - j0]);
+                        if let (Some(e), None) = (epi, reg) {
+                            e.apply(i, dst);
+                        }
+                    }
+                    y += 1;
+                }
             }
-            s0 += ksz;
+        };
+        if sb.multi {
+            // SAFETY: `i0 * n + j0` is inside `cbuf` (`m x n`).
+            let ct = unsafe { cbase.0.add(i0 * n + j0) };
+            run(ct, n);
+            if sb.last {
+                emit(ct, n);
+            }
+        } else {
+            with_aligned_scratch(th * tw, |buf| {
+                let ct = buf.as_mut_ptr();
+                run(ct, tw);
+                emit(ct, tw);
+            });
         }
     });
     crate::cpu::recycle(cbuf);
