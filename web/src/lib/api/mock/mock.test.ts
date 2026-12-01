@@ -8,7 +8,7 @@ import type { RunCloud, TrainConfig } from '../types';
 import { cloudLog, REMOTE_OFFER, RTX_4090, RUNPOD_OFFERS, trainAt, type CloudTimeline } from './cloud';
 import { area, image, issues, specs, stats, synthEvaluation, total } from './datasets';
 import { MockApi, type Scenario } from './index';
-import { EventHub } from './rng';
+import { EventHub } from './util';
 import { epochAt, progressAt, stepAt } from './runs';
 
 const NOW = Date.parse('2026-11-08T14:30:00Z');

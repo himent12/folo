@@ -1,6 +1,7 @@
 // Mock datasets (procedural images, stats, issues) and deterministic model evaluation synthesis (PR curves + confusion matrix).
 import type { Box, ClassMetrics, Dataset, DatasetImage, DatasetIssue, DatasetStats, ModelEval, ModelMetrics, Split } from '../types';
-import { clamp, gauss, hash, iou, iso, mean, r4, range, rng, weighted } from './rng';
+import { gauss, hash, range, rng, weighted } from './rng';
+import { clamp, iou, iso, mean, r4 } from './util';
 
 export type Shape = 'round' | 'square' | 'long';
 export interface MockDatasetSpec {

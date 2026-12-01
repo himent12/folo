@@ -8,10 +8,11 @@ import type {
 } from '../types';
 import { image, specs, total, type MockDatasetSpec } from './datasets';
 import { renderImage } from './render';
+import { hash, hashBytes } from './rng';
 import {
-  agentCallUsage, clamp, EventHub, hash, hashBytes, HOUR, imageSize, inventBoxes, iso, MIN, normPath,
+  agentCallUsage, clamp, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, normPath,
   pageSlice, plural, predictBoxes, round, shortId, sliceLogs, UrlCache,
-} from './rng';
+} from './util';
 
 export const BATCH_MS = 1500;
 const MAX_IMAGES = 10_000;

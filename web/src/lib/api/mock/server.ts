@@ -18,10 +18,11 @@ import { instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, sec
 import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
-import { clamp, DAY, hash, HOUR, iso, mean, MIN, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, smoothNoise, UrlCache } from './rng';
+import { hash, smoothNoise } from './rng';
+import { clamp, DAY, HOUR, iso, mean, MIN, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
 
-export { sleep } from './rng';
+export { sleep } from './util';
 
 // ---------- scenarios & capabilities ----------
 

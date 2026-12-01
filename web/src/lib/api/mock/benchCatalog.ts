@@ -1,7 +1,8 @@
 // Vision benchmark condition catalog, default plan, axis metadata, and deterministic agent plan designer.
 import type { BenchAxisInfo, BenchCatalog, BenchCondition, BenchConditionGroup, BenchPlan, BenchPlanCondition, LabelAgentId, LabelUsage } from '../types';
 import { AXES, AXIS_NAME, AXIS_WEIGHT, MAX_SEVERITY } from '../../bench/rules';
-import { claudeCost, hash } from './rng';
+import { hash } from './rng';
+import { claudeCost } from './util';
 
 const cond = (id: string, name: string, group: BenchConditionGroup, description: string): BenchCondition => ({ id, name, group, description });
 export const CONDITIONS: BenchCondition[] = [

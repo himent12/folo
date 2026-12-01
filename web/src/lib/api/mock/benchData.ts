@@ -15,7 +15,8 @@ import type { MockBench } from './bench';
 import { catalog, designPlan, HARDNESS } from './benchCatalog';
 import { image, specs, splitOffset, total, type MockDatasetSpec } from './datasets';
 import type { ImgSource, MockLabeling } from './label';
-import { agentCallUsage, clamp, DAY, hash, hex, HOUR, matchDetections, mean, MIN, predictBoxes, r2, r4, rng, SEC, seededOrder } from './rng';
+import { hash, rng } from './rng';
+import { agentCallUsage, clamp, DAY, hex, HOUR, matchDetections, mean, MIN, predictBoxes, r2, r4, SEC, seededOrder } from './util';
 
 /** [msPerPass, msPerImage, params] per architecture. */
 export const ARCH_BENCH: Record<string, [number, number, number]> = {

@@ -162,7 +162,11 @@ export function pollTogether(every: number, tick: () => void): () => void {
   };
 }
 
-const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const plain = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== 'object') return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+};
 
 function same(prev: unknown, next: unknown): unknown {
   if (Object.is(prev, next)) return prev;

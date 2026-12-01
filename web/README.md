@@ -50,7 +50,7 @@ try `folo serve --mock`). The proxy is `server.proxy` in `vite.config.ts`: the c
 `/api/...`, and Vite forwards them. Settings › Connection can name another server (`prefs.serverUrl`). Studio's
 built-in mock (`src/lib/api/mock`) is used only when it is asked for: `?mock=1` in the address (what the screenshot,
 QA, parity and perf scripts open, so they are deterministic; `?scenario=` picks a state, listed at the top of
-`src/lib/api/mock/index.ts`), or Settings › Connection › Use demo data, which reloads with it. A server that is slow to
+`src/lib/api/mock/server.ts`), or Settings › Connection › Use demo data, which reloads with it. A server that is slow to
 answer or not there is never replaced by demo data: Studio says "Connecting…", then "Server offline" with "Can't reach
 folo serve. Retrying…", and keeps checking (`src/lib/api/index.ts`) until it answers with FOLO's health payload. An
 address that answers with something else says what came back ("This address answered, but not as a FOLO server",

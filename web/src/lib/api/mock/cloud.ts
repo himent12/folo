@@ -2,7 +2,7 @@
 import { bytes } from '../../format';
 import { ApiError } from '../client';
 import type { CloudConnection, CloudInstance, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, LogLevel, LogLine, RunCloud } from '../types';
-import { clamp, DAY, HOUR, iso, isoOrNull, MIN, r2 } from './rng';
+import { clamp, DAY, HOUR, iso, isoOrNull, MIN, r2 } from './util';
 
 const GiB = 2 ** 30;
 export const PROVIDERS: CloudProvider[] = [

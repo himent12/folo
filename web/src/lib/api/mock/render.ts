@@ -1,7 +1,8 @@
 // Procedural canvas renderer for mock dataset images (shapes, fasteners, pond) and benchmark stress conditions.
 import type { Box, DatasetImage } from '../types';
 import { seedOf, type MockDatasetSpec } from './datasets';
-import { clamp, encodeJpeg, hash, makeCanvas, r1, range, rng, type Ctx2D } from './rng';
+import { hash, range, rng } from './rng';
+import { clamp, encodeJpeg, makeCanvas, r1, type Ctx2D } from './util';
 
 const TAU = Math.PI * 2;
 const fillEllipse = (ctx: Ctx2D, x: number, y: number, rx: number, ry: number, rot = 0) => { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, TAU); ctx.fill(); };
