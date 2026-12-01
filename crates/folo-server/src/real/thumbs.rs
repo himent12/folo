@@ -1,56 +1,13 @@
-//! Bounded in-memory LRU cache for dataset image thumbnails, validated by file metadata and evicted on dataset
-//! removal.
+//! Bounded in-memory LRU cache for dataset image thumbnails, validated by [`FileStamp`].
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::time::SystemTime;
 
-/// Maximum thumbnail entries held in memory per [`RealStore`](super::RealStore).
+pub(super) use super::registry::FileStamp as ImageStamp;
+
 pub(super) const MAX_THUMB_ENTRIES: usize = 256;
-/// Maximum total JPEG thumbnail bytes held in memory per [`RealStore`](super::RealStore) (16 MiB).
 pub(super) const MAX_THUMB_BYTES: usize = 16 * 1024 * 1024;
 
-/// File metadata stamp for a cached thumbnail source image.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ImageStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: (i64, i64),
-    #[cfg(windows)]
-    created: u64,
-}
-
-impl ImageStamp {
-    pub(super) fn from_metadata(md: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                len: md.len(),
-                modified: md.modified().ok(),
-                dev: md.dev(),
-                ino: md.ino(),
-                ctime: (md.ctime(), md.ctime_nsec()),
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            Self { len: md.len(), modified: md.modified().ok(), created: md.creation_time() }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            Self { len: md.len(), modified: md.modified().ok() }
-        }
-    }
-}
-
-/// Exact lookup key for one rendered dataset thumbnail (no lossy hash key).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ThumbKey {
     pub dataset_id: String,
@@ -59,7 +16,6 @@ pub(super) struct ThumbKey {
     pub stamp: ImageStamp,
 }
 
-/// Bounded LRU cache of encoded JPEG thumbnails capped by both entry count and total byte size.
 pub(super) struct ThumbCache {
     max_entries: usize,
     max_bytes: usize,
@@ -89,18 +45,22 @@ impl ThumbCache {
         if self.max_entries == 0 || val.len() > self.max_bytes {
             return;
         }
+        let len = val.len();
         if let Some(old) = self.map.insert(key.clone(), val) {
-            self.bytes = self.bytes.saturating_sub(old.len());
-            self.bytes += self.map[&key].len();
+            self.bytes = self.bytes.saturating_sub(old.len()) + len;
             self.touch(&key);
         } else {
-            self.bytes += self.map[&key].len();
+            self.bytes += len;
             self.order.push_back(key);
         }
-        self.evict_excess();
+        while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(v) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(v.len());
+            }
+        }
     }
 
-    /// Drops every cached thumbnail belonging to `dataset_id`.
     pub(super) fn evict_dataset(&mut self, dataset_id: &str) {
         self.order.retain(|k| {
             if k.dataset_id == dataset_id {
@@ -119,15 +79,6 @@ impl ThumbCache {
             && let Some(k) = self.order.remove(pos)
         {
             self.order.push_back(k);
-        }
-    }
-
-    fn evict_excess(&mut self) {
-        while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else { break };
-            if let Some(v) = self.map.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(v.len());
-            }
         }
     }
 
@@ -173,25 +124,18 @@ mod tests {
             (key("d1", "a", 64), key("d1", "b", 64), key("d1", "c", 64), key("d2", "d", 64));
         cache.insert(k1.clone(), vec![1; 4]);
         cache.insert(k2.clone(), vec![2; 4]);
-        // Touch k1 so k2 becomes least recently used.
         assert_eq!(cache.get(&k1), Some(vec![1; 4]));
-        // Adding 4 bytes exceeds max_bytes (10), evicting k2 (not k1).
         cache.insert(k3.clone(), vec![3; 4]);
-        assert!(cache.get(&k2).is_none());
-        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none() && cache.get(&k1).is_some());
         assert_eq!((cache.len(), cache.total_bytes()), (2, 8));
 
-        // Oversized values are never cached.
         cache.insert(k4.clone(), vec![9; 11]);
-        assert!(cache.get(&k4).is_none());
-        assert_eq!((cache.len(), cache.total_bytes()), (2, 8));
+        assert!(cache.get(&k4).is_none() && (cache.len(), cache.total_bytes()) == (2, 8));
 
-        // Dataset eviction drops only that dataset's entries and updates byte accounting.
         cache.insert(key("d2", "e", 64), vec![4; 2]);
         assert_eq!((cache.len(), cache.total_bytes()), (3, 10));
         cache.evict_dataset("d1");
         assert_eq!((cache.len(), cache.total_bytes()), (1, 2));
-        assert!(cache.get(&k1).is_none());
-        assert!(cache.get(&key("d2", "e", 64)).is_some());
+        assert!(cache.get(&k1).is_none() && cache.get(&key("d2", "e", 64)).is_some());
     }
 }

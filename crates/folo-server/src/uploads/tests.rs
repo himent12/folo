@@ -34,7 +34,6 @@ fn staging_entries(data_dir: &Path) -> Vec<String> {
     rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
 }
 
-/// `Fingerprints` reads `uploads.json` at most once and serves subsequent lookups and updates from memory.
 #[test]
 fn fingerprints_cache_reads_uploads_json_once() {
     let dir = TestDir::new("uploads-fp-cache");
@@ -42,78 +41,67 @@ fn fingerprints_cache_reads_uploads_json_once() {
     assert_eq!(uploads.known(UploadKind::Model, "fp1"), None);
     assert_eq!(uploads.known.disk_reads.load(Ordering::Relaxed), 1);
 
-    uploads.remember(UploadKind::Model, "fp1", "m_1", Some("sha-1".into()));
-    let k1 = uploads.known(UploadKind::Model, "fp1").unwrap();
-    assert_eq!((k1.id.as_str(), k1.content.as_deref()), ("m_1", Some("sha-1")));
-    uploads.remember(UploadKind::Model, "fp1", "m_2", Some("sha-2".into()));
-    let k2 = uploads.known(UploadKind::Model, "fp1").unwrap();
-    assert_eq!((k2.id.as_str(), k2.content.as_deref()), ("m_2", Some("sha-2")));
-    assert_eq!(uploads.known.disk_reads.load(Ordering::Relaxed), 1, "no repeat disk reads after warmup");
-
-    // Fresh instance loads persisted state on first lookup.
+    for (id, sha) in [("m_1", "sha-1"), ("m_2", "sha-2")] {
+        uploads.remember(UploadKind::Model, "fp1", id, Some(sha.into()));
+        let k = uploads.known(UploadKind::Model, "fp1").unwrap();
+        assert_eq!((k.id.as_str(), k.content.as_deref()), (id, Some(sha)));
+    }
+    assert_eq!(uploads.known.disk_reads.load(Ordering::Relaxed), 1);
     uploads.shutdown();
+
     let reopened = Uploads::open(dir.path());
-    let k3 = reopened.known(UploadKind::Model, "fp1").unwrap();
-    assert_eq!((k3.id.as_str(), k3.content.as_deref()), ("m_2", Some("sha-2")));
+    let k = reopened.known(UploadKind::Model, "fp1").unwrap();
+    assert_eq!((k.id.as_str(), k.content.as_deref()), ("m_2", Some("sha-2")));
     assert_eq!(reopened.known.disk_reads.load(Ordering::Relaxed), 1);
     reopened.shutdown();
 
-    // A transient non-NotFound read error (e.g. a directory in place of `uploads.json`) is not cached.
     let bad = TestDir::new("uploads-fp-ioerr");
     std::fs::create_dir(bad.join("uploads.json")).unwrap();
     let fp = Fingerprints::new(bad.join("uploads.json"));
-    assert_eq!(fp.find(UploadKind::Model, "fp1"), None);
-    assert_eq!(fp.find(UploadKind::Model, "fp1"), None);
-    assert_eq!(fp.disk_reads.load(Ordering::Relaxed), 2, "transient I/O error is retried, not latched");
+    assert_eq!((fp.find(UploadKind::Model, "fp1"), fp.find(UploadKind::Model, "fp1")), (None, None));
+    assert_eq!(fp.disk_reads.load(Ordering::Relaxed), 2);
 }
 
-/// `Uploads::open` removes leftover session directories and stale `.uploads.json.<pid>.<seq>.tmp` files,
-/// while preserving unrelated files (including non-numeric `.uploads.json.*.tmp` names).
 #[test]
 fn open_cleans_leftover_sessions_and_stale_temp_files() {
     let dir = TestDir::new("uploads-open-cleanup");
-    std::fs::create_dir_all(dir.join("uploads").join("up_leftover")).unwrap();
-    std::fs::write(dir.join("uploads").join("up_leftover").join("partial.bin"), b"abc").unwrap();
-    let stale_tmp = dir.join(".uploads.json.99999.0.tmp");
-    std::fs::write(&stale_tmp, b"partial").unwrap();
-    let backup_tmp = dir.join(".uploads.json.backup.tmp");
-    std::fs::write(&backup_tmp, b"backup").unwrap();
-    let unrelated = dir.join("keep.txt");
-    std::fs::write(&unrelated, b"keep").unwrap();
+    std::fs::create_dir_all(dir.join("uploads/up_leftover")).unwrap();
+    std::fs::write(dir.join("uploads/up_leftover/partial.bin"), b"abc").unwrap();
+    let (stale_tmp, backup_tmp, unrelated) =
+        (dir.join(".uploads.json.99999.0.tmp"), dir.join(".uploads.json.backup.tmp"), dir.join("keep.txt"));
+    for p in [&stale_tmp, &backup_tmp, &unrelated] {
+        std::fs::write(p, b"x").unwrap();
+    }
 
     let uploads = Uploads::open(dir.path());
-    assert!(staging_entries(dir.path()).is_empty());
-    assert!(!stale_tmp.exists(), "stale atomic temp file should be cleaned on open");
-    assert!(backup_tmp.exists(), "non-atomic .uploads.json.backup.tmp must remain untouched");
-    assert!(unrelated.exists(), "unrelated files must remain untouched");
+    assert!(
+        staging_entries(dir.path()).is_empty()
+            && !stale_tmp.exists()
+            && backup_tmp.exists()
+            && unrelated.exists()
+    );
     uploads.shutdown();
 }
 
-/// `Uploads::shutdown` wakes the condvar sweeper and joins it immediately (no 100 ms sleep-loop lag).
 #[test]
 fn upload_sweeper_wakes_and_shuts_down_promptly() {
     let dir = TestDir::new("uploads-sweeper-wake");
     let uploads = Uploads::open(dir.path());
     let t0 = Instant::now();
     uploads.shutdown();
-    assert!(t0.elapsed() < Duration::from_secs(2), "shutdown stalled: {:?}", t0.elapsed());
-    assert!(uploads.sweeper_thread.lock().unwrap().is_none());
+    assert!(t0.elapsed() < Duration::from_secs(2) && uploads.sweeper_thread.lock().unwrap().is_none());
 }
 
-/// Direct `Uploads::put` rejects parts over `MAX_PART_BYTES` with `413 payload_too_large` and keeps the session open.
 #[test]
 fn put_over_max_part_bytes_returns_413_with_hint_and_preserves_session() {
     let dir = TestDir::new("uploads-size-limit");
     let uploads = Uploads::open(dir.path());
     let u = uploads.create(&create_req(UploadKind::Model, "weights")).unwrap();
 
-    let oversized = Bytes::from(vec![0u8; MAX_PART_BYTES + 1]);
-    let err = uploads.put(&u.id, 0, oversized).unwrap_err();
-    assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(err.body.code, "payload_too_large");
+    let err = uploads.put(&u.id, 0, Bytes::from(vec![0u8; MAX_PART_BYTES + 1])).unwrap_err();
+    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"));
     assert!(err.body.hint.as_deref().is_some_and(|h| h.contains("max_part_bytes")));
 
-    // Session remains usable for a properly sized part and cleans up when deleted.
     let updated = uploads.put(&u.id, 0, Bytes::from_static(b"hello")).unwrap();
     assert_eq!((updated.part, updated.received_bytes), (1, 5));
     uploads.delete(&u.id).unwrap();
@@ -121,8 +109,6 @@ fn put_over_max_part_bytes_returns_413_with_hint_and_preserves_session() {
     uploads.shutdown();
 }
 
-/// Path-traversal attempts (including backslash traversals on non-Windows) fail with `422 invalid_upload` and clean
-/// up both any earlier extracted files and the session folder.
 #[test]
 fn path_traversal_and_midstream_failure_clean_staging_dir() {
     let dir = TestDir::new("uploads-traversal-cleanup");
@@ -138,36 +124,31 @@ fn path_traversal_and_midstream_failure_clean_staging_dir() {
         "a:stream",
     ] {
         let u = uploads.create(&create_req(UploadKind::Dataset, "bad")).unwrap();
-        // Prepend a valid entry so disk files already exist when the hostile second entry arrives.
         let mut archive = raw_tar_entry("data.yaml", b"names: [cat]\n");
         archive.truncate(archive.len() - 1024);
         archive.extend_from_slice(&raw_tar_entry(bad_name, b"evil"));
-
         let err = uploads.put(&u.id, 0, Bytes::from(archive)).unwrap_err();
-        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_name}: {err}");
-        assert_eq!(err.body.code, "invalid_upload", "{bad_name}: {err}");
-        assert!(staging_entries(dir.path()).is_empty(), "{bad_name}: staging dir not cleaned");
+        assert_eq!(
+            (err.status, err.body.code.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_upload"),
+            "{bad_name}: {err}"
+        );
+        assert!(staging_entries(dir.path()).is_empty(), "{bad_name}");
         assert_eq!(uploads.get(&u.id).unwrap_err().status, StatusCode::NOT_FOUND);
     }
 
-    // A non-traversal backslash filename (valid on Unix) stays inside staging and succeeds.
     let ok = uploads.create(&create_req(UploadKind::Dataset, "backslash-ok")).unwrap();
-    let archive = raw_tar_entry(r"images/train/camera\left.jpg", b"jpg");
-    uploads.put(&ok.id, 0, Bytes::from(archive)).unwrap();
-    let finished = uploads.finish(&ok.id).unwrap();
-    drop(finished);
+    uploads.put(&ok.id, 0, Bytes::from(raw_tar_entry(r"images/train/camera\left.jpg", b"jpg"))).unwrap();
+    drop(uploads.finish(&ok.id).unwrap());
     assert!(staging_entries(dir.path()).is_empty());
-
     uploads.shutdown();
 }
 
-/// Aborting a dataset upload mid-file or dropping a finished model cleans up its staging folder completely.
 #[test]
 fn aborted_mid_file_and_dropped_finished_clean_up_temp_files() {
     let dir = TestDir::new("uploads-abort-cleanup");
     let uploads = Uploads::open(dir.path());
 
-    // Dataset upload aborted while unpacker is blocked midway through a file entry.
     let u = uploads.create(&create_req(UploadKind::Dataset, "halfway")).unwrap();
     let mut header = tar::Header::new_gnu();
     header.set_path("images/train/a.jpg").unwrap();
@@ -179,46 +160,34 @@ fn aborted_mid_file_and_dropped_finished_clean_up_temp_files() {
     partial.extend_from_slice(&[0xAB; 256]);
     uploads.put(&u.id, 0, Bytes::from(partial)).unwrap();
     assert_eq!(staging_entries(dir.path()), vec![u.id.clone()]);
-
     uploads.delete(&u.id).unwrap();
-    assert!(staging_entries(dir.path()).is_empty(), "aborted dataset staging folder was not removed");
+    assert!(staging_entries(dir.path()).is_empty());
 
-    // Model upload completed and then dropped (simulating failed adoption) cleans up `model.folo` and folder.
     let m = uploads.create(&create_req(UploadKind::Model, "aborted-model")).unwrap();
     uploads.put(&m.id, 0, Bytes::from_static(b"not-a-folo-file")).unwrap();
     let finished = uploads.finish(&m.id).unwrap();
     assert!(finished.file().exists());
     drop(finished);
-    assert!(staging_entries(dir.path()).is_empty(), "dropped Finished did not remove staging folder");
-
+    assert!(staging_entries(dir.path()).is_empty());
     uploads.shutdown();
 }
 
-/// If an unpacker thread unwinds unexpectedly, `UnpackGuard` wakes waiters with an error instead of deadlocking.
 #[test]
 fn unpack_guard_prevents_pipe_deadlock_on_panic() {
     let pipe = Arc::new(Pipe::default());
-    let worker_pipe = pipe.clone();
-    let handle = std::thread::spawn(move || {
-        let _guard = UnpackGuard::new(worker_pipe);
+    let wp = pipe.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = UnpackGuard::new(wp);
         panic!("simulated unpacker panic");
-    });
-    let _ = handle.join();
-
-    let feed_err = pipe.feed(Bytes::from_static(b"data")).unwrap_err();
-    assert_eq!(feed_err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    match pipe.finish() {
-        Finish::Failed(err) => assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR),
-        _ => panic!("expected Finish::Failed after unpacker panic"),
-    }
+    })
+    .join();
+    assert_eq!(pipe.feed(Bytes::from_static(b"data")).unwrap_err().status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(matches!(pipe.finish(), Finish::Failed(err) if err.status == StatusCode::INTERNAL_SERVER_ERROR));
 }
 
-/// `Uploads::check` rejects blank/control-char names and blank/control-char/overlong fingerprints,
-/// while preserving exact (untrimmed) fingerprints on storage and lookup for backwards compatibility.
 #[test]
 fn check_rejects_bad_names_and_blank_or_control_fingerprints() {
     let dir = TestDir::new("uploads-check-validation");
-    // Pre-populate `uploads.json` as an earlier version might have written both `"fp"` and `" fp "`.
     std::fs::write(
         dir.join("uploads.json"),
         serde_json::json!([
@@ -234,7 +203,6 @@ fn check_rejects_bad_names_and_blank_or_control_fingerprints() {
         let err = Uploads::check(&create_req(UploadKind::Model, bad_name)).unwrap_err();
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
     }
-
     let padded_overlong = format!(" {} ", "f".repeat(super::MAX_FINGERPRINT_CHARS - 1));
     for bad_fp in
         ["", "   ", "fp\n1", "fp\r1", &"f".repeat(super::MAX_FINGERPRINT_CHARS + 1), &padded_overlong]
@@ -245,18 +213,16 @@ fn check_rejects_bad_names_and_blank_or_control_fingerprints() {
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
     }
 
-    // Exact fingerprint lookup keeps `"fp"` and `" fp "` distinct across upgrades (legacy entries have content=None).
-    let trimmed = uploads.known(UploadKind::Model, "fp").unwrap();
-    let padded = uploads.known(UploadKind::Model, " fp ").unwrap();
+    let (trimmed, padded) =
+        (uploads.known(UploadKind::Model, "fp").unwrap(), uploads.known(UploadKind::Model, " fp ").unwrap());
     assert_eq!((trimmed.id.as_str(), trimmed.content), ("m_trimmed", None));
     assert_eq!((padded.id.as_str(), padded.content), ("m_padded", None));
 
-    let mut req = create_req(UploadKind::Model, "  ok  ");
+    let mut req = create_req(UploadKind::Model, "\tmodel\n");
     req.fingerprint = Some("  fp-exact  ".into());
     let u = uploads.create(&req).unwrap();
     let done = uploads.finish(&u.id).unwrap();
-    assert_eq!(done.name(), "ok");
-    assert_eq!(done.fingerprint(), Some("  fp-exact  "));
+    assert_eq!((done.name(), done.fingerprint()), ("model", Some("  fp-exact  ")));
     drop(done);
     uploads.shutdown();
 }

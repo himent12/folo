@@ -1,10 +1,10 @@
-//! The API's throughput table: the measured rows and the reference rows they shadow.
+//! The API's throughput table: measured rows and the reference rows they shadow.
 
 use folo_api::{Arch, InferPrecision, InferThroughput, ThroughputSource, ThroughputTable, TrainThroughput};
 
 use super::{DeviceId, InferRecord, REFERENCE_BATCH, TableFile, TrainRecord, r1, r2, reference};
 
-/// The API row of a measured training record.
+/// Converts a measured training record into an API row.
 pub fn train_row(r: &TrainRecord) -> TrainThroughput {
     TrainThroughput {
         device: r.key.device.device.clone(),
@@ -27,7 +27,7 @@ pub fn train_row(r: &TrainRecord) -> TrainThroughput {
     }
 }
 
-/// The API row of a measured inference record.
+/// Converts a measured inference record into an API row.
 pub fn infer_row(r: &InferRecord) -> InferThroughput {
     let latency = r.total.median().unwrap_or(0.0);
     let (lo, hi) = r.total.spread().unwrap_or((latency, latency));
@@ -54,41 +54,33 @@ pub fn infer_row(r: &InferRecord) -> InferThroughput {
 /// Image sizes the reference rows are listed at.
 pub const REFERENCE_SIZES: [u32; 2] = [640, 320];
 
-/// See [`Throughput::table`](crate::throughput::recording::Throughput::table).
+/// Builds the API table: measured rows followed by reference rows not shadowed on `devices`.
 pub fn table(file: &TableFile, auto: &DeviceId, devices: &[DeviceId]) -> ThroughputTable {
-    // Rows without a rate (none are written, but a hand-edited file may have them) neither list nor shadow.
     let rated = || file.training.iter().filter(|r| !(r.mosaic.is_empty() && r.close_mosaic.is_empty()));
-    let mut training: Vec<TrainThroughput> = rated().map(train_row).collect();
+    let mut training: Vec<_> = rated().map(train_row).collect();
     training.sort_by(|a, b| b.updated.cmp(&a.updated));
-    let mut inference: Vec<InferThroughput> = file.inference.iter().map(infer_row).collect();
+    let mut inference: Vec<_> = file.inference.iter().map(infer_row).collect();
     inference.sort_by(|a, b| b.updated.cmp(&a.updated));
     for d in devices {
         let gpu = d.is_gpu();
+        let amps: &[bool] = if gpu { &[false, true] } else { &[false] };
+        let precisions: &[InferPrecision] =
+            if gpu { &[InferPrecision::F32, InferPrecision::F16] } else { &[InferPrecision::F32] };
         for arch in Arch::ALL {
             for imgsz in REFERENCE_SIZES {
-                for amp in [false, true] {
-                    if amp && !gpu {
-                        continue;
-                    }
-                    // Only a measurement of this very adapter (or CPU) replaces the reference: rows of another
-                    // one under the same ordinal (a moved data dir, a new GPU) stay listed with their
-                    // `measured_on`, next to the reference.
-                    let covered = rated().any(|r| {
+                for &amp in amps {
+                    if !rated().any(|r| {
                         r.key.device == *d
                             && (r.key.arch, r.key.imgsz, r.key.batch, r.key.amp)
                                 == (arch, imgsz, REFERENCE_BATCH, amp)
-                    });
-                    if !covered {
+                    }) {
                         training.push(reference::train_row(d, arch, imgsz, amp));
                     }
                 }
-                let precisions: &[InferPrecision] =
-                    if gpu { &[InferPrecision::F32, InferPrecision::F16] } else { &[InferPrecision::F32] };
                 for &p in precisions {
-                    let covered = file.inference.iter().any(|r| {
+                    if !file.inference.iter().any(|r| {
                         r.key.device == *d && (r.key.arch, r.key.imgsz, r.key.precision) == (arch, imgsz, p)
-                    });
-                    if !covered {
+                    }) {
                         inference.push(reference::infer_row(d, arch, imgsz, p));
                     }
                 }
