@@ -1,10 +1,4 @@
-/**
- * Operating point and server-calibrated threshold bar inside Model Detail (`#pr`):
- * - Always displays the evaluator's measured global `best_f1_conf` operating point with one-click Playground handoff.
- * - On servers advertising `threshold_calibration`, runs `POST /api/val` on demand to obtain the exact 0.001-grid
- *   per-class `ThresholdCalibration` for `thresholds.json` download (`folo predict --thresholds` / Playground import)
- *   and per-class Playground handoff.
- */
+// Operating point and server-calibrated threshold bar inside Model Detail (`#pr`).
 import Download from '$icons/download';
 import ScanSearch from '$icons/scan-search';
 import SlidersHorizontal from '$icons/sliders-horizontal';
@@ -15,13 +9,9 @@ import { formatConfThreshold } from '../playground/perClassConf';
 import type { ModelOperatingSummary, ServerModelCalibration } from './thresholds';
 
 export interface ThresholdsBarProps {
-  /** Measured global operating point from `GET /api/models/{id}/eval`. */
   operatingPoint: ModelOperatingSummary;
-  /** Exact server-computed per-class calibration from `POST /api/val`, once calibrated. */
   calibrated: ServerModelCalibration | null;
-  /** True when the server advertises `threshold_calibration` and the evaluated dataset + split are known. */
   canCalibrate: boolean;
-  /** True while `POST /api/val` calibration is in flight. */
   calibrating?: boolean;
   onCalibrate?: () => void;
   onDownload: () => void;
@@ -49,34 +39,18 @@ export default function ThresholdsBar(props: ThresholdsBarProps) {
           ) : props.canCalibrate ? (
             'Calibrate via validation for per-class thresholds.json download and Playground overrides, or apply the global threshold now.'
           ) : (
-            <>
-              Measured global best-F1 threshold; run <span class="mono">folo val --save-thresholds</span> for per-class thresholds.json.
-            </>
+            <>Measured global best-F1 threshold; run <span class="mono">folo val --save-thresholds</span> for per-class thresholds.json.</>
           )}
         </span>
       </div>
       <div class="thr-actions">
         {!cal() && props.canCalibrate && props.onCalibrate ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={SlidersHorizontal}
-            loading={!!props.calibrating}
-            data-calibrate-thresholds
-            onclick={props.onCalibrate}
-          >
+          <Button size="sm" variant="ghost" icon={SlidersHorizontal} loading={!!props.calibrating} data-calibrate-thresholds onclick={props.onCalibrate}>
             {props.calibrating ? 'Calibrating…' : 'Calibrate per-class'}
           </Button>
         ) : null}
         {cal() || props.canCalibrate ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={Download}
-            loading={!!props.calibrating}
-            data-download-thresholds
-            onclick={props.onDownload}
-          >
+          <Button size="sm" variant="ghost" icon={Download} loading={!!props.calibrating} data-download-thresholds onclick={props.onDownload}>
             Download thresholds.json
           </Button>
         ) : null}
@@ -99,37 +73,10 @@ css`
     border-top: 1px solid var(--line-subtle);
     background: var(--bg-panel);
   }
-  .thr-info {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: var(--space-1) var(--space-3);
-    min-width: 0;
-  }
-  .thr-title {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    font-weight: var(--weight-medium);
-    color: var(--text-primary);
-  }
-  .thr-meta {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-  }
-  .thr-hint {
-    flex-basis: 100%;
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-tertiary);
-  }
-  .thr-hint .mono {
-    color: var(--text-secondary);
-  }
-  .thr-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
+  .thr-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); min-width: 0; }
+  .thr-title, .thr-meta, .thr-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .thr-title { font-weight: var(--weight-medium); color: var(--text-primary); }
+  .thr-meta, .thr-hint .mono { color: var(--text-secondary); }
+  .thr-hint { flex-basis: 100%; color: var(--text-tertiary); }
+  .thr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 `;

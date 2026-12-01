@@ -19,7 +19,7 @@ export interface MissingRunsNoticeProps {
   onDismiss: () => void;
 }
 
-/** Announces missing run IDs that were reconciled out of `?ids=` after the runs list loaded. */
+/** Announces missing run IDs reconciled out of `?ids=` after the runs list loaded. */
 export function MissingRunsNotice(props: MissingRunsNoticeProps) {
   return (
     <>
@@ -28,18 +28,11 @@ export function MissingRunsNotice(props: MissingRunsNoticeProps) {
           <span>
             {props.dropped.length === 1 ? 'Removed missing run from this comparison: ' : `Removed ${props.dropped.length} missing runs from this comparison: `}
             <For each={props.dropped} key={(id) => id}>
-              {(id, i) => (
-                <>
-                  {i() > 0 ? ', ' : null}
-                  <Ident value={id()} />
-                </>
-              )}
+              {(id, i) => <>{i() > 0 ? ', ' : null}<Ident value={id()} /></>}
             </For>
             .
           </span>{' '}
-          <Button size="sm" variant="ghost" onclick={props.onDismiss}>
-            Dismiss
-          </Button>
+          <Button size="sm" variant="ghost" onclick={props.onDismiss}>Dismiss</Button>
         </p>
       ) : null}
     </>
@@ -66,7 +59,7 @@ export interface ComparePlotProps {
   highlight: string | null;
 }
 
-/** The compare line plot with stale/per-run retry banners, loading skeleton, and total-error fallback. */
+/** Compare line plot with stale/per-run retry banners, loading skeleton, and total-error fallback. */
 export default function ComparePlot(props: ComparePlotProps) {
   const cursor = bindable(props, 'cursor', null);
   const hint = bindable(props, 'hint', null);
@@ -76,9 +69,7 @@ export default function ComparePlot(props: ComparePlotProps) {
       {props.metrics.stale !== undefined && props.metrics.data ? (
         <p class="caveat stale-note" role="status">
           Could not refresh these runs' metrics: the curves may be behind. Trying again…{' '}
-          <Button size="sm" variant="ghost" onclick={() => void props.metrics.refresh()}>
-            Retry
-          </Button>
+          <Button size="sm" variant="ghost" onclick={() => void props.metrics.refresh()}>Retry</Button>
         </p>
       ) : props.failedRuns.length && props.metrics.data ? (
         <p class="caveat stale-note" role="status">
@@ -101,7 +92,6 @@ export default function ComparePlot(props: ComparePlotProps) {
       ) : !props.metrics.data || !props.runs.data ? (
         <ChartSkeleton height={props.height} legend={false} />
       ) : (
-        // A metric swap fades the new chart in over 160 ms (0 under reduced motion); within a metric the domain eases.
         <Key when={props.metricId}>
           <div class="swap" in:fade={{ duration: motion(160) }}>
             <LineChart
@@ -145,33 +135,16 @@ export interface PhoneAboutProps {
 export function PhoneAbout(props: PhoneAboutProps) {
   return (
     <details class="about">
-      <summary>
-        <ChevronRight size={14} aria-hidden="true" />{' '}
-        <span>How to read this</span>
-      </summary>
+      <summary><ChevronRight size={14} aria-hidden="true" />{' '}<span>How to read this</span></summary>
       <div class="about-body">
-        {/* The y axis's choice: the control row has no room for it on a phone. */}
         <div class="about-axis">
           <p>{props.floorNote ? `The y axis starts at ${fitFloor(props.fit)}, under where the runs spend most of their length.` : 'The y axis starts at 0.'}</p>
-          <Segmented
-            size="sm"
-            label="Y axis"
-            value={props.yAxis}
-            onchange={props.setY}
-            options={[
-              { value: 'fit', label: 'Fit' },
-              { value: 'zero', label: 'From 0' },
-            ]}
-          />
+          <Segmented size="sm" label="Y axis" value={props.yAxis} onchange={props.setY} options={[{ value: 'fit', label: 'Fit' }, { value: 'zero', label: 'From 0' }]} />
         </div>
         {props.x === 'progress' ? <p>By progress puts each run over its planned epochs, so a short plan and a long one compare by shape.</p> : null}
+        <p>Each line ends in its run's status: a lime dot while it trains, a square where it was stopped, a cross where it failed.</p>
         <p>
-          Each line ends in its run's status: a lime dot while it trains, a square where it was stopped, a cross where it
-          failed.
-        </p>
-        <p>
-          Colours follow the run, not its rank. Tap a run to keep its line in front; Edit shows how each run started
-          (fine-tuned, or from scratch). The table's baseline stays until you make another run the baseline.
+          Colours follow the run, not its rank. Tap a run to keep its line in front; Edit shows how each run started (fine-tuned, or from scratch). The table's baseline stays until you make another run the baseline.
         </p>
         <p>Tap or drag across the chart to read every run at one point; tap it again or anywhere else to let go.</p>
       </div>
@@ -180,21 +153,9 @@ export function PhoneAbout(props: PhoneAboutProps) {
 }
 
 css`
-  .caveat {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-secondary);
-  }
-  /* A metrics refresh failed: the curves stay, this line says they may be behind, its Retry beside it. */
-  .stale-note {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
-  .about {
-    border-top: 1px solid var(--line-subtle);
-  }
+  .caveat { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .stale-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+  .about { border-top: 1px solid var(--line-subtle); }
   .about summary {
     display: flex;
     align-items: center;
@@ -205,35 +166,11 @@ css`
     font-size: var(--type-sm-size);
     color: var(--text-secondary);
   }
-  .about summary::-webkit-details-marker {
-    display: none;
-  }
-  .about summary :global(svg) {
-    flex-shrink: 0;
-    color: var(--text-tertiary);
-    transition: transform var(--dur-fast) var(--ease-standard);
-  }
-  .about[open] summary :global(svg) {
-    transform: rotate(90deg);
-  }
-  .about summary:focus-visible {
-    outline-offset: -2px;
-  }
-  .about-body {
-    display: grid;
-    gap: var(--space-2);
-    padding-bottom: var(--space-1);
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-tertiary);
-  }
-  .about-axis {
-    display: grid;
-    gap: var(--space-2);
-    justify-items: start;
-  }
-  /* The fading wrapper of a swapped chart: it takes the chart's place in the layout. */
-  .swap {
-    min-width: 0;
-  }
+  .about summary::-webkit-details-marker { display: none; }
+  .about summary :global(svg) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
+  .about[open] summary :global(svg) { transform: rotate(90deg); }
+  .about summary:focus-visible { outline-offset: -2px; }
+  .about-body { display: grid; gap: var(--space-2); padding-bottom: var(--space-1); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .about-axis { display: grid; gap: var(--space-2); justify-items: start; }
+  .swap { min-width: 0; }
 `;
