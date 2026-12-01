@@ -218,13 +218,9 @@ fn validate_counted_inner(
     let (head, nc) = (cfg.head.unwrap_or(model.head_mode()), model.num_classes());
     let ev = Evaluator::with_config(nc, cfg.eval.clone());
     if ds.is_empty() {
+        let seconds = t0.elapsed().as_secs_f64();
         return Ok((
-            ValResult {
-                report: ev.compute(),
-                samples: Vec::new(),
-                detections: Vec::new(),
-                seconds: t0.elapsed().as_secs_f64(),
-            },
+            ValResult { report: ev.compute(), samples: Vec::new(), detections: Vec::new(), seconds },
             0,
         ));
     }
@@ -333,10 +329,8 @@ fn validate_counted_inner(
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs))
     })?;
-    Ok((
-        ValResult { report: ev.compute(), samples, detections: kept, seconds: t0.elapsed().as_secs_f64() },
-        from_pairs,
-    ))
+    let seconds = t0.elapsed().as_secs_f64();
+    Ok((ValResult { report: ev.compute(), samples, detections: kept, seconds }, from_pairs))
 }
 
 /// Validate config before reading any images (FOLO v1).
