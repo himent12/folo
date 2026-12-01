@@ -18,7 +18,7 @@ use super::{BatchAssignment, BoxLossKind, LossConfig, LossItems, LossOutput, che
 use crate::assign::{bbox2dist_clamped, dfl_bins, nwd_lambda};
 use crate::decode::Anchors;
 
-use box_loss::{nwd_blend_loss_eps, rpiou_from_logits, saeiou_from_logits, wiou_v3_loss_and_mean};
+use box_loss::{algebraic_box_from_logits, nwd_blend_loss_eps, wiou_v3_loss_and_mean};
 use cls::cls_loss_sum;
 use dfl::ot_dfl_tail;
 
@@ -116,23 +116,23 @@ fn loss_impl_wiou(
     if [asg.image.len(), asg.label.len(), asg.score.len(), asg.target.len()] != [n; 4] {
         return Err(invalid("assignment vectors differ in length"));
     }
-    let dev = cls_raw.device();
-    let r = cfg.reg_max;
-    let tss_raw = asg.target_score_sum();
+    let (dev, r, tss_raw) = (cls_raw.device(), cfg.reg_max, asg.target_score_sum());
     let tss = tss_raw.max(1.0) as f32;
-
-    let mut idx_cls = Vec::with_capacity(n);
-    let mut idx_box = Vec::with_capacity(n * 4 * r);
-    let mut anchor4 = Vec::with_capacity(n * 4);
-    let mut tbox = Vec::with_capacity(n * 4);
-    let mut bins = Vec::with_capacity(n * 8);
-    let mut bin_w = Vec::with_capacity(n * 8);
-    let use_ot = cfg.dfl_ot_weight > 0.0 && r > 2;
-    let use_crps = cfg.dfl_crps_weight > 0.0;
-    let need_side_meta = use_ot || use_crps;
-    let mut left_bins = if need_side_meta { Vec::with_capacity(n * 4) } else { Vec::new() };
-    let mut left_w = if use_crps { Vec::with_capacity(n * 4) } else { Vec::new() };
-    let mut side_wt = if need_side_meta { Vec::with_capacity(n * 4) } else { Vec::new() };
+    let (use_ot, use_crps) = (cfg.dfl_ot_weight > 0.0 && r > 2, cfg.dfl_crps_weight > 0.0);
+    let need_meta = use_ot || use_crps;
+    let (mut idx_cls, mut idx_box, mut anchor4, mut tbox, mut bins, mut bin_w) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n * 4 * r),
+        Vec::with_capacity(n * 4),
+        Vec::with_capacity(n * 4),
+        Vec::with_capacity(n * 8),
+        Vec::with_capacity(n * 8),
+    );
+    let (mut left_bins, mut left_w, mut side_wt) = (
+        Vec::with_capacity(if need_meta { n * 4 } else { 0 }),
+        Vec::with_capacity(if use_crps { n * 4 } else { 0 }),
+        Vec::with_capacity(if need_meta { n * 4 } else { 0 }),
+    );
     for k in 0..n {
         let (i, a, c) = (asg.image[k] as usize, asg.anchor[k] as usize, asg.label[k] as usize);
         if i >= b || a >= n_a || c >= nc {
@@ -143,17 +143,16 @@ fn loss_impl_wiou(
         idx_cls.push((i * nc + c) * n_a + a);
         let base = i * 4 * r * n_a + a;
         idx_box.extend((0..4 * r).map(|ch| base + ch * n_a));
-        let p = anchors.points[a];
-        anchor4.extend([p[0], p[1], p[0], p[1]]);
-        let inv = 1.0 / anchors.strides[a];
+        let (p, inv) = (anchors.points[a], 1.0 / anchors.strides[a]);
         let g = asg.target[k].scale(inv, inv);
+        anchor4.extend([p[0], p[1], p[0], p[1]]);
         tbox.extend([g.x1, g.y1, g.x2, g.y2]);
         let wt = asg.score[k] * 0.25;
         for d in bbox2dist_clamped(p, &g, r) {
             let (j, wl, wr) = dfl_bins(d);
             bins.extend([j as i64, j as i64 + 1]);
             bin_w.extend([wl * wt, wr * wt]);
-            if need_side_meta {
+            if need_meta {
                 left_bins.push(j);
                 side_wt.push(wt);
             }
@@ -162,19 +161,13 @@ fn loss_impl_wiou(
             }
         }
     }
-    // An anchor has at most one gt (§7.3 step 4); the classification kernels rely on distinct foreground positions.
     let mut keys: Vec<usize> = (0..n).map(|k| asg.image[k] as usize * n_a + asg.anchor[k] as usize).collect();
     keys.sort_unstable();
     if keys.windows(2).any(|w| w[0] == w[1]) {
         return Err(invalid("assignment lists an anchor of an image more than once"));
     }
     let on_dev = |t: Tensor| t.to_device(dev);
-    let index = |v: Vec<usize>| -> Result<Tensor> {
-        let len = v.len();
-        on_dev(Tensor::from_vec(v.into_iter().map(|i| i as i64).collect::<Vec<_>>(), [len])?)
-    };
     let t = on_dev(Tensor::from_slice(&asg.score, [n])?)?;
-
     let cls_sum = cls_loss_sum(cls_raw, idx_cls, &asg.score, cfg, fused)?;
 
     let (wb, wd, mean_iou_loss) = if n == 0 {
@@ -183,36 +176,37 @@ fn loss_impl_wiou(
         let logits = if fused {
             gather_flat_cpu(box_raw, idx_box)?
         } else {
-            box_raw.flatten_all()?.index_select(0, &index(idx_box)?)?
-        };
-        let logits = logits.reshape([n, 4, r])?;
+            let idx =
+                on_dev(Tensor::from_vec(idx_box.iter().map(|&i| i as i64).collect(), [idx_box.len()])?)?;
+            box_raw.flatten_all()?.index_select(0, &idx)?
+        }
+        .reshape([n, 4, r])?;
 
-        // Box: DFL expectation → grid-unit xyxy → CIoU / Inner-CIoU / WIoU v3 / R-PIoU (+ optional NWD blend).
-        // `rpiou_from_logits` / `saeiou_from_logits` read `pd` as detached values and attach their custom backward
-        // straight to `logits`, so skip building an unused autograd graph for `probs -> dist -> pd` when NWD is off.
         let need_pd_grad =
             !(matches!(cfg.box_loss, BoxLossKind::Rpiou | BoxLossKind::Saeiou) && cfg.nwd_weight == 0.0);
         let pd = {
             let _g = (!need_pd_grad).then(folo_core::no_grad);
             let proj = on_dev(Tensor::arange(0.0, r as f32, 1.0)?)?;
-            let probs = logits.softmax(2)?;
-            let dist = probs.mul(&proj)?.sum(2, false)?;
+            let dist = logits.softmax(2)?.mul(&proj)?.sum(2, false)?;
             let sign = on_dev(Tensor::from_slice(&[-1.0f32, -1.0, 1.0, 1.0], [4])?)?;
             on_dev(Tensor::from_vec(anchor4, [n, 4])?)?.add(&dist.mul(&sign)?)?
         };
         let tb = need_pd_grad.then(|| on_dev(Tensor::from_slice(&tbox, [n, 4])?)).transpose()?;
-        let blend_nwd = |l_base: Tensor| -> Result<Tensor> {
-            let box_per = if cfg.nwd_weight > 0.0 {
+        let nwd = (cfg.nwd_weight > 0.0)
+            .then(|| -> Result<_> {
                 let lams: Vec<f32> = (0..n).map(|k| nwd_lambda(&asg.target[k], cfg.nwd_weight)).collect();
                 let cs: Vec<f32> = (0..n).map(|k| 12.8 / anchors.strides[asg.anchor[k] as usize]).collect();
-                let lam_t = on_dev(Tensor::from_vec(lams, [n])?)?;
-                let c_t = on_dev(Tensor::from_vec(cs, [n])?)?;
-                let l_nwd = nwd_blend_loss_eps(&pd, tb.as_ref().expect("tb when need_pd_grad"), &c_t)?;
-                lam_t.rsub_scalar(1.0)?.mul(&l_base)?.add(&lam_t.mul(&l_nwd)?)?
-            } else {
-                l_base
-            };
-            sum_fixed_order(&box_per.mul(&t)?)?.div_scalar(tss)?.mul_scalar(cfg.box_gain)
+                let (lam_t, c_t) =
+                    (on_dev(Tensor::from_slice(&lams, [n])?)?, on_dev(Tensor::from_vec(cs, [n])?)?);
+                let l_nwd = nwd_blend_loss_eps(&pd, tb.as_ref().expect("tb"), &c_t)?;
+                Ok((lams, lam_t, l_nwd))
+            })
+            .transpose()?;
+        let reduce_box =
+            |bp: Tensor| sum_fixed_order(&bp.mul(&t)?)?.div_scalar(tss)?.mul_scalar(cfg.box_gain);
+        let blend_nwd = |lb: Tensor| match &nwd {
+            Some((_, lt, ln)) => reduce_box(lt.rsub_scalar(1.0)?.mul(&lb)?.add(&lt.mul(ln)?)?),
+            None => reduce_box(lb),
         };
         let mut mean_iou_loss = None;
         let wb = match cfg.box_loss {
@@ -221,70 +215,42 @@ fn loss_impl_wiou(
                 blend_nwd(inner_ciou_loss(&pd, tb.as_ref().expect("tb"), cfg.inner_ratio)?)?
             }
             BoxLossKind::WiouV3 => {
-                let (w_per, batch_mean) = wiou_v3_loss_and_mean(
+                let (w_per, bm) = wiou_v3_loss_and_mean(
                     &pd,
                     tb.as_ref().expect("tb"),
                     cfg.wiou_alpha,
                     cfg.wiou_delta,
                     wiou_iou_mean,
                 )?;
-                mean_iou_loss = batch_mean;
+                mean_iou_loss = bm;
                 blend_nwd(w_per)?
             }
             BoxLossKind::Rpiou | BoxLossKind::Saeiou => {
-                let eval_direct = |lams_opt: Option<&[f32]>| -> Result<Tensor> {
-                    match cfg.box_loss {
-                        BoxLossKind::Rpiou => rpiou_from_logits(
-                            &logits,
-                            &pd,
-                            &tbox,
-                            &asg.score,
-                            lams_opt,
-                            tss,
-                            cfg.box_gain,
-                            cfg.rpiou_beta,
-                            cfg.rpiou_kappa,
-                            cfg.rpiou_delta,
-                        ),
-                        BoxLossKind::Saeiou => saeiou_from_logits(
-                            &logits,
-                            &pd,
-                            &tbox,
-                            &asg.score,
-                            lams_opt,
-                            tss,
-                            cfg.box_gain,
-                            cfg.rpiou_beta,
-                            cfg.rpiou_kappa,
-                            cfg.rpiou_delta,
-                        ),
-                        _ => unreachable!(),
-                    }
-                };
-                if cfg.nwd_weight > 0.0 {
-                    let lams: Vec<f32> = (0..n).map(|k| nwd_lambda(&asg.target[k], cfg.nwd_weight)).collect();
-                    let wb_alg = eval_direct(Some(&lams))?;
-                    let cs: Vec<f32> =
-                        (0..n).map(|k| 12.8 / anchors.strides[asg.anchor[k] as usize]).collect();
-                    let lam_t = on_dev(Tensor::from_vec(lams, [n])?)?;
-                    let c_t = on_dev(Tensor::from_vec(cs, [n])?)?;
-                    let l_nwd = nwd_blend_loss_eps(&pd, tb.as_ref().expect("tb"), &c_t)?;
-                    let wb_nwd = sum_fixed_order(&lam_t.mul(&l_nwd)?.mul(&t)?)?
-                        .div_scalar(tss)?
-                        .mul_scalar(cfg.box_gain)?;
-                    wb_alg.add(&wb_nwd)?
-                } else {
-                    eval_direct(None)?
+                let wb_alg = algebraic_box_from_logits(
+                    cfg.box_loss,
+                    &logits,
+                    &pd,
+                    &tbox,
+                    &asg.score,
+                    nwd.as_ref().map(|(l, _, _)| l.as_slice()),
+                    tss,
+                    cfg.box_gain,
+                    cfg.rpiou_beta,
+                    cfg.rpiou_kappa,
+                    cfg.rpiou_delta,
+                )?;
+                match &nwd {
+                    Some((_, lt, ln)) => wb_alg.add(&reduce_box(lt.mul(ln)?)?)?,
+                    None => wb_alg,
                 }
             }
         };
-
-        // DFL: cross-entropy against the two neighbouring bins, plus optional OT tail barrier & CRPS-DFL.
-        let bins = on_dev(Tensor::from_vec(bins, [n, 4, 2])?)?;
-        let bin_w = on_dev(Tensor::from_vec(bin_w, [n, 4, 2])?)?;
-        let picked = logits.log_softmax(2)?.gather(2, &bins)?;
-        let l_dfl_ce = sum_fixed_order(&picked.mul(&bin_w)?)?.neg()?.div_scalar(tss)?;
-        let mut wd = l_dfl_ce.mul_scalar(cfg.dfl_gain)?;
+        let (bins, bin_w) =
+            (on_dev(Tensor::from_vec(bins, [n, 4, 2])?)?, on_dev(Tensor::from_vec(bin_w, [n, 4, 2])?)?);
+        let mut wd = sum_fixed_order(&logits.log_softmax(2)?.gather(2, &bins)?.mul(&bin_w)?)?
+            .neg()?
+            .div_scalar(tss)?
+            .mul_scalar(cfg.dfl_gain)?;
         if use_ot {
             wd =
                 wd.add(&ot_dfl_tail(&logits, &left_bins, &side_wt, cfg.dfl_ot_weight, tss, cfg.dfl_gain)?)?;
@@ -303,7 +269,6 @@ fn loss_impl_wiou(
         (wb, wd, mean_iou_loss)
     };
     let wc = cls_sum.div_scalar(tss)?.mul_scalar(cfg.cls_gain)?;
-
     let items = LossItems { box_: wb.item::<f32>()?, cls: wc.item::<f32>()?, dfl: wd.item::<f32>()? };
     let total = wb.add(&wc)?.add(&wd)?.mul_scalar(b as f32)?;
     let total_value = total.item::<f32>()?;

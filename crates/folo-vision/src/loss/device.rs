@@ -12,14 +12,18 @@ use super::{
 use crate::boxes::Xyxy;
 use crate::decode::Anchors;
 
-/// The ground truth as folo-gpu's per-image tables.
 fn gpu_targets(targets: &[ImageTargets]) -> Vec<(Vec<[f32; 4]>, &[u32])> {
     targets
         .iter()
         .map(|t| (t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(), &t.labels[..]))
         .collect()
 }
-
+fn image_gts<'a>(tables: &'a [(Vec<[f32; 4]>, &'a [u32])]) -> Vec<folo_gpu::detect::ImageGt<'a>> {
+    tables.iter().map(|(boxes, labels)| folo_gpu::detect::ImageGt { boxes, labels }).collect()
+}
+fn anchor_table(anchors: &Anchors) -> folo_gpu::detect::AnchorTable<'_> {
+    folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides }
+}
 fn gpu_tal(cfg: &LossConfig) -> folo_gpu::detect::TalSettings {
     let t = &cfg.tal;
     folo_gpu::detect::TalSettings {
@@ -34,16 +38,6 @@ fn gpu_tal(cfg: &LossConfig) -> folo_gpu::detect::TalSettings {
     }
 }
 
-pub(super) fn detection_loss_device(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    cfg: &LossConfig,
-) -> Result<LossOutput> {
-    Ok(detection_loss_device_with_assignment(box_raw, cls_raw, anchors, targets, cfg)?.0)
-}
-
 pub(super) fn detection_loss_device_with_assignment(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -52,9 +46,8 @@ pub(super) fn detection_loss_device_with_assignment(
     cfg: &LossConfig,
 ) -> Result<(LossOutput, Option<folo_gpu::detect::Assignment>)> {
     let (out, asg) = encode_detection_loss_device(box_raw, cls_raw, anchors, targets, cfg)?;
-    // The loss's one readback: the reported items, the positives and the target score sum.
-    let st = out.stats.to_vec::<f32>()?;
-    let (total_value, items, num_fg, target_score_sum, ok) = decode_device_loss_values(&st);
+    let (total_value, items, num_fg, target_score_sum, ok) =
+        decode_device_loss_values(&out.stats.to_vec::<f32>()?);
     if !ok {
         return Ok((nan_loss(cls_raw.device())?, None));
     }
@@ -72,9 +65,7 @@ pub(super) fn detection_loss_device_with_assignment(
     ))
 }
 
-/// Encodes the GPU detection loss kernels without reading `stats` back to the host, so callers can batch or
-/// overlap the `stats` download via [`folo_gpu::download_many_deferred`] and decode with
-/// [`decode_device_loss_values`].
+/// Encodes the GPU detection loss kernels without reading `stats` back to the host.
 pub(crate) fn encode_detection_loss_device(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -84,41 +75,42 @@ pub(crate) fn encode_detection_loss_device(
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
     check_inputs(box_raw, cls_raw, anchors, cfg)?;
     let tables = gpu_targets(targets);
-    let gts: Vec<_> = tables.iter().map(|(b, l)| folo_gpu::detect::ImageGt { boxes: b, labels: l }).collect();
-    let at = folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides };
-    let cls_loss = match cfg.cls_loss {
-        ClsLossKind::Bce => folo_gpu::detect::ClsLossKind::Bce,
-        ClsLossKind::Vfl => folo_gpu::detect::ClsLossKind::Vfl,
-        ClsLossKind::Qfl => folo_gpu::detect::ClsLossKind::Qfl,
-    };
-    let box_loss = match cfg.box_loss {
-        BoxLossKind::Ciou => folo_gpu::detect::BoxLossKind::Ciou,
-        BoxLossKind::Rpiou => folo_gpu::detect::BoxLossKind::Rpiou,
-        BoxLossKind::Saeiou => folo_gpu::detect::BoxLossKind::Saeiou,
-        other => unreachable!("device_loss_supported excludes {other:?}"),
-    };
     let s = folo_gpu::detect::LossSettings {
         reg_max: cfg.reg_max,
         gains: [cfg.box_gain, cfg.cls_gain, cfg.dfl_gain],
         tal: gpu_tal(cfg),
         mal_gamma: cfg.mal_gamma,
-        cls_loss,
+        cls_loss: match cfg.cls_loss {
+            ClsLossKind::Bce => folo_gpu::detect::ClsLossKind::Bce,
+            ClsLossKind::Vfl => folo_gpu::detect::ClsLossKind::Vfl,
+            ClsLossKind::Qfl => folo_gpu::detect::ClsLossKind::Qfl,
+        },
         vfl_alpha: cfg.vfl_alpha,
         vfl_gamma: cfg.vfl_gamma,
         qfl_beta: cfg.qfl_beta,
         nwd_weight: cfg.nwd_weight,
-        box_loss,
+        box_loss: match cfg.box_loss {
+            BoxLossKind::Ciou => folo_gpu::detect::BoxLossKind::Ciou,
+            BoxLossKind::Rpiou => folo_gpu::detect::BoxLossKind::Rpiou,
+            BoxLossKind::Saeiou => folo_gpu::detect::BoxLossKind::Saeiou,
+            other => unreachable!("device_loss_supported excludes {other:?}"),
+        },
         rpiou_beta: cfg.rpiou_beta,
         rpiou_kappa: cfg.rpiou_kappa,
         rpiou_delta: cfg.rpiou_delta,
         dfl_ot_weight: cfg.dfl_ot_weight,
         dfl_crps_weight: cfg.dfl_crps_weight,
     };
-    folo_gpu::detect::detection_loss_with_assignment(box_raw, cls_raw, &at, &gts, &s)
+    folo_gpu::detect::detection_loss_with_assignment(
+        box_raw,
+        cls_raw,
+        &anchor_table(anchors),
+        &image_gts(&tables),
+        &s,
+    )
 }
 
-/// Unpack the host-side `stats` vector from [`folo_gpu::detect::DeviceLoss::stats`] into
-/// `(total_value, items, num_fg, target_score_sum, inputs_finite)`.
+/// Unpack `DeviceLoss::stats` into `(total_value, items, num_fg, target_score_sum, inputs_finite)`.
 pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f32, bool) {
     if st[6] != 0.0 {
         let nan = f32::NAN;
@@ -127,35 +119,44 @@ pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f
     (st[0], LossItems { box_: st[1], cls: st[2], dfl: st[3] }, st[4] as usize, st[5], true)
 }
 
-/// Download and unpack a device [`folo_gpu::detect::Assignment`] into a host [`BatchAssignment`] in
-/// `(image, anchor)` order (shared by [`assign_batch_device`] and [`super::DistillAssignment::as_host`]).
-pub(super) fn unpack_device_assignment(
-    asg: &folo_gpu::detect::Assignment,
+/// Unpack pre-downloaded GPU assignment buffers (`picks`, `slots`) into a host [`BatchAssignment`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assignment_from_device_slices(
     batch: usize,
     num_anchors: usize,
     num_classes: usize,
     targets: &[ImageTargets],
-) -> Result<BatchAssignment> {
-    let (g, k) = (asg.desc.g, asg.desc.k);
-    let (picks, slots) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
-        let mut downloaded = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
-        let slots = downloaded.pop().expect("slots").to_vec::<u32>()?;
-        let picks = downloaded.pop().expect("picks").to_vec::<u32>()?;
-        (picks, slots)
-    } else {
-        (asg.picks.to_vec::<u32>()?, asg.slots.to_vec::<u32>()?)
-    };
-    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = Vec::new();
-    for s in 0..batch * g * k {
-        if slots[2 * s + 1] == 1 {
+    g: usize,
+    k: usize,
+    picks: &[u32],
+    slots: &[u32],
+) -> BatchAssignment {
+    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = (0..batch * g * k)
+        .filter(|&s| slots[2 * s + 1] == 1)
+        .map(|s| {
             let (i, gi) = (s / (g * k), (s / k) % g);
-            let a = picks[3 * s];
-            fg.push((i as u32, a, targets[i].labels[gi], f32::from_bits(slots[2 * s]), targets[i].boxes[gi]));
-        }
-    }
+            (
+                i as u32,
+                picks[3 * s],
+                targets[i].labels[gi],
+                f32::from_bits(slots[2 * s]),
+                targets[i].boxes[gi],
+            )
+        })
+        .collect();
     fg.sort_by_key(|e| (e.0, e.1));
-    let mut out =
-        BatchAssignment { batch, num_anchors, num_classes, inputs_finite: true, ..Default::default() };
+    let n = fg.len();
+    let mut out = BatchAssignment {
+        batch,
+        num_anchors,
+        num_classes,
+        inputs_finite: true,
+        image: Vec::with_capacity(n),
+        anchor: Vec::with_capacity(n),
+        label: Vec::with_capacity(n),
+        score: Vec::with_capacity(n),
+        target: Vec::with_capacity(n),
+    };
     for (i, a, l, t, bx) in fg {
         out.image.push(i);
         out.anchor.push(a);
@@ -163,14 +164,38 @@ pub(super) fn unpack_device_assignment(
         out.score.push(t);
         out.target.push(bx);
     }
-    Ok(out)
+    out
 }
 
-/// [`assign_batch`] on a folo-gpu device (the kernels [`detection_loss`] uses there), downloaded into the same
-/// [`BatchAssignment`] form (image, then anchor order). For tests and tools: training never downloads it.
+pub(super) fn unpack_device_assignment(
+    asg: &folo_gpu::detect::Assignment,
+    batch: usize,
+    num_anchors: usize,
+    num_classes: usize,
+    targets: &[ImageTargets],
+) -> Result<BatchAssignment> {
+    let (picks, slots) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
+        let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
+        let slots = dl.pop().expect("slots").to_vec::<u32>()?;
+        (dl.pop().expect("picks").to_vec::<u32>()?, slots)
+    } else {
+        (asg.picks.to_vec::<u32>()?, asg.slots.to_vec::<u32>()?)
+    };
+    Ok(assignment_from_device_slices(
+        batch,
+        num_anchors,
+        num_classes,
+        targets,
+        asg.desc.g,
+        asg.desc.k,
+        &picks,
+        &slots,
+    ))
+}
+
+/// [`assign_batch`] on a folo-gpu device, downloaded into [`BatchAssignment`] form (for tests and tools).
 ///
 /// [`assign_batch`]: super::assign_batch
-/// [`detection_loss`]: super::detection_loss
 pub fn assign_batch_device(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -180,18 +205,17 @@ pub fn assign_batch_device(
 ) -> Result<BatchAssignment> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     let tables = gpu_targets(targets);
-    let gts: Vec<_> = tables.iter().map(|(b, l)| folo_gpu::detect::ImageGt { boxes: b, labels: l }).collect();
-    let at = folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides };
-    let asg = folo_gpu::detect::assign(box_raw, cls_raw, &at, &gts, cfg.reg_max, &gpu_tal(cfg))?;
-    // The loss kernels flag non-finite head values themselves; this test helper checks on the host like
-    // `assign_batch`.
-    let finite = [box_raw, cls_raw]
-        .iter()
-        .map(|t| t.to_vec::<f32>().map(|v| v.iter().all(|x| x.is_finite())))
-        .collect::<Result<Vec<bool>>>()?
-        .into_iter()
-        .all(|f| f);
-    if !finite {
+    let asg = folo_gpu::detect::assign(
+        box_raw,
+        cls_raw,
+        &anchor_table(anchors),
+        &image_gts(&tables),
+        cfg.reg_max,
+        &gpu_tal(cfg),
+    )?;
+    if !(box_raw.to_vec::<f32>()?.iter().all(|x| x.is_finite())
+        && cls_raw.to_vec::<f32>()?.iter().all(|x| x.is_finite()))
+    {
         return Ok(BatchAssignment {
             batch: b,
             num_anchors: n_a,
