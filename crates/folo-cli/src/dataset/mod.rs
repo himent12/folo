@@ -364,13 +364,11 @@ fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> 
         .iter()
         .take(SHOWN)
         .map(|&i| {
-            (
-                i,
-                truncate_class_name(
-                    ds.classes.get(i).map_or(&format!("class{i}"), String::as_str),
-                    MAX_CLASS_NAME_CHARS,
-                ),
-            )
+            let label = ds.classes.get(i).map_or_else(
+                || truncate_class_name(&format!("class{i}"), MAX_CLASS_NAME_CHARS),
+                |name| truncate_class_name(name, MAX_CLASS_NAME_CHARS),
+            );
+            (i, label)
         })
         .collect();
     let w = shown.iter().map(|(_, n)| n.chars().count()).max().unwrap_or(5).clamp(5, MAX_CLASS_NAME_CHARS);

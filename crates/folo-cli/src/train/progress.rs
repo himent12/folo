@@ -235,7 +235,7 @@ pub(super) fn recover_best_metrics(s: &TrainSummary, run_dir: &Path) -> Option<f
         event: std::borrow::Cow<'a, str>,
     }
     let cur = s.best_metrics.clone();
-    let (best_epoch, best_fitness) = s.best?;
+    let Some((best_epoch, best_fitness)) = s.best else { return cur };
     if cur.as_ref().is_some_and(|m| !m.per_class.is_empty()) {
         return cur;
     }
@@ -363,6 +363,9 @@ mod tests {
 
         let empty = TestDir::new("cli-recover-best-metrics-missing");
         assert!(recover_best_metrics(&summary, empty.path()).unwrap().per_class.is_empty());
+
+        let no_best = sample_summary(None, Some(sample_val(0.30, rows.clone())));
+        assert_eq!(recover_best_metrics(&no_best, dir.path()).unwrap().per_class, rows);
     }
 
     #[test]

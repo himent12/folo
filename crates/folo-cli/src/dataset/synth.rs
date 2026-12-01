@@ -22,21 +22,23 @@ struct Progress {
     out: Out,
     total: usize,
     tty: bool,
-    last: Mutex<Option<Instant>>,
+    state: Mutex<(Option<Instant>, Option<usize>)>,
 }
 
 impl Progress {
     fn update(&self, done: usize) {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if !(last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200))
-                || done == self.total)
-            {
-                return;
-            }
-            *last = Some(now);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_at, last_done) = &mut *state;
+        if last_done.is_some_and(|prev| done <= prev) {
+            return;
         }
+        let now = Instant::now();
+        let due = last_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200));
+        if !(due || done == self.total) {
+            return;
+        }
+        *last_at = Some(now);
+        *last_done = Some(done);
         self.out.record(&json!({ "event": "progress", "done": done, "total": self.total }));
         if !self.out.json && self.tty {
             let pct = 100.0 * done as f64 / self.total.max(1) as f64;
@@ -329,8 +331,12 @@ pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
         SynthImageFormat::Png => ImageFormat::Png,
     };
     let t0 = Instant::now();
-    let progress =
-        Progress { out, total: cfg.images, tty: std::io::stderr().is_terminal(), last: Mutex::new(None) };
+    let progress = Progress {
+        out,
+        total: cfg.images,
+        tty: std::io::stderr().is_terminal(),
+        state: Mutex::new((None, None)),
+    };
     let written = run_synth_into(&args.out_dir, |claim| {
         write_yolo_with_progress(&cfg, claim, format, |d| progress.update(d))
     })?;
