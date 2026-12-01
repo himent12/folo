@@ -90,8 +90,18 @@ pub(crate) struct ParityRun {
     pub got: LossOutput,
     pub g_box_gpu: Vec<f32>,
     pub g_box_cpu: Vec<f32>,
-    pub g_cls_gpu: Vec<f32>,
-    pub g_cls_cpu: Vec<f32>,
+    pub g_cls_gpu: Option<Vec<f32>>,
+    pub g_cls_cpu: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ParityOpts {
+    pub check_asg: bool,
+    pub check_cls: bool,
+    pub item_tol: f32,
+    pub grad_atol: f32,
+    pub grad_rtol: f32,
+    pub scale_floor: f32,
 }
 
 pub(crate) fn run_parity(
@@ -107,15 +117,19 @@ pub(crate) fn run_parity(
     let want = detection_loss_host(&bh, &ch, anc, tgts, cfg).unwrap();
     let got = detection_loss(&bd, &cd, anc, tgts, cfg).unwrap();
     let (gg, gw) = (got.total.backward().unwrap(), want.total.backward().unwrap());
-    let vec = |gr: &folo_core::Grads, t: &Tensor| gr.get(t).map(f32s).unwrap_or_default();
-    ParityRun {
-        want,
-        got,
-        g_box_gpu: vec(&gg, &bd),
-        g_box_cpu: vec(&gw, &bh),
-        g_cls_gpu: vec(&gg, &cd),
-        g_cls_cpu: vec(&gw, &ch),
+    let g_box_gpu = f32s(gg.get(&bd).expect("missing box_raw grad"));
+    let g_box_cpu = f32s(gw.get(&bh).expect("missing box_raw grad"));
+    assert_eq!(g_box_gpu.len(), bx.numel(), "GPU box_raw grad numel");
+    assert_eq!(g_box_cpu.len(), bx.numel(), "CPU box_raw grad numel");
+    let g_cls_gpu = gg.get(&cd).map(f32s);
+    let g_cls_cpu = gw.get(&ch).map(f32s);
+    if let Some(g) = &g_cls_gpu {
+        assert_eq!(g.len(), cx.numel(), "GPU cls_raw grad numel");
     }
+    if let Some(g) = &g_cls_cpu {
+        assert_eq!(g.len(), cx.numel(), "CPU cls_raw grad numel");
+    }
+    ParityRun { want, got, g_box_gpu, g_box_cpu, g_cls_gpu, g_cls_cpu }
 }
 
 #[track_caller]
@@ -125,12 +139,11 @@ pub(crate) fn check_parity(
     raw: (&Tensor, &Tensor),
     tgts: &[ImageTargets],
     cfg: &LossConfig,
-    opts: (bool, bool, f32, f32, f32),
+    opts: ParityOpts,
     tag: &str,
 ) -> ParityRun {
     let (bx, cx) = raw;
-    let (check_asg, check_cls, item_tol, grad_atol, grad_rtol) = opts;
-    if check_asg {
+    if opts.check_asg {
         let (bd, cd) = (on_dev(&bx.detach(), dev), on_dev(&cx.detach(), dev));
         assert!(device_loss_supported(&bd, cfg), "{tag}: must run on GPU");
         assert_same_assignment(
@@ -141,7 +154,7 @@ pub(crate) fn check_parity(
     let r = run_parity(dev, anc, bx, cx, tgts, cfg);
     assert!(r.got.is_finite() && r.want.is_finite(), "{tag}: non-finite");
     assert_eq!(r.got.num_fg, r.want.num_fg, "{tag}: num_fg");
-    let rel = |g: f32, w: f32| (g - w).abs() <= item_tol * w.abs().max(1e-3);
+    let rel = |g: f32, w: f32| (g - w).abs() <= opts.item_tol * w.abs().max(1e-3);
     let (gi, wi) = (r.got.items, r.want.items);
     assert!(rel(gi.box_, wi.box_) && rel(gi.cls, wi.cls) && rel(gi.dfl, wi.dfl), "{tag}: {gi:?} vs {wi:?}");
     assert!(
@@ -151,12 +164,14 @@ pub(crate) fn check_parity(
         r.want.total_value
     );
     let check_g = |g: &[f32], w: &[f32], sfx: &str| {
-        let scale = w.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-4);
-        close_vec(g, w, grad_atol * scale, grad_rtol, &format!("{tag}/{sfx}"));
+        let scale = w.iter().fold(0f32, |m, v| m.max(v.abs())).max(opts.scale_floor);
+        close_vec(g, w, opts.grad_atol * scale, opts.grad_rtol, &format!("{tag}/{sfx}"));
     };
     check_g(&r.g_box_gpu, &r.g_box_cpu, "box_raw");
-    if check_cls {
-        check_g(&r.g_cls_gpu, &r.g_cls_cpu, "cls_raw");
+    if opts.check_cls {
+        let g_cls_gpu = r.g_cls_gpu.as_deref().expect("missing GPU cls_raw grad");
+        let g_cls_cpu = r.g_cls_cpu.as_deref().expect("missing CPU cls_raw grad");
+        check_g(g_cls_gpu, g_cls_cpu, "cls_raw");
     }
     r
 }
@@ -166,11 +181,11 @@ pub(crate) fn check_case(
     dev: Device,
     spec: (u64, u32, usize),
     cfg: &LossConfig,
-    opts: (bool, f32, f32, f32),
+    opts: ParityOpts,
     tag: &str,
 ) -> ParityRun {
     let (anc, bx, cx, tgts) = case(spec.0, spec.1, spec.2);
-    check_parity(dev, &anc, (&bx, &cx), &tgts, cfg, (opts.0, true, opts.1, opts.2, opts.3), tag)
+    check_parity(dev, &anc, (&bx, &cx), &tgts, cfg, opts, tag)
 }
 
 pub(crate) fn gpu_loss_settings(
@@ -241,7 +256,14 @@ fn assigner_matches_host_with_other_settings() {
 #[test]
 fn loss_and_gradients_match_host() {
     let dev = gpu!();
-    let opts = (false, 1e-4, 1e-4, 1e-3);
+    let opts = ParityOpts {
+        check_asg: false,
+        check_cls: true,
+        item_tol: 1e-4,
+        grad_atol: 1e-4,
+        grad_rtol: 1e-3,
+        scale_floor: 0.0,
+    };
     for (seed, size, nc, cfg) in [
         (11, 96, 3, LossConfig::default()),
         (12, 160, 7, LossConfig::default()),

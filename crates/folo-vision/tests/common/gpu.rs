@@ -115,6 +115,7 @@ pub fn on_dev(t: &Tensor, dev: Device) -> Tensor {
 
 #[track_caller]
 pub fn close_slice(got: &[f32], want: &[f32], atol: f32, rtol: f32, what: &str) {
+    assert!(!got.is_empty(), "{what}: empty slice");
     assert_eq!(got.len(), want.len(), "{what}: length");
     let mut worst = (0usize, f32::NEG_INFINITY);
     for (i, (&a, &b)) in got.iter().zip(want).enumerate() {

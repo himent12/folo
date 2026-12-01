@@ -5,12 +5,19 @@ use folo_core::rng::Rng;
 use folo_vision::decode::make_anchors;
 use folo_vision::loss::{BoxLossKind, ClsLossKind, LossConfig};
 
-use crate::{check_case, check_parity, common::gpu::on_dev, gpu, gpu_loss_settings, single_gt};
+use crate::{ParityOpts, check_case, check_parity, common::gpu::on_dev, gpu, gpu_loss_settings, single_gt};
 
 #[test]
 fn saeiou_crps_vfl_qfl_match_host() {
     let dev = gpu!();
-    let opts = (true, 2e-4, 2e-4, 2e-3);
+    let opts = ParityOpts {
+        check_asg: true,
+        check_cls: true,
+        item_tol: 2e-4,
+        grad_atol: 2e-4,
+        grad_rtol: 2e-3,
+        scale_floor: 1e-4,
+    };
     let configs = [
         ("saeiou", 71u64, LossConfig { box_loss: BoxLossKind::Saeiou, ..LossConfig::default() }),
         (
@@ -48,7 +55,14 @@ fn saeiou_and_crps_gpu_extreme_params_and_validation() {
     let cx = Tensor::rand_uniform([1, 2, anc.len()], -2.0, 1.0, &mut rng);
     let (norm, thin) = (single_gt(2.0, 2.0, 26.0, 26.0), single_gt(0.0, 3.2, 1.6e7, 4.8));
     let saeiou = LossConfig { box_loss: BoxLossKind::Saeiou, ..LossConfig::default() };
-    let opts = (false, false, 2e-4, 2e-4, 2e-3);
+    let opts = ParityOpts {
+        check_asg: false,
+        check_cls: false,
+        item_tol: 2e-4,
+        grad_atol: 2e-4,
+        grad_rtol: 2e-3,
+        scale_floor: 1e-4,
+    };
     for (tag, cfg, tgts) in [
         ("delta_max", LossConfig { rpiou_delta: f32::MAX, ..saeiou }, &norm),
         ("thin_large", saeiou, &thin),

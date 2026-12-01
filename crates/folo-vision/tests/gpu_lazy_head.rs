@@ -46,6 +46,7 @@ fn check_precisions(
     nms: &NmsConfig,
     what: &str,
 ) {
+    assert_eq!(got.len(), dense.len(), "{what}: batch length");
     let dfl = nms.fusion.wants_side_precision() && m.head_mode() == HeadMode::O2m;
     for (i, c) in got.iter().enumerate() {
         if !dfl {
@@ -69,7 +70,9 @@ fn assert_matches_dense(
     what: &str,
 ) -> Vec<ImageCandidates> {
     let (got, want) = (m.predict_candidates(x, nms).unwrap(), dense.detections(nms).unwrap());
-    for (i, (g, w)) in finish_all(m, &got, nms).iter().zip(&want).enumerate() {
+    let finished = finish_all(m, &got, nms);
+    assert_eq!(finished.len(), want.len(), "{what}: batch length");
+    for (i, (g, w)) in finished.iter().zip(&want).enumerate() {
         assert_eq!(det_bits(g), det_bits(w), "{what} img {i}");
     }
     got
@@ -218,13 +221,12 @@ fn a_batch_mixing_overflow_and_fit_matches_dense_per_image() {
 
     let dense = m.forward(&x).unwrap();
     let (conf, order) = split(&dense);
+    assert!(conf > 0.10, "expected zero-bias threshold > 0.10, got {conf}");
     let got =
         assert_matches_dense(&m, &x, &dense, &nms_full(conf, BoxFusion::None, ScoreRule::None), "plain");
     assert_mixed(&got, order, "plain");
-    let nms_dfl = nms_full(conf, BoxFusion::Dfl, ScoreRule::DflConsensus);
-    let got_dfl = assert_matches_dense(&m, &x, &dense, &nms_dfl, "DFL-consensus");
-    check_precisions(&m, &got_dfl, &dense.side_precisions().unwrap(), &nms_dfl, "mixed DFL");
 
+    // Genuine mixed fit/overflow batch under `DflConsensus` with `conf_low <= 0.10` (`candidate_conf == conf_low`).
     let m_low = folo_infer(3, "o2m", dev, DType::F32, -2.6, "lazy-gpu-low");
     let dense_low = m_low.forward(&x).unwrap();
     let (conf_low, order_low) = split(&dense_low);
@@ -244,6 +246,11 @@ fn a_batch_mixing_overflow_and_fit_matches_dense_per_image() {
             assert!((0..4).all(|s| (p[s] - want_bp[s]).abs() <= 1e-3 * want_bp[s].max(1.0)));
         }
     }
+
+    // Single-label post-filtered (`conf > 0.10`) DFL-consensus parity on the zero-bias model.
+    let nms_dfl = nms_full(conf, BoxFusion::Dfl, ScoreRule::DflConsensus);
+    let got_dfl = assert_matches_dense(&m, &x, &dense, &nms_dfl, "DFL-consensus");
+    check_precisions(&m, &got_dfl, &dense.side_precisions().unwrap(), &nms_dfl, "mixed batch, DFL");
     let got_rep = assert_matches_dense(
         &m_low,
         &x,

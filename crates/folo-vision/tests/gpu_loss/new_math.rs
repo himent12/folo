@@ -8,7 +8,7 @@ use folo_vision::decode::make_anchors;
 use folo_vision::loss::{BoxLossKind, ImageTargets, LossConfig, detection_loss, detection_loss_host};
 
 use crate::{
-    ParityRun, check_case, check_parity, close_vec,
+    ParityOpts, ParityRun, check_case, check_parity, close_vec,
     common::gpu::{f32s, on_dev},
     gpu, run_parity, side_pattern, single_anchor, single_gt,
 };
@@ -45,13 +45,21 @@ fn p1(dev: Device, pt: [f32; 2], stride: f32, pat: &[f32], gt: [f32; 4], cfg: &L
 fn new_math_formulas_match_host() {
     let dev = gpu!();
     let rpiou = LossConfig { box_loss: BoxLossKind::Rpiou, ..LossConfig::default() };
+    let opts = ParityOpts {
+        check_asg: true,
+        check_cls: true,
+        item_tol: 2e-4,
+        grad_atol: 2e-4,
+        grad_rtol: 2e-3,
+        scale_floor: 1e-4,
+    };
     for (name, seed, cfg) in [
         ("rpiou", 61, rpiou),
         ("otdfl", 62, LossConfig { dfl_ot_weight: 0.25, ..LossConfig::default() }),
         ("rpiou+otdfl", 63, LossConfig { dfl_ot_weight: 0.25, ..rpiou }),
         ("rpiou+nwd", 64, LossConfig { nwd_weight: 0.5, ..rpiou }),
     ] {
-        check_case(dev, (seed, 128, 5), &cfg, (true, 2e-4, 2e-4, 2e-3), name);
+        check_case(dev, (seed, 128, 5), &cfg, opts, name);
     }
 
     let anc = make_anchors(64, 64, &[8, 16], 0.5);
@@ -60,8 +68,8 @@ fn new_math_formulas_match_host() {
     let bx = Tensor::randn([1, 8, anc.len()], 0.0, 1.0, &mut rng);
     let cx = Tensor::rand_uniform([1, 3, anc.len()], -4.0, 1.0, &mut rng);
     let tgts = vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 38.0, 44.0)], labels: vec![1] }];
-    let opts = (false, false, 2e-4, 2e-4, 2e-3);
-    assert!(check_parity(dev, &anc, (&bx, &cx), &tgts, &cfg, opts, "reg_max=2").got.num_fg > 0);
+    let box_opts = ParityOpts { check_asg: false, check_cls: false, ..opts };
+    assert!(check_parity(dev, &anc, (&bx, &cx), &tgts, &cfg, box_opts, "reg_max=2").got.num_fg > 0);
 }
 
 #[test]
@@ -98,7 +106,14 @@ fn new_math_extreme_edge_cases_match_host() {
         let bx = Tensor::randn([1, 64, anc.len()], 0.0, 1.0, &mut rng);
         let cx = Tensor::rand_uniform([1, 2, anc.len()], -3.0, 1.0, &mut rng);
         let gt = single_gt(10.0, 12.0, 46.0, 50.0);
-        let opts = (false, false, 2e-4, 2e-4, 2e-3);
+        let opts = ParityOpts {
+            check_asg: false,
+            check_cls: false,
+            item_tol: 2e-4,
+            grad_atol: 2e-4,
+            grad_rtol: 2e-3,
+            scale_floor: 1e-4,
+        };
         assert!(check_parity(dev, &anc, (&bx, &cx), &gt, &cfg, opts, "sat_rpiou").got.num_fg > 0);
     }
 

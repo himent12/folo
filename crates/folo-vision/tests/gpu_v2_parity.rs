@@ -124,7 +124,9 @@ fn v2_gpu_lazy_head_matches_dense_bit_for_bit_f32_and_f16() {
             };
             let before = m.plan_replays();
             for step in 0..4 {
-                for (i, (g, w)) in finish_v2(&m, &x, &plan_nms).iter().zip(&want).enumerate() {
+                let got = finish_v2(&m, &x, &plan_nms);
+                assert_eq!(got.len(), want.len(), "{dt:?} {} step {step}: batch length", head.as_str());
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                     assert_eq!(det_bits(g), det_bits(w), "{dt:?} {} step {step} img {i}", head.as_str());
                 }
             }
@@ -209,7 +211,7 @@ fn v2_gpu_forward_plans_dense_iou_head_and_predictor_parity() {
 #[test]
 fn v2_gpu_distillation_with_iou_head_and_teacher_plans() {
     use folo_nn::io::{BestState, CheckpointParts, FileKind, Metadata, RngState, save_checkpoint};
-    let Some(_) = gpu_with_tc(true) else { return };
+    let Some((_, _, _guard)) = gpu_with_tc(true) else { return };
     let dir = TestDir::new("gpu-v2-distill");
     let data = || synth_data(10, 2, 64, 5, 3);
 

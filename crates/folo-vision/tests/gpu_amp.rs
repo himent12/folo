@@ -134,7 +134,8 @@ fn assert_overflow_preserves_state(ckpt: &Path, td: TrainData, after_path: &Path
         compared += 1;
     }
     assert!(!check_min || (compared > 300 && before.iter().any(|(n, _)| n == "sched.__step")));
-    let c = s.loss_scaler().unwrap().contract();
+    let f = ModelFile::open(after_path).unwrap();
+    let c = GradScaler::from_json(f.metadata().extra.get(AMP_KEY).unwrap()).unwrap().contract();
     assert_eq!((c.scale, c.skip_streak), (2f64.powi(118), skips + 2), "{c:?}");
 }
 
