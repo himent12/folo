@@ -7,20 +7,21 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    AnyElement, Context, Div, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::{
+    ModelDivExt, class_name, muted_wrap, panel_col, row, sm, sm_tnum, sm_wrap, wrap_between, wrap_row,
+};
 use crate::api::{Model, ModelEval, PrCurve, Split};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
-use crate::controls::Btn;
+use crate::controls::{Btn, tip};
 use crate::screens::playground::fmt_threshold;
 use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
-/// The plot's height beside the table (its rows scroll inside the panel).
 const PLOT_H: f32 = 300.;
 
 /// A curve without its zero tail: evaluators pad it with precision 0 up to recall 1, which no
@@ -46,9 +47,7 @@ pub(super) fn mean_curve(pr: &[PrCurve]) -> Vec<(f32, f32)> {
 }
 
 /// The operating points on the chart as (recall, precision, class; None for the whole model): each
-/// lit class's from this evaluation, else the whole model's from its run's stored metrics. A file's
-/// stored numbers (imported, published) may be on another dataset than these curves: no dot
-/// (`detail::run_metrics`).
+/// lit class's from this evaluation, else the whole model's from its run's stored metrics.
 pub(super) fn operating_dots(m: &Model, ev: &ModelEval, lit: &[u32]) -> Vec<(f32, f32, Option<u32>)> {
     let whole =
         super::detail::run_metrics(m).filter(|_| lit.is_empty()).map(|mm| (mm.recall, mm.precision, None));
@@ -66,16 +65,8 @@ impl FoloApp {
         let focused = ev.pr.iter().map(|c| c.class).find(|c| {
             self.focus.borrow().get(format!("pc-row-{c}").as_str()).is_some_and(|f| f.is_focused(window))
         });
-        // In keyboard mode the focused row wins over a hover left behind by the pointer (as in
-        // Playground and the inspector); moving the pointer hands it back. A pin from another
-        // evaluation never applies here.
         let lead = if self.kb { focused.or(self.pr_focus) } else { self.pr_focus.or(focused) };
         lead.or(self.pr_pin).filter(|c| ev.pr.iter().any(|p| p.class == *c))
-    }
-
-    /// Plot beside the table unless the content is too narrow for both: then the table goes under.
-    fn pr_stacked(&self, window: &Window) -> bool {
-        self.content_width(window) < 940.
     }
 
     pub(super) fn pr_panel(
@@ -87,16 +78,12 @@ impl FoloApp {
     ) -> AnyElement {
         let t = theme(cx);
         let iso = self.pr_isolated(ev, window);
-        // Drawn in their hue: the pin, and the class under the pointer or focus.
-        let lit: Vec<u32> = [self.pr_pin.filter(|c| ev.pr.iter().any(|p| p.class == *c)), iso]
-            .into_iter()
-            .flatten()
-            .fold(Vec::new(), |mut v, c| {
-                if !v.contains(&c) {
-                    v.push(c);
-                }
-                v
-            });
+        let mut lit = Vec::new();
+        for c in [self.pr_pin.filter(|c| ev.pr.iter().any(|p| p.class == *c)), iso].into_iter().flatten() {
+            if !lit.contains(&c) {
+                lit.push(c);
+            }
+        }
         let curves: Vec<(u32, crate::charts::Points)> = ev
             .pr
             .iter()
@@ -108,17 +95,16 @@ impl FoloApp {
             })
             .collect();
         let mean: crate::charts::Points = Arc::new(mean_curve(&ev.pr));
-        let name = |c: u32| m.classes.get(c as usize).cloned().unwrap_or_else(|| format!("class {c}"));
-        // Context lines first, the mean over them, the lit classes on top.
+        let name = |c: u32| class_name(&m.classes, c as usize);
         let mut series: Vec<Series> = curves
             .iter()
             .filter(|(c, _)| !lit.contains(c))
             .map(|(c, pts)| Series::new(name(*c), t.chart_context, pts.clone()).width(1.))
             .collect();
         series.push(Series::new("All classes", t.text_primary, mean.clone()).width(2.));
-        for c in &lit {
-            if let Some((_, pts)) = curves.iter().find(|(k, _)| k == c) {
-                series.push(Series::new(name(*c), t.class_stroke(*c), pts.clone()).width(2.));
+        for &c in &lit {
+            if let Some((_, pts)) = curves.iter().find(|(k, _)| *k == c) {
+                series.push(Series::new(name(c), t.class_stroke(c), pts.clone()).width(2.));
             }
         }
         let view = cx.entity().downgrade();
@@ -132,42 +118,27 @@ impl FoloApp {
             .ok();
         });
         let mut chart = LineChart::new("pr-curve", series);
-        chart.x_range = Some((0., 1.));
-        chart.y_range = Some((0., 1.));
-        chart.x_fmt = |v| format!("{v:.2}");
-        chart.x_name = "recall";
-        chart.axis_titles = Some(("Recall", "Precision"));
-        chart.x_ticks = Some(4);
-        // The operating point (recall and precision at the one threshold with the best mean F1):
-        // the lit classes' in their hue, else the whole model's in ink.
+        (chart.x_range, chart.y_range, chart.x_ticks) = (Some((0., 1.)), Some((0., 1.)), Some(4));
+        (chart.x_fmt, chart.x_name, chart.axis_titles) =
+            (|v| format!("{v:.2}"), "recall", Some(("Recall", "Precision")));
         chart.dots = operating_dots(m, ev, &lit)
             .into_iter()
             .map(|(r, p, c)| (r, p, c.map_or(t.text_primary, |c| t.class_stroke(c))))
             .collect();
         chart.ease_key = crate::charts::ease_key(&m.id);
-        chart.height = PLOT_H;
-        chart.hover = self.pr_hover;
-        chart.on_hover = Some(on_hover);
-        // The legend row above the plot is the readout; the cursor shows a recall chip on the axis.
-        chart.readout = false;
+        (chart.height, chart.hover, chart.on_hover, chart.readout) =
+            (PLOT_H, self.pr_hover, Some(on_hover), false);
 
-        // The readout: the mean and each lit class, AP50 at rest, precision at the cursor's recall.
         let hover = self.pr_hover;
-        let at = |pts: &crate::charts::Points| hover.and_then(|hx| crate::charts::value_near(pts, hx, 1.));
-        let reading =
-            |label: String, swatch: folo_ui::Div, pts: &crate::charts::Points, rest: Option<f32>| {
-                let v = match hover {
-                    Some(_) => at(pts).map_or("–".to_string(), |p| format!("P {p:.3}")),
-                    None => rest.map_or("–".to_string(), |a| format!("AP50 {a:.3}")),
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(swatch)
-                    .child(text(ty::SM, t.text_secondary).child(label))
-                    .child(text(ty::SM, t.text_primary).tnum().child(v))
+        let reading = |label: String, swatch: Div, pts: &crate::charts::Points, rest: Option<f32>| {
+            let v = match hover {
+                Some(hx) => {
+                    crate::charts::value_near(pts, hx, 1.).map_or("–".into(), |p| format!("P {p:.3}"))
+                }
+                None => rest.map_or("–".into(), |a| format!("AP50 {a:.3}")),
             };
+            row(6.).child(swatch).child(sm(t.text_secondary, label)).child(sm_tnum(t.text_primary, v))
+        };
         let mut legend = div()
             .flex()
             .flex_wrap()
@@ -183,30 +154,26 @@ impl FoloApp {
                 &mean,
                 super::detail::run_metrics(m).map(|x| x.map50),
             ));
-        for c in &lit {
-            if let Some((_, pts)) = curves.iter().find(|(k, _)| k == c) {
-                let ap = ev.pr.iter().find(|p| p.class == *c).map(|p| p.ap50);
-                legend = legend.child(reading(
-                    name(*c),
-                    line_swatch(t.class_stroke(*c), false, false, 2.),
-                    pts,
-                    ap,
-                ));
+        for &c in &lit {
+            if let Some((_, pts)) = curves.iter().find(|(k, _)| *k == c) {
+                let ap = ev.pr.iter().find(|p| p.class == c).map(|p| p.ap50);
+                legend =
+                    legend.child(reading(name(c), line_swatch(t.class_stroke(c), false, false, 2.), pts, ap));
             }
         }
         if let Some(r) = hover {
-            legend = legend.child(text(ty::SM, t.text_tertiary).tnum().child(format!("at recall {r:.2}")));
+            legend = legend.child(sm_tnum(t.text_tertiary, format!("at recall {r:.2}")));
         }
         let plot = div().flex().flex_col().min_w_0().child(legend).child(self.chart_group(
             "pr-chart",
             0.01,
             1.0,
             crate::controls::Cursor::Pr,
-            div().pl(px(12.)).pt(px(8.)).pb(px(8.)).child(line_chart(&t, chart)),
+            div().pl(px(12.)).py(px(8.)).child(line_chart(&t, chart)),
             window,
             cx,
         ));
-        let stacked = self.pr_stacked(window);
+        let stacked = self.content_width(window) < 940.;
         let table = self.class_table(m, ev, &lit, !stacked, window, cx);
         let best_conf = super::detail::run_metrics(m)
             .and_then(|mm| operating_conf(mm.best_f1_conf, mm.precision, mm.recall))
@@ -224,146 +191,98 @@ impl FoloApp {
         let cal_state = self.store.calibrations.get(&m.id).cloned();
         let cal_loading = matches!(cal_state, Some(Load::Loading));
         let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if !cal.is_empty());
-        let can_calibrate = self.store.supports_threshold_calibration() && cal_dataset.is_some();
 
-        let cal_btn = can_calibrate.then(|| {
-            let mid = m.id.clone();
-            let dsid = cal_dataset.clone().unwrap();
-            if cal_loading {
-                self.button_disabled(
-                    "pr-calibrate-thresholds",
-                    "Calibrating…",
-                    Btn::Secondary,
-                    Some("icons/sliders-horizontal.svg"),
-                    "Computing per-class optimal F1 thresholds",
-                    window,
-                    cx,
-                )
+        let (cal_btn, open_pg_btn) = {
+            let mut u = self.mctx(window, cx);
+            let cal_btn = (self.store.supports_threshold_calibration() && cal_dataset.is_some()).then(|| {
+                let (mid, dsid) = (m.id.clone(), cal_dataset.clone().unwrap());
+                if cal_loading {
+                    u.dis(
+                        "pr-calibrate-thresholds",
+                        "Calibrating…",
+                        Btn::Secondary,
+                        Some("icons/sliders-horizontal.svg"),
+                        "Computing per-class optimal F1 thresholds",
+                    )
+                } else {
+                    u.sec(
+                        "pr-calibrate-thresholds",
+                        if cal_ready { "Recalibrate" } else { "Calibrate thresholds" },
+                        Some("icons/sliders-horizontal.svg"),
+                        move |t, _, cx| {
+                            t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
+                        },
+                    )
+                    .tooltip(tip("Run per-class optimal F1 confidence sweep via POST /api/val", None))
+                }
                 .into_any_element()
-            } else {
-                self.button(
-                    "pr-calibrate-thresholds",
-                    if cal_ready { "Recalibrate" } else { "Calibrate thresholds" },
-                    Btn::Secondary,
-                    Some("icons/sliders-horizontal.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
-                        this.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx);
-                    }),
+            });
+            let mid = m.id.clone();
+            let open_pg_btn = u
+                .btn(
+                    "pr-open-playground",
+                    if cal_ready { "Open calibrated in Playground" } else { "Open in Playground" },
+                    if cal_ready { Btn::Primary } else { Btn::Secondary },
+                    Some("icons/scan-eye.svg"),
+                    move |t, w, cx| t.open_model_in_playground(mid.clone(), true, w, cx),
                 )
-                .tooltip(crate::controls::tip(
-                    "Run per-class optimal F1 confidence sweep via POST /api/val",
+                .tooltip(tip(
+                    if cal_ready {
+                        "Open in Playground with calibrated per-class thresholds applied"
+                    } else {
+                        "Open in Playground at this model's best F1 operating threshold"
+                    },
                     None,
                 ))
-                .into_any_element()
-            }
-        });
-        let open_pg_btn = {
-            let mid = m.id.clone();
-            let label = if cal_ready { "Open calibrated in Playground" } else { "Open in Playground" };
-            self.button(
-                "pr-open-playground",
-                label,
-                if cal_ready { Btn::Primary } else { Btn::Secondary },
-                Some("icons/scan-eye.svg"),
-                window,
-                cx,
-                act(move |this, w, cx| {
-                    this.open_model_in_playground(mid.clone(), true, w, cx);
-                }),
-            )
-            .tooltip(crate::controls::tip(
-                if cal_ready {
-                    "Open in Playground with calibrated per-class thresholds applied"
-                } else {
-                    "Open in Playground at this model's best F1 operating threshold"
-                },
-                None,
-            ))
-            .into_any_element()
+                .into_any_element();
+            (cal_btn, open_pg_btn)
         };
 
+        let bar_style = |d: Div, bg: folo_ui::Hsla| d.pad_xy(16., 8.).rule_b(&t).bg(bg);
         let cal_bar: Option<AnyElement> = match cal_state {
             Some(Load::Ready(cal)) if cal.is_empty() => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(16.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(t.line_subtle)
-                    .bg(t.bg_raised)
-                    .child(
-                        text(ty::SM, t.text_tertiary)
-                            .whitespace_normal()
-                            .child("No ground-truth boxes in this split to calibrate per-class thresholds."),
-                    )
+                bar_style(row(8.), t.bg_raised)
+                    .child(muted_wrap(
+                        &t,
+                        "No ground-truth boxes in this split to calibrate per-class thresholds.",
+                    ))
                     .into_any_element(),
             ),
             Some(Load::Ready(cal)) => {
                 let mid_copy = m.id.clone();
-                let copy_btn = self.button(
+                let copy_btn = self.mctx(window, cx).sec(
                     "pr-copy-thresholds",
                     "Copy JSON",
-                    Btn::Secondary,
                     Some("icons/copy.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.copy_model_calibration_json(&mid_copy, cx)),
+                    move |t, _, cx| t.copy_model_calibration_json(&mid_copy, cx),
                 );
-                let shown_limit = 6usize;
-                let extra_count = cal.per_class.len().saturating_sub(shown_limit);
-                let chips = cal.per_class.iter().take(shown_limit).map(|ct| {
-                    let cname = name(ct.class);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(radius::SM))
-                        .bg(t.bg_inset)
-                        .border_1()
-                        .border_color(t.line_subtle)
+                let extra = cal.per_class.len().saturating_sub(6);
+                let chips = cal.per_class.iter().take(6).map(|ct| {
+                    row(4.)
+                        .pad_xy(6., 2.)
+                        .surface(t.bg_inset, t.line_subtle, radius::SM)
                         .child(div().size(px(6.)).rounded_full().bg(t.class_stroke(ct.class)))
-                        .child(text(ty::XS, t.text_secondary).child(cname))
+                        .child(text(ty::XS, t.text_secondary).child(name(ct.class)))
                         .child(text(ty::XS, t.text_primary).tnum().child(fmt_threshold(ct.best_conf)))
                 });
                 Some(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(t.line_subtle)
-                        .bg(t.bg_raised)
+                    bar_style(wrap_between(10.), t.bg_raised)
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.))
+                            wrap_row(8.)
                                 .child(
-                                    text(ty::SM, t.text_primary)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .tnum()
-                                        .child(format!(
+                                    sm_tnum(
+                                        t.text_primary,
+                                        format!(
                                             "Calibrated · global {} · macro F1 {:.3}",
                                             fmt_threshold(cal.global.best_conf),
                                             cal.macro_f1
-                                        )),
+                                        ),
+                                    )
+                                    .med(),
                                 )
                                 .children(chips)
-                                .when(extra_count > 0, |d| {
-                                    d.child(
-                                        text(ty::XS, t.text_tertiary).child(format!("+{extra_count} more")),
-                                    )
+                                .when(extra > 0, |d| {
+                                    d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
                                 }),
                         )
                         .child(copy_btn)
@@ -373,35 +292,20 @@ impl FoloApp {
             Some(Load::Failed(err)) => {
                 let retry_btn = cal_dataset.map(|dsid| {
                     let mid = m.id.clone();
-                    self.button(
+                    self.mctx(window, cx).sec(
                         "pr-retry-calibrate",
                         "Retry",
-                        Btn::Secondary,
                         Some("icons/refresh-cw.svg"),
-                        window,
-                        cx,
-                        act(move |this, _, cx| {
-                            this.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx);
-                        }),
+                        move |t, _, cx| {
+                            t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
+                        },
                     )
                 });
                 Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(t.line_subtle)
-                        .bg(t.danger_muted)
+                    bar_style(row(8.).justify_between(), t.danger_muted)
                         .child(
-                            text(ty::SM, t.danger_text)
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .child(format!("Threshold calibration failed: {}", err.message)),
+                            sm_wrap(t.danger_text, format!("Threshold calibration failed: {}", err.message))
+                                .grow_min0(),
                         )
                         .children(retry_btn)
                         .into_any_element(),
@@ -410,25 +314,13 @@ impl FoloApp {
             _ => None,
         };
 
-        let header_meta = match best_conf {
-            Some(c) => format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)),
-            None => "IoU 0.50".to_string(),
-        };
-        panel(&t)
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
+        let header_meta = best_conf
+            .map_or_else(|| "IoU 0.50".into(), |c| format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)));
+        panel_col(&t)
+            .grow_min0()
             .child(
                 panel_header(&t, "Precision–recall").child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(caption(&t, &header_meta))
-                        .children(cal_btn)
-                        .child(open_pg_btn),
+                    wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).child(open_pg_btn),
                 ),
             )
             .children(cal_bar)
@@ -495,10 +387,7 @@ mod tests {
         let run_model = api.models().unwrap().into_iter().find(|m| m.run_id.is_some()).unwrap();
         let ev = api.model_eval(&run_model.id).unwrap();
         let mm = run_model.metrics.unwrap();
-        // A run's model: its own operating point in ink when no class is lit.
         assert_eq!(operating_dots(&run_model, &ev, &[]), vec![(mm.recall, mm.precision, None)]);
-        // A file (imported, published) evaluated here: its stored precision and recall are not
-        // this evaluation's, so no whole-model dot; a lit class still gets its own from `ev`.
         let file = Model { run_id: None, ..run_model };
         assert!(operating_dots(&file, &ev, &[]).is_empty());
         let c = &ev.per_class[0];

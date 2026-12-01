@@ -1,14 +1,10 @@
 //! The Models list's groups: a model's score compares only with scores on the same dataset and
 //! split, so the list is grouped by what each model was evaluated on and ranked inside each group
 //! (Studio's `scoreSummary` and `bestMark`, the same rules).
-//!
-//! A trained model is scored on its run's dataset: its validation split, or its training split when
-//! the dataset has no validation images. Published weights and imported files carry no dataset of
-//! this server's: a group each, after the datasets, never ranked. A trained model whose run or
-//! dataset is not known here (deleted, or not loaded) has an unknown split: its own group, not ranked.
 
 use std::cmp::Ordering;
 
+use super::cmp_opt_f64;
 use crate::api::{Model, ModelEval, ModelSource, RunStatus, Split, time};
 use crate::store::Store;
 
@@ -32,23 +28,21 @@ pub struct Group {
     pub rows: Vec<Model>,
 }
 
+fn unranked_set(key: impl Into<String>, label: impl Into<String>, rank: u8, name: String) -> EvalSet {
+    EvalSet { key: key.into(), label: label.into(), ranked: false, order: (rank, name, 0) }
+}
+
 /// What `m`'s score is on.
 pub fn eval_set(store: &Store, m: &Model) -> EvalSet {
-    let unranked = |key: &str, label: String, rank: u8| EvalSet {
-        key: key.to_string(),
-        label,
-        ranked: false,
-        order: (rank, String::new(), 0),
-    };
     if m.source == Some(ModelSource::Published) {
-        return unranked("~published", "Published weights · split unknown".into(), 1);
+        return unranked_set("~published", "Published weights · split unknown", 1, String::new());
     }
     let Some(run_id) = &m.run_id else {
-        return unranked("~imported", "Imported · split unknown".into(), 2);
+        return unranked_set("~imported", "Imported · split unknown", 2, String::new());
     };
     let run = store.run(run_id);
-    let ds_id = run.map(|r| r.config.dataset_id.clone());
-    match ds_id.as_deref().and_then(|d| store.dataset_summary(d)) {
+    let ds_id = run.map(|r| r.config.dataset_id.as_str());
+    match ds_id.and_then(|d| store.dataset_summary(d)) {
         Some(ds) => {
             let (split, word, rank) =
                 if ds.splits.val == 0 { ("train", "Training", 1) } else { ("val", "Validation", 0) };
@@ -59,13 +53,14 @@ pub fn eval_set(store: &Store, m: &Model) -> EvalSet {
                 order: (0, ds.name.to_lowercase(), rank),
             }
         }
-        // A removed dataset by the name its run recorded (never its id).
         None => {
-            let name = run.map_or("Unknown dataset".to_string(), |r| store.run_dataset_name(r));
-            let key = format!("~unknown:{}", ds_id.unwrap_or_default());
-            let mut set = unranked(&key, format!("{name} · split unknown"), 3);
-            set.order.1 = name.to_lowercase();
-            set
+            let name = run.map_or("Unknown dataset".into(), |r| store.run_dataset_name(r));
+            unranked_set(
+                format!("~unknown:{}", ds_id.unwrap_or_default()),
+                format!("{name} · split unknown"),
+                3,
+                name.to_lowercase(),
+            )
         }
     }
 }
@@ -75,15 +70,13 @@ pub fn eval_set(store: &Store, m: &Model) -> EvalSet {
 /// otherwise. Published and imported files (`run_id: None`) never inherit `/eval`'s local dataset
 /// for their stored file header metrics (`m.metrics`), matching Model Detail's rule.
 pub fn eval_set_with_report(store: &Store, m: &Model, eval: Option<&ModelEval>) -> EvalSet {
-    if m.source == Some(ModelSource::Published) || m.run_id.is_none() {
+    let (Some(ev), Some(run_id)) = (eval, m.run_id.as_deref()) else {
+        return eval_set(store, m);
+    };
+    if m.source == Some(ModelSource::Published) {
         return eval_set(store, m);
     }
-    let Some(ev) = eval else {
-        return eval_set(store, m);
-    };
-    let Some(split) = ev.split else {
-        return eval_set(store, m);
-    };
+    let Some(split) = ev.split else { return eval_set(store, m) };
     let (word, split_rank) = match split {
         Split::Val => ("Validation", 0),
         Split::Train => ("Training", 1),
@@ -95,24 +88,16 @@ pub fn eval_set_with_report(store: &Store, m: &Model, eval: Option<&ModelEval>) 
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .or_else(|| ev.dataset_id.as_deref().and_then(|id| store.dataset_summary(id)).map(|d| d.name.clone()))
-        .or_else(|| m.run_id.as_deref().and_then(|rid| store.run(rid)).map(|r| store.run_dataset_name(r)))
+        .or_else(|| store.run(run_id).map(|r| store.run_dataset_name(r)))
         .or_else(|| ev.dataset_id.clone())
         .unwrap_or_else(|| "Unknown dataset".into());
-    if let Some(ds_id) = ev.dataset_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        EvalSet {
-            key: format!("{ds_id}:{}", split.as_str()),
-            label: format!("{word} split of {ds_name}"),
-            ranked: true,
-            order: (0, ds_name.to_lowercase(), split_rank),
-        }
-    } else {
-        EvalSet {
-            key: format!("~eval:{}:{}", ds_name.to_lowercase(), split.as_str()),
-            label: format!("{word} split of {ds_name}"),
-            ranked: false,
-            order: (3, ds_name.to_lowercase(), split_rank),
-        }
-    }
+    let lower = ds_name.to_lowercase();
+    let label = format!("{word} split of {ds_name}");
+    let (key, ranked, rank) = match ev.dataset_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(ds_id) => (format!("{ds_id}:{}", split.as_str()), true, 0),
+        None => (format!("~eval:{lower}:{}", split.as_str()), false, 3),
+    };
+    EvalSet { key, label, ranked, order: (rank, lower, split_rank) }
 }
 
 /// A run's last checkpoint that is also its best epoch: the same weights as its `-best`, so not a
@@ -124,30 +109,13 @@ pub fn same_as_best(store: &Store, m: &Model) -> bool {
         })
 }
 
-/// The value a column sorts by; missing or non-finite values return `None` so they always sort last.
 fn sort_value(m: &Model, key: &str) -> Option<f64> {
     match key {
-        "map" => m.metrics.as_ref().map(|x| x.map50_95 as f64).filter(|v| v.is_finite()),
-        "map50" => m.metrics.as_ref().map(|x| x.map50 as f64).filter(|v| v.is_finite()),
+        "map" => m.metrics.as_ref().map(|x| x.map50_95 as f64),
+        "map50" => m.metrics.as_ref().map(|x| x.map50 as f64),
         "size" => Some(m.bytes as f64),
         "classes" => Some(m.classes.len() as f64),
         _ => time::parse(&m.created).map(|t| t as f64),
-    }
-}
-
-/// Compares optional numeric sort keys so `None` (and non-finite values) always sort last,
-/// regardless of ascending or descending direction.
-fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering {
-    let a = a.filter(|v| v.is_finite());
-    let b = b.filter(|v| v.is_finite());
-    match (a, b) {
-        (Some(va), Some(vb)) => {
-            let o = va.total_cmp(&vb);
-            if desc { o.reverse() } else { o }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
     }
 }
 
@@ -194,7 +162,6 @@ pub fn best_mark(values: &[Option<f32>], decimals: usize, max: usize) -> BestMar
         return none;
     }
     let top = finite.iter().map(|f| f.1).fold(f32::NEG_INFINITY, f32::max);
-    // Nothing scored: a 0 is not a best.
     if top.partial_cmp(&0.) != Some(Ordering::Greater) {
         return none;
     }
@@ -217,9 +184,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::api::Backend;
-    use crate::api::mock::MockBackend;
+    use crate::api::{Backend, ModelMetrics, mock::MockBackend};
     use crate::store::Load;
+
+    fn mock_store() -> (MockBackend, Store) {
+        let api = MockBackend::new(4200, true);
+        let mut store = Store::new(Arc::new(MockBackend::new(4200, true)));
+        store.runs = Load::Ready(api.runs().unwrap());
+        store.datasets = Load::Ready(api.datasets().unwrap());
+        (api, store)
+    }
 
     #[test]
     fn the_best_is_marked_once_or_jointly_with_decimals_that_tell_it_apart() {
@@ -227,42 +201,25 @@ mod tests {
         assert_eq!((m.best.clone(), m.joint, m.decimals, best_word(&m)), (vec![0], false, 3, "best"));
         let m = best_mark(&[Some(0.604), Some(0.604), Some(0.2)], 3, 6);
         assert_eq!((m.best.clone(), best_word(&m)), (vec![0, 1], "joint best"));
-        // 0.6041 beside 0.6039 reads 0.604 twice at three decimals: four tell them apart.
         assert_eq!(best_mark(&[Some(0.6041), Some(0.6039)], 3, 6).decimals, 4);
-        // One value, or nothing scored, is no best.
         assert!(best_mark(&[Some(0.7), None], 3, 6).best.is_empty());
         assert!(best_mark(&[Some(0.), Some(0.)], 3, 6).best.is_empty());
     }
 
     #[test]
     fn models_group_by_what_they_were_evaluated_on_and_sort_inside_each_group() {
-        let api = MockBackend::new(4200, true);
-        let mut store = Store::new(Arc::new(MockBackend::new(4200, true)));
-        store.runs = Load::Ready(api.runs().unwrap());
-        store.datasets = Load::Ready(api.datasets().unwrap());
+        let (api, store) = mock_store();
         let mut models = api.models().unwrap();
-        // An imported file and published weights join the demo's trained models.
         let base = models[0].clone();
-        models.push(Model {
-            id: "m_imp".into(),
-            name: "zz-imported".into(),
-            run_id: None,
-            source: None,
-            ..base.clone()
-        });
-        models.push(Model {
-            id: "m_pub".into(),
-            name: "folo-n-coco".into(),
-            run_id: None,
-            source: Some(ModelSource::Published),
-            ..base.clone()
-        });
+        for (id, name, source) in
+            [("m_imp", "zz-imported", None), ("m_pub", "folo-n-coco", Some(ModelSource::Published))]
+        {
+            models.push(Model { id: id.into(), name: name.into(), run_id: None, source, ..base.clone() });
+        }
         let groups = group_models(&store, &models, Some(("map", true)));
         let keys: Vec<&str> = groups.iter().map(|g| g.set.key.as_str()).collect();
-        // Every model once, in some group.
-        assert_eq!(groups.iter().map(|g| g.rows.len()).sum::<usize>(), models.len());
-        // Ranked dataset groups first, then published, then imported.
         let n = keys.len();
+        assert_eq!(groups.iter().map(|g| g.rows.len()).sum::<usize>(), models.len());
         assert_eq!(&keys[n - 2..], ["~published", "~imported"]);
         assert!(groups[..n - 2].iter().all(|g| g.set.ranked), "{keys:?}");
         assert!(
@@ -271,46 +228,39 @@ mod tests {
                 .label
                 .ends_with(&format!("of {}", store.dataset_name(keys[0].split(':').next().unwrap())))
         );
-        // Dataset groups by name.
-        let names: Vec<String> = groups[..n - 2].iter().map(|g| g.set.order.1.clone()).collect();
-        let mut sorted = names.clone();
-        sorted.sort();
-        assert_eq!(names, sorted);
-        // Inside each group, the highest mAP50-95 first; flipping the sort flips measured scores
-        // while keeping unscored models last.
-        for g in &groups {
-            let scored: Vec<f32> = g.rows.iter().filter_map(|m| m.metrics.map(|x| x.map50_95)).collect();
-            assert!(scored.windows(2).all(|w| w[0] >= w[1]), "{}: {scored:?}", g.set.label);
-            let first_none = g.rows.iter().position(|m| m.metrics.is_none()).unwrap_or(g.rows.len());
-            assert!(g.rows[first_none..].iter().all(|m| m.metrics.is_none()), "unscored models last");
-        }
+        let names: Vec<&str> = groups[..n - 2].iter().map(|g| g.set.order.1.as_str()).collect();
+        assert!(names.windows(2).all(|w| w[0] <= w[1]));
+        let check_order = |gs: &[Group], desc: bool| {
+            for g in gs {
+                let scored: Vec<f32> = g.rows.iter().filter_map(|m| m.metrics.map(|x| x.map50_95)).collect();
+                assert!(
+                    scored.windows(2).all(|w| if desc { w[0] >= w[1] } else { w[0] <= w[1] }),
+                    "{scored:?}"
+                );
+                let first_none = g.rows.iter().position(|m| m.metrics.is_none()).unwrap_or(g.rows.len());
+                assert!(g.rows[first_none..].iter().all(|m| m.metrics.is_none()), "unscored models last");
+            }
+        };
+        check_order(&groups, true);
         let up = group_models(&store, &models, Some(("map", false)));
-        assert_eq!(up.iter().map(|g| g.set.key.clone()).collect::<Vec<_>>(), keys);
-        for g in &up {
-            let scored: Vec<f32> = g.rows.iter().filter_map(|m| m.metrics.map(|x| x.map50_95)).collect();
-            assert!(scored.windows(2).all(|w| w[0] <= w[1]), "{}: {scored:?}", g.set.label);
-            let first_none = g.rows.iter().position(|m| m.metrics.is_none()).unwrap_or(g.rows.len());
-            assert!(g.rows[first_none..].iter().all(|m| m.metrics.is_none()), "unscored models last asc");
-        }
-        // A model whose run is gone has an unknown split: not ranked.
-        let orphan = Model { run_id: Some("run_gone".into()), ..base };
-        let set = eval_set(&store, &orphan);
+        assert_eq!(up.iter().map(|g| g.set.key.as_str()).collect::<Vec<_>>(), keys);
+        check_order(&up, false);
+        let set = eval_set(&store, &Model { run_id: Some("run_gone".into()), ..base });
         assert!(!set.ranked && set.label.ends_with("split unknown"), "{set:?}");
     }
 
     #[test]
     fn unscored_and_missing_models_always_sort_last_in_both_directions() {
-        let api = MockBackend::new(4200, true);
-        let store = Store::new(Arc::new(MockBackend::new(4200, true)));
+        let (api, store) = mock_store();
         let base = api.models().unwrap().remove(0);
         let mk = |id: &str, name: &str, metrics: Option<(f32, f32)>, created: &str| Model {
             id: id.into(),
             name: name.into(),
             run_id: None,
             source: None,
-            metrics: metrics.map(|(m95, m50)| crate::api::ModelMetrics {
-                map50_95: m95,
-                map50: m50,
+            metrics: metrics.map(|(map50_95, map50)| ModelMetrics {
+                map50_95,
+                map50,
                 precision: 0.5,
                 recall: 0.5,
                 best_f1_conf: None,
@@ -325,13 +275,14 @@ mod tests {
             mk("m_high", "high", Some((0.75, 0.90)), "2026-11-05T00:00:00Z"),
         ];
         for key in ["map", "map50", "created"] {
-            let desc = group_models(&store, &models, Some((key, true)));
-            let desc_ids: Vec<&str> = desc[0].rows.iter().map(|m| m.id.as_str()).collect();
-            assert_eq!(desc_ids, ["m_high", "m_low", "m_none_a", "m_none_b"], "{key} desc");
-
-            let asc = group_models(&store, &models, Some((key, false)));
-            let asc_ids: Vec<&str> = asc[0].rows.iter().map(|m| m.id.as_str()).collect();
-            assert_eq!(asc_ids, ["m_low", "m_high", "m_none_a", "m_none_b"], "{key} asc");
+            for (desc, want) in [
+                (true, ["m_high", "m_low", "m_none_a", "m_none_b"]),
+                (false, ["m_low", "m_high", "m_none_a", "m_none_b"]),
+            ] {
+                let gs = group_models(&store, &models, Some((key, desc)));
+                let ids: Vec<&str> = gs[0].rows.iter().map(|m| m.id.as_str()).collect();
+                assert_eq!(ids, want, "{key} desc={desc}");
+            }
         }
     }
 }
