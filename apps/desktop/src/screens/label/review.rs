@@ -1,25 +1,25 @@
 //! Image review workspace for Agent Labeling: status & class filters, interactive bounding-box
-//! toolbar (Select/Draw, Undo/Redo, Save/Discard), conflict/unsaved-edit notices, stage + box
-//! rail, and image filmstrip.
-
-use std::rc::Rc;
+//! toolbar, conflict/unsaved-edit notices, stage + box rail, and image filmstrip.
 
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::{
+    ScreenDivExt, empty_panel, hstack, hwrap, panel_col, sm, sm_tnum, sync_disabled_focus, tip, vstack,
+    w_fix, xs,
+};
 use crate::api::{LabelImage, LabelImageStatus, LabelJob, LabelSource};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::label::{EditTool, LabelImageFilter, filter_label_images, previous_labeled_frame};
 use crate::screens::loading_rows;
-use crate::theme::{Theme, ty};
+use crate::theme::Theme;
 use crate::ui::*;
 use crate::viz::zoom_step;
 
 impl FoloApp {
-    /// Main column of `Route::LabelJob`: filter bar, review stage, box list, and filmstrip.
     pub(super) fn label_review_workspace(
         &mut self,
         t: &Theme,
@@ -28,32 +28,24 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let jid = job.id.clone();
-        let images_load = self.label.images.get(&jid);
+        let jid: SharedString = job.id.clone().into();
+        let images_load = self.label.images.get(jid.as_ref());
         let Some(all_images) = images_load.and_then(|l| l.ready()).cloned() else {
             if let Some(err) = images_load.and_then(|l| l.error()).cloned() {
-                let retry_id = jid.clone();
-                let retry = self.button(
-                    "label-imgs-retry",
-                    "Retry",
-                    Btn::Primary,
-                    Some("icons/refresh-cw.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.retry_label_job(&retry_id, cx)),
-                );
-                return panel(t)
-                    .child(
-                        empty_state(
-                            t,
-                            "icons/circle-alert.svg",
-                            "Could not load images",
-                            &err.message,
-                            Tone::Danger,
-                        )
-                        .child(retry),
-                    )
+                let retry = self
+                    .kit(window, cx)
+                    .pri("label-imgs-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
+                        this.retry_label_job(&jid, cx)
+                    })
                     .into_any_element();
+                return empty_panel(
+                    t,
+                    "icons/circle-alert.svg",
+                    "Could not load images",
+                    &err.message,
+                    Tone::Danger,
+                    Some(retry),
+                );
             }
             return panel(t)
                 .child(panel_header(t, "Images"))
@@ -62,230 +54,157 @@ impl FoloApp {
         };
 
         if all_images.is_empty() {
-            let add_id = jid.clone();
-            let cta = self.button(
-                "label-imgs-empty-add",
-                "Add folder",
-                Btn::Primary,
-                Some("icons/folder-open.svg"),
-                window,
-                cx,
-                act(move |this, w, cx| this.open_add_label_folder(&add_id, w, cx)),
-            );
-            return panel(t)
-                .child(
-                    empty_state(
-                        t,
-                        "icons/images.svg",
-                        "No images in this job yet",
-                        "Add a folder of JPEG, PNG, BMP, or WebP images on the server's machine, then run an agent to generate draft boxes.",
-                        Tone::Neutral,
-                    )
-                    .child(cta),
+            let cta = self
+                .kit(window, cx)
+                .pri(
+                    "label-imgs-empty-add",
+                    "Add folder",
+                    Some("icons/folder-open.svg"),
+                    move |this, w, cx| this.open_add_label_folder(&jid, w, cx),
                 )
                 .into_any_element();
+            return empty_panel(
+                t,
+                "icons/images.svg",
+                "No images in this job yet",
+                "Add a folder of JPEG, PNG, BMP, or WebP images on the server's machine, then run an agent to generate draft boxes.",
+                Tone::Neutral,
+                Some(cta),
+            );
         }
 
-        // Counts per status filter bucket.
-        let to_review_n =
-            all_images.iter().filter(|i| i.status == LabelImageStatus::Labeled && !i.reviewed).count();
-        let reviewed_n =
-            all_images.iter().filter(|i| i.status == LabelImageStatus::Labeled && i.reviewed).count();
-        let pending_n = all_images
-            .iter()
-            .filter(|i| matches!(i.status, LabelImageStatus::Pending | LabelImageStatus::Labeling))
-            .count();
-        let failed_n = all_images.iter().filter(|i| i.status == LabelImageStatus::Failed).count();
-
+        let (mut to_review_n, mut reviewed_n, mut pending_n, mut failed_n) = (0usize, 0, 0, 0);
+        for im in &all_images {
+            match (im.status, im.reviewed) {
+                (LabelImageStatus::Labeled, false) => to_review_n += 1,
+                (LabelImageStatus::Labeled, true) => reviewed_n += 1,
+                (LabelImageStatus::Pending | LabelImageStatus::Labeling, _) => pending_n += 1,
+                (LabelImageStatus::Failed, _) => failed_n += 1,
+            }
+        }
         let buckets = [
-            LabelImageFilter::All,
-            LabelImageFilter::ToReview,
-            LabelImageFilter::Reviewed,
-            LabelImageFilter::Pending,
-            LabelImageFilter::Failed,
+            (LabelImageFilter::All, "All", all_images.len()),
+            (LabelImageFilter::ToReview, "To review", to_review_n),
+            (LabelImageFilter::Reviewed, "Reviewed", reviewed_n),
+            (LabelImageFilter::Pending, "Pending", pending_n),
+            (LabelImageFilter::Failed, "Failed", failed_n),
         ];
-        let seg_labels = [
-            format!("All\u{a0}{}", int(all_images.len() as u64)),
-            format!("To review\u{a0}{}", int(to_review_n as u64)),
-            format!("Reviewed\u{a0}{}", int(reviewed_n as u64)),
-            format!("Pending\u{a0}{}", int(pending_n as u64)),
-            format!("Failed\u{a0}{}", int(failed_n as u64)),
-        ];
+        let seg_labels: Vec<String> =
+            buckets.iter().map(|(_, s, n)| format!("{s}\u{a0}{}", int(*n as u64))).collect();
         let seg_refs: Vec<&str> = seg_labels.iter().map(String::as_str).collect();
-        let cur_bucket = buckets.iter().position(|b| *b == self.label.img_filter).unwrap_or(0);
-        let jid_filter = jid.clone();
-        let status_seg = self.segmented(
-            "label-img-filter",
-            &seg_refs,
-            cur_bucket,
-            window,
-            cx,
-            Rc::new(move |this, idx, _, cx| {
-                this.request_label_img_filter(&jid_filter, buckets[idx.min(buckets.len() - 1)], cx);
-            }),
-        );
-
-        // Class filter chip strip.
+        let cur_bucket = buckets.iter().position(|(b, _, _)| *b == self.label.img_filter).unwrap_or(0);
         let class_filter = self.label.class_filter;
-        let mut class_chips = Vec::with_capacity(job.classes.len() + 1);
-        let jid_all_cls = jid.clone();
-        class_chips.push(
-            self.chip(
-                "label-cls-all",
-                "All classes",
-                class_filter.is_none(),
-                None,
-                Some(all_images.len() as u64),
-                window,
-                cx,
-                act(move |this, _, cx| this.request_label_class_filter(&jid_all_cls, None, cx)),
-            )
-            .into_any_element(),
-        );
-        for (ci, name) in job.classes.iter().enumerate() {
-            let cls_idx = ci as u32;
-            let count = all_images.iter().filter(|im| im.boxes.iter().any(|b| b.class == cls_idx)).count();
-            let jid_cls = jid.clone();
-            class_chips.push(
-                self.chip(
-                    &format!("label-cls-{ci}"),
-                    name,
-                    class_filter == Some(cls_idx),
-                    Some(cls_idx),
-                    Some(count as u64),
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
-                        let next =
-                            if this.label.class_filter == Some(cls_idx) { None } else { Some(cls_idx) };
-                        this.request_label_class_filter(&jid_cls, next, cx);
-                    }),
+        let (status_seg, class_chips) = {
+            let mut ui = self.kit(window, cx);
+            let jf = jid.clone();
+            let seg = ui.seg("label-img-filter", &seg_refs, cur_bucket, move |this, idx, cx| {
+                this.request_label_img_filter(&jf, buckets[idx.min(buckets.len() - 1)].0, cx);
+            });
+            let mut chips = Vec::with_capacity(job.classes.len() + 1);
+            let ja = jid.clone();
+            chips.push(
+                ui.chip(
+                    "label-cls-all",
+                    "All classes",
+                    class_filter.is_none(),
+                    None,
+                    Some(all_images.len() as u64),
+                    move |this, _, cx| this.request_label_class_filter(&ja, None, cx),
                 )
                 .into_any_element(),
             );
-        }
+            for (ci, name) in job.classes.iter().enumerate() {
+                let cls_idx = ci as u32;
+                let count =
+                    all_images.iter().filter(|im| im.boxes.iter().any(|b| b.class == cls_idx)).count();
+                let jc = jid.clone();
+                chips.push(
+                    ui.chip(
+                        &format!("label-cls-{ci}"),
+                        name.clone(),
+                        class_filter == Some(cls_idx),
+                        Some(cls_idx),
+                        Some(count as u64),
+                        move |this, _, cx| {
+                            let next = (this.label.class_filter != Some(cls_idx)).then_some(cls_idx);
+                            this.request_label_class_filter(&jc, next, cx);
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (seg, chips)
+        };
 
         let shown: Vec<LabelImage> =
             filter_label_images(&all_images, self.label.img_filter, self.label.class_filter)
                 .into_iter()
                 .cloned()
                 .collect();
+        let filter_bar = vstack(8.)
+            .child(hwrap(8.).justify_between().child(status_seg).child(
+                xs(
+                    t.text_tertiary,
+                    "Keys: ←/→ step · U next unlabeled · D draw · Ctrl+D dup box · P copy prev · 1–9 class · Del box · Ctrl+Z/⇧Z undo/redo · Ctrl+S save · A approve",
+                )
+                .wrap(),
+            ))
+            .child(hwrap(6.).children(class_chips));
 
-        let filter_bar = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(status_seg)
-                    .child(
-                        text(ty::XS, t.text_tertiary).whitespace_normal().child(
-                            "Keys: ←/→ step · U next unlabeled · D draw · Ctrl+D dup box · P copy prev · 1–9 class · Del box · Ctrl+Z/⇧Z undo/redo · Ctrl+S save · A approve",
-                        ),
-                    ),
-            )
-            .child(div().flex().flex_wrap().items_center().gap(px(6.)).children(class_chips));
-
-        // If the user has unsaved edits on an image that a concurrent SSE update moved outside the
-        // current filter, keep that dirty image open so the draft is never silently discarded.
         let dirty_outside = (self.label.editor.is_dirty()
-            && self.label.editor.job_id.as_deref() == Some(jid.as_str()))
+            && self.label.editor.job_id.as_deref() == Some(jid.as_ref()))
         .then(|| {
             let dirty_id = self.label.editor.image_id.as_deref()?;
-            if shown.iter().any(|im| im.id == dirty_id) {
-                None
-            } else {
-                all_images.iter().find(|im| im.id == dirty_id).cloned()
-            }
+            (!shown.iter().any(|im| im.id == dirty_id))
+                .then(|| all_images.iter().find(|im| im.id == dirty_id).cloned())
+                .flatten()
         })
         .flatten();
 
         if shown.is_empty() && dirty_outside.is_none() {
-            let jid_reset = jid.clone();
-            let reset = self.button(
-                "label-imgs-reset",
-                "Clear filters",
-                Btn::Secondary,
-                None,
-                window,
-                cx,
-                act(move |this, _, cx| {
-                    this.label.img_filter = LabelImageFilter::All;
-                    this.label.class_filter = None;
-                    this.label.editor.pending_switch = None;
-                    this.reconcile_selected_label_image(&jid_reset);
-                    cx.notify();
-                }),
-            );
             let busy = self.label.mutating;
             if pending_n + failed_n > 0 {
-                if busy && self.fh("label-next-unlabeled", cx).is_focused(window) {
-                    window.focus(&self.fh("label-next-unlabeled-disabled", cx));
-                } else if !busy && self.fh("label-next-unlabeled-disabled", cx).is_focused(window) {
-                    window.focus(&self.fh("label-next-unlabeled", cx));
-                }
+                sync_disabled_focus(self, "label-next-unlabeled", busy, window, cx);
             } else if self.fh("label-next-unlabeled", cx).is_focused(window)
                 || self.fh("label-next-unlabeled-disabled", cx).is_focused(window)
             {
                 window.focus(&self.fh("label-imgs-reset", cx));
             }
-            let jump_unlabeled = (pending_n + failed_n > 0).then(|| {
-                if busy {
-                    self.button_disabled(
-                        "label-next-unlabeled",
-                        "Next unlabeled",
-                        Btn::Primary,
-                        Some("icons/target.svg"),
-                        "Saving…",
-                        window,
-                        cx,
-                    )
-                    .into_any_element()
-                } else {
-                    let jid_u = jid.clone();
-                    self.button(
-                        "label-next-unlabeled",
-                        "Next unlabeled",
-                        Btn::Primary,
-                        Some("icons/target.svg"),
-                        window,
-                        cx,
-                        act(move |this, _, cx| this.request_jump_next_unlabeled(&jid_u, cx)),
-                    )
-                    .tooltip(crate::controls::tip(
-                        "Jump to the next pending or failed image in sequence",
-                        Some("U"),
-                    ))
-                    .into_any_element()
-                }
+            let mut ui = self.kit(window, cx);
+            let jr = jid.clone();
+            let reset = ui.sec("label-imgs-reset", "Clear filters", None, move |this, _, cx| {
+                this.label.img_filter = LabelImageFilter::All;
+                this.label.class_filter = None;
+                this.label.editor.pending_switch = None;
+                this.reconcile_selected_label_image(&jr);
+                cx.notify();
             });
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(filter_bar)
-                .child(
-                    panel(t).child(
-                        empty_state(
-                            t,
-                            "icons/list-filter.svg",
-                            "No images match this filter",
-                            "Switch status filter or clear the class filter to review other images.",
-                            Tone::Neutral,
-                        )
-                        .child(div().flex().items_center().gap(px(8.)).child(reset).children(jump_unlabeled)),
-                    ),
+            let jump_unlabeled = (pending_n + failed_n > 0).then(|| {
+                let ju = jid.clone();
+                ui.opt_tip(
+                    "label-next-unlabeled",
+                    "Next unlabeled",
+                    Btn::Primary,
+                    Some("icons/target.svg"),
+                    busy.then_some("Saving…"),
+                    ("Jump to the next pending or failed image in sequence", Some("U")),
+                    move |this, _, cx| this.request_jump_next_unlabeled(&ju, cx),
                 )
+                .into_any_element()
+            });
+            return vstack(12.)
+                .child(filter_bar)
+                .child(empty_panel(
+                    t,
+                    "icons/list-filter.svg",
+                    "No images match this filter",
+                    "Switch status filter or clear the class filter to review other images.",
+                    Tone::Neutral,
+                    Some(hstack(8.).child(reset).children(jump_unlabeled).into_any_element()),
+                ))
                 .into_any_element();
         }
 
-        // Resolve the active image (keeping any dirty outside-filter image visible until resolved)
-        // and sync the interactive editor.
         let (cur_pos, active) = if let Some(dirty_im) = dirty_outside {
             (None, dirty_im)
         } else {
@@ -302,13 +221,11 @@ impl FoloApp {
             self.label.selected_box = None;
         }
         self.label.editor.sync_image(&jid, &active, job.classes.len(), self.label.mutating);
-        let draft_boxes = self.label.editor.draft.clone();
-        let draft_rev = self.label.editor.draft_revision();
-        let dirty = self.label.editor.is_dirty();
-        let can_undo = self.label.editor.can_undo();
-        let can_redo = self.label.editor.can_redo();
-        let changed_elsewhere = self.label.editor.changed_elsewhere;
-        let has_pending_switch = self.label.editor.pending_switch.is_some();
+        let (draft_boxes, draft_rev) = (self.label.editor.draft.clone(), self.label.editor.draft_revision());
+        let (dirty, can_undo, can_redo) =
+            (self.label.editor.is_dirty(), self.label.editor.can_undo(), self.label.editor.can_redo());
+        let (changed_elsewhere, has_pending_switch) =
+            (self.label.editor.changed_elsewhere, self.label.editor.pending_switch.is_some());
 
         let sel_box = self
             .label
@@ -320,182 +237,36 @@ impl FoloApp {
             self.label.selected_box = None;
         }
 
-        // Toolbar above the image stage.
-        let jid_prev = jid.clone();
-        let prev_btn = self.icon_button(
-            "label-prev",
-            "icons/chevron-left.svg",
-            "Previous image (←)",
-            window,
-            cx,
-            act(move |this, _, cx| this.request_step_label_image(&jid_prev, -1, cx)),
-        );
-        let jid_next = jid.clone();
-        let next_btn = self.icon_button(
-            "label-next",
-            "icons/chevron-right.svg",
-            "Next image (→)",
-            window,
-            cx,
-            act(move |this, _, cx| this.request_step_label_image(&jid_next, 1, cx)),
-        );
-        let counter = match cur_pos {
-            Some(pos) => format!("{} of {}", int(pos as u64 + 1), int(shown.len() as u64)),
-            None => "Outside filter".to_string(),
+        let counter: SharedString = match cur_pos {
+            Some(pos) => format!("{} of {}", int(pos as u64 + 1), int(shown.len() as u64)).into(),
+            None => "Outside filter".into(),
         };
-
-        let locked = active.status == LabelImageStatus::Labeling;
-        let busy = self.label.mutating;
-
-        // Tool switch: Select (click box / drag empty to draw) vs Draw (drag anywhere to draw).
-        let tool_idx = if self.label.editor.tool == EditTool::Draw { 1 } else { 0 };
-        let tool_seg = self
-            .segmented(
-                "label-edit-tool",
-                &["Select", "Draw"],
-                tool_idx,
-                window,
-                cx,
-                Rc::new(|this, idx, _, cx| {
-                    this.label.editor.cancel_draw();
-                    this.label.editor.cancel_transform();
-                    this.label.editor.tool = if idx == 1 { EditTool::Draw } else { EditTool::Select };
-                    cx.notify();
-                }),
-            )
-            .tooltip(crate::controls::tip(
-                "Select boxes or drag on empty space to draw; Draw mode lets you drag overlapping boxes (D)",
-                None,
-            ));
-
-        let undo_disabled = !can_undo || locked || busy;
-        let redo_disabled = !can_redo || locked || busy;
-        let next_unlabeled_disabled = busy;
-        let dup_disabled = sel_box.is_none() || locked || busy;
+        let (locked, busy) = (active.status == LabelImageStatus::Labeling, self.label.mutating);
         let prev_labeled = previous_labeled_frame(&all_images, &active.id);
-        let copy_prev_disabled = prev_labeled.is_none() || locked || busy;
-        let discard_disabled = !dirty || busy;
-        let save_disabled = !dirty || locked || busy;
+        let (undo_dis, redo_dis, dup_dis, copy_prev_dis, discard_dis, save_dis) = (
+            !can_undo || locked || busy,
+            !can_redo || locked || busy,
+            sel_box.is_none() || locked || busy,
+            prev_labeled.is_none() || locked || busy,
+            !dirty || busy,
+            !dirty || locked || busy,
+        );
         for (key, disabled) in [
-            ("label-undo", undo_disabled),
-            ("label-redo", redo_disabled),
-            ("label-next-unlabeled", next_unlabeled_disabled),
-            ("label-dup-box", dup_disabled),
-            ("label-copy-prev", copy_prev_disabled),
-            ("label-discard", discard_disabled),
-            ("label-save", save_disabled),
+            ("label-undo", undo_dis),
+            ("label-redo", redo_dis),
+            ("label-next-unlabeled", busy),
+            ("label-dup-box", dup_dis),
+            ("label-copy-prev", copy_prev_dis),
+            ("label-discard", discard_dis),
+            ("label-save", save_dis),
         ] {
-            let dis_key = format!("{key}-disabled");
-            if disabled && self.fh(key, cx).is_focused(window) {
-                window.focus(&self.fh(dis_key, cx));
-            } else if !disabled && self.fh(&dis_key, cx).is_focused(window) {
-                window.focus(&self.fh(key, cx));
-            }
+            sync_disabled_focus(self, key, disabled, window, cx);
         }
-        let undo_depth = self.label.editor.undo.len();
-        let redo_depth = self.label.editor.redo.len();
-        let undo_btn = if undo_disabled {
-            self.button_disabled(
-                "label-undo",
-                "Undo",
-                Btn::Secondary,
-                None,
-                if locked { "Agent is labeling this image" } else { "Nothing to undo (Ctrl+Z)" },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-undo",
-                "Undo",
-                Btn::Secondary,
-                None,
-                window,
-                cx,
-                act(move |this, _, cx| this.undo_label_edit(&j, &im_id, cx)),
-            )
-            .tooltip(crate::controls::tip(format!("Undo ({undo_depth} available)"), Some("Ctrl Z")))
-        };
 
-        let redo_btn = if redo_disabled {
-            self.button_disabled(
-                "label-redo",
-                "Redo",
-                Btn::Secondary,
-                None,
-                if locked { "Agent is labeling this image" } else { "Nothing to redo (Ctrl+Shift+Z)" },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-redo",
-                "Redo",
-                Btn::Secondary,
-                None,
-                window,
-                cx,
-                act(move |this, _, cx| this.redo_label_edit(&j, &im_id, cx)),
-            )
-            .tooltip(crate::controls::tip(format!("Redo ({redo_depth} available)"), Some("Ctrl Shift Z")))
-        };
-
-        let discard_btn = if discard_disabled {
-            self.button_disabled(
-                "label-discard",
-                "Discard",
-                Btn::Secondary,
-                Some("icons/x.svg"),
-                if busy { "Saving…" } else { "No unsaved edits" },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-discard",
-                "Discard",
-                Btn::Secondary,
-                Some("icons/x.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.discard_label_edits(&j, &im_id, cx)),
-            )
-            .tooltip(crate::controls::tip("Revert unsaved edits (undoable with Ctrl+Z)", None))
-        };
-
-        let save_btn = if save_disabled {
-            self.button_disabled(
-                "label-save",
-                if busy { "Saving…" } else { "Save" },
-                if dirty { Btn::Primary } else { Btn::Secondary },
-                Some("icons/check.svg"),
-                if !dirty {
-                    "No unsaved edits (Ctrl+S)"
-                } else if locked {
-                    "Agent is labeling this image"
-                } else {
-                    "Saving…"
-                },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-save",
-                "Save",
-                Btn::Primary,
-                Some("icons/check.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.save_label_edits(&j, &im_id, false, cx)),
-            )
-            .tooltip(crate::controls::tip("Save box edits and stay on this image", Some("Ctrl S")))
-        };
-
+        let (undo_depth, redo_depth) = (self.label.editor.undo.len(), self.label.editor.redo.len());
+        let (tool_idx, show_boxes) =
+            (usize::from(self.label.editor.tool == EditTool::Draw), self.label.show_boxes);
+        let prev_file = prev_labeled.map(|p| p.file.clone()).unwrap_or_default();
         let approve_label = if dirty {
             "Save & next"
         } else if active.status == LabelImageStatus::Labeled && active.reviewed {
@@ -503,296 +274,248 @@ impl FoloApp {
         } else {
             "Approve"
         };
-        let approve_btn = if locked || busy {
-            self.button_disabled(
-                "label-approve",
-                approve_label,
-                if dirty || !active.reviewed { Btn::Primary } else { Btn::Secondary },
-                Some("icons/check.svg"),
-                if locked { "Agent is labeling this image" } else { "Saving…" },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-approve",
-                approve_label,
-                if !dirty && !active.reviewed { Btn::Primary } else { Btn::Secondary },
-                Some("icons/check.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.approve_label_image(&j, &im_id, true, cx)),
-            )
-            .tooltip(crate::controls::tip(
-                if dirty {
-                    "Save edits, mark reviewed, and open next image"
-                } else {
-                    "Mark reviewed and open next image"
-                },
-                Some("A"),
-            ))
+        let locked_why = |other: &'static str| if locked { "Agent is labeling this image" } else { other };
+        let locked_busy_why = |other: &'static str| {
+            if locked {
+                "Agent is labeling this image"
+            } else if busy {
+                "Saving…"
+            } else {
+                other
+            }
         };
-
-        let next_unlabeled_btn = if next_unlabeled_disabled {
-            self.button_disabled(
-                "label-next-unlabeled",
-                "Next unlabeled",
+        let iid: SharedString = active.id.clone().into();
+        let review_header = {
+            let mut ui = self.kit(window, cx);
+            type ImgFn = fn(&mut FoloApp, &str, &str, &mut Context<FoloApp>);
+            let mut img_opt = |k: &str,
+                               l: &'static str,
+                               kind: Btn,
+                               ic: super::Opt,
+                               off: super::Opt,
+                               hint: (SharedString, super::Opt),
+                               f: ImgFn| {
+                let (j, i) = (jid.clone(), iid.clone());
+                ui.opt_tip(k, l, kind, ic, off, hint, move |this, _, cx| f(this, &j, &i, cx))
+            };
+            let undo_off = undo_dis.then(|| locked_why("Nothing to undo (Ctrl+Z)"));
+            let redo_off = redo_dis.then(|| locked_why("Nothing to redo (Ctrl+Shift+Z)"));
+            let disc_off = discard_dis.then_some(if busy { "Saving…" } else { "No unsaved edits" });
+            let save_off =
+                save_dis.then(|| if !dirty { "No unsaved edits (Ctrl+S)" } else { locked_why("Saving…") });
+            let dup_off = dup_dis.then(|| locked_busy_why("Select a box to duplicate (Ctrl+D)"));
+            let prev_off =
+                copy_prev_dis.then(|| locked_busy_why("No earlier labeled image with boxes to copy (P)"));
+            let undo_btn = img_opt(
+                "label-undo",
+                "Undo",
                 Btn::Secondary,
-                Some("icons/target.svg"),
-                "Saving…",
-                window,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            let jid_unlabeled = jid.clone();
-            self.button(
-                "label-next-unlabeled",
-                "Next unlabeled",
+                None,
+                undo_off,
+                (format!("Undo ({undo_depth} available)").into(), Some("Ctrl Z")),
+                FoloApp::undo_label_edit,
+            );
+            let redo_btn = img_opt(
+                "label-redo",
+                "Redo",
                 Btn::Secondary,
-                Some("icons/target.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.request_jump_next_unlabeled(&jid_unlabeled, cx)),
-            )
-            .tooltip(crate::controls::tip("Jump to the next pending or failed image in sequence", Some("U")))
-            .into_any_element()
-        };
-        let jid_skip = jid.clone();
-        let skip_btn = self.button(
-            "label-skip",
-            "Skip",
-            Btn::Secondary,
-            Some("icons/arrow-right.svg"),
-            window,
-            cx,
-            act(move |this, _, cx| this.request_step_label_image(&jid_skip, 1, cx)),
-        );
-        let dup_box_btn = if dup_disabled {
-            self.button_disabled(
+                None,
+                redo_off,
+                (format!("Redo ({redo_depth} available)").into(), Some("Ctrl Shift Z")),
+                FoloApp::redo_label_edit,
+            );
+            let discard_btn = img_opt(
+                "label-discard",
+                "Discard",
+                Btn::Secondary,
+                Some("icons/x.svg"),
+                disc_off,
+                ("Revert unsaved edits (undoable with Ctrl+Z)".into(), None),
+                FoloApp::discard_label_edits,
+            );
+            let save_btn = img_opt(
+                "label-save",
+                if save_dis && busy { "Saving…" } else { "Save" },
+                if dirty { Btn::Primary } else { Btn::Secondary },
+                Some("icons/check.svg"),
+                save_off,
+                ("Save box edits and stay on this image".into(), Some("Ctrl S")),
+                |this, j, i, cx| this.save_label_edits(j, i, false, cx),
+            );
+            let dup_box_btn = img_opt(
                 "label-dup-box",
                 "Duplicate",
                 Btn::Secondary,
                 Some("icons/copy.svg"),
-                if locked {
-                    "Agent is labeling this image"
-                } else if busy {
-                    "Saving…"
-                } else {
-                    "Select a box to duplicate (Ctrl+D)"
-                },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            self.button(
-                "label-dup-box",
-                "Duplicate",
-                Btn::Secondary,
-                Some("icons/copy.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.duplicate_selected_label_box(&j, &im_id, cx)),
-            )
-            .tooltip(crate::controls::tip("Duplicate selected box with edge-aware offset", Some("Ctrl D")))
-        };
-        let copy_prev_btn = if copy_prev_disabled {
-            self.button_disabled(
+                dup_off,
+                ("Duplicate selected box with edge-aware offset".into(), Some("Ctrl D")),
+                FoloApp::duplicate_selected_label_box,
+            );
+            let copy_prev_btn = img_opt(
                 "label-copy-prev",
                 "Copy prev",
                 Btn::Secondary,
                 Some("icons/layers.svg"),
-                if locked {
-                    "Agent is labeling this image"
-                } else if busy {
-                    "Saving…"
-                } else {
-                    "No earlier labeled image with boxes to copy (P)"
-                },
-                window,
-                cx,
-            )
-        } else {
-            let (j, im_id) = (jid.clone(), active.id.clone());
-            let prev_file = prev_labeled.map(|p| p.file.clone()).unwrap_or_default();
-            self.button(
-                "label-copy-prev",
-                "Copy prev",
-                Btn::Secondary,
-                Some("icons/layers.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.copy_prev_frame_label_boxes(&j, &im_id, cx)),
-            )
-            .tooltip(crate::controls::tip(
-                format!("Copy boxes from {prev_file} (scales if dimensions differ)"),
-                Some("P"),
-            ))
-        };
-        let boxes_btn = self.icon_button(
-            "label-toggle-boxes",
-            if self.label.show_boxes { "icons/eye.svg" } else { "icons/eye-off.svg" },
-            "Toggle boxes (B)",
-            window,
-            cx,
-            act(|this, _, cx| {
-                this.label.show_boxes = !this.label.show_boxes;
-                if !this.label.show_boxes {
+                prev_off,
+                (format!("Copy boxes from {prev_file} (scales if dimensions differ)").into(), Some("P")),
+                FoloApp::copy_prev_frame_label_boxes,
+            );
+            let approve_tip = if dirty {
+                "Save edits, mark reviewed, and open next image"
+            } else {
+                "Mark reviewed and open next image"
+            };
+            let approve_btn = if locked || busy {
+                ui.dis(
+                    "label-approve",
+                    approve_label,
+                    if dirty || !active.reviewed { Btn::Primary } else { Btn::Secondary },
+                    Some("icons/check.svg"),
+                    locked_why("Saving…"),
+                )
+            } else {
+                img_opt(
+                    "label-approve",
+                    approve_label,
+                    if !dirty && !active.reviewed { Btn::Primary } else { Btn::Secondary },
+                    Some("icons/check.svg"),
+                    None,
+                    (approve_tip.into(), Some("A")),
+                    |this, j, i, cx| this.approve_label_image(j, i, true, cx),
+                )
+            };
+            let step_ico = |ui: &mut super::ScreenUi<'_, '_, '_, '_>, k, ic, h, d| {
+                let j = jid.clone();
+                ui.ico(k, ic, h, move |this, _, cx| this.request_step_label_image(&j, d, cx))
+            };
+            let prev_btn =
+                step_ico(&mut ui, "label-prev", "icons/chevron-left.svg", "Previous image (←)", -1);
+            let next_btn = step_ico(&mut ui, "label-next", "icons/chevron-right.svg", "Next image (→)", 1);
+            let tool_seg = ui
+                .seg("label-edit-tool", &["Select", "Draw"], tool_idx, |this, idx, cx| {
+                    this.label.editor.cancel_draw();
                     this.label.editor.cancel_transform();
+                    this.label.editor.tool = if idx == 1 { EditTool::Draw } else { EditTool::Select };
+                    cx.notify();
+                })
+                .tooltip(tip("Select boxes or drag on empty space to draw; Draw mode lets you drag overlapping boxes (D)", None));
+            let (j_unlab, j_skip) = (jid.clone(), jid.clone());
+            let next_unlabeled_btn = ui.opt_tip(
+                "label-next-unlabeled",
+                "Next unlabeled",
+                Btn::Secondary,
+                Some("icons/target.svg"),
+                busy.then_some("Saving…"),
+                ("Jump to the next pending or failed image in sequence", Some("U")),
+                move |this, _, cx| this.request_jump_next_unlabeled(&j_unlab, cx),
+            );
+            let skip_btn = ui.sec("label-skip", "Skip", Some("icons/arrow-right.svg"), move |this, _, cx| {
+                this.request_step_label_image(&j_skip, 1, cx)
+            });
+            let boxes_btn = ui.ico(
+                "label-toggle-boxes",
+                if show_boxes { "icons/eye.svg" } else { "icons/eye-off.svg" },
+                "Toggle boxes (B)",
+                |this, _, cx| {
+                    this.label.show_boxes = !this.label.show_boxes;
+                    if !this.label.show_boxes {
+                        this.label.editor.cancel_transform();
+                    }
+                    cx.notify();
+                },
+            );
+            let [zoom_out, zoom_in] = [
+                ("label-zoom-out", "icons/zoom-out.svg", "Zoom out (-)", 1.0 / 1.4),
+                ("label-zoom-in", "icons/zoom-in.svg", "Zoom in (+)", 1.4),
+            ]
+            .map(|(k, ic, h, factor)| {
+                ui.ico(k, ic, h, move |this, _, cx| {
+                    (this.label.zoom, this.label.pan) = zoom_step(this.label.zoom, this.label.pan, factor);
+                    cx.notify();
+                })
+            });
+            let del_box_btn = match (sel_box, locked || busy) {
+                (Some(_), false) => {
+                    let (j, i) = (jid.clone(), iid.clone());
+                    ui.btn(
+                        "label-del-box",
+                        "Delete box",
+                        Btn::Danger,
+                        Some("icons/trash-2.svg"),
+                        move |this, _, cx| this.delete_selected_label_box(&j, &i, cx),
+                    )
                 }
-                cx.notify();
-            }),
-        );
-        let zoom_out = self.icon_button(
-            "label-zoom-out",
-            "icons/zoom-out.svg",
-            "Zoom out (-)",
-            window,
-            cx,
-            act(|this, _, cx| {
-                (this.label.zoom, this.label.pan) = zoom_step(this.label.zoom, this.label.pan, 1.0 / 1.4);
-                cx.notify();
-            }),
-        );
-        let zoom_in = self.icon_button(
-            "label-zoom-in",
-            "icons/zoom-in.svg",
-            "Zoom in (+)",
-            window,
-            cx,
-            act(|this, _, cx| {
-                (this.label.zoom, this.label.pan) = zoom_step(this.label.zoom, this.label.pan, 1.4);
-                cx.notify();
-            }),
-        );
-
-        let del_box_btn = match (sel_box, locked || busy) {
-            (Some(_), false) => {
-                let (j, im_id) = (jid.clone(), active.id.clone());
-                self.button(
+                _ => ui.dis(
                     "label-del-box",
                     "Delete box",
-                    Btn::Danger,
+                    Btn::Secondary,
                     Some("icons/trash-2.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.delete_selected_label_box(&j, &im_id, cx)),
+                    "Select a box on the image or list to delete it",
+                ),
+            };
+            let (st_label, st_tone) = match (active.status, active.reviewed, active.source) {
+                (LabelImageStatus::Labeled, true, Some(LabelSource::Manual)) => {
+                    ("Edited · Reviewed", Tone::Success)
+                }
+                (LabelImageStatus::Labeled, true, _) => ("Reviewed", Tone::Success),
+                (LabelImageStatus::Labeled, false, _) => ("To review", Tone::Accent),
+                (LabelImageStatus::Labeling, _, _) => ("Labeling…", Tone::Accent),
+                (LabelImageStatus::Pending, _, _) => ("Pending", Tone::Neutral),
+                (LabelImageStatus::Failed, _, _) => ("Failed", Tone::Danger),
+            };
+            vstack(8.)
+                .pad_xy(14., 10.)
+                .rule_b(t)
+                .child(
+                    hstack(8.)
+                        .justify_between()
+                        .child(
+                            hstack(6.)
+                                .grow()
+                                .child(prev_btn)
+                                .child(sm_tnum(t.text_secondary, counter).nw().flex_none())
+                                .child(next_btn)
+                                .child(
+                                    sm(t.text_primary, active.file.clone())
+                                        .med()
+                                        .min_w_0()
+                                        .flex_shrink()
+                                        .ellipsis()
+                                        .max_w(px(240.)),
+                                )
+                                .child(div().flex_none().child(badge(t, st_label, st_tone)))
+                                .children(
+                                    dirty
+                                        .then(|| div().flex_none().child(badge(t, "Unsaved", Tone::Warning))),
+                                ),
+                        )
+                        .child(
+                            hstack(6.)
+                                .flex_none()
+                                .child(next_unlabeled_btn)
+                                .child(skip_btn)
+                                .child(approve_btn),
+                        ),
                 )
-            }
-            _ => self.button_disabled(
-                "label-del-box",
-                "Delete box",
-                Btn::Secondary,
-                Some("icons/trash-2.svg"),
-                "Select a box on the image or list to delete it",
-                window,
-                cx,
-            ),
+                .child(
+                    hwrap(6.)
+                        .justify_between()
+                        .child(
+                            hwrap(6.)
+                                .child(tool_seg)
+                                .child(undo_btn)
+                                .child(redo_btn)
+                                .child(dup_box_btn)
+                                .child(copy_prev_btn)
+                                .child(boxes_btn)
+                                .child(zoom_out)
+                                .child(zoom_in)
+                                .child(del_box_btn),
+                        )
+                        .child(hstack(6.).flex_none().child(discard_btn).child(save_btn)),
+                )
         };
 
-        let img_status_badge = match (active.status, active.reviewed, active.source) {
-            (LabelImageStatus::Labeled, true, Some(LabelSource::Manual)) => {
-                badge(t, "Edited · Reviewed", Tone::Success)
-            }
-            (LabelImageStatus::Labeled, true, _) => badge(t, "Reviewed", Tone::Success),
-            (LabelImageStatus::Labeled, false, _) => badge(t, "To review", Tone::Accent),
-            (LabelImageStatus::Labeling, _, _) => badge(t, "Labeling…", Tone::Accent),
-            (LabelImageStatus::Pending, _, _) => badge(t, "Pending", Tone::Neutral),
-            (LabelImageStatus::Failed, _, _) => badge(t, "Failed", Tone::Danger),
-        };
-        let dirty_badge = dirty.then(|| badge(t, "Unsaved", Tone::Warning));
-
-        // Two stable rows so toggling dirty state never wraps controls or shifts the image stage.
-        let review_header = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(14.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(t.line_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .flex_1()
-                            .min_w_0()
-                            .child(prev_btn)
-                            .child(
-                                text(ty::SM, t.text_secondary)
-                                    .tnum()
-                                    .whitespace_nowrap()
-                                    .flex_none()
-                                    .child(counter),
-                            )
-                            .child(next_btn)
-                            .child(
-                                text(ty::SM, t.text_primary)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .min_w_0()
-                                    .flex_shrink()
-                                    .ellipsis()
-                                    .max_w(px(240.))
-                                    .child(active.file.clone()),
-                            )
-                            .child(div().flex_none().child(img_status_badge))
-                            .children(dirty_badge.map(|b| div().flex_none().child(b))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(next_unlabeled_btn)
-                            .child(skip_btn)
-                            .child(approve_btn),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(tool_seg)
-                            .child(undo_btn)
-                            .child(redo_btn)
-                            .child(dup_box_btn)
-                            .child(copy_prev_btn)
-                            .child(boxes_btn)
-                            .child(zoom_out)
-                            .child(zoom_in)
-                            .child(del_box_btn),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(discard_btn)
-                            .child(save_btn),
-                    ),
-            );
-
-        // Error, conflict, and unsaved-switch banners.
         let notices = self.label_review_notices(
             t,
             &jid,
@@ -804,8 +527,6 @@ impl FoloApp {
             window,
             cx,
         );
-
-        // Bounding-box stage canvas and right-hand box rail.
         let stage = self.label_stage(t, job, &active, &draft_boxes, &draft_rev, sel_box, cx);
         let box_rail = self.label_box_list(
             t,
@@ -820,31 +541,19 @@ impl FoloApp {
             cx,
         );
         let filmstrip = self.label_filmstrip(t, &jid, &shown, &active.id, review_w, window, cx);
-
-        let stage_area = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+        let stage_area = vstack(12.)
             .p(px(14.))
             .child(
                 div()
                     .flex()
                     .items_start()
                     .gap(px(12.))
-                    .child(div().flex_1().min_w_0().h(px(360.)).child(stage))
-                    .child(div().w(px(220.)).flex_none().h(px(360.)).child(box_rail)),
+                    .child(div().grow().h(px(360.)).child(stage))
+                    .child(w_fix(220.).h(px(360.)).child(box_rail)),
             )
             .child(filmstrip);
-
-        let stage_panel = panel(t)
-            .id("label-review-panel")
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(review_header)
-            .children(notices)
-            .child(stage_area);
-
-        div().flex().flex_col().gap(px(12.)).child(filter_bar).child(stage_panel).into_any_element()
+        let stage_panel =
+            panel_col(t).id("label-review-panel").child(review_header).children(notices).child(stage_area);
+        vstack(12.).child(filter_bar).child(stage_panel).into_any_element()
     }
 }

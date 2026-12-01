@@ -1,11 +1,11 @@
 //! The Labeling job detail screen (`Route::LabelJob(id)`): header, inline forms, image review
 //! workspace, and agent runner / logs rail.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 
-use super::{job_status, unlabeled_count};
+use super::{ScreenDivExt, empty_panel, hstack, hwrap, job_status, row, sm, unlabeled_count, vstack, w_fix};
 use crate::api::LabelImageStatus;
-use crate::app::{FoloApp, Route, act};
+use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
 use crate::screens::{detail_header, loading_rows, page_header};
 use crate::theme::{theme, ty};
@@ -17,17 +17,9 @@ impl FoloApp {
         self.ensure_label_job(id, cx);
 
         if self.label_unsupported() {
-            let header = page_header(&t, "Labeling", "Not available on this server", vec![]);
-            let body = self.label_unsupported_panel(&t, window, cx);
-            return self.page_frame(&t, header, body, cx);
+            return self.label_unsupported_frame(&t, window, cx);
         }
-        if let Some(e) = self
-            .label
-            .jobs
-            .error()
-            .or_else(|| self.label.jobs.ready().is_none().then(|| self.label_blocked_error()).flatten())
-            .cloned()
-        {
+        if let Some(e) = self.label_jobs_error() {
             let header = page_header(&t, "Labeling job", "Could not load job", vec![]);
             let body = self.error_panel(&e, "label-job-retry", window, cx);
             return self.page_frame(&t, header, body, cx);
@@ -38,25 +30,24 @@ impl FoloApp {
             return self.page_frame(&t, header, body, cx);
         };
         let Some(job) = jobs.iter().find(|j| j.id == id).cloned() else {
-            let back = self.button(
-                "label-not-found-back",
-                "All labeling jobs",
-                Btn::Secondary,
-                Some("icons/arrow-left.svg"),
-                window,
-                cx,
-                act(|this, w, cx| this.navigate(Route::LabelJobs, w, cx)),
-            );
-            let header = page_header(&t, "Labeling job", "Not found", vec![back.into_any_element()]);
-            let body = panel(&t)
-                .child(empty_state(
-                    &t,
-                    "icons/circle-alert.svg",
-                    "Labeling job not found",
-                    &format!("No labeling job `{id}` exists on this server."),
-                    Tone::Neutral,
-                ))
+            let back = self
+                .kit(window, cx)
+                .sec(
+                    "label-not-found-back",
+                    "All labeling jobs",
+                    Some("icons/arrow-left.svg"),
+                    |this, w, cx| this.navigate(Route::LabelJobs, w, cx),
+                )
                 .into_any_element();
+            let header = page_header(&t, "Labeling job", "Not found", vec![back]);
+            let body = empty_panel(
+                &t,
+                "icons/circle-alert.svg",
+                "Labeling job not found",
+                &format!("No labeling job `{id}` exists on this server."),
+                Tone::Neutral,
+                None,
+            );
             return self.page_frame(&t, header, body, cx);
         };
 
@@ -64,10 +55,7 @@ impl FoloApp {
             imgs.iter().filter(|i| i.status == LabelImageStatus::Labeled && i.reviewed).count() as u64
         });
         let (st_label, st_tone, st_kind) = job_status(&job);
-        let title_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
+        let title_row = hstack(8.)
             .min_w_0()
             .child(text(ty::XL, t.text_primary).ellipsis().child(job.name.clone()))
             .child(status_mark(st_kind, st_kind.hue(&t), format!("label-hd-{}", job.id)))
@@ -83,38 +71,10 @@ impl FoloApp {
             facts.push(format!("{} / {} reviewed", int(rev), int(job.counts.labeled)));
         }
         facts.push(counted(job.classes.len() as u64, "class", "classes"));
-        let made_link = job.dataset_id.as_ref().and_then(|ds_id| {
+        let made_ds = job.dataset_id.as_ref().and_then(|ds_id| {
             let ds = self.store.dataset_summary(ds_id)?;
-            let target = ds.id.clone();
-            let label = format!("Dataset: {}", ds.name);
-            Some(self.button(
-                "label-open-ds",
-                &label,
-                Btn::Secondary,
-                Some("icons/database.svg"),
-                window,
-                cx,
-                act(move |this, w, cx| this.navigate(Route::Dataset(target.clone()), w, cx)),
-            ))
+            Some((ds.id.clone(), format!("Dataset: {}", ds.name)))
         });
-        let subtitle = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(text(ty::SM, t.text_secondary).child(facts.join(" · ")))
-            .children(made_link);
-
-        let jid_add = job.id.clone();
-        let add_btn = self.button(
-            "label-add-folder",
-            "Add folder",
-            Btn::Secondary,
-            Some("icons/folder-open.svg"),
-            window,
-            cx,
-            act(move |this, w, cx| this.open_add_label_folder(&jid_add, w, cx)),
-        );
 
         let export_why = if job.status.is_active() {
             Some("Wait for the agent to finish before exporting")
@@ -123,73 +83,61 @@ impl FoloApp {
         } else {
             None
         };
-        let export_primary = export_why.is_none() && job.counts.images > 0 && unlabeled_count(&job) == 0;
-        let export_variant = if export_primary { Btn::Primary } else { Btn::Secondary };
-        let export_btn = match export_why {
-            Some(why) => self.button_disabled(
-                "label-export-open",
-                "Create dataset",
-                export_variant,
-                Some("icons/database.svg"),
-                why,
-                window,
-                cx,
-            ),
-            None => {
-                let job_for_export = job.clone();
-                self.button(
-                    "label-export-open",
-                    "Create dataset",
-                    export_variant,
-                    Some("icons/database.svg"),
-                    window,
-                    cx,
-                    act(move |this, w, cx| this.open_export_label_dataset(&job_for_export, w, cx)),
-                )
-            }
+        let export_variant = if export_why.is_none() && job.counts.images > 0 && unlabeled_count(&job) == 0 {
+            Btn::Primary
+        } else {
+            Btn::Secondary
         };
-
         let confirming_del = self.label.confirm_delete_job.as_deref() == Some(job.id.as_str());
         let busy_del = self.label.busy.contains(&job.id);
+        let mut ui = self.kit(window, cx);
+        let made_link = made_ds.map(|(target, label)| {
+            ui.sec("label-open-ds", label, Some("icons/database.svg"), move |this, w, cx| {
+                this.navigate(Route::Dataset(target.clone()), w, cx)
+            })
+        });
+        let jid_add = job.id.clone();
+        let add_btn =
+            ui.sec("label-add-folder", "Add folder", Some("icons/folder-open.svg"), move |this, w, cx| {
+                this.open_add_label_folder(&jid_add, w, cx)
+            });
+        let job_for_export = job.clone();
+        let export_btn = ui.opt(
+            "label-export-open",
+            "Create dataset",
+            export_variant,
+            Some("icons/database.svg"),
+            export_why,
+            move |this, w, cx| this.open_export_label_dataset(&job_for_export, w, cx),
+        );
         let del_btn = if job.status.is_active() {
-            self.button_disabled(
+            ui.dis(
                 "label-del-job",
                 "Delete",
                 Btn::Secondary,
                 Some("icons/trash-2.svg"),
                 "Stop the active agent run before deleting this job",
-                window,
-                cx,
             )
         } else if busy_del {
-            self.button_disabled("label-del-job", "Deleting…", Btn::Danger, None, "Deleting job", window, cx)
-        } else if confirming_del {
-            let jid = job.id.clone();
-            self.button(
-                "label-del-job",
-                "Confirm delete",
-                Btn::Danger,
-                Some("icons/trash-2.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.delete_label_job(&jid, cx)),
-            )
+            ui.dis("label-del-job", "Deleting…", Btn::Danger, None, "Deleting job")
         } else {
             let jid = job.id.clone();
-            self.button(
+            ui.btn(
                 "label-del-job",
-                "Delete",
-                Btn::Secondary,
+                if confirming_del { "Confirm delete" } else { "Delete" },
+                if confirming_del { Btn::Danger } else { Btn::Secondary },
                 Some("icons/trash-2.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| {
-                    this.label.confirm_delete_job = Some(jid.clone());
-                    cx.notify();
-                }),
+                move |this, _, cx| {
+                    if confirming_del {
+                        this.delete_label_job(&jid, cx);
+                    } else {
+                        this.label.confirm_delete_job = Some(jid.clone());
+                        cx.notify();
+                    }
+                },
             )
         };
-
+        let subtitle = hwrap(8.).child(sm(t.text_secondary, facts.join(" · "))).children(made_link);
         let header = detail_header(
             &t,
             title_row,
@@ -216,20 +164,12 @@ impl FoloApp {
         let review_w = if stacked { content_w } else { (content_w - rail_w - 16.).max(240.) };
         let main = self.label_review_workspace(&t, &job, review_w, window, cx);
         let rail = self.label_agent_rail(&t, &job, window, cx);
-
         let workspace = if stacked {
-            div().flex().flex_col().gap(px(16.)).child(main).child(rail)
+            vstack(16.).child(main).child(rail)
         } else {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(16.))
-                .child(div().flex_1().min_w_0().child(main))
-                .child(div().w(px(rail_w)).flex_none().min_w_0().child(rail))
+            row(16.).items_start().child(div().grow().child(main)).child(w_fix(rail_w).min_w_0().child(rail))
         };
-
-        let body =
-            div().flex().flex_col().gap(px(16.)).children(add_form).children(export_form).child(workspace);
+        let body = vstack(16.).children(add_form).children(export_form).child(workspace);
         self.page_frame(&t, header, body, cx)
     }
 }

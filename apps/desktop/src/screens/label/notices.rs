@@ -1,13 +1,57 @@
 //! Inline error, remote-edit conflict, and unsaved-switch banners inside the Agent Labeling review
 //! workspace.
 
-use folo_ui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::prelude::FluentBuilder;
+use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window, div, px};
 
+use super::{ScreenDivExt, Str, hstack, hwrap, sm};
 use crate::api::LabelImage;
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::controls::Btn;
-use crate::theme::{Theme, radius, ty};
+use crate::theme::{Theme, radius};
 use crate::ui::*;
+
+fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl Str) -> AnyElement {
+    hstack(8.)
+        .mx(px(14.))
+        .mt(px(10.))
+        .p(px(10.))
+        .rounded(px(radius::MD))
+        .bg(t_bg)
+        .child(div().flex_none().child(icon(ic, 14., ic_c)))
+        .child(sm(fg, msg).grow().wrap())
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_notice(
+    t: &Theme,
+    bordered: bool,
+    min_w: f32,
+    ic: &'static str,
+    bold: bool,
+    msg: impl Str,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
+    hwrap(8.)
+        .mx(px(14.))
+        .mt(px(10.))
+        .p(px(10.))
+        .rounded(px(radius::MD))
+        .bg(t.warning_muted)
+        .when(bordered, |d| d.border_1().border_color(t.warning_solid))
+        .justify_between()
+        .child(
+            hstack(8.)
+                .flex_1()
+                .min_w(px(min_w))
+                .max_w_full()
+                .child(div().flex_none().child(icon(ic, 14., t.warning_solid)))
+                .child(sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap()),
+        )
+        .child(hwrap(6.).flex_none().max_w_full().children(actions))
+        .into_any_element()
+}
 
 impl FoloApp {
     #[allow(clippy::too_many_arguments)]
@@ -25,232 +69,97 @@ impl FoloApp {
     ) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         if let Some(err) = &active.error {
-            notices.push(
-                div()
-                    .mx(px(14.))
-                    .mt(px(10.))
-                    .p(px(10.))
-                    .rounded(px(radius::MD))
-                    .bg(t.danger_muted)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_none().child(icon("icons/circle-alert.svg", 14., t.danger_solid)))
-                    .child(
-                        text(ty::SM, t.danger_text).flex_1().min_w_0().whitespace_normal().child(err.clone()),
-                    )
-                    .into_any_element(),
-            );
+            notices.push(simple_notice(
+                t.danger_muted,
+                "icons/circle-alert.svg",
+                t.danger_solid,
+                t.danger_text,
+                err.clone(),
+            ));
         }
         if let Some(err) = &self.label.review_error {
-            notices.push(
-                div()
-                    .mx(px(14.))
-                    .mt(px(10.))
-                    .p(px(10.))
-                    .rounded(px(radius::MD))
-                    .bg(t.warning_muted)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_none().child(icon("icons/triangle-alert.svg", 14., t.warning_solid)))
-                    .child(
-                        text(ty::SM, t.warning_text)
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(err.message.clone()),
-                    )
-                    .into_any_element(),
-            );
+            notices.push(simple_notice(
+                t.warning_muted,
+                "icons/triangle-alert.svg",
+                t.warning_solid,
+                t.warning_text,
+                err.message.clone(),
+            ));
         }
+        let mut ui = self.kit(window, cx);
+        let locked_or_busy = if locked {
+            Some("Agent is labeling this image")
+        } else if busy {
+            Some("Saving…")
+        } else {
+            None
+        };
+        let busy_off = busy.then_some("Saving…");
         if changed_elsewhere {
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());
             let (j_ld, i_ld) = (jid.to_string(), active.id.clone());
-            let overwrite_btn = if busy || locked {
-                self.button_disabled(
+            let overwrite_btn = ui
+                .opt(
                     "label-overwrite-edits",
                     "Overwrite server boxes",
                     Btn::Primary,
-                    None,
-                    if locked { "Agent is labeling this image" } else { "Saving…" },
-                    window,
-                    cx,
+                    if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
+                    locked_or_busy,
+                    move |this, _, cx| this.save_label_edits_overwrite(&j_ov, &i_ov, cx),
                 )
-            } else {
-                self.button(
-                    "label-overwrite-edits",
-                    "Overwrite server boxes",
-                    Btn::Primary,
-                    Some("icons/check.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.save_label_edits_overwrite(&j_ov, &i_ov, cx)),
-                )
-            };
-            let load_btn = if busy {
-                self.button_disabled(
+                .into_any_element();
+            let load_btn = ui
+                .opt(
                     "label-load-server",
                     "Load server boxes",
                     Btn::Secondary,
                     None,
-                    "Saving…",
-                    window,
-                    cx,
+                    busy_off,
+                    move |this, _, cx| this.discard_label_edits(&j_ld, &i_ld, cx),
                 )
-            } else {
-                self.button(
-                    "label-load-server",
-                    "Load server boxes",
-                    Btn::Secondary,
-                    None,
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.discard_label_edits(&j_ld, &i_ld, cx)),
-                )
-            };
-            notices.push(
-                div()
-                    .mx(px(14.))
-                    .mt(px(10.))
-                    .p(px(10.))
-                    .rounded(px(radius::MD))
-                    .bg(t.warning_muted)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_1()
-                            .min_w(px(200.))
-                            .max_w_full()
-                            .child(div().flex_none().child(icon("icons/info.svg", 14., t.warning_solid)))
-                            .child(
-                                text(ty::SM, t.warning_text)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child("Boxes changed on the server while you edited. Choose whether to overwrite with your draft or load the latest server boxes."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .flex_none()
-                            .max_w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(load_btn)
-                            .child(overwrite_btn),
-                    )
-                    .into_any_element(),
-            );
+                .into_any_element();
+            notices.push(action_notice(
+                t,
+                false,
+                200.,
+                "icons/info.svg",
+                false,
+                "Boxes changed on the server while you edited. Choose whether to overwrite with your draft or load the latest server boxes.",
+                vec![load_btn, overwrite_btn],
+            ));
         }
         if has_pending_switch {
-            let j_save = jid.to_string();
-            let j_disc = jid.to_string();
-            let save_cont = if busy || locked {
-                self.button_disabled(
+            let (j_save, j_disc) = (jid.to_string(), jid.to_string());
+            let save_cont = ui
+                .opt(
                     "label-sw-save",
                     "Save & continue",
                     Btn::Primary,
-                    None,
-                    if locked { "Agent is labeling this image" } else { "Saving…" },
-                    window,
-                    cx,
+                    if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
+                    locked_or_busy,
+                    move |this, _, cx| this.resolve_pending_label_switch(&j_save, true, cx),
                 )
-            } else {
-                self.button(
-                    "label-sw-save",
-                    "Save & continue",
-                    Btn::Primary,
-                    Some("icons/check.svg"),
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.resolve_pending_label_switch(&j_save, true, cx)),
-                )
-            };
-            let disc_cont = if busy {
-                self.button_disabled("label-sw-discard", "Discard", Btn::Danger, None, "Saving…", window, cx)
-            } else {
-                self.button(
-                    "label-sw-discard",
-                    "Discard",
-                    Btn::Danger,
-                    None,
-                    window,
-                    cx,
-                    act(move |this, _, cx| this.resolve_pending_label_switch(&j_disc, false, cx)),
-                )
-            };
-            let stay_btn = self.button(
-                "label-sw-stay",
-                "Stay",
-                Btn::Secondary,
-                None,
-                window,
-                cx,
-                act(|this, _, cx| {
+                .into_any_element();
+            let disc_cont = ui
+                .opt("label-sw-discard", "Discard", Btn::Danger, None, busy_off, move |this, _, cx| {
+                    this.resolve_pending_label_switch(&j_disc, false, cx)
+                })
+                .into_any_element();
+            let stay_btn = ui
+                .btn("label-sw-stay", "Stay", Btn::Secondary, None, |this, _, cx| {
                     this.label.editor.pending_switch = None;
                     cx.notify();
-                }),
-            );
-            notices.push(
-                div()
-                    .mx(px(14.))
-                    .mt(px(10.))
-                    .p(px(10.))
-                    .rounded(px(radius::MD))
-                    .bg(t.warning_muted)
-                    .border_1()
-                    .border_color(t.warning_solid)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_1()
-                            .min_w(px(180.))
-                            .max_w_full()
-                            .child(div().flex_none().child(icon(
-                                "icons/triangle-alert.svg",
-                                14.,
-                                t.warning_solid,
-                            )))
-                            .child(
-                                text(ty::SM, t.warning_text)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(format!("Unsaved box edits on {}.", active.file)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .flex_none()
-                            .max_w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(stay_btn)
-                            .child(disc_cont)
-                            .child(save_cont),
-                    )
-                    .into_any_element(),
-            );
+                })
+                .into_any_element();
+            notices.push(action_notice(
+                t,
+                true,
+                180.,
+                "icons/triangle-alert.svg",
+                true,
+                format!("Unsaved box edits on {}.", active.file),
+                vec![stay_btn, disc_cont, save_cont],
+            ));
         }
         notices
     }

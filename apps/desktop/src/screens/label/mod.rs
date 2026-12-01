@@ -15,34 +15,49 @@ mod stage;
 #[cfg(test)]
 pub(crate) use filmstrip::filmstrip_max_tiles;
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Window};
+use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::*;
-use crate::app::{FoloApp, Route, act};
-use crate::controls::Btn;
-use crate::theme::Theme;
+use crate::app::{FoloApp, Route};
+pub(super) use crate::screens::overview::kit::*;
+use crate::screens::page_header;
+use crate::theme::{Theme, radius};
 use crate::ui::*;
 
-/// Status badge `(label, tone, kind)` for a labeling job.
+pub(super) fn cls_name(classes: &[String], cls: u32) -> String {
+    classes.get(cls as usize).cloned().unwrap_or_else(|| format!("class {cls}"))
+}
+pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div {
+    hstack(5.)
+        .h(px(22.))
+        .px(px(8.))
+        .rounded(px(radius::SM))
+        .bg(t.bg_active)
+        .child(div().size(px(7.)).rounded(px(2.)).bg(t.class(idx as u32)))
+        .child(xs(t.text_primary, name.to_string()))
+}
+pub(super) fn field_sm(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
+    vstack(4.).child(sm(t.text_secondary, label).med()).child(ctl)
+}
+pub(super) fn field_xs(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
+    vstack(4.).child(xs(t.text_secondary, label).med()).child(ctl)
+}
+
 pub(super) fn job_status(job: &LabelJob) -> (&'static str, Tone, StatusKind) {
     match job.status {
         LabelJobStatus::Running => ("Labeling", Tone::Accent, StatusKind::Running),
         LabelJobStatus::Stopping => ("Stopping", Tone::Warning, StatusKind::Running),
-        LabelJobStatus::Idle => {
-            if job.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) {
-                ("Failed", Tone::Danger, StatusKind::Failed)
-            } else if job.counts.images > 0 && job.counts.labeled >= job.counts.images {
-                ("Labeled", Tone::Success, StatusKind::Completed)
-            } else {
-                ("Idle", Tone::Neutral, StatusKind::Stopped)
-            }
+        LabelJobStatus::Idle if job.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) => {
+            ("Failed", Tone::Danger, StatusKind::Failed)
         }
+        LabelJobStatus::Idle if job.counts.images > 0 && job.counts.labeled >= job.counts.images => {
+            ("Labeled", Tone::Success, StatusKind::Completed)
+        }
+        LabelJobStatus::Idle => ("Idle", Tone::Neutral, StatusKind::Stopped),
     }
 }
 
-/// Formats an agent run's display summary (`"Claude Code · Sonnet"`).
 pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -> String {
-    let agent_name = run.agent.display_name();
     let model = match (&run.model, agents) {
         (Some(id), Some(list)) => list
             .iter()
@@ -50,12 +65,11 @@ pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -
             .and_then(|a| a.models.iter().find(|m| m.id == *id))
             .map_or_else(|| id.clone(), |m| m.label.clone()),
         (Some(id), None) => id.clone(),
-        (None, _) => "default".to_string(),
+        (None, _) => "default".into(),
     };
-    format!("{agent_name} · {model}")
+    format!("{} · {model}", run.agent.display_name())
 }
 
-/// Formats token/call usage into a compact human-readable line.
 pub(super) fn format_usage(u: &LabelUsage) -> String {
     let mut parts = vec![
         counted(u.calls, "call", "calls"),
@@ -67,39 +81,40 @@ pub(super) fn format_usage(u: &LabelUsage) -> String {
     parts.join(" · ")
 }
 
-/// Number of images still needing labels (`pending + failed`).
 pub(super) fn unlabeled_count(job: &LabelJob) -> u64 {
     job.counts.pending + job.counts.failed
 }
 
 impl FoloApp {
-    /// Shown in place of the Labeling screens when the connected server does not advertise `agent_labeling`.
-    pub(super) fn label_unsupported_panel(
+    pub(super) fn label_jobs_error(&self) -> Option<ApiError> {
+        self.label
+            .jobs
+            .error()
+            .or_else(|| self.label.jobs.ready().is_none().then(|| self.label_blocked_error()).flatten())
+            .cloned()
+    }
+
+    pub(super) fn label_unsupported_frame(
         &self,
         t: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settings = self.button(
-            "label-settings",
-            "Connection settings",
-            Btn::Secondary,
-            Some("icons/settings.svg"),
-            window,
-            cx,
-            act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
+        let header = page_header(t, "Labeling", "Not available on this server", vec![]);
+        let settings = self
+            .kit(window, cx)
+            .sec("label-settings", "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
+                this.navigate(Route::Settings, w, cx)
+            })
+            .into_any_element();
+        let body = empty_panel(
+            t,
+            "icons/lock.svg",
+            "This server has no agent labeling",
+            "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.",
+            Tone::Neutral,
+            Some(settings),
         );
-        panel(t)
-            .child(
-                empty_state(
-                    t,
-                    "icons/lock.svg",
-                    "This server has no agent labeling",
-                    "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.",
-                    Tone::Neutral,
-                )
-                .child(settings),
-            )
-            .into_any_element()
+        self.page_frame(t, header, body, cx)
     }
 }
