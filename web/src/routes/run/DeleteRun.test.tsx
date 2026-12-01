@@ -1,39 +1,47 @@
 // @vitest-environment happy-dom
 import { flush as flushSync, signal } from 'fw';
-import { render } from '../../../framework/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
 import type { Model } from '$lib/api/types';
-import DeleteRun from './DeleteRun';
+import DeleteRun, { deleteWords } from './DeleteRun';
+import { createDomEnv, findControl, until } from './testHelpers';
 
-const model = (id: string, name: string, run_id: string) => ({ id, name, run_id, bytes: 2 ** 20, source: 'run' }) as Model;
+const env = createDomEnv();
+const model = (id: string, name: string, run_id: string | null, bytes = 2 ** 20, source: Model['source'] = 'run') =>
+  ({ id, name, run_id, bytes, source }) as Model;
+
+beforeEach(() => env.setup({ mock: true }));
+afterEach(() => env.teardown());
+
+describe('deleteWords', () => {
+  it('names saved models and size, excludes standalone files, and keeps uncounted copy while loading', () => {
+    const w = deleteWords({ id: 'run_f6f1' }, [
+      model('m_f6f1', 'shapes-n-best', 'run_f6f1', 6 * 2 ** 20),
+      model('m_f6f1-last', 'shapes-n-last', 'run_f6f1', 6 * 2 ** 20),
+      model('m_other', 'other-best', 'run_0000', 2 ** 20),
+    ]);
+    expect(w).toEqual({
+      description: "Deletes the run, its metric history and its weights on disk: 2 models (shapes-n-best, shapes-n-last), 12.0 MiB. This can't be undone.",
+      button: 'Delete run and 2 models',
+    });
+    expect(deleteWords({ id: 'run_f6f1' }, [model('copy', 'copy', 'run_f6f1', 10, 'file')])).toEqual({
+      description: "Deletes the run and its metric history. It has no saved weights. This can't be undone.",
+      button: 'Delete run',
+    });
+    expect(deleteWords({ id: 'run_f6f1' }, [model('m_f6f1', 'n-best', 'run_f6f1', 1000)], 'metric').button).toBe('Delete run and 1 model');
+    expect(deleteWords({ id: 'run_f6f1' }, undefined)).toEqual({
+      description: "Deletes the run and its metric history. Its weights and models are deleted too. This can't be undone.",
+      button: 'Delete run',
+    });
+  });
+});
 
 describe('DeleteRun', () => {
-  let target: HTMLElement;
-  let c: { unmount(): void } | undefined;
-  beforeEach(() => {
-    hub.api = new MockApi('normal', 0);
-    hub.mode = 'mock';
-    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
-      this.open = true;
-    };
-    target = document.createElement('div');
-    document.body.appendChild(target);
-  });
-  afterEach(() => {
-    c?.unmount();
-    target.remove();
-    vi.restoreAllMocks();
-  });
-
-  it('counts the models from a list fetched when it opens, saying they go without counting until it arrives', async () => {
-    // The run ended while its page was open: the page's list (from before) had none of its models; the server has two.
+  it('fetches models fresh on each open and keeps uncounted copy while loading or offline', async () => {
     let answer!: (m: Model[]) => void;
     const models = vi.spyOn(hub.api, 'models').mockImplementation(() => new Promise((r) => (answer = r)));
     const run = signal<{ id: string; name: string } | null>(null);
-    c = render(() => <DeleteRun run={run.get()} onclose={() => run.set(null)} />, target);
-    flushSync();
+    env.mount(() => <DeleteRun run={run.get()} onclose={() => run.set(null)} />);
     expect(models).not.toHaveBeenCalled();
 
     run.set({ id: 'run_f6f1', name: 'shapes-n' });
@@ -44,13 +52,9 @@ describe('DeleteRun', () => {
     expect(text()).not.toContain('no saved weights');
 
     answer([model('m_f6f1', 'shapes-n-best', 'run_f6f1'), model('m_f6f1-last', 'shapes-n-last', 'run_f6f1')]);
-    await vi.waitFor(() => {
-      flushSync();
-      expect(text()).toContain('2 models (shapes-n-best, shapes-n-last)');
-    });
+    await until(() => text().includes('2 models (shapes-n-best, shapes-n-last)'), 'models loaded');
     expect(text()).toContain('Delete run and 2 models');
 
-    // Opening again fetches again, and shows nothing counted from the last opening meanwhile.
     run.set(null);
     flushSync();
     run.set({ id: 'run_f6f1', name: 'shapes-n' });
@@ -58,15 +62,10 @@ describe('DeleteRun', () => {
     expect(models).toHaveBeenCalledTimes(2);
     expect(text()).toContain('Its weights and models are deleted too.');
     answer([]);
-    await vi.waitFor(() => {
-      flushSync();
-      expect(text()).toContain('It has no saved weights.');
-    });
-  });
+    await until(() => text().includes('It has no saved weights.'), 'empty models');
 
-  it('keeps the uncounted words when the list cannot be fetched', async () => {
-    vi.spyOn(hub.api, 'models').mockRejectedValue(new Error('offline'));
-    c = render(() => <DeleteRun run={{ id: 'run_f6f1', name: 'shapes-n' }} onclose={() => {}} />, target);
+    models.mockRejectedValue(new Error('offline'));
+    env.mount(() => <DeleteRun run={{ id: 'run_f6f1', name: 'shapes-n' }} onclose={() => {}} />);
     await Promise.resolve();
     await Promise.resolve();
     flushSync();
@@ -80,20 +79,17 @@ describe('DeleteRun', () => {
     const run = signal<{ id: string; name: string } | null>({ id: 'run_f6f1', name: 'shapes-n' });
     const onclose = vi.fn(() => run.set(null));
     const ondeleted = vi.fn();
-    c = render(() => <DeleteRun run={run.get()} onclose={onclose} ondeleted={ondeleted} />, target);
-    flushSync();
+    env.mount(() => <DeleteRun run={run.get()} onclose={onclose} ondeleted={ondeleted} />);
 
     const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
-    const cancelBtn = [...dialog.querySelectorAll<HTMLButtonElement>('footer button')].find((b) => b.textContent?.trim() === 'Cancel')!;
-    const confirmBtn = [...dialog.querySelectorAll<HTMLButtonElement>('footer button')].find((b) => b.textContent?.includes('Delete'))!;
+    const cancelBtn = findControl(dialog, 'Cancel', 'footer button');
+    const confirmBtn = findControl(dialog, /Delete/, 'footer button');
 
     confirmBtn.click();
     flushSync();
     expect(del).toHaveBeenCalledTimes(1);
-    expect(cancelBtn.disabled).toBe(true);
-    expect(confirmBtn.disabled).toBe(true);
+    expect([cancelBtn.disabled, confirmBtn.disabled]).toEqual([true, true]);
 
-    // Escape cancel event and Cancel click must be blocked while deleting.
     const cancelEvent = new Event('cancel', { cancelable: true });
     dialog.dispatchEvent(cancelEvent);
     expect(cancelEvent.defaultPrevented).toBe(true);
@@ -102,12 +98,7 @@ describe('DeleteRun', () => {
     expect(onclose).not.toHaveBeenCalled();
 
     finishDelete();
-    await vi.waitFor(() => {
-      flushSync();
-      expect(run.get()).toBeNull();
-      expect(dialog.open).toBe(false);
-      expect(onclose).toHaveBeenCalled();
-      expect(ondeleted).toHaveBeenCalledTimes(1);
-    });
+    await until(() => run.get() === null && !dialog.open && ondeleted.mock.calls.length === 1, 'delete done');
+    expect(onclose).toHaveBeenCalled();
   });
 });

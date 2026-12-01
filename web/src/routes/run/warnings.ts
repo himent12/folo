@@ -1,32 +1,29 @@
-// The trainer's warnings that a run is too short to learn from (folo_vision::train::schedule_warnings, docs/MODEL.md
-// §8.4). It writes them as `warn` log lines straight after the run's first line (and as `warnings` in config.json, which
-// the API does not serve), so the run page finds them in the log.
-
+// Trainer short-run/warmup schedule warning detection, plain-language formatting, and incremental log scanner.
+import type { AppendLog, LogCursor } from '$lib/api/appendLog';
 import type { LogLine } from '$lib/api/types';
 import { count, num } from '$lib/format';
 
-/** How each schedule warning starts, as the engine words it. */
 const SCHEDULE = [/^this run takes only \d+ optimizer steps?\b/, /^warmup takes \d+ of the run's \d+ optimizer steps?\b/];
+const SHORT = /^this run takes only (\d+) optimizer steps? \((\d+) epochs? × (\d+):/;
+const WARMUP = /^warmup takes (\d+) of the run's (\d+) optimizer steps?\b/;
+const ROUND_EPOCHS = [10, 20, 30, 50, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000];
 
-/** The schedule warnings among `logs`, once each, in the order the trainer wrote them. */
+/** Minimum optimizer steps a from-scratch run needs to learn (`folo_vision::train::SHORT_RUN_STEPS`). */
+export const SHORT_RUN_STEPS = 200;
+
+/** Best mAP50-95 threshold above which a warned short run is considered to have learned. */
+export const LEARNED_MAP = 0.2;
+
+const isScheduleWarn = (l: LogLine) => l.level === 'warn' && SCHEDULE.some((re) => re.test(l.message));
+
+/** Deduplicated schedule warnings from `logs`, in order. */
 export function scheduleWarnings(logs: readonly LogLine[]): string[] {
   const out: string[] = [];
-  for (const l of logs) if (l.level === 'warn' && SCHEDULE.some((re) => re.test(l.message)) && !out.includes(l.message)) out.push(l.message);
+  for (const l of logs) if (isScheduleWarn(l) && !out.includes(l.message)) out.push(l.message);
   return out;
 }
 
-/** The optimizer steps a run from scratch needs before it learns anything (folo_vision::train::SHORT_RUN_STEPS). */
-export const SHORT_RUN_STEPS = 200;
-
-/** The short-run warning's numbers: "this run takes only 125 optimizer steps (5 epochs × 25: …)". */
-const SHORT = /^this run takes only (\d+) optimizer steps? \((\d+) epochs? × (\d+):/;
-/** The warmup warning's numbers: "warmup takes 75 of the run's 125 optimizer steps". */
-const WARMUP = /^warmup takes (\d+) of the run's (\d+) optimizer steps?\b/;
-
-/**
- * The epochs that clear the short-run warning: ⌈200 / optimizer steps per epoch⌉, the engine's rule
- * (`SHORT_RUN_STEPS.div_ceil(spe)`), else the epochs its sentence names ("Train for at least N epochs"); null if none.
- */
+/** Minimum epochs that clear the short-run warning (`ceil(200 / spe)` or message fallback), or null. */
 export function minimumEpochs(warnings: readonly string[]): number | null {
   for (const w of warnings) {
     const s = SHORT.exec(w);
@@ -37,14 +34,7 @@ export function minimumEpochs(warnings: readonly string[]): number | null {
   return null;
 }
 
-/** The epoch counts a suggestion picks from: round ones, up to the New run form's limit. */
-const ROUND_EPOCHS = [10, 20, 30, 50, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000];
-
-/**
- * The epochs the warning's action suggests for a run of `epochs`: a clearly larger, round count, at least the minimum
- * that clears the warning (`minimumEpochs`) and twice the run's own, never one epoch more ("Train 16 epochs" after 15
- * reads like a rounding glitch). Null when the warning names no minimum.
- */
+/** Suggested round epoch count clearing the short-run warning and at least 2× current epochs, or null. */
 export function suggestedEpochs(warnings: readonly string[], epochs: number): number | null {
   const min = minimumEpochs(warnings);
   if (min === null) return null;
@@ -52,23 +42,13 @@ export function suggestedEpochs(warnings: readonly string[], epochs: number): nu
   return ROUND_EPOCHS.find((n) => n >= want) ?? ROUND_EPOCHS[ROUND_EPOCHS.length - 1]!;
 }
 
-/**
- * A run whose best mAP50-95 reached this learned: its short-run warning says more epochs would likely improve it, not
- * that it was too short to learn, nor that its mAP will be near 0.
- */
-export const LEARNED_MAP = 0.2;
-
-/**
- * The banner's title: "Too short to learn" only when the engine says so (too few optimizer steps from scratch) and the
- * run did not prove it wrong (`learned`: "More epochs would likely improve this"); a run warned only about its warmup
- * (e.g. fine-tuned, with enough steps) is "Mostly warmup".
- */
+/** Callout title for schedule warnings. */
 export function scheduleTitle(warnings: readonly string[], learned = false): string {
   if (!warnings.some((w) => SHORT.test(w))) return 'Mostly warmup:';
   return learned ? 'More epochs would likely improve this:' : 'Too short to learn:';
 }
 
-/** The banner's one-line cause: "125 optimizer steps", or the warmup's share when only that warning is present. */
+/** One-line cause summarizing the primary schedule warning. */
 export function shortCause(warnings: readonly string[]): string {
   for (const w of warnings) {
     const s = SHORT.exec(w);
@@ -81,11 +61,7 @@ export function shortCause(warnings: readonly string[]): string {
   return '';
 }
 
-/**
- * An engine warning in plain words, as sentences: the config keys it names become what they mean ("lr0" the initial
- * learning rate, "warmup_epochs" the warmup), so the "Why?" behind a banner needs no knowledge of the config file. For a
- * run that `learned`, without the claim that it learns nothing.
- */
+/** Rewrites an engine warning in plain sentences without config key jargon. */
 export function plain(message: string, learned = false): string {
   const text = (learned ? message.replace(/\bto learn anything, so expect an mAP near 0\b/, 'before it stops improving') : message)
     .replace(/\b1 optimizer steps\b/g, '1 optimizer step')
@@ -97,13 +73,53 @@ export function plain(message: string, learned = false): string {
   return sentences(text);
 }
 
-/** An engine message as sentences: "a; b" becomes "A. B.", capitalised, ending on a full stop. */
+/** Formats semicolon-separated engine clauses as capitalised sentences. */
 export function sentences(message: string): string {
-  const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
   const body = message
     .trim()
     .split(/;\s+/)
-    .map((s) => cap(s.replace(/[.\s]+$/, '')))
+    .map((s) => {
+      const clean = s.replace(/[.\s]+$/, '');
+      return clean.charAt(0).toUpperCase() + clean.slice(1);
+    })
     .join('. ');
   return body ? `${body}.` : '';
+}
+
+/** Incremental schedule-warning tracker over `AppendLog<LogLine>` preserving array identity when unchanged. */
+export class WarningsLog {
+  #cursor: LogCursor | null = null;
+  #kept: { line: LogLine; at: number }[] = [];
+  #out: string[] = [];
+
+  /** Returns the current schedule warnings matching `scheduleWarnings(log.items)`. */
+  sync(log: AppendLog<LogLine>): string[] {
+    const r = log.read(this.#cursor);
+    this.#cursor = r.cursor;
+    let changed = false;
+    if (r.reset) {
+      changed = this.#kept.length > 0;
+      this.#kept = [];
+    } else if (r.dropped) {
+      let n = 0;
+      while (n < this.#kept.length && this.#kept[n]!.at < r.cursor.start) n++;
+      if (n) {
+        this.#kept.splice(0, n);
+        changed = true;
+      }
+    }
+    let at = r.cursor.end - r.added.length;
+    for (const line of r.added) {
+      if (isScheduleWarn(line)) {
+        this.#kept.push({ line, at });
+        changed = true;
+      }
+      at++;
+    }
+    if (changed) {
+      const next = scheduleWarnings(this.#kept.map((k) => k.line));
+      if (next.length !== this.#out.length || next.some((w, i) => w !== this.#out[i])) this.#out = next;
+    }
+    return this.#out;
+  }
 }

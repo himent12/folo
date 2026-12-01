@@ -1,33 +1,265 @@
-/**
- * A run's metrics (design/UNIFIED.md §4 Run, rows 1–3): the KPI strip, then Validation mAP (3/5) beside Training loss
- * (2/5) with 220 px plots, then Precision / Recall beside Learning rate with 140 px plots on the same 3/5 · 2/5 split, so
- * the gap between the panels does not move sideways from one row to the next (as Desktop's). Below 1024 px the rows
- * stack; on phones the second row moves into the section picker (Run's `pr` and `lr` parts, ./RunChart there too).
- * A history that failed to load says so once, with Retry, in place of the strip and the charts (whose readings it
- * holds); a run that never trained says that in one line (Outcome above says how it ended).
- */
-import { css } from 'fw';
-import type { EvalSource } from '$lib/evaluated';
+// Run metrics section: five-tile KPI strip (`RunKpis`), single metric chart panel (`RunChart`), and two-row layout (`RunCharts`).
+import { computed, createUniqueId, css, For, MediaQuery } from 'fw';
+import { ETA_PENDING, progressText } from '$lib/api/progress';
+import ChartSkeleton from '$lib/charts/ChartSkeleton';
+import { UNIT_ZOOM_NOTE, unitZoomed } from '$lib/charts/domain';
+import LineChart from '$lib/charts/LineChart';
+import LossOptions from '$lib/charts/LossOptions';
+import Sparkline from '$lib/charts/Sparkline';
+import { media } from '$lib/design/tokens';
+import { scoresTitle, type EvalSource } from '$lib/evaluated';
+import { ago, axisMetric, conf, duration, eta, metric, num, pow10 } from '$lib/format';
 import ErrorState from '$lib/ui/ErrorState';
-import RunChart from './RunChart';
-import RunKpis from './RunKpis';
+import InfoButton from '$lib/ui/InfoButton';
+import Panel from '$lib/ui/Panel';
+import Segmented from '$lib/ui/Segmented';
+import Stat from '$lib/ui/Stat';
+import { tooltip } from '$lib/ui/tooltip';
+import { failedEpoch, LOSS_TERMS, scoreDelta } from './readings';
 import type { RunModel } from './runModel';
 
-/** The charts' heights, the band and the x ticks included (the plots are 46 px less: 220 and 140, phones 180). */
+/** Chart heights including legend band and x ticks (plots are 46 px less). */
 export const TALL = 266;
 export const SHORT = 186;
 export const PHONE = 226;
+
+export type ChartKind = 'map' | 'loss' | 'pr' | 'lr';
+
+export interface RunChartProps {
+  kind: ChartKind;
+  model: RunModel;
+  height: number;
+  loading: boolean;
+  queued?: boolean;
+  evalOn?: EvalSource | null;
+}
 
 export interface RunChartsProps {
   model: RunModel;
   loading: boolean;
   evalOn: EvalSource | null;
-  /** The run's history failed to load: one error with Retry, never "Waiting for the first validation…". */
   error?: unknown;
   retry: () => void;
-  /** It ended before its first training step: one line in place of the charts, and tiles with nothing to say. */
   never: boolean;
   phone: boolean;
+}
+
+const epochTitle = (x: number) => `Epoch ${x.toFixed(x % 1 === 0 ? 0 : 1)}`;
+
+function RunKpis(props: { model: RunModel; loading: boolean }) {
+  const m = props.model;
+  const run = () => m.run();
+  const status = () => run().status;
+  const closeId = `${createUniqueId()}-close`;
+  const completed = () => status() === 'completed';
+  const running = () => status() === 'running' || status() === 'stopping';
+  const waiting = () => status() === 'queued' && run().step === 0;
+  const ended = () => !m.live.get();
+  const epochLoading = () => props.loading || m.pending.get();
+
+  const epochCap = computed(() => {
+    const r = run();
+    if (r.status === 'queued') return 'Not started';
+    if (running() && r.step === 0) return 'Starting the first epoch…';
+    if (completed() && r.epoch < r.epochs) return r.best ? `stopped early: no better after ep ${r.best.epoch}` : 'stopped early';
+    return m.mosaicOff.get() ? `${progressText(r)} · ${m.closeText.get().cap}` : progressText(r);
+  });
+  const mapLabel = computed(() =>
+    running() ? 'mAP50-95 · latest' : waiting() || m.pending.get() ? 'mAP50-95' : completed() ? (m.final.get() ? 'mAP50-95 · final' : 'mAP50-95') : 'mAP50-95 · last',
+  );
+  const mapCap = computed(() => {
+    const b = run().best;
+    const le = m.lastEpoch.get();
+    const prev = m.prevEpoch.get();
+    if (b?.map50_95 === 0) return m.noneYet.get();
+    if (running() && le && prev) return `${scoreDelta(le.val.map50_95, prev.val.map50_95)} vs last${b ? ` · best ${metric(b.map50_95)}` : ''}`;
+    return b ? `best ${metric(b.map50_95)} · ep ${b.epoch}` : m.firstEpoch.get();
+  });
+  const prCap = computed(() => {
+    const le = m.lastEpoch.get();
+    if (le && le.val.precision === 0 && le.val.recall === 0) return m.noneYet.get();
+    if (!le) return m.firstEpoch.get();
+    const pc = m.prConf.get();
+    return pc != null ? `conf ${conf(pc)} · ep ${le.epoch}` : `best-F1 conf · ep ${le.epoch}`;
+  });
+  const ipsCap = computed(() => {
+    const t = m.ips.get();
+    return t.avg !== null ? `avg ${num(t.avg, 0)}` : waiting() ? 'Not started' : 'after the first step';
+  });
+  const timeValue = computed(() => {
+    const r = run();
+    if (ended()) return duration(m.elapsed.get());
+    return running() && m.etaReady.get() && r.eta_s !== null ? eta(r.eta_s) : '—';
+  });
+  const timeCap = computed(() => {
+    const r = run();
+    if (ended()) return r.finished ? `ended ${ago(r.finished)}` : 'ended';
+    if (r.status === 'queued') return 'Not started';
+    if (!m.etaReady.get()) return ETA_PENDING;
+    return m.elapsed.get() !== null ? `${duration(m.elapsed.get())} elapsed` : '';
+  });
+  const shownEpoch = () => (status() === 'failed' ? (failedEpoch(run()) ?? 0) : run().epoch);
+
+  return (
+    <section class="kpis" aria-label="Run summary">
+      <div class="tile">
+        <Stat label="Epoch" value={num(shownEpoch())} unit={`/ ${run().epochs}`} sub={epochCap.get()} />
+        <div class="bar">
+          <div
+            class="track"
+            role="progressbar"
+            aria-label="Training progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={completed() ? 100 : Math.floor(m.progress.get() * 100 + 1e-9)}
+            aria-describedby={m.mosaicOff.get() ? closeId : undefined}
+          >
+            <div class="fill" class:live={running()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`}></div>
+            {m.mosaicOff.get() ? (
+              <div class="close" class:over={completed() || m.progress.get() >= m.closeFrom.get()} style:left={`${m.closeFrom.get() * 100}%`} use:tooltip={m.closeText.get().full}></div>
+            ) : null}
+          </div>
+          {m.mosaicOff.get() ? <span class="sr-only" id={closeId}>{m.closeText.get().full}</span> : null}
+        </div>
+      </div>
+      <div class="tile">
+        <Stat label={mapLabel.get()} value={metric(m.lastEpoch.get()?.val.map50_95)} sub={mapCap.get()} loading={epochLoading()} />
+      </div>
+      <div class="tile">
+        <Stat
+          label="Precision / Recall"
+          value={m.lastEpoch.get() ? `${metric(m.lastEpoch.get()!.val.precision)} / ${metric(m.lastEpoch.get()!.val.recall)}` : '—'}
+          sub={prCap.get()}
+          loading={epochLoading()}
+        />
+      </div>
+      <div class="tile ips">
+        <Stat label={ended() && !waiting() ? 'Final throughput' : 'Throughput'} value={num(m.lastStep.get()?.imgs_per_s, 0)} unit={m.lastStep.get() ? 'img/s' : undefined} sub={ipsCap.get()} loading={props.loading} />
+        {m.ips.get().trend.length > 2 ? (
+          <span class="spark" aria-hidden="true">
+            <Sparkline values={m.ips.get().trend} width={96} height={24} color="var(--text-tertiary)" endColor={running() ? 'var(--accent-line)' : undefined} fill={false} />
+          </span>
+        ) : null}
+      </div>
+      <div class="tile">
+        <Stat label={ended() ? 'Duration' : 'Time left'} value={timeValue.get()} sub={timeCap.get()} />
+      </div>
+    </section>
+  );
+}
+
+/** Single metric chart panel (`map`, `loss`, `pr`, or `lr` / `ips`) sharing x-axis and crosshair via `RunModel`. */
+export function RunChart(props: RunChartProps) {
+  const m = props.model;
+  const kind = props.kind;
+  const height = () => props.height;
+  const unit = kind === 'map' || kind === 'pr';
+  const ips = () => kind === 'lr' && m.lrView.get() === 'ips';
+  const series = kind === 'map' ? m.mapSeries : kind === 'pr' ? m.prSeries : kind === 'loss' ? m.lossSeries : computed(() => (ips() ? m.ipsSeries : m.lrSeries).get());
+  const lrFits = kind === 'lr' ? { lr: m.lrFit(height), ips: m.ipsFit(height) } : null;
+  const fit = kind === 'loss' ? m.lossFit(height) : lrFits ? computed(() => (ips() ? lrFits.ips : lrFits.lr).get()) : m.unitFit(() => series.get(), height);
+  const zoomed = computed(() => unit && unitZoomed(fit.get()));
+  const live = computed(() => m.live.get() && m.run().status !== 'queued');
+  const phone = new MediaQuery(media.phone, false);
+  const laptopUp = new MediaQuery(media.laptopUp, false);
+  const desktop = new MediaQuery(media.desktop, false);
+  const tight = () => laptopUp.current && !desktop.current;
+
+  const title = computed(() => (kind === 'map' ? `${scoresTitle(props.evalOn ?? null)} mAP` : kind === 'loss' ? 'Training loss' : kind === 'pr' ? 'Precision / Recall' : ips() ? 'Throughput' : 'Learning rate'));
+  const qualifier = computed(() => {
+    if (kind === 'map') return 'by epoch';
+    if (kind === 'pr') {
+      const pc = m.prConf.get();
+      if (phone.current) return pc != null ? `best-F1 conf ${conf(pc)}` : 'at best-F1 conf';
+      return pc != null ? `by epoch · at best-F1 conf (latest ${conf(pc)})` : "by epoch · at each epoch's best-F1 conf";
+    }
+    if (ips()) return 'images/s · smoothed';
+    if (kind === 'lr') {
+      if (tight()) return m.lrExp.get() ? `× ${pow10(m.lrExp.get())}` : m.schedule.get().split(' · ').at(-1)!;
+      return m.lrExp.get() ? `${m.schedule.get()} · × ${pow10(m.lrExp.get())}` : m.schedule.get();
+    }
+    const raw = m.lastStep.get()?.loss.total;
+    if (raw === undefined) return 'by epoch';
+    const sl = m.smoothedLast.get();
+    const ls = m.lossLogStatus.get();
+    const base = sl !== undefined && !tight() ? `raw ${num(raw, 3)} · smoothed ${num(sl, 3)}` : `raw ${num(raw, 3)}`;
+    return ls.fallbackLinear ? `${base} · values ≤ 0` : ls.skippedNonPositive && !tight() ? `${base} · ≤ 0 omitted` : base;
+  });
+  const empty = computed(() =>
+    props.queued ? 'Curves appear here once training starts' : !unit ? 'Waiting for the first step…' : m.unvalidated.get() ? 'No validation: it ended before its first epoch finished.' : 'Waiting for the first validation…',
+  );
+  const lrScale = () => 10 ** m.lrExp.get();
+
+  const lossHow = () => (
+    <span class="terms-list">
+      <For each={LOSS_TERMS} key={(t) => t[0]}>
+        {(t) => <span><b>{t()[0]}</b>: {t()[1]}</span>}
+      </For>
+    </span>
+  );
+
+  return (
+    <Panel
+      title={title.get()}
+      meta={qualifier.get()}
+      id={`chart-${kind}`}
+      class="run-chart"
+      actions={
+        kind === 'map' && live.get()
+          ? () => <Segmented size="sm" label="Chart range" bind:value={m.horizon} options={[{ value: 'observed', label: 'So far' }, { value: 'full', label: `All ${m.run().epochs}` }]} />
+          : kind === 'loss'
+            ? () => (
+                <>
+                  <InfoButton chart label="What the loss terms mean" text="What training lowers: total, the weighted sum of box (placement), cls (class) and dfl (edges)." how={lossHow} />
+                  <LossOptions
+                    bind:smoothing={m.smoothing}
+                    bind:scale={m.scale}
+                    logDisabled={m.lossLogStatus.get().hasAny && !m.lossLogStatus.get().hasPositive}
+                    logNote={m.lossLogStatus.get().skippedNonPositive ? 'Values ≤ 0 are omitted on a log scale.' : null}
+                  />
+                </>
+              )
+            : kind === 'lr'
+              ? () => <Segmented size="sm" label="Chart" bind:value={m.lrView} options={[{ value: 'lr', label: 'LR' }, { value: 'ips', label: 'Throughput' }]} />
+              : undefined
+      }
+    >
+      {props.loading || (unit && m.pending.get()) ? (
+        <ChartSkeleton height={height()} />
+      ) : (
+        <>
+          {!props.queued && !series.get().some((x) => x.points.length > 0 && !x.ghost) ? <div class="legend-slot" aria-hidden="true"></div> : null}
+          <LineChart
+            series={series.get()}
+            height={height()}
+            xDomain={m.xDomain.get()}
+            xInteger
+            bind:cursor={m.cursor}
+            band
+            future={m.future.get() && kind === 'map' ? m.future.get() : m.future.get() ? { x: m.future.get()!.x } : undefined}
+            yDomain={fit.get()?.domain}
+            yTickValues={fit.get() && !fit.get()!.log ? fit.get()!.ticks : undefined}
+            yDecimals={fit.get() && !fit.get()!.log ? fit.get()!.decimals : undefined}
+            yLog={!!fit.get()?.log}
+            yFormat={ips() ? (v) => num(v, 0) : kind === 'lr' ? (v) => String(+(v / lrScale()).toFixed(2)) : undefined}
+            valueFormat={ips() ? (v) => num(v, 0) : kind === 'lr' ? (v) => (v / lrScale()).toFixed(2) : unit ? (v) => axisMetric(v, fit.get()?.domain[1]) : (v) => metric(v)}
+            xTitle={epochTitle}
+            curve={unit ? 'monotone' : 'linear'}
+            markers={kind === 'map' ? m.best.get() : undefined}
+            legendBest={kind === 'map' ? m.bestLegend(fit.get()?.domain[1]) : undefined}
+            endDots
+            xMark={m.xMark.get()}
+            xEvent={kind === 'map' || kind === 'loss' ? m.failEvent.get() : undefined}
+            yLabel={zoomed.get() ? UNIT_ZOOM_NOTE : undefined}
+            legendNote={unit ? m.latestEp.get() : m.stepEp.get()}
+            label={`${title.get()} by epoch`}
+            endLabels={kind === 'loss'}
+            empty={empty.get()}
+          />
+        </>
+      )}
+    </Panel>
+  );
 }
 
 export default function RunCharts(props: RunChartsProps) {
@@ -60,34 +292,45 @@ export default function RunCharts(props: RunChartsProps) {
 }
 
 css`
-  .metrics {
+  .metrics { display: grid; gap: var(--space-4); min-width: 0; }
+  .row { display: grid; gap: var(--space-4); align-items: stretch; min-width: 0; }
+  .row.wide { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+  .failed, .never { padding: var(--space-4); background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); }
+  .never { margin: 0; color: var(--text-tertiary); }
+  .terms-list { display: grid; gap: var(--space-1); }
+  .legend-slot { height: calc(var(--type-sm-line) + var(--space-2)); }
+  .kpis {
     display: grid;
-    gap: var(--space-4);
-    min-width: 0;
-  }
-  .row {
-    display: grid;
-    gap: var(--space-4);
-    align-items: stretch;
-    min-width: 0;
-  }
-  .row.wide {
-    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  }
-  .failed,
-  .never {
-    padding: var(--space-4);
-    background: var(--bg-panel);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-subtle);
+    background-clip: padding-box;
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-lg);
+    overflow: hidden;
+    min-width: 0;
   }
-  .never {
-    margin: 0;
-    color: var(--text-tertiary);
-  }
+  .tile { position: relative; display: grid; align-content: start; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--bg-panel); min-width: 0; }
+  .tile :global(.sub) { white-space: normal; }
+  .tile.ips { grid-template-columns: max-content minmax(0, 96px); justify-content: space-between; column-gap: var(--space-3); }
+  .spark { align-self: center; display: flex; justify-content: flex-end; min-width: 0; overflow: hidden; }
+  .spark :global(svg) { flex-shrink: 0; }
+  .bar { position: relative; min-width: 0; }
+  .track { position: relative; height: 4px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
+  .fill { position: absolute; inset: 0; transform-origin: left; background: var(--text-tertiary); border-radius: 2px; transition: transform var(--dur-slow) var(--ease-standard); }
+  .fill.live { background: var(--accent-line); }
+  .close { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, transparent 0 3px, var(--line-strong) 3px 4px); border-left: 1px solid var(--line-strong); }
+  .close.over { background: repeating-linear-gradient(135deg, transparent 0 3px, var(--bg-panel) 3px 4.5px); border-left-color: var(--bg-panel); }
   @media (max-width: 1023px) {
-    .row.wide {
-      grid-template-columns: minmax(0, 1fr);
-    }
+    .row.wide { grid-template-columns: minmax(0, 1fr); }
+    .kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .tile { grid-column: span 2; }
+    .tile.ips { grid-column: span 4; }
+  }
+  @media (max-width: 767px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tile, .tile.ips { grid-column: auto; padding: var(--space-3); }
+    .tile:last-child { grid-column: 1 / -1; }
+    .spark { display: none; }
   }
 `;

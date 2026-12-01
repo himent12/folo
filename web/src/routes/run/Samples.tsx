@@ -1,52 +1,166 @@
-/**
- * Evaluation samples (lib/evaluated `scoresTitle`): the same images every epoch (up to 16), predictions (solid, class colour) over ground truth (dashed,
- * neutral in the thumbnails). Follows the
- * latest epoch while the run is live; pick any earlier epoch to see how detections improved.
- */
+// Evaluation sample grid and full-size SampleInspector modal with keyboard navigation and confidence/box filters.
+import ChevronLeft from '$icons/chevron-left';
+import ChevronRight from '$icons/chevron-right';
 import ImageOff from '$icons/image-off';
 import { computed, css, effect, For, Index, MediaQuery, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
-import type { Sample } from '$lib/api/types';
+import type { Box, Sample, ScoredBox } from '$lib/api/types';
+import { media } from '$lib/design/tokens';
 import DatasetImage from '$lib/detect/DatasetImage';
-import SampleInspector from './SampleInspector';
+import { scoresTitle } from '$lib/evaluated';
+import Button from '$lib/ui/Button';
+import Dialog from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select.tsx';
 import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
-import { media } from '$lib/design/tokens';
-import { scoresTitle } from '$lib/evaluated';
 
 export interface SamplesProps {
   runId: string;
   classes: string[];
   epochsDone: number;
-  /** "Validation samples", or the split they are really from ("Training-split samples", lib/evaluated `scoresTitle`). */
   title?: string;
-  /** The run's history failed to load (so `epochsDone` is unknown): one quiet line, not "appear after…"; the metrics
-   * panel has the error and its Retry. */
   unavailable?: boolean;
-  /** The run's dataset was removed: its images are gone, and the tiles say so (nothing to retry). */
   datasetGone?: boolean;
-  /** The run ended before its first validation (its final history says so): none will come, and the panel says so. */
   ended?: boolean;
-  /** The run ended and the epochs it validated are still on their way: the tiles hold their place. */
   pending?: boolean;
+}
+
+export interface SampleInspectorProps {
+  samples: Sample[];
+  index: number | null;
+  onindex: (i: number | null) => void;
+  epoch: number | undefined;
+  classes: string[];
+  preds: (s: Sample) => ScoredBox[];
+  truth: (s: Sample) => Box[];
+  describe: (s: Sample) => string;
+  datasetGone?: boolean;
+}
+
+const fileCaches = new WeakMap<object, Map<string, Promise<string | null>>>();
+
+/** Resolves a dataset image's base file name once per API instance, or null when unavailable. */
+export function imageFileName(datasetId: string, imageId: string): Promise<string | null> {
+  const api = hub.api;
+  let names = fileCaches.get(api);
+  if (!names) fileCaches.set(api, (names = new Map()));
+  const key = `${datasetId}/${imageId}`;
+  let p = names.get(key);
+  if (!p) {
+    const digits = imageId.replace(/^\D+/, '');
+    const at = digits !== '' ? Number(digits) : NaN;
+    const cache = names;
+    p = Number.isFinite(at)
+      ? api.datasetImages(datasetId, { offset: at, limit: 1 }).then(
+          (r) => {
+            const img = r.images[0];
+            return img && img.id === imageId ? (img.file.split(/[\\/]/).pop() ?? img.file) : null;
+          },
+          () => null,
+        )
+      : Promise.resolve(null);
+    cache.set(key, p);
+    p.then((n) => n === null && cache.delete(key));
+  }
+  return p;
+}
+
+/** Modal inspector for stepping through evaluation samples with buttons or Left/Right arrow keys. */
+export function SampleInspector(props: SampleInspectorProps) {
+  const sample = computed(() => (props.index === null ? null : (props.samples[props.index] ?? null)));
+  const file = signal<string | null>(null);
+
+  effect(() => {
+    const s = sample.get();
+    file.set(null);
+    if (!s || props.datasetGone) return;
+    let live = true;
+    void imageFileName(s.dataset_id, s.image_id).then((n) => live && file.set(n));
+    return () => {
+      live = false;
+    };
+  });
+
+  const count = () => props.samples.length;
+  const step = (d: number) => {
+    const i = props.index;
+    if (i === null) return;
+    const next = i + d;
+    if (next >= 0 && next < count()) props.onindex(next);
+  };
+
+  effect(() => {
+    if (props.index === null) return;
+    const onkey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+      if (document.querySelectorAll('dialog[open]').length > 1) return;
+      const t = e.target;
+      if (t instanceof Element && t.closest('input, select, textarea, [role="slider"]')) return;
+      e.preventDefault();
+      step(e.key === 'ArrowLeft' ? -1 : 1);
+    };
+    window.addEventListener('keydown', onkey);
+    return () => window.removeEventListener('keydown', onkey);
+  });
+
+  const title = computed(() => {
+    const i = props.index;
+    if (i === null) return 'Sample';
+    const at = file.get() ?? `Sample ${i + 1} of ${count()}`;
+    return props.epoch ? `${at} · epoch ${props.epoch}` : at;
+  });
+
+  return (
+    <Dialog
+      open={props.index !== null}
+      onclose={() => props.onindex(null)}
+      title={title.get()}
+      description={sample.get() ? props.describe(sample.get()!) : undefined}
+      size="lg"
+      footer={() => (
+        <>
+          <span class="pos num" aria-live="polite">{(props.index ?? 0) + 1} of {count()}</span>
+          <Button icon={ChevronLeft} disabled={!props.index} onclick={() => step(-1)} title="Previous sample (←)">Previous</Button>
+          <Button iconRight={ChevronRight} disabled={props.index === null || props.index >= count() - 1} onclick={() => step(1)} title="Next sample (→)">Next</Button>
+        </>
+      )}
+    >
+      {sample.get() && props.datasetGone ? (
+        <p class="none">The dataset was removed, so this image is gone; the counts above are from the run.</p>
+      ) : sample.get() ? (
+        <div
+          class="big"
+          style:aspect-ratio={`${sample.get()!.width} / ${sample.get()!.height}`}
+          style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}
+        >
+          <DatasetImage
+            datasetId={sample.get()!.dataset_id}
+            imageId={sample.get()!.image_id}
+            width={sample.get()!.width}
+            height={sample.get()!.height}
+            boxes={props.preds(sample.get()!)}
+            truth={props.truth(sample.get()!)}
+            classes={props.classes}
+          />
+        </div>
+      ) : null}
+    </Dialog>
+  );
 }
 
 export default function Samples(props: SamplesProps) {
   const pick = signal<string>('latest');
   const show = signal<'both' | 'pred' | 'truth'>('both');
   const conf = signal(0.25);
-  /** The sample open in the inspector (an index into the epoch's samples), null: none. */
   const open = signal<number | null>(null);
-  // About eight samples show by default, always as full rows (5 columns: 10, 3 columns: 9); the rest are one click
-  // away.
   const cols = signal(4);
   const FIRST = computed(() => cols.get() * Math.max(1, Math.round(8 / cols.get())));
   const gridEl = signal<HTMLElement>();
+
   effect(() => {
     const el = gridEl.get();
     if (!el) return;
@@ -56,17 +170,12 @@ export default function Samples(props: SamplesProps) {
     ro.observe(el);
     return () => ro.disconnect();
   });
-  const showAll = signal(false);
-  // Phones drop the header's epoch meta (the picker names it).
-  const phone = new MediaQuery(media.phone, false);
-  /** From 1280 px the header holds every control (design/UNIFIED.md §4 Run); narrower, the slider is on the key's row. */
-  const wide = new MediaQuery(media.desktop, false);
 
-  // Memoise the props the fetcher reads: the parent passes values derived from a run object that changes every
-  // step, and an unmemoised prop read would refetch on each one.
+  const showAll = signal(false);
+  const phone = new MediaQuery(media.phone, false);
+  const wide = new MediaQuery(media.desktop, false);
   const rid = computed(() => props.runId);
   const done = computed(() => props.epochsDone);
-  // Epochs are 1-based (docs/API.md); 'latest' (or a pick past `done` after a rewind) resolves to the last finished one.
   const epoch = computed(() => {
     const n = done.get();
     const p = pick.get();
@@ -74,17 +183,14 @@ export default function Samples(props: SamplesProps) {
   });
   const samples = new Resource((s) => (done.get() > 0 ? hub.api.runSamples(rid.get(), epoch.get(), s) : Promise.resolve(null)));
 
-  // A resumed run can rewind below a previously picked epoch: fall back to 'latest' so the picker matches `epoch`.
   effect(() => {
     const n = done.get();
     const p = pick.peek();
     if (p !== 'latest' && Number(p) > n) pick.set('latest');
   });
-  // Close the inspector when samples clear (rewind to 0 / server switch) or shrink below the open index.
   effect(() => {
     const cur = open.get();
-    if (cur === null) return;
-    if (cur >= (samples.data?.samples.length ?? 0)) open.set(null);
+    if (cur !== null && cur >= (samples.data?.samples.length ?? 0)) open.set(null);
   });
 
   const options = computed(() => {
@@ -100,12 +206,10 @@ export default function Samples(props: SamplesProps) {
   const preds = (s: Sample) => (show.get() === 'truth' ? [] : s.pred.filter((p) => p.score >= conf.get()));
   const truth = (s: Sample) => (show.get() === 'pred' ? [] : s.truth);
   const hits = (s: Sample) => s.pred.filter((p) => p.score >= conf.get()).length;
-
   const shown = computed(() => {
     const all = samples.data?.samples ?? [];
     return showAll.get() ? all : all.slice(0, FIRST.get());
   });
-
   const confSlider = () => (
     <div class="conf">
       <Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline />
@@ -114,14 +218,11 @@ export default function Samples(props: SamplesProps) {
 
   return (
     <>
-      {/* The epoch picker names the epoch, so phones (and wide screens, whose header holds every control) drop the meta
-          that repeats it. */}
       <Panel
         title={props.title ?? `${scoresTitle(null)} samples`}
         meta={samples.data && !phone.current && !wide.current ? `epoch ${samples.data.epoch}` : undefined}
         id="samples"
         actions={() => (
-          // Before the first validation there is nothing to filter: the frame holds only its one line.
           <>
             {props.epochsDone > 0 ? (
               <div class="ctl">
@@ -142,21 +243,16 @@ export default function Samples(props: SamplesProps) {
           </>
         )}
       >
-        {/* One toolbar row under the header: the key on the left and, below 1280 px, the confidence slider (label, track,
-            value) on the right. A narrow panel (the laptop column, phones) shortens the key instead of wrapping it. */}
         {props.epochsDone > 0 ? (
           <div class="bar-c">
             <div class="bar">
               <div class="legend" aria-hidden="true">
-                <span>
-                  <i class="solid"></i>prediction
-                </span>
+                <span><i class="solid"></i>prediction</span>
                 <span>
                   <i class="dashed"></i>
                   <span class="long">ground truth</span>
                   <span class="short">truth</span>
                 </span>
-                {/* What a tile's corner count means, as a key: letters, never a count that reads like data. */}
                 <span class="count-key">
                   <span class="long">n/m = predictions / true boxes</span>
                   <span class="short">n/m = predicted / true</span>
@@ -186,9 +282,7 @@ export default function Samples(props: SamplesProps) {
                   <button
                     class="cell"
                     style:aspect-ratio={`${s().width} / ${s().height}`}
-                    onclick={() => {
-                      open.set(samples.data?.samples.indexOf(s()) ?? null);
-                    }}
+                    onclick={() => open.set(samples.data?.samples.indexOf(s()) ?? null)}
                     aria-label={`Open sample ${s().image_id}: ${hits(s())} predictions, ${s().truth.length} ground-truth boxes`}
                   >
                     {props.datasetGone ? (
@@ -197,17 +291,7 @@ export default function Samples(props: SamplesProps) {
                         The dataset was removed
                       </span>
                     ) : (
-                      <DatasetImage
-                        datasetId={s().dataset_id}
-                        imageId={s().image_id}
-                        width={s().width}
-                        height={s().height}
-                        thumb={384}
-                        boxes={preds(s())}
-                        truth={truth(s())}
-                        classes={props.classes}
-                        compact
-                      />
+                      <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />
                     )}
                     <span class="count num">
                       {hits(s())}
@@ -225,7 +309,6 @@ export default function Samples(props: SamplesProps) {
           </>
         )}
       </Panel>
-
       <SampleInspector
         samples={samples.data?.samples ?? []}
         index={open.get()}
@@ -242,101 +325,29 @@ export default function Samples(props: SamplesProps) {
 }
 
 css`
-  .ctl {
-    display: flex;
-    gap: var(--space-2);
-    align-items: center;
-  }
-  .bar-c {
-    container-type: inline-size;
-    margin-bottom: var(--space-3);
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2) var(--space-4);
-    min-height: var(--control-sm);
-  }
-  .legend .short {
-    display: none;
-  }
-  /* Container queries, not tiers: the panel's width depends on the rail beside it, so the key shortens by its own width. */
+  .ctl { display: flex; gap: var(--space-2); align-items: center; }
+  .bar-c { container-type: inline-size; margin-bottom: var(--space-3); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); min-height: var(--control-sm); }
+  .legend .short { display: none; }
   @container (max-width: 640px) {
-    .legend .long {
-      display: none;
-    }
-    .legend .short {
-      display: inline;
-    }
+    .legend .long { display: none; }
+    .legend .short { display: inline; }
   }
-  /* Too narrow for one row (phones): the key, then the slider across the full width. */
   @container (max-width: 560px) {
-    .bar {
-      flex-direction: column;
-      align-items: stretch;
-    }
-    .bar .conf {
-      flex: none;
-      width: 100%;
-      min-width: 0;
-    }
+    .bar { flex-direction: column; align-items: stretch; }
+    .bar .conf { flex: none; width: 100%; min-width: 0; }
   }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1) var(--space-4);
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-  }
-  .legend > span {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-  }
-  .legend i {
-    width: 14px;
-    height: 10px;
-    border-radius: 1px;
-  }
-  /* The keys mirror the thumbnails: predictions are solid in their class colour (three palette hues stand for "any
-     class"), truth is a neutral dashed ring. */
-  .solid {
-    border: 2px solid;
-    border-image: linear-gradient(90deg, var(--class-0), var(--class-1), var(--class-2)) 1;
-  }
-  .dashed {
-    border: 1px dashed var(--text-secondary);
-  }
-  .conf {
-    flex: 0 1 260px;
-    min-width: 220px;
-  }
-  /* Thumbnails at least ~150 px wide, so boxes and prediction / truth outlines stay readable. */
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
-    gap: var(--space-2);
-  }
-  .more {
-    align-self: flex-start;
-    margin-top: var(--space-3);
-    height: 28px;
-    font-size: var(--type-sm-size);
-    color: var(--text-secondary);
-  }
-  .more:hover {
-    color: var(--text-primary);
-  }
-  @media (pointer: coarse) {
-    .more {
-      height: 44px;
-    }
-  }
-  .grid :global(.cell-sk) {
-    aspect-ratio: 4 / 3;
-  }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .legend > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .legend i { width: 14px; height: 10px; border-radius: 1px; }
+  .solid { border: 2px solid; border-image: linear-gradient(90deg, var(--class-0), var(--class-1), var(--class-2)) 1; }
+  .dashed { border: 1px dashed var(--text-secondary); }
+  .conf { flex: 0 1 260px; min-width: 220px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(152px, 1fr)); gap: var(--space-2); }
+  .more { align-self: flex-start; margin-top: var(--space-3); height: 28px; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .more:hover { color: var(--text-primary); }
+  @media (pointer: coarse) { .more { height: 44px; } }
+  .grid :global(.cell-sk) { aspect-ratio: 4 / 3; }
   .cell {
     position: relative;
     display: block;
@@ -345,12 +356,8 @@ css`
     box-shadow: 0 0 0 1px var(--line-subtle);
     transition: box-shadow var(--dur-fast) var(--ease-standard);
   }
-  .cell:hover {
-    box-shadow: 0 0 0 1px var(--line-strong);
-  }
-  .cell:focus-visible {
-    outline-offset: 2px;
-  }
+  .cell:hover { box-shadow: 0 0 0 1px var(--line-strong); }
+  .cell:focus-visible { outline-offset: 2px; }
   .count {
     position: absolute;
     right: 4px;
@@ -362,13 +369,8 @@ css`
     font-size: var(--type-micro-size); /* small: image chip (the thumbnail's box count) */
     line-height: 14px;
   }
-  .count .faint {
-    color: #ffffff99;
-  }
-  /* The state-height rule (DESIGN_DIRECTION §2.8): the header, then one compact line with the panel's padding. */
-  .none {
-    color: var(--text-tertiary);
-  }
+  .count .faint { color: #ffffff99; }
+  .none { color: var(--text-tertiary); }
   .gone {
     display: flex;
     flex-direction: column;
@@ -383,12 +385,10 @@ css`
     text-align: center;
     background: var(--bg-inset);
   }
+  .big { margin-inline: auto; border-radius: var(--radius-md); overflow: hidden; }
+  .pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   @media (max-width: 767px) {
-    .grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .ctl :global(.seg) {
-      display: none;
-    }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ctl :global(.seg) { display: none; }
   }
 `;
