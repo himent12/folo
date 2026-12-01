@@ -1,16 +1,24 @@
 // @vitest-environment happy-dom
 // LabelJob dataset-presence tracking (#319/#335): removed datasets unlink cleanly without false "removed" states or wasted polls.
 import { flush as flushSync } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
-import { parse, router } from '$lib/router';
+import { MockApi } from '$lib/api/mock';
 import LabelJob from './LabelJob';
-import { deferred, useLabelDom } from './label/testHelpers';
+import { deferred, openRoute, q, resetSubcase, setupHub, stubDialogEnv, teardownRoute, tickFake, unmountViews } from './routeTestHarness.testing';
 
-const env = useLabelDom();
+let api: MockApi;
 const realTimeout = globalThis.setTimeout.bind(globalThis);
 let tests = 0;
-afterEach(() => { tests++; });
+
+beforeEach(() => {
+  stubDialogEnv();
+  api = setupHub('normal');
+});
+afterEach(() => {
+  tests++;
+  teardownRoute();
+});
 
 async function waitUntil(holds: () => boolean, step = 10): Promise<void> {
   const mine = tests;
@@ -23,119 +31,111 @@ async function waitUntil(holds: () => boolean, step = 10): Promise<void> {
   }
 }
 
-const made = () => env.target.querySelector('[data-made]');
-const link = () => made()?.querySelector('a[href^="#/datasets/"]');
-const loaded = () => !!env.target.querySelector('h1') && !env.target.querySelector('[aria-busy="true"]');
+const made = (t: HTMLElement) => q('[data-made]', t);
+const link = (t: HTMLElement) => {
+  const m = made(t);
+  return m ? q('a[href^="#/datasets/"]', m) : null;
+};
+const loaded = (t: HTMLElement) => !!q('h1', t) && !q('[aria-busy="true"]', t);
 
-async function open(ready: () => boolean, job = 'lb_51d0') {
-  router.route = parse(`#/datasets/label/${job}`);
-  env.open(LabelJob);
-  await waitUntil(ready);
+async function open(ready: (t: HTMLElement) => boolean, job = 'lb_51d0') {
+  const res = openRoute(`/datasets/label/${job}`, () => <LabelJob />, { syncHistory: false });
+  await waitUntil(() => ready(res.target));
+  return res;
 }
 
 describe('a labeling job whose dataset was removed', () => {
-  it('says the dataset was removed from FOLO and links nowhere', async () => {
-    const ds = await env.api.createLabelDataset('lb_51d0', {});
-    await env.api.deleteDataset(ds.id);
-    await open(() => !!made()?.textContent?.includes('removed'));
-    expect(made()?.textContent).toBe('made a dataset, since removed from FOLO');
-    expect(link()).toBeNull();
-    expect(made()?.querySelector('[title]')?.getAttribute('title')).toMatch(/no longer registered in FOLO\. Its files stay/);
-  });
+  it('unlinks removed datasets, waits cleanly while loading, and holds state across 503 after poll removal', async () => {
+    const ds = await api.createLabelDataset('lb_51d0', {});
+    await api.deleteDataset(ds.id);
+    const { target } = await open((t) => !!made(t)?.textContent?.includes('removed'));
+    expect([made(target)?.textContent, link(target)]).toEqual(['made a dataset, since removed from FOLO', null]);
+    expect(q('[title]', made(target)!)?.getAttribute('title')).toMatch(/no longer registered in FOLO\. Its files stay/);
 
-  it('links nowhere and calls nothing removed while the datasets load', async () => {
-    const ds = await env.api.createLabelDataset('lb_51d0', {});
-    const datasets = env.api.datasets.bind(env.api);
+    // Delayed datasets list calls nothing removed while loading, then links once loaded.
+    const ds2 = await api.createLabelDataset('lb_51d0', {});
+    const datasets = api.datasets.bind(api);
     const held = deferred();
-    vi.spyOn(env.api, 'datasets').mockImplementation(async () => (await held.promise, datasets()));
-    await open(() => !!made());
-    expect(made()?.textContent).toBe('made a dataset');
-    expect(link()).toBeNull();
+    const dsSpy = vi.spyOn(api, 'datasets').mockImplementation(async () => (await held.promise, datasets()));
+    const { target: t2 } = await open((t) => !!made(t));
+    expect([made(t2)?.textContent, link(t2)]).toEqual(['made a dataset', null]);
     held.resolve();
-    await waitUntil(() => !!link());
-    expect(link()?.getAttribute('href')).toBe(`#/datasets/${ds.id}`);
-    expect(made()?.textContent).toBe(`made ${ds.name}`);
-  });
+    await waitUntil(() => !!link(t2));
+    expect([link(t2)?.getAttribute('href'), made(t2)?.textContent]).toEqual([`#/datasets/${ds2.id}`, `made ${ds2.name}`]);
+    dsSpy.mockRestore();
 
-  it('stops linking after one poll without the dataset, and a failed read after it changes nothing', async () => {
+    // Removed after open: unlinks on next poll and stays unlinked across subsequent 503 failures.
+    resetSubcase();
+    stubDialogEnv();
     vi.useFakeTimers();
-    const ds = await env.api.createLabelDataset('lb_51d0', {});
-    const real = env.api.datasets.bind(env.api);
+    const real = api.datasets.bind(api);
     let good = Infinity;
-    const reads = vi.spyOn(env.api, 'datasets').mockImplementation(async () => {
+    const reads = vi.spyOn(api, 'datasets').mockImplementation(async () => {
       if (reads.mock.calls.length > good) throw new ApiError(503, 'unavailable', 'The server is busy.');
       return real();
     });
-    await open(() => !!link());
-    await env.api.deleteDataset(ds.id);
+    const { target: t3 } = await open((t) => !!link(t));
+    await api.deleteDataset(ds2.id);
     good = reads.mock.calls.length + 1;
-    await vi.advanceTimersByTimeAsync(5000);
-    await waitUntil(() => !!made()?.textContent?.includes('removed'));
+    await tickFake(5000);
+    await waitUntil(() => !!made(t3)?.textContent?.includes('removed'));
     expect(reads).toHaveBeenCalledTimes(good);
-    await vi.advanceTimersByTimeAsync(5000);
+    await tickFake(5000);
     expect(reads.mock.calls.length).toBeGreaterThan(good);
-    flushSync();
-    expect(made()?.textContent).toBe('made a dataset, since removed from FOLO');
-    expect(link()).toBeNull();
+    expect([made(t3)?.textContent, link(t3)]).toEqual(['made a dataset, since removed from FOLO', null]);
   });
 
   it.each([
-    ['a job that is not found', 'lb_gone', () => !!env.target.textContent?.includes('Labeling job not found')],
+    ['a job that is not found', 'lb_gone', (t: HTMLElement) => !!t.textContent?.includes('Labeling job not found')],
     ['a job that made no dataset', 'lb_51d0', loaded],
-  ])('reads the datasets list at most once and never polls for %s', async (_, job, ready) => {
+  ])('reads datasets list at most once and never polls for %s', async (_label, job, ready) => {
     vi.useFakeTimers();
-    const reads = vi.spyOn(env.api, 'datasets');
-    await open(ready, job);
+    const reads = vi.spyOn(api, 'datasets');
+    const { target } = await open(ready, job);
     const atLoad = reads.mock.calls.length;
     expect(atLoad).toBeLessThanOrEqual(1);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(made()).toBeNull();
-    expect(reads).toHaveBeenCalledTimes(atLoad);
+    await tickFake(15_000);
+    expect([made(target), reads.mock.calls.length]).toEqual([null, atLoad]);
   });
 
-  it('never calls a dataset made in another tab removed: the list is read again for it', async () => {
+  it('re-reads datasets for a dataset created in another tab and never calls it removed when re-read fails', async () => {
     vi.useFakeTimers();
-    const reads = vi.spyOn(env.api, 'datasets');
-    const jobReads = vi.spyOn(env.api, 'labelJob');
+    const real = api.datasets.bind(api);
+    const reads = vi.spyOn(api, 'datasets');
+    const jobReads = vi.spyOn(api, 'labelJob');
     const rendered = Date.now();
-    await open(loaded);
+    const { target } = await open(loaded);
     await waitUntil(() => jobReads.mock.calls.length >= 2);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(made()).toBeNull();
+    await tickFake(100);
+    expect(made(target)).toBeNull();
     const shown: string[] = [];
     const before = reads.mock.calls.length;
-    const ds = await env.api.createLabelDataset('lb_51d0', {});
-    await waitUntil(() => (shown.push(made()?.textContent ?? ''), !!link() || Date.now() - rendered >= 4900), 1);
-    expect(link(), 'linked by the read for it, before any poll').not.toBeNull();
-    expect(reads.mock.calls.length).toBeGreaterThan(before);
-    expect(made()?.textContent).toBe(`made ${ds.name}`);
-    expect(shown.some((t) => t.includes('removed'))).toBe(false);
-  });
+    const ds = await api.createLabelDataset('lb_51d0', {});
+    await waitUntil(() => (shown.push(made(target)?.textContent ?? ''), !!link(target) || Date.now() - rendered >= 4900), 1);
+    expect([Boolean(link(target)), reads.mock.calls.length > before, made(target)?.textContent, shown.some((t) => t.includes('removed'))]).toEqual([
+      true, true, `made ${ds.name}`, false,
+    ]);
 
-  it('never calls a dataset removed when the read for it fails', async () => {
-    vi.useFakeTimers();
-    const ds = await env.api.createLabelDataset('lb_51d0', {});
-    const real = env.api.datasets.bind(env.api);
-    let reads = 0;
+    // Failed re-read keeps "made a dataset" (never "removed") and recovers once server returns.
+    unmountViews();
+    let count = 0;
     let failing = true;
-    vi.spyOn(env.api, 'datasets').mockImplementation(async () => {
-      reads++;
-      if (reads === 1) return (await real()).filter((d) => d.id !== ds.id);
+    reads.mockImplementation(async () => {
+      count++;
+      if (count === 1) return (await real()).filter((d) => d.id !== ds.id);
       if (failing) throw new ApiError(503, 'unavailable', 'The server is busy.');
       return real();
     });
-    const shown: string[] = [];
-    const look = () => (flushSync(), shown.push(made()?.textContent ?? ''), shown.at(-1)!);
-    await open(() => !!look() && reads >= 2);
-    await vi.advanceTimersByTimeAsync(0);
-    expect([look(), link()]).toEqual(['made a dataset', null]);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(reads).toBeGreaterThanOrEqual(3);
-    expect(look()).toBe('made a dataset');
+    const shown2: string[] = [];
+    const look = (t: HTMLElement) => (flushSync(), shown2.push(made(t)?.textContent ?? ''), shown2.at(-1)!);
+    const { target: t2 } = await open((t) => !!look(t) && count >= 2);
+    await tickFake();
+    expect([look(t2), link(t2)]).toEqual(['made a dataset', null]);
+    await tickFake(5000);
+    expect([count >= 3, look(t2)]).toEqual([true, 'made a dataset']);
     failing = false;
-    await vi.advanceTimersByTimeAsync(5000);
-    await waitUntil(() => !!look() && !!link());
-    expect(made()?.textContent).toBe(`made ${ds.name}`);
-    expect(shown.some((t) => t.includes('removed'))).toBe(false);
+    await tickFake(5000);
+    await waitUntil(() => !!look(t2) && !!link(t2));
+    expect([made(t2)?.textContent, shown2.some((t) => t.includes('removed'))]).toEqual([`made ${ds.name}`, false]);
   });
 });
