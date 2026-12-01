@@ -1,5 +1,5 @@
 //! Proxy mode (`folo mcp --server http://127.0.0.1:7878`): a [`Store`] forwarding to a running `folo serve`
-//! over docs/API.md via [`folo_client::Client`]. The MCP layer runs these blocking calls on tokio's blocking pool.
+//! over docs/API.md via [`folo_client::Client`].
 
 use std::fmt::{Display, Write as _};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -36,11 +36,7 @@ use wire::{multipart, static_content_type};
 const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run `folo mcp` without --server";
 
 type Feat = (&'static str, &'static str, &'static str);
-macro_rules! feats {
-    ($($name:ident = ($feat:expr, $what:expr, $hint:expr);)*) => {
-        $(const $name: Feat = ($feat, $what, $hint);)*
-    };
-}
+macro_rules! feats { ($($name:ident = ($feat:expr, $what:expr, $hint:expr);)*) => { $(const $name: Feat = ($feat, $what, $hint);)* }; }
 feats! {
     F_ONNX = (FEATURE_EXPORT_ONNX_SWITCHES, "the ONNX switches (decode, dynamic, half)", "update folo serve, or export without the switches and use `folo export --format onnx`");
     F_AXES = (FEATURE_EXPORT_DYNAMIC_AXES, "independent ONNX dynamic axes (`dynamic_batch` / `dynamic_hw`)", "update folo serve, or export with `dynamic: true` / `folo export --format onnx`");
@@ -119,10 +115,7 @@ pub(crate) fn store_error(e: folo_client::Error) -> Error {
 
 /// Rejects an empty or dot-only (`"."` / `".."`) URL path segment with `<kind>_not_found`.
 pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
-    if id.is_empty() || matches!(id, "." | "..") {
-        return Err(Error::not_found(kind, id));
-    }
-    Ok(())
+    if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) }
 }
 
 fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
@@ -144,12 +137,8 @@ fn to_json<T: Serialize>(v: &T) -> Result<Value, Error> {
     serde_json::to_value(v).map_err(|e| Error::internal(e.to_string()))
 }
 
-fn to_json_str<T: Serialize>(v: &T) -> Result<String, Error> {
-    serde_json::to_string(v).map_err(|e| Error::internal(e.to_string()))
-}
-
 impl HttpStore {
-    /// A store forwarding to `base` (e.g. `http://127.0.0.1:7878`), sending `token` when set.
+    /// A store forwarding to `base`, sending `token` when set.
     pub fn new(base: &str, token: Option<&str>) -> HttpStore {
         Self::with_tls_ca(base, token, None)
     }
@@ -245,17 +234,19 @@ impl HttpStore {
                     s.features_in_flight = true;
                     break s.generation;
                 }
-                let timeout = match self.deadline {
-                    Some(d) => Some(d.checked_duration_since(Instant::now()).ok_or_else(|| {
-                        Error::new(
-                            StatusCode::BAD_GATEWAY,
-                            "server_unreachable",
-                            format!("timed out waiting for capability probe of {}", self.base()),
-                        )
-                        .hint(UNREACHABLE_HINT)
-                    })?),
-                    None => None,
-                };
+                let timeout = self
+                    .deadline
+                    .map(|d| {
+                        d.checked_duration_since(Instant::now()).ok_or_else(|| {
+                            Error::new(
+                                StatusCode::BAD_GATEWAY,
+                                "server_unreachable",
+                                format!("timed out waiting for capability probe of {}", self.base()),
+                            )
+                            .hint(UNREACHABLE_HINT)
+                        })
+                    })
+                    .transpose()?;
                 #[cfg(test)]
                 {
                     s.waiters += 1;
@@ -292,7 +283,7 @@ impl HttpStore {
 
     /// `GET /api/system` of the server, including additive `cpu_simd` when present.
     pub fn system_with_simd(&self) -> Result<(SystemResponse, Option<folo_server::system::CpuSimd>), Error> {
-        wire::system_with_simd(&self.client)
+        wire::get_with_additive(&self.client, "/system", "cpu_simd")
     }
 
     fn need(&self, (feature, what, hint): Feat) -> Result<(), Error> {
@@ -307,12 +298,24 @@ impl HttpStore {
         .hint(hint))
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+    pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.client.get(path).map_err(store_error)
     }
-
-    fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> {
+    pub(crate) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> {
         self.client.post(path, body).map_err(store_error)
+    }
+    pub(crate) fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        self.client.post_empty(path).map_err(store_error)
+    }
+    pub(crate) fn delete_req(&self, path: &str) -> Result<(), Error> {
+        self.client.delete(path).map_err(store_error)
+    }
+    pub(crate) fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, Error> {
+        self.client.put_json(path, body).map_err(store_error)
     }
 
     fn post_run_with_options<T: DeserializeOwned>(
@@ -380,21 +383,15 @@ macro_rules! forward_store {
         forward_store! { $($rest)* }
     };
     (post_empty_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<$ret, Error> {
-            self.client.post_empty(&seg($kind, $pre, id, $suf)?).map_err(store_error)
-        }
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.post_empty(&seg($kind, $pre, id, $suf)?) }
         forward_store! { $($rest)* }
     };
     (delete_seg $fn:ident($kind:literal, $pre:literal, $suf:literal); $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<(), Error> {
-            self.client.delete(&seg($kind, $pre, id, $suf)?).map_err(store_error)
-        }
+        fn $fn(&self, id: &str) -> Result<(), Error> { self.delete_req(&seg($kind, $pre, id, $suf)?) }
         forward_store! { $($rest)* }
     };
     (delete_json_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<$ret, Error> {
-            self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error)
-        }
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error) }
         forward_store! { $($rest)* }
     };
 }
@@ -442,16 +439,24 @@ impl Store for HttpStore {
     }
 
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage, Error> {
-        let suf = format!("/images?offset={}&limit={}", q.offset, q.limit.min(1000));
-        let mut path = seg("dataset", "/datasets", id, &suf)?;
+        let mut path = seg(
+            "dataset",
+            "/datasets",
+            id,
+            &format!("/images?offset={}&limit={}", q.offset, q.limit.min(1000)),
+        )?;
         push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str));
         push_opt(&mut path, "class", q.class);
         self.get(&path)
     }
 
     fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<IssuePage, Error> {
-        let suf = format!("/issues?offset={}&limit={}", q.offset, q.limit.min(1000));
-        let mut path = seg("dataset", "/datasets", id, &suf)?;
+        let mut path = seg(
+            "dataset",
+            "/datasets",
+            id,
+            &format!("/issues?offset={}&limit={}", q.offset, q.limit.min(1000)),
+        )?;
         push_opt(&mut path, "kind", q.kind.as_deref().map(encode));
         push_opt(&mut path, "severity", q.severity.map(folo_api::IssueSeverity::as_str));
         self.get(&path)
@@ -465,14 +470,15 @@ impl Store for HttpStore {
             .client
             .get_bytes(&format!("/datasets/{}/images/{}{q}", encode(id), encode(image_id)))
             .map_err(store_error)?;
-        let ct = header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("");
-        Ok(ImageData { content_type: static_content_type(ct), bytes, immutable: false })
+        Ok(ImageData {
+            content_type: static_content_type(header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("")),
+            bytes,
+            immutable: false,
+        })
     }
 
     fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<(), Error> {
-        self.client
-            .delete(&seg("dataset", "/datasets", id, &format!("?rollback={}", encode(token)))?)
-            .map_err(store_error)
+        self.delete_req(&seg("dataset", "/datasets", id, &format!("?rollback={}", encode(token)))?)
     }
 
     fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>, Error> {
@@ -552,11 +558,12 @@ impl Store for HttpStore {
     }
 
     fn resume_run(&self, id: &str, fields: &serde_json::Map<String, Value>) -> Result<Run, Error> {
-        let wants_auto_batch =
+        let wants_ab =
             fields.get("batch").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("auto"))
-                || fields.get("auto_batch").is_some_and(|v| !v.is_null())
-                || fields.get("auto_batch_target").is_some_and(|v| !v.is_null());
-        if wants_auto_batch {
+                || ["auto_batch", "auto_batch_target"]
+                    .iter()
+                    .any(|k| fields.get(*k).is_some_and(|v| !v.is_null()));
+        if wants_ab {
             self.need(F_AUTO_BATCH_RESUME)?;
         }
         let strip_null_spot = match fields.get("max_preempt_retries") {
@@ -587,24 +594,17 @@ impl Store for HttpStore {
     }
 
     fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>), Error> {
-        check_segment("run", id)?;
-        wire::run_with_preemption(&self.client, id)
+        wire::get_with_additive(&self.client, &seg("run", "/runs", id, "")?, "cloud_preemption")
     }
 
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {
         let body = match mv {
             QueueMove::To(p) => QueueRequest { action: None, position: Some(p) },
-            other => QueueRequest {
-                action: Some(match other {
-                    QueueMove::Top => QueueAction::Top,
-                    QueueMove::Up => QueueAction::Up,
-                    QueueMove::Down => QueueAction::Down,
-                    QueueMove::Bottom => QueueAction::Bottom,
-                    QueueMove::Start => QueueAction::Start,
-                    QueueMove::To(_) => unreachable!(),
-                }),
-                position: None,
-            },
+            QueueMove::Top => QueueRequest { action: Some(QueueAction::Top), position: None },
+            QueueMove::Up => QueueRequest { action: Some(QueueAction::Up), position: None },
+            QueueMove::Down => QueueRequest { action: Some(QueueAction::Down), position: None },
+            QueueMove::Bottom => QueueRequest { action: Some(QueueAction::Bottom), position: None },
+            QueueMove::Start => QueueRequest { action: Some(QueueAction::Start), position: None },
         };
         self.post(&seg("run", "/runs", id, "/queue")?, &body)
     }
@@ -677,7 +677,7 @@ impl Store for HttpStore {
                     ("max_det", input.max_det.to_string()),
                 ];
                 for (k, v) in extras {
-                    fields.push((k, to_json_str(&v)?));
+                    fields.push((k, serde_json::to_string(&v).map_err(|e| Error::internal(e.to_string()))?));
                 }
                 let (ct, body) = multipart(&fields, &bytes)?;
                 self.client.send("/predict", &ct, &body).map_err(store_error)

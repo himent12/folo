@@ -1,15 +1,15 @@
-//! Head-to-head comparison of two finished benchmark entries, shared by `folo bench compare` and MCP
-//! `compare_bench_entries`.
+//! Head-to-head comparison of two finished benchmark entries (`folo bench compare` and MCP
+//! `compare_bench_entries`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use folo_api::{
-    Bench, BenchAxis, BenchConditionResult, BenchContestant, BenchEntry, BenchEntryStatus, BenchResult,
-    BenchScore,
+    Bench, BenchAxis, BenchConditionResult, BenchEntry, BenchEntryStatus, BenchResult, BenchScore,
 };
 use http::StatusCode;
 
 use super::Benchmarks;
+use super::ops::kind_word;
 use crate::errors::Error;
 use crate::types::bench::{
     BenchAccuracyDelta, BenchAxisDelta, BenchCompareResult, BenchCompareSide, BenchConditionDelta,
@@ -18,7 +18,6 @@ use crate::types::bench::{
 
 impl Benchmarks {
     /// Compares two finished, scored entries (`candidate - baseline`) of benchmark `bench_id`.
-    ///
     /// Fails with `409 bench_entry_not_done` if either entry is not `done` or lacks a score.
     pub fn compare(
         &self,
@@ -46,35 +45,33 @@ impl Benchmarks {
     }
 }
 
-fn status_word(s: BenchEntryStatus) -> &'static str {
-    match s {
-        BenchEntryStatus::Queued => "queued",
-        BenchEntryStatus::Running => "running",
-        BenchEntryStatus::Stopping => "stopping",
-        BenchEntryStatus::Done => "done",
-        BenchEntryStatus::Failed => "failed",
-        BenchEntryStatus::Stopped => "stopped",
-    }
+fn opt_delta(base: Option<f32>, cand: Option<f32>) -> Option<f32> {
+    Some(cand? - base?)
+}
+
+fn no_score_err(role: &str, entry: &BenchEntry) -> Error {
+    Error::new(
+        StatusCode::CONFLICT,
+        "bench_entry_not_done",
+        format!("{role} entry '{}' ({}) has no score to compare", entry.id, entry.name),
+    )
+    .hint(super::hints::COMPARE_TERMINAL_HINT)
 }
 
 fn ensure_done(role: &str, entry: &BenchEntry) -> Result<(), Error> {
     if entry.status != BenchEntryStatus::Done {
         let terminal = matches!(entry.status, BenchEntryStatus::Failed | BenchEntryStatus::Stopped);
-        let mut msg = if terminal {
-            format!(
-                "{role} entry '{}' ({}) is {} and cannot be compared",
-                entry.id,
-                entry.name,
-                status_word(entry.status)
-            )
-        } else {
-            format!(
-                "{role} entry '{}' ({}) is {} and cannot be compared yet",
-                entry.id,
-                entry.name,
-                status_word(entry.status)
-            )
+        let word = match entry.status {
+            BenchEntryStatus::Queued => "queued",
+            BenchEntryStatus::Running => "running",
+            BenchEntryStatus::Stopping => "stopping",
+            BenchEntryStatus::Done => "done",
+            BenchEntryStatus::Failed => "failed",
+            BenchEntryStatus::Stopped => "stopped",
         };
+        let suffix = if terminal { "" } else { " yet" };
+        let mut msg =
+            format!("{role} entry '{}' ({}) is {word} and cannot be compared{suffix}", entry.id, entry.name);
         if let Some(err) = &entry.error {
             msg.push_str(&format!(": {err}"));
         }
@@ -82,33 +79,9 @@ fn ensure_done(role: &str, entry: &BenchEntry) -> Result<(), Error> {
         return Err(if terminal { err.hint(super::hints::COMPARE_TERMINAL_HINT) } else { err });
     }
     if entry.score.is_none() {
-        return Err(Error::new(
-            StatusCode::CONFLICT,
-            "bench_entry_not_done",
-            format!("{role} entry '{}' ({}) has no score to compare", entry.id, entry.name),
-        )
-        .hint(super::hints::COMPARE_TERMINAL_HINT));
+        return Err(no_score_err(role, entry));
     }
     Ok(())
-}
-
-fn kind_word(c: &BenchContestant) -> &'static str {
-    match c {
-        BenchContestant::Model { .. } => "model",
-        BenchContestant::Agent { .. } => "agent",
-        BenchContestant::External => "external",
-    }
-}
-
-fn score_of<'a>(role: &str, entry: &'a BenchEntry, res: &'a BenchResult) -> Result<&'a BenchScore, Error> {
-    entry.score.as_ref().or(res.entry.score.as_ref()).ok_or_else(|| {
-        Error::new(
-            StatusCode::CONFLICT,
-            "bench_entry_not_done",
-            format!("{role} entry '{}' ({}) has no score to compare", entry.id, entry.name),
-        )
-        .hint(super::hints::COMPARE_TERMINAL_HINT)
-    })
 }
 
 fn side_of(bench: &Bench, entry: &BenchEntry, score: &BenchScore, res: &BenchResult) -> BenchCompareSide {
@@ -129,89 +102,77 @@ fn side_of(bench: &Bench, entry: &BenchEntry, score: &BenchScore, res: &BenchRes
 
 fn build_compare(
     bench: &Bench,
-    baseline_entry: &BenchEntry,
-    baseline_res: &BenchResult,
-    candidate_entry: &BenchEntry,
-    candidate_res: &BenchResult,
+    base_e: &BenchEntry,
+    base_r: &BenchResult,
+    cand_e: &BenchEntry,
+    cand_r: &BenchResult,
 ) -> Result<BenchCompareResult, Error> {
-    let base_score = score_of("baseline", baseline_entry, baseline_res)?;
-    let cand_score = score_of("candidate", candidate_entry, candidate_res)?;
-    let baseline = side_of(bench, baseline_entry, base_score, baseline_res);
-    let candidate = side_of(bench, candidate_entry, cand_score, candidate_res);
-
-    let ba = &baseline_res.accuracy;
-    let ca = &candidate_res.accuracy;
-    let ci_overlap = ba.ci95[0] <= ca.ci95[1] && ca.ci95[0] <= ba.ci95[1];
+    let base_s = base_e
+        .score
+        .as_ref()
+        .or(base_r.entry.score.as_ref())
+        .ok_or_else(|| no_score_err("baseline", base_e))?;
+    let cand_s = cand_e
+        .score
+        .as_ref()
+        .or(cand_r.entry.score.as_ref())
+        .ok_or_else(|| no_score_err("candidate", cand_e))?;
+    let baseline = side_of(bench, base_e, base_s, base_r);
+    let candidate = side_of(bench, cand_e, cand_s, cand_r);
+    let (ba, ca) = (&base_r.accuracy, &cand_r.accuracy);
     let accuracy = BenchAccuracyDelta {
         baseline_map50_95: ba.map50_95,
         candidate_map50_95: ca.map50_95,
         map50_95_delta: ca.map50_95 - ba.map50_95,
-        ci_overlap,
+        ci_overlap: ba.ci95[0] <= ca.ci95[1] && ca.ci95[0] <= ba.ci95[1],
         map50_delta: ca.map50 - ba.map50,
         map75_delta: ca.map75 - ba.map75,
         precision_delta: ca.precision - ba.precision,
         recall_delta: ca.recall - ba.recall,
     };
-
-    let axes: Vec<BenchAxisDelta> = BenchAxis::ALL
+    let axes = BenchAxis::ALL
         .iter()
         .map(|&axis| {
-            let b_axis = base_score.axes.iter().find(|a| a.axis == axis);
-            let c_axis = cand_score.axes.iter().find(|a| a.axis == axis);
-            let weight = c_axis.or(b_axis).map_or_else(|| axis.weight(), |a| a.weight);
-            let b_val = b_axis.and_then(|a| a.value);
-            let c_val = c_axis.and_then(|a| a.value);
-            let delta = match (b_val, c_val) {
-                (Some(b), Some(c)) => Some(c - b),
-                _ => None,
-            };
-            BenchAxisDelta { axis, weight, baseline: b_val, candidate: c_val, delta }
+            let b_a = base_s.axes.iter().find(|a| a.axis == axis);
+            let c_a = cand_s.axes.iter().find(|a| a.axis == axis);
+            let (b_val, c_val) = (b_a.and_then(|a| a.value), c_a.and_then(|a| a.value));
+            BenchAxisDelta {
+                axis,
+                weight: c_a.or(b_a).map_or_else(|| axis.weight(), |a| a.weight),
+                baseline: b_val,
+                candidate: c_val,
+                delta: opt_delta(b_val, c_val),
+            }
         })
         .collect();
-
-    let ece_delta = match (&baseline_res.calibration, &candidate_res.calibration) {
-        (Some(b), Some(c)) => Some(c.ece - b.ece),
-        _ => None,
-    };
-    let mean_iou_delta = match (baseline_res.localization.mean_iou, candidate_res.localization.mean_iou) {
-        (Some(b), Some(c)) => Some(c - b),
-        _ => None,
-    };
-    let self_labeling_recall_delta = candidate_res.self_labeling.recall - baseline_res.self_labeling.recall;
-
-    let speed = match (&baseline_entry.speed, &candidate_entry.speed) {
+    let speed = match (&base_e.speed, &cand_e.speed) {
         (None, None) => None,
         (b, c) => {
-            let b_ms = b.as_ref().map(|s| s.ms_per_image);
-            let c_ms = c.as_ref().map(|s| s.ms_per_image);
-            let (delta_ms, speedup) = match (b_ms, c_ms) {
-                (Some(bm), Some(cm)) => {
-                    (Some(cm - bm), (bm > 0.0 && cm > 0.0).then_some(bm / cm).filter(|v| v.is_finite()))
-                }
-                _ => (None, None),
-            };
+            let (b_ms, c_ms) = (b.as_ref().map(|s| s.ms_per_image), c.as_ref().map(|s| s.ms_per_image));
+            let speedup = b_ms
+                .zip(c_ms)
+                .and_then(|(bm, cm)| (bm > 0.0 && cm > 0.0).then_some(bm / cm))
+                .filter(|v| v.is_finite());
             Some(BenchSpeedDelta {
                 baseline_ms_per_image: b_ms,
                 candidate_ms_per_image: c_ms,
-                delta_ms_per_image: delta_ms,
+                delta_ms_per_image: opt_delta(b_ms, c_ms),
                 speedup,
                 baseline_device: b.as_ref().map(|s| s.device.clone()),
                 candidate_device: c.as_ref().map(|s| s.device.clone()),
             })
         }
     };
-
     let conditions = compare_conditions(
         bench,
-        baseline_res.robustness.as_ref().map(|r| r.conditions.as_slice()).unwrap_or(&[]),
-        candidate_res.robustness.as_ref().map(|r| r.conditions.as_slice()).unwrap_or(&[]),
+        base_r.robustness.as_ref().map_or(&[], |r| r.conditions.as_slice()),
+        cand_r.robustness.as_ref().map_or(&[], |r| r.conditions.as_slice()),
     );
-
     let mut warnings = Vec::new();
     if baseline.entry_id == candidate.entry_id {
         warnings.push("baseline and candidate refer to the same entry".into());
     }
-    if baseline_entry.fingerprint != candidate_entry.fingerprint {
+    if base_e.fingerprint != cand_e.fingerprint {
         warnings
             .push("entries were graded against different benchmark versions (fingerprints differ)".into());
     }
@@ -226,10 +187,7 @@ fn build_compare(
         ));
     }
     if baseline.partial || candidate.partial {
-        warnings.push(
-            "at least one entry has a partial score (missing axes or subset of images); compare totals cautiously"
-                .into(),
-        );
+        warnings.push("at least one entry has a partial score (missing axes or subset of images); compare totals cautiously".into());
     }
     if baseline.images != candidate.images {
         warnings.push(format!(
@@ -243,7 +201,7 @@ fn build_compare(
             "{unmatched} stress condition(s) were run by only one entry and have no retention delta"
         ));
     }
-    if let (Some(bs), Some(cs)) = (&baseline_entry.speed, &candidate_entry.speed)
+    if let (Some(bs), Some(cs)) = (&base_e.speed, &cand_e.speed)
         && bs.device != cs.device
     {
         warnings.push(format!(
@@ -251,7 +209,6 @@ fn build_compare(
             bs.device, cs.device
         ));
     }
-
     Ok(BenchCompareResult {
         benchmark_id: bench.id.clone(),
         benchmark_name: bench.name.clone(),
@@ -260,9 +217,12 @@ fn build_compare(
         candidate,
         accuracy,
         axes,
-        ece_delta,
-        mean_iou_delta,
-        self_labeling_recall_delta,
+        ece_delta: opt_delta(
+            base_r.calibration.as_ref().map(|c| c.ece),
+            cand_r.calibration.as_ref().map(|c| c.ece),
+        ),
+        mean_iou_delta: opt_delta(base_r.localization.mean_iou, cand_r.localization.mean_iou),
+        self_labeling_recall_delta: cand_r.self_labeling.recall - base_r.self_labeling.recall,
         speed,
         conditions,
         warnings,
@@ -278,82 +238,57 @@ fn compare_conditions(
         baseline.iter().map(|c| (c.condition.as_str(), c)).collect();
     let cand_map: BTreeMap<&str, &BenchConditionResult> =
         candidate.iter().map(|c| (c.condition.as_str(), c)).collect();
-
-    // Plan order first (for conditions present in either entry), then any extra conditions sorted by name.
-    let mut order: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for plan_c in &bench.plan.conditions {
-        let id = plan_c.condition.as_str();
-        if (base_map.contains_key(id) || cand_map.contains_key(id)) && seen.insert(id) {
-            order.push(plan_c.condition.clone());
-        }
-    }
-    for &id in base_map.keys().chain(cand_map.keys()) {
-        if seen.insert(id) {
-            order.push(id.to_string());
-        }
-    }
-
+    let mut seen = BTreeSet::new();
+    let mut order: Vec<String> = bench
+        .plan
+        .conditions
+        .iter()
+        .map(|c| c.condition.as_str())
+        .filter(|id| (base_map.contains_key(id) || cand_map.contains_key(id)) && seen.insert(*id))
+        .map(str::to_string)
+        .collect();
+    order.extend(
+        base_map.keys().chain(cand_map.keys()).copied().filter(|id| seen.insert(*id)).map(str::to_string),
+    );
     order
         .into_iter()
-        .map(|cond_id| {
-            let b = base_map.get(cond_id.as_str()).copied();
-            let c = cand_map.get(cond_id.as_str()).copied();
-            let (match_kind, weight, baseline_retention, candidate_retention, retention_delta) = match (b, c)
-            {
-                (Some(b), Some(c)) => (
-                    BenchConditionMatch::Shared,
-                    c.weight,
-                    Some(b.retention),
-                    Some(c.retention),
-                    Some(c.retention - b.retention),
-                ),
-                (Some(b), None) => {
-                    (BenchConditionMatch::BaselineOnly, b.weight, Some(b.retention), None, None)
-                }
-                (None, Some(c)) => {
-                    (BenchConditionMatch::CandidateOnly, c.weight, None, Some(c.retention), None)
-                }
+        .map(|condition| {
+            let (b, c) =
+                (base_map.get(condition.as_str()).copied(), cand_map.get(condition.as_str()).copied());
+            let (match_kind, weight) = match (b, c) {
+                (Some(_), Some(c)) => (BenchConditionMatch::Shared, c.weight),
+                (Some(b), None) => (BenchConditionMatch::BaselineOnly, b.weight),
+                (None, Some(c)) => (BenchConditionMatch::CandidateOnly, c.weight),
                 (None, None) => unreachable!("order only holds keys present in base_map or cand_map"),
             };
-
-            let mut sev_set: BTreeSet<u8> = BTreeSet::new();
-            if let Some(b) = b {
-                sev_set.extend(b.points.iter().map(|p| p.severity));
-            }
-            if let Some(c) = c {
-                sev_set.extend(c.points.iter().map(|p| p.severity));
-            }
+            let (baseline_retention, candidate_retention) = (b.map(|x| x.retention), c.map(|x| x.retention));
+            let sev_set: BTreeSet<u8> =
+                [b, c].into_iter().flatten().flat_map(|x| x.points.iter().map(|p| p.severity)).collect();
             let severities = sev_set
                 .into_iter()
                 .map(|severity| {
                     let bp = b.and_then(|x| x.points.iter().find(|p| p.severity == severity));
                     let cp = c.and_then(|x| x.points.iter().find(|p| p.severity == severity));
+                    let (bm, cm) = (bp.map(|p| p.map50_95), cp.map(|p| p.map50_95));
+                    let (br, cr) = (bp.map(|p| p.retention), cp.map(|p| p.retention));
                     BenchSeverityDelta {
                         severity,
-                        baseline_map50_95: bp.map(|p| p.map50_95),
-                        candidate_map50_95: cp.map(|p| p.map50_95),
-                        map50_95_delta: match (bp, cp) {
-                            (Some(bp), Some(cp)) => Some(cp.map50_95 - bp.map50_95),
-                            _ => None,
-                        },
-                        baseline_retention: bp.map(|p| p.retention),
-                        candidate_retention: cp.map(|p| p.retention),
-                        retention_delta: match (bp, cp) {
-                            (Some(bp), Some(cp)) => Some(cp.retention - bp.retention),
-                            _ => None,
-                        },
+                        baseline_map50_95: bm,
+                        candidate_map50_95: cm,
+                        map50_95_delta: opt_delta(bm, cm),
+                        baseline_retention: br,
+                        candidate_retention: cr,
+                        retention_delta: opt_delta(br, cr),
                     }
                 })
                 .collect();
-
             BenchConditionDelta {
-                condition: cond_id,
+                condition,
                 weight,
                 match_kind,
                 baseline_retention,
                 candidate_retention,
-                retention_delta,
+                retention_delta: opt_delta(baseline_retention, candidate_retention),
                 severities,
             }
         })

@@ -1,11 +1,4 @@
-//! Vision benchmarks for the MCP tools and `folo bench` (docs/BENCH.md; docs/MCP.md and docs/CLI.md, Vision
-//! benchmarks).
-//!
-//! [`Benchmarks`] reaches a data dir's benchmarks with one set of calls: in process (a store's
-//! [`Benches`](folo_server::bench::Benches), as `folo mcp` embeds it and `folo bench` opens it), or through a running
-//! `folo serve` (`/api/bench`, docs/API.md). This file holds those calls, one per endpoint; `ops` builds the
-//! operations both front ends share on them (the compact results of [`crate::types::bench`], following an entry,
-//! sending a file of external predictions), and `hints` words each front end's hints.
+//! Vision benchmarks for the MCP tools and `folo bench` (docs/BENCH.md; docs/MCP.md and docs/CLI.md).
 
 mod compare;
 pub mod hints;
@@ -28,7 +21,7 @@ use http::StatusCode;
 pub use ops::{Contestant, MAX_PART_BOXES, read_predictions};
 
 use crate::errors::Error;
-use crate::proxy::{HttpStore, store_error};
+use crate::proxy::HttpStore;
 
 /// Where benchmark calls go. Cheap to clone.
 #[derive(Clone)]
@@ -39,10 +32,23 @@ pub enum Benchmarks {
     Http(Arc<HttpStore>),
 }
 
-/// One call's way: a store's benchmarks here, or a server.
 enum Via<'a> {
     Here(&'a Benches, &'a dyn Store),
     Http(&'a HttpStore),
+}
+
+macro_rules! bench_dispatch {
+    ($($vis:vis fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ret:ty, Error> {
+        http($h:ident) => $http:expr,
+        here($b:ident, $s:ident) => $here:expr $(,)?
+    })*) => {$(
+        $vis fn $name(&self $(, $arg: $ty)*) -> Result<$ret, Error> {
+            match self.via()? {
+                Via::Http($h) => $http,
+                Via::Here($b, $s) => $here,
+            }
+        }
+    )*};
 }
 
 impl Benchmarks {
@@ -51,9 +57,12 @@ impl Benchmarks {
             Benchmarks::Store(s) => Via::Here(s.benches()?, &**s),
             Benchmarks::Http(h) => {
                 if !h.has_feature(folo_api::FEATURE_VISION_BENCH)? {
-                    let message = format!("the folo serve at {} has no vision benchmarks", h.base());
-                    return Err(Error::new(StatusCode::NOT_IMPLEMENTED, "not_implemented", message)
-                        .hint("a `folo serve --mock` has none, nor one from before them: use a real server of this version"));
+                    return Err(Error::new(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "not_implemented",
+                        format!("the folo serve at {} has no vision benchmarks", h.base()),
+                    )
+                    .hint("a `folo serve --mock` has none, nor one from before them: use a real server of this version"));
                 }
                 Via::Http(h)
             }
@@ -68,73 +77,9 @@ impl Benchmarks {
         }
     }
 
-    /// Fails as every call does where there are no benchmarks (the mock, a server without `vision_bench`): for a
-    /// command to check before it changes anything else.
+    /// Fails where there are no benchmarks (mock, or server without `vision_bench`).
     pub fn check(&self) -> Result<(), Error> {
         self.via().map(|_| ())
-    }
-
-    /// `GET /api/bench/catalog`.
-    pub fn catalog(&self) -> Result<BenchCatalog, Error> {
-        match self.via()? {
-            Via::Http(h) => get(h, "/bench/catalog"),
-            Via::Here(b, _) => Ok(b.catalog()),
-        }
-    }
-
-    /// `GET /api/bench/benchmarks`: newest first.
-    pub fn list(&self) -> Result<Vec<Bench>, Error> {
-        match self.via()? {
-            Via::Http(h) => Ok(get::<BenchList>(h, "/bench/benchmarks")?.benchmarks),
-            Via::Here(b, _) => Ok(b.list()),
-        }
-    }
-
-    /// `GET /api/bench/benchmarks/{id}`.
-    pub fn get(&self, id: &str) -> Result<Bench, Error> {
-        match self.via()? {
-            Via::Http(h) => get(h, &bench_path(id, "")?),
-            Via::Here(b, _) => b.get(id),
-        }
-    }
-
-    /// `POST /api/bench/benchmarks`.
-    pub fn create(&self, req: CreateBench) -> Result<Bench, Error> {
-        match self.via()? {
-            Via::Http(h) => h.client().post("/bench/benchmarks", &req).map_err(store_error),
-            Via::Here(b, s) => b.create(s, req),
-        }
-    }
-
-    /// `POST /api/bench/benchmarks` with `source.kind == "generated"`.
-    pub fn create_generated(&self, req: CreateGeneratedBench) -> Result<Bench, Error> {
-        match self.via()? {
-            Via::Http(h) => {
-                if !h.has_feature(FEATURE_BENCH_GENERATED_SOURCE)? {
-                    return Err(Error::new(
-                        StatusCode::NOT_IMPLEMENTED,
-                        "not_implemented",
-                        format!("the folo serve at {} is too old for generated benchmark sources", h.base()),
-                    )
-                    .hint("update folo serve, or create a benchmark from a dataset or labeling job"));
-                }
-                let body = serde_json::json!({
-                    "name": req.name,
-                    "description": req.description,
-                    "source": {
-                        "kind": "generated",
-                        "images": req.source.images,
-                        "classes": req.source.classes,
-                        "imgsz": req.source.imgsz,
-                        "seed": req.source.seed,
-                        "vary_aspect": req.source.vary_aspect,
-                    },
-                    "plan": req.plan,
-                });
-                h.client().post("/bench/benchmarks", &body).map_err(store_error)
-            }
-            Via::Here(b, _) => b.create_generated(req),
-        }
     }
 
     /// Makes a benchmark from deterministic generated scenes and returns its [`BenchDetail`].
@@ -143,30 +88,6 @@ impl Benchmarks {
         req: CreateGeneratedBench,
     ) -> Result<crate::types::bench::BenchDetail, Error> {
         Ok(ops::detail(self.create_generated(req)?, &[]))
-    }
-
-    /// `DELETE /api/bench/benchmarks/{id}`.
-    pub fn delete(&self, id: &str) -> Result<(), Error> {
-        match self.via()? {
-            Via::Http(h) => h.client().delete(&bench_path(id, "")?).map_err(store_error),
-            Via::Here(b, _) => b.delete(id),
-        }
-    }
-
-    /// `GET /api/bench/benchmarks/{id}/entries`: the leaderboard.
-    pub fn entries(&self, id: &str) -> Result<Vec<BenchEntry>, Error> {
-        match self.via()? {
-            Via::Http(h) => Ok(get::<BenchEntryList>(h, &bench_path(id, "/entries")?)?.entries),
-            Via::Here(b, _) => b.entries(id),
-        }
-    }
-
-    /// `GET …/entries/{entry_id}`.
-    pub fn entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => get(h, &entry_path(id, entry_id, "")?),
-            Via::Here(b, _) => b.entry(id, entry_id),
-        }
     }
 
     /// Whether this backend supports client-chosen `entry_id` and conditional `?only_if_open=true[&delete=true]` stops.
@@ -182,124 +103,104 @@ impl Benchmarks {
         self.start_entry_with_id(id, req, None)
     }
 
-    /// `POST /api/bench/benchmarks/{id}/entries[?entry_id=<entry_id>]`.
-    pub(super) fn start_entry_with_id(
-        &self,
-        id: &str,
-        req: StartBenchEntry,
-        entry_id: Option<&str>,
-    ) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => {
-                let path = match entry_id {
-                    Some(eid) if h.has_feature(FEATURE_BENCH_UPLOAD_SAFE)? => {
-                        format!("{}?entry_id={}", bench_path(id, "/entries")?, encode(eid))
-                    }
-                    _ => bench_path(id, "/entries")?,
-                };
-                h.client().post(&path, &req).map_err(store_error)
-            }
-            Via::Here(b, s) => b.start_entry_with_id(s, id, req, entry_id.map(str::to_string)),
+    bench_dispatch! {
+        pub fn catalog(&self) -> Result<BenchCatalog, Error> {
+            http(h) => h.get("/bench/catalog"), here(b, _s) => Ok(b.catalog())
         }
-    }
-
-    /// `POST …/entries/{entry_id}/predictions`: a part of an open external entry.
-    pub fn add_predictions(
-        &self,
-        id: &str,
-        entry_id: &str,
-        predictions: Vec<BenchPrediction>,
-    ) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => {
-                let body = BenchPredictions { predictions };
-                h.client().post(&entry_path(id, entry_id, "/predictions")?, &body).map_err(store_error)
-            }
-            Via::Here(b, _) => b.add_predictions(id, entry_id, predictions),
+        pub fn list(&self) -> Result<Vec<Bench>, Error> {
+            http(h) => Ok(h.get::<BenchList>("/bench/benchmarks")?.benchmarks), here(b, _s) => Ok(b.list())
         }
-    }
-
-    /// `POST …/entries/{entry_id}/finish`: scores an open external entry.
-    pub fn finish(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => h.client().post_empty(&entry_path(id, entry_id, "/finish")?).map_err(store_error),
-            Via::Here(b, _) => b.finish_open(id, entry_id),
+        pub fn get(&self, id: &str) -> Result<Bench, Error> {
+            http(h) => h.get(&bench_path(id, "")?), here(b, _s) => b.get(id)
         }
-    }
-
-    /// `GET …/entries/{entry_id}/result`.
-    pub fn result(&self, id: &str, entry_id: &str) -> Result<BenchResult, Error> {
-        match self.via()? {
-            Via::Http(h) => get(h, &entry_path(id, entry_id, "/result")?),
-            Via::Here(b, _) => b.result(id, entry_id),
+        pub fn create(&self, req: CreateBench) -> Result<Bench, Error> {
+            http(h) => h.post("/bench/benchmarks", &req), here(b, s) => b.create(s, req)
         }
-    }
-
-    /// `POST …/entries/{entry_id}/stop`.
-    pub fn stop_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => h.client().post_empty(&entry_path(id, entry_id, "/stop")?).map_err(store_error),
-            Via::Here(b, _) => b.stop_entry(id, entry_id),
+        pub fn create_generated(&self, req: CreateGeneratedBench) -> Result<Bench, Error> {
+            http(h) => {
+                if !h.has_feature(FEATURE_BENCH_GENERATED_SOURCE)? {
+                    return Err(Error::new(
+                        StatusCode::NOT_IMPLEMENTED, "not_implemented",
+                        format!("the folo serve at {} is too old for generated benchmark sources", h.base()),
+                    ).hint("update folo serve, or create a benchmark from a dataset or labeling job"));
+                }
+                let src = &req.source;
+                h.post("/bench/benchmarks", &serde_json::json!({
+                    "name": req.name, "description": req.description, "plan": req.plan,
+                    "source": { "kind": "generated", "images": src.images, "classes": src.classes, "imgsz": src.imgsz, "seed": src.seed, "vary_aspect": src.vary_aspect },
+                }))
+            },
+            here(b, _s) => b.create_generated(req)
         }
-    }
-
-    /// `POST …/entries/{entry_id}/stop?only_if_open=true&delete=true`: atomically stops and deletes an external
-    /// entry only while it is still open and collecting parts (requires `bench_upload_safe`).
-    pub(super) fn discard_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
-        match self.via()? {
-            Via::Http(h) => h
-                .client()
-                .post_empty(&entry_path(id, entry_id, "/stop?only_if_open=true&delete=true")?)
-                .map_err(store_error),
-            Via::Here(b, _) => b.discard_open_entry(id, entry_id),
+        pub fn delete(&self, id: &str) -> Result<(), Error> {
+            http(h) => h.delete_req(&bench_path(id, "")?), here(b, _s) => b.delete(id)
         }
-    }
-
-    /// `DELETE …/entries/{entry_id}`.
-    pub fn delete_entry(&self, id: &str, entry_id: &str) -> Result<(), Error> {
-        match self.via()? {
-            Via::Http(h) => h.client().delete(&entry_path(id, entry_id, "")?).map_err(store_error),
-            Via::Here(b, _) => b.delete_entry(id, entry_id),
+        pub fn entries(&self, id: &str) -> Result<Vec<BenchEntry>, Error> {
+            http(h) => Ok(h.get::<BenchEntryList>(&bench_path(id, "/entries")?)?.entries), here(b, _s) => b.entries(id)
+        }
+        pub fn entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
+            http(h) => h.get(&entry_path(id, entry_id, "")?), here(b, _s) => b.entry(id, entry_id)
+        }
+        pub(super) fn start_entry_with_id(&self, id: &str, req: StartBenchEntry, entry_id: Option<&str>) -> Result<BenchEntry, Error> {
+            http(h) => {
+                let mut path = bench_path(id, "/entries")?;
+                if let Some(eid) = entry_id && h.has_feature(FEATURE_BENCH_UPLOAD_SAFE)? {
+                    path.push_str(&format!("?entry_id={}", encode(eid)));
+                }
+                h.post(&path, &req)
+            },
+            here(b, s) => b.start_entry_with_id(s, id, req, entry_id.map(str::to_string))
+        }
+        pub fn add_predictions(&self, id: &str, entry_id: &str, predictions: Vec<BenchPrediction>) -> Result<BenchEntry, Error> {
+            http(h) => h.post(&entry_path(id, entry_id, "/predictions")?, &BenchPredictions { predictions }),
+            here(b, _s) => b.add_predictions(id, entry_id, predictions)
+        }
+        pub fn finish(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
+            http(h) => h.post_empty(&entry_path(id, entry_id, "/finish")?), here(b, _s) => b.finish_open(id, entry_id)
+        }
+        pub fn result(&self, id: &str, entry_id: &str) -> Result<BenchResult, Error> {
+            http(h) => h.get(&entry_path(id, entry_id, "/result")?), here(b, _s) => b.result(id, entry_id)
+        }
+        pub fn stop_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
+            http(h) => h.post_empty(&entry_path(id, entry_id, "/stop")?), here(b, _s) => b.stop_entry(id, entry_id)
+        }
+        pub(super) fn discard_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry, Error> {
+            http(h) => h.post_empty(&entry_path(id, entry_id, "/stop?only_if_open=true&delete=true")?),
+            here(b, _s) => b.discard_open_entry(id, entry_id)
+        }
+        pub fn delete_entry(&self, id: &str, entry_id: &str) -> Result<(), Error> {
+            http(h) => h.delete_req(&entry_path(id, entry_id, "")?), here(b, _s) => b.delete_entry(id, entry_id)
         }
     }
 }
 
-fn get<T: serde::de::DeserializeOwned>(h: &HttpStore, path: &str) -> Result<T, Error> {
-    h.client().get(path).map_err(store_error)
-}
-
-/// Generates a unique client-chosen benchmark entry id (`be_` + 16 lowercase hex chars) so a lost response to the
-/// request that opens an external entry still lets the client look up and clean up that exact entry.
+/// Generates a unique client-chosen benchmark entry id (`be_` + 16 lowercase hex chars).
 pub(super) fn fresh_entry_id(bench_id: &str, name: &str) -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let pid = std::process::id() as u64;
     let mut h = 0xCBF2_9CE4_8422_2325u64;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
+    for chunk in [
+        &seq.to_le_bytes()[..],
+        &nanos.to_le_bytes()[..],
+        &pid.to_le_bytes()[..],
+        bench_id.as_bytes(),
+        name.as_bytes(),
+    ] {
+        for &b in chunk {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
         }
-    };
-    mix(&seq.to_le_bytes());
-    mix(&nanos.to_le_bytes());
-    mix(&pid.to_le_bytes());
-    mix(bench_id.as_bytes());
-    mix(name.as_bytes());
-    // SplitMix64 finalizer for uniform hex distribution across rapid sequential calls.
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    format!("be_{h:016x}")
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    format!("be_{:016x}", h ^ (h >> 31))
 }
 
-/// `/bench/benchmarks/{id}{rest}`.
 fn bench_path(id: &str, rest: &str) -> Result<String, Error> {
     if id.is_empty() || matches!(id, "." | "..") {
         return Err(Error::new(
-            http::StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
             "bench_not_found",
             format!("benchmark '{id}' does not exist"),
         ));
@@ -307,12 +208,11 @@ fn bench_path(id: &str, rest: &str) -> Result<String, Error> {
     Ok(format!("/bench/benchmarks/{}{rest}", encode(id)))
 }
 
-/// `/bench/benchmarks/{id}/entries/{entry_id}{rest}`.
 fn entry_path(id: &str, entry_id: &str, rest: &str) -> Result<String, Error> {
     let base = bench_path(id, "")?;
     if entry_id.is_empty() || matches!(entry_id, "." | "..") {
         return Err(Error::new(
-            http::StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
             "bench_entry_not_found",
             format!("benchmark '{id}' has no entry '{entry_id}'"),
         ));

@@ -1,11 +1,4 @@
 //! Agent labeling for the MCP tools and `folo label` (docs/MCP.md and docs/CLI.md, Labeling).
-//!
-//! [`Labels`] reaches a data dir's labeling jobs with one set of calls: in process (a store's
-//! [`Labeler`](folo_server::label::Labeler) as `folo mcp` embeds it, or a bare one as `folo label` opens it), or
-//! through a running `folo serve` (`/api/label`, docs/API.md). This file holds those calls, one per endpoint;
-//! `ops` builds the tools' operations on them (status, a view of an image, box edits, review), `compact` turns the
-//! API's records into the small results of [`crate::types::label`] and boxes into pixels of a view, `view` draws
-//! an image's boxes, numbered, and `hints` words each front end's hints.
 
 mod compact;
 pub mod hints;
@@ -36,17 +29,29 @@ use crate::proxy::{HttpStore, store_error};
 pub enum Labels {
     /// A store's labeler, in this process.
     Store(Arc<dyn Store>),
-    /// A labeler alone, in this process (`folo label` on a data dir no server owns). It cannot register a
-    /// dataset: [`Labels::dataset`] needs a store.
+    /// A labeler alone, in this process (`folo label` on a data dir no server owns). Cannot register a dataset.
     Local(Arc<Labeler>),
     /// A running `folo serve`.
     Http(Arc<HttpStore>),
 }
 
-/// One labeling call's way: a labeler here, or a server.
 enum Via<'a> {
     Here(&'a Labeler),
     Http(&'a HttpStore),
+}
+
+macro_rules! label_dispatch {
+    ($($vis:vis fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ret:ty, Error> {
+        here($l:ident) => $here:expr,
+        http($h:ident) => $http:expr $(,)?
+    })*) => {$(
+        $vis fn $name(&self $(, $arg: $ty)*) -> Result<$ret, Error> {
+            match self.via()? {
+                Via::Here($l) => $here,
+                Via::Http($h) => $http,
+            }
+        }
+    )*};
 }
 
 impl Labels {
@@ -58,159 +63,9 @@ impl Labels {
         })
     }
 
-    /// Whether the calls go to a `folo serve` (which reads the image files on its machine).
+    /// Whether the calls go to a `folo serve` (which reads image files on its machine).
     pub fn is_remote(&self) -> bool {
         matches!(self, Labels::Http(_))
-    }
-
-    /// `GET /api/label/agents`: probes the CLIs (cached by the server for 60 s).
-    pub fn agents(&self) -> Result<Vec<LabelAgent>, Error> {
-        match self.via()? {
-            Via::Here(l) => Ok(l.agents()),
-            Via::Http(h) => Ok(get::<LabelAgentList>(h, "/label/agents")?.agents),
-        }
-    }
-
-    /// `GET /api/label/jobs`: newest first.
-    pub fn jobs(&self) -> Result<Vec<LabelJob>, Error> {
-        match self.via()? {
-            Via::Here(l) => Ok(l.list()),
-            Via::Http(h) => Ok(get::<LabelJobList>(h, "/label/jobs")?.jobs),
-        }
-    }
-
-    /// `GET /api/label/jobs/{id}`.
-    pub fn job(&self, id: &str) -> Result<LabelJob, Error> {
-        match self.via()? {
-            Via::Here(l) => l.get(id),
-            Via::Http(h) => get(h, &job_path(id, "")?),
-        }
-    }
-
-    /// `POST /api/label/jobs`.
-    pub fn create(&self, req: CreateLabelJob) -> Result<LabelJob, Error> {
-        match self.via()? {
-            Via::Here(l) => l.create(req),
-            Via::Http(h) => h.client().post("/label/jobs", &req).map_err(store_error),
-        }
-    }
-
-    /// `DELETE /api/label/jobs/{id}`.
-    pub fn delete(&self, id: &str) -> Result<(), Error> {
-        match self.via()? {
-            Via::Here(l) => l.delete(id),
-            Via::Http(h) => h.client().delete(&job_path(id, "")?).map_err(store_error),
-        }
-    }
-
-    /// `POST /api/label/jobs/{id}/images` with a folder or an image file on the server's machine.
-    pub fn add_path(&self, id: &str, path: &str) -> Result<LabelImagesAdded, Error> {
-        match self.via()? {
-            Via::Here(l) => l.add_folder(id, path),
-            Via::Http(h) => {
-                let body = ImportLabelImages { path: path.to_string() };
-                h.client().post(&job_path(id, "/images")?, &body).map_err(store_error)
-            }
-        }
-    }
-
-    /// `GET /api/label/jobs/{id}/images` (the server caps `limit` at 1000). The `reviewed` and `ids` filters need
-    /// a server that lists `label_image_filters`; an older one (which would ignore them) is read page by page and
-    /// they are applied here. The `path` filter needs a server that lists `label_image_path`: `not_implemented`
-    /// without it.
-    pub fn images(&self, id: &str, q: &LabelImageQuery) -> Result<LabelImagePage, Error> {
-        match self.via()? {
-            Via::Here(l) => l.query(id, q),
-            Via::Http(h) => {
-                if q.path.is_some() && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_PATH)? {
-                    let e = format!("the folo serve at {} is too old to find an image by its path", h.base());
-                    return Err(Error::new(http::StatusCode::NOT_IMPLEMENTED, "not_implemented", e));
-                }
-                let filtered = q.reviewed.is_some() || q.ids.is_some();
-                if filtered && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_FILTERS)? {
-                    return filter_here(h, id, q);
-                }
-                let mut path = images_path(id, q.status, q.offset, q.limit)?;
-                if let Some(r) = q.reviewed {
-                    path.push_str(&format!("&reviewed={r}"));
-                }
-                if let Some(ids) = &q.ids {
-                    let ids: Vec<String> = ids.iter().map(|i| encode(i)).collect();
-                    path.push_str(&format!("&ids={}", ids.join(",")));
-                }
-                if let Some(p) = &q.path {
-                    path.push_str(&format!("&path={}", encode(&wire_path(p))));
-                }
-                get(h, &path)
-            }
-        }
-    }
-
-    /// `GET /api/label/jobs/{id}/images/{image_id}?thumb=…`: a JPEG whose long side is at most `thumb`.
-    pub fn image(&self, id: &str, image_id: &str, thumb: u32) -> Result<ImageData, Error> {
-        match self.via()? {
-            Via::Here(l) => l.image(id, image_id, Some(thumb)),
-            Via::Http(h) => {
-                let path = format!("{}?thumb={thumb}", image_path(id, image_id)?);
-                let (_, bytes) = h.client().get_bytes(&path).map_err(store_error)?;
-                Ok(ImageData { content_type: "image/jpeg", bytes, immutable: false })
-            }
-        }
-    }
-
-    /// `PUT /api/label/jobs/{id}/images/{image_id}`.
-    pub fn update_image(&self, id: &str, image_id: &str, req: UpdateLabelImage) -> Result<LabelImage, Error> {
-        match self.via()? {
-            Via::Here(l) => l.update_image(id, image_id, req),
-            Via::Http(h) => h.client().put_json(&image_path(id, image_id)?, &req).map_err(store_error),
-        }
-    }
-
-    /// `POST /api/label/jobs/{id}/review` (one save); `None` from a server without `label_revisions`.
-    pub fn review_batch(
-        &self,
-        id: &str,
-        req: &ReviewLabelImages,
-    ) -> Result<Option<LabelReviewResult>, Error> {
-        match self.via()? {
-            Via::Here(l) => l.review(id, req).map(Some),
-            Via::Http(h) if h.has_feature(folo_api::FEATURE_LABEL_REVISIONS)? => {
-                h.client().post(&job_path(id, "/review")?, req).map(Some).map_err(store_error)
-            }
-            Via::Http(_) => Ok(None),
-        }
-    }
-
-    /// `POST /api/label/jobs/{id}/start`.
-    pub fn start(&self, id: &str, req: StartLabeling) -> Result<LabelJob, Error> {
-        match self.via()? {
-            Via::Here(l) => l.start(id, req),
-            Via::Http(h) => {
-                // A server from before the Fast tier ignores `fast`: the run would go at the standard tier.
-                if req.fast {
-                    fast_offered(&get::<LabelAgentList>(h, "/label/agents")?.agents, &req)?;
-                }
-                h.client().post(&job_path(id, "/start")?, &req).map_err(store_error)
-            }
-        }
-    }
-
-    /// `POST /api/label/jobs/{id}/stop`.
-    pub fn stop(&self, id: &str) -> Result<LabelJob, Error> {
-        match self.via()? {
-            Via::Here(l) => l.stop(id),
-            Via::Http(h) => h.client().post_empty(&job_path(id, "/stop")?).map_err(store_error),
-        }
-    }
-
-    /// `GET /api/label/jobs/{id}/logs`: the last `limit` lines, oldest first.
-    pub fn logs(&self, id: &str, limit: usize) -> Result<Vec<LogLine>, Error> {
-        match self.via()? {
-            Via::Here(l) => l.logs(id, limit),
-            Via::Http(h) => {
-                Ok(get::<RunLogs>(h, &format!("{}?limit={}", job_path(id, "/logs")?, limit.max(1)))?.lines)
-            }
-        }
     }
 
     /// `POST /api/label/jobs/{id}/dataset`: writes and registers the dataset (not on [`Labels::Local`]).
@@ -218,22 +73,90 @@ impl Labels {
         match self {
             Labels::Store(s) => s.label_dataset(id, req),
             Labels::Local(_) => Err(Error::internal("a dataset is registered through a store")),
-            Labels::Http(h) => h.client().post(&job_path(id, "/dataset")?, &req).map_err(store_error),
+            Labels::Http(h) => h.post(&job_path(id, "/dataset")?, &req),
         }
     }
 
-    /// The files of every image of job `id`, in process only (`None` through a server, which reads them itself):
-    /// what `--confine` checks before a tool reads them.
-    pub fn files(&self, id: &str) -> Result<Option<Vec<PathBuf>>, Error> {
-        match self.via()? {
-            Via::Here(l) => Ok(Some(l.job_images(id, false)?.images.into_iter().map(|i| i.path).collect())),
-            Via::Http(_) => Ok(None),
+    label_dispatch! {
+        pub fn agents(&self) -> Result<Vec<LabelAgent>, Error> {
+            here(l) => Ok(l.agents()), http(h) => Ok(h.get::<LabelAgentList>("/label/agents")?.agents)
+        }
+        pub fn jobs(&self) -> Result<Vec<LabelJob>, Error> {
+            here(l) => Ok(l.list()), http(h) => Ok(h.get::<LabelJobList>("/label/jobs")?.jobs)
+        }
+        pub fn job(&self, id: &str) -> Result<LabelJob, Error> {
+            here(l) => l.get(id), http(h) => h.get(&job_path(id, "")?)
+        }
+        pub fn create(&self, req: CreateLabelJob) -> Result<LabelJob, Error> {
+            here(l) => l.create(req), http(h) => h.post("/label/jobs", &req)
+        }
+        pub fn delete(&self, id: &str) -> Result<(), Error> {
+            here(l) => l.delete(id), http(h) => h.delete_req(&job_path(id, "")?)
+        }
+        pub fn add_path(&self, id: &str, path: &str) -> Result<LabelImagesAdded, Error> {
+            here(l) => l.add_folder(id, path),
+            http(h) => h.post(&job_path(id, "/images")?, &ImportLabelImages { path: path.to_string() })
+        }
+        pub fn images(&self, id: &str, q: &LabelImageQuery) -> Result<LabelImagePage, Error> {
+            here(l) => l.query(id, q),
+            http(h) => {
+                if q.path.is_some() && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_PATH)? {
+                    return Err(Error::new(http::StatusCode::NOT_IMPLEMENTED, "not_implemented",
+                        format!("the folo serve at {} is too old to find an image by its path", h.base())));
+                }
+                if (q.reviewed.is_some() || q.ids.is_some()) && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_FILTERS)? {
+                    return filter_here(h, id, q);
+                }
+                let mut path = images_path(id, q.status, q.offset, q.limit)?;
+                if let Some(r) = q.reviewed { path.push_str(&format!("&reviewed={r}")); }
+                if let Some(ids) = &q.ids {
+                    let encoded: Vec<String> = ids.iter().map(|i| encode(i)).collect();
+                    path.push_str(&format!("&ids={}", encoded.join(",")));
+                }
+                if let Some(p) = &q.path { path.push_str(&format!("&path={}", encode(&wire_path(p)))); }
+                h.get(&path)
+            }
+        }
+        pub fn image(&self, id: &str, image_id: &str, thumb: u32) -> Result<ImageData, Error> {
+            here(l) => l.image(id, image_id, Some(thumb)),
+            http(h) => {
+                let (_, bytes) = h.client().get_bytes(&format!("{}?thumb={thumb}", image_path(id, image_id)?)).map_err(store_error)?;
+                Ok(ImageData { content_type: "image/jpeg", bytes, immutable: false })
+            }
+        }
+        pub fn update_image(&self, id: &str, image_id: &str, req: UpdateLabelImage) -> Result<LabelImage, Error> {
+            here(l) => l.update_image(id, image_id, req), http(h) => h.put_json(&image_path(id, image_id)?, &req)
+        }
+        pub fn review_batch(&self, id: &str, req: &ReviewLabelImages) -> Result<Option<LabelReviewResult>, Error> {
+            here(l) => l.review(id, req).map(Some),
+            http(h) => if h.has_feature(folo_api::FEATURE_LABEL_REVISIONS)? {
+                h.post(&job_path(id, "/review")?, req).map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+        pub fn start(&self, id: &str, req: StartLabeling) -> Result<LabelJob, Error> {
+            here(l) => l.start(id, req),
+            http(h) => {
+                if req.fast { fast_offered(&h.get::<LabelAgentList>("/label/agents")?.agents, &req)?; }
+                h.post(&job_path(id, "/start")?, &req)
+            }
+        }
+        pub fn stop(&self, id: &str) -> Result<LabelJob, Error> {
+            here(l) => l.stop(id), http(h) => h.post_empty(&job_path(id, "/stop")?)
+        }
+        pub fn logs(&self, id: &str, limit: usize) -> Result<Vec<LogLine>, Error> {
+            here(l) => l.logs(id, limit),
+            http(h) => Ok(h.get::<RunLogs>(&format!("{}?limit={}", job_path(id, "/logs")?, limit.max(1)))?.lines)
+        }
+        pub fn files(&self, id: &str) -> Result<Option<Vec<PathBuf>>, Error> {
+            here(l) => Ok(Some(l.job_images(id, false)?.images.into_iter().map(|i| i.path).collect())),
+            http(_h) => Ok(None)
         }
     }
 }
 
-/// An absolute path as a server is sent it: as FOLO writes paths (`/` separators, no `\\?\` prefix) when that
-/// keeps it absolute, else as it is. A volume path (`\\?\Volume{GUID}\photos`) without its prefix is relative.
+/// Normalizes an absolute path for wire transport (`/` separators, no `\\?\` unless stripping breaks absoluteness).
 pub fn wire_path(p: &std::path::Path) -> String {
     let shown = folo_api::json::path(p);
     if std::path::Path::new(&shown).is_absolute() == p.is_absolute() {
@@ -243,12 +166,8 @@ pub fn wire_path(p: &std::path::Path) -> String {
     }
 }
 
-/// `Ok` when a start with `fast` can have it: the server lists the Fast tier for the run's model (the one named, or
-/// the agent's default). A server that predates the tier lists it for nothing, so it is refused there too, not
-/// ignored.
 fn fast_offered(agents: &[LabelAgent], req: &StartLabeling) -> Result<(), Error> {
-    let agent = agents.iter().find(|a| a.id == req.agent);
-    let offered = agent.is_some_and(|a| match req.model.as_deref() {
+    let offered = agents.iter().find(|a| a.id == req.agent).is_some_and(|a| match req.model.as_deref() {
         Some(m) => a.models.iter().any(|x| x.id == m && x.fast),
         None => a.fast,
     });
@@ -263,9 +182,7 @@ fn fast_offered(agents: &[LabelAgent], req: &StartLabeling) -> Result<(), Error>
     )))
 }
 
-/// Whether `p` is an absolute path on some machine (`/…`, `\\…`, `C:/…`, `C:\…`): a path a server takes as
-/// given, whatever the OS of the caller. `\photos` is not: on Windows it is on the current drive, which is the
-/// caller's to know, not the server's.
+/// Whether `p` is an absolute path on POSIX or Windows (`/…`, `\\…`, `C:/…`, `C:\…`).
 pub fn looks_absolute(p: &str) -> bool {
     let b = p.as_bytes();
     p.starts_with('/')
@@ -273,7 +190,6 @@ pub fn looks_absolute(p: &str) -> bool {
         || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\'))
 }
 
-/// `/label/jobs/{id}/images?offset=…&limit=…[&status=…]`.
 fn images_path(id: &str, status: Option<LabelImageStatus>, offset: u64, limit: u64) -> Result<String, Error> {
     let mut path = format!("{}?offset={offset}&limit={limit}", job_path(id, "/images")?);
     if let Some(s) = status {
@@ -282,20 +198,15 @@ fn images_path(id: &str, status: Option<LabelImageStatus>, offset: u64, limit: u
     Ok(path)
 }
 
-/// Images per request of [`filter_here`] (small in tests, so they cross page boundaries).
 #[cfg(not(test))]
 const FALLBACK_PAGE: u64 = 1000;
 #[cfg(test)]
 const FALLBACK_PAGE: u64 = 2;
 
-/// [`Labels::images`] on a server without the `reviewed` and `ids` filters: the images of `q.status`, read
-/// page by page and filtered as they come, keeping only the page asked for (and stopping once every id asked
-/// for is found).
 fn filter_here(h: &HttpStore, id: &str, q: &LabelImageQuery) -> Result<LabelImagePage, Error> {
-    let (mut read, mut total, mut found) = (0u64, 0u64, 0usize);
-    let mut images = Vec::new();
+    let (mut read, mut total, mut found, mut images) = (0u64, 0u64, 0usize, Vec::new());
     loop {
-        let page: LabelImagePage = get(h, &images_path(id, q.status, read, FALLBACK_PAGE)?)?;
+        let page: LabelImagePage = h.get(&images_path(id, q.status, read, FALLBACK_PAGE)?)?;
         let n = page.images.len() as u64;
         read += n;
         for i in page.images {
@@ -309,19 +220,13 @@ fn filter_here(h: &HttpStore, id: &str, q: &LabelImageQuery) -> Result<LabelImag
                 found += 1;
             }
         }
-        let all_found = q.ids.as_ref().is_some_and(|ids| found >= ids.len());
-        if n < FALLBACK_PAGE || read >= page.total || all_found {
+        if n < FALLBACK_PAGE || read >= page.total || q.ids.as_ref().is_some_and(|ids| found >= ids.len()) {
             break;
         }
     }
     Ok(LabelImagePage { total, images })
 }
 
-fn get<T: serde::de::DeserializeOwned>(h: &HttpStore, path: &str) -> Result<T, Error> {
-    h.client().get(path).map_err(store_error)
-}
-
-/// `/label/jobs/{id}{rest}`.
 fn job_path(id: &str, rest: &str) -> Result<String, Error> {
     crate::proxy::check_segment("label_job", id)?;
     Ok(format!("/label/jobs/{}{rest}", encode(id)))
@@ -368,7 +273,6 @@ mod tests {
             fast: true,
             ..serde_json::from_value(serde_json::json!({ "agent": "codex" })).unwrap()
         };
-        // An older server's agent: no `fast` anywhere.
         let old: LabelAgent = serde_json::from_value(serde_json::json!({
             "id": "codex", "name": "Codex", "available": true, "version": "1", "default_model": "m",
             "default_effort": "medium", "models": [{ "id": "m", "label": "M" }]
@@ -378,8 +282,7 @@ mod tests {
         assert!(e.body.code == "invalid_arguments" && e.body.message.contains("no Fast tier"), "{e:?}");
         assert!(super::fast_offered(std::slice::from_ref(&old), &start(Some("m"))).is_err());
         let mut new = old;
-        new.fast = true;
-        new.models[0].fast = true;
+        (new.fast, new.models[0].fast) = (true, true);
         new.models.push(folo_api::LabelModel { id: "slow".into(), label: "Slow".into(), fast: false });
         assert!(super::fast_offered(std::slice::from_ref(&new), &start(None)).is_ok());
         assert!(super::fast_offered(std::slice::from_ref(&new), &start(Some("m"))).is_ok());

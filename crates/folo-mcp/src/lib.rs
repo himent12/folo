@@ -1,27 +1,5 @@
-//! `folo mcp`: a Model Context Protocol server over stdio, so agents (Claude Code, Codex, any MCP client) can build
-//! datasets, train, evaluate, run and export FOLO models. The contract is `docs/MCP.md`.
-//!
-//! The protocol layer is the official Rust SDK (`rmcp`, pinned), which implements both revisions FOLO supports
-//! (2026-07-28 and 2025-11-25), the newline-delimited stdio framing with a single writer, and the JSON-RPC error
-//! rules. This crate adds the FOLO tools, resources and prompts on top of a [`Store`]: the embedded
-//! [`RealStore`] or [`MockStore`], or [`proxy::HttpStore`], which forwards to a running `folo serve`. Tool
-//! schemas are generated with schemars from the `folo-api` types, so they match the HTTP API.
-//!
-//! [`build`] picks the store for a [`Backend`] and [`serve_stdio`] runs the session; `folo mcp`
-//! (crates/folo-cli/src/mcp.rs) calls both. The modules:
-//!
-//! - `server`: the rmcp `ServerHandler` ([`FoloMcp`]): tools, resources and subscriptions, prompts, logging.
-//! - `batch_cache`: bounded LRU cache of recent `predict_batch` payloads (`folo://predictions/{batch_id}`).
-//! - `tools/`: the tool table, its schemas and argument checks, and one handler file per area.
-//! - `resources`: `folo://` URIs, listing and templates; `render`: the sample-grid JPEG of
-//!   `folo://runs/{id}/samples/{epoch}`.
-//! - `prompts`: `train_on_folder` and `diagnose_run`.
-//! - [`proxy`]: `--server`, a `Store` over the HTTP API through `folo-client`.
-//! - `paths` and `confine`: relative input paths and `--confine`.
-//! - `errors`: tool errors (the server's error type); [`types`]: the MCP-only argument and result types.
-//! - [`label`]: agent labeling in process or through `folo serve`, shared with `folo label`; the view of an image
-//!   with its boxes numbered.
-//! - [`bench`]: vision benchmarks in process or through `folo serve`, shared with `folo bench`.
+//! `folo mcp`: Model Context Protocol server over stdio (`docs/MCP.md`), built on `rmcp` and `folo-server`'s
+//! [`Store`] (embedded [`RealStore`]/[`MockStore`] or HTTP [`proxy::HttpStore`]).
 
 mod batch_cache;
 pub mod bench;
@@ -58,8 +36,7 @@ pub struct Options {
     pub confine: bool,
     /// Embedded mode: the real store's inference and validation device (`auto`, `cpu`, `gpu:<n>`).
     pub device: String,
-    /// Embedded mode: the `folo weights` cache whose downloaded published weights list as models
-    /// ([`RealStore::published_weights`]; `folo mcp` passes `folo_api::weights::cache_dir()`).
+    /// Embedded mode: the `folo weights` cache whose downloaded published weights list as models.
     pub published_weights: Option<PathBuf>,
 }
 
@@ -102,8 +79,7 @@ pub fn describe_tools() -> serde_json::Value {
     tools::describe()
 }
 
-/// Opens the embedded [`RealStore`] configured by `opts`, skipping `Benches::open` when `--confine` refuses every
-/// benchmark tool.
+/// Opens the embedded [`RealStore`] configured by `opts`, skipping `Benches::open` when `--confine` is set.
 pub(crate) fn open_real_store(opts: &Options) -> RealStore {
     let store = if opts.confine {
         RealStore::open_without_benches(opts.data_dir.clone())
@@ -114,18 +90,14 @@ pub(crate) fn open_real_store(opts: &Options) -> RealStore {
     if let Some(dir) = &opts.published_weights {
         store = store.published_weights(dir);
     }
-    // Test support: how long a dataset's index is trusted before its files are looked at again (5 s).
     if let Some(ms) = std::env::var("FOLO_DATASET_RECHECK_MS").ok().and_then(|v| v.parse().ok()) {
         store = store.recheck_every(std::time::Duration::from_millis(ms));
     }
     store
 }
 
-/// Builds the server for `backend`.
+/// Builds the server for `backend`, installing the process-wide read guard when `--confine` is set.
 pub fn build(backend: Backend, opts: Options) -> Result<FoloMcp, String> {
-    // With --confine, install the process-wide read guard for every backend (including proxy mode, where
-    // local-proxy confinement inspects manifests locally with `folo_data::open_with`) so this process itself
-    // never opens dataset files outside `--data-dir`.
     if opts.confine {
         let policy = paths::PathPolicy { data_dir: opts.data_dir.clone(), confine: true };
         confine::install_read_guard(&policy).map_err(|e| e.body.message)?;
@@ -146,9 +118,7 @@ pub fn build(backend: Backend, opts: Options) -> Result<FoloMcp, String> {
     })
 }
 
-/// Serves MCP on stdin / stdout until the client disconnects or `shutdown` resolves, then stops the runs this
-/// session started and, in embedded mode, shuts the store down ([`Store::shutdown`]: the active run stops at its
-/// next batch and keeps its last checkpoint). stdout carries protocol messages only; logs go to stderr.
+/// Serves MCP on stdin / stdout until disconnect or `shutdown`, then stops session runs and shuts down embedded stores.
 pub async fn serve_stdio(
     server: FoloMcp,
     shutdown: impl std::future::Future<Output = ()> + Send,
@@ -156,7 +126,6 @@ pub async fn serve_stdio(
     let transport = (tokio::io::stdin(), stdio::ErrorIdWriter::new(tokio::io::stdout()));
     let running = match server.clone().serve(transport).await {
         Ok(r) => Some(r),
-        // The client went away (or never spoke) before the lifecycle started: nothing to clean up.
         Err(ServerInitializeError::ConnectionClosed(_)) => None,
         Err(e) => {
             tracing::warn!("MCP session ended during startup: {e}");
@@ -165,11 +134,7 @@ pub async fn serve_stdio(
     };
     if let Some(running) = running {
         tokio::select! {
-            r = running.waiting() => {
-                if let Err(e) = r {
-                    tracing::warn!("MCP service task failed: {e}");
-                }
-            }
+            r = running.waiting() => if let Err(e) = r { tracing::warn!("MCP service task failed: {e}"); },
             _ = shutdown => tracing::info!("shutting down"),
         }
     }

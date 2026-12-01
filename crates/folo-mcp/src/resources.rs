@@ -1,4 +1,4 @@
-//! `folo://` resources (docs/MCP.md "Resources"): URIs, the listing, templates and JSON snapshots.
+//! `folo://` resources (docs/MCP.md "Resources"): URIs, listings, templates, and JSON snapshots.
 
 use std::fmt;
 
@@ -12,8 +12,17 @@ use crate::errors::Error;
 
 /// `resources/list` page size.
 pub const PAGE: usize = 100;
+/// Long side of `folo://datasets/{id}/images/{image_id}` without `?size`.
+pub const DEFAULT_IMAGE_SIZE: u32 = 512;
+/// `?size` range of an image resource.
+pub const IMAGE_SIZES: std::ops::RangeInclusive<u32> = 16..=2048;
+/// Cell size of `folo://runs/{id}/samples/{epoch}` without `?tile`.
+pub const DEFAULT_TILE: u32 = 160;
+/// `?tile` range of a sample grid.
+pub const TILES: std::ops::RangeInclusive<u32> = 64..=512;
+/// The `TrainConfig` fields an estimate URI takes.
+pub const ESTIMATE_PARAMS: [&str; 6] = ["arch", "epochs", "batch", "imgsz", "device", "amp"];
 
-/// The repository docs served as `folo://docs/{name}`.
 const DOCS: &[(&str, &str)] = &[
     ("ARCHITECTURE", include_str!("../../../docs/ARCHITECTURE.md")),
     ("API", include_str!("../../../docs/API.md")),
@@ -25,25 +34,12 @@ const DOCS: &[(&str, &str)] = &[
     ("AGENT_COOKBOOK", include_str!("../../../docs/AGENT_COOKBOOK.md")),
 ];
 
-/// Long side of `folo://datasets/{id}/images/{image_id}` without `?size` (a JPEG thumbnail, tens of KB instead of
-/// the original's hundreds).
-pub const DEFAULT_IMAGE_SIZE: u32 = 512;
-
-/// `?size` range of an image resource (as `GET /api/datasets/{id}/images/{image_id}?thumb=`).
-pub const IMAGE_SIZES: std::ops::RangeInclusive<u32> = 16..=2048;
-
-/// Cell size of `folo://runs/{id}/samples/{epoch}` without `?tile` (a 4-column grid: 640 px wide).
-pub const DEFAULT_TILE: u32 = 160;
-
-/// `?tile` range of a sample grid.
-pub const TILES: std::ops::RangeInclusive<u32> = 64..=512;
-
 /// The size an image resource is read at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageSize {
     /// The original file (`?size=original`).
     Original,
-    /// A JPEG whose long side is at most this (`?size=<px>`, clamped to [`IMAGE_SIZES`]; never upscaled).
+    /// A JPEG whose long side is at most this (`?size=<px>`, clamped to [`IMAGE_SIZES`]).
     Max(u32),
 }
 
@@ -66,36 +62,21 @@ impl ImageSize {
 /// A parsed `folo://` URI. Ids are percent-decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FoloUri {
-    /// `folo://datasets/{id}`
     Dataset(String),
-    /// `folo://datasets/{id}/images/{image_id}{?size}`
     Image(String, String, ImageSize),
-    /// `folo://runs/{id}`
     Run(String),
-    /// `folo://runs/{id}/metrics`
     Metrics(String),
-    /// `folo://runs/{id}/epochs`
     Epochs(String),
-    /// `folo://runs/{id}/samples/{epoch}{?tile}`: the epoch and the grid's cell size in pixels.
     Samples(String, u32, u32),
-    /// `folo://predictions/{batch_id}`
     Predictions(String),
-    /// `folo://docs/{name}`
     Doc(String),
-    /// `folo://system/throughput`
     Throughput,
-    /// `folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}`: the dataset and the query's
-    /// `TrainConfig` fields, in URI order.
     Estimate(String, Vec<(String, String)>),
 }
 
-/// The `TrainConfig` fields an estimate URI takes.
-pub const ESTIMATE_PARAMS: [&str; 6] = ["arch", "epochs", "batch", "imgsz", "device", "amp"];
-
 fn decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
     while i < b.len() {
         if b[i] == b'%' {
             let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
@@ -111,24 +92,16 @@ fn decode(s: &str) -> Option<String> {
 }
 
 impl FoloUri {
-    /// Parses a URI; `None` for anything that is not one of the forms above. Images take `?size=<px>|original`
-    /// and sample grids `?tile=<px>`; any other query is `None`.
+    /// Parses a `folo://` URI; returns `None` for any unrecognized form or query parameter.
     pub fn parse(uri: &str) -> Option<FoloUri> {
         let rest = uri.strip_prefix("folo://")?;
-        let (path, query) = match rest.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (rest, None),
-        };
-        // The value of the one query parameter `key` a form accepts: `Some(None)` without a query, `None` for
-        // any other query.
-        let param = |key: &str| -> Option<Option<&str>> {
-            match query {
-                None => Some(None),
-                Some(q) => match q.split_once('=') {
-                    Some((k, v)) if k == key && !v.is_empty() && !v.contains('&') => Some(Some(v)),
-                    _ => None,
-                },
-            }
+        let (path, query) = rest.split_once('?').map_or((rest, None), |(p, q)| (p, Some(q)));
+        let param = |key: &str| match query {
+            None => Some(None),
+            Some(q) => match q.split_once('=') {
+                Some((k, v)) if k == key && !v.is_empty() && !v.contains('&') => Some(Some(v)),
+                _ => None,
+            },
         };
         let parts: Vec<&str> = path.split('/').collect();
         if let ["estimate", id] = parts.as_slice() {
@@ -214,8 +187,6 @@ impl fmt::Display for FoloUri {
     }
 }
 
-/// Doc names are strictly ASCII letters, digits, underscores, or hyphens — never path separators, dots,
-/// null bytes, or traversal segments (`..`).
 fn is_valid_doc_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
@@ -225,13 +196,9 @@ pub fn doc_names() -> impl Iterator<Item = &'static str> {
     DOCS.iter().map(|(n, _)| *n)
 }
 
-/// A repository doc by allowlisted name (`ARCHITECTURE`, `API`, `CLI`, `MODEL`, `FORMAT`, `METRICS`, `MCP`,
-/// `AGENT_COOKBOOK`). Only compile-time embedded allowlisted docs are served; never touches the filesystem.
+/// Embedded allowlisted repository doc by name; never touches the filesystem.
 pub fn doc(name: &str) -> Option<&'static str> {
-    if !is_valid_doc_name(name) {
-        return None;
-    }
-    DOCS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+    is_valid_doc_name(name).then(|| DOCS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)).flatten()
 }
 
 fn doc_names_description() -> String {
@@ -243,45 +210,45 @@ fn doc_names_description() -> String {
     }
 }
 
-/// Every concrete resource: datasets, runs with their metrics, and docs. (Images, samples and predictions are
-/// reached through the templates.)
-/// `keep(dataset_id)` filters datasets (`--confine` leaves out those that read outside the data dir).
+fn json_res(uri: FoloUri, name: impl Into<String>, desc: impl Into<String>) -> Resource {
+    Resource::new(uri.to_string(), name).with_description(desc).with_mime_type("application/json")
+}
+
+/// Every concrete resource: datasets (filtered by `keep`), runs + metrics + epochs, throughput, and docs.
 pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resource>, Error> {
     let mut out = Vec::new();
     for d in store.list_datasets()?.into_iter().filter(|d| keep(&d.id)) {
-        out.push(
-            Resource::new(FoloUri::Dataset(d.id.clone()).to_string(), format!("dataset {}", d.name))
-                .with_description(format!("{} with stats; {} classes", d.id, d.classes.len()))
-                .with_mime_type("application/json"),
-        );
+        out.push(json_res(
+            FoloUri::Dataset(d.id.clone()),
+            format!("dataset {}", d.name),
+            format!("{} with stats; {} classes", d.id, d.classes.len()),
+        ));
     }
     for r in store.list_runs()? {
-        out.push(
-            Resource::new(FoloUri::Run(r.id.clone()).to_string(), format!("run {}", r.name))
-                .with_description(format!("{}: status and progress (subscribable)", r.id))
-                .with_mime_type("application/json"),
-        );
-        out.push(
-            Resource::new(FoloUri::Metrics(r.id.clone()).to_string(), format!("metrics of {}", r.name))
-                .with_description(format!("{}: full step and epoch history (subscribable)", r.id))
-                .with_mime_type("application/json"),
-        );
-        out.push(
-            Resource::new(FoloUri::Epochs(r.id.clone()).to_string(), format!("epochs of {}", r.name))
-                .with_description(format!("{}: epoch history only, no steps (subscribable)", r.id))
-                .with_mime_type("application/json"),
-        );
+        out.push(json_res(
+            FoloUri::Run(r.id.clone()),
+            format!("run {}", r.name),
+            format!("{}: status and progress (subscribable)", r.id),
+        ));
+        out.push(json_res(
+            FoloUri::Metrics(r.id.clone()),
+            format!("metrics of {}", r.name),
+            format!("{}: full step and epoch history (subscribable)", r.id),
+        ));
+        out.push(json_res(
+            FoloUri::Epochs(r.id.clone()),
+            format!("epochs of {}", r.name),
+            format!("{}: epoch history only, no steps (subscribable)", r.id),
+        ));
     }
-    out.push(
-        Resource::new(FoloUri::Throughput.to_string(), "throughput")
-            .with_description(
-                "measured training and inference speed on this server, with docs/BENCHMARKS.md reference rows",
-            )
-            .with_mime_type("application/json"),
-    );
+    out.push(json_res(
+        FoloUri::Throughput,
+        "throughput",
+        "measured training and inference speed on this server, with docs/BENCHMARKS.md reference rows",
+    ));
     for (name, text) in DOCS {
         out.push(
-            Resource::new(FoloUri::Doc(name.to_string()).to_string(), format!("docs/{name}.md"))
+            Resource::new(FoloUri::Doc((*name).to_string()).to_string(), format!("docs/{name}.md"))
                 .with_description(format!("the FOLO {name} documentation"))
                 .with_mime_type("text/markdown")
                 .with_size(text.len() as u64),
@@ -292,69 +259,59 @@ pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resour
 
 /// The resource templates.
 pub fn templates() -> Vec<ResourceTemplate> {
-    let t = |uri: &str, name: &str, description: &str, mime: &str| {
-        ResourceTemplate::new(uri, name).with_description(description).with_mime_type(mime)
-    };
-    vec![
-        t("folo://datasets/{id}", "dataset", "A dataset with statistics.", "application/json"),
-        t(
+    let docs_desc = doc_names_description();
+    [
+        ("folo://datasets/{id}", "dataset", "A dataset with statistics.", "application/json"),
+        (
             "folo://datasets/{id}/images/{image_id}{?size}",
             "dataset image",
             "The image as a JPEG whose long side is at most 512 px (`?size=16..2048`), or the original file \
              (`?size=original`, JPEG / PNG), for looking at it.",
             "image/jpeg",
         ),
-        t(
+        (
             "folo://runs/{id}",
             "run",
             "{ run, last_step, last_epoch, revision }; subscribable (at most one update per second).",
             "application/json",
         ),
-        t(
-            "folo://runs/{id}/metrics",
-            "run metrics",
-            "Full step and epoch history; subscribable.",
-            "application/json",
-        ),
-        t(
+        ("folo://runs/{id}/metrics", "run metrics", "Full step and epoch history; subscribable.", "application/json"),
+        (
             "folo://runs/{id}/epochs",
             "run epochs",
             "{ epochs, last_step }: the epoch history without per-step records (about 1 KB per epoch); subscribable.",
             "application/json",
         ),
-        t(
+        (
             "folo://runs/{id}/samples/{epoch}{?tile}",
             "validation samples",
             "Validation samples of an epoch as an annotated JPEG grid (truth white, predictions in class colours), \
              4 cells of 160 px per row (`?tile=64..512`).",
             "image/jpeg",
         ),
-        t(
-            "folo://predictions/{batch_id}",
-            "batch predictions",
-            "Per-image boxes of a predict_batch call.",
-            "application/json",
-        ),
-        t(
+        ("folo://predictions/{batch_id}", "batch predictions", "Per-image boxes of a predict_batch call.", "application/json"),
+        (
             "folo://system/throughput",
             "throughput",
             "The GET /api/system/throughput table: training img/s per (device, arch, imgsz, batch, amp) and predict \
              latency, each row `measured` on this server or a docs/BENCHMARKS.md `reference`.",
             "application/json",
         ),
-        t(
+        (
             "folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}",
             "run estimate",
             "How long a training run would take (POST /api/runs/estimate; TrainConfig defaults for what is left \
              out): est_epoch_s, est_total_s with a range, est_peak_vram_bytes, source and confidence.",
             "application/json",
         ),
-        t("folo://docs/{name}", "docs", &doc_names_description(), "text/markdown"),
+        ("folo://docs/{name}", "docs", docs_desc.as_str(), "text/markdown"),
     ]
+    .into_iter()
+    .map(|(uri, name, desc, mime)| ResourceTemplate::new(uri, name).with_description(desc).with_mime_type(mime))
+    .collect()
 }
 
-/// The `TrainConfig` of `folo://estimate/{dataset_id}?...`: numbers and `amp` parsed, every other field at its
-/// default. `400 invalid_arguments`-style errors for values of the wrong type.
+/// Builds a `TrainConfig` from `folo://estimate/{dataset_id}?...` query pairs.
 pub fn estimate_config(
     dataset_id: &str,
     fields: &[(String, String)],
@@ -374,7 +331,7 @@ pub fn estimate_config(
         .map_err(|e| crate::errors::invalid_arguments(format!("invalid estimate query: {e}")))
 }
 
-/// `{ run, last_step, last_epoch }` of `folo://runs/{id}` (the caller adds `revision`).
+/// `{ run, last_step, last_epoch }` of `folo://runs/{id}` (caller adds `revision`).
 pub fn run_snapshot(store: &dyn Store, id: &str) -> Result<Value, Error> {
     let run = store.get_run(id)?;
     let m = store.run_metrics(id, &MetricsQuery::every(u64::MAX))?;
@@ -408,7 +365,6 @@ mod tests {
         ] {
             assert_eq!(FoloUri::parse(&u.to_string()), Some(u));
         }
-        assert_eq!(FoloUri::parse("folo://runs/x/samples/nope"), None);
         let img = |q: &str| FoloUri::parse(&format!("folo://datasets/d/images/i{q}"));
         assert_eq!(img(""), Some(FoloUri::Image("d".into(), "i".into(), ImageSize::Max(512))));
         assert_eq!(img("?size=9999"), Some(FoloUri::Image("d".into(), "i".into(), ImageSize::Max(2048))));
@@ -420,11 +376,13 @@ mod tests {
             FoloUri::parse("folo://runs/r/samples/2?tile=8"),
             Some(FoloUri::Samples("r".into(), 2, 64))
         );
-        assert_eq!(FoloUri::parse("folo://runs/r?tile=8"), None);
-        assert_eq!(FoloUri::parse("folo://nothing"), None);
-        assert_eq!(FoloUri::parse("file:///etc/passwd"), None);
+        for bad in
+            ["folo://runs/x/samples/nope", "folo://runs/r?tile=8", "folo://nothing", "file:///etc/passwd"]
+        {
+            assert_eq!(FoloUri::parse(bad), None, "{bad}");
+        }
         assert!(doc("MCP").unwrap().contains("folo mcp"));
-        // Estimates: only TrainConfig's speed fields, each once.
+
         let est = |q: &str| FoloUri::parse(&format!("folo://estimate/ds_1{q}"));
         assert_eq!(
             est("?epochs=50&device=gpu%3A0"),
@@ -445,21 +403,21 @@ mod tests {
 
     #[test]
     fn docs_resource_serves_allowlist_syncs_template_and_rejects_traversal() {
-        let docs_template =
-            templates().into_iter().find(|t| t.uri_template == "folo://docs/{name}").expect("docs template");
-        let desc = docs_template.description.as_deref().unwrap_or("");
+        let desc = templates()
+            .into_iter()
+            .find(|t| t.uri_template == "folo://docs/{name}")
+            .expect("docs template")
+            .description
+            .unwrap_or_default();
         for name in doc_names() {
-            assert!(doc(name).is_some_and(|text| !text.is_empty()), "doc {name} should be embedded");
+            assert!(doc(name).is_some_and(|text| !text.is_empty()));
             assert_eq!(FoloUri::parse(&format!("folo://docs/{name}")), Some(FoloUri::Doc(name.into())));
-            assert!(desc.contains(name), "docs template description missing {name}: {desc}");
+            assert!(desc.contains(name), "{desc}");
         }
         assert!(doc("AGENT_COOKBOOK").is_some());
-
-        // Safe-looking unknown doc names parse as Doc URIs but are absent from the allowlist.
         assert_eq!(FoloUri::parse("folo://docs/NO_SUCH_DOC"), Some(FoloUri::Doc("NO_SUCH_DOC".into())));
         assert_eq!(doc("NO_SUCH_DOC"), None);
 
-        // Path traversal, separators, dots, NUL bytes, and query strings are rejected at both layers.
         for bad_uri in [
             "folo://docs/..",
             "folo://docs/.",
@@ -472,10 +430,10 @@ mod tests {
             "folo://docs/API.md",
             "folo://docs/API?raw=1",
         ] {
-            assert_eq!(FoloUri::parse(bad_uri), None, "{bad_uri} must be rejected");
+            assert_eq!(FoloUri::parse(bad_uri), None, "{bad_uri}");
         }
         for bad_name in ["..", ".", "../Cargo.toml", "..\\Cargo.toml", "API.md", "API\0", "a/b", ""] {
-            assert_eq!(doc(bad_name), None, "{bad_name:?} must be rejected");
+            assert_eq!(doc(bad_name), None, "{bad_name:?}");
         }
     }
 }
