@@ -31,7 +31,15 @@ const open = (query = '', opts: { scenario?: Scenario; api?: MockApi; clearSessi
 const inp = (t: HTMLElement, id: string) => q<HTMLInputElement>(`input#${id}`, t)!;
 const val = (t: HTMLElement, id: string) => inp(t, id).value;
 const dsVal = (t: HTMLElement) => q<HTMLInputElement>('input[name="dataset"]:checked', t)?.value;
-const startsDisabled = (t: HTMLElement) => qa<HTMLButtonElement>('button[type="submit"]', t).every((b) => b.disabled);
+const starts = (t: HTMLElement) => qa<HTMLButtonElement>('button[type="submit"]', t);
+const startsDisabled = (t: HTMLElement) => {
+  const startButtons = starts(t);
+  return startButtons.length > 0 && startButtons.every((b) => b.disabled);
+};
+const startsEnabled = (t: HTMLElement) => {
+  const startButtons = starts(t);
+  return startButtons.length > 0 && startButtons.every((b) => !b.disabled);
+};
 const asked = (spy: { mock: { calls: unknown[][] } }, id: string) =>
   spy.mock.calls.filter((c) => c[0] === id || (c[0] as { dataset_id?: string })?.dataset_id === id).length;
 
@@ -133,7 +141,7 @@ describe('New run: unavailable datasets, keyboard, naming, queue, and edge state
     read.mockRestore();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + RECHECK + 1);
     const { target: t3 } = await open('?dataset=ds_shapes_hard', { api, clearSession: false });
-    await until(() => !startsDisabled(t3), 'Start');
+    await until(() => startsEnabled(t3), 'Start');
     expect(q('.card .badge', t3)).toBeNull();
 
     // Removed dataset reports reason rather than silently picking another.
@@ -154,7 +162,7 @@ describe('New run: unavailable datasets, keyboard, naming, queue, and edge state
       asked(est2, 'ds_gone'),
     ]).toEqual([undefined, 'Dataset: shapes-five was removed: pick a dataset.', 'shapes-five was removed: pick a dataset.', 0, 0]);
     click(q<HTMLInputElement>('input[name="dataset"][value="ds_shapes"]', t4)!);
-    await until(() => !startsDisabled(t4), 'Start');
+    await until(() => startsEnabled(t4), 'Start');
     expect(q('#dataset-error', t4)).toBeNull();
   });
 
