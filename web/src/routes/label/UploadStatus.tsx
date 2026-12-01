@@ -28,7 +28,6 @@ export class Uploads {
   #progress = signal<UploadProgress | null>(null);
   #result = signal<LabelImagesAdded | null>(null);
   #error = signal<unknown>(undefined);
-
   constructor(readonly jobId: () => string, readonly live: LiveLabelJob) {}
 
   get progress(): UploadProgress | null { return this.#progress.get(); }
@@ -40,44 +39,28 @@ export class Uploads {
 
   async files(files: File[]) {
     if (!files.length || this.#progress.peek()) return;
-    this.error = undefined;
-    this.result = null;
-    this.progress = { sent: 0, total: files.length };
-    try {
-      await this.#apply(() => hub.api.addLabelImages(this.jobId(), files, (p) => (this.progress = p)));
-    } catch (e) {
-      this.error = e;
-    } finally {
-      this.progress = null;
-    }
+    this.error = undefined; this.result = null; this.progress = { sent: 0, total: files.length };
+    try { await this.#apply(() => hub.api.addLabelImages(this.jobId(), files, (p) => (this.progress = p))); }
+    catch (e) { this.error = e; }
+    finally { this.progress = null; }
   }
 
   async folder(path: string): Promise<LabelImagesAdded | null> {
-    this.error = undefined;
-    this.result = null;
+    this.error = undefined; this.result = null;
     await this.#apply(() => hub.api.importLabelImages(this.jobId(), path));
     const answer = this.#result.peek();
     if (answer && !answer.added.length) this.result = null;
     return answer;
   }
 
-  dismiss() {
-    this.result = null;
-    this.error = undefined;
-  }
+  dismiss() { this.result = null; this.error = undefined; }
 
   async #apply(call: () => Promise<LabelImagesAdded>) {
     const mark = this.live.mark();
-    let answer: LabelImagesAdded | undefined;
-    let incomplete: UploadIncomplete | undefined;
+    let answer: LabelImagesAdded | undefined, incomplete: UploadIncomplete | undefined;
     await this.live.act(async () => {
-      try {
-        answer = await call();
-      } catch (e) {
-        if (!(e instanceof UploadIncomplete)) throw e;
-        incomplete = e;
-        answer = e.added;
-      }
+      try { answer = await call(); }
+      catch (e) { if (!(e instanceof UploadIncomplete)) throw e; incomplete = e; answer = e.added; }
       return answer.job;
     });
     if (!answer) return;
@@ -92,25 +75,15 @@ export default function UploadStatus(props: { uploads: Uploads }) {
   const open = signal(false);
   const result = computed(() => props.uploads.result);
   const incomplete = computed(() => (props.uploads.error instanceof UploadIncomplete ? props.uploads.error : null));
-  effect(() => {
-    void result.get();
-    open.set(false);
-  });
-
+  effect(() => { void result.get(); open.set(false); });
   const dismiss = () => <Button size="sm" onclick={() => props.uploads.dismiss()}>Dismiss</Button>;
 
   return (
     <>
       {props.uploads.progress ? (
         <div class="status" role="status">
-          <p class="line num">
-            <Spinner size={12} /> Uploading {num(props.uploads.progress!.sent)} of {num(props.uploads.progress!.total)}…
-          </p>
-          <Progress
-            value={props.uploads.progress!.total ? props.uploads.progress!.sent / props.uploads.progress!.total : 0}
-            tone="accent"
-            label={`${props.uploads.progress!.sent} of ${props.uploads.progress!.total} files uploaded`}
-          />
+          <p class="line num"><Spinner size={12} /> Uploading {num(props.uploads.progress!.sent)} of {num(props.uploads.progress!.total)}…</p>
+          <Progress value={props.uploads.progress!.total ? props.uploads.progress!.sent / props.uploads.progress!.total : 0} tone="accent" label={`${props.uploads.progress!.sent} of ${props.uploads.progress!.total} files uploaded`} />
         </div>
       ) : props.uploads.error && !incomplete.get() ? (
         <ErrorState error={props.uploads.error} title="Could not upload the images" compact actions={dismiss} />
@@ -130,31 +103,17 @@ export default function UploadStatus(props: { uploads: Uploads }) {
                 </button>
               ) : null}
               {!incomplete.get() ? (
-                <span class="close">
-                  <Button variant="ghost" size="sm" icon={X} aria-label="Dismiss" onclick={() => props.uploads.dismiss()} />
-                </span>
+                <span class="close"><Button variant="ghost" size="sm" icon={X} aria-label="Dismiss" onclick={() => props.uploads.dismiss()} /></span>
               ) : null}
             </div>
             {result.get()!.skipped.length ? (
               <ul class="skipped scroll-shade" id={`${uid}-skipped`} hidden={!open.get()}>
-                <Index each={result.get()!.skipped}>
-                  {(s) => (
-                    <li>
-                      <span class="mono f">{s().file}</span>
-                      <span class="r">{s().reason}</span>
-                    </li>
-                  )}
-                </Index>
+                <Index each={result.get()!.skipped}>{(s) => <li><span class="mono f">{s().file}</span><span class="r">{s().reason}</span></li>}</Index>
               </ul>
             ) : null}
           </div>
           {incomplete.get() ? (
-            <ErrorState
-              error={incomplete.get()!.cause}
-              title={`${num(incomplete.get()!.unsent)} ${incomplete.get()!.unsent === 1 ? 'file was' : 'files were'} not sent`}
-              compact
-              actions={dismiss}
-            />
+            <ErrorState error={incomplete.get()!.cause} title={`${num(incomplete.get()!.unsent)} ${incomplete.get()!.unsent === 1 ? 'file was' : 'files were'} not sent`} compact actions={dismiss} />
           ) : null}
         </>
       ) : null}

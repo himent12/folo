@@ -1,12 +1,16 @@
-/** Labeling job image toolbar, upload status banner, drop target, and virtualized tile grid keyed by image id. */
+/** Labeling job image toolbar, upload status banner, drop target, virtualized tile grid, and `LabelTile`. */
+import Check from '$icons/check';
+import CircleAlert from '$icons/circle-alert';
 import FolderOpen from '$icons/folder-open';
 import ImageOff from '$icons/image-off';
 import ImagePlus from '$icons/image-plus';
+import Pencil from '$icons/pencil';
 import Scan from '$icons/scan';
 import Upload from '$icons/upload';
 import { computed, createRoot, css, effect, getOwner, Key, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
-import type { LabelImage } from '$lib/api/types';
+import type { Box, LabelImage } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
+import DatasetImage from '$lib/detect/DatasetImage';
 import { count, num } from '$lib/format';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
@@ -15,11 +19,10 @@ import { gridView } from '$lib/ui/gridView';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
-import TileGrid, { dominantAspect } from '$lib/ui/TileGrid';
+import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
 import ToggleButton from '$lib/ui/ToggleButton';
 import Viewfinder from '$lib/ui/Viewfinder';
-import DisplayMenu from '../dataset/DisplayMenu';
-import LabelTile from './LabelTile';
+import { DisplayMenu } from '../dataset/ToolbarControls';
 import UploadStatus, { type Uploads } from './UploadStatus';
 
 export type Show = 'all' | 'pending' | 'review' | 'reviewed' | 'failed';
@@ -33,8 +36,7 @@ export const inFilter = (img: LabelImage, show: Show) =>
       : img.status === show);
 
 export function emptyFilterDescription(
-  show: Show,
-  c: { pending: number; labeling: number; review: number; reviewed: number; failed: number },
+  show: Show, c: { pending: number; labeling: number; review: number; reviewed: number; failed: number },
 ): string {
   if (show === 'all') return 'No images in this job yet.';
   if (show === 'failed') return 'No images are currently marked Failed.';
@@ -46,31 +48,48 @@ export function emptyFilterDescription(
   return c.failed > 0 ? 'No images waiting to be labeled. Check Failed to retry the rest.' : 'Every image has labels.';
 }
 
-export interface ImagesAreaProps {
-  jobId: string;
-  classes: readonly string[];
-  images: readonly LabelImage[];
-  show: Show;
-  uploads: Uploads;
-  onshow: (s: Show) => void;
-  onopen: (id: string) => void;
-  onbrowse: () => void;
-  onadd: (tab: 'upload' | 'folder') => void;
+// ---------- LabelTile ----------
+export interface LabelTileProps { img: LabelImage; jobId: string; classes: readonly string[]; boxes: boolean; density: Density; }
+const NO_BOXES: Box[] = [];
+
+export function LabelTile(props: LabelTileProps) {
+  const labeled = () => props.img.status === 'labeled';
+  // Read id via computed so DatasetImage does not reload when the same image updates in place.
+  const imageId = computed(() => props.img.id);
+  return (
+    <span class="tile" class:failed={props.img.status === 'failed'}>
+      <DatasetImage
+        jobId={props.jobId} imageId={imageId.get()} width={props.img.width} height={props.img.height}
+        thumb={256} boxes={props.boxes && labeled() ? props.img.boxes : NO_BOXES}
+        classes={props.classes} compact fit="contain" alt=""
+      />
+      <span class="marks">
+        {props.img.status === 'labeling' ? (
+          <span class="mark live"><span class="dot" aria-hidden="true"></span>Labeling</span>
+        ) : props.img.status === 'failed' ? (
+          <span class="mark"><CircleAlert size={12} strokeWidth={2} class="bad" aria-hidden="true" />Failed</span>
+        ) : labeled() && props.img.boxes.length === 0 ? (
+          <span class="mark">No objects</span>
+        ) : null}
+        {props.img.source === 'manual' && props.img.status !== 'labeling' ? (
+          <span class="mark"><Pencil size={12} strokeWidth={2} aria-hidden="true" />Edited</span>
+        ) : null}
+        {labeled() && props.img.reviewed ? (
+          <span class="mark"><Check size={12} strokeWidth={2} aria-hidden="true" />Reviewed</span>
+        ) : null}
+      </span>
+      {props.density !== 's' ? <span class="file"><span class="mono truncate">{props.img.file}</span></span> : null}
+    </span>
+  );
 }
 
-const FILTERS = [
-  ['all', 'All'],
-  ['pending', 'To label'],
-  ['review', 'To review'],
-  ['reviewed', 'Reviewed'],
-  ['failed', 'Failed'],
-] as const;
-
-const DENSITIES = [
-  { value: 's', label: 'S' },
-  { value: 'm', label: 'M' },
-  { value: 'l', label: 'L' },
-] as const;
+// ---------- ImagesArea ----------
+export interface ImagesAreaProps {
+  jobId: string; classes: readonly string[]; images: readonly LabelImage[]; show: Show; uploads: Uploads;
+  onshow: (s: Show) => void; onopen: (id: string) => void; onbrowse: () => void; onadd: (tab: 'upload' | 'folder') => void;
+}
+const FILTERS = [['all', 'All'], ['pending', 'To label'], ['review', 'To review'], ['reviewed', 'Reviewed'], ['failed', 'Failed']] as const;
+const DENSITIES = [{ value: 's', label: 'S' }, { value: 'm', label: 'M' }, { value: 'l', label: 'L' }] as const;
 
 export default function ImagesArea(props: ImagesAreaProps) {
   const touchOnly = new MediaQuery(TOUCH_ONLY, false);
@@ -106,29 +125,17 @@ export default function ImagesArea(props: ImagesAreaProps) {
   const dragging = signal(false);
   let depth = 0;
   const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
-  function ondragenter(e: DragEvent) {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    depth++;
-    dragging.set(true);
-  }
-  function ondragleave() {
-    depth = Math.max(0, depth - 1);
-    if (!depth) dragging.set(false);
-  }
+  function ondragenter(e: DragEvent) { if (!hasFiles(e)) return; e.preventDefault(); depth++; dragging.set(true); }
+  function ondragleave() { depth = Math.max(0, depth - 1); if (!depth) dragging.set(false); }
   function ondrop(e: DragEvent) {
     if (!hasFiles(e)) return;
-    e.preventDefault();
-    depth = 0;
-    dragging.set(false);
+    e.preventDefault(); depth = 0; dragging.set(false);
     void props.uploads.files([...(e.dataTransfer?.files ?? [])]);
   }
 
   const label = (i: number) => {
     const img = shown.get()[i];
-    return img
-      ? `${img.file}, ${img.status === 'labeled' ? `${count(img.boxes.length, 'box')}${img.reviewed ? ', reviewed' : ''}` : img.status}`
-      : 'Image';
+    return img ? `${img.file}, ${img.status === 'labeled' ? `${count(img.boxes.length, 'box')}${img.reviewed ? ', reviewed' : ''}` : img.status}` : 'Image';
   };
 
   // Keyed tile pool: each visible image owns one LabelTile node moved across grid cells so shifts never reload thumbnails.
@@ -141,11 +148,7 @@ export default function ImagesArea(props: ImagesAreaProps) {
     sweeping = true;
     queueMicrotask(() => {
       sweeping = false;
-      for (const [id, t] of tiles) {
-        if (t.at) continue;
-        t.dispose();
-        tiles.delete(id);
-      }
+      for (const [id, t] of tiles) { if (!t.at) { t.dispose(); tiles.delete(id); } }
     });
   }
   const make = (img: LabelImage): Tile =>
@@ -161,12 +164,8 @@ export default function ImagesArea(props: ImagesAreaProps) {
     const anchor = document.createComment('');
     let held: Tile | null = null;
     const letGo = () => {
-      if (held?.at === anchor) {
-        held.node.parentNode?.removeChild(held.node);
-        held.at = null;
-      }
-      held = null;
-      sweep();
+      if (held?.at === anchor) { held.node.parentNode?.removeChild(held.node); held.at = null; }
+      held = null; sweep();
     };
     effect(() => {
       const cur = img.get();
@@ -174,10 +173,7 @@ export default function ImagesArea(props: ImagesAreaProps) {
       if (held && held !== t) letGo();
       if (!cur || !t) return;
       t.img.set(cur);
-      if (t.at !== anchor) {
-        anchor.parentNode?.insertBefore(t.node, anchor);
-        t.at = anchor;
-      }
+      if (t.at !== anchor) { anchor.parentNode?.insertBefore(t.node, anchor); t.at = anchor; }
       held = t;
     });
     onCleanup(letGo);
@@ -185,26 +181,11 @@ export default function ImagesArea(props: ImagesAreaProps) {
   };
 
   return (
-    <section
-      class="area"
-      aria-label="Images"
-      ondragenter={ondragenter}
-      ondragover={(e) => hasFiles(e) && e.preventDefault()}
-      ondragleave={ondragleave}
-      ondrop={ondrop}
-    >
+    <section class="area" aria-label="Images" ondragenter={ondragenter} ondragover={(e) => hasFiles(e) && e.preventDefault()} ondragleave={ondragleave} ondrop={ondrop}>
       <div class="lj-toolbar" class:phone={phone.get()}>
         {phone.get() ? (
           <>
-            <span class="pick">
-              <Select
-                label="Filter images by status"
-                size="sm"
-                options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}` }))}
-                value={props.show}
-                onchange={props.onshow}
-              />
-            </span>
+            <span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}` }))} value={props.show} onchange={props.onshow} /></span>
             <DisplayMenu boxes={gridView.boxes} density={gridView.density} onboxes={(on) => (gridView.boxes = on)} ondensity={(d) => (gridView.density = d)} />
             <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />
           </>
@@ -227,13 +208,7 @@ export default function ImagesArea(props: ImagesAreaProps) {
           <Viewfinder
             dragging={dragging.get()}
             title={touch.get() ? 'Choose images to label' : dragging.get() ? 'Release to add them' : 'Drop images to label'}
-            description={() => (
-              <>
-                {touch.get()
-                  ? 'JPEG, PNG, BMP or WebP, from your photos or files.'
-                  : 'JPEG, PNG, BMP or WebP, as many as you like. They stay in this job until you make a dataset.'}
-              </>
-            )}
+            description={() => <>{touch.get() ? 'JPEG, PNG, BMP or WebP, from your photos or files.' : 'JPEG, PNG, BMP or WebP, as many as you like. They stay in this job until you make a dataset.'}</>}
             actions={() => (
               <>
                 <Button variant="primary" icon={Upload} onclick={props.onbrowse}>{touch.get() ? 'Choose images' : 'Browse files'}</Button>
@@ -244,33 +219,19 @@ export default function ImagesArea(props: ImagesAreaProps) {
         </div>
       ) : shown.get().length === 0 ? (
         <Panel>
-          <EmptyState
-            icon={ImageOff}
-            title="No images here"
-            description={emptyFilterDescription(props.show, counts.get())}
-            actions={() => <Button onclick={() => props.onshow('all')}>Show all</Button>}
-          />
+          <EmptyState icon={ImageOff} title="No images here" description={emptyFilterDescription(props.show, counts.get())} actions={() => <Button onclick={() => props.onshow('all')}>Show all</Button>} />
         </Panel>
       ) : (
         <div class="grid-wrap">
           <Key when={props.show}>
             <TileGrid
-              total={shown.get().length}
-              density={gridView.density}
-              aspect={aspect.get()}
-              label={label}
-              onopen={(i) => {
-                const img = shown.peek()[i];
-                if (img) props.onopen(img.id);
-              }}
-              toolbar=".lj-toolbar"
-              tile={tile}
+              total={shown.get().length} density={gridView.density} aspect={aspect.get()} label={label}
+              onopen={(i) => { const img = shown.peek()[i]; if (img) props.onopen(img.id); }}
+              toolbar=".lj-toolbar" tile={tile}
             />
           </Key>
           {dragging.get() && !touch.get() ? (
-            <div class="over">
-              <Viewfinder dragging title="Release to add them" description={() => <>They join the job as images to label.</>} />
-            </div>
+            <div class="over"><Viewfinder dragging title="Release to add them" description={() => <>They join the job as images to label.</>} /></div>
           ) : null}
         </div>
       )}
@@ -280,19 +241,7 @@ export default function ImagesArea(props: ImagesAreaProps) {
 
 css`
   .area { display: grid; gap: var(--space-3); align-content: start; min-width: 0; }
-  .lj-toolbar {
-    position: sticky;
-    top: var(--size-topbar);
-    z-index: calc(var(--z-sticky) - 1);
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2) var(--space-3);
-    margin: calc(var(--space-2) * -1) 0 0;
-    padding: var(--space-2) 0;
-    background: color-mix(in srgb, var(--bg-app) 92%, transparent);
-    backdrop-filter: blur(8px);
-  }
+  .lj-toolbar { position: sticky; top: var(--size-topbar); z-index: calc(var(--z-sticky) - 1); display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin: calc(var(--space-2) * -1) 0 0; padding: var(--space-2) 0; background: color-mix(in srgb, var(--bg-app) 92%, transparent); backdrop-filter: blur(8px); }
   .spacer { flex: 1; }
   .lj-toolbar.phone { flex-wrap: nowrap; gap: var(--space-2); }
   .pick { flex: 1; min-width: 0; }
@@ -300,7 +249,21 @@ css`
   .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
   .grid-wrap { position: relative; }
   .over { position: absolute; inset: 0; display: grid; border-radius: var(--radius-lg); background: color-mix(in srgb, var(--bg-app) 86%, transparent); pointer-events: none; }
-  @media (max-width: 767px) {
-    .zone { min-height: 0; --vf-pad: var(--space-8) var(--space-4); }
-  }
+  /* LabelTile */
+  .tile { position: absolute; inset: 0; }
+  .failed :global(.dsimg) { opacity: 0.55; }
+  .marks, .file { position: absolute; left: 4px; right: 4px; display: flex; gap: var(--space-1); pointer-events: none; }
+  .marks { top: 4px; flex-wrap: wrap; }
+  .file { bottom: 4px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+  :global(.cell:hover) .file, :global(.cell:focus-visible) .file { opacity: 1; }
+  .mark, .file > span { display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-scrim); color: var(--text-primary); font-size: var(--type-micro-size); /* small: image chip (a thumbnail's state) */ font-weight: var(--weight-medium); backdrop-filter: blur(4px); white-space: nowrap; }
+  .file > span { display: block; line-height: 18px; font-weight: var(--weight-regular); }
+  :global([data-theme='light']) .mark, :global([data-theme='light']) .file > span { background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); }
+  .mark :global(.bad) { color: var(--danger-text); }
+  .dot { position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-solid); }
+  .dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: var(--accent-line); pointer-events: none; will-change: transform, opacity; animation: label-tile-pulse 2.4s var(--ease-out) infinite; }
+  @keyframes label-tile-pulse { 0% { opacity: 0.55; transform: scale(1); } 33%, 100% { opacity: 0; transform: scale(2.33); } }
+  :global([data-theme='light']) .dot { background: var(--accent-line); }
+  @media (prefers-reduced-motion: reduce) { .dot::after { content: none; animation: none; will-change: auto; } }
+  @media (max-width: 767px) { .zone { min-height: 0; --vf-pad: var(--space-8) var(--space-4); } }
 `;

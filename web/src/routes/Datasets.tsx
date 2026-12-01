@@ -36,11 +36,7 @@ import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDa
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
-export interface DatasetListState {
-  format: Format;
-  sort: SortKey;
-  q: string;
-}
+export interface DatasetListState { format: Format; sort: SortKey; q: string; }
 
 const FORMATS: readonly Format[] = ['all', 'yolo', 'coco'];
 const SORTS: readonly SortKey[] = ['name', 'images', 'boxes', 'classes'];
@@ -49,8 +45,7 @@ export const DEFAULT_STATE: DatasetListState = { format: 'all', sort: 'name', q:
 
 /** Reads view state from URL query params; unknown values fall back to defaults. */
 export function readState(query: URLSearchParams): DatasetListState {
-  const f = query.get('format');
-  const s = query.get('sort');
+  const f = query.get('format'), s = query.get('sort');
   return {
     format: f && FORMATS.includes(f as Format) ? (f as Format) : 'all',
     sort: s && SORTS.includes(s as SortKey) ? (s as SortKey) : 'name',
@@ -61,11 +56,7 @@ export function readState(query: URLSearchParams): DatasetListState {
 /** Serializes list view state to a query string with defaults omitted, preserving unrelated params. */
 export function writeState(s: DatasetListState, preserve?: URLSearchParams): string {
   const q = new URLSearchParams();
-  if (preserve) {
-    for (const [k, v] of preserve.entries()) {
-      if (k !== 'format' && k !== 'sort' && k !== 'q') q.append(k, v);
-    }
-  }
+  if (preserve) for (const [k, v] of preserve.entries()) if (k !== 'format' && k !== 'sort' && k !== 'q') q.append(k, v);
   if (s.format !== 'all') q.set('format', s.format);
   if (s.sort !== 'name') q.set('sort', s.sort);
   if (s.q) q.set('q', s.q);
@@ -74,8 +65,7 @@ export function writeState(s: DatasetListState, preserve?: URLSearchParams): str
 
 /** Describes active filters when zero datasets match. */
 export function emptyFilterSummary(s: Pick<DatasetListState, 'format' | 'q'>): string {
-  const term = s.q.trim();
-  const fmt = s.format === 'all' ? null : FORMAT_LABELS[s.format];
+  const term = s.q.trim(), fmt = s.format === 'all' ? null : FORMAT_LABELS[s.format];
   if (fmt && term) return `No ${fmt} datasets match "${term}".`;
   if (fmt) return `No ${fmt} datasets found.`;
   if (term) return `No datasets match "${term}".`;
@@ -84,9 +74,7 @@ export function emptyFilterSummary(s: Pick<DatasetListState, 'format' | 'q'>): s
 
 let leftFor: { entry: number; query: string } | null = null;
 /** Remembers list query when navigating into a dataset page so Escape restores it. */
-export function leftForDataset(entry: number, query: string): void {
-  leftFor = query ? { entry, query } : null;
-}
+export const leftForDataset = (entry: number, query: string): void => { leftFor = query ? { entry, query } : null; };
 /** Restores remembered query once when returning to bare `/datasets` right after a dataset page. */
 export function returnQuery(entry: number, query: URLSearchParams): string | null {
   const l = leftFor;
@@ -95,24 +83,17 @@ export function returnQuery(entry: number, query: URLSearchParams): string | nul
 }
 
 const SORT_OPTIONS: { value: SortKey; label: string }[] = [
-  { value: 'name', label: 'Name' },
-  { value: 'images', label: 'Most images' },
-  { value: 'boxes', label: 'Most boxes' },
-  { value: 'classes', label: 'Most classes' },
+  { value: 'name', label: 'Name' }, { value: 'images', label: 'Most images' },
+  { value: 'boxes', label: 'Most boxes' }, { value: 'classes', label: 'Most classes' },
 ];
 const SKELETON_ROWS = [0, 1, 2];
 const GENERATION_POLL_MS = 3000;
 const cmpName = (a: ListedDataset, b: ListedDataset) =>
   a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id);
 const sameBase = (a: Dataset, b: Dataset) =>
-  a.name === b.name &&
-  a.path === b.path &&
-  a.format === b.format &&
-  a.splits.train === b.splits.train &&
-  a.splits.val === b.splits.val &&
-  a.splits.test === b.splits.test &&
-  a.classes.length === b.classes.length &&
-  a.classes.every((c, i) => c === b.classes[i]);
+  a.name === b.name && a.path === b.path && a.format === b.format &&
+  a.splits.train === b.splits.train && a.splits.val === b.splits.val && a.splits.test === b.splits.test &&
+  a.classes.length === b.classes.length && a.classes.every((c, i) => c === b.classes[i]);
 
 export default function Datasets() {
   setCrumbs({ label: 'Datasets' });
@@ -121,26 +102,13 @@ export default function Datasets() {
   const listed = new Resource((s) => hub.api.datasets(s));
   const details = signal<ReadonlyMap<string, ListedDataset>>(new Map());
   const detailTrigger = signal(0);
-  let wantFresh = false;
-  let wantRecover = false;
-  let detailSeq = 0;
+  let wantFresh = false, wantRecover = false, detailSeq = 0;
   let detailCtrl: AbortController | null = null;
-  onCleanup(() => {
-    detailSeq++;
-    detailCtrl?.abort();
-    detailCtrl = null;
-  });
+  onCleanup(() => { detailSeq++; detailCtrl?.abort(); detailCtrl = null; });
 
-  const reread = () => {
-    wantFresh = true;
-    void listed.refresh();
-  };
+  const reread = () => { wantFresh = true; void listed.refresh(); };
   const patchDetail = (id: string, entry: ListedDataset) =>
-    details.set((cur) => {
-      const next = new Map(cur);
-      next.set(id, entry);
-      return next;
-    });
+    details.set((cur) => { const next = new Map(cur); next.set(id, entry); return next; });
 
   let lastBack = untrack(() => hub.back);
   effect(() => {
@@ -154,20 +122,12 @@ export default function Datasets() {
     const list = listed.data;
     void detailTrigger.get();
     if (!list) {
-      detailSeq++;
-      detailCtrl?.abort();
-      detailCtrl = null;
-      wantFresh = false;
-      wantRecover = false;
-      details.set(new Map());
-      return;
+      detailSeq++; detailCtrl?.abort(); detailCtrl = null; wantFresh = false; wantRecover = false;
+      return void details.set(new Map());
     }
     if (untrack(() => listed.error || listed.stale || (listed.refreshing && (wantFresh || wantRecover)))) return;
-    const api = untrack(() => hub.api);
-    const fresh = wantFresh;
-    const recover = wantRecover;
-    wantFresh = false;
-    wantRecover = false;
+    const api = untrack(() => hub.api), fresh = wantFresh, recover = wantRecover;
+    wantFresh = false; wantRecover = false;
     const seq = ++detailSeq;
     detailCtrl?.abort();
     const ctl = (detailCtrl = new AbortController());
@@ -215,23 +175,18 @@ export default function Datasets() {
   });
 
   const seen = datasetChanges.peek();
-  effect(() => {
-    if (datasetChanges.get() !== seen) untrack(reread);
-  });
+  effect(() => { if (datasetChanges.get() !== seen) untrack(reread); });
 
   const waiting = signal<{ what: string; since: number } | null>(null);
   effect(() => {
-    const list = listed.data;
-    const server = untrack(() => hub.server);
-    const g = untrack(() => pendingGeneration(server));
+    const list = listed.data, server = untrack(() => hub.server), g = untrack(() => pendingGeneration(server));
     if (!g || !list || landed(g, list)) {
       waiting.set(null);
       if (g && list) generationEnded(g);
       return;
     }
     waiting.set({ what: g.what ?? `Generating ${g.name}`, since: g.since });
-    let live = true;
-    let t: ReturnType<typeof setTimeout>;
+    let live = true, t: ReturnType<typeof setTimeout>;
     const later = () => live && (t = setTimeout(tick, GENERATION_POLL_MS));
     const tick = () => {
       if (!live || !pendingGeneration(server)) return void waiting.set(null);
@@ -240,10 +195,7 @@ export default function Datasets() {
       void listed.refresh().finally(later);
     };
     later();
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
+    return () => { live = false; clearTimeout(t); };
   });
 
   effect(() => {
@@ -258,18 +210,11 @@ export default function Datasets() {
   const adding = signal(asked(first));
   const addMode = signal<'folder' | 'synthetic'>(first === 'synthetic' ? 'synthetic' : 'folder');
   let openedFromUrl = asked(first);
-  function add(m: 'folder' | 'synthetic', fromUrl = false) {
-    openedFromUrl = fromUrl;
-    addMode.set(m);
-    adding.set(true);
-  }
+  const add = (m: 'folder' | 'synthetic', fromUrl = false) => { openedFromUrl = fromUrl; addMode.set(m); adding.set(true); };
   effect(() => {
     const p = addParam.get();
     if (asked(p)) untrack(() => add(p, true));
-    else if (openedFromUrl && untrack(() => adding.get())) {
-      openedFromUrl = false;
-      untrack(() => adding.set(false));
-    }
+    else if (openedFromUrl && untrack(() => adding.get())) { openedFromUrl = false; untrack(() => adding.set(false)); }
   });
   effect(() => {
     if (adding.get()) return;
@@ -285,14 +230,10 @@ export default function Datasets() {
   if (back !== null) router.go(`/datasets?${back}`, { replace: true });
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
   const start = readState(startQuery);
-  const query = signal(start.q);
-  const format = signal<Format>(start.format);
-  const sort = signal<SortKey>(start.sort);
+  const query = signal(start.q), format = signal<Format>(start.format), sort = signal<SortKey>(start.sort);
   const norm = (q: URLSearchParams) => writeState(readState(q));
   let written = norm(startQuery);
-  onCleanup(() => {
-    if (router.location.name === 'dataset') leftForDataset(router.entry, written);
-  });
+  onCleanup(() => { if (router.location.name === 'dataset') leftForDataset(router.entry, written); });
   effect(() => {
     const next = writeState({ format: format.get(), sort: sort.get(), q: query.get() });
     if (next === written || untrack(() => router.route.name) !== 'datasets' || untrack(() => router.location.name) !== 'datasets') return;
@@ -305,19 +246,13 @@ export default function Datasets() {
     if (r.name !== 'datasets' || norm(r.query) === written) return;
     const st = readState(r.query);
     written = norm(r.query);
-    format.set(st.format);
-    sort.set(st.sort);
-    query.set(st.q);
+    format.set(st.format); sort.set(st.sort); query.set(st.q);
   });
 
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const liveNote = signal('');
-  let alive = true;
-  let noteSeq = 0;
-  onCleanup(() => {
-    alive = false;
-    noteSeq++;
-  });
+  let alive = true, noteSeq = 0;
+  onCleanup(() => { alive = false; noteSeq++; });
   function announce(message: string) {
     const seq = ++noteSeq;
     if (liveNote.peek() === message) {
@@ -326,35 +261,23 @@ export default function Datasets() {
     } else liveNote.set(message);
   }
   const hasFiltered = signal(false);
-  effect(() => {
-    if ((format.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true);
-  });
+  effect(() => { if ((format.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   function clearFilters() {
-    query.set('');
-    format.set('all');
+    query.set(''); format.set('all');
     announce('Cleared dataset filters.');
     queueMicrotask(() => {
       const input = alive ? searchEl.peek() : undefined;
-      if (input && input.isConnected && !input.disabled) input.focus();
+      if (input?.isConnected && !input.disabled) input.focus();
     });
   }
 
-  const formatCounts = computed(
-    () => {
-      const c = { all: 0, yolo: 0, coco: 0 };
-      for (const d of listed.data ?? []) {
-        c.all++;
-        if (d.format === 'yolo') c.yolo++;
-        else if (d.format === 'coco') c.coco++;
-      }
-      return c;
-    },
-    { equals: (a, b) => a.all === b.all && a.yolo === b.yolo && a.coco === b.coco },
-  );
+  const formatCounts = computed(() => {
+    const c = { all: 0, yolo: 0, coco: 0 };
+    for (const d of listed.data ?? []) { c.all++; if (d.format === 'yolo') c.yolo++; else if (d.format === 'coco') c.coco++; }
+    return c;
+  }, { equals: (a, b) => a.all === b.all && a.yolo === b.yolo && a.coco === b.coco });
   const shown = computed(() => {
-    const q = query.get().trim().toLowerCase();
-    const f = format.get();
-    const s = sort.get();
+    const q = query.get().trim().toLowerCase(), f = format.get(), s = sort.get();
     return (datasetsData.get() ?? [])
       .filter((d) => (f === 'all' || d.format === f) && (!q || `${d.name} ${d.path} ${d.format} ${d.id}`.toLowerCase().includes(q)))
       .sort((a, b) => {
@@ -396,25 +319,15 @@ export default function Datasets() {
         subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
         actions={() => (
           <Gate reason={offline.get() ? OFFLINE_REASON : null}>
-            {(why) => (
-              <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => add('folder')}>
-                Add dataset
-              </Button>
-            )}
+            {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => add('folder')}>Add dataset</Button>}
           </Gate>
         )}
       >
         <div class="list-toolbar">
           <div class="lt-filter">
             <Segmented
-              label="Filter datasets by format"
-              bind:value={format}
-              disabled={!hasData.get()}
-              options={FORMATS.map((v) => ({
-                value: v,
-                label: FORMAT_LABELS[v],
-                meta: listed.data?.length ? String(formatCounts.get()[v]) : undefined,
-              }))}
+              label="Filter datasets by format" bind:value={format} disabled={!hasData.get()}
+              options={FORMATS.map((v) => ({ value: v, label: FORMAT_LABELS[v], meta: listed.data?.length ? String(formatCounts.get()[v]) : undefined }))}
             />
           </div>{' '}
           <div class="lt-sort">
@@ -438,27 +351,16 @@ export default function Datasets() {
                             <span class="m-main">
                               <span class="name truncate">{d().name}</span>{' '}
                               <span class="m-meta m-total num">
-                                <Meta>
-                                  <span>{cardFacts(d())}</span>
-                                  <span>{d().format.toUpperCase()}</span>
-                                </Meta>
+                                <Meta><span>{cardFacts(d())}</span><span>{d().format.toUpperCase()}</span></Meta>
                               </span>
                             </span>
                           </a>{' '}
                           {d().problem ? (
-                            <span class="m-side">
-                              <Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge>
-                            </span>
+                            <span class="m-side"><Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge></span>
                           ) : d().stats ? (
-                            <span class="m-side">
-                              <span class="m-strip">
-                                <ClassStrip counts={d().stats!.class_counts} classes={d().classes} height={4} named />
-                              </span>
-                            </span>
+                            <span class="m-side"><span class="m-strip"><ClassStrip counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span></span>
                           ) : d().pending ? (
-                            <span class="m-side">
-                              <Skeleton w="104px" h="4px" />
-                            </span>
+                            <span class="m-side"><Skeleton w="104px" h="4px" /></span>
                           ) : null}
                         </li>
                       )}
@@ -470,13 +372,8 @@ export default function Datasets() {
                       {() => (
                         <li>
                           <span class="row-sk">
-                            <span class="m-main">
-                              <Skeleton w="55%" h="14px" />
-                              <Skeleton w="45%" h="10px" />
-                            </span>{' '}
-                            <span class="m-side">
-                              <Skeleton w="104px" h="4px" />
-                            </span>
+                            <span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="45%" h="10px" /></span>{' '}
+                            <span class="m-side"><Skeleton w="104px" h="4px" /></span>
                           </span>
                         </li>
                       )}
@@ -488,13 +385,9 @@ export default function Datasets() {
           ) : (
             <ul class="cards" aria-label="Datasets" aria-busy={!listed.data && !listed.error}>
               {listed.data ? (
-                <For each={shown.get()} key={(d) => d.id}>
-                  {(d) => <DatasetCard dataset={d()} />}
-                </For>
+                <For each={shown.get()} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} />}</For>
               ) : (
-                <For each={SKELETON_ROWS} key={(i) => i}>
-                  {() => <DatasetCardSkeleton />}
-                </For>
+                <For each={SKELETON_ROWS} key={(i) => i}>{() => <DatasetCardSkeleton />}</For>
               )}
             </ul>
           )
@@ -505,13 +398,10 @@ export default function Datasets() {
                 <ErrorState error={listed.error} title="Could not load datasets" retry={() => reread()} />
               ) : listed.data?.length === 0 ? (
                 <EmptyState
-                  icon={Images}
-                  title="No datasets yet"
-                  description={
-                    canLabel.get()
-                      ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.'
-                      : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'
-                  }
+                  icon={Images} title="No datasets yet"
+                  description={canLabel.get()
+                    ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.'
+                    : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'}
                   actions={() => (
                     <>
                       <Button icon={FolderOpen} onclick={() => add('folder')}>Register folder</Button>
@@ -521,12 +411,7 @@ export default function Datasets() {
                   )}
                 />
               ) : (
-                <EmptyState
-                  icon={Search}
-                  title="No datasets match"
-                  description={emptySummary.get()}
-                  actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>}
-                />
+                <EmptyState icon={Search} title="No datasets match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
               )}
             </div>
           </Panel>
@@ -556,37 +441,16 @@ css`
   .lt-sort label { flex-shrink: 0; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .lt-sort :global(.select) { width: 160px; }
   .list-toolbar .lt-search { margin-left: 0; }
-  @media (max-width: 1023px) {
-    .lt-sort { margin-left: 0; }
-  }
-  @media (max-width: 767px) {
-    .lt-sort { flex-basis: 100%; }
-    .lt-sort :global(.select) { flex: 1; width: auto; }
-  }
-  .cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
-    gap: var(--space-4);
-  }
-  @media (min-width: 768px) {
-    .phone-list { display: none; }
-  }
-  @media (max-width: 767px) {
-    .cards { display: none; }
-  }
+  @media (max-width: 1023px) { .lt-sort { margin-left: 0; } }
+  @media (max-width: 767px) { .lt-sort { flex-basis: 100%; } .lt-sort :global(.select) { flex: 1; width: auto; } }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: var(--space-4); }
+  @media (min-width: 768px) { .phone-list { display: none; } }
+  @media (max-width: 767px) { .cards { display: none; } }
   .state { display: flex; flex-direction: column; }
   .rows { display: block; }
   .rows .name { font-weight: var(--weight-medium); }
   .rows li + li { border-top: 1px solid var(--line-subtle); }
-  .rows .m-row,
-  .rows .row-sk {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    min-height: 56px;
-    padding: var(--space-2) var(--space-4);
-  }
+  .rows .m-row, .rows .row-sk { position: relative; display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
   .m-row > a { flex: 1; min-width: 0; display: flex; }
   .m-row > a::after { content: ''; position: absolute; inset: 0; }
   .m-row:has(> a:active) { background: var(--bg-hover); }
@@ -594,13 +458,6 @@ css`
   .row-sk .m-main { gap: var(--space-2); }
   .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .m-total { color: var(--text-secondary); }
-  .m-side {
-    position: relative;
-    z-index: 1;
-    display: grid;
-    justify-items: end;
-    gap: var(--space-1);
-    flex-shrink: 0;
-  }
+  .m-side { position: relative; z-index: 1; display: grid; justify-items: end; gap: var(--space-1); flex-shrink: 0; }
   .m-strip { width: 104px; }
 `;

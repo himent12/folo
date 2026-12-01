@@ -31,23 +31,16 @@ import Kbd from '$lib/ui/Kbd';
 import Select from '$lib/ui/Select';
 import { tooltip } from '$lib/ui/tooltip';
 import type { AgentChoice } from './agentChoice';
-import {
-  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, History, historyTooltip,
+import EditCanvas, {
+  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
   keyStep, newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
-} from './boxEdit';
-import EditCanvas from './EditCanvas';
-import EditorHints from './EditorHints';
+} from './EditCanvas';
 import { askOutcome, imageState, leaveDescription } from './words';
 
 export interface EditorProps {
-  live: LiveLabelJob;
-  job: LabelJob;
-  images: readonly LabelImage[];
-  imageId: string | null;
-  choice: AgentChoice;
-  onnavigate: (id: string | null) => void;
+  live: LiveLabelJob; job: LabelJob; images: readonly LabelImage[];
+  imageId: string | null; choice: AgentChoice; onnavigate: (id: string | null) => void;
 }
-
 const ARROWS: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 const changedElsewhere = (e: unknown) => e instanceof ApiError && e.code === 'label_boxes_changed';
 
@@ -64,8 +57,7 @@ export default function Editor(props: EditorProps) {
   const navStatus = signal('');
   let prevNavId: string | null = null;
   effect(() => {
-    const id = props.imageId;
-    const prev = prevNavId;
+    const id = props.imageId, prev = prevNavId;
     prevNavId = id;
     if (id === null) return void navStatus.set('');
     if (prev === null || prev === id) return;
@@ -77,13 +69,9 @@ export default function Editor(props: EditorProps) {
     }));
   });
 
-  const base = signal<Box[]>([]);
-  const saving = signal(false);
-  const draft = signal<Box[]>([]);
-  const selected = signal<number | null>(null);
-  const hovered = signal<number | null>(null);
-  const lastClass = signal(0);
-  const scale = signal(0);
+  const base = signal<Box[]>([]), saving = signal(false), draft = signal<Box[]>([]);
+  const selected = signal<number | null>(null), hovered = signal<number | null>(null);
+  const lastClass = signal(0), scale = signal(0);
   let shownId: string | null = null;
   const dirty = computed(() => !sameBoxes(draft.get(), base.get()));
   const elsewhere = signal(false);
@@ -92,13 +80,10 @@ export default function Editor(props: EditorProps) {
 
   let disposed = false;
   onCleanup(() => { disposed = true; });
-  const isCurrent = (jobId: string, epoch: number, id?: string) =>
-    !disposed && props.job.id === jobId && hub.epoch === epoch && (id === undefined || shownId === id);
-  const atImage = (jobId: string, id: string) =>
-    router.location.name === 'label-job' && router.location.params.id === jobId && router.location.query.get('image') === id;
+  const isCurrent = (jobId: string, epoch: number, id?: string) => !disposed && props.job.id === jobId && hub.epoch === epoch && (id === undefined || shownId === id);
+  const atImage = (jobId: string, id: string) => router.location.name === 'label-job' && router.location.params.id === jobId && router.location.query.get('image') === id;
 
-  const history = new History<Box[]>();
-  const rev = signal(0);
+  const history = new History<Box[]>(), rev = signal(0);
   const undoCount = computed(() => (rev.get(), history.past.length));
   const redoCount = computed(() => (rev.get(), history.future.length));
   const drawClass = computed(() => Math.min(lastClass.get(), Math.max(0, props.job.classes.length - 1)));
@@ -108,60 +93,33 @@ export default function Editor(props: EditorProps) {
   const bump = () => rev.set(rev.peek() + 1);
   const forget = () => { history.clear(); bump(); };
 
-  const note = signal('');
-  const asking = signal(false);
-  const asked = signal<{ image: string; started: string } | null>(null);
-  const leaving = signal<{ to: string | null; proceed?: () => void } | null>(null);
-  const leaveSaving = signal(false);
-  const removing = signal<{ jobId: string; id: string; file: string } | null>(null);
-  const removeBusy = signal(false);
+  const note = signal(''), asking = signal(false), asked = signal<{ image: string; started: string } | null>(null);
+  const leaving = signal<{ to: string | null; proceed?: () => void } | null>(null), leaveSaving = signal(false);
+  const removing = signal<{ jobId: string; id: string; file: string } | null>(null), removeBusy = signal(false);
   const removeStatus = new DialogStatus();
 
   function resetDraft(boxes: Box[], close: boolean) {
-    base.set(boxes);
-    draft.set(boxes);
-    selected.set(null);
-    hovered.set(null);
-    note.set('');
-    asked.set(null);
-    status.clear();
-    elsewhere.set(false);
-    if (close) {
-      leaving.set(null);
-      removing.set(null);
-      removeStatus.clear();
-    }
+    base.set(boxes); draft.set(boxes); selected.set(null); hovered.set(null);
+    note.set(''); asked.set(null); status.clear(); elsewhere.set(false);
+    if (close) { leaving.set(null); removing.set(null); removeStatus.clear(); }
     untrack(forget);
   }
 
   effect(() => {
-    const id = props.imageId;
-    const cur = img.get();
+    const id = props.imageId, cur = img.get();
     if (id === null) {
       hovered.set(null);
-      if (shownId !== null) {
-        shownId = null;
-        resetDraft([], true);
-      }
+      if (shownId !== null) { shownId = null; resetDraft([], true); }
       return;
     }
     if (!cur) return void hovered.set(null);
     const rem = removing.peek();
-    if (rem && (rem.id !== cur.id || rem.jobId !== props.job.id)) {
-      removing.set(null);
-      removeStatus.clear();
-    }
-    if (cur.id !== shownId) {
-      shownId = cur.id;
-      resetDraft(cur.boxes, false);
-    } else if (!sameBoxes(cur.boxes, base.get())) {
+    if (rem && (rem.id !== cur.id || rem.jobId !== props.job.id)) { removing.set(null); removeStatus.clear(); }
+    if (cur.id !== shownId) { shownId = cur.id; resetDraft(cur.boxes, false); }
+    else if (!sameBoxes(cur.boxes, base.get())) {
       if (sameBoxes(draft.get(), base.get())) {
-        base.set(cur.boxes);
-        draft.set(cur.boxes);
-        selected.set(null);
-        hovered.set(null);
-        untrack(clearCopyNotice);
-        untrack(forget);
+        base.set(cur.boxes); draft.set(cur.boxes); selected.set(null); hovered.set(null);
+        untrack(clearCopyNotice); untrack(forget);
       } else if (!saving.get()) {
         base.set(cur.boxes);
         if (!sameBoxes(draft.peek(), cur.boxes)) {
@@ -180,34 +138,22 @@ export default function Editor(props: EditorProps) {
 
   // ---------- editing ----------
   let copyNoticeId: number | null = null;
-  function showCopyNotice(title: string, detail?: string) {
-    status.info(title, detail);
-    copyNoticeId = untrack(() => status.notice?.id ?? null);
-  }
+  function showCopyNotice(title: string, detail?: string) { status.info(title, detail); copyNoticeId = untrack(() => status.notice?.id ?? null); }
   function clearCopyNotice() {
     if (copyNoticeId === null) return;
     if (untrack(() => status.notice?.id ?? null) === copyNoticeId) status.clear();
     copyNoticeId = null;
   }
-
   function edit(next: Box[], kind: string | null = null) {
     if (sameBoxes(next, draft.peek())) return;
-    clearCopyNotice();
-    history.record(draft.peek(), kind);
-    draft.set(next);
-    bump();
+    clearCopyNotice(); history.record(draft.peek(), kind); draft.set(next); bump();
   }
-
   function undo(redo = false) {
     if (locked.peek()) return;
     const to = redo ? history.redo(draft.peek()) : history.undo(draft.peek());
     if (!to) return;
-    clearCopyNotice();
-    selected.set(null);
-    draft.set(to);
-    bump();
+    clearCopyNotice(); selected.set(null); draft.set(to); bump();
   }
-
   function setClass(c: number) {
     if (locked.peek() || c < 0 || c >= props.job.classes.length) return;
     lastClass.set(c);
@@ -219,33 +165,28 @@ export default function Editor(props: EditorProps) {
   function removeBox() {
     const s = selected.peek();
     if (s === null || locked.peek()) return;
-    const root = body.peek();
-    const active = document.activeElement;
+    const root = body.peek(), active = document.activeElement;
     const restoreFocus = active instanceof Node && !!(root?.querySelector('.boxes')?.contains(active) || root?.querySelector('.sel')?.contains(active));
     edit(draft.peek().filter((_, i) => i !== s));
     selected.set(null);
     if (restoreFocus) {
       queueMicrotask(() => {
         if (disposed || !open.peek()) return;
-        const cur = body.peek();
-        const btns = [...(cur?.querySelectorAll<HTMLButtonElement>('.boxes button') ?? [])];
+        const cur = body.peek(), btns = [...(cur?.querySelectorAll<HTMLButtonElement>('.boxes button') ?? [])];
         const addBtn = cur?.querySelector<HTMLButtonElement>('[data-add-box]');
         (btns[Math.min(s, btns.length - 1)] ?? (addBtn && !addBtn.disabled ? addBtn : null) ?? cur?.closest('dialog'))?.focus();
       });
     }
   }
 
-  // Keep the selected box visible inside `.boxes` only (never `scrollIntoView`, which scrolls `dialog .body` on phones).
   effect(() => {
     const s = selected.get();
     if (s === null) return;
     queueMicrotask(() => {
       if (disposed || !open.peek()) return;
-      const list = body.peek()?.querySelector<HTMLElement>('.boxes');
-      const btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
+      const list = body.peek()?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
       if (!list || !btn) return;
-      const lr = list.getBoundingClientRect();
-      const br = btn.getBoundingClientRect();
+      const lr = list.getBoundingClientRect(), br = btn.getBoundingClientRect();
       if (lr.height <= 0 || br.height <= 0) return;
       if (br.top < lr.top) list.scrollTop += br.top - lr.top;
       else if (br.bottom > lr.bottom) list.scrollTop += br.bottom - lr.bottom;
@@ -258,15 +199,12 @@ export default function Editor(props: EditorProps) {
     edit([...draft.peek(), newBox(cur.width, cur.height, drawClass.peek())]);
     selected.set(draft.peek().length - 1);
   }
-
   function duplicateSelectedBox() {
-    const b = picked.peek();
-    const cur = img.peek();
+    const b = picked.peek(), cur = img.peek();
     if (!b || !cur || locked.peek()) return;
     edit([...draft.peek(), duplicateBox(b, cur.width, cur.height)]);
     selected.set(draft.peek().length - 1);
   }
-
   function copyPreviousBoxes() {
     const cur = img.peek();
     if (!cur || locked.peek()) return;
@@ -274,18 +212,14 @@ export default function Editor(props: EditorProps) {
     if (!prev) return showCopyNotice('No previous labeled image', 'No earlier image in this job has boxes to copy.');
     const adapted = adaptBoxesToImage(prev.boxes, prev.width, prev.height, cur.width, cur.height, props.job.classes.length);
     if (!adapted.length) return showCopyNotice('No boxes fit this image', `Every box from ${prev.file} was too small or out of range for this image.`);
-    const existing = draft.peek();
-    const toAdd = adapted.filter((box) => !existing.some((x) => sameBox(x, box)));
+    const existing = draft.peek(), toAdd = adapted.filter((box) => !existing.some((x) => sameBox(x, box)));
     if (!toAdd.length) return showCopyNotice('Already copied', `Every box from ${prev.file} is already on this image.`);
     edit([...existing, ...toAdd]);
     selected.set(null);
     showCopyNotice(`Copied ${toAdd.length} ${toAdd.length === 1 ? 'box' : 'boxes'} from ${prev.file}`, 'Undo anytime, or Save when ready.');
   }
-
   function arrow(e: KeyboardEvent): boolean {
-    const d = ARROWS[e.key];
-    const b = picked.peek();
-    const cur = img.peek();
+    const d = ARROWS[e.key], b = picked.peek(), cur = img.peek();
     if (!d || !b || !cur || locked.peek()) return false;
     const by = keyStep(scale.peek()) * (e.shiftKey ? 10 : 1);
     const next = (e.altKey ? stretch : nudge)(b, d[0] * by, d[1] * by, cur.width, cur.height);
@@ -293,12 +227,7 @@ export default function Editor(props: EditorProps) {
     edit(draft.peek().map((x, i) => (i === s ? next : x)), `${e.altKey ? 'size' : 'move'} ${s}`);
     return true;
   }
-
-  function discard() {
-    if (locked.peek() || saving.peek()) return;
-    edit(base.peek());
-    selected.set(null);
-  }
+  function discard() { if (!locked.peek() && !saving.peek()) { edit(base.peek()); selected.set(null); } }
 
   // ---------- saving & reviewing ----------
   const savable = computed(() => dirty.get() || (!!img.get() && img.get()!.status !== 'labeled'));
@@ -309,19 +238,14 @@ export default function Editor(props: EditorProps) {
   async function save(): Promise<boolean> {
     const cur = img.peek();
     if (!cur || locked.peek() || saving.peek() || reviewing.peek()) return false;
-    const id = cur.id, jobId = props.job.id, epoch = hub.epoch, sent = draft.peek();
-    const expect = boxRevision(cur.boxes);
-    const mark = props.live.mark();
-    history.seal();
-    saving.set(true);
-    status.clear();
+    const id = cur.id, jobId = props.job.id, epoch = hub.epoch, sent = draft.peek(), expect = boxRevision(cur.boxes), mark = props.live.mark();
+    history.seal(); saving.set(true); status.clear();
     try {
       const saved = await hub.api.updateLabelImage(jobId, id, sent.map(tidy), expect);
       if (!isCurrent(jobId, epoch)) return false;
       props.live.put([saved], mark);
       if (shownId === id) {
-        base.set(saved.boxes);
-        elsewhere.set(false);
+        base.set(saved.boxes); elsewhere.set(false);
         if (draft.peek() === sent) draft.set(saved.boxes);
         status.success('Saved', imageState(saved));
       }
@@ -331,20 +255,15 @@ export default function Editor(props: EditorProps) {
       if (!changedElsewhere(e)) status.error(e, 'Could not save the boxes');
       else status.show('info', 'Changed elsewhere while you edited', 'Its labels were saved from another tab or window first, so yours were not. Save replaces them with yours; Discard shows them.');
       return false;
-    } finally {
-      if (!disposed) saving.set(false);
-    }
+    } finally { if (!disposed) saving.set(false); }
   }
 
   async function review(reviewed: boolean) {
     const cur = img.peek();
     if (!cur || reviewing.peek() || saving.peek()) return;
-    const jobId = props.job.id, epoch = hub.epoch;
-    const next = reviewed ? nextToReview(props.images, cur.id) : null;
-    const expect = boxRevision(cur.boxes);
-    const mark = props.live.mark();
-    reviewing.set(true);
-    status.clear();
+    const jobId = props.job.id, epoch = hub.epoch, next = reviewed ? nextToReview(props.images, cur.id) : null;
+    const expect = boxRevision(cur.boxes), mark = props.live.mark();
+    reviewing.set(true); status.clear();
     try {
       const saved = await hub.api.reviewLabelImage(jobId, cur.id, reviewed, expect);
       if (isCurrent(jobId, epoch)) props.live.put([saved], mark);
@@ -352,14 +271,9 @@ export default function Editor(props: EditorProps) {
       if (next && atImage(jobId, cur.id)) props.onnavigate(next);
       else if (!next) status.success('Reviewed', 'Every labeled image here is reviewed.');
     } catch (e) {
-      if (!changedElsewhere(e)) {
-        if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image');
-      } else if (isCurrent(jobId, epoch)) {
-        await reload(cur.id, jobId, epoch);
-      }
-    } finally {
-      if (!disposed) reviewing.set(false);
-    }
+      if (!changedElsewhere(e)) { if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image'); }
+      else if (isCurrent(jobId, epoch)) await reload(cur.id, jobId, epoch);
+    } finally { if (!disposed) reviewing.set(false); }
   }
 
   async function reload(id: string, jobId: string, epoch: number) {
@@ -376,8 +290,7 @@ export default function Editor(props: EditorProps) {
   async function saveAndNext() {
     const cur = img.peek();
     if (!cur) return;
-    const jobId = props.job.id;
-    const next = nextToReview(props.images, cur.id);
+    const jobId = props.job.id, next = nextToReview(props.images, cur.id);
     if ((await save()) && !disposed && shownId === cur.id && next && atImage(jobId, cur.id)) props.onnavigate(next);
   }
 
@@ -401,8 +314,7 @@ export default function Editor(props: EditorProps) {
     }
     leaving.set(null);
     draft.set(base.peek());
-    if (ask.proceed) ask.proceed();
-    else props.onnavigate(ask.to ?? null);
+    if (ask.proceed) ask.proceed(); else props.onnavigate(ask.to ?? null);
   }
 
   effect(() =>
@@ -414,11 +326,7 @@ export default function Editor(props: EditorProps) {
   );
   onWindow('beforeunload', (e) => { if (unsaved()) e.preventDefault(); });
 
-  const step = (d: number) => {
-    const next = props.images[idx.peek() + d];
-    if (next) go(next.id);
-  };
-
+  const step = (d: number) => { const next = props.images[idx.peek() + d]; if (next) go(next.id); };
   function jumpUnlabeled() {
     const cur = img.peek();
     if (!cur) return;
@@ -435,24 +343,17 @@ export default function Editor(props: EditorProps) {
     const inEditor = dropped || (!!dialog?.open && e.target instanceof Node && dialog.contains(e.target));
     const lower = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === 's' && inEditor && !e.defaultPrevented) {
-      e.preventDefault();
-      if (savable.peek() && !locked.peek()) void save();
-      return;
+      e.preventDefault(); if (savable.peek() && !locked.peek()) void save(); return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (lower === 'z' || (lower === 'y' && !e.shiftKey)) && inEditor && !isTyping(e) && !e.defaultPrevented) {
-      e.preventDefault();
-      undo(lower === 'y' || e.shiftKey);
-      return;
+      e.preventDefault(); undo(lower === 'y' || e.shiftKey); return;
     }
     if (dropped ? e.defaultPrevented || e.metaKey || e.ctrlKey : !dialogKey(e, dialog)) return;
     if (dropped) dialog!.focus();
     const k = e.key;
-    if (k === 'Escape') {
-      if (selected.peek() === null) return;
-      selected.set(null);
-    } else if (k in ARROWS) {
-      if (!arrow(e)) return;
-    } else if (e.altKey) return;
+    if (k === 'Escape') { if (selected.peek() === null) return; selected.set(null); }
+    else if (k in ARROWS) { if (!arrow(e)) return; }
+    else if (e.altKey) return;
     else if (lower === 'j') step(1);
     else if (lower === 'k') step(-1);
     else if (lower === 'u') jumpUnlabeled();
@@ -473,101 +374,71 @@ export default function Editor(props: EditorProps) {
 
   // ---------- asking the agent again & removing ----------
   effect(() => {
-    const a = asked.get();
-    const run = props.job.run;
-    const cur = img.get();
+    const a = asked.get(), run = props.job.run, cur = img.get();
     if (a === null || !run || run.started !== a.started || run.outcome === null || cur?.id !== a.image) return;
     const out = askOutcome(run, cur);
     if (!out) return;
-    asked.set(null);
-    status.show(out.tone, out.title, out.detail);
+    asked.set(null); status.show(out.tone, out.title, out.detail);
   });
   const askWhy = computed(() =>
-    props.job.status !== 'idle'
-      ? 'The agent is busy with a run; ask once it is done'
-      : !props.choice.agent
-        ? 'No agent is installed on the server’s machine'
-        : dirty.get()
-          ? 'Save or discard your changes first'
-          : note.get().length > NOTE_MAX
-            ? 'Shorten the note first'
-            : null,
+    props.job.status !== 'idle' ? 'The agent is busy with a run; ask once it is done'
+      : !props.choice.agent ? 'No agent is installed on the server’s machine'
+      : dirty.get() ? 'Save or discard your changes first'
+      : note.get().length > NOTE_MAX ? 'Shorten the note first' : null,
   );
   async function ask() {
-    const req = props.choice.request();
-    const cur = img.peek();
+    const req = props.choice.request(), cur = img.peek();
     if (!cur || !req || asking.peek()) return;
     const jobId = props.job.id, epoch = hub.epoch, agentName = props.choice.agent?.name ?? 'The agent';
-    asking.set(true);
-    status.clear();
+    asking.set(true); status.clear();
     try {
       const job = await props.live.act(() => hub.api.startLabeling(jobId, { ...req, image_ids: [cur.id], note: note.peek().trim() }));
       if (!isCurrent(jobId, epoch, cur.id) || !open.peek()) return;
       status.info(`${agentName} is labeling this image again`, 'Its new boxes show here when it is done.');
       if (job.run) asked.set({ image: cur.id, started: job.run.started });
-    } catch (e) {
-      if (isCurrent(jobId, epoch, cur.id) && open.peek()) status.error(e, 'Could not ask the agent');
-    } finally {
-      if (!disposed) asking.set(false);
-    }
+    } catch (e) { if (isCurrent(jobId, epoch, cur.id) && open.peek()) status.error(e, 'Could not ask the agent'); }
+    finally { if (!disposed) asking.set(false); }
   }
 
-  function openRemove() {
-    const cur = img.peek();
-    if (cur) { removeStatus.clear(); removing.set({ jobId: props.job.id, id: cur.id, file: cur.file }); }
-  }
+  function openRemove() { const cur = img.peek(); if (cur) { removeStatus.clear(); removing.set({ jobId: props.job.id, id: cur.id, file: cur.file }); } }
   async function remove() {
     const target = removing.peek();
     if (!target || removeBusy.peek()) return;
     removeBusy.set(true);
-    const i = idx.peek();
-    const next = props.images[i + 1] ?? props.images[i - 1];
+    const i = idx.peek(), next = props.images[i + 1] ?? props.images[i - 1];
     try {
       await hub.api.deleteLabelImage(target.jobId, target.id);
       if (disposed) return;
       if (props.job.id === target.jobId) props.live.drop(target.id);
       if (shownId === target.id && props.job.id === target.jobId && open.peek() && atImage(target.jobId, target.id)) {
-        draft.set(base.peek());
-        removing.set(null);
+        draft.set(base.peek()); removing.set(null);
         props.onnavigate(next && next.id !== target.id ? next.id : null);
       }
     } catch (e) {
       if (!disposed && shownId === target.id && props.job.id === target.jobId && removing.peek()?.id === target.id) removeStatus.error(e, 'Could not remove the image');
-    } finally {
-      if (!disposed) removeBusy.set(false);
-    }
+    } finally { if (!disposed) removeBusy.set(false); }
   }
 
   return (
     <>
       <Dialog
-        bind:open={open}
-        title={img.get()?.file ?? 'Image'}
-        description={img.get() ? imageState(img.get()!) : undefined}
-        size="lg"
-        class="label-editor"
-        status={status}
+        bind:open={open} title={img.get()?.file ?? 'Image'} description={img.get() ? imageState(img.get()!) : undefined}
+        size="lg" class="label-editor" status={status}
         onbeforeclose={() => (!unsaved() ? true : (leaving.set({ to: null }), false))}
         onclose={() => props.imageId !== null && !leaving.peek() && props.onnavigate(null)}
         footer={() => (
           <>
             {dirty.get() ? (
-              <p class="state" data-gate-why>
-                Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> saves them and opens the next image to review.</>}
-              </p>
+              <p class="state" data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> saves them and opens the next image to review.</>}</p>
             ) : savable.get() && !locked.get() ? (
               <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
             ) : reviewable.get() ? (
               <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
             ) : img.get()?.reviewed && !locked.get() ? (
               <p class="state">Reviewed. Edit and save to change the labels.</p>
-            ) : !locked.get() ? (
-              <p class="state" data-gate-why>No changes yet</p>
-            ) : null}
+            ) : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
             <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button>
-            {img.get()?.reviewed && !dirty.get() && !locked.get() ? (
-              <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button>
-            ) : null}
+            {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
             {reviewable.get() ? (
               <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>Looks right</Button>
             ) : (
@@ -582,26 +453,15 @@ export default function Editor(props: EditorProps) {
           <div class="ed" ref={body}>
             <div class="stage">
               <div class="nav">
-                <span use:tooltip={{ text: 'Previous', keys: 'K' }}>
-                  <Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} />
-                </span>
+                <span use:tooltip={{ text: 'Previous', keys: 'K' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
                 <span class="pos num">{idx.get() >= 0 ? `${num(idx.get() + 1)} of ${num(props.images.length)}` : 'Not in this filter'}</span>
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
-                <span use:tooltip={{ text: 'Next', keys: 'J' }}>
-                  <Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} />
-                </span>
-                {locked.get() ? (
-                  <p class="lock" role="status"><span class="dot" aria-hidden="true"></span>{locked.get()}</p>
-                ) : (
-                  <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>
-                )}
+                <span use:tooltip={{ text: 'Next', keys: 'J' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
+                {locked.get() ? <p class="lock" role="status"><span class="dot" aria-hidden="true"></span>{locked.get()}</p>
+                  : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box">
-                <EditCanvas
-                  jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()}
-                  bind:selected={selected} bind:scale={scale} hovered={hovered.get()} cls={drawClass.get()}
-                  disabled={isLocked()} onchange={edit}
-                />
+                <EditCanvas jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} bind:scale={scale} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               <EditorHints classes={props.job.classes} activeClass={activeClass.get()} hasSelection={selected.get() !== null} disabled={isLocked()} touch={touch.current} onselectclass={setClass} />
             </div>
@@ -633,9 +493,7 @@ export default function Editor(props: EditorProps) {
                   </span>
                 </div>
 
-                {undoCount.get() > 0 || redoCount.get() > 0 ? (
-                  <p class="hist-depth num">History: {undoCount.get()} undo · {redoCount.get()} redo</p>
-                ) : null}
+                {undoCount.get() > 0 || redoCount.get() > 0 ? <p class="hist-depth num">History: {undoCount.get()} undo · {redoCount.get()} redo</p> : null}
 
                 {draft.get().length ? (
                   <ul class="boxes scroll-shade" onpointerleave={() => hovered.set(null)}>
@@ -656,18 +514,12 @@ export default function Editor(props: EditorProps) {
                       )}
                     </Index>
                   </ul>
-                ) : (
-                  <p class="none">No boxes. Saved like this, the image is a background image: no objects.</p>
-                )}
+                ) : <p class="none">No boxes. Saved like this, the image is a background image: no objects.</p>}
 
                 {picked.get() ? (
                   <div class="sel">
                     <Field label="Class" for={`${uid}-class`} hint="Keys 1–9 set it too.">
-                      <Select
-                        id={`${uid}-class`} value={String(picked.get()!.class)}
-                        options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))}
-                        disabled={isLocked()} onchange={(v) => setClass(Number(v))}
-                      />
+                      <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
                     </Field>
                     <div class="sel-actions">
                       <span class="seq-wrap" class:off={isLocked()} use:tooltip={{ text: 'Duplicate box', keys: 'D' }}>
@@ -684,11 +536,7 @@ export default function Editor(props: EditorProps) {
                   <Input id={`${uid}-note`} bind:value={note} placeholder="What should it do differently?" autocomplete="off" />
                 </Field>
                 <Gate reason={askWhy.get()}>
-                  {(why) => (
-                    <Button icon={Sparkles} loading={asking.get()} disabled={!!why()} aria-describedby={why()} onclick={ask}>
-                      Ask {props.choice.agent?.name ?? 'the agent'}
-                    </Button>
-                  )}
+                  {(why) => <Button icon={Sparkles} loading={asking.get()} disabled={!!why()} aria-describedby={why()} onclick={ask}>Ask {props.choice.agent?.name ?? 'the agent'}</Button>}
                 </Gate>
                 {askWhy.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
               </section>
@@ -702,8 +550,7 @@ export default function Editor(props: EditorProps) {
       </Dialog>
 
       <Dialog
-        open={!!leaving.get()} title="Save your changes?"
-        description={leaveDescription(img.get()?.file, isLocked(), elsewhere.get())}
+        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, isLocked(), elsewhere.get())}
         size="sm" onclose={() => leaving.set(null)}
         footer={() => (
           <>
@@ -729,9 +576,7 @@ export default function Editor(props: EditorProps) {
 }
 
 css`
-  @media (min-width: 768px) {
-    :global(dialog.lg.label-editor) { width: min(1160px, calc(100vw - 48px)); max-height: calc(100dvh - 48px); }
-  }
+  @media (min-width: 768px) { :global(dialog.lg.label-editor) { width: min(1160px, calc(100vw - 48px)); max-height: calc(100dvh - 48px); } }
   .ed { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--space-4); }
   .stage { display: grid; grid-template-columns: minmax(0, 1fr); align-self: start; align-content: start; gap: var(--space-2); min-width: 0; }
   .canvas-box { height: min(576px, calc(100dvh - 324px)); min-height: 240px; }

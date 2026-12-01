@@ -1,4 +1,4 @@
-/** "Add dataset": register a YOLO/COCO folder on the server's disk, or generate a synthetic shapes set. */
+/** "Add dataset" dialog (register a YOLO/COCO folder or generate synthetic shapes) plus dataset name/path helpers. */
 import FolderOpen from '$icons/folder-open';
 import Sparkles from '$icons/sparkles';
 import Tags from '$icons/tags';
@@ -21,31 +21,61 @@ import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
 import { noTraining } from '../dataset/health';
 import { datasetsChanged, generationEnded, generationStarted, pageLeaving, whenStaying } from './changes';
-import { cleanPath, isFullPath, NAME_RE, nameFromPath, suggestName, uniqueName } from './names';
 import { isUnlabeled } from './problem';
 
-type Mode = 'folder' | 'synthetic';
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+/** Nearest valid dataset name to `raw`, or null when nothing usable remains. */
+export function suggestName(raw: string): string | null {
+  const n = raw.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 64).replace(/[-._]+$/, '');
+  return NAME_RE.test(n) ? n : null;
+}
+
+/** Trims surrounding whitespace and one matching pair of quotes (Windows "Copy as path"). */
+export function cleanPath(raw: string): string {
+  const t = raw.trim();
+  const m = /^(["'])(.*)\1$/s.exec(t);
+  return (m ? m[2]! : t).trim();
+}
+
+/** True for drive (`D:\`, `D:/`), UNC share (`\\host`), or absolute POSIX (`/`) paths. */
+export const isFullPath = (path: string): boolean => /^([A-Za-z]:[\\/]|[\\/])/.test(path);
+
+/** Derives a valid default dataset name from a folder, `data.yaml`, or COCO `annotations/*.json` path. */
+export function nameFromPath(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  let last = parts.at(-1) ?? '';
+  if (/\.(json|ya?ml)$/i.test(last)) {
+    const dir = parts.at(-2);
+    if (/\.ya?ml$/i.test(last) && dir) last = dir;
+    else if (dir?.toLowerCase() === 'annotations' && parts.length > 2) last = parts.at(-3)!;
+    else last = last.replace(/\.json$/i, '');
+  }
+  return suggestName(last.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/-{2,}/g, '-')) ?? '';
+}
+
+/** Returns `base`, or `base-2`, `base-3`, ... (case-insensitive, <= 64 chars) if already taken. */
+export function uniqueName(base: string, taken: ReadonlySet<string>): string {
+  if (!base || !taken.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n++) {
+    const name = `${base.slice(0, 64 - String(n).length - 1)}-${n}`;
+    if (!taken.has(name.toLowerCase())) return name;
+  }
+}
+
+type Mode = 'folder' | 'synthetic';
 const MAX_SHAPES = 8;
 const MAX_IMAGES = 100_000;
 const SYNTH_NAME = 'shapes-synth';
 const FIX: Record<string, string> = {
-  name: 'Fix the name first',
-  path: 'Fix the folder path first',
-  images: 'Fix the image count first',
-  classes: 'Add at least one class',
-  seed: 'Fix the seed first',
+  name: 'Fix the name first', path: 'Fix the folder path first',
+  images: 'Fix the image count first', classes: 'Add at least one class', seed: 'Fix the seed first',
 };
 const FORMAT_OPTS: { value: CreateDataset['format']; label: string }[] = [
-  { value: 'auto', label: 'Auto-detect' },
-  { value: 'yolo', label: 'YOLO' },
-  { value: 'coco', label: 'COCO' },
+  { value: 'auto', label: 'Auto-detect' }, { value: 'yolo', label: 'YOLO' }, { value: 'coco', label: 'COCO' },
 ];
 const IMGSZ_OPTS: { value: '320' | '480' | '640' | '1024'; label: string }[] = [
-  { value: '320', label: '320' },
-  { value: '480', label: '480' },
-  { value: '640', label: '640' },
-  { value: '1024', label: '1024' },
+  { value: '320', label: '320' }, { value: '480', label: '480' }, { value: '640', label: '640' }, { value: '1024', label: '1024' },
 ];
 
 export interface AddDatasetDialogProps {
@@ -79,29 +109,17 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
   });
 
   let attached: { yes: boolean } | null = null;
-  const detach = () => {
-    if (attached) attached.yes = false;
-    attached = null;
-  };
+  const detach = () => { if (attached) attached.yes = false; attached = null; };
   let gone = false;
-  onCleanup(() => {
-    gone = true;
-    detach();
-  });
+  onCleanup(() => { gone = true; detach(); });
   const showing = () => !gone && open.peek();
   const status = new DialogStatus();
   const error = signal<unknown>(undefined);
   const touched = signal(false);
 
-  const name = signal('');
-  const path = signal('');
-  const format = signal<CreateDataset['format']>('auto');
-  const sName = signal('');
-  const sImages = signal<number | null>(1000);
-  const classes = signal<string[]>(['circle', 'square', 'triangle']);
-  const classDraft = signal('');
-  const imgsz = signal<'320' | '480' | '640' | '1024'>('640');
-  const seed = signal('0');
+  const name = signal(''), path = signal(''), format = signal<CreateDataset['format']>('auto');
+  const sName = signal(''), sImages = signal<number | null>(1000), classes = signal<string[]>(['circle', 'square', 'triangle']);
+  const classDraft = signal(''), imgsz = signal<'320' | '480' | '640' | '1024'>('640'), seed = signal('0');
 
   const cleaned = computed(() => cleanPath(path.get()));
   const fetched = signal<readonly { id: string; name: string }[] | null>(null);
@@ -109,17 +127,11 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
   const connecting = computed(isConnecting);
   effect(() => {
     const ep = hub.epoch;
-    if (!open.get() || props.known || connecting.get()) {
-      fetched.set(null);
-      return;
-    }
+    if (!open.get() || props.known || connecting.get()) return void fetched.set(null);
     let live = true;
     const ctrl = new AbortController();
     void hub.api.datasets(ctrl.signal).then((l) => live && hub.epoch === ep && fetched.set(l), () => {});
-    return () => {
-      live = false;
-      ctrl.abort();
-    };
+    return () => { live = false; ctrl.abort(); };
   });
 
   const taken = computed(() => new Set((props.known ?? fetched.get() ?? []).map((d) => d.name.toLowerCase())));
@@ -158,10 +170,7 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
   const shownError = computed(() => (touched.get() ? Object.entries(errs.get()).find(([, e]) => e)?.[0] : undefined));
   const reason = computed(() => (connecting.get() ? 'Connecting to server' : (missing.get() ?? (shownError.get() ? (FIX[shownError.get()!] ?? null) : null))));
 
-  const reset = () => {
-    error.set(undefined);
-    touched.set(false);
-  };
+  const reset = () => { error.set(undefined); touched.set(false); };
   const onclose = () => {
     // page-level: the dialog has just closed; the request continues in the background.
     const w = work.peek();
@@ -190,16 +199,9 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
     touched.set(true);
     error.set(undefined);
     if (busy.get() || isConnecting()) return;
-    if (!valid.get()) {
-      flush();
-      focusFirstInvalid();
-      return;
-    }
-    const m = mode.get();
-    const epoch = hub.epoch;
-    const images = sImages.get() ?? 0;
+    if (!valid.get()) { flush(); focusFirstInvalid(); return; }
+    const m = mode.get(), epoch = hub.epoch, images = sImages.get() ?? 0, since = Date.now();
     const what = m === 'folder' ? `Reading ${folderName.get()}` : `Generating ${count(images, 'image')}`;
-    const since = Date.now();
     work.set({ what, since });
     const mine = { yes: true };
     attached = mine;
@@ -212,21 +214,10 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
     const failTitle = m === 'folder' ? 'Could not register the folder' : 'Could not generate the dataset';
     try {
       const before = m === 'folder' ? (props.known ?? fetched.peek() ?? (await hub.api.datasets().catch(() => []))) : [];
-      if (hub.epoch !== epoch || isConnecting()) {
-        work.set(null);
-        generationEnded(gen);
-        return;
-      }
-      const ds =
-        m === 'folder'
-          ? await hub.api.createDataset({ name: folderName.get(), path: cleaned.get(), format: format.get() })
-          : await hub.api.createSyntheticDataset({
-              name: synthName.get(),
-              images,
-              classes: classes.get(),
-              imgsz: Number(imgsz.get()),
-              seed: parseSeed(seed.get())!,
-            });
+      if (hub.epoch !== epoch || isConnecting()) { work.set(null); generationEnded(gen); return; }
+      const ds = m === 'folder'
+        ? await hub.api.createDataset({ name: folderName.get(), path: cleaned.get(), format: format.get() })
+        : await hub.api.createSyntheticDataset({ name: synthName.get(), images, classes: classes.get(), imgsz: Number(imgsz.get()), seed: parseSeed(seed.get())! });
       work.set(null);
       generationEnded(gen);
       if (hub.epoch !== epoch || isConnecting()) return;
@@ -264,30 +255,17 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
     }
   }
 
-  effect(() => {
-    if (open.get()) return;
-    reset();
-    detach();
-  });
+  effect(() => { if (!open.get()) { reset(); detach(); } });
 
   const nameField = (id: string, sig: Signal<string>, effective: () => string, placeholder: () => string) => (
-    <Field
-      label="Name"
-      for={id}
-      error={show(errs.get().name)}
-      fix={show(errs.get().name) ? nameFix(effective(), (n) => sig.set(n)) : null}
-      hint={takenHint(sig.get())}
-    >
+    <Field label="Name" for={id} error={show(errs.get().name)} fix={show(errs.get().name) ? nameFix(effective(), (n) => sig.set(n)) : null} hint={takenHint(sig.get())}>
       <Input id={id} bind:value={sig} placeholder={placeholder()} autocomplete="off" spellcheck={false} invalid={!!show(errs.get().name)} />
     </Field>
   );
 
   return (
     <Dialog
-      bind:open={open}
-      onclose={onclose}
-      status={status}
-      title="Add dataset"
+      bind:open={open} onclose={onclose} status={status} title="Add dataset"
       description="Register a folder the server can read, or generate a sample set of shapes to try FOLO."
       footer={() => (
         <>
@@ -296,21 +274,11 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
               {work.get()!.what}… <span class="num" aria-hidden="true">{duration(elapsed.get())}</span>
               <span class="then"> Closing this does not stop it.</span>
             </p>
-          ) : missing.get() ? (
-            <p class="why" data-gate-why>
-              {missing.get()}
-            </p>
-          ) : null}{' '}
-          <Button variant="ghost" onclick={() => open.set(false)}>
-            {busy.get() ? 'Close' : 'Cancel'}
-          </Button>{' '}
+          ) : missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}{' '}
+          <Button variant="ghost" onclick={() => open.set(false)}>{busy.get() ? 'Close' : 'Cancel'}</Button>{' '}
           <Gate reason={reason.get()}>
             {(why) => (
-              <Button
-                variant="primary" type="submit" form={`${uid}-form`}
-                loading={busy.get()} disabled={!!why()} aria-describedby={why()}
-                icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}
-              >
+              <Button variant="primary" type="submit" form={`${uid}-form`} loading={busy.get()} disabled={!!why()} aria-describedby={why()} icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}>
                 {mode.get() === 'folder' ? 'Register' : 'Generate'}
               </Button>
             )}
@@ -319,13 +287,7 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
       )}
     >
       <div class="tabs" inert={busy.get()}>
-        <Tabs
-          label="How to add"
-          idPrefix={`${uid}-mode`}
-          tabs={[{ value: 'folder', label: 'Register folder' }, { value: 'synthetic', label: 'Generate sample set' }]}
-          bind:value={mode}
-          onchange={reset}
-        />
+        <Tabs label="How to add" idPrefix={`${uid}-mode`} tabs={[{ value: 'folder', label: 'Register folder' }, { value: 'synthetic', label: 'Generate sample set' }]} bind:value={mode} onchange={reset} />
       </div>{' '}
       <div id={`${uid}-mode-panel`} class="form" role="tabpanel" aria-labelledby={`${uid}-mode-${mode.get()}`}>
         <form id={`${uid}-form`} onsubmit={submit} novalidate>
@@ -333,10 +295,7 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
             {mode.get() === 'folder' ? (
               <>
                 <Field label="Folder" for={`${uid}-path`} error={show(errs.get().path)} hint="Absolute path on the machine running `folo serve`. Files are never modified.">
-                  <Input
-                    id={`${uid}-path`} bind:value={path} placeholder="e.g. D:/data/my-dataset"
-                    icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().path)}
-                  />
+                  <Input id={`${uid}-path`} bind:value={path} placeholder="e.g. D:/data/my-dataset" icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().path)} />
                 </Field>{' '}
                 {nameField(`${uid}-name`, name, () => folderName.get(), () => derivedName.get() || 'my-dataset')}{' '}
                 <Field label="Format" hint={format.get() === 'auto' ? 'Detects data.yaml (YOLO) or annotations/*.json (COCO).' : undefined}>
@@ -346,12 +305,7 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
             ) : (
               <>
                 {nameField(`${uid}-sname`, sName, () => synthName.get(), () => synthDefault.get())}{' '}
-                <Field
-                  label="Classes"
-                  for={`${uid}-classes`}
-                  error={show(errs.get().classes)}
-                  hint={classes.get().length >= MAX_SHAPES ? `${MAX_SHAPES} of ${MAX_SHAPES}: one shape each, so no more fit.` : `Press Enter or comma to add. Up to ${MAX_SHAPES}, one shape each.`}
-                >
+                <Field label="Classes" for={`${uid}-classes`} error={show(errs.get().classes)} hint={classes.get().length >= MAX_SHAPES ? `${MAX_SHAPES} of ${MAX_SHAPES}: one shape each, so no more fit.` : `Press Enter or comma to add. Up to ${MAX_SHAPES}, one shape each.`}>
                   <ClassChips id={`${uid}-classes`} bind:classes={classes} bind:draft={classDraft} max={MAX_SHAPES} placeholder="circle, square, …" />
                 </Field>{' '}
                 <div class="row">
@@ -369,17 +323,9 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
             )}{' '}
             {error.get() ? (
               <ErrorState
-                error={error.get()}
-                title={mode.get() === 'folder' ? 'Could not register this folder' : 'Could not generate the dataset'}
-                compact
+                error={error.get()} title={mode.get() === 'folder' ? 'Could not register this folder' : 'Could not generate the dataset'} compact
                 hint={isUnlabeled(error.get()) ? 'Label them first: an agent can draw the boxes in Label images.' : undefined}
-                actions={
-                  isUnlabeled(error.get()) ? (
-                    <Button size="sm" icon={Tags} href={href('/datasets/label')} onclick={() => open.set(false)}>
-                      Label images
-                    </Button>
-                  ) : undefined
-                }
+                actions={isUnlabeled(error.get()) ? <Button size="sm" icon={Tags} href={href('/datasets/label')} onclick={() => open.set(false)}>Label images</Button> : undefined}
               />
             ) : null}
           </fieldset>
@@ -391,40 +337,14 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
 
 css`
   .then { display: block; color: var(--text-tertiary); }
-  .why {
-    margin-right: auto;
-    align-self: center;
-    font-size: var(--type-sm-size);
-    color: var(--text-secondary);
-  }
-  @media (max-width: 767px) {
-    .why { flex-basis: 100%; }
-  }
-  .tabs {
-    margin: 0 calc(var(--space-5) * -1);
-    padding: 0 var(--space-5);
-    border-bottom: 1px solid var(--line-subtle);
-  }
+  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  @media (max-width: 767px) { .why { flex-basis: 100%; } }
+  .tabs { margin: 0 calc(var(--space-5) * -1); padding: 0 var(--space-5); border-bottom: 1px solid var(--line-subtle); }
   .tabs :global(.tabs) { border-bottom: 0; }
   .form { padding-top: var(--space-4); }
-  .panel {
-    display: grid;
-    gap: var(--space-4);
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  .row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--space-3);
-  }
+  .panel { display: grid; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
   .panel :global(.seg) { justify-self: start; }
   .panel :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
-  .panel :global(.mono-input input::placeholder) {
-    font-family: var(--font-sans);
-    font-size: var(--type-base-size);
-    color: var(--text-tertiary);
-  }
+  .panel :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); color: var(--text-tertiary); }
 `;
