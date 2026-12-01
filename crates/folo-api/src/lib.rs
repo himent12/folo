@@ -9,18 +9,114 @@
 //! Conventions: times are RFC 3339 strings, durations are seconds (`*_s`) or milliseconds (`*_ms`), boxes are pixel
 //! `xyxy` in the original image, ids are opaque strings.
 //!
-//! Modules, each named for the `docs/API.md` section it models (all re-exported at the crate root, except the three
-//! public ones):
-//! - `system`: *System*; `datasets`: *Datasets*; `models`: *Models*; `inference`: *Inference*; `validation`:
-//!   *Validation*;
-//! - `runs`: *Training runs* (the config, a run, the queue); `run_events`: what a run reports (metrics, samples,
-//!   logs, SSE events);
-//! - `throughput`: *Throughput and estimates*; `label`: *Agent labeling*; `bench/`: *Vision benchmarks*;
-//! - `cloud`: *Cloud compute* and *Uploads*; `errors`: *Errors* (the error body);
-//! - [`codes`]: every error code with its HTTP status and CLI exit code; [`json`]: JSON presentation helpers of the
-//!   CLI and MCP; [`weights`]: the published weights, their cache folder and FOLO's home folder.
-//!
 //! The `schema` feature derives `schemars::JsonSchema` for the wire types (off by default; `folo-mcp` turns it on).
+
+macro_rules! api_structs {
+    ($(
+        $(#[$meta:meta])*
+        $([$($extra:ident),*])?
+        $name:ident {
+            $($(#[$fmeta:meta])* pub $field:ident: $ty:ty $(=> $doc:literal)?),* $(,)?
+        }
+    )*) => {$(
+        #[derive(Clone, Debug, PartialEq, $($($extra,)*)? Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        $(#[$meta])*
+        pub struct $name { $($(#[$fmeta])* $(#[doc = $doc])? pub $field: $ty,)* }
+    )*};
+}
+
+macro_rules! api_enums {
+    ($(
+        $(#[$meta:meta])*
+        $([$($extra:ident),*])?
+        $name:ident { $($(#[$vmeta:meta])* $variant:ident $(=> $doc:literal)?),* $(,)? }
+    )*) => {$(
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, $($($extra,)*)? Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        $(#[$meta])*
+        pub enum $name { $($(#[$vmeta])* $(#[doc = $doc])? $variant,)* }
+    )*};
+}
+
+macro_rules! enum_str {
+    ($ty:ident $([$($flag:ident),*])? { $($v:ident => $s:literal),* $(,)? } $(extra { $($ev:ident => $es:literal),* $(,)? })?) => {
+        impl $ty {
+            enum_str!(@flags [$($($flag),*)?] $ty { $($v),* });
+            /// The wire / serialised name.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$v => $s,)*
+                    $($(Self::$ev => $es,)*)?
+                }
+            }
+        }
+    };
+    (@flags [] $ty:ident { $($v:ident),* }) => {};
+    (@flags [ALL $(, $rest:ident)*] $ty:ident { $($v:ident),* }) => {
+        /// Every known variant, in order.
+        pub const ALL: [$ty; 0 $(+ { let _ = stringify!($v); 1 })*] = [$($ty::$v),*];
+        enum_str!(@flags [$($rest),*] $ty { $($v),* });
+    };
+    (@flags [parse $(, $rest:ident)*] $ty:ident { $($v:ident),* }) => {
+        /// Parses a wire name.
+        pub fn parse(s: &str) -> Option<Self> {
+            [$(Self::$v),*].into_iter().find(|v| v.as_str() == s)
+        }
+        enum_str!(@flags [$($rest),*] $ty { $($v),* });
+    };
+}
+
+macro_rules! sse_event {
+    ($ty:ident { $($v:ident $(($p:ident))? => $name:literal),* $(,)? }) => {
+        impl $ty {
+            /// The SSE event name.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$v $(($p))? => { $(let _ = $p;)? $name },)*
+                }
+            }
+
+            /// The JSON `data:` payload.
+            pub fn data_json(&self) -> String {
+                let r = match self {
+                    $(Self::$v $(($p))? => sse_event!(@ser $($p)?),)*
+                };
+                r.expect("event payloads always serialize")
+            }
+
+            /// Parses an SSE event from its `event:` name and `data:` JSON. Returns `None` for unknown event
+            /// names (new event types may be added; clients should skip them) and an error for malformed data.
+            pub fn from_sse(name: &str, data: &str) -> Option<Result<$ty, serde_json::Error>> {
+                Some(match name {
+                    $($name => sse_event!(@de $ty $v data $($p)?),)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+    (@ser $p:ident) => { serde_json::to_string($p) };
+    (@ser) => { Ok("{}".to_string()) };
+    (@de $ty:ident $v:ident $d:ident $p:ident) => { serde_json::from_str($d).map($ty::$v) };
+    (@de $ty:ident $v:ident $d:ident) => { Ok($ty::$v) };
+}
+
+macro_rules! defaults {
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident() -> $ty:ty = $val:expr;)*) => {
+        $($(#[$meta])* $vis fn $name() -> $ty { $val })*
+    };
+}
+
+defaults! {
+    pub(crate) fn default_true() -> bool = true;
+    pub(crate) fn default_imgsz() -> u32 = 640;
+    pub(crate) fn default_one_u32() -> u32 = 1;
+    pub(crate) fn default_one_f32() -> f32 = 1.0;
+}
+
+pub(crate) fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
 
 mod bench;
 mod cloud;

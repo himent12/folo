@@ -10,16 +10,11 @@
 //!
 //! Providers: [`runpod::RunPod`] (GPU pods rented per run) and [`remote::Remote`] (a FOLO server that already
 //! runs). [`providers`] lists them; adding one is a type implementing [`Provider`] and a line there.
-//!
-//! The modules: [`runpod`] (folder: the provider, its offers, its tests), [`remote`], [`bootstrap`] (the worker's
-//! setup script), `http` (JSON over HTTPS with a bearer key, for provider APIs) and `fixture` (test only: a
-//! scripted HTTP server). This file holds the trait and the types it uses ([`Values`], [`Account`],
-//! [`Endpoint`], [`LaunchSpec`], [`InstanceState`], [`Error`]) and where workers download FOLO from.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use folo_api::{CloudOffer, CloudProvider};
+use folo_api::{CloudField, CloudOffer, CloudProvider};
 
 pub mod bootstrap;
 #[cfg(test)]
@@ -30,15 +25,17 @@ pub mod runpod;
 
 /// The port a worker's `folo serve` listens on inside its instance.
 pub const WORKER_PORT: u16 = 7878;
-
 /// Overrides where workers download `install.sh` and the release archive from ([`worker_base_url`]).
 pub const WORKER_BASE_URL_ENV: &str = "FOLO_CLOUD_WORKER_BASE_URL";
-
 /// The connection field with the same job as [`WORKER_BASE_URL_ENV`], for one connection.
 pub const WORKER_BASE_URL_FIELD: &str = "worker_base_url";
-
 /// Custom PEM CA certificate file for `https://` `remote` workers (self-signed or private CA).
 pub const TLS_CA_ENV: &str = "FOLO_TLS_CA";
+/// The platform every worker runs on: the release archive an instance installs is `folo-<this>.tar.gz`.
+pub const WORKER_TARGET: &str = "x86_64-unknown-linux-gnu";
+/// Credentials shorter than this are not blanked out of text ([`scrub`]): it would shred ordinary words, and real
+/// keys and tokens are far longer.
+pub(crate) const MIN_SECRET_CHARS: usize = 8;
 
 /// Reads and validates the custom PEM CA bundle from [`TLS_CA_ENV`], if set and non-empty.
 pub fn tls_ca_from_env() -> Result<Option<folo_client::TlsCa>> {
@@ -47,10 +44,7 @@ pub fn tls_ca_from_env() -> Result<Option<folo_client::TlsCa>> {
 
 /// Reads and validates the custom PEM CA bundle from an environment value (`None` or empty means unset).
 pub fn tls_ca_from_os(raw: Option<&std::ffi::OsStr>) -> Result<Option<folo_client::TlsCa>> {
-    let Some(raw) = raw else { return Ok(None) };
-    if raw.is_empty() {
-        return Ok(None);
-    }
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else { return Ok(None) };
     folo_client::TlsCa::from_file(std::path::Path::new(raw))
         .map(Some)
         .map_err(|e| Error::new(ErrorKind::Invalid, format!("{TLS_CA_ENV}: {e}")))
@@ -67,9 +61,6 @@ pub fn worker_base_url(values: &Values, version: &str) -> String {
         _ => format!("https://github.com/himent12/folo/releases/download/v{version}"),
     }
 }
-
-/// The platform every worker runs on: the release archive an instance installs is `folo-<this>.tar.gz`.
-pub const WORKER_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Whether an instance could install FOLO from a place ([`worker_download`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,8 +82,7 @@ pub enum WorkerDownload {
 }
 
 impl WorkerDownload {
-    /// What to tell the user when the download is [`WorkerDownload::Missing`]: what answered what, and the way
-    /// out.
+    /// What to tell the user when the download is [`WorkerDownload::Missing`]: what answered what, and the way out.
     pub fn problem(&self) -> Option<String> {
         let WorkerDownload::Missing { url, status } = self else { return None };
         Some(format!(
@@ -110,8 +100,6 @@ pub fn worker_download(base_url: &str) -> WorkerDownload {
         let url = format!("{base}/{file}");
         match http::status_of(&url) {
             Ok(200..=299) => {}
-            // A refusal of the moment (a timeout, a rate limit on this machine's address) says nothing about what
-            // the instance will get.
             Ok(status @ (408 | 425 | 429)) => {
                 return WorkerDownload::Unknown(format!("{url} answers {status}"));
             }
@@ -123,41 +111,34 @@ pub fn worker_download(base_url: &str) -> WorkerDownload {
     WorkerDownload::Found
 }
 
-/// Credentials shorter than this are not blanked out of text ([`scrub`]): it would shred ordinary words, and real
-/// keys and tokens are far longer.
-pub(crate) const MIN_SECRET_CHARS: usize = 8;
-
-/// Replaces occurrences of ASCII percent-encoded `encoded` in `text` with `"[redacted]"`, matching the two hex
-/// digits of each `%XX` escape case-insensitively while keeping literal credential characters case-sensitive.
+/// Replaces ASCII percent-encoded `encoded` in `text` with `"[redacted]"`, matching `%XX` hex digits
+/// case-insensitively while keeping literal credential characters case-sensitive.
 fn replace_percent_encoded(text: &str, encoded: &str) -> String {
-    let hay = text.as_bytes();
-    let pat = encoded.as_bytes();
+    let (hay, pat) = (text.as_bytes(), encoded.as_bytes());
     if pat.is_empty() || hay.len() < pat.len() {
         return text.to_string();
     }
-    let matches_at = |start: usize| -> bool {
+    let matches_at = |start: usize| {
         let mut j = 0;
         while j < pat.len() {
-            if pat[j] == b'%' && j + 2 < pat.len() {
-                if hay[start + j] != b'%'
+            let (h, p) = (hay[start + j], pat[j]);
+            if p == b'%' && j + 2 < pat.len() {
+                if h != b'%'
                     || !hay[start + j + 1].eq_ignore_ascii_case(&pat[j + 1])
                     || !hay[start + j + 2].eq_ignore_ascii_case(&pat[j + 2])
                 {
                     return false;
                 }
                 j += 3;
+            } else if h != p {
+                return false;
             } else {
-                if hay[start + j] != pat[j] {
-                    return false;
-                }
                 j += 1;
             }
         }
         true
     };
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut i = 0;
+    let (mut out, mut copied, mut i) = (String::with_capacity(text.len()), 0, 0);
     while i + pat.len() <= hay.len() {
         if matches_at(i) {
             out.push_str(&text[copied..i]);
@@ -168,11 +149,7 @@ fn replace_percent_encoded(text: &str, encoded: &str) -> String {
             i += 1;
         }
     }
-    if copied == 0 {
-        return text.to_string();
-    }
-    out.push_str(&text[copied..]);
-    out
+    if copied == 0 { text.to_string() } else { out + &text[copied..] }
 }
 
 /// `text`, made for a person (an error message, a log line, a name shown) from what a provider or a server
@@ -180,17 +157,11 @@ fn replace_percent_encoded(text: &str, encoded: &str) -> String {
 /// percent-encoded with any hex-escape casing) replaced by `[redacted]`. Never applied to a value that is used
 /// again (an id, a reference): those are kept as they came.
 pub fn scrub<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
-    secrets.into_iter().filter(|s| s.chars().count() >= MIN_SECRET_CHARS).fold(
-        text.to_string(),
-        |mut t, s| {
-            t = t.replace(s, "[redacted]");
-            let encoded = folo_client::encode(s);
-            if encoded != s {
-                t = replace_percent_encoded(&t, &encoded);
-            }
-            t
-        },
-    )
+    secrets.into_iter().filter(|s| s.chars().count() >= MIN_SECRET_CHARS).fold(text.to_string(), |t, s| {
+        let t = t.replace(s, "[redacted]");
+        let encoded = folo_client::encode(s);
+        if encoded != s { replace_percent_encoded(&t, &encoded) } else { t }
+    })
 }
 
 /// What went wrong with a provider request, by who has to act.
@@ -200,15 +171,13 @@ pub enum ErrorKind {
     Auth,
     /// The provider understood and said no: no capacity for the offer, no balance, a quota (`cloud_refused`).
     Refused,
-    /// The provider's API does not answer, or answers with a server error or something unexpected
-    /// (`cloud_unavailable`). Worth trying again.
+    /// The provider's API does not answer, or answers with a server error or something unexpected (`cloud_unavailable`). Worth trying again.
     Unavailable,
     /// The connection has no such offer (`offer_not_found`).
     NoOffer,
     /// A connection value is missing or malformed (`invalid_body`).
     Invalid,
-    /// An instance could not become a worker: FOLO cannot be installed on it (`cloud_boot_failed`). Nothing was
-    /// launched.
+    /// An instance could not become a worker: FOLO cannot be installed on it (`cloud_boot_failed`). Nothing was launched.
     NoWorker,
 }
 
@@ -251,8 +220,7 @@ impl std::error::Error for Error {}
 /// `Result` of a provider call.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A connection's values by [`folo_api::CloudField::key`]: credentials and settings. Empty values count as
-/// missing.
+/// A connection's values by [`folo_api::CloudField::key`]: credentials and settings. Empty values count as missing.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Values(BTreeMap<String, String>);
 
@@ -334,8 +302,7 @@ pub struct LaunchSpec {
     pub disk_gb: u32,
     /// The token the worker's `folo serve` must require.
     pub token: String,
-    /// The instance terminates itself this many seconds after it starts, where the provider can
-    /// ([`CloudProvider::self_terminates`]).
+    /// The instance terminates itself this many seconds after it starts, where the provider can ([`CloudProvider::self_terminates`]).
     pub lifetime_s: u64,
     /// Where the worker downloads FOLO from ([`worker_base_url`]).
     pub worker_base_url: String,
@@ -359,22 +326,19 @@ impl std::fmt::Debug for LaunchSpec {
 pub enum InstanceState {
     /// The provider has it and it is not reachable yet.
     Starting,
-    /// It runs and its worker port is at `url` (the worker itself may still be installing: the caller polls
-    /// `/api/health`).
+    /// It runs and its worker port is at `url` (the worker itself may still be installing: the caller polls `/api/health`).
     Running {
         /// Base URL of the worker's API.
         url: String,
     },
-    /// The provider still has it, but it no longer runs and will not come back by itself (its container exited or
-    /// failed). It may still be billed for its disk: terminate it.
+    /// The provider still has it, but it no longer runs and will not come back by itself (its container exited or failed). It may still be billed for its disk: terminate it.
     Stopped,
     /// The provider no longer has it (terminated, or it never existed).
     Gone,
 }
 
 impl InstanceState {
-    /// True when the provider reports the instance is no longer running (`Stopped` or `Gone`): terminated,
-    /// failed, or preempted.
+    /// True when the provider reports the instance is no longer running (`Stopped` or `Gone`): terminated, failed, or preempted.
     pub fn is_lost(&self) -> bool {
         matches!(self, InstanceState::Stopped | InstanceState::Gone)
     }
@@ -386,54 +350,53 @@ impl InstanceState {
 pub trait Provider: Send + Sync {
     /// Its id, name and connection fields.
     fn info(&self) -> CloudProvider;
-
-    /// Checks `values` against the provider: [`ErrorKind::Invalid`] when one is missing or malformed (before
-    /// any request), [`ErrorKind::Auth`] when the provider rejects them.
+    /// Checks `values` against the provider: [`ErrorKind::Invalid`] when one is missing or malformed (before any request), [`ErrorKind::Auth`] when the provider rejects them.
     fn check(&self, values: &Values) -> Result<Account>;
-
     /// What the connection can run on now, cheapest first (offers without a price first).
     fn offers(&self, values: &Values) -> Result<Vec<CloudOffer>>;
-
-    /// For a provider that does not provision ([`CloudProvider::provisions`] false): the worker that already
-    /// runs. `None` for providers that launch instances.
-    fn fixed_endpoint(&self, values: &Values) -> Option<Endpoint> {
-        let _ = values;
+    /// For a provider that does not provision ([`CloudProvider::provisions`] false): the worker that already runs. `None` for providers that launch instances.
+    fn fixed_endpoint(&self, _values: &Values) -> Option<Endpoint> {
         None
     }
-
     /// Launches an instance that runs the worker ([`bootstrap::script`]) and returns the provider's id of it.
-    /// [`ErrorKind::NoOffer`] for an unknown offer, [`ErrorKind::Refused`] when the provider has no capacity or
-    /// the account no balance. After [`ErrorKind::Unavailable`] the instance may exist all the same (the request
-    /// was sent and its answer lost): the caller looks for it with [`Provider::find`].
-    fn launch(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
-        let _ = (values, spec);
+    fn launch(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> {
         Err(self.does_not_provision())
     }
-
     /// Where the instance `provider_ref` is.
-    fn state(&self, values: &Values, provider_ref: &str) -> Result<InstanceState> {
-        let _ = (values, provider_ref);
+    fn state(&self, _values: &Values, _provider_ref: &str) -> Result<InstanceState> {
         Err(self.does_not_provision())
     }
-
-    /// The provider's ids of the live instances named exactly `name` (normally none or one): how a launch whose
-    /// answer was lost is found again.
-    fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
-        let _ = (values, name);
+    /// The provider's ids of the live instances named exactly `name` (normally none or one): how a launch whose answer was lost is found again.
+    fn find(&self, _values: &Values, _name: &str) -> Result<Vec<String>> {
         Err(self.does_not_provision())
     }
-
-    /// Terminates the instance `provider_ref` for good. `Ok` once the provider no longer has it, also when it was
-    /// gone before the call.
-    fn terminate(&self, values: &Values, provider_ref: &str) -> Result<()> {
-        let _ = (values, provider_ref);
+    /// Terminates the instance `provider_ref` for good. `Ok` once the provider no longer has it, also when it was gone before the call.
+    fn terminate(&self, _values: &Values, _provider_ref: &str) -> Result<()> {
         Err(self.does_not_provision())
     }
-
     /// The error of a provisioning call on a provider that does not provision.
     #[doc(hidden)]
     fn does_not_provision(&self) -> Error {
         Error::new(ErrorKind::Invalid, format!("{} does not launch instances", self.info().name))
+    }
+}
+
+/// Builds a [`CloudField`] for a provider's [`Provider::info`] description.
+pub(crate) fn cloud_field(
+    key: &str,
+    label: &str,
+    secret: bool,
+    required: bool,
+    placeholder: Option<&str>,
+    help: &str,
+) -> CloudField {
+    CloudField {
+        key: key.into(),
+        label: label.into(),
+        secret,
+        required,
+        placeholder: placeholder.map(Into::into),
+        help: Some(help.into()),
     }
 }
 
@@ -445,16 +408,12 @@ pub fn providers() -> Vec<Arc<dyn Provider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn values(pairs: &[(&str, &str)]) -> Values {
-        Values::from(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>())
-    }
+    use crate::fixture::{Answer, Fixture, values};
 
     #[test]
     fn values_trim_drop_empties_and_hide_themselves() {
         let v = values(&[("api_key", "  rpa_SECRET \n"), ("worker_base_url", "  ")]);
-        assert_eq!(v.get("api_key"), Some("rpa_SECRET"));
-        assert_eq!(v.get("worker_base_url"), None);
+        assert_eq!((v.get("api_key"), v.get("worker_base_url")), (Some("rpa_SECRET"), None));
         let e = v.require("worker_base_url").unwrap_err();
         assert_eq!((e.kind, e.code()), (ErrorKind::Invalid, "invalid_body"));
         assert!(e.message.contains("worker_base_url"));
@@ -466,7 +425,6 @@ mod tests {
     fn worker_base_url_prefers_the_connection() {
         let own = values(&[(WORKER_BASE_URL_FIELD, "https://mirror.example/folo/")]);
         assert_eq!(worker_base_url(&own, "0.1.0"), "https://mirror.example/folo");
-        // Without the field (and without the environment variable, which tests leave alone) it is the release.
         if std::env::var(WORKER_BASE_URL_ENV).is_err() {
             assert_eq!(
                 worker_base_url(&Values::default(), "0.1.0"),
@@ -477,36 +435,33 @@ mod tests {
 
     #[test]
     fn worker_download_tells_missing_from_unknown() {
-        use crate::fixture::{Answer, Fixture};
         let ok = || Answer::json(200, "ok");
         let f = Fixture::serve(vec![ok(), ok()]);
-        assert_eq!(worker_download(&f.url("/v0.1.0/")), WorkerDownload::Found);
+        assert_eq!(
+            (worker_download(&f.url("/v0.1.0/")), WorkerDownload::Found.problem()),
+            (WorkerDownload::Found, None)
+        );
         let paths: Vec<String> = f.requests().into_iter().map(|r| r.path).collect();
         assert_eq!(paths, ["/v0.1.0/install.sh", "/v0.1.0/folo-x86_64-unknown-linux-gnu.tar.gz.sha256"]);
-        assert_eq!(WorkerDownload::Found.problem(), None);
 
-        // The installer is there and the archive is not: a release without a Linux build.
         let f = Fixture::serve(vec![ok(), Answer::json(404, "{}")]);
         let missing = worker_download(&f.url("/v0.1.0"));
         let url = f.url("/v0.1.0/folo-x86_64-unknown-linux-gnu.tar.gz.sha256");
         assert_eq!(missing, WorkerDownload::Missing { url: url.clone(), status: 404 });
         let problem = missing.problem().unwrap();
-        assert!(problem.contains(&format!("{url} answers 404")), "{problem}");
         assert!(
-            problem.contains("worker download URL") && problem.contains(WORKER_BASE_URL_ENV),
+            problem.contains(&format!("{url} answers 404"))
+                && problem.contains("worker download URL")
+                && problem.contains(WORKER_BASE_URL_ENV),
             "{problem}"
         );
 
-        // A server error, a refusal of the moment or no answer says nothing about what the instance will find.
         for status in [503, 408, 425, 429] {
             let f = Fixture::serve(vec![Answer::json(status, "{}")]);
-            let unknown = worker_download(&f.url("/x"));
             assert!(
-                matches!(&unknown, WorkerDownload::Unknown(m) if m.contains(&status.to_string())),
-                "{status}: {unknown:?}"
+                matches!(worker_download(&f.url("/x")), WorkerDownload::Unknown(m) if m.contains(&status.to_string()))
             );
         }
-        // Any other refusal is an answer: the file is not there for the instance either.
         for status in [401, 403, 410] {
             let f = Fixture::serve(vec![Answer::json(status, "{}")]);
             assert!(
@@ -515,24 +470,27 @@ mod tests {
         }
         let unknown = worker_download(&Fixture::hang_up().url("/x"));
         assert!(
-            matches!(&unknown, WorkerDownload::Unknown(m) if m.contains("does not answer")),
-            "{unknown:?}"
+            matches!(&unknown, WorkerDownload::Unknown(m) if m.contains("does not answer"))
+                && unknown.problem().is_none()
         );
-        assert_eq!(unknown.problem(), None);
         assert_eq!(Error::new(ErrorKind::NoWorker, "x").code(), "cloud_boot_failed");
     }
 
     #[test]
     fn providers_have_unique_ids_and_secret_fields_are_marked() {
         let all = providers();
-        let ids: Vec<String> = all.iter().map(|p| p.info().id).collect();
-        assert_eq!(ids, ["runpod", "remote"]);
+        assert_eq!(all.iter().map(|p| p.info().id).collect::<Vec<_>>(), ["runpod", "remote"]);
         for p in &all {
             let info = p.info();
             assert!(!info.fields.is_empty(), "{}", info.id);
             for f in &info.fields {
-                let secretish = f.key.contains("key") || f.key.contains("token");
-                assert_eq!(f.secret, secretish, "{}.{}", info.id, f.key);
+                assert_eq!(
+                    f.secret,
+                    f.key.contains("key") || f.key.contains("token"),
+                    "{}.{}",
+                    info.id,
+                    f.key
+                );
             }
         }
     }
@@ -540,7 +498,6 @@ mod tests {
     #[test]
     fn debug_of_secrets_is_redacted() {
         let e = Endpoint { url: "https://w".into(), token: "s3cret".into() };
-        assert!(!format!("{e:?}").contains("s3cret"));
         let spec = LaunchSpec {
             name: "folo-run_1-ab".into(),
             offer_id: "o".into(),
@@ -549,7 +506,7 @@ mod tests {
             lifetime_s: 3600,
             worker_base_url: "https://x".into(),
         };
-        assert!(!format!("{spec:?}").contains("s3cret"));
+        assert!(!format!("{e:?}").contains("s3cret") && !format!("{spec:?}").contains("s3cret"));
     }
 
     #[test]
@@ -557,21 +514,14 @@ mod tests {
         let token = "tok_Ab+C/d=1234";
         let encoded = folo_client::encode(token);
         assert_ne!(encoded, token);
-        let lower_escapes = "tok_Ab%2bC%2fd%3d1234";
-        let mixed_escapes = "tok_Ab%2BC%2fd%3D1234";
-        let wrong_case_cred = "tok_ab%2bC%2fd%3d1234";
-        let msg = format!(
-            "raw={token} upper={encoded} lower={lower_escapes} mixed={mixed_escapes} other={wrong_case_cred} short=1234567"
-        );
-        let scrubbed = scrub(&msg, [token, "1234567"]);
-        assert!(!scrubbed.contains(token), "{scrubbed}");
-        assert!(!scrubbed.contains(&encoded), "{scrubbed}");
-        assert!(!scrubbed.contains(lower_escapes), "{scrubbed}");
-        assert!(!scrubbed.contains(mixed_escapes), "{scrubbed}");
+        let (lower, mixed, wrong) =
+            ("tok_Ab%2bC%2fd%3d1234", "tok_Ab%2BC%2fd%3D1234", "tok_ab%2bC%2fd%3d1234");
+        let msg =
+            format!("raw={token} upper={encoded} lower={lower} mixed={mixed} other={wrong} short=1234567");
         assert_eq!(
-            scrubbed,
+            scrub(&msg, [token, "1234567"]),
             format!(
-                "raw=[redacted] upper=[redacted] lower=[redacted] mixed=[redacted] other={wrong_case_cred} short=1234567"
+                "raw=[redacted] upper=[redacted] lower=[redacted] mixed=[redacted] other={wrong} short=1234567"
             )
         );
     }
@@ -579,26 +529,26 @@ mod tests {
     #[test]
     fn tls_ca_var_handles_unset_empty_missing_and_malformed_paths() {
         use std::ffi::OsStr;
-        assert!(tls_ca_from_os(None).unwrap().is_none());
-        assert!(tls_ca_from_os(Some(OsStr::new(""))).unwrap().is_none());
+        assert!(
+            tls_ca_from_os(None).unwrap().is_none()
+                && tls_ca_from_os(Some(OsStr::new(""))).unwrap().is_none()
+        );
         let dir = folo_test_support::TestDir::new("cloud-tls-ca-var");
-        let missing = dir.join("missing.pem");
-        let err = tls_ca_from_os(Some(missing.as_os_str())).unwrap_err();
-        assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
-        assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
-
         let bad = dir.join("bad.pem");
         std::fs::write(&bad, "not pem").unwrap();
-        let err = tls_ca_from_os(Some(bad.as_os_str())).unwrap_err();
-        assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
-        assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
+        for p in [dir.join("missing.pem"), bad] {
+            let err = tls_ca_from_os(Some(p.as_os_str())).unwrap_err();
+            assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
+            assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
+        }
     }
 
     #[test]
     fn instance_state_is_lost_flags_stopped_and_gone() {
-        assert!(!InstanceState::Starting.is_lost());
-        assert!(!InstanceState::Running { url: "https://w".into() }.is_lost());
-        assert!(InstanceState::Stopped.is_lost());
-        assert!(InstanceState::Gone.is_lost());
+        assert!(
+            !InstanceState::Starting.is_lost()
+                && !InstanceState::Running { url: "https://w".into() }.is_lost()
+        );
+        assert!(InstanceState::Stopped.is_lost() && InstanceState::Gone.is_lost());
     }
 }

@@ -6,6 +6,10 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
+/// What PowerShell (`"` `$` `` ` `` and the typographic double quotes, which it reads as `"`), cmd (`%`, `!` with
+/// delayed expansion) or a POSIX shell (`$` `` ` `` `\`, `!` when interactive) changes inside double quotes.
+const UNQUOTABLE: &str = "\"$`%!\\\u{201C}\u{201D}\u{201E}\u{201F}\u{2033}";
+
 /// serde `deserialize_with` for an optional `f64` that must read back as the very value written (`Run.resolved`'s EMA
 /// pair): the JSON number parsed by `f64::from_str`, which rounds correctly, not by serde_json's fast path, which can
 /// land one ulp off a 17-digit decimal (`0.9090909090909091`). A number that overflows to infinity is refused.
@@ -34,7 +38,11 @@ pub fn clean_floats(v: &mut Value) {
     match v {
         Value::Number(n) if n.is_f64() => {
             if let Some(x) = n.as_f64()
-                && let Some(clean) = shortest_f32(x)
+                && let f = x as f32
+                && f.is_finite()
+                && f as f64 == x
+                && let Ok(clean) = f.to_string().parse::<f64>()
+                && clean != x
                 && let Some(num) = serde_json::Number::from_f64(clean)
             {
                 *n = num;
@@ -44,15 +52,6 @@ pub fn clean_floats(v: &mut Value) {
         Value::Object(o) => o.values_mut().for_each(clean_floats),
         _ => {}
     }
-}
-
-fn shortest_f32(x: f64) -> Option<f64> {
-    let f = x as f32;
-    if !f.is_finite() || f as f64 != x {
-        return None;
-    }
-    let clean: f64 = f.to_string().parse().ok()?;
-    (clean != x).then_some(clean)
 }
 
 /// A path as FOLO reports it in JSON: `/` separators (Windows accepts them) and no `\\?\` verbatim prefix.
@@ -108,12 +107,6 @@ pub fn quote_path(p: &str) -> Option<String> {
     }
 }
 
-/// What PowerShell (`"` `$` `` ` `` and the typographic double quotes, which it reads as `"`), cmd (`%`, `!` with
-/// delayed expansion) or a POSIX shell (`$` `` ` `` `\`, `!` when interactive) changes inside double quotes. In
-/// [`cli_command`] on Windows, [`path`] has turned every `\` into `/` first; a path given to [`quote_path`] as written
-/// keeps its `\`, and is then shown, not quoted.
-const UNQUOTABLE: &str = "\"$`%!\\\u{201C}\u{201D}\u{201E}\u{201F}\u{2033}";
-
 /// A duration in milliseconds as FOLO reports it: rounded to 0.1 µs, so a sum of stage times reads `10.5163` rather
 /// than `10.516300000000001`. Timers are not that precise anyway.
 pub fn round_ms(ms: f64) -> f64 {
@@ -132,18 +125,17 @@ mod tests {
 
     #[test]
     fn milliseconds_print_without_f64_noise() {
-        assert_eq!(round_ms(10.516300000000001), 10.5163);
-        assert_eq!(round_ms(0.6174000000000001), 0.6174);
-        assert_eq!(round_ms(81.48469999999999), 81.4847);
-        assert_eq!(round_ms(0.000_04), 0.0);
+        for (raw, want) in [
+            (10.516300000000001, 10.5163),
+            (0.6174000000000001, 0.6174),
+            (81.48469999999999, 81.4847),
+            (0.000_04, 0.0),
+        ] {
+            assert_eq!(round_ms(raw), want);
+        }
         assert!(round_ms(f64::NAN).is_nan());
-        let t = crate::Timing {
-            preprocess_ms: 10.5163,
-            inference_ms: 3.3925,
-            postprocess_ms: 0.1 + 0.2,
-            total_ms: 0.0,
-        };
-        let t = crate::Timing { total_ms: t.preprocess_ms + t.inference_ms + t.postprocess_ms, ..t };
+        let (a, b, c) = (10.5163, 3.3925, 0.1 + 0.2);
+        let t = crate::Timing { preprocess_ms: a, inference_ms: b, postprocess_ms: c, total_ms: a + b + c };
         assert_eq!(
             serde_json::to_string(&t).unwrap(),
             r#"{"preprocess_ms":10.5163,"inference_ms":3.3925,"postprocess_ms":0.3,"total_ms":14.2088}"#
@@ -159,21 +151,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.to_string(), r#"{"lr0":0.01,"hsv":[0.015,0.7],"x":207.92528,"half":0.5}"#);
-        // Genuine f64s and integers are untouched.
         let v = to_value(&json!({ "s": 31.2f64, "third": 1.0f64 / 3.0, "n": 7, "big": 1e300 })).unwrap();
-        assert_eq!(v["s"], 31.2);
-        assert_eq!(v["third"], 1.0f64 / 3.0);
-        assert_eq!(v["n"], 7);
-        assert_eq!(v["big"], 1e300);
+        assert_eq!(
+            (&v["s"], &v["third"], &v["n"], &v["big"]),
+            (&json!(31.2), &json!(1.0f64 / 3.0), &json!(7), &json!(1e300))
+        );
     }
 
     #[test]
     fn paths_use_forward_slashes() {
         assert_eq!(path("runs/a/weights/best.folo"), "runs/a/weights/best.folo");
         if cfg!(windows) {
-            assert_eq!(path(r"runs\shapes-n\weights/best.folo"), "runs/shapes-n/weights/best.folo");
-            assert_eq!(path(r"\\?\D:\data\x"), "D:/data/x");
-            assert_eq!(path(r"\\?\UNC\server\share\x"), "//server/share/x");
+            for (raw, want) in [
+                (r"runs\shapes-n\weights/best.folo", "runs/shapes-n/weights/best.folo"),
+                (r"\\?\D:\data\x", "D:/data/x"),
+                (r"\\?\UNC\server\share\x", "//server/share/x"),
+            ] {
+                assert_eq!(path(raw), want);
+            }
         }
     }
 
@@ -195,11 +190,14 @@ mod tests {
             assert_eq!(arg(p), quoted);
         }
         if cfg!(windows) {
-            assert_eq!(arg(r"C:\Users\a b\x"), "\"C:/Users/a b/x\"");
-            assert_eq!(arg(r"\\server\share\a b"), "\"//server/share/a b\"");
-            assert_eq!(arg(r"C:\"), "C:/");
+            for (raw, want) in [
+                (r"C:\Users\a b\x", "\"C:/Users/a b/x\""),
+                (r"\\server\share\a b", "\"//server/share/a b\""),
+                (r"C:\", "C:/"),
+            ] {
+                assert_eq!(arg(raw), want);
+            }
         }
-        // A path a shell would change inside double quotes is never in the command.
         let unquotable =
             ['"', '$', '`', '%', '!', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{2033}', '\n', '\t'];
         for c in unquotable.into_iter().chain((!cfg!(windows)).then_some('\\')) {
@@ -214,14 +212,16 @@ mod tests {
         }
     }
 
-    /// A path already written takes the same rule verbatim: a `\` (a POSIX file name on a server) is never turned
-    /// into a separator, so it is shown as it is, not quoted.
     #[test]
     fn a_written_path_is_quoted_verbatim() {
-        assert_eq!(quote_path("D:/data/shapes").as_deref(), Some("D:/data/shapes"));
-        assert_eq!(quote_path("D:/my data").as_deref(), Some("\"D:/my data\""));
-        assert_eq!(quote_path(r"/data/set\blue"), None);
-        assert_eq!(quote_path("D:/a$b"), None);
+        for (raw, want) in [
+            ("D:/data/shapes", Some("D:/data/shapes")),
+            ("D:/my data", Some("\"D:/my data\"")),
+            (r"/data/set\blue", None),
+            ("D:/a$b", None),
+        ] {
+            assert_eq!(quote_path(raw).as_deref(), want);
+        }
     }
 
     #[test]
