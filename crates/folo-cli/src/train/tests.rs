@@ -463,7 +463,7 @@ fn claim_never_overwrites_a_marker_folo_did_not_write() {
 }
 
 /// The server's `folo train` command (`RunEstimate.cli`, `GET /api/runs/{id}/cli`) parses with the real
-/// arguments, and maps to the trainer config the server builds from the same `TrainConfig` (`from_api`).
+/// arguments, and maps to the trainer config the server builds from the same `TrainConfig` (`from_api_with_arch`).
 #[test]
 fn server_cli_commands_train_the_servers_config() {
     use clap::Parser;
@@ -495,17 +495,22 @@ fn server_cli_commands_train_the_servers_config() {
     flaglike.name = "--amp".into();
     let data = "C:/data sets/fasteners";
     let (auto, coco) = (folo_api::DatasetFormat::Auto, folo_api::DatasetFormat::Coco);
-    // (config, registered format, --weights, the head of the weights file: the CLI's default without --head)
+    // (config, arch_override, registered format, --weights, the head of the weights file: the CLI's default without --head)
     let cases = [
-        (base.clone(), auto, None, HeadMode::O2m),
-        (all.clone(), coco, None, HeadMode::O2m),
-        (adamw, folo_api::DatasetFormat::Yolo, None, HeadMode::O2m),
-        (flaglike, auto, None, HeadMode::O2m),
-        (base.clone(), auto, Some("folo-n-coco"), HeadMode::O2o),
-        (all.clone(), coco, Some("D:/folo/runs/run_1a2b/weights/best.folo"), HeadMode::O2o),
+        (base.clone(), None, auto, None, HeadMode::O2m),
+        (all.clone(), None, coco, None, HeadMode::O2m),
+        (adamw.clone(), None, folo_api::DatasetFormat::Yolo, None, HeadMode::O2m),
+        (flaglike, None, auto, None, HeadMode::O2m),
+        (base.clone(), None, auto, Some("folo-n-coco"), HeadMode::O2o),
+        (all.clone(), None, coco, Some("D:/folo/runs/run_1a2b/weights/best.folo"), HeadMode::O2o),
+        (base.clone(), Some("folo2-n"), auto, None, HeadMode::O2m),
+        (adamw, Some("folo2-n"), auto, None, HeadMode::O2m),
+        (all.clone(), Some("folo2-s"), coco, None, HeadMode::O2m),
+        (base.clone(), Some("folo2-n"), auto, Some("D:/folo/runs/run_v2/weights/best.folo"), HeadMode::O2o),
     ];
-    for (api, format, weights, file_head) in cases {
+    for (api, arch_override, format, weights, file_head) in cases {
         let cmd = folo_server::cli::train_command(&api, data, format, weights);
+        let cmd = folo_server::cli::with_arch(cmd, arch_override);
         let cli = crate::cli::Cli::try_parse_from(&cmd.argv).unwrap_or_else(|e| panic!("{}: {e}", cmd.cli));
         let crate::cli::Command::Train(args) = cli.command else { panic!("not train: {}", cmd.cli) };
         assert_eq!(args.data.as_deref(), Some(data), "{}", cmd.cli);
@@ -521,12 +526,203 @@ fn server_cli_commands_train_the_servers_config() {
         };
         assert_eq!(crate::dataset::format_of(args.format), want_format, "{}", cmd.cli);
         // With --weights the CLI takes the architecture from the file; the server already set it to the weights'.
-        let arch = if weights.is_some() { api.arch.as_str().to_string() } else { args.model.clone() };
+        let arch = if weights.is_some() {
+            arch_override.unwrap_or_else(|| api.arch.as_str()).to_string()
+        } else {
+            args.model.clone()
+        };
         let got = super::config::config_of(&args, args.name.clone().unwrap(), data.into(), arch, file_head);
-        let mut want = folo_vision::TrainConfig::from_api(&api).unwrap();
+        let mut want = folo_vision::TrainConfig::from_api_with_arch(&api, arch_override).unwrap();
         (want.dataset, want.data_format, want.workers) = (data.into(), want_format, got.workers);
         assert_eq!(got, want, "{}", cmd.cli);
     }
+}
+
+#[test]
+fn folo2_cli_recipe_defaults_and_set_overrides() {
+    use clap::Parser;
+    use folo_nn::optim::MuonGeoMode;
+    use folo_vision::loss::BoxLossKind;
+    use folo_vision::model::HeadMode;
+
+    let parse = |argv: &[&str]| {
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        let crate::cli::Command::Train(args) = cli.command else { panic!("not train") };
+        let base = super::config::config_of(&args, "r".into(), "d".into(), args.model.clone(), HeadMode::O2m);
+        super::config::apply_sets(base, &args.set).unwrap()
+    };
+
+    let v2 = parse(&["folo", "train", "--data", "d", "--model", "folo2-n"]);
+    assert_eq!(v2.musgd.geo, MuonGeoMode::Geo);
+    assert!(v2.loss.tal.eps_free);
+    assert_eq!(v2.loss.box_loss, BoxLossKind::Rpiou);
+    assert_eq!(v2.loss.box_gain, folo_vision::train::FOLO2_RPIOU_BOX_GAIN);
+    assert!(v2.decoupled_wd && v2.cautious_wd);
+    assert_eq!(v2.weight_decay, folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY);
+
+    let v2_adam = parse(&["folo", "train", "--data", "d", "--model", "folo2-n", "--optimizer", "adamw"]);
+    assert!(!v2_adam.cautious_wd && !v2_adam.decoupled_wd);
+    assert_eq!(v2_adam.weight_decay, 0.0005);
+
+    let overridden = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--set",
+        "loss.box_loss=ciou",
+        "--set",
+        "loss.box_gain=7.5",
+        "--set",
+        "musgd.geo=legacy",
+        "--set",
+        "loss.tal.eps_free=false",
+        "--set",
+        "cautious_wd=false",
+        "--set",
+        "decoupled_wd=false",
+        "--set",
+        "weight_decay=0.0005",
+    ]);
+    assert_eq!(overridden.musgd.geo, MuonGeoMode::Legacy);
+    assert!(!overridden.loss.tal.eps_free);
+    assert_eq!(overridden.loss.box_loss, BoxLossKind::Ciou);
+    assert_eq!(overridden.loss.box_gain, 7.5);
+    assert!(!overridden.decoupled_wd && !overridden.cautious_wd);
+    assert_eq!(overridden.weight_decay, 0.0005);
+
+    // Switching optimizer via `--set optimizer=...` aligns untouched v2 decay defaults while preserving
+    // explicitly provided `--set` decay overrides, and constructs a real trainer cleanly.
+    let set_adam = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--device",
+        "cpu",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--imgsz",
+        "64",
+        "--workers",
+        "1",
+        "--set",
+        "optimizer=adamw",
+    ]);
+    assert!(!set_adam.decoupled_wd && !set_adam.cautious_wd);
+    assert_eq!(set_adam.weight_decay, 0.0005);
+
+    let set_adam_wd = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--set",
+        "optimizer=adamw",
+        "--set",
+        "weight_decay=0.001",
+    ]);
+    assert!(!set_adam_wd.decoupled_wd && !set_adam_wd.cautious_wd);
+    assert_eq!(set_adam_wd.weight_decay, 0.001);
+
+    let set_adam_explicit_cautious = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--set",
+        "optimizer=adamw",
+        "--set",
+        "cautious_wd=true",
+    ]);
+    assert!(set_adam_explicit_cautious.cautious_wd);
+
+    let set_musgd = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--optimizer",
+        "adamw",
+        "--set",
+        "optimizer=musgd",
+    ]);
+    assert!(set_musgd.decoupled_wd && set_musgd.cautious_wd);
+    assert_eq!(set_musgd.weight_decay, folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY);
+
+    let set_r3 = parse(&[
+        "folo",
+        "train",
+        "--data",
+        "d",
+        "--model",
+        "folo2-n",
+        "--device",
+        "cpu",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--imgsz",
+        "64",
+        "--workers",
+        "1",
+        "--set",
+        "auto_rule=3",
+    ]);
+    // Both `--set optimizer=adamw` and `--set auto_rule=3` (short run -> AdamW) build a Trainer cleanly.
+    let synth = folo_data::synthetic::SyntheticConfig {
+        images: 6,
+        imgsz: 64,
+        classes: vec!["circle".into(), "square".into()],
+        seed: 7,
+        val_fraction: 2.0 / 6.0,
+        ..folo_data::synthetic::SyntheticConfig::default()
+    };
+    let train_ds: std::sync::Arc<dyn folo_data::Dataset> = std::sync::Arc::new(
+        folo_data::synthetic::SyntheticDataset::new(synth.clone(), folo_data::Split::Train).unwrap(),
+    );
+    let val_ds: std::sync::Arc<dyn folo_data::Dataset> = std::sync::Arc::new(
+        folo_data::synthetic::SyntheticDataset::new(synth, folo_data::Split::Val).unwrap(),
+    );
+    for cfg in [set_adam, set_r3] {
+        let data = folo_vision::TrainData {
+            train: train_ds.clone(),
+            val: val_ds.clone(),
+            classes: vec!["circle".into(), "square".into()],
+        };
+        let trainer = folo_vision::Trainer::new(cfg, data, folo_vision::TrainOptions::default()).unwrap();
+        assert_eq!(trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
+    }
+
+    // Replaying a recorded v2 checkpoint with explicit `wd_eff` preserves effective weight decay end-to-end.
+    let dir = folo_test_support::TestDir::new("cli-v2-wd-eff");
+    let mut rec = folo_vision::TrainConfig::for_arch("folo2-n");
+    rec.weight_decay = 0.0005;
+    rec.wd_eff = Some(0.006);
+    std::fs::write(dir.join("config.json"), json!({ "train": rec }).to_string()).unwrap();
+    let api: folo_api::TrainConfig = serde_json::from_value(json!({ "dataset_id": "ds_1" })).unwrap();
+    let cmd = folo_server::cli::with_arch(
+        folo_server::cli::train_command(&api, "d", folo_api::DatasetFormat::Auto, None),
+        Some("folo2-n"),
+    );
+    let cmd = folo_server::cli::with_recorded_v2_recipe(cmd, &api, Some("folo2-n"), &dir);
+    let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
+    let replayed = parse(&argv);
+    assert_eq!(replayed.wd_eff, Some(0.006), "{}", cmd.cli);
+    assert!((replayed.effective_wd(replayed.accumulate()) - 0.006).abs() < 1e-12, "{}", cmd.cli);
 }
 
 /// `--name` rejects blank values, control characters, path separators, and `.`/`..` (plus Windows-forbidden

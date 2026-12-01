@@ -72,6 +72,10 @@ async fn folo2_capability_estimate_cli_and_cloud_refusal_on_mock() {
     store.pass_time(Duration::from_secs(60));
     let done: Run = ok(&app, get(&format!("/api/runs/{}", run.id))).await;
     assert_eq!(done.status, RunStatus::Completed, "{done:?}");
+    let scratch_res = done.resolved.as_ref().expect("mock folo2 scratch resolved");
+    assert_eq!(scratch_res.lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0, "{scratch_res:?}");
+    assert!((scratch_res.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+    assert_eq!(scratch_res.musgd.as_ref().map(|m| (m.muon, m.sgd)), Some((0.5, 0.5)));
     let model_id = done.model_id.expect("mock folo2 model_id");
     let (st, hdrs, body) = send(&app, get(&format!("/api/models/{model_id}"))).await;
     assert_eq!(st, StatusCode::OK);
@@ -113,6 +117,12 @@ async fn folo2_capability_estimate_cli_and_cloud_refusal_on_mock() {
     )
     .await;
     assert!(ft.name.contains("folo2-n"), "mock fine-tune default name preserves folo2-n: {}", ft.name);
+    store.pass_time(Duration::from_secs(60));
+    let ft_done: Run = ok(&app, get(&format!("/api/runs/{}", ft.id))).await;
+    let ft_res = ft_done.resolved.as_ref().expect("mock folo2 fine-tune resolved");
+    assert_eq!(ft_res.lr0, 0.01, "transfer fine-tune keeps lr0=0.01: {ft_res:?}");
+    assert!((ft_res.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+    assert_eq!(ft_res.musgd.as_ref().map(|m| (m.muon, m.sgd)), Some((0.2, 1.0)));
 }
 
 #[tokio::test]

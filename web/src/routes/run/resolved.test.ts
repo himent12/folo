@@ -23,7 +23,7 @@ const config = { optimizer: 'auto', lr0: 0.01, batch: 8, epochs: 30, augment: { 
 describe('resolveTrain and Run › Config wording', () => {
   const r = resolveTrain({ ...config, imgsz: 640 } as TrainConfig, 1000, 3, 16);
 
-  it('resolves auto (MuSGD), named optimizers, and close_mosaic cap', () => {
+  it('resolves auto (rule 6 MuSGD), named optimizers, and close_mosaic cap', () => {
     expect(r).toMatchObject({ optimizer: 'musgd', lr0: 0.01, momentum: 0.937, betas: null, warmup_bias_lr: 0.1, batch: 8, accumulate: 8, nbs: 64, optimizer_steps_per_epoch: 16, warmup_iters: 48, lrf: 0.01, cos_lr: false, close_mosaic: 10 });
     expect(r.weight_decay).toBeCloseTo(0.0005, 12);
 
@@ -33,6 +33,20 @@ describe('resolveTrain and Run › Config wording', () => {
     expect(effectiveCloseMosaic({ config: short, resolved: rs })).toBe(7);
 
     expect(resolveTrain({ ...config, optimizer: 'sgd', lr0: 0.02 } as TrainConfig, 1000, 3, 16)).toMatchObject({ optimizer: 'sgd', lr0: 0.02, momentum: 0.937, betas: null });
+  });
+
+  it('resolves folo2-* runs with rule-6 scratch lr0 0.012 and v2 cautious base weight decay 0.004', () => {
+    const scratch = resolveTrain({ ...config, arch: 'folo2-n' } as TrainConfig, 1000, 3, 16);
+    expect(scratch).toMatchObject({ optimizer: 'musgd', lr0: 0.012, musgd: { muon: 0.5, sgd: 0.5, cls_lr: 3 } });
+    expect(scratch.weight_decay).toBeCloseTo(0.004, 12);
+
+    const transfer = resolveTrain({ ...config, arch: 'folo2-n', weights: 'm_v2' } as TrainConfig, 1000, 3, 16);
+    expect(transfer).toMatchObject({ optimizer: 'musgd', lr0: 0.01, musgd: { muon: 0.2, sgd: 1, cls_lr: 3 } });
+    expect(transfer.weight_decay).toBeCloseTo(0.004, 12);
+
+    const adamw = resolveTrain({ ...config, arch: 'folo2-n', optimizer: 'adamw' } as TrainConfig, 1000, 3, 16);
+    expect(adamw).toMatchObject({ optimizer: 'adamw', lr0: 0.01 });
+    expect(adamw.weight_decay).toBeCloseTo(0.0005, 12);
   });
 
   it('formats resolved, requested, and unresolved settings cleanly', () => {

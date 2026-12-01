@@ -115,7 +115,8 @@ impl Store for RealStore {
         // typed, says a long one at its field, and keeps showing the estimate meanwhile.
         check_trainable(&idx)?;
         let (weights, target) = self.run_settings(&mut config, &mut options.arch)?;
-        let check = folo_vision::TrainConfig::from_api(&config).map_err(engine_error)?;
+        let check = folo_vision::TrainConfig::from_api_with_arch(&config, options.arch.as_deref())
+            .map_err(engine_error)?;
         // A cloud run's time is the reference's: nothing measured here says how fast the offer's GPU is.
         let (device, cloud) = match target {
             RunTarget::Cloud(c) => {
@@ -159,7 +160,16 @@ impl Store for RealStore {
     fn run_cli(&self, id: &str) -> Result<CliCommand> {
         let e = self.runs.get(id)?;
         let config = e.run().config;
-        crate::cli::check_optimizer(&config)?;
+        let mut cli_config = config.clone();
+        if let Some(optimizer) = crate::cli::recorded_optimizer(e.dir()) {
+            cli_config.optimizer = optimizer;
+            if optimizer != folo_api::Optimizer::Auto
+                && let Some(lr0) = crate::cli::recorded_lr0(e.dir())
+            {
+                cli_config.lr0 = lr0;
+            }
+        }
+        crate::cli::check_optimizer(&cli_config)?;
         // A published model by its name; any other by the file the run started from.
         let weights = match (&config.weights, e.weights()) {
             (Some(w), _) if folo_api::weights::find(w).is_some() => Some(w.clone()),
@@ -167,17 +177,18 @@ impl Store for RealStore {
             _ => None,
         };
         let ds = e.dataset();
-        let cmd = crate::cli::train_command(&config, &ds.path, ds.format, weights.as_deref());
+        let cmd = crate::cli::train_command(&cli_config, &ds.path, ds.format, weights.as_deref());
         let arch = crate::cli::recorded_arch(e.dir()).or_else(|| e.arch_override());
         let cmd = crate::cli::with_arch(cmd, arch.as_deref());
+        let cmd = crate::cli::with_recorded_v2_recipe(cmd, &cli_config, arch.as_deref(), e.dir());
         // An `auto` run repeats with the rule it trained with (made before rule 3: SGD, not MuSGD, for long runs),
         // and every run with its warmup floor (made before the key: 100 iterations).
         let rule = crate::cli::recorded_auto_rule(e.dir());
-        let cmd = crate::cli::with_auto_rule(cmd, &config, rule);
+        let cmd = crate::cli::with_auto_rule(cmd, &cli_config, rule);
         // A transfer run whose command has no `--weights` keeps its MuSGD step weights (rule 5 vs 4, §8.2).
         let (transfer, weights) =
             (crate::cli::recorded_transfer(e.dir()), crate::cli::recorded_musgd_weights(e.dir()));
-        let cmd = crate::cli::with_transfer(cmd, &config, rule, transfer, weights);
+        let cmd = crate::cli::with_transfer(cmd, &cli_config, rule, transfer, weights);
         let cmd = crate::cli::with_warmup_floor(cmd, crate::cli::recorded_warmup_floor(e.dir()));
         // A fine-tune keeps its EMA window (made before the key: the default window, §8.5).
         let cmd = crate::cli::with_ema_run_fraction(cmd, crate::cli::recorded_ema_run_fraction(e.dir()));
@@ -188,7 +199,7 @@ impl Store for RealStore {
         let persisted_auto = e.auto_batch();
         let auto_batch = crate::cli::recorded_auto_batch(e.dir())
             .or_else(|| persisted_auto.enabled.then_some(persisted_auto));
-        Ok(crate::cli::with_auto_batch(cmd, &config, auto_batch))
+        Ok(crate::cli::with_auto_batch(cmd, &cli_config, auto_batch))
     }
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {

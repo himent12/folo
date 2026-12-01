@@ -109,6 +109,7 @@ function RunNewForm() {
               bind:seed={s.seed}
               bind:advancedOpen={s.advancedOpen}
               arch={s.arch.get()}
+              hasWeights={s.weights.get() !== 'none'}
               errors={s.errors.get()}
               was={s.was}
               oomRun={s.oomRun.get()}

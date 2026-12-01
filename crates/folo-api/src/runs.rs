@@ -110,7 +110,7 @@ fn default_lr0() -> f32 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Optimizer {
-    /// MuSGD at lr0 0.01 for every run (`auto` rule 5, docs/MODEL.md §8.2).
+    /// MuSGD at lr0 0.012 on `folo2-*` from scratch and 0.01 otherwise (`auto` rule 6, docs/MODEL.md §8.2 & §11.5).
     #[default]
     Auto,
     /// SGD with Nesterov momentum.

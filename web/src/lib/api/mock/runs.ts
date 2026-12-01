@@ -220,15 +220,19 @@ export const warmupIters = (epochs: number, stepsPerEpoch: number, warmupEpochs 
 export function resolveTrain(c: TrainConfig, _images: number, _classes: number, stepsPerEpoch: number): ResolvedTrain {
   const nbs = 64;
   const acc = accumulate(c.batch);
+  const isV2 = typeof c.arch === 'string' && c.arch.startsWith('folo2-');
+  // docs/MODEL.md §8.2 & §11.5, `auto_rule` 6: MuSGD for every run, at 0.012 on `folo2-*` from scratch and 0.01
+  // otherwise, with step weights 0.5 / 0.5 from scratch.
   const kind: ResolvedTrain['optimizer'] = c.optimizer === 'auto' ? 'musgd' : c.optimizer;
-  const lr0 = c.optimizer === 'auto' ? 0.01 : c.lr0;
+  const lr0 = c.optimizer === 'auto' ? (isV2 && !c.weights ? 0.012 : 0.01) : c.lr0;
+  const baseWd = isV2 && kind !== 'adamw' ? 0.004 : 0.0005;
   const momentum = 0.937;
   const window = 0.25 * c.epochs * stepsPerEpoch;
   const [emaDecay, emaTau] = !c.weights || window >= 10_000 ? [0.9999, 2000] : [1 - 1 / Math.max(window, 1), Math.max(Math.max(window, 1) / 5, 1)];
   return {
     optimizer: kind, lr0, lrf: 0.01, cos_lr: false, momentum,
     betas: kind === 'adamw' ? [momentum, 0.999] : null,
-    weight_decay: r6((0.0005 * c.batch * acc) / nbs),
+    weight_decay: r6((baseWd * c.batch * acc) / nbs),
     batch: c.batch, accumulate: acc, nbs, optimizer_steps_per_epoch: stepsPerEpoch,
     warmup_iters: warmupIters(c.epochs, stepsPerEpoch), warmup_epochs: 3, warmup_momentum: 0.8, warmup_bias_lr: 0.1,
     close_mosaic: closeMosaicEpochs(c.augment.close_mosaic, c.epochs),

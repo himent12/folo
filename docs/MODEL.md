@@ -783,13 +783,14 @@ groups intact):
 
 Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
 
-`auto` (rule 5): MuSGD (below) with `lr0 = 0.01`, `momentum = 0.937` and `warmup_bias_lr = 0.1` for every run,
-short or long, from scratch or from pretrained weights; from scratch with the step weights `muon = sgd = 0.5`
-(`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`, the defaults of Ultralytics' `MuSGD` class), from pretrained weights
-with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0, the reference trainer's). Whether a run starts from weights is
-`TrainConfig.transfer`, which the trainer sets from `--weights` and stores with the run, so a resume resolves the
-same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`, `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 4
-is rule 5 with `musgd.*` for every run.
+`auto` (rule 6): MuSGD (below) with `lr0 = 0.012` (`folo_nn::optim::AUTO_V2_SCRATCH_LR0`) for FOLO v2 (`folo2-*`)
+runs trained from scratch and `lr0 = 0.01` for all other runs (v1 `folo-*` runs and any transfer fine-tune), with
+`momentum = 0.937` and `warmup_bias_lr = 0.1` for every run, short or long; from scratch with the step weights
+`muon = sgd = 0.5` (`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`, the defaults of Ultralytics' `MuSGD` class), from
+pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0, the reference trainer's). Whether a run starts
+from weights is `TrainConfig.transfer`, which the trainer sets from `--weights` and stores with the run, so a resume
+resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`, `momentum`, `warmup_bias_lr` and `musgd.*` as given.
+Rule 5 is rule 6 with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
 against 0.1135 with 0.2 / 1.0 (three seeds each, every seed above every other; Ultralytics 8.4.198's own MuSGD on
@@ -810,7 +811,9 @@ Rule 3: `iterations = ceil(N_train / max(batch, nbs)) · epochs`. If `iterations
 `lr0 = max(round(0.002 · 5 / (4 + nc), 6), 0.001)` and `β1 = 0.9` (e.g. 0.00125 for `nc = 4`, 0.001 from `nc = 6`
 on, so 0.001 for `nc = 80`). In both cases `warmup_bias_lr = 0.0`.
 
-`TrainConfig.auto_rule` (current: 5) versions this rule: rules 5, 4 and 3 are the above; rule 2 picks SGD (`lr0 = 0.01`,
+`TrainConfig.auto_rule` (current: 6) versions this rule: rule 6 is rule 5 with `lr0 = 0.012` (`AUTO_V2_SCRATCH_LR0`)
+for FOLO v2 (`folo2-*`) runs trained from scratch (`transfer = false`, see §11.5; v1 `folo-*` runs and `folo2-*`
+transfer runs keep `lr0 = 0.01`); rules 5, 4 and 3 are the above; rule 2 picks SGD (`lr0 = 0.01`,
 `momentum = 0.9`) instead of MuSGD for long runs; rule 1 is rule 2 without the AdamW floor. On the COCO proxy of
 docs/notes/hill/learn.md (20 epochs, SGD regime forced) MuSGD reaches 1.38x the AP of SGD (0.1143 vs 0.0830), as the
 reference's own MuSGD does. That was measured with `--optimizer musgd` at momentum 0.937 and warmup_bias_lr 0.1;
@@ -822,7 +825,7 @@ it does not measure MuSGD's gain over SGD on full COCO. The 0.001 floor is FOLO'
 gives 80 classes 0.000119, and a from-scratch run on a 20k-image COCO subset (20 epochs, 6,260 iterations) then
 reaches about a fifth of the AP of SGD on the same budget, in Ultralytics as in FOLO (docs/notes/hill/learn.md). Rule 2
 changes nothing below 6 classes. Settings saved before the key existed (a checkpoint's `folo.train`, a run's
-`config.json`) mean rule 1, so a run resumes with the rule it started with; `--set auto_rule=1` (or `2` to `4`;
+`config.json`) mean rule 1, so a run resumes with the rule it started with; `--set auto_rule=1` (or `2` to `5`;
 CLI) selects an older rule for a new run.
 
 **SGD** (PyTorch semantics, Nesterov, no dampening), per parameter `p` with gradient `g`:
@@ -1839,3 +1842,40 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
   snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
   under `no_grad()`, or in eval mode, `box_branch` is not run twice.
+
+### 11.5 FOLO v2 Training Recipe (`TrainConfig::for_arch`)
+
+New `folo2-*` runs built via `TrainConfig::for_arch` / `TrainConfig::for_arch_and_optimizer`, `folo train --model folo2-*`,
+or `TrainConfig::from_api_with_arch` default to a zero-inference-cost training recipe tuned specifically for
+`WsQARepConv3x3` and `LazyAlignHead` (v1 `folo-*` defaults and existing checkpoints are unchanged, and every key stays
+overridable via `--set`):
+
+1. **`musgd.geo = geo` (`Conv-GeoMuon`, §8.2):** legacy `muon_scale` reads the last two spatial dimensions
+   `sqrt(max(1, k_h / k_w))`, giving `WsQARepConv3x3`'s vertical `w3x1` (`[C, C, 3, 1]`) a `sqrt(3) ≈ 1.732×` larger
+   Muon step than its horizontal `w1x3` (`[C, C, 1, 3]`), which produces a 45–63% vertical-vs-horizontal RMS distortion
+   across backbone and head layers. `geo` uses the true 2-D flattened aspect factor `sqrt(max(1, m / n))`, restoring
+   exact H/V symmetry and proper tall-matrix scaling on `head.cls.out`, `head.box.out`, `stem.conv`, and
+   `hyper.out_proj`.
+2. **`loss.tal.eps_free = true` (§7.3):** uses exact `t = m · u_max / m_max` (`m_max > 0`) instead of dividing by
+   `m_max + 1e-9`, eliminating early-epoch soft-target attenuation when `s^0.5 · u^6 << 1e-9`.
+3. **`loss.box_loss = rpiou` with scale-matched `loss.box_gain = 5.5` (`FOLO2_RPIOU_BOX_GAIN`):** `R-PIoU`'s rational
+   focal IoU plus decoupled per-edge penalty has ~1.45× larger raw loss magnitude than `CIoU` (`2.40` vs `1.66` at
+   `box_gain = 7.5`); scaling `box_gain` to `5.5` restores the intended loss balance against `cls_gain = 0.5` and
+   `dfl_gain = 1.5`, sharply lowering both `cls` and `dfl` losses.
+4. **`decoupled_wd = true`, `cautious_wd = true`, `weight_decay = 0.004` (`FOLO2_CAUTIOUS_WEIGHT_DECAY`):** applied to
+   SGD/MuSGD runs (`Auto`, `Sgd`, `Musgd`; omitted automatically when `optimizer = adamw`, which keeps `0.0005`
+   standard AdamW decay). Because `weight_decay` is set directly (`wd_eff = None`), standard §8.2 batch scaling and
+   `--set weight_decay=...` overrides continue to work normally.
+5. **`auto_rule = 6` (`AUTO_V2_SCRATCH_LR0 = 0.012`):** under `optimizer = auto`, `folo2-*` runs trained from scratch
+   (`transfer = false`) resolve to `lr0 = 0.012` (with MuSGD step weights `0.5 / 0.5`), while transfer fine-tuning
+   (`transfer = true`) and v1 (`folo-*`) runs keep `lr0 = 0.01`, and `auto_rule <= 5` checkpoints keep their
+   historical rule's LR (`0.01` for rules 4–5 and long runs, or the AdamW fit for short runs under rules 1–3).
+
+*Empirical validation (RTX 4080 SUPER, AMP, pycocotools-exact COCOeval; zero extra inference parameters or FLOPs):*
+
+| Suite | Baseline (`main`) AP | New v2 Recipe AP | Δ AP | AP50 (base → new) | AP75 (base → new) |
+|---|---:|---:|---:|---:|---:|
+| `folo2-n` COCO `mini320` (3-seed mean, 20 ep) | 0.12041 (`[0.11794, 0.12067, 0.12264]`) | **0.12826** (`[0.12887, 0.12847, 0.12744]`) | **+0.00785** (3/3 seeds) | 0.20172 → **0.21368** | 0.12558 → **0.13323** |
+| `folo2-s` COCO `mini320` (seed 0, 20 ep) | 0.16022 | **0.16827** | **+0.00805** | 0.26011 → **0.27222** | 0.16357 → **0.17522** |
+| `folo2-n --head o2o` COCO `mini320` (seed 0, 20 ep) | 0.10016 | **0.10340** | **+0.00324** | 0.16906 → **0.17693** | 0.10358 → **0.10463** |
+| `folo2-n` BCCD fine-tune (640 px, 100 ep, transfer `lr0 = 0.01`, test best / last) | 0.61738 / 0.61644 | **0.62036 / 0.62036** | **+0.00298 / +0.00392** | 0.89645 → **0.89873** | 0.72026 → 0.68638 |

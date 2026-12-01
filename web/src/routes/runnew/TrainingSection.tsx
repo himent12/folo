@@ -44,6 +44,7 @@ export interface TrainingSectionProps {
   seed?: string;
   advancedOpen?: boolean;
   arch: Arch;
+  hasWeights?: boolean;
   errors: FormErrors;
   was: (key: string) => string | undefined;
   oomRun: Run | null;
@@ -96,12 +97,15 @@ export default function TrainingSection(props: TrainingSectionProps) {
   });
 
   /**
-   * What the initial learning rate does: Auto picks its own (MuSGD at 0.01, docs/MODEL.md §8.2), so a value typed with it
-   * would be silently replaced; said here, before the run, instead of only in its Config afterwards ("requested 0.5").
+   * What the initial learning rate does: Auto picks its own (MuSGD at 0.012 on `folo2-*` from scratch, 0.01
+   * otherwise, docs/MODEL.md §8.2 & §11.5), so a value typed with it would be silently replaced; said here, before
+   * the run, instead of only in its Config afterwards ("requested 0.5").
    */
-  const lrHint = computed(() =>
-    optimizer.get() === 'auto' ? 'Not used with Auto, which picks 0.01. Choose an optimizer to set it.' : 'Warmup 3 epochs, then linear to 1%.',
-  );
+  const lrHint = computed(() => {
+    if (optimizer.get() !== 'auto') return 'Warmup 3 epochs, then linear to 1%.';
+    const autoLr = isFolo2Arch(props.arch) && !props.hasWeights ? '0.012' : '0.01';
+    return `Not used with Auto, which picks ${autoLr}. Choose an optimizer to set it.`;
+  });
 
   /** The way out of a device the server cannot use: Auto, then back to the field. */
   function useAuto() {

@@ -70,7 +70,8 @@ pub use auto_batch::{
 };
 
 pub use config::{
-    MuSgdConfig, OptimizerChoice, ResolvedOptim, TrainConfig, default_workers, f32_decimal, resolve_device,
+    FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, MuSgdConfig, OptimizerChoice, ResolvedOptim,
+    TrainConfig, default_workers, f32_decimal, resolve_device,
 };
 pub use device::{amp_available, amp_not_supported, amp_support, can_place, place_model};
 pub use events::{EventSink, channel_sink, event_record, rfc3339_now};
@@ -432,7 +433,7 @@ impl Trainer {
                 "lr0": self.resolved.lr0,
                 "momentum": self.resolved.momentum,
                 "warmup_bias_lr": self.resolved.warmup_bias_lr,
-                "weight_decay": self.cfg.effective_wd(self.accumulate),
+                "weight_decay": self.cfg.resolved_wd_mode(self.resolved.kind, self.accumulate).2,
             },
             "batches_per_epoch": self.nb,
             "accumulate": self.accumulate,

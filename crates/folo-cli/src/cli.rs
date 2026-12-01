@@ -240,7 +240,7 @@ impl std::str::FromStr for BatchArg {
 /// Optimizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OptimizerArg {
-    /// MuSGD at lr0 0.01 for every run (`auto` rule 5, docs/MODEL.md §8.2).
+    /// MuSGD for every run (`auto` rule 6: lr0 0.012 on folo2-* from scratch, 0.01 otherwise; docs/MODEL.md §8.2).
     Auto,
     /// SGD with Nesterov momentum.
     Sgd,

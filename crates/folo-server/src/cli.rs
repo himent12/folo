@@ -142,14 +142,22 @@ pub fn recorded_auto_rule(run_dir: &std::path::Path) -> Option<u32> {
     Some(train.get("auto_rule").and_then(serde_json::Value::as_u64).map_or(1, |r| r as u32))
 }
 
+/// Whether a generated command selects a `folo2-*` architecture via `--model`.
+fn targets_v2_model(cmd: &CliCommand) -> bool {
+    cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-"))
+        || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"))
+}
+
 /// `cmd` (a [`train_command`] of `config`) with `--set auto_rule=N` when `config` asks for the `auto` optimizer and
 /// the run trained under `rule`, an older rule than a new run would take: the command then trains what the run did
-/// (rule 1 or 2: SGD for long runs, where rule 3 picks MuSGD).
+/// (rule 1 or 2: SGD for long runs, where rule 3 picks MuSGD; rule 5 vs 6 differs only for `folo2-*` scratch runs,
+/// so v1 runs recorded under rule 5 do not need an extra pin).
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
     if let Some(r) = rule
         && config.optimizer == Optimizer::Auto
         && r != current
+        && !(r == 5 && current == 6 && !targets_v2_model(&cmd))
     {
         cmd.argv.extend(["--set".to_string(), format!("auto_rule={r}")]);
         cmd.cli = shell_join(&cmd.argv);
@@ -225,11 +233,11 @@ pub fn recorded_musgd_weights(run_dir: &std::path::Path) -> Option<folo_nn::opti
     Some(folo_nn::optim::MuSgdWeights { muon: w("muon", d.muon), sgd: w("sgd", d.sgd) })
 }
 
-/// `cmd` with `--set auto_rule=4` for an `auto` run under the current rule that trained as a transfer run
-/// (`transfer`) while the command has no `--weights` (e.g. a run continued from an imported checkpoint): the command
-/// would train from scratch, which rule 5 resolves to other MuSGD step weights; rule 4 resolves the same optimizer
-/// with `musgd.*`, so the run's own `musgd` weights (`weights`) follow when they are not the defaults. Runs under
-/// older rules already carry their rule.
+/// `cmd` with `--set auto_rule=4` for an `auto` run under rule 5+ that trained as a transfer run (`transfer`)
+/// while the command has no `--weights` (e.g. a run continued from an imported checkpoint): the command would train
+/// from scratch, which rules 5 and 6 resolve to from-scratch MuSGD step weights (and `lr0 = 0.012` on `folo2-*`);
+/// rule 4 resolves the same optimizer with `lr0 = 0.01` and `musgd.*`, so the run's own `musgd` weights (`weights`)
+/// follow when they are not the defaults. Runs under rule 4 or older already carry their rule.
 pub fn with_transfer(
     mut cmd: CliCommand,
     config: &TrainConfig,
@@ -240,11 +248,15 @@ pub fn with_transfer(
     let current = folo_vision::TrainConfig::default().auto_rule;
     if config.optimizer == Optimizer::Auto
         && transfer == Some(true)
-        && rule.unwrap_or(current) == current
-        && current >= 5
+        && rule.unwrap_or(current) >= 5
         && !starts_from_weights(&cmd)
     {
-        cmd.argv.extend(["--set".to_string(), "auto_rule=4".to_string()]);
+        if let Some(pos) = cmd.argv.windows(2).position(|w| w[0] == "--set" && w[1].starts_with("auto_rule="))
+        {
+            cmd.argv[pos + 1] = "auto_rule=4".to_string();
+        } else {
+            cmd.argv.extend(["--set".to_string(), "auto_rule=4".to_string()]);
+        }
         if let Some(w) = weights.filter(|w| *w != folo_nn::optim::MuSgdWeights::default()) {
             for (k, v) in [("muon", w.muon), ("sgd", w.sgd)] {
                 cmd.argv.extend(["--set".to_string(), format!("musgd.{k}={v}")]);
@@ -286,6 +298,16 @@ pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> {
     recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string)
 }
 
+/// Optimizer recorded in a run's `config.json` / checkpoint (`optimizer`), `None` when unrecorded.
+pub fn recorded_optimizer(run_dir: &std::path::Path) -> Option<Optimizer> {
+    serde_json::from_value(recorded_train(run_dir)?.get("optimizer")?.clone()).ok()
+}
+
+/// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
+pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> {
+    recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32)
+}
+
 /// `cmd` with `--model <arch>` when `arch` names a `folo2-*` architecture (and the command has no `--weights`,
 /// which excludes `--model`). Replaces any existing `--model` value emitted from `TrainConfig.arch`.
 pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
@@ -309,6 +331,54 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
             .map_or(cmd.argv.len(), |i| (i + 2).min(cmd.argv.len()));
         cmd.argv.insert(insert_at, arch.to_string());
         cmd.argv.insert(insert_at, "--model".to_string());
+    }
+    cmd.cli = shell_join(&cmd.argv);
+    cmd
+}
+
+/// `cmd` with `--set` pins for any FOLO v2 recipe field whose recorded value in `run_dir` differs from what a
+/// fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5). Runs recorded before the v2 recipe landed
+/// keep their exact legacy `ciou` / `box_gain=7.5` / `musgd.geo=legacy` / `weight_decay=0.0005` settings; new
+/// `folo2-*` runs and all `folo-*` v1 runs emit nothing extra.
+pub fn with_recorded_v2_recipe(
+    mut cmd: CliCommand,
+    config: &TrainConfig,
+    arch: Option<&str>,
+    run_dir: &std::path::Path,
+) -> CliCommand {
+    let Some(arch) = arch.filter(|a| a.starts_with("folo2-")) else { return cmd };
+    let Some(train_val) = recorded_train(run_dir) else { return cmd };
+    let Ok(recorded) = serde_json::from_value::<folo_vision::TrainConfig>(train_val) else { return cmd };
+    let Ok(defaults) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
+    let mut set = |k: &str, v: String| cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
+    if recorded.musgd.geo != defaults.musgd.geo {
+        set("musgd.geo", recorded.musgd.geo.as_str().to_string());
+    }
+    if recorded.loss.tal.eps_free != defaults.loss.tal.eps_free {
+        set("loss.tal.eps_free", recorded.loss.tal.eps_free.to_string());
+    }
+    if recorded.loss.box_loss != defaults.loss.box_loss
+        && let Ok(s) = serde_json::to_value(recorded.loss.box_loss)
+        && let Some(name) = s.as_str()
+    {
+        set("loss.box_loss", name.to_string());
+    }
+    if recorded.loss.box_gain != defaults.loss.box_gain {
+        set("loss.box_gain", recorded.loss.box_gain.to_string());
+    }
+    if recorded.decoupled_wd != defaults.decoupled_wd {
+        set("decoupled_wd", recorded.decoupled_wd.to_string());
+    }
+    if recorded.cautious_wd != defaults.cautious_wd {
+        set("cautious_wd", recorded.cautious_wd.to_string());
+    }
+    if (recorded.weight_decay - defaults.weight_decay).abs() > 1e-12 {
+        set("weight_decay", recorded.weight_decay.to_string());
+    }
+    if recorded.wd_eff != defaults.wd_eff
+        && let Some(wd_eff) = recorded.wd_eff
+    {
+        set("wd_eff", wd_eff.to_string());
     }
     cmd.cli = shell_join(&cmd.argv);
     cmd
@@ -560,6 +630,50 @@ mod tests {
             cmd_custom.cli,
             "folo train --data D:/coco --format coco --batch 24 --set auto_batch=true --auto-batch-target 0.75"
         );
+    }
+
+    #[test]
+    fn folo2_recorded_recipe_pins_only_legacy_differences() {
+        use folo_test_support::TestDir;
+        let dir = TestDir::new("cli-folo2-recipe");
+        let c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
+        let base = || with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-n"));
+
+        // New folo2 run: matches defaults, emits no extra `--set`.
+        let new_cfg = folo_vision::TrainConfig::for_arch("folo2-n");
+        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": new_cfg }).to_string()).unwrap();
+        assert_eq!(with_recorded_v2_recipe(base(), &c, Some("folo2-n"), &dir).cli, base().cli);
+
+        // Legacy folo2 run recorded before the v2 recipe landed: pins every legacy field.
+        let legacy_cfg =
+            folo_vision::TrainConfig { arch: "folo2-n".into(), ..folo_vision::TrainConfig::default() };
+        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": legacy_cfg }).to_string())
+            .unwrap();
+        let cmd = with_recorded_v2_recipe(base(), &c, Some("folo2-n"), &dir);
+        for needle in [
+            "musgd.geo=legacy",
+            "loss.tal.eps_free=false",
+            "loss.box_loss=ciou",
+            "loss.box_gain=7.5",
+            "decoupled_wd=false",
+            "cautious_wd=false",
+            "weight_decay=0.0005",
+        ] {
+            assert!(cmd.cli.contains(needle), "missing {needle} in: {}", cmd.cli);
+        }
+
+        // v1 runs are untouched.
+        let v1_base = train_command(&c, "D:/coco", DatasetFormat::Coco, None);
+        assert_eq!(with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir).cli, v1_base.cli);
+
+        // Rule-5 folo2 scratch gets `--set auto_rule=5`, while rule-5 folo2 transfer without `--weights`
+        // downgrades cleanly to a single `--set auto_rule=4`.
+        let r5_v2 = with_auto_rule(base(), &c, Some(5));
+        assert!(r5_v2.cli.ends_with("--set auto_rule=5"), "{}", r5_v2.cli);
+        let r5_v2_t = with_transfer(r5_v2, &c, Some(5), Some(true), None);
+        assert_eq!(r5_v2_t.argv.iter().filter(|a| a.starts_with("auto_rule=")).count(), 1);
+        assert!(r5_v2_t.cli.ends_with("--set auto_rule=4"), "{}", r5_v2_t.cli);
+        assert_eq!(with_auto_rule(v1_base.clone(), &c, Some(5)).cli, v1_base.cli);
     }
 
     #[test]

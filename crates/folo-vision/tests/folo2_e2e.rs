@@ -697,3 +697,115 @@ fn legacy_spec2_weights_and_checkpoint_round_trip() {
     assert_eq!(sum2.status, RunStatus::Completed);
     assert_eq!(sum2.epochs_completed, 2);
 }
+
+#[test]
+fn folo2_default_recipe_train_and_bit_exact_resume() {
+    let ds = shapes(5, 2, 64);
+    let dir_a = TestDir::new("folo2-recipe-cont");
+    let dir_b = TestDir::new("folo2-recipe-resume");
+
+    let cfg = TrainConfig {
+        device: "cpu".into(),
+        epochs: 2,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        warmup_epochs: 1.0,
+        workers: 1,
+        augment: AugmentConfig { close_mosaic: 1, ..AugmentConfig::default() },
+        ..TrainConfig::for_arch("folo2-n")
+    };
+
+    let (opts_a, log_a) = options(Some(&dir_a));
+    let mut a = Trainer::new(cfg.clone(), data(&ds), opts_a).unwrap();
+    assert_eq!(a.optimizer().kind, OptimKind::MuSgd);
+    assert_eq!(a.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0);
+    let sum_a = a.run().unwrap();
+    assert_eq!(sum_a.status, RunStatus::Completed);
+
+    let (mut opts_b1, _) = options(Some(&dir_b));
+    opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
+    let mut b1 = Trainer::new(cfg, data(&ds), opts_b1).unwrap();
+    assert_eq!(b1.run().unwrap().status, RunStatus::Stopped);
+
+    let (opts_b2, log_b2) = options(Some(&dir_b));
+    let mut b2 =
+        Trainer::resume(dir_b.join("weights/last.folo"), data(&ds), opts_b2, ResumeOverrides::default())
+            .unwrap();
+    assert_eq!(b2.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0);
+    assert_eq!(b2.run().unwrap().status, RunStatus::Completed);
+
+    let ta = raw_tensors(&dir_a.join("weights/last.folo"));
+    let tb = raw_tensors(&dir_b.join("weights/last.folo"));
+    assert_eq!(ta.len(), tb.len());
+    for ((na, ba), (nb, bb)) in ta.iter().zip(tb.iter()) {
+        assert_eq!(na, nb);
+        assert_eq!(ba, bb, "tensor `{na}` diverged on folo2 default-recipe resume");
+    }
+    let ep_a: Vec<_> = log_a
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| if let RunEvent::Epoch(x) = e { Some(x.clone()) } else { None })
+        .collect();
+    let ep_b2: Vec<_> = log_b2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| if let RunEvent::Epoch(x) = e { Some(x.clone()) } else { None })
+        .collect();
+    assert_eq!(ep_a[1].train_loss.total.to_bits(), ep_b2[0].train_loss.total.to_bits());
+}
+
+#[test]
+fn folo2_legacy_auto_rule_and_adamw_construct_cleanly_while_explicit_cautious_errors() {
+    let ds = shapes(4, 2, 64);
+
+    // Short folo2-n run pinned to legacy auto_rule=3 resolves Auto -> AdamW without failing on untouched
+    // v2 cautious_wd defaults, and restores standard 0.0005 batch-scaled decay.
+    let r3_cfg = TrainConfig {
+        device: "cpu".into(),
+        epochs: 1,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        auto_rule: 3,
+        workers: 1,
+        ..TrainConfig::for_arch("folo2-n")
+    };
+    let resolved_api = r3_cfg.resolved_train(4, 2);
+    assert_eq!(resolved_api.optimizer, folo_api::ResolvedOptimizer::Adamw);
+    assert!((resolved_api.weight_decay - 0.0005).abs() < 1e-12);
+    let (opts, _) = options(None);
+    let r3_trainer = Trainer::new(r3_cfg.clone(), data(&ds), opts).unwrap();
+    assert_eq!(r3_trainer.optimizer().kind, OptimKind::AdamW);
+    let r3_json = r3_trainer.run_config();
+    assert!((r3_json["optimizer"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12);
+    assert!((r3_json["resolved"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12);
+
+    // Same short rule-3 run with `--set decoupled_wd=false` alone also clears untouched `cautious_wd`.
+    let mut r3_nodec = r3_cfg;
+    r3_nodec.decoupled_wd = false;
+    let (opts, _) = options(None);
+    assert_eq!(Trainer::new(r3_nodec, data(&ds), opts).unwrap().optimizer().kind, OptimKind::AdamW);
+
+    // Explicit AdamW via `for_arch_and_optimizer` constructs cleanly.
+    let adam_cfg = TrainConfig {
+        device: "cpu".into(),
+        epochs: 1,
+        batch: 2,
+        nbs: 4,
+        imgsz: 64,
+        workers: 1,
+        ..TrainConfig::for_arch_and_optimizer("folo2-n", folo_vision::train::OptimizerChoice::Adamw)
+    };
+    let (opts, _) = options(None);
+    let adam_trainer = Trainer::new(adam_cfg.clone(), data(&ds), opts).unwrap();
+    assert_eq!(adam_trainer.optimizer().kind, OptimKind::AdamW);
+
+    // Explicit AdamW + cautious_wd=true is still rejected.
+    let mut bad_cfg = adam_cfg;
+    bad_cfg.cautious_wd = true;
+    let (opts, _) = options(None);
+    assert!(Trainer::new(bad_cfg, data(&ds), opts).is_err());
+}
