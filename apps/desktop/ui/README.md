@@ -63,7 +63,7 @@ previous frame computed (`window/layout_tree.rs`): a subtree whose nodes, styles
 the same layout requests from last frame's records instead of running taffy again, so the result is exactly a
 fresh layout's. Within a frame, a node's cached final layout is not reused once the node has been measured
 again since it was stored: taffy's block algorithm lays a block's children out at the width it measures with.
-And an element that only animates its opacity (`with_opacity_animation`: the breathing status dot, fades, shimmers) is painted once inside an opacity group (`opacity.rs`, `window/paint_animation.rs`); at
+And an element that only animates its opacity (`with_opacity_animation`: the breathing status dot, fades, shimmers) is painted once inside an opacity group (`opacity.rs`, `window/draw.rs`); at
 each refresh the window re-fades that group's primitives in the scene and repaints only their tiles, with no
 render, layout or paint. On top of those, steady frames intern element ids across two generations, reuse resolved
 `Interactivity` styles across layout/prepaint/paint, borrow cache keys for fonts/SVGs/glyphs/paths, cull
@@ -119,7 +119,7 @@ Where the tests are:
 | --- | --- |
 | `src/app/tests.rs`, `src/elements/tests/`, `src/window/tests/` | unit tests on the headless platform: the runtime (entities, effects, subscriptions, executors); the elements; the window's layout, frames, keys and mouse (asserting on the `Scene` and on callbacks, never on pixels) |
 | `src/text/tests/`, `src/geometry/tests.rs` | the text front against `FixedTextSystem` (layout cache, wrapping, truncation, painting); the geometry types |
-| `src/raster/quad_tests.rs` | the quads' span decomposition against the shader formula at every pixel |
+| `src/raster/quad.rs` | the quads' span decomposition against the shader formula at every pixel |
 | `src/platform/windows/tests.rs` | the Win32 backend on real windows that are never shown, driven by their messages |
 | `tests/raster/` | the renderer: the incremental invariant on random scenes, exactness against GPUI's formulas, degenerate input, cache bounds |
 | `tests/style/` | style refinement, the `Styled` methods the app calls (`styled.rs` fails to compile if one is missing), the taffy mapping, painting, paths, SVG icons, images, easing |

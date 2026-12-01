@@ -1,12 +1,5 @@
-//! The window: `Window` (state, frames, the platform window, the framebuffer and renderer). Owner tag:
-//! `"window"`.
-//!
-//! Files: `handle.rs` (ids and handles), `focus.rs` (focus handles), `frame.rs` (what a paint produces),
-//! `dispatch.rs` (the key dispatch tree and tab stops), `layout.rs` (taffy), `draw.rs` (the frame pipeline
-//! and presenting), `trace.rs` (`FOLO_UI_TRACE=frames`), `paint.rs` (`PaintQuad` helpers), `primitives.rs`
-//! (the element-author paint API), `paint_animation.rs` (opacity groups and paint animations), `text_paint.rs` (`GlyphPainter`, line painting), `element_api.rs`
-//! (stacks, ids, element state, hitboxes, listeners), `events.rs` (mouse and key dispatch), `ops.rs`
-//! (window operations and queries), `input_handler.rs` (the IME seam).
+//! The window: `Window`, handles (`WindowId`, `AnyWindowHandle`, `WindowHandle<V>`), queries/operations,
+//! and the platform IME input handler seam (`WindowInputHandler`). Owner tag: `"window"`.
 //!
 //! `App.windows` holds each `Window` in an `Option<Box<Window>>` slot; a window update leases it out, so
 //! every callback gets `(&mut Window, &mut App)`. Platform callbacks hold only a weak reference to the app
@@ -16,212 +9,285 @@ mod dispatch;
 mod draw;
 mod element_api;
 mod events;
-mod focus;
 mod frame;
-mod handle;
-pub(crate) mod input_handler;
-mod layout;
 mod layout_tree;
-mod ops;
-mod paint;
-mod paint_animation;
 mod primitives;
-mod text_paint;
-mod trace;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dispatch::*;
-pub use focus::*;
+pub(crate) use dispatch::DispatchNodeId;
+pub use dispatch::{DispatchTree, FocusHandle, FocusId, FocusMap, Focusable, WeakFocusHandle};
+pub use draw::FrameTimes;
+pub(crate) use draw::PaintAnimation;
 pub use frame::*;
-pub use handle::*;
-pub(crate) use layout::*;
-pub use paint::*;
-pub(crate) use paint_animation::PaintAnimation;
-pub use trace::FrameTimes;
+pub(crate) use layout_tree::{MeasureKey, TaffyLayoutEngine};
+pub use primitives::{PaintQuad, fill, outline, quad};
 
 use std::{
+    any::TypeId,
     cell::{Cell, RefCell},
+    marker::PhantomData,
+    ops::Range,
     rc::{Rc, Weak},
     sync::Arc,
 };
 
 use smallvec::SmallVec;
 
-use crate::raster;
 use crate::{
-    AnyDrag, AnyView, App, AppCell, Bounds, DisplayId, Framebuffer, GlyphBlend, GroupHitboxes, Modifiers,
-    Pixels, PlatformWindow, Point, RenderGlyphParams, RenderSvgParams, Size, SvgRenderer, TextStyle,
-    WindowBounds, WindowOptions, WindowParams, WindowTextSystem, element::ElementIdStack, px,
+    AnyDrag, AnyView, App, AppCell, AppContext, Bounds, Context, DisplayId, Entity, Framebuffer, GlyphBlend,
+    GroupHitboxes, InputHandler, Modifiers, Pixels, PlatformDisplay, PlatformInputHandler, PlatformWindow,
+    Point, RenderGlyphParams, RenderSvgParams, Size, SvgRenderer, TextStyle, UTF16Selection,
+    WindowAppearance, WindowBounds, WindowOptions, WindowParams, WindowTextSystem, element::ElementIdStack,
+    px, raster,
 };
 
-/// The `on_window_should_close` handler.
+/// A window's id for this run of the app (never reused).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WindowId(pub(crate) u64);
+
+impl WindowId {
+    /// The id as a number.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// A handle to a window whose root view type is erased.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AnyWindowHandle {
+    pub(crate) id: WindowId,
+    pub(crate) state_type: TypeId,
+}
+
+impl AnyWindowHandle {
+    /// The window's id.
+    pub fn window_id(&self) -> WindowId {
+        self.id
+    }
+
+    /// Updates the window (`Err` when it has closed).
+    pub fn update<C: AppContext, R>(
+        self,
+        cx: &mut C,
+        update: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
+    ) -> anyhow::Result<R> {
+        cx.update_window(self, update)
+    }
+}
+
+/// A handle to a window whose root view is a `V` (what `open_window` returns).
+pub struct WindowHandle<V> {
+    pub(crate) any_handle: AnyWindowHandle,
+    state_type: PhantomData<fn(V) -> V>,
+}
+
+impl<V: 'static> WindowHandle<V> {
+    pub(crate) fn new(id: WindowId) -> Self {
+        Self { any_handle: AnyWindowHandle { id, state_type: TypeId::of::<V>() }, state_type: PhantomData }
+    }
+
+    /// The window's id.
+    pub fn window_id(&self) -> WindowId {
+        self.any_handle.id
+    }
+
+    /// Updates the root view with the window (`Err` when the window has closed).
+    pub fn update<C: AppContext, R>(
+        &self,
+        cx: &mut C,
+        update: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R,
+    ) -> anyhow::Result<R> {
+        cx.update_window(self.any_handle, |root, window, cx| {
+            let view = root.downcast::<V>().map_err(|_| {
+                anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>())
+            })?;
+            Ok(view.update(cx, |view, cx| update(view, window, cx)))
+        })?
+    }
+
+    /// The root view's entity.
+    pub fn entity(&self, cx: &App) -> anyhow::Result<Entity<V>> {
+        let window = cx
+            .windows
+            .get(&self.any_handle.id)
+            .ok_or_else(|| anyhow::anyhow!("window closed"))?
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("window is being updated"))?;
+        let root = window.root.clone().ok_or_else(|| anyhow::anyhow!("window has no root view"))?;
+        root.downcast::<V>()
+            .map_err(|_| anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>()))
+    }
+}
+
+impl<V> Clone for WindowHandle<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for WindowHandle<V> {}
+
+impl<V: 'static> From<WindowHandle<V>> for AnyWindowHandle {
+    fn from(handle: WindowHandle<V>) -> Self {
+        handle.any_handle
+    }
+}
+
+/// An input handler painted this frame, for the element with `focus_id`.
+pub(crate) struct InputHandlerSlot {
+    pub(crate) focus_id: FocusId,
+    pub(crate) handler: Box<dyn InputHandler>,
+}
+
+/// The rendered frame's input handler, shared by the window and the platform's `WindowInputHandler`.
+#[derive(Clone)]
+pub(crate) struct SharedInputHandler(pub(crate) Rc<RefCell<Box<dyn InputHandler>>>);
+
+impl SharedInputHandler {
+    pub(crate) fn new(handler: Box<dyn InputHandler>) -> Self {
+        Self(Rc::new(RefCell::new(handler)))
+    }
+}
+
+/// The platform's view of the focused element's input handler: leases the window for each IME call.
+pub(crate) struct WindowInputHandler {
+    pub(crate) app: Weak<AppCell>,
+    pub(crate) window: AnyWindowHandle,
+    pub(crate) handler: SharedInputHandler,
+}
+
+impl WindowInputHandler {
+    fn with<R>(&mut self, f: impl FnOnce(&mut dyn InputHandler, &mut Window, &mut App) -> R) -> Option<R> {
+        let handler = self.handler.0.clone();
+        update_window(&self.app, self.window, move |window, cx| f(handler.borrow_mut().as_mut(), window, cx))
+    }
+}
+
+impl PlatformInputHandler for WindowInputHandler {
+    fn selected_text_range(&mut self, ignore: bool) -> Option<UTF16Selection> {
+        self.with(|h, w, cx| h.selected_text_range(ignore, w, cx)).flatten()
+    }
+    fn marked_text_range(&mut self) -> Option<Range<usize>> {
+        self.with(|h, w, cx| h.marked_text_range(w, cx)).flatten()
+    }
+    fn text_for_range(&mut self, r: Range<usize>, adj: &mut Option<Range<usize>>) -> Option<String> {
+        self.with(|h, w, cx| h.text_for_range(r, adj, w, cx)).flatten()
+    }
+    fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) {
+        self.with(|h, w, cx| h.replace_text_in_range(r, text, w, cx));
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        t: &str,
+        sel: Option<Range<usize>>,
+    ) {
+        self.with(|h, w, cx| h.replace_and_mark_text_in_range(r, t, sel, w, cx));
+    }
+    fn unmark_text(&mut self) {
+        self.with(|h, w, cx| h.unmark_text(w, cx));
+    }
+    fn bounds_for_range(&mut self, r: Range<usize>) -> Option<Bounds<Pixels>> {
+        self.with(|h, w, cx| h.bounds_for_range(r, w, cx)).flatten()
+    }
+    fn character_index_for_point(&mut self, pt: Point<Pixels>) -> Option<usize> {
+        self.with(|h, w, cx| h.character_index_for_point(pt, w, cx)).flatten()
+    }
+}
+
 pub(crate) type ShouldCloseHandler = Box<dyn FnMut(&mut Window, &mut App) -> bool>;
 pub(crate) type AppearanceHandler = Box<dyn FnMut(&mut Window, &mut App)>;
-
-/// A callback for `on_next_frame`.
 pub(crate) type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 /// A window: its platform window, the root view, the two frames, the input state, the framebuffer.
 pub struct Window {
-    /// Its handle.
     pub(crate) handle: AnyWindowHandle,
-    /// Set by `remove_window`; the app closes it after the current update.
     pub(crate) removed: bool,
-    /// The OS (or headless) window.
     pub(crate) platform_window: Box<dyn PlatformWindow>,
-    /// The display it opened on.
     pub(crate) display_id: Option<DisplayId>,
-    /// Per-window text: the line layout cache that keeps what the previous frame used.
     pub(crate) text_system: Arc<WindowTextSystem>,
-    /// The text backend's glyph correction, passed to the renderer (asked once).
     pub(crate) glyph_blend: GlyphBlend,
-    /// SVG icons to masks (shares the app's asset source).
     pub(crate) svg_renderer: SvgRenderer,
-    /// The root view.
     pub(crate) root: Option<AnyView>,
-    /// `rem_size` (16 px, as GPUI's default).
     pub(crate) rem_size: Pixels,
-    /// The client area's size (logical px).
     pub(crate) viewport_size: Size<Pixels>,
-    /// Device pixels per logical pixel.
     pub(crate) scale_factor: f32,
-    /// The taffy tree for this frame (out of the window only during `compute_layout`).
     pub(crate) layout_engine: Option<TaffyLayoutEngine>,
-    /// The element id path while walking the tree.
     pub(crate) element_id_stack: ElementIdStack,
-    /// Resolved text styles pushed by `with_text_style` (each already refined on its parent).
     pub(crate) text_style_stack: SmallVec<[TextStyle; 8]>,
-    /// Element offsets pushed by scroll containers and `prepaint_at`.
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
-    /// Content masks pushed by `with_content_mask` (each already intersected with its parent).
     pub(crate) content_mask_stack: Vec<crate::ContentMask<Pixels>>,
-    /// The opacity colours are painted at now (product of `with_element_opacity`; 1 at the root, and 1
-    /// inside an opacity group, which fades its primitives after paint).
     pub(crate) element_opacity: f32,
-    /// The opacity groups being painted, innermost last, each with where its current span starts.
     pub(crate) opacity_group_stack: Vec<(u32, usize)>,
-    /// The frame shown on screen (hit testing and key dispatch use it).
     pub(crate) rendered_frame: Frame,
-    /// The frame being painted (swapped with `rendered_frame` after `draw`).
     pub(crate) next_frame: Frame,
-    /// `on_next_frame` callbacks, run at the start of the next frame request.
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
-    /// Something changed: draw at the next refresh.
     pub(crate) dirty: Rc<Cell<bool>>,
-    /// A frame is being drawn (`refresh` is ignored meanwhile, as GPUI's).
     pub(crate) drawing: bool,
-    /// Currently in the paint pass (after prepaint completed `next_frame.dispatch_tree`).
     pub(crate) painting: bool,
-    /// The last drawn frame has not been presented yet.
     pub(crate) needs_present: bool,
-    /// `request_animation_frame` was called during this frame: dirty again after it.
     pub(crate) animation_frame_requested: bool,
-    /// The next hitbox id (grows across frames, as GPUI's).
     pub(crate) next_hitbox_id: usize,
-    /// The next tooltip id.
     pub(crate) next_tooltip_id: usize,
-    /// The tooltip shown this frame and where (for `TooltipId::is_hovered`).
     pub(crate) tooltip_bounds: Option<(TooltipId, Bounds<Pixels>)>,
-    /// Hitboxes of the named groups being painted (`group_hover` / `group_active`).
     pub(crate) group_hitboxes: GroupHitboxes,
-    /// The mouse position (window logical px).
     pub(crate) mouse_position: Point<Pixels>,
-    /// Mouse buttons currently pressed (in press order), so hover-exit events preserve active drags.
     pub(crate) pressed_buttons: SmallVec<[crate::MouseButton; 4]>,
-    /// The hovered hitboxes for `mouse_position` (against `rendered_frame`, or `next_frame` during paint).
     pub(crate) mouse_hit_test: HitTest,
-    /// Modifier keys held.
     pub(crate) modifiers: Modifiers,
-    /// Whether the window is active (focused by the OS).
     pub(crate) active: Rc<Cell<bool>>,
-    /// How many times the window became active: counted, so a deactivate and reactivate between two
-    /// frames is not lost to a reader that compares at its next frame.
     pub(crate) activations: u64,
-    /// Whether the mouse is over the window.
     pub(crate) hovered: Rc<Cell<bool>>,
-    /// The focused element.
     pub(crate) focus: Option<FocusId>,
-    /// `prevent_default` was called for the event being dispatched.
     pub(crate) default_prevented: bool,
-    /// The drag in progress (a file drag carrying `ExternalPaths`).
     pub(crate) active_drag: Option<AnyDrag>,
-    /// `on_window_should_close` handler.
     pub(crate) should_close_handler: Option<ShouldCloseHandler>,
-    /// `on_appearance_changed` handler.
     pub(crate) appearance_handler: Option<AppearanceHandler>,
-    /// The focused element's text input handler, shared with the platform's `WindowInputHandler`.
-    pub(crate) input_handler: Option<input_handler::SharedInputHandler>,
-    /// The pixels on screen (device px).
+    pub(crate) input_handler: Option<SharedInputHandler>,
     pub(crate) framebuffer: Framebuffer,
-    /// The tile renderer (keeps last frame's tile hashes).
     pub(crate) renderer: raster::Renderer,
-    /// Glyph and emoji masks (with their raster bounds), reused across frames.
     pub(crate) glyph_masks: raster::MaskCache<RenderGlyphParams, raster::GlyphMask>,
-    /// SVG icon masks, reused across frames.
     pub(crate) icon_masks: raster::MaskCache<RenderSvgParams>,
-    /// Damage rectangles of the last render.
-    pub(crate) damage: Vec<crate::Bounds<crate::DevicePixels>>,
-    /// Phase timings of the last frame (`FOLO_UI_TRACE=frames` prints them).
+    pub(crate) damage: Vec<Bounds<crate::DevicePixels>>,
     pub(crate) frame_times: FrameTimes,
-    /// Scratch for the deferred draw order (reused).
     pub(crate) scratch_order: SmallVec<[usize; 8]>,
-    /// Resolved base+active styles computed during the current draw, reused by `Interactivity` across
-    /// `request_layout` -> `prepaint` -> `paint` to skip redundant `Style::refine` work.
     pub(crate) frame_styles: Vec<crate::Style>,
-    /// Reusable `Vec<AnyElement>` scratch buffers pooled across frames (used by `UniformList`).
     pub(crate) element_scratch_pool: Vec<Vec<crate::AnyElement>>,
 }
 
 impl Window {
-    /// Opens the platform window, wires its callbacks to the app, and builds the window. No frame is drawn
-    /// here: the window is dirty and has asked the platform for its first frame.
-    pub(crate) fn new(handle: AnyWindowHandle, options: WindowOptions, cx: &mut App) -> anyhow::Result<Self> {
-        let WindowOptions {
-            window_bounds,
-            titlebar,
-            focus,
-            show,
-            kind,
-            is_movable,
-            is_resizable,
-            is_minimizable,
-            display_id,
-            app_id,
-            window_min_size,
-            ..
-        } = options;
-        let bounds = window_bounds.map(|bounds| bounds.get_bounds()).unwrap_or_else(|| {
-            display_id
-                .and_then(|id| cx.displays().into_iter().find(|display| display.id() == id))
+    /// Opens the platform window, wires its callbacks to the app, and builds the window.
+    pub(crate) fn new(handle: AnyWindowHandle, opts: WindowOptions, cx: &mut App) -> anyhow::Result<Self> {
+        let bounds = opts.window_bounds.map(|b| b.get_bounds()).unwrap_or_else(|| {
+            opts.display_id
+                .and_then(|id| cx.displays().into_iter().find(|d| d.id() == id))
                 .or_else(|| cx.primary_display())
-                .map(|display| display.default_bounds())
+                .map(|d| d.default_bounds())
                 .unwrap_or_else(|| Bounds::new(Point::default(), crate::DEFAULT_WINDOW_SIZE))
         });
         let platform_window = cx.platform.open_window(WindowParams {
             bounds,
-            titlebar,
-            kind,
-            is_movable,
-            is_resizable,
-            is_minimizable,
-            focus,
-            show,
-            display_id,
-            window_min_size,
-            app_id,
+            titlebar: opts.titlebar,
+            kind: opts.kind,
+            is_movable: opts.is_movable,
+            is_resizable: opts.is_resizable,
+            is_minimizable: opts.is_minimizable,
+            focus: opts.focus,
+            show: opts.show,
+            display_id: opts.display_id,
+            window_min_size: opts.window_min_size,
+            app_id: opts.app_id,
         })?;
-        match window_bounds {
+        match opts.window_bounds {
             Some(WindowBounds::Fullscreen(_)) => platform_window.toggle_fullscreen(),
             Some(WindowBounds::Maximized(_)) => platform_window.zoom(),
             _ => {}
         }
         wire_callbacks(platform_window.as_ref(), cx.this.clone(), handle);
 
-        let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
-        let mut frames = [Frame::new(), Frame::new()];
+        let mut frames = [Frame::default(), Frame::default()];
         for frame in &mut frames {
             frame.dispatch_tree.keymap = Some(cx.keymap.clone());
         }
@@ -229,15 +295,15 @@ impl Window {
         let mut window = Window {
             handle,
             removed: false,
-            display_id: platform_window.display().map(|display| display.id()),
+            display_id: platform_window.display().map(|d| d.id()),
             text_system: Arc::new(WindowTextSystem::new(cx.text_system().clone())),
             glyph_blend: cx.text_system().glyph_blend(),
             svg_renderer: SvgRenderer::new(cx.asset_source().clone()),
             root: None,
             rem_size: px(16.),
-            viewport_size: content_size,
-            scale_factor,
-            layout_engine: Some(TaffyLayoutEngine::new()),
+            viewport_size: platform_window.content_size(),
+            scale_factor: platform_window.scale_factor(),
+            layout_engine: Some(TaffyLayoutEngine::default()),
             element_id_stack: SmallVec::new(),
             text_style_stack: SmallVec::new(),
             element_offset_stack: Vec::new(),
@@ -292,13 +358,10 @@ impl Window {
         buf
     }
 
-    /// Returns a `Vec<AnyElement>` scratch buffer to this window's pool for future frames,
-    /// capping pool depth and retained capacity so transient spikes do not linger.
+    /// Returns a `Vec<AnyElement>` scratch buffer to this window's pool (capped depth/capacity).
     pub(crate) fn return_element_scratch(&mut self, mut buf: Vec<crate::AnyElement>) {
-        const MAX_POOLS: usize = 8;
-        const MAX_CAP: usize = 256;
         buf.clear();
-        if self.element_scratch_pool.len() < MAX_POOLS && buf.capacity() > 0 && buf.capacity() <= MAX_CAP {
+        if self.element_scratch_pool.len() < 8 && buf.capacity() > 0 && buf.capacity() <= 256 {
             self.element_scratch_pool.push(buf);
         }
     }
@@ -308,13 +371,9 @@ impl Window {
         self.handle
     }
 
-    /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing,
-    /// as GPUI's).
+    /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing).
     pub fn refresh(&mut self) {
-        if self.drawing {
-            return;
-        }
-        if !self.dirty.replace(true) {
+        if !self.drawing && !self.dirty.replace(true) {
             self.platform_window.request_frame();
         }
     }
@@ -342,22 +401,18 @@ impl Window {
         self.should_close_handler = Some(Box::new(f));
     }
 
-    /// The system's light / dark appearance, as this window sees it (the headless platform: dark
-    /// until a test changes it with `HeadlessApp::set_system_appearance`).
-    pub fn appearance(&self) -> crate::WindowAppearance {
+    /// The system's light / dark appearance, as this window sees it.
+    pub fn appearance(&self) -> WindowAppearance {
         self.platform_window.appearance()
     }
 
-    /// Registers the handler called after the system's appearance changes (Windows:
-    /// `WM_SETTINGCHANGE` "ImmersiveColorSet"; winit: its theme-changed event; headless:
-    /// `HeadlessApp::set_system_appearance`). The window is redrawn either way.
+    /// Registers the handler called after the system's appearance changes. The window redraws either way.
     pub fn on_appearance_changed(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) + 'static) {
         self.appearance_handler = Some(Box::new(f));
     }
 
-    /// Draws the window's system frame (Windows: DWM's caption and border) dark or light whatever the
-    /// system's appearance, or following it again (`None`).
-    pub fn set_frame_appearance(&self, appearance: Option<crate::WindowAppearance>) {
+    /// Draws the window's system frame dark or light, or following the system (`None`).
+    pub fn set_frame_appearance(&self, appearance: Option<WindowAppearance>) {
         self.platform_window.set_frame_appearance(appearance);
     }
 
@@ -385,10 +440,158 @@ impl Window {
             self.renderer.invalidate();
         }
     }
+
+    /// The client area's size (logical px).
+    pub fn viewport_size(&self) -> Size<Pixels> {
+        self.viewport_size
+    }
+
+    /// Device pixels per logical pixel.
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// The root font size (16 px).
+    pub fn rem_size(&self) -> Pixels {
+        self.rem_size
+    }
+
+    /// The text style's line height at the current font size.
+    pub fn line_height(&self) -> Pixels {
+        let rem_size = self.rem_size();
+        match self.text_style_ref() {
+            Some(style) => style.line_height_in_pixels(rem_size),
+            None => crate::phi().to_pixels(crate::rems(1.).into(), rem_size).round(),
+        }
+    }
+
+    /// The per-window text system (shaping, line layout cache).
+    pub fn text_system(&self) -> &Arc<WindowTextSystem> {
+        &self.text_system
+    }
+
+    /// The mouse position (window logical px).
+    pub fn mouse_position(&self) -> Point<Pixels> {
+        self.mouse_position
+    }
+
+    /// Modifier keys held.
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    /// The window's outer bounds (screen logical px).
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.platform_window.bounds()
+    }
+
+    /// The restored bounds and mode (what the app saves).
+    pub fn window_bounds(&self) -> WindowBounds {
+        self.platform_window.window_bounds()
+    }
+
+    /// The display the window is on.
+    pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
+        self.platform_window.display()
+    }
+
+    /// Whether the window is maximized.
+    pub fn is_maximized(&self) -> bool {
+        self.platform_window.is_maximized()
+    }
+
+    /// Whether the window is full screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.platform_window.is_fullscreen()
+    }
+
+    /// Whether the window is active.
+    pub fn is_window_active(&self) -> bool {
+        self.active.get()
+    }
+
+    /// How many times the window became active since it opened.
+    pub fn window_activations(&self) -> u64 {
+        self.activations
+    }
+
+    /// Enters or leaves full screen.
+    pub fn toggle_fullscreen(&self) {
+        self.platform_window.toggle_fullscreen()
+    }
+
+    /// Minimizes the window.
+    pub fn minimize_window(&self) {
+        self.platform_window.minimize()
+    }
+
+    /// Maximizes or restores the window.
+    pub fn zoom_window(&self) {
+        self.platform_window.zoom()
+    }
+
+    /// Sets the title.
+    pub fn set_window_title(&mut self, title: &str) {
+        self.platform_window.set_title(title)
+    }
+
+    /// Closes the window after the current update.
+    pub fn remove_window(&mut self) {
+        self.removed = true;
+    }
+
+    /// Focuses `handle`; the window redraws (no-op if already focused).
+    pub fn focus(&mut self, handle: &FocusHandle) {
+        self.focus_id(handle.id);
+    }
+
+    /// Focuses the element with `id`.
+    pub(crate) fn focus_id(&mut self, id: FocusId) {
+        if self.focus != Some(id) {
+            self.focus = Some(id);
+            self.refresh();
+        }
+    }
+
+    /// Clears focus.
+    pub fn blur(&mut self) {
+        if self.focus.take().is_some() {
+            self.refresh();
+        }
+    }
+
+    /// The focused handle, if any (and still alive).
+    pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        self.focus.and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+    }
+
+    /// The focused id, if its handle is still alive.
+    pub(crate) fn focused_id(&self, cx: &App) -> Option<FocusId> {
+        self.focus.filter(|id| cx.focus_handles.handles.read().contains_key(id))
+    }
+
+    /// Whether `handle` was painted into the current frame's dispatch tree.
+    pub fn is_focus_mounted(&self, handle: &FocusHandle) -> bool {
+        let frame = if self.painting { &self.next_frame } else { &self.rendered_frame };
+        frame.dispatch_tree.focusable_node_id(handle.id).is_some()
+    }
+
+    /// Moves focus to the next tab stop of the rendered frame (wrapping).
+    pub fn focus_next(&mut self) {
+        if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, false) {
+            self.focus_id(id);
+        }
+    }
+
+    /// Moves focus to the previous tab stop (wrapping).
+    pub fn focus_prev(&mut self) {
+        if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, true) {
+            self.focus_id(id);
+        }
+    }
 }
 
-/// Leases window `handle` out of the app for `f`, inside an app update (effects flush after it). `None`
-/// when the app or the window is gone.
+/// Leases window `handle` out of the app for `f`, inside an app update (effects flush after it).
 pub(crate) fn update_window<R>(
     app: &Weak<AppCell>,
     handle: AnyWindowHandle,
@@ -400,85 +603,49 @@ pub(crate) fn update_window<R>(
 }
 
 /// Registers the window's platform callbacks: each leases the window for its call.
-fn wire_callbacks(platform_window: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindowHandle) {
-    platform_window.on_request_frame(Box::new({
-        let app = app.clone();
-        move |options| {
-            update_window(&app, handle, |window, cx| window.on_request_frame(options, cx));
+fn wire_callbacks(pw: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindowHandle) {
+    macro_rules! cb {
+        (($($arg:ident),*) => |$w:pat_param, $cx:pat_param| $body:expr) => {{
+            let app = app.clone();
+            Box::new(move |$($arg),*| { update_window(&app, handle, |$w, $cx| $body); })
+        }};
+        (($($arg:ident),*) => ret |$w:pat_param, $cx:pat_param| $body:expr; default $def:expr) => {{
+            let app = app.clone();
+            Box::new(move |$($arg),*| update_window(&app, handle, |$w, $cx| $body).unwrap_or($def))
+        }};
+    }
+    pw.on_request_frame(cb!((opts) => |w, cx| w.on_request_frame(opts, cx)));
+    pw.on_input(cb!((ev) => ret |w, cx| w.dispatch_event(ev, cx); default Default::default()));
+    pw.on_resize(cb!((sz, sc) => |w, cx| w.on_resize(sz, sc, cx)));
+    pw.on_moved(cb!(() => |w, cx| w.on_moved(cx)));
+    pw.on_hover_status_change(cb!((hovered) => |w, cx| w.on_hover_status_change(hovered, cx)));
+    pw.on_close(cb!(() => |w, _| w.remove_window()));
+    pw.on_active_status_change(cb!((active) => |w, _| {
+        let was_active = w.active.replace(active);
+        if active && !was_active {
+            w.activations += 1;
+        }
+        let mods = w.platform_window.modifiers();
+        let mods_changed = w.modifiers != mods;
+        w.modifiers = mods;
+        if was_active != active || mods_changed {
+            w.refresh();
         }
     }));
-    platform_window.on_input(Box::new({
-        let app = app.clone();
-        move |event| {
-            update_window(&app, handle, |window, cx| window.dispatch_event(event, cx)).unwrap_or_default()
+    pw.on_should_close(cb!(() => ret |w, cx| match w.should_close_handler.take() {
+        Some(mut h) => {
+            let close = h(w, cx);
+            w.should_close_handler.get_or_insert(h);
+            close
         }
-    }));
-    platform_window.on_resize(Box::new({
-        let app = app.clone();
-        move |size, scale_factor| {
-            update_window(&app, handle, |window, cx| window.on_resize(size, scale_factor, cx));
+        None => true,
+    }; default true));
+    pw.on_hit_test_window_control(cb!(() => ret |w, _| w.hit_test_window_control(); default None));
+    pw.on_appearance_changed(cb!(() => |w, cx| {
+        w.refresh();
+        if let Some(mut h) = w.appearance_handler.take() {
+            h(w, cx);
+            w.appearance_handler.get_or_insert(h);
         }
-    }));
-    platform_window.on_moved(Box::new({
-        let app = app.clone();
-        move || {
-            update_window(&app, handle, |window, cx| window.on_moved(cx));
-        }
-    }));
-    platform_window.on_active_status_change(Box::new({
-        let app = app.clone();
-        move |active| {
-            update_window(&app, handle, |window, _| {
-                let was_active = window.active.replace(active);
-                if active && !was_active {
-                    window.activations += 1;
-                }
-                let modifiers = window.platform_window.modifiers();
-                let modifiers_changed = window.modifiers != modifiers;
-                window.modifiers = modifiers;
-                if was_active != active || modifiers_changed {
-                    window.refresh();
-                }
-            });
-        }
-    }));
-    platform_window.on_hover_status_change(Box::new({
-        let app = app.clone();
-        move |hovered| {
-            update_window(&app, handle, |window, cx| window.on_hover_status_change(hovered, cx));
-        }
-    }));
-    platform_window.on_should_close(Box::new({
-        let app = app.clone();
-        move || {
-            update_window(&app, handle, |window, cx| match window.should_close_handler.take() {
-                Some(mut handler) => {
-                    let close = handler(window, cx);
-                    window.should_close_handler.get_or_insert(handler);
-                    close
-                }
-                None => true,
-            })
-            .unwrap_or(true)
-        }
-    }));
-    platform_window.on_hit_test_window_control(Box::new({
-        let app = app.clone();
-        move || update_window(&app, handle, |window, _| window.hit_test_window_control()).flatten()
-    }));
-    platform_window.on_appearance_changed(Box::new({
-        let app = app.clone();
-        move || {
-            update_window(&app, handle, |window, cx| {
-                window.refresh();
-                if let Some(mut handler) = window.appearance_handler.take() {
-                    handler(window, cx);
-                    window.appearance_handler.get_or_insert(handler);
-                }
-            });
-        }
-    }));
-    platform_window.on_close(Box::new(move || {
-        update_window(&app, handle, |window, _| window.remove_window());
     }));
 }

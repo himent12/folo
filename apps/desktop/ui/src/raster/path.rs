@@ -1,15 +1,129 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/platform/windows/shaders.hlsl (underline_fragment)
-//! Paths (4x multisampled coverage, as GPUI's path target, from tiny-skia's aliased fills, cached by
-//! geometry) and underlines (straight and wavy).
+//! Paths (4x MSAA coverage via tiny-skia aliased fills or GPU-exact 4x MSAA triangle rasterizer),
+//! geometry hashing, and underlines (straight and wavy).
 
-use super::blend::{ONE, Src, Tint, alpha16, sat};
-use super::geom::IRect;
-use super::gradient::GradientSpan;
-use super::hash::{finish, mix, mix_f2};
-use super::sprite::{AlphaLut, draw_mask};
-use super::target::Target;
-use super::triangles::COUNT_MAX;
-use crate::{FillRule, LineCap, LineJoin, PathData, PathKind, Underline};
+use super::{
+    Target,
+    blend::{ONE, Src, Tint, alpha16, fill_rect, sat},
+    gradient::GradientSpan,
+    items::{IRect, finish, mix, mix_f2},
+    sprite::{AlphaLut, draw_mask},
+};
+use crate::{FillRule, LineCap, LineJoin, PathData, PathKind, Point, ScaledPixels, Underline};
+
+// ── 4x MSAA triangle rasterizer ─────────────────────────────────────────────────────────────────────
+
+const SAMPLES: [(i64, i64); 4] = [(-32, -96), (96, -32), (-96, 32), (32, 96)];
+const COUNT_MAX: u8 = 3;
+const LIMIT: f32 = (1 << 22) as f32;
+
+#[inline]
+fn fixed(v: f32) -> i64 {
+    let s = v.clamp(-LIMIT, LIMIT) * 256. + 0.5;
+    let i = s as i64;
+    if (i as f32) > s { i - 1 } else { i }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    ax: i64,
+    ay: i64,
+    dx: i64,
+    dy: i64,
+    min: i64,
+}
+
+impl Edge {
+    fn new(a: (i64, i64), b: (i64, i64)) -> Self {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let top_left = dy < 0 || (dy == 0 && dx > 0);
+        Self { ax: a.0, ay: a.1, dx, dy, min: if top_left { 0 } else { 1 } }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: i64, y: i64) -> i64 {
+        self.dx * (y - self.ay) - self.dy * (x - self.ax) - self.min
+    }
+
+    fn x_at(&self, y: i64) -> Option<f64> {
+        (self.dy != 0).then(|| self.ax as f64 + (y - self.ay) as f64 * self.dx as f64 / self.dy as f64)
+    }
+}
+
+type Tri = ([(i64, i64); 3], [Edge; 3]);
+
+fn tri_setup(t: &[Point<ScaledPixels>; 3]) -> Option<Tri> {
+    let mut v = t.map(|p| (fixed(p.x.0), fixed(p.y.0)));
+    let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0);
+    if area == 0 {
+        return None;
+    }
+    if area < 0 {
+        v.swap(1, 2);
+    }
+    Some((v, [Edge::new(v[0], v[1]), Edge::new(v[1], v[2]), Edge::new(v[2], v[0])]))
+}
+
+/// 4x MSAA triangle sample counts (2 bits per sample, saturating at 3), clipped per sample.
+fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IRect) -> Vec<u8> {
+    let (w, h) = (rect.width().max(0) as usize, rect.height().max(0) as usize);
+    let mut bits = vec![0u8; w * h];
+    let clip = clip.map(fixed);
+    for t in triangles.as_chunks::<3>().0 {
+        let Some((v, edges)) = tri_setup(t) else { continue };
+        let [s0, s1, s2] = edges.map(|e| -256 * e.dy);
+        let ymin = v[0].1.min(v[1].1).min(v[2].1).max(clip[1]);
+        let ymax = v[0].1.max(v[1].1).max(v[2].1).min(clip[3]);
+        let xmin = v[0].0.min(v[1].0).min(v[2].0).max(clip[0]);
+        let xmax = v[0].0.max(v[1].0).max(v[2].0).min(clip[2]);
+        if ymin > ymax || xmin > xmax {
+            continue;
+        }
+        let j0 = (((ymin - 128 - 96) >> 8) as i32).max(rect.y0);
+        let j1 = ((((ymax - 128 + 96) >> 8) + 1) as i32).min(rect.y1);
+        for j in j0..j1 {
+            let row = (j - rect.y0) as usize * w;
+            for (k, &(ox, oy)) in SAMPLES.iter().enumerate() {
+                let sy = j as i64 * 256 + 128 + oy;
+                if sy < clip[1] || sy >= clip[3] {
+                    continue;
+                }
+                let (mut lo, mut hi) = (xmin as f64, xmax as f64);
+                for e in &edges {
+                    if let Some(x) = e.x_at(sy) {
+                        if e.dy < 0 { lo = lo.max(x) } else { hi = hi.min(x) }
+                    }
+                }
+                if lo > hi + 256. {
+                    continue;
+                }
+                let off = 128 + ox;
+                let clip_i0 = ((clip[0] - off + 255) >> 8) as i32;
+                let clip_i1 = ((clip[2] - off + 255) >> 8) as i32;
+                let i0 = ((((lo as i64) - off) >> 8) as i32 - 1).max(rect.x0).max(clip_i0);
+                let i1 = ((((hi as i64) - off) >> 8) as i32 + 2).min(rect.x1).min(clip_i1);
+                if i0 >= i1 {
+                    continue;
+                }
+                let sx0 = i0 as i64 * 256 + off;
+                let (mut e0, mut e1, mut e2) =
+                    (edges[0].eval(sx0, sy), edges[1].eval(sx0, sy), edges[2].eval(sx0, sy));
+                let (mask_max, inc) = (COUNT_MAX << (2 * k), 1u8 << (2 * k));
+                for b in &mut bits[row + (i0 - rect.x0) as usize..row + (i1 - rect.x0) as usize] {
+                    if (e0 | e1 | e2) >= 0 && (*b & mask_max) != mask_max {
+                        *b += inc;
+                    }
+                    e0 += s0;
+                    e1 += s1;
+                    e2 += s2;
+                }
+            }
+        }
+    }
+    bits
+}
+
+// ── Path geometry hash, mask, paint & underlines ────────────────────────────────────────────────────
 
 /// A hash of everything about a path's geometry that affects its coverage.
 pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 {
@@ -29,8 +143,7 @@ pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 {
             }
         }
         PathKind::Stroke(s) => {
-            h = mix_f2(h, s.width.0, s.miter_limit);
-            h = mix(h, 16 | (s.cap as u64) << 8 | (s.join as u64) << 4);
+            h = mix(mix_f2(h, s.width.0, s.miter_limit), 16 | (s.cap as u64) << 8 | (s.join as u64) << 4);
             if let Some(d) = &s.dash {
                 for v in d {
                     h = mix(h, v.0.to_bits() as u64);
@@ -41,36 +154,33 @@ pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 {
     finish(h)
 }
 
-/// The SVG miter limit (tiny-skia's: bevel when `1 / sin(angle / 2)` exceeds it) that lyon's
-/// `miter_limit` amounts to. lyon's normal at a join has length `1 / sin(angle / 2)` and it bevels
-/// when `normal.square_length() > miter_limit^2 * 4` (`miter_limit_is_exceeded`, lyon_tessellation
-/// 1.0.23, GPUI's), so its default 4 keeps miters up to a ratio of 8.
+/// SVG miter limit matching lyon's `miter_limit` (`2 * lyon_limit`).
 pub(crate) fn svg_miter_limit(lyon_limit: f32) -> f32 {
     lyon_limit * 2.
 }
 
-/// A path's coverage over `rect` (absolute device px), one byte per pixel.
+/// A path's 4x MSAA coverage over `rect`, one byte per pixel.
 pub(crate) struct PathMask {
     pub rect: IRect,
     pub data: Vec<u8>,
 }
+
+const MSAA_4X: [(f32, f32); 4] =
+    [(-2. / 16., -6. / 16.), (6. / 16., -2. / 16.), (-6. / 16., 2. / 16.), (2. / 16., 6. / 16.)];
 
 impl PathMask {
     pub fn bytes(&self) -> usize {
         self.data.len() + 64
     }
 
-    /// Rasterizes `p` over `rect`; triangles keep only the samples inside `clip` (`[x0, y0, x1, y1]`).
     pub fn new(p: &PathData, rect: IRect, clip: [f32; 4]) -> Self {
         if p.kind == PathKind::Triangles {
-            return PathMask { rect, data: super::triangles::coverage(&p.triangles, clip, rect) };
+            return Self { rect, data: triangle_coverage(&p.triangles, clip, rect) };
         }
         let (w, h) = (rect.width().max(0) as u32, rect.height().max(0) as u32);
         let len = w as usize * h as usize;
-        let empty = || PathMask { rect, data: vec![0; len] };
-        let Some(mut mask) = tiny_skia::Mask::new(w, h) else {
-            return empty();
-        };
+        let empty = || Self { rect, data: vec![0; len] };
+        let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return empty() };
         let (ox, oy) = (rect.x0 as f32, rect.y0 as f32);
         let mut b = tiny_skia::PathBuilder::new();
         for c in &p.contours {
@@ -84,9 +194,7 @@ impl PathMask {
                 b.close();
             }
         }
-        let Some(path) = b.finish() else {
-            return empty();
-        };
+        let Some(path) = b.finish() else { return empty() };
         let (path, rule) = match &p.kind {
             PathKind::Fill(rule) => (
                 Some(path),
@@ -95,7 +203,7 @@ impl PathMask {
                     FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
                 },
             ),
-            PathKind::Triangles => unreachable!("triangles are rasterized above"),
+            PathKind::Triangles => unreachable!(),
             PathKind::Stroke(s) => {
                 let stroke = tiny_skia::Stroke {
                     width: s.width.0,
@@ -118,43 +226,26 @@ impl PathMask {
                 (path.stroke(&stroke, 1.0), tiny_skia::FillRule::Winding)
             }
         };
-        let Some(path) = path else {
-            return empty();
-        };
-        // GPUI draws paths into a 4x MSAA target (D3D11's standard pattern) and resolves it: a
-        // pixel's coverage is the share of its four samples inside the path. Each sample is one
-        // aliased fill (centre sampling) of the path moved by minus the sample's offset.
+        let Some(path) = path else { return empty() };
         let mut samples = vec![0u8; len];
         for (k, (dx, dy)) in MSAA_4X.into_iter().enumerate() {
             mask.clear();
-            let t = tiny_skia::Transform::from_translate(-dx, -dy);
-            mask.fill_path(&path, rule, false, t);
+            mask.fill_path(&path, rule, false, tiny_skia::Transform::from_translate(-dx, -dy));
             for (s, &m) in samples.iter_mut().zip(mask.data()) {
                 *s |= ((m != 0) as u8) << (2 * k);
             }
         }
-        PathMask { rect, data: samples }
+        Self { rect, data: samples }
     }
 }
 
-/// D3D11's standard 4x sample positions, in pixels from the pixel's centre.
-const MSAA_4X: [(f32, f32); 4] =
-    [(-2. / 16., -6. / 16.), (6. / 16., -2. / 16.), (-6. / 16., 2. / 16.), (2. / 16., 6. / 16.)];
-
-/// The resolved coverage (`0..=255`) of each mask byte: the share of its samples covered, as the
-/// resolve's 8-bit UNORM rounding of `n / 4`.
 pub(crate) fn coverage_of(b: u8) -> u8 {
     const QUARTERS: [u8; 5] = [0, 64, 128, 191, 255];
     QUARTERS[(0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count()]
 }
 
-/// The alpha (`0..=ONE`) a solid paint of alpha `a` leaves for each mask byte, as GPUI's path target
-/// computes it: each triangle over a sample blends `a` over it (premultiplied, ONE / INV_SRC_ALPHA),
-/// the sample stored as 8-bit UNORM after each, and the resolve averages the four samples and
-/// rounds to 8 bits again.
 pub(crate) fn sample_lut(a: f32) -> AlphaLut {
     let a = sat(a);
-    // The sample's 8-bit alpha after 0..=3 blends.
     let mut level = [0u32; 4];
     for n in 1..4 {
         level[n] = ((a + level[n - 1] as f32 / 255. * (1. - a)) * 255. + 0.5) as u32;
@@ -165,24 +256,20 @@ pub(crate) fn sample_lut(a: f32) -> AlphaLut {
     }))
 }
 
-/// How a path is painted over its coverage.
 pub(crate) enum PathPaint {
     Solid(Box<AlphaLut>, Tint),
     Gradient(GradientSpan),
 }
 
-/// Draws the part of `mask` inside `r`.
 pub(crate) fn draw(t: &mut Target, mask: &PathMask, paint: &PathPaint, r: IRect) {
-    let w = mask.rect.width() as usize;
-    let origin = (mask.rect.x0, mask.rect.y0);
+    let (w, origin) = (mask.rect.width() as usize, (mask.rect.x0, mask.rect.y0));
     match paint {
         PathPaint::Solid(lut, tint) => draw_mask(t, &mask.data, w, origin, lut, tint, r),
         PathPaint::Gradient(g) => {
             for y in r.y0..r.y1 {
                 let start = (y - origin.1) as usize * w + (r.x0 - origin.0) as usize;
                 let src = &mask.data[start..start + (r.x1 - r.x0) as usize];
-                let row = t.row(y, r.x0, r.x1);
-                for ((x, p), &m) in (r.x0..r.x1).zip(row.iter_mut()).zip(src) {
+                for ((x, p), &m) in (r.x0..r.x1).zip(t.row(y, r.x0, r.x1).iter_mut()).zip(src) {
                     if m != 0 {
                         *p = scaled(g.at(x, y), coverage_of(m) as u32).over(*p);
                     }
@@ -192,45 +279,33 @@ pub(crate) fn draw(t: &mut Target, mask: &PathMask, paint: &PathPaint, r: IRect)
     }
 }
 
-/// `s` with its alpha multiplied by `m / 255`.
 #[inline]
 fn scaled(s: &Src, m: u32) -> Src {
     if m == 255 {
         return *s;
     }
     let k = |v: u32| ((v as u64 * m as u64 + 127) / 255) as u32;
-    let inv = ONE - k(ONE - s.inv);
-    Src { r: k(s.r), g: k(s.g), b: k(s.b), inv, packed: s.packed }
+    Src { r: k(s.r), g: k(s.g), b: k(s.b), inv: ONE - k(ONE - s.inv), packed: s.packed }
 }
 
-/// Draws an underline inside `r`: straight ones are a solid span, wavy ones run GPUI's shader.
 pub(crate) fn draw_underline(t: &mut Target, u: &Underline, color: [f32; 4], r: IRect) {
     if !u.wavy {
-        let s = Src::new(color);
-        for y in r.y0..r.y1 {
-            super::blend::fill_span(t.row(y, r.x0, r.x1), &s);
-        }
+        fill_rect(t, &Src::new(color), r);
         return;
     }
-    const WAVE_FREQUENCY: f32 = 2.0;
-    const WAVE_HEIGHT_RATIO: f32 = 0.8;
-    let half_thickness = u.thickness.0 * 0.5;
-    let (ox, oy) = (u.bounds.origin.x.0, u.bounds.origin.y.0);
-    let h = u.bounds.size.height.0;
-    let frequency = (std::f32::consts::PI * WAVE_FREQUENCY * u.thickness.0) / h;
-    let amplitude = (u.thickness.0 * WAVE_HEIGHT_RATIO) / h;
+    let (half_thickness, ox, oy, h) =
+        (u.thickness.0 * 0.5, u.bounds.origin.x.0, u.bounds.origin.y.0, u.bounds.size.height.0);
+    let frequency = (std::f32::consts::PI * 2.0 * u.thickness.0) / h;
+    let amplitude = (u.thickness.0 * 0.8) / h;
     for y in r.y0..r.y1 {
-        let row = t.row(y, r.x0, r.x1);
         let st_y = (y as f32 + 0.5 - oy) / h - 0.5;
-        for (x, p) in (r.x0..r.x1).zip(row.iter_mut()) {
+        for (x, p) in (r.x0..r.x1).zip(t.row(y, r.x0, r.x1).iter_mut()) {
             let st_x = (x as f32 + 0.5 - ox) / h;
-            let sine = (st_x * frequency).sin() * amplitude;
-            let d_sine = (st_x * frequency).cos() * amplitude * frequency;
-            let distance = (st_y - sine) / (1. + d_sine * d_sine).sqrt();
-            let px = distance * h;
+            let (sin, cos) = (st_x * frequency).sin_cos();
+            let d_sine = cos * amplitude * frequency;
+            let px = ((st_y - sin * amplitude) / (1. + d_sine * d_sine).sqrt()) * h;
             let alpha = sat(0.5 - (-(px + half_thickness)).max(px - half_thickness));
-            let s = Src::new([color[0], color[1], color[2], color[3] * alpha]);
-            *p = s.over(*p);
+            *p = Src::new([color[0], color[1], color[2], color[3] * alpha]).over(*p);
         }
     }
 }
@@ -238,53 +313,43 @@ pub(crate) fn draw_underline(t: &mut Target, u: &Underline, color: [f32; 4], r: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Contour, LineCap, LineJoin, PathData, PathKind, ScaledPixels, StrokeStyle, point};
+    use crate::{Contour, StrokeStyle, point};
 
     const OPEN: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
-    fn pt(x: f32, y: f32) -> crate::Point<ScaledPixels> {
+    fn pt(x: f32, y: f32) -> Point<ScaledPixels> {
         point(ScaledPixels(x), ScaledPixels(y))
     }
 
-    /// Coverage counts GPUI's four MSAA samples: an edge through a column covers the samples left
-    /// of it, in quarters (D3D11's standard pattern, x offsets -6, -2, 2, 6 sixteenths).
+    fn tri(p: [(f32, f32); 3]) -> Vec<Point<ScaledPixels>> {
+        p.iter().map(|&(x, y)| pt(x, y)).collect()
+    }
+
+    fn rect_tris(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point<ScaledPixels>> {
+        [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y0), pt(x1, y1), pt(x0, y1)].to_vec()
+    }
+
+    fn covered(b: u8) -> u32 {
+        (0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count() as u32
+    }
+
     #[test]
-    fn coverage_is_four_samples() {
-        let rect = |x1: f32| {
+    fn path_coverage_overlaps_and_miter_limit() {
+        for (x1, want) in [(2.1, 0), (2.2, 64), (2.5, 128), (2.7, 191), (2.9, 255)] {
             let c = Contour { points: vec![pt(0., 0.), pt(x1, 0.), pt(x1, 4.), pt(0., 4.)], closed: true };
-            PathMask::new(
+            let m = PathMask::new(
                 &PathData::new(vec![c], PathKind::Fill(FillRule::NonZero)),
                 IRect::new(0, 0, 4, 4),
                 OPEN,
-            )
-        };
-        // Samples of column 2 sit at x = 2.125, 2.375, 2.625, 2.875.
-        for (x1, want) in [(2.1, 0), (2.2, 64), (2.5, 128), (2.7, 191), (2.9, 255)] {
-            let m = rect(x1);
-            assert_eq!(coverage_of(m.data[4 + 1]), 255, "{x1}");
-            assert_eq!(coverage_of(m.data[4 + 2]), want, "{x1}");
+            );
+            assert_eq!((coverage_of(m.data[5]), coverage_of(m.data[6])), (255, want), "{x1}");
         }
-    }
 
-    /// A sample under two triangles of a translucent paint blends twice; the resolve rounds.
-    #[test]
-    fn overlaps_blend_per_sample() {
         let lut = sample_lut(0.4);
         let a = |b: u8| (lut.0[b as usize] as f32 / ONE as f32 * 255.).round() as u32;
-        assert_eq!(a(0), 0);
-        assert_eq!(a(0b01_01_01_01), 102);
-        // 0.4 + 0.4 * 0.6 = 0.64 (163/255 after rounding).
-        assert_eq!(a(0b10_10_10_10), 163);
-        // Two samples once, two twice: (102 + 102 + 163 + 163) / 4 = 132.5 -> 133.
-        assert_eq!(a(0b10_10_01_01), 133);
-        let opaque = sample_lut(1.);
-        assert_eq!(opaque.0[0b00_01_00_11], alpha16(128. / 255.));
-    }
+        assert_eq!((a(0), a(0b01_01_01_01), a(0b10_10_10_10), a(0b10_10_01_01)), (0, 102, 163, 133));
+        assert_eq!(sample_lut(1.).0[0b00_01_00_11], alpha16(128. / 255.));
 
-    /// lyon's miter limit 4 keeps a miter up to a ratio `1 / sin(angle / 2)` of 8: a 10-degree
-    /// spike (ratio 11.5) is beveled, a 20-degree one (ratio 5.8, beyond SVG's 4) keeps its point.
-    #[test]
-    fn miter_limit_is_lyons() {
         assert_eq!(svg_miter_limit(4.), 8.);
         let spike = |deg: f32| {
             let h = 20. / (deg.to_radians() / 2.).tan();
@@ -297,13 +362,92 @@ mod tests {
                 dash: None,
             });
             let m = PathMask::new(&PathData::new(vec![c], kind), IRect::new(0, 0, 60, 400), OPEN);
-            // The lowest covered row in the spike's column.
             (0..400).rev().find(|&y| m.data[y * 60 + 30] != 0).unwrap() as f32
         };
-        // Tip of the centre line at 4 + h; a miter reaches about one ratio of half widths past it.
-        let h20 = 20. / 10f32.to_radians().tan();
-        assert!(spike(20.) > 4. + h20 + 2.5, "{} vs {}", spike(20.), h20);
-        let h10 = 20. / 5f32.to_radians().tan();
-        assert!(spike(10.) < 4. + h10 + 1.5, "{} vs {}", spike(10.), h10);
+        assert!(spike(20.) > 4. + 20. / 10f32.to_radians().tan() + 2.5);
+        assert!(spike(10.) < 4. + 20. / 5f32.to_radians().tan() + 1.5);
+    }
+
+    #[test]
+    fn triangles_top_left_clip_and_incremental_edge_stepping() {
+        let c = triangle_coverage(&rect_tris(0., 0., 4., 4.), OPEN, IRect::new(-1, -1, 5, 5));
+        for y in 0..6 {
+            for x in 0..6 {
+                let inside = (1..5).contains(&x) && (1..5).contains(&y);
+                assert_eq!(c[y * 6 + x], if inside { 0b01_01_01_01 } else { 0 });
+            }
+        }
+        let r4 = IRect::new(0, 0, 4, 4);
+        for (x1, want) in [(2.1, 0), (2.2, 1), (2.5, 2), (2.7, 3), (2.9, 4)] {
+            assert_eq!(covered(triangle_coverage(&rect_tris(0., 0., x1, 4.), OPEN, r4)[6]), want);
+        }
+        let one = tri([(0., 0.), (4., 0.), (0., 4.)]);
+        assert_eq!(triangle_coverage(&one.repeat(4), OPEN, r4)[0], 0xff);
+        assert_eq!(triangle_coverage(&one.repeat(2), OPEN, r4)[0], 0b10_10_10_10);
+
+        assert_eq!(covered(triangle_coverage(&rect_tris(0., 0., 2.375, 4.), OPEN, r4)[6]), 1);
+        assert_eq!(covered(triangle_coverage(&rect_tris(2.375, 0., 9., 4.), OPEN, r4)[6]), 3);
+
+        let big = rect_tris(0., 0., 8., 8.);
+        let r8 = IRect::new(0, 0, 8, 8);
+        let c = triangle_coverage(&big, [2.5, 0., 8., 8.], r8);
+        assert_eq!(c[8..13].iter().map(|&b| covered(b)).collect::<Vec<_>>(), [0, 0, 2, 4, 4]);
+        assert_eq!(covered(triangle_coverage(&big, [2.375, 0., 8., 8.], r8)[10]), 3);
+
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u32 << 24) as f32) * 24. - 4.
+        };
+        let mut tris: Vec<_> = (0..40)
+            .flat_map(|_| tri([(next_f(), next_f()), (next_f(), next_f()), (next_f(), next_f())]))
+            .collect();
+        for t in [
+            [(-LIMIT * 2., -LIMIT * 2.), (LIMIT * 2., -LIMIT), (0., LIMIT * 2.)],
+            [(-LIMIT, LIMIT), (LIMIT, -LIMIT), (LIMIT, LIMIT)],
+            [(2.375, 1.125), (2.375 + 1. / 256., 1.125), (2.375, 5.875)],
+        ] {
+            tris.extend(tri(t));
+        }
+
+        let reference = |tris: &[Point<ScaledPixels>], clip: [f32; 4], rect: IRect| {
+            let (w, h) = (rect.width().max(0) as usize, rect.height().max(0) as usize);
+            let (mut bits, clip) = (vec![0u8; w * h], clip.map(fixed));
+            for t in tris.as_chunks::<3>().0 {
+                let Some((_, edges)) = tri_setup(t) else { continue };
+                for j in rect.y0..rect.y1 {
+                    let row = (j - rect.y0) as usize * w;
+                    for (k, &(ox, oy)) in SAMPLES.iter().enumerate() {
+                        let sy = j as i64 * 256 + 128 + oy;
+                        if sy < clip[1] || sy >= clip[3] {
+                            continue;
+                        }
+                        for i in rect.x0..rect.x1 {
+                            let sx = i as i64 * 256 + 128 + ox;
+                            if sx >= clip[0] && sx < clip[2] && edges.iter().all(|e| e.eval(sx, sy) >= 0) {
+                                let b = &mut bits[row + (i - rect.x0) as usize];
+                                if (*b >> (2 * k)) & COUNT_MAX != COUNT_MAX {
+                                    *b += 1 << (2 * k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bits
+        };
+
+        for rect in [IRect::new(0, 0, 16, 16), IRect::new(-5, -3, 11, 9)] {
+            for clip in [
+                OPEN,
+                [-2.375, -1.625, 7.625, 6.125],
+                [2.375, 1.125, 2.375, 8.0],
+                [0., 0., 16., 16.],
+                [-LIMIT, -LIMIT, LIMIT, LIMIT],
+                [f32::NAN, 0., 4., 4.],
+            ] {
+                assert_eq!(triangle_coverage(&tris, clip, rect), reference(&tris, clip, rect));
+            }
+        }
     }
 }

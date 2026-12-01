@@ -25,7 +25,7 @@ when you adapt another file.
 | `image.rs` | `assets.rs` (`RenderImage`) |
 | `text/types.rs` | `text_system.rs`, `text_system/line_layout.rs`, `text_system/font_features.rs`, `text_system/font_fallbacks.rs`, `style.rs` (`UnderlineStyle`, `StrikethroughStyle`), `platform.rs` (`PlatformTextSystem`) |
 | `element.rs` | `element.rs` (the `Element` trait), `util.rs` (`FluentBuilder`) |
-| `window/paint.rs` | `window.rs` (`PaintQuad`, `quad`, `fill`, `outline`) |
+| `window/primitives.rs` | `window.rs` (`PaintQuad`, `quad`, `fill`, `outline`) |
 | `style/mod.rs`, `style/layout.rs`, `style/text.rs` | `style.rs` |
 | `style/to_taffy.rs` | `taffy.rs` (`ToTaffy`) |
 | `style/paint.rs` | `style.rs` (`Style::paint`, `overflow_mask`), `window.rs` (`paint_quad`, `paint_shadows`, `ContentMask`) |
@@ -46,7 +46,7 @@ when you adapt another file.
 | `text/dwrite/layout.rs` | `platform/windows/direct_write.rs`, `platform/windows/color_text_raster.hlsl` |
 | `text/portable/mod.rs` | `platform/linux/text_system.rs` |
 | `platform/windows/{events, keyboard, platform, shell, util, window}.rs` | `platform/windows/` (`events.rs`, `window.rs`, `platform.rs`, `keyboard.rs`, `display.rs`, `clipboard.rs`, `util.rs`, `vsync.rs`, `system_settings.rs`): message handling, title bar, key names, display UUID, window placement formulas |
-| `raster/quad_eval.rs`, `raster/gradient.rs`, `raster/shadow.rs`, `raster/image.rs`, `raster/path.rs` (underlines) | `platform/windows/shaders.hlsl` (quad, gradient, Oklab, shadow, polychrome sprite and underline fragment maths) |
+| `raster/quad.rs`, `raster/gradient.rs`, `raster/image.rs`, `raster/path.rs` (underlines) | `platform/windows/shaders.hlsl` (quad, gradient, Oklab, shadow, polychrome sprite and underline fragment maths) |
 | `raster/sprite.rs` | `platform/windows/alpha_correction.hlsl` (glyph contrast and gamma correction) |
 | `elements/overlay.rs`, `elements/uniform_list.rs`, `elements/text.rs`, `elements/animation.rs` | `elements/anchored.rs`, `elements/uniform_list.rs`, `elements/text.rs`, `elements/animation.rs` (layout, measure and scroll rules) |
 
