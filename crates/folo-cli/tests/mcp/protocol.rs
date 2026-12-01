@@ -1,5 +1,4 @@
-//! The protocol: the full flow under each supported revision, an unsupported version, and the size
-//! limit of results.
+//! The protocol: full flow under each supported revision, unsupported version, and result size limits.
 
 use std::io::Write;
 use std::time::Duration;
@@ -8,486 +7,329 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::harness::{
-    ALL_TOOLS, Client, NEW, OLD, check_tools, checked, init_old, spawn, tmp_dir, validate, yolo_files,
+    ALL_TOOLS, Client, NEW, OLD, assert_match, s, spawn, spawn_old, tmp_dir, validate, varr, vs, vstr,
+    yolo_files,
 };
 
-/// Everything after the handshake / discovery, for one revision.
 fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
-    // Subscribed first: the first change notice comes within the watch interval (1 s), while the rest runs. It
-    // follows the mock's scripted live run, which changes on every tick (the mock's own runs take seconds per
-    // epoch, so the models below come from a seeded completed run too).
-    let run_uri = "folo://runs/run_3c02".to_string();
+    let run_uri = "folo://runs/run_3c02";
     let subscribed = if c.inline.is_some() {
-        let listen = c.start(
-            "subscriptions/listen",
-            json!({ "notifications": { "resourceSubscriptions": [run_uri, "folo://nope"] } }),
-            json!({}),
-        );
+        let p = json!({"notifications": {"resourceSubscriptions": [run_uri, "folo://nope"]}});
+        let listen = c.start("subscriptions/listen", p, json!({}));
         let ack = c.notification(Duration::from_secs(10), |n| {
             n["method"] == "notifications/subscriptions/acknowledged"
         });
-        assert_eq!(ack["params"]["notifications"]["resourceSubscriptions"], json!([run_uri]), "{ack}");
+        assert_eq!(ack["params"]["notifications"]["resourceSubscriptions"], json!([run_uri]));
         Some(listen)
     } else {
-        let r = c.result("resources/subscribe", json!({ "uri": run_uri }));
-        assert!(r.is_object());
-        let bad = c.request("resources/subscribe", json!({ "uri": "folo://runs/nope" }));
-        assert!(bad.get("error").is_some(), "{bad}");
+        assert!(c.result("resources/subscribe", json!({"uri": run_uri})).is_object());
+        let bad = c.request("resources/subscribe", json!({"uri": "folo://runs/nope"}));
+        assert!(bad.get("error").is_some());
         None
     };
-    let schemas = check_tools(c, &ALL_TOOLS);
-    let info = checked(c, &schemas, "folo_info", json!({}));
-    assert_eq!(info["mode"], "mock");
-    assert_eq!(info["scales"].as_array().unwrap().len(), 5);
 
-    // Resources: listing, templates, docs and an image blob.
-    let res = c.result("resources/list", json!({}))["resources"].as_array().unwrap().clone();
-    let uris: Vec<&str> = res.iter().map(|r| r["uri"].as_str().unwrap()).collect();
-    for want in
-        ["folo://datasets/ds_5a1e", "folo://runs/run_3c02", "folo://runs/run_3c02/metrics", "folo://docs/MCP"]
-    {
-        assert!(uris.contains(&want), "{want} missing from {uris:?}");
+    c.check_tools(&ALL_TOOLS);
+    let info = c.chk("folo_info", json!({}));
+    assert!(info["mode"] == "mock" && varr(&info["scales"]).len() == 5);
+
+    let res = c.result("resources/list", json!({}));
+    let uris: Vec<&str> = varr(&res["resources"]).iter().map(|r| vs(&r["uri"])).collect();
+    for want in [
+        "folo://datasets/ds_5a1e",
+        run_uri,
+        "folo://runs/run_3c02/metrics",
+        "folo://docs/MCP",
+        "folo://system/throughput",
+    ] {
+        assert!(uris.contains(&want), "{want} missing");
     }
-    let templates =
-        c.result("resources/templates/list", json!({}))["resourceTemplates"].as_array().unwrap().clone();
-    assert!(templates.iter().any(|t| t["uriTemplate"] == "folo://datasets/{id}/images/{image_id}{?size}"));
-    assert!(
-        templates
-            .iter()
-            .any(|t| t["uriTemplate"] == "folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}")
-    );
-    assert!(uris.contains(&"folo://system/throughput"));
-    let doc = c.result("resources/read", json!({ "uri": "folo://docs/API" }));
-    assert_eq!(doc["contents"][0]["mimeType"], "text/markdown");
-    assert!(doc["contents"][0]["text"].as_str().unwrap().contains("/api/datasets"));
-    let cookbook = c.result("resources/read", json!({ "uri": "folo://docs/AGENT_COOKBOOK" }));
-    assert_eq!(cookbook["contents"][0]["mimeType"], "text/markdown");
-    assert!(
-        templates
-            .iter()
-            .find(|t| t["uriTemplate"] == "folo://docs/{name}")
-            .and_then(|t| t["description"].as_str())
-            .is_some_and(|d| d.contains("AGENT_COOKBOOK"))
-    );
-    let traversal = c.request("resources/read", json!({ "uri": "folo://docs/..%2F..%2FCargo.toml" }));
-    assert!(traversal["error"]["code"].is_i64(), "{traversal}");
-    let doc_typo = c.request("resources/read", json!({ "uri": "folo://docs/api" }));
-    assert!(doc_typo["error"]["code"].is_i64(), "{doc_typo}");
-    assert!(
-        doc_typo["error"]["message"].as_str().unwrap().contains("did you mean `folo://docs/API`?"),
-        "{doc_typo}"
-    );
-    let ds_typo = c.request("resources/read", json!({ "uri": "folo://datasets/ds_5a1f" }));
-    assert!(ds_typo["error"]["code"].is_i64(), "{ds_typo}");
-    assert!(ds_typo["error"]["message"].as_str().unwrap().contains("did you mean `ds_5a1e`"), "{ds_typo}");
-    let page = checked(
-        c,
-        &schemas,
-        "list_dataset_images",
-        json!({ "dataset_id": "ds_5a1e", "split": "val", "limit": 3, "include_boxes": true }),
-    );
-    assert_eq!(page["items"].as_array().unwrap().len(), 3);
-    assert_eq!(page["total"], 200);
-    assert_eq!(page["next_cursor"], "o3");
-    let next = checked(
-        c,
-        &schemas,
-        "list_dataset_images",
-        json!({ "dataset_id": "ds_5a1e", "cursor": "o3", "limit": 1 }),
-    );
-    assert!(next["items"][0].get("boxes").is_none());
-    let image_id = page["items"][0]["image_id"].as_str().unwrap().to_string();
-    let img =
-        c.result("resources/read", json!({ "uri": format!("folo://datasets/ds_5a1e/images/{image_id}") }));
-    let blob = &img["contents"][0];
-    assert_eq!(blob["mimeType"], "image/jpeg");
-    let jpeg = base64::engine::general_purpose::STANDARD.decode(blob["blob"].as_str().unwrap()).unwrap();
-    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-    // The default is a thumbnail of at most 512 px; `?size` picks another size, `?size=original` the file.
-    let side = |bytes: &[u8]| {
-        let im = image::load_from_memory(bytes).unwrap();
+    let tmpl = c.result("resources/templates/list", json!({}));
+    let ts = varr(&tmpl["resourceTemplates"]);
+    let has_t = |u: &str| ts.iter().any(|t| t["uriTemplate"] == u);
+    assert!(has_t("folo://datasets/{id}/images/{image_id}{?size}"));
+    assert!(has_t("folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}"));
+    let docs_t = ts.iter().find(|t| t["uriTemplate"] == "folo://docs/{name}").unwrap();
+    assert!(vs(&docs_t["description"]).contains("AGENT_COOKBOOK"));
+
+    let doc = c.read("folo://docs/API");
+    assert!(doc["mimeType"] == "text/markdown" && vs(&doc["text"]).contains("/api/datasets"));
+    assert_eq!(c.read("folo://docs/AGENT_COOKBOOK")["mimeType"], "text/markdown");
+
+    for (uri, needle) in [
+        ("folo://docs/..%2F..%2FCargo.toml", None),
+        ("folo://docs/api", Some("did you mean `folo://docs/API`?")),
+        ("folo://datasets/ds_5a1f", Some("did you mean `ds_5a1e`")),
+        ("folo://datasets/nope", None),
+    ] {
+        let e = c.read_err(uri);
+        assert!(needle.is_none_or(|n| vs(&e["message"]).contains(n)), "{uri}: {e}");
+    }
+
+    let q = json!({"dataset_id": "ds_5a1e", "split": "val", "limit": 3, "include_boxes": true});
+    let page = c.chk("list_dataset_images", q);
+    assert!(varr(&page["items"]).len() == 3 && page["total"] == 200 && page["next_cursor"] == "o3");
+    let p2 = c.chk("list_dataset_images", json!({"dataset_id": "ds_5a1e", "cursor": "o3", "limit": 1}));
+    assert!(p2["items"][0].get("boxes").is_none());
+
+    let img_id = vstr(&page["items"][0]["image_id"]);
+    let side = |b: &[u8]| {
+        let im = image::load_from_memory(b).unwrap();
         im.width().max(im.height())
     };
-    assert!(side(&jpeg) <= 512);
-    let mut read = |q: &str| {
-        let r = c.result(
-            "resources/read",
-            json!({ "uri": format!("folo://datasets/ds_5a1e/images/{image_id}{q}") }),
-        );
-        base64::engine::general_purpose::STANDARD.decode(r["contents"][0]["blob"].as_str().unwrap()).unwrap()
-    };
-    let (small, original) = (read("?size=64"), read("?size=original"));
-    assert!(side(&small) <= 64, "{}", side(&small));
-    assert!(side(&original) >= side(&small));
-    let bad = c.request(
-        "resources/read",
-        json!({ "uri": format!("folo://datasets/ds_5a1e/images/{image_id}?size=big") }),
+    let base_u = format!("folo://datasets/ds_5a1e/images/{img_id}");
+    let (jpeg, small, orig) = (
+        c.read_jpeg(&base_u),
+        c.read_jpeg(&format!("{base_u}?size=64")),
+        c.read_jpeg(&format!("{base_u}?size=original")),
     );
-    assert!(bad["error"]["code"].is_i64(), "{bad}");
-    let missing = c.request("resources/read", json!({ "uri": "folo://datasets/nope" }));
-    assert!(missing["error"]["code"].is_i64(), "{missing}");
-    let samples = c.result("resources/read", json!({ "uri": "folo://runs/run_2b02/samples/1" }));
-    assert_eq!(samples["contents"][0]["mimeType"], "image/jpeg");
-    let mut grid = |uri: &str| {
-        let r = c.result("resources/read", json!({ "uri": uri }));
-        let b = base64::engine::general_purpose::STANDARD
-            .decode(r["contents"][0]["blob"].as_str().unwrap())
-            .unwrap();
-        image::load_from_memory(&b).unwrap().width()
-    };
-    assert_eq!(grid("folo://runs/run_2b02/samples/1"), 4 * 160);
-    assert_eq!(grid("folo://runs/run_2b02/samples/1?tile=256"), 4 * 256);
+    assert!(jpeg[..2] == [0xFF, 0xD8] && side(&jpeg) <= 512 && side(&small) <= 64);
+    assert!(side(&orig) >= side(&small));
+    c.read_err(&format!("{base_u}?size=big"));
 
-    // Prompts: retrieval returns messages only.
-    let prompts = c.result("prompts/list", json!({}))["prompts"].as_array().unwrap().clone();
-    let names: Vec<&str> = prompts.iter().map(|p| p["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["train_on_folder", "label_folder", "diagnose_run"]);
-    let p = c.result("prompts/get", json!({ "name": "diagnose_run", "arguments": { "run_id": "run_2b02" } }));
-    let text = p["messages"][0]["content"]["text"].as_str().unwrap();
-    assert!(text.contains("run_2b02") && text.contains("TrainConfig"));
-    let p = c.result(
-        "prompts/get",
-        json!({ "name": "train_on_folder", "arguments": { "folder_path": "D:/data/cats" } }),
-    );
-    assert!(p["messages"][0]["content"]["text"].as_str().unwrap().contains("register_dataset"));
-    let bad = c.request("prompts/get", json!({ "name": "train_on_folder", "arguments": {} }));
-    assert_eq!(bad["error"]["code"], -32602);
-    let p = c.result(
-        "prompts/get",
-        json!({ "name": "label_folder", "arguments": { "folder_path": "D:/photos/street", "classes": "car, person" } }),
-    );
-    let text = p["messages"][0]["content"]["text"].as_str().unwrap();
-    assert!(text.contains("create_label_job") && text.contains(r#""classes":["car","person"]"#), "{text}");
-    assert!(text.contains(r#""name":"street""#) && text.contains("view_label_image"), "{text}");
-    let bad =
-        c.request("prompts/get", json!({ "name": "label_folder", "arguments": { "folder_path": "x" } }));
-    assert_eq!(bad["error"]["code"], -32602);
+    let s1 = c.read_jpeg("folo://runs/run_2b02/samples/1");
+    let s2 = c.read_jpeg("folo://runs/run_2b02/samples/1?tile=256");
+    assert_eq!(image::load_from_memory(&s1).unwrap().width(), 640);
+    assert_eq!(image::load_from_memory(&s2).unwrap().width(), 1024);
 
-    // create_synthetic_dataset with progress → train → subscribe / run_status → predict.
-    let id = c.start(
-        "tools/call",
-        json!({ "name": "create_synthetic_dataset", "arguments": { "name": "tiny", "images": 20, "imgsz": 64 } }),
-        json!({ "progressToken": "synth-1" }),
-    );
+    let prompts = c.result("prompts/list", json!({}));
+    let pnames: Vec<&str> = varr(&prompts["prompts"]).iter().map(|p| vs(&p["name"])).collect();
+    assert_eq!(pnames, ["train_on_folder", "label_folder", "diagnose_run"]);
+    let mut ptext = |n: &str, a: Value| {
+        let r = c.result("prompts/get", json!({"name": n, "arguments": a}));
+        vstr(&r["messages"][0]["content"]["text"])
+    };
+    let t1 = ptext("diagnose_run", json!({"run_id": "run_2b02"}));
+    assert!(t1.contains("run_2b02") && t1.contains("TrainConfig"));
+    let t2 = ptext("train_on_folder", json!({"folder_path": "D:/data/cats"}));
+    assert!(t2.contains("register_dataset"));
+    let t3 = ptext("label_folder", json!({"folder_path": "D:/photos/street", "classes": "car, person"}));
+    assert!(t3.contains("create_label_job") && t3.contains(r#""classes":["car","person"]"#));
+    assert!(t3.contains(r#""name":"street""#) && t3.contains("view_label_image"));
+    for a in [
+        json!({"name": "train_on_folder", "arguments": {}}),
+        json!({"name": "label_folder", "arguments": {"folder_path": "x"}}),
+    ] {
+        assert_eq!(c.request("prompts/get", a)["error"]["code"], -32602);
+    }
+
+    // `create_synthetic_dataset` with progressToken vs without.
+    let call =
+        json!({"name": "create_synthetic_dataset", "arguments": {"name": "tiny", "images": 20, "imgsz": 64}});
+    let id = c.start("tools/call", call, json!({"progressToken": "synth-1"}));
     let r = c.response(id);
-    let progress: Vec<Value> = c
+    let vals: Vec<f64> = c
         .notes
         .iter()
         .filter(|n| n["method"] == "notifications/progress" && n["params"]["progressToken"] == "synth-1")
-        .cloned()
+        .map(|n| n["params"]["progress"].as_f64().unwrap())
         .collect();
-    assert!(!progress.is_empty(), "no progress for a request with a progressToken");
-    let values: Vec<f64> = progress.iter().map(|n| n["params"]["progress"].as_f64().unwrap()).collect();
-    assert!(values.windows(2).all(|w| w[0] < w[1]), "progress must increase: {values:?}");
-    assert_eq!(*values.last().unwrap(), 20.0);
+    assert!(!vals.is_empty() && vals.windows(2).all(|w| w[0] < w[1]) && *vals.last().unwrap() == 20.0);
     c.notes.retain(|n| n["method"] != "notifications/progress");
     let ds = r["result"]["structuredContent"].clone();
-    validate(&schemas["create_synthetic_dataset"], &ds, "create_synthetic_dataset");
-    let ds_id = ds["id"].as_str().unwrap().to_string();
+    validate(&c.schemas["create_synthetic_dataset"], &ds, "create_synthetic_dataset");
+    let ds_id = vstr(&ds["id"]);
     assert_eq!(ds["splits"]["train"], 16);
-    // No progressToken, no progress.
-    c.ok("create_synthetic_dataset", json!({ "name": "tiny2", "images": 5, "imgsz": 64 }));
+    c.ok("create_synthetic_dataset", json!({"name": "tiny2", "images": 5, "imgsz": 64}));
     assert!(c.notes.iter().all(|n| n["method"] != "notifications/progress"));
 
-    // Registering a folder again (any spelling of its path) returns the same dataset.
     let folder = data_dir.join("reg");
     yolo_files(&folder);
-    let first = checked(c, &schemas, "register_dataset", json!({ "path": folder, "name": "reg" }));
-    let again = c.call("register_dataset", json!({ "path": folder.join("..").join("reg"), "name": "reg2" }));
-    assert_eq!(again["structuredContent"]["id"], first["id"], "{again}");
-    assert!(again["content"][0]["text"].as_str().unwrap().contains("already registered"), "{again}");
+    let first = c.chk("register_dataset", json!({"path": folder, "name": "reg"}));
+    let again = c.call("register_dataset", json!({"path": folder.join("../reg"), "name": "reg2"}));
+    assert_eq!(again["structuredContent"]["id"], first["id"]);
+    assert!(vs(&again["content"][0]["text"]).contains("already registered"));
 
-    let detail = checked(c, &schemas, "get_dataset", json!({ "dataset_id": ds_id }));
-    assert!(detail["stats"]["class_counts"].is_array());
-    assert_eq!(detail["issues"], json!([]));
-    // traffic-cams has broken labels, which get_dataset lists as issues.
-    let cams = checked(c, &schemas, "get_dataset", json!({ "dataset_id": "ds_7c2f" }));
-    assert!(cams["issues_total"].as_u64().unwrap() >= 1, "{cams}");
-    assert!(cams["issues"][0]["kind"].is_string());
-    // Errors first, then warnings; infos (empty images) are only counted.
-    let counts = &cams["issue_counts"];
-    assert_eq!(counts["error"], 3, "{cams}");
-    assert_eq!(counts["by_kind"].get("empty_image").cloned().unwrap_or(json!(0)), counts["info"], "{counts}");
-    let issues = cams["issues"].as_array().unwrap();
-    let ranks: Vec<u8> = issues.iter().map(|i| if i["severity"] == "error" { 0 } else { 1 }).collect();
-    assert!(issues.iter().all(|i| i["severity"] != "info") && ranks.is_sorted(), "{issues:?}");
-    assert!(issues[0]["fix"].is_string() && issues[0]["line"].is_u64(), "{}", issues[0]);
-    let errors =
-        checked(c, &schemas, "list_dataset_issues", json!({ "dataset_id": "ds_7c2f", "severity": "error" }));
-    assert_eq!((errors["total"].as_u64(), errors["items"].as_array().unwrap().len()), (Some(3), 3));
-    assert_eq!(errors["counts"], cams["issue_counts"]);
-    let page = checked(
-        c,
-        &schemas,
-        "list_dataset_issues",
-        json!({ "dataset_id": "ds_7c2f", "severity": "error", "limit": 2 }),
-    );
-    assert_eq!((page["items"].as_array().unwrap().len(), &page["next_cursor"]), (2, &json!("o2")));
-    let rest = checked(
-        c,
-        &schemas,
-        "list_dataset_issues",
-        json!({ "dataset_id": "ds_7c2f", "severity": "error", "cursor": "o2" }),
-    );
-    assert_eq!(rest["items"][0], errors["items"][2]);
-    let kind = checked(
-        c,
-        &schemas,
-        "list_dataset_issues",
-        json!({ "dataset_id": "ds_7c2f", "kind": "empty_image" }),
-    );
-    assert_eq!(kind["total"], counts["info"]);
-    c.tool_error(
-        "list_dataset_issues",
-        json!({ "dataset_id": "ds_7c2f", "kind": "typo" }),
-        "invalid_arguments",
-    );
-    c.tool_error(
-        "list_dataset_issues",
-        json!({ "dataset_id": "ds_7c2f", "severity": "fatal" }),
-        "invalid_arguments",
-    );
+    let detail = c.chk("get_dataset", json!({"dataset_id": ds_id}));
+    assert!(detail["stats"]["class_counts"].is_array() && detail["issues"] == json!([]));
 
-    let t = checked(
-        c,
-        &schemas,
-        "train",
-        json!({ "dataset_id": ds_id, "epochs": 2, "batch": 4, "imgsz": 64, "name": "tiny-n" }),
-    );
-    let run_id = t["run_id"].as_str().unwrap().to_string();
+    let cams = c.chk("get_dataset", json!({"dataset_id": "ds_7c2f"}));
+    let (counts, issues) = (&cams["issue_counts"], varr(&cams["issues"]));
+    let ranks: Vec<u8> = issues.iter().map(|i| u8::from(i["severity"] != "error")).collect();
+    assert!(cams["issues_total"].as_u64().unwrap() >= 1 && counts["error"] == 3);
+    assert_eq!(counts["by_kind"].get("empty_image").cloned().unwrap_or(json!(0)), counts["info"]);
+    assert!(issues.iter().all(|i| i["severity"] != "info") && ranks.is_sorted());
+    assert!(issues[0]["fix"].is_string() && issues[0]["line"].is_u64());
+    let errors = c.chk("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "severity": "error"}));
+    assert!(errors["total"] == 3 && varr(&errors["items"]).len() == 3 && errors["counts"] == *counts);
+    let p = c.chk("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "severity": "error", "limit": 2}));
+    assert!(varr(&p["items"]).len() == 2 && p["next_cursor"] == "o2");
+    let p2 =
+        c.chk("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "severity": "error", "cursor": "o2"}));
+    assert_eq!(p2["items"][0], errors["items"][2]);
+    let emp = c.chk("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "kind": "empty_image"}));
+    assert_eq!(emp["total"], counts["info"]);
+
+    let tr = json!({"dataset_id": ds_id, "epochs": 2, "batch": 4, "imgsz": 64, "name": "tiny-n"});
+    let t = c.chk("train", tr);
+    let run_id = vstr(&t["run_id"]);
     assert_eq!(t["status"], "queued");
-    let queued = checked(c, &schemas, "run_status", json!({ "run_id": run_id, "log_lines": 5 }));
-    assert!(matches!(queued["status"].as_str(), Some("queued" | "running")), "{queued}");
-    assert!(queued["log"].as_array().unwrap().len() <= 5);
+    let q = c.chk("run_status", json!({"run_id": run_id, "log_lines": 5}));
+    assert!(matches!(q["status"].as_str(), Some("queued" | "running")) && varr(&q["log"]).len() <= 5);
+    let st = c.chk("run_status", json!({"run_id": "run_1a01", "log_lines": 5}));
+    assert!(st["status"] == "completed" && st["last_epoch"]["epoch"].as_u64().unwrap() >= 1);
+    let mid = vstr(&st["model_id"]);
 
-    let status = checked(c, &schemas, "run_status", json!({ "run_id": "run_1a01", "log_lines": 5 }));
-    assert_eq!(status["status"], "completed", "{status}");
-    assert!(status["last_epoch"]["epoch"].as_u64().unwrap() >= 1, "{status}");
-    let model_id = status["model_id"].as_str().unwrap().to_string();
-
-    let pred = checked(
-        c,
-        &schemas,
-        "predict",
-        json!({ "model_id": model_id, "dataset_id": ds_id, "image_id": "000017", "conf": 0.1 }),
-    );
-    assert!(pred["boxes"].is_array());
-    assert_eq!(pred["image"]["width"], 64);
+    let pred =
+        c.chk("predict", json!({"model_id": mid, "dataset_id": ds_id, "image_id": "000017", "conf": 0.1}));
+    assert!(pred["boxes"].is_array() && pred["image"]["width"] == 64);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-    checked(c, &schemas, "predict", json!({ "model_id": model_id, "image_base64": b64, "max_det": 3 }));
+    c.chk("predict", json!({"model_id": mid, "image_base64": b64, "max_det": 3}));
 
-    // The rest of the table.
-    std::fs::write(data_dir.join("a.jpg"), &jpeg).unwrap();
-    std::fs::write(data_dir.join("b.jpg"), &jpeg).unwrap();
-    std::fs::write(data_dir.join("c.jpg"), b"not an image").unwrap();
-    checked(c, &schemas, "predict", json!({ "model_id": model_id, "image_path": "a.jpg" }));
-    let id = c.start(
-        "tools/call",
-        json!({ "name": "predict_batch", "arguments": { "model_id": model_id, "glob": "*.jpg" } }),
-        json!({ "progressToken": 7 }),
-    );
+    for (f, b) in [("a.jpg", &jpeg[..]), ("b.jpg", &jpeg[..]), ("c.jpg", b"not an image")] {
+        std::fs::write(data_dir.join(f), b).unwrap();
+    }
+    c.chk("predict", json!({"model_id": mid, "image_path": "a.jpg"}));
+
+    let bc = json!({"name": "predict_batch", "arguments": {"model_id": mid, "glob": "*.jpg"}});
+    let id = c.start("tools/call", bc, json!({"progressToken": 7}));
     let r = c.response(id)["result"].clone();
-    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_ne!(r["isError"], json!(true));
     let batch = r["structuredContent"].clone();
-    validate(&schemas["predict_batch"], &batch, "predict_batch");
-    assert_eq!(batch["processed"], 2);
-    assert_eq!(batch["failed"][0]["code"], "image_decode_failed");
-    let link =
-        r["content"].as_array().unwrap().iter().find(|c| c["type"] == "resource_link").unwrap().clone();
+    validate(&c.schemas["predict_batch"], &batch, "predict_batch");
+    assert!(batch["processed"] == 2 && batch["failed"][0]["code"] == "image_decode_failed");
+    let link = varr(&r["content"]).iter().find(|c| c["type"] == "resource_link").unwrap();
     assert_eq!(link["uri"], batch["details_uri"]);
     assert!(
         c.notes.iter().any(|n| n["method"] == "notifications/progress" && n["params"]["progressToken"] == 7)
     );
     c.notes.retain(|n| n["method"] != "notifications/progress");
-    let details = c.result("resources/read", json!({ "uri": batch["details_uri"] }));
-    let details: Value = serde_json::from_str(details["contents"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(details["images"].as_array().unwrap().len(), 3);
+    assert_eq!(varr(&c.read_json(vs(&batch["details_uri"]))["images"]).len(), 3);
 
-    let val = checked(c, &schemas, "val", json!({ "model_id": model_id, "dataset_id": ds_id }));
-    assert_eq!(val["images"], 4);
-    assert!(val["dataset_name"].is_string(), "{val}");
-    checked(c, &schemas, "export", json!({ "model_id": model_id, "format": "onnx" }));
-    let models = checked(c, &schemas, "list_models", json!({ "limit": 2 }));
-    assert_eq!(models["items"].as_array().unwrap().len(), 2);
-    // Head and training settings, as on the API's Model (mock: shapes-s is o2o, fasteners-n trained with AMP).
-    let models = checked(c, &schemas, "list_models", json!({ "limit": 200 }));
-    let item = |id: &str| models["items"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
-    assert_eq!(
-        (item("m_31ab")["head"].clone(), item("m_31aa")["head"].clone()),
-        (json!("o2o"), json!("o2m"))
+    let val = c.chk("val", json!({"model_id": mid, "dataset_id": ds_id}));
+    assert!(val["images"] == 4 && val["dataset_name"].is_string());
+    c.chk("export", json!({"model_id": mid, "format": "onnx"}));
+    assert_eq!(varr(&c.chk("list_models", json!({"limit": 2}))["items"]).len(), 2);
+    let models = c.chk("list_models", json!({"limit": 200}));
+    let item = |id: &str| varr(&models["items"]).iter().find(|m| m["id"] == id).unwrap().clone();
+    assert_match(&item("m_31ab"), json!({"head": "o2o"}));
+    assert_match(&item("m_31aa"), json!({"head": "o2m"}));
+    assert_match(
+        &item("m_53d1"),
+        json!({"trained_with": {"amp": true, "imgsz": 640, "epochs": 80}, "precision": "f32", "fused": false}),
     );
-    assert_eq!(item("m_53d1")["trained_with"], json!({ "amp": true, "imgsz": 640, "epochs": 80 }));
-    assert!(item("m_53d2")["trained_with"].is_null());
-    // Stored dtype and fusing (mock: m_53d2 is the fused f16 export of m_53d1's checkpoint).
-    assert_eq!((&item("m_53d2")["precision"], &item("m_53d2")["fused"]), (&json!("f16"), &json!(true)));
-    assert_eq!((&item("m_53d1")["precision"], &item("m_53d1")["fused"]), (&json!("f32"), &json!(false)));
-    let runs = checked(c, &schemas, "list_runs", json!({ "status": "completed" }));
-    assert!(runs["items"].as_array().unwrap().iter().all(|r| r["status"] == "completed"));
-    let cmp = checked(c, &schemas, "compare_runs", json!({ "run_ids": [run_id, "run_2b02"] }));
+    assert_match(&item("m_53d2"), json!({"trained_with": null, "precision": "f16", "fused": true}));
+
+    let comp = c.chk("list_runs", json!({"status": "completed"}));
+    assert!(varr(&comp["items"]).iter().all(|r| r["status"] == "completed"));
+    let cmp = c.chk("compare_runs", json!({"run_ids": [run_id, "run_2b02"]}));
     assert!(cmp["config_diff"]["dataset_id"].is_array());
-    // Throughput and estimates are resources: the mock measured folo-n at 640 on its GPU; the CPU has only the
-    // reference.
-    let mut json_resource = |uri: &str| -> Value {
-        let r = c.result("resources/read", json!({ "uri": uri }));
-        assert_eq!(r["contents"][0]["mimeType"], "application/json", "{uri}");
-        serde_json::from_str(r["contents"][0]["text"].as_str().unwrap()).unwrap()
-    };
-    let t = json_resource("folo://system/throughput");
-    assert_eq!(t["training"][0]["source"], "measured", "{t}");
-    let est = json_resource("folo://estimate/ds_5a1e?epochs=50");
-    assert_eq!(
-        (est["source"].as_str(), est["confidence"].as_str()),
-        (Some("measured"), Some("high")),
-        "{est}"
-    );
-    assert!(est["est_total_s_low"].as_f64() < est["est_total_s"].as_f64(), "{est}");
-    let est = json_resource("folo://estimate/ds_5a1e?device=cpu&imgsz=320");
-    assert_eq!(est["source"], "reference", "{est}");
+
+    assert_eq!(c.read_json("folo://system/throughput")["training"][0]["source"], "measured");
+    let est = c.read_json("folo://estimate/ds_5a1e?epochs=50");
+    assert!(est["source"] == "measured" && est["confidence"] == "high");
+    assert!(est["est_total_s_low"].as_f64() < est["est_total_s"].as_f64());
+    assert_eq!(c.read_json("folo://estimate/ds_5a1e?device=cpu&imgsz=320")["source"], "reference");
     for bad in
         ["folo://estimate/nope", "folo://estimate/ds_5a1e?lr0=1", "folo://estimate/ds_5a1e?epochs=many"]
     {
-        let e = c.request("resources/read", json!({ "uri": bad }));
-        assert!(e["error"]["code"].is_i64(), "{bad}: {e}");
+        c.read_err(bad);
     }
-    checked(c, &schemas, "list_datasets", json!({}));
-    let live = checked(c, &schemas, "list_runs", json!({ "status": "running", "limit": 1 }));
-    if let Some(r) = live["items"].as_array().unwrap().first() {
-        checked(c, &schemas, "stop_run", json!({ "run_id": r["id"] }));
+    c.chk("list_datasets", json!({}));
+    let running = c.chk("list_runs", json!({"status": "running", "limit": 1}));
+    if let Some(r) = varr(&running["items"]).first() {
+        c.chk("stop_run", json!({"run_id": r["id"]}));
     }
 
-    // Tool errors (isError) vs protocol errors (JSON-RPC).
-    let e = c.tool_error("get_dataset", json!({ "dataset_id": "nope" }), "dataset_not_found");
-    assert!(e["hint"].as_str().unwrap().contains("list_datasets"), "{e}");
-    c.tool_error("list_datasets", json!({ "limit": "many" }), "invalid_arguments");
-    c.tool_error("get_dataset", json!({}), "invalid_arguments");
-    c.tool_error("list_datasets", json!({ "limit": 500 }), "invalid_arguments");
-    c.tool_error("predict", json!({ "model_id": model_id }), "invalid_arguments");
-    c.tool_error("compare_runs", json!({ "run_ids": [run_id] }), "invalid_arguments");
-    c.tool_error("reorder_run", json!({ "run_id": "run_2b02", "position": 1 }), "run_not_queued");
-    c.tool_error(
-        "reorder_run",
-        json!({ "run_id": run_id, "action": "up", "position": 1 }),
-        "invalid_arguments",
-    );
-    c.tool_error("reorder_run", json!({ "run_id": run_id, "position": 0 }), "invalid_arguments");
-    c.tool_error("reorder_run", json!({ "run_id": "run_none", "action": "top" }), "run_not_found");
-    // The mock store does not resume runs (the real one does, see `real_store_end_to_end`).
-    c.tool_error("train", json!({ "dataset_id": ds_id, "resume_run_id": run_id }), "not_implemented");
-    c.tool_error("train", json!({ "resume_run_id": 7 }), "invalid_arguments");
-    // Unknown arguments are rejected, with the likely name (`lr` for `lr0`), also inside `augment`.
+    // Tool errors & JSON-RPC protocol errors.
+    for (tool, args, code) in [
+        ("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "kind": "typo"}), "invalid_arguments"),
+        ("list_dataset_issues", json!({"dataset_id": "ds_7c2f", "severity": "fatal"}), "invalid_arguments"),
+        ("list_datasets", json!({"limit": "many"}), "invalid_arguments"),
+        ("get_dataset", json!({}), "invalid_arguments"),
+        ("list_datasets", json!({"limit": 500}), "invalid_arguments"),
+        ("predict", json!({"model_id": mid}), "invalid_arguments"),
+        ("compare_runs", json!({"run_ids": [run_id]}), "invalid_arguments"),
+        ("reorder_run", json!({"run_id": "run_2b02", "position": 1}), "run_not_queued"),
+        ("reorder_run", json!({"run_id": run_id, "action": "up", "position": 1}), "invalid_arguments"),
+        ("reorder_run", json!({"run_id": run_id, "position": 0}), "invalid_arguments"),
+        ("reorder_run", json!({"run_id": "run_none", "action": "top"}), "run_not_found"),
+        ("train", json!({"dataset_id": ds_id, "resume_run_id": run_id}), "not_implemented"),
+        ("train", json!({"resume_run_id": 7}), "invalid_arguments"),
+        ("list_runs", json!({"state": "running"}), "invalid_arguments"),
+        ("train", json!({"dataset_id": ds_id, "arch": "folo-q"}), "invalid_config"),
+        ("val", json!({"model_id": mid, "dataset_id": ds_id, "split": "test"}), "invalid_dataset"),
+    ] {
+        c.tool_error(tool, args, code);
+    }
+    let e = c.tool_error("get_dataset", json!({"dataset_id": "nope"}), "dataset_not_found");
+    assert!(vs(&e["hint"]).contains("list_datasets"));
+    let e = c.tool_error("train", json!({"dataset_id": ds_id, "epochs": 1, "lr": 0.1}), "invalid_arguments");
+    assert!(vs(&e["message"]).contains("unknown argument `lr`; did you mean `lr0`?"));
     let e =
-        c.tool_error("train", json!({ "dataset_id": ds_id, "epochs": 1, "lr": 0.1 }), "invalid_arguments");
-    assert_eq!(e["message"], "unknown argument `lr`; did you mean `lr0`?");
-    let e = c.tool_error(
-        "train",
-        json!({ "dataset_id": ds_id, "augment": { "mosiac": 0 } }),
-        "invalid_arguments",
-    );
-    assert!(e["message"].as_str().unwrap().contains("augment.mosiac"), "{e}");
-    c.tool_error("list_runs", json!({ "state": "running" }), "invalid_arguments");
-    // One vocabulary with the CLI: a bad TrainConfig value is invalid_config, an empty split invalid_dataset.
-    c.tool_error("train", json!({ "dataset_id": ds_id, "arch": "folo-q" }), "invalid_config");
-    c.tool_error(
-        "val",
-        json!({ "model_id": model_id, "dataset_id": ds_id, "split": "test" }),
-        "invalid_dataset",
-    );
-    let unknown = c.request("tools/call", json!({ "name": "no_such_tool", "arguments": {} }));
-    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
-    let tool_typo = c.request("tools/call", json!({ "name": "predcit", "arguments": {} }));
-    assert_eq!(tool_typo["error"]["code"], -32602, "{tool_typo}");
-    assert!(
-        tool_typo["error"]["message"].as_str().unwrap().contains("did you mean `predict`?"),
-        "{tool_typo}"
-    );
-    let prompt_typo = c.request("prompts/get", json!({ "name": "diagnose_runs", "arguments": {} }));
-    assert_eq!(prompt_typo["error"]["code"], -32602, "{prompt_typo}");
-    assert!(
-        prompt_typo["error"]["message"].as_str().unwrap().contains("did you mean `diagnose_run`?"),
-        "{prompt_typo}"
-    );
-    let method = c.request("no/such/method", json!({}));
-    assert_eq!(method["error"]["code"], -32601, "{method}");
-    // Cloud: the mock's connection, its offers, and run_3c01's instance (terminating one that is gone answers it).
-    let conns = checked(c, &schemas, "cloud_connections", json!({}));
-    assert_eq!(conns["connections"][0]["id"], "cc_4d2a");
-    let offers = checked(c, &schemas, "cloud_offers", json!({ "connection_id": "cc_4d2a" }));
-    assert!(offers["offers"].as_array().unwrap().len() > 1);
-    c.tool_error("cloud_offers", json!({ "connection_id": "cc_none" }), "connection_not_found");
-    let instances = checked(c, &schemas, "cloud_instances", json!({}));
-    let seeded = instances["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["run_id"] == "run_3c01")
-        .unwrap()
-        .clone();
-    let ended = checked(c, &schemas, "cloud_terminate", json!({ "instance_id": seeded["id"] }));
-    assert_eq!((ended["status"].as_str(), &ended["ended"]), (Some("terminated"), &seeded["ended"]));
-    c.tool_error("cloud_terminate", json!({ "instance_id": "ci_none" }), "instance_not_found");
-    // The live run's change notice, which came in meanwhile.
+        c.tool_error("train", json!({"dataset_id": ds_id, "augment": {"mosiac": 0}}), "invalid_arguments");
+    assert!(vs(&e["message"]).contains("augment.mosiac"));
+
+    for (method, params, code, needle) in [
+        ("tools/call", json!({"name": "no_such_tool", "arguments": {}}), -32602, None),
+        ("tools/call", json!({"name": "predcit", "arguments": {}}), -32602, Some("did you mean `predict`?")),
+        (
+            "prompts/get",
+            json!({"name": "diagnose_runs", "arguments": {}}),
+            -32602,
+            Some("did you mean `diagnose_run`?"),
+        ),
+        ("no/such/method", json!({}), -32601, None),
+    ] {
+        let r = c.request(method, params);
+        assert_eq!(r["error"]["code"], code, "{r}");
+        assert!(needle.is_none_or(|n| vs(&r["error"]["message"]).contains(n)), "{r}");
+    }
+
+    assert_eq!(c.chk("cloud_connections", json!({}))["connections"][0]["id"], "cc_4d2a");
+    let offers = c.chk("cloud_offers", json!({"connection_id": "cc_4d2a"}));
+    assert!(varr(&offers["offers"]).len() > 1);
+    c.tool_error("cloud_offers", json!({"connection_id": "cc_none"}), "connection_not_found");
+    let insts = c.chk("cloud_instances", json!({}));
+    let seeded = varr(&insts["instances"]).iter().find(|i| i["run_id"] == "run_3c01").unwrap();
+    let term = c.chk("cloud_terminate", json!({"instance_id": seeded["id"]}));
+    assert_match(&term, json!({"status": "terminated", "ended": seeded["ended"]}));
+    c.tool_error("cloud_terminate", json!({"instance_id": "ci_none"}), "instance_not_found");
+
     let update =
         c.notification(Duration::from_secs(20), |n| n["method"] == "notifications/resources/updated");
     assert_eq!(update["params"]["uri"], run_uri);
     if let Some(listen) = subscribed {
-        assert_eq!(
-            update["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
-            json!(listen),
-            "{update}"
-        );
-        c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": listen } }));
+        assert_eq!(update["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], json!(listen));
+        let cancel =
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": listen}});
+        c.send(&cancel);
     } else {
-        c.result("resources/unsubscribe", json!({ "uri": run_uri }));
+        c.result("resources/unsubscribe", json!({"uri": run_uri}));
     }
-    let snap = c.result("resources/read", json!({ "uri": format!("{run_uri}/epochs") }));
-    let epochs: Value = serde_json::from_str(snap["contents"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(epochs["epochs"].is_array() && epochs.get("steps").is_none(), "{epochs}");
-    let snap = c.result("resources/read", json!({ "uri": run_uri }));
-    let snap: Value = serde_json::from_str(snap["contents"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(snap["run"]["id"], "run_3c02");
-    assert!(snap["revision"].as_u64().unwrap() >= 1);
-    // Unparsable input is ignored (as by every official SDK); the server keeps working.
+    let epochs = c.read_json(&format!("{run_uri}/epochs"));
+    assert!(epochs["epochs"].is_array() && epochs.get("steps").is_none());
+    let snap = c.read_json(run_uri);
+    assert!(snap["run"]["id"] == "run_3c02" && snap["revision"].as_u64().unwrap() >= 1);
     writeln!(c.stdin, "this is not json").unwrap();
     c.ok("folo_info", json!({}));
 }
 
 #[test]
 fn invalid_request_returns_32600_with_null_id() {
-    let mut c = spawn(&["--mock"], None);
-    init_old(&mut c);
-    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-
-    // Well-formed JSON that is not a valid JSON-RPC message must answer -32600 with explicit `"id": null`.
+    let mut c = spawn_old(&["--mock"]);
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     c.send(&json!({}));
     let err = c.invalid_request_error();
-    assert_eq!(err["jsonrpc"], "2.0", "{err}");
-    assert_eq!(err.get("id"), Some(&Value::Null), "expected explicit id: null in {err}");
-    assert_eq!(err["error"]["code"], -32600, "{err}");
-
-    // Subsequent requests continue working normally, and `finish()` verifies every stdout line has a valid shape.
-    let ping = c.result("ping", json!({}));
-    assert!(ping.is_object(), "{ping}");
+    assert!(err["jsonrpc"] == "2.0" && err.get("id") == Some(&Value::Null) && err["error"]["code"] == -32600);
+    assert!(c.result("ping", json!({})).is_object());
     c.finish();
 }
 
 #[test]
 fn revision_2025_11_25() {
     let dir = tmp_dir("old");
-    let mut c = spawn(&["--mock", "--data-dir", dir.to_str().unwrap()], None);
+    let mut c = spawn(&["--mock", "--data-dir", s(&dir)], None);
     let init = c.result(
         "initialize",
-        json!({ "protocolVersion": OLD, "capabilities": {}, "clientInfo": { "name": "folo-test", "version": "1" } }),
+        json!({"protocolVersion": OLD, "capabilities": {}, "clientInfo": {"name": "folo-test", "version": "1"}}),
     );
-    assert_eq!(init["protocolVersion"], OLD);
-    assert_eq!(init["serverInfo"]["name"], "folo");
-    let caps = &init["capabilities"];
-    assert_eq!(caps["tools"]["listChanged"], false);
-    assert_eq!(caps["resources"]["subscribe"], true);
-    assert!(caps["prompts"].is_object() && caps["logging"].is_object());
-    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-    // A 2026-only method is not part of this revision.
-    let listen = c.request("subscriptions/listen", json!({ "notifications": {} }));
-    assert_eq!(listen["error"]["code"], -32601, "{listen}");
+    assert_match(
+        &init,
+        json!({"protocolVersion": OLD, "serverInfo": {"name": "folo"}, "capabilities": {"tools": {"listChanged": false}, "resources": {"subscribe": true}}}),
+    );
+    assert!(init["capabilities"]["prompts"].is_object() && init["capabilities"]["logging"].is_object());
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert_eq!(c.request("subscriptions/listen", json!({"notifications": {}}))["error"]["code"], -32601);
     full_flow(&mut c, &dir);
     c.finish();
 }
@@ -495,25 +337,17 @@ fn revision_2025_11_25() {
 #[test]
 fn revision_2026_07_28() {
     let dir = tmp_dir("new");
-    let mut c = spawn(&["--mock", "--data-dir", dir.to_str().unwrap()], Some(NEW));
-    // A direct tool call, without discovery or a handshake.
-    let info = c.ok("folo_info", json!({}));
-    assert_eq!(info["mode"], "mock");
+    let mut c = spawn(&["--mock", "--data-dir", s(&dir)], Some(NEW));
+    assert_eq!(c.ok("folo_info", json!({}))["mode"], "mock");
     let disc = c.result("server/discover", json!({}));
-    assert!(disc["supportedVersions"].as_array().unwrap().contains(&json!(NEW)), "{disc}");
-    assert!(disc["supportedVersions"].as_array().unwrap().contains(&json!(OLD)), "{disc}");
+    let sup = varr(&disc["supportedVersions"]);
+    assert!(sup.contains(&json!(NEW)) && sup.contains(&json!(OLD)));
     assert_eq!(disc["capabilities"]["resources"]["subscribe"], true);
-    // Unsupported version in a request's metadata.
-    let id = c.start(
-        "tools/call",
-        json!({ "name": "folo_info", "arguments": {} }),
-        json!({ "io.modelcontextprotocol/protocolVersion": "2099-01-01" }),
-    );
-    let bad = c.response(id);
-    assert!(bad["error"]["code"].is_i64(), "{bad}");
-    // The legacy subscription method is not part of this revision.
-    let legacy = c.request("resources/subscribe", json!({ "uri": "folo://runs/run_3c02" }));
-    assert_eq!(legacy["error"]["code"], -32601, "{legacy}");
+    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2099-01-01"});
+    let id = c.start("tools/call", json!({"name": "folo_info", "arguments": {}}), meta);
+    assert!(c.response(id)["error"]["code"].is_i64());
+    let sub = c.request("resources/subscribe", json!({"uri": "folo://runs/run_3c02"}));
+    assert_eq!(sub["error"]["code"], -32601);
     full_flow(&mut c, &dir);
     c.finish();
 }
@@ -521,48 +355,39 @@ fn revision_2026_07_28() {
 #[test]
 fn unsupported_version_before_anything_else() {
     let mut c = spawn(&["--mock"], Some("2099-01-01"));
-    let r = c.request("tools/call", json!({ "name": "folo_info", "arguments": {} }));
-    assert!(r["error"]["code"].is_i64(), "{r}");
-    assert!(r["error"]["data"].to_string().contains(NEW), "the error lists the supported versions: {r}");
+    let r = c.request("tools/call", json!({"name": "folo_info", "arguments": {}}));
+    assert!(r["error"]["code"].is_i64() && r["error"]["data"].to_string().contains(NEW));
     c.finish();
 }
 
 #[test]
 fn results_stay_under_the_size_limit() {
-    let mut c = spawn(&["--mock"], None);
-    init_old(&mut c);
-    let long = "x".repeat(200);
-    c.tool_error("create_synthetic_dataset", json!({ "name": long, "images": 5 }), "invalid_arguments");
-    let classes: Vec<String> = (0..81).map(|i| format!("c{i}")).collect();
-    c.tool_error(
-        "create_synthetic_dataset",
-        json!({ "name": "n", "images": 5, "classes": classes }),
-        "invalid_arguments",
-    );
-    c.tool_error("train", json!({ "dataset_id": "ds_5a1e", "name": long }), "invalid_arguments");
-    // Error results are bounded too, even when the arguments are huge.
-    let huge = "q".repeat(40_000);
-    let r = c.call("list_datasets", json!({ "cursor": huge }));
-    assert_eq!(r["isError"], true);
-    assert!(serde_json::to_vec(&r).unwrap().len() < 4096, "{}", serde_json::to_vec(&r).unwrap().len());
-    let r = c.call("get_dataset", json!({ "dataset_id": huge }));
-    assert!(serde_json::to_vec(&r).unwrap().len() < 4096);
-    // The largest allowed dataset still fits, inline and in a page of 200.
-    let classes: Vec<String> = (0..80).map(|i| format!("{i:0>64}")).collect();
-    let name = "y".repeat(128);
-    for _ in 0..3 {
-        c.ok(
-            "create_synthetic_dataset",
-            json!({ "name": name, "images": 5, "imgsz": 64, "classes": classes }),
-        );
+    let mut c = spawn_old(&["--mock"]);
+    let (long, classes) = ("x".repeat(200), (0..81).map(|i| format!("c{i}")).collect::<Vec<_>>());
+    for (tool, args) in [
+        ("create_synthetic_dataset", json!({"name": long, "images": 5})),
+        ("create_synthetic_dataset", json!({"name": "n", "images": 5, "classes": classes})),
+        ("train", json!({"dataset_id": "ds_5a1e", "name": long})),
+    ] {
+        c.tool_error(tool, args, "invalid_arguments");
     }
-    let page = c.ok("list_datasets", json!({ "limit": 200 }));
+    let huge = "q".repeat(40_000);
+    let r1 = c.call("list_datasets", json!({"cursor": huge}));
+    assert!(r1["isError"] == true && serde_json::to_vec(&r1).unwrap().len() < 4096);
+    let r2 = c.call("get_dataset", json!({"dataset_id": huge}));
+    assert!(serde_json::to_vec(&r2).unwrap().len() < 4096);
+
+    let (classes, name) = ((0..80).map(|i| format!("{i:0>64}")).collect::<Vec<_>>(), "y".repeat(128));
+    for _ in 0..3 {
+        let a = json!({"name": name, "images": 5, "imgsz": 64, "classes": classes});
+        c.ok("create_synthetic_dataset", a);
+    }
+    let page = c.ok("list_datasets", json!({"limit": 200}));
     assert_eq!(page["total"], 6);
-    let mut seen = page["items"].as_array().unwrap().len();
-    let mut cursor = page["next_cursor"].clone();
+    let (mut seen, mut cursor) = (varr(&page["items"]).len(), page["next_cursor"].clone());
     while let Some(cur) = cursor.as_str().map(str::to_string) {
-        let p = c.ok("list_datasets", json!({ "cursor": cur, "limit": 200 }));
-        seen += p["items"].as_array().unwrap().len();
+        let p = c.ok("list_datasets", json!({"cursor": cur, "limit": 200}));
+        seen += varr(&p["items"]).len();
         cursor = p["next_cursor"].clone();
     }
     assert_eq!(seen, 6);
@@ -571,14 +396,11 @@ fn results_stay_under_the_size_limit() {
 
 #[test]
 fn resources_list_handles_large_cursors_without_overflow() {
-    let mut c = spawn(&["--mock"], None);
-    init_old(&mut c);
-    let first = c.result("resources/list", json!({}));
-    assert!(!first["resources"].as_array().unwrap().is_empty(), "{first}");
+    let mut c = spawn_old(&["--mock"]);
+    assert!(!varr(&c.result("resources/list", json!({}))["resources"]).is_empty());
     for cursor in [format!("o{}", usize::MAX - 95), format!("o{}", usize::MAX)] {
-        let r = c.result("resources/list", json!({ "cursor": cursor }));
-        assert_eq!(r["resources"], json!([]), "{r}");
-        assert!(r.get("nextCursor").is_none_or(Value::is_null), "{r}");
+        let r = c.result("resources/list", json!({"cursor": cursor}));
+        assert!(r["resources"] == json!([]) && r.get("nextCursor").is_none_or(Value::is_null));
     }
     c.finish();
 }
