@@ -376,9 +376,10 @@ impl FoloApp {
         // Short windows (the 620 px minimum): tighter rhythm and no restating helpers in the Model
         // rows, so the Schedule's controls are in view without scrolling.
         let short = window.viewport_size().height < px(700.);
-        // What Auto resolves to for this dataset, batch and length (the engine's own rule, docs/MODEL.md §8.2:
-        // rule 5 picks MuSGD at 0.01 for every run; older rules picked by run length), so
-        // the form can say which, and that the rate field is then unused. Written as every rate is (1.11×10⁻³).
+        // What Auto resolves to for this dataset, batch and length (the engine's own rule, docs/MODEL.md §8.2 &
+        // §11.5: rule 6 picks MuSGD at 0.012 on `folo2-*` from scratch and 0.01 otherwise; older rules picked by
+        // run length), so the form can say which, and that the rate field is then unused. Written as every rate is.
+        let from_scratch = self.new_run.as_ref().is_none_or(|f| f.weights.is_none());
         let auto_pick = ds.as_ref().filter(|_| opt == 0).map(|d| {
             let a = folo_nn::optim::auto_optimizer(
                 d.splits.train as usize,
@@ -392,7 +393,9 @@ impl FoloApp {
                 folo_nn::optim::OptimKind::AdamW => "AdamW",
                 folo_nn::optim::OptimKind::MuSgd => "MuSGD",
             };
-            (kind, crate::ui::fmt_lr(a.lr0))
+            let lr0 =
+                if model_arch.is_v2() && from_scratch { folo_nn::optim::AUTO_V2_SCRATCH_LR0 } else { a.lr0 };
+            (kind, crate::ui::fmt_lr(lr0))
         });
         // The adapter behind the chosen GPU (or GPU 0 for Auto), named as the other screens name it.
         let selected_gpu_idx = gpu_index(&device_val);

@@ -60,14 +60,17 @@ fn resolved_names_the_musgd_step_weights() {
     assert_eq!(ResolvedOptim::from_run_config(&file).unwrap().musgd, None);
 }
 
-/// `auto` rule 5 picks MuSGD's step weights: 0.5 / 0.5 from scratch, `musgd.*` (0.2 / 1.0) for a run that starts
+/// `auto` rule 5+ picks MuSGD's step weights: 0.5 / 0.5 from scratch, `musgd.*` (0.2 / 1.0) for a run that starts
 /// from weights and for any explicit `musgd` or older rule; `transfer` is missing (false) in older configs.
 #[test]
 fn auto_rule_5_musgd_weights() {
     use folo_nn::optim::{AUTO_MUSGD_SCRATCH_WEIGHTS, MuSgdWeights};
     let cfg = TrainConfig { epochs: 30, batch: 16, ..TrainConfig::default() };
-    assert_eq!(cfg.auto_rule, 5);
+    assert_eq!(cfg.auto_rule, AUTO_RULE);
     assert_eq!(cfg.resolve_optimizer(2000, 80).musgd, AUTO_MUSGD_SCRATCH_WEIGHTS);
+    let rule5 = TrainConfig { auto_rule: 5, ..cfg.clone() };
+    assert_eq!(rule5.resolve_optimizer(2000, 80).musgd, AUTO_MUSGD_SCRATCH_WEIGHTS);
+    assert_eq!(rule5.resolve_optimizer(2000, 80).lr0, 0.01);
     let tuned = TrainConfig { transfer: true, ..cfg.clone() };
     assert_eq!(tuned.resolve_optimizer(2000, 80).musgd, MuSgdWeights::default());
     let rule4 = TrainConfig { auto_rule: 4, ..cfg.clone() };
@@ -79,6 +82,71 @@ fn auto_rule_5_musgd_weights() {
     let mut old = serde_json::to_value(&tuned).unwrap();
     old.as_object_mut().unwrap().remove("transfer");
     assert!(!serde_json::from_value::<TrainConfig>(old).unwrap().transfer);
+}
+
+/// FOLO v2 training recipe (`for_arch`, `for_arch_and_optimizer`, `from_api_with_arch`) and `auto_rule = 6`:
+/// v1 (`folo-*`) stays unchanged, `folo2-*` gets GeoMuon + eps_free + scale-matched R-PIoU + cautious decoupled WD
+/// (omitting SGD/MuSGD-only cautious WD for AdamW), and `auto_rule = 6` uses `lr0 = 0.012` for `folo2-*` from
+/// scratch while keeping `0.01` for v1, transfer runs, and `auto_rule <= 5`.
+#[test]
+fn folo2_recipe_defaults_and_auto_rule_6() {
+    use folo_nn::optim::{AUTO_MUSGD_SCRATCH_WEIGHTS, AUTO_V2_SCRATCH_LR0, MuSgdWeights};
+    assert_eq!(TrainConfig::for_arch("folo-n"), TrainConfig::default());
+
+    let v2 = TrainConfig::for_arch("folo2-n");
+    assert!(v2.is_v2());
+    assert_eq!(v2.musgd.geo, MuonGeoMode::Geo);
+    assert!(v2.loss.tal.eps_free);
+    assert_eq!(v2.loss.box_loss, BoxLossKind::Rpiou);
+    assert_eq!(v2.loss.box_gain, FOLO2_RPIOU_BOX_GAIN);
+    assert!(v2.decoupled_wd);
+    assert!(v2.cautious_wd);
+    assert_eq!(v2.weight_decay, FOLO2_CAUTIOUS_WEIGHT_DECAY);
+    assert_eq!(v2.wd_eff, None);
+    assert_eq!(v2.effective_wd(v2.accumulate()), FOLO2_CAUTIOUS_WEIGHT_DECAY);
+
+    // `auto_rule = 6`: folo2 scratch uses 0.012; folo2 transfer, v1, and legacy rules keep 0.01.
+    let v2_scratch = v2.resolve_optimizer(20_000, 80);
+    assert_eq!(v2_scratch.kind, OptimKind::MuSgd);
+    assert_eq!(v2_scratch.lr0, AUTO_V2_SCRATCH_LR0);
+    assert_eq!(v2_scratch.musgd, AUTO_MUSGD_SCRATCH_WEIGHTS);
+
+    let v2_transfer = TrainConfig { transfer: true, ..v2.clone() }.resolve_optimizer(205, 3);
+    assert_eq!(v2_transfer.lr0, 0.01);
+    assert_eq!(v2_transfer.musgd, MuSgdWeights::default());
+
+    let v2_rule5 = TrainConfig { auto_rule: 5, ..v2.clone() }.resolve_optimizer(20_000, 80);
+    assert_eq!(v2_rule5.lr0, 0.01);
+    assert_eq!(v2_rule5.musgd, AUTO_MUSGD_SCRATCH_WEIGHTS);
+
+    let v1_scratch = TrainConfig::for_arch("folo-n").resolve_optimizer(20_000, 80);
+    assert_eq!(v1_scratch.lr0, 0.01);
+    assert_eq!(v1_scratch.musgd, AUTO_MUSGD_SCRATCH_WEIGHTS);
+
+    // Explicit AdamW on folo2 must not enable SGD/MuSGD-only cautious_wd or 0.004 decoupled WD.
+    let v2_adam = TrainConfig::for_arch_and_optimizer("folo2-s", OptimizerChoice::Adamw);
+    assert_eq!(v2_adam.musgd.geo, MuonGeoMode::Geo);
+    assert!(v2_adam.loss.tal.eps_free);
+    assert_eq!(v2_adam.loss.box_loss, BoxLossKind::Rpiou);
+    assert_eq!(v2_adam.loss.box_gain, FOLO2_RPIOU_BOX_GAIN);
+    assert!(!v2_adam.decoupled_wd);
+    assert!(!v2_adam.cautious_wd);
+    assert_eq!(v2_adam.weight_decay, 0.0005);
+
+    // `from_api_with_arch` applies the exact same recipe for `folo2-*`.
+    let api: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
+    let api_v2 = TrainConfig::from_api_with_arch(&api, Some("folo2-n")).unwrap();
+    assert_eq!(api_v2.musgd.geo, MuonGeoMode::Geo);
+    assert_eq!(api_v2.loss.box_loss, BoxLossKind::Rpiou);
+    assert_eq!(api_v2.loss.box_gain, FOLO2_RPIOU_BOX_GAIN);
+    assert!(api_v2.loss.tal.eps_free && api_v2.decoupled_wd && api_v2.cautious_wd);
+    assert_eq!(api_v2.weight_decay, FOLO2_CAUTIOUS_WEIGHT_DECAY);
+
+    let mut api_adam = api;
+    api_adam.optimizer = folo_api::Optimizer::Adamw;
+    let api_v2_adam = TrainConfig::from_api_with_arch(&api_adam, Some("folo2-n")).unwrap();
+    assert!(!api_v2_adam.cautious_wd && !api_v2_adam.decoupled_wd);
+    assert_eq!(api_v2_adam.weight_decay, 0.0005);
 }
 
 /// `warmup_floor`: 0 by default, so `warmup_epochs` alone sets the warmup (a 205-image fine-tune, 4 steps per

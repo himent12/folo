@@ -17,11 +17,17 @@ pub(super) fn config_of(
     arch: String,
     default_head: folo_vision::model::HeadMode,
 ) -> TrainConfig {
+    let optimizer = match args.optimizer {
+        OptimizerArg::Auto => OptimizerChoice::Auto,
+        OptimizerArg::Sgd => OptimizerChoice::Sgd,
+        OptimizerArg::Adamw => OptimizerChoice::Adamw,
+        OptimizerArg::Musgd => OptimizerChoice::Musgd,
+    };
+    let base = TrainConfig::for_arch_and_optimizer(arch, optimizer);
     TrainConfig {
         name,
         dataset,
         data_format: crate::dataset::format_of(args.format),
-        arch,
         epochs: args.epochs,
         batch: args.batch.fixed_or_default() as usize,
         auto_batch: args.batch.is_auto(),
@@ -30,12 +36,6 @@ pub(super) fn config_of(
             .unwrap_or(folo_vision::train::DEFAULT_AUTO_BATCH_UTILIZATION),
         imgsz: args.imgsz,
         device: args.device.clone(),
-        optimizer: match args.optimizer {
-            OptimizerArg::Auto => OptimizerChoice::Auto,
-            OptimizerArg::Sgd => OptimizerChoice::Sgd,
-            OptimizerArg::Adamw => OptimizerChoice::Adamw,
-            OptimizerArg::Musgd => OptimizerChoice::Musgd,
-        },
         lr0: folo_vision::train::f32_decimal(args.lr0),
         lrf: args.lrf,
         cos_lr: args.cos_lr,
@@ -55,7 +55,7 @@ pub(super) fn config_of(
             close_mosaic: args.close_mosaic,
             ..AugmentConfig::default()
         },
-        ..TrainConfig::default()
+        ..base
     }
 }
 
@@ -81,6 +81,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         CliError::new(ExitCode::Usage, "invalid_config", msg)
             .hint("--set takes KEY=VALUE with a key of the run's config.json `train` object, e.g. --set momentum=0.9")
     };
+    let prev_optimizer = cfg.optimizer;
+    let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
     // Ensure optional/skip-if-default Wave-7 keys are discoverable via `--set` while keeping default checkpoint
     // JSON clean when unset.
@@ -95,7 +97,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         let Some((key, raw)) = s.split_once('=') else {
             return Err(bad(format!("--set {s}: expected KEY=VALUE")));
         };
-        if let Some((k, flag)) = FLAG_ONLY_KEYS.iter().find(|(k, _)| *k == key.trim()) {
+        let key_trimmed = key.trim();
+        if let Some((k, flag)) = FLAG_ONLY_KEYS.iter().find(|(k, _)| *k == key_trimmed) {
             return Err(CliError::new(
                 ExitCode::Usage,
                 "invalid_config",
@@ -103,8 +106,9 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             )
             .hint(format!("use {flag} instead of --set {k}=...")));
         }
+        explicit_keys.insert(key_trimmed.to_string());
         let mut slot = &mut v;
-        for part in key.trim().split('.') {
+        for part in key_trimmed.split('.') {
             let keys = slot.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "));
             slot = match slot.get_mut(part) {
                 Some(next) => next,
@@ -119,7 +123,23 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         let value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!(raw.trim()));
         merge(slot, value).map_err(|path| bad(format!("--set {key}: no training key `{path}`")))?;
     }
-    serde_json::from_value(v).map_err(|e| bad(format!("--set: {e}")))
+    let mut out: TrainConfig = serde_json::from_value(v).map_err(|e| bad(format!("--set: {e}")))?;
+    // When `--set optimizer=...` switches optimizer on a `folo2-*` run, align any untouched optimizer-dependent
+    // weight-decay defaults (e.g. clearing SGD/MuSGD-only `cautious_wd` when switching to `adamw`) while keeping
+    // any explicitly supplied decay overrides.
+    if out.is_v2() && out.optimizer != prev_optimizer {
+        let target = TrainConfig::for_arch_and_optimizer(out.arch.clone(), out.optimizer);
+        if !explicit_keys.contains("decoupled_wd") {
+            out.decoupled_wd = target.decoupled_wd;
+        }
+        if !explicit_keys.contains("cautious_wd") {
+            out.cautious_wd = target.cautious_wd;
+        }
+        if !explicit_keys.contains("weight_decay") {
+            out.weight_decay = target.weight_decay;
+        }
+    }
+    Ok(out)
 }
 
 /// `value` written into `slot`: an object into an object key by key (keys it leaves out keep their values), anything

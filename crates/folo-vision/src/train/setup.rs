@@ -359,7 +359,8 @@ impl Trainer {
                     }
                     None => (None, None, None),
                 };
-                let orig_eff_wd = cfg.effective_wd(cfg.accumulate());
+                let pre_kind = cfg.resolve_optimizer(n_train, nc).kind;
+                let orig_eff_wd = cfg.resolved_wd_mode(pre_kind, cfg.accumulate()).2;
                 let mut req = super::AutoBatchRequest::from_train_config(
                     &cfg,
                     nc,
@@ -388,7 +389,10 @@ impl Trainer {
                 cfg.val_batch = plan.chosen_val_batch;
                 // Preserve the original effective weight decay whenever auto-batch alters `(batch, nbs, accumulate)`
                 // so regularization strength stays invariant alongside the effective batch size.
-                if cfg.wd_eff.is_none() && (cfg.effective_wd(plan.grad_accum) - orig_eff_wd).abs() > 1e-12 {
+                let post_kind = cfg.resolve_optimizer(n_train, nc).kind;
+                if cfg.wd_eff.is_none()
+                    && (cfg.resolved_wd_mode(post_kind, plan.grad_accum).2 - orig_eff_wd).abs() > 1e-12
+                {
                     cfg.wd_eff = Some(orig_eff_wd);
                 }
                 pending_logs.push((LogLevel::Info, plan.summary_line()));
@@ -480,7 +484,9 @@ impl Trainer {
             None => None,
         };
 
-        if resolved.kind == OptimKind::AdamW && cfg.cautious_wd {
+        let accumulate = cfg.accumulate();
+        let (decoupled_wd, cautious_wd, wd) = cfg.resolved_wd_mode(resolved.kind, accumulate);
+        if resolved.kind == OptimKind::AdamW && cautious_wd {
             return Err(Error::Config("cautious_wd is supported for SGD and MuSGD only, not AdamW".into()));
         }
         if resolved.kind != OptimKind::MuSgd && cfg.cls_lr_close_scale != 1.0 {
@@ -489,14 +495,12 @@ impl Trainer {
             ));
         }
 
-        let accumulate = cfg.accumulate();
-        let wd = cfg.effective_wd(accumulate);
         let std_groups = StandardGroups::from_module(&model);
         let apply_wd_mode = |mut gs: Vec<folo_nn::optim::ParamGroup>| {
-            if cfg.decoupled_wd || cfg.cautious_wd {
+            if decoupled_wd || cautious_wd {
                 for g in &mut gs {
-                    g.decoupled_wd = cfg.decoupled_wd;
-                    g.cautious_wd = cfg.cautious_wd;
+                    g.decoupled_wd = decoupled_wd;
+                    g.cautious_wd = cautious_wd;
                 }
             }
             gs

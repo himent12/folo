@@ -224,7 +224,7 @@ pub(super) fn initial_logs(f: &RunFixture, arch: ModelArch, created: i64) -> Vec
     let c = &f.run.config;
     let r = f.run.resolved.clone().unwrap_or_else(|| {
         let nc = f.run.dataset.as_ref().map_or(1, |d| d.classes.len().max(1));
-        resolve(c, f.run.steps_per_epoch * c.batch.max(1) as u64, nc)
+        resolve(c, arch, f.run.steps_per_epoch * c.batch.max(1) as u64, nc)
     });
     let m = arch.train_params_f64() / 1e6;
     let params = if m < 10.0 { format!("{m:.2} M") } else { format!("{m:.1} M") };
@@ -293,7 +293,13 @@ pub(super) fn initial_logs(f: &RunFixture, arch: ModelArch, created: i64) -> Vec
         .collect()
 }
 
-pub(super) fn resolve(config: &TrainConfig, train_images: u64, classes: usize) -> ResolvedTrain {
+/// The settings a run resolves to, as the trainer would (docs/MODEL.md §8.2, §8.4 and §11.5).
+pub(super) fn resolve(
+    config: &TrainConfig,
+    model_arch: ModelArch,
+    train_images: u64,
+    classes: usize,
+) -> ResolvedTrain {
     let (nbs, batch) = (64u32, config.batch.max(1));
     let accumulate = ((nbs as f64 / batch as f64).round() as u32).max(1);
     let spe = train_images.div_ceil(batch as u64).max(1).div_ceil(accumulate as u64);
@@ -301,6 +307,7 @@ pub(super) fn resolve(config: &TrainConfig, train_images: u64, classes: usize) -
         Optimizer::Sgd => (ResolvedOptimizer::Sgd, config.lr0 as f64, 0.937, 0.1),
         Optimizer::Adamw => (ResolvedOptimizer::Adamw, config.lr0 as f64, 0.937, 0.1),
         Optimizer::Musgd => (ResolvedOptimizer::Musgd, config.lr0 as f64, 0.937, 0.1),
+        // The engine's own rule (docs/MODEL.md §8.2 & §11.5); the real server refuses an unknown optimizer.
         Optimizer::Auto | Optimizer::Unknown => {
             let a = folo_nn::optim::auto_optimizer(
                 train_images as usize,
@@ -314,13 +321,19 @@ pub(super) fn resolve(config: &TrainConfig, train_images: u64, classes: usize) -
                 folo_nn::optim::OptimKind::AdamW => ResolvedOptimizer::Adamw,
                 folo_nn::optim::OptimKind::MuSgd => ResolvedOptimizer::Musgd,
             };
-            (kind, a.lr0, a.momentum, a.warmup_bias_lr)
+            let lr0 = if model_arch.is_v2() && config.weights.is_none() {
+                folo_nn::optim::AUTO_V2_SCRATCH_LR0
+            } else {
+                a.lr0
+            };
+            (kind, lr0, a.momentum, a.warmup_bias_lr)
         }
     };
     let (ema_decay, ema_tau) = match config.weights {
         Some(_) => folo_nn::ema_for_run(config.epochs as u64 * spe, 0.25),
         None => (folo_nn::EMA_DECAY, folo_nn::EMA_TAU),
     };
+    // MuSGD's step weights: `auto` from scratch takes rule 5+'s, anything else the configured default.
     let musgd = (optimizer == ResolvedOptimizer::Musgd).then(|| {
         let w = if config.optimizer != Optimizer::Musgd && config.weights.is_none() {
             folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS
@@ -329,6 +342,11 @@ pub(super) fn resolve(config: &TrainConfig, train_images: u64, classes: usize) -
         };
         folo_api::ResolvedMusgd { muon: w.muon, sgd: w.sgd, cls_lr: folo_vision::train::MUSGD_CLS_LR_FACTOR }
     });
+    let base_wd = if model_arch.is_v2() && optimizer != ResolvedOptimizer::Adamw {
+        folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY
+    } else {
+        0.0005
+    };
     ResolvedTrain {
         optimizer,
         lr0,
@@ -336,7 +354,7 @@ pub(super) fn resolve(config: &TrainConfig, train_images: u64, classes: usize) -
         cos_lr: false,
         momentum,
         betas: (optimizer == ResolvedOptimizer::Adamw).then_some([momentum, 0.999]),
-        weight_decay: 0.0005 * batch as f64 * accumulate as f64 / nbs as f64,
+        weight_decay: base_wd * batch as f64 * accumulate as f64 / nbs as f64,
         batch,
         accumulate,
         nbs,
@@ -401,13 +419,15 @@ impl MockBackend {
         let mut runs = self.runs.lock().unwrap();
         let id = format!("run_{:04x}", hash(&format!("{}{}", config.name, runs.len())) & 0xFFFF);
         let spe = (ds.ds.splits.train / config.batch.max(1) as u64).max(1);
-        let lr0 = resolve(&config, ds.ds.splits.train, ds.ds.classes.len()).lr0 as f32;
-        let curve = Curve::new(hash(&id), &config, spe, lr0, 0.66, 380.0, ds.ds.classes.len() as u32);
+        let resolved = resolve(&config, model_arch, ds.ds.splits.train, ds.ds.classes.len());
+        let curve =
+            Curve::new(hash(&id), &config, spe, resolved.lr0 as f32, 0.66, 380.0, ds.ds.classes.len() as u32);
         let now = self.sim_now();
         let now_str = time::format(now);
         let rds = Some(RunDataset { name: ds.ds.name.clone(), classes: ds.ds.classes.clone() });
         let mut f = RunFixture::new(id.clone(), config, RunStatus::Running, now_str.clone(), spe, curve, rds);
         f.run.started = Some(now_str);
+        f.run.resolved = target.is_none().then_some(resolved);
         if let Some((compute, conn, offer)) = target {
             let base =
                 super::cloud::launch_state(&id, &compute, &conn.provider, offer, conn.provider == "runpod");
@@ -454,5 +474,57 @@ impl MockBackend {
             .collect::<Vec<_>>()
             .join(" ");
         CliCommand { cli, argv }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::ModelArch;
+
+    #[test]
+    fn resolve_matches_v2_rule6_and_cautious_wd_defaults() {
+        let mut cfg: TrainConfig =
+            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_8f2c", "batch": 8, "epochs": 30 }))
+                .unwrap();
+
+        let v1 = resolve(&cfg, ModelArch::v1(Arch::N), 1000, 3);
+        assert_eq!(v1.optimizer, ResolvedOptimizer::Musgd);
+        assert!((v1.lr0 - 0.01).abs() < 1e-12);
+        assert!((v1.weight_decay - 0.0005).abs() < 1e-12);
+
+        let v2_scratch = resolve(&cfg, ModelArch::v2(Arch::N), 1000, 3);
+        assert_eq!(v2_scratch.optimizer, ResolvedOptimizer::Musgd);
+        assert!((v2_scratch.lr0 - folo_nn::optim::AUTO_V2_SCRATCH_LR0).abs() < 1e-12);
+        assert!((v2_scratch.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+        let ms = v2_scratch.musgd.unwrap();
+        assert_eq!((ms.muon, ms.sgd), (0.5, 0.5));
+
+        cfg.weights = Some("m_7c12".into());
+        let v2_transfer = resolve(&cfg, ModelArch::v2(Arch::N), 1000, 3);
+        assert!((v2_transfer.lr0 - 0.01).abs() < 1e-12);
+        assert!((v2_transfer.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+        let mt = v2_transfer.musgd.unwrap();
+        assert_eq!((mt.muon, mt.sgd), (0.2, 1.0));
+
+        cfg.weights = None;
+        cfg.optimizer = Optimizer::Adamw;
+        let v2_adamw = resolve(&cfg, ModelArch::v2(Arch::N), 1000, 3);
+        assert_eq!(v2_adamw.optimizer, ResolvedOptimizer::Adamw);
+        assert!((v2_adamw.weight_decay - 0.0005).abs() < 1e-12);
+
+        // Creating a local v2 mock run populates `Run.resolved` immediately for the Config panel.
+        let mock = MockBackend::new(0, true);
+        let req: TrainConfig = serde_json::from_value(serde_json::json!({
+            "dataset_id": "ds_8f2c",
+            "name": "v2-created",
+            "batch": 8,
+            "epochs": 10
+        }))
+        .unwrap();
+        let created = mock.create_run_inner(req, Some("folo2-n")).unwrap();
+        let cr = created.resolved.expect("local created mock run populates resolved");
+        assert!((cr.lr0 - folo_nn::optim::AUTO_V2_SCRATCH_LR0).abs() < 1e-12);
+        assert!((cr.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
     }
 }

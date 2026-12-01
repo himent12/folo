@@ -584,7 +584,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 // TrainConfig (only dataset_id is required; the rest shows the defaults)
 { "name": "", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100, "batch": 16, "imgsz": 640,
   "device": "auto",            // auto | cpu | gpu:<n>
-  "optimizer": "auto",         // auto | sgd | adamw | musgd (docs/MODEL.md §8.2)
+  "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 6: MuSGD at 0.012 on folo2-* from scratch, 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
   "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n-coco" too);
                                // the run then trains the weights' architecture, whatever `arch` says
   "augment": { "mosaic": 1.0, "mixup": 0.0, "hsv": [0.015, 0.7, 0.4], "fliplr": 0.5, "scale": 0.5, "translate": 0.1,
@@ -672,7 +672,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
                                // shorter window (`ema_run_fraction` of its optimizer steps; a resumed run: the
                                // pair its checkpoint stored); left out for a run without an EMA and by older servers
   "musgd": { "muon": 0.5, "sgd": 0.5, "cls_lr": 3 } }  // MuSGD only: the step weights the run trains with (`auto`
-                               // rule 5: 0.5 / 0.5 from scratch, else the configured `musgd`, 0.2 / 1.0 by default)
+                               // rule 5+: 0.5 / 0.5 from scratch, else the configured `musgd`, 0.2 / 1.0 by default)
                                // and the class-head LR factor; left out by older servers and for runs recorded
                                // before the field
 // Run.resolved is set when the trainer is built (by the time the `running` status is sent: fetch the run then),
@@ -819,10 +819,12 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   `--set warmup_floor=100`, the warmup floor it trained with; a command that starts from weights (`--weights`)
   for a fine-tune made before `ema_run_fraction` existed ends with `--set ema_run_fraction=0`, the EMA window it
   trained with (a command without `--weights` trains from scratch and gets no such pin, so it cannot repeat a
-  fine-tune's scaled EMA); an `auto` rule-5 run that trained from pretrained
+  fine-tune's scaled EMA); an `auto` rule-5+ run that trained from pretrained
   weights (`transfer`) but whose command has no `--weights` (a run continued from an imported checkpoint) ends with
   `--set auto_rule=4` (and `--set musgd.muon=.. --set musgd.sgd=..` when its weights were not the defaults), which
-  resolves the same optimizer with the MuSGD step weights it used (docs/MODEL.md §8.2).
+  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2); and a
+  `folo2-*` run whose recorded recipe keys or explicit `wd_eff` differ from current v2 defaults pins each difference
+  with `--set` (docs/MODEL.md §11.5).
   A run whose optimizer this
   server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a command that would train `auto`. `cli` is quoted for PowerShell,
   as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled

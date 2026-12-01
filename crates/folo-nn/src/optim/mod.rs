@@ -774,7 +774,11 @@ pub struct AutoChoice {
 
 /// The current version of the `auto` rule (docs/MODEL.md §8.2). A run's settings record the rule it started with
 /// (`TrainConfig.auto_rule`), so a resume keeps it; settings written before the key existed mean rule 1.
-pub const AUTO_RULE: u32 = 5;
+pub const AUTO_RULE: u32 = 6;
+
+/// Rule 6's base LR for a FOLO v2 (`folo2-*`) run trained from scratch under `optimizer: auto`
+/// (docs/MODEL.md §8.2, §11.5). Transfer runs (`transfer = true`) and v1 (`folo-*`) runs keep `0.01`.
+pub const AUTO_V2_SCRATCH_LR0: f64 = 0.012;
 
 /// Rule 5's MuSGD step weights for a run from scratch (the `muon` / `sgd` defaults of Ultralytics' `MuSGD` class,
 /// which its trainer overrides to 0.2 / 1.0): on the COCO proxy folo-n trains to 0.1234 AP with them against 0.1135
@@ -803,9 +807,11 @@ pub fn auto_optimizer(
     auto_optimizer_rule(AUTO_RULE, n_train, batch, nbs, epochs, num_classes)
 }
 
-/// docs/MODEL.md §8.2 `auto` by rule version. Rules 5 and 4 resolve the same optimizer here (rule 5 also picks
-/// MuSGD's step weights, [`AUTO_MUSGD_SCRATCH_WEIGHTS`] from scratch, which the trainer applies). Rule 4: MuSGD at `lr0 = 0.01`, momentum 0.937
-/// ([`AUTO_MUSGD_MOMENTUM`]) and `warmup_bias_lr = 0.1` ([`AUTO_MUSGD_WARMUP_BIAS_LR`]) for every run. Rules 1 to 3:
+/// docs/MODEL.md §8.2 `auto` by rule version. Rules 6, 5 and 4 resolve the same base optimizer here (rule 5 also
+/// picks MuSGD's step weights, [`AUTO_MUSGD_SCRATCH_WEIGHTS`] from scratch, and rule 6 raises `lr0` to
+/// [`AUTO_V2_SCRATCH_LR0`] for `folo2-*` runs from scratch, both applied by the trainer). Rule 4: MuSGD at
+/// `lr0 = 0.01`, momentum 0.937 ([`AUTO_MUSGD_MOMENTUM`]) and `warmup_bias_lr = 0.1` ([`AUTO_MUSGD_WARMUP_BIAS_LR`])
+/// for every run. Rules 1 to 3:
 /// `iterations = ceil(n_train / max(batch, nbs)) · epochs`; above 10000, SGD at `lr0 = 0.01` (rules 1 and 2) or
 /// MuSGD at `lr0 = 0.01` (rule 3, the reference trainer's choice since Ultralytics 8.4), else AdamW at
 /// `round(0.002 · 5 / (4 + nc), 6)` (rule 1, the reference trainer's), raised to at least [`AUTO_ADAMW_MIN_LR0`]

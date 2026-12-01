@@ -218,9 +218,14 @@ impl MockBackend {
         let runs: Vec<RunFixture> = specs
             .into_iter()
             .map(|s| {
+                let run_arch = if s.id == "run_d204" {
+                    ModelArch::v2(s.config.arch)
+                } else {
+                    ModelArch::v1(s.config.arch)
+                };
                 let ds = datasets.iter().find(|d| d.ds.id == s.config.dataset_id);
                 let nc = ds.map_or(5, |d| d.ds.classes.len());
-                let resolved = resolve(&s.config, s.spe * s.config.batch as u64, nc);
+                let resolved = resolve(&s.config, run_arch, s.spe * s.config.batch as u64, nc);
                 let curve = Curve::new(
                     hash(s.id),
                     &s.config,
@@ -279,11 +284,6 @@ impl MockBackend {
                     f.live = (s.status == S::Running && !frozen).then_some((s.step, now));
                     f.run.queue_position = (s.status == S::Queued).then_some(1);
                 }
-                let run_arch = if f.run.id == "run_d204" {
-                    ModelArch::v2(f.run.config.arch)
-                } else {
-                    ModelArch::v1(f.run.config.arch)
-                };
                 f.logs = initial_logs(&f, run_arch, created);
                 f
             })

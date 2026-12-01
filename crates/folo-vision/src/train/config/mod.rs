@@ -2,18 +2,29 @@
 
 use folo_core::Device;
 use folo_data::AugmentConfig;
-use folo_nn::optim::{AUTO_RULE, OptimContract, OptimKind, auto_optimizer_rule, effective_weight_decay};
+use folo_nn::optim::{
+    AUTO_RULE, AUTO_V2_SCRATCH_LR0, MuonGeoMode, OptimContract, OptimKind, auto_optimizer_rule,
+    effective_weight_decay,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::loss::LossConfig;
+use crate::loss::{BoxLossKind, LossConfig};
 use crate::model::HeadMode;
+
+/// Default box loss gain paired with [`BoxLossKind::Rpiou`] in the FOLO v2 training recipe (docs/MODEL.md §11.5).
+/// `R-PIoU` has ~1.45× larger raw loss magnitude than `CIoU`; `5.5` matches `CIoU`'s balance against `cls`/`dfl`.
+pub const FOLO2_RPIOU_BOX_GAIN: f32 = 5.5;
+
+/// Default cautious decoupled weight decay for the FOLO v2 training recipe on SGD/MuSGD (docs/MODEL.md §11.5).
+pub const FOLO2_CAUTIOUS_WEIGHT_DECAY: f64 = 0.004;
 
 /// `optimizer`: `auto`, `sgd`, `adamw` or `musgd` (docs/MODEL.md §8.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OptimizerChoice {
-    /// MuSGD at lr0 0.01 for every run (`auto_rule` 5 and 4; rules 1 to 3 picked AdamW for short runs), §8.2.
+    /// MuSGD for every run (`auto_rule` 4–6; rules 1 to 3 picked AdamW for short runs; rule 6 raises `lr0` to
+    /// `0.012` for `folo2-*` from scratch), §8.2.
     #[default]
     Auto,
     /// SGD with Nesterov momentum.
@@ -51,10 +62,12 @@ pub struct TrainConfig {
     pub device: String,
     /// Optimizer.
     pub optimizer: OptimizerChoice,
-    /// Version of the `auto` rule (MODEL.md §8.2): 5, the current one, is 4 (MuSGD for every run, momentum 0.937,
-    /// bias warmup from 0.1) with MuSGD step weights 0.5 / 0.5 from scratch; 3 picks MuSGD for long runs and AdamW
-    /// (`lr0` floored at 0.001) for short ones; 2 picks SGD for long runs; 1 is the reference fit without the floor,
-    /// with SGD. Missing in configs from before it: 1, so a run resumes with the rule it started with.
+    /// Version of the `auto` rule (MODEL.md §8.2): 6, the current one, is 5 with `lr0 = 0.012` for `folo2-*`
+    /// runs from scratch (`transfer = false`; v1 and `folo2-*` transfer runs keep `0.01`); 5 is 4 (MuSGD for
+    /// every run, momentum 0.937, bias warmup from 0.1) with MuSGD step weights 0.5 / 0.5 from scratch; 3 picks
+    /// MuSGD for long runs and AdamW (`lr0` floored at 0.001) for short ones; 2 picks SGD for long runs; 1 is the
+    /// reference fit without the floor, with SGD. Missing in configs from before it: 1, so a run resumes with the
+    /// rule it started with.
     #[serde(default = "legacy_auto_rule")]
     pub auto_rule: u32,
     /// Base LR (ignored by `auto`).
@@ -123,7 +136,7 @@ pub struct TrainConfig {
     /// Missing in configs from before it: the §7 defaults.
     pub loss: LossConfig,
     /// MuSGD's step weights, class-branch LR factor and orthogonalisation schedule (docs/MODEL.md §8.2); used only
-    /// when the run resolves to MuSGD (under `auto` rule 5 the step weights are `auto`'s, see
+    /// when the run resolves to MuSGD (under `auto` rule 5+ the step weights are `auto`'s, see
     /// [`TrainConfig::resolve_optimizer`]). Missing in configs from before it: the §8.2 defaults with legacy `ns5`
     /// orthogonalisation so older runs resume with legacy `ns5`.
     #[serde(default = "legacy_musgd_config")]
@@ -314,30 +327,68 @@ pub struct ResolvedOptim {
 }
 
 impl TrainConfig {
+    /// Default training configuration for `arch` (`"folo-*"` or `"folo2-*"`).
+    ///
+    /// For v1 (`folo-*`), identical to [`TrainConfig::default`] with `arch` set. For FOLO v2 (`folo2-*`),
+    /// enables the verified v2 training recipe (docs/MODEL.md §11.5):
+    /// - `musgd.geo = MuonGeoMode::Geo` (eliminates `WsQARepConv3x3` `w3x1`/`w1x3` aspect anisotropy),
+    /// - `loss.tal.eps_free = true` (eliminates early-epoch TAL soft-target attenuation),
+    /// - `loss.box_loss = BoxLossKind::Rpiou` with scale-matched `loss.box_gain = 5.5` ([`FOLO2_RPIOU_BOX_GAIN`]),
+    /// - `decoupled_wd = true`, `cautious_wd = true`, `weight_decay = 0.004` ([`FOLO2_CAUTIOUS_WEIGHT_DECAY`]).
+    pub fn for_arch(arch: impl Into<String>) -> Self {
+        Self::for_arch_and_optimizer(arch, OptimizerChoice::Auto)
+    }
+
+    /// Like [`TrainConfig::for_arch`], respecting an explicit [`OptimizerChoice`] so [`OptimizerChoice::Adamw`]
+    /// does not enable SGD/MuSGD-only `cautious_wd` or `0.004` decoupled weight decay.
+    pub fn for_arch_and_optimizer(arch: impl Into<String>, optimizer: OptimizerChoice) -> Self {
+        let arch = arch.into();
+        let mut cfg = TrainConfig { arch, optimizer, ..TrainConfig::default() };
+        if cfg.is_v2() {
+            cfg.musgd.geo = MuonGeoMode::Geo;
+            cfg.loss.tal.eps_free = true;
+            cfg.loss.box_loss = BoxLossKind::Rpiou;
+            cfg.loss.box_gain = FOLO2_RPIOU_BOX_GAIN;
+            if optimizer != OptimizerChoice::Adamw {
+                cfg.decoupled_wd = true;
+                cfg.cautious_wd = true;
+                cfg.weight_decay = FOLO2_CAUTIOUS_WEIGHT_DECAY;
+            }
+        }
+        cfg
+    }
+
     /// The API.md `TrainConfig` mapped onto the trainer's: the shared fields are copied, the augmentation fields
     /// it names override [`AugmentConfig::default`], and every recipe key keeps its MODEL.md default. An
     /// optimizer this build does not know ([`folo_api::Optimizer::Unknown`]) is [`Error::Config`].
     pub fn from_api(c: &folo_api::TrainConfig) -> Result<Self> {
+        Self::from_api_with_arch(c, None)
+    }
+
+    /// Like [`TrainConfig::from_api`], with an optional architecture override (e.g. `"folo2-n"`) so `folo2-*`
+    /// runs receive the v2 recipe defaults of [`TrainConfig::for_arch_and_optimizer`].
+    pub fn from_api_with_arch(c: &folo_api::TrainConfig, arch_override: Option<&str>) -> Result<Self> {
+        let optimizer = match c.optimizer {
+            folo_api::Optimizer::Auto => OptimizerChoice::Auto,
+            folo_api::Optimizer::Sgd => OptimizerChoice::Sgd,
+            folo_api::Optimizer::Adamw => OptimizerChoice::Adamw,
+            folo_api::Optimizer::Musgd => OptimizerChoice::Musgd,
+            folo_api::Optimizer::Unknown => {
+                return Err(Error::Config(
+                    "optimizer: unknown value (this build knows auto, sgd, adamw and musgd)".into(),
+                ));
+            }
+        };
+        let arch = arch_override.unwrap_or_else(|| c.arch.as_str());
+        let base = Self::for_arch_and_optimizer(arch, optimizer);
         let a = &c.augment;
         Ok(TrainConfig {
             name: c.name.clone(),
             dataset: c.dataset_id.clone(),
-            arch: c.arch.as_str().to_string(),
             epochs: c.epochs,
             batch: c.batch as usize,
             imgsz: c.imgsz,
             device: c.device.clone(),
-            optimizer: match c.optimizer {
-                folo_api::Optimizer::Auto => OptimizerChoice::Auto,
-                folo_api::Optimizer::Sgd => OptimizerChoice::Sgd,
-                folo_api::Optimizer::Adamw => OptimizerChoice::Adamw,
-                folo_api::Optimizer::Musgd => OptimizerChoice::Musgd,
-                folo_api::Optimizer::Unknown => {
-                    return Err(Error::Config(
-                        "optimizer: unknown value (this build knows auto, sgd, adamw and musgd)".into(),
-                    ));
-                }
-            },
             lr0: f32_decimal(c.lr0),
             amp: c.amp,
             head: match c.head {
@@ -355,7 +406,7 @@ impl TrainConfig {
                 close_mosaic: a.close_mosaic,
                 ..AugmentConfig::default()
             },
-            ..TrainConfig::default()
+            ..base
         })
     }
 
@@ -516,8 +567,9 @@ impl TrainConfig {
     }
 
     /// The optimizer this config trains with on `n_train` images of `num_classes` classes (§8.2 `auto`). MuSGD's
-    /// step weights are `musgd.muon` / `musgd.sgd`, except under `auto` rule 5 for a run from scratch
-    /// (`transfer = false`): [`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`].
+    /// step weights are `musgd.muon` / `musgd.sgd`, except under `auto` rule 5+ for a run from scratch
+    /// (`transfer = false`): [`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`]. Under `auto` rule 6+, `folo2-*` runs
+    /// from scratch also use [`AUTO_V2_SCRATCH_LR0`] (`0.012`), while v1 and transfer runs keep `0.01`.
     pub fn resolve_optimizer(&self, n_train: usize, num_classes: usize) -> ResolvedOptim {
         let configured = folo_nn::optim::MuSgdWeights { muon: self.musgd.muon, sgd: self.musgd.sgd };
         match self.optimizer {
@@ -531,9 +583,14 @@ impl TrainConfig {
                     num_classes,
                 );
                 let scratch = self.auto_rule >= 5 && !self.transfer;
+                let lr0 = if self.auto_rule >= 6 && !self.transfer && self.is_v2() {
+                    AUTO_V2_SCRATCH_LR0
+                } else {
+                    a.lr0
+                };
                 ResolvedOptim {
                     kind: a.kind,
-                    lr0: a.lr0,
+                    lr0,
                     momentum: a.momentum,
                     warmup_bias_lr: a.warmup_bias_lr,
                     musgd: if scratch { folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS } else { configured },
@@ -574,6 +631,29 @@ impl TrainConfig {
             .unwrap_or_else(|| effective_weight_decay(self.weight_decay, self.batch, accumulate, self.nbs))
     }
 
+    /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
+    ///
+    /// When a `folo2-*` run created with `OptimizerChoice::Auto` is pinned to a legacy `auto_rule <= 3` that
+    /// resolves to `OptimKind::AdamW` (short run), its untouched v2-default cautious WD flags are cleared so AdamW
+    /// runs cleanly with standard weight decay (explicit `--optimizer adamw --set cautious_wd=true` still errors).
+    pub(crate) fn resolved_wd_mode(&self, resolved_kind: OptimKind, accumulate: usize) -> (bool, bool, f64) {
+        if self.is_v2()
+            && self.optimizer == OptimizerChoice::Auto
+            && self.auto_rule <= 3
+            && resolved_kind == OptimKind::AdamW
+            && self.cautious_wd
+        {
+            let wd =
+                if self.wd_eff.is_none() && (self.weight_decay - FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12 {
+                    effective_weight_decay(0.0005, self.batch, accumulate, self.nbs)
+                } else {
+                    self.effective_wd(accumulate)
+                };
+            return (false, false, wd);
+        }
+        (self.decoupled_wd, self.cautious_wd, self.effective_wd(accumulate))
+    }
+
     /// The EMA's `(decay, tau)` in a run of `total_iters` optimizer steps (docs/MODEL.md §8.5): a run from
     /// pretrained weights (`transfer`) takes [`folo_nn::ema_for_run`] with `ema_run_fraction`, a run from scratch
     /// the default (0.9999, 2000).
@@ -609,7 +689,7 @@ impl ResolvedOptim {
             cos_lr: cfg.cos_lr,
             momentum: self.momentum,
             betas: adamw.then_some([self.momentum, folo_nn::optim::DEFAULT_BETA2]),
-            weight_decay: cfg.effective_wd(accumulate),
+            weight_decay: cfg.resolved_wd_mode(self.kind, accumulate).2,
             batch: cfg.batch as u32,
             accumulate: accumulate as u32,
             nbs: cfg.nbs as u32,

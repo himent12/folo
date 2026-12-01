@@ -218,6 +218,18 @@ describe('New run: bindings', () => {
       return id ? target.querySelector(`#${id}`)?.textContent?.trim() : undefined;
     };
     expect(hint()).toBe('Not used with Auto, which picks 0.01. Choose an optimizer to set it.');
+    // Switching to FOLO v2 from scratch previews rule 6's 0.012; picking weights returns to 0.01.
+    const famBtn = [...target.querySelectorAll<HTMLButtonElement>('#sec-model .seg button')].find((b) =>
+      b.textContent?.includes('FOLO v2'),
+    );
+    expect(famBtn).toBeTruthy();
+    famBtn!.click();
+    flush();
+    expect(hint()).toBe('Not used with Auto, which picks 0.012. Choose an optimizer to set it.');
+    const weightOpt = [...$<HTMLSelectElement>('select#weights').options].find((o) => o.value !== 'none');
+    expect(weightOpt).toBeTruthy();
+    choose('select#weights', weightOpt!.value);
+    expect(hint()).toBe('Not used with Auto, which picks 0.01. Choose an optimizer to set it.');
     choose('select#opt', 'adamw');
     expect(hint()).toBe('Warmup 3 epochs, then linear to 1%.');
   });

@@ -151,10 +151,8 @@ impl RealStore {
                 None
             }
         };
-        let mut check = folo_vision::TrainConfig::from_api(config).map_err(engine_error)?;
-        if let Some(arch) = arch_override.as_deref() {
-            check.arch = arch.to_string();
-        }
+        let mut check = folo_vision::TrainConfig::from_api_with_arch(config, arch_override.as_deref())
+            .map_err(engine_error)?;
         check.device = "cpu".into();
         check.validate().map_err(engine_error)?;
         // A cloud run's device and `amp` are the worker's to check (docs/CLOUD.md, worker check).

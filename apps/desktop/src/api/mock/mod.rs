@@ -452,15 +452,16 @@ mod tests {
             lr0: 0.01,
             ..base.clone()
         };
+        let v1 = crate::arch::ModelArch::v1(Arch::N);
         for (epochs, expected) in [(30, 39), (10, 39), (1, 0)] {
-            assert_eq!(resolve(&cfg(16, epochs), 800, 3).warmup_iters, expected);
+            assert_eq!(resolve(&cfg(16, epochs), v1, 800, 3).warmup_iters, expected);
         }
-        let s = resolve(&cfg(16, 100), 3200, 3);
+        let s = resolve(&cfg(16, 100), v1, 3200, 3);
         assert_eq!(
             (s.optimizer, s.lr0, s.momentum, s.warmup_bias_lr, s.betas),
             (ResolvedOptimizer::Musgd, 0.01, 0.937, 0.1, None)
         );
-        assert_eq!(resolve(&cfg(32, 527), 1200, 3).optimizer, ResolvedOptimizer::Musgd);
+        assert_eq!(resolve(&cfg(32, 527), v1, 1200, 3).optimizer, ResolvedOptimizer::Musgd);
     }
 
     #[test]

@@ -255,10 +255,10 @@ impl SimRun {
     }
 
     pub fn resolved_for(mut self, train_images: u64) -> SimRun {
-        let mut cfg = folo_vision::TrainConfig::from_api(&self.config).expect("mock configs are known");
-        if let Some(arch) = &self.arch_override {
-            cfg.arch = arch.clone();
-        }
+        let mut cfg =
+            folo_vision::TrainConfig::from_api_with_arch(&self.config, self.arch_override.as_deref())
+                .expect("mock configs are known");
+        cfg.transfer = self.config.weights.is_some();
         self.resolved = Some(cfg.resolved_train(train_images as usize, self.classes.len()));
         self
     }
