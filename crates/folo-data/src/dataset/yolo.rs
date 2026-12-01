@@ -205,7 +205,7 @@ pub(crate) fn scan_dir(root: &Path) -> YoloScan {
         .into_iter()
         .map(|n| root.join(n))
         .find(|p| p.is_file())
-        .and_then(|p| read_classes_file(&p, &mut report));
+        .and_then(|p| read_classes_file(&p, &mut report, false));
     YoloScan { root: root.to_path_buf(), names, splits, report, sources: vec![root.to_path_buf()] }
 }
 
@@ -388,5 +388,16 @@ mod tests {
             PathBuf::from("x/images/ds/labels/v/b.txt")
         );
         assert_eq!(label_path_for(Path::new("flat/c.jpeg")), PathBuf::from("flat/c.txt"));
+    }
+
+    #[test]
+    fn non_utf8_classes_txt_falls_back_silently_without_other_warning() {
+        let dir = folo_test_support::TestDir::new("yolo-bad-classes-txt");
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        std::fs::create_dir_all(dir.join("labels")).unwrap();
+        std::fs::write(dir.join("classes.txt"), [0xff, 0xfe, 0x00]).unwrap();
+        let scan = scan_dir(dir.path());
+        assert_eq!(scan.names, None);
+        assert!(scan.report.issues.is_empty(), "expected no issues, got {:?}", scan.report.issues);
     }
 }

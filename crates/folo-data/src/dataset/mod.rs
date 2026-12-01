@@ -736,8 +736,17 @@ pub(crate) fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
 }
 
 /// Reads a line-per-class `classes.txt` file (BOM-stripped, trimmed, non-empty lines).
-pub(crate) fn read_classes_file(p: &Path, report: &mut LoadReport) -> Option<Vec<String>> {
-    match crate::guard::check(p).and_then(|_| std::fs::read_to_string(p)) {
+/// Always reports guard denials; reports read/UTF-8 errors only when `report_io_err` is `true`.
+pub(crate) fn read_classes_file(
+    p: &Path,
+    report: &mut LoadReport,
+    report_io_err: bool,
+) -> Option<Vec<String>> {
+    if let Err(e) = crate::guard::check(p) {
+        report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
+        return None;
+    }
+    match std::fs::read_to_string(p) {
         Ok(text) => Some(
             labels::strip_bom(&text)
                 .lines()
@@ -747,7 +756,9 @@ pub(crate) fn read_classes_file(p: &Path, report: &mut LoadReport) -> Option<Vec
                 .collect(),
         ),
         Err(e) => {
-            report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
+            if report_io_err {
+                report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
+            }
             None
         }
     }

@@ -638,4 +638,33 @@ mod tests {
         );
         assert_eq!(only_val.classes, both.classes);
     }
+
+    #[test]
+    fn bbox_rejects_serde_json_private_number_marker_object() {
+        for marker in
+            [r#"{"$serde_json::private::Number": "1"}"#, r#"{"$serde_json::private::RawValue": "1"}"#]
+        {
+            let json = format!(
+                r#"{{"images":[{{"id":1,"file_name":"a.png","width":20,"height":20}}],"annotations":[{{"id":1,"image_id":1,"category_id":1,"bbox":[{marker},2,10,10]}}],"categories":[{{"id":1,"name":"cat"}}]}}"#
+            );
+            let parsed = Sections::parse(json.as_bytes()).unwrap();
+            assert!(
+                matches!(parsed.annotations[0].bbox, ParsedBbox::Invalid(_)),
+                "marker {marker} must not coerce into a numeric bbox coordinate: {:?}",
+                parsed.annotations[0].bbox
+            );
+
+            let dir = folo_test_support::TestDir::new("coco-bbox-marker");
+            let path = dir.join("instances_val.json");
+            std::fs::write(&path, &json).unwrap();
+            let ann = read_annotations(dir.path(), &[(Split::Val, path)], &[Split::Val]).unwrap();
+            let img = &ann.splits[0].images[0];
+            assert!(img.boxes.is_empty(), "marker {marker} must not produce a box");
+            assert!(
+                img.broken.as_deref().is_some_and(|m| m.starts_with("bad bbox ")),
+                "marker {marker} must mark the image as a broken label, got {:?}",
+                img.broken
+            );
+        }
+    }
 }

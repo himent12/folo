@@ -108,12 +108,12 @@ pub fn parse_voc_xml(text: &str) -> std::result::Result<VocAnnotation, String> {
             },
         };
         let bnd = obj.child("bndbox").ok_or_else(|| format!("object #{n} ({name}): missing <bndbox>"))?;
-        let [xmin, ymin, xmax, ymax] = ["xmin", "ymin", "xmax", "ymax"]
-            .map(|f| parse_coord(bnd, f, n, &name))
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .try_into()
-            .unwrap();
+        let [xmin, ymin, xmax, ymax] = [
+            parse_coord(bnd, "xmin", n, &name)?,
+            parse_coord(bnd, "ymin", n, &name)?,
+            parse_coord(bnd, "xmax", n, &name)?,
+            parse_coord(bnd, "ymax", n, &name)?,
+        ];
         if xmax < xmin || ymax < ymin {
             return Err(format!(
                 "object #{n} ({name}): invalid <bndbox> [{xmin}, {ymin}, {xmax}, {ymax}] (max < min)"
@@ -240,7 +240,7 @@ fn open_voc_inner(
     let classes_txt = root.join("classes.txt");
     let mut classes = if classes_txt.is_file() {
         sources.insert(classes_txt.clone());
-        read_classes_file(&classes_txt, &mut report).unwrap_or_default()
+        read_classes_file(&classes_txt, &mut report, true).unwrap_or_default()
     } else {
         Vec::new()
     };

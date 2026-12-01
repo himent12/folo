@@ -448,6 +448,52 @@ any_deser!(IsCrowd, ignore(IsCrowd(false); str, unit, seq, map);
     f64(f) => IsCrowd(f == 1.0);
 );
 
+enum BboxElem {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Other(Value),
+}
+
+impl BboxElem {
+    #[inline]
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            BboxElem::Int(n) => Some(n as f64),
+            BboxElem::Uint(n) => Some(n as f64),
+            BboxElem::Float(f) => Some(f),
+            BboxElem::Other(_) => None,
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            BboxElem::Int(n) => Value::Number(n.into()),
+            BboxElem::Uint(n) => Value::Number(n.into()),
+            BboxElem::Float(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
+            BboxElem::Other(v) => v,
+        }
+    }
+}
+
+any_deser!(BboxElem, ignore(BboxElem::Other(Value::Null););
+    i64(v) => BboxElem::Int(v);
+    u64(v) => BboxElem::Uint(v);
+    f64(v) => BboxElem::Float(v);
+    bool(v) => BboxElem::Other(Value::Bool(v));
+    str(v) => BboxElem::Other(Value::String(v.to_string()));
+    string(v) => BboxElem::Other(Value::String(v));
+    unit => BboxElem::Other(Value::Null);
+    seq(s) => {
+        let mut v = Vec::with_capacity(s.size_hint().unwrap_or(0));
+        while let Some(elem) = s.next_element::<Value>()? {
+            v.push(elem);
+        }
+        Ok(BboxElem::Other(Value::Array(v)))
+    }
+    map(m) => { Ok(BboxElem::Other(Value::Object(collect_map(m)?))) }
+);
+
 any_deser!(ParsedBbox, ignore(ParsedBbox::Missing;);
     unit => ParsedBbox::Missing;
     bool(v) => ParsedBbox::Invalid(Value::Bool(v));
@@ -458,23 +504,23 @@ any_deser!(ParsedBbox, ignore(ParsedBbox::Missing;);
     string(v) => ParsedBbox::Invalid(Value::String(v));
     map(m) => { Ok(ParsedBbox::Invalid(Value::Object(collect_map(m)?))) }
     seq(seq) => {
-        let mut head: [Option<Value>; 4] = [None, None, None, None];
+        let mut head: [Option<BboxElem>; 4] = [None, None, None, None];
         let (mut count, mut all_num) = (0usize, true);
         while count < 4 {
-            match seq.next_element::<Value>()? {
-                Some(v) => { all_num &= v.as_f64().is_some(); head[count] = Some(v); count += 1; }
+            match seq.next_element::<BboxElem>()? {
+                Some(elem) => { all_num &= elem.as_f64().is_some(); head[count] = Some(elem); count += 1; }
                 None => break,
             }
         }
         let extra = if count == 4 && all_num {
             match seq.next_element::<Value>()? {
-                None => return Ok(ParsedBbox::Valid(head.map(|v| v.unwrap().as_f64().unwrap()))),
+                None => return Ok(ParsedBbox::Valid(head.map(|e| e.unwrap().as_f64().unwrap()))),
                 Some(v) => Some(v),
             }
         } else {
             None
         };
-        let mut vals: Vec<Value> = head.into_iter().flatten().collect();
+        let mut vals: Vec<Value> = head.into_iter().flatten().map(BboxElem::into_value).collect();
         vals.extend(extra);
         while let Some(rest) = seq.next_element::<Value>()? { vals.push(rest); }
         Ok(ParsedBbox::Invalid(Value::Array(vals)))
