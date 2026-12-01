@@ -1,4 +1,4 @@
-//! Sliders.
+//! Horizontal range sliders with mouse drag and keyboard arrow/Home/End control.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -6,11 +6,12 @@ use folo_ui::{
     Styled, Window, canvas, div, px, relative,
 };
 
+use super::focus::has_cmd_mods;
 use crate::app::{Drag, FoloApp, focus_ring};
 use crate::theme::theme;
 
 impl FoloApp {
-    /// A horizontal slider over `[min, max]`. Drag, click, or use arrows / Home / End.
+    /// Horizontal slider over `[min, max]` supporting click, drag, arrows (Shift ×10), Home, and End.
     #[allow(clippy::too_many_arguments)]
     pub fn slider(
         &self,
@@ -24,8 +25,6 @@ impl FoloApp {
     ) -> Stateful<Div> {
         let t = theme(cx);
         let dragging = self.drag.as_ref().is_some_and(|d| d.id == key);
-        // Mid-drag the range holds still (a widened range would otherwise shrink with the value
-        // under the pointer and the thumb run away from it).
         let (min, max) = match self.slider_ranges.borrow().get(key) {
             Some(&r) if dragging => r,
             _ => (min, max),
@@ -46,7 +45,6 @@ impl FoloApp {
             .track_focus(&fh)
             .relative()
             .w_full()
-            // A 28 px target in the 20 px it takes in the layout (the margin gives 8 px back).
             .h(px(28.))
             .my(px(-4.))
             .cursor_pointer()
@@ -59,37 +57,29 @@ impl FoloApp {
                     if let Some(b) = b
                         && b.size.width > px(0.)
                     {
-                        let frac = ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0);
-                        this.set_slider(key, frac, cx);
+                        this.set_slider(key, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx);
                     }
                     cx.notify();
                 }),
             )
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                let m = &ev.keystroke.modifiers;
-                if m.control || m.alt || m.platform {
+                if has_cmd_mods(ev) || !span.is_finite() || span <= 0.0 {
                     return;
                 }
-                if !span.is_finite() || span <= 0.0 {
-                    return;
-                }
-                let big = m.shift;
-                let s = step / span * if big { 10.0 } else { 1.0 };
+                let s = step / span * if ev.keystroke.modifiers.shift { 10.0 } else { 1.0 };
                 let next = match ev.keystroke.key.as_str() {
-                    "left" | "down" => Some(f - s),
-                    "right" | "up" => Some(f + s),
-                    "home" => Some(0.0),
-                    "end" => Some(1.0),
-                    _ => None,
+                    "left" | "down" => f - s,
+                    "right" | "up" => f + s,
+                    "home" => 0.0,
+                    "end" => 1.0,
+                    _ => return,
                 };
-                if let Some(n) = next {
-                    let prev_iou = this.play_iou;
-                    this.set_slider(key, n.clamp(0.0, 1.0), cx);
-                    if key == "play-iou" && (this.play_iou - prev_iou).abs() > f32::EPSILON {
-                        this.on_play_iou_changed(cx);
-                    }
-                    cx.stop_propagation();
+                let prev_iou = this.play_iou;
+                this.set_slider(key, next.clamp(0.0, 1.0), cx);
+                if key == "play-iou" && (this.play_iou - prev_iou).abs() > f32::EPSILON {
+                    this.on_play_iou_changed(cx);
                 }
+                cx.stop_propagation();
             }))
             .child(
                 canvas(
@@ -104,8 +94,6 @@ impl FoloApp {
                 .top_0()
                 .bottom_0(),
             )
-            // The track spans the full column (aligned with the fields above); the thumb's centre
-            // travels 7 px inside it, so the fill is a 7 px lead plus its share of the travel.
             .child(
                 div()
                     .absolute()
@@ -114,9 +102,7 @@ impl FoloApp {
                     .top(px(12.5))
                     .h(px(3.))
                     .rounded_full()
-                    // The rail is the control's only mark: line.control (3:1), not a separator line.
                     .bg(t.line_control)
-                    // 8 px: a px under the proportional fill, so no seam shows where the two meet.
                     .child(
                         div().absolute().left_0().top_0().h_full().w(px(8.)).rounded_l_full().bg(fill_color),
                     )
@@ -139,9 +125,9 @@ impl FoloApp {
                         .top(px(7.))
                         .size(px(14.))
                         .rounded_full()
-                        .bg(if dragging { t.accent_fill() } else { folo_ui::white() })
+                        .bg(if dragging { fill_color } else { folo_ui::white() })
                         .border_2()
-                        .border_color(t.accent_fill())
+                        .border_color(fill_color)
                         .shadow(t.shadow_sm())
                         .hover(|s| {
                             s.shadow(t.shadow_md()).bg(crate::theme::over(folo_ui::white(), t.accent_muted))
@@ -151,28 +137,18 @@ impl FoloApp {
             )
     }
 
-    /// Map a slider fraction to its value and store it.
+    /// Map a slider fraction in `0..=1` to its quantized state value.
     pub fn set_slider(&mut self, key: &str, frac: f32, cx: &mut Context<Self>) {
         let q = |v: f32, step: f32| (v / step).round() * step;
-        // The range the slider was drawn with (it may have widened to a typed value), else its
-        // preset.
         let range = self.slider_ranges.borrow().get(key).copied();
         let at = |lo: f32, hi: f32| {
             let (lo, hi) = range.unwrap_or((lo, hi));
             lo + frac * (hi - lo)
         };
-        // Quantised, except the ends stay exact (a typed 1 epoch or 0.0001 learning rate is an
-        // end of a widened range: rounding it to the step would make it invalid).
-        let snap = |v: f32, step: f32| {
-            if frac <= 0. || frac >= 1. { v } else { q(v, step) }
-        };
+        let snap = |v: f32, step: f32| if frac <= 0. || frac >= 1. { v } else { q(v, step) };
+        let clamp_q = |(lo, hi, step): (f32, f32, f32)| q(at(lo, hi), step).clamp(lo, hi);
         match key {
-            // Quantised but never below the slider's own low end (a widened range keeps it exact).
-            "play-conf" => {
-                let lo = range.map_or(0.05, |r| r.0);
-                let v = q(at(0.05, 0.95), 0.01).max(lo);
-                self.set_play_conf(v, cx);
-            }
+            "play-conf" => self.set_play_conf(q(at(0.05, 0.95), 0.01).max(range.map_or(0.05, |r| r.0)), cx),
             "play-iou" => {
                 let v = q(at(0.3, 0.95), 0.01);
                 if (v - self.play_iou).abs() > 1e-4 {
@@ -180,39 +156,30 @@ impl FoloApp {
                     self.cancel_play_batch();
                 }
             }
-            "sample-conf" => {
-                let (lo, hi, step) = crate::screens::runs::SAMPLE_CONF;
-                self.sample_conf = q(at(lo, hi), step).clamp(lo, hi);
-            }
-            "model-cli-conf" => {
-                let (lo, hi, step) = crate::screens::models::MODEL_CLI_CONF;
-                self.model_cli.predict_conf = q(at(lo, hi), step).clamp(lo, hi);
-            }
-            "model-cli-iou" => {
-                let (lo, hi, step) = crate::screens::models::MODEL_CLI_IOU;
-                self.model_cli.predict_iou = q(at(lo, hi), step).clamp(lo, hi);
-            }
+            "sample-conf" => self.sample_conf = clamp_q(crate::screens::runs::SAMPLE_CONF),
+            "model-cli-conf" => self.model_cli.predict_conf = clamp_q(crate::screens::models::MODEL_CLI_CONF),
+            "model-cli-iou" => self.model_cli.predict_iou = clamp_q(crate::screens::models::MODEL_CLI_IOU),
             _ => {
+                let set_txt =
+                    |input: &folo_ui::Entity<crate::input::TextInput>, v: String, cx: &mut Context<Self>| {
+                        input.clone().update(cx, |i, cx| i.set_text(v, cx));
+                    };
                 if let Some(f) = self.new_run.as_mut() {
                     match key {
                         "nr-epochs" => {
                             f.epochs = snap(at(10., 300.), 5.).round().clamp(1., 10_000.);
                             f.epochs_invalid = false;
-                            let (input, v) = (f.epochs_input.clone(), format!("{:.0}", f.epochs));
-                            input.update(cx, |i, cx| i.set_text(v, cx));
-                            // Close mosaic follows while it is the default, else is rechecked.
+                            set_txt(&f.epochs_input, format!("{:.0}", f.epochs), cx);
                             if let Some(v) = f.follow_epochs() {
-                                f.close_input.clone().update(cx, |i, cx| i.set_text(v, cx));
+                                set_txt(&f.close_input, v, cx);
                             } else if !f.close_auto {
                                 let close = f.close_input.read(cx).text();
                                 f.check_close(&close);
                             }
                         }
                         "nr-lr0" => {
-                            // Above 0 and below 10, the range the field accepts.
                             f.lr0 = snap(at(0.001, 0.05), 0.001).clamp(1e-6, 9.9999);
-                            let (input, v) = (f.lr_input.clone(), crate::app::format_lr(f.lr0));
-                            input.update(cx, |i, cx| i.set_text(v, cx));
+                            set_txt(&f.lr_input, crate::app::format_lr(f.lr0), cx);
                         }
                         "nr-mosaic" => f.mosaic = q(at(0., 1.), 0.05),
                         "nr-mixup" => f.mixup = q(at(0., 0.5), 0.05),
@@ -220,8 +187,8 @@ impl FoloApp {
                         "nr-close" => {
                             f.close_auto = false;
                             f.close_mosaic = snap(at(0., 30.), 1.).round().max(0.);
-                            let (input, v) = (f.close_input.clone(), format!("{:.0}", f.close_mosaic));
-                            input.update(cx, |i, cx| i.set_text(v.clone(), cx));
+                            let v = format!("{:.0}", f.close_mosaic);
+                            set_txt(&f.close_input, v.clone(), cx);
                             f.check_close(&v);
                         }
                         "nr-scale" => f.scale = q(at(0., 0.9), 0.05),
