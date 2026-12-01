@@ -7,337 +7,209 @@ import { render, type Rendered } from '../../../framework/testing';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
+import type { BenchEntry } from '$lib/api/types';
 import AlsoRunning from './AlsoRunning';
 
 let target: HTMLElement | undefined;
-let c: Rendered | undefined;
+let view: Rendered | undefined;
+let cleanups: Array<() => void> = [];
 
 afterEach(() => {
-  c?.unmount();
-  c = undefined;
-  target?.remove();
+  let firstErr: unknown;
+  let hasErr = false;
+  const run = (fn: () => void) => { try { fn(); } catch (e) { if (!hasErr) { firstErr = e; hasErr = true; } } };
+  const prev = view;
+  view = undefined;
+  run(() => prev?.unmount());
+  while (cleanups.length) run(cleanups.pop()!);
+  run(() => target?.remove());
   target = undefined;
-  vi.useRealTimers();
-  vi.restoreAllMocks();
+  run(() => vi.useRealTimers());
+  run(() => vi.restoreAllMocks());
+  if (hasErr) throw firstErr;
 });
 
 async function settle(ms = 0) {
   await vi.advanceTimersByTimeAsync(ms);
-  for (let i = 0; i < 6; i++) {
-    await vi.advanceTimersByTimeAsync(0);
-    flush();
-  }
+  for (let i = 0; i < 6; i++) { await vi.advanceTimersByTimeAsync(0); flush(); }
 }
+
+const runningEntry = (base: BenchEntry, name: string, done: number, total: number): BenchEntry => ({
+  ...base, name, status: 'running', progress: { done, total, condition: null, severity: null },
+});
 
 async function benchWithLoop(api: MockApi) {
   const benches = await api.benches();
   const allLoops = await Promise.all(benches.map((b) => api.benchLoops(b.id)));
   const idx = allLoops.findIndex((l) => l.length > 0);
-  const bench = benches[idx]!;
-  const loop = allLoops[idx]![0]!;
-  const gen1 = {
-    ...loop.generations[0]!,
-    generation: 1,
-    labels: null,
-    run_id: null,
-    model_id: null,
-    model_name: null,
-    entry_id: null,
-    score: null,
-    map50_95: null,
-    ci95: null,
-  };
+  const [bench, loop] = [benches[idx]!, allLoops[idx]![0]!];
+  const gen1 = { ...loop.generations[0]!, generation: 1, labels: null, run_id: null, model_id: null, model_name: null, entry_id: null, score: null, map50_95: null, ci95: null };
+  return { bench, runningLoop: { ...loop, status: 'running' as const, phase: 'labeling' as const, finished: null, verdict: null, generations: [loop.generations[0]!, gen1] } };
+}
+
+async function mountAlso(setup: (api: MockApi) => Promise<void> | void) {
+  const api = new MockApi('normal', 0);
+  const system = await api.system();
+  const [origJobs, origCloud, origEntries, origLoops] = [api.labelJobs, api.cloudInstances, api.benchEntries, api.benchLoops];
+  await setup(api);
+  if (api.labelJobs === origJobs) api.labelJobs = async () => [];
+  if (api.cloudInstances === origCloud) api.cloudInstances = async () => [];
+  if (api.benchEntries === origEntries) api.benchEntries = async () => [];
+  if (api.benchLoops === origLoops) api.benchLoops = async () => [];
+  const [prevApi, prevMode, prevEpoch] = [hub.api, hub.mode, hub.epoch];
+  cleanups.push(() => { hub.api = prevApi; hub.mode = prevMode; hub.epoch = prevEpoch; });
+  hub.api = api;
+  hub.mode = 'mock';
+  vi.useFakeTimers();
+  target = document.body.appendChild(document.createElement('div'));
+  view = render(() => <AlsoRunning system={system} />, target);
+  await settle();
   return {
-    bench,
-    runningLoop: { ...loop, status: 'running' as const, phase: 'labeling' as const, finished: null, verdict: null, generations: [loop.generations[0]!, gen1] },
+    api,
+    rows: () => [...target!.querySelectorAll('.activity li')],
+    detail: () => target!.querySelector('.activity .detail'),
+    note: () => target!.querySelector('.activity .refresh-note'),
+    stale: () => target!.querySelector('.activity .stale-notice'),
   };
 }
 
 describe('AlsoRunning', () => {
   it('preserves last known entry progress and surfaces a non-truncating refresh note when polling benchEntries fails transiently', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const [bench] = await api.benches();
-    const [entry] = await api.benchEntries(bench!.id);
-    api.labelJobs = async () => [];
-    api.cloudInstances = async () => [];
-    api.benches = async () => [{ ...bench!, active: true }];
-    api.benchLoops = async () => [];
+    let fail = false;
+    const { detail, note } = await mountAlso(async (api) => {
+      const [bench] = await api.benches();
+      const [entry] = await api.benchEntries(bench!.id);
+      api.benches = async () => [{ ...bench!, active: true }];
+      api.benchEntries = async () => { if (fail) throw new ApiError(503, 'unavailable', 'busy'); return [runningEntry(entry!, 'folo-n-best', 1479, 3219)]; };
+    });
+    expect([detail()?.textContent, note()]).toEqual(['folo-n-best · 45%', null]);
 
-    let failEntries = false;
-    api.benchEntries = async () => {
-      if (failEntries) throw new ApiError(503, 'unavailable', 'busy');
-      return [{ ...entry!, name: 'folo-n-best', status: 'running', progress: { done: 1479, total: 3219, condition: null, severity: null } }];
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
-
-    const detail = () => target!.querySelector('.activity .detail');
-    const note = () => target!.querySelector('.activity .refresh-note');
-    expect(detail()?.textContent).toBe('folo-n-best · 45%');
-    expect(note()).toBeNull();
-
-    // Next poll fails transiently: retain last known entry progress and show refresh failure in its own non-truncating slot.
-    failEntries = true;
+    fail = true;
     await settle(5000);
-    expect(detail()?.textContent).toBe('folo-n-best · 45%');
-    expect(detail()?.classList.contains('truncate')).toBe(true);
-    expect(note()?.textContent).toBe('Refresh failed');
-    expect(note()?.classList.contains('truncate')).toBe(false);
-    expect(note()?.hasAttribute('data-fact')).toBe(true);
-    expect(note()?.getAttribute('data-refresh-failed')).toBe('true');
-    expect(target.textContent).not.toContain('An entry or a loop is running');
+    expect([detail()?.textContent, detail()?.classList.contains('truncate'), note()?.textContent, note()?.classList.contains('truncate'), note()?.hasAttribute('data-fact'), note()?.getAttribute('data-refresh-failed')]).toEqual([
+      'folo-n-best · 45%', true, 'Refresh failed', false, true, 'true',
+    ]);
+    expect(target!.textContent).not.toContain('An entry or a loop is running');
 
-    // Subsequent poll succeeds: refresh failure note clears cleanly.
-    failEntries = false;
+    fail = false;
     await settle(5000);
-    expect(detail()?.textContent).toBe('folo-n-best · 45%');
-    expect(note()).toBeNull();
+    expect([detail()?.textContent, note()]).toEqual(['folo-n-best · 45%', null]);
   });
 
   it('preserves a running loop row and renders refresh failed outside the ellipsized detail on phone widths', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const { bench, runningLoop } = await benchWithLoop(api);
+    let fail = false;
+    let benchName = '';
+    const { detail, note } = await mountAlso(async (api) => {
+      const { bench, runningLoop } = await benchWithLoop(api);
+      benchName = bench.name;
+      api.benches = async () => [{ ...bench, active: true }];
+      api.benchLoops = async () => { if (fail) throw new ApiError(500, 'internal', 'boom'); return [runningLoop]; };
+    });
+    expect([detail()?.textContent, note()]).toEqual([`Labeling for gen 1 · ${benchName}`, null]);
 
-    api.labelJobs = async () => [];
-    api.cloudInstances = async () => [];
-    api.benches = async () => [{ ...bench, active: true }];
-    api.benchEntries = async () => [];
-    let failLoops = false;
-    api.benchLoops = async () => {
-      if (failLoops) throw new ApiError(500, 'internal', 'boom');
-      return [runningLoop];
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
-
-    const detail = () => target!.querySelector('.activity .detail');
-    const note = () => target!.querySelector('.activity .refresh-note');
-    expect(detail()?.textContent).toBe(`Labeling for gen 1 · ${bench.name}`);
-    expect(note()).toBeNull();
-
-    failLoops = true;
+    fail = true;
     await settle(5000);
-    expect(detail()?.textContent).toBe(`Labeling for gen 1 · ${bench.name}`);
-    expect(note()?.textContent).toBe('Refresh failed');
-    expect(note()?.classList.contains('truncate')).toBe(false);
-    expect(target.textContent).not.toContain('An entry or a loop is running');
+    expect([detail()?.textContent, note()?.textContent, note()?.classList.contains('truncate')]).toEqual([`Labeling for gen 1 · ${benchName}`, 'Refresh failed', false]);
+    expect(target!.textContent).not.toContain('An entry or a loop is running');
 
-    // Verify desktop and phone CSS bound the name column and wrap refresh notes intact without overflowing or clipping.
     const src = readFileSync(resolve(import.meta.dirname, 'AlsoRunning.tsx'), 'utf8');
-    expect(src).toContain('grid-template-columns: 112px fit-content(45%) minmax(0, 1fr) auto;');
-    expect(src).toContain('flex-wrap: wrap;');
-    expect(src).toContain('white-space: normal;');
+    for (const cssRule of ['grid-template-columns: 112px fit-content(45%) minmax(0, 1fr) auto;', 'flex-wrap: wrap;', 'white-space: normal;']) expect(src).toContain(cssRule);
   });
 
   it('surfaces initial activity refresh failure instead of generic fallback when no prior detail exists', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const [bench] = await api.benches();
-    api.labelJobs = async () => [];
-    api.cloudInstances = async () => [];
-    api.benches = async () => [{ ...bench!, active: true }];
-    api.benchEntries = async () => {
-      throw new ApiError(503, 'unavailable', 'entries down');
-    };
-    api.benchLoops = async () => {
-      throw new ApiError(503, 'unavailable', 'loops down');
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
-
-    expect(target.querySelector('.activity .detail')).toBeNull();
-    const note = target.querySelector('.activity .refresh-note');
-    expect(note?.textContent).toBe('Could not refresh benchmark activity');
-    expect(note?.getAttribute('data-refresh-failed')).toBe('true');
+    const { detail, note } = await mountAlso(async (api) => {
+      const [bench] = await api.benches();
+      api.benches = async () => [{ ...bench!, active: true }];
+      api.benchEntries = async () => { throw new ApiError(503, 'unavailable', 'entries down'); };
+      api.benchLoops = async () => { throw new ApiError(503, 'unavailable', 'loops down'); };
+    });
+    expect([detail(), note()?.textContent, note()?.getAttribute('data-refresh-failed')]).toEqual([null, 'Could not refresh benchmark activity', 'true']);
   });
 
   it('handles partial failures independently: entries fail while loop succeeds, and loops fail while entry succeeds', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const { bench, runningLoop } = await benchWithLoop(api);
-    const [entry] = await api.benchEntries(bench.id);
-    api.labelJobs = async () => [];
-    api.cloudInstances = async () => [];
-    api.benches = async () => [{ ...bench, active: true }];
-
     let mode: 'entries-fail-loop-ok' | 'both-fail-with-prior-loop' | 'entry-ok-loops-fail' = 'entries-fail-loop-ok';
-    api.benchEntries = async () => {
-      if (mode === 'entry-ok-loops-fail') {
-        return [{ ...entry!, name: 'folo-s-best', status: 'running', progress: { done: 25, total: 100, condition: null, severity: null } }];
-      }
-      throw new ApiError(503, 'unavailable', 'entries down');
-    };
-    api.benchLoops = async () => {
-      if (mode === 'entries-fail-loop-ok') return [runningLoop];
-      throw new ApiError(503, 'unavailable', 'loops down');
-    };
+    let benchName = '';
+    const { api, rows } = await mountAlso(async (a) => {
+      const { bench, runningLoop } = await benchWithLoop(a);
+      benchName = bench.name;
+      const [entry] = await a.benchEntries(bench.id);
+      a.benches = async () => [{ ...bench, active: true }];
+      a.benchEntries = async () => {
+        if (mode === 'entry-ok-loops-fail') return [runningEntry(entry!, 'folo-s-best', 25, 100)];
+        throw new ApiError(503, 'unavailable', 'entries down');
+      };
+      a.benchLoops = async () => { if (mode === 'entries-fail-loop-ok') return [runningLoop]; throw new ApiError(503, 'unavailable', 'loops down'); };
+    });
 
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
+    expect([rows().length, rows()[0]!.querySelector('.refresh-note')?.textContent, rows()[1]!.querySelector('.detail')?.textContent, rows()[1]!.querySelector('.refresh-note')]).toEqual([
+      2, 'Could not refresh benchmark entries', `Labeling for gen 1 · ${benchName}`, null,
+    ]);
 
-    // Entries failed while loop succeeded: benchmark row reports entry failure, loop row stays clean.
-    const rows = () => [...target!.querySelectorAll('.activity li')];
-    expect(rows()).toHaveLength(2);
-    expect(rows()[0]!.querySelector('.refresh-note')?.textContent).toBe('Could not refresh benchmark entries');
-    expect(rows()[1]!.querySelector('.detail')?.textContent).toBe(`Labeling for gen 1 · ${bench.name}`);
-    expect(rows()[1]!.querySelector('.refresh-note')).toBeNull();
-
-    // Next poll both fail while prior loop is retained: benchmark row still specifically says entries (loop row carries loop failure).
     mode = 'both-fail-with-prior-loop';
     await settle(5000);
-    expect(rows()).toHaveLength(2);
-    expect(rows()[0]!.querySelector('.refresh-note')?.textContent).toBe('Could not refresh benchmark entries');
-    expect(rows()[1]!.querySelector('.refresh-note')?.textContent).toBe('Refresh failed');
+    expect([rows().length, rows()[0]!.querySelector('.refresh-note')?.textContent, rows()[1]!.querySelector('.refresh-note')?.textContent]).toEqual([2, 'Could not refresh benchmark entries', 'Refresh failed']);
 
-    // Next poll entries succeed (active entry) while loops fail with no prior loops (after clearing via 404 first).
-    api.benchLoops = async () => {
-      throw new ApiError(404, 'not_found', 'gone');
-    };
+    api.benchLoops = async () => { throw new ApiError(404, 'not_found', 'gone'); };
     mode = 'entry-ok-loops-fail';
     await settle(5000);
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]!.querySelector('.detail')?.textContent).toBe('folo-s-best · 25%');
-    expect(rows()[0]!.querySelector('.refresh-note')).toBeNull();
+    expect([rows().length, rows()[0]!.querySelector('.detail')?.textContent, rows()[0]!.querySelector('.refresh-note')]).toEqual([1, 'folo-s-best · 25%', null]);
 
-    // Now loops fail transiently while entry succeeds: entry row notes loop refresh failed.
-    api.benchLoops = async () => {
-      throw new ApiError(503, 'unavailable', 'loops down');
-    };
+    api.benchLoops = async () => { throw new ApiError(503, 'unavailable', 'loops down'); };
     await settle(5000);
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]!.querySelector('.detail')?.textContent).toBe('folo-s-best · 25%');
-    expect(rows()[0]!.querySelector('.refresh-note')?.textContent).toBe('Could not refresh loops');
+    expect([rows().length, rows()[0]!.querySelector('.detail')?.textContent, rows()[0]!.querySelector('.refresh-note')?.textContent]).toEqual([1, 'folo-s-best · 25%', 'Could not refresh loops']);
   });
 
   it('clears prior entries/loops on 404 or 501 without marking a refresh failure', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const { bench, runningLoop } = await benchWithLoop(api);
-    const [entry] = await api.benchEntries(bench.id);
-    api.labelJobs = async () => [];
-    api.cloudInstances = async () => [];
-    api.benches = async () => [{ ...bench, active: true }];
-
-    let status: 'ok' | 'missing' = 'ok';
-    api.benchEntries = async () => {
-      if (status === 'missing') throw new ApiError(404, 'not_found', 'benchmark removed');
-      return [{ ...entry!, name: 'folo-n-best', status: 'running', progress: { done: 50, total: 100, condition: null, severity: null } }];
-    };
-    api.benchLoops = async () => {
-      if (status === 'missing') throw new ApiError(501, 'not_implemented', 'no loops');
-      return [runningLoop];
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
-    expect(target.querySelectorAll('.activity li')).toHaveLength(2);
-
-    status = 'missing';
+    let missing = false;
+    const { rows, detail, note } = await mountAlso(async (api) => {
+      const { bench, runningLoop } = await benchWithLoop(api);
+      const [entry] = await api.benchEntries(bench.id);
+      api.benches = async () => [{ ...bench, active: true }];
+      api.benchEntries = async () => { if (missing) throw new ApiError(404, 'not_found', 'removed'); return [runningEntry(entry!, 'folo-n-best', 50, 100)]; };
+      api.benchLoops = async () => { if (missing) throw new ApiError(501, 'not_implemented', 'no loops'); return [runningLoop]; };
+    });
+    expect(rows()).toHaveLength(2);
+    missing = true;
     await settle(5000);
-    expect(target.querySelectorAll('.activity li')).toHaveLength(1);
-    expect(target.querySelector('.activity .detail')?.textContent).toBe('An entry or a loop is running');
-    expect(target.querySelector('.activity .refresh-note')).toBeNull();
+    expect([rows().length, detail()?.textContent, note()]).toEqual([1, 'An entry or a loop is running', null]);
   });
 
   it('surfaces top-level refresh failures on visible rows without duplicating the notice, when no rows are active, and on initial load', async () => {
-    const api = new MockApi('normal', 0);
-    const system = await api.system();
-    const [bench] = await api.benches();
-    const [job] = await api.labelJobs();
-    api.cloudInstances = async () => [];
-    api.benchEntries = async () => [];
-    api.benchLoops = async () => [];
+    let [failBenches, failJobs, activeJob] = [true, true, false];
+    const { rows, note, stale } = await mountAlso(async (api) => {
+      const [bench] = await api.benches();
+      const [job] = await api.labelJobs();
+      api.benches = async () => { if (failBenches) throw new ApiError(503, 'unavailable', 'benches down'); return [{ ...bench!, active: false }]; };
+      api.labelJobs = async () => {
+        if (failJobs) throw new ApiError(503, 'unavailable', 'jobs down');
+        return activeJob ? [{ ...job!, status: 'running', run: { ...job!.run!, finished: null, total: 40, done: 12 } }] : [];
+      };
+    });
+    expect([stale()?.textContent, stale()?.getAttribute('data-refresh-failed')]).toEqual(['Could not refresh labeling jobs and benchmarks', 'true']);
 
-    // 1) Initial load failure on benches and labelJobs is surfaced (joined with "and") and clears on recovery.
-    let failBenches = true;
-    let failJobs = true;
-    let activeJob = false;
-    api.benches = async () => {
-      if (failBenches) throw new ApiError(503, 'unavailable', 'benches down');
-      return [{ ...bench!, active: false }];
-    };
-    api.labelJobs = async () => {
-      if (failJobs) throw new ApiError(503, 'unavailable', 'jobs down');
-      return activeJob ? [{ ...job!, status: 'running', run: { ...job!.run!, finished: null, total: 40, done: 12 } }] : [];
-    };
-
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.useFakeTimers();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    c = render(() => <AlsoRunning system={system} />, target);
-    await settle();
-
-    expect(target.querySelector('.activity .stale-notice')?.textContent).toBe('Could not refresh labeling jobs and benchmarks');
-    expect(target.querySelector('.activity .stale-notice')?.getAttribute('data-refresh-failed')).toBe('true');
-
-    // Suppresses top-level notice when hub is offline (OfflineNotice owns that state).
     const fakeOffline = signal(true);
     const offlineSpy = vi.spyOn(hub, 'offline', 'get').mockImplementation(() => fakeOffline.get());
     await settle(5000);
-    expect(target.querySelector('.activity')).toBeNull();
+    expect(target!.querySelector('.activity')).toBeNull();
     fakeOffline.set(false);
     flush();
-    expect(target.querySelector('.activity .stale-notice')?.textContent).toBe('Could not refresh labeling jobs and benchmarks');
+    expect(stale()?.textContent).toBe('Could not refresh labeling jobs and benchmarks');
     offlineSpy.mockRestore();
 
-    // Recover with one active labeling job and no active benchmarks.
-    failBenches = false;
-    failJobs = false;
-    activeJob = true;
+    [failBenches, failJobs, activeJob] = [false, false, true];
     await settle(5000);
-    expect(target.querySelectorAll('.activity li')).toHaveLength(1);
-    expect(target.querySelector('.activity .refresh-note')).toBeNull();
-    expect(target.querySelector('.activity .stale-notice')).toBeNull();
+    expect([rows().length, note(), stale()]).toEqual([1, null, null]);
 
-    // 2) Visible row resource fails transiently: warning appears on the visible row, NOT duplicated in .stale-notice.
     failJobs = true;
     await settle(5000);
-    expect(target.querySelector('.activity li .refresh-note')?.textContent).toBe('Refresh failed');
-    expect(target.querySelector('.activity .stale-notice')).toBeNull();
+    expect([target!.querySelector('.activity li .refresh-note')?.textContent, stale()]).toEqual(['Refresh failed', null]);
 
-    // 3) Inactive resource fails transiently while visible row recovers: only .stale-notice appears for benchmarks.
-    failJobs = false;
-    activeJob = false;
-    failBenches = true;
+    [failJobs, activeJob, failBenches] = [false, false, true];
     await settle(5000);
-    expect(target.querySelectorAll('.activity li')).toHaveLength(0);
-    expect(target.querySelector('.activity .stale-notice')?.textContent).toBe('Could not refresh benchmarks');
+    expect([rows().length, stale()?.textContent]).toEqual([0, 'Could not refresh benchmarks']);
 
-    // Recovers cleanly: section hides again.
     failBenches = false;
     await settle(5000);
-    expect(target.querySelector('.activity')).toBeNull();
+    expect(target!.querySelector('.activity')).toBeNull();
   });
 });
