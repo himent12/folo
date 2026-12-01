@@ -1,18 +1,27 @@
-// AST queries the JSX transform needs (ESTree-shaped nodes from oxc-parser): JSX, reactivity (what is dynamic, what
-// Svelte would memoize), literals and names, and what the file tells about snippets (`analyze`).
+// AST queries for the JSX transform (ESTree-shaped nodes from oxc-parser): JSX, reactivity, literals, and snippet analysis.
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 export type Node = any;
 
-export function isJsx(n: Node): boolean {
-  return n !== null && typeof n === 'object' && (n.type === 'JSXElement' || n.type === 'JSXFragment');
-}
+export const FUNCTION_TYPES = new Set(['ArrowFunctionExpression', 'FunctionExpression', 'FunctionDeclaration', 'ClassExpression', 'ClassDeclaration']);
+const DYNAMIC_TYPES = new Set([
+  'CallExpression', 'NewExpression', 'MemberExpression', 'TaggedTemplateExpression', 'ChainExpression',
+  'ImportExpression', 'AwaitExpression', 'YieldExpression', 'StaticMemberExpression', 'ComputedMemberExpression',
+  'PrivateFieldExpression',
+]);
+const CALL_TYPES = new Set(['CallExpression', 'NewExpression', 'TaggedTemplateExpression', 'ImportExpression', 'AwaitExpression']);
+const WRAPPER_TYPES = new Set(['TSAsExpression', 'TSNonNullExpression', 'TSSatisfiesExpression', 'ParenthesizedExpression', 'TSTypeAssertion']);
+const LITERAL_TYPES = new Set(['Literal', 'StringLiteral', 'NumericLiteral', 'BooleanLiteral', 'NullLiteral']);
+const SKIP_KEYS = new Set(['type', 'start', 'end', 'range', 'loc']);
+
+export const isJsx = (n: Node): boolean => n !== null && typeof n === 'object' && (n.type === 'JSXElement' || n.type === 'JSXFragment');
+export const isFunctionExpr = (n: Node): boolean => n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression';
 
 /** Calls `fn` on every child node of `n` (ESTree-shaped objects). */
 export function eachChild(n: Node, fn: (c: Node) => void): void {
   for (const key in n) {
-    if (key === 'type' || key === 'start' || key === 'end' || key === 'range' || key === 'loc') continue;
+    if (SKIP_KEYS.has(key)) continue;
     const v = n[key];
     if (Array.isArray(v)) {
       for (const x of v) if (x && typeof x === 'object' && typeof x.type === 'string') fn(x);
@@ -20,84 +29,38 @@ export function eachChild(n: Node, fn: (c: Node) => void): void {
   }
 }
 
+/** Whether any node in `n`'s subtree matches `match` without descending past `stop`. */
+function someNode(n: Node, match: (x: Node) => boolean, stop: (x: Node) => boolean): boolean {
+  if (!n || typeof n !== 'object') return false;
+  if (match(n)) return true;
+  if (stop(n)) return false;
+  let found = false;
+  eachChild(n, (c) => {
+    if (!found && someNode(c, match, stop)) found = true;
+  });
+  return found;
+}
+
 /** The outermost JSX nodes under `n` (not `n` itself), in source order. */
 export function jsxWithin(n: Node): Node[] {
   const out: Node[] = [];
-  const visit = (c: Node) => {
-    if (isJsx(c)) out.push(c);
-    else eachChild(c, visit);
-  };
+  const visit = (c: Node) => (isJsx(c) ? out.push(c) : eachChild(c, visit));
   eachChild(n, visit);
   return out.sort((a, b) => a.start - b.start);
 }
 
-export const FUNCTION_TYPES = new Set(['ArrowFunctionExpression', 'FunctionExpression', 'FunctionDeclaration', 'ClassExpression', 'ClassDeclaration']);
-
-/**
- * Whether evaluating `n` may read reactive state: it calls something or reads a property (a getter, a signal). Plain
- * identifiers and literals are static; function bodies and nested JSX do not count (they are not evaluated here).
- */
-export function isDynamic(n: Node): boolean {
-  if (!n || typeof n !== 'object') return false;
-  switch (n.type) {
-    case 'CallExpression':
-    case 'NewExpression':
-    case 'MemberExpression':
-    case 'TaggedTemplateExpression':
-    case 'ChainExpression':
-    case 'ImportExpression':
-    case 'AwaitExpression':
-    case 'YieldExpression':
-    case 'StaticMemberExpression':
-    case 'ComputedMemberExpression':
-    case 'PrivateFieldExpression':
-      return true;
-    case 'JSXElement':
-    case 'JSXFragment':
-      return false;
-  }
-  if (FUNCTION_TYPES.has(n.type)) return false;
-  let found = false;
-  eachChild(n, (c) => {
-    if (!found && isDynamic(c)) found = true;
-  });
-  return found;
-}
+/** Whether evaluating `n` may read reactive state (calls or property reads, outside nested functions/JSX). */
+export const isDynamic = (n: Node): boolean => someNode(n, (x) => DYNAMIC_TYPES.has(x.type), (x) => FUNCTION_TYPES.has(x.type) || isJsx(x));
 
 /** Whether `n` calls something (outside nested functions and JSX): Svelte's `has_call`. */
-export function hasCall(n: Node): boolean {
-  if (!n || typeof n !== 'object') return false;
-  if (n.type === 'CallExpression' || n.type === 'NewExpression' || n.type === 'TaggedTemplateExpression' || n.type === 'ImportExpression' || n.type === 'AwaitExpression') return true;
-  if (FUNCTION_TYPES.has(n.type) || isJsx(n)) return false;
-  let found = false;
-  eachChild(n, (c) => {
-    if (!found && hasCall(c)) found = true;
-  });
-  return found;
-}
+export const hasCall = (n: Node): boolean => someNode(n, (x) => CALL_TYPES.has(x.type), (x) => FUNCTION_TYPES.has(x.type) || isJsx(x));
 
-export function containsJsx(n: Node): boolean {
-  return isJsx(bare(n)) || jsxWithin(n).length > 0;
-}
+export const containsJsx = (n: Node): boolean => isJsx(bare(n)) || jsxWithin(n).length > 0;
 
 /** Whether evaluating `n` directly creates JSX (outside nested function bodies). */
-export function evaluatesJsx(n: Node): boolean {
-  if (!n || typeof n !== 'object') return false;
-  if (isJsx(n)) return true;
-  if (FUNCTION_TYPES.has(n.type)) return false;
-  let found = false;
-  eachChild(n, (c) => {
-    if (!found && evaluatesJsx(c)) found = true;
-  });
-  return found;
-}
+export const evaluatesJsx = (n: Node): boolean => someNode(n, isJsx, (x) => FUNCTION_TYPES.has(x.type));
 
-/**
- * What the file's code tells about expressions that render more than text (Svelte's `{@render}`, which never joins a
- * text sequence): `snippets`, names whose every binding in the file is JSX or a function with JSX in it
- * (`const link = () => <a/>`), and `snippetProps`, property names typed `JSX.Element` (or a function returning one) in
- * the file's types, plus `children`.
- */
+/** File-level snippet facts: bindings that always hold JSX/snippet functions, and `JSX.Element`-typed props. */
 export interface Knowledge {
   snippets: Set<string>;
   snippetProps: Set<string>;
@@ -105,32 +68,17 @@ export interface Knowledge {
 
 export function patternNames(p: Node, out: string[]): void {
   if (!p || typeof p !== 'object') return;
-  switch (p.type) {
-    case 'Identifier':
-      out.push(p.name);
-      return;
-    case 'AssignmentPattern':
-      patternNames(p.left, out);
-      return;
-    case 'RestElement':
-      patternNames(p.argument, out);
-      return;
-    case 'ArrayPattern':
-      for (const e of p.elements) patternNames(e, out);
-      return;
-    case 'ObjectPattern':
-      for (const pr of p.properties) patternNames(pr.type === 'RestElement' ? pr : pr.value, out);
-      return;
-    case 'TSParameterProperty':
-      patternNames(p.parameter, out);
-      return;
-  }
+  if (p.type === 'Identifier') out.push(p.name);
+  else if (p.type === 'AssignmentPattern') patternNames(p.left, out);
+  else if (p.type === 'RestElement') patternNames(p.argument, out);
+  else if (p.type === 'ArrayPattern') for (const e of p.elements) patternNames(e, out);
+  else if (p.type === 'ObjectPattern') for (const pr of p.properties) patternNames(pr.type === 'RestElement' ? pr : pr.value, out);
+  else if (p.type === 'TSParameterProperty') patternNames(p.parameter, out);
 }
 
 export function isJsxType(t: Node): boolean {
   if (!t) return false;
-  if (t.type === 'TSTypeAnnotation') return isJsxType(t.typeAnnotation);
-  if (t.type === 'TSParenthesizedType') return isJsxType(t.typeAnnotation);
+  if (t.type === 'TSTypeAnnotation' || t.type === 'TSParenthesizedType') return isJsxType(t.typeAnnotation);
   if (t.type === 'TSTypeReference') {
     const n = t.typeName;
     return n.type === 'TSQualifiedName' && n.left.type === 'Identifier' && n.left.name === 'JSX' && n.right.name === 'Element';
@@ -146,23 +94,21 @@ export function isJsxType(t: Node): boolean {
 export function analyze(program: Node): Knowledge {
   const bindings = new Map<string, boolean>();
   const bindName = (name: string, snippet: boolean) => bindings.set(name, (bindings.get(name) ?? true) && snippet);
+  const bindPattern = (p: Node, snippet: boolean) => {
+    const names: string[] = [];
+    patternNames(p, names);
+    for (const name of names) bindName(name, snippet);
+  };
   const snippetProps = new Set<string>(['children']);
   const isSnippetValue = (init: Node): boolean => {
     const b = bare(init);
-    if (!b) return false;
-    if (isJsx(b)) return true;
-    if (isFunctionExpr(b)) return isJsx(bare(b.body)) || jsxWithin(b.body).length > 0;
-    return false;
+    return !!b && (isJsx(b) || (isFunctionExpr(b) && containsJsx(b.body)));
   };
   const visit = (n: Node) => {
     switch (n.type) {
-      case 'VariableDeclarator': {
-        const names: string[] = [];
-        patternNames(n.id, names);
-        const snippet = n.id.type === 'Identifier' && n.init != null && isSnippetValue(n.init);
-        for (const name of names) bindName(name, snippet);
+      case 'VariableDeclarator':
+        bindPattern(n.id, n.id.type === 'Identifier' && n.init != null && isSnippetValue(n.init));
         break;
-      }
       case 'FunctionDeclaration':
         if (n.id) bindName(n.id.name, jsxWithin(n.body).length > 0);
         break;
@@ -175,11 +121,7 @@ export function analyze(program: Node): Knowledge {
         bindName(n.local.name, false);
         break;
       case 'CatchClause':
-        if (n.param) {
-          const names: string[] = [];
-          patternNames(n.param, names);
-          for (const name of names) bindName(name, false);
-        }
+        if (n.param) bindPattern(n.param, false);
         break;
       case 'TSPropertySignature':
         if (n.key?.type === 'Identifier' && isJsxType(n.typeAnnotation)) snippetProps.add(n.key.name);
@@ -188,11 +130,7 @@ export function analyze(program: Node): Knowledge {
         if (n.key?.type === 'Identifier' && isJsxType(n.returnType)) snippetProps.add(n.key.name);
         break;
     }
-    if (FUNCTION_TYPES.has(n.type) && Array.isArray(n.params)) {
-      const names: string[] = [];
-      for (const p of n.params) patternNames(p, names);
-      for (const name of names) bindName(name, false);
-    }
+    if (FUNCTION_TYPES.has(n.type) && Array.isArray(n.params)) for (const p of n.params) bindPattern(p, false);
     eachChild(n, visit);
   };
   visit(program);
@@ -202,15 +140,10 @@ export function analyze(program: Node): Knowledge {
 }
 
 export function memberName(n: Node): string | null {
-  if ((n.type === 'MemberExpression' || n.type === 'StaticMemberExpression') && !n.computed && n.property?.type === 'Identifier') return n.property.name;
-  return null;
+  return (n.type === 'MemberExpression' || n.type === 'StaticMemberExpression') && !n.computed && n.property?.type === 'Identifier' ? n.property.name : null;
 }
 
-/**
- * Svelte 5's rule for a component prop: memoized when it calls something, or reads state through anything but a
- * plain identifier or member read (`active={i === index}`, `src={err ? null : src}`). For a template literal, its
- * expressions decide (they are Svelte's attribute chunks).
- */
+/** Svelte 5's rule for a component prop: memoized when it calls something or is not a plain identifier/member read. */
 export function needsDerived(x: Node): boolean {
   if (hasCall(x)) return true;
   const b = bare(x);
@@ -218,24 +151,23 @@ export function needsDerived(x: Node): boolean {
   return b.type !== 'Identifier' && b.type !== 'MemberExpression';
 }
 
-export function isFunctionExpr(n: Node): boolean {
-  return n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression';
-}
-
 /** Unwraps TS-only wrappers and parentheses. */
 export function bare(n: Node): Node {
-  while (n && (n.type === 'TSAsExpression' || n.type === 'TSNonNullExpression' || n.type === 'TSSatisfiesExpression' || n.type === 'ParenthesizedExpression' || n.type === 'TSTypeAssertion')) n = n.expression;
+  while (n && WRAPPER_TYPES.has(n.type)) n = n.expression;
   return n;
 }
 
-/** A literal's value if `n` is a static literal (string, number, boolean, null, a template without expressions). */
+/** A literal's value if `n` is a static literal (string, number, boolean, null, or expressionless template). */
 export function literal(n: Node): { value: unknown } | null {
   n = bare(n);
   if (n.type === 'Literal' && (n.regex || n.bigint !== undefined)) return null;
-  if (n.type === 'Literal' || n.type === 'StringLiteral' || n.type === 'NumericLiteral' || n.type === 'BooleanLiteral' || n.type === 'NullLiteral') return { value: n.value };
+  if (LITERAL_TYPES.has(n.type)) return { value: n.value };
   if (n.type === 'TemplateLiteral' && n.expressions.length === 0) return { value: n.quasis[0].value.cooked };
   if (n.type === 'Identifier' && n.name === 'undefined') return { value: undefined };
-  if (n.type === 'UnaryExpression' && n.operator === '-' && literal(n.argument) && typeof literal(n.argument)!.value === 'number') return { value: -(literal(n.argument)!.value as number) };
+  if (n.type === 'UnaryExpression' && n.operator === '-') {
+    const arg = literal(n.argument);
+    if (arg && typeof arg.value === 'number') return { value: -arg.value };
+  }
   return null;
 }
 
@@ -253,10 +185,8 @@ export function isComponentTag(n: Node): boolean {
   return c !== undefined && c !== c.toLowerCase();
 }
 
-export function attrName(a: Node): { ns: string | null; name: string } {
-  if (a.name.type === 'JSXNamespacedName') return { ns: a.name.namespace.name, name: a.name.name.name };
-  return { ns: null, name: a.name.name };
-}
+export const attrName = (a: Node): { ns: string | null; name: string } =>
+  a.name.type === 'JSXNamespacedName' ? { ns: a.name.namespace.name, name: a.name.name.name } : { ns: null, name: a.name.name };
 
 export const IDENT = /^[A-Za-z_$][\w$]*$/;
 export const propKey = (k: string) => (IDENT.test(k) ? k : JSON.stringify(k));
