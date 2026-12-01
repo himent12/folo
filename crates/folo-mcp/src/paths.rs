@@ -51,7 +51,7 @@ impl PathPolicy {
         if !self.confine {
             return Ok(joined);
         }
-        let canon = std::fs::canonicalize(&joined).map_err(|_| not_found_err(&joined))?;
+        let canon = std::fs::canonicalize(&joined).map_err(|_| missing_path_err(&joined))?;
         outside_error(&self.canonical_root()?, &canon)?;
         Ok(canon)
     }
@@ -66,7 +66,7 @@ impl PathPolicy {
         let root = self.canonical_root()?;
         Ok(match check_confined(&root, &joined)? {
             Some(canon) => BatchPath::Ready(canon),
-            None => BatchPath::Missing(not_found_err(&joined)),
+            None => BatchPath::Missing(missing_path_err(&joined)),
         })
     }
 
@@ -182,7 +182,7 @@ fn check_confined(root: &Path, path: &Path) -> Result<Option<PathBuf>, Error> {
     Ok(None)
 }
 
-fn not_found_err(path: &Path) -> Error {
+fn missing_path_err(path: &Path) -> Error {
     Error::new(
         StatusCode::NOT_FOUND,
         "path_not_found",
