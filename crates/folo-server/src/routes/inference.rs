@@ -4,20 +4,17 @@ use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::extract::{FromRequest, Multipart, Request, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use folo_api::PredictRequest;
+use axum::http::header;
+use folo_api::{PredictRequest, PredictResponse};
+use serde::de::DeserializeOwned;
 
-use crate::AppState;
 use crate::error::{ApiJson, Error, Result};
 use crate::store::{
     PredictInput, PredictOptions, PredictSource, TileConfig, TtaConfig, check_per_class_conf,
     check_predict_options,
 };
 
-use super::blocking;
-
-// ---- inference ---------------------------------------------------------------------------------------------------
+use super::{St, invalid_body, json};
 
 #[derive(Debug, serde::Deserialize)]
 struct PredictJsonBody {
@@ -33,8 +30,7 @@ struct PredictJsonBody {
     conf_inclusive: bool,
 }
 
-/// Deserializes an optional `tile` JSON value into [`TileConfig`], inheriting `default_max_det` when the payload
-/// omits `"max_det"` so top-level `max_det` applies consistently across tiled and standard predictions.
+/// Deserializes optional `tile` JSON, inheriting `default_max_det` when `"max_det"` is omitted.
 fn parse_tile_value(raw: Option<serde_json::Value>, default_max_det: u32) -> Result<Option<TileConfig>> {
     let Some(v) = raw else { return Ok(None) };
     let explicit_max_det = v.as_object().is_some_and(|m| m.contains_key("max_det"));
@@ -46,17 +42,25 @@ fn parse_tile_value(raw: Option<serde_json::Value>, default_max_det: u32) -> Res
 }
 
 pub(super) fn field_err(name: &str, e: impl std::fmt::Display) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", format!("field `{name}`: {e}"))
+    invalid_body(format!("field `{name}`: {e}"))
+}
+
+fn parse_str<T: std::str::FromStr>(name: &str, text: &str) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    text.parse().map_err(|e| field_err(name, e))
+}
+
+fn parse_json<T: DeserializeOwned>(name: &str, text: &str) -> Result<T> {
+    serde_json::from_str(text).map_err(|e| field_err(name, e))
 }
 
 async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
-    let mut image = None;
-    let (mut model_id, mut dataset_id, mut image_id) = (None, None, None);
+    let (mut image, mut model_id, mut dataset_id, mut image_id) = (None, None, None, None);
     let (mut conf, mut iou, mut max_det) =
         (folo_api::default_conf(), folo_api::default_iou(), folo_api::default_max_det());
-    let (mut tile_raw, mut tta): (Option<serde_json::Value>, Option<TtaConfig>) = (None, None);
-    let mut per_class_conf: Option<BTreeMap<u32, f32>> = None;
-    let mut conf_inclusive = false;
+    let (mut tile_raw, mut tta, mut per_class_conf, mut conf_inclusive) = (None, None, None, false);
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "image" {
@@ -64,27 +68,20 @@ async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
             continue;
         }
         let text = field.text().await.map_err(|e| Error::multipart(&name, e))?;
-        let text = text.trim().to_string();
+        let text = text.trim();
         match name.as_str() {
-            "model_id" => model_id = Some(text),
-            "dataset_id" => dataset_id = Some(text),
-            "image_id" => image_id = Some(text),
-            "conf" => conf = text.parse().map_err(|e| field_err("conf", e))?,
-            "iou" => iou = text.parse().map_err(|e| field_err("iou", e))?,
-            "max_det" => max_det = text.parse().map_err(|e| field_err("max_det", e))?,
-            "tile" if !text.is_empty() => {
-                tile_raw = Some(serde_json::from_str(&text).map_err(|e| field_err("tile", e))?);
-            }
-            "tta" if !text.is_empty() => {
-                tta = Some(serde_json::from_str(&text).map_err(|e| field_err("tta", e))?);
-            }
+            "model_id" => model_id = Some(text.to_string()),
+            "dataset_id" => dataset_id = Some(text.to_string()),
+            "image_id" => image_id = Some(text.to_string()),
+            "conf" => conf = parse_str("conf", text)?,
+            "iou" => iou = parse_str("iou", text)?,
+            "max_det" => max_det = parse_str("max_det", text)?,
+            "tile" if !text.is_empty() => tile_raw = Some(parse_json("tile", text)?),
+            "tta" if !text.is_empty() => tta = Some(parse_json("tta", text)?),
             "per_class_conf" if !text.is_empty() => {
-                per_class_conf =
-                    Some(serde_json::from_str(&text).map_err(|e| field_err("per_class_conf", e))?);
+                per_class_conf = Some(parse_json("per_class_conf", text)?);
             }
-            "conf_inclusive" if !text.is_empty() => {
-                conf_inclusive = text.parse().map_err(|e| field_err("conf_inclusive", e))?;
-            }
+            "conf_inclusive" if !text.is_empty() => conf_inclusive = parse_str("conf_inclusive", text)?,
             _ => {}
         }
     }
@@ -104,7 +101,6 @@ async fn parse_multipart(mut mp: Multipart) -> Result<PredictInput> {
     })
 }
 
-/// Validates and selects the single image source of a `POST /api/predict` request (multipart or JSON).
 fn resolve_predict_source(
     image: Option<Vec<u8>>,
     dataset_id: Option<String>,
@@ -167,8 +163,7 @@ fn check_thresholds(p: &PredictInput) -> Result<()> {
     if let Some(map) = &p.per_class_conf {
         check_per_class_conf(map, None)?;
     }
-    check_predict_options(&p.options)?;
-    Ok(())
+    check_predict_options(&p.options)
 }
 
 /// True for a `multipart/form-data` request (the endpoints that take uploads also take JSON).
@@ -177,16 +172,14 @@ pub(super) fn is_multipart(req: &Request) -> bool {
     ct.to_ascii_lowercase().starts_with("multipart/form-data")
 }
 
-pub(super) async fn predict(State(st): State<AppState>, req: Request) -> Result<Response> {
+pub(super) async fn predict(State(st): St, req: Request) -> Result<Json<PredictResponse>> {
     let input = if is_multipart(&req) {
-        let mp = Multipart::from_request(req, &st).await?;
-        parse_multipart(mp).await?
+        parse_multipart(Multipart::from_request(req, &st).await?).await?
     } else {
-        let ApiJson(r) = ApiJson::<PredictJsonBody>::from_request(req, &st).await?;
-        parse_json_predict(r)?
+        parse_json_predict(ApiJson::<PredictJsonBody>::from_request(req, &st).await?.0)?
     };
     check_thresholds(&input)?;
-    Ok(Json(blocking(&st, move |s| s.predict(input)).await?).into_response())
+    json(&st, move |s| s.predict(input)).await
 }
 
 pub(super) async fn predict_stream() -> Error {
@@ -196,7 +189,26 @@ pub(super) async fn predict_stream() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+
     use super::*;
+
+    fn json_body(model_id: &str, dataset_id: &str, image_id: &str) -> PredictJsonBody {
+        PredictJsonBody {
+            base: PredictRequest {
+                model_id: model_id.into(),
+                dataset_id: dataset_id.into(),
+                image_id: image_id.into(),
+                conf: 0.25,
+                iou: 0.7,
+                max_det: 100,
+            },
+            tile: None,
+            tta: None,
+            per_class_conf: None,
+            conf_inclusive: false,
+        }
+    }
 
     #[test]
     fn multipart_and_json_predict_reject_blank_conflicting_empty_and_partial_sources() {
@@ -210,24 +222,22 @@ mod tests {
         ));
 
         for (image, ds, im, expected) in [
-            (Some(vec![1]), Some("ds_1".into()), Some("0".into()), "cannot be combined"),
-            (Some(vec![]), Some("ds_1".into()), Some("0".into()), "cannot be combined"),
-            (Some(vec![1]), Some("ds_1".into()), None, "cannot be combined"),
+            (Some(vec![1]), Some("ds_1"), Some("0"), "cannot be combined"),
+            (Some(vec![]), Some("ds_1"), Some("0"), "cannot be combined"),
+            (Some(vec![1]), Some("ds_1"), None, "cannot be combined"),
             (Some(vec![]), None, None, "must not be empty"),
-            (None, Some("ds_1".into()), None, "must both be non-empty"),
-            (None, None, Some("0".into()), "must both be non-empty"),
-            (None, Some("".into()), Some("0".into()), "must both be non-empty"),
-            (None, Some("ds_1".into()), Some("".into()), "must both be non-empty"),
+            (None, Some("ds_1"), None, "must both be non-empty"),
+            (None, None, Some("0"), "must both be non-empty"),
+            (None, Some(""), Some("0"), "must both be non-empty"),
+            (None, Some("ds_1"), Some(""), "must both be non-empty"),
             (None, None, None, "missing or empty"),
         ] {
-            let err = resolve_predict_source(image, ds, im).unwrap_err();
+            let err = resolve_predict_source(image, ds.map(Into::into), im.map(Into::into)).unwrap_err();
             assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
             assert!(err.body.message.contains(expected), "{err}");
         }
 
-        // JSON `POST /api/predict` rejects blank `model_id`, `dataset_id`, and `image_id` with `400 invalid_body`
-        // identically to multipart instead of falling through to `404 *_not_found`.
-        for (model_id, dataset_id, image_id) in [
+        for (m, d, i) in [
             ("", "ds_1", "0"),
             ("   ", "ds_1", "0"),
             ("m_1", "", "0"),
@@ -235,50 +245,19 @@ mod tests {
             ("m_1", "ds_1", ""),
             ("m_1", "ds_1", "   "),
         ] {
-            let req = PredictJsonBody {
-                base: PredictRequest {
-                    model_id: model_id.into(),
-                    dataset_id: dataset_id.into(),
-                    image_id: image_id.into(),
-                    conf: 0.25,
-                    iou: 0.7,
-                    max_det: 100,
-                },
-                tile: None,
-                tta: None,
-                per_class_conf: None,
-                conf_inclusive: false,
-            };
-            let err = parse_json_predict(req).unwrap_err();
-            assert_eq!(
-                (err.status, err.body.code.as_str()),
-                (StatusCode::BAD_REQUEST, "invalid_body"),
-                "{model_id:?}/{dataset_id:?}/{image_id:?}"
-            );
+            let err = parse_json_predict(json_body(m, d, i)).unwrap_err();
+            assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
         }
 
-        // Non-blank padded IDs keep their exact spelling so JSON HTTP matches embedded MCP lookup semantics.
-        let padded = parse_json_predict(PredictJsonBody {
-            base: PredictRequest {
-                model_id: " m_1 ".into(),
-                dataset_id: " ds_1 ".into(),
-                image_id: " 0 ".into(),
-                conf: 0.25,
-                iou: 0.7,
-                max_det: 100,
-            },
-            tile: None,
-            tta: None,
-            per_class_conf: Some(BTreeMap::from([(0, 0.35), (1, 0.6)])),
-            conf_inclusive: true,
-        })
-        .unwrap();
+        let mut padded_req = json_body(" m_1 ", " ds_1 ", " 0 ");
+        padded_req.per_class_conf = Some(BTreeMap::from([(0, 0.35), (1, 0.6)]));
+        padded_req.conf_inclusive = true;
+        let padded = parse_json_predict(padded_req).unwrap();
         assert_eq!(padded.model_id, " m_1 ");
         assert_eq!(padded.per_class_conf, Some(BTreeMap::from([(0, 0.35), (1, 0.6)])));
         assert!(padded.conf_inclusive);
         check_thresholds(&padded).unwrap();
 
-        // Out-of-range per_class_conf is rejected with 400 invalid_body.
         let mut bad = padded.clone();
         bad.per_class_conf = Some(BTreeMap::from([(0, 1.5)]));
         let err = check_thresholds(&bad).unwrap_err();
@@ -288,7 +267,6 @@ mod tests {
             PredictSource::Dataset { dataset_id, image_id } if dataset_id == " ds_1 " && image_id == " 0 "
         ));
 
-        // Omitting `tile.max_det` inherits top-level `max_det`; workload check caps excessive tile grids.
         let inherited = parse_tile_value(Some(serde_json::json!({ "tile_width": 64, "tile_height": 64 })), 5)
             .unwrap()
             .unwrap();
@@ -300,15 +278,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(explicit.max_det, 12);
-        let workload_err = crate::store::check_predict_workload(
+        let err = crate::store::check_predict_workload(
             &PredictOptions { tile: Some(TileConfig::new(8)), tta: None },
             640,
             Some((1024, 1024)),
         )
         .unwrap_err();
-        assert_eq!(
-            (workload_err.status, workload_err.body.code.as_str()),
-            (StatusCode::BAD_REQUEST, "invalid_config")
-        );
+        assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_config"));
     }
 }

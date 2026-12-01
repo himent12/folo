@@ -1,8 +1,5 @@
 //! Mock weights (`GET /api/models/{id}/weights`): real `.folo` files of the folo-n architecture with seeded random
-//! weights and the model's classes, image size and head, generated on first request and kept in memory (one file per
-//! class list, image size, head and format), so Studio's in-browser detector can load them. Random weights detect nothing
-//! useful; the point is a file that loads and runs exactly like a trained one. `format=onnx` is the real exporter's
-//! graph of that file.
+//! weights, generated on first request and cached in memory (`format=onnx` runs the real exporter).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,10 +17,7 @@ use crate::util::fnv1a;
 
 type Key = (Vec<String>, u32, Head, WeightsFormat);
 
-/// The generated files (bytes and their ETag).
 pub(super) struct MockWeights {
-    /// `Last-Modified` of every file: when the store was created (the bytes are deterministic, but a later build
-    /// may generate different ones, so a restart must not answer an older `If-Modified-Since` with 304).
     born: SystemTime,
     files: Mutex<HashMap<Key, (Bytes, String)>>,
 }
@@ -33,8 +27,6 @@ impl MockWeights {
         MockWeights { born: SystemTime::now(), files: Mutex::default() }
     }
 
-    /// The weights of `model` in `format`. An f16 model's stored file is the f16 export, as for a real one (its
-    /// `f16` and `onnx` downloads are made as for any other model).
     pub(super) fn get(&self, model: &Model, format: WeightsFormat) -> Result<Weights> {
         let file = match format {
             WeightsFormat::Stored if model.precision == Some(ModelPrecision::F16) => WeightsFormat::F16,
@@ -61,25 +53,21 @@ impl MockWeights {
         if let Some(f) = self.files.lock().unwrap().get(&key) {
             return Ok(f.clone());
         }
+        let load_base = || -> Result<ModelFile> {
+            let (f32_bytes, _) = self.file(classes, imgsz, head, WeightsFormat::Stored)?;
+            ModelFile::from_bytes(f32_bytes.to_vec()).map_err(internal)
+        };
         let bytes = match format {
             WeightsFormat::Stored => generate(classes, imgsz, head)?,
             WeightsFormat::F16 => {
-                let (f32_bytes, _) = self.file(classes, imgsz, head, WeightsFormat::Stored)?;
-                let file = ModelFile::from_bytes(f32_bytes.to_vec()).map_err(internal)?;
                 let mut out = Vec::new();
-                file.export_to(&mut out, FloatDType::F16).map_err(internal)?;
+                load_base()?.export_to(&mut out, FloatDType::F16).map_err(internal)?;
                 out
             }
-            // The real server's ONNX export of the generated file (a loadable graph of random weights).
-            WeightsFormat::Onnx(switches) => {
-                let (f32_bytes, _) = self.file(classes, imgsz, head, WeightsFormat::Stored)?;
-                let file = ModelFile::from_bytes(f32_bytes.to_vec()).map_err(internal)?;
-                crate::models::onnx_export(&file, switches)?.bytes
-            }
+            WeightsFormat::Onnx(switches) => crate::models::onnx_export(&load_base()?, switches)?.bytes,
         };
         let etag = format!("\"{:x}-{:016x}\"", bytes.len(), fnv1a(&bytes));
         let f = (Bytes::from(bytes), etag);
-        // Two first requests may both generate; the bytes are identical, so either insert is fine.
         Ok(self.files.lock().unwrap().entry(key).or_insert(f).clone())
     }
 }
@@ -88,13 +76,11 @@ fn internal(e: folo_nn::Error) -> Error {
     Error::internal(format!("generating mock weights: {e}"))
 }
 
-/// A folo-n weights file with `classes`, `imgsz` and `head`, its weights drawn from a seed derived from the class
-/// names.
 fn generate(classes: &[String], imgsz: u32, head: Head) -> Result<Vec<u8>> {
     let mut config = ModelConfig::new("n", classes.len()).map_err(internal)?;
     config.head = head.as_str().into();
-    let seed = fnv1a(classes.join("\n").as_bytes());
-    let mut model = FoloModel::with_rng(config, &mut Rng::seed(seed)).map_err(internal)?;
+    let mut model = FoloModel::with_rng(config, &mut Rng::seed(fnv1a(classes.join("\n").as_bytes())))
+        .map_err(internal)?;
     model.set_classes(classes.to_vec()).map_err(internal)?;
     model.set_imgsz(imgsz);
     let mut out = Vec::new();

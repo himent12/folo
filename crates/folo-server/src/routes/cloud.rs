@@ -1,75 +1,47 @@
 //! `/api/cloud`: providers, connections, offers and instances.
 
-use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use folo_api::{
-    CloudConnection, CloudConnectionList, CloudInstance, CloudInstanceList, CloudOfferList,
-    CloudProviderList, ConnectCloud,
-};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use folo_api::{CloudConnectionList, CloudInstanceList, CloudOfferList, CloudProviderList, ConnectCloud};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::error::{ApiJson, ApiPath, ApiQuery, Result};
+use crate::error::{ApiPath, ApiQuery, Result};
 
-use super::blocking;
+use super::{Path1, St, json};
 
-// ---- cloud -------------------------------------------------------------------------------------------------------
-
-pub(super) async fn cloud_providers(State(st): State<AppState>) -> Result<Json<CloudProviderList>> {
-    Ok(Json(CloudProviderList { providers: st.store.cloud_providers()? }))
-}
-
-pub(super) async fn cloud_connections(State(st): State<AppState>) -> Result<Json<CloudConnectionList>> {
-    Ok(Json(CloudConnectionList { connections: blocking(&st, |s| s.cloud_connections()).await? }))
-}
-
-/// `POST /api/cloud/connections`: checks the values with the provider, then stores them (`201`).
-pub(super) async fn connect_cloud(
-    State(st): State<AppState>,
-    ApiJson(req): ApiJson<ConnectCloud>,
-) -> Result<Response> {
-    let c = blocking(&st, move |s| s.connect_cloud(req)).await?;
-    Ok((StatusCode::CREATED, Json(c)).into_response())
-}
-
-pub(super) async fn check_cloud(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<CloudConnection>> {
-    Ok(Json(blocking(&st, move |s| s.check_cloud(&id)).await?))
-}
-
-pub(super) async fn disconnect_cloud(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<StatusCode> {
-    blocking(&st, move |s| s.disconnect_cloud(&id)).await?;
-    Ok(StatusCode::NO_CONTENT)
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/cloud/providers",
+            get(handler!(sync | s | Ok(CloudProviderList { providers: s.cloud_providers()? }))),
+        )
+        .route(
+            "/cloud/connections",
+            get(handler!(json | s | Ok(CloudConnectionList { connections: s.cloud_connections()? })))
+                .post(handler!(created |s, r: ConnectCloud| s.connect_cloud(r))),
+        )
+        .route("/cloud/connections/{id}", delete(handler!(no_content | s, id | s.disconnect_cloud(id))))
+        .route("/cloud/connections/{id}/check", post(handler!(json | s, id | s.check_cloud(id))))
+        .route("/cloud/connections/{id}/offers", get(cloud_offers))
+        .route(
+            "/cloud/instances",
+            get(handler!(json | s | Ok(CloudInstanceList { instances: s.cloud_instances()? }))),
+        )
+        .route("/cloud/instances/{id}", delete(handler!(json | s, id | s.terminate_instance(id))))
 }
 
 #[derive(Deserialize)]
-pub(super) struct OffersParams {
+struct OffersParams {
     #[serde(default)]
     refresh: bool,
 }
 
-pub(super) async fn cloud_offers(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+async fn cloud_offers(
+    State(st): St,
+    ApiPath(id): Path1,
     ApiQuery(p): ApiQuery<OffersParams>,
 ) -> Result<Json<CloudOfferList>> {
-    Ok(Json(blocking(&st, move |s| s.cloud_offers(&id, p.refresh)).await?))
-}
-
-pub(super) async fn cloud_instances(State(st): State<AppState>) -> Result<Json<CloudInstanceList>> {
-    Ok(Json(CloudInstanceList { instances: blocking(&st, |s| s.cloud_instances()).await? }))
-}
-
-pub(super) async fn terminate_instance(
-    State(st): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<CloudInstance>> {
-    Ok(Json(blocking(&st, move |s| s.terminate_instance(&id)).await?))
+    json(&st, move |s| s.cloud_offers(&id, p.refresh)).await
 }
