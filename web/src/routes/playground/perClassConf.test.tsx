@@ -78,6 +78,10 @@ describe('perClassConf JSON import/export & class remapping', () => {
 
     expect(parseThresholdsJson('{"0": 0.4, "2": 0.72}', classes)).toEqual({ ok: true, globalConf: null, perClassConf: { 0: 0.4, 2: 0.72 }, confInclusive: true, appliedCount: 2, warnings: [] });
     expect(parseThresholdsJson('{"person": 0.35, "Car": 0.8}', classes)).toEqual({ ok: true, globalConf: null, perClassConf: { 0: 0.35, 2: 0.8 }, confInclusive: true, appliedCount: 2, warnings: [] });
+    expect(parseThresholdsJson('{"person": 0.3, "4294967296": 0.5}', classes)).toEqual({
+      ok: true, globalConf: null, perClassConf: { 0: 0.3 }, confInclusive: true, appliedCount: 1,
+      warnings: ['Skipped unknown class: 4294967296.'],
+    });
 
     for (const bad of ['{"0": 1.2}', '{"-1": 0.5}', '{"unknown_cls": 0.5}', '{"0": 0.4, "person": 0.6}', '{"per_class":[{"class":0,"best_conf":0.4},{"class":0,"best_conf":0.5}]}']) {
       expect(parseThresholdsJson(bad, classes).ok).toBe(false);
@@ -343,6 +347,58 @@ describe('Playground per-class candidate floors, tracking, session restore & bro
     expect(dropLocal).not.toHaveBeenCalled();
     expect(String(error.peek())).toContain('int8');
     d1();
+
+    // Abort stays wired while async looksLikeFolo() header inspection is in flight, and unreadable files settle cleanly.
+    const headerGate = makeDeferred();
+    let headerStarted = false;
+    const validBytes = new Uint8Array([2, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d]);
+    const slowFolo = new File([validBytes], 'slow.folo');
+    slowFolo.slice = (() => {
+      headerStarted = true;
+      return { arrayBuffer: () => headerGate.promise.then(() => validBytes.buffer) } as Blob;
+    }) as File['slice'];
+    const abortErr = signal<unknown>(null);
+    const abortPred = signal(false);
+    const abortDrop = vi.fn();
+    let cancelSingle = () => {};
+    const dAbort = createRoot((d) => (useSinglePredict({
+      modelId: () => 'm1', source: signal<Source | null>(makeFileSource('a.png', { width: 10, height: 10 })),
+      runOn: signal<'server' | 'webgpu' | 'cpu'>('cpu'), localWeights: signal(new Map([['m1', slowFolo]])),
+      retryTick: signal(0), restored: () => false, consumeReuse: () => false,
+      pred: signal<Prediction | null>(null), predSourceKey: signal<string | null>(null),
+      predicting: abortPred, error: abortErr, weightsMissing: signal(false),
+      hidden: signal(new Set<number>()), hover: signal<PredictBox | null>(null), picked: signal<PredictBox | null>(null),
+      conf: signal(0.25), perClassConf: signal<PerClassConfMap>({}), engine: failEngine, precision: () => 'int8',
+      dropLocal: abortDrop, onRegisterAbort: (fn) => (cancelSingle = fn),
+    }), d));
+    flushSync();
+    await vi.waitFor(() => expect(headerStarted).toBe(true));
+    cancelSingle();
+    expect(abortPred.peek()).toBe(false);
+    headerGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect([abortErr.peek(), abortDrop.mock.calls.length]).toEqual([null, 0]);
+    dAbort();
+
+    const badReadFolo = new File([validBytes], 'unreadable.folo');
+    badReadFolo.slice = (() => ({ arrayBuffer: () => Promise.reject(new Error('not readable')) } as Blob)) as File['slice'];
+    const badPred = signal(false);
+    const badDrop = vi.fn();
+    const dBad = createRoot((d) => (useSinglePredict({
+      modelId: () => 'm1', source: signal<Source | null>(makeFileSource('a.png', { width: 10, height: 10 })),
+      runOn: signal<'server' | 'webgpu' | 'cpu'>('cpu'), localWeights: signal(new Map([['m1', badReadFolo]])),
+      retryTick: signal(0), restored: () => false, consumeReuse: () => false,
+      pred: signal<Prediction | null>(null), predSourceKey: signal<string | null>(null),
+      predicting: badPred, error: signal<unknown>(null), weightsMissing: signal(false),
+      hidden: signal(new Set<number>()), hover: signal<PredictBox | null>(null), picked: signal<PredictBox | null>(null),
+      conf: signal(0.25), perClassConf: signal<PerClassConfMap>({}), engine: failEngine, precision: () => 'int8',
+      dropLocal: badDrop,
+    }), d));
+    flushSync();
+    await vi.waitFor(() => expect(badDrop).toHaveBeenCalledTimes(1));
+    expect(badPred.peek()).toBe(false);
+    dBad();
 
     const engine = makeFakeWasm({
       info: ({ backend, modelId, precision }) => makeDetectorInfo({

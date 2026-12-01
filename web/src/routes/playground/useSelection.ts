@@ -1,5 +1,5 @@
-// Detection box selection, table row focus navigation, and Escape/click-away dismissal for Playground.
-import { computed, onWindow, type Signal } from 'fw';
+// Detection box selection, table row focus navigation, narrow threshold sheet state, and Escape/click-away handling.
+import { computed, effect, onWindow, signal, untrack, type MediaQuery, type Signal } from 'fw';
 import { nextRowIndex, scrollRowIntoView, type Det } from './viewState';
 
 export interface UseSelectionInput {
@@ -26,45 +26,55 @@ export interface UseSelectionInput {
   onpaste: (e: ClipboardEvent) => void;
 }
 
+export function usePlaygroundSheet(narrow: MediaQuery, phone: MediaQuery, hasSource: () => boolean) {
+  const tablet = computed(() => narrow.current && !phone.current);
+  const moreOpen = signal(false);
+  const sheetEl = signal<HTMLElement>();
+  const moreBtn = signal<HTMLElement>();
+  const sheetShown = computed(() => moreOpen.get() && narrow.current && hasSource());
+  const sheetTitle = computed(() => (tablet.get() ? 'More settings' : 'Thresholds'));
+
+  effect(() => { if (sheetShown.get()) sheetEl.get()?.focus(); });
+  effect(() => { if (!narrow.current) untrack(() => moreOpen.set(false)); });
+  effect(() => {
+    if (!sheetShown.get() || !tablet.get()) return;
+    const away = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (!sheetEl.peek()?.contains(t) && !moreBtn.peek()?.contains(t)) moreOpen.set(false);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  });
+
+  function closeSheet() {
+    moreOpen.set(false);
+    moreBtn.peek()?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+  }
+  return { tablet, moreOpen, sheetEl, moreBtn, sheetShown, sheetTitle, closeSheet };
+}
+
 export function usePlaygroundSelection(o: UseSelectionInput) {
-  /** In Compare mode, whether Model B is currently shown in the Detections table. */
   const showingB = computed(() => o.compare.get() && o.inspectSide.get() === 'b');
   const tableResult = computed(() => (showingB.get() ? o.resultB() : o.resultA()));
   const tableRows = computed(() => (showingB.get() ? o.rowsB() : o.rowsA()));
   const tableSelectedIdx = computed(() => (showingB.get() ? o.selectedIdxB() : o.selectedIdxA()));
   const tableActiveIdx = computed(() => (showingB.get() ? o.activeIdxB() : o.activeIdxA()));
-  /** The row that takes Tab focus (roving tabindex): the selected one, else the first. */
   const tabRow = computed(() => tableSelectedIdx.get() ?? tableRows.get()[0]?.i ?? null);
-
   const rowEl = (i: number) => o.tbody.peek()?.querySelector<HTMLTableRowElement>(`tr[data-det="${i}"]`) ?? null;
 
-  /** A box picked on the image: bring its row into view inside the list without moving the page. */
-  function pickFromImage(i: number) {
-    const b = o.keptA()[i];
+  function pickFromSide(side: 'a' | 'b', i: number) {
+    const b = (side === 'b' ? o.keptB : o.keptA)()[i];
     if (!b) return;
-    const switched = (o.compare.peek() && o.inspectSide.peek() !== 'a') || o.tab.peek() !== 'detections';
-    if (o.compare.peek() && o.inspectSide.peek() !== 'a') o.inspectSide.set('a');
-    const next = o.pickedA.peek() === b ? null : b;
-    o.pickedA.set(next);
-    if (next) {
-      if (o.tab.peek() !== 'detections') o.tab.set('detections');
-      if (switched) queueMicrotask(() => scrollRowIntoView(rowEl(i), o.isNarrow()));
-      else scrollRowIntoView(rowEl(i), o.isNarrow());
-    }
-  }
-
-  function pickFromImageB(i: number) {
-    const b = o.keptB()[i];
-    if (!b) return;
-    const switched = o.inspectSide.peek() !== 'b' || o.tab.peek() !== 'detections';
-    if (o.inspectSide.peek() !== 'b') o.inspectSide.set('b');
-    const next = o.pickedB.peek() === b ? null : b;
-    o.pickedB.set(next);
-    if (next) {
-      if (o.tab.peek() !== 'detections') o.tab.set('detections');
-      if (switched) queueMicrotask(() => scrollRowIntoView(rowEl(i), o.isNarrow()));
-      else scrollRowIntoView(rowEl(i), o.isNarrow());
-    }
+    const needSide = side === 'b' ? o.inspectSide.peek() !== 'b' : o.compare.peek() && o.inspectSide.peek() !== 'a';
+    const switched = needSide || o.tab.peek() !== 'detections';
+    if (needSide) o.inspectSide.set(side);
+    const sig = side === 'b' ? o.pickedB : o.pickedA;
+    const next = sig.peek() === b ? null : b;
+    sig.set(next);
+    if (!next) return;
+    if (o.tab.peek() !== 'detections') o.tab.set('detections');
+    if (switched) queueMicrotask(() => scrollRowIntoView(rowEl(i), o.isNarrow()));
+    else scrollRowIntoView(rowEl(i), o.isNarrow());
   }
 
   function onrowkey(e: KeyboardEvent, k: number) {
@@ -72,33 +82,20 @@ export function usePlaygroundSelection(o: UseSelectionInput) {
     const to = nextRowIndex(e.key, k, list.length);
     if (to === null) return;
     e.preventDefault();
-    const r = list[to];
-    if (r) rowEl(r.i)?.focus();
+    if (list[to]) rowEl(list[to]!.i)?.focus();
   }
 
-  function onwindowkey(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.key !== 'Escape' || o.pickerOpen.peek()) return;
-    if (document.querySelector('dialog[open]')) return;
-    if (o.sheetShown()) {
-      e.preventDefault();
-      e.stopPropagation();
-      o.closeSheet();
-    } else if (o.pickedA.peek() || o.pickedB.peek()) {
-      o.pickedA.set(null);
-      o.pickedB.set(null);
-    }
-  }
-
-  function onwindowdown(e: PointerEvent) {
-    if ((o.pickedA.peek() || o.pickedB.peek()) && !(e.target as Element | null)?.closest?.('[data-det], [data-box], .zoom-hud')) {
-      o.pickedA.set(null);
-      o.pickedB.set(null);
-    }
-  }
+  const clearPicked = () => { o.pickedA.set(null); o.pickedB.set(null); };
 
   onWindow('paste', o.onpaste);
-  onWindow('keydown', onwindowkey);
-  onWindow('pointerdown', onwindowdown);
+  onWindow('keydown', (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.key !== 'Escape' || o.pickerOpen.peek() || document.querySelector('dialog[open]')) return;
+    if (o.sheetShown()) { e.preventDefault(); e.stopPropagation(); o.closeSheet(); }
+    else if (o.pickedA.peek() || o.pickedB.peek()) clearPicked();
+  });
+  onWindow('pointerdown', (e: PointerEvent) => {
+    if ((o.pickedA.peek() || o.pickedB.peek()) && !(e.target as Element | null)?.closest?.('[data-det], [data-box], .zoom-hud')) clearPicked();
+  });
 
   return {
     showingB,
@@ -107,8 +104,8 @@ export function usePlaygroundSelection(o: UseSelectionInput) {
     tableSelectedIdx,
     tableActiveIdx,
     tabRow,
-    pickFromImage,
-    pickFromImageB,
+    pickFromImage: (i: number) => pickFromSide('a', i),
+    pickFromImageB: (i: number) => pickFromSide('b', i),
     onrowkey,
   };
 }

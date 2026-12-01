@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
-import { compareBadgeText, drawAnnotations, exportComparePng, exportDetectionsJson, exportFilename } from './export';
-import { visibleTruthBoxes } from './exportActions';
+import { compareBadgeText, drawAnnotations, exportComparePng, exportDetectionsJson, exportFilename, visibleTruthBoxes } from './export';
 import { cleanupPlayground, makeFileSource, mockCanvas2d, mockDownloads } from './testHelpers';
 
 afterEach(cleanupPlayground);

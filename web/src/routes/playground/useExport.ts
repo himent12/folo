@@ -1,14 +1,13 @@
 // Frame-consistent PNG and JSON export controller for Playground (Single & Compare A/B modes).
-// Ensures exports stay disabled while predictions are in flight or stale relative to the active frame
-// (including scrubbed video previews before Detect frame) so exports never mix boxes from different frames.
 import { computed, signal, type Signal } from 'fw';
 import type { DatasetImage as Img, Model, Prediction } from '$lib/api/types';
+import { toast } from '$lib/ui/toast';
 import type { CompareViewMode } from './compare';
-import { runJsonExport, runPngExport } from './exportActions';
+import { compareBadgeText, exportComparePng, exportDetectionsJson, exportSinglePng, visibleTruthBoxes } from './export';
 import { sourceImageKey, type Source } from './source';
 import type { TrackTrail } from './tracking';
 import type { Det } from './viewState';
-import type { ZoomState } from './zoomState';
+import { viewportSplitToImagePct, type ZoomState } from './zoomState';
 
 export interface UsePlaygroundExportInput {
   source: Signal<Source | null>;
@@ -44,36 +43,29 @@ export interface UsePlaygroundExportInput {
   zoom: ZoomState;
   activeJson: () => unknown;
   isUnsyncedVideoPreview: () => boolean;
-  /** True while actively streaming webcam or playing auto-detected video (prevents export buttons strobing in the header). */
   isLiveStreaming: () => boolean;
 }
 
+const EXPORT_KEY = 'playground-export';
+
+const buildExportBase = (shortName: string, compare: boolean, modelAName?: string, modelBName?: string) => {
+  const stem = shortName.replace(/\.[^.]+$/, '') || 'playground';
+  return compare ? `${stem}-${modelAName ?? 'a'}-vs-${modelBName ?? 'b'}` : `${stem}-${modelAName ?? 'detections'}`;
+};
+
 export function usePlaygroundExport(o: UsePlaygroundExportInput) {
   const exportingPng = signal(false);
-
-  const curSourceKey = computed(() => {
-    const s = o.source.get();
-    return s ? sourceImageKey(s) : null;
-  });
-  const predAMatches = computed(() => {
-    const key = curSourceKey.get();
-    return !!o.resultA() && key !== null && o.predSourceKeyA.get() === key;
-  });
-  const predBMatches = computed(() => {
-    const key = curSourceKey.get();
-    return !!o.resultB() && key !== null && o.predSourceKeyB.get() === key;
-  });
+  const curSourceKey = computed(() => { const s = o.source.get(); return s ? sourceImageKey(s) : null; });
+  const predAMatches = computed(() => !!o.resultA() && curSourceKey.get() !== null && o.predSourceKeyA.get() === curSourceKey.get());
+  const predBMatches = computed(() => !!o.resultB() && curSourceKey.get() !== null && o.predSourceKeyB.get() === curSourceKey.get());
 
   const canExport = computed(() => {
-    const s = o.source.get();
-    if (!s || !o.dims() || o.isLiveStreaming() || o.isUnsyncedVideoPreview() || o.predictingA.get()) return false;
-    if (o.compare.get()) {
-      if (o.predictingB.get()) return false;
-      const aOk = predAMatches.get() || (!o.resultA() && (!!o.errorA.get() || o.weightsMissingA.get()));
-      const bOk = predBMatches.get() || (!o.resultB() && (!!o.errorB.get() || o.weightsMissingB.get()));
-      return aOk && bOk && (predAMatches.get() || predBMatches.get());
-    }
-    return predAMatches.get();
+    if (!o.source.get() || !o.dims() || o.isLiveStreaming() || o.isUnsyncedVideoPreview() || o.predictingA.get()) return false;
+    if (!o.compare.get()) return predAMatches.get();
+    if (o.predictingB.get()) return false;
+    const aOk = predAMatches.get() || (!o.resultA() && (!!o.errorA.get() || o.weightsMissingA.get()));
+    const bOk = predBMatches.get() || (!o.resultB() && (!!o.errorB.get() || o.weightsMissingB.get()));
+    return aOk && bOk && (predAMatches.get() || predBMatches.get());
   });
 
   async function exportPngWithView(compareViewOverride?: CompareViewMode) {
@@ -81,58 +73,37 @@ export function usePlaygroundExport(o: UsePlaygroundExportInput) {
     const d = o.dims();
     if (!s || !d || exportingPng.peek() || !canExport.peek()) return;
     const key = sourceImageKey(s);
-    const hasA = o.predSourceKeyA.peek() === key && !!o.predA.peek();
-    const hasB = o.predSourceKeyB.peek() === key && !!o.predB.peek();
+    const predA = o.predSourceKeyA.peek() === key ? o.predA.peek() : null;
+    const predB = o.predSourceKeyB.peek() === key ? o.predB.peek() : null;
+    const compare = o.compare.peek();
+    const view = compareViewOverride ?? o.compareView.peek();
+    const boxesA = predA ? o.rowsA().map((r) => r.b) : [];
+    const boxesB = predB ? o.rowsB().map((r) => r.b) : [];
+    const truth = visibleTruthBoxes(o.truthBoxes(), o.truthOnly());
+    const labels = o.labels.peek();
+    const scores = o.scores.peek();
+    const filenameBase = buildExportBase(o.shortName(), compare, o.modelA()?.name, o.modelB()?.name);
+    const splitPct = compare && view === 'split'
+      ? viewportSplitToImagePct({ splitPct: o.splitPct.peek(), viewportW: o.zoom.viewportW.peek(), viewportH: o.zoom.viewportH.peek(), imgW: d.width, imgH: d.height, z: o.zoom.z.peek(), nx: o.zoom.nx.peek() })
+      : o.splitPct.peek();
     exportingPng.set(true);
     try {
-      await runPngExport({
-        compare: o.compare.peek(),
-        compareView: compareViewOverride ?? o.compareView.peek(),
-        splitPct: o.splitPct.peek(),
-        viewportW: o.zoom.viewportW.peek(),
-        viewportH: o.zoom.viewportH.peek(),
-        zoomZ: o.zoom.z.peek(),
-        zoomNx: o.zoom.nx.peek(),
-        source: s,
-        src: o.src.peek(),
-        dims: d,
-        shortName: o.shortName(),
-        modelA: o.modelA(),
-        modelB: o.modelB(),
-        predA: hasA ? o.predA.peek() : null,
-        predB: hasB ? o.predB.peek() : null,
-        boxesA: hasA ? o.rowsA().map((r) => r.b) : [],
-        boxesB: hasB ? o.rowsB().map((r) => r.b) : [],
-        trailsA: hasA ? o.trailsA?.() : undefined,
-        classesA: o.classesA(),
-        classesB: o.classesB(),
-        truthOnly: o.truthOnly(),
-        truthBoxes: o.truthBoxes(),
-        labels: o.labels.peek(),
-        scores: o.scores.peek(),
-      });
+      const shared = { source: s, src: o.src.peek(), width: d.width, height: d.height, filenameBase };
+      const ok = compare
+        ? await exportComparePng({
+            ...shared,
+            view,
+            splitPct,
+            layerA: { boxes: boxesA, trails: predA ? o.trailsA?.() : undefined, truth, classes: o.classesA(), labels, scores, caption: compareBadgeText('A', o.modelA()?.name ?? 'Model A', predA ? boxesA.length : null, predA?.timing.total_ms ?? null) },
+            layerB: { boxes: boxesB, truth, classes: o.classesB(), labels, scores, caption: compareBadgeText('B', o.modelB()?.name ?? 'Model B', predB ? boxesB.length : null, predB?.timing.total_ms ?? null) },
+          })
+        : await exportSinglePng({ ...shared, layer: { boxes: boxesA, trails: predA ? o.trailsA?.() : undefined, truth, classes: o.classesA(), labels, scores } });
+      if (ok) toast.success('Annotated PNG exported', compare ? 'Saved Model A/B comparison image.' : 'Saved annotated detections image.', undefined, { key: EXPORT_KEY });
+    } catch (err) {
+      toast.error(err instanceof Error ? err : new Error('Could not export annotated PNG.'), 'Export failed', { key: EXPORT_KEY });
     } finally {
       exportingPng.set(false);
     }
-  }
-
-  function onExportPng() {
-    return exportPngWithView();
-  }
-
-  function onExportCompareSideBySidePng() {
-    return exportPngWithView('side-by-side');
-  }
-
-  function onExportJson() {
-    if (!canExport.peek()) return;
-    runJsonExport({
-      shortName: o.shortName(),
-      compare: o.compare.peek(),
-      modelAName: o.modelA()?.name,
-      modelBName: o.modelB()?.name,
-      payload: o.activeJson(),
-    });
   }
 
   return {
@@ -140,8 +111,15 @@ export function usePlaygroundExport(o: UsePlaygroundExportInput) {
     predAMatches,
     predBMatches,
     canExport,
-    onExportPng,
-    onExportCompareSideBySidePng,
-    onExportJson,
+    onExportPng: () => exportPngWithView(),
+    onExportCompareSideBySidePng: () => exportPngWithView('side-by-side'),
+    onExportJson: () => {
+      const payload = o.activeJson();
+      if (!canExport.peek() || !payload) return;
+      const compare = o.compare.peek();
+      if (exportDetectionsJson(buildExportBase(o.shortName(), compare, o.modelA()?.name, o.modelB()?.name), payload)) {
+        toast.success('JSON exported', compare ? 'Saved Model A/B comparison JSON.' : 'Saved detections JSON.', undefined, { key: EXPORT_KEY });
+      }
+    },
   };
 }

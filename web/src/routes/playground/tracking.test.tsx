@@ -365,5 +365,25 @@ describe('TrackHistoryRecorder, trajectory CSV/JSON export, and MediaBar track s
     expect([c2.summary.get().unique_tracks, c2.getObservations().length]).toEqual([2, 1]);
     expect(c2.exportTracksCsv()).toBe(true);
     expect(toast.items.at(-1)?.detail).toBe('1 unique track · 1 row.');
+
+    // Fallback frame counter advances on every processed frame so missing frameMeta continues 1, 2, 3 (not 1, 2, 1).
+    const wasm3 = makeFakeWasm({ withTracker: true });
+    const fk3 = signal<string | null>('video:1:1');
+    const fm3 = signal<{ frame: number; timestampMs: number } | null>({ frame: 1, timestampMs: 33 });
+    const p3 = signal<Prediction | null>(null);
+    const { ctrl: c3 } = mountTracker(wasm3.makeEngine(), { frameKey: fk3, frameMeta: fm3, pred: p3 });
+    c3.setEnabled(true);
+    p3.set(predFrame(10));
+    flushSync();
+    await vi.waitFor(() => expect(c3.getObservations()).toHaveLength(1));
+    fk3.set('video:1:2');
+    fm3.set({ frame: 2, timestampMs: 67 });
+    p3.set(predFrame(20));
+    flushSync();
+    fk3.set('video:1:3');
+    fm3.set(null);
+    p3.set(predFrame(30));
+    flushSync();
+    expect(c3.getObservations().map((o) => o.frame)).toEqual([1, 2, 3]);
   });
 });
