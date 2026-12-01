@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
-import { createRoot, flush as flushSync } from 'fw';
+import { flush as flushSync } from 'fw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { watched } from '$lib/shell/runList';
 import { hub, type Api } from './index';
 import { modelsKey, modelsResource } from './models';
+import { onStateTeardown, root, saveHub, teardownApi } from './testHelpers.testing';
 import type { Model, Run } from './types';
 
 const run = (id: string, status: Run['status'], model_id: string | null = null) => ({ id, status, model_id }) as Run;
@@ -20,31 +21,30 @@ describe('modelsKey', () => {
 });
 
 describe('modelsResource', () => {
-  let lists: Model[][];
-  let stop: () => void;
   beforeEach(() => {
-    lists = [[model('m_a')], [model('m_a'), model('m_b')], [model('m_b')]];
+    saveHub();
+    const prevRuns = watched.runs;
+    onStateTeardown(() => { watched.runs = prevRuns; });
+    const lists = [[model('m_a')], [model('m_a'), model('m_b')], [model('m_b')]];
     let i = 0;
     hub.api = { mock: true, models: async () => lists[Math.min(i++, lists.length - 1)]! } as unknown as Api;
     hub.mode = 'mock';
     watched.runs = undefined;
   });
-  afterEach(() => stop?.());
+  afterEach(teardownApi);
 
   it('fetches again when a run finishes, is deleted, or the tab is shown again', async () => {
     let r!: ReturnType<typeof modelsResource>;
-    stop = createRoot((dispose) => ((r = modelsResource()), dispose));
+    root(() => { r = modelsResource(); });
     flushSync();
     await vi.waitFor(() => expect(r.data?.map((m) => m.id)).toEqual(['m_a']));
     watched.runs = [run('a', 'completed', 'm_a'), run('b', 'running')];
     flushSync();
-    // Where things stand when the list first arrives: no refetch.
     await Promise.resolve();
     expect(r.data?.map((m) => m.id)).toEqual(['m_a']);
     watched.runs = [run('a', 'completed', 'm_a'), run('b', 'completed', 'm_b')];
     flushSync();
     await vi.waitFor(() => expect(r.data?.map((m) => m.id)).toEqual(['m_a', 'm_b']));
-    // The tab comes back: files may have changed meanwhile.
     document.dispatchEvent(new Event('visibilitychange'));
     flushSync();
     await vi.waitFor(() => expect(r.data?.map((m) => m.id)).toEqual(['m_b']));

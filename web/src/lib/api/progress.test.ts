@@ -19,43 +19,35 @@ describe('runProgress', () => {
 });
 
 describe('stepsPerEpoch', () => {
-  it("prefers the server's figure", () => {
-    expect(stepsPerEpoch({ steps_per_epoch: 12 }, [step(1, 1), step(2, 2)])).toBe(12);
-  });
+  it("prefers the server's figure", () => expect(stepsPerEpoch({ steps_per_epoch: 12 }, [step(1, 1), step(2, 2)])).toBe(12));
   it('infers it from the first finished epoch while the server says 0', () => {
-    const steps = [1, 2, 3, 4, 5].map((n) => step(n, n <= 3 ? 1 : 2));
-    expect(stepsPerEpoch({ steps_per_epoch: 0 }, steps)).toBe(3);
+    expect(stepsPerEpoch({ steps_per_epoch: 0 }, [1, 2, 3, 4, 5].map((n) => step(n, n <= 3 ? 1 : 2)))).toBe(3);
   });
   it('is 0 while nothing tells', () => {
-    expect(stepsPerEpoch({ steps_per_epoch: 0 }, [step(1, 1), step(2, 1)])).toBe(0);
-    expect(stepsPerEpoch({ steps_per_epoch: 0 })).toBe(0);
+    expect([stepsPerEpoch({ steps_per_epoch: 0 }, [step(1, 1), step(2, 1)]), stepsPerEpoch({ steps_per_epoch: 0 })]).toEqual([0, 0]);
   });
 });
 
 describe('progressText', () => {
   it('is whole percents rounded down, so screens a moment apart read the same value', () => {
     const at = (step: number) => progressText({ step, epoch: 38, epochs: 100, steps_per_epoch: 120, status: 'running' });
-    // 37.5% (Overview) and 37.9% (the run page, a second later) both read "37%".
-    expect(at(4500)).toBe('37%');
-    expect(at(4548)).toBe('37%');
-    expect(at(4560)).toBe('38%');
-    expect(progressText({ step: 12000, epoch: 100, epochs: 100, steps_per_epoch: 120, status: 'completed' })).toBe('100%');
+    expect([at(4500), at(4548), at(4560), progressText({ step: 12000, epoch: 100, epochs: 100, steps_per_epoch: 120, status: 'completed' })]).toEqual(['37%', '37%', '38%', '100%']);
   });
 });
 
 describe('etaSettled', () => {
   const run = { status: 'running' as const, epochs: 5, steps_per_epoch: 12 };
   it('waits for the first epoch, whose time left swings with the start', () => {
-    expect(etaSettled({ ...run, epoch: 0, step: 0 })).toBe(false);
-    expect(etaSettled({ ...run, epoch: 1, step: 11 })).toBe(false);
-    expect(etaSettled({ ...run, epoch: 1, step: 12 })).toBe(true);
-    expect(etaSettled({ ...run, epoch: 2, step: 13 })).toBe(true);
-    // Steps per epoch not known yet: the epoch count says it.
-    expect(etaSettled({ ...run, steps_per_epoch: 0, epoch: 1, step: 30 })).toBe(false);
+    expect([
+      etaSettled({ ...run, epoch: 0, step: 0 }),
+      etaSettled({ ...run, epoch: 1, step: 11 }),
+      etaSettled({ ...run, epoch: 1, step: 12 }),
+      etaSettled({ ...run, epoch: 2, step: 13 }),
+      etaSettled({ ...run, steps_per_epoch: 0, epoch: 1, step: 30 }),
+    ]).toEqual([false, false, true, true, false]);
   });
   it('settles halfway through a one-epoch run', () => {
-    expect(etaSettled({ ...run, epochs: 1, epoch: 1, step: 5 })).toBe(false);
-    expect(etaSettled({ ...run, epochs: 1, epoch: 1, step: 6 })).toBe(true);
+    expect([etaSettled({ ...run, epochs: 1, epoch: 1, step: 5 }), etaSettled({ ...run, epochs: 1, epoch: 1, step: 6 })]).toEqual([false, true]);
   });
 });
 
@@ -65,9 +57,7 @@ describe('trainingSeconds', () => {
     expect(trainingSeconds({ started: '2026-11-11T10:00:00Z', finished: null }, Date.parse('2026-11-11T10:00:10Z'))).toBe(10);
     expect(trainingSeconds({ started: null, finished: null })).toBeNull();
   });
-
   it('leaves out the time a resumed run sat stopped, which the server records with the run', () => {
-    // Trained 10 min, stopped overnight (14 h), resumed and trained 20 min more.
     const r = { started: '2026-11-10T18:00:00Z', finished: '2026-11-11T08:30:00Z', paused_s: 14 * 3600 };
     expect(trainingSeconds(r)).toBe(30 * 60);
     expect(trainingSeconds({ ...r, finished: null }, Date.parse('2026-11-11T08:20:00Z'))).toBe(20 * 60);
