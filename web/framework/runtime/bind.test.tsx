@@ -153,8 +153,7 @@ describe('props, use: & window listeners', () => {
     const parent = signal(1);
     let inner!: Signal<number>;
     const BindC = (props: { value?: number }) => ((inner = bindable(props, 'value', 0)), null);
-    env.mount(() => <BindC bind:value={parent} />).unmount();
-    // Re-mount bound and test write propagation, then unbound local override until parent changes.
+    // Bound write propagation, then unbound local override until parent changes.
     const a = env.mount(() => <BindC bind:value={parent} />);
     inner.set(5);
     expect(parent.get()).toBe(5);

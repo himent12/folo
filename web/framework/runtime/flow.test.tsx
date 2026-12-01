@@ -81,6 +81,8 @@ describe('Show, Switch, Key, Dynamic & conditionals', () => {
     flush();
     const firstChild = r2.container.querySelector('.child');
     const firstKept = r2.container.querySelector('.kept');
+    expect(firstChild).not.toBeNull();
+    expect(firstKept).not.toBeNull();
     expect([childMounts, r2.container.querySelector('.static-zero')?.textContent]).toEqual([1, '']);
     count.set(2); flush();
     expect(r2.container.querySelector('.child')).toBe(firstChild);
@@ -103,9 +105,18 @@ describe('Show, Switch, Key, Dynamic & conditionals', () => {
 
     const k = signal('a'), other = signal(0), kMade = vi.fn();
     const KC = () => (kMade(), <b>{other.get()}</b>);
-    env.mount(() => <Key when={k.get()}><KC /></Key>);
+    const keyArgCounts: number[] = [];
+    env.mount(() => (
+      <Key when={k.get()}>
+        {function () {
+          keyArgCounts.push(arguments.length);
+          return <KC />;
+        }}
+      </Key>
+    ));
     other.set(1); flush(); expect(kMade).toHaveBeenCalledTimes(1);
     k.set('b'); flush(); expect(kMade).toHaveBeenCalledTimes(2);
+    expect(keyArgCounts).toEqual([0, 0]);
 
     // Dynamic direct ref (signal + callback) across tag swaps and unmount.
     const tag = signal<'button' | 'a'>('button');
@@ -517,6 +528,36 @@ describe('For', () => {
     idxItems.set([]); flush(); expect(events).toEqual(['idx:in']);
     forItems.set(['x']); flush(); events.length = 0;
     outer.set(false); flush(); expect(events).toEqual([]);
+
+    // Reactive fallback in For/Index starting empty skips intro on mount, then plays intro when its node swaps while empty.
+    const fbStep = signal<'first' | 'second'>('first');
+    const fbEvents: string[] = [];
+    const fbSpy = (tag: string) => (_: Element, __: unknown, opts: { direction: string }) => (fbEvents.push(`${tag}:${opts.direction}`), { duration: 10, css: () => '' });
+    const mkFb = (tag: string) => {
+      const spy = fbSpy(tag);
+      return {
+        get node() {
+          const el = document.createElement('span');
+          el.textContent = fbStep.get();
+          transition(el, spy, undefined, 1);
+          return el;
+        },
+      };
+    };
+    const forFb = mkFb('for'), idxFb = mkFb('idx');
+    const rFb = env.mount(() => (
+      <div>
+        <For each={[] as string[]} key={(x) => x} fallback={forFb.node}>{(x) => <b>{x()}</b>}</For>
+        <Index each={[] as string[]} fallback={idxFb.node}>{(x) => <i>{x()}</i>}</Index>
+      </div>
+    ));
+    flush();
+    expect(fbEvents).toEqual([]);
+    expect(text(rFb.container)).toBe('firstfirst');
+    fbStep.set('second');
+    flush();
+    expect(fbEvents).toEqual(['for:in', 'idx:in']);
+    expect(text(rFb.container)).toBe('secondsecond');
 
     // Mid-append row error & throwing fallback recovery.
     const errList = signal<string[]>(['a']), showFb = signal(true);

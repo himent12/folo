@@ -178,12 +178,6 @@ function keySignal<K>(
   return s;
 }
 
-function trackKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K, read: () => unknown): void {
-  const existing = keys.get(k);
-  if (existing !== undefined) slotSignal(existing).get();
-  else keySignal(keys, version, k, read).get();
-}
-
 function notifyKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K): void {
   bumpSlot(keys.get(k));
   bump(version);
@@ -203,7 +197,9 @@ export class ReactiveMap<K, V> extends Map<K, V> {
     if (entries) for (const [k, v] of entries) super.set(k, v);
   }
   #track(k: K): void {
-    trackKey(this.#keys, this.#version, k, () => (super.has(k) ? super.get(k) : MISSING));
+    const existing = this.#keys.get(k);
+    if (existing !== undefined) slotSignal(existing).get();
+    else keySignal(this.#keys, this.#version, k, () => (super.has(k) ? super.get(k) : MISSING)).get();
   }
   override get(k: K): V | undefined {
     if (isTracking()) this.#track(k);
@@ -264,7 +260,11 @@ export class ReactiveSet<T> extends Set<T> {
     if (values) for (const v of values) super.add(v);
   }
   override has(v: T): boolean {
-    if (isTracking()) trackKey(this.#keys, this.#version, v, () => super.has(v));
+    if (isTracking()) {
+      const existing = this.#keys.get(v);
+      if (existing !== undefined) slotSignal(existing).get();
+      else keySignal(this.#keys, this.#version, v, () => super.has(v)).get();
+    }
     return super.has(v);
   }
   override add(v: T): this {

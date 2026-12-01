@@ -868,8 +868,14 @@ function updateStyleMap(
   }
   if (next !== undefined) {
     for (const k in next) {
+      if (hasStyleValue(nextImportant?.[k])) continue;
       const nVal = next[k];
-      if (!hasStyleValue(nVal) || hasStyleValue(nextImportant?.[k])) continue;
+      if (!hasStyleValue(nVal)) {
+        if (!hasStyleValue(prev?.[k]) && !hasStyleValue(prevImportant?.[k]) && (prev === undefined || !(k in prev) || prev[k] !== nVal)) {
+          style.removeProperty(k);
+        }
+        continue;
+      }
       const wasImp = hasStyleValue(prevImportant?.[k]);
       const pVal = wasImp ? prevImportant![k] : prev?.[k];
       if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) style.setProperty(k, String(nVal), undefined);
@@ -878,7 +884,12 @@ function updateStyleMap(
   if (nextImportant !== undefined) {
     for (const k in nextImportant) {
       const nVal = nextImportant[k];
-      if (!hasStyleValue(nVal)) continue;
+      if (!hasStyleValue(nVal)) {
+        if (!hasStyleValue(next?.[k]) && !hasStyleValue(prev?.[k]) && !hasStyleValue(prevImportant?.[k]) && (prevImportant === undefined || !(k in prevImportant) || prevImportant[k] !== nVal)) {
+          style.removeProperty(k);
+        }
+        continue;
+      }
       if (!hasStyleValue(prevImportant?.[k]) || prevImportant![k] !== nVal) style.setProperty(k, String(nVal), 'important');
     }
   }

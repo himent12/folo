@@ -24,8 +24,11 @@ function settle(v: JSX.Element): JSX.Element {
   return typeof v === 'function' && !isReader(v) ? memo(v as () => JSX.Element) : v;
 }
 
+function resolveChild(ch: unknown): JSX.Element;
+function resolveChild<A>(ch: unknown, arg: A): JSX.Element;
 function resolveChild<A>(ch: unknown, arg?: A): JSX.Element {
-  return typeof ch === 'function' && !isReader(ch) ? (ch as (a?: A) => JSX.Element)(arg) : (ch as JSX.Element);
+  if (typeof ch !== 'function' || isReader(ch)) return ch as JSX.Element;
+  return arguments.length > 1 ? (ch as (a: A) => JSX.Element)(arg as A) : (ch as () => JSX.Element)();
 }
 
 function disposeSafe(root: Owner): void {
@@ -134,13 +137,13 @@ function initRow<A, B>(ran: boolean, fn: (a: A, b: B) => JSX.Element, a: A, b: B
   }
 }
 
-function createFallback(parent: Owner | null, props: { fallback?: JSX.Element }, ran: boolean): FallbackSlot {
+function createFallback(parent: Owner | null, props: { fallback?: JSX.Element }, getRan: () => boolean): FallbackSlot {
   const root = ownedRoot(parent);
   const prevOwner = swapOwner(root);
   let value: JSX.Element;
   try {
     value = memo(() => {
-      enterBranch(ran, false);
+      enterBranch(getRan(), false);
       try {
         return props.fallback;
       } finally {
@@ -292,7 +295,7 @@ export function For<T>(props: ForProps<T>): JSX.Element {
           outDirty = true;
         }
         if (fallback === null && 'fallback' in props) {
-          fallback = createFallback(parent, props, ran);
+          fallback = createFallback(parent, props, () => ran);
           outDirty = true;
         }
         return done();
@@ -542,7 +545,7 @@ export function Index<T>(props: IndexProps<T>): JSX.Element {
         rows.length = n;
       }
       if (n === 0 && fallback === null && 'fallback' in props) {
-        fallback = createFallback(parent, props, ran);
+        fallback = createFallback(parent, props, () => ran);
         outDirty = true;
       } else if (n > 0 && fallback !== null) {
         outDirty = true;

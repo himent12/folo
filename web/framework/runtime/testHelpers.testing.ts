@@ -74,8 +74,18 @@ export function useRuntimeTest() {
   };
 
   const mount = (code: () => JSX.Element, target?: HTMLElement): Rendered => {
-    const r = render(code, target);
-    const unmount = defer(r.unmount);
+    const ownHost = target === undefined;
+    const host = target ?? document.body.appendChild(document.createElement('div'));
+    const removeHost = ownHost ? defer(() => host.remove()) : undefined;
+    const r = render(code, host);
+    const dispose = defer(r.unmount);
+    const unmount = () => {
+      try {
+        dispose();
+      } finally {
+        removeHost?.();
+      }
+    };
     return { container: r.container, unmount };
   };
 

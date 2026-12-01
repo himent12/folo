@@ -311,6 +311,15 @@ describe('attributes, classes & styles', () => {
     setStyle(existing, undefined, undefined, undefined);
     expect(existing.hasAttribute('style')).toBe(false);
 
+    // First application of { color: null } (or '') removes a base inline style property.
+    const baseDir = signal<Record<string, unknown> | undefined>(undefined);
+    const baseEl = document.createElement('div');
+    env.root(() => bindStyle(baseEl, () => 'color: red; top: 4px', () => baseDir.get() as Record<string, unknown>));
+    expect([baseEl.style.color, baseEl.style.top]).toEqual(['red', '4px']);
+    baseDir.set({ color: null, top: '' });
+    flush();
+    expect([baseEl.style.color, baseEl.style.top]).toEqual(['', '']);
+
     // !important preservation and shorthand-before-longhand cascade order.
     const active = signal(true);
     const imp = signal<string | null>('blue');
