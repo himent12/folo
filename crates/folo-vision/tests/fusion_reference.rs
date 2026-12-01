@@ -1,8 +1,9 @@
-//! DFL evidence fusion against the Python post-process that chose it (`bench/fusion/post.py`), on three COCO
-//! val2017 images of folo-n-coco's pre-NMS candidates in `tests/fixtures/fusion/dfl.json` (written by
-//! `bench/fusion/make_fixture.py`, which also explains the rounding that makes both sides start from the same f32
-//! inputs). Python computes the side statistics in f64, Rust in f32: the fused edges agree to a few f32 ulps.
+//! DFL evidence fusion & `dfl-repulse` against the frozen Python post-process (`bench/fusion/post.py`) on three
+//! COCO val2017 images in `tests/fixtures/fusion/dfl.json`.
 
+mod common;
+
+use common::json_f32s;
 use folo_vision::decode::{dfl_entropy, side_precisions};
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::nms::{
@@ -12,24 +13,52 @@ use folo_vision::{Detection, Xyxy};
 use serde_json::Value;
 use std::path::Path;
 
-/// Largest edge difference allowed, in pixels: a few f32 ulps at 640 px (one ulp there is 6.1e-5); measured
-/// 1.2e-4 on this fixture. Switching fusion to voting or dropping the excess-variance term moves edges by far more.
 const TOL_PX: f32 = 5e-4;
-
-/// Largest calibrated score difference allowed against the Python `dfl-repulse` reference.
 const TOL_SCORE: f32 = 1e-6;
 
-fn f32s(v: &Value) -> Vec<f32> {
-    v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect()
+struct FusionImage<'a> {
+    file: &'a str,
+    boxes: Vec<Xyxy>,
+    scores: Vec<f32>,
+    strides: Vec<f32>,
+    prec: Vec<[f32; 4]>,
+    ent: Vec<f32>,
+}
+
+fn load_fixture() -> (Value, usize, usize) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fusion/dfl.json");
+    let fx: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (rm, nc) = (fx["reg_max"].as_u64().unwrap() as usize, fx["num_classes"].as_u64().unwrap() as usize);
+    (fx, rm, nc)
+}
+
+fn parse_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
+    let strides: Vec<f32> = im["anchors"].as_array().unwrap().iter().map(|a| json_f32s(a)[2]).collect();
+    let boxes: Vec<Xyxy> = im["boxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let b = json_f32s(b);
+            Xyxy::new(b[0], b[1], b[2], b[3])
+        })
+        .collect();
+    let logits: Vec<Vec<f32>> = im["logits"].as_array().unwrap().iter().map(json_f32s).collect();
+    let prec = logits.iter().zip(&strides).map(|(l, &st)| side_precisions(l, rm, st)).collect();
+    let ent = logits.iter().map(|l| dfl_entropy(l, rm)).collect();
+    let mut scores = vec![0f32; boxes.len() * nc];
+    for p in im["pairs"].as_array().unwrap() {
+        let p = p.as_array().unwrap();
+        scores[p[0].as_u64().unwrap() as usize * nc + p[1].as_u64().unwrap() as usize] =
+            p[2].as_f64().unwrap() as f32;
+    }
+    FusionImage { file: im["file"].as_str().unwrap(), boxes, scores, strides, prec, ent }
 }
 
 #[test]
 fn dfl_fusion_matches_the_python_reference() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fusion/dfl.json");
-    let fx: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (rm, nc) = (fx["reg_max"].as_u64().unwrap() as usize, fx["num_classes"].as_u64().unwrap() as usize);
-    let c = &fx["cfg"];
-    let f = &c["fuse"];
+    let (fx, rm, nc) = load_fixture();
+    let (c, f) = (&fx["cfg"], &fx["cfg"]["fuse"]);
     assert_eq!((f["kind"].as_str(), f["a"].as_f64(), f["b"].as_f64()), (Some("var"), Some(1.0), Some(1.0)));
     assert_eq!(
         (f["eps"].as_f64(), f["excess"].as_bool()),
@@ -47,73 +76,43 @@ fn dfl_fusion_matches_the_python_reference() {
     };
     let (mut moved, mut kept, mut worst) = (0, 0, 0f32);
     for im in fx["images"].as_array().unwrap() {
-        let file = im["file"].as_str().unwrap();
-        let anchors: Vec<Vec<f32>> = im["anchors"].as_array().unwrap().iter().map(f32s).collect();
-        let boxes: Vec<Xyxy> = im["boxes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| {
-                let b = f32s(b);
-                Xyxy::new(b[0], b[1], b[2], b[3])
-            })
-            .collect();
-        let prec: Vec<[f32; 4]> = im["logits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(&anchors)
-            .map(|(l, a)| side_precisions(&f32s(l), rm, a[2]))
-            .collect();
-        let mut scores = vec![0f32; boxes.len() * nc];
-        for p in im["pairs"].as_array().unwrap() {
-            let p = p.as_array().unwrap();
-            let (a, k) = (p[0].as_u64().unwrap() as usize, p[1].as_u64().unwrap() as usize);
-            scores[a * nc + k] = p[2].as_f64().unwrap() as f32;
-        }
+        let data = parse_image(im, rm, nc);
         let want: Vec<Detection> = im["expected"]
             .as_array()
             .unwrap()
             .iter()
             .map(|e| {
-                let e = f32s(e);
+                let e = json_f32s(e);
                 Detection { bbox: Xyxy::new(e[0], e[1], e[2], e[3]), score: e[4], class: e[5] as u32 }
             })
             .collect();
-        let got = non_max_suppression_with(&boxes, &scores, Some(&prec), nc, &cfg);
-        let plain =
-            non_max_suppression(&boxes, &scores, nc, &NmsConfig { fusion: BoxFusion::None, ..cfg.clone() });
-        assert_eq!(got.len(), want.len(), "{file}: detections");
+        let got = non_max_suppression_with(&data.boxes, &data.scores, Some(&data.prec), nc, &cfg);
+        let plain = non_max_suppression(
+            &data.boxes,
+            &data.scores,
+            nc,
+            &NmsConfig { fusion: BoxFusion::None, ..cfg.clone() },
+        );
+        assert_eq!(got.len(), want.len(), "{}: detections", data.file);
         for ((g, w), p) in got.iter().zip(&want).zip(&plain) {
-            assert_eq!(
-                (g.score, g.class),
-                (w.score, w.class),
-                "{file}: NMS keeps the same candidates in order"
-            );
+            assert_eq!((g.score, g.class), (w.score, w.class), "{}: same candidates in order", data.file);
             for (x, y) in g.bbox.to_array().into_iter().zip(w.bbox.to_array()) {
                 worst = worst.max((x - y).abs());
-                assert!((x - y).abs() <= TOL_PX, "{file}: {:?} vs Python {:?}", g.bbox, w.bbox);
+                assert!((x - y).abs() <= TOL_PX, "{}: {:?} vs Python {:?}", data.file, g.bbox, w.bbox);
             }
             moved += usize::from(g.bbox != p.bbox);
         }
         kept += got.len();
     }
     eprintln!("largest edge difference to Python: {worst} px");
-    // Most kept boxes have other members in their cluster and move; the rest keep their box exactly.
     assert!(kept >= 40 && moved * 2 > kept, "{moved} of {kept} kept boxes moved");
 }
 
-/// Exact Rust-vs-Python parity for `--fusion dfl --score dfl-repulse --iou 0.75 --max-det 1000` on the same
-/// three COCO val2017 images of `tests/fixtures/fusion/dfl.json`: every kept detection's class, box (`<= 5e-4 px`)
-/// and calibrated score (`<= 1e-6`) matches the frozen Python M5 reference.
 #[test]
 fn dfl_repulse_matches_the_python_reference() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fusion/dfl.json");
-    let fx: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (rm, nc) = (fx["reg_max"].as_u64().unwrap() as usize, fx["num_classes"].as_u64().unwrap() as usize);
-    let c = &fx["cfg"];
+    let (fx, rm, nc) = load_fixture();
     let cfg = NmsConfig {
-        conf: c["conf"].as_f64().unwrap() as f32,
+        conf: fx["cfg"]["conf"].as_f64().unwrap() as f32,
         iou: 0.75,
         max_det: 1000,
         multi_label: true,
@@ -122,8 +121,6 @@ fn dfl_repulse_matches_the_python_reference() {
         score: ScoreRule::DflRepulse,
         ..NmsConfig::default()
     };
-
-    // Exact Python M5 outputs for the three fixture images (x1, y1, x2, y2, score, class).
     type RefDet = (f32, f32, f32, f32, f32, u32);
     #[allow(clippy::excessive_precision)]
     let expected: [&[RefDet]; 3] = [
@@ -186,48 +183,26 @@ fn dfl_repulse_matches_the_python_reference() {
             (172.9654999, 25.9724083, 308.0517578, 573.0411377, 0.002671542, 61),
         ],
     ];
-
     let (mut worst_px, mut worst_score) = (0f32, 0f32);
     for (im, want_list) in fx["images"].as_array().unwrap().iter().zip(expected) {
-        let file = im["file"].as_str().unwrap();
-        let anchors: Vec<Vec<f32>> = im["anchors"].as_array().unwrap().iter().map(f32s).collect();
-        let strides: Vec<f32> = anchors.iter().map(|a| a[2]).collect();
-        let boxes: Vec<Xyxy> = im["boxes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| {
-                let b = f32s(b);
-                Xyxy::new(b[0], b[1], b[2], b[3])
-            })
-            .collect();
-        let logits: Vec<Vec<f32>> = im["logits"].as_array().unwrap().iter().map(f32s).collect();
-        let prec: Vec<[f32; 4]> =
-            logits.iter().zip(&strides).map(|(l, &st)| side_precisions(l, rm, st)).collect();
-        let ent: Vec<f32> = logits.iter().map(|l| dfl_entropy(l, rm)).collect();
-        let mut scores = vec![0f32; boxes.len() * nc];
-        for p in im["pairs"].as_array().unwrap() {
-            let p = p.as_array().unwrap();
-            let (a, k) = (p[0].as_u64().unwrap() as usize, p[1].as_u64().unwrap() as usize);
-            scores[a * nc + k] = p[2].as_f64().unwrap() as f32;
-        }
+        let data = parse_image(im, rm, nc);
         let dfl = DflInputs {
-            precision: Some(&prec),
-            entropy: Some(&ent),
-            strides: Some(&strides),
+            precision: Some(&data.prec),
+            entropy: Some(&data.ent),
+            strides: Some(&data.strides),
             ..Default::default()
         };
-        let got = non_max_suppression_with_inputs(&boxes, &scores, dfl, nc, &cfg);
-        assert_eq!(got.len(), want_list.len(), "{file}: detection count");
+        let got = non_max_suppression_with_inputs(&data.boxes, &data.scores, dfl, nc, &cfg);
+        assert_eq!(got.len(), want_list.len(), "{}: detection count", data.file);
         for (i, (g, &(x1, y1, x2, y2, sc, cls))) in got.iter().zip(want_list).enumerate() {
-            assert_eq!(g.class, cls, "{file}[{i}]: class");
+            assert_eq!(g.class, cls, "{}[{i}]: class", data.file);
             let ds = (g.score - sc).abs();
             worst_score = worst_score.max(ds);
-            assert!(ds <= TOL_SCORE, "{file}[{i}]: score {} vs Python {sc} (diff {ds:e})", g.score);
+            assert!(ds <= TOL_SCORE, "{}[{i}]: score {} vs Python {sc} (diff {ds:e})", data.file, g.score);
             for (x, y) in g.bbox.to_array().into_iter().zip([x1, y1, x2, y2]) {
                 let dp = (x - y).abs();
                 worst_px = worst_px.max(dp);
-                assert!(dp <= TOL_PX, "{file}[{i}]: box {:?} vs Python [{x1},{y1},{x2},{y2}]", g.bbox);
+                assert!(dp <= TOL_PX, "{}[{i}]: box {:?} vs Python [{x1},{y1},{x2},{y2}]", data.file, g.bbox);
             }
         }
     }
