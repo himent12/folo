@@ -2,15 +2,15 @@
 
 use std::time::Instant;
 
-use folo_data::{DataError, SplitConfig};
+use folo_api::json;
+use folo_data::SplitConfig;
 use serde_json::json;
 
 use crate::cli::{SplitArgs, bounds};
 use crate::output::{CliError, ExitCode, Out};
 
 use super::{
-    check_convert_output_outside, ensure_empty_output, format_name, format_of, open, output_data_error, rel,
-    splits_json, target_format_of, unreadable_split_manifests,
+    format_name, open_for_write, target_format_of, warn_skipped, write_dataset_error, write_dataset_record,
 };
 
 fn invalid_split(message: impl Into<String>) -> CliError {
@@ -20,11 +20,10 @@ fn invalid_split(message: impl Into<String>) -> CliError {
 
 /// Validates `--val` and `--test` ratios upfront before opening the input dataset.
 pub(super) fn split_config(val: f64, test: f64, seed: u64) -> Result<SplitConfig, CliError> {
-    if !bounds::UNIT_INTERVAL.contains_f64(val) {
-        return Err(invalid_split(format!("--val must be in 0..=1, got {val}")));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(test) {
-        return Err(invalid_split(format!("--test must be in 0..=1, got {test}")));
+    for (flag, v) in [("--val", val), ("--test", test)] {
+        if !bounds::UNIT_INTERVAL.contains_f64(v) {
+            return Err(invalid_split(format!("{flag} must be in 0..=1, got {v}")));
+        }
     }
     let used = val + test;
     let train = if !used.is_finite() {
@@ -49,60 +48,32 @@ pub(super) fn split_config(val: f64, test: f64, seed: u64) -> Result<SplitConfig
 
 pub(super) fn split(args: SplitArgs, out: Out) -> Result<(), CliError> {
     let cfg = split_config(args.val, args.test, args.seed)?;
-    let ds = open(&args.path, format_of(args.from))?;
-    let bad_splits = unreadable_split_manifests(&ds, &args.path);
-    if !bad_splits.is_empty() {
-        let (first_path, first_msg) = &bad_splits[0];
-        let mut msg = format!("{}: {first_msg}", rel(first_path, &ds.root));
-        if bad_splits.len() > 1 {
-            msg.push_str(&format!(" (+{} more unreadable split file(s))", bad_splits.len() - 1));
-        }
-        return Err(CliError::new(ExitCode::Runtime, "invalid_dataset", msg).hint(
-            folo_api::json::cli_command(
-                "fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues",
-                &[("dataset", &args.path)],
-            ),
-        ));
-    }
+    let (ds, _, skipped) = open_for_write(&args.path, args.from, &args.out, false)?;
     let to = args.to.map_or(ds.format, target_format_of);
-    check_convert_output_outside(&args.out, &args.path, &ds)?;
-    ensure_empty_output(&args.out)?;
-    let skipped = ds.report.skipped_images() + ds.report.skipped_label_images();
     let t0 = Instant::now();
-    let done = folo_data::write_split(&ds, &args.out, to, &cfg).map_err(|e| match e {
-        DataError::Config(m) => CliError::new(ExitCode::Runtime, "invalid_dataset", m),
-        e => output_data_error(e, &args.out),
-    })?;
+    let done =
+        folo_data::write_split(&ds, &args.out, to, &cfg).map_err(|e| write_dataset_error(e, &args.out))?;
     let secs = t0.elapsed().as_secs_f64();
-    out.record(&json!({
-        "input": folo_api::json::path(&args.path),
-        "output": folo_api::json::path(&done.root),
-        "from": format_name(ds.format),
-        "to": format_name(to),
-        "classes": ds.classes,
-        "ratios": { "train": cfg.train, "val": cfg.val, "test": cfg.test },
-        "seed": cfg.seed,
-        "splits": splits_json(done.splits),
-        "boxes": done.boxes,
-        "skipped_images": skipped,
-        "seconds": secs,
-    }));
+    let mut rec = write_dataset_record(
+        &args.path,
+        &done.root,
+        ds.format,
+        to,
+        &ds.classes,
+        done.splits,
+        done.boxes,
+        skipped,
+        secs,
+    );
+    rec["ratios"] = json!({ "train": cfg.train, "val": cfg.val, "test": cfg.test });
+    rec["seed"] = json!(cfg.seed);
+    out.record(&rec);
     let [train, val, test] = done.splits;
     out.human(format!(
         "split {} {} → {} at {} ({train} train / {val} val / {test} test images, {} boxes, seed {}) in {secs:.1}s",
-        format_name(ds.format),
-        folo_api::json::path(&args.path),
-        format_name(to),
-        folo_api::json::path(&done.root),
-        done.boxes,
-        cfg.seed,
+        format_name(ds.format), json::path(&args.path), format_name(to), json::path(&done.root), done.boxes, cfg.seed
     ));
-    if skipped > 0 {
-        out.human(format!(
-            "  {skipped} image(s) were skipped (unreadable or broken labels); {}",
-            folo_api::json::cli_command("run `folo dataset check {dataset}`", &[("dataset", &args.path)])
-        ));
-    }
+    warn_skipped(skipped, &args.path, out);
     Ok(())
 }
 
@@ -113,19 +84,12 @@ mod tests {
     #[test]
     fn split_config_validates_ratios_upfront() {
         let two = split_config(0.2, 0.0, 42).unwrap();
-        assert!((two.train - 0.8).abs() < 1e-12);
-        assert_eq!((two.val, two.test, two.seed), (0.2, 0.0, 42));
-
-        let three = split_config(0.2, 0.1, 7).unwrap();
-        assert!((three.train - 0.7).abs() < 1e-12);
-
-        let all_val = split_config(1.0, 0.0, 0).unwrap();
-        assert_eq!(all_val.train, 0.0);
-
-        // `1.0 - 0.7 - 0.3` produces `5.55e-17` in IEEE-754; train must be snapped to exact `0.0`.
-        let val_test_only = split_config(0.7, 0.3, 0).unwrap();
-        assert_eq!(val_test_only.train, 0.0);
-
+        assert!((two.train - 0.8).abs() < 1e-12 && (two.val, two.test, two.seed) == (0.2, 0.0, 42));
+        assert!((split_config(0.2, 0.1, 7).unwrap().train - 0.7).abs() < 1e-12);
+        assert_eq!(
+            (split_config(1.0, 0.0, 0).unwrap().train, split_config(0.7, 0.3, 0).unwrap().train),
+            (0.0, 0.0)
+        );
         for (val, test) in [(-0.1, 0.0), (1.1, 0.0), (0.2, -0.1), (0.2, 1.1), (0.6, 0.5), (f64::NAN, 0.0)] {
             let err = split_config(val, test, 0).unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{val}/{test}");

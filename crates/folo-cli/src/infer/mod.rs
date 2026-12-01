@@ -1,9 +1,9 @@
 //! `folo val`, `folo predict` and `folo export`.
 //!
-//! - `mod.rs`: shared model loading / arg checks and `val`.
+//! - `mod.rs`: shared model loading, arg checks, atomic writes, and `val`.
 //! - `diag.rs`: `folo val --diagnostics` / `--worst` per-image error diagnosis.
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
-//! - `predict.rs`: `predict`, ByteTrack `--track`, recursive image walking, `--save` path checks and atomic saving.
+//! - `predict.rs`: `predict`, ByteTrack `--track`, recursive image walking, `--save` path checks and saving.
 //! - `thresholds.rs`: calibrated per-class F1 threshold persistence (`--save-thresholds`) and loading (`--thresholds`).
 
 mod diag;
@@ -14,9 +14,12 @@ mod thresholds;
 pub use export::export;
 pub use predict::predict;
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_nn::io::ModelFile;
 use folo_vision::predict::f16_unavailable;
@@ -25,21 +28,21 @@ use folo_vision::val::{ValConfig, check_config_detector, val_metrics, validate_d
 use folo_vision::{Detector, NmsConfig, Precision};
 use serde_json::json;
 
+use crate::bench::{rt_err, usage_err};
 use crate::cli::{PrecisionArg, SplitArg, ValArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, ExitCode, Out, record_path};
 
 pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
 }
 
-/// A weights file that cannot be read: `invalid_weights` saying what the file is not, instead of a parser
-/// detail such as a header length.
+/// A weights file that cannot be read: `invalid_weights` saying what the file is not.
 pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
     let mut err = nn_error(command, e);
     if err.code == "invalid_weights" {
         err.message = folo_api::codes::cap(
-            &format!("{} is not a .folo weights file ({})", folo_api::json::path(path), err.message),
+            &format!("{} is not a .folo weights file ({})", json::path(path), err.message),
             folo_api::codes::MAX_MESSAGE_CHARS,
         );
         err = err.hint(
@@ -49,12 +52,87 @@ pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> Cl
     err
 }
 
-/// Open weights for inference (EMA when present, fused) on `device`, in f16 with `half` where the device computes
-/// in it (an f16 export is uploaded as it is); otherwise in f32, with a note on stderr when `half` asked for f16.
-/// `int8` runs the backbone and neck in int8 on the CPU with the file's calibration ([`open_int8`]).
-/// `tensor_cores` asks for the tensor-core f16 kernels (a note on stderr when they are unavailable or unused).
-/// The kernels an earlier `command` with this model and `shape` (the options that change them) used start compiling
-/// on every core while the weights load ([`folo_vision::precompile`]).
+pub(super) fn class_name(classes: &[String], class: u32) -> String {
+    classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
+}
+
+pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", message)
+        .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
+}
+
+pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> {
+    if bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
+        return Ok(());
+    }
+    Err(invalid_config(command, format!("{flag} must be in 0..=1, got {v}")))
+}
+
+pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> {
+    if bounds::POSITIVE_INT.contains_u64(v) {
+        return Ok(());
+    }
+    Err(invalid_config(command, format!("{flag} must be at least 1")))
+}
+
+/// Prints the human-readable mAP/P/R table shared by `folo val` and `folo train` summaries.
+pub(crate) fn print_metrics_table(
+    out: Out,
+    header_suffix: &str,
+    all: Option<&folo_api::ValMetrics>,
+    per_class: &[folo_api::ClassMetrics],
+    names: &[String],
+) {
+    out.human(format!(
+        "  {:<16} {:>7} {:>9} {:>7} {:>7}{header_suffix}",
+        "class", "mAP50", "mAP50-95", "P", "R"
+    ));
+    let row = |label: &str, m50: f32, m50_95: f32, p: f32, r: f32| {
+        out.human(format!("  {label:<16} {m50:>7.3} {m50_95:>9.3} {p:>7.3} {r:>7.3}"));
+    };
+    if let Some(m) = all {
+        row("all", m.map50, m.map50_95, m.precision, m.recall);
+    }
+    for c in per_class {
+        row(&class_name(names, c.class), c.map50, c.map50_95, c.precision, c.recall);
+    }
+}
+
+/// Atomically writes `bytes` to `dst` through a unique short-named sibling temp file (`sync_all` + `rename_over`).
+pub(super) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    write_atomic_with(dst, bytes, &NEXT)
+}
+
+pub(super) fn write_atomic_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<()> {
+    let dir = dst.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let (tmp, mut f) = loop {
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}{}-{n}.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
+        if Some(name.to_lowercase()) == dst_name {
+            continue;
+        }
+        let candidate = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        folo_nn::io::rename_over(&tmp, dst)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Opens weights for inference (EMA when present, fused) on `device` in the requested precision.
 pub(super) fn open_model(
     command: &str,
     path: &Path,
@@ -95,16 +173,10 @@ pub(super) fn open_model(
     Detector::from_file_for_inference(&file, device, precision.dtype()).map_err(|e| nn_error(command, e))
 }
 
-/// [`open_model`] with `--precision int8`: on the CPU (`auto` picks it; a GPU is a usage error), in f32 with the
-/// int8 plan of the calibration `folo quantize` stored in the file.
 fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Result<Detector, CliError> {
     if !matches!(device.trim().to_ascii_lowercase().as_str(), "auto" | "" | "cpu") {
-        return Err(CliError::new(
-            ExitCode::Usage,
-            "usage",
-            format!("--precision int8 runs on the CPU, not --device {device}"),
-        )
-        .hint("pass --device cpu (or auto)"));
+        return Err(usage_err(format!("--precision int8 runs on the CPU, not --device {device}"))
+            .hint("pass --device cpu (or auto)"));
     }
     if let Some(note) =
         int8_kernel_note(&folo_server::system::cpu_simd(), crate::doctor::SimdOverrides::from_env())
@@ -115,28 +187,23 @@ fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Re
         eprintln!("note: --tensor-cores only affects f16 inference (--half on a GPU); running without them");
     }
     let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
-    // A missing, unreadable or mismatched calibration: the weights are fine, the int8 calibration is not.
-    let calibration_error = |why: String| {
-        CliError::new(ExitCode::Runtime, "invalid_weights", format!("{}: {why}", folo_api::json::path(path)))
+    let cal_err = |why: String| {
+        rt_err("invalid_weights", format!("{}: {why}", json::path(path)))
             .hint("run `folo quantize --model <weights> --data <dataset>` and use the file it writes")
     };
     let cal = match folo_vision::model::quant::Calibration::from_metadata(file.metadata()) {
         Ok(Some(cal)) => cal,
-        Ok(None) => return Err(calibration_error("no int8 calibration".into())),
-        Err(e) => return Err(calibration_error(format!("unreadable int8 calibration ({e})"))),
+        Ok(None) => return Err(cal_err("no int8 calibration".into())),
+        Err(e) => return Err(cal_err(format!("unreadable int8 calibration ({e})"))),
     };
-    let mut model = Detector::from_file_for_inference(
-        &file,
-        resolve_device("cpu").map_err(|e| engine_error(command, e))?,
-        Precision::F32.dtype(),
-    )
-    .map_err(|e| nn_error(command, e))?;
-    model.set_int8(Some(cal)).map_err(|e| calibration_error(e.to_string()))?;
+    let cpu = resolve_device("cpu").map_err(|e| engine_error(command, e))?;
+    let mut model = Detector::from_file_for_inference(&file, cpu, Precision::F32.dtype())
+        .map_err(|e| nn_error(command, e))?;
+    model.set_int8(Some(cal)).map_err(|e| cal_err(e.to_string()))?;
     Ok(model)
 }
 
-/// Returns a stderr note when `--precision int8` is not running on a fast VNNI kernel, naming the actual
-/// selected kernel (`AVX2`, `portable`, etc.), the exact reason for dispatch, and any active `FOLO_Q8_*` overrides.
+/// Returns a stderr note when `--precision int8` is not running on a fast VNNI kernel.
 fn int8_kernel_note(
     simd: &folo_server::system::CpuSimd,
     overrides: crate::doctor::SimdOverrides,
@@ -145,48 +212,38 @@ fn int8_kernel_note(
         return None;
     }
     let active = overrides.active_names();
-    let has_x86_simd = simd.avx2 || simd.avx_vnni || simd.avx512_vnni;
+    let has_x86 = simd.avx2 || simd.avx_vnni || simd.avx512_vnni;
     let has_vnni = simd.avx_vnni || simd.avx512_vnni;
-    if simd.int8_kernel == "portable" {
-        if overrides.scalar && has_x86_simd {
-            let extra = if active.len() > 1 {
-                format!("; overrides set: {}", active.join(", "))
-            } else {
-                String::new()
-            };
-            Some(format!(
-                "note: --precision int8: using portable kernel (fast SIMD disabled by FOLO_Q8_SCALAR{extra}); \
-                 expect slower than f32"
-            ))
-        } else {
-            Some(
-                "note: --precision int8: using portable kernel (this CPU lacks AVX-512 VNNI, AVX-VNNI, and AVX2); \
-                 expect several times slower than f32"
-                    .to_string(),
+    let extra = |show: bool| {
+        if show { format!("; overrides set: {}", active.join(", ")) } else { String::new() }
+    };
+    Some(if simd.int8_kernel == "portable" {
+        if overrides.scalar && has_x86 {
+            format!(
+                "note: --precision int8: using portable kernel (fast SIMD disabled by FOLO_Q8_SCALAR{}); \
+                 expect slower than f32",
+                extra(active.len() > 1)
             )
+        } else {
+            "note: --precision int8: using portable kernel (this CPU lacks AVX-512 VNNI, AVX-VNNI, and AVX2); \
+             expect several times slower than f32"
+                .into()
         }
     } else if overrides.no_vnni && has_vnni {
-        let extra =
-            if active.len() > 1 { format!("; overrides set: {}", active.join(", ")) } else { String::new() };
-        Some(format!(
-            "note: --precision int8: using {} kernel (VNNI disabled by FOLO_Q8_NO_VNNI{extra}); slower than VNNI",
-            simd.int8_kernel
-        ))
+        format!(
+            "note: --precision int8: using {} kernel (VNNI disabled by FOLO_Q8_NO_VNNI{}); slower than VNNI",
+            simd.int8_kernel,
+            extra(active.len() > 1)
+        )
     } else {
-        let extra = if !active.is_empty() && has_x86_simd {
-            format!("; overrides set: {}", active.join(", "))
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "note: --precision int8: using {} kernel (this CPU lacks AVX-512 VNNI / AVX-VNNI{extra}); \
-             slower than VNNI",
-            simd.int8_kernel
-        ))
-    }
+        format!(
+            "note: --precision int8: using {} kernel (this CPU lacks AVX-512 VNNI / AVX-VNNI{}); slower than VNNI",
+            simd.int8_kernel,
+            extra(!active.is_empty() && has_x86)
+        )
+    })
 }
 
-/// The precision a model runs in: `f32`, `f16` or `int8`.
 pub(super) fn precision_of(model: &Detector) -> &'static str {
     if model.int8().is_some() {
         "int8"
@@ -197,21 +254,14 @@ pub(super) fn precision_of(model: &Detector) -> &'static str {
     }
 }
 
-/// `--fusion-iou` is an IoU: in `0..=1` (a NaN would put every candidate of a class in every cluster).
 pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
     if bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
         return Ok(());
     }
-    Err(CliError::new(ExitCode::Usage, "usage", format!("--fusion-iou must be in 0..=1, got {v}")))
+    Err(usage_err(format!("--fusion-iou must be in 0..=1, got {v}")))
 }
 
-fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
-}
-
-/// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and (for `val`) `--batch` before any model or dataset is
-/// opened, matching the engine's accepted ranges so typos fail immediately with exit code 2 (`invalid_config`).
+/// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
 pub(super) fn check_infer_args(
     command: &str,
     conf: f32,
@@ -221,15 +271,9 @@ pub(super) fn check_infer_args(
     imgsz_bounds: bounds::NumericBounds,
     batch: Option<u32>,
 ) -> Result<(), CliError> {
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(conf)) {
-        return Err(invalid_config(command, format!("--conf must be in 0..=1, got {conf}")));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(iou)) {
-        return Err(invalid_config(command, format!("--iou must be in 0..=1, got {iou}")));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(u64::from(max_det)) {
-        return Err(invalid_config(command, "--max-det must be at least 1"));
-    }
+    check_unit(command, "--conf", conf)?;
+    check_unit(command, "--iou", iou)?;
+    check_pos(command, "--max-det", u64::from(max_det))?;
     if let Some(s) = imgsz
         && !imgsz_bounds.contains_u64(u64::from(s))
     {
@@ -241,13 +285,14 @@ pub(super) fn check_infer_args(
         };
         return Err(invalid_config(command, msg));
     }
-    if batch.is_some_and(|b| !bounds::POSITIVE_INT.contains_u64(u64::from(b))) {
-        return Err(invalid_config(command, "--batch must be at least 1"));
+    if let Some(b) = batch {
+        check_pos(command, "--batch", u64::from(b))?;
     }
     Ok(())
 }
 
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
+    let eng = |e| engine_error("val", e);
     check_fusion_iou(args.fusion_iou)?;
     check_infer_args(
         "val",
@@ -259,17 +304,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         Some(args.batch),
     )?;
     let diag_settings = diag::check_diag_args(&args)?;
-    thresholds::check_save_thresholds_path(
-        args.save_thresholds.as_deref(),
-        &args.model,
-        args.save_json.as_deref(),
-    )?;
+    let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
+    thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
     let resolved_model = crate::weights::resolve(&args.model)?;
-    thresholds::check_save_thresholds_path(
-        args.save_thresholds.as_deref(),
-        &resolved_model,
-        args.save_json.as_deref(),
-    )?;
+    thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     let shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
     let model = open_model(
         "val",
@@ -284,24 +322,20 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         SplitArg::Val => Split::Val,
         SplitArg::Test => Split::Test,
     };
-    // Only the evaluated split's images are checked (COCO val: 5 000 images, not the 118 287 of train2017 too).
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
     let part = ds.split(split);
     if part.is_empty() {
-        let mut err = CliError::new(
-            ExitCode::Runtime,
-            "invalid_dataset",
-            format!("the dataset has no {} images", split.as_str()),
-        );
-        if !ds.report.issues.is_empty() {
-            err = err.hint(folo_api::json::cli_command(
+        let hint = if !ds.report.issues.is_empty() {
+            json::cli_command(
                 "run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels",
                 &[("data", Path::new(&args.data))],
-            ));
+            )
         } else {
-            err = err.hint("pass --split train, val or test for a split that has images");
-        }
-        return Err(err);
+            "pass --split train, val or test for a split that has images".into()
+        };
+        return Err(
+            rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
+        );
     }
     let imgsz = args.imgsz.unwrap_or(model.imgsz());
     let cfg = ValConfig {
@@ -316,14 +350,12 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         },
         samples: 0,
         workers: args.workers.unwrap_or_else(folo_vision::train::default_workers),
-        keep_detections: args.coco || args.save_json.is_some() || diag_settings.is_some(),
+        keep_detections: args.coco || save_js.is_some() || diag_settings.is_some(),
         head: args.head.map(Into::into),
         ..ValConfig::new(imgsz, args.batch as usize)
     };
-    // Validate model/dataset config and COCO category mappings *before* creating `--save-json` folders or running
-    // expensive model inference.
-    check_config_detector(&model, part.class_names().len(), &cfg).map_err(|e| engine_error("val", e))?;
-    let coco_ctx = if args.coco || args.save_json.is_some() {
+    check_config_detector(&model, part.class_names().len(), &cfg).map_err(eng)?;
+    let coco_ctx = if args.coco || save_js.is_some() {
         let gt = crate::coco::ground_truth(&args.data, split)?;
         let cats = crate::coco::validate_categories(
             &args.data,
@@ -343,75 +375,59 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
         None
     };
-    let device = model.device().to_string();
-    let precision = precision_of(&model);
-    let head = cfg.head.unwrap_or(model.head_mode());
-    if let Some(path) = &args.save_json {
+    let (device, precision, head) =
+        (model.device().to_string(), precision_of(&model), cfg.head.unwrap_or(model.head_mode()));
+    if let Some(path) = save_js {
         crate::coco::prepare_results(path)?;
     }
-    if let Some(path) = &args.save_thresholds {
-        thresholds::prepare_save_thresholds(path, &resolved_model, args.save_json.as_deref())?;
+    if let Some(path) = save_th {
+        thresholds::prepare_save_thresholds(path, &resolved_model, save_js)?;
     }
-    let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(|e| engine_error("val", e))?;
-    let m = val_metrics(&r.report);
-    let cal = r.thresholds();
-    let names = model.classes();
-    if let Some(path) = &args.save_thresholds {
+    let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(eng)?;
+    let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
+    if let Some(path) = save_th {
         thresholds::save_thresholds(path, cal, names)?;
     }
-    let name = |c: u32| names.get(c as usize).cloned().unwrap_or_else(|| c.to_string());
-    let mut coco = serde_json::Value::Null;
-    let mut coco_text = None;
+    let (mut coco, mut coco_text) = (serde_json::Value::Null, None);
     if let Some((gt, cats)) = &coco_ctx {
-        if let Some(path) = &args.save_json {
+        if let Some(path) = save_js {
             let n = crate::coco::write_results(path, gt, cats, part, &r.detections)?;
-            out.human(format!("wrote {n} detections to {}", folo_api::json::path(path)));
+            out.human(format!("wrote {n} detections to {}", json::path(path)));
         }
         if args.coco {
             let c = crate::coco::evaluate(gt, cats, part, &r.detections);
+            let s = &c.stats;
+            let pc: Vec<_> = s
+                .per_class
+                .iter()
+                .map(|p| json!({ "class": p.class, "name": class_name(names, p.class), "truths": p.truths, "ap": p.ap, "ap50": p.ap50 }))
+                .collect();
             coco = json!({
-                "ap": c.stats.ap, "ap50": c.stats.ap50, "ap75": c.stats.ap75,
-                "ap_small": c.stats.ap_small, "ap_medium": c.stats.ap_medium, "ap_large": c.stats.ap_large,
-                "ar1": c.stats.ar1, "ar10": c.stats.ar10, "ar100": c.stats.ar100,
-                "ar_small": c.stats.ar_small, "ar_medium": c.stats.ar_medium, "ar_large": c.stats.ar_large,
-                "images": c.stats.images, "truths": c.stats.truths, "crowd": c.stats.crowd,
-                "detections": c.stats.detections, "missing_images": c.missing_images,
-                "annotations": folo_api::json::path(&gt.path),
-                "per_class": c.stats.per_class.iter().map(|p| json!({
-                    "class": p.class, "name": name(p.class), "truths": p.truths, "ap": p.ap, "ap50": p.ap50,
-                })).collect::<Vec<_>>(),
+                "ap": s.ap, "ap50": s.ap50, "ap75": s.ap75, "ap_small": s.ap_small, "ap_medium": s.ap_medium,
+                "ap_large": s.ap_large, "ar1": s.ar1, "ar10": s.ar10, "ar100": s.ar100, "ar_small": s.ar_small,
+                "ar_medium": s.ar_medium, "ar_large": s.ar_large, "images": s.images, "truths": s.truths,
+                "crowd": s.crowd, "detections": s.detections, "missing_images": c.missing_images,
+                "annotations": json::path(&gt.path), "per_class": pc,
             });
-            coco_text = Some(c.stats.summary());
+            coco_text = Some(s.summary());
         }
     }
     let diag_out = diag_settings.map(|s| diag::compute(part, &ds.root, &r.detections, s));
+    let per_class: Vec<_> = m
+        .per_class
+        .iter()
+        .map(|c| json!({ "class": c.class, "name": class_name(names, c.class), "map50": c.map50, "map50_95": c.map50_95, "precision": c.precision, "recall": c.recall }))
+        .collect();
     let mut record = json!({
-        "model": folo_api::json::path(&args.model),
-        "data": folo_api::json::path(&args.data),
-        "split": split.as_str(),
-        "imgsz": imgsz,
-        "images": r.report.num_images,
-        "boxes": r.report.num_truths,
-        "map50": m.map50,
-        "map50_95": m.map50_95,
-        "precision": m.precision,
-        "recall": m.recall,
-        "best_f1_conf": m.best_f1_conf,
-        "thresholds": thresholds::thresholds_json(cal, names),
-        "per_class": m.per_class.iter().map(|c| json!({
-            "class": c.class, "name": name(c.class), "map50": c.map50, "map50_95": c.map50_95,
-            "precision": c.precision, "recall": c.recall,
-        })).collect::<Vec<_>>(),
-        "device": device,
-        "dtype": precision,
-        "head": head,
-        "fusion": cfg.nms.fusion.as_str(),
-        "score": cfg.nms.score.as_str(),
-        "seconds": r.seconds,
-        "coco": coco,
+        "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),
+        "imgsz": imgsz, "images": r.report.num_images, "boxes": r.report.num_truths,
+        "map50": m.map50, "map50_95": m.map50_95, "precision": m.precision, "recall": m.recall,
+        "best_f1_conf": m.best_f1_conf, "thresholds": thresholds::thresholds_json(cal, names),
+        "per_class": per_class, "device": device, "dtype": precision, "head": head,
+        "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
-    if let Some(path) = &args.save_thresholds {
-        record["thresholds_saved"] = json!(crate::output::record_path(path));
+    if let Some(path) = save_th {
+        record["thresholds_saved"] = json!(record_path(path));
     }
     if let Some(d) = &diag_out {
         record["diagnostics"] = d.json.clone();
@@ -419,29 +435,15 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     out.record(&record);
     out.human(format!(
         "{} on {} ({} images, {} boxes) at {imgsz}px on {device} ({precision}, head {head}) in {:.1}s",
-        folo_api::json::path(&args.model),
+        json::path(&args.model),
         split.as_str(),
         r.report.num_images,
         r.report.num_truths,
         r.seconds
     ));
     let at = m.best_f1_conf.map_or(String::new(), |c| format!("  (P and R at conf {c:.3}, the best F1)"));
-    out.human(format!("  {:<16} {:>7} {:>9} {:>7} {:>7}{at}", "class", "mAP50", "mAP50-95", "P", "R"));
-    out.human(format!(
-        "  {:<16} {:>7.3} {:>9.3} {:>7.3} {:>7.3}",
-        "all", m.map50, m.map50_95, m.precision, m.recall
-    ));
-    for c in &m.per_class {
-        out.human(format!(
-            "  {:<16} {:>7.3} {:>9.3} {:>7.3} {:>7.3}",
-            name(c.class),
-            c.map50,
-            c.map50_95,
-            c.precision,
-            c.recall
-        ));
-    }
-    for line in thresholds::human_val_lines(cal, names, args.save_thresholds.as_deref()) {
+    print_metrics_table(out, &at, Some(&m), &m.per_class, names);
+    for line in thresholds::human_val_lines(cal, names, save_th) {
         out.human(line);
     }
     if let Some(text) = coco_text {
@@ -462,7 +464,6 @@ mod tests {
 
     #[test]
     fn check_infer_args_validates_thresholds_and_sizes() {
-        // Boundary valid values pass (`val` has no 8192 upper bound, matching `val::check_config`).
         check_infer_args("predict", 0.0, 0.0, 1, Some(32), bounds::INFER_IMGSZ, None).unwrap();
         check_infer_args("predict", 1.0, 1.0, 300, Some(8192), bounds::INFER_IMGSZ, None).unwrap();
         check_infer_args("val", 1.0, 1.0, 300, Some(8224), bounds::VAL_IMGSZ, Some(1)).unwrap();
@@ -494,77 +495,60 @@ mod tests {
         use crate::doctor::SimdOverrides;
         use folo_server::system::CpuSimd;
 
-        // Fast VNNI tiers emit no slowness note.
-        let fast = CpuSimd {
-            avx2: true,
-            avx_vnni: true,
+        let mk = |avx2, avx_vnni, neon, int8_fast, k: &str| CpuSimd {
+            avx2,
+            avx_vnni,
             avx512_vnni: false,
-            neon: false,
-            int8_fast: true,
-            int8_kernel: "AVX-VNNI".into(),
+            neon,
+            int8_fast,
+            int8_kernel: k.into(),
         };
-        assert_eq!(int8_kernel_note(&fast, SimdOverrides::default()), None);
+        let ov = |scalar, no_vnni, no_avx512| SimdOverrides { scalar, no_vnni, no_avx512 };
+        assert_eq!(int8_kernel_note(&mk(true, true, false, true, "AVX-VNNI"), ov(false, false, false)), None);
 
-        // `FOLO_Q8_NO_VNNI` on a VNNI CPU selecting AVX2 names AVX2 and the override (never claims portable/missing ISA).
-        let avx2_override = CpuSimd { int8_fast: false, int8_kernel: "AVX2".into(), ..fast.clone() };
-        let note =
-            int8_kernel_note(&avx2_override, SimdOverrides { no_vnni: true, ..Default::default() }).unwrap();
-        assert!(
-            note.contains("AVX2") && note.contains("FOLO_Q8_NO_VNNI") && !note.contains("portable"),
-            "{note}"
-        );
-
-        // `FOLO_Q8_SCALAR` on a VNNI CPU names portable and the override (never claims the CPU lacks AVX-VNNI).
-        let scalar_override = CpuSimd { int8_fast: false, int8_kernel: "portable".into(), ..fast };
-        let note =
-            int8_kernel_note(&scalar_override, SimdOverrides { scalar: true, ..Default::default() }).unwrap();
-        assert!(
-            note.contains("portable") && note.contains("FOLO_Q8_SCALAR") && !note.contains("lacks"),
-            "{note}"
-        );
-
-        // `FOLO_Q8_SCALAR` + `FOLO_Q8_NO_VNNI` on an AVX2-only CPU credits `FOLO_Q8_SCALAR` as the cause and lists
-        // both set overrides separately without blaming `FOLO_Q8_NO_VNNI` for disabling AVX2.
-        let avx2_only_portable = CpuSimd {
-            avx2: true,
-            avx_vnni: false,
-            avx512_vnni: false,
-            neon: false,
-            int8_fast: false,
-            int8_kernel: "portable".into(),
-        };
-        let note = int8_kernel_note(
-            &avx2_only_portable,
-            SimdOverrides { scalar: true, no_vnni: true, no_avx512: false },
-        )
-        .unwrap();
-        assert!(
-            note.contains("disabled by FOLO_Q8_SCALAR;")
-                && note.contains("overrides set: FOLO_Q8_SCALAR, FOLO_Q8_NO_VNNI"),
-            "{note}"
-        );
-
-        // Plain AVX2-only host without overrides (and with unrelated `FOLO_Q8_NO_AVX512`) reports missing VNNI.
-        let avx2_only = CpuSimd { int8_kernel: "AVX2".into(), ..avx2_only_portable };
-        let note = int8_kernel_note(&avx2_only, SimdOverrides::default()).unwrap();
-        assert!(
-            note.contains("using AVX2 kernel") && note.contains("lacks AVX-512 VNNI / AVX-VNNI"),
-            "{note}"
-        );
-        let note =
-            int8_kernel_note(&avx2_only, SimdOverrides { no_avx512: true, ..Default::default() }).unwrap();
-        assert!(note.contains("lacks AVX-512 VNNI / AVX-VNNI; overrides set: FOLO_Q8_NO_AVX512"), "{note}");
-
-        // Non-x86 host (ARM64 NEON) with `FOLO_Q8_NO_VNNI` does not blame the override for portable dispatch.
-        let neon = CpuSimd {
-            avx2: false,
-            avx_vnni: false,
-            avx512_vnni: false,
-            neon: true,
-            int8_fast: false,
-            int8_kernel: "portable".into(),
-        };
-        let note = int8_kernel_note(&neon, SimdOverrides { no_vnni: true, ..Default::default() }).unwrap();
-        assert!(note.contains("portable") && !note.contains("FOLO_Q8_NO_VNNI"), "{note}");
+        for (simd, o, has, lacks) in [
+            (
+                mk(true, true, false, false, "AVX2"),
+                ov(false, true, false),
+                &["AVX2", "FOLO_Q8_NO_VNNI"][..],
+                &["portable"][..],
+            ),
+            (
+                mk(true, true, false, false, "portable"),
+                ov(true, false, false),
+                &["portable", "FOLO_Q8_SCALAR"],
+                &["lacks"],
+            ),
+            (
+                mk(true, false, false, false, "portable"),
+                ov(true, true, false),
+                &["disabled by FOLO_Q8_SCALAR;", "overrides set: FOLO_Q8_SCALAR, FOLO_Q8_NO_VNNI"],
+                &[],
+            ),
+            (
+                mk(true, false, false, false, "AVX2"),
+                ov(false, false, false),
+                &["using AVX2 kernel", "lacks AVX-512 VNNI / AVX-VNNI"],
+                &[],
+            ),
+            (
+                mk(true, false, false, false, "AVX2"),
+                ov(false, false, true),
+                &["lacks AVX-512 VNNI / AVX-VNNI; overrides set: FOLO_Q8_NO_AVX512"],
+                &[],
+            ),
+            (
+                mk(false, false, true, false, "portable"),
+                ov(false, true, false),
+                &["portable"],
+                &["FOLO_Q8_NO_VNNI"],
+            ),
+        ] {
+            let note = int8_kernel_note(&simd, o).unwrap();
+            assert!(
+                has.iter().all(|s| note.contains(s)) && lacks.iter().all(|s| !note.contains(s)),
+                "{note}"
+            );
+        }
     }
 }

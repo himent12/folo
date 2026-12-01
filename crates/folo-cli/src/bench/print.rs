@@ -20,25 +20,24 @@ fn plan(rows: &[BenchPlanRow]) -> String {
     if rows.is_empty() {
         return "the unchanged images only".into();
     }
-    let rows: Vec<String> = rows
-        .iter()
+    rows.iter()
         .map(|r| {
-            let sev: Vec<String> = r.severities.iter().map(u8::to_string).collect();
-            let weight = if r.weight == 1.0 { String::new() } else { format!(" ×{}", r.weight) };
-            format!("{} {}{weight}", r.condition, sev.join(","))
+            let sev: Vec<_> = r.severities.iter().map(u8::to_string).collect();
+            let wt = if r.weight == 1.0 { String::new() } else { format!(" ×{}", r.weight) };
+            format!("{} {}{wt}", r.condition, sev.join(","))
         })
-        .collect();
-    rows.join("; ")
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub(super) fn catalog(c: &BenchCatalogResult, out: Out) {
     out.human(format!("conditions (severities 1 to {}):", c.severities));
-    let width = c.conditions.iter().map(|x| x.id.len()).max().unwrap_or(0);
+    let w = c.conditions.iter().map(|x| x.id.len()).max().unwrap_or(0);
     for x in &c.conditions {
-        out.human(format!("  {:<width$} {:<9} {}", x.id, x.group, x.description));
+        out.human(format!("  {:<w$} {:<9} {}", x.id, x.group, x.description));
     }
     out.human(format!("default plan: {}", plan(&c.default_plan)));
-    let axes: Vec<String> =
+    let axes: Vec<_> =
         c.axes.iter().map(|a| format!("{} {:.0}%", a.axis.as_str(), a.weight * 100.0)).collect();
     out.human(format!("score: {}", axes.join(", ")));
 }
@@ -50,18 +49,14 @@ pub(super) fn list(list: &[BenchSummary], out: Out) {
     }
     out.human(format!("{:<16} {:>6} {:>7} {:>7}  {:<24} name", "id", "images", "classes", "entries", "best"));
     for b in list {
-        let best = b.best.as_ref().map_or("-".to_string(), |x| {
-            format!("{:.1}{} {}", x.score, if x.partial { "*" } else { "" }, x.name)
-        });
+        let best = b
+            .best
+            .as_ref()
+            .map_or("-".into(), |x| format!("{:.1}{} {}", x.score, if x.partial { "*" } else { "" }, x.name));
+        let act = if b.active { " (running)" } else { "" };
         out.human(format!(
-            "{:<16} {:>6} {:>7} {:>7}  {:<24} {}{}",
-            b.id,
-            b.images,
-            b.num_classes,
-            b.entries,
-            best,
-            b.name,
-            if b.active { " (running)" } else { "" }
+            "{:<16} {:>6} {:>7} {:>7}  {best:<24} {}{act}",
+            b.id, b.images, b.num_classes, b.entries, b.name
         ));
     }
 }
@@ -92,14 +87,11 @@ pub(super) fn detail(b: &BenchDetail, out: Out) {
         let map = e.map50_95.map_or("-".into(), |m| format!("{m:.3}"));
         let ci = e.ci95.map_or("-".into(), |[lo, hi]| format!("{lo:.3}–{hi:.3}"));
         let stale = if e.stale { " (another version of the benchmark)" } else { "" };
+        let st = status_name(e.status);
         out.human(format!(
-            "{:<4} {:<14} {:<9} {:>6} {:>8}  {:<15} {} ({}){stale}",
+            "{:<4} {:<14} {st:<9} {score:>6} {map:>8}  {ci:<15} {} ({}){stale}",
             i + 1,
             e.id,
-            status_name(e.status),
-            score,
-            map,
-            ci,
             e.name,
             e.kind
         ));
@@ -109,7 +101,6 @@ pub(super) fn detail(b: &BenchDetail, out: Out) {
     }
 }
 
-/// One line of a running entry's progress.
 pub(super) fn progress(e: &BenchEntry) -> String {
     let p = &e.progress;
     let pass = match (&p.condition, p.severity) {
@@ -120,14 +111,10 @@ pub(super) fn progress(e: &BenchEntry) -> String {
 }
 
 pub(super) fn state(s: &BenchEntryState, out: Out) {
+    let st = status_name(s.status);
     out.human(format!(
-        "entry {} '{}' of {}: {} {}/{}",
-        s.entry_id,
-        s.name,
-        s.benchmark_id,
-        status_name(s.status),
-        s.done,
-        s.total
+        "entry {} '{}' of {}: {st} {}/{}",
+        s.entry_id, s.name, s.benchmark_id, s.done, s.total
     ));
     if let Some(e) = &s.error {
         out.human(format!("error: {e}"));
@@ -145,36 +132,31 @@ pub(super) fn state(s: &BenchEntryState, out: Out) {
     };
     out.human(format!("score {:.1}{}", r.score, if r.partial { " (partial)" } else { "" }));
     for a in &r.axes {
-        let value = a.value.map_or("not measured".into(), |v| format!("{v:.3}"));
-        out.human(format!("  {:<14} {value:<12} weight {:.2}", a.axis.as_str(), a.weight));
+        let val = a.value.map_or("not measured".into(), |v| format!("{v:.3}"));
+        out.human(format!("  {:<14} {val:<12} weight {:.2}", a.axis.as_str(), a.weight));
     }
     let a = &r.accuracy;
     out.human(format!(
         "mAP50-95 {:.3} [{:.3}, {:.3}]  mAP50 {:.3}  mAP75 {:.3}  P {:.3}  R {:.3} at conf {:.2}",
         a.map50_95, a.ci95[0], a.ci95[1], a.map50, a.map75, a.precision, a.recall, a.best_conf
     ));
-    let width = r.conditions.iter().map(|c| c.condition.len()).max().unwrap_or(0);
+    let w = r.conditions.iter().map(|c| c.condition.len()).max().unwrap_or(0);
     for c in &r.conditions {
-        let points: Vec<String> =
+        let pts: Vec<_> =
             c.points.iter().map(|p| format!("{}: {:.3} ({:.0}%)", p[0], p[1], p[2] * 100.0)).collect();
-        out.human(format!(
-            "  {:<width$} kept {:>4.0}%  {}",
-            c.condition,
-            c.retention * 100.0,
-            points.join("  ")
-        ));
+        out.human(format!("  {:<w$} kept {:>4.0}%  {}", c.condition, c.retention * 100.0, pts.join("  ")));
     }
     let measured = |v: Option<f32>| v.map_or("not measured".into(), |v| format!("{v:.3}"));
     out.human(format!("ECE {}  mean IoU {}", measured(r.ece), measured(r.mean_iou)));
     let sl = &r.self_labeling;
-    let threshold = sl.threshold.map_or("none".into(), |t| format!("{t:.2}"));
-    let readiness = match sl.readiness {
+    let th = sl.threshold.map_or("none".into(), |t| format!("{t:.2}"));
+    let ready = match sl.readiness {
         BenchReadiness::Ready => "ready to train on",
         BenchReadiness::Partial => "partly ready",
         BenchReadiness::NotReady => "not ready",
     };
     out.human(format!(
-        "self-labeling: threshold {threshold}, precision {:.3}, recall {:.3} ({readiness})",
+        "self-labeling: threshold {th}, precision {:.3}, recall {:.3} ({ready})",
         sl.precision, sl.recall
     ));
     if let Some(ms) = r.ms_per_image {

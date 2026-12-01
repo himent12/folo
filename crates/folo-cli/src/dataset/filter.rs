@@ -1,18 +1,19 @@
-//! `folo dataset filter`: subset filtering by class whitelist/blacklist, split selection, normalised box area,
-//! box/image pixel dimensions, and empty-image dropping on top of `folo_data::curate::write_filtered`.
+//! `folo dataset filter`: subset filtering by class, split, box area/size, image dims, and empty-image dropping.
 
 use std::collections::HashSet;
 use std::time::Instant;
 
+use folo_api::json;
 use folo_data::{DataError, FilterConfig, LoadedDataset, Split};
 use serde_json::json;
 
+use crate::bench::rt_err;
 use crate::cli::{FilterArgs, bounds};
 use crate::output::{CliError, ExitCode, Out};
 
 use super::{
-    check_convert_output_outside, ensure_empty_output, format_name, format_of, open, output_data_error, rel,
-    splits_json, target_format_of, unreadable_split_manifests,
+    format_name, open_for_write, output_data_error, target_format_of, warn_skipped, write_dataset_error,
+    write_dataset_record,
 };
 
 fn invalid_filter(message: impl Into<String>) -> CliError {
@@ -20,7 +21,6 @@ fn invalid_filter(message: impl Into<String>) -> CliError {
         .hint("see `folo describe dataset filter --json` for the accepted flags and ranges")
 }
 
-/// Validates filter bounds upfront and constructs [`FilterConfig`] before opening the dataset.
 fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
     for (flag, val) in [("--min-box-area", args.min_box_area), ("--max-box-area", args.max_box_area)] {
         if let Some(v) = val
@@ -53,18 +53,12 @@ fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
             return Err(invalid_filter(format!("{flag} must be at least 1, got {v}")));
         }
     }
-    let include_classes = if args.include_class.is_empty() { None } else { Some(args.include_class.clone()) };
-    let splits = if args.split.is_empty() {
-        None
-    } else {
-        Some(args.split.iter().copied().map(Split::from).collect())
-    };
     let cfg = FilterConfig {
-        include_classes,
+        include_classes: (!args.include_class.is_empty()).then(|| args.include_class.clone()),
         exclude_classes: args.exclude_class.clone(),
         normalize: args.normalize.into(),
         compact_classes: !args.keep_all_classes,
-        splits,
+        splits: (!args.split.is_empty()).then(|| args.split.iter().copied().map(Split::from).collect()),
         min_box_area: args.min_box_area,
         max_box_area: args.max_box_area,
         min_box_width_px: args.min_box_width,
@@ -82,19 +76,19 @@ fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
     Ok(cfg)
 }
 
-/// Class names requested in `--include-class` or `--exclude-class` that do not match any class in `ds_classes`
-/// under `normalize` (deduplicated, preserving input order).
 fn find_unmatched_classes(ds_classes: &[String], cfg: &FilterConfig) -> Vec<String> {
     let known: HashSet<String> = ds_classes.iter().map(|c| cfg.normalize.key(c)).collect();
     let mut seen = HashSet::new();
-    let mut unmatched = Vec::new();
-    for name in cfg.include_classes.iter().flatten().chain(&cfg.exclude_classes) {
-        let key = cfg.normalize.key(name);
-        if !known.contains(&key) && seen.insert(key) {
-            unmatched.push(name.clone());
-        }
-    }
-    unmatched
+    cfg.include_classes
+        .iter()
+        .flatten()
+        .chain(&cfg.exclude_classes)
+        .filter(|name| {
+            let key = cfg.normalize.key(name);
+            !known.contains(&key) && seen.insert(key)
+        })
+        .cloned()
+        .collect()
 }
 
 fn total_images(ds: &LoadedDataset) -> usize {
@@ -103,25 +97,8 @@ fn total_images(ds: &LoadedDataset) -> usize {
 
 pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
     let cfg = build_filter_config(&args)?;
-    let ds = open(&args.path, format_of(args.from))?;
-    let bad_splits = unreadable_split_manifests(&ds, &args.path);
-    if !bad_splits.is_empty() {
-        let (first_path, first_msg) = &bad_splits[0];
-        let mut msg = format!("{}: {first_msg}", rel(first_path, &ds.root));
-        if bad_splits.len() > 1 {
-            msg.push_str(&format!(" (+{} more unreadable split file(s))", bad_splits.len() - 1));
-        }
-        return Err(CliError::new(ExitCode::Runtime, "invalid_dataset", msg).hint(
-            folo_api::json::cli_command(
-                "fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues",
-                &[("dataset", &args.path)],
-            ),
-        ));
-    }
+    let (ds, _, skipped) = open_for_write(&args.path, args.from, &args.out, false)?;
     let to = args.to.map_or(ds.format, target_format_of);
-    check_convert_output_outside(&args.out, &args.path, &ds)?;
-    ensure_empty_output(&args.out)?;
-    let skipped = ds.report.skipped_images() + ds.report.skipped_label_images();
     let src_images = total_images(&ds);
     let unmatched = find_unmatched_classes(&ds.classes, &cfg);
     let t0 = Instant::now();
@@ -134,47 +111,35 @@ pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
         if !unmatched.is_empty() {
             hint.push_str(&format!(" (unmatched class filter(s): {})", unmatched.join(", ")));
         }
-        return Err(CliError::new(
-            ExitCode::Runtime,
+        return Err(rt_err(
             "invalid_dataset",
-            format!(
-                "no images in {} matched the filter (0 of {src_images} kept)",
-                folo_api::json::path(&args.path)
-            ),
+            format!("no images in {} matched the filter (0 of {src_images} kept)", json::path(&args.path)),
         )
         .hint(hint));
     }
     let out_classes = filtered.classes.clone();
-    let done = folo_data::convert::convert(&filtered, &args.out, to).map_err(|e| match e {
-        DataError::Config(m) => CliError::new(ExitCode::Runtime, "invalid_dataset", m),
-        e => output_data_error(e, &args.out),
-    })?;
+    let done = folo_data::convert::convert(&filtered, &args.out, to)
+        .map_err(|e| write_dataset_error(e, &args.out))?;
     let secs = t0.elapsed().as_secs_f64();
-    let mut rec = json!({
-        "input": folo_api::json::path(&args.path),
-        "output": folo_api::json::path(&done.root),
-        "from": format_name(ds.format),
-        "to": format_name(to),
-        "classes": out_classes,
-        "splits": splits_json(done.splits),
-        "boxes": done.boxes,
-        "skipped_images": skipped,
-        "seconds": secs,
-    });
+    let mut rec = write_dataset_record(
+        &args.path,
+        &done.root,
+        ds.format,
+        to,
+        &out_classes,
+        done.splits,
+        done.boxes,
+        skipped,
+        secs,
+    );
     if !unmatched.is_empty() {
         rec["unmatched_classes"] = json!(unmatched);
     }
     out.record(&rec);
     let [train, val, test] = done.splits;
     out.human(format!(
-        "filtered {} {} → {} at {} ({train} train / {val} val / {test} test images, {} classes, {} boxes) in \
-         {secs:.1}s",
-        format_name(ds.format),
-        folo_api::json::path(&args.path),
-        format_name(to),
-        folo_api::json::path(&done.root),
-        out_classes.len(),
-        done.boxes,
+        "filtered {} {} → {} at {} ({train} train / {val} val / {test} test images, {} classes, {} boxes) in {secs:.1}s",
+        format_name(ds.format), json::path(&args.path), format_name(to), json::path(&done.root), out_classes.len(), done.boxes,
     ));
     if !unmatched.is_empty() {
         out.human(format!(
@@ -183,12 +148,7 @@ pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
             ds.classes.join(", "),
         ));
     }
-    if skipped > 0 {
-        out.human(format!(
-            "  {skipped} image(s) were skipped (unreadable or broken labels); {}",
-            folo_api::json::cli_command("run `folo dataset check {dataset}`", &[("dataset", &args.path)])
-        ));
-    }
+    warn_skipped(skipped, &args.path, out);
     Ok(())
 }
 
@@ -199,65 +159,28 @@ mod tests {
 
     #[test]
     fn build_filter_config_validates_bounds_upfront() {
-        let parse = |argv: &[&str]| {
-            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
-            let crate::cli::Command::Dataset(crate::cli::DatasetCommand::Filter(f)) = cli.command else {
+        let parse = |extra: &str| {
+            let cmd = format!("folo dataset filter ds --out out {extra}");
+            let crate::cli::Command::Dataset(crate::cli::DatasetCommand::Filter(f)) =
+                crate::cli::Cli::try_parse_from(cmd.split_whitespace()).unwrap().command
+            else {
                 panic!()
             };
             f
         };
-        let ok = build_filter_config(&parse(&[
-            "folo",
-            "dataset",
-            "filter",
-            "ds",
-            "--out",
-            "out",
-            "--include-class",
-            "circle,square",
-            "--split",
-            "train,val",
-            "--min-box-area",
-            "0.01",
-            "--max-box-area",
-            "0.5",
-            "--drop-empty-images",
-        ]))
-        .unwrap();
-        assert_eq!(ok.include_classes, Some(vec!["circle".into(), "square".into()]));
-        assert_eq!(ok.splits, Some(vec![Split::Train, Split::Val]));
-        assert!(ok.drop_empty_images);
-
-        for argv in [
-            &["folo", "dataset", "filter", "ds", "--out", "out", "--min-box-area", "1.5"][..],
-            &[
-                "folo",
-                "dataset",
-                "filter",
-                "ds",
-                "--out",
-                "out",
-                "--min-box-area",
-                "0.6",
-                "--max-box-area",
-                "0.2",
-            ][..],
-            &["folo", "dataset", "filter", "ds", "--out", "out", "--min-image-width", "0"][..],
-            &[
-                "folo",
-                "dataset",
-                "filter",
-                "ds",
-                "--out",
-                "out",
-                "--min-image-width",
-                "640",
-                "--max-image-width",
-                "320",
-            ][..],
+        let ok = build_filter_config(&parse("--include-class circle,square --split train,val --min-box-area 0.01 --max-box-area 0.5 --drop-empty-images")).unwrap();
+        assert_eq!(
+            (ok.include_classes, ok.splits, ok.drop_empty_images),
+            (Some(vec!["circle".into(), "square".into()]), Some(vec![Split::Train, Split::Val]), true)
+        );
+        for extra in [
+            "--min-box-area 1.5",
+            "--min-box-area 0.6 --max-box-area 0.2",
+            "--min-image-width 0",
+            "--min-image-width 640 --max-image-width 320",
         ] {
-            let err = build_filter_config(&parse(argv)).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{argv:?}");
+            let err = build_filter_config(&parse(extra)).unwrap_err();
+            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{extra}");
         }
     }
 }
