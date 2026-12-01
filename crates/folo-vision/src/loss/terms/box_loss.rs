@@ -89,11 +89,17 @@ fn nwd_box_f64(a: [f64; 4], b: [f64; 4], c: f64) -> (f64, [f64; 4], f64) {
     (-(-t).exp_m1(), u.map(|v| coeff * v), grad_c)
 }
 
+/// GPU-parity smoothed NWD blend `1 - exp(-sqrt(W_2² + 1e-6) / c)` used by [`super::loss_with_assignment`]
+/// for `nwd_weight > 0` blends, matching `det_box.wgsl` / `detect_common.wgsl`.
 pub(super) fn nwd_blend_loss_eps(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
-    let (a, b) = (box_cols(b1)?, box_cols(b2)?);
-    let dw = a[2].sub(&a[0])?.sub(&b[2].sub(&b[0])?)?;
-    let dh = a[3].sub(&a[1])?.sub(&b[3].sub(&b[1])?)?;
-    let w2_sq = center_dist_sq(&a, &b)?.add(&dw.square()?.add(&dh.square()?)?.mul_scalar(0.25)?)?;
+    let ([ax1, ay1, ax2, ay2], [bx1, by1, bx2, by2]) = (box_cols(b1)?, box_cols(b2)?);
+    // Preserve exact host/GPU FP order (`(a - b) * 0.5` then square, matching `det_box.wgsl`).
+    let dcx = ax1.add(&ax2)?.sub(&bx1)?.sub(&bx2)?.mul_scalar(0.5)?;
+    let dcy = ay1.add(&ay2)?.sub(&by1)?.sub(&by2)?.mul_scalar(0.5)?;
+    let dw = ax2.sub(&ax1)?.sub(&bx2.sub(&bx1)?)?;
+    let dh = ay2.sub(&ay1)?.sub(&by2.sub(&by1)?)?;
+    let w2_sq =
+        dcx.square()?.add(&dcy.square()?)?.add(&dw.square()?.add(&dh.square()?)?.mul_scalar(0.25)?)?;
     w2_sq.add_scalar(1e-6)?.sqrt()?.div(c)?.neg()?.exp()?.rsub_scalar(1.0)
 }
 

@@ -314,7 +314,7 @@ pub fn assign_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assign::assign;
+    use crate::assign::{assign, iou_plain, nwd_box};
     use crate::boxes::ciou_eps;
     use crate::decode::{AnchorLevel, make_anchors};
     use folo_core::rng::Rng;
@@ -335,6 +335,90 @@ mod tests {
                 dist2bbox(d, anchors.points[a]).scale(anchors.strides[a], anchors.strides[a])
             })
             .collect()
+    }
+
+    /// Independent brute-force TAL oracle using `powf` and an `O(A)` owner array (does not share `PowOp`,
+    /// `candidate_metric`, `keep_topk`, `level_candidate_rect`, or `resolve_flat_picks`).
+    fn ref_assign_dense(
+        pd_scores: &[f32],
+        num_classes: usize,
+        pd_bboxes: &[Xyxy],
+        anchor_points: &[[f32; 2]],
+        gt_bboxes: &[Xyxy],
+        gt_labels: &[u32],
+        cfg: &TalConfig,
+    ) -> (Vec<bool>, Vec<usize>, Vec<f32>) {
+        let (n_a, n_g) = (pd_bboxes.len(), gt_bboxes.len());
+        if n_g == 0 || n_a == 0 || cfg.topk == 0 {
+            return (vec![false; n_a], vec![0; n_a], vec![0.0; n_a]);
+        }
+        let mut selected: Vec<Vec<(u32, f32, f32)>> = Vec::with_capacity(n_g);
+        for g in 0..n_g {
+            let cb = candidate_box(&gt_bboxes[g], cfg.min_box_size);
+            let class = gt_labels[g] as usize;
+            let lam = nwd_lambda(&gt_bboxes[g], cfg.nwd_weight);
+            let mut cands: Vec<(u32, f32, f32)> = Vec::new();
+            for (a, p) in anchor_points.iter().enumerate() {
+                if cb.contains_point(p[0], p[1], cfg.eps) {
+                    let u = if cfg.nwd_weight > 0.0 {
+                        (1.0 - lam) * iou_plain(&gt_bboxes[g], &pd_bboxes[a])
+                            + lam * nwd_box(&gt_bboxes[g], &pd_bboxes[a], 12.8)
+                    } else {
+                        ciou_eps(&gt_bboxes[g], &pd_bboxes[a]).max(0.0)
+                    };
+                    let m = pd_scores[a * num_classes + class].powf(cfg.alpha) * u.powf(cfg.beta);
+                    cands.push((a as u32, m, u));
+                }
+            }
+            if cands.len() > cfg.topk {
+                cands.select_nth_unstable_by(cfg.topk - 1, |x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+                cands.truncate(cfg.topk);
+            }
+            selected.push(cands);
+        }
+        let mut owner: Vec<Option<(u32, f32, f32)>> = vec![None; n_a];
+        for (g, picks) in selected.iter().enumerate() {
+            for &(a, m, u) in picks {
+                let slot = &mut owner[a as usize];
+                if slot.is_none_or(|(_, _, qu)| u > qu) {
+                    *slot = Some((g as u32, m, u));
+                }
+            }
+        }
+        if let Some(k2) = cfg.topk2 {
+            let mut mine: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_g];
+            for (a, o) in owner.iter().enumerate() {
+                if let Some((g, m, _)) = o {
+                    mine[*g as usize].push((*m, a as u32));
+                }
+            }
+            for list in &mut mine {
+                if list.len() > k2 {
+                    list.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+                    for &(_, a) in &list[k2..] {
+                        owner[a as usize] = None;
+                    }
+                }
+            }
+        }
+        let (mut m_max, mut u_max) = (vec![0.0f32; n_g], vec![0.0f32; n_g]);
+        for &(g, m, u) in owner.iter().flatten() {
+            m_max[g as usize] = m_max[g as usize].max(m);
+            u_max[g as usize] = u_max[g as usize].max(u);
+        }
+        let (mut fg, mut t_gt, mut t_sc) = (vec![false; n_a], vec![0usize; n_a], vec![0.0f32; n_a]);
+        for (a, o) in owner.iter().enumerate() {
+            let Some((g, m, _)) = *o else { continue };
+            let g = g as usize;
+            fg[a] = true;
+            t_gt[a] = g;
+            t_sc[a] = if cfg.eps_free {
+                if m_max[g] > 0.0 { (m / m_max[g]) * u_max[g] } else { 0.0 }
+            } else {
+                m * u_max[g] / (m_max[g] + cfg.eps)
+            };
+        }
+        (fg, t_gt, t_sc)
     }
 
     fn assert_bit_exact(
@@ -362,13 +446,14 @@ mod tests {
                 let logits = &cls[i * cl..(i + 1) * cl];
                 let scores: Vec<f32> =
                     (0..n_a * nc).map(|k| sigmoid(logits[(k % nc) * n_a + k / nc])).collect();
-                let a_ref = assign(&scores, nc, &pd, &pts, &gt.boxes, &gt.labels, &cfg.tal);
-                for a in (0..n_a).filter(|&a| a_ref.fg_mask[a]) {
+                let (fg, t_gt, t_sc) =
+                    ref_assign_dense(&scores, nc, &pd, &pts, &gt.boxes, &gt.labels, &cfg.tal);
+                for a in (0..n_a).filter(|&a| fg[a]) {
                     want.image.push(i as u32);
                     want.anchor.push(a as u32);
-                    want.label.push(gt.labels[a_ref.target_gt[a]]);
-                    want.score.push(a_ref.target_scores[a]);
-                    want.target.push(gt.boxes[a_ref.target_gt[a]]);
+                    want.label.push(gt.labels[t_gt[a]]);
+                    want.score.push(t_sc[a]);
+                    want.target.push(gt.boxes[t_gt[a]]);
                 }
             }
         }

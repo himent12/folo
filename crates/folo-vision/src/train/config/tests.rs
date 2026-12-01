@@ -202,6 +202,8 @@ fn ema_run_fraction_and_tal_rpiou_validation() {
         m(&mut c);
         assert!(c.validate().is_err());
     }
+    let wm_err = TrainConfig { warmup_momentum: 1.0, ..ok }.validate().unwrap_err().to_string();
+    assert!(wm_err.contains("warmup_momentum") && wm_err.contains('1'), "{wm_err}");
 }
 
 #[test]

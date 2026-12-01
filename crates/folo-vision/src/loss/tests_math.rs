@@ -49,8 +49,10 @@ fn saeiou_extreme_and_degenerate_edge_cases() {
     let lv = f32v(&l_huge)[0];
     assert!(
         lv.is_finite()
-            && (0.0..2.0).contains(&lv)
-            && grad_vec(&l_huge.sum_all().unwrap(), &huge_a).iter().all(|v| v.is_finite())
+            && lv > 0.0
+            && lv < 2.0
+            && grad_vec(&l_huge.sum_all().unwrap(), &huge_a).iter().all(|v| v.is_finite()),
+        "huge 1e15 S-AEIoU loss out of range: {lv}"
     );
 
     let edge_a = boxes(&[

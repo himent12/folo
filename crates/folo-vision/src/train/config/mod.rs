@@ -338,40 +338,57 @@ impl TrainConfig {
 
     /// Check every field against docs/API.md's limits and MODEL.md §8.1.
     pub fn validate(&self) -> Result<()> {
-        let req = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(Error::Config(msg.into())) };
+        let bad = |m: String| Err(Error::Config(m));
         let nonneg = |k: &str, v: f64| {
             if v.is_finite() && v >= 0.0 {
                 Ok(())
             } else {
-                Err(Error::Config(format!("{k} must be finite >= 0, got {v}")))
+                Err(Error::Config(format!("{k} must be a finite number >= 0, got {v}")))
             }
         };
         self.scale()?;
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
-        for (ok, msg) in [
-            ((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000"),
-            ((1..=1024).contains(&self.batch), "batch must be in 1..=1024"),
-            (
-                self.imgsz.is_multiple_of(32) && (64..=4096).contains(&self.imgsz),
-                "imgsz must be a multiple of 32 in 64..=4096 for training",
-            ),
-            (self.lr0 > 0.0 && self.lr0 < 10.0, "lr0 must be in (0, 10)"),
-            (self.lrf > 0.0 && self.lrf <= 1.0, "lrf must be in (0, 1]"),
-            (
-                (0.0..1.0).contains(&self.momentum) && (0.0..1.0).contains(&self.warmup_momentum),
-                "momentum must be in [0, 1)",
-            ),
-            (self.nbs > 0, "nbs must be at least 1"),
-            (self.val_batch <= 4096, "val_batch must be at most 4096"),
-            ((1..=AUTO_RULE).contains(&self.auto_rule), "auto_rule out of range"),
-            (l.tal.topk > 0 && l.tal.topk2 != Some(0), "loss.tal.topk and topk2 must be at least 1"),
-            (
-                self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target),
-                "auto_batch_target out of range",
-            ),
-        ] {
-            req(ok, msg)?;
+        if !(1..=10_000).contains(&self.epochs) {
+            return bad(format!("epochs must be in 1..=10000, got {}", self.epochs));
+        }
+        if !(1..=1024).contains(&self.batch) {
+            return bad(format!("batch must be in 1..=1024, got {}", self.batch));
+        }
+        if !self.imgsz.is_multiple_of(32) || !(64..=4096).contains(&self.imgsz) {
+            return bad(format!(
+                "imgsz must be a multiple of 32 in 64..=4096 for training, got {}",
+                self.imgsz
+            ));
+        }
+        if !(self.lr0 > 0.0 && self.lr0 < 10.0) {
+            return bad(format!("lr0 must be in (0, 10), got {}", self.lr0));
+        }
+        if !(self.lrf > 0.0 && self.lrf <= 1.0) {
+            return bad(format!("lrf must be in (0, 1], got {}", self.lrf));
+        }
+        for (name, v) in [("momentum", self.momentum), ("warmup_momentum", self.warmup_momentum)] {
+            if !(0.0..1.0).contains(&v) {
+                return bad(format!("{name} must be in [0, 1), got {v}"));
+            }
+        }
+        if self.nbs == 0 {
+            return bad("nbs must be at least 1".into());
+        }
+        if self.val_batch > 4096 {
+            return bad(format!("val_batch must be at most 4096, got {}", self.val_batch));
+        }
+        if !(1..=AUTO_RULE).contains(&self.auto_rule) {
+            return bad(format!("auto_rule must be in 1..={AUTO_RULE}, got {}", self.auto_rule));
+        }
+        if l.tal.topk == 0 || l.tal.topk2 == Some(0) {
+            return bad("loss.tal.topk and loss.tal.topk2 must be at least 1".into());
+        }
+        if !(self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target)) {
+            return bad(format!(
+                "auto_batch_target must be a finite number in {lo}..={hi}, got {}",
+                self.auto_batch_target
+            ));
         }
         for (k, v) in [
             ("weight_decay", self.weight_decay),
@@ -397,7 +414,7 @@ impl TrainConfig {
             ("backbone_lr_scale", self.backbone_lr_scale),
         ] {
             if !(v.is_finite() && v > 0.0) {
-                return Err(Error::Config(format!("{k} must be finite > 0, got {v}")));
+                return bad(format!("{k} must be a finite number > 0, got {v}"));
             }
         }
         if let Some(w) = self.wd_eff {
