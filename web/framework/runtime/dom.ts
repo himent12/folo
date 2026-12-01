@@ -851,7 +851,25 @@ function hasStyleValue(v: unknown): boolean {
   return v != null && v !== '';
 }
 
-/** Reconciles normal and `!important` style maps by effective value and priority in cascade order. */
+function updateStyles(el: HTMLElement, prev: Styles | undefined, next: Styles | undefined, priority?: string): void {
+  if (next !== undefined) {
+    for (const key in next) {
+      const value = next[key];
+      if ((prev === undefined ? undefined : prev[key]) !== value) {
+        if (!hasStyleValue(value)) el.style.removeProperty(key);
+        else el.style.setProperty(key, String(value), priority);
+      }
+    }
+  }
+  // Keys a style object no longer has (or all keys when a style object transitions to `''`).
+  if (prev !== undefined) {
+    for (const key in prev) {
+      if ((next === undefined || !(key in next)) && hasStyleValue(prev[key])) el.style.removeProperty(key);
+    }
+  }
+}
+
+/** Reconciles overlapping normal and `!important` keys by effective value and priority in cascade order. */
 function updateStyleMap(
   el: HTMLElement,
   prev: Styles | undefined,
@@ -859,49 +877,31 @@ function updateStyleMap(
   prevImportant: Styles | undefined,
   nextImportant: Styles | undefined,
 ): void {
-  const style = el.style;
-  if (prev !== undefined) {
-    for (const k in prev) {
-      if (hasStyleValue(prev[k]) && (next === undefined || !(k in next)) && (nextImportant === undefined || !(k in nextImportant))) {
-        style.removeProperty(k);
-      }
-    }
-  }
-  if (prevImportant !== undefined) {
-    for (const k in prevImportant) {
-      if (hasStyleValue(prevImportant[k]) && (next === undefined || !(k in next)) && (nextImportant === undefined || !(k in nextImportant))) {
-        style.removeProperty(k);
-      }
-    }
-  }
+  // 1. Remove keys no longer active in either normal or `!important` declarations.
+  const removeIfGone = (key: string) => {
+    if (!hasStyleValue(next?.[key]) && !hasStyleValue(nextImportant?.[key])) el.style.removeProperty(key);
+  };
+  if (prev !== undefined) for (const k in prev) if (hasStyleValue(prev[k])) removeIfGone(k);
+  if (prevImportant !== undefined) for (const k in prevImportant) if (hasStyleValue(prevImportant[k])) removeIfGone(k);
+
+  // 2. Apply normal declarations in `next` order (skipping keys overridden by `nextImportant`).
   if (next !== undefined) {
     for (const k in next) {
-      if (hasStyleValue(nextImportant?.[k])) continue;
       const nVal = next[k];
-      if (!hasStyleValue(nVal)) {
-        if (hasStyleValue(prev?.[k]) || hasStyleValue(prevImportant?.[k]) || prev === undefined || !(k in prev) || prev[k] !== nVal) {
-          style.removeProperty(k);
-        }
-        continue;
-      }
+      if (!hasStyleValue(nVal) || hasStyleValue(nextImportant?.[k])) continue;
       const wasImp = hasStyleValue(prevImportant?.[k]);
       const pVal = wasImp ? prevImportant![k] : prev?.[k];
-      if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) style.setProperty(k, String(nVal), undefined);
+      if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) el.style.setProperty(k, String(nVal));
     }
   }
+
+  // 3. Apply `!important` declarations in `nextImportant` order.
   if (nextImportant !== undefined) {
     for (const k in nextImportant) {
       const nVal = nextImportant[k];
-      if (!hasStyleValue(nVal)) {
-        if (
-          !hasStyleValue(next?.[k]) &&
-          (hasStyleValue(prev?.[k]) || hasStyleValue(prevImportant?.[k]) || prevImportant === undefined || !(k in prevImportant) || prevImportant[k] !== nVal)
-        ) {
-          style.removeProperty(k);
-        }
-        continue;
-      }
-      if (!hasStyleValue(prevImportant?.[k]) || prevImportant![k] !== nVal) style.setProperty(k, String(nVal), 'important');
+      if (!hasStyleValue(nVal)) continue;
+      const wasImp = hasStyleValue(prevImportant?.[k]);
+      if (!wasImp || prevImportant![k] !== nVal) el.style.setProperty(k, String(nVal), 'important');
     }
   }
 }
@@ -922,7 +922,11 @@ export function setStyle(el: Element, value: unknown, prev: Styles | undefined, 
     e.$$style = value;
     return;
   }
-  if (prev || next || prevImportant || nextImportant) updateStyleMap(e, prev, next, prevImportant, nextImportant);
+  if (!prevImportant && !nextImportant) {
+    if (next || prev) updateStyles(e, prev, next);
+  } else {
+    updateStyleMap(e, prev, next, prevImportant, nextImportant);
+  }
 }
 
 /** Internal: sets one static `style:prop={value}` directive without an effect (ignores `null`/`undefined`/`''`). */
