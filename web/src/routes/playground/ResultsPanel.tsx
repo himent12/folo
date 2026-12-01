@@ -1,7 +1,5 @@
 /**
  * Detections table & JSON viewer (`ResultsPanel`) and per-class visibility toggle list (`ClassList`).
- * `rail` (from 1024 px) renders the rail's Detections section with a Classes tab and selected-box coordinate line;
- * below 1024 px it renders as a standalone panel with x1/y1/x2/y2 columns.
  */
 import Check from '$icons/check';
 import Copy from '$icons/copy';
@@ -15,63 +13,28 @@ import Panel from '$lib/ui/Panel';
 import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
 import { tooltip } from '$lib/ui/tooltip';
-import { jsonText } from './json';
-import JsonView from './JsonView';
+import JsonView, { jsonText } from './JsonView';
 import { formatConfThreshold } from './perClassConf';
-import { FETCH, px, score } from './predict';
-import Swatch from './Swatch';
-import { confidenceSummary } from './viewState';
-
-type Det = Prediction['boxes'][number];
+import { confidenceSummary } from './playgroundState';
+import { FETCH, px, score, type Det } from './predict';
+import { Swatch } from './Rail';
 
 export interface ResultsPanelProps {
-  result: { boxes: Det[]; ms: number } | null;
-  tab?: 'detections' | 'classes' | 'json';
-  rail?: boolean;
-  classCount?: number;
-  classList?: () => JSX.Element;
-  showAllButton?: () => JSX.Element;
-  onShowAll?: () => void;
-  rows: { b: Det; i: number }[];
-  predicting: boolean;
-  unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
-  notice: 'file' | 'error' | null;
-  json: unknown;
-  pred: Prediction | null;
-  conf?: number;
-  maxDet?: number;
-  hasPerClassOverrides?: boolean;
-  onResetPerClass?: () => void;
-  hidden: Set<number>;
-  tbody?: HTMLTableSectionElement | undefined;
-  tabRow: number | null;
-  activeIdx: number | null;
-  selectedIdx: number | null;
-  hover?: Det | null;
-  picked?: Det | null;
-  onHover?: (b: Det | null) => void;
-  onPick?: (b: Det | null) => void;
-  onrowkey: (e: KeyboardEvent, k: number) => void;
+  result: { boxes: Det[]; ms: number } | null; tab?: 'detections' | 'classes' | 'json'; rail?: boolean;
+  classCount?: number; classList?: () => JSX.Element; showAllButton?: () => JSX.Element; onShowAll?: () => void;
+  rows: { b: Det; i: number }[]; predicting: boolean; unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
+  notice: 'file' | 'error' | null; json: unknown; pred: Prediction | null; conf?: number; maxDet?: number;
+  hasPerClassOverrides?: boolean; onResetPerClass?: () => void; hidden: Set<number>; tbody?: HTMLTableSectionElement | undefined;
+  tabRow: number | null; activeIdx: number | null; selectedIdx: number | null; hover?: Det | null; picked?: Det | null;
+  onHover?: (b: Det | null) => void; onPick?: (b: Det | null) => void; onrowkey: (e: KeyboardEvent, k: number) => void;
 }
 
-export interface ClassListProps {
-  result: { boxes: Prediction['boxes']; ms: number } | null;
-  counts: [number, number][];
-  pred: Prediction | null;
-  hidden: Set<number>;
-  classes: string[];
-  maxCount: number;
-  perClassConf?: Readonly<Record<number, number>>;
-  toggleClass: (c: number) => void;
-}
+function Bare(props: { pad?: string; children?: JSX.Element }) { return <>{props.children}</>; }
 
-/** The rail's section has no frame of its own: the rail is the panel. */
-function Bare(props: { pad?: string; children?: JSX.Element }) {
-  return <>{props.children}</>;
-}
-
-/** Per-class counts where each row toggles visibility for its class. */
-export function ClassList(props: ClassListProps) {
+export function ClassList(props: {
+  result: { boxes: Prediction['boxes']; ms: number } | null; counts: [number, number][]; pred: Prediction | null;
+  hidden: Set<number>; classes: string[]; maxCount: number; perClassConf?: Readonly<Record<number, number>>; toggleClass: (c: number) => void;
+}) {
   return (
     <>
       {!props.result ? (
@@ -82,27 +45,16 @@ export function ClassList(props: ClassListProps) {
         <ul class="counts" aria-label="Detected classes">
           <For each={props.counts} key={(e) => e[0]}>
             {(e) => {
-              const c = () => e()[0];
-              const n = () => e()[1];
-              const off = () => props.hidden.has(c());
-              const name = () => props.classes[c()] ?? `class ${c()}`;
-              const customConf = () => props.perClassConf?.[c()];
+              const c = () => e()[0], n = () => e()[1], off = () => props.hidden.has(c());
+              const name = () => props.classes[c()] ?? `class ${c()}`, customConf = () => props.perClassConf?.[c()];
               return (
                 <li>
                   <button type="button" class:off={off()} aria-pressed={!off()} onclick={() => props.toggleClass(c())} aria-label={`Show ${name()}, ${n()} found`}>
-                    <span class="vis" aria-hidden="true">
-                      {off() ? <EyeOff size={14} strokeWidth={1.75} /> : <Eye size={14} strokeWidth={1.75} />}
-                    </span>
+                    <span class="vis" aria-hidden="true">{off() ? <EyeOff size={14} strokeWidth={1.75} /> : <Eye size={14} strokeWidth={1.75} />}</span>
                     <Swatch color={classColor(c())} />
                     <span class="c-name truncate">{name()}</span>
-                    {customConf() !== undefined ? (
-                      <span class="c-conf num" title={`Custom confidence threshold ${formatConfThreshold(customConf()!)}`} data-class-conf-override={c()}>
-                        ≥{formatConfThreshold(customConf()!)}
-                      </span>
-                    ) : null}
-                    <span class="c-bar" aria-hidden="true">
-                      <span style:transform={`scaleX(${n() / props.maxCount})`} style:background={classColor(c())}></span>
-                    </span>
+                    {customConf() !== undefined ? <span class="c-conf num" title={`Custom confidence threshold ${formatConfThreshold(customConf()!)}`} data-class-conf-override={c()}>≥{formatConfThreshold(customConf()!)}</span> : null}
+                    <span class="c-bar" aria-hidden="true"><span style:transform={`scaleX(${n() / props.maxCount})`} style:background={classColor(c())}></span></span>
                     <span class="c-n num">{n()}</span>
                   </button>
                 </li>
@@ -116,11 +68,9 @@ export function ClassList(props: ClassListProps) {
 }
 
 export default function ResultsPanel(props: ResultsPanelProps) {
-  const tab = bindable(props, 'tab', 'detections');
-  const conf = bindable(props, 'conf', 0);
+  const tab = bindable(props, 'tab', 'detections'), conf = bindable(props, 'conf', 0);
   const tbody = bindable(props, 'tbody') as Signal<HTMLTableSectionElement | undefined>;
-  const hover = bindable(props, 'hover');
-  const picked = bindable(props, 'picked');
+  const hover = bindable(props, 'hover'), picked = bindable(props, 'picked');
   const setHover = (b: Det | null) => { hover.set(b); props.onHover?.(b); };
   const setPicked = (b: Det | null) => { picked.set(b); props.onPick?.(b); };
   const view = () => (!props.rail && tab.get() === 'classes' ? 'detections' : tab.get());
@@ -128,42 +78,25 @@ export default function ResultsPanel(props: ResultsPanelProps) {
 
   const sel = () => (props.selectedIdx === null ? null : (props.rows.find((r) => r.i === props.selectedIdx)?.b ?? null));
   const summary = computed(() => (props.result ? confidenceSummary(props.rows) : null));
-  const copied = signal(false);
-  const copyStatus = signal('');
-  let copyReset: ReturnType<typeof setTimeout> | undefined;
-  let copySeq = 0;
-  let alive = true;
+  const copied = signal(false), copyStatus = signal('');
+  let copyReset: ReturnType<typeof setTimeout> | undefined, copySeq = 0, alive = true;
   onCleanup(() => { alive = false; clearTimeout(copyReset); });
-
-  effect(() => {
-    void props.json;
-    copySeq++;
-    clearTimeout(copyReset);
-    copied.set(false);
-    copyStatus.set('');
-  });
+  effect(() => { void props.json; copySeq++; clearTimeout(copyReset); copied.set(false); copyStatus.set(''); });
 
   async function copyDetectionsJson() {
     const payload = props.json;
     if (!payload) return;
-    const seq = ++copySeq;
-    const p = payload as { mode?: unknown; boxes?: unknown };
-    const isCompare = p.mode === 'compare';
+    const seq = ++copySeq, p = payload as { mode?: unknown; boxes?: unknown }, isCompare = p.mode === 'compare';
     const count = Array.isArray(p.boxes) ? p.boxes.length : (props.result?.boxes.length ?? 0);
     copyStatus.set('');
     try {
       await navigator.clipboard.writeText(jsonText(payload));
       if (!alive || seq !== copySeq) return;
-      copied.set(true);
-      copyStatus.set(isCompare ? 'Copied Model A/B comparison as JSON' : `Copied ${count} ${count === 1 ? 'detection' : 'detections'} as JSON`);
-      clearTimeout(copyReset);
-      copyReset = setTimeout(() => {
-        if (alive && seq === copySeq) { copied.set(false); copyStatus.set(''); }
-      }, 1600);
+      copied.set(true); copyStatus.set(isCompare ? 'Copied Model A/B comparison as JSON' : `Copied ${count} ${count === 1 ? 'detection' : 'detections'} as JSON`);
+      clearTimeout(copyReset); copyReset = setTimeout(() => { if (alive && seq === copySeq) { copied.set(false); copyStatus.set(''); } }, 1600);
     } catch {
       if (!alive || seq !== copySeq) return;
-      copyStatus.set('Could not copy detections JSON');
-      toast.info('Copy failed', 'Your browser blocked clipboard access.');
+      copyStatus.set('Could not copy detections JSON'); toast.info('Copy failed', 'Your browser blocked clipboard access.');
     }
   }
 
@@ -177,9 +110,7 @@ export default function ResultsPanel(props: ResultsPanelProps) {
     if (n > 0) return `${n === 1 ? '1 detection is' : `${n} detections are`} hidden by the class filter.`;
     if (props.hidden.size > 0 && !hasVisibleCandidates.get()) return `No detections at conf ≥ ${conf.get().toFixed(2)} — every detected class is hidden.`;
     const suffix = props.hidden.size ? ' in the visible classes' : '';
-    return props.hasPerClassOverrides
-      ? `No detections above the active per-class thresholds (global ≥ ${conf.get().toFixed(2)})${suffix}.`
-      : `No detections at conf ≥ ${conf.get().toFixed(2)}${suffix}.`;
+    return props.hasPerClassOverrides ? `No detections above the active per-class thresholds (global ≥ ${conf.get().toFixed(2)})${suffix}.` : `No detections at conf ≥ ${conf.get().toFixed(2)}${suffix}.`;
   });
 
   const placeholderText = () =>
@@ -194,24 +125,17 @@ export default function ResultsPanel(props: ResultsPanelProps) {
     <div class="results" class:rail={!!props.rail}>
       <Dynamic component={props.rail ? Bare : Panel} pad="none">
         <div class="tabs-row">
-          <Tabs
-            label="Result views"
-            idPrefix="pg"
-            bind:value={tab}
-            tabs={[
-              { value: 'detections', label: 'Detections', meta: props.result ? String(props.rows.length) : undefined },
-              ...(props.rail ? [{ value: 'classes' as const, label: 'Classes', meta: props.result ? String(props.classCount ?? 0) : undefined }] : []),
-              { value: 'json', label: 'JSON' },
-            ]}
-          />
+          <Tabs label="Result views" idPrefix="pg" bind:value={tab} tabs={[
+            { value: 'detections', label: 'Detections', meta: props.result ? String(props.rows.length) : undefined },
+            ...(props.rail ? [{ value: 'classes' as const, label: 'Classes', meta: props.result ? String(props.classCount ?? 0) : undefined }] : []),
+            { value: 'json', label: 'JSON' },
+          ]} />
           {props.json ? (
             <span class="copy-json" use:tooltip={copied.get() ? 'Copied detections JSON' : 'Copy detections JSON'}>
               {props.rail ? (
                 <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} aria-label={copied.get() ? 'Copied detections JSON' : 'Copy detections JSON'} onclick={copyDetectionsJson} />
               ) : (
-                <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} onclick={copyDetectionsJson}>
-                  {copied.get() ? 'Copied' : 'Copy JSON'}
-                </Button>
+                <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} onclick={copyDetectionsJson}>{copied.get() ? 'Copied' : 'Copy JSON'}</Button>
               )}
             </span>
           ) : null}
@@ -225,10 +149,7 @@ export default function ResultsPanel(props: ResultsPanelProps) {
           ) : view() === 'json' ? (
             <p class="placeholder">{props.predicting ? 'Running inference…' : 'JSON output appears here once the current frame is detected.'}</p>
           ) : view() === 'classes' ? (
-            <div class="classes-tab">
-              {props.showAllButton ? <div class="show-all">{props.showAllButton}</div> : null}
-              {props.classList?.()}
-            </div>
+            <div class="classes-tab">{props.showAllButton ? <div class="show-all">{props.showAllButton}</div> : null}{props.classList?.()}</div>
           ) : !props.pred?.boxes.length ? (
             <p class="placeholder">The model found nothing in this image, even at conf ≥ {FETCH.conf}.</p>
           ) : props.rows.length === 0 ? (
@@ -238,27 +159,15 @@ export default function ResultsPanel(props: ResultsPanelProps) {
               {canShowAll.get() && (canResetPerClass.get() || canLower.get()) ? ' · ' : null}
               {canResetPerClass.get() ? <button type="button" class="inline" onclick={props.onResetPerClass}>Reset per-class thresholds</button> : null}
               {canResetPerClass.get() && canLower.get() ? ' · ' : null}
-              {canLower.get() ? (
-                <button type="button" class="inline" onclick={() => conf.set(Math.max(0.01, +(conf.get() / 2).toFixed(2)))}>
-                  Lower the threshold
-                </button>
-              ) : null}
+              {canLower.get() ? <button type="button" class="inline" onclick={() => conf.set(Math.max(0.01, +(conf.get() / 2).toFixed(2)))}>Lower the threshold</button> : null}
             </p>
           ) : (
             <>
               {summary.get() ? (
-                <div
-                  class="conf-summary num"
-                  role="group"
-                  aria-label={`Confidence distribution for ${summary.get()!.count} ${summary.get()!.count === 1 ? 'detection' : 'detections'}: median ${score(summary.get()!.median)}, range ${score(summary.get()!.min)} to ${score(summary.get()!.max)}, ${summary.get()!.high} high, ${summary.get()!.mid} medium, ${summary.get()!.low} low`}
-                >
+                <div class="conf-summary num" role="group" aria-label={`Confidence distribution for ${summary.get()!.count} ${summary.get()!.count === 1 ? 'detection' : 'detections'}: median ${score(summary.get()!.median)}, range ${score(summary.get()!.min)} to ${score(summary.get()!.max)}, ${summary.get()!.high} high, ${summary.get()!.mid} medium, ${summary.get()!.low} low`}>
                   <div class="conf-meta">
                     <span class="conf-count"><b>{summary.get()!.count}</b> {summary.get()!.count === 1 ? 'detection' : 'detections'}</span>
-                    <span class="conf-range">
-                      med <b>{score(summary.get()!.median)}</b>
-                      <span class="sep" aria-hidden="true">·</span>
-                      {score(summary.get()!.min)}–{score(summary.get()!.max)}
-                    </span>
+                    <span class="conf-range">med <b>{score(summary.get()!.median)}</b><span class="sep" aria-hidden="true">·</span>{score(summary.get()!.min)}–{score(summary.get()!.max)}</span>
                   </div>
                   <div class="conf-bar" title={`High (≥0.75): ${summary.get()!.high} · Mid (0.50–0.74): ${summary.get()!.mid} · Low (<0.50): ${summary.get()!.low}`} aria-hidden="true">
                     {summary.get()!.high > 0 ? <span class="seg-high" style={{ flexGrow: summary.get()!.high }}></span> : null}
@@ -294,43 +203,23 @@ export default function ResultsPanel(props: ResultsPanelProps) {
                   <tbody ref={tbody}>
                     <For each={props.rows} key={(r) => r.i}>
                       {(r, k) => {
-                        const b = () => r().b;
-                        const i = () => r().i;
+                        const b = () => r().b, i = () => r().i;
                         return (
                           <tr
-                            data-det={i()}
-                            tabindex={i() === props.tabRow ? 0 : -1}
-                            class:hot={props.activeIdx === i()}
-                            class:on={props.selectedIdx === i()}
+                            data-det={i()} tabindex={i() === props.tabRow ? 0 : -1} class:hot={props.activeIdx === i()} class:on={props.selectedIdx === i()}
                             aria-selected={props.selectedIdx === i() ? 'true' : undefined}
                             aria-label={`${b().track_id !== undefined ? `track #${b().track_id}, ` : ''}${b().name}, score ${score(b().score)}, ${px(b().x2 - b().x1)} by ${px(b().y2 - b().y1)} pixels`}
-                            onpointerenter={(e) => { if (e.pointerType !== 'touch') setHover(b()); }}
-                            onpointerleave={() => setHover(null)}
-                            onfocus={() => setPicked(b())}
-                            onclick={() => setPicked(b())}
-                            onkeydown={(e) => props.onrowkey(e, k())}
+                            onpointerenter={(e) => { if (e.pointerType !== 'touch') setHover(b()); }} onpointerleave={() => setHover(null)}
+                            onfocus={() => setPicked(b())} onclick={() => setPicked(b())} onkeydown={(e) => props.onrowkey(e, k())}
                           >
                             {props.rail ? null : <td class="r idx faint">{i() + 1}</td>}
-                            <td class="lead">
-                              <span class="cls">
-                                <Swatch color={classColor(b().class)} />
-                                {b().track_id !== undefined ? <span class="track-id mono">#{b().track_id}</span> : null}
-                                <span class="truncate">{b().name}</span>
-                              </span>
-                            </td>
+                            <td class="lead"><span class="cls"><Swatch color={classColor(b().class)} />{b().track_id !== undefined ? <span class="track-id mono">#{b().track_id}</span> : null}<span class="truncate">{b().name}</span></span></td>
                             {props.rail ? <td class="r muted">{px(b().x2 - b().x1)}×{px(b().y2 - b().y1)}</td> : null}
-                            <td class:r={!!props.rail}>
-                              <span class="score">
-                                <span class="s-track" aria-hidden="true"><span style:transform={`scaleX(${b().score})`}></span></span>
-                                <span class="num">{score(b().score)}</span>
-                              </span>
-                            </td>
+                            <td class:r={!!props.rail}><span class="score"><span class="s-track" aria-hidden="true"><span style:transform={`scaleX(${b().score})`}></span></span><span class="num">{score(b().score)}</span></span></td>
                             {props.rail ? null : (
                               <>
-                                <td class="r muted hide-sm coord">{px(b().x1)}</td>
-                                <td class="r muted hide-sm coord">{px(b().y1)}</td>
-                                <td class="r muted hide-sm coord">{px(b().x2)}</td>
-                                <td class="r muted hide-sm coord">{px(b().y2)}</td>
+                                <td class="r muted hide-sm coord">{px(b().x1)}</td><td class="r muted hide-sm coord">{px(b().y1)}</td>
+                                <td class="r muted hide-sm coord">{px(b().x2)}</td><td class="r muted hide-sm coord">{px(b().y2)}</td>
                                 <td class="r muted">{px(b().x2 - b().x1)}×{px(b().y2 - b().y1)}</td>
                               </>
                             )}
@@ -342,11 +231,7 @@ export default function ResultsPanel(props: ResultsPanelProps) {
                 </table>
                 {props.rail ? (
                   <p class="sel-line num" aria-live="polite">
-                    {sel() ? (
-                      <><span class="faint">Box</span> x1 {px(sel()!.x1)} · y1 {px(sel()!.y1)} · x2 {px(sel()!.x2)} · y2 {px(sel()!.y2)}</>
-                    ) : (
-                      <span class="faint">Select a box for its coordinates</span>
-                    )}
+                    {sel() ? <><span class="faint">Box</span> x1 {px(sel()!.x1)} · y1 {px(sel()!.y1)} · x2 {px(sel()!.x2)} · y2 {px(sel()!.y2)}</> : <span class="faint">Select a box for its coordinates</span>}
                   </p>
                 ) : null}
               </div>

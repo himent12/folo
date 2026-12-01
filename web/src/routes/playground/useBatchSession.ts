@@ -1,86 +1,196 @@
-// Reactive session controller for Playground multi-image batch drop, filmstrip navigation, Run All, QA filtering, and exports.
+// Batch helpers, QA filtering, JSON/CSV exports, and reactive multi-image batch session controller for Playground.
 import { computed, effect, onCleanup, onWindow, signal, untrack, type Signal } from 'fw';
 import type { Model, Prediction } from '$lib/api/types';
+import { filterDetections } from '$lib/detect/nms';
 import {
-  DEFAULT_INFERENCE_CONFIG,
-  inferenceConfigKey,
-  inferenceMetaOf,
-  isDetectorLoadError,
-  type BrowserEngine,
-  type BrowserPrecision,
-  type InferenceConfig,
+  DEFAULT_INFERENCE_CONFIG, inferenceConfigKey, inferenceMetaOf, isDetectorLoadError,
+  type BrowserEngine, type BrowserPrecision, type InferenceConfig, type InferenceMeta,
 } from '$lib/inference/browser';
 import { isOom } from '$lib/oom';
+import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
-import {
-  askWithFloors,
-  hasCompletionFailed,
-  isPredictionCutAt,
-  markCompletionFailed,
-  needsCandidateRefresh,
-  needsPerClassFloorRefresh,
-  refreshCandidates,
-} from './allCandidates';
-import {
-  batchItemSource,
-  batchPredKey,
-  batchQaCounts,
-  exportBatchCsv,
-  exportBatchJson,
-  exportBatchSummaryCsv,
-  filterBatchBoxes,
-  filterBatchItems,
-  summarizeBatch,
-  type BatchFilter,
-  type BatchItem,
-  type BatchQaFilter,
-} from './batch';
-import { takeImage } from './intake';
 import { perClassConfKey, type PerClassConfMap } from './perClassConf';
-import { activeLocalWeightsFile, classifyPredictError, noServerWeights, type RunOn } from './predict';
-import { sourceImageKey, type Source } from './source';
+import { exportFilterJson, takeImage } from './playgroundState';
+import {
+  activeLocalWeightsFile, askWithFloors, classifyPredictError, hasCompletionFailed, isPredictionCutAt,
+  markCompletionFailed, needsCandidateRefresh, needsPerClassFloorRefresh, noServerWeights, refreshCandidates,
+  sourceImageKey, type Det, type RunOn, type Source,
+} from './predict';
 
-export interface UseBatchSessionInput {
-  engine: BrowserEngine;
-  model: () => Model | null;
-  modelId: () => string | null;
-  runOn: Signal<RunOn>;
-  inference?: () => InferenceConfig;
-  precision?: () => BrowserPrecision;
-  localWeights: Signal<Map<string, File>>;
-  compare: Signal<boolean>;
-  o2o: () => boolean;
-  conf: Signal<number>;
-  iou: Signal<number>;
-  maxDet: Signal<number>;
-  perClassConf?: Signal<PerClassConfMap>;
-  hidden: Signal<Set<number>>;
-  classes: () => string[];
-  source: Signal<Source | null>;
-  pred: Signal<Prediction | null>;
-  predSourceKey: Signal<string | null>;
-  predicting: Signal<boolean>;
-  error: Signal<unknown>;
-  weightsMissing: Signal<boolean>;
-  hover: Signal<Prediction['boxes'][number] | null>;
-  picked: Signal<Prediction['boxes'][number] | null>;
-  choose: () => () => boolean;
-  cancelSinglePredict: () => void;
-  onSingleFile: (source: Extract<Source, { kind: 'file' }>) => void;
-  onActivateFrame: (source: Extract<Source, { kind: 'file' }>, cached: Prediction | null, bumpChoice?: boolean) => void;
-  onEnterBatch: () => void;
-  dropLocal: (id: string, f: File, e: unknown) => void;
+export type BatchItemStatus = 'idle' | 'running' | 'done' | 'error';
+export interface BatchItem { id: string; file: Blob; name: string; url: string; width: number; height: number; pred: Prediction | null; predKey: string | null; status: BatchItemStatus; error: string | null }
+export interface BatchFilter { conf: number; iou: number; maxDet: number; o2o: boolean; perClassConf?: PerClassConfMap }
+export interface BatchSummary { total: number; done: number; running: number; failed: number; pending: number; totalDetections: number; truncated: number }
+export type BatchQaFilter = { kind: 'all' } | { kind: 'with-detections' } | { kind: 'empty' } | { kind: 'class'; classId: number };
+export interface BatchQaClassCount { classId: number; name: string; imageCount: number; boxCount: number }
+export interface BatchQaCounts { all: number; withDetections: number; empty: number; byClass: BatchQaClassCount[] }
+export interface BatchEntry { item: BatchItem; index: number }
+export interface BatchExportInput {
+  items: readonly BatchItem[]; modelId: string | null; modelName: string | null; runOn: RunOn; inference?: InferenceMeta;
+  filter: BatchFilter; hidden: ReadonlySet<number>; classes: readonly string[]; qaFilter?: BatchQaFilter; provisionalFilter?: boolean;
 }
 
+export const BATCH_CSV_HEADERS = ['filename', 'class', 'confidence', 'x1', 'y1', 'x2', 'y2', 'image_width', 'image_height'] as const;
+export const BATCH_SUMMARY_CSV_HEADERS = ['filename', 'status', 'detections', 'classes', 'top_confidence', 'total_ms', 'image_width', 'image_height', 'error'] as const;
+
+const EXPORT_KEY = 'playground-export';
 const ARROW_BLOCKED = 'input, textarea, select, [contenteditable], [role="slider"], [role="radiogroup"], [role="tablist"], [role="menu"], [role="listbox"], tbody, [data-media-bar]';
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Prediction failed');
 let nextBatchId = 0;
 
+export function batchPredKey(modelId: string, runOn: RunOn, inferenceKey = 'standard', precision?: BrowserPrecision): string {
+  const base = inferenceKey === 'standard' ? `${modelId}|${runOn}` : `${modelId}|${runOn}|${inferenceKey}`;
+  return runOn !== 'server' && precision && precision !== 'auto' ? `${base}|prec:${precision}` : base;
+}
+
+export const batchItemSource = (item: BatchItem): Extract<Source, { kind: 'file' }> => ({
+  kind: 'file', file: item.file, name: item.name, url: item.url, width: item.width, height: item.height, sharedUrl: true,
+});
+
+export function filterBatchBoxes(pred: Prediction | null, filter: BatchFilter, hidden: ReadonlySet<number>): Det[] {
+  if (!pred) return [];
+  const kept = filterDetections(pred.boxes, { conf: filter.conf, iou: filter.o2o ? 1 : filter.iou, maxDet: filter.maxDet, perClassConf: filter.perClassConf });
+  return hidden.size ? kept.filter((b) => !hidden.has(b.class)) : kept;
+}
+
+export function summarizeBatch(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>): BatchSummary {
+  let done = 0, running = 0, failed = 0, totalDetections = 0, truncated = 0;
+  for (const item of items) {
+    if (item.status === 'done' && item.pred) {
+      done++; totalDetections += filterBatchBoxes(item.pred, filter, hidden).length;
+      if (isPredictionCutAt(item.pred, filter.conf, filter.perClassConf)) truncated++;
+    } else if (item.status === 'running') running++;
+    else if (item.status === 'error') failed++;
+  }
+  return { total: items.length, done, running, failed, pending: Math.max(0, items.length - done - running), totalDetections, truncated };
+}
+
+export function matchesBatchQaFilter(item: BatchItem, qa: BatchQaFilter, filter: BatchFilter, hidden: ReadonlySet<number>): boolean {
+  if (qa.kind === 'all') return true;
+  if (item.status !== 'done' || !item.pred) return false;
+  const boxes = filterBatchBoxes(item.pred, filter, hidden);
+  return qa.kind === 'with-detections' ? boxes.length > 0 : qa.kind === 'empty' ? boxes.length === 0 : boxes.some((b) => b.class === qa.classId);
+}
+
+export function filterBatchItems(items: readonly BatchItem[], qa: BatchQaFilter, filter: BatchFilter, hidden: ReadonlySet<number>): BatchEntry[] {
+  const out: BatchEntry[] = [];
+  items.forEach((item, index) => { if (matchesBatchQaFilter(item, qa, filter, hidden)) out.push({ item, index }); });
+  return out;
+}
+
+export function batchQaCounts(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>, classes: readonly string[]): BatchQaCounts {
+  let withDetections = 0, empty = 0;
+  const classMap = new Map<number, BatchQaClassCount>();
+  for (const item of items) {
+    if (item.status !== 'done' || !item.pred) continue;
+    const boxes = filterBatchBoxes(item.pred, filter, hidden);
+    if (!boxes.length) { empty++; continue; }
+    withDetections++;
+    const seen = new Set<number>();
+    for (const b of boxes) {
+      let entry = classMap.get(b.class);
+      if (!entry) classMap.set(b.class, (entry = { classId: b.class, name: classes[b.class] ?? b.name ?? `class ${b.class}`, imageCount: 0, boxCount: 0 }));
+      entry.boxCount++;
+      if (!seen.has(b.class)) { seen.add(b.class); entry.imageCount++; }
+    }
+  }
+  return { all: items.length, withDetections, empty, byClass: [...classMap.values()].sort((a, b) => b.imageCount - a.imageCount || b.boxCount - a.boxCount || a.classId - b.classId) };
+}
+
+function batchFilenameBase(input: BatchExportInput, suffix = ''): string {
+  const qa = input.qaFilter;
+  const slug = !qa || qa.kind === 'all' ? '' : qa.kind === 'with-detections' ? '-detected' : qa.kind === 'empty' ? '-empty' : `-${input.classes[qa.classId] ?? `class-${qa.classId}`}`;
+  return `playground-batch-${input.modelName || 'detections'}${slug}${suffix}-${input.items.length}img`;
+}
+
+export function buildBatchJson(input: BatchExportInput) {
+  const summary = summarizeBatch(input.items, input.filter, input.hidden);
+  const hiddenClasses = input.hidden.size ? [...input.hidden].sort((a, b) => a - b).map((c) => input.classes[c] ?? `class ${c}`) : undefined;
+  const qa = input.qaFilter && input.qaFilter.kind !== 'all'
+    ? { ...(input.qaFilter.kind === 'class' ? { kind: 'class' as const, class: input.qaFilter.classId, name: input.classes[input.qaFilter.classId] ?? `class ${input.qaFilter.classId}` } : { kind: input.qaFilter.kind }), ...(input.provisionalFilter ? { provisional: true } : {}) }
+    : undefined;
+  return {
+    model_id: input.modelId, model_name: input.modelName, backend: input.runOn, ...(input.inference ? { inference: input.inference } : {}),
+    filter: exportFilterJson({ ...input.filter, hiddenClasses }), ...(qa ? { qa_filter: qa } : {}),
+    summary: { total_images: summary.total, completed_images: summary.done, failed_images: summary.failed, total_detections: summary.totalDetections, ...(summary.truncated > 0 ? { truncated_images: summary.truncated } : {}) },
+    images: input.items.map((item) => {
+      const boxes = item.status === 'done' ? filterBatchBoxes(item.pred, input.filter, input.hidden) : [];
+      const truncated = item.status === 'done' && isPredictionCutAt(item.pred, input.filter.conf, input.filter.perClassConf);
+      return {
+        filename: item.name, width: item.pred?.image.width ?? item.width, height: item.pred?.image.height ?? item.height, status: item.status,
+        ...(truncated ? { truncated: true } : {}), ...(item.error ? { error: item.error } : {}), timing: item.pred?.timing ?? null,
+        boxes: boxes.map((b) => ({ class: b.class, name: b.name, confidence: b.score, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })),
+      };
+    }),
+  };
+}
+
+export function buildBatchCsvRows(input: Pick<BatchExportInput, 'items' | 'filter' | 'hidden'>): CsvCell[][] {
+  const rows: CsvCell[][] = [];
+  for (const item of input.items) {
+    if (item.status !== 'done' || !item.pred) continue;
+    const width = item.pred.image.width || item.width, height = item.pred.image.height || item.height;
+    for (const b of filterBatchBoxes(item.pred, input.filter, input.hidden)) {
+      rows.push([item.name, b.name, Number(b.score.toFixed(4)), Number(b.x1.toFixed(2)), Number(b.y1.toFixed(2)), Number(b.x2.toFixed(2)), Number(b.y2.toFixed(2)), width, height]);
+    }
+  }
+  return rows;
+}
+
+export function buildBatchSummaryCsvRows(input: Pick<BatchExportInput, 'items' | 'filter' | 'hidden'>): CsvCell[][] {
+  return input.items.map((item) => {
+    const width = item.pred?.image.width || item.width, height = item.pred?.image.height || item.height;
+    if (item.status !== 'done' || !item.pred) return [item.name, item.status, 0, '', '', '', width, height, item.error ?? ''];
+    const boxes = filterBatchBoxes(item.pred, input.filter, input.hidden), counts = new Map<string, number>();
+    let topScore = -1;
+    for (const b of boxes) { counts.set(b.name, (counts.get(b.name) ?? 0) + 1); if (b.score > topScore) topScore = b.score; }
+    const classes = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([n, c]) => `${n}:${c}`).join('; ');
+    return [item.name, item.status, boxes.length, classes, topScore >= 0 ? Number(topScore.toFixed(4)) : '', Number(item.pred.timing.total_ms.toFixed(2)), width, height, ''];
+  });
+}
+
+const finishExport = (ok: boolean, title: string, detail: string) => (ok && toast.success(title, detail, undefined, { key: EXPORT_KEY }), ok);
+
+export function exportBatchJson(input: BatchExportInput): boolean {
+  const s = summarizeBatch(input.items, input.filter, input.hidden);
+  if (!s.done) return false;
+  const payload = buildBatchJson(input), trunc = payload.summary.truncated_images ?? 0;
+  return finishExport(exportTableJson(batchFilenameBase(input), payload, EXPORT_KEY), 'Batch JSON exported', `${plural(s.totalDetections, 'detection')} across ${plural(s.done, 'image')}${trunc ? ` (${trunc} capped at the candidate limit)` : ''}.`);
+}
+
+export function exportBatchCsv(input: BatchExportInput): boolean {
+  const s = summarizeBatch(input.items, input.filter, input.hidden);
+  if (!s.done) return false;
+  const rows = buildBatchCsvRows(input);
+  return finishExport(exportTableCsv(batchFilenameBase(input), BATCH_CSV_HEADERS, rows, EXPORT_KEY), 'Batch CSV exported', `${plural(rows.length, 'detection')} across ${plural(s.done, 'image')}${s.truncated ? ` (${s.truncated} capped at the candidate limit)` : ''}.`);
+}
+
+export function exportBatchSummaryCsv(input: BatchExportInput): boolean {
+  const s = summarizeBatch(input.items, input.filter, input.hidden);
+  if (!s.done && !s.failed) return false;
+  const rows = buildBatchSummaryCsvRows(input);
+  const parts = [`${s.done} completed`, ...(s.failed > 0 ? [`${s.failed} failed`] : []), plural(s.totalDetections, 'detection')];
+  return finishExport(exportTableCsv(batchFilenameBase(input, '-summary'), BATCH_SUMMARY_CSV_HEADERS, rows, EXPORT_KEY), 'Batch summary CSV exported', `${plural(rows.length, 'image')} (${parts.join(', ')})${s.truncated || input.provisionalFilter ? ' (some items capped at the candidate limit)' : ''}.`);
+}
+
+// --- Reactive batch session controller ---
+
+export interface UseBatchSessionInput {
+  engine: BrowserEngine; model: () => Model | null; modelId: () => string | null; runOn: Signal<RunOn>;
+  inference?: () => InferenceConfig; precision?: () => BrowserPrecision; localWeights: Signal<Map<string, File>>;
+  compare: Signal<boolean>; o2o: () => boolean; conf: Signal<number>; iou: Signal<number>; maxDet: Signal<number>;
+  perClassConf?: Signal<PerClassConfMap>; hidden: Signal<Set<number>>; classes: () => string[];
+  source: Signal<Source | null>; pred: Signal<Prediction | null>; predSourceKey: Signal<string | null>;
+  predicting: Signal<boolean>; error: Signal<unknown>; weightsMissing: Signal<boolean>;
+  hover: Signal<Det | null>; picked: Signal<Det | null>; choose: () => () => boolean; cancelSinglePredict: () => void;
+  onSingleFile: (source: Extract<Source, { kind: 'file' }>) => void;
+  onActivateFrame: (source: Extract<Source, { kind: 'file' }>, cached: Prediction | null, bumpChoice?: boolean) => void;
+  onEnterBatch: () => void; dropLocal: (id: string, f: File, e: unknown) => void;
+}
+
 export function useBatchSession(o: UseBatchSessionInput) {
-  const items = signal<BatchItem[]>([]);
-  const activeIndex = signal(0);
-  const runningAll = signal(false);
-  const runningIndex = signal<number | null>(null);
+  const items = signal<BatchItem[]>([]), activeIndex = signal(0), runningAll = signal(false), runningIndex = signal<number | null>(null);
   const qaFilter = signal<BatchQaFilter>({ kind: 'all' });
 
   const currentInference = (): InferenceConfig => (o.inference ? o.inference() : DEFAULT_INFERENCE_CONFIG);
@@ -117,77 +227,43 @@ export function useBatchSession(o: UseBatchSessionInput) {
   const canExport = computed(() => exportableCount.get() > 0 || (qaFilter.get().kind !== 'all' && hasRefreshable.get()));
   const canExportSummary = computed(() => summaryExportableCount.get() > 0 || (qaFilter.get().kind !== 'all' && hasRefreshable.get()));
 
-  let destroyed = false, runSeq = 0;
-  let runCtrl: AbortController | null = null;
-  let stoppedKey: string | null = null;
-  let exportCtrl: AbortController | null = null;
-
+  let destroyed = false, runSeq = 0, runCtrl: AbortController | null = null, stoppedKey: string | null = null, exportCtrl: AbortController | null = null;
   const revokeAll = (list: readonly BatchItem[]) => { for (const item of list) URL.revokeObjectURL(item.url); };
-  const clearRunningItems = () =>
-    items.set((cur) => (cur.some((it) => it.status === 'running') ? cur.map((it) => (it.status === 'running' ? { ...it, status: it.pred ? 'done' : 'idle' } : it)) : cur));
-
-  const updateItem = (index: number, patch: Partial<BatchItem>) =>
-    items.set((cur) => {
-      if (index < 0 || index >= cur.length) return cur;
-      const next = cur.slice();
-      next[index] = { ...cur[index]!, ...patch };
-      return next;
-    });
+  const clearRunningItems = () => items.set((cur) => (cur.some((it) => it.status === 'running') ? cur.map((it) => (it.status === 'running' ? { ...it, status: it.pred ? 'done' : 'idle' } : it)) : cur));
+  const updateItem = (index: number, patch: Partial<BatchItem>) => items.set((cur) => (index < 0 || index >= cur.length ? cur : cur.map((it, i) => (i === index ? { ...it, ...patch } : it))));
 
   function stopRunAll(markStopped = true) {
     const wasRunning = runningAll.peek();
-    runSeq++;
-    runCtrl?.abort();
-    runCtrl = null;
-    exportCtrl?.abort();
-    exportCtrl = null;
-    runningAll.set(false);
-    runningIndex.set(null);
-    clearRunningItems();
-    if (wasRunning && markStopped) {
-      const s = o.source.peek();
-      stoppedKey = s ? sourceImageKey(s) : null;
-      o.predicting.set(false);
-    }
+    runSeq++; runCtrl?.abort(); runCtrl = null; exportCtrl?.abort(); exportCtrl = null;
+    runningAll.set(false); runningIndex.set(null); clearRunningItems();
+    if (wasRunning && markStopped) { const s = o.source.peek(); stoppedKey = s ? sourceImageKey(s) : null; o.predicting.set(false); }
   }
 
   function clear() {
-    stoppedKey = null;
-    stopRunAll(false);
-    qaFilter.set({ kind: 'all' });
+    stoppedKey = null; stopRunAll(false); qaFilter.set({ kind: 'all' });
     const prev = items.peek();
     if (prev.length) { items.set([]); activeIndex.set(0); revokeAll(prev); }
   }
 
   function invalidatePredictions() {
-    stoppedKey = null;
-    stopRunAll(false);
-    qaFilter.set({ kind: 'all' });
+    stoppedKey = null; stopRunAll(false); qaFilter.set({ kind: 'all' });
     items.set((cur) => (cur.length ? cur.map((it) => ({ ...it, pred: null, predKey: null, status: 'idle', error: null })) : cur));
   }
 
-  const currentKey = () => {
-    const id = o.modelId(), on = o.runOn.peek();
-    return id ? batchPredKey(id, on, inferenceConfigKey(untrack(currentInference)), currentPrecision(on)) : null;
-  };
+  const currentKey = () => { const id = o.modelId(), on = o.runOn.peek(); return id ? batchPredKey(id, on, inferenceConfigKey(untrack(currentInference)), currentPrecision(on)) : null; };
 
   function selectIndex(index: number) {
     const list = items.peek();
     if (list.length < 2) return;
-    const clamped = Math.max(0, Math.min(list.length - 1, index));
-    const cur = o.source.peek();
+    const clamped = Math.max(0, Math.min(list.length - 1, index)), cur = o.source.peek();
     if (clamped === activeIndex.peek() && cur?.kind === 'file' && cur.url === list[clamped]!.url) return;
-    stoppedKey = null;
-    const item = list[clamped]!;
-    activeIndex.set(clamped);
-    const key = currentKey();
+    stoppedKey = null; activeIndex.set(clamped);
+    const item = list[clamped]!, key = currentKey();
     o.onActivateFrame(batchItemSource(item), item.pred && key && item.predKey === key ? item.pred : null);
   }
 
   function setQaFilter(next: BatchQaFilter) {
-    exportCtrl?.abort();
-    exportCtrl = null;
-    qaFilter.set(next);
+    exportCtrl?.abort(); exportCtrl = null; qaFilter.set(next);
     if (next.kind === 'all') return;
     const vis = visibleEntries.peek();
     if (vis.length && !vis.some((e) => e.index === activeIndex.peek())) selectIndex(vis[0]!.index);
@@ -211,8 +287,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
 
   async function loadFiles(files: readonly File[]) {
     if (!files.length) return;
-    const isCurrent = o.choose();
-    const decoded: BatchItem[] = [], failed: string[] = [];
+    const isCurrent = o.choose(), decoded: BatchItem[] = [], failed: string[] = [];
     for (const file of files) {
       if (destroyed || !isCurrent()) return revokeAll(decoded);
       const res = await takeImage(file, file.name);
@@ -223,31 +298,22 @@ export function useBatchSession(o: UseBatchSessionInput) {
     if (destroyed || !isCurrent()) return revokeAll(decoded);
     if (!decoded.length) return void toast.error(new Error(failed[0] ?? 'None of the selected files could be opened as images.'), 'Unsupported image', { key: 'image' });
     if (failed.length) toast.info(`Skipped ${failed.length} unsupported ${failed.length === 1 ? 'file' : 'files'}`, failed[0]!);
-    if (decoded.length === 1) {
-      const { file, name, url, width, height } = decoded[0]!;
-      clear();
-      return o.onSingleFile({ kind: 'file', file, name, url, width, height });
-    }
-    stopRunAll(false);
-    stoppedKey = null;
-    qaFilter.set({ kind: 'all' });
+    if (decoded.length === 1) { const { file, name, url, width, height } = decoded[0]!; clear(); return o.onSingleFile({ kind: 'file', file, name, url, width, height }); }
+    stopRunAll(false); stoppedKey = null; qaFilter.set({ kind: 'all' });
     const prev = items.peek();
-    o.onEnterBatch();
-    items.set(decoded);
-    activeIndex.set(0);
+    o.onEnterBatch(); items.set(decoded); activeIndex.set(0);
     if (prev.length) revokeAll(prev);
     o.onActivateFrame(batchItemSource(decoded[0]!), null, false);
   }
 
   interface RunCtx { id: string; on: RunOn; localFile: File | null; inf: InferenceConfig; prec: BrowserPrecision; conf: number; pcc: PerClassConfMap | undefined }
 
-  async function completeIfCut(itemSource: Extract<Source, { kind: 'file' }>, p: Prediction, ctx: RunCtx, signal: AbortSignal): Promise<{ pred: Prediction; haltError?: unknown }> {
+  async function completeIfCut(itemSource: Extract<Source, { kind: 'file' }>, p: Prediction, ctx: RunCtx, sig: AbortSignal): Promise<{ pred: Prediction; haltError?: unknown }> {
     const plan = needsCandidateRefresh(p, ctx.conf, ctx.pcc, ctx.on);
     if (!plan) return { pred: p };
-    try {
-      return { pred: await refreshCandidates({ pred: p, plan, engine: o.engine, model: ctx.id, source: itemSource, on: ctx.on, file: ctx.localFile, precision: ctx.prec, inference: ctx.inf, signal }) };
-    } catch (e: unknown) {
-      if (signal.aborted) return { pred: p };
+    try { return { pred: await refreshCandidates({ pred: p, plan, engine: o.engine, model: ctx.id, source: itemSource, on: ctx.on, file: ctx.localFile, precision: ctx.prec, inference: ctx.inf, signal: sig }) }; }
+    catch (e: unknown) {
+      if (sig.aborted) return { pred: p };
       markCompletionFailed(p);
       const halt = isOom(e) || (ctx.on !== 'server' && !ctx.localFile && noServerWeights(e)) || (ctx.localFile && ctx.on !== 'server' && isDetectorLoadError(e));
       return halt ? { pred: p, haltError: e } : { pred: p };
@@ -262,15 +328,8 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const key = batchPredKey(id, on, inferenceConfigKey(inf), prec);
     if (list.every((it) => !itemNeedsWork(it, key, ctx.conf, ctx.pcc, on))) return;
 
-    o.cancelSinglePredict();
-    exportCtrl?.abort();
-    exportCtrl = null;
-    clearRunningItems();
-    o.predicting.set(false);
-    o.weightsMissing.set(false);
-    o.error.set(null);
-
-    stoppedKey = null;
+    o.cancelSinglePredict(); exportCtrl?.abort(); exportCtrl = null; clearRunningItems();
+    o.predicting.set(false); o.weightsMissing.set(false); o.error.set(null); stoppedKey = null;
     const seq = ++runSeq;
     runCtrl?.abort();
     const ctrl = (runCtrl = new AbortController());
@@ -284,11 +343,8 @@ export function useBatchSession(o: UseBatchSessionInput) {
         const item = items.peek()[i];
         if (!item) break;
         if (!itemNeedsWork(item, key, ctx.conf, ctx.pcc, on)) continue;
-
-        runningIndex.set(i);
-        updateItem(i, { status: 'running', error: null });
+        runningIndex.set(i); updateItem(i, { status: 'running', error: null });
         if (i === activeIndex.peek()) { o.predicting.set(true); o.error.set(null); o.weightsMissing.set(false); }
-
         const itemSource = batchItemSource(item), frameKey = sourceImageKey(itemSource);
         try {
           const basePred = item.status === 'done' && item.pred && item.predKey === key
@@ -299,13 +355,8 @@ export function useBatchSession(o: UseBatchSessionInput) {
           if (aborted()) break;
           updateItem(i, { pred: p, predKey: key, status: 'done', error: null });
           if (i === activeIndex.peek()) {
-            o.pred.set(p);
-            o.predSourceKey.set(frameKey);
-            o.hover.set(null);
-            o.picked.set(null);
-            o.error.set(null);
-            o.weightsMissing.set(false);
-            o.predicting.set(false);
+            o.pred.set(p); o.predSourceKey.set(frameKey); o.hover.set(null); o.picked.set(null);
+            o.error.set(null); o.weightsMissing.set(false); o.predicting.set(false);
           }
           if (haltError) {
             haltedOnNotice = true;
@@ -323,17 +374,14 @@ export function useBatchSession(o: UseBatchSessionInput) {
           const isActive = i === activeIndex.peek();
           if (isActive) { o.predicting.set(false); o.pred.set(null); o.predSourceKey.set(null); }
           if (kind === 'drop-local' || kind === 'weights-missing') {
-            updateItem(i, { status: 'idle', error: null });
-            haltedOnNotice = true;
-            if (kind === 'drop-local') o.dropLocal(id, ctx.localFile!, e);
-            else o.weightsMissing.set(true);
+            updateItem(i, { status: 'idle', error: null }); haltedOnNotice = true;
+            if (kind === 'drop-local') o.dropLocal(id, ctx.localFile!, e); else o.weightsMissing.set(true);
             break;
           }
           updateItem(i, { pred: null, predKey: null, status: 'error', error: errorText(e) });
           if (isActive) o.error.set(e);
           if (isOom(e) || (ctx.localFile && on !== 'server' && isDetectorLoadError(e))) {
-            haltedOnNotice = true;
-            o.error.set(e);
+            haltedOnNotice = true; o.error.set(e);
             if (isOom(e) && !isActive) toast.error(e, 'Batch stopped: out of GPU memory');
             break;
           }
@@ -344,33 +392,25 @@ export function useBatchSession(o: UseBatchSessionInput) {
         runCtrl = null;
         const curSrc = o.source.peek();
         if (curSrc && (haltedOnNotice || (items.peek()[activeIndex.peek()]?.status === 'error' && !!o.error.peek()))) stoppedKey = sourceImageKey(curSrc);
-        runningAll.set(false);
-        runningIndex.set(null);
-        clearRunningItems();
+        runningAll.set(false); runningIndex.set(null); clearRunningItems();
         if (!destroyed) o.predicting.set(false);
       }
     }
   }
 
   function runExport(kind: 'json' | 'csv' | 'summary-csv') {
-    exportCtrl?.abort();
-    exportCtrl = null;
-    const runOn = o.runOn.peek(), curFilter = filter.peek();
-    const modelId = o.modelId(), modelName = o.model()?.name ?? null, prec = currentPrecision(runOn), inf = untrack(currentInference);
+    exportCtrl?.abort(); exportCtrl = null;
+    const runOn = o.runOn.peek(), curFilter = filter.peek(), modelId = o.modelId(), modelName = o.model()?.name ?? null;
+    const prec = currentPrecision(runOn), inf = untrack(currentInference);
     const fSnap = { ...curFilter, ...(curFilter.perClassConf ? { perClassConf: { ...curFilter.perClassConf } } : {}) };
     const hidden = new Set(o.hidden.peek()), classes = [...untrack(o.classes)], qa = qaFilter.peek();
     const key = modelId ? batchPredKey(modelId, runOn, inferenceConfigKey(inf), prec) : null;
 
     const doExport = () => {
-      const all = items.peek();
-      const exportItems = qa.kind === 'all' ? all : filterBatchItems(all, qa, fSnap, hidden).map((e) => e.item);
+      const all = items.peek(), exportItems = qa.kind === 'all' ? all : filterBatchItems(all, qa, fSnap, hidden).map((e) => e.item);
       const provisionalFilter = qa.kind !== 'all' && all.some((it) => it.status === 'done' && (isPredictionCutAt(it.pred, fSnap.conf, fSnap.perClassConf) || needsPerClassFloorRefresh(it.pred, fSnap.conf, fSnap.perClassConf)));
-      if (qa.kind !== 'all' && !exportItems.length) {
-        return toast.info(provisionalFilter ? 'Could not refresh lower thresholds' : 'Nothing to export', provisionalFilter ? 'No images match the cached candidates, and refreshing lower-threshold candidates failed.' : 'No images match this filter after refreshing candidates.');
-      }
-      if (all.some((it) => it.status === 'done' && needsPerClassFloorRefresh(it.pred, fSnap.conf, fSnap.perClassConf))) {
-        toast.info('Exported with higher threshold floor', 'Some images could not refresh lower thresholds; detections below their fetched floor may be missing.');
-      }
+      if (qa.kind !== 'all' && !exportItems.length) return toast.info(provisionalFilter ? 'Could not refresh lower thresholds' : 'Nothing to export', provisionalFilter ? 'No images match the cached candidates, and refreshing lower-threshold candidates failed.' : 'No images match this filter after refreshing candidates.');
+      if (all.some((it) => it.status === 'done' && needsPerClassFloorRefresh(it.pred, fSnap.conf, fSnap.perClassConf))) toast.info('Exported with higher threshold floor', 'Some images could not refresh lower thresholds; detections below their fetched floor may be missing.');
       const input = { items: exportItems, modelId, modelName, runOn, inference: inferenceMetaOf(inf), filter: fSnap, hidden, classes, qaFilter: qa, ...(provisionalFilter ? { provisionalFilter: true } : {}) };
       return kind === 'json' ? exportBatchJson(input) : kind === 'summary-csv' ? exportBatchSummaryCsv(input) : exportBatchCsv(input);
     };
@@ -386,44 +426,31 @@ export function useBatchSession(o: UseBatchSessionInput) {
         if (!item?.pred || item.predKey !== key) continue;
         const { pred: next } = await completeIfCut(batchItemSource(item), item.pred, ctx, ctrl.signal);
         if (destroyed || ctrl.signal.aborted) return;
-        if (next !== item.pred) {
-          updateItem(idx, { pred: next });
-          if (idx === activeIndex.peek() && o.pred.peek() === item.pred) o.pred.set(next);
-        }
+        if (next !== item.pred) { updateItem(idx, { pred: next }); if (idx === activeIndex.peek() && o.pred.peek() === item.pred) o.pred.set(next); }
       }
       if (!destroyed && !ctrl.signal.aborted) doExport();
     })();
   }
 
-  effect(() => {
-    if (!runningAll.get()) return;
-    const curIdx = activeIndex.get(), runIdx = runningIndex.get();
-    untrack(() => o.predicting.set(runIdx !== null && runIdx === curIdx));
-  });
+  effect(() => { if (!runningAll.get()) return; const curIdx = activeIndex.get(), runIdx = runningIndex.get(); untrack(() => o.predicting.set(runIdx !== null && runIdx === curIdx)); });
 
   let lastModelKey: string | null = null, lastLocalFile: File | null = null, lastThreshKey: string | null = null, lastCompare: boolean | null = null;
   effect(() => {
     const id = o.modelId(), on = o.runOn.get(), f = activeLocalFile.get();
     const nextKey = id ? batchPredKey(id, on, inferenceConfigKey(currentInference()), on !== 'server' && o.precision ? o.precision() : 'auto') : null;
     if (lastModelKey !== null && (nextKey !== lastModelKey || f !== lastLocalFile)) untrack(() => { if (items.peek().length) invalidatePredictions(); });
-    lastModelKey = nextKey;
-    lastLocalFile = f;
+    lastModelKey = nextKey; lastLocalFile = f;
   });
   effect(() => {
     const k = `${o.conf.get()}|${o.iou.get()}|${o.maxDet.get()}|${perClassConfKey(o.perClassConf?.get())}`;
     if (lastThreshKey !== null && k !== lastThreshKey && untrack(() => runningAll.peek())) untrack(() => stopRunAll());
     lastThreshKey = k;
   });
-  effect(() => {
-    const c = o.compare.get();
-    if (lastCompare !== null && c !== lastCompare && untrack(() => runningAll.peek())) untrack(() => stopRunAll(false));
-    lastCompare = c;
-  });
+  effect(() => { const c = o.compare.get(); if (lastCompare !== null && c !== lastCompare && untrack(() => runningAll.peek())) untrack(() => stopRunAll(false)); lastCompare = c; });
 
   onWindow('keydown', (e: KeyboardEvent) => {
     if (e.defaultPrevented || !active.peek() || e.ctrlKey || e.metaKey || e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || document.querySelector('dialog[open]') || (e.target as Element | null)?.closest?.(ARROW_BLOCKED)) return;
-    e.preventDefault();
-    step(e.key === 'ArrowLeft' ? -1 : 1);
+    e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1);
   });
   onCleanup(() => { destroyed = true; clear(); });
 
@@ -446,8 +473,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
     },
     recordSingleBusy: (s: Source, busy: boolean) => {
       if (runningAll.peek()) return;
-      const idx = findItemIndex(s);
-      const cur = items.peek()[idx];
+      const idx = findItemIndex(s), cur = items.peek()[idx];
       if (!cur) return;
       if (busy && cur.status !== 'done') updateItem(idx, { status: 'running', error: null });
       else if (!busy && cur.status === 'running') updateItem(idx, { status: cur.pred ? 'done' : 'idle' });
@@ -457,9 +483,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
       const f = filter.get();
       return { count: filterBatchBoxes(item.pred, f, o.hidden.get()).length, cut: isPredictionCutAt(item.pred, f.conf, f.perClassConf) };
     },
-    onExportJson: () => runExport('json'),
-    onExportCsv: () => runExport('csv'),
-    onExportSummaryCsv: () => runExport('summary-csv'),
+    onExportJson: () => runExport('json'), onExportCsv: () => runExport('csv'), onExportSummaryCsv: () => runExport('summary-csv'),
   };
 }
 

@@ -1,7 +1,6 @@
 /**
- * Compact multi-image batch filmstrip and toolbar rendered under Playground's stage when 2+ image files are loaded:
- * Previous/Next stepping, keyboard arrow navigation, QA filtering with live counts, thumbnails with live detection
- * count badges, sequential Run All with Stop/abort, and Batch JSON / CSV / Summary CSV export controls.
+ * Compact multi-image batch filmstrip & toolbar under Playground's stage when 2+ image files are loaded:
+ * Previous/Next stepping, keyboard nav, QA filtering, live detection badges, sequential Run All, and Batch exports.
  */
 import Check from '$icons/check';
 import ChevronLeft from '$icons/chevron-left';
@@ -15,53 +14,35 @@ import Button from '$lib/ui/Button';
 import { fadeScroll } from '$lib/ui/fadeScroll';
 import Select from '$lib/ui/Select';
 import { tooltip } from '$lib/ui/tooltip';
-import type { BatchQaFilter } from './batch';
-import type { BatchSession } from './useBatchSession';
+import type { BatchQaFilter, BatchSession } from './useBatchSession';
 
-export interface BatchFilmstripProps {
-  batch: BatchSession;
-  hasModel: boolean;
-  compare?: boolean;
-}
-
-export default function BatchFilmstrip(props: BatchFilmstripProps) {
+export default function BatchFilmstrip(props: { batch: BatchSession; hasModel: boolean; compare?: boolean }) {
   const b = props.batch;
-  const barEl = signal<HTMLDivElement | undefined>(undefined);
-  const stripEl = signal<HTMLDivElement | undefined>(undefined);
-  const actionsEl = signal<HTMLDivElement | undefined>(undefined);
+  const barEl = signal<HTMLDivElement | undefined>(undefined), stripEl = signal<HTMLDivElement | undefined>(undefined), actionsEl = signal<HTMLDivElement | undefined>(undefined);
   let runBtnFocused = false;
 
   const activeItemId = computed(() => b.items.get()[b.activeIndex.get()]?.id ?? null);
-
   effect(() => {
     const idx = b.activeIndex.get();
     void activeItemId.get();
-    const root = stripEl.get();
-    const btn = root?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${idx}"]`);
+    const root = stripEl.get(), btn = root?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${idx}"]`);
     if (!root || !btn) return;
-    const rr = root.getBoundingClientRect();
-    const br = btn.getBoundingClientRect();
+    const rr = root.getBoundingClientRect(), br = btn.getBoundingClientRect();
     if (rr.width <= 0 || br.width <= 0) return;
     if (br.left < rr.left + 2) root.scrollLeft += br.left - rr.left - 2;
     else if (br.right > rr.right - 2) root.scrollLeft += br.right - rr.right + 2;
   });
 
   effect(() => {
-    const running = b.runningAll.get();
-    const s = b.summary.get();
-    const allDone = !running && s.total > 0 && s.done >= s.total;
+    const running = b.runningAll.get(), s = b.summary.get(), allDone = !running && s.total > 0 && s.done >= s.total;
     if (!running && !props.hasModel && !allDone) { runBtnFocused = false; return; }
     if (!allDone || !runBtnFocused) return;
     runBtnFocused = false;
     queueMicrotask(() => {
       if (!b.active.peek()) return;
-      const active = document.activeElement;
-      const runBtn = actionsEl.peek()?.querySelector<HTMLButtonElement>('button[data-batch-run]');
+      const active = document.activeElement, runBtn = actionsEl.peek()?.querySelector<HTMLButtonElement>('button[data-batch-run]');
       if (active && active !== document.body && active !== runBtn) return;
-      (
-        actionsEl.peek()?.querySelector<HTMLButtonElement>('button[data-batch-export="json"]:not(:disabled)') ??
-        stripEl.peek()?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${b.activeIndex.peek()}"]`)
-      )?.focus({ preventScroll: true });
+      (actionsEl.peek()?.querySelector<HTMLButtonElement>('button[data-batch-export="json"]:not(:disabled)') ?? stripEl.peek()?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${b.activeIndex.peek()}"]`))?.focus({ preventScroll: true });
     });
   });
 
@@ -75,20 +56,13 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
     return pos < 0 || (dir < 0 ? pos > 0 : pos < vis.length - 1);
   };
   const classOptions = computed(() => {
-    const counts = b.qaCounts.get();
-    const qa = b.qaFilter.get();
+    const counts = b.qaCounts.get(), qa = b.qaFilter.get();
     const opts = [{ value: 'all', label: 'All classes' }, ...counts.byClass.map((c) => ({ value: String(c.classId), label: `${c.name} · ${c.imageCount}` }))];
-    if (qa.kind === 'class' && !counts.byClass.some((c) => c.classId === qa.classId)) {
-      opts.push({ value: String(qa.classId), label: `${b.classes()[qa.classId] ?? `class ${qa.classId}`} · 0` });
-    }
+    if (qa.kind === 'class' && !counts.byClass.some((c) => c.classId === qa.classId)) opts.push({ value: String(qa.classId), label: `${b.classes()[qa.classId] ?? `class ${qa.classId}`} · 0` });
     return opts;
   });
-  const selectedClassValue = computed(() => {
-    const qa = b.qaFilter.get();
-    return qa.kind === 'class' ? String(qa.classId) : 'all';
-  });
+  const selectedClassValue = computed(() => { const qa = b.qaFilter.get(); return qa.kind === 'class' ? String(qa.classId) : 'all'; });
 
-  const setFilterKind = (kind: 'all' | 'with-detections' | 'empty') => b.setQaFilter({ kind } as BatchQaFilter);
   function onClassFilterChange(val: string) {
     if (val === 'all') return b.setQaFilter({ kind: 'all' });
     const id = Number(val);
@@ -96,48 +70,30 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
   }
 
   function exportTooltip(kind: 'JSON' | 'CSV' | 'summary CSV') {
-    const isSummary = kind === 'summary CSV';
-    const ready = isSummary ? b.summaryExportableCount.get() : b.exportableCount.get();
-    const can = isSummary ? b.canExportSummary.get() : b.canExport.get();
-    const filt = isFiltered.get();
+    const isSummary = kind === 'summary CSV', ready = isSummary ? b.summaryExportableCount.get() : b.exportableCount.get();
+    const can = isSummary ? b.canExportSummary.get() : b.canExport.get(), filt = isFiltered.get();
     if (ready === 0) {
-      if (filt && can) {
-        return isSummary
-          ? 'Refresh lower-threshold candidates and export matching per-image summary as CSV'
-          : `Refresh lower-threshold candidates and export matching detections as ${kind}`;
-      }
+      if (filt && can) return isSummary ? 'Refresh lower-threshold candidates and export matching per-image summary as CSV' : `Refresh lower-threshold candidates and export matching detections as ${kind}`;
       return filt ? (isSummary ? 'No matching images to summarize' : 'No matching completed images to export') : 'Run inference on at least one image first';
     }
-    const scope = filt ? `matching (${ready})` : isSummary ? 'batch' : 'all completed';
-    const model = props.compare ? ' Model A' : '';
+    const scope = filt ? `matching (${ready})` : isSummary ? 'batch' : 'all completed', model = props.compare ? ' Model A' : '';
     return isSummary ? `Export ${scope}${model} per-image summary as CSV` : `Export ${scope}${model} batch detections as ${kind}`;
   }
 
   function resetFilterAndFocus() {
     b.setQaFilter({ kind: 'all' });
-    queueMicrotask(() => {
-      (
-        barEl.peek()?.querySelector<HTMLButtonElement>('button[data-qa-filter="all"]') ??
-        stripEl.peek()?.querySelector<HTMLButtonElement>('button[tabindex="0"]')
-      )?.focus({ preventScroll: true });
-    });
+    queueMicrotask(() => (barEl.peek()?.querySelector<HTMLButtonElement>('button[data-qa-filter="all"]') ?? stripEl.peek()?.querySelector<HTMLButtonElement>('button[tabindex="0"]'))?.focus({ preventScroll: true }));
   }
 
   function stepWithFocus(delta: -1 | 1, e: MouseEvent) {
-    const btn = e.currentTarget as HTMLButtonElement;
-    const hadFocus = document.activeElement === btn;
+    const btn = e.currentTarget as HTMLButtonElement, hadFocus = document.activeElement === btn;
     b.step(delta);
     if (!hadFocus) return;
     queueMicrotask(() => {
       if (!btn.isConnected || !btn.disabled) return;
       const active = document.activeElement;
       if (active && active !== document.body && active !== btn) return;
-      const opposite = delta > 0 ? 'Previous image' : 'Next image';
-      (
-        stripEl.peek()?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${b.activeIndex.peek()}"]`) ??
-        barEl.peek()?.querySelector<HTMLButtonElement>(`button[aria-label="${opposite}"]:not(:disabled)`) ??
-        stripEl.peek()?.querySelector<HTMLButtonElement>('button[tabindex="0"]')
-      )?.focus({ preventScroll: true });
+      (stripEl.peek()?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${b.activeIndex.peek()}"]`) ?? barEl.peek()?.querySelector<HTMLButtonElement>(`button[aria-label="${delta > 0 ? 'Previous image' : 'Next image'}"]:not(:disabled)`) ?? stripEl.peek()?.querySelector<HTMLButtonElement>('button[tabindex="0"]'))?.focus({ preventScroll: true });
     });
   }
 
@@ -146,17 +102,10 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
     const vis = b.visibleEntries.peek();
     if (!vis.length) return;
     const pos = vis.findIndex((entry) => entry.index === b.activeIndex.peek());
-    const targetPos =
-      e.key === 'ArrowLeft' ? (pos < 0 ? 0 : Math.max(0, pos - 1))
-        : e.key === 'ArrowRight' ? (pos < 0 ? 0 : Math.min(vis.length - 1, pos + 1))
-          : e.key === 'Home' ? 0
-            : e.key === 'End' ? vis.length - 1
-              : null;
+    const targetPos = e.key === 'ArrowLeft' ? (pos < 0 ? 0 : Math.max(0, pos - 1)) : e.key === 'ArrowRight' ? (pos < 0 ? 0 : Math.min(vis.length - 1, pos + 1)) : e.key === 'Home' ? 0 : e.key === 'End' ? vis.length - 1 : null;
     if (targetPos === null) return;
     const targetIdx = vis[targetPos]!.index;
-    e.preventDefault();
-    e.stopPropagation();
-    b.selectIndex(targetIdx);
+    e.preventDefault(); e.stopPropagation(); b.selectIndex(targetIdx);
     stripEl.peek()?.querySelector<HTMLButtonElement>(`button[data-batch-idx="${targetIdx}"]`)?.focus({ preventScroll: true });
   }
 
@@ -169,33 +118,13 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
   });
 
   const qaPill = (kind: 'all' | 'with-detections' | 'empty', label: string, count: () => number) => (
-    <button
-      type="button"
-      class="qa-pill"
-      class:active={b.qaFilter.get().kind === kind}
-      aria-pressed={b.qaFilter.get().kind === kind}
-      data-qa-filter={kind}
-      onclick={() => setFilterKind(kind)}
-    >
-      <span>{label}</span>
-      <span class="qa-count num">{count()}</span>
+    <button type="button" class="qa-pill" class:active={b.qaFilter.get().kind === kind} aria-pressed={b.qaFilter.get().kind === kind} data-qa-filter={kind} onclick={() => b.setQaFilter({ kind } as BatchQaFilter)}>
+      <span>{label}</span><span class="qa-count num">{count()}</span>
     </button>
   );
 
-  const exportBtn = (
-    kind: 'JSON' | 'CSV' | 'summary CSV',
-    attr: string,
-    icon: typeof Download,
-    label: () => string,
-    aria: () => string,
-    disabled: () => boolean,
-    onclick: () => void,
-  ) => (
-    <span use:tooltip={exportTooltip(kind)}>
-      <Button size="sm" variant="ghost" icon={icon} data-batch-export={attr} aria-label={aria()} disabled={disabled()} onclick={onclick}>
-        {label()}
-      </Button>
-    </span>
+  const exportBtn = (kind: 'JSON' | 'CSV' | 'summary CSV', attr: string, icon: typeof Download, label: () => string, aria: () => string, disabled: () => boolean, onclick: () => void) => (
+    <span use:tooltip={exportTooltip(kind)}><Button size="sm" variant="ghost" icon={icon} data-batch-export={attr} aria-label={aria()} disabled={disabled()} onclick={onclick}>{label()}</Button></span>
   );
 
   return (
@@ -203,18 +132,12 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
       <div class="batch-row">
         <div class="nav">
           <Button size="sm" variant="ghost" icon={ChevronLeft} aria-label="Previous image" disabled={!canStep(-1)} onclick={(e) => stepWithFocus(-1, e)} />
-          <span class="pos num" data-batch-pos>
-            {isFiltered.get()
-              ? `${visiblePos.get() >= 0 ? visiblePos.get() + 1 : '—'} / ${b.visibleEntries.get().length}`
-              : `${b.activeIndex.get() + 1} / ${b.items.get().length}`}
-          </span>
+          <span class="pos num" data-batch-pos>{isFiltered.get() ? `${visiblePos.get() >= 0 ? visiblePos.get() + 1 : '—'} / ${b.visibleEntries.get().length}` : `${b.activeIndex.get() + 1} / ${b.items.get().length}`}</span>
           <Button size="sm" variant="ghost" icon={ChevronRight} aria-label="Next image" disabled={!canStep(1)} onclick={(e) => stepWithFocus(1, e)} />
         </div>
-
         <span class="meta num" aria-live="polite" data-batch-summary>
           {(() => {
-            const s = b.summary.get();
-            const prefix = props.compare ? 'Model A · ' : '';
+            const s = b.summary.get(), prefix = props.compare ? 'Model A · ' : '';
             if (b.runningAll.get()) return `${prefix}Running ${(b.runningIndex.get() ?? 0) + 1} of ${s.total}…`;
             const parts = [`${s.done}/${s.total} run`];
             if (s.done > 0) parts.push(`${s.totalDetections}${s.truncated > 0 ? '+' : ''} ${s.totalDetections === 1 && s.truncated === 0 ? 'det' : 'dets'}`);
@@ -222,22 +145,8 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
             return `${prefix}${parts.join(' · ')}`;
           })()}
         </span>
-
         <div class="actions" ref={actionsEl}>
-          <Button
-            size="sm"
-            variant={b.runningAll.get() ? 'secondary' : b.canRunAll.get() ? 'primary' : 'secondary'}
-            icon={b.runningAll.get() ? Square : b.canRunAll.get() ? Play : Check}
-            disabled={!b.runningAll.get() && (!props.hasModel || !b.canRunAll.get())}
-            data-batch-run
-            aria-label={runBtnMeta.get().aria}
-            onfocus={() => (runBtnFocused = true)}
-            onblur={(e) => {
-              const btn = e.currentTarget as HTMLButtonElement;
-              if (!btn.disabled && (e.relatedTarget !== null || b.canRunAll.peek())) runBtnFocused = false;
-            }}
-            onclick={() => (b.runningAll.peek() ? b.stopRunAll() : void b.runAll())}
-          >
+          <Button size="sm" variant={b.runningAll.get() ? 'secondary' : b.canRunAll.get() ? 'primary' : 'secondary'} icon={b.runningAll.get() ? Square : b.canRunAll.get() ? Play : Check} disabled={!b.runningAll.get() && (!props.hasModel || !b.canRunAll.get())} data-batch-run aria-label={runBtnMeta.get().aria} onfocus={() => (runBtnFocused = true)} onblur={(e) => { const btn = e.currentTarget as HTMLButtonElement; if (!btn.disabled && (e.relatedTarget !== null || b.canRunAll.peek())) runBtnFocused = false; }} onclick={() => (b.runningAll.peek() ? b.stopRunAll() : void b.runAll())}>
             {runBtnMeta.get().label}
           </Button>
           {exportBtn('JSON', 'json', FileJson, () => (props.compare ? 'A JSON' : 'Batch JSON'), () => (props.compare ? 'A JSON — export Model A batch' : 'Export batch JSON'), () => b.runningAll.get() || !b.canExport.get(), () => b.onExportJson())}
@@ -253,66 +162,26 @@ export default function BatchFilmstrip(props: BatchFilmstripProps) {
             {qaPill('with-detections', 'With detections', () => b.qaCounts.get().withDetections)}
             {qaPill('empty', 'Empty', () => b.qaCounts.get().empty)}
           </div>
-          {classOptions.get().length > 1 ? (
-            <span class="qa-class" data-batch-class-filter>
-              <Select size="sm" label="Filter batch by class" value={selectedClassValue.get()} options={classOptions.get()} onchange={onClassFilterChange} />
-            </span>
-          ) : null}
-          {isFiltered.get() ? (
-            <span class="qa-match num" data-batch-match-count aria-live="polite">
-              {b.visibleEntries.get().length} of {b.items.get().length} shown
-            </span>
-          ) : null}
+          {classOptions.get().length > 1 ? <span class="qa-class" data-batch-class-filter><Select size="sm" label="Filter batch by class" value={selectedClassValue.get()} options={classOptions.get()} onchange={onClassFilterChange} /></span> : null}
+          {isFiltered.get() ? <span class="qa-match num" data-batch-match-count aria-live="polite">{b.visibleEntries.get().length} of {b.items.get().length} shown</span> : null}
         </div>
       ) : null}
 
       {b.visibleEntries.get().length === 0 ? (
-        <div class="qa-empty" data-batch-empty>
-          <span>No images match this filter.</span>
-          <Button size="sm" variant="ghost" onclick={resetFilterAndFocus}>Show all</Button>
-        </div>
+        <div class="qa-empty" data-batch-empty><span>No images match this filter.</span><Button size="sm" variant="ghost" onclick={resetFilterAndFocus}>Show all</Button></div>
       ) : (
         <div class="strip" role="listbox" aria-label="Batch images" data-batch-filmstrip data-scrolls ref={stripEl} use:fadeScroll onkeydown={onStripKey}>
           <For each={b.visibleEntries.get()} key={(entry) => entry.item.id}>
             {(entry) => {
-              const item = () => entry().item;
-              const origIdx = () => entry().index;
-              const selected = () => b.activeIndex.get() === origIdx();
+              const item = () => entry().item, origIdx = () => entry().index, selected = () => b.activeIndex.get() === origIdx();
               const info = () => b.detectionCountFor(item());
-              const badgeText = () => {
-                const st = item().status;
-                if (st === 'running') return '…';
-                if (st === 'error') return '!';
-                const c = info();
-                return c !== null ? `${c.count}${c.cut ? '+' : ''}` : '—';
-              };
-              const statusDesc = () => {
-                const st = item().status;
-                if (st === 'running') return 'running inference';
-                if (st === 'error') return `failed: ${item().error ?? 'error'}`;
-                const c = info();
-                return c !== null ? `${c.count}${c.cut ? '+' : ''} ${c.count === 1 && !c.cut ? 'detection' : 'detections'}` : 'not run';
-              };
+              const badgeText = () => { const st = item().status; if (st === 'running') return '…'; if (st === 'error') return '!'; const c = info(); return c !== null ? `${c.count}${c.cut ? '+' : ''}` : '—'; };
+              const statusDesc = () => { const st = item().status; if (st === 'running') return 'running inference'; if (st === 'error') return `failed: ${item().error ?? 'error'}`; const c = info(); return c !== null ? `${c.count}${c.cut ? '+' : ''} ${c.count === 1 && !c.cut ? 'detection' : 'detections'}` : 'not run'; };
               const tabbable = () => selected() || (visiblePos.get() < 0 && entry().index === b.visibleEntries.get()[0]?.index);
               return (
-                <button
-                  type="button"
-                  role="option"
-                  class="thumb"
-                  class:active={selected()}
-                  class:err={item().status === 'error'}
-                  class:busy={item().status === 'running'}
-                  aria-selected={selected()}
-                  tabindex={tabbable() ? 0 : -1}
-                  data-batch-idx={origIdx()}
-                  title={`${item().name} · ${statusDesc()}`}
-                  aria-label={`${item().name}, ${statusDesc()}`}
-                  onclick={() => b.selectIndex(origIdx())}
-                >
+                <button type="button" role="option" class="thumb" class:active={selected()} class:err={item().status === 'error'} class:busy={item().status === 'running'} aria-selected={selected()} tabindex={tabbable() ? 0 : -1} data-batch-idx={origIdx()} title={`${item().name} · ${statusDesc()}`} aria-label={`${item().name}, ${statusDesc()}`} onclick={() => b.selectIndex(origIdx())}>
                   <img src={item().url} alt="" loading="lazy" decoding="async" />
-                  <span class="badge num" class:done={item().status === 'done'} class:err={item().status === 'error'} class:busy={item().status === 'running'} data-batch-badge aria-hidden="true">
-                    {badgeText()}
-                  </span>
+                  <span class="badge num" class:done={item().status === 'done'} class:err={item().status === 'error'} class:busy={item().status === 'running'} data-batch-badge aria-hidden="true">{badgeText()}</span>
                   <span class="name truncate" aria-hidden="true">{item().name}</span>
                 </button>
               );

@@ -1,35 +1,135 @@
 /**
- * Compact collapsible Inference Options panel for Playground: Standard, SAHI tiled inference, Test-Time
- * Augmentation (TTA), and browser precision (`auto`/`f32`/`f16`/`int8`) with honest capability & fallback reporting.
+ * Collapsible Inference Options controller & UI for Playground: Standard, SAHI tiled inference, TTA, and browser
+ * precision (`auto`/`f32`/`f16`/`int8`) with honest capability & fallback reporting.
  */
 import ChevronRight from '$icons/chevron-right';
-import { computed, createUniqueId, css, signal } from 'fw';
+import { computed, createUniqueId, css, signal, type Signal } from 'fw';
+import { hub } from '$lib/api/index';
+import type { Prediction } from '$lib/api/types';
 import {
-  BROWSER_PRECISION_OPTIONS,
-  TILE_OVERLAP_OPTIONS,
-  TILE_SIZE_OPTIONS,
-  type InferenceMode,
-  type TtaScalePreset,
+  BROWSER_PRECISION_OPTIONS, DEFAULT_INFERENCE_CONFIG, DEFAULT_TILE_OPTIONS, DEFAULT_TTA_OPTIONS,
+  inferenceConfigKey, inferenceMetaOf, inferenceShortTag, normalizeBrowserPrecision, scalesForPreset,
+  TILE_OVERLAP_OPTIONS, TILE_SIZE_OPTIONS, ttaScalePreset,
+  type BrowserEngine, type BrowserPrecision, type DetectorInfo, type InferenceConfig, type InferenceMode, type TtaScalePreset,
 } from '$lib/inference/browser';
 import Segmented from '$lib/ui/Segmented';
 import Switch from '$lib/ui/Switch';
-import type { InferenceOptionsController } from './useInferenceOptions';
+import type { RunOn } from './predict';
 
-export interface InferenceOptionsProps {
-  ctrl: InferenceOptionsController;
-  inline?: boolean;
+export interface InferenceAvailability { sahi: boolean; tta: boolean; sahiReason: string | null; ttaReason: string | null; note: string | null }
+export interface UseInferenceOptionsInput {
+  runOn: Signal<RunOn>; compareRunOn?: () => RunOn | null; activePredictions?: () => (Prediction | null)[];
+  engine: BrowserEngine; browserOff: () => string | null; serverPredictOptions: () => boolean;
 }
+
+const unavailable = (reason: string): InferenceAvailability => ({ sahi: false, tta: false, sahiReason: reason, ttaReason: reason, note: reason });
+
+export function resolveInferenceAvailability(opts: {
+  runOn: RunOn; isMock: boolean; browserOff: boolean; serverPredictOptions: boolean; wasmTiled: boolean | null; wasmTta: boolean | null;
+}): InferenceAvailability {
+  if (opts.isMock) return unavailable('Demo mode simulates single-pass detections. Connect to a live server for SAHI and TTA.');
+  if (opts.runOn === 'server') {
+    if (opts.serverPredictOptions) return { sahi: true, tta: true, sahiReason: null, ttaReason: null, note: null };
+    return unavailable(opts.browserOff ? 'This server does not advertise SAHI or TTA support (predict_options).' : 'This server does not support SAHI or TTA. Switch Run on to WebGPU or CPU, or upgrade folo serve.');
+  }
+  const sahi = opts.wasmTiled !== false, tta = opts.wasmTta !== false;
+  const sahiReason = sahi ? null : 'This browser WASM build lacks detectTiled. Rebuild folo-wasm to enable SAHI.';
+  const ttaReason = tta ? null : 'This browser WASM build lacks detectTta. Rebuild folo-wasm to enable TTA.';
+  return { sahi, tta, sahiReason, ttaReason, note: !sahi && !tta ? 'This browser WASM build lacks SAHI and TTA (detectTiled / detectTta). Rebuild folo-wasm to enable them.' : (sahiReason ?? ttaReason) };
+}
+
+export function useInferenceOptions(input: UseInferenceOptionsInput) {
+  const mode = signal<InferenceMode>('standard'), tileSize = signal<number>(DEFAULT_TILE_OPTIONS.tileSize);
+  const overlap = signal<number>(DEFAULT_TILE_OPTIONS.overlap), fullImage = signal<boolean>(DEFAULT_TILE_OPTIONS.fullImage);
+  const hflip = signal<boolean>(DEFAULT_TTA_OPTIONS.hflip), scalePreset = signal<TtaScalePreset>(ttaScalePreset(DEFAULT_TTA_OPTIONS.scales));
+  const precision = signal<BrowserPrecision>('auto');
+
+  const modeConfig = computed<InferenceConfig>(() => ({
+    mode: mode.get(), tile: { tileSize: tileSize.get(), overlap: overlap.get(), fullImage: fullImage.get() },
+    tta: { hflip: hflip.get(), scales: scalesForPreset(scalePreset.get()) },
+  }));
+  const config = computed<InferenceConfig>(() => { const p = precision.get(), base = modeConfig.get(); return p !== 'auto' ? { ...base, precision: p } : base; });
+  const activeBrowserBackends = computed(() => {
+    const set = new Set<string>();
+    if (input.browserOff()) return set;
+    if (input.runOn.get() !== 'server') set.add(input.runOn.get());
+    const onB = input.compareRunOn?.() ?? null;
+    if (onB && onB !== 'server') set.add(onB);
+    return set;
+  });
+  const hasBrowserBackend = computed(() => activeBrowserBackends.get().size > 0);
+  const hasWebGpuBackend = computed(() => activeBrowserBackends.get().has('webgpu'));
+  const engineInfo = computed<DetectorInfo | null>(() => input.engine.info);
+  const activePrecisionFallback = computed<string | null>(() => {
+    const backends = activeBrowserBackends.get();
+    if (!backends.size) return null;
+    const wantPrec = precision.get();
+    for (const p of input.activePredictions?.() ?? []) {
+      if (!p?.backend || !backends.has(p.backend)) continue;
+      const info = input.engine.infoFor(p), reqPrec = input.engine.precisionFor(p);
+      if (info?.precisionFallback && (reqPrec === null || reqPrec === wantPrec)) return info.precisionFallback;
+    }
+    return null;
+  });
+
+  const precisionFor = (on: RunOn): BrowserPrecision => (on === 'server' ? 'auto' : precision.get());
+  const availabilityFor = (on: RunOn): InferenceAvailability => resolveInferenceAvailability({
+    runOn: on, isMock: hub.api.mock || hub.serverMock === true, browserOff: !!input.browserOff(),
+    serverPredictOptions: input.serverPredictOptions(), wasmTiled: input.engine.capabilities.tiled, wasmTta: input.engine.capabilities.tta,
+  });
+  const availability = computed<InferenceAvailability>(() => {
+    const a = availabilityFor(input.runOn.get()), onB = input.compareRunOn?.() ?? null;
+    if (!onB || onB === input.runOn.get()) return a;
+    const b = availabilityFor(onB), sahi = a.sahi || b.sahi, tta = a.tta || b.tta;
+    const note = !sahi && !tta ? (a.note ?? b.note) : a.sahi !== b.sahi || a.tta !== b.tta ? `${!a.sahi || !a.tta ? 'Model A' : 'Model B'}'s backend does not support SAHI or TTA and will run Standard.` : null;
+    return { sahi, tta, sahiReason: sahi ? null : (a.sahiReason ?? b.sahiReason), ttaReason: tta ? null : (a.ttaReason ?? b.ttaReason), note };
+  });
+
+  const effectiveFor = (on: RunOn): InferenceConfig => {
+    const cfg = modeConfig.get();
+    if (cfg.mode === 'standard') return cfg;
+    const avail = availabilityFor(on);
+    return (cfg.mode === 'sahi' && !avail.sahi) || (cfg.mode === 'tta' && !avail.tta) ? DEFAULT_INFERENCE_CONFIG : cfg;
+  };
+  const effective = computed(() => effectiveFor(input.runOn.get()));
+  const effectiveKey = computed(() => inferenceConfigKey(effective.get()));
+  const effectiveMeta = computed(() => inferenceMetaOf(effective.get()));
+  const badge = computed(() => {
+    const onB = input.compareRunOn?.() ?? null;
+    const modeTag = inferenceShortTag(effectiveMeta.get() ?? (onB ? inferenceMetaOf(effectiveFor(onB)) : undefined));
+    const prec = hasBrowserBackend.get() ? precision.get() : 'auto';
+    const precTag = prec === 'int8' ? 'INT8' : prec !== 'auto' ? prec : null;
+    return modeTag && precTag ? `${modeTag} · ${precTag}` : (modeTag ?? precTag);
+  });
+  const displayMode = computed<InferenceMode>(() => {
+    const m = modeConfig.get().mode;
+    if (m === 'standard') return 'standard';
+    const avail = availability.get();
+    return (m === 'sahi' && !avail.sahi) || (m === 'tta' && !avail.tta) ? 'standard' : m;
+  });
+
+  function restore(saved: InferenceConfig) {
+    mode.set(saved.mode); tileSize.set(saved.tile.tileSize); overlap.set(saved.tile.overlap); fullImage.set(saved.tile.fullImage);
+    hflip.set(saved.tta.hflip); scalePreset.set(ttaScalePreset(saved.tta.scales)); precision.set(normalizeBrowserPrecision(saved.precision));
+  }
+
+  return {
+    mode, displayMode, tileSize, overlap, fullImage, hflip, scalePreset, precision,
+    hasBrowserBackend, hasWebGpuBackend, engineInfo, activePrecisionFallback, precisionFor,
+    config, availability, effective, effectiveKey, effectiveMeta, badge, availabilityFor, effectiveFor,
+    setMode: (next: InferenceMode) => { const a = availability.peek(); if ((next === 'sahi' && !a.sahi) || (next === 'tta' && !a.tta)) return; mode.set(next); },
+    restore, reset: () => restore(DEFAULT_INFERENCE_CONFIG),
+  };
+}
+
+export type InferenceOptionsController = ReturnType<typeof useInferenceOptions>;
 
 const TILE_SIZE_SEG = TILE_SIZE_OPTIONS.map((px) => ({ value: String(px), label: `${px}` }));
 const OVERLAP_SEG = TILE_OVERLAP_OPTIONS.map((v) => ({ value: String(v), label: `${Math.round(v * 100)}%` }));
-const TTA_SCALE_SEG: { value: TtaScalePreset; label: string }[] = [
-  { value: 'multi', label: '3 scales' },
-  { value: 'single', label: '1.0× only' },
-];
+const TTA_SCALE_SEG: { value: TtaScalePreset; label: string }[] = [{ value: 'multi', label: '3 scales' }, { value: 'single', label: '1.0× only' }];
 
-export default function InferenceOptions(props: InferenceOptionsProps) {
-  const open = signal(false);
-  const noteId = `inf-note-${createUniqueId()}`;
+export default function InferenceOptions(props: { ctrl: InferenceOptionsController; inline?: boolean }) {
+  const open = signal(false), noteId = `inf-note-${createUniqueId()}`;
   const modeValue = { get: () => props.ctrl.displayMode.get(), set: (v: InferenceMode) => props.ctrl.setMode(v) };
   const tileSizeValue = { get: () => String(props.ctrl.tileSize.get()), set: (v: string) => props.ctrl.tileSize.set(Number(v)) };
   const overlapValue = { get: () => String(props.ctrl.overlap.get()), set: (v: string) => props.ctrl.overlap.set(Number(v)) };
@@ -37,26 +137,16 @@ export default function InferenceOptions(props: InferenceOptionsProps) {
 
   const modeOptions = computed(() => {
     const a = props.ctrl.availability.get();
-    return [
-      { value: 'standard' as const, label: 'Standard' },
-      { value: 'sahi' as const, label: 'SAHI', disabled: !a.sahi, tip: a.sahiReason ?? undefined },
-      { value: 'tta' as const, label: 'TTA', disabled: !a.tta, tip: a.ttaReason ?? undefined },
-    ];
+    return [{ value: 'standard' as const, label: 'Standard' }, { value: 'sahi' as const, label: 'SAHI', disabled: !a.sahi, tip: a.sahiReason ?? undefined }, { value: 'tta' as const, label: 'TTA', disabled: !a.tta, tip: a.ttaReason ?? undefined }];
   });
-
-  const activeBadge = computed(() => props.ctrl.badge.get());
-  const availNote = computed(() => props.ctrl.availability.get().note);
+  const activeBadge = computed(() => props.ctrl.badge.get()), availNote = computed(() => props.ctrl.availability.get().note);
   const precisionFallback = computed(() => props.ctrl.activePrecisionFallback.get());
   const precisionNote = computed(() => {
     if (!props.ctrl.hasBrowserBackend.get()) return null;
     const fb = precisionFallback.get();
     if (fb) return fb;
     const p = props.ctrl.precision.get();
-    if (p === 'int8') {
-      return props.ctrl.hasWebGpuBackend.get()
-        ? 'INT8 runs on the CPU backend; WebGPU executes in f32.'
-        : 'Runs quantized INT8 weights on CPU (requires folo.quant calibration in the .folo file).';
-    }
+    if (p === 'int8') return props.ctrl.hasWebGpuBackend.get() ? 'INT8 runs on the CPU backend; WebGPU executes in f32.' : 'Runs quantized INT8 weights on CPU (requires folo.quant calibration in the .folo file).';
     return p === 'auto' ? 'Auto uses INT8 on CPU for quantized checkpoints (folo.quant), else f32.' : null;
   });
 
@@ -77,31 +167,18 @@ export default function InferenceOptions(props: InferenceOptionsProps) {
             <div class="inf-row" data-browser-precision-control>
               <span class="inf-label">Browser precision</span>
               <Segmented label="Browser precision" size="sm" bind:value={props.ctrl.precision} options={[...BROWSER_PRECISION_OPTIONS]} />
-              {precisionNote.get() ? (
-                <p class="inf-note" class:warn={!!precisionFallback.get()} data-precision-fallback-hint={precisionFallback.get() ? '' : undefined}>
-                  {precisionNote.get()}
-                </p>
-              ) : null}
+              {precisionNote.get() ? <p class="inf-note" class:warn={!!precisionFallback.get()} data-precision-fallback-hint={precisionFallback.get() ? '' : undefined}>{precisionNote.get()}</p> : null}
             </div>
           ) : null}
           {props.ctrl.displayMode.get() === 'sahi' ? (
             <div class="inf-group" role="group" aria-label="SAHI tiled inference options">
-              <div class="inf-row">
-                <span class="inf-label">Tile size (px)</span>
-                <Segmented label="Tile size" size="sm" bind:value={tileSizeValue} options={TILE_SIZE_SEG} />
-              </div>
-              <div class="inf-row">
-                <span class="inf-label">Overlap</span>
-                <Segmented label="Tile overlap" size="sm" bind:value={overlapValue} options={OVERLAP_SEG} />
-              </div>
+              <div class="inf-row"><span class="inf-label">Tile size (px)</span><Segmented label="Tile size" size="sm" bind:value={tileSizeValue} options={TILE_SIZE_SEG} /></div>
+              <div class="inf-row"><span class="inf-label">Overlap</span><Segmented label="Tile overlap" size="sm" bind:value={overlapValue} options={OVERLAP_SEG} /></div>
               <Switch label="Full-image pass" hint="Run one whole-image pass alongside tiles so large objects stay intact." bind:checked={props.ctrl.fullImage} />
             </div>
           ) : props.ctrl.displayMode.get() === 'tta' ? (
             <div class="inf-group" role="group" aria-label="TTA options">
-              <div class="inf-row">
-                <span class="inf-label">Scales</span>
-                <Segmented label="TTA scales" size="sm" bind:value={scaleValue} options={TTA_SCALE_SEG} />
-              </div>
+              <div class="inf-row"><span class="inf-label">Scales</span><Segmented label="TTA scales" size="sm" bind:value={scaleValue} options={TTA_SCALE_SEG} /></div>
               <Switch label="Horizontal flip" hint="Mirror each scale and fuse overlapping detections." bind:checked={props.ctrl.hflip} />
             </div>
           ) : null}
