@@ -112,10 +112,13 @@ describe('Settings › ConnectionPanel', () => {
     expect(assign).toHaveBeenCalledWith('http://127.0.0.1:7878/?mock=1#/settings');
     nextSub();
 
-    const assign2 = vi.fn();
-    const stubLoc = (href: string, search: string) => vi.stubGlobal('location', { ...location, href, search, origin: 'http://127.0.0.1:7878', assign: assign2 });
+    const stubLoc = (href: string, search: string) => {
+      const assign = vi.fn();
+      vi.stubGlobal('location', { ...location, href, search, origin: 'http://127.0.0.1:7878', assign });
+      return assign;
+    };
     const leaveBtn = (r: HTMLElement) => qa<HTMLButtonElement>('.row-actions button', r).find((b) => b.textContent?.includes('Leave demo data'));
-    stubLoc('http://127.0.0.1:7878/?mock=1&scenario=error&keep=1#/settings', '?mock=1&scenario=error&keep=1');
+    const assign2 = stubLoc('http://127.0.0.1:7878/?mock=1&scenario=error&keep=1#/settings', '?mock=1&scenario=error&keep=1');
     hub.mode = 'mock';
     const { target: t4 } = mountView(() => <ConnectionPanel />);
     expect(leaveBtn(t4)).toBeDefined();
@@ -123,11 +126,12 @@ describe('Settings › ConnectionPanel', () => {
     expect(assign2).toHaveBeenCalledWith('http://127.0.0.1:7878/?keep=1#/settings');
     hub.mode = 'live'; flush();
     expect(leaveBtn(t4)).toBeUndefined();
+    nextSub();
 
-    assign2.mockClear();
-    stubLoc('http://127.0.0.1:7878/?mock=1#/settings', '?mock=1'); hub.mode = 'mock';
+    const assign3 = stubLoc('http://127.0.0.1:7878/?mock=1#/settings', '?mock=1'); hub.mode = 'mock';
     leaveBtn(mountView(() => <ConnectionPanel />).target)!.click();
-    expect(assign2).toHaveBeenCalledWith('http://127.0.0.1:7878/#/settings');
+    expect(assign3).toHaveBeenCalledWith('http://127.0.0.1:7878/#/settings');
+    nextSub();
 
     stubLoc('http://127.0.0.1:7878/#/settings', ''); hub.mode = 'mock';
     expect(leaveBtn(mountView(() => <ConnectionPanel />).target)).toBeUndefined();
@@ -370,21 +374,27 @@ describe('Settings › Appearance', () => {
   });
 
   it('handles overflow readout (#382), install/quota errors, and document.fonts listener cleanup', async () => {
-    resetThemes();
-    let perChar = 10;
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ font: '', measureText: (t: string) => ({ width: t.length * perChar }) } as unknown as CanvasRenderingContext2D);
-    vi.spyOn(HTMLSelectElement.prototype, 'clientWidth', 'get').mockReturnValue(100);
-    vi.stubGlobal('ResizeObserver', class { constructor(private cb: () => void) {} observe() { this.cb(); } disconnect() {} });
     const long = 'Night shift with the long name';
-    prefs.installThemes([parsed('n.json', { ...night, name: long }), parsed('s.json', { ...night, id: 'short', name: 'Short' })]);
-    prefs.useTheme('night');
-    const { target: t1 } = mountView(() => <Appearance />), desc = (r: HTMLElement) => q('#appearance-dark-desc', r)!;
+    const desc = (r: HTMLElement) => q('#appearance-dark-desc', r)!;
+    let perChar = 10;
+    const setupOverflow = (charWidth: number) => {
+      resetThemes();
+      perChar = charWidth;
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ font: '', measureText: (t: string) => ({ width: t.length * perChar }) } as unknown as CanvasRenderingContext2D);
+      vi.spyOn(HTMLSelectElement.prototype, 'clientWidth', 'get').mockReturnValue(100);
+      vi.stubGlobal('ResizeObserver', class { constructor(private cb: () => void) {} observe() { this.cb(); } disconnect() {} });
+      prefs.installThemes([parsed('n.json', { ...night, name: long }), parsed('s.json', { ...night, id: 'short', name: 'Short' })]);
+      prefs.useTheme('night');
+    };
+    setupOverflow(10);
+    const { target: t1 } = mountView(() => <Appearance />);
     expect([q('.whole', desc(t1))?.textContent, select(t1, 'dark').getAttribute('aria-describedby')]).toEqual([`Chosen: ${long}`, 'appearance-dark-desc']);
     chooseOpt(select(t1, 'dark'), 'short');
     expect([q('.whole', desc(t1)), desc(t1).textContent]).toEqual([null, 'Used when the theme is Dark, or System while your system is dark.']);
+    nextSub();
 
+    setupOverflow(2);
     const fonts = new EventTarget(); stubDescriptor(document, 'fonts', { value: fonts, writable: true });
-    perChar = 2; prefs.useTheme('night');
     const { target: t2 } = mountView(() => <Appearance />);
     expect(q('.whole', desc(t2))).toBeNull();
     perChar = 10; fonts.dispatchEvent(new Event('loadingdone')); flush();
@@ -408,6 +418,7 @@ describe('Settings › Appearance', () => {
     chooseOpt(select(t4, 'dark'), 'night'); expect(prefs.activeTheme.id).toBe('night');
     refuse = false; await importFiles(t4, [['dusk2.json', themeJson({ id: 'dusk2', name: 'Dusk 2' })]]);
     expect(q('#appearance .unsaved', t4)).toBeNull();
+    nextSub(); resetThemes();
 
     const active = new Set<EventListenerOrEventListenerObject>();
     stubDescriptor(document, 'fonts', { value: { addEventListener: (_: string, fn: EventListenerOrEventListenerObject) => active.add(fn), removeEventListener: (_: string, fn: EventListenerOrEventListenerObject) => active.delete(fn) }, writable: true });

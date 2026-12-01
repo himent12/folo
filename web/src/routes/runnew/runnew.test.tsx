@@ -33,6 +33,7 @@ async function start(api: MockApi, target: HTMLElement): Promise<TrainConfig> {
   const create = vi.spyOn(api, 'createRun');
   await submitForm(target);
   await until(() => create.mock.calls.length, 'the request');
+  expect(create).toHaveBeenCalledTimes(1);
   return create.mock.calls[0]![0];
 }
 
@@ -144,7 +145,10 @@ describe('New run components: DatasetSection, ModelSection, WhyLine, EstimateFig
     const t2 = await until(() => { const el = q<HTMLInputElement>('[data-auto-batch-toggle]', tRun); return el && !el.disabled ? el : null; }, 'enabled auto-batch toggle');
     t2.checked = true; t2.dispatchEvent(new Event('change', { bubbles: true })); flush();
     expect(q('.cli code', tRun)?.textContent).toContain('--set auto_batch=true');
-    const payload = await start(api, tRun);
+    const create = vi.spyOn(api, 'createRun');
+    await submitForm(tRun);
+    expect(create).toHaveBeenCalledTimes(1);
+    const payload = create.mock.calls[0]![0];
     expect([payload.batch, 'auto_batch' in payload]).toEqual([16, false]);
   });
 
@@ -336,7 +340,7 @@ describe('New run async Start guards, cloud hours edit, and pickWeights folo2 re
     router.route = parse('#/datasets'); flush();
     await answered(ans1);
     expect(wentToRun()).toBe(false);
-    first.unmount();
+    resetSubcase();
 
     const second = await open();
     const ans2 = await startHeld(second.api, second.target);
