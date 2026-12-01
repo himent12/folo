@@ -1,12 +1,8 @@
-/**
- * How tight are its correct boxes? (docs/BENCH.md, Localization): the IoU of every correct detection with its true
- * box, as a histogram in tenths from 0.5 (where a detection starts counting as right) to 1, the mean marked; the axis
- * is that mean rescaled from 0.5–1 to 0–1.
- */
+/** Entry localization section: matched-box IoU histogram (0.5–1.0 in 0.05 bins) and mean-IoU axis readout. */
 import { computed, css } from 'fw';
 import type { BenchResult } from '$lib/api/types';
-import Histogram from '$lib/charts/Histogram.tsx';
 import { localizationAxis } from '$lib/bench/score';
+import Histogram from '$lib/charts/Histogram.tsx';
 import { num } from '$lib/format';
 import Panel from '$lib/ui/Panel';
 
@@ -43,18 +39,9 @@ export default function LocalizationSection(props: LocalizationSectionProps) {
         </div>
         <aside class="read">
           <dl class="kv">
-            <div>
-              <dt>Mean IoU</dt>
-              <dd class="num">{loc.get().mean_iou !== null ? num(loc.get().mean_iou!, 2) : '—'}</dd>
-            </div>
-            <div>
-              <dt>Localization axis</dt>
-              <dd class="num">{num(localizationAxis(loc.get().mean_iou), 2)}</dd>
-            </div>
-            <div>
-              <dt>Correct boxes</dt>
-              <dd class="num">{num(loc.get().matches)}</dd>
-            </div>
+            <div><dt>Mean IoU</dt><dd class="num">{loc.get().mean_iou !== null ? num(loc.get().mean_iou!, 2) : '—'}</dd></div>
+            <div><dt>Localization axis</dt><dd class="num">{num(localizationAxis(loc.get().mean_iou), 2)}</dd></div>
+            <div><dt>Correct boxes</dt><dd class="num">{num(loc.get().matches)}</dd></div>
           </dl>
           <p class="how">
             A detection counts as right from IoU 0.5; the further right the mass sits, the tighter its boxes. The axis rescales the mean from 0.5–1 to
@@ -67,50 +54,16 @@ export default function LocalizationSection(props: LocalizationSectionProps) {
 }
 
 css`
-  .loc {
-    display: grid;
-    grid-template-columns: minmax(0, 8fr) minmax(0, 4fr);
-    gap: var(--space-4) var(--space-8);
-    align-items: start;
-  }
-  .chart {
-    min-width: 0;
-  }
-  .read {
-    display: grid;
-    gap: var(--space-3);
-  }
-  .kv {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-3);
-  }
-  .kv div {
-    display: grid;
-    gap: 2px;
-  }
-  .kv dt {
-    font-size: var(--type-sm-size);
-    color: var(--text-tertiary);
-  }
-  .kv dd {
-    font-size: var(--type-lg-size);
-    line-height: var(--type-lg-line);
-    font-weight: var(--weight-semibold);
-  }
-  .how,
-  .none {
-    font-size: var(--type-sm-size);
-    line-height: var(--type-sm-line);
-    color: var(--text-tertiary);
-    max-inline-size: var(--measure);
-  }
-  .none {
-    color: var(--text-secondary);
-  }
+  .loc { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4) var(--space-8); align-items: start; }
+  .chart { min-width: 0; }
+  .read { display: grid; gap: var(--space-3); }
+  .kv { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
+  .kv div { display: grid; gap: 2px; }
+  .kv dt { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .kv dd { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
+  .how, .none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); max-inline-size: var(--measure); }
+  .none { color: var(--text-secondary); }
   @media (max-width: 1023px) {
-    .loc {
-      grid-template-columns: minmax(0, 1fr);
-    }
+    .loc { grid-template-columns: minmax(0, 1fr); }
   }
 `;

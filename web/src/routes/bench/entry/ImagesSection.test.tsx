@@ -73,7 +73,7 @@ describe('ImagesSection: Per-Image Error-Analysis Explorer', () => {
   });
 
   it('exports filtered FP/FN error-analysis CSV and JSON from ImagesSection and disables export when no errors exist', async () => {
-    const dl = captureDownloads();
+    const dl = captureDownloads(env);
     env.mount(() => <ImagesSection bench={BENCH} entry={ENTRY} accuracy={ACCURACY} />);
     await waitUntil(() => env.target.querySelectorAll('#images .tile:not(.sk)').length === 3, 'all 3 tiles loaded');
 

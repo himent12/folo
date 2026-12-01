@@ -1,11 +1,8 @@
-// The command palette's "Theme: <name>" commands (design/THEMES.md, Choosing a theme): one per theme of either mode,
-// custom themes included, in Settings' order. Each is offered for a query only ("theme", "midnight", "light theme"),
-// so they never crowd the open palette; the theme on screen says so. Choosing one is `prefs.useTheme`: it takes its
-// mode's slot and, under Dark or Light, switches the mode to its own.
-
+// Command palette "Theme: <name>" commands for built-in and custom themes across dark and light modes.
 import SunMoon from '$icons/sun-moon';
 import { prefs } from '$lib/prefs';
 
+/** Returns scoped command palette entries for every dark and light theme. */
 export function themeCommands() {
   const active = prefs.activeTheme.id;
   return (['dark', 'light'] as const).flatMap((mode) =>

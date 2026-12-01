@@ -1,15 +1,6 @@
-// Web Worker that reads, parses, and validates an external benchmark predictions JSON file off the UI thread,
-// keeping parsed predictions inside the worker and serving bounded upload parts on demand so large files never
-// block the UI thread during structured cloning.
+// Web Worker parsing and validating external benchmark predictions off the UI thread and serving bounded parts.
 import type { BenchPrediction } from '../api/types';
-import {
-  estimateBytes,
-  PART_BYTES,
-  parseAndCheckPredictions,
-  partsOf,
-  type PredictionContext,
-  type PredictionSummary,
-} from './external';
+import { PART_BYTES, parseAndCheckPredictions, partitionPredictions, type PredictionContext, type PredictionSummary } from './external';
 
 /** Request sent from the main thread to the external predictions parser worker. */
 export type ExternalWorkerRequest =
@@ -30,11 +21,9 @@ export interface ExternalWorkerScope {
   postMessage(message: ExternalWorkerResponse): void;
 }
 
-/**
- * Creates a stateful message handler for one worker instance.
- * Validated predictions stay in the worker (grouped into bounded parts when large) so only the tiny
- * summary crosses threads on parse, and bounded parts are transferred on demand when submitting.
- */
+const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Creates a stateful message handler for one worker instance that retains validated predictions and streams parts. */
 export function createExternalWorkerHandler(): (req: ExternalWorkerRequest) => Promise<ExternalWorkerResponse> {
   let storedSmall: BenchPrediction[] | null = null;
   let storedParts: BenchPrediction[][] | null = null;
@@ -44,105 +33,45 @@ export function createExternalWorkerHandler(): (req: ExternalWorkerRequest) => P
       storedSmall = null;
       storedParts = null;
       let text: string;
-      try {
-        text = await req.file.text();
-      } catch {
-        return { type: 'error', id: req.id, kind: 'read' };
-      }
+      try { text = await req.file.text(); } catch { return { type: 'error', id: req.id, kind: 'read' }; }
       try {
         const check = parseAndCheckPredictions(text, req.ctx);
         if (!check.ok) return { type: 'parsed', id: req.id, ok: false, error: check.error };
-        const maxPartBytes = req.maxPartBytes ?? PART_BYTES;
-        if (estimateBytes(check.predictions) > maxPartBytes) {
-          storedParts = partsOf(check.predictions, req.ctx.plan, maxPartBytes);
-          return {
-            type: 'parsed',
-            id: req.id,
-            ok: true,
-            summary: check.summary,
-            totalRecords: check.predictions.length,
-            partsCount: storedParts.length,
-          };
-        }
-        storedSmall = check.predictions;
-        return {
-          type: 'parsed',
-          id: req.id,
-          ok: true,
-          summary: check.summary,
-          totalRecords: check.predictions.length,
-          partsCount: 0,
-        };
+        const { small, parts } = partitionPredictions(check.predictions, req.ctx.plan, req.maxPartBytes ?? PART_BYTES);
+        storedSmall = small;
+        storedParts = parts;
+        return { type: 'parsed', id: req.id, ok: true, summary: check.summary, totalRecords: check.predictions.length, partsCount: parts?.length ?? 0 };
       } catch (err) {
-        return {
-          type: 'error',
-          id: req.id,
-          kind: 'parse',
-          message: err instanceof Error ? err.message : String(err),
-        };
+        return { type: 'error', id: req.id, kind: 'parse', message: errMsg(err) };
       }
     }
-
     if (req.type === 'get-all') {
-      if (!storedSmall) {
-        return { type: 'error', id: req.id, kind: 'state', message: 'Validated predictions are not available.' };
-      }
-      return { type: 'predictions', id: req.id, predictions: storedSmall };
+      return storedSmall ? { type: 'predictions', id: req.id, predictions: storedSmall } : { type: 'error', id: req.id, kind: 'state', message: 'Validated predictions are not available.' };
     }
-
     if (req.type === 'get-part') {
       const part = storedParts?.[req.index];
-      if (!part) {
-        return { type: 'error', id: req.id, kind: 'state', message: `Prediction part ${req.index} is not available.` };
-      }
-      return { type: 'predictions', id: req.id, predictions: part };
+      return part ? { type: 'predictions', id: req.id, predictions: part } : { type: 'error', id: req.id, kind: 'state', message: `Prediction part ${req.index} is not available.` };
     }
-
     return { type: 'error', id: (req as { id?: number }).id ?? 0, kind: 'state', message: 'Unknown worker request.' };
   };
 }
 
-/**
- * Runs one worker request and posts the reply safely: if `scope.postMessage` throws (e.g. structured-clone
- * RangeError/DataCloneError), catches it and posts a small transport-error reply so the caller never hangs.
- */
+/** Runs one worker request and posts the reply safely, falling back to a transport error reply if `postMessage` throws. */
 export async function dispatchExternalWorkerMessage(
   scope: Pick<ExternalWorkerScope, 'postMessage'>,
   handler: (req: ExternalWorkerRequest) => Promise<ExternalWorkerResponse>,
   req: ExternalWorkerRequest,
 ): Promise<void> {
   let res: ExternalWorkerResponse;
-  try {
-    res = await handler(req);
-  } catch (err) {
-    res = {
-      type: 'error',
-      id: req.id,
-      kind: 'parse',
-      message: err instanceof Error ? err.message : String(err),
-    };
-  }
-  try {
-    scope.postMessage(res);
-  } catch (err) {
-    try {
-      scope.postMessage({
-        type: 'error',
-        id: req.id,
-        kind: 'transport',
-        message: err instanceof Error ? err.message : String(err),
-      });
-    } catch {
-      // Worker channel is already broken or closed.
-    }
+  try { res = await handler(req); } catch (err) { res = { type: 'error', id: req.id, kind: 'parse', message: errMsg(err) }; }
+  try { scope.postMessage(res); }
+  catch (err) {
+    try { scope.postMessage({ type: 'error', id: req.id, kind: 'transport', message: errMsg(err) }); } catch { /* channel closed */ }
   }
 }
 
-// Register the message listener only when executing inside a Web Worker global scope.
 if (typeof document === 'undefined' && typeof self !== 'undefined' && typeof self.postMessage === 'function') {
   const scope = self as unknown as ExternalWorkerScope;
   const handler = createExternalWorkerHandler();
-  scope.addEventListener('message', (ev) => {
-    void dispatchExternalWorkerMessage(scope, handler, ev.data);
-  });
+  scope.addEventListener('message', (ev) => void dispatchExternalWorkerMessage(scope, handler, ev.data));
 }
