@@ -92,12 +92,14 @@ fn tiled_prediction_is_batch_invariant_across_f32_int8_o2o_and_merge_modes() {
 
     let pred_o2o = v1_pred(3, HeadMode::O2o, 29, true, pcfg(64, 0.0, 20));
     let o2o_a = pred_o2o.predict_tiled(&img, &TileConfig { tile_batch: 1, ..base_cfg.clone() }).unwrap();
+    let cfg_o2o_b = TileConfig { tile_batch: 8, ..base_cfg };
     let t0 = std::time::Instant::now();
-    let o2o_b = pred_o2o.predict_tiled(&img, &TileConfig { tile_batch: 8, ..base_cfg }).unwrap();
+    let o2o_b = pred_o2o.predict_tiled(&img, &cfg_o2o_b).unwrap();
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
     assert!(
         !o2o_a.detections.is_empty()
             && o2o_a.detections == o2o_b.detections
-            && o2o_b.timing.total_ms <= t0.elapsed().as_secs_f64() * 1e3 + 1.0
+            && o2o_b.timing.total_ms <= wall_ms + 1.0
     );
     assert!(o2o_a.detections.iter().all(|d| d.class < 3));
     assert_in_bounds(&o2o_a.detections, 192, 128, 0.0);
@@ -184,18 +186,15 @@ fn batched_sahi_uniform_mixed_timing_and_gpu_parity() {
         let singles: Vec<_> =
             uniform.iter().map(|im| pred_rect.predict_tiled(im, &base_cfg).unwrap()).collect();
         for tb in [1usize, 3, 8, 16] {
+            let cfg = TileConfig { tile_batch: tb, ..base_cfg.clone() };
             let t0 = std::time::Instant::now();
-            let batch = pred_rect
-                .predict_batch_tiled(&uniform, &TileConfig { tile_batch: tb, ..base_cfg.clone() })
-                .unwrap();
+            let batch = pred_rect.predict_batch_tiled(&uniform, &cfg).unwrap();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             assert!(
                 batch.len() == uniform.len()
                     && batch.iter().zip(&singles).all(|(g, w)| g.detections == w.detections)
             );
-            assert!(
-                batch.iter().map(|p| p.timing.total_ms).sum::<f64>()
-                    <= t0.elapsed().as_secs_f64() * 1e3 + 3.0
-            );
+            assert!(batch.iter().map(|p| p.timing.total_ms).sum::<f64>() <= wall_ms + 3.0);
         }
     }
 
@@ -213,7 +212,9 @@ fn batched_sahi_uniform_mixed_timing_and_gpu_parity() {
             ..Default::default()
         };
         for pred in [&pred_rect, &pred_sq] {
-            for (got, im) in pred.predict_batch_tiled(&mixed, &cfg).unwrap().iter().zip(&mixed) {
+            let batch = pred.predict_batch_tiled(&mixed, &cfg).unwrap();
+            assert_eq!(batch.len(), mixed.len());
+            for (got, im) in batch.iter().zip(&mixed) {
                 assert_eq!(got.detections, pred.predict_tiled(im, &cfg).unwrap().detections);
             }
         }
@@ -267,6 +268,7 @@ fn single_tile_sahi_respects_max_det_above_predict_config() {
     let tile_cfg = TileConfig { tile_width: 128, tile_height: 128, max_det: 12, ..Default::default() };
     assert_eq!(pred_small.predict_tiled(&img, &tile_cfg).unwrap().detections, want.detections);
     let batch = pred_small.predict_batch_tiled(&[img.clone(), img], &tile_cfg).unwrap();
+    assert_eq!(batch.len(), 2);
     assert_eq!((&batch[0].detections, &batch[1].detections), (&want.detections, &want.detections));
 
     // Boundary check: exact iou == merge_threshold must NOT fuse under strict `>`.
@@ -295,7 +297,9 @@ fn single_tile_sahi_respects_max_det_above_predict_config() {
     );
     let lower_cap = TileConfig { tile_width: 128, tile_height: 128, max_det: 1, ..Default::default() };
     let imgs = [rect_pattern_image(64, 64), rect_pattern_image(64, 48)];
-    for (got, im) in pred_cons.predict_batch_tiled(&imgs, &lower_cap).unwrap().iter().zip(&imgs) {
+    let capped_batch = pred_cons.predict_batch_tiled(&imgs, &lower_cap).unwrap();
+    assert_eq!(capped_batch.len(), imgs.len());
+    for (got, im) in capped_batch.iter().zip(&imgs) {
         let mut plain = pred_cons.predict(im).unwrap().detections;
         plain.truncate(1);
         assert_eq!(

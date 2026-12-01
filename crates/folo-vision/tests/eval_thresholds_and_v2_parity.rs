@@ -284,6 +284,7 @@ fn dense_vs_candidate_first_per_class_conf_bit_exact_v1_and_v2() {
         }
         let _g = no_grad();
         let (dense, lazy) = (m.forward(&x).unwrap().detections(&nms).unwrap(), lazy_dets_v1(&m, &x, &nms));
+        assert_eq!((dense.len(), lazy.len()), (x.dims()[0], x.dims()[0]), "v1 {mode:?}: batch len");
         for (i, (d, l)) in dense.iter().zip(&lazy).enumerate() {
             assert_eq!(det_bits(d), det_bits(l), "v1 {mode:?} img {i}");
         }
@@ -644,12 +645,10 @@ fn bytetrack_sequence_preserves_independent_per_class_candidate_floors() {
     let non0 = |f: &folo_vision::SequenceFrame| {
         f.tracks.iter().filter(|t| t.class_id != 0).cloned().collect::<Vec<_>>()
     };
-    for (a, b) in pred_base
-        .predict_sequence(&frames, &trk_cfg)
-        .unwrap()
-        .iter()
-        .zip(pred_c0_low.predict_sequence(&frames, &trk_cfg).unwrap())
-    {
-        assert_eq!(non0(a), non0(&b));
+    let seq_base = pred_base.predict_sequence(&frames, &trk_cfg).unwrap();
+    let seq_low = pred_c0_low.predict_sequence(&frames, &trk_cfg).unwrap();
+    assert_eq!((seq_base.len(), seq_low.len()), (frames.len(), frames.len()));
+    for (a, b) in seq_base.iter().zip(&seq_low) {
+        assert_eq!(non0(a), non0(b));
     }
 }

@@ -127,10 +127,13 @@ fn tta_is_deterministic_order_invariant_and_works_across_f32_int8_and_o2o() {
     assert!(!o2o_out.detections.is_empty() && o2o_out.detections.iter().all(|d| d.class < 3));
     assert_in_bounds(&o2o_out.detections, 128, 96, 0.0);
 
+    let imgs_b3 = vec![rect_pattern_image(96, 64); 3];
+    let flip_cfg = TtaConfig::flip_only();
     let t0 = std::time::Instant::now();
-    let b3 =
-        pred_o2o.predict_batch_tta(&vec![rect_pattern_image(96, 64); 3], &TtaConfig::flip_only()).unwrap();
-    assert!(b3.iter().map(|p| p.timing.total_ms).sum::<f64>() <= t0.elapsed().as_secs_f64() * 1e3 + 3.0);
+    let b3 = pred_o2o.predict_batch_tta(&imgs_b3, &flip_cfg).unwrap();
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(b3.len(), imgs_b3.len());
+    assert!(b3.iter().map(|p| p.timing.total_ms).sum::<f64>() <= wall_ms + 3.0);
 }
 
 #[test]
@@ -167,18 +170,20 @@ fn multiscale_reference_parity_and_noflip_and_tile_option_paths() {
     let mut img2 = rect_pattern_image(128, 96);
     img2.fill_rect(30, 10, 70, 50, [60, 180, 240]);
     let batch2 = [img.clone(), img2];
-    for (p, im) in pred64.predict_batch_tta(&batch2, &noflip_ms).unwrap().iter().zip(&batch2) {
+    let noflip_batch = pred64.predict_batch_tta(&batch2, &noflip_ms).unwrap();
+    assert_eq!(noflip_batch.len(), batch2.len());
+    for (p, im) in noflip_batch.iter().zip(&batch2) {
         assert_eq!(p.detections, pred64.predict_tta(im, &noflip_ms).unwrap().detections);
     }
-    assert_eq!(pred64.predict_batch_tta(&batch2[..1], &ms_flip).unwrap()[0].detections, got.detections);
+    let ms_b1 = pred64.predict_batch_tta(&batch2[..1], &ms_flip).unwrap();
+    assert_eq!(ms_b1.len(), 1);
+    assert_eq!(ms_b1[0].detections, got.detections);
 
     let single_view = TtaConfig { hflip: false, scales: vec![1.0], max_det: Some(4), ..Default::default() };
-    for (fast, direct) in pred64
-        .predict_batch_tta(&batch2, &single_view)
-        .unwrap()
-        .iter()
-        .zip(pred64.predict_batch(&batch2).unwrap())
-    {
+    let fast_batch = pred64.predict_batch_tta(&batch2, &single_view).unwrap();
+    let direct_batch = pred64.predict_batch(&batch2).unwrap();
+    assert_eq!((fast_batch.len(), direct_batch.len()), (batch2.len(), batch2.len()));
+    for (fast, direct) in fast_batch.iter().zip(&direct_batch) {
         assert_eq!(fast.detections, direct.detections[..direct.detections.len().min(4)]);
     }
 
@@ -189,12 +194,10 @@ fn multiscale_reference_parity_and_noflip_and_tile_option_paths() {
         pred64.predict_with_options(&img, &tile_opts).unwrap().detections,
         pred64.predict_tiled(&img, &tile_cfg).unwrap().detections
     );
-    for (a, b) in pred64
-        .predict_batch_with_options(&batch2, &tile_opts)
-        .unwrap()
-        .iter()
-        .zip(pred64.predict_batch_tiled(&batch2, &tile_cfg).unwrap())
-    {
+    let opt_batch = pred64.predict_batch_with_options(&batch2, &tile_opts).unwrap();
+    let tile_batch = pred64.predict_batch_tiled(&batch2, &tile_cfg).unwrap();
+    assert_eq!((opt_batch.len(), tile_batch.len()), (batch2.len(), batch2.len()));
+    for (a, b) in opt_batch.iter().zip(&tile_batch) {
         assert_eq!(a.detections, b.detections);
     }
     let path = dir.join("tile_opt.png");
@@ -333,6 +336,7 @@ fn single_view_tta_respects_max_det_above_predict_config() {
     let tta_cfg = TtaConfig { hflip: false, scales: vec![1.0], max_det: Some(12), ..Default::default() };
     assert_eq!(pred_small.predict_tta(&img, &tta_cfg).unwrap().detections, want.detections);
     let batch = pred_small.predict_batch_tta(&[img.clone(), img.clone()], &tta_cfg).unwrap();
+    assert_eq!(batch.len(), 2);
     assert_eq!((&batch[0].detections, &batch[1].detections), (&want.detections, &want.detections));
 
     let pred_cons = v1_pred(
@@ -344,7 +348,9 @@ fn single_view_tta_respects_max_det_above_predict_config() {
     );
     let lower_tta = TtaConfig { hflip: false, scales: vec![1.0], max_det: Some(1), ..Default::default() };
     let imgs = [img, rect_pattern_image(64, 48)];
-    for (got, im) in pred_cons.predict_batch_tta(&imgs, &lower_tta).unwrap().iter().zip(&imgs) {
+    let capped_batch = pred_cons.predict_batch_tta(&imgs, &lower_tta).unwrap();
+    assert_eq!(capped_batch.len(), imgs.len());
+    for (got, im) in capped_batch.iter().zip(&imgs) {
         let mut plain = pred_cons.predict(im).unwrap().detections;
         plain.truncate(1);
         assert_eq!(

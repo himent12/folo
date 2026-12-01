@@ -44,6 +44,7 @@ fn parse_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
         })
         .collect();
     let logits: Vec<Vec<f32>> = im["logits"].as_array().unwrap().iter().map(json_f32s).collect();
+    assert_eq!((logits.len(), boxes.len()), (strides.len(), strides.len()));
     let prec = logits.iter().zip(&strides).map(|(l, &st)| side_precisions(l, rm, st)).collect();
     let ent = logits.iter().map(|l| dfl_entropy(l, rm)).collect();
     let mut scores = vec![0f32; boxes.len() * nc];
@@ -94,6 +95,7 @@ fn dfl_fusion_matches_the_python_reference() {
             &NmsConfig { fusion: BoxFusion::None, ..cfg.clone() },
         );
         assert_eq!(got.len(), want.len(), "{}: detections", data.file);
+        assert_eq!(plain.len(), want.len(), "{}: plain detections", data.file);
         for ((g, w), p) in got.iter().zip(&want).zip(&plain) {
             assert_eq!((g.score, g.class), (w.score, w.class), "{}: same candidates in order", data.file);
             for (x, y) in g.bbox.to_array().into_iter().zip(w.bbox.to_array()) {
@@ -184,7 +186,9 @@ fn dfl_repulse_matches_the_python_reference() {
         ],
     ];
     let (mut worst_px, mut worst_score) = (0f32, 0f32);
-    for (im, want_list) in fx["images"].as_array().unwrap().iter().zip(expected) {
+    let images = fx["images"].as_array().unwrap();
+    assert_eq!(images.len(), expected.len());
+    for (im, want_list) in images.iter().zip(expected) {
         let data = parse_image(im, rm, nc);
         let dfl = DflInputs {
             precision: Some(&data.prec),

@@ -481,9 +481,10 @@ pub fn run_and_assert_resume_bit_exact(
     dir_b: &Path,
     tag: &str,
 ) -> (EventLog, EventLog) {
+    let epochs = cfg.epochs;
     let (opts_a, log_a) = train_opts(Some(dir_a));
     let sa = Trainer::new(cfg.clone(), data.clone(), opts_a).unwrap().run().unwrap();
-    assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, cfg.epochs), "{tag}: continuous");
+    assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, epochs), "{tag}: continuous");
     let (mut opts_b1, _) = train_opts(Some(dir_b));
     opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
     let sb1 = Trainer::new(cfg, data.clone(), opts_b1).unwrap().run().unwrap();
@@ -492,7 +493,7 @@ pub fn run_and_assert_resume_bit_exact(
     let (opts_b2, log_b2) = train_opts(Some(dir_b));
     let sb2 =
         Trainer::resume(&ckpt, data.clone(), opts_b2, ResumeOverrides::default()).unwrap().run().unwrap();
-    assert_eq!(sb2.status, RunStatus::Completed, "{tag}: resumed");
+    assert_eq!((sb2.status, sb2.epochs_completed), (RunStatus::Completed, epochs), "{tag}: resumed");
     assert_ckpts_eq(&dir_a.join("weights/last.folo"), &ckpt, tag);
     (log_a, log_b2)
 }

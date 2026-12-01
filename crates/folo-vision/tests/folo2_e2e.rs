@@ -72,7 +72,8 @@ fn folo2_trainer_ema_checkpoint_and_bit_exact_resume() {
     let (opts_a, log_a) = train_opts(Some(&dir_a));
     let mut a = Trainer::new(folo2_config(2, HeadMode::O2m), data.clone(), opts_a).unwrap();
     assert!(a.detector().is_v2() && a.model_v2().is_some() && a.ema_model_v2().is_some());
-    assert_eq!((a.run().unwrap().status, a.epochs_completed()), (RunStatus::Completed, 2));
+    let sa = a.run().unwrap();
+    assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, 2));
 
     let last_a = dir_a.join("weights/last.folo");
     assert!(last_a.exists() && dir_a.join("weights/best.folo").exists());
@@ -426,17 +427,20 @@ fn folo2_default_recipe_train_and_bit_exact_resume() {
         (a.optimizer().kind, a.optimizer().lr0),
         (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
     );
-    assert_eq!(a.run().unwrap().status, RunStatus::Completed);
+    let sa = a.run().unwrap();
+    assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, 2));
 
     let (mut opts_b1, _) = train_opts(Some(&dir_b));
     opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
-    assert_eq!(Trainer::new(cfg, data.clone(), opts_b1).unwrap().run().unwrap().status, RunStatus::Stopped);
+    let sb1 = Trainer::new(cfg, data.clone(), opts_b1).unwrap().run().unwrap();
+    assert_eq!((sb1.status, sb1.epochs_completed), (RunStatus::Stopped, 1));
 
     let ckpt = dir_b.join("weights/last.folo");
     let (opts_b2, log_b2) = train_opts(Some(&dir_b));
     let mut b2 = Trainer::resume(&ckpt, data, opts_b2, ResumeOverrides::default()).unwrap();
     assert_eq!(b2.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0);
-    assert_eq!(b2.run().unwrap().status, RunStatus::Completed);
+    let sb2 = b2.run().unwrap();
+    assert_eq!((sb2.status, sb2.epochs_completed), (RunStatus::Completed, 2));
 
     assert_ckpts_eq(&dir_a.join("weights/last.folo"), &ckpt, "folo2 default recipe");
     assert_eq!(

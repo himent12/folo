@@ -52,11 +52,25 @@ fn train_resume_parity_with_m4_options_musgd_freeze_backbone_power_ema_wiou() {
         (la.total.to_bits(), la.box_.to_bits(), la.cls.to_bits()),
         (lb.total.to_bits(), lb.box_.to_bits(), lb.cls.to_bits())
     );
-    let (ck_full, ck_split) = (
-        ModelFile::open(dir_full.join("weights/last.folo")).unwrap().checkpoint().unwrap().clone(),
-        ModelFile::open(dir_split.join("weights/last.folo")).unwrap().checkpoint().unwrap().clone(),
-    );
+    let mf_full = ModelFile::open(dir_full.join("weights/last.folo")).unwrap();
+    let mf_split = ModelFile::open(dir_split.join("weights/last.folo")).unwrap();
+    let (ck_full, ck_split) = (mf_full.checkpoint().unwrap(), mf_split.checkpoint().unwrap());
     assert_eq!((ck_full.epoch, ck_full.sched.step), (ck_split.epoch, ck_split.sched.step));
+    for purpose in [Purpose::Inference, Purpose::Training] {
+        let (m_full, _) = FoloModel::from_file(&mf_full, purpose).unwrap();
+        let (m_split, _) = FoloModel::from_file(&mf_split, purpose).unwrap();
+        let (s_full, s_split) = (m_full.state(), m_split.state());
+        assert_eq!(s_full.len(), s_split.len());
+        for (a, b) in s_full.iter().zip(s_split.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(
+                a.1.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.1.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "weight mismatch after resume ({purpose:?}) on {}",
+                a.0
+            );
+        }
+    }
 }
 
 #[test]
