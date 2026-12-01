@@ -16,15 +16,10 @@ use super::{C4, Grid, recycle};
 /// branches have disparate activation scales and are decoupled to preserve full 7-bit weight precision).
 #[derive(Debug, Clone)]
 pub(super) struct PartWeights {
-    /// K steps of this part: `c_p / 4 · k · k`.
     pub(super) ks: usize,
-    /// Offset in `Rows::rows` where this part's K-rows start.
     pub(super) row_offset: usize,
-    /// `[o / 4][ks][MR]` words of four s8 weights.
     pub(super) a: Vec<i32>,
-    /// `Σ_{k ∈ part} q[o, k] · zero(k)` per output channel.
     pub(super) corr: Vec<i32>,
-    /// Per output channel weight scale for this part (input scales folded in).
     pub(super) scale: Vec<f32>,
 }
 
@@ -33,29 +28,19 @@ pub(super) struct PartWeights {
 /// bias of the epilogue. Its geometry is fixed by [`QConv::new`] / [`QConv::new_parts`].
 #[derive(Debug, Clone)]
 pub struct QConv {
-    /// Output channels (a multiple of 4).
     pub(super) o: usize,
-    /// Input channels (a multiple of 4).
     pub(super) c: usize,
-    /// Kernel size `k × k`.
     pub(super) k: usize,
-    /// Stride.
     pub(super) stride: usize,
-    /// Zero padding on each side.
     pub(super) pad: usize,
-    /// SiLU in the epilogue (else identity).
     pub(super) silu: bool,
-    /// The zero point of each input channel, which `corr` and the padding assume.
     pub(super) zeros: Vec<u8>,
-    /// Total K steps: `c / 4 · k · k`.
     pub(super) ks: usize,
-    /// One part normally, or `P` decoupled parts for multi-branch concats with mismatched activation scales.
     pub(super) parts: Vec<PartWeights>,
     pub(super) bias: Vec<f32>,
 }
 
-/// Longest reduction (`c · k²`) of a [`QConv`]: `|Σ q · x|` and `|Σ q · zero|` are each at most
-/// `127 · 255 · K`, so their difference stays inside `i32` for `K ≤ 2¹⁵`.
+/// Longest reduction (`c · k²`) of a [`QConv`]: `|Σ q · x|` and `|Σ q · zero|` stay inside `i32` for `K ≤ 2¹⁵`.
 pub const MAX_REDUCTION: usize = 1 << 15;
 /// Largest stride of a [`QConv`] (its padded copy has `stride²` phases).
 pub const MAX_STRIDE: usize = 64;
@@ -73,8 +58,7 @@ pub fn out_size(h: usize, w: usize, k: usize, stride: usize, pad: usize) -> Opti
 }
 
 /// [`out_size`] when [`conv`] also takes the buffer sizes: `n` images of `c` channels in, `o` out, and no buffer
-/// it reads or allocates (input, padded copy, `f32` output) is over `isize::MAX` bytes, the most one allocation
-/// can hold (on 32-bit targets too). `None` otherwise.
+/// it reads or allocates (input, padded copy, `f32` output) is over `isize::MAX` bytes. `None` otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn conv_size(
     n: usize,
@@ -87,7 +71,6 @@ pub fn conv_size(
     pad: usize,
 ) -> Option<(usize, usize)> {
     let (oh, ow) = out_size(h, w, k, stride, pad)?;
-    // Elements of 4 bytes (u8 codes in C4 words, or f32), at most isize::MAX bytes.
     let fits = |v: Option<usize>| v.and_then(|v| v.checked_mul(4)).is_some_and(|b| b <= isize::MAX as usize);
     let side = |v: usize| v.checked_add(pad.checked_mul(2)?)?.checked_add(stride);
     let copy = side(h).zip(side(w)).and_then(|(a, b)| a.checked_mul(b)).and_then(|v| v.checked_mul(c));
@@ -96,7 +79,6 @@ pub fn conv_size(
     (fits(copy) && fits(input) && fits(output)).then_some((oh, ow))
 }
 
-/// Pack one K-slice covering input channels `ch0..ch0 + pc` into [`PartWeights`].
 fn pack_part(w: &[f32], (o, c, taps): (usize, usize, usize), ch0: usize, part_grids: &[Grid]) -> PartWeights {
     let pc = part_grids.len();
     assert!(pc.is_multiple_of(4), "QConv part channels must be a multiple of 4, got {pc}");
@@ -104,22 +86,19 @@ fn pack_part(w: &[f32], (o, c, taps): (usize, usize, usize), ch0: usize, part_gr
     for oc in 0..o {
         let base = (oc * c + ch0) * taps;
         for (ic, g) in part_grids.iter().enumerate() {
-            let s = g.scale;
-            let row = &w[base + ic * taps..base + (ic + 1) * taps];
-            folded.extend(row.iter().map(|&v| v * s));
+            folded.extend(w[base + ic * taps..base + (ic + 1) * taps].iter().map(|&v| v * g.scale));
         }
     }
     let (q, scale) = quantize_weights(&folded, o);
     let ks = pc / 4 * taps;
-    let mut a = vec![0i32; o * ks];
-    let mut corr = vec![0i32; o];
+    let (mut a, mut corr) = (vec![0i32; o * ks], vec![0i32; o]);
     for oc in 0..o {
         let row = &q[oc * pc * taps..(oc + 1) * pc * taps];
         corr[oc] = row.iter().enumerate().map(|(i, &v)| v as i32 * part_grids[i / taps].zero as i32).sum();
         for g in 0..pc / 4 {
             for t in 0..taps {
-                let bytes = [0, 1, 2, 3].map(|j| row[(4 * g + j) * taps + t] as u8);
-                a[(oc / 4 * ks + g * taps + t) * MR + oc % 4] = i32::from_le_bytes(bytes);
+                a[(oc / 4 * ks + g * taps + t) * MR + oc % 4] =
+                    i32::from_le_bytes([0, 1, 2, 3].map(|j| row[(4 * g + j) * taps + t] as u8));
             }
         }
     }
@@ -132,13 +111,11 @@ pub fn should_decouple_parts(part_grids: &[&[Grid]]) -> bool {
     if part_grids.len() <= 1 {
         return false;
     }
-    let mut lo = f32::INFINITY;
-    let mut hi = 0.0f32;
+    let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
     for pg in part_grids {
         let m = pg.iter().map(|g| g.scale).fold(0.0f32, f32::max);
         if m > 0.0 {
-            lo = lo.min(m);
-            hi = hi.max(m);
+            (lo, hi) = (lo.min(m), hi.max(m));
         }
     }
     lo.is_finite() && hi > 1.5 * lo
@@ -146,7 +123,7 @@ pub fn should_decouple_parts(part_grids: &[&[Grid]]) -> bool {
 
 impl QConv {
     /// Quantise and pack the `[o, c, k, k]` weights `w` with `bias` for inputs whose channel `i` is on grid
-    /// `grids[i]`. `o` and `c` must be multiples of 4, and `c · k²` at most [`MAX_REDUCTION`] (the `i32` sums).
+    /// `grids[i]`. `o` and `c` must be multiples of 4, and `c · k²` at most [`MAX_REDUCTION`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         w: &[f32],
@@ -162,8 +139,7 @@ impl QConv {
 
     /// Quantise and pack `[o, c, k, k]` weights over channel-concatenated input parts (`part_grids`). When
     /// `decouple` is true (and `part_grids.len() > 1`), each part is quantised independently so a small-scale
-    /// branch is never crushed by a large-scale neighbour; at runtime, each tile runs `P` sequential VNNI passes
-    /// accumulating into a 384-byte L1 `TileF32` buffer (zero YMM spills, zero extra VNNI steps).
+    /// branch is never crushed by a large-scale neighbour.
     #[allow(clippy::too_many_arguments)]
     pub fn new_parts(
         w: &[f32],
@@ -177,30 +153,33 @@ impl QConv {
     ) -> QConv {
         assert!(
             QConv::supports((o, c, k), stride, pad),
-            "QConv: {o} → {c} channels (multiples of 4), kernel {k}, stride {stride} (1..={MAX_STRIDE}), padding \
-             {pad} (at most {MAX_PAD}), c · k² at most {MAX_REDUCTION}"
+            "QConv: {o} → {c} channels (multiples of 4), kernel {k}, stride {stride} (1..={MAX_STRIDE}), \
+             padding {pad} (at most {MAX_PAD}), c · k² at most {MAX_REDUCTION}"
         );
-        let red = c * k * k;
-        assert_eq!(Some(w.len()), red.checked_mul(o), "QConv: weight length");
+        assert_eq!(Some(w.len()), (c * k * k).checked_mul(o), "QConv: weight length");
         assert_eq!(bias.len(), o, "QConv: bias length");
-        let total_c: usize = part_grids.iter().map(|pg| pg.len()).sum();
-        assert_eq!(total_c, c, "QConv: one grid per input channel");
+        assert_eq!(
+            part_grids.iter().map(|pg| pg.len()).sum::<usize>(),
+            c,
+            "QConv: one grid per input channel"
+        );
         let taps = k * k;
-        let ks = c / 4 * taps;
         let all_grids: Vec<Grid> = part_grids.iter().flat_map(|pg| pg.iter().copied()).collect();
         let zeros: Vec<u8> = all_grids.iter().map(|g| g.zero).collect();
         let parts = if decouple && part_grids.len() > 1 {
-            let mut ps = Vec::with_capacity(part_grids.len());
             let mut ch0 = 0;
-            for pg in part_grids {
-                ps.push(pack_part(w, (o, c, taps), ch0, pg));
-                ch0 += pg.len();
-            }
-            ps
+            part_grids
+                .iter()
+                .map(|pg| {
+                    let p = pack_part(w, (o, c, taps), ch0, pg);
+                    ch0 += pg.len();
+                    p
+                })
+                .collect()
         } else {
             vec![pack_part(w, (o, c, taps), 0, &all_grids)]
         };
-        QConv { o, c, k, stride, pad, silu, zeros, ks, parts, bias: bias.to_vec() }
+        QConv { o, c, k, stride, pad, silu, zeros, ks: c / 4 * taps, parts, bias: bias.to_vec() }
     }
 
     /// Number of independently-quantised K-parts (`1` normally, `> 1` when concat scales were decoupled).
@@ -209,8 +188,8 @@ impl QConv {
     }
 
     /// Whether [`QConv::new`] takes this geometry: positive `o` and `c` multiples of 4, `k ≥ 1`, `c · k²` at most
-    /// [`MAX_REDUCTION`], stride in `1..=`[`MAX_STRIDE`], padding at most [`MAX_PAD`], and the weight buffer size
-    /// `o · c · k² · 4` fits within `isize::MAX` bytes without overflow.
+    /// [`MAX_REDUCTION`], stride in `1..=`[`MAX_STRIDE`], padding at most [`MAX_PAD`], and weight buffer fits in
+    /// `isize::MAX` bytes without overflow.
     pub fn supports((o, c, k): (usize, usize, usize), stride: usize, pad: usize) -> bool {
         o > 0
             && c > 0
@@ -286,42 +265,99 @@ impl<T> OutPtr<T> {
     }
 }
 
-/// Smallest amount of work (MACs) worth a task of its own: tuned so small/medium `20x20` and `40x40` convs
-/// split cleanly across wide hybrid P+E thread pools without E-core straggler tails.
+/// Per-channel-group `(scale_or_inv, zero)` metadata used by epilogues.
+pub(super) type GroupGrid = ([f32; MR], [i32; MR]);
+
+/// Stack-or-heap storage for `og` [`GroupGrid`] entries (avoids heap allocations for `o <= 512`).
+#[allow(clippy::large_enum_variant)]
+pub(super) enum GroupGridBuf {
+    Stack { buf: [GroupGrid; 128], len: usize },
+    Heap(Vec<GroupGrid>),
+}
+
+impl GroupGridBuf {
+    pub(super) fn from_fn(og: usize, f: impl Fn(usize) -> GroupGrid) -> Self {
+        if og <= 128 {
+            let mut buf = [([0.0; MR], [0; MR]); 128];
+            for (g, dst) in buf[..og].iter_mut().enumerate() {
+                *dst = f(g);
+            }
+            Self::Stack { buf, len: og }
+        } else {
+            Self::Heap((0..og).map(f).collect())
+        }
+    }
+    pub(super) fn as_slice(&self) -> &[GroupGrid] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+/// Validate `out` buffer lengths and prepare `(qptr, fptr, is_u8, group_out)` for [`conv`] and [`super::stem_u8`].
+pub(super) fn prepare_qout(
+    out: QOut<'_>,
+    o: usize,
+    u8_need: usize,
+    f32_need: usize,
+    label: &str,
+) -> (OutPtr<u32>, OutPtr<f32>, bool, GroupGridBuf) {
+    let og = o / 4;
+    match out {
+        QOut::U8 { data, grid } => {
+            assert!(data.len() >= u8_need, "{label}: output too short");
+            let pair = ([grid.inv(); MR], [grid.zero as i32; MR]);
+            (
+                OutPtr(data.as_mut_ptr()),
+                OutPtr(std::ptr::null_mut()),
+                true,
+                GroupGridBuf::from_fn(og, |_| pair),
+            )
+        }
+        QOut::U8PerChannel { data, grids } => {
+            assert!(data.len() >= u8_need, "{label}: output too short");
+            assert_eq!(grids.len(), o, "{label}: output grids length");
+            let gbuf = GroupGridBuf::from_fn(og, |g| {
+                let s = &grids[4 * g..4 * g + 4];
+                ([0, 1, 2, 3].map(|i| s[i].inv()), [0, 1, 2, 3].map(|i| s[i].zero as i32))
+            });
+            (OutPtr(data.as_mut_ptr()), OutPtr(std::ptr::null_mut()), true, gbuf)
+        }
+        QOut::F32 { data } => {
+            assert!(data.len() >= f32_need, "{label}: output too short");
+            (
+                OutPtr(std::ptr::null_mut()),
+                OutPtr(data.as_mut_ptr()),
+                false,
+                GroupGridBuf::Stack { buf: [([0.0; MR], [0; MR]); 128], len: 0 },
+            )
+        }
+    }
+}
+
+/// Smallest amount of work (MACs) worth a task of its own.
 pub(super) const TASK_MACS: usize = 1 << 18;
 
-/// Tests set this to split even their small convs into many tasks (0: [`TASK_MACS`]).
 #[cfg(test)]
 pub(super) static TEST_TASK_MACS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn task_macs() -> usize {
     #[cfg(test)]
-    {
-        let t = TEST_TASK_MACS.load(std::sync::atomic::Ordering::Relaxed);
-        if t > 0 {
-            return t;
-        }
+    if let t @ 1.. = TEST_TASK_MACS.load(std::sync::atomic::Ordering::Relaxed) {
+        return t;
     }
     TASK_MACS
 }
 
-/// Input bytes of one image up to which tasks split the output channels first (see [`plan`]).
 const SPLIT_CHANNELS_MAX: usize = 384 << 10;
 
-/// Task blocks `(chunks, channel groups)` per task for `n` images of `chunks` pixel chunks and `og` channel groups.
-///
-/// Tiny convs whose total work takes less on one core than waking and joining the pool run as one task per image
-/// (zero rayon wakeup barrier). Larger convs cap total tasks strictly at `3 * threads`.
-pub(super) fn plan(
+/// Compute `(max_tasks, want, per_img)` task budget from total MACs, batch `n`, and `(threads, min_macs)`.
+pub(super) fn task_budget(
     n: usize,
-    chunks: usize,
-    og: usize,
-    unit: usize,
-    input: usize,
-    min_og_blk: usize,
+    macs: usize,
     (threads, min_macs): (usize, usize),
-) -> (usize, usize) {
-    let macs = n.saturating_mul(chunks).saturating_mul(og).saturating_mul(unit);
+) -> (usize, usize, usize) {
     let serial_floor = if threads >= 16 { min_macs.saturating_mul(8) } else { min_macs.saturating_mul(2) };
     let max_tasks = (3 * threads).max(1);
     let want = if threads > 1 && macs >= serial_floor {
@@ -329,28 +365,59 @@ pub(super) fn plan(
     } else {
         n.min(threads.max(1)).max(1)
     };
-    let per_img = want.div_ceil(n);
-    let align_ch = |cb: usize| {
-        // Heuristic: `NR = 24` words = 96 bytes = 1.5 cache lines; rounding multi-task chunk blocks up to an even
-        // count aligns contiguous (e.g. 1×1) task boundaries to 192-byte (3-cache-line) multiples and reduces
-        // output-plane false sharing.
-        if cb < chunks && !cb.is_multiple_of(2) { (cb + 1).min(chunks) } else { cb }
-    };
+    (max_tasks, want, want.div_ceil(n))
+}
+
+/// Task blocks `(chunks, channel groups)` per task for `n` images of `chunks` pixel chunks and `og` channel groups.
+pub(super) fn plan(
+    n: usize,
+    chunks: usize,
+    og: usize,
+    unit: usize,
+    input: usize,
+    min_og_blk: usize,
+    budget: (usize, usize),
+) -> (usize, usize) {
+    let macs = n.saturating_mul(chunks).saturating_mul(og).saturating_mul(unit);
+    let (max_tasks, _, per_img) = task_budget(n, macs, budget);
+    let align_ch = |cb: usize| if cb < chunks && !cb.is_multiple_of(2) { (cb + 1).min(chunks) } else { cb };
     if input <= SPLIT_CHANNELS_MAX {
-        // Keep at least `min_og_blk` output groups per task (when `chunks >= 2` can supply parallelism) so
-        // `1×1` tasks amortize L1 B-panel packing across multiple output groups instead of splitting to `og_blk = 1`.
         let cap_obs = if min_og_blk > 1 && chunks >= 2 && og >= min_og_blk { og / min_og_blk } else { og };
         let og_blk = og.div_ceil(per_img.min(cap_obs).max(1));
         let obs = og.div_ceil(og_blk);
-        let max_cbs = (max_tasks / (n * obs)).max(1);
-        let want_c = ((per_img + obs / 2) / obs).clamp(1, max_cbs);
+        let want_c = ((per_img + obs / 2) / obs).clamp(1, (max_tasks / (n * obs)).max(1));
         (align_ch(chunks.div_ceil(want_c.min(chunks))), og_blk)
     } else {
         let ch_blk = align_ch(chunks.div_ceil(per_img.min(chunks)));
         let cbs = chunks.div_ceil(ch_blk);
-        let max_obs = (max_tasks / (n * cbs)).max(1);
-        let want_o = ((per_img + cbs / 2) / cbs).clamp(1, max_obs);
+        let want_o = ((per_img + cbs / 2) / cbs).clamp(1, (max_tasks / (n * cbs)).max(1));
         (ch_blk, og.div_ceil(want_o.min(og)))
+    }
+}
+
+fn validate_conv_xs(xs: &[C4<'_>], in_zeros: Option<&[&[u8]]>, n: usize, h: usize, w: usize, cv: &QConv) {
+    if let Some(zs) = in_zeros {
+        assert_eq!(xs.len(), zs.len(), "q8::conv_per_channel: zero-point slice count");
+    }
+    assert_eq!(xs.iter().map(|x| x.c).sum::<usize>(), cv.c, "q8::conv: input channels");
+    let hw = h.checked_mul(w).expect("q8::conv: h · w overflows");
+    let mut ch = 0;
+    for (i, x) in xs.iter().enumerate() {
+        x.check(n, hw);
+        if let Some(zs) = in_zeros {
+            assert_eq!(zs[i].len(), x.c, "q8::conv_per_channel: zero-point length");
+            assert_eq!(
+                &cv.zeros[ch..ch + x.c],
+                zs[i],
+                "q8::conv: input zero point differs from the weights'"
+            );
+        } else {
+            assert!(
+                cv.zeros[ch..ch + x.c].iter().all(|&z| z == x.zero),
+                "q8::conv: input zero point differs from the weights'"
+            );
+        }
+        ch += x.c;
     }
 }
 
@@ -366,19 +433,9 @@ pub fn conv(
     res: Option<(C4<'_>, Grid)>,
     out: QOut<'_>,
 ) {
-    assert_eq!(xs.iter().map(|x| x.c).sum::<usize>(), cv.c, "q8::conv: input channels");
-    let mut ch = 0;
-    for x in xs {
-        x.check(n, h.checked_mul(w).expect("q8::conv: h · w overflows"));
-        assert!(
-            cv.zeros[ch..ch + x.c].iter().all(|&z| z == x.zero),
-            "q8::conv: input zero point differs from the weights'"
-        );
-        ch += x.c;
-    }
+    validate_conv_xs(xs, None, n, h, w, cv);
     const STACK_O: usize = 256;
-    let mut res_stack = [Grid { scale: 1.0, zero: 0 }; STACK_O];
-    let mut res_heap = Vec::new();
+    let (mut res_stack, mut res_heap) = ([Grid { scale: 1.0, zero: 0 }; STACK_O], Vec::new());
     let res_pc = res.map(|(r, g)| {
         let gs: &[Grid] = if cv.o <= STACK_O {
             res_stack[..cv.o].fill(g);
@@ -406,15 +463,7 @@ pub fn conv_per_channel(
     res: Option<(C4<'_>, &[Grid])>,
     out: QOut<'_>,
 ) {
-    assert_eq!(xs.len(), in_zeros.len(), "q8::conv_per_channel: zero-point slice count");
-    assert_eq!(xs.iter().map(|x| x.c).sum::<usize>(), cv.c, "q8::conv: input channels");
-    let mut ch = 0;
-    for (x, zs) in xs.iter().zip(in_zeros) {
-        x.check(n, h.checked_mul(w).expect("q8::conv: h · w overflows"));
-        assert_eq!(zs.len(), x.c, "q8::conv_per_channel: zero-point length");
-        assert_eq!(&cv.zeros[ch..ch + x.c], *zs, "q8::conv: input zero point differs from the weights'");
-        ch += x.c;
-    }
+    validate_conv_xs(xs, Some(in_zeros), n, h, w, cv);
     conv_inner(xs, n, h, w, cv, res, out);
 }
 
@@ -428,95 +477,26 @@ fn conv_inner(
     out: QOut<'_>,
 ) {
     let (oh, ow) = cv.out_hw(h, w);
-    let sizes = conv_size(n, cv.c, cv.o, h, w, cv.k, cv.stride, cv.pad);
-    assert!(sizes.is_some(), "q8::conv: {n} × {h}×{w} overflows");
-    let ohw = oh * ow;
-    let words_n = |c: usize| n * c * ohw;
-    let og = cv.o / 4;
+    assert!(
+        conv_size(n, cv.c, cv.o, h, w, cv.k, cv.stride, cv.pad).is_some(),
+        "q8::conv: {n} × {h}×{w} overflows"
+    );
+    let (ohw, og) = (oh * ow, cv.o / 4);
     if let Some((r, gs)) = &res {
         assert_eq!(r.c, cv.o, "q8::conv: residual channels");
         assert_eq!(gs.len(), cv.o, "q8::conv: residual grids length");
         r.check(n, ohw);
     }
-    type GroupGrid = ([f32; MR], [i32; MR]);
-    const STACK_OG: usize = 128;
-    let mut out_stack: [GroupGrid; STACK_OG] = [([0.0; MR], [0; MR]); STACK_OG];
-    let out_heap;
-    let (qptr, fptr, is_u8, group_out): (OutPtr<u32>, OutPtr<f32>, bool, &[GroupGrid]) = match out {
-        QOut::U8 { data, grid } => {
-            assert!(data.len() >= words_n(og), "q8::conv: output too short");
-            let pair = ([grid.inv(); MR], [grid.zero as i32; MR]);
-            let slice: &[GroupGrid] = if og <= STACK_OG {
-                out_stack[..og].fill(pair);
-                &out_stack[..og]
-            } else {
-                out_heap = vec![pair; og];
-                &out_heap
-            };
-            (OutPtr(data.as_mut_ptr()), OutPtr(std::ptr::null_mut()), true, slice)
-        }
-        QOut::U8PerChannel { data, grids } => {
-            assert!(data.len() >= words_n(og), "q8::conv: output too short");
-            assert_eq!(grids.len(), cv.o, "q8::conv: output grids length");
-            let pair_of = |g: usize| {
-                (
-                    [
-                        grids[4 * g].inv(),
-                        grids[4 * g + 1].inv(),
-                        grids[4 * g + 2].inv(),
-                        grids[4 * g + 3].inv(),
-                    ],
-                    [
-                        grids[4 * g].zero as i32,
-                        grids[4 * g + 1].zero as i32,
-                        grids[4 * g + 2].zero as i32,
-                        grids[4 * g + 3].zero as i32,
-                    ],
-                )
-            };
-            let slice: &[GroupGrid] = if og <= STACK_OG {
-                for (g, dst) in out_stack[..og].iter_mut().enumerate() {
-                    *dst = pair_of(g);
-                }
-                &out_stack[..og]
-            } else {
-                out_heap = (0..og).map(pair_of).collect();
-                &out_heap
-            };
-            (OutPtr(data.as_mut_ptr()), OutPtr(std::ptr::null_mut()), true, slice)
-        }
-        QOut::F32 { data } => {
-            assert!(data.len() >= words_n(cv.o), "q8::conv: output too short");
-            (OutPtr(std::ptr::null_mut()), OutPtr(data.as_mut_ptr()), false, &[])
-        }
-    };
-    let mut res_stack: [GroupGrid; STACK_OG] = [([0.0; MR], [0; MR]); STACK_OG];
-    let res_heap: Vec<_>;
-    let group_res: &[GroupGrid] = match &res {
-        Some((_, gs)) => {
-            let pair_of = |g: usize| {
-                (
-                    [gs[4 * g].scale, gs[4 * g + 1].scale, gs[4 * g + 2].scale, gs[4 * g + 3].scale],
-                    [
-                        gs[4 * g].zero as i32,
-                        gs[4 * g + 1].zero as i32,
-                        gs[4 * g + 2].zero as i32,
-                        gs[4 * g + 3].zero as i32,
-                    ],
-                )
-            };
-            if og <= STACK_OG {
-                for (g, dst) in res_stack[..og].iter_mut().enumerate() {
-                    *dst = pair_of(g);
-                }
-                &res_stack[..og]
-            } else {
-                res_heap = (0..og).map(pair_of).collect();
-                &res_heap
-            }
-        }
-        None => &[],
-    };
+    let (qptr, fptr, is_u8, group_out_buf) =
+        prepare_qout(out, cv.o, n * og * ohw, n * cv.o * ohw, "q8::conv");
+    let group_out = group_out_buf.as_slice();
+    let group_res_buf = res.as_ref().map(|(_, gs)| {
+        GroupGridBuf::from_fn(og, |g| {
+            let s = &gs[4 * g..4 * g + 4];
+            ([0, 1, 2, 3].map(|i| s[i].scale), [0, 1, 2, 3].map(|i| s[i].zero as i32))
+        })
+    });
+    let group_res = group_res_buf.as_ref().map_or(&[][..], GroupGridBuf::as_slice);
     let res_view = res.map(|(r, _)| r);
     if n == 0 || ohw == 0 || og == 0 {
         return;
@@ -593,30 +573,40 @@ fn conv_inner(
         (rayon::current_num_threads(), task_macs()),
     );
     let (cbs, obs) = (chunks.div_ceil(ch_blk), og.div_ceil(og_blk));
-    let kern = kernel();
-    let zero_corr = [0i32; MR];
-    let unit_scale = [1.0f32; MR];
-    let tasks = n * cbs * obs;
+    let (kern, zero_corr, unit_scale, tasks) = (kernel(), [0i32; MR], [1.0f32; MR], n * cbs * obs);
     let run_task = |t: usize| {
         let (img, rest) = (t / (cbs * obs), t % (cbs * obs));
         let (cb, ob) = (rest / obs, rest % obs);
-        let cb_start = cb * ch_blk;
-        let cb_end = ((cb + 1) * ch_blk).min(chunks);
-        let ob_start = ob * og_blk;
-        let ob_end = ((ob + 1) * og_blk).min(og);
+        let (cb_start, cb_end) = (cb * ch_blk, ((cb + 1) * ch_blk).min(chunks));
+        let (ob_start, ob_end) = (ob * og_blk, ((ob + 1) * og_blk).min(og));
         #[cfg(target_arch = "x86_64")]
         if let Some(isa) = fused_isa {
-            let res_img_ptr = match &res_view {
-                Some(rv) => rv.data[rv.offset + img * rv.img_stride..].as_ptr(),
-                None => std::ptr::null(),
-            };
-            let q_img_ptr = if is_u8 { qptr.at(img * og * ohw) } else { std::ptr::null_mut() };
-            let f_img_ptr = if !is_u8 { fptr.at(img * cv.o * ohw) } else { std::ptr::null_mut() };
             let (r_rows, r_n, r_wq): (&[*const u32], usize, usize) = if skip_image_rows {
                 (&[], h * w, w)
             } else {
                 let r = &rows_storage[img];
                 (&r.rows, r.n, r.wq)
+            };
+            let common = super::fused::TaskCommon {
+                bias: &cv.bias,
+                rows: r_rows,
+                r_n,
+                wq: r_wq,
+                oh,
+                ow,
+                silu: cv.silu,
+                is_u8,
+                group_out,
+                group_res,
+                res_img_ptr: res_view
+                    .as_ref()
+                    .map_or(std::ptr::null(), |rv| rv.data[rv.offset + img * rv.img_stride..].as_ptr()),
+                q_img_ptr: if is_u8 { qptr.at(img * og * ohw) } else { std::ptr::null_mut() },
+                f_img_ptr: if !is_u8 { fptr.at(img * cv.o * ohw) } else { std::ptr::null_mut() },
+                cb_start,
+                cb_end,
+                ob_start,
+                ob_end,
             };
             if single_part {
                 let p0 = &cv.parts[0];
@@ -624,9 +614,8 @@ fn conv_inner(
                     [(std::ptr::null::<u32>(), 0usize); super::fused::MAX_INLINE_1X1_PARTS];
                 let b_mode = if direct_1x1_single {
                     if xs.len() == 1 {
-                        let x0 = &xs[0];
                         super::fused::BMode::Pointwise1x1 {
-                            base: x0.data[x0.offset + img * x0.img_stride..].as_ptr(),
+                            base: xs[0].data[xs[0].offset + img * xs[0].img_stride..].as_ptr(),
                             hw: h * w,
                         }
                     } else {
@@ -639,100 +628,56 @@ fn conv_inner(
                     super::fused::BMode::Rows
                 };
                 let task = super::fused::SinglePartTask {
+                    c: common,
                     ks: p0.ks,
                     a: &p0.a,
                     corr: &p0.corr,
                     scale: &p0.scale,
-                    bias: &cv.bias,
-                    rows: r_rows,
                     b_mode,
-                    r_n,
-                    wq: r_wq,
-                    oh,
-                    ow,
-                    silu: cv.silu,
-                    is_u8,
-                    group_out,
-                    group_res,
-                    res_img_ptr,
-                    q_img_ptr,
-                    f_img_ptr,
-                    cb_start,
-                    cb_end,
-                    ob_start,
-                    ob_end,
                 };
                 // SAFETY: `isa` matches `active_isa()`; every slice and disjoint task range was validated above.
                 unsafe { super::fused::run_single_part(isa, &task) };
             } else {
-                const INLINE_PARTS: usize = 8;
-                let mut stack_parts: [std::mem::MaybeUninit<super::fused::PartSlice<'_>>; INLINE_PARTS] =
-                    [const { std::mem::MaybeUninit::uninit() }; INLINE_PARTS];
-                let heap_parts: Vec<super::fused::PartSlice<'_>>;
-                let part_slices: &[super::fused::PartSlice<'_>] = if cv.parts.len() <= INLINE_PARTS {
-                    for (i, p) in cv.parts.iter().enumerate() {
-                        stack_parts[i].write(super::fused::PartSlice {
-                            ks: p.ks,
-                            row_offset: p.row_offset,
-                            a: &p.a,
-                            corr: &p.corr,
-                            scale: &p.scale,
-                            b_base: if direct_1x1_multi {
-                                let x = &xs[i];
-                                x.data[x.offset + img * x.img_stride..].as_ptr()
-                            } else {
-                                std::ptr::null()
-                            },
-                        });
+                let make_slice = |i: usize| {
+                    let p = &cv.parts[i];
+                    super::fused::PartSlice {
+                        ks: p.ks,
+                        row_offset: p.row_offset,
+                        a: &p.a,
+                        corr: &p.corr,
+                        scale: &p.scale,
+                        b_base: if direct_1x1_multi {
+                            xs[i].data[xs[i].offset + img * xs[i].img_stride..].as_ptr()
+                        } else {
+                            std::ptr::null()
+                        },
+                    }
+                };
+                let (mut stack_parts, heap_parts) =
+                    ([const { std::mem::MaybeUninit::uninit() }; 8], Vec::new());
+                let part_slices: &[super::fused::PartSlice<'_>] = if cv.parts.len() <= 8 {
+                    for (i, dst) in stack_parts.iter_mut().enumerate().take(cv.parts.len()) {
+                        dst.write(make_slice(i));
                     }
                     // SAFETY: elements `0..cv.parts.len()` were just initialized above.
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            stack_parts.as_ptr() as *const super::fused::PartSlice<'_>,
-                            cv.parts.len(),
-                        )
-                    }
+                    unsafe { std::slice::from_raw_parts(stack_parts.as_ptr() as *const _, cv.parts.len()) }
                 } else {
-                    heap_parts = cv
-                        .parts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| super::fused::PartSlice {
-                            ks: p.ks,
-                            row_offset: p.row_offset,
-                            a: &p.a,
-                            corr: &p.corr,
-                            scale: &p.scale,
-                            b_base: if direct_1x1_multi {
-                                let x = &xs[i];
-                                x.data[x.offset + img * x.img_stride..].as_ptr()
-                            } else {
-                                std::ptr::null()
-                            },
-                        })
-                        .collect();
-                    &heap_parts
+                    let mut v = heap_parts;
+                    v.extend((0..cv.parts.len()).map(make_slice));
+                    // Leak-free: bind via `run_multi_part` right below.
+                    let task = super::fused::MultiPartTask {
+                        c: common,
+                        parts: &v,
+                        pointwise_hw: if direct_1x1_multi { h * w } else { 0 },
+                    };
+                    // SAFETY: `isa` matches `active_isa()`; bounds validated above.
+                    unsafe { super::fused::run_multi_part(isa, &task) };
+                    return;
                 };
                 let task = super::fused::MultiPartTask {
+                    c: common,
                     parts: part_slices,
-                    bias: &cv.bias,
-                    rows: r_rows,
                     pointwise_hw: if direct_1x1_multi { h * w } else { 0 },
-                    r_n,
-                    wq: r_wq,
-                    oh,
-                    ow,
-                    silu: cv.silu,
-                    is_u8,
-                    group_out,
-                    group_res,
-                    res_img_ptr,
-                    q_img_ptr,
-                    f_img_ptr,
-                    cb_start,
-                    cb_end,
-                    ob_start,
-                    ob_end,
                 };
                 // SAFETY: `isa` matches `active_isa()`; every slice and disjoint task range was validated above.
                 unsafe { super::fused::run_multi_part(isa, &task) };
@@ -740,13 +685,10 @@ fn conv_inner(
             return;
         }
         let r = &rows_storage[img];
-        let mut acc: Tile = [[0; NR]; MR];
-        let mut resw = [0u32; NR];
-        let mut qw = [0u32; NR];
-        let mut fv = [[0f32; NR]; MR];
+        let (mut acc, mut tile_f32): (Tile, TileF32) = ([[0; NR]; MR], [[0.0; NR]; MR]);
+        let (mut resw, mut qw, mut fv) = ([0u32; NR], [0u32; NR], [[0f32; NR]; MR]);
         for chunk in cb_start..cb_end {
-            let col = chunk * NR;
-            let cols = NR.min(r.n - col);
+            let (col, cols) = (chunk * NR, NR.min(r.n - chunk * NR));
             let (oy0, ox0) = (col / r.wq, col % r.wq);
             let contiguous = cols == NR && (r.wq == ow || (oy0 < oh && ox0 + NR <= ow));
             let mut pix = [usize::MAX; NR];
@@ -765,13 +707,6 @@ fn conv_inner(
                 }
             }
             for g in ob_start..ob_end {
-                let out_kind = if is_u8 {
-                    let (inv, zero) = &group_out[g];
-                    Out::U8 { inv, zero }
-                } else {
-                    Out::F32
-                };
-                let res_opt = res_view.as_ref().map(|_| (&group_res[g].0, &group_res[g].1));
                 let res_direct_ptr = if let Some(rv) = &res_view {
                     let base = rv.offset + img * rv.img_stride + g * ohw;
                     if contiguous {
@@ -785,41 +720,18 @@ fn conv_inner(
                 } else {
                     std::ptr::null()
                 };
-                if single_part {
+                let (corr, scale): (&[i32; MR], &[f32; MR]) = if single_part {
                     let p0 = &cv.parts[0];
-                    // SAFETY: the panel holds `ks · MR` words; every row has `col + NR` readable words.
+                    // SAFETY: panel holds `ks · MR` words; every row has `col + NR` readable words.
                     unsafe { kern(p0.ks, p0.a[g * p0.ks * MR..].as_ptr(), r.rows.as_ptr(), col, &mut acc) };
-                    let e = Epi {
-                        corr: p0.corr[4 * g..4 * g + 4].try_into().unwrap(),
-                        scale: p0.scale[4 * g..4 * g + 4].try_into().unwrap(),
-                        bias: cv.bias[4 * g..4 * g + 4].try_into().unwrap(),
-                        silu: cv.silu,
-                        res: res_opt,
-                        out: out_kind,
-                    };
-                    if is_u8 && contiguous {
-                        let at = (img * og + g) * ohw + pix[0];
-                        // SAFETY: disjoint `NR`-word slice in `qptr`; `res_direct_ptr` valid for `NR` words when `res` is Some.
-                        unsafe { e.apply_full_u8_direct(&acc, res_direct_ptr, qptr.at(at)) };
-                        continue;
-                    }
-                    if let Some(rv) = &res_view
-                        && contiguous
-                    {
-                        let base = rv.offset + img * rv.img_stride + g * ohw;
-                        resw.copy_from_slice(&rv.data[base + pix[0]..base + pix[0] + NR]);
-                    }
-                    if cols == NR {
-                        e.apply_full(&acc, &resw, &mut qw, &mut fv);
-                    } else {
-                        e.apply(&acc, cols, &resw, &mut qw, &mut fv);
-                    }
+                    (
+                        p0.corr[4 * g..4 * g + 4].try_into().unwrap(),
+                        p0.scale[4 * g..4 * g + 4].try_into().unwrap(),
+                    )
                 } else {
-                    // Register-safe sequential per-part VNNI accumulation into L1-resident `tile_f32` (384 B).
-                    let mut tile_f32: TileF32 = [[0.0; NR]; MR];
+                    tile_f32 = [[0.0; NR]; MR];
                     for part in &cv.parts {
-                        // SAFETY: each part's panel holds `part.ks · MR` words and `rows[row_offset..]` has
-                        // `part.ks` valid row pointers with `col + NR` readable words.
+                        // SAFETY: each part's panel and row slice have validated extents.
                         unsafe {
                             kern(
                                 part.ks,
@@ -836,31 +748,43 @@ fn conv_inner(
                             &mut tile_f32,
                         );
                     }
-                    let e = Epi {
-                        corr: &zero_corr,
-                        scale: &unit_scale,
-                        bias: cv.bias[4 * g..4 * g + 4].try_into().unwrap(),
-                        silu: cv.silu,
-                        res: res_opt,
-                        out: out_kind,
-                    };
-                    if is_u8 && contiguous {
-                        let at = (img * og + g) * ohw + pix[0];
-                        // SAFETY: disjoint `NR`-word slice in `qptr`; `res_direct_ptr` valid for `NR` words when `res` is Some.
-                        unsafe { e.apply_f32_full_u8_direct(&tile_f32, res_direct_ptr, qptr.at(at)) };
-                        continue;
-                    }
-                    if let Some(rv) = &res_view
-                        && contiguous
-                    {
-                        let base = rv.offset + img * rv.img_stride + g * ohw;
-                        resw.copy_from_slice(&rv.data[base + pix[0]..base + pix[0] + NR]);
-                    }
-                    if cols == NR {
-                        e.apply_f32_full(&tile_f32, &resw, &mut qw, &mut fv);
+                    (&zero_corr, &unit_scale)
+                };
+                let e = Epi {
+                    corr,
+                    scale,
+                    bias: cv.bias[4 * g..4 * g + 4].try_into().unwrap(),
+                    silu: cv.silu,
+                    res: res_view.as_ref().map(|_| (&group_res[g].0, &group_res[g].1)),
+                    out: if is_u8 {
+                        Out::U8 { inv: &group_out[g].0, zero: &group_out[g].1 }
                     } else {
-                        e.apply_f32(&tile_f32, cols, &resw, &mut qw, &mut fv);
+                        Out::F32
+                    },
+                };
+                if is_u8 && contiguous {
+                    let at = (img * og + g) * ohw + pix[0];
+                    // SAFETY: disjoint `NR`-word slice in `qptr`; `res_direct_ptr` valid when `res` is Some.
+                    unsafe {
+                        if single_part {
+                            e.apply_full_u8_direct(&acc, res_direct_ptr, qptr.at(at));
+                        } else {
+                            e.apply_f32_full_u8_direct(&tile_f32, res_direct_ptr, qptr.at(at));
+                        }
                     }
+                    continue;
+                }
+                if let Some(rv) = &res_view
+                    && contiguous
+                {
+                    let base = rv.offset + img * rv.img_stride + g * ohw;
+                    resw.copy_from_slice(&rv.data[base + pix[0]..base + pix[0] + NR]);
+                }
+                match (single_part, cols == NR) {
+                    (true, true) => e.apply_full(&acc, &resw, &mut qw, &mut fv),
+                    (true, false) => e.apply(&acc, cols, &resw, &mut qw, &mut fv),
+                    (false, true) => e.apply_f32_full(&tile_f32, &resw, &mut qw, &mut fv),
+                    (false, false) => e.apply_f32(&tile_f32, cols, &resw, &mut qw, &mut fv),
                 }
                 if is_u8 {
                     let base = (img * og + g) * ohw;
@@ -870,19 +794,20 @@ fn conv_inner(
                             unsafe { *qptr.at(base + px) = qw[j] };
                         }
                     }
-                } else if contiguous {
-                    for (rr, row) in fv.iter().enumerate() {
-                        let at = (img * cv.o + 4 * g + rr) * ohw + pix[0];
-                        // SAFETY: the NR values at `at` are this task's own outputs, inside `data`.
-                        unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), fptr.at(at), NR) };
-                    }
                 } else {
                     for (rr, row) in fv.iter().enumerate() {
                         let base = (img * cv.o + 4 * g + rr) * ohw;
-                        for (j, &px) in pix.iter().enumerate().take(cols) {
-                            if px != usize::MAX {
-                                // SAFETY: as above, for the f32 output.
-                                unsafe { *fptr.at(base + px) = row[j] };
+                        if contiguous {
+                            // SAFETY: the NR values at `base + pix[0]` are this task's own outputs.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(row.as_ptr(), fptr.at(base + pix[0]), NR)
+                            };
+                        } else {
+                            for (j, &px) in pix.iter().enumerate().take(cols) {
+                                if px != usize::MAX {
+                                    // SAFETY: as above, for the f32 output.
+                                    unsafe { *fptr.at(base + px) = row[j] };
+                                }
                             }
                         }
                     }
@@ -891,11 +816,9 @@ fn conv_inner(
         }
     };
     if tasks <= 1 {
-        (0..tasks).for_each(run_task);
+        (0..tasks).for_each(run_task)
     } else {
-        crate::cpu::par_for(tasks, &run_task);
-    }
-    for r in rows_storage {
-        recycle(r.buf);
-    }
+        crate::cpu::par_for(tasks, &run_task)
+    };
+    rows_storage.into_iter().for_each(|r| recycle(r.buf));
 }
