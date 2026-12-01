@@ -1,9 +1,8 @@
-//! Proxy mode (`folo mcp --server http://127.0.0.1:7878`): a [`Store`] that forwards to a running `folo serve`
-//! over docs/API.md, so Studio and the agent share datasets and runs. Every tool goes through the same `Store`
-//! methods as in embedded mode; only the transport differs: [`folo_client::Client`] (blocking, `http://` or
-//! `https://`, the server's `--token` when it has one). The MCP layer runs the calls on tokio's blocking pool.
+//! Proxy mode (`folo mcp --server http://127.0.0.1:7878`): a [`Store`] forwarding to a running `folo serve`
+//! over docs/API.md via [`folo_client::Client`]. The MCP layer runs these blocking calls on tokio's blocking pool.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::fmt::{Display, Write as _};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use folo_api::{
@@ -17,15 +16,16 @@ use folo_api::{
 use folo_client::{Client, encode};
 use folo_server::store::{
     AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, FEATURE_CLOUD_SPOT_RESUME,
-    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH,
-    FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery, IssueQuery, LogsQuery, MetricsQuery, PredictInput,
-    PredictSource, QueueMove, RunOptions, Store, Subscription, ThresholdCalibration, ValDiagConfig,
-    ValDiagnostics, ValExtended, check_arch_override, check_auto_batch_options, check_export_axes,
-    check_max_preempt_retries, check_val_diag_config,
+    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION,
+    FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery, IssueQuery, LogsQuery,
+    MetricsQuery, PredictInput, PredictSource, QueueMove, RunOptions, Store, Subscription,
+    ThresholdCalibration, ValDiagConfig, ValDiagnostics, ValExtended, check_arch_override,
+    check_auto_batch_options, check_export_axes, check_max_preempt_retries, check_val_diag_config,
 };
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::errors::{Error, not_implemented};
 
@@ -33,16 +33,34 @@ use crate::errors::{Error, not_implemented};
 mod wire;
 use wire::{multipart, static_content_type};
 
-/// Cached remote capability probe shared across an [`HttpStore`] and its [`HttpStore::until`] clones.
+const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run `folo mcp` without --server";
+
+type Feat = (&'static str, &'static str, &'static str);
+macro_rules! feats {
+    ($($name:ident = ($feat:expr, $what:expr, $hint:expr);)*) => {
+        $(const $name: Feat = ($feat, $what, $hint);)*
+    };
+}
+feats! {
+    F_ONNX = (FEATURE_EXPORT_ONNX_SWITCHES, "the ONNX switches (decode, dynamic, half)", "update folo serve, or export without the switches and use `folo export --format onnx`");
+    F_AXES = (FEATURE_EXPORT_DYNAMIC_AXES, "independent ONNX dynamic axes (`dynamic_batch` / `dynamic_hw`)", "update folo serve, or export with `dynamic: true` / `folo export --format onnx`");
+    F_AUTO_BATCH = (FEATURE_TRAIN_AUTO_BATCH, "GPU VRAM auto-batch (`batch: \"auto\"` / `auto_batch`)", "update folo serve, or pass an explicit integer `batch`");
+    F_AUTO_BATCH_RESUME = (FEATURE_TRAIN_AUTO_BATCH, F_AUTO_BATCH.1, "update folo serve, or omit auto-batch fields when resuming");
+    F_FOLO2 = (FEATURE_FOLO2_ARCH, "FOLO v2-Iso architectures (`folo2-*`)", "update folo serve, or use a `folo-n..folo-x` architecture");
+    F_FOLO2_RESUME = (FEATURE_FOLO2_ARCH, F_FOLO2.1, "update folo serve, or omit `arch` when resuming");
+    F_SPOT = (FEATURE_CLOUD_SPOT_RESUME, "per-run spot-preemption retries (`max_preempt_retries`)", "update folo serve, or omit `max_preempt_retries`");
+    F_SPOT_RESUME = (FEATURE_CLOUD_SPOT_RESUME, F_SPOT.1, "update folo serve, or omit `max_preempt_retries` when resuming");
+    F_PREDICT_OPTS = (FEATURE_PREDICT_OPTIONS, "SAHI tiling (`tile`) or TTA (`tta`)", "update folo serve, or run without `tile` / `tta`");
+    F_THRESHOLDS = (FEATURE_THRESHOLD_CALIBRATION, "per-class threshold calibration (`per_class_conf` / `thresholds_path`)", "update folo serve, or run without `thresholds_path` / `per_class_conf`");
+    F_VAL_DIAG = (FEATURE_VAL_DIAGNOSTICS, "validation error diagnostics (`diagnostics` / `worst`)", "update folo serve, or run `val` without `diagnostics` / `worst`");
+}
+
 #[derive(Default)]
 struct ProbeState {
-    /// Bumped by [`HttpStore::clear_probe_cache`] so an older in-flight probe never commits stale data.
     generation: u64,
     mock: Option<bool>,
     features: Option<Vec<String>>,
-    /// Cached `data_dir` reported by `GET /api/system` (`Some(None)` means the server explicitly omitted it).
     data_dir: Option<Option<String>>,
-    /// True while one caller is probing `/api/health` (and `/api/system` for legacy servers) for `features`.
     features_in_flight: bool,
     #[cfg(test)]
     waiters: usize,
@@ -54,15 +72,32 @@ struct SharedProbe {
     ready: Condvar,
 }
 
-/// Clears `features_in_flight` and wakes waiters even on error or panic.
-struct InFlightGuard<'a>(&'a SharedProbe);
+impl SharedProbe {
+    fn lock(&self) -> MutexGuard<'_, ProbeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn commit(&self, start_gen: u64, f: impl FnOnce(&mut ProbeState)) {
+        let mut s = self.lock();
+        if s.generation == start_gen {
+            f(&mut s);
+        }
+    }
+}
 
+struct InFlightGuard<'a>(&'a SharedProbe);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.features_in_flight = false;
+        self.0.lock().features_in_flight = false;
         self.0.ready.notify_all();
     }
+}
+
+#[derive(serde::Deserialize)]
+struct WireModel {
+    #[serde(flatten)]
+    model: Model,
+    #[serde(default)]
+    arch_name: Option<String>,
 }
 
 /// A [`Store`] backed by a `folo serve` HTTP API.
@@ -72,30 +107,54 @@ pub struct HttpStore {
     probe: Arc<SharedProbe>,
 }
 
-fn action(a: QueueAction) -> QueueRequest {
-    QueueRequest { action: Some(a), position: None }
-}
-
-/// A transport error as a tool error: the server's code, status and hint; a server that does not answer is `502
-/// server_unreachable`.
+/// Maps a client error to a tool error; unreachable servers report `502 server_unreachable`.
 pub(crate) fn store_error(e: folo_client::Error) -> Error {
     match e.status {
         Some(status) => Error { status, body: e.error },
-        None => Error::new(StatusCode::BAD_GATEWAY, "server_unreachable", e.error.message)
-            .hint("is `folo serve` running there? start it, or run `folo mcp` without --server"),
+        None => {
+            Error::new(StatusCode::BAD_GATEWAY, "server_unreachable", e.error.message).hint(UNREACHABLE_HINT)
+        }
     }
 }
 
+/// Rejects an empty or dot-only (`"."` / `".."`) URL path segment with `<kind>_not_found`.
+pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
+    if id.is_empty() || matches!(id, "." | "..") {
+        return Err(Error::not_found(kind, id));
+    }
+    Ok(())
+}
+
+fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
+    check_segment(kind, id)?;
+    Ok(format!("{prefix}/{}{suffix}", encode(id)))
+}
+
+fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
+    if let Some(v) = val {
+        let _ = write!(path, "&{key}={v}");
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty())
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<Value, Error> {
+    serde_json::to_value(v).map_err(|e| Error::internal(e.to_string()))
+}
+
+fn to_json_str<T: Serialize>(v: &T) -> Result<String, Error> {
+    serde_json::to_string(v).map_err(|e| Error::internal(e.to_string()))
+}
+
 impl HttpStore {
-    /// A store forwarding to `base` (e.g. `http://127.0.0.1:7878`), sending `token` to a server started with
-    /// `--token`.
+    /// A store forwarding to `base` (e.g. `http://127.0.0.1:7878`), sending `token` when set.
     pub fn new(base: &str, token: Option<&str>) -> HttpStore {
-        let client = Client::new(base).token(token.unwrap_or_default());
-        HttpStore { client, deadline: None, probe: Arc::new(SharedProbe::default()) }
+        Self::with_tls_ca(base, token, None)
     }
 
-    /// [`HttpStore::new`] optionally trusting the validated CA bundle `tls_ca` (for self-signed or private-CA
-    /// `https://` servers).
+    /// [`HttpStore::new`] optionally trusting the validated CA bundle `tls_ca`.
     pub fn with_tls_ca(base: &str, token: Option<&str>, tls_ca: Option<&folo_client::TlsCa>) -> HttpStore {
         let client = match tls_ca {
             Some(ca) => Client::with_tls_ca(base, Duration::from_secs(5), Duration::from_secs(600), ca),
@@ -113,8 +172,7 @@ impl HttpStore {
         self.client.base()
     }
 
-    /// This store with every request ending by `deadline` (`bench_entry`'s wait promises an answer by then).
-    /// Shares the cached `/api/health` and feature probe with the parent store.
+    /// This store with every request ending by `deadline`, sharing the cached capability probe.
     pub fn until(&self, deadline: Instant) -> HttpStore {
         let effective = self.deadline.map_or(deadline, |d| d.min(deadline));
         HttpStore {
@@ -124,75 +182,61 @@ impl HttpStore {
         }
     }
 
-    /// The client (the labeling tools call `/api/label` through it, `crate::label`).
+    /// The underlying HTTP client (used by `crate::label` and `crate::bench`).
     pub fn client(&self) -> &Client {
         &self.client
     }
 
-    /// Clears the cached `/api/health` and feature probe so the next capability check queries the server again.
-    /// Any probe already in flight will not repopulate the cache when it finishes.
+    /// Clears the cached `/api/health` and feature probe; in-flight probes will not repopulate it.
     pub fn clear_probe_cache(&self) {
-        let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.probe.lock();
         s.generation = s.generation.wrapping_add(1);
-        s.mock = None;
-        s.features = None;
-        s.data_dir = None;
+        (s.mock, s.features, s.data_dir) = (None, None, None);
         self.probe.ready.notify_all();
     }
 
-    /// This store, taking `features` as the server's (tests: a server of an earlier version).
     #[cfg(test)]
     pub(crate) fn assume_features(self, features: Vec<String>) -> HttpStore {
-        self.probe.state.lock().unwrap_or_else(|e| e.into_inner()).features = Some(features);
+        self.probe.lock().features = Some(features);
         self
     }
 
-    /// This store, taking `data_dir` as the server's `/api/system` `data_dir` (tests: remote proxy confinement).
     #[cfg(test)]
     pub(crate) fn assume_data_dir(self, data_dir: Option<String>) -> HttpStore {
-        self.probe.state.lock().unwrap_or_else(|e| e.into_inner()).data_dir = Some(data_dir);
+        self.probe.lock().data_dir = Some(data_dir);
         self
     }
 
-    /// The server's `data_dir` from `GET /api/system`, cached once on success (never caching transient errors).
+    /// The server's `data_dir` from `GET /api/system`, cached once on success.
     pub(crate) fn remote_data_dir(&self) -> Result<Option<String>, Error> {
         let start_gen = {
-            let s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
+            let s = self.probe.lock();
             if let Some(dir) = &s.data_dir {
                 return Ok(dir.clone());
             }
             s.generation
         };
         let dir = self.system()?.data_dir;
-        let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation == start_gen {
-            s.data_dir = Some(dir.clone());
-        }
+        self.probe.commit(start_gen, |s| s.data_dir = Some(dir.clone()));
         Ok(dir)
     }
 
-    /// Calls `GET /api/health` and updates the shared cache on success if `generation` has not been cleared
-    /// (never caching transient errors).
     fn probe_health(&self) -> Result<Health, Error> {
-        let start_gen = self.probe.state.lock().unwrap_or_else(|e| e.into_inner()).generation;
+        let start_gen = self.probe.lock().generation;
         let health: Health = self.get("/health")?;
-        let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation == start_gen {
+        self.probe.commit(start_gen, |s| {
             s.mock = Some(health.mock);
             if !health.features.is_empty() && s.features.is_none() {
                 s.features = Some(health.features.clone());
             }
-        }
+        });
         Ok(health)
     }
 
-    /// Whether the server lists `feature` (cached once per session and shared across [`Self::until`] clones,
-    /// with single-flight coordination so concurrent callers do not duplicate `/api/health` or `/api/system`
-    /// probes). `/api/health` answers without a hardware probe; only a server that predates its `features` is
-    /// asked `/api/system`, whose CPU sample once stalled a labeling call for 20 s on a loaded machine.
+    /// Whether the server lists `feature` (single-flight cached across [`Self::until`] clones).
     pub fn has_feature(&self, feature: &str) -> Result<bool, Error> {
         let start_gen = {
-            let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.probe.lock();
             loop {
                 if let Some(features) = &s.features {
                     return Ok(features.iter().any(|f| f == feature));
@@ -201,62 +245,43 @@ impl HttpStore {
                     s.features_in_flight = true;
                     break s.generation;
                 }
-                if let Some(deadline) = self.deadline {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return Err(Error::new(
+                let timeout = match self.deadline {
+                    Some(d) => Some(d.checked_duration_since(Instant::now()).ok_or_else(|| {
+                        Error::new(
                             StatusCode::BAD_GATEWAY,
                             "server_unreachable",
                             format!("timed out waiting for capability probe of {}", self.base()),
                         )
-                        .hint(
-                            "is `folo serve` running there? start it, or run `folo mcp` without --server",
-                        ));
-                    };
-                    #[cfg(test)]
-                    {
-                        s.waiters += 1;
-                    }
-                    let (guard, _) =
-                        self.probe.ready.wait_timeout(s, remaining).unwrap_or_else(|e| e.into_inner());
-                    s = guard;
-                    #[cfg(test)]
-                    {
-                        s.waiters -= 1;
-                    }
-                } else {
-                    #[cfg(test)]
-                    {
-                        s.waiters += 1;
-                    }
-                    s = self.probe.ready.wait(s).unwrap_or_else(|e| e.into_inner());
-                    #[cfg(test)]
-                    {
-                        s.waiters -= 1;
-                    }
+                        .hint(UNREACHABLE_HINT)
+                    })?),
+                    None => None,
+                };
+                #[cfg(test)]
+                {
+                    s.waiters += 1;
+                }
+                s = match timeout {
+                    Some(rem) => self.probe.ready.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner()).0,
+                    None => self.probe.ready.wait(s).unwrap_or_else(|e| e.into_inner()),
+                };
+                #[cfg(test)]
+                {
+                    s.waiters -= 1;
                 }
             }
         };
         let _in_flight = InFlightGuard(&self.probe);
         let health: Health = self.get("/health")?;
-        if !health.features.is_empty() {
-            let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.generation == start_gen {
-                s.mock = Some(health.mock);
-                s.features.get_or_insert_with(|| health.features.clone());
-            }
-            return Ok(health.features.iter().any(|f| f == feature));
-        }
-        {
-            let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.generation == start_gen {
-                s.mock = Some(health.mock);
-            }
-        }
-        let features = self.system()?.features;
-        let mut s = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation == start_gen {
+        let features = if !health.features.is_empty() {
+            health.features
+        } else {
+            self.probe.commit(start_gen, |s| s.mock = Some(health.mock));
+            self.system()?.features
+        };
+        self.probe.commit(start_gen, |s| {
+            s.mock = Some(health.mock);
             s.features.get_or_insert_with(|| features.clone());
-        }
+        });
         Ok(features.iter().any(|f| f == feature))
     }
 
@@ -265,9 +290,21 @@ impl HttpStore {
         self.get("/system")
     }
 
-    /// `GET /api/system` of the server, including additive `cpu_simd` when the server reports it.
+    /// `GET /api/system` of the server, including additive `cpu_simd` when present.
     pub fn system_with_simd(&self) -> Result<(SystemResponse, Option<folo_server::system::CpuSimd>), Error> {
         wire::system_with_simd(&self.client)
+    }
+
+    fn need(&self, (feature, what, hint): Feat) -> Result<(), Error> {
+        if self.has_feature(feature)? {
+            return Ok(());
+        }
+        Err(Error::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            format!("the folo serve at {} is too old for {what}", self.base()),
+        )
+        .hint(hint))
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -278,170 +315,189 @@ impl HttpStore {
         self.client.post(path, body).map_err(store_error)
     }
 
-    fn delete(&self, path: &str) -> Result<(), Error> {
-        self.client.delete(path).map_err(store_error)
-    }
-
-    fn probe_weights_arch(&self, id: &str) -> Result<String, Error> {
-        wire::probe_weights_arch(&self.client, self.base(), id)
+    fn post_run_with_options<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        mut config: TrainConfig,
+        mut options: RunOptions,
+        with_spot: bool,
+    ) -> Result<T, Error> {
+        check_auto_batch_options(&options.auto_batch)?;
+        if with_spot {
+            check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
+        }
+        if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
+            config.arch = parsed;
+            if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
+                options.arch = None;
+            }
+        }
+        if options.is_default() {
+            return self.post(path, &config);
+        }
+        if options.auto_batch.enabled {
+            self.need(F_AUTO_BATCH)?;
+        }
+        if options.arch.is_some() {
+            self.need(F_FOLO2)?;
+        }
+        if with_spot && options.max_preempt_retries.is_some() {
+            self.need(F_SPOT)?;
+        }
+        let mut body = to_json(&config)?;
+        if let Some(arch) = options.arch {
+            body["arch"] = json!(arch);
+        }
+        if options.auto_batch.enabled {
+            body["auto_batch"] = json!(true);
+            if let Some(target) = options.auto_batch.target_utilization {
+                body["auto_batch_target"] = json!(target);
+            }
+        }
+        if with_spot && let Some(retries) = options.max_preempt_retries {
+            body["max_preempt_retries"] = json!(retries);
+        }
+        self.post(path, &body)
     }
 }
 
-/// Rejects an empty or dot-only (`"."` / `".."`) URL path segment with the same `<kind>_not_found` error that
-/// an embedded store returns, instead of interpolating a malformed path that hits `404 route_not_found` or
-/// resolves to the parent collection route.
-pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
-    if id.is_empty() || matches!(id, "." | "..") {
-        return Err(Error::not_found(kind, id));
-    }
-    Ok(())
+macro_rules! forward_store {
+    () => {};
+    (get_field $fn:ident() -> $ret:ty => $wrap:ident ($path:literal).$field:ident; $($rest:tt)*) => {
+        fn $fn(&self) -> Result<$ret, Error> { Ok(self.get::<$wrap>($path)?.$field) }
+        forward_store! { $($rest)* }
+    };
+    (get $fn:ident() -> $ret:ty => $path:literal; $($rest:tt)*) => {
+        fn $fn(&self) -> Result<$ret, Error> { self.get($path) }
+        forward_store! { $($rest)* }
+    };
+    (post $fn:ident($arg:ty) -> $ret:ty => $path:literal; $($rest:tt)*) => {
+        fn $fn(&self, req: $arg) -> Result<$ret, Error> { self.post($path, &req) }
+        forward_store! { $($rest)* }
+    };
+    (get_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.get(&seg($kind, $pre, id, $suf)?) }
+        forward_store! { $($rest)* }
+    };
+    (post_empty_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> {
+            self.client.post_empty(&seg($kind, $pre, id, $suf)?).map_err(store_error)
+        }
+        forward_store! { $($rest)* }
+    };
+    (delete_seg $fn:ident($kind:literal, $pre:literal, $suf:literal); $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<(), Error> {
+            self.client.delete(&seg($kind, $pre, id, $suf)?).map_err(store_error)
+        }
+        forward_store! { $($rest)* }
+    };
+    (delete_json_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> {
+            self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error)
+        }
+        forward_store! { $($rest)* }
+    };
 }
 
 impl Store for HttpStore {
+    forward_store! {
+        get_field list_datasets() -> Vec<Dataset> => DatasetList("/datasets").datasets;
+        get_field list_models() -> Vec<Model> => ModelList("/models").models;
+        get_field list_runs() -> Vec<Run> => RunList("/runs").runs;
+        get_field cloud_providers() -> Vec<CloudProvider> => CloudProviderList("/cloud/providers").providers;
+        get_field cloud_connections() -> Vec<CloudConnection> => CloudConnectionList("/cloud/connections").connections;
+        get_field cloud_instances() -> Vec<CloudInstance> => CloudInstanceList("/cloud/instances").instances;
+        get throughput() -> ThroughputTable => "/system/throughput";
+        post register_dataset(RegisterDataset) -> Dataset => "/datasets";
+        post create_synthetic(SyntheticDataset) -> Dataset => "/datasets/synthetic";
+        post create_run(TrainConfig) -> Run => "/runs";
+        post val(ValRequest) -> ValReport => "/val";
+        post estimate_run(TrainConfig) -> RunEstimate => "/runs/estimate";
+        post connect_cloud(ConnectCloud) -> CloudConnection => "/cloud/connections";
+        get_seg get_dataset("dataset", "/datasets", "") -> Dataset;
+        get_seg get_model("model", "/models", "") -> Model;
+        get_seg model_eval("model", "/models", "/eval") -> ModelEval;
+        get_seg get_run("run", "/runs", "") -> Run;
+        post_empty_seg stop_run("run", "/runs", "/stop") -> Run;
+        post_empty_seg check_cloud("connection", "/cloud/connections", "/check") -> CloudConnection;
+        delete_seg delete_dataset("dataset", "/datasets", "");
+        delete_seg delete_dataset_files("dataset", "/datasets", "?files=true");
+        delete_seg delete_run("run", "/runs", "");
+        delete_seg disconnect_cloud("connection", "/cloud/connections", "");
+        delete_json_seg terminate_instance("instance", "/cloud/instances", "") -> CloudInstance;
+    }
+
     fn is_mock(&self) -> bool {
-        if let Some(mock) = self.probe.state.lock().unwrap_or_else(|e| e.into_inner()).mock {
-            return mock;
-        }
-        self.probe_health().map(|h| h.mock).unwrap_or(false)
+        let cached = self.probe.lock().mock;
+        cached.unwrap_or_else(|| self.probe_health().map(|h| h.mock).unwrap_or(false))
     }
 
     fn gpus(&self) -> Vec<GpuInfo> {
         self.get::<SystemInfo>("/system").map(|s| s.gpus).unwrap_or_default()
     }
 
-    fn list_datasets(&self) -> Result<Vec<Dataset>, Error> {
-        Ok(self.get::<DatasetList>("/datasets")?.datasets)
-    }
-
-    fn register_dataset(&self, req: RegisterDataset) -> Result<Dataset, Error> {
-        self.post("/datasets", &req)
-    }
-
     fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>), Error> {
         let (headers, ds) = self.client.post_with_headers("/datasets", &req).map_err(store_error)?;
-        // Only servers that emit `x-folo-dataset-rollback` both confirm ownership of this exact registration and
-        // support `DELETE /api/datasets/{id}?rollback=<token>`; older servers omit it so callers never send an
-        // unsafe unconditional rollback delete.
-        let token = headers
-            .get("x-folo-dataset-rollback")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
-        Ok((ds, token))
-    }
-
-    fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset, Error> {
-        self.post("/datasets/synthetic", &req)
-    }
-
-    fn get_dataset(&self, id: &str) -> Result<Dataset, Error> {
-        check_segment("dataset", id)?;
-        self.get(&format!("/datasets/{}", encode(id)))
+        Ok((ds, header_str(&headers, "x-folo-dataset-rollback").map(str::to_string)))
     }
 
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage, Error> {
-        check_segment("dataset", id)?;
-        let mut path =
-            format!("/datasets/{}/images?offset={}&limit={}", encode(id), q.offset, q.limit.min(1000));
-        if let Some(s) = q.split {
-            path.push_str(&format!("&split={}", s.as_str()));
-        }
-        if let Some(c) = q.class {
-            path.push_str(&format!("&class={c}"));
-        }
+        let suf = format!("/images?offset={}&limit={}", q.offset, q.limit.min(1000));
+        let mut path = seg("dataset", "/datasets", id, &suf)?;
+        push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str));
+        push_opt(&mut path, "class", q.class);
         self.get(&path)
     }
 
     fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<IssuePage, Error> {
-        check_segment("dataset", id)?;
-        let mut path =
-            format!("/datasets/{}/issues?offset={}&limit={}", encode(id), q.offset, q.limit.min(1000));
-        if let Some(k) = &q.kind {
-            path.push_str(&format!("&kind={}", encode(k)));
-        }
-        if let Some(s) = q.severity {
-            path.push_str(&format!("&severity={}", s.as_str()));
-        }
+        let suf = format!("/issues?offset={}&limit={}", q.offset, q.limit.min(1000));
+        let mut path = seg("dataset", "/datasets", id, &suf)?;
+        push_opt(&mut path, "kind", q.kind.as_deref().map(encode));
+        push_opt(&mut path, "severity", q.severity.map(folo_api::IssueSeverity::as_str));
         self.get(&path)
     }
 
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData, Error> {
         check_segment("dataset", id)?;
         check_segment("image", image_id)?;
-        let mut path = format!("/datasets/{}/images/{}", encode(id), encode(image_id));
-        if let Some(t) = thumb {
-            path.push_str(&format!("?thumb={t}"));
-        }
-        let (headers, bytes) = self.client.get_bytes(&path).map_err(store_error)?;
-        let ct = headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
+        let (headers, bytes) = self
+            .client
+            .get_bytes(&format!("/datasets/{}/images/{}{q}", encode(id), encode(image_id)))
+            .map_err(store_error)?;
+        let ct = header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("");
         Ok(ImageData { content_type: static_content_type(ct), bytes, immutable: false })
     }
 
-    fn delete_dataset(&self, id: &str) -> Result<(), Error> {
-        check_segment("dataset", id)?;
-        self.delete(&format!("/datasets/{}", encode(id)))
-    }
-
     fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<(), Error> {
-        check_segment("dataset", id)?;
-        self.delete(&format!("/datasets/{}?rollback={}", encode(id), encode(token)))
-    }
-
-    fn delete_dataset_files(&self, id: &str) -> Result<(), Error> {
-        check_segment("dataset", id)?;
-        self.delete(&format!("/datasets/{}?files=true", encode(id)))
-    }
-
-    fn list_models(&self) -> Result<Vec<Model>, Error> {
-        Ok(self.get::<ModelList>("/models")?.models)
+        self.client
+            .delete(&seg("dataset", "/datasets", id, &format!("?rollback={}", encode(token)))?)
+            .map_err(store_error)
     }
 
     fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>, Error> {
         #[derive(serde::Deserialize)]
-        struct WireModel {
-            #[serde(flatten)]
-            model: Model,
-            #[serde(default)]
-            arch_name: Option<String>,
-        }
-        #[derive(serde::Deserialize)]
         struct WireModelList {
             models: Vec<WireModel>,
         }
-        let list: WireModelList = self.get("/models")?;
-        Ok(list
+        Ok(self
+            .get::<WireModelList>("/models")?
             .models
             .into_iter()
             .map(|m| {
-                let arch = m
-                    .arch_name
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| m.model.arch.as_str().to_string());
+                let arch =
+                    m.arch_name.filter(|s| !s.is_empty()).unwrap_or_else(|| m.model.arch.as_str().into());
                 (m.model, arch)
             })
             .collect())
     }
 
-    fn get_model(&self, id: &str) -> Result<Model, Error> {
-        check_segment("model", id)?;
-        self.get(&format!("/models/{}", encode(id)))
-    }
-
     fn model_arch(&self, id: &str) -> Result<String, Error> {
-        #[derive(serde::Deserialize)]
-        struct WireModel {
-            #[serde(flatten)]
-            model: Model,
-            #[serde(default)]
-            arch_name: Option<String>,
-        }
-        check_segment("model", id)?;
         let (headers, wire) = self
             .client
-            .get_with_headers::<WireModel>(&format!("/models/{}", encode(id)))
+            .get_with_headers::<WireModel>(&seg("model", "/models", id, "")?)
             .map_err(store_error)?;
-        if let Some(arch) = headers.get("x-folo-arch").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty())
-        {
+        if let Some(arch) = header_str(&headers, "x-folo-arch") {
             return Ok(arch.to_string());
         }
         if let Some(arch) = wire.arch_name.filter(|s| !s.is_empty()) {
@@ -450,32 +506,16 @@ impl Store for HttpStore {
         if self.has_feature(FEATURE_FOLO2_ARCH)? || self.is_mock() {
             return Ok(wire.model.arch.as_str().to_string());
         }
-        // Older real servers list `folo2-*` weights under their v1 scale and omit `x-folo-arch`. Probe the
-        // safetensors header via a bounded Range read so a weights-only fine-tune never silently runs as v1.
-        self.probe_weights_arch(id)
-    }
-
-    fn model_eval(&self, id: &str) -> Result<ModelEval, Error> {
-        check_segment("model", id)?;
-        self.get(&format!("/models/{}/eval", encode(id)))
+        wire::probe_weights_arch(&self.client, self.base(), id)
     }
 
     fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult, Error> {
         folo_server::store::check_export(&spec)?;
-        check_segment("model", id)?;
-        // An older server accepts the switches and ignores them, which would export the defaults silently.
-        if spec.onnx.any() && !self.has_feature(FEATURE_EXPORT_ONNX_SWITCHES)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for the ONNX switches (decode, dynamic, half)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or export without the switches and use `folo export --format onnx`"));
+        let path = seg("model", "/models", id, "/export")?;
+        if spec.onnx.any() {
+            self.need(F_ONNX)?;
         }
-        self.post(&format!("/models/{}/export", encode(id)), &spec)
+        self.post(&path, &spec)
     }
 
     fn export_model_with_axes(
@@ -485,45 +525,18 @@ impl Store for HttpStore {
         axes: DynamicAxes,
     ) -> Result<ExportResult, Error> {
         check_export_axes(&spec, axes)?;
-        check_segment("model", id)?;
+        let path = seg("model", "/models", id, "/export")?;
         if axes.batch == axes.hw {
             spec.onnx.dynamic = axes.batch;
             return self.export_model(id, spec);
         }
-        if !self.has_feature(FEATURE_EXPORT_DYNAMIC_AXES)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for independent ONNX dynamic axes (`dynamic_batch` / `dynamic_hw`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or export with `dynamic: true` / `folo export --format onnx`"));
+        self.need(F_AXES)?;
+        if spec.onnx.decode || spec.onnx.half {
+            self.need(F_ONNX)?;
         }
-        if (spec.onnx.decode || spec.onnx.half) && !self.has_feature(FEATURE_EXPORT_ONNX_SWITCHES)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for the ONNX switches (decode, dynamic, half)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or export without the switches and use `folo export --format onnx`"));
-        }
-        let mut body = serde_json::to_value(spec).map_err(|e| Error::internal(e.to_string()))?;
-        body["dynamic_batch"] = serde_json::json!(axes.batch);
-        body["dynamic_hw"] = serde_json::json!(axes.hw);
-        self.post(&format!("/models/{}/export", encode(id)), &body)
-    }
-
-    fn list_runs(&self) -> Result<Vec<Run>, Error> {
-        Ok(self.get::<RunList>("/runs")?.runs)
-    }
-
-    fn create_run(&self, config: TrainConfig) -> Result<Run, Error> {
-        self.post("/runs", &config)
+        let mut body = to_json(&spec)?;
+        (body["dynamic_batch"], body["dynamic_hw"]) = (json!(axes.batch), json!(axes.hw));
+        self.post(&path, &body)
     }
 
     fn create_run_with_auto_batch(
@@ -534,134 +547,35 @@ impl Store for HttpStore {
         self.create_run_with_options(config, RunOptions { auto_batch, arch: None, max_preempt_retries: None })
     }
 
-    fn create_run_with_options(
-        &self,
-        mut config: TrainConfig,
-        mut options: RunOptions,
-    ) -> Result<Run, Error> {
-        check_auto_batch_options(&options.auto_batch)?;
-        check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
-        if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
-            config.arch = parsed;
-            if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
-                options.arch = None;
-            }
-        }
-        if options.is_default() {
-            return self.create_run(config);
-        }
-        if options.auto_batch.enabled && !self.has_feature(FEATURE_TRAIN_AUTO_BATCH)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for GPU VRAM auto-batch (`batch: \"auto\"` / `auto_batch`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or pass an explicit integer `batch`"));
-        }
-        if options.arch.is_some() && !self.has_feature(FEATURE_FOLO2_ARCH)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for FOLO v2-Iso architectures (`folo2-*`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or use a `folo-n..folo-x` architecture"));
-        }
-        if options.max_preempt_retries.is_some() && !self.has_feature(FEATURE_CLOUD_SPOT_RESUME)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for per-run spot-preemption retries (`max_preempt_retries`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or omit `max_preempt_retries`"));
-        }
-        let mut body = serde_json::to_value(config).map_err(|e| Error::internal(e.to_string()))?;
-        if let Some(arch) = options.arch {
-            body["arch"] = serde_json::json!(arch);
-        }
-        if options.auto_batch.enabled {
-            body["auto_batch"] = serde_json::json!(true);
-            if let Some(target) = options.auto_batch.target_utilization {
-                body["auto_batch_target"] = serde_json::json!(target);
-            }
-        }
-        if let Some(retries) = options.max_preempt_retries {
-            body["max_preempt_retries"] = serde_json::json!(retries);
-        }
-        self.post("/runs", &body)
+    fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run, Error> {
+        self.post_run_with_options("/runs", config, options, true)
     }
 
-    fn resume_run(
-        &self,
-        id: &str,
-        fields: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Run, Error> {
-        let wants_auto_batch = fields
-            .get("batch")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
-            || fields.get("auto_batch").is_some_and(|v| !v.is_null())
-            || fields.get("auto_batch_target").is_some_and(|v| !v.is_null());
-        if wants_auto_batch && !self.has_feature(FEATURE_TRAIN_AUTO_BATCH)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for GPU VRAM auto-batch (`batch: \"auto\"` / `auto_batch`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or omit auto-batch fields when resuming"));
+    fn resume_run(&self, id: &str, fields: &serde_json::Map<String, Value>) -> Result<Run, Error> {
+        let wants_auto_batch =
+            fields.get("batch").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+                || fields.get("auto_batch").is_some_and(|v| !v.is_null())
+                || fields.get("auto_batch_target").is_some_and(|v| !v.is_null());
+        if wants_auto_batch {
+            self.need(F_AUTO_BATCH_RESUME)?;
         }
-        let mut strip_null_spot = false;
-        if let Some(v) = fields.get("max_preempt_retries") {
-            let supported = self.has_feature(FEATURE_CLOUD_SPOT_RESUME)?;
-            if !supported {
-                if v.is_null() {
-                    strip_null_spot = true;
-                } else {
-                    return Err(Error::new(
-                        StatusCode::NOT_IMPLEMENTED,
-                        "not_implemented",
-                        format!(
-                            "the folo serve at {} is too old for per-run spot-preemption retries (`max_preempt_retries`)",
-                            self.base()
-                        ),
-                    )
-                    .hint("update folo serve, or omit `max_preempt_retries` when resuming"));
-                }
+        let strip_null_spot = match fields.get("max_preempt_retries") {
+            Some(v) if v.is_null() => !self.has_feature(FEATURE_CLOUD_SPOT_RESUME)?,
+            Some(_) => {
+                self.need(F_SPOT_RESUME)?;
+                false
             }
-        }
-        if let Some(raw_arch) = fields.get("arch").filter(|v| !v.is_null())
-            && let Some(s) = raw_arch.as_str()
-        {
+            None => false,
+        };
+        if let Some(s) = fields.get("arch").and_then(Value::as_str) {
             check_arch_override(Some(s))?;
-            if s.starts_with("folo2-") && !self.has_feature(FEATURE_FOLO2_ARCH)? {
-                return Err(Error::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_implemented",
-                    format!(
-                        "the folo serve at {} is too old for FOLO v2-Iso architectures (`folo2-*`)",
-                        self.base()
-                    ),
-                )
-                .hint("update folo serve, or omit `arch` when resuming"));
+            if s.starts_with("folo2-") {
+                self.need(F_FOLO2_RESUME)?;
             }
         }
         let mut body = fields.clone();
-        // Strip explicit `null` additive control keys so older servers do not reject them as unknown fields.
-        // For `max_preempt_retries`, keep `null` when the server supports `cloud_spot_resume` so a resume can
-        // reset a stored per-run override back to the server default (matching embedded `RealStore::resume_run`).
         for key in ["auto_batch", "auto_batch_target"] {
-            if body.get(key).is_some_and(serde_json::Value::is_null) {
+            if body.get(key).is_some_and(Value::is_null) {
                 body.remove(key);
             }
         }
@@ -669,12 +583,7 @@ impl Store for HttpStore {
             body.remove("max_preempt_retries");
         }
         body.insert("resume_run_id".into(), id.into());
-        self.post("/runs", &serde_json::Value::Object(body))
-    }
-
-    fn get_run(&self, id: &str) -> Result<Run, Error> {
-        check_segment("run", id)?;
-        self.get(&format!("/runs/{}", encode(id)))
+        self.post("/runs", &Value::Object(body))
     }
 
     fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>), Error> {
@@ -682,58 +591,43 @@ impl Store for HttpStore {
         wire::run_with_preemption(&self.client, id)
     }
 
-    fn stop_run(&self, id: &str) -> Result<Run, Error> {
-        check_segment("run", id)?;
-        self.client.post_empty(&format!("/runs/{}/stop", encode(id))).map_err(store_error)
-    }
-
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {
-        check_segment("run", id)?;
         let body = match mv {
             QueueMove::To(p) => QueueRequest { action: None, position: Some(p) },
-            QueueMove::Top => action(QueueAction::Top),
-            QueueMove::Up => action(QueueAction::Up),
-            QueueMove::Down => action(QueueAction::Down),
-            QueueMove::Bottom => action(QueueAction::Bottom),
-            QueueMove::Start => action(QueueAction::Start),
+            other => QueueRequest {
+                action: Some(match other {
+                    QueueMove::Top => QueueAction::Top,
+                    QueueMove::Up => QueueAction::Up,
+                    QueueMove::Down => QueueAction::Down,
+                    QueueMove::Bottom => QueueAction::Bottom,
+                    QueueMove::Start => QueueAction::Start,
+                    QueueMove::To(_) => unreachable!(),
+                }),
+                position: None,
+            },
         };
-        self.post(&format!("/runs/{}/queue", encode(id)), &body)
-    }
-
-    fn delete_run(&self, id: &str) -> Result<(), Error> {
-        check_segment("run", id)?;
-        self.delete(&format!("/runs/{}", encode(id)))
+        self.post(&seg("run", "/runs", id, "/queue")?, &body)
     }
 
     fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics, Error> {
-        check_segment("run", id)?;
-        let mut path = format!("/runs/{}/metrics?every={}", encode(id), q.every.max(1));
-        if let Some(s) = q.after_step {
-            path.push_str(&format!("&after_step={s}"));
-        }
-        if let Some(e) = q.after_epoch {
-            path.push_str(&format!("&after_epoch={e}"));
-        }
+        let mut path = seg("run", "/runs", id, &format!("/metrics?every={}", q.every.max(1)))?;
+        push_opt(&mut path, "after_step", q.after_step);
+        push_opt(&mut path, "after_epoch", q.after_epoch);
         self.get(&path)
     }
 
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples, Error> {
-        check_segment("run", id)?;
         let q = epoch.map_or(String::new(), |e| format!("?epoch={e}"));
-        self.get(&format!("/runs/{}/samples{q}", encode(id)))
+        self.get(&seg("run", "/runs", id, &format!("/samples{q}"))?)
     }
 
     fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs, Error> {
-        check_segment("run", id)?;
-        let mut path = format!("/runs/{}/logs?limit={}", encode(id), q.limit.clamp(1, 5000));
-        if let Some(a) = q.after {
-            path.push_str(&format!("&after={a}"));
-        }
+        let mut path = seg("run", "/runs", id, &format!("/logs?limit={}", q.limit.clamp(1, 5000)))?;
+        push_opt(&mut path, "after", q.after);
         self.get(&path)
     }
 
     fn subscribe(&self, _id: &str) -> Result<Subscription, Error> {
-        // The MCP layer polls runs for resource updates instead of following SSE.
         Err(not_implemented(
             "run event streams through the MCP proxy",
             "subscribe to the run resource instead",
@@ -741,53 +635,37 @@ impl Store for HttpStore {
     }
 
     fn predict(&self, input: PredictInput) -> Result<PredictResponse, Error> {
-        let has_opts = input.options.tile.is_some() || input.options.tta.is_some();
-        if has_opts && !self.has_feature(folo_server::store::FEATURE_PREDICT_OPTIONS)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for SAHI tiling (`tile`) or TTA (`tta`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or run without `tile` / `tta`"));
+        if input.options.tile.is_some() || input.options.tta.is_some() {
+            self.need(F_PREDICT_OPTS)?;
         }
-        let has_cal = input.per_class_conf.is_some() || input.conf_inclusive;
-        if has_cal && !self.has_feature(FEATURE_THRESHOLD_CALIBRATION)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for per-class threshold calibration (`per_class_conf` / `thresholds_path`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or run without `thresholds_path` / `per_class_conf`"));
+        if input.per_class_conf.is_some() || input.conf_inclusive {
+            self.need(F_THRESHOLDS)?;
+        }
+        let mut extras: Vec<(&str, Value)> = Vec::new();
+        if let Some(tile) = &input.options.tile {
+            extras.push(("tile", to_json(tile)?));
+        }
+        if let Some(tta) = &input.options.tta {
+            extras.push(("tta", to_json(tta)?));
+        }
+        if let Some(map) = &input.per_class_conf {
+            extras.push(("per_class_conf", to_json(map)?));
+        }
+        if input.conf_inclusive {
+            extras.push(("conf_inclusive", json!(true)));
         }
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
-                let mut body = serde_json::to_value(&PredictRequest {
+                let mut body = to_json(&PredictRequest {
                     model_id: input.model_id,
                     dataset_id,
                     image_id,
                     conf: input.conf,
                     iou: input.iou,
                     max_det: input.max_det,
-                })
-                .map_err(|e| Error::internal(e.to_string()))?;
-                if let Some(tile) = &input.options.tile {
-                    body["tile"] = serde_json::to_value(tile).map_err(|e| Error::internal(e.to_string()))?;
-                }
-                if let Some(tta) = &input.options.tta {
-                    body["tta"] = serde_json::to_value(tta).map_err(|e| Error::internal(e.to_string()))?;
-                }
-                if let Some(map) = &input.per_class_conf {
-                    body["per_class_conf"] =
-                        serde_json::to_value(map).map_err(|e| Error::internal(e.to_string()))?;
-                }
-                if input.conf_inclusive {
-                    body["conf_inclusive"] = serde_json::json!(true);
+                })?;
+                for (k, v) in extras {
+                    body[k] = v;
                 }
                 self.post("/predict", &body)
             }
@@ -798,35 +676,13 @@ impl Store for HttpStore {
                     ("iou", input.iou.to_string()),
                     ("max_det", input.max_det.to_string()),
                 ];
-                if let Some(tile) = &input.options.tile {
-                    fields.push((
-                        "tile",
-                        serde_json::to_string(tile).map_err(|e| Error::internal(e.to_string()))?,
-                    ));
-                }
-                if let Some(tta) = &input.options.tta {
-                    fields.push((
-                        "tta",
-                        serde_json::to_string(tta).map_err(|e| Error::internal(e.to_string()))?,
-                    ));
-                }
-                if let Some(map) = &input.per_class_conf {
-                    fields.push((
-                        "per_class_conf",
-                        serde_json::to_string(map).map_err(|e| Error::internal(e.to_string()))?,
-                    ));
-                }
-                if input.conf_inclusive {
-                    fields.push(("conf_inclusive", "true".into()));
+                for (k, v) in extras {
+                    fields.push((k, to_json_str(&v)?));
                 }
                 let (ct, body) = multipart(&fields, &bytes)?;
                 self.client.send("/predict", &ct, &body).map_err(store_error)
             }
         }
-    }
-
-    fn val(&self, req: ValRequest) -> Result<ValReport, Error> {
-        self.post("/val", &req)
     }
 
     fn val_with_diagnostics(
@@ -838,25 +694,19 @@ impl Store for HttpStore {
     }
 
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended, Error> {
-        let mut body = serde_json::to_value(req).map_err(|e| Error::internal(e.to_string()))?;
+        let mut body = to_json(&req)?;
         if let Some(cfg) = diag {
             check_val_diag_config(&cfg)?;
-            if !self.has_feature(FEATURE_VAL_DIAGNOSTICS)? {
-                return Err(Error::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_implemented",
-                    format!(
-                        "the folo serve at {} is too old for validation error diagnostics (`diagnostics` / `worst`)",
-                        self.base()
-                    ),
-                )
-                .hint("update folo serve, or run `val` without `diagnostics` / `worst`"));
+            self.need(F_VAL_DIAG)?;
+            for (k, v) in [
+                ("diagnostics", json!(true)),
+                ("worst", json!(cfg.worst)),
+                ("diag_conf", json!(cfg.conf)),
+                ("diag_tp_iou", json!(cfg.tp_iou)),
+                ("diag_bg_iou", json!(cfg.bg_iou)),
+            ] {
+                body[k] = v;
             }
-            body["diagnostics"] = serde_json::json!(true);
-            body["worst"] = serde_json::json!(cfg.worst);
-            body["diag_conf"] = serde_json::json!(cfg.conf);
-            body["diag_tp_iou"] = serde_json::json!(cfg.tp_iou);
-            body["diag_bg_iou"] = serde_json::json!(cfg.bg_iou);
         }
         #[derive(serde::Deserialize)]
         struct WireVal {
@@ -867,102 +717,20 @@ impl Store for HttpStore {
             #[serde(default)]
             thresholds: Option<ThresholdCalibration>,
         }
-        let wire: WireVal = self.post("/val", &body)?;
-        Ok(ValExtended { report: wire.report, diagnostics: wire.diagnostics, thresholds: wire.thresholds })
-    }
-
-    fn throughput(&self) -> Result<ThroughputTable, Error> {
-        self.get("/system/throughput")
-    }
-
-    fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate, Error> {
-        self.post("/runs/estimate", &config)
+        let w: WireVal = self.post("/val", &body)?;
+        Ok(ValExtended { report: w.report, diagnostics: w.diagnostics, thresholds: w.thresholds })
     }
 
     fn estimate_run_with_options(
         &self,
-        mut config: TrainConfig,
-        mut options: RunOptions,
+        config: TrainConfig,
+        options: RunOptions,
     ) -> Result<RunEstimate, Error> {
-        check_auto_batch_options(&options.auto_batch)?;
-        if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
-            config.arch = parsed;
-            if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
-                options.arch = None;
-            }
-        }
-        if options.is_default() {
-            return self.estimate_run(config);
-        }
-        if options.auto_batch.enabled && !self.has_feature(FEATURE_TRAIN_AUTO_BATCH)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for GPU VRAM auto-batch (`batch: \"auto\"` / `auto_batch`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or pass an explicit integer `batch`"));
-        }
-        if options.arch.is_some() && !self.has_feature(FEATURE_FOLO2_ARCH)? {
-            return Err(Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                format!(
-                    "the folo serve at {} is too old for FOLO v2-Iso architectures (`folo2-*`)",
-                    self.base()
-                ),
-            )
-            .hint("update folo serve, or use a `folo-n..folo-x` architecture"));
-        }
-        let mut body = serde_json::to_value(config).map_err(|e| Error::internal(e.to_string()))?;
-        if let Some(arch) = options.arch {
-            body["arch"] = serde_json::json!(arch);
-        }
-        if options.auto_batch.enabled {
-            body["auto_batch"] = serde_json::json!(true);
-            if let Some(target) = options.auto_batch.target_utilization {
-                body["auto_batch_target"] = serde_json::json!(target);
-            }
-        }
-        self.post("/runs/estimate", &body)
-    }
-
-    fn cloud_providers(&self) -> Result<Vec<CloudProvider>, Error> {
-        Ok(self.get::<CloudProviderList>("/cloud/providers")?.providers)
-    }
-
-    fn cloud_connections(&self) -> Result<Vec<CloudConnection>, Error> {
-        Ok(self.get::<CloudConnectionList>("/cloud/connections")?.connections)
-    }
-
-    fn connect_cloud(&self, req: ConnectCloud) -> Result<CloudConnection, Error> {
-        self.post("/cloud/connections", &req)
-    }
-
-    fn check_cloud(&self, id: &str) -> Result<CloudConnection, Error> {
-        check_segment("connection", id)?;
-        self.client.post_empty(&format!("/cloud/connections/{}/check", encode(id))).map_err(store_error)
-    }
-
-    fn disconnect_cloud(&self, id: &str) -> Result<(), Error> {
-        check_segment("connection", id)?;
-        self.delete(&format!("/cloud/connections/{}", encode(id)))
+        self.post_run_with_options("/runs/estimate", config, options, false)
     }
 
     fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList, Error> {
-        check_segment("connection", id)?;
-        self.get(&format!("/cloud/connections/{}/offers?refresh={refresh}", encode(id)))
-    }
-
-    fn cloud_instances(&self) -> Result<Vec<CloudInstance>, Error> {
-        Ok(self.get::<CloudInstanceList>("/cloud/instances")?.instances)
-    }
-
-    fn terminate_instance(&self, id: &str) -> Result<CloudInstance, Error> {
-        check_segment("instance", id)?;
-        self.client.delete_json(&format!("/cloud/instances/{}", encode(id))).map_err(store_error)
+        self.get(&seg("connection", "/cloud/connections", id, &format!("/offers?refresh={refresh}"))?)
     }
 }
 

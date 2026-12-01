@@ -4,13 +4,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use folo_api::{ExportFormat, OnnxSwitches, Split, ValRequest};
-use folo_server::store::{DynamicAxes, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_VAL_DIAGNOSTICS, ValDiagConfig};
+use folo_api::{
+    ExportFormat, FEATURE_VISION_BENCH, IssueSeverity, OnnxSwitches, Split, TrainConfig, ValRequest,
+};
+use folo_server::store::{
+    DynamicAxes, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
+    FEATURE_VAL_DIAGNOSTICS, ImageQuery, IssueQuery, LogsQuery, MetricsQuery, QueueMove, RunOptions,
+    ValDiagConfig,
+};
+use serde_json::{Map, Value, json};
 
 use super::*;
 
-/// Loopback mock API server that drains request bodies (preventing TCP RST on close) and shuts down cleanly
-/// on drop.
+struct Reply {
+    status: &'static str,
+    headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(status: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: vec!["Content-Type: application/json".into()],
+            body: body.into().into_bytes(),
+        }
+    }
+    fn header(mut self, h: impl Into<String>) -> Self {
+        self.headers.push(h.into());
+        self
+    }
+}
+
+/// Loopback mock API server that drains request bodies (preventing TCP RST on close) and shuts down on drop.
 struct MockApi {
     addr: SocketAddr,
     base: String,
@@ -20,20 +46,25 @@ struct MockApi {
 }
 
 impl MockApi {
-    fn start(handler: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> MockApi {
-        Self::start_with_body(move |req, _body, idx| handler(req, idx))
+    fn start(h: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> MockApi {
+        Self::raw(move |req, _, idx| {
+            let (st, body) = h(req, idx);
+            Reply::json(st, body)
+        })
     }
 
-    fn start_with_body(
-        handler: impl Fn(&str, &str, usize) -> (&'static str, String) + Send + 'static,
-    ) -> MockApi {
+    fn with_body(h: impl Fn(&str, &str, usize) -> (&'static str, String) + Send + 'static) -> MockApi {
+        Self::raw(move |req, body, idx| {
+            let (st, res) = h(req, body, idx);
+            Reply::json(st, res)
+        })
+    }
+
+    fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> MockApi {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let recorded = Arc::clone(&log);
-        let done = Arc::clone(&stop);
+        let (log, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let (recorded, done) = (Arc::clone(&log), Arc::clone(&stop));
         let handle = std::thread::spawn(move || {
             let mut idx = 0usize;
             for stream in listener.incoming() {
@@ -41,20 +72,21 @@ impl MockApi {
                     break;
                 }
                 let Ok(mut s) = stream else { continue };
-                let Some((req, req_body)) = read_request_with_body(&mut s) else { continue };
+                let Some((req, body)) = read_req(&mut s) else { continue };
                 recorded.lock().unwrap().push(req.clone());
-                let (status, body) = handler(&req, &req_body, idx);
+                let reply = h(&req, &body, idx);
                 idx += 1;
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-                     close\r\n\r\n{body}",
-                    body.len()
-                );
+                let mut head = format!("HTTP/1.1 {}\r\n", reply.status);
+                for hdr in &reply.headers {
+                    head.push_str(&format!("{hdr}\r\n"));
+                }
+                head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", reply.body.len()));
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&reply.body);
                 let _ = s.flush();
             }
         });
-        MockApi { addr, base, log, stop, handle: Some(handle) }
+        MockApi { addr, base: format!("http://{addr}"), log, stop, handle: Some(handle) }
     }
 
     fn requests(&self) -> Vec<String> {
@@ -72,767 +104,415 @@ impl Drop for MockApi {
     }
 }
 
-/// Reads the HTTP request head and any `Content-Length` body so closing the socket never triggers a TCP `RST`.
-fn read_request_with_body(s: &mut TcpStream) -> Option<(String, String)> {
-    let mut buf = Vec::new();
-    let mut b = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
-        match s.read(&mut b) {
-            Ok(1) => buf.push(b[0]),
-            _ => break,
-        }
+fn read_req(s: &mut TcpStream) -> Option<(String, String)> {
+    let (mut buf, mut b) = (Vec::new(), [0u8; 1]);
+    while !buf.ends_with(b"\r\n\r\n") && matches!(s.read(&mut b), Ok(1)) {
+        buf.push(b[0]);
     }
     if buf.is_empty() {
         return None;
     }
     let head = String::from_utf8_lossy(&buf);
-    let content_length = head
+    let len = head
         .lines()
         .skip(1)
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))?
+                .1
+                .trim()
+                .parse()
+                .ok()
         })
         .unwrap_or(0);
-    let mut body = String::new();
-    if content_length > 0 {
-        let mut raw = vec![0u8; content_length];
+    let mut raw = vec![0u8; len];
+    if len > 0 {
         let _ = s.read_exact(&mut raw);
-        body = String::from_utf8_lossy(&raw).into_owned();
     }
-    let first = head.lines().next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    Some((format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")), body))
+    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+    Some((
+        format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")),
+        String::from_utf8_lossy(&raw).into_owned(),
+    ))
 }
 
-/// Reads the HTTP request head, drains any `Content-Length` body so closing the socket never triggers a TCP
-/// `RST`, and returns `"METHOD /path"`.
-fn read_request(s: &mut TcpStream) -> Option<String> {
-    read_request_with_body(s).map(|(head, _)| head)
+fn health_json(mock: bool, features: &[&str]) -> String {
+    json!({ "status": "ok", "version": "0.1.0", "mock": mock, "features": features }).to_string()
 }
 
 fn system_json(features: &[&str]) -> String {
-    serde_json::to_string(&SystemResponse {
-        system: SystemInfo {
-            cpu: folo_api::CpuInfo { name: "test".into(), threads: 4, util: 0.1 },
-            memory: folo_api::MemoryInfo { used_bytes: 512, total_bytes: 1024 },
-            gpus: vec![],
-        },
-        data_dir: None,
-        features: features.iter().map(|s| (*s).to_string()).collect(),
-        capabilities: None,
-        gpu_pool: None,
+    json!({
+        "cpu": { "name": "test", "threads": 4, "util": 0.1 },
+        "memory": { "used_bytes": 512, "total_bytes": 1024 },
+        "gpus": [], "data_dir": null, "features": features, "capabilities": null, "gpu_pool": null
     })
-    .unwrap()
+    .to_string()
+}
+
+fn run_json(id: &str, status: &str, config: Value, extra: Option<(&str, Value)>) -> String {
+    let mut v = json!({
+        "id": id, "name": "r", "status": status, "config": config, "created": "2026-11-27T00:00:00Z",
+        "started": null, "finished": null, "epoch": 0, "epochs": 10, "step": 0, "steps_per_epoch": 0,
+        "eta_s": null, "best": null, "device": "cpu", "model_id": null, "error": null
+    });
+    if let Some((k, val)) = extra {
+        v[k] = val;
+    }
+    v.to_string()
+}
+
+fn model_json(id: &str, arch: &str, arch_name: Option<&str>, bytes: usize) -> Value {
+    let mut v = json!({
+        "id": id, "name": id, "arch": arch, "imgsz": 64, "classes": ["circle"], "params": 1000,
+        "flops_g": 1.0, "bytes": bytes, "created": "2026-11-27T00:00:00Z", "run_id": null, "metrics": null, "head": "o2m"
+    });
+    if let Some(name) = arch_name {
+        v["arch_name"] = json!(name);
+    }
+    v
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+fn assert_err(e: Error, status: StatusCode, code: &str) {
+    assert_eq!((e.status, e.body.code.as_str()), (status, code));
+}
+fn assert_not_impl(e: Error) {
+    assert_err(e, StatusCode::NOT_IMPLEMENTED, "not_implemented");
+}
+fn onnx(o: OnnxSwitches) -> ExportSpec {
+    ExportSpec { format: ExportFormat::Onnx, onnx: o }
 }
 
 #[test]
 fn unreachable_server_is_a_tool_error() {
-    // A server that hangs up without an answer. (A closed port would do too, but on Windows a refused
-    // loopback connection takes 2 s.)
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            drop(conn);
-        }
-    });
-    let s = HttpStore::new(&url, Some("s3cret"));
-    let e = s.list_datasets().unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::BAD_GATEWAY, "server_unreachable"));
-    assert!(e.body.hint.unwrap().contains("folo serve"));
-    assert!(!e.body.message.contains("s3cret"));
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let e = HttpStore::new(&url, Some("s3cret")).list_datasets().unwrap_err();
+    assert_err(e.clone(), StatusCode::BAD_GATEWAY, "server_unreachable");
+    assert!(e.body.hint.unwrap().contains("folo serve") && !e.body.message.contains("s3cret"));
 }
 
 #[test]
 fn feature_and_mock_probes_share_cache_across_until_and_export() {
-    let server = MockApi::start(|req, _| match req {
-        "GET /api/health" => (
-            "200 OK",
-            serde_json::json!({
-                "status": "ok",
-                "version": "0.1.0",
-                "mock": true,
-                "features": [FEATURE_EXPORT_ONNX_SWITCHES, folo_api::FEATURE_VISION_BENCH],
-            })
-            .to_string(),
-        ),
-        "POST /api/models/m1/export" => {
-            ("200 OK", serde_json::json!({ "path": "/tmp/m1-f16.onnx", "bytes": 1024 }).to_string())
+    let srv = MockApi::start(|req, _| match req {
+        "GET /api/health" => {
+            ("200 OK", health_json(true, &[FEATURE_EXPORT_ONNX_SWITCHES, FEATURE_VISION_BENCH]))
         }
-        other => panic!("unexpected request: {other}"),
+        "POST /api/models/m1/export" => {
+            ("200 OK", json!({ "path": "/tmp/m1-f16.onnx", "bytes": 1024 }).to_string())
+        }
+        other => panic!("unexpected: {other}"),
     });
-
-    let store = HttpStore::new(&server.base, None);
-    // `is_mock` probes `/api/health` once and populates both `mock` and `features`.
-    assert!(store.is_mock());
-    assert!(store.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap());
-    // `until` shares the cache with its parent store.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(store.until(deadline).has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    // ONNX-switch export reuses the cached features without hitting `/api/system`.
-    let exported = store
-        .export_model(
-            "m1",
-            ExportSpec {
-                format: ExportFormat::Onnx,
-                onnx: OnnxSwitches { half: true, ..OnnxSwitches::default() },
-            },
-        )
-        .unwrap();
-    assert_eq!(exported.path, "/tmp/m1-f16.onnx");
-
-    // Clearing the cache forces a fresh probe, and probing through `until` populates the parent cache too.
-    store.clear_probe_cache();
-    assert!(store.until(deadline).has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    assert!(store.is_mock());
-
-    assert_eq!(server.requests(), vec!["GET /api/health", "POST /api/models/m1/export", "GET /api/health"]);
+    let s = HttpStore::new(&srv.base, None);
+    let dl = Instant::now() + Duration::from_secs(5);
+    assert!(s.is_mock() && s.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap());
+    assert!(s.until(dl).has_feature(FEATURE_VISION_BENCH).unwrap());
+    assert_eq!(
+        s.export_model("m1", onnx(OnnxSwitches { half: true, ..Default::default() })).unwrap().path,
+        "/tmp/m1-f16.onnx"
+    );
+    s.clear_probe_cache();
+    assert!(s.until(dl).has_feature(FEATURE_VISION_BENCH).unwrap() && s.is_mock());
+    assert_eq!(srv.requests(), ["GET /api/health", "POST /api/models/m1/export", "GET /api/health"]);
 }
 
 #[test]
 fn legacy_server_falls_back_to_system_once_and_caches_missing_export_feature() {
-    let server = MockApi::start(|req, _| match req {
-        "GET /api/health" => (
-            "200 OK",
-            serde_json::json!({ "status": "ok", "version": "0.1.0", "mock": false, "features": [] })
-                .to_string(),
-        ),
-        "GET /api/system" => ("200 OK", system_json(&[folo_api::FEATURE_VISION_BENCH])),
-        other => panic!("unexpected request: {other}"),
+    let srv = MockApi::start(|req, _| match req {
+        "GET /api/health" => ("200 OK", health_json(false, &[])),
+        "GET /api/system" => ("200 OK", system_json(&[FEATURE_VISION_BENCH])),
+        other => panic!("unexpected: {other}"),
     });
-
-    let store = HttpStore::new(&server.base, None);
-    assert!(store.has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    assert!(!store.is_mock());
-    let err = store
-        .export_model(
-            "m1",
-            ExportSpec {
-                format: ExportFormat::Onnx,
-                onnx: OnnxSwitches { decode: true, ..OnnxSwitches::default() },
-            },
-        )
-        .unwrap_err();
-    assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(server.requests(), vec!["GET /api/health", "GET /api/system"]);
+    let s = HttpStore::new(&srv.base, None);
+    assert!(s.has_feature(FEATURE_VISION_BENCH).unwrap() && !s.is_mock());
+    assert_not_impl(
+        s.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
+    );
+    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/system"]);
 }
 
 #[test]
 fn older_server_rejects_val_diagnostics_and_split_dynamic_axes() {
-    let store = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
-    let err = store
-        .val_with_diagnostics(
-            ValRequest {
-                model_id: "m1".into(),
-                dataset_id: "ds1".into(),
-                split: Split::Val,
-                imgsz: None,
-                conf: 0.001,
-                iou: 0.7,
-            },
-            Some(ValDiagConfig::default()),
-        )
-        .unwrap_err();
-    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    let err = store
-        .export_model_with_axes(
-            "m1",
-            ExportSpec { format: ExportFormat::Onnx, onnx: OnnxSwitches::default() },
-            DynamicAxes::BATCH,
-        )
-        .unwrap_err();
-    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    // Confirm capability names match constants.
-    assert_eq!(FEATURE_VAL_DIAGNOSTICS, "val_diagnostics");
-    assert_eq!(FEATURE_EXPORT_DYNAMIC_AXES, "export_dynamic_axes");
+    let s = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
+    let vr = ValRequest {
+        model_id: "m1".into(),
+        dataset_id: "ds1".into(),
+        split: Split::Val,
+        imgsz: None,
+        conf: 0.001,
+        iou: 0.7,
+    };
+    assert_not_impl(s.val_with_diagnostics(vr, Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(
+        s.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
+    );
+    assert_eq!(
+        (FEATURE_VAL_DIAGNOSTICS, FEATURE_EXPORT_DYNAMIC_AXES),
+        ("val_diagnostics", "export_dynamic_axes")
+    );
 }
 
 #[test]
 fn transient_health_error_is_not_cached() {
-    let server = MockApi::start(|req, idx| match (req, idx) {
+    let srv = MockApi::start(|req, idx| match (req, idx) {
         ("GET /api/health", 0) => (
             "503 Service Unavailable",
-            serde_json::json!({ "error": { "code": "internal", "message": "starting up" } }).to_string(),
+            json!({ "error": { "code": "internal", "message": "starting" } }).to_string(),
         ),
-        ("GET /api/health", _) => (
-            "200 OK",
-            serde_json::json!({
-                "status": "ok",
-                "version": "0.1.0",
-                "mock": true,
-                "features": [folo_api::FEATURE_VISION_BENCH],
-            })
-            .to_string(),
-        ),
-        other => panic!("unexpected request: {other:?}"),
+        ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
+        other => panic!("unexpected: {other:?}"),
     });
-
-    let store = HttpStore::new(&server.base, None);
-    assert!(!store.is_mock(), "transient 503 returns false without poisoning the cache");
-    assert!(store.is_mock(), "next probe succeeds once the server recovers");
-    assert!(store.has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    assert_eq!(server.requests(), vec!["GET /api/health", "GET /api/health"]);
+    let s = HttpStore::new(&srv.base, None);
+    assert!(!s.is_mock() && s.is_mock() && s.has_feature(FEATURE_VISION_BENCH).unwrap());
+    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/health"]);
 }
 
 #[test]
 fn concurrent_legacy_feature_checks_probe_system_only_once() {
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
-    let server = MockApi::start(move |req, _| match req {
-        "GET /api/health" => (
-            "200 OK",
-            serde_json::json!({ "status": "ok", "version": "0.1.0", "mock": false, "features": [] })
-                .to_string(),
-        ),
+    let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+    let rrx = Mutex::new(rrx);
+    let srv = MockApi::start(move |req, _| match req {
+        "GET /api/health" => ("200 OK", health_json(false, &[])),
         "GET /api/system" => {
-            let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
-            ("200 OK", system_json(&[folo_api::FEATURE_VISION_BENCH]))
+            let _ = etx.send(());
+            let _ = rrx.lock().unwrap().recv();
+            ("200 OK", system_json(&[FEATURE_VISION_BENCH]))
         }
-        other => panic!("unexpected request: {other}"),
+        other => panic!("unexpected: {other}"),
     });
-
-    let store = Arc::new(HttpStore::new(&server.base, None));
-    let parent = Arc::clone(&store);
-    let child = store.until(Instant::now() + Duration::from_secs(5));
-
-    let t1 = std::thread::spawn(move || parent.has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    // Wait until t1 is inside `GET /api/system`, then launch a concurrent `until` caller.
-    entered_rx.recv().unwrap();
-    let t2 = std::thread::spawn(move || child.has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    // Wait deterministically until t2 is blocked on the single-flight condvar before releasing the response.
-    while store.probe.state.lock().unwrap().waiters == 0 {
+    let s = Arc::new(HttpStore::new(&srv.base, None));
+    let (p, c) = (Arc::clone(&s), s.until(Instant::now() + Duration::from_secs(5)));
+    let t1 = std::thread::spawn(move || p.has_feature(FEATURE_VISION_BENCH).unwrap());
+    erx.recv().unwrap();
+    let t2 = std::thread::spawn(move || c.has_feature(FEATURE_VISION_BENCH).unwrap());
+    while s.probe.lock().waiters == 0 {
         std::thread::yield_now();
     }
-    release_tx.send(()).unwrap();
-
-    assert!(t1.join().unwrap());
-    assert!(t2.join().unwrap());
-    assert_eq!(server.requests(), vec!["GET /api/health", "GET /api/system"]);
+    rtx.send(()).unwrap();
+    assert!(t1.join().unwrap() && t2.join().unwrap());
+    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/system"]);
 }
 
 #[test]
 fn in_flight_probe_does_not_repopulate_after_clear_probe_cache() {
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
-    let server = MockApi::start(move |req, idx| match (req, idx) {
+    let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+    let rrx = Mutex::new(rrx);
+    let srv = MockApi::start(move |req, idx| match (req, idx) {
         ("GET /api/health", 0) => {
-            let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
-            (
-                "200 OK",
-                serde_json::json!({
-                    "status": "ok",
-                    "version": "0.1.0",
-                    "mock": false,
-                    "features": ["stale_feature"],
-                })
-                .to_string(),
-            )
+            let _ = etx.send(());
+            let _ = rrx.lock().unwrap().recv();
+            ("200 OK", health_json(false, &["stale_feature"]))
         }
-        ("GET /api/health", _) => (
-            "200 OK",
-            serde_json::json!({
-                "status": "ok",
-                "version": "0.1.0",
-                "mock": true,
-                "features": [folo_api::FEATURE_VISION_BENCH],
-            })
-            .to_string(),
-        ),
-        other => panic!("unexpected request: {other:?}"),
+        ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
+        other => panic!("unexpected: {other:?}"),
     });
-
-    let store = Arc::new(HttpStore::new(&server.base, None));
-    let probe_store = Arc::clone(&store);
-    let t = std::thread::spawn(move || probe_store.has_feature("stale_feature").unwrap());
-    entered_rx.recv().unwrap();
-    // Clear the cache while the first probe is in flight, then let it finish.
-    store.clear_probe_cache();
-    release_tx.send(()).unwrap();
-    assert!(t.join().unwrap());
-
-    // The stale probe must not have populated the cache: the next check makes a fresh request.
-    assert!(store.has_feature(folo_api::FEATURE_VISION_BENCH).unwrap());
-    assert!(store.is_mock());
-    assert_eq!(server.requests(), vec!["GET /api/health", "GET /api/health"]);
+    let s = Arc::new(HttpStore::new(&srv.base, None));
+    let p = Arc::clone(&s);
+    let t = std::thread::spawn(move || p.has_feature("stale_feature").unwrap());
+    erx.recv().unwrap();
+    s.clear_probe_cache();
+    rtx.send(()).unwrap();
+    assert!(t.join().unwrap() && s.has_feature(FEATURE_VISION_BENCH).unwrap() && s.is_mock());
+    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/health"]);
 }
 
 #[test]
 fn multipart_rejects_header_injection_and_avoids_boundary_collision() {
-    let bad = [("model_id", "m_1\r\n--fake".to_string())];
-    assert_eq!(multipart(&bad, b"img").unwrap_err().body.code, "invalid_arguments");
-    let bad_nul = [("model_id", "m_1\0x".to_string())];
-    assert_eq!(multipart(&bad_nul, b"img").unwrap_err().body.code, "invalid_arguments");
-
-    let fields = [("model_id", "m_1".to_string())];
-    let (ct, body) = multipart(&fields, b"hello--folo-mcp-world").unwrap();
-    let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
-    assert!(body.windows(boundary.len()).filter(|w| *w == boundary.as_bytes()).count() == 3);
+    for bad in ["m_1\r\n--fake", "m_1\0x"] {
+        assert_eq!(
+            multipart(&[("model_id", bad.into())], b"img").unwrap_err().body.code,
+            "invalid_arguments"
+        );
+    }
+    let (ct, body) = multipart(&[("model_id", "m_1".into())], b"hello--folo-mcp-world").unwrap();
+    let b = ct.strip_prefix("multipart/form-data; boundary=").unwrap().as_bytes();
+    assert_eq!(body.windows(b.len()).filter(|w| *w == b).count(), 3);
 }
 
 #[test]
 fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
-    use folo_server::store::{FEATURE_FOLO2_ARCH, RunOptions};
-
     let older = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
-    let cfg: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
-    let v2_opts = RunOptions {
-        auto_batch: Default::default(),
-        arch: Some("folo2-n".into()),
-        max_preempt_retries: None,
-    };
-
-    let e = older.create_run_with_options(cfg.clone(), v2_opts.clone()).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    let e = older.estimate_run_with_options(cfg, v2_opts).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    let resume_fields = serde_json::json!({ "arch": "folo2-n" }).as_object().unwrap().clone();
-    let e = older.resume_run("run_1", &resume_fields).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-    // Invalid arch on resume fails with `400 invalid_config`, not `501 not_implemented`.
-    let bad_resume = serde_json::json!({ "arch": "folo2-q" }).as_object().unwrap().clone();
-    let e = older.resume_run("run_1", &bad_resume).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_config"));
+    let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
+    let v2 = RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
+    assert_not_impl(older.create_run_with_options(cfg.clone(), v2.clone()).unwrap_err());
+    assert_not_impl(older.estimate_run_with_options(cfg.clone(), v2).unwrap_err());
+    assert_not_impl(older.resume_run("run_1", &obj(json!({ "arch": "folo2-n" }))).unwrap_err());
+    assert_err(
+        older.resume_run("run_1", &obj(json!({ "arch": "folo2-q" }))).unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_config",
+    );
     assert_eq!(FEATURE_FOLO2_ARCH, "folo2_arch");
 
-    // Passing a v1 `RunOptions.arch` (e.g. `Some("folo-s")`) to an older server without `folo2_arch` normalizes
-    // to `config.arch = Arch::S` and delegates to `POST /api/runs` instead of returning `501`.
-    let v1_server = MockApi::start(|req, _| match req {
+    let v1_srv = MockApi::start(|req, _| match req {
         "POST /api/runs" => (
             "201 Created",
-            serde_json::json!({
-                "id": "run_v1",
-                "name": "v1-run",
-                "status": "queued",
-                "config": { "dataset_id": "ds_1", "arch": "folo-s" },
-                "created": "2026-11-27T00:00:00Z",
-                "started": null,
-                "finished": null,
-                "epoch": 0,
-                "epochs": 100,
-                "step": 0,
-                "steps_per_epoch": 0,
-                "eta_s": null,
-                "best": null,
-                "device": "cpu",
-                "model_id": null,
-                "error": null
-            })
-            .to_string(),
+            run_json("run_v1", "queued", json!({ "dataset_id": "ds_1", "arch": "folo-s" }), None),
         ),
-        other => panic!("unexpected request: {other}"),
+        other => panic!("unexpected: {other}"),
     });
-    let v1_proxy = HttpStore::new(&v1_server.base, None).assume_features(vec![]);
-    let v1_cfg: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
-    let v1_run = v1_proxy
-        .create_run_with_options(
-            v1_cfg,
-            RunOptions {
-                auto_batch: Default::default(),
-                arch: Some("folo-s".into()),
-                max_preempt_retries: None,
-            },
-        )
+    let v1_run = HttpStore::new(&v1_srv.base, None)
+        .assume_features(vec![])
+        .create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
         .unwrap();
     assert_eq!(v1_run.config.arch, folo_api::Arch::S);
 
-    // A server exposing `x-folo-arch: folo2-n` on `GET /api/models/{id}` surfaces the exact arch to the proxy.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = std::thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
-            let _ = read_request(&mut s);
-            let body = serde_json::json!({
-                "id": "m_v2",
-                "name": "v2-best",
-                "arch": "folo-n",
-                "imgsz": 64,
-                "classes": ["circle", "square"],
-                "params": 1000,
-                "flops_g": 1.0,
-                "bytes": 1024,
-                "created": "2026-11-27T00:00:00Z",
-                "run_id": null,
-                "metrics": null,
-                "head": "o2m"
-            })
-            .to_string();
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-folo-arch: folo2-n\r\nContent-Length: \
-                 {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s.flush();
-        }
+    let hdr_srv = MockApi::raw(|req, _, _| {
+        match req {
+        "GET /api/models/m_v2" => Reply::json("200 OK", model_json("m_v2", "folo-n", None, 1024).to_string()).header("x-folo-arch: folo2-n"),
+        "GET /api/models" => Reply::json("200 OK", json!({ "models": [model_json("m_v2", "folo-n", Some("folo2-n"), 1024), model_json("m_legacy", "folo-s", None, 1024)] }).to_string()),
+        other => panic!("unexpected: {other}"),
+    }
     });
-    let proxy = HttpStore::new(&format!("http://{addr}"), None);
-    assert_eq!(proxy.model_arch("m_v2").unwrap(), "folo2-n");
-    handle.join().unwrap();
+    let hp = HttpStore::new(&hdr_srv.base, None);
+    assert_eq!(hp.model_arch("m_v2").unwrap(), "folo2-n");
+    let listed = hp.list_models_with_arch().unwrap();
+    assert_eq!(
+        listed.iter().map(|(m, a)| (m.id.as_str(), a.as_str())).collect::<Vec<_>>(),
+        [("m_v2", "folo2-n"), ("m_legacy", "folo-s")]
+    );
 
-    // `GET /api/models` carrying additive `arch_name` preserves `folo2-n` through `list_models_with_arch`
-    // (and falls back to `arch` for older servers that omit `arch_name`).
-    let list_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let list_addr = list_listener.local_addr().unwrap();
-    let list_handle = std::thread::spawn(move || {
-        if let Ok((mut s, _)) = list_listener.accept() {
-            let _ = read_request(&mut s);
-            let body = serde_json::json!({
-                "models": [
-                    {
-                        "id": "m_v2",
-                        "name": "v2-best",
-                        "arch": "folo-n",
-                        "arch_name": "folo2-n",
-                        "imgsz": 64,
-                        "classes": ["circle"],
-                        "params": 1000,
-                        "flops_g": 1.0,
-                        "bytes": 1024,
-                        "created": "2026-11-27T00:00:00Z",
-                        "run_id": null,
-                        "metrics": null,
-                        "head": "o2m"
-                    },
-                    {
-                        "id": "m_legacy",
-                        "name": "legacy-best",
-                        "arch": "folo-s",
-                        "imgsz": 64,
-                        "classes": ["circle"],
-                        "params": 1000,
-                        "flops_g": 1.0,
-                        "bytes": 1024,
-                        "created": "2026-11-26T00:00:00Z",
-                        "run_id": null,
-                        "metrics": null,
-                        "head": "o2m"
-                    }
-                ]
-            })
-            .to_string();
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                 {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s.flush();
-        }
+    let mut st = json!({ "__metadata__": { "folo.arch": "folo-n", "folo.config": json!({ "family": "folo2", "scale": "n" }).to_string() } }).to_string().into_bytes();
+    st.resize(st.len().div_ceil(8) * 8, b' ');
+    let mut wb = (st.len() as u64).to_le_bytes().to_vec();
+    wb.extend_from_slice(&st);
+    let old_srv = MockApi::raw(move |req, _, _| {
+        match req {
+        "GET /api/health" => Reply::json("200 OK", health_json(false, &[])),
+        "GET /api/system" => Reply::json("200 OK", system_json(&[])),
+        "GET /api/datasets/ds_1" => Reply::json("200 OK", json!({ "id": "ds_1", "name": "t", "path": "/tmp/t", "format": "yolo", "classes": ["c"], "splits": { "train": 4, "val": 2, "test": 0 }, "total_images": 6, "total_boxes": 6, "size_bytes": 100, "created": "2026-11-27T00:00:00Z" }).to_string()),
+        "GET /api/models/m_old_v2" => Reply::json("200 OK", model_json("m_old_v2", "folo-n", None, wb.len()).to_string()),
+        "GET /api/models/m_old_v2/weights" => Reply { status: "206 Partial Content", headers: vec!["Content-Type: application/octet-stream".into(), format!("Content-Range: bytes 0-{}/{}", wb.len() - 1, wb.len()), "ETag: \"v2etag\"".into()], body: wb.clone() },
+        other => panic!("unexpected: {other}"),
+    }
     });
-    let list_proxy = HttpStore::new(&format!("http://{list_addr}"), None);
-    let listed = list_proxy.list_models_with_arch().unwrap();
-    assert_eq!(listed.len(), 2);
-    assert_eq!((listed[0].0.id.as_str(), listed[0].1.as_str()), ("m_v2", "folo2-n"));
-    assert_eq!((listed[1].0.id.as_str(), listed[1].1.as_str()), ("m_legacy", "folo-s"));
-    list_handle.join().unwrap();
-
-    // Older real server (no `folo2_arch`, no `x-folo-arch` header): probing `/models/{id}/weights` detects a
-    // `folo2-n` safetensors header so a weights-only MCP `train` call is rejected with `501 not_implemented`
-    // rather than silently fine-tuning as v1.
-    let old_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let old_addr = old_listener.local_addr().unwrap();
-    let old_stop = Arc::new(AtomicBool::new(false));
-    let old_done = Arc::clone(&old_stop);
-    let old_handle = std::thread::spawn(move || {
-        let mut st_hdr = serde_json::json!({
-            "__metadata__": {
-                "folo.arch": "folo-n",
-                "folo.config": serde_json::json!({ "family": "folo2", "scale": "n" }).to_string()
-            }
-        })
-        .to_string()
-        .into_bytes();
-        while !st_hdr.len().is_multiple_of(8) {
-            st_hdr.push(b' ');
-        }
-        let mut weights_bytes = (st_hdr.len() as u64).to_le_bytes().to_vec();
-        weights_bytes.extend_from_slice(&st_hdr);
-        for stream in old_listener.incoming() {
-            if old_done.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(mut s) = stream else { continue };
-            let Some(req) = read_request(&mut s) else { continue };
-            match req.as_str() {
-                "GET /api/health" => {
-                    let body = serde_json::json!({
-                        "status": "ok",
-                        "version": "0.1.0",
-                        "mock": false,
-                        "features": []
-                    })
-                    .to_string();
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                "GET /api/system" => {
-                    let body = system_json(&[]);
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                "GET /api/datasets/ds_1" => {
-                    let body = serde_json::json!({
-                        "id": "ds_1",
-                        "name": "tiny",
-                        "path": "/tmp/tiny",
-                        "format": "yolo",
-                        "classes": ["circle"],
-                        "splits": { "train": 4, "val": 2, "test": 0 },
-                        "total_images": 6,
-                        "total_boxes": 6,
-                        "size_bytes": 100,
-                        "created": "2026-11-27T00:00:00Z"
-                    })
-                    .to_string();
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                "GET /api/models/m_old_v2" => {
-                    let body = serde_json::json!({
-                        "id": "m_old_v2",
-                        "name": "old-v2",
-                        "arch": "folo-n",
-                        "imgsz": 64,
-                        "classes": ["circle"],
-                        "params": 1000,
-                        "flops_g": 1.0,
-                        "bytes": weights_bytes.len(),
-                        "created": "2026-11-27T00:00:00Z",
-                        "run_id": null,
-                        "metrics": null,
-                        "head": "o2m"
-                    })
-                    .to_string();
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                "GET /api/models/m_old_v2/weights" => {
-                    let len = weights_bytes.len();
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: \
-                         bytes 0-{}/{len}\r\nETag: \"v2etag\"\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
-                        len - 1
-                    );
-                    let _ = s.write_all(&weights_bytes);
-                }
-                other => panic!(
-                    "unexpected request to older server (weights-only folo2 must be refused before POST /api/runs): {other}"
-                ),
-            }
-            let _ = s.flush();
-        }
-    });
-    let old_proxy = Arc::new(HttpStore::new(&format!("http://{old_addr}"), None));
-    assert_eq!(old_proxy.model_arch("m_old_v2").unwrap(), "folo2-n");
+    let old_p = Arc::new(HttpStore::new(&old_srv.base, None));
+    assert_eq!(old_p.model_arch("m_old_v2").unwrap(), "folo2-n");
     let home = folo_test_support::TestDir::new("mcp-old-proxy-v2");
-    let opts = crate::Options {
-        data_dir: home.to_path_buf(),
-        read_only: false,
-        confine: false,
-        device: "cpu".into(),
-        published_weights: None,
-    };
-    let mcp = crate::server::FoloMcp::new(old_proxy.clone(), Some(old_proxy), opts);
+    let mcp = crate::server::FoloMcp::new(
+        old_p.clone(),
+        Some(old_p),
+        crate::Options {
+            data_dir: home.to_path_buf(),
+            read_only: false,
+            confine: false,
+            device: "cpu".into(),
+            published_weights: None,
+        },
+    );
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let args = serde_json::json!({ "dataset_id": "ds_1", "weights": "m_old_v2", "epochs": 1 })
-        .as_object()
-        .unwrap()
-        .clone();
-    let res = rt.block_on(mcp.inner.train(args));
-    let err = res.err().expect("weights-only folo2 fine-tune against older server must fail");
-    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-    old_stop.store(true, Ordering::SeqCst);
-    let _ = TcpStream::connect(old_addr);
-    old_handle.join().unwrap();
+    assert_not_impl(
+        rt.block_on(
+            mcp.inner.train(obj(json!({ "dataset_id": "ds_1", "weights": "m_old_v2", "epochs": 1 }))),
+        )
+        .err()
+        .unwrap(),
+    );
 }
 
 #[test]
 fn spot_resume_capability_gating_preemption_and_system_simd() {
-    use folo_server::store::{FEATURE_CLOUD_SPOT_RESUME, RunOptions};
-
     let older = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
-    let cloud_cfg: folo_api::TrainConfig =
-        serde_json::from_str(r#"{"dataset_id":"ds_1","compute":{"connection_id":"cc_1","offer_id":"o1"}}"#)
-            .unwrap();
-    let opts = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
-    let e = older.create_run_with_options(cloud_cfg.clone(), opts.clone()).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    // Local run with max_preempt_retries fails with invalid_config before feature probe.
-    let local_cfg: folo_api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
-    let e = older.create_run_with_options(local_cfg, opts).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_config"));
-
-    // Resume with non-null max_preempt_retries against an older server fails with 501.
-    let resume_fields = serde_json::json!({ "max_preempt_retries": 4 }).as_object().unwrap().clone();
-    let e = older.resume_run("run_1", &resume_fields).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-
-    // Resume with `max_preempt_retries: null` against an older server strips the key so it is accepted;
-    // against a current server (`cloud_spot_resume`) it preserves `"max_preempt_retries": null` so the server
-    // resets a stored per-run override back to its default (matching embedded `RealStore::resume_run`).
-    let saw_null_on_old = Arc::new(AtomicBool::new(false));
-    let saw_null_old_c = saw_null_on_old.clone();
-    let old_resume_server = MockApi::start_with_body(move |req, body, _| match req {
-        "POST /api/runs" => {
-            let v: serde_json::Value = serde_json::from_str(body).unwrap();
-            if v.get("max_preempt_retries").is_some() {
-                saw_null_old_c.store(true, Ordering::SeqCst);
-            }
-            (
-                "200 OK",
-                serde_json::json!({
-                    "id": "run_old",
-                    "name": "spot-run",
-                    "status": "queued",
-                    "config": { "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } },
-                    "created": "2026-11-27T00:00:00Z",
-                    "started": null,
-                    "finished": null,
-                    "epoch": 0,
-                    "epochs": 10,
-                    "step": 0,
-                    "steps_per_epoch": 0,
-                    "eta_s": null,
-                    "best": null,
-                    "device": "gpu:0",
-                    "model_id": null,
-                    "error": null
-                })
-                .to_string(),
-            )
-        }
-        other => panic!("unexpected request: {other}"),
-    });
-    let old_resume_proxy = HttpStore::new(&old_resume_server.base, None).assume_features(vec![]);
-    let null_fields = serde_json::json!({ "max_preempt_retries": null }).as_object().unwrap().clone();
-    old_resume_proxy.resume_run("run_old", &null_fields).unwrap();
-    assert!(!saw_null_on_old.load(Ordering::SeqCst), "older server must not receive max_preempt_retries");
-
-    let saw_null_on_new = Arc::new(AtomicBool::new(false));
-    let saw_null_new_c = saw_null_on_new.clone();
-    // A current server returns additive `cloud_preemption` on GET /api/runs/{id} and `cpu_simd` on GET /api/system.
-    let server = MockApi::start_with_body(move |req, body, _| match req {
-        "POST /api/runs" => {
-            let v: serde_json::Value = serde_json::from_str(body).unwrap();
-            if v.get("max_preempt_retries") == Some(&serde_json::Value::Null) {
-                saw_null_new_c.store(true, Ordering::SeqCst);
-            }
-            (
-                "200 OK",
-                serde_json::json!({
-                    "id": "run_c1",
-                    "name": "spot-run",
-                    "status": "queued",
-                    "config": { "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } },
-                    "created": "2026-11-27T00:00:00Z",
-                    "started": null,
-                    "finished": null,
-                    "epoch": 0,
-                    "epochs": 10,
-                    "step": 0,
-                    "steps_per_epoch": 0,
-                    "eta_s": null,
-                    "best": null,
-                    "device": "gpu:0",
-                    "model_id": null,
-                    "error": null
-                })
-                .to_string(),
-            )
-        }
-        "GET /api/runs/run_c1" => (
-            "200 OK",
-            serde_json::json!({
-                "id": "run_c1",
-                "name": "spot-run",
-                "status": "running",
-                "config": { "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } },
-                "created": "2026-11-27T00:00:00Z",
-                "started": "2026-11-27T00:00:01Z",
-                "finished": null,
-                "epoch": 2,
-                "epochs": 10,
-                "step": 4,
-                "steps_per_epoch": 2,
-                "eta_s": 10.0,
-                "best": null,
-                "device": "gpu:0",
-                "model_id": null,
-                "error": null,
-                "cloud_preemption": {
-                    "retries": 1,
-                    "max_retries": 5,
-                    "recovering": true,
-                    "preempted_instances": ["ci_old1"]
-                }
-            })
-            .to_string(),
-        ),
-        "GET /api/system" => (
-            "200 OK",
-            serde_json::json!({
-                "cpu": { "name": "Test CPU", "threads": 8, "util": 0.1 },
-                "memory": { "used_bytes": 1, "total_bytes": 2 },
-                "gpus": [],
-                "data_dir": "/tmp/folo",
-                "features": [FEATURE_CLOUD_SPOT_RESUME],
-                "capabilities": null,
-                "gpu_pool": null,
-                "cpu_simd": {
-                    "avx2": true,
-                    "avx_vnni": true,
-                    "avx512_vnni": true,
-                    "neon": false,
-                    "int8_fast": true,
-                    "int8_kernel": "AVX-512 VNNI (512-bit)"
-                }
-            })
-            .to_string(),
-        ),
-        other => panic!("unexpected request: {other}"),
-    });
-    let proxy = HttpStore::new(&server.base, None).assume_features(vec![FEATURE_CLOUD_SPOT_RESUME.into()]);
-    proxy.resume_run("run_c1", &null_fields).unwrap();
-    assert!(
-        saw_null_on_new.load(Ordering::SeqCst),
-        "current server must receive explicit max_preempt_retries: null to reset stored override"
+    let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
+    let (cloud_cfg, local_cfg): (TrainConfig, TrainConfig) = (
+        serde_json::from_value(cloud_j.clone()).unwrap(),
+        serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap(),
     );
-    let (run, pre) = proxy.get_run_with_preemption("run_c1").unwrap();
-    assert_eq!(run.id, "run_c1");
-    let pre = pre.expect("cloud_preemption parsed");
-    assert_eq!((pre.retries, pre.max_retries, pre.recovering), (1, 5, true));
-    assert_eq!(pre.preempted_instances, vec!["ci_old1"]);
+    let opts = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
+    assert_not_impl(older.create_run_with_options(cloud_cfg, opts.clone()).unwrap_err());
+    assert_err(
+        older.create_run_with_options(local_cfg, opts).unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_config",
+    );
+    assert_not_impl(older.resume_run("run_1", &obj(json!({ "max_preempt_retries": 4 }))).unwrap_err());
 
-    let (sys, simd) = proxy.system_with_simd().unwrap();
-    assert_eq!(sys.system.cpu.threads, 8);
-    let simd = simd.expect("cpu_simd parsed");
-    assert!(simd.avx512_vnni && simd.int8_fast);
-    assert_eq!(simd.int8_kernel, "AVX-512 VNNI (512-bit)");
+    let null_fields = obj(json!({ "max_preempt_retries": null }));
+    for (feats, expect_null) in [(&[][..], false), (&[FEATURE_CLOUD_SPOT_RESUME][..], true)] {
+        let saw = Arc::new(AtomicBool::new(false));
+        let (saw_c, cfg_c) = (saw.clone(), cloud_j.clone());
+        let srv = MockApi::with_body(move |req, body, _| {
+            match req {
+            "POST /api/runs" => {
+                let v: Value = serde_json::from_str(body).unwrap();
+                saw_c.store(if expect_null { v.get("max_preempt_retries") == Some(&Value::Null) } else { v.get("max_preempt_retries").is_some() }, Ordering::SeqCst);
+                ("200 OK", run_json("run_c1", "queued", cfg_c.clone(), None))
+            }
+            "GET /api/runs/run_c1" => ("200 OK", run_json("run_c1", "running", cfg_c.clone(), Some(("cloud_preemption", json!({ "retries": 1, "max_retries": 5, "recovering": true, "preempted_instances": ["ci_old1"] }))))),
+            "GET /api/system" => ("200 OK", json!({ "cpu": { "name": "T", "threads": 8, "util": 0.1 }, "memory": { "used_bytes": 1, "total_bytes": 2 }, "gpus": [], "data_dir": "/tmp/folo", "features": [FEATURE_CLOUD_SPOT_RESUME], "capabilities": null, "gpu_pool": null, "cpu_simd": { "avx2": true, "avx_vnni": true, "avx512_vnni": true, "neon": false, "int8_fast": true, "int8_kernel": "AVX-512 VNNI (512-bit)" } }).to_string()),
+            other => panic!("unexpected: {other}"),
+        }
+        });
+        let p = HttpStore::new(&srv.base, None).assume_features(feats.iter().map(|s| (*s).into()).collect());
+        p.resume_run("run_c1", &null_fields).unwrap();
+        assert_eq!(saw.load(Ordering::SeqCst), expect_null);
+        if expect_null {
+            let (run, pre) = p.get_run_with_preemption("run_c1").unwrap();
+            let pre = pre.expect("cloud_preemption");
+            assert_eq!(
+                (run.id.as_str(), pre.retries, pre.max_retries, pre.recovering, pre.preempted_instances),
+                ("run_c1", 1, 5, true, vec!["ci_old1".to_string()])
+            );
+            let (sys, simd) = p.system_with_simd().unwrap();
+            let simd = simd.expect("cpu_simd");
+            assert_eq!(
+                (sys.system.cpu.threads, simd.avx512_vnni, simd.int8_fast, simd.int8_kernel.as_str()),
+                (8, true, true, "AVX-512 VNNI (512-bit)")
+            );
+        }
+    }
+}
+
+#[test]
+fn route_forwarding_query_encoding_and_segment_guards() {
+    for bad in ["", ".", ".."] {
+        assert_err(check_segment("dataset", bad).unwrap_err(), StatusCode::NOT_FOUND, "dataset_not_found");
+    }
+    let srv = MockApi::start(|req, _| match req {
+        "GET /api/datasets/ds%201/images?offset=2&limit=1000&split=val&class=3" => {
+            ("200 OK", json!({ "total": 0, "images": [] }).to_string())
+        }
+        "GET /api/datasets/ds%201/issues?offset=0&limit=50&kind=bad%20box&severity=error" => {
+            ("200 OK", json!({ "total": 0, "issues": [] }).to_string())
+        }
+        "DELETE /api/datasets/ds%201?rollback=tok%2F1"
+        | "DELETE /api/datasets/ds%201?files=true"
+        | "DELETE /api/runs/r1" => ("204 No Content", String::new()),
+        "POST /api/runs/r1/stop" | "POST /api/runs/r1/queue" => {
+            ("200 OK", run_json("r1", "queued", json!({ "dataset_id": "ds_1" }), None))
+        }
+        "GET /api/runs/r1/metrics?every=1&after_step=5&after_epoch=2" => {
+            ("200 OK", json!({ "steps": [], "epochs": [] }).to_string())
+        }
+        "GET /api/runs/r1/logs?limit=5000&after=9" => ("200 OK", json!({ "lines": [] }).to_string()),
+        "GET /api/cloud/connections/cc_1/offers?refresh=true" => {
+            ("200 OK", json!({ "offers": [], "fetched": "2026-11-27T00:00:00Z" }).to_string())
+        }
+        other => panic!("unexpected: {other}"),
+    });
+    let s = HttpStore::new(&srv.base, None);
+    s.list_images("ds 1", &ImageQuery { offset: 2, limit: 2000, split: Some(Split::Val), class: Some(3) })
+        .unwrap();
+    s.list_issues(
+        "ds 1",
+        &IssueQuery {
+            offset: 0,
+            limit: 50,
+            kind: Some("bad box".into()),
+            severity: Some(IssueSeverity::Error),
+        },
+    )
+    .unwrap();
+    s.delete_dataset_if_unused("ds 1", "tok/1").unwrap();
+    s.delete_dataset_files("ds 1").unwrap();
+    s.stop_run("r1").unwrap();
+    s.move_run("r1", QueueMove::Top).unwrap();
+    s.delete_run("r1").unwrap();
+    s.run_metrics("r1", &MetricsQuery { every: 0, after_step: Some(5), after_epoch: Some(2) }).unwrap();
+    s.run_logs("r1", &LogsQuery { limit: 99999, after: Some(9) }).unwrap();
+    s.cloud_offers("cc_1", true).unwrap();
+    assert_eq!(srv.requests().len(), 10);
 }
