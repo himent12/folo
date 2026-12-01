@@ -1,36 +1,27 @@
 // @vitest-environment happy-dom
 import { flush, signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render as mountView } from '../../../framework/testing';
 import JsonView from './JsonView';
-
-let mounted: { unmount(): void } | undefined;
+import { btn, cleanupPlayground, mockClipboard, mockDownloads, mountView } from './testHelpers';
 
 afterEach(() => {
-  mounted?.unmount();
-  mounted = undefined;
-  document.body.innerHTML = '';
   vi.useRealTimers();
-  vi.restoreAllMocks();
+  cleanupPlayground();
 });
 
-function render(value: unknown, props: { label?: string; filename?: string } = {}) {
+function mountJson(value: unknown, props: { label?: string; filename?: string } = {}) {
   const val = signal(value);
-  const host = document.createElement('div');
-  document.body.appendChild(host);
-  mounted = mountView(() => <JsonView value={val.get()} label={props.label} filename={props.filename} />, host);
-  flush();
+  const { container: host } = mountView(() => <JsonView value={val.get()} label={props.label} filename={props.filename} />);
   return { host, val };
 }
 
 describe('JsonView', () => {
   it('renders syntax-highlighted lines via DocumentFragment and updates on value change', () => {
-    const { host, val } = render(
+    const { host, val } = mountJson(
       { ok: true, count: 3, name: 'cat', detections: [{ class: 'cat', score: 0.9 }, { class: 'dog', score: 0.8 }] },
       { label: 'Prediction as JSON' },
     );
-    const pre = host.querySelector('pre')!;
-    expect(pre.getAttribute('aria-label')).toBe('Prediction as JSON');
+    expect(host.querySelector('pre')!.getAttribute('aria-label')).toBe('Prediction as JSON');
     expect(host.querySelectorAll('code .ln').length).toBeGreaterThan(1);
     expect(host.querySelector('code .key')?.textContent).toBe('"ok"');
     expect(host.querySelector('code .lit')?.textContent).toBe('true');
@@ -46,11 +37,9 @@ describe('JsonView', () => {
 
   it('copies formatted JSON and resets the confirmation timer on rapid re-clicks', async () => {
     vi.useFakeTimers();
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-
-    const { host } = render({ a: 1 });
-    const copyBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Copy'))!;
+    const writeText = mockClipboard();
+    const { host } = mountJson({ a: 1 });
+    const copyBtn = btn(host, 'Copy');
     copyBtn.click();
     await Promise.resolve();
     flush();
@@ -58,7 +47,6 @@ describe('JsonView', () => {
     expect(writeText.mock.calls[0]![0]).toContain('"a": 1');
     expect(copyBtn.textContent).toContain('Copied');
 
-    // Click again at 1200ms: the old 1600ms timer must be cleared so Copied stays active past 1600ms.
     vi.advanceTimersByTime(1200);
     copyBtn.click();
     await Promise.resolve();
@@ -74,77 +62,44 @@ describe('JsonView', () => {
 
   it('downloads formatted JSON as a Blob with the configured filename and revokes the object URL', () => {
     vi.useFakeTimers();
-    const createObjectURL = vi.fn().mockReturnValue('blob:mock-json');
-    const revokeObjectURL = vi.fn();
-    vi.spyOn(URL, 'createObjectURL').mockImplementation(createObjectURL);
-    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(revokeObjectURL);
+    const dl = mockDownloads('blob:mock-json-');
+    const { host } = mountJson({ detections: [{ class: 'dog', score: 0.91 }] }, { filename: 'sample.json' });
+    host.querySelector<HTMLButtonElement>('button[aria-label="Download JSON"]')!.click();
 
-    let clickedHref = '';
-    let clickedDownload = '';
-    const origClick = HTMLAnchorElement.prototype.click;
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-      clickedHref = this.href;
-      clickedDownload = this.download;
-    });
-
-    const { host } = render({ detections: [{ class: 'dog', score: 0.91 }] }, { filename: 'sample.json' });
-    const dlBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Download JSON"]')!;
-    expect(dlBtn).toBeTruthy();
-    dlBtn.click();
-
-    expect(createObjectURL).toHaveBeenCalledOnce();
-    const blob = createObjectURL.mock.calls[0]![0] as Blob;
-    expect(blob).toBeInstanceOf(Blob);
-    expect(blob.type).toBe('application/json');
-    expect(clickedHref).toContain('blob:mock-json');
-    expect(clickedDownload).toBe('sample.json');
-    expect(revokeObjectURL).not.toHaveBeenCalled();
+    expect(dl.createUrl).toHaveBeenCalledOnce();
+    expect(dl.blobs[0]).toBeInstanceOf(Blob);
+    expect(dl.blobs[0]!.type).toBe('application/json');
+    expect(dl.downloads[0]).toMatchObject({ href: expect.stringContaining('blob:mock-json-1'), filename: 'sample.json' });
+    expect(dl.revokeUrl).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(1000);
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-json');
-    expect(origClick).toBeDefined();
+    expect(dl.revokeUrl).toHaveBeenCalledWith('blob:mock-json-1');
   });
 
   it('updates horizontal and vertical overflow edge flags on scroll and content changes', () => {
-    const { host, val } = render({ wide: 'x'.repeat(200) });
+    const { host, val } = mountJson({ wide: 'x'.repeat(200) });
     const pre = host.querySelector('pre')!;
+    let m = { scrollLeft: 0, scrollWidth: 500, clientWidth: 200, scrollTop: 0, scrollHeight: 600, clientHeight: 200 };
+    for (const k of Object.keys(m) as (keyof typeof m)[]) {
+      Object.defineProperty(pre, k, { get: () => m[k], configurable: true });
+    }
+    const edges = () => ['moreX', 'moreXStart', 'moreY'].map((k) => k in pre.dataset);
 
-    let metrics = { scrollLeft: 0, scrollWidth: 500, clientWidth: 200, scrollTop: 0, scrollHeight: 600, clientHeight: 200 };
-    Object.defineProperties(pre, {
-      scrollLeft: { get: () => metrics.scrollLeft, configurable: true },
-      scrollWidth: { get: () => metrics.scrollWidth, configurable: true },
-      clientWidth: { get: () => metrics.clientWidth, configurable: true },
-      scrollTop: { get: () => metrics.scrollTop, configurable: true },
-      scrollHeight: { get: () => metrics.scrollHeight, configurable: true },
-      clientHeight: { get: () => metrics.clientHeight, configurable: true },
-    });
-
-    // Updating value re-runs syncEdges automatically.
     val.set({ wide: 'y'.repeat(200) });
     flush();
-    expect('moreX' in pre.dataset).toBe(true);
-    expect('moreXStart' in pre.dataset).toBe(false);
-    expect('moreY' in pre.dataset).toBe(true);
+    expect(edges()).toEqual([true, false, true]);
 
-    // Scrolling partway right shows both start and end fades.
-    metrics = { ...metrics, scrollLeft: 40, scrollTop: 400 };
+    m = { ...m, scrollLeft: 40, scrollTop: 400 };
     pre.dispatchEvent(new Event('scroll'));
-    expect('moreXStart' in pre.dataset).toBe(true);
-    expect('moreX' in pre.dataset).toBe(true);
-    expect('moreY' in pre.dataset).toBe(false);
+    expect(edges()).toEqual([true, true, false]);
 
-    // Scrolling to the far right hides the end fade and keeps the start fade.
-    metrics = { ...metrics, scrollLeft: 300 };
+    m = { ...m, scrollLeft: 300 };
     pre.dispatchEvent(new Event('scroll'));
-    expect('moreXStart' in pre.dataset).toBe(true);
-    expect('moreX' in pre.dataset).toBe(false);
+    expect(edges()).toEqual([false, true, false]);
 
-    // Shrinking content clears all overflow fades.
-    metrics = { scrollLeft: 0, scrollWidth: 180, clientWidth: 200, scrollTop: 0, scrollHeight: 100, clientHeight: 200 };
+    m = { scrollLeft: 0, scrollWidth: 180, clientWidth: 200, scrollTop: 0, scrollHeight: 100, clientHeight: 200 };
     val.set({ ok: 1 });
     flush();
-    expect('moreX' in pre.dataset).toBe(false);
-    expect('moreXStart' in pre.dataset).toBe(false);
-    expect('moreY' in pre.dataset).toBe(false);
+    expect(edges()).toEqual([false, false, false]);
   });
 });

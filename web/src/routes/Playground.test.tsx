@@ -1,134 +1,95 @@
 // @vitest-environment happy-dom
 import { flush as flushSync } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render } from '../../framework/testing';
-import { hub } from '$lib/api/index';
 import { ApiError } from '$lib/api/client';
+import { hub } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import { resetWasmProbe } from '$lib/inference/browser';
 import { prefs } from '$lib/prefs';
+import { parse, router } from '$lib/router';
 import { betterModel } from '$lib/scoreSummary';
 import { toast } from '$lib/ui/toast';
-import { parse, router } from '$lib/router';
 import Playground from './Playground';
-import { URL_DELAY_MS } from './playground/keepSession';
 import { session } from './playground/session';
+import {
+  btn,
+  chooseRunOn,
+  cleanupPlayground,
+  click,
+  clickTab,
+  firstDatasetImages,
+  makeBox,
+  makeDeferred,
+  makePred,
+  mountPlaygroundView,
+  openPlaygroundSample,
+  setInput,
+  setViewportWidth,
+  sleep,
+  textOf,
+  until,
+  waitUrlSettled,
+  type MountOpts,
+} from './playground/testHelpers';
 
-/** Port of `mount(Playground, { target })`: renders into `target`; `unmount(c)` is `c.unmount()`. */
-const mount = (_: typeof Playground, o: { target: HTMLElement }) => render(() => <Playground />, o.target);
-const unmount = (c: { unmount(): void }) => c.unmount();
+const pg = () => <Playground />;
+const mountPg = (opts: MountOpts = {}) => mountPlaygroundView(pg, opts);
+const runSample = (scenario: Scenario, model: string, waitForRows = true) =>
+  openPlaygroundSample(pg, { scenario, path: `#/playground?model=${model}`, waitForRows });
+const rowsOf = (root: ParentNode) => [...root.querySelectorAll<HTMLTableRowElement>('#pg-panel tbody tr')];
+const setConf = (root: ParentNode, v: number) =>
+  setInput(root.querySelector<HTMLInputElement>('.slider input[type="range"]')!, String(v));
 
-let target: HTMLElement;
-let c: ReturnType<typeof mount> | undefined;
-
-async function until<T>(get: () => T | null | undefined | false, what = 'the condition'): Promise<T> {
-  let v: T | null | undefined | false = undefined;
-  await vi.waitFor(
-    () => {
-      flushSync();
-      v = get();
-      if (!v) throw new Error(`still waiting for ${what}`);
-    },
-    { timeout: 4000, interval: 10 },
-  );
-  return v as T;
-}
-
-/** Opens the Playground on `model` and runs it on the first sample image. */
-async function run(scenario: Scenario, model: string) {
-  const api = new MockApi(scenario, 0);
-  api.imageUrl = async () => 'data:,';
-  hub.api = api;
-  hub.mode = 'mock';
-  target = document.createElement('div');
-  document.body.appendChild(target);
-  router.route = parse(`#/playground?model=${model}`);
-  c = mount(Playground, { target });
-  (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-}
-
-afterEach(() => {
-  if (c) unmount(c);
-  c = undefined;
-  target?.remove();
-  // Each test starts a fresh tab: no image or thresholds kept from the one before.
-  session.set(null);
-});
+afterEach(cleanupPlayground);
 
 describe('Playground: a failed prediction', () => {
   it('shows the error once, above the image, and moves focus to it', async () => {
-    await run('oom', 'm_shapes_s');
+    const { target } = await runSample('oom', 'm_shapes_s', false);
     const notice = await until(() => target.querySelector('.notice'), 'the notice');
-    // Above the image, where the result would be, not over it: the stage holds only the image. The same at every width.
     expect(target.querySelector('.stage .notice, .stage [role="alert"]')).toBeNull();
     expect(notice.nextElementSibling?.classList.contains('stage')).toBe(true);
     expect(notice.previousElementSibling?.classList.contains('vbar')).toBe(true);
     const title = notice.querySelector<HTMLElement>('.title')!;
     expect(title.textContent).toBe('Prediction failed');
     expect(document.activeElement).toBe(title);
-    // One authoritative block: the caption under it adds only which model ran where.
-    const foot = target.querySelector('.vfoot, .vb-facts')?.textContent?.replace(/\s+/g, ' ').trim();
+    const foot = textOf(target.querySelector('.vfoot, .vb-facts'));
     expect(foot).not.toContain('Prediction failed');
     expect(foot).not.toContain('out of GPU memory');
     expect(foot).toContain('shapes-s-best on the server');
     expect(foot).not.toContain('Waiting');
-    // The detections panel says why it is empty.
     expect(target.querySelector('#pg-panel .placeholder')).not.toBeNull();
-    // The ways out: this browser first, then the smaller model, then Retry.
-    expect([...notice.querySelectorAll('button')].map((b) => b.textContent?.trim()).filter((t) => t !== 'Technical details')).toEqual([
-      'Run in this browser',
-      'Use shapes-n-best',
-      'Retry',
-    ]);
+    expect(
+      [...notice.querySelectorAll('button')].map((b) => b.textContent?.trim()).filter((t) => t !== 'Technical details'),
+    ).toEqual(['Run in this browser', 'Use shapes-n-best', 'Retry']);
   });
 });
 
-describe('Playground on a phone', () => {
-  const width = window.innerWidth;
-  afterEach(() => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width });
-  });
-
-  it('opens Thresholds as a sheet', async () => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: 390 });
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const btn = [...target.querySelectorAll<HTMLButtonElement>('.more-btn button')].find((b) => b.textContent?.includes('Thresholds'))!;
-    btn.click();
+describe('Playground on phones and tablets', () => {
+  it('opens Thresholds as a sheet on phones (3 sliders for o2m, 2 + no-nms note for o2o)', async () => {
+    setViewportWidth(390);
+    const { target, view } = await runSample('normal', 'm_hard_s');
+    btn(target, 'Thresholds', '.more-btn button').click();
     const sheet = await until(() => target.querySelector('#pg-more'), 'the sheet');
     expect(sheet.classList.contains('pop')).toBe(false);
     expect(sheet.querySelector('.slider input')).not.toBeNull();
     expect(sheet.querySelectorAll('.slider').length).toBe(3);
+    view.unmount();
+    session.set(null);
+
+    const { target: t2 } = await runSample('normal', 'm_shapes_s');
+    expect(t2.querySelector('.vfoot')?.textContent).not.toContain('IoU');
+    btn(t2, 'Thresholds', '.more-btn button').click();
+    const sheet2 = await until(() => t2.querySelector('#pg-more'), 'the o2o sheet');
+    expect(sheet2.querySelectorAll('.slider').length).toBe(2);
+    expect(sheet2.querySelector('.no-nms')?.textContent).toContain('Not used · end-to-end model');
   });
 
-  it('hides the IoU slider and footer IoU readout for an end-to-end (o2o) model on phones', async () => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: 390 });
-    await run('normal', 'm_shapes_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    expect(target.querySelector('.vfoot')?.textContent).not.toContain('IoU');
-    const btn = [...target.querySelectorAll<HTMLButtonElement>('.more-btn button')].find((b) => b.textContent?.includes('Thresholds'))!;
-    btn.click();
-    const sheet = await until(() => target.querySelector('#pg-more'), 'the sheet');
-    expect(sheet.querySelectorAll('.slider').length).toBe(2);
-    expect(sheet.querySelector('.no-nms')?.textContent).toContain('Not used · end-to-end model');
-  });
-});
-
-describe('Playground on a tablet', () => {
-  const width = window.innerWidth;
-  afterEach(() => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width });
-  });
-
-  // Bottom sheets are for phones (DESIGN_DIRECTION 9): round 24's tablet sheet covered Classes and Timing, clipped at
-  // the viewport. More settings is a popover anchored under its button; focus moves in, and Escape brings it back.
-  it('opens More settings as an anchored popover, not a sheet, and Escape returns focus to the button', async () => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: 820 });
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
+  it('opens More settings as an anchored popover on tablets, restores focus on Escape, and hides IoU for o2o', async () => {
+    setViewportWidth(820);
+    const { target, view } = await runSample('normal', 'm_hard_s');
     expect(target.querySelector('.qconf .qiou')).not.toBeNull();
-    const btn = [...target.querySelectorAll<HTMLButtonElement>('.more-btn button')].find((b) => b.textContent?.includes('More settings'))!;
-    btn.click();
+    const moreBtn = btn(target, 'More settings', '.more-btn button');
+    moreBtn.click();
     const pop = await until(() => target.querySelector<HTMLElement>('#pg-more'), 'the popover');
     expect(pop.classList.contains('pop')).toBe(true);
     expect(pop.querySelector('.sheet-handle')).toBeNull();
@@ -136,829 +97,528 @@ describe('Playground on a tablet', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     flushSync();
     expect(target.querySelector('#pg-more')).toBeNull();
-    expect(document.activeElement).toBe(btn);
-  });
+    expect(document.activeElement).toBe(moreBtn);
+    view.unmount();
+    session.set(null);
 
-  it('hides the IoU slider in the quick strip and explains it in More settings for an end-to-end (o2o) model on tablets', async () => {
-    (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: 820 });
-    await run('normal', 'm_shapes_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const qconf = target.querySelector('.qconf')!;
+    const { target: t2 } = await runSample('normal', 'm_shapes_s');
+    const qconf = t2.querySelector('.qconf')!;
     expect(qconf.classList.contains('single')).toBe(true);
     expect(qconf.querySelector('.qiou')).toBeNull();
     expect(qconf.querySelectorAll('.slider').length).toBe(1);
-    expect(target.querySelector('.vfoot')?.textContent).not.toContain('IoU');
-    const btn = [...target.querySelectorAll<HTMLButtonElement>('.more-btn button')].find((b) => b.textContent?.includes('More settings'))!;
-    btn.click();
-    const pop = await until(() => target.querySelector<HTMLElement>('#pg-more'), 'the popover');
-    expect(pop.querySelector('.no-nms')?.textContent).toContain('Not used · end-to-end model');
+    expect(t2.querySelector('.vfoot')?.textContent).not.toContain('IoU');
+    btn(t2, 'More settings', '.more-btn button').click();
+    const pop2 = await until(() => t2.querySelector<HTMLElement>('#pg-more'), 'the o2o popover');
+    expect(pop2.querySelector('.no-nms')?.textContent).toContain('Not used · end-to-end model');
   });
 });
 
-describe('Playground: detections', () => {
+describe('Playground: detections, browser runtime, and o2o vs o2m', () => {
   it('picks a row with aria-selected, its score the same in the table and the picked line', async () => {
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelectorAll('#pg-panel tbody tr').length > 1, 'the detections');
-    const rows = () => [...target.querySelectorAll<HTMLTableRowElement>('#pg-panel tbody tr')];
-    expect(rows().some((r) => r.hasAttribute('aria-selected'))).toBe(false);
-    const cell = rows()[1]!.querySelector('.score .num')!.textContent!;
-    rows()[1]!.click();
-    flushSync();
-    expect(rows().map((r) => r.getAttribute('aria-selected'))).toEqual(rows().map((_, i) => (i === 1 ? 'true' : null)));
-    expect(rows()[1]!.getAttribute('aria-label')).toContain(`score ${cell},`);
+    const { target } = await runSample('normal', 'm_hard_s');
+    await until(() => rowsOf(target).length > 1, 'multiple detections');
+    const rows = rowsOf(target);
+    expect(rows.some((r) => r.hasAttribute('aria-selected'))).toBe(false);
+    const cell = rows[1]!.querySelector('.score .num')!.textContent!;
+    click(rows[1]!);
+    expect(rows.map((r) => r.getAttribute('aria-selected'))).toEqual(rows.map((_, i) => (i === 1 ? 'true' : null)));
+    expect(rows[1]!.getAttribute('aria-label')).toContain(`score ${cell},`);
     expect(target.querySelector('.pick-line')?.textContent).toContain(cell);
   });
-});
 
-describe('Playground without the in-browser runtime (DOGFOOD-3 S5)', () => {
-  async function open(scenario: Scenario) {
-    hub.api = new MockApi(scenario, 0);
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_s');
-    c = mount(Playground, { target });
-    await until(() => target.querySelector('.model-pick'), 'the model picker');
-    return target.querySelector('[role="radiogroup"][aria-label="Run the model on"]');
-  }
-  const option = (g: Element, name: string) => [...g.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === name)!;
+  it('hides browser runtime when absent, offers CPU when present, and probes own files when remote server lists web_wasm', async () => {
+    const { target: t1, view: v1 } = mountPg({ scenario: 'no-wasm', path: '#/playground?model=m_shapes_s' });
+    await until(() => t1.querySelector('.model-pick'), 'model picker');
+    await until(() => !t1.querySelector('.runon'), 'Run on hidden');
+    expect(t1.textContent).not.toContain('in-browser runtime');
+    v1.unmount();
 
-  // models F14: options this build can never use are not shown (it runs on the server, and nothing needs saying).
-  it('offers no browser choice where the build has none, and says nothing about it', async () => {
-    await open('no-wasm');
-    await until(() => !target.querySelector('.runon'), 'the Run on choice to go');
-    expect(target.textContent).not.toContain('in-browser runtime');
-  });
+    const { target: t2, view: v2 } = mountPg({ scenario: 'normal', path: '#/playground?model=m_shapes_s' });
+    const g = await until(() => t2.querySelector('[role="radiogroup"][aria-label="Run the model on"]'), 'Run on');
+    await until(() => !btn(g, /^CPU$/).disabled, 'CPU offered');
+    expect(t2.querySelector('#runon-note')?.textContent ?? '').not.toContain('runtime');
+    v2.unmount();
 
-  it('offers the CPU where the build has it', async () => {
-    await open('normal');
-    const g = await until(() => target.querySelector('[role="radiogroup"][aria-label="Run the model on"]'), 'Run on');
-    await until(() => target.querySelector('select, .model-pick'), 'the pickers');
-    await until(() => !option(g, 'CPU').disabled, 'the CPU offered');
-    expect(target.querySelector('#runon-note')?.textContent ?? '').not.toContain('runtime');
-  });
-
-  // Review of round 25: a Studio without its own runtime files, connected to another server whose build lists
-  // `web_wasm`, kept the browser choices on and failed when a model loaded. That server's word is not this page's: the
-  // page asks its own files, and they are missing.
-  it("asks its own files when another server lists web_wasm", async () => {
-    const url = prefs.serverUrl;
+    const prevUrl = prefs.serverUrl;
     prefs.serverUrl = 'http://gpu-box:7878';
     resetWasmProbe();
-    const fetch = vi.fn(async () => new Response(null, { status: 404 }));
-    vi.stubGlobal('fetch', fetch);
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
     try {
       const api = new MockApi('normal', 0);
       Object.defineProperty(api, 'mock', { value: false });
-      hub.api = api;
-      hub.mode = 'live';
-      target = document.createElement('div');
-      document.body.appendChild(target);
-      router.route = parse('#/playground?model=m_shapes_s');
-      c = mount(Playground, { target });
-      await until(() => target.querySelector('.model-pick'), 'the model picker');
+      const { target } = mountPg({ api, mode: 'live', path: '#/playground?model=m_shapes_s' });
+      await until(() => target.querySelector('.model-pick'), 'model picker');
       expect((await api.system()).features).toContain('web_wasm');
-      await until(() => !target.querySelector('.runon'), 'the Run on choice to go');
-      expect(fetch).toHaveBeenCalledWith(expect.stringContaining('folo-wasm/folo_wasm_bg.wasm'), { method: 'HEAD' });
+      await until(() => !target.querySelector('.runon'), 'Run on hidden');
+      expect(fetchSpy).toHaveBeenCalledWith(expect.stringContaining('folo-wasm/folo_wasm_bg.wasm'), { method: 'HEAD' });
     } finally {
-      vi.unstubAllGlobals();
-      resetWasmProbe();
-      prefs.serverUrl = url;
+      prefs.serverUrl = prevUrl;
     }
   });
-});
 
-describe('Playground: an end-to-end (o2o) model', () => {
-  // An o2o model predicts without NMS (docs/MODEL.md §6.6; folo-vision's predictor takes its top-k): the server keeps
-  // two overlapping boxes of one class, and so must the Playground's own filtering, which ran class-aware NMS at the
-  // IoU slider's 0.7 for every model.
-  async function detections(model: string) {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    const head = (await api.model(model)).head;
-    const box = (x: number, score: number) => ({ class: 0, name: 'circle', score, x1: x, y1: 0, x2: x + 100, y2: 100 });
-    api.predict = async (_input, opts) => ({
-      model_id: opts.model_id,
-      image: { width: 640, height: 640 },
-      boxes: [box(0, 0.9), box(5, 0.8)], // IoU 0.90
-      timing: { preprocess_ms: 1, inference_ms: 1, postprocess_ms: 1, total_ms: 3 },
-      device: 'gpu:0',
+  it.each([
+    { model: 'm_shapes_s', head: 'o2o', expectedRows: 2, label: 'keeps overlapping same-class boxes for o2o' },
+    { model: 'm_shapes_n', head: 'o2m', expectedRows: 1, label: 'suppresses overlapping same-class boxes for o2m' },
+  ])('$label', async ({ model, head, expectedRows }) => {
+    const { target, api } = await openPlaygroundSample(pg, {
+      path: `#/playground?model=${model}`,
+      predict: async (_input, opts) =>
+        makePred([makeBox(0, 'circle', 0.9, 0, 0, 100, 100), makeBox(0, 'circle', 0.8, 5, 0, 105, 100)], {
+          model_id: opts.model_id,
+          image: { width: 640, height: 640 },
+        }),
     });
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse(`#/playground?model=${model}`);
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    return { head, rows: target.querySelectorAll('#pg-panel tbody tr').length };
-  }
-
-  it('shows every box the server sent, overlapping ones of one class too', async () => {
-    expect(await detections('m_shapes_s')).toEqual({ head: 'o2o', rows: 2 });
-  });
-
-  it('still suppresses them for an NMS (o2m) model', async () => {
-    expect(await detections('m_shapes_n')).toEqual({ head: 'o2m', rows: 1 });
+    expect((await api.model(model)).head).toBe(head);
+    expect(rowsOf(target)).toHaveLength(expectedRows);
   });
 });
 
 describe('Playground: a busy image (more candidates than the first answer holds)', () => {
-  // The first answer holds the 1,000 highest-scoring candidates (FETCH). On a busy image they are near-duplicates of a
-  // few objects, so filtering them at a low confidence lost boxes the server finds (models F5: 194 shown where
-  // POST /api/predict at the same thresholds gave 300).
-  const box = (x: number, score: number) => ({ class: 0, name: 'circle', score, x1: x, y1: 0, x2: x + 100, y2: 100 });
-  // 1,000 copies of 3 objects, scores 0.90 down to `floor`; all candidates add 5 more objects at 0.15.
-  const first = (floor: number) => Array.from({ length: 1000 }, (_, i) => box((i % 3) * 200, 0.9 - ((0.9 - floor) * i) / 999));
-  const all = (floor: number) => [...first(floor), ...[1, 2, 3, 4, 5].map((k) => box(600 + k * 200, 0.15))];
+  const first = (floor: number) =>
+    Array.from({ length: 1000 }, (_, i) => makeBox(0, 'circle', 0.9 - ((0.9 - floor) * i) / 999, (i % 3) * 200, 0, (i % 3) * 200 + 100, 100));
+  const all = (floor: number) => [
+    ...first(floor),
+    ...[1, 2, 3, 4, 5].map((k) => makeBox(0, 'circle', 0.15, 600 + k * 200, 0, 700 + k * 200, 100)),
+  ];
 
-  /**
-   * `first`: what the first request for every candidate does: never answer (the page is left while it runs) or fail
-   * (the server is busy).
-   */
-  async function open(floor: number, firstAll: 'answer' | 'hang' | 'fail' = 'answer') {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
+  async function openBusy(floor: number, firstAll: 'answer' | 'hang' | 'fail' = 'answer') {
     const asked: number[] = [];
-    api.predict = async (_input, opts) => {
-      asked.push(opts.max_det ?? 300);
-      if ((opts.max_det ?? 300) > 1000 && asked.filter((n) => n > 1000).length === 1) {
-        if (firstAll === 'hang') await new Promise(() => {});
-        if (firstAll === 'fail') throw new ApiError(503, 'busy', 'The GPU is busy.');
-      }
-      return {
-        model_id: opts.model_id,
-        image: { width: 2000, height: 640 },
-        boxes: (opts.max_det ?? 300) > 1000 ? all(floor) : first(floor),
-        timing: { preprocess_ms: 1, inference_ms: 1, postprocess_ms: 1, total_ms: 3 },
-        device: 'gpu:0',
-      };
-    };
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_n');
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    return asked;
-  }
-  const rows = () => target.querySelectorAll('#pg-panel tbody tr').length;
-  const foot = () => target.querySelector('.vfoot, .vb-facts')?.textContent?.replace(/\s+/g, ' ') ?? '';
-  function setConf(v: number) {
-    const conf = target.querySelector<HTMLInputElement>('.slider input[type="range"]')!;
-    conf.value = String(v);
-    conf.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
+    const res = await openPlaygroundSample(pg, {
+      path: '#/playground?model=m_shapes_n',
+      predict: async (_input, opts) => {
+        asked.push(opts.max_det ?? 300);
+        if ((opts.max_det ?? 300) > 1000 && asked.filter((n) => n > 1000).length === 1) {
+          if (firstAll === 'hang') await new Promise(() => {});
+          if (firstAll === 'fail') throw new ApiError(503, 'busy', 'The GPU is busy.');
+        }
+        return makePred((opts.max_det ?? 300) > 1000 ? all(floor) : first(floor), {
+          model_id: opts.model_id,
+          image: { width: 2000, height: 640 },
+        });
+      },
+    });
+    return { ...res, asked };
   }
 
-  it('asks once for every candidate when the confidence goes under the cut, and shows what they hold', async () => {
-    const asked = await open(0.2);
-    // Above the cut the first answer is exact: no second request.
-    expect(rows()).toBe(3);
+  it('asks once for every candidate when confidence goes under the cut, and keeps the first answer above its cut', async () => {
+    const { target, asked } = await openBusy(0.2);
+    expect(rowsOf(target)).toHaveLength(3);
     expect(asked).toEqual([1000]);
-    expect(foot()).toContain('of 1,000+ candidates');
-    setConf(0.1);
-    await until(() => rows() === 8, 'the boxes only all candidates hold');
+    expect(textOf(target.querySelector('.vfoot, .vb-facts'))).toContain('of 1,000+ candidates');
+
+    setConf(target, 0.5);
+    setConf(target, 0.21);
+    await sleep();
+    expect(asked).toEqual([1000]);
+
+    setConf(target, 0.1);
+    await until(() => rowsOf(target).length === 8, 'all candidates boxes');
     expect(asked).toEqual([1000, 30_000]);
-    expect(foot()).toContain('of 1,005 candidates');
-    // Further down the answer is complete: nothing more is asked.
-    setConf(0.05);
-    setConf(0.01);
-    await new Promise((r) => setTimeout(r, 20));
+    expect(textOf(target.querySelector('.vfoot, .vb-facts'))).toContain('of 1,005 candidates');
+
+    setConf(target, 0.05);
+    setConf(target, 0.01);
+    await sleep();
     expect(asked).toEqual([1000, 30_000]);
   });
 
-  it('asks again for a kept answer when the page is opened again, once the model list is in', async () => {
-    const asked = await open(0.2, 'hang');
-    setConf(0.1);
-    await until(() => asked.length === 2, 'the request for every candidate');
-    unmount(c!);
-    target.remove();
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_n');
-    c = mount(Playground, { target });
-    await until(() => rows() === 8, `every candidate, asked for again (asked ${asked}, rows ${rows()})`);
+  it('asks again for a kept answer when reopened, and does not complete an answer replaced by another backend', async () => {
+    const { target, api, view, asked } = await openBusy(0.2, 'hang');
+    setConf(target, 0.1);
+    await until(() => asked.length === 2, 'request for every candidate');
+    view.unmount();
+
+    const { target: t2, view: v2 } = mountPg({ api, path: '#/playground?model=m_shapes_n' });
+    await until(() => rowsOf(t2).length === 8, 'every candidate requested again');
     expect(asked).toEqual([1000, 30_000, 30_000]);
-  });
+    v2.unmount();
+    session.set(null);
 
-  it('asks for the model file when the browser cannot get every candidate from the server weights', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    // In the browser: the first answer came (from a .folo picked earlier, not kept), the server has no weights to send.
-    api.predictInPage = async (_input, opts) => {
-      if ((opts.max_det ?? 300) > 1000) throw new ApiError(501, 'not_implemented', 'This server cannot send weights.');
-      const p = { model_id: opts.model_id, image: { width: 2000, height: 640 }, boxes: first(0.2), device: 'cpu' };
-      return { ...p, timing: { preprocess_ms: 1, inference_ms: 1, postprocess_ms: 1, total_ms: 3 } };
-    };
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_n');
-    c = mount(Playground, { target });
-    const g = await until(() => target.querySelector('[role="radiogroup"][aria-label="Run the model on"]'), 'Run on');
-    const cpu = await until(() => [...g.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'CPU' && !b.disabled), 'the CPU');
-    cpu.click();
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => rows() === 3, 'the first answer');
-    setConf(0.1);
-    await until(() => target.textContent?.includes('Choose .folo file'), 'the request for the model file');
-  });
-
-  it('says when every candidate could not be loaded, and Retry asks again', async () => {
-    const shown = vi.spyOn(toast, 'show');
-    const asked = await open(0.2, 'fail');
-    setConf(0.1);
-    const t = await until(() => shown.mock.calls.map((c) => c[0]).find((x) => x.title === 'Could not load every candidate'), 'the error');
-    expect(t.detail).toContain('below 0.20 may be missing');
-    expect(rows()).toBe(3);
-    expect(foot()).toContain('1,000+ candidates');
-    t.action!.run();
-    await until(() => rows() === 8, 'every candidate, after Retry');
-    expect(asked).toEqual([1000, 30_000, 30_000]);
-  });
-
-  it('takes the failure back with the answer it is about: another image, or the page left', async () => {
-    const live = () => toast.items.filter((t) => t.title === 'Could not load every candidate').length;
-    await open(0.2, 'fail');
-    setConf(0.1);
-    await until(() => live() === 1, 'the error');
-    target.querySelector<HTMLButtonElement>('button[aria-label="Clear image"]')!.click();
-    await until(() => live() === 0, 'the error to go with the image');
-    unmount(c!);
-    c = undefined;
-    target.remove();
-    await open(0.2, 'fail');
-    setConf(0.1);
-    await until(() => live() === 1, 'the error again');
-    unmount(c!);
-    c = undefined;
-    expect(live()).toBe(0);
-  });
-
-  it('does not complete an answer that a new prediction is replacing (another backend)', async () => {
-    const asked = await open(0.2);
+    const b2 = await openBusy(0.2);
     const inPage: number[] = [];
-    (hub.api as MockApi).predictInPage = (_input, opts) => {
-      inPage.push(opts.max_det ?? 300);
-      return new Promise(() => {});
-    };
-    const g = target.querySelector('[role="radiogroup"][aria-label="Run the model on"]')!;
-    const cpu = await until(() => [...g.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'CPU' && !b.disabled), 'the CPU');
-    cpu.click();
-    await until(() => inPage.length === 1, 'the prediction on the CPU');
-    setConf(0.1);
-    await new Promise((r) => setTimeout(r, 20));
+    b2.api.predictInPage = (_input, opts) => (inPage.push(opts.max_det ?? 300), new Promise(() => {}));
+    await chooseRunOn(b2.target, 'CPU');
+    await until(() => inPage.length === 1, 'CPU prediction');
+    setConf(b2.target, 0.1);
+    await sleep();
     flushSync();
     expect(inPage).toEqual([1000]);
-    expect(asked).toEqual([1000]);
+    expect(b2.asked).toEqual([1000]);
   });
 
-  it('keeps the first answer above its cut, whatever the slider did before', async () => {
-    const asked = await open(0.2);
-    setConf(0.5);
-    setConf(0.21);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(asked).toEqual([1000]);
+  it('asks for the model file when the browser cannot get every candidate from server weights', async () => {
+    const api = new MockApi('normal', 0);
+    api.imageUrl = async () => 'data:,';
+    api.predictInPage = async (_input, opts) => {
+      if ((opts.max_det ?? 300) > 1000) throw new ApiError(501, 'not_implemented', 'This server cannot send weights.');
+      return makePred(first(0.2), { model_id: opts.model_id, image: { width: 2000, height: 640 }, device: 'cpu' });
+    };
+    const { target } = mountPg({ api, path: '#/playground?model=m_shapes_n' });
+    await chooseRunOn(target, 'CPU');
+    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'sample')).click();
+    await until(() => rowsOf(target).length === 3, 'first answer');
+    setConf(target, 0.1);
+    await until(() => target.textContent?.includes('Choose .folo file'), 'request for model file');
+  });
+
+  it('says when every candidate could not be loaded, Retry asks again, and clears failure on clear/unmount', async () => {
+    const shown = vi.spyOn(toast, 'show');
+    const { target, asked, view } = await openBusy(0.2, 'fail');
+    setConf(target, 0.1);
+    const t = await until(() => shown.mock.calls.map((c) => c[0]).find((x) => x.title === 'Could not load every candidate'), 'error toast');
+    expect(t.detail).toContain('below 0.20 may be missing');
+    expect(rowsOf(target)).toHaveLength(3);
+    expect(textOf(target.querySelector('.vfoot, .vb-facts'))).toContain('1,000+ candidates');
+    t.action!.run();
+    await until(() => rowsOf(target).length === 8, 'every candidate after Retry');
+    expect(asked).toEqual([1000, 30_000, 30_000]);
+    view.unmount();
+    session.set(null);
+
+    const live = () => toast.items.filter((x) => x.title === 'Could not load every candidate').length;
+    const { target: t2, view: v2 } = await openBusy(0.2, 'fail');
+    setConf(t2, 0.1);
+    await until(() => live() === 1, 'error shown');
+    t2.querySelector<HTMLButtonElement>('button[aria-label="Clear image"]')!.click();
+    await until(() => live() === 0, 'error cleared with image');
+    v2.unmount();
+    session.set(null);
+
+    const { target: t3, view: v3 } = await openBusy(0.2, 'fail');
+    setConf(t3, 0.1);
+    await until(() => live() === 1, 'error again');
+    v3.unmount();
+    expect(live()).toBe(0);
   });
 });
 
 describe('Playground: the session', () => {
-  it('keeps the image, its result and the thresholds when the page is left and opened again', async () => {
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const conf = target.querySelector<HTMLInputElement>('.slider input[type="range"]')!;
-    conf.value = '0.5';
-    conf.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-    const rows = target.querySelectorAll('#pg-panel tbody tr').length;
-    unmount(c!);
-    target.remove();
-    const predict = vi.spyOn(hub.api, 'predict');
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground');
-    c = mount(Playground, { target });
-    await until(() => target.querySelectorAll('#pg-panel tbody tr').length === rows, 'the same detections');
-    expect(target.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.5');
-    expect(target.querySelector('button.sample')).toBeNull();
-    // The kept result is shown as it was: the same answer is not asked for twice.
-    expect(predict).not.toHaveBeenCalled();
-  });
+  const link = (ds: string, img: string, at: number, rest: string) =>
+    parse(`#/playground?${rest}&dataset=${ds}&image=${encodeURIComponent(img)}&split=val&at=${at}`);
 
-  it('opens a linked dataset image with its thresholds', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    const ds = (await api.datasets())[0]!;
-    const img = (await api.datasetImages(ds.id, { split: 'val', limit: 3 })).images[2]!;
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse(`#/playground?model=m_hard_s&dataset=${ds.id}&image=${encodeURIComponent(img.id)}&split=val&conf=0.4`);
-    c = mount(Playground, { target });
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
+  it('keeps the image, result and thresholds across unmount/remount, and opens linked dataset images', async () => {
+    const { target, api, view, predictSpy } = await runSample('normal', 'm_hard_s');
+    setConf(target, 0.5);
+    const count = rowsOf(target).length;
+    view.unmount();
+
+    predictSpy.mockClear();
+    const { target: t2, view: v2 } = mountPg({ api, path: '#/playground' });
+    await until(() => rowsOf(t2).length === count, 'same detections');
+    expect(t2.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.5');
+    expect(t2.querySelector('button.sample')).toBeNull();
+    expect(predictSpy).not.toHaveBeenCalled();
+    v2.unmount();
+    session.set(null);
+
+    const { ds, images } = await firstDatasetImages(api, 3);
+    const img = images[2]!;
+    const { target: t3 } = mountPg({
+      api,
+      path: `#/playground?model=m_hard_s&dataset=${ds.id}&image=${encodeURIComponent(img.id)}&split=val&conf=0.4`,
+    });
+    await until(() => t3.querySelector('#pg-panel tbody tr'), 'detections');
     expect(session.get()?.source).toMatchObject({ kind: 'dataset', img: { id: img.id }, at: 2 });
-    expect(target.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.4');
+    expect(t3.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.4');
   });
 
-  const link = (ds: string, img: string, at: number, rest: string) => parse(`#/playground?${rest}&dataset=${ds}&image=${encodeURIComponent(img)}&split=val&at=${at}`);
-
-  // review R1: only the query changing keeps the page mounted (an edited URL, Back, a link to itself); it follows the
-  // URL, the model too after a pick in the list, and its own later write never puts the old state back.
   it('follows a URL changed while it is open', async () => {
     const api = new MockApi('normal', 0);
     api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    const ds = (await api.datasets())[0]!;
-    const [, a, b] = (await api.datasetImages(ds.id, { split: 'val', limit: 3 })).images;
-    const predict = vi.spyOn(api, 'predict');
-    const last = () => predict.mock.calls.at(-1);
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = link(ds.id, a!.id, 1, 'model=m_hard_s&conf=0.4');
-    c = mount(Playground, { target });
+    const { ds, images: [, a, b] } = await firstDatasetImages(api, 3);
+    const { target, predictSpy } = mountPg({
+      api,
+      path: `#/playground?model=m_hard_s&conf=0.4&dataset=${ds.id}&image=${encodeURIComponent(a!.id)}&split=val&at=1`,
+    });
+    const last = () => predictSpy.mock.calls.at(-1);
     await until(() => target.querySelector('#pg-panel tbody tr') && last()?.[1].model_id === 'm_hard_s', "A's detections");
-    const select = target.querySelector<HTMLSelectElement>('.model-pick select')!;
-    select.value = 'm_shapes_n';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    await until(() => last()?.[1].model_id === 'm_shapes_n', 'the picked model');
 
-    // As an edited URL does: the browser moves, and the router follows (`hashchange`).
+    setInput(target.querySelector<HTMLSelectElement>('.model-pick select')!, 'm_shapes_n', 'change');
+    await until(() => last()?.[1].model_id === 'm_shapes_n', 'picked model');
+
     const to = link(ds.id, b!.id, 2, 'model=m_hard_s&conf=0.8');
     location.hash = `#${to.path}?${to.query}`;
-    await until(() => router.route.query.get('image') === b!.id, 'the route');
-    const onB = () => (last()?.[0] as { image_id?: string } | undefined)?.image_id === b!.id && last()?.[1].model_id === 'm_hard_s';
-    await until(() => onB() && session.get()?.pred?.model_id === 'm_hard_s', "B's detections by the linked model");
+    await until(() => router.route.query.get('image') === b!.id, 'route updated');
+    const onB = () =>
+      (last()?.[0] as { image_id?: string } | undefined)?.image_id === b!.id && last()?.[1].model_id === 'm_hard_s';
+    await until(() => onB() && session.get()?.pred?.model_id === 'm_hard_s', "B's detections");
     expect(session.get()?.source).toMatchObject({ img: { id: b!.id } });
     expect(target.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.8');
-    await new Promise((r) => setTimeout(r, URL_DELAY_MS + 100));
-    flushSync();
+    await waitUrlSettled();
     expect(Object.fromEntries(router.route.query)).toMatchObject({ model: 'm_hard_s', image: b!.id, conf: '0.8' });
     expect(session.get()?.source).toMatchObject({ img: { id: b!.id } });
   });
 
-  // review studio-2 R2: a URL leaves out the thresholds that are the defaults, so one followed while the page is open
-  // that names none means the defaults, not the values on screen; its own later write keeps them so.
   it('takes the defaults from a followed URL that names no thresholds, on Back and Forward', async () => {
     const api = new MockApi('normal', 0);
     api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    const ds = (await api.datasets())[0]!;
-    const [, a] = (await api.datasetImages(ds.id, { split: 'val', limit: 2 })).images;
-    target = document.createElement('div');
-    document.body.appendChild(target);
+    const { ds, images: [, a] } = await firstDatasetImages(api, 2);
     const plain = link(ds.id, a!.id, 1, 'model=m_hard_s');
     const tuned = link(ds.id, a!.id, 1, 'model=m_hard_s&conf=0.8&iou=0.9&max=20');
     location.hash = `#${plain.path}?${plain.query}`;
-    router.route = plain;
-    c = mount(Playground, { target });
+    const { target } = mountPg({ api, path: `#${plain.path}?${plain.query}` });
     await until(() => target.querySelector('#pg-panel tbody tr'), "A's detections");
-    const thresholds = () => {
-      const s = session.get()!;
-      return [s.conf, s.iou, s.maxDet];
-    };
+
+    const thresholds = () => [session.get()!.conf, session.get()!.iou, session.get()!.maxDet];
     const written = () => ['conf', 'iou', 'max'].map((p) => router.route.query.get(p));
-    const settled = async () => {
-      await new Promise((r) => setTimeout(r, URL_DELAY_MS + 100));
-      flushSync();
-    };
     expect(thresholds()).toEqual([0.25, 0.7, 300]);
 
-    // A link to the tuned URL, then Back to the plain one and Forward again: the browser moves, the router follows.
     location.hash = `#${tuned.path}?${tuned.query}`;
-    await until(() => router.route.query.get('conf') === '0.8', 'the tuned route');
-    await until(() => thresholds()[0] === 0.8, 'the tuned thresholds');
+    await until(() => router.route.query.get('conf') === '0.8' && thresholds()[0] === 0.8, 'tuned');
     expect(thresholds()).toEqual([0.8, 0.9, 20]);
-    await settled();
+    await waitUrlSettled();
     expect(written()).toEqual(['0.8', '0.9', '20']);
 
     history.back();
-    await until(() => router.route.query.get('conf') === null, 'the plain route');
-    await until(() => thresholds()[0] === 0.25, 'the default thresholds');
+    await until(() => router.route.query.get('conf') === null && thresholds()[0] === 0.25, 'defaults on Back');
     expect(thresholds()).toEqual([0.25, 0.7, 300]);
     expect(target.querySelector<HTMLInputElement>('.slider input[type="range"]')!.value).toBe('0.25');
-    // The page's own write a moment later names no threshold either (it would put 0.8 back otherwise).
-    await settled();
+    await waitUrlSettled();
     expect(written()).toEqual([null, null, null]);
 
     history.forward();
-    await until(() => router.route.query.get('conf') === '0.8', 'the tuned route again');
-    await until(() => thresholds()[0] === 0.8, 'the tuned thresholds again');
+    await until(() => router.route.query.get('conf') === '0.8' && thresholds()[0] === 0.8, 'tuned on Forward');
     expect(thresholds()).toEqual([0.8, 0.9, 20]);
-    await settled();
+    await waitUrlSettled();
     expect(written()).toEqual(['0.8', '0.9', '20']);
   });
 
-  // review R2: a linked image still being looked up is a choice like any other; one made after it wins.
   it('keeps an image chosen while a linked one loads', async () => {
     const api = new MockApi('normal', 0);
     api.imageUrl = async () => 'data:,';
-    let release!: () => void;
-    const slow = new Promise<void>((r) => (release = r));
-    const dataset = api.dataset.bind(api);
-    api.dataset = async (id) => (await slow, dataset(id));
-    hub.api = api;
-    hub.mode = 'mock';
-    const ds = (await api.datasets())[0]!;
-    const linked = (await api.datasetImages(ds.id, { split: 'val', limit: 6 })).images[5]!;
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = link(ds.id, linked.id, 5, 'model=m_hard_s');
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelector('#pg-panel tbody tr'), "the sample's detections");
+    const slow = makeDeferred();
+    const origDataset = api.dataset.bind(api);
+    api.dataset = async (id) => (await slow.promise, origDataset(id));
+    const { ds, images } = await firstDatasetImages(api, 6);
+    const linked = images[5]!;
+    await openPlaygroundSample(pg, {
+      api,
+      path: `#/playground?model=m_hard_s&dataset=${ds.id}&image=${encodeURIComponent(linked.id)}&split=val&at=5`,
+    });
+
     const chosen = (session.get()?.source as { img: { id: string } }).img.id;
     expect(chosen).not.toBe(linked.id);
-    release();
-    await new Promise((r) => setTimeout(r, URL_DELAY_MS + 100));
-    flushSync();
+    slow.resolve();
+    await waitUrlSettled();
     expect(session.get()?.source).toMatchObject({ img: { id: chosen } });
     expect(router.route.query.get('image')).toBe(chosen);
   });
 });
 
-describe('Playground: a failure is said once', () => {
-  it('shows a failed prediction in place, with no toast', async () => {
-    const { toast } = await import('$lib/ui/toast');
-    toast.items = [];
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    api.predict = async () => {
-      throw new ApiError(422, 'image_decode_failed', 'not an image', 'send a JPEG, PNG, BMP or WebP file');
-    };
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_hard_s');
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelector('.notice'), 'the notice');
-    expect(target.querySelector('.notice .title')?.textContent).toBe('Prediction failed');
+describe('Playground: errors, cold note, model caption, and initial model selection', () => {
+  it('shows failed prediction in place with no toast, and shows cold note only on first call', async () => {
+    const { target: t1, view: v1 } = await openPlaygroundSample(pg, {
+      path: '#/playground?model=m_hard_s',
+      waitForRows: false,
+      predict: async () => {
+        throw new ApiError(422, 'image_decode_failed', 'not an image', 'send a JPEG, PNG, BMP or WebP file');
+      },
+    });
+    await until(() => t1.querySelector('.notice'), 'the notice');
+    expect(t1.querySelector('.notice .title')?.textContent).toBe('Prediction failed');
     expect(toast.items).toEqual([]);
-  });
-});
+    v1.unmount();
+    session.set(null);
 
-describe('Playground: a cold first prediction', () => {
-  it("says the first call's time includes loading the model, and the next one does not", async () => {
-    await run('normal', 'm_hard_s');
+    const { target, api } = await runSample('normal', 'm_hard_s', false);
     const note = await until(() => target.querySelector('p.cold'), 'the cold note');
     expect(note.textContent).toBe('Includes loading the model: the next image runs faster.');
-    // A first call's rate would be the warm-up's: none is given.
     expect(note.parentElement!.querySelector('.rate')).toBeNull();
-    // The model is warm now: the next call is not cold.
-    const api = hub.api as MockApi;
-    const ds = (await api.datasets())[0]!;
-    const img = (await api.datasetImages(ds.id, { split: 'val', limit: 2 })).images[1]!;
-    const p = await api.predict({ kind: 'dataset', dataset_id: ds.id, image_id: img.id }, { model_id: 'm_hard_s' });
+    const { ds, images } = await firstDatasetImages(api, 2);
+    const p = await api.predict({ kind: 'dataset', dataset_id: ds.id, image_id: images[1]!.id }, { model_id: 'm_hard_s' });
     expect(p.cold).toBeUndefined();
   });
-});
 
-describe('Playground: the model caption', () => {
-  // models F17: a model without a score kept no caption line, and the workspace moved up 20 px on switching to it.
-  it('keeps the line under the model select for a model without a score', async () => {
+  it('keeps model caption without score, picks best model, notifies on vanished link, and clears image toast on next image', async () => {
     const api = new MockApi('normal', 0);
     const models = api.models.bind(api);
-    api.models = async () => (await models()).map((m) => (m.id === 'm_hard_s' ? { ...m, metrics: null } : m));
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_hard_s');
-    c = mount(Playground, { target });
-    const meta = await until(() => target.querySelector('#model-meta'), 'the caption');
-    expect(meta.textContent).toBe('Not evaluated');
-  });
-});
+    api.models = async () =>
+      (await models()).map((m) =>
+        m.id === 'm_hard_s'
+          ? { ...m, metrics: null }
+          : m.name.startsWith('fasteners') && m.metrics
+            ? { ...m, metrics: { ...m.metrics, map50_95: 0 } }
+            : m,
+      );
 
-describe('Playground: which model it opens on', () => {
-  const open = async (api: MockApi, link: string) => {
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse(link);
-    c = mount(Playground, { target });
-    return until(() => target.querySelector<HTMLSelectElement>('select')?.value, 'a model');
-  };
+    const { target: t1, view: v1 } = mountPg({ api, path: '#/playground?model=m_hard_s' });
+    expect((await until(() => t1.querySelector('#model-meta'), 'caption')).textContent).toBe('Not evaluated');
+    v1.unmount();
 
-  // v-desktop N8: Studio opened on the first group's model (a newest checkpoint at 0.000) where Desktop opens on the best.
-  it('opens on the best model by the rule Desktop and Overview use, not the first listed', async () => {
-    const api = new MockApi('normal', 0);
-    const models = api.models.bind(api);
-    // The models of the dataset listed first (by name) learned nothing: the picker's first group is at 0.000.
-    api.models = async () => (await models()).map((m) => (m.name.startsWith('fasteners') && m.metrics ? { ...m, metrics: { ...m.metrics, map50_95: 0 } } : m));
     const best = [...(await api.models())].sort(betterModel)[0]!;
     expect(best.name).not.toMatch(/^fasteners/);
-    expect(await open(api, '#/playground')).toBe(best.id);
-  });
+    const { target: t2, view: v2 } = mountPg({ api, path: '#/playground' });
+    expect(await until(() => t2.querySelector<HTMLSelectElement>('select')?.value, 'best model')).toBe(best.id);
+    v2.unmount();
 
-  // v-models-label N6: a link to a deleted model showed another one without a word.
-  it('says which model it shows when the link names one that is gone', async () => {
+    const { target: t3, view: v3 } = mountPg({ path: '#/playground?model=m_gone&conf=0.4' });
+    const shown = await until(() => t3.querySelector<HTMLSelectElement>('select')?.value, 'fallback model');
+    const name = (await hub.api.models()).find((m) => m.id === shown)!.name;
+    await until(() => toast.items.length, 'vanished toast');
+    expect(toast.items.map((t) => [t.title, t.detail])).toEqual([
+      ['The linked model was not found', `It was deleted or the link is wrong. Showing ${name} instead.`],
+    ]);
+    v3.unmount();
     toast.items = [];
-    const api = new MockApi('normal', 0);
-    const shown = await open(api, '#/playground?model=m_gone&conf=0.4');
-    const name = (await api.models()).find((m) => m.id === shown)!.name;
-    await until(() => toast.items.length, 'the note');
-    expect(toast.items.map((t) => [t.title, t.detail])).toEqual([['The linked model was not found', `It was deleted or the link is wrong. Showing ${name} instead.`]]);
-    toast.items = [];
-  });
 
-  // v-models-label N2: "Unsupported image" stayed 20 s over the results of the images that followed.
-  it('takes back an image error once the next image is accepted', async () => {
-    toast.items = [];
-    // What the Playground says of a file it cannot open (setFile), then a sample image taken.
     toast.error(new Error('fake.jpg could not be opened'), 'Unsupported image', { key: 'image' });
     toast.info('Something else');
-    await run('normal', 'm_shapes_s');
+    await runSample('normal', 'm_shapes_s', false);
     expect(toast.items.map((t) => t.title)).toEqual(['Something else']);
-    toast.items = [];
   });
 });
 
 describe('Playground: the rail (from 1024 px)', () => {
-  const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
-  const tab = (name: string) => [...target.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) => t.textContent?.includes(name))!;
-
-  it('holds the model, thresholds, what is drawn, the detections and the timing; the header has Open image', async () => {
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
+  it('renders rail controls, selected coordinates, class toggles, narrow-viewport fallback, and o2o note', async () => {
+    const { target, view } = await runSample('normal', 'm_hard_s');
+    await until(() => rowsOf(target).length > 1, 'detections');
     const rail = target.querySelector('aside.rail')!;
     expect(rail.getAttribute('aria-label')).toBe('Model and results');
-    // The model picker left the page header for the rail.
     expect(target.querySelector('.page header select')).toBeNull();
     expect(rail.querySelector('select')).not.toBeNull();
-    expect([...rail.querySelectorAll('.slider')].length).toBe(3);
-    expect(text(rail.querySelector('#pg-thresholds'))).toBe('Thresholds');
+    expect(rail.querySelectorAll('.slider').length).toBe(3);
+    expect(textOf(rail.querySelector('#pg-thresholds'))).toBe('Thresholds');
     expect(rail.querySelector('[role="group"][aria-label="Show on the image"]')).not.toBeNull();
     expect(rail.querySelector('#pg-panel')).not.toBeNull();
-    expect(text(rail.querySelector('#pg-timing'))).toContain('Timing');
-    const open = [...target.querySelectorAll('.page header button')].find((b) => b.textContent?.includes('Open image'));
-    expect(open).toBeDefined();
-    // No footer under the image: its count and time are in the image's header, its thresholds in the rail.
+    expect(textOf(rail.querySelector('#pg-timing'))).toContain('Timing');
+    expect(btn(target, 'Open image', '.page header button')).toBeDefined();
     expect(target.querySelector('.vfoot')).toBeNull();
-    const facts = [...target.querySelectorAll('.vb-facts .fi')].map((f) => text(f));
+    const facts = [...target.querySelectorAll('.vb-facts .fi')].map(textOf);
     expect(facts[0]).toMatch(/^\d+ shown of [\d,]+\+? candidates$/);
     expect(facts.at(-1)).toMatch(/^[\d.]+ ms$/);
-  });
 
-  it("drops the coordinate columns but gives the selected box's coordinates under the list", async () => {
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelectorAll('#pg-panel tbody tr').length > 1, 'the detections');
-    expect([...target.querySelectorAll('#pg-panel thead th')].map((th) => text(th))).toEqual(['Class', 'Size (px)', 'Confidence']);
-    expect(text(target.querySelector('.sel-line'))).toBe('Select a box for its coordinates');
-    target.querySelectorAll<HTMLTableRowElement>('#pg-panel tbody tr')[1]!.click();
-    flushSync();
-    expect(text(target.querySelector('.sel-line'))).toMatch(/^Box x1 \d+ · y1 \d+ · x2 \d+ · y2 \d+$/);
-  });
+    expect([...target.querySelectorAll('#pg-panel thead th')].map(textOf)).toEqual(['Class', 'Size (px)', 'Confidence']);
+    expect(textOf(target.querySelector('.sel-line'))).toBe('Select a box for its coordinates');
+    click(rowsOf(target)[1]!);
+    expect(textOf(target.querySelector('.sel-line'))).toMatch(/^Box x1 \d+ · y1 \d+ · x2 \d+ · y2 \d+$/);
 
-  it('lists the classes found as a tab, each one a show / hide toggle', async () => {
-    await run('normal', 'm_hard_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const rows = target.querySelectorAll('#pg-panel tbody tr').length;
-    tab('Classes').click();
-    flushSync();
+    const initial = rowsOf(target).length;
+    clickTab(target, 'Classes');
     const toggles = [...target.querySelectorAll<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')];
     expect(toggles.length).toBeGreaterThan(1);
-    toggles[0]!.click();
-    flushSync();
-    expect(text(target.querySelector('.vb-facts'))).toContain('1 class hidden');
-    tab('Detections').click();
-    flushSync();
-    expect(target.querySelectorAll('#pg-panel tbody tr').length).toBeLessThan(rows);
+    click(toggles[0]!);
+    expect(textOf(target.querySelector('.vb-facts'))).toContain('1 class hidden');
+    clickTab(target, 'Detections');
+    expect(rowsOf(target).length).toBeLessThan(initial);
+
+    clickTab(target, 'Classes');
+    setViewportWidth(820);
+    await until(() => !target.querySelector('aside.rail'), 'panels under image');
+    const tabs = [...target.querySelectorAll<HTMLElement>('[role="tablist"][aria-label="Result views"] [role="tab"]')];
+    expect(tabs.map((t) => t.textContent?.replace(/\d+/g, '').trim())).toEqual(['Detections', 'JSON']);
+    expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    expect(tabs.map((t) => t.getAttribute('tabindex'))).toEqual(['0', '-1']);
+    view.unmount();
+    session.set(null);
+
+    setViewportWidth(1280);
+    const { target: t2 } = await runSample('normal', 'm_shapes_s');
+    const rail2 = t2.querySelector('aside.rail')!;
+    expect([...rail2.querySelectorAll('.no-nms span')].map(textOf)).toEqual(['Overlap (IoU)', 'Not used · end-to-end model']);
+    expect(rail2.querySelectorAll('.slider').length).toBe(2);
   });
 
-  it('selects Detections when the window narrows below 1024 px on the rail-only Classes tab, so a tab stays focusable', async () => {
-    const width = window.innerWidth;
-    const setWidth = (w: number) => (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: w });
-    try {
-      await run('normal', 'm_hard_s');
-      await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-      tab('Classes').click();
-      flushSync();
-      setWidth(820);
-      await until(() => !target.querySelector('aside.rail'), 'the panels under the image');
-      const tabs = [...target.querySelectorAll<HTMLElement>('[role="tablist"][aria-label="Result views"] [role="tab"]')];
-      expect(tabs.map((t) => t.textContent?.replace(/\d+/g, '').trim())).toEqual(['Detections', 'JSON']);
-      expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false']);
-      expect(tabs.map((t) => t.getAttribute('tabindex'))).toEqual(['0', '-1']);
-    } finally {
-      setWidth(width);
-    }
-  });
-
-  it('says an end-to-end model does not use the overlap threshold instead of offering its slider', async () => {
-    await run('normal', 'm_shapes_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const rail = target.querySelector('aside.rail')!;
-    expect([...rail.querySelectorAll('.no-nms span')].map((s) => text(s))).toEqual(['Overlap (IoU)', 'Not used · end-to-end model']);
-    expect([...rail.querySelectorAll('.slider')].length).toBe(2);
-  });
-
-  it('clears predicting state and ignores late resolution when clearing an image mid-prediction', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    let resolvePredict!: (p: Awaited<ReturnType<MockApi['predict']>>) => void;
-    const pending = new Promise<Awaited<ReturnType<MockApi['predict']>>>((r) => (resolvePredict = r));
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.spyOn(hub.api, 'predict').mockReturnValueOnce(pending);
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_hard_s');
-    c = mount(Playground, { target });
-
-    // Start a prediction on a sample image: timing panel enters the loading skeleton state.
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
+  it('clears predicting state on mid-flight clear and clears stale error when active model disappears', async () => {
+    const pending = makeDeferred<Awaited<ReturnType<MockApi['predict']>>>();
+    const { target, view } = await openPlaygroundSample(pg, {
+      path: '#/playground?model=m_hard_s',
+      waitForRows: false,
+      predict: () => pending.promise,
+    });
     await until(() => target.querySelector('.t-sk'), 'predicting skeleton');
+    click(target.querySelector<HTMLButtonElement>('button[aria-label="Clear image"]')!);
+    expect(target.querySelector('.t-sk')).toBeNull();
+    expect(textOf(target.querySelector('section[aria-labelledby="pg-timing"]'))).toContain('Timing appears after a run.');
 
-    // Clear the image while prediction is still in flight: predicting must reset immediately (no stuck skeleton).
-    const clearBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Clear image"]')!;
-    clearBtn.click();
+    pending.resolve(makePred([], { model_id: 'm_hard_s', device: 'cpu', cold: false }));
+    await sleep(0);
     flushSync();
     expect(target.querySelector('.t-sk')).toBeNull();
-    expect(text(target.querySelector('section[aria-labelledby="pg-timing"]'))).toContain('Timing appears after a run.');
+    expect(textOf(target.querySelector('section[aria-labelledby="pg-timing"]'))).toContain('Timing appears after a run.');
+    view.unmount();
+    session.set(null);
 
-    // Late resolution of the aborted prediction must stay ignored (timing remains in its empty state).
-    resolvePredict({
-      model_id: 'm_hard_s',
-      image: { width: 640, height: 480 },
-      boxes: [],
-      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-      device: 'cpu',
-      cold: false,
-    });
-    await new Promise((r) => setTimeout(r, 0));
-    flushSync();
-    expect(target.querySelector('.t-sk')).toBeNull();
-    expect(text(target.querySelector('section[aria-labelledby="pg-timing"]'))).toContain('Timing appears after a run.');
-  });
-
-  it('offers Show all classes instead of Lower the threshold when every detected class is hidden', async () => {
-    await run('normal', 'm_shapes_s');
-    await until(() => target.querySelector('#pg-panel tbody tr'), 'the detections');
-    const initialRows = target.querySelectorAll('#pg-panel tbody tr').length;
-    expect(initialRows).toBeGreaterThan(0);
-
-    // Hide every detected class in the Classes tab.
-    tab('Classes').click();
-    flushSync();
-    const toggles = [...target.querySelectorAll<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')];
-    expect(toggles.length).toBeGreaterThan(0);
-    for (const btn of toggles) btn.click();
-    flushSync();
-
-    // Detections tab must report the class filter and offer "Show all classes", NOT "Lower the threshold".
-    tab('Detections').click();
-    flushSync();
-    const placeholder = target.querySelector<HTMLElement>('#pg-panel p.placeholder')!;
-    expect(placeholder).not.toBeNull();
-    expect(text(placeholder)).toContain('hidden by the class filter');
-    expect(text(placeholder)).not.toContain('Lower the threshold');
-    const showAll = [...placeholder.querySelectorAll<HTMLButtonElement>('button')].find((b) => text(b) === 'Show all classes')!;
-    expect(showAll).toBeDefined();
-
-    // Clicking "Show all classes" restores every detection without lowering confidence.
-    showAll.click();
-    flushSync();
-    expect(target.querySelectorAll('#pg-panel tbody tr').length).toBe(initialRows);
-  });
-
-  it('suppresses Lower the threshold when maxDet is saturated by hidden boxes and restores the row on Show all classes', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.spyOn(hub.api, 'predict').mockResolvedValue({
-      model_id: 'm_shapes_s',
-      image: { width: 640, height: 640 },
-      boxes: [
-        { class: 0, name: 'circle', score: 0.9, x1: 10, y1: 10, x2: 100, y2: 100 },
-        { class: 1, name: 'square', score: 0.15, x1: 120, y1: 120, x2: 200, y2: 200 },
-      ],
-      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-      device: 'cpu',
-      cold: false,
-    });
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_s&conf=0.25&max=1');
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelectorAll('#pg-panel tbody tr').length === 1, '1 detection at maxDet=1');
-
-    // Hide circle (the 0.90 box filling maxDet=1): Lower the threshold cannot admit the 0.15 square box.
-    tab('Classes').click();
-    flushSync();
-    target.querySelector<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')!.click();
-    flushSync();
-    tab('Detections').click();
-    flushSync();
-
-    const placeholder = target.querySelector<HTMLElement>('#pg-panel p.placeholder')!;
-    expect(text(placeholder)).toContain('1 detection is hidden by the class filter');
-    expect(text(placeholder)).not.toContain('Lower the threshold');
-    const showAll = [...placeholder.querySelectorAll<HTMLButtonElement>('button')].find((b) => text(b) === 'Show all classes')!;
-    showAll.click();
-    flushSync();
-    expect(target.querySelectorAll('#pg-panel tbody tr').length).toBe(1);
-  });
-
-  it('keeps keyboard focus on Lower the threshold across empty-state transitions including admitting hidden detections', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    vi.spyOn(hub.api, 'predict').mockResolvedValue({
-      model_id: 'm_shapes_s',
-      image: { width: 640, height: 640 },
-      boxes: [
-        { class: 0, name: 'circle', score: 0.3, x1: 10, y1: 10, x2: 100, y2: 100 },
-        { class: 1, name: 'square', score: 0.15, x1: 120, y1: 120, x2: 200, y2: 200 },
-      ],
-      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-      device: 'cpu',
-      cold: false,
-    });
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_s&conf=0.25');
-    c = mount(Playground, { target });
-    (await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
-    await until(() => target.querySelectorAll('#pg-panel tbody tr').length === 1, 'circle at conf 0.25');
-
-    // Hide circle (0.30), then raise conf to 0.80 so both circle (hidden) and square (0.15) are below threshold.
-    tab('Classes').click();
-    flushSync();
-    target.querySelector<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')!.click();
-    flushSync();
-    const confInput = target.querySelector<HTMLInputElement>('.slider input[type="range"]')!;
-    confInput.value = '0.80';
-    confInput.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-    tab('Detections').click();
-    flushSync();
-
-    const lowerBtn = () =>
-      [...target.querySelectorAll<HTMLButtonElement>('#pg-panel p.placeholder button')].find((b) => text(b) === 'Lower the threshold')!;
-    const btn = lowerBtn();
-    expect(btn).toBeDefined();
-    btn.focus();
-    expect(document.activeElement).toBe(btn);
-
-    // 0.80 -> 0.40 (still 0 detections at conf): same button stays mounted and focused.
-    btn.click();
-    flushSync();
-    expect(text(target.querySelector('#pg-panel p.placeholder'))).toContain('0.40');
-    expect(lowerBtn()).toBe(btn);
-    expect(document.activeElement).toBe(btn);
-
-    // 0.40 -> 0.20 (admits hidden circle at 0.30, while visible square at 0.15 is still below conf):
-    // Show all classes appears beside Lower the threshold, and the exact same Lower the threshold button keeps focus.
-    btn.click();
-    flushSync();
-    expect(text(target.querySelector('#pg-panel p.placeholder'))).toContain('1 detection is hidden by the class filter');
-    expect(text(target.querySelector('#pg-panel p.placeholder'))).toContain('Show all classes');
-    expect(lowerBtn()).toBe(btn);
-    expect(document.activeElement).toBe(btn);
-
-    // 0.20 -> 0.10: visible square (0.15) now appears in the table.
-    btn.click();
-    flushSync();
-    expect(target.querySelectorAll('#pg-panel tbody tr').length).toBe(1);
-  });
-
-  it('clears a stale prediction error when the active model disappears without starting a new prediction', async () => {
-    const api = new MockApi('oom', 0);
-    api.imageUrl = async () => 'data:,';
-    hub.api = api;
-    hub.mode = 'mock';
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    router.route = parse('#/playground?model=m_shapes_s');
-    c = mount(Playground, { target });
-    const sampleBtn = await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image');
-    sampleBtn.click();
-    await until(() => target.querySelector('.notice .title')?.textContent === 'Prediction failed', 'oom notice');
-
-    // Switch to an empty server (no models) and clear the route query model so `modelId` becomes null while `source`
-    // stays set: the early-return `!id || !s || restored(...)` branch runs without calling `predict()` and must clear
-    // the stale `Prediction failed` notice.
+    const { target: t2 } = await runSample('oom', 'm_shapes_s', false);
+    await until(() => t2.querySelector('.notice .title')?.textContent === 'Prediction failed', 'oom notice');
     const emptyApi = new MockApi('empty', 0);
     const predictSpy = vi.spyOn(emptyApi, 'predict');
     hub.api = emptyApi;
     router.route = parse('#/playground');
     hub.epoch++;
-    await until(() => target.querySelector('.notice') === null, 'stale notice cleared');
-    expect(target.querySelector('.notice')).toBeNull();
+    await until(() => t2.querySelector('.notice') === null, 'stale notice cleared');
     expect(predictSpy).not.toHaveBeenCalled();
+  });
+
+  it('offers Show all classes instead of Lower the threshold when every class is hidden or maxDet is saturated, and keeps focus across transitions', async () => {
+    const { target, view } = await runSample('normal', 'm_shapes_s');
+    const initial = rowsOf(target).length;
+    expect(initial).toBeGreaterThan(0);
+
+    clickTab(target, 'Classes');
+    for (const b of target.querySelectorAll<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')) b.click();
+    flushSync();
+    clickTab(target, 'Detections');
+    const ph = target.querySelector<HTMLElement>('#pg-panel p.placeholder')!;
+    expect(textOf(ph)).toContain('hidden by the class filter');
+    expect(textOf(ph)).not.toContain('Lower the threshold');
+    click(btn(ph, /^Show all classes$/));
+    expect(rowsOf(target)).toHaveLength(initial);
+    view.unmount();
+    session.set(null);
+
+    // maxDet=1 saturated by hidden circle (0.90) suppresses Lower the threshold.
+    const twoBoxes = (circleScore: number) =>
+      makePred([makeBox(0, 'circle', circleScore, 10, 10, 100, 100), makeBox(1, 'square', 0.15, 120, 120, 200, 200)], {
+        model_id: 'm_shapes_s',
+        image: { width: 640, height: 640 },
+        device: 'cpu',
+        cold: false,
+      });
+    const { target: t2, view: v2 } = await openPlaygroundSample(pg, {
+      path: '#/playground?model=m_shapes_s&conf=0.25&max=1',
+      predict: async () => twoBoxes(0.9),
+    });
+    expect(rowsOf(t2)).toHaveLength(1);
+    clickTab(t2, 'Classes');
+    click(t2.querySelector<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')!);
+    clickTab(t2, 'Detections');
+    const ph2 = t2.querySelector<HTMLElement>('#pg-panel p.placeholder')!;
+    expect(textOf(ph2)).toContain('1 detection is hidden by the class filter');
+    expect(textOf(ph2)).not.toContain('Lower the threshold');
+    click(btn(ph2, /^Show all classes$/));
+    expect(rowsOf(t2)).toHaveLength(1);
+    v2.unmount();
+    session.set(null);
+
+    // Keyboard focus stays on Lower the threshold across 0.80 -> 0.40 -> 0.20 (admits hidden circle) -> 0.10 (shows square).
+    const { target: t3 } = await openPlaygroundSample(pg, {
+      path: '#/playground?model=m_shapes_s&conf=0.25',
+      predict: async () => twoBoxes(0.3),
+    });
+    clickTab(t3, 'Classes');
+    click(t3.querySelector<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]')!);
+    setConf(t3, 0.8);
+    clickTab(t3, 'Detections');
+
+    const lowerBtn = () => btn(t3, /^Lower the threshold$/, '#pg-panel p.placeholder button');
+    const lb = lowerBtn();
+    lb.focus();
+    expect(document.activeElement).toBe(lb);
+
+    click(lb);
+    expect(textOf(t3.querySelector('#pg-panel p.placeholder'))).toContain('0.40');
+    expect(lowerBtn()).toBe(lb);
+    expect(document.activeElement).toBe(lb);
+
+    click(lb);
+    const ph3 = textOf(t3.querySelector('#pg-panel p.placeholder'));
+    expect(ph3).toContain('1 detection is hidden by the class filter');
+    expect(ph3).toContain('Show all classes');
+    expect(lowerBtn()).toBe(lb);
+    expect(document.activeElement).toBe(lb);
+
+    click(lb);
+    expect(rowsOf(t3)).toHaveLength(1);
   });
 });
