@@ -5,7 +5,7 @@ use std::rc::Rc;
 use folo_ui::Focusable;
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
@@ -14,12 +14,10 @@ use crate::controls::Btn;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
-use super::{dialog_footer, error_note};
+use super::{dialog_body, dialog_footer, error_note, field_label, hstack, vstack};
 
 impl FoloApp {
-    /// Connect a cloud: the provider, its fields as the server lists them (secrets masked), and an
-    /// optional name. The server checks the values with the provider before it keeps them; what it
-    /// refuses shows on the field it is about.
+    /// Connect a cloud: provider, server-listed fields (secrets masked), and optional name.
     pub(super) fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let providers = self.cloud.providers.ready().cloned().unwrap_or_default();
@@ -28,12 +26,10 @@ impl FoloApp {
             (f.provider, f.fields.clone(), f.name.clone(), f.submitting, f.error.clone());
         let Some(p) = providers.get(chosen).cloned() else { return div().into_any_element() };
         let names: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
-        let provider_disabled: Vec<Option<folo_ui::SharedString>> = providers
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
+        let provider_disabled: Vec<Option<SharedString>> = (0..providers.len())
+            .map(|i| {
                 (submitting && i != chosen)
-                    .then(|| folo_ui::SharedString::from("Wait for the current check to finish"))
+                    .then(|| SharedString::from("Wait for the current check to finish"))
             })
             .collect();
         let provider_seg = self.segmented_fill_with(
@@ -45,9 +41,6 @@ impl FoloApp {
             cx,
             Rc::new(|this, i, _, cx| this.set_connect_provider(i, cx)),
         );
-        let label =
-            |s: &str| text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.to_string());
-        // A field's box; Enter moves to the next field, and in the last one connects.
         let last = inputs.len();
         let input_box = |this: &Self,
                          input: folo_ui::Entity<crate::input::TextInput>,
@@ -56,27 +49,8 @@ impl FoloApp {
                          mono: bool,
                          window: &Window,
                          cx: &mut Context<Self>| {
-            let fh = input.read(cx).focus_handle(cx);
-            let ring = this.ring(&fh, window);
-            let focused = fh.is_focused(window);
-            div()
-                .relative()
+            this.dialog_input_box(&t, input, 32., 10., ty::BASE.size, bad, window, cx)
                 .w_full()
-                .h(px(32.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(radius::MD))
-                .bg(t.bg_raised)
-                .border_1()
-                .border_color(if bad {
-                    t.danger_solid
-                } else if focused {
-                    t.accent_line
-                } else {
-                    t.line_control
-                })
-                .text_size(px(ty::BASE.size))
                 .when(mono, |d| d.font_family(crate::theme::MONO).text_size(px(ty::SM.size)))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
                     if ev.keystroke.key != "enter" || ev.keystroke.modifiers.control {
@@ -93,54 +67,54 @@ impl FoloApp {
                     }
                     cx.stop_propagation();
                 }))
-                .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::MD)))
-                .child(input)
                 .into_any_element()
         };
-        let field_error = |i: usize| match &error {
-            Some(crate::cloud::ConnectError::Field(j, m)) if *j == i => Some(m.clone()),
-            _ => None,
-        };
         let first_secret = p.fields.iter().position(|f| f.secret);
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (i, (field, input)) in p.fields.iter().zip(inputs).enumerate() {
-            let err = field_error(i);
-            // Keys and addresses in Geist Mono, where every character counts.
-            let mono = field.secret || field.key.ends_with("url");
-            let control = input_box(self, input, i, err.is_some(), mono, window, cx);
-            // Where the provider's console makes the credential, beside the first secret's help.
-            let docs = p.docs_url.clone().filter(|_| Some(i) == first_secret).map(|url| {
-                let link = div()
-                    .id("cc-docs")
-                    .flex_none()
-                    .px(px(4.))
-                    .rounded(px(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
+        let rows: Vec<AnyElement> = p
+            .fields
+            .iter()
+            .zip(inputs)
+            .enumerate()
+            .map(|(i, (field, input))| {
+                let err = match &error {
+                    Some(crate::cloud::ConnectError::Field(j, m)) if *j == i => Some(m.clone()),
+                    _ => None,
+                };
+                let control = input_box(
+                    self,
+                    input,
+                    i,
+                    err.is_some(),
+                    field.secret || field.key.ends_with("url"),
+                    window,
+                    cx,
+                );
+                let docs = p.docs_url.clone().filter(|_| Some(i) == first_secret).map(|url| {
+                    let tip_url = url.clone();
+                    let link = div()
+                        .id("cc-docs")
+                        .flex_none()
+                        .px(px(4.))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_hover))
+                        .child(
+                            hstack(4.)
+                                .child(
+                                    text(ty::SM, t.text_secondary)
+                                        .whitespace_nowrap()
+                                        .child("Where to find it"),
+                                )
+                                .child(icon("icons/external-link.svg", 12., t.text_secondary)),
+                        );
+                    self.bind(link, "cc-docs", radius::SM, window, cx, act(move |_, _, cx| cx.open_url(&url)))
+                        .tooltip(crate::controls::tip(tip_url, None))
+                });
+                vstack(6.)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                text(ty::SM, t.text_secondary).whitespace_nowrap().child("Where to find it"),
-                            )
-                            .child(icon("icons/external-link.svg", 12., t.text_secondary)),
-                    );
-                self.bind(link, "cc-docs", radius::SM, window, cx, act(move |_, _, cx| cx.open_url(&url)))
-                    .tooltip(crate::controls::tip(p.docs_url.clone().unwrap_or_default(), None))
-            });
-            rows.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
+                        hstack(0.)
                             .justify_between()
-                            .child(label(&field.label))
+                            .child(field_label(&t, field.label.clone()))
                             .when(!field.required, |d| {
                                 d.child(text(ty::SM, t.text_tertiary).child("Optional"))
                             }),
@@ -154,7 +128,6 @@ impl FoloApp {
                                 .items_start()
                                 .justify_between()
                                 .gap(px(12.))
-                                // Providers write commands and flags as `code`.
                                 .child(
                                     rich(
                                         &t,
@@ -169,29 +142,19 @@ impl FoloApp {
                                 .children(docs),
                         )
                     })
-                    .into_any_element(),
-            );
-        }
+                    .into_any_element()
+            })
+            .collect();
         let name_box = input_box(self, name, last, false, false, window, cx);
-        let body = div()
-            .px(px(20.))
-            .pb(px(20.))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .when_some(
-                match &error {
-                    Some(crate::cloud::ConnectError::Dialog(e)) => Some(e.clone()),
-                    _ => None,
-                },
-                |d, e| d.child(error_note(&t, e.message, e.hint)),
-            )
+        let dialog_err = match &error {
+            Some(crate::cloud::ConnectError::Dialog(e)) => Some(e.clone()),
+            _ => None,
+        };
+        let body = dialog_body(Some(16.))
+            .when_some(dialog_err, |d, e| d.child(error_note(&t, e.message, e.hint)))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(label("Provider"))
+                vstack(6.)
+                    .child(field_label(&t, "Provider"))
                     .child(provider_seg)
                     .when(!p.about.is_empty(), |d| {
                         d.child(rich(&t, ty::SM, t.text_tertiary, &p.about).text_left())
@@ -199,51 +162,27 @@ impl FoloApp {
             )
             .children(rows)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                vstack(6.)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
+                        hstack(0.)
                             .justify_between()
-                            .child(label("Name"))
+                            .child(field_label(&t, "Name"))
                             .child(text(ty::SM, t.text_tertiary).child("Optional")),
                     )
                     .child(name_box),
             );
-        let cancel = self.button(
-            "cc-cancel",
-            "Cancel",
-            Btn::Secondary,
-            None,
+        let close = act(|this, w, cx| this.close_connect(w, cx));
+        let cancel = self.button("cc-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
+        let go = self.action_button(
+            "cc-go",
+            if submitting { "Connecting…" } else { "Connect" },
+            Btn::Primary,
+            Some("icons/plug.svg"),
+            submitting.then_some("Checking the credentials with the provider…"),
             window,
             cx,
-            act(|this, w, cx| this.close_connect(w, cx)),
+            act(|this, w, cx| this.submit_connect(w, cx)),
         );
-        let go = if submitting {
-            self.button_disabled(
-                "cc-go",
-                "Connecting…",
-                Btn::Primary,
-                Some("icons/plug.svg"),
-                "Checking the credentials with the provider…",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "cc-go",
-                "Connect",
-                Btn::Primary,
-                Some("icons/plug.svg"),
-                window,
-                cx,
-                act(|this, w, cx| this.submit_connect(w, cx)),
-            )
-        };
-        let footer = dialog_footer(&t).justify_end().child(cancel).child(go);
         self.dialog_frame(
             &t,
             "cloud-connect",
@@ -251,154 +190,90 @@ impl FoloApp {
             "Connect a cloud",
             Some("FOLO checks these with the provider, then keeps them on the server.".into()),
             body,
-            footer,
+            dialog_footer(&t).justify_end().child(cancel).child(go),
             window,
             cx,
-            act(|this, w, cx| this.close_connect(w, cx)),
+            close,
         )
     }
 
-    /// Disconnect a connection: the server forgets its credentials; runs and models stay. A
-    /// connection still in use (`409 connection_in_use`) says so here.
+    /// Disconnect a connection: the server forgets its credentials; runs and models stay.
     pub(super) fn disconnect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some(c) = self.cloud.disconnect.as_ref() else { return div().into_any_element() };
         let (busy, error) = (c.busy, c.error.clone());
         let conn = self.connection(&c.id).cloned();
-        let name = conn.as_ref().map_or(c.id.clone(), |c| c.name.clone());
-        // What it forgets, as the provider calls it ("the API key", "the token").
+        let name = conn.as_ref().map_or_else(|| c.id.clone(), |c| c.name.clone());
         let secret = conn
             .as_ref()
             .and_then(|c| self.cloud.providers.ready()?.iter().find(|p| p.id == c.provider))
             .and_then(|p| p.fields.iter().find(|f| f.secret))
-            .map_or("credentials".to_string(), |f| crate::cloud::in_sentence(&f.label));
-        let cancel = self.button(
-            "cd-cancel",
-            "Cancel",
-            Btn::Secondary,
-            None,
-            window,
-            cx,
-            act(|this, w, cx| this.close_confirm(w, cx)),
-        );
-        let go = if busy {
-            self.button_disabled(
-                "cd-confirm",
-                "Disconnecting…",
-                Btn::DangerCommit,
-                None,
-                "Asking the server…",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "cd-confirm",
-                "Disconnect",
-                Btn::DangerCommit,
-                None,
-                window,
-                cx,
-                act(|this, _, cx| this.disconnect(cx)),
-            )
-        };
-        let body = div()
-            .px(px(20.))
-            .pb(px(20.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+            .map_or_else(|| "credentials".to_string(), |f| crate::cloud::in_sentence(&f.label));
+        let body = dialog_body(Some(12.))
             .child(
                 text(ty::BASE, t.text_secondary)
                     .whitespace_normal()
                     .child(format!("FOLO forgets the {secret}. Runs and models stay.")),
             )
             .when_some(error, |d, e| d.child(error_note(&t, e.message, e.hint)));
-        let footer = dialog_footer(&t).justify_end().child(cancel).child(go);
-        self.dialog_frame(
+        self.danger_confirm(
             &t,
             "cloud-disconnect",
-            440.,
-            &format!("Disconnect {name}?"),
-            None,
+            format!("Disconnect {name}?"),
             body,
-            footer,
+            ("cd-cancel", "Cancel"),
+            (
+                "cd-confirm",
+                if busy { "Disconnecting…" } else { "Disconnect" },
+                None,
+                busy.then_some("Asking the server…"),
+            ),
+            act(|this, _, cx| this.disconnect(cx)),
+            act(|this, w, cx| this.close_confirm(w, cx)),
             window,
             cx,
-            act(|this, w, cx| this.close_confirm(w, cx)),
         )
     }
 
-    /// Terminate an instance by hand: it is shut down now and its run fails, keeping the
-    /// checkpoints already copied here.
+    /// Terminate an instance by hand: shut down now and fail its run, keeping copied checkpoints.
     pub(super) fn terminate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some(c) = self.cloud.terminate.as_ref() else { return div().into_any_element() };
         let (busy, error) = (c.busy, c.error.clone());
         let inst = self.cloud.instances.ready().and_then(|l| l.iter().find(|i| i.id == c.id)).cloned();
-        let what = inst.as_ref().map_or("instance".to_string(), |i| {
-            format!("{} at {}", i.offer.gpu, self.provider_name(&i.provider))
-        });
+        let what = inst.as_ref().map_or_else(
+            || "instance".to_string(),
+            |i| format!("{} at {}", i.offer.gpu, self.provider_name(&i.provider)),
+        );
         let run = inst
             .as_ref()
             .and_then(|i| i.run_id.as_deref())
-            .map(|r| self.store.run(r).map_or(r.to_string(), |run| run.name.clone()));
+            .map(|r| self.store.run(r).map_or_else(|| r.to_string(), |run| run.name.clone()));
         let sentence = match run {
             Some(r) => format!(
                 "The {what} is shut down now. Its run `{r}` fails; the checkpoints already copied to this machine stay."
             ),
             None => format!("The {what} is shut down now."),
         };
-        let cancel = self.button(
-            "ct-cancel",
-            "Cancel",
-            Btn::Secondary,
-            None,
-            window,
-            cx,
-            act(|this, w, cx| this.close_confirm(w, cx)),
-        );
-        let go = if busy {
-            self.button_disabled(
-                "ct-confirm",
-                "Terminating…",
-                Btn::DangerCommit,
-                Some("icons/stop.svg"),
-                "Asking the provider…",
-                window,
-                cx,
-            )
-        } else {
-            self.button(
-                "ct-confirm",
-                "Terminate",
-                Btn::DangerCommit,
-                Some("icons/stop.svg"),
-                window,
-                cx,
-                act(|this, _, cx| this.terminate(cx)),
-            )
-        };
-        let body = div()
-            .px(px(20.))
-            .pb(px(20.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+        let body = dialog_body(Some(12.))
             .child(rich(&t, ty::BASE, t.text_secondary, &sentence).text_left())
             .when_some(error, |d, e| d.child(error_note(&t, e.message, e.hint)));
-        let footer = dialog_footer(&t).justify_end().child(cancel).child(go);
-        self.dialog_frame(
+        self.danger_confirm(
             &t,
             "cloud-terminate",
-            440.,
             "Terminate this instance?",
-            None,
             body,
-            footer,
+            ("ct-cancel", "Cancel"),
+            (
+                "ct-confirm",
+                if busy { "Terminating…" } else { "Terminate" },
+                Some("icons/stop.svg"),
+                busy.then_some("Asking the provider…"),
+            ),
+            act(|this, _, cx| this.terminate(cx)),
+            act(|this, w, cx| this.close_confirm(w, cx)),
             window,
             cx,
-            act(|this, w, cx| this.close_confirm(w, cx)),
         )
     }
 }

@@ -32,7 +32,6 @@ impl FoloApp {
 
     /// Asks the chosen agent for a plan.
     pub fn ask_design(&mut self, cx: &mut Context<Self>) {
-        // Its button is off then ("Install Claude Code, Codex or Antigravity"): so is Ctrl+Enter.
         if self.bench_agents().is_empty() {
             return;
         }
@@ -73,22 +72,18 @@ impl FoloApp {
         }
         f.applying = true;
         f.error = None;
-        let (id, seq) = (f.bench.clone(), f.seq);
+        let (id, seq, since) = (f.bench.clone(), f.seq, self.bench.ev_seq);
         let req = UpdateBench { name: None, description: None, plan: Some(plan) };
-        let since = self.bench.ev_seq;
         self.fetch(
             cx,
             move |api| api.update_bench(&id, &req),
             move |this, r, cx| match r {
                 Ok(b) => {
-                    if this.bench.design.as_ref().is_some_and(|f| f.seq == seq) {
-                        this.bench.design = None;
-                    }
-                    // The benchmark as the answer has it, unless the stream has said something newer.
+                    this.bench.design.take_if(|f| f.seq == seq);
                     if !this.bench.touched.get(&b.id).is_some_and(|&s| s > since) {
                         this.touch(&b.id);
-                        if let Some(list) = this.bench.list.ready_mut()
-                            && let Some(old) = list.iter_mut().find(|x| x.id == b.id)
+                        if let Some(old) =
+                            this.bench.list.ready_mut().and_then(|l| l.iter_mut().find(|x| x.id == b.id))
                         {
                             *old = b;
                         }

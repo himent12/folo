@@ -11,8 +11,7 @@ use crate::api::*;
 use crate::app::FoloApp;
 use crate::ui::Tone;
 
-/// Whether `picked`'s loop pool (a dataset's train split or a labeling job's labeled images)
-/// overlaps the source frozen into benchmark `b`.
+/// Whether `picked`'s loop pool overlaps the source frozen into benchmark `b`.
 pub fn loop_pool_overlaps(b: &Bench, picked: &SourcePick) -> bool {
     if is_generated_source(&b.source) {
         return false;
@@ -26,15 +25,13 @@ pub fn loop_pool_overlaps(b: &Bench, picked: &SourcePick) -> bool {
     }
 }
 
-/// Whether `picked` comes from the same source frozen into `b` and has no more pool images than
-/// `b` already froze. Used to avoid picking a likely-empty pool by default and to warn the user;
-/// the server remains authoritative (e.g. if files were replaced in place with different content).
+/// Whether `picked` comes from the same source frozen into `b` and has no more pool images than `b`.
 pub fn loop_pool_likely_empty(b: &Bench, picked: &SourcePick) -> bool {
     loop_pool_overlaps(b, picked) && picked.pool_images() <= b.images
 }
 
 impl FoloApp {
-    /// Applies a loop the server answered with, as [`Self::apply_entry`] does.
+    /// Applies a loop the server answered with, unless a newer stream event arrived since `since`.
     pub fn apply_loop(&mut self, bench: &str, l: BenchLoop, since: u64) {
         if self.bench.touched.get(&l.id).is_some_and(|&s| s > since) {
             return;
@@ -45,8 +42,7 @@ impl FoloApp {
         }
     }
 
-    /// The New loop form's teacher was deleted (its run was) while the form was open: the model
-    /// list is in without it.
+    /// The New loop form's teacher was deleted while the form was open.
     pub fn loop_teacher_deleted(&self) -> bool {
         let Some(id) = self.bench.new_loop.as_ref().and_then(|f| f.teacher.as_ref()) else { return false };
         self.store.models.ready().is_some_and(|l| !l.iter().any(|m| m.id == *id))
@@ -54,16 +50,21 @@ impl FoloApp {
 
     /// The models that can teach a loop on `b` (its classes, in its order), newest first.
     pub fn bench_teachers(&self, b: &Bench) -> Vec<Model> {
-        let models = self.store.models.ready().into_iter().flatten();
-        models.filter(|m| model_teaches(&m.classes, &b.classes)).cloned().collect()
+        self.store
+            .models
+            .ready()
+            .into_iter()
+            .flatten()
+            .filter(|m| model_teaches(&m.classes, &b.classes))
+            .cloned()
+            .collect()
     }
 
-    /// Opens the New loop form for the benchmark on screen: its best model that can teach (else the
-    /// newest that can), on its own dataset's train split (else the first source's).
+    /// Opens the New loop form for the benchmark on screen.
     pub fn open_new_loop(&mut self, cx: &mut Context<Self>) {
         self.ensure_agents(cx);
         let Some(bench) = route_bench(&self.route).map(str::to_string) else { return };
-        let b = self.bench.list.ready().and_then(|l| l.iter().find(|x| x.id == bench)).cloned();
+        let b = self.bench_by_id(&bench).cloned();
         let teachers = b.as_ref().map(|b| self.bench_teachers(b)).unwrap_or_default();
         let best = self.bench.entries.get(&bench).and_then(|l| l.ready()).and_then(|l| {
             l.iter().filter(|e| e.status == BenchEntryStatus::Done).find_map(|e| match &e.contestant {
@@ -74,10 +75,6 @@ impl FoloApp {
             })
         });
         let teacher = best.or_else(|| teachers.first().map(|m| m.id.clone()));
-        // The pool: the benchmark's own dataset while it is listed and not fully frozen into the
-        // benchmark (its train split; the server leaves the benchmark's images out), else the first
-        // usable source. Neither its own labeling job nor its own train-split benchmark dataset when
-        // every image is already in the benchmark would leave any pool images.
         let sources = self.bench_sources();
         let usable =
             |s: &SourcePick| s.pool_images() > 0 && b.as_ref().is_none_or(|b| !loop_pool_likely_empty(b, s));
@@ -129,7 +126,6 @@ impl FoloApp {
             }
             SourceChoice::Deleted => return refuse(f, "Its pool was deleted: pick another", cx),
         };
-        // Start is off then; Ctrl+Enter says why instead of sending what the server turns down.
         if pool.pool_images() == 0 {
             return refuse(f, "That pool has no images: pick another", cx);
         }
@@ -143,20 +139,15 @@ impl FoloApp {
         };
         f.submitting = true;
         f.error = None;
-        let seq = f.seq;
-        let (a, b) = (bench.to_string(), bench.to_string());
-        let since = self.bench.ev_seq;
+        let (seq, a, b, since) = (f.seq, bench.to_string(), bench.to_string(), self.bench.ev_seq);
         self.fetch(
             cx,
             move |api| api.start_bench_loop(&a, &req),
             move |this, r, cx| {
-                // Only the form that asked (same benchmark, same opening) closes or shows the error.
                 let mine = |f: &NewLoopForm| f.seq == seq && f.bench == b;
                 match r {
                     Ok(l) => {
-                        if this.bench.new_loop.as_ref().is_some_and(mine) {
-                            this.bench.new_loop = None;
-                        }
+                        this.bench.new_loop.take_if(|f| mine(f));
                         let name = l.name.clone();
                         this.apply_loop(&b, l, since);
                         this.toast(
@@ -186,71 +177,81 @@ impl FoloApp {
 
     /// Stops a running loop.
     pub fn stop_bench_loop(&mut self, bench: &str, id: &str, cx: &mut Context<Self>) {
-        if !self.bench.busy.insert(id.to_string()) {
-            return;
-        }
-        let (a, l1, b, l2) = (bench.to_string(), id.to_string(), bench.to_string(), id.to_string());
-        let since = self.bench.ev_seq;
-        self.fetch(
+        self.stop_bench_item(
+            bench,
+            id,
+            "Couldn't stop the loop",
+            |api, b, l| api.stop_bench_loop(b, l),
+            Self::apply_loop,
             cx,
-            move |api| api.stop_bench_loop(&a, &l1),
-            move |this, r, cx| {
-                this.bench.busy.remove(&l2);
-                match r {
-                    Ok(l) => this.apply_loop(&b, l, since),
-                    Err(e) => this.toast(Tone::Danger, "Couldn't stop the loop", Some(e.message.into()), cx),
-                }
-            },
         );
-        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::api::BenchSource;
-    use crate::app::Route;
     use crate::app::tests::{drive, open};
-    use crate::bench::SourceId;
+    use crate::app::{FoloApp, Route};
+    use crate::bench::{BenchTab, SourceId, SourcePick};
+
+    fn open_with_benches() -> (folo_ui::HeadlessApp, folo_ui::WindowHandle<FoloApp>) {
+        let (mut app, window) = open();
+        drive(&mut app, window, |this, _, cx| {
+            this.ensure_benches(cx);
+            this.ensure_agents(cx);
+        });
+        (app, window)
+    }
+
+    fn open_loop_for_source(
+        this: &mut FoloApp,
+        id: &str,
+        source: BenchSource,
+        images: Option<u64>,
+        cx: &mut folo_ui::Context<FoloApp>,
+    ) -> Option<SourceId> {
+        let mut b = this.bench.list.ready().unwrap()[0].clone();
+        b.id = id.into();
+        b.source = source;
+        if let Some(n) = images {
+            b.images = n;
+        }
+        this.bench.list.ready_mut().unwrap().push(b);
+        this.route = Route::Bench(id.into());
+        this.open_new_loop(cx);
+        this.bench.new_loop.as_ref().unwrap().pool.clone()
+    }
 
     #[test]
     fn a_new_loop_labels_the_benchmarks_own_dataset_by_default() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| this.ensure_benches(cx));
+        let (mut app, window) = open_with_benches();
         let benches = drive(&mut app, window, |this, _, _| this.bench.list.ready().unwrap().clone());
-        // Every demo benchmark, whichever dataset comes first in the list.
         for b in benches {
             let BenchSource::Dataset { dataset_id, .. } = &b.source else { continue };
             drive(&mut app, window, |this, _, cx| {
                 this.route = Route::Bench(b.id.clone());
                 this.open_new_loop(cx);
-                let pool = this.bench.new_loop.as_ref().unwrap().pool.clone();
-                assert_eq!(pool, Some(SourceId::Dataset(dataset_id.clone())), "{}", b.name);
+                assert_eq!(
+                    this.bench.new_loop.as_ref().unwrap().pool,
+                    Some(SourceId::Dataset(dataset_id.clone())),
+                    "{}",
+                    b.name
+                );
             });
         }
     }
 
     #[test]
     fn a_benchmark_of_a_labeling_job_does_not_offer_that_job_as_its_pool() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| {
-            this.ensure_benches(cx);
-            this.ensure_agents(cx);
-        });
+        let (mut app, window) = open_with_benches();
         drive(&mut app, window, |this, _, cx| {
             let sources = this.bench_sources();
-            let job = sources.iter().map(|s| s.id()).find(|id| matches!(id, SourceId::Job(_)));
+            let job = sources.iter().map(SourcePick::id).find(|id| matches!(id, SourceId::Job(_)));
             let Some(SourceId::Job(job_id)) = job.clone() else { panic!("a demo job with labeled images") };
-            // Made from that job: it took every labeled image, so the job would leave no pool.
-            let mut b = this.bench.list.ready().unwrap()[0].clone();
-            b.id = "bn_job".into();
-            b.source = BenchSource::LabelJob { job_id };
-            this.bench.list.ready_mut().unwrap().push(b);
-            this.route = Route::Bench("bn_job".into());
-            this.open_new_loop(cx);
-            let pool = this.bench.new_loop.as_ref().unwrap().pool.clone();
+            let pool = open_loop_for_source(this, "bn_job", BenchSource::LabelJob { job_id }, None, cx);
             assert_ne!(pool, job);
-            assert_eq!(pool, sources.first().map(|s| s.id()));
+            assert_eq!(pool, sources.first().map(SourcePick::id));
         });
     }
 
@@ -258,38 +259,29 @@ mod tests {
     fn a_train_split_benchmark_avoids_overlapping_default_pool_and_job_pending_images_stay_usable() {
         use crate::api::Split;
 
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| {
-            this.ensure_benches(cx);
-            this.ensure_agents(cx);
-        });
+        let (mut app, window) = open_with_benches();
         app.run_until_idle();
         app.frame(window.into());
 
-        // 1. A benchmark freezing all train images of the first dataset must not default New loop
-        //    to that same train split.
         let ds0_id = drive(&mut app, window, |this, _, cx| {
             let ds0 = this.store.datasets.ready().unwrap()[0].clone();
-            let mut b = this.bench.list.ready().unwrap()[0].clone();
-            b.id = "bn_train_full".into();
-            b.source = BenchSource::Dataset { dataset_id: ds0.id.clone(), split: Some(Split::Train) };
-            b.images = ds0.splits.train;
-            this.bench.list.ready_mut().unwrap().push(b);
-            this.route = Route::Bench("bn_train_full".into());
-            this.open_new_loop(cx);
-            let pool = this.bench.new_loop.as_ref().unwrap().pool.clone();
+            let pool = open_loop_for_source(
+                this,
+                "bn_train_full",
+                BenchSource::Dataset { dataset_id: ds0.id.clone(), split: Some(Split::Train) },
+                Some(ds0.splits.train),
+                cx,
+            );
             assert_ne!(
                 pool,
                 Some(SourceId::Dataset(ds0.id.clone())),
                 "must not default to a train split completely frozen into the benchmark"
             );
-            // Manually selecting that pool still marks it likely-empty for warning copy, while
-            // letting the server perform the authoritative content-hash check.
             this.bench.new_loop.as_mut().unwrap().pool = Some(SourceId::Dataset(ds0.id.clone()));
             ds0.id
         });
         drive(&mut app, window, |this, _, cx| {
-            this.bench.tab = crate::bench::BenchTab::Loops;
+            this.bench.tab = BenchTab::Loops;
             this.focus.borrow_mut().clear();
             cx.notify();
         });
@@ -299,37 +291,29 @@ mod tests {
                 this.focus.borrow().contains_key("bench-loop-start"),
                 "Start loop stays available so the server can run the authoritative content-hash check"
             );
-            let b = this.bench.list.ready().unwrap().iter().find(|b| b.id == "bn_train_full").unwrap();
+            let b = this.bench_by_id("bn_train_full").unwrap();
             let mut pick = this
                 .bench_sources()
                 .into_iter()
                 .find(|s| s.id() == SourceId::Dataset(ds0_id.clone()))
                 .unwrap();
             assert!(super::loop_pool_likely_empty(b, &pick));
-            if let crate::bench::SourcePick::Dataset { splits, .. } = &mut pick {
+            if let SourcePick::Dataset { splits, .. } = &mut pick {
                 splits.train += 10;
             }
             assert!(!super::loop_pool_likely_empty(b, &pick));
 
-            // 2. A labeling job with 10 labeled (frozen in benchmark) and 5 pending (15 total)
-            //    is NOT likely-empty because the server loops over all 15 job images.
             let mut jb = b.clone();
             jb.source = BenchSource::LabelJob { job_id: "lb_partial".into() };
             jb.images = 10;
-            let partial_job = crate::bench::SourcePick::Job {
+            let job_pick = |name: &str, images| SourcePick::Job {
                 id: "lb_partial".into(),
-                name: "partial".into(),
+                name: name.into(),
                 labeled: 10,
-                images: 15,
+                images,
             };
-            assert!(!super::loop_pool_likely_empty(&jb, &partial_job));
-            let full_job = crate::bench::SourcePick::Job {
-                id: "lb_partial".into(),
-                name: "full".into(),
-                labeled: 10,
-                images: 10,
-            };
-            assert!(super::loop_pool_likely_empty(&jb, &full_job));
+            assert!(!super::loop_pool_likely_empty(&jb, &job_pick("partial", 15)));
+            assert!(super::loop_pool_likely_empty(&jb, &job_pick("full", 10)));
         });
     }
 }

@@ -1,6 +1,7 @@
 //! Interactive image stage of the inspector: canvas painting, wheel zoom, drag pan, hover hit-test.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use folo_ui::{
@@ -16,14 +17,11 @@ use crate::ui::*;
 use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image, zoom_about};
 
 thread_local! {
-    /// Whether the active left-button press on the inspector stage engaged drag-panning past the
-    /// click deadzone (cleared on press/click), so dragging out and back to the press point never
-    /// triggers click-to-zoom on release.
+    /// Latched once an active left-button press engages drag-panning past the click deadzone.
     static STAGE_PANNED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Latches `STAGE_PANNED` when an active drag is interrupted (e.g. by wheel zoom or `0`/Fit), so
-/// multiple interrupting events during the same held press never re-enable box clicking on release.
+/// Latches `STAGE_PANNED` when an active drag is interrupted (e.g. by wheel zoom or `0`/Fit).
 pub(super) fn interrupt_stage_drag(was_dragging: bool) {
     if was_dragging {
         STAGE_PANNED.with(|p| p.set(true));
@@ -40,16 +38,12 @@ impl FoloApp {
         img: Option<Arc<RenderImage>>,
         dims: (f32, f32),
         boxes: &[DrawBox],
-        zoom: f32,
-        pan: (f32, f32),
-        show_boxes: bool,
-        show_labels: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // An image that would not load (its automatic retries may be spent) says so, with a Retry
-        // that asks for it again (Tab reaches it; Enter or Space presses it). A full-size one shown
-        // whose thumbnail failed after it loaded says so too: the grid would stay blank.
+        let insp = self.inspector.as_ref().unwrap();
+        let (zoom, pan, show_boxes, show_labels, hovering_stage_box) =
+            (insp.zoom, insp.pan, insp.boxes, insp.labels, insp.hover_from_stage);
         let full_failed = self.image_failed(ds_id, img_id, ImgKind::Full);
         let thumb_failed = img.is_some() && self.image_failed(ds_id, img_id, ImgKind::Thumb);
         let unavailable = (full_failed || thumb_failed).then(|| {
@@ -63,6 +57,13 @@ impl FoloApp {
                 cx,
                 act(move |this, _, cx| this.retry_failed_image(&ds, &id, cx)),
             );
+            let msg = if !full_failed {
+                "Thumbnail unavailable: the grid can't show it"
+            } else if img.is_some() {
+                "Full-size image unavailable: showing the thumbnail"
+            } else {
+                "Image unavailable"
+            };
             div().absolute().bottom(px(40.)).left_0().right_0().flex().justify_center().child(
                 div()
                     .flex()
@@ -72,31 +73,28 @@ impl FoloApp {
                     .py(px(8.))
                     .rounded(px(radius::MD))
                     .bg(t.bg_overlay)
-                    .child(text(ty::SM, t.text_secondary).child(if !full_failed {
-                        "Thumbnail unavailable: the grid can't show it"
-                    } else if img.is_some() {
-                        "Full-size image unavailable: showing the thumbnail"
-                    } else {
-                        "Image unavailable"
-                    }))
+                    .child(text(ty::SM, t.text_secondary).child(msg))
                     .child(retry),
             )
         });
         let bounds_cell = self.insp_view.clone();
-        // A pan pushed past the edge is stored clamped, so reversing it responds at once.
         if let (Some(b), Some(i)) = (bounds_cell.get(), self.inspector.as_mut()) {
             i.pan = crate::viz::clamp_pan(b, dims.0, dims.1, Fit::Contain, i.zoom, i.pan);
         }
-        let paint_cell = bounds_cell.clone();
-        let wheel_cell = bounds_cell.clone();
-        let down_cell = bounds_cell.clone();
-        let up_cell = bounds_cell.clone();
-        let paint_boxes = if show_boxes { boxes.to_vec() } else { Vec::new() };
-        let hit_boxes = paint_boxes.clone();
-        let up_boxes = paint_boxes.clone();
-        let hovering_stage_box = self.inspector.as_ref().is_some_and(|i| i.hover_from_stage);
+        let (paint_cell, wheel_cell, up_cell) =
+            (bounds_cell.clone(), bounds_cell.clone(), bounds_cell.clone());
+        let paint_boxes = Rc::new(if show_boxes { boxes.to_vec() } else { Vec::new() });
+        let (hit_boxes, up_boxes) = (paint_boxes.clone(), paint_boxes.clone());
+        let stage_hit = move |b: folo_ui::Bounds<folo_ui::Pixels>,
+                              insp: &crate::app::Inspector,
+                              boxes: &[DrawBox],
+                              pos: folo_ui::Point<folo_ui::Pixels>| {
+            (insp.boxes && b.contains(&pos)).then(|| {
+                let (x, y) = to_image(b, dims, Fit::Contain, insp.zoom, insp.pan, pos);
+                hit_box(boxes, x, y)
+            })?
+        };
         let tt = *t;
-        let img2 = img;
         div()
             .id("insp-stage")
             .relative()
@@ -111,12 +109,9 @@ impl FoloApp {
                 folo_ui::CursorStyle::Arrow
             })
             .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, w, cx| {
-                let Some(b) = wheel_cell.get() else { return };
-                let Some(insp) = this.inspector.as_mut() else { return };
+                let (Some(b), Some(insp)) = (wheel_cell.get(), this.inspector.as_mut()) else { return };
                 let dy = f32::from(ev.delta.pixel_delta(w.line_height()).y);
-                let factor = (1.0 + dy * 0.0025).clamp(0.5, 2.0);
-                let new_zoom = (insp.zoom * factor).clamp(1.0, 12.0);
-                // Zoom about the cursor: keep the image point under it fixed.
+                let new_zoom = (insp.zoom * (1.0 + dy * 0.0025).clamp(0.5, 2.0)).clamp(1.0, 12.0);
                 insp.pan = zoom_about(b, dims, insp.zoom, insp.pan, ev.position, new_zoom);
                 insp.zoom = new_zoom;
                 let was_dragging = insp.drag_from.take().is_some();
@@ -140,7 +135,6 @@ impl FoloApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let _ = down_cell.get();
                     STAGE_PANNED.with(|p| p.set(false));
                     if let Some(insp) = this.inspector.as_mut() {
                         insp.drag_from = Some((ev.position, insp.pan));
@@ -177,25 +171,15 @@ impl FoloApp {
                     return;
                 }
                 let hit = this.inspector.as_ref().and_then(|insp| {
-                    if !insp.boxes {
-                        return None;
-                    }
                     let b = up_cell.get()?;
-                    if !b.contains(&m.up.position) {
-                        return None;
-                    }
-                    let (x, y) = to_image(b, dims, Fit::Contain, insp.zoom, insp.pan, m.up.position);
-                    let idx = hit_box(&up_boxes, x, y)?;
+                    let idx = stage_hit(b, insp, &up_boxes, m.up.position)?;
                     let bx = &up_boxes[idx];
                     Some((idx, (bx.x1, bx.y1, bx.x2, bx.y2), b))
                 });
                 if let Some((idx, coords, b)) = hit {
                     this.focus_inspector_box(idx, dims, coords, cx);
-                    // Re-sync stage hover against the updated zoom/pan so returning to Fit never
-                    // leaves stale highlight or `hover_from_stage = false` under the pointer.
                     if let Some(insp) = this.inspector.as_mut() {
-                        let (x, y) = to_image(b, dims, Fit::Contain, insp.zoom, insp.pan, m.up.position);
-                        let next_hit = if insp.boxes { hit_box(&up_boxes, x, y) } else { None };
+                        let next_hit = stage_hit(b, insp, &up_boxes, m.up.position);
                         insp.hover_box = next_hit;
                         insp.hover_from_stage = next_hit.is_some();
                     }
@@ -232,17 +216,10 @@ impl FoloApp {
                     return;
                 }
                 let Some(b) = bounds_cell.get() else { return };
-                let hit = if b.contains(&ev.position) {
-                    let (x, y) = to_image(b, dims, Fit::Contain, insp.zoom, insp.pan, ev.position);
-                    hit_box(&hit_boxes, x, y)
-                } else {
-                    None
-                };
+                let hit = stage_hit(b, insp, &hit_boxes, ev.position);
                 if hit != insp.hover_box || insp.hover_from_stage != hit.is_some() {
                     insp.hover_box = hit;
                     insp.hover_from_stage = hit.is_some();
-                    // The pointer moved over the image: hover leads again (not a keyboard
-                    // focus left on a label row).
                     this.kb = false;
                     cx.notify();
                 }
@@ -255,7 +232,6 @@ impl FoloApp {
                         let pad_y = (b.size.height / 2.).min(px(24.));
                         let inner = folo_ui::Bounds::new(
                             b.origin + folo_ui::point(pad_x, pad_y),
-                            // 24 px on every side when there is room (the zoom controls live in the header now).
                             b.size - folo_ui::size(pad_x * 2., pad_y * 2.),
                         );
                         paint_cell.set(Some(inner));
@@ -265,7 +241,7 @@ impl FoloApp {
                                 window,
                                 cx,
                                 inner,
-                                img2.as_ref(),
+                                img.as_ref(),
                                 dims,
                                 &paint_boxes,
                                 Fit::Contain,

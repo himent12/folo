@@ -3,11 +3,9 @@
 
 use std::rc::Rc;
 
-use folo_ui::Focusable;
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    px,
 };
 
 use crate::app::{FoloApp, Route, act};
@@ -16,10 +14,9 @@ use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
+use super::{field_label, hstack, muted_box, two_col, vstack};
+
 impl FoloApp {
-    /// New run's Run on (servers with `cloud`): this machine or a cloud connection; for a
-    /// connection, its GPU offers and Stop after, the most the run can cost said beside it. With no
-    /// connection, the way to make one.
     pub(super) fn nr_compute_rows(
         &mut self,
         cloud: Option<&crate::api::CloudConnection>,
@@ -33,17 +30,15 @@ impl FoloApp {
             (f.offer.clone(), f.max_hours, f.hours_input.clone(), f.hours_invalid, f.compute_error.clone());
         let error_on =
             |c: ComputeField| compute_error.as_ref().filter(|(k, _)| *k == c).map(|(_, m)| m.clone());
-        let label =
-            |s: &str| text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.to_string());
-        let danger = |s: String| text(ty::SM, t.danger_text).whitespace_normal().child(s);
-        let quiet = |s: String| text(ty::SM, t.text_tertiary).whitespace_normal().child(s);
+        let danger = |s: SharedString| text(ty::SM, t.danger_text).whitespace_normal().child(s);
+        let quiet = |s: SharedString| text(ty::SM, t.text_tertiary).whitespace_normal().child(s);
         let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
         let here = self
             .store
             .system
             .ready()
             .and_then(|s| s.gpus.first())
-            .map_or("this PC".to_string(), |g| crate::ui::short_gpu(&g.name));
+            .map_or_else(|| "this PC".to_string(), |g| crate::ui::short_gpu(&g.name));
         let mut options = vec![(SharedString::from("This machine"), Some(SharedString::from(here)))];
         let mut disabled: Vec<Option<SharedString>> = vec![None];
         for c in &connections {
@@ -80,33 +75,22 @@ impl FoloApp {
                 this.sync_compute(cx);
             }),
         );
-        let provisions = cloud.is_some_and(|c| {
-            self.cloud
-                .providers
-                .ready()
-                .is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
-        });
-        let run_on_help = match cloud {
-            None => "Trains here, on the device chosen under Model".to_string(),
+        let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
+        let run_on_help: SharedString = match cloud {
+            None => "Trains here, on the device chosen under Model".into(),
             Some(c) if provisions => {
                 format!("A GPU rented from {} for this run, by the hour", self.provider_name(&c.provider))
+                    .into()
             }
-            Some(_) => "That server trains it, in its own queue".to_string(),
+            Some(_) => "That server trains it, in its own queue".into(),
         };
-        let left = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label("Run on"))
-            .child(run_on)
-            .child(match error_on(ComputeField::RunOn) {
-                Some(e) => danger(e),
+        let left = vstack(8.).child(field_label(&t, "Run on")).child(run_on).child(
+            match error_on(ComputeField::RunOn) {
+                Some(e) => danger(e.into()),
                 None => quiet(run_on_help),
-            });
+            },
+        );
         let Some(conn) = cloud else {
-            // No connection yet: the way to one, in Settings › Cloud (the form waits as a draft).
             let right = self.cloud.connections.ready().is_some_and(|l| l.is_empty()).then(|| {
                 let link = div()
                     .id("nr-cloud-settings")
@@ -117,10 +101,7 @@ impl FoloApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_hover))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
+                        hstack(4.)
                             .child(
                                 text(ty::SM, t.text_secondary)
                                     .whitespace_normal()
@@ -140,14 +121,8 @@ impl FoloApp {
                     }),
                 )
             });
-            return div()
-                .flex()
-                .gap(px(16.))
-                .child(left)
-                .child(div().flex_1().min_w_0().children(right))
-                .into_any_element();
+            return two_col(left, div().children(right)).into_any_element();
         };
-        // The GPU: the connection's offers, each with its price; none in stock can't be picked.
         let offers = self.cloud.offers.get(&conn.id).cloned().unwrap_or(Load::Loading);
         let offer =
             offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == offer_id.as_ref()).cloned());
@@ -173,7 +148,6 @@ impl FoloApp {
                             .then(|| "None available now: launching would be refused".into())
                     })
                     .collect();
-                // None chosen (or not listed now): no option is, so the first one can be picked.
                 let picked = offer
                     .as_ref()
                     .and_then(|o| shown.iter().position(|x| x.id == o.id))
@@ -181,7 +155,6 @@ impl FoloApp {
                 let ids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
                 self.select_with(
                     "nr-gpu",
-                    // The price before the details: what a narrow field cuts is the detail.
                     offer.as_ref().map_or("Choose a GPU".into(), |o| crate::ui::offer_summary(o).into()),
                     opts,
                     picked,
@@ -196,16 +169,13 @@ impl FoloApp {
                     }),
                 )
             }
-            Load::Failed(e) => div()
-                .h(px(crate::theme::size::CONTROL_LG))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(text(ty::SM, t.danger_text).flex_1().min_w_0().ellipsis().child(e.message.clone()))
-                .child({
-                    let id = conn.id.clone();
-                    self.button(
+            Load::Failed(e) => {
+                let id = conn.id.clone();
+                hstack(8.)
+                    .h(px(crate::theme::size::CONTROL_LG))
+                    .justify_between()
+                    .child(text(ty::SM, t.danger_text).flex_1().min_w_0().ellipsis().child(e.message.clone()))
+                    .child(self.button(
                         "nr-offers-retry",
                         "Retry",
                         Btn::Secondary,
@@ -213,102 +183,66 @@ impl FoloApp {
                         window,
                         cx,
                         act(move |this, _, cx| this.ensure_offers(&id, true, cx)),
-                    )
-                })
-                .into_any_element(),
-            // Shaped like the select it becomes, inert.
-            _ => div()
-                .h(px(crate::theme::size::CONTROL_LG))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(radius::MD))
-                .bg(t.bg_inset)
-                .border_1()
-                .border_color(t.line_default)
-                .child(text(ty::BASE, t.text_tertiary).child("Loading offers…"))
-                .into_any_element(),
+                    ))
+                    .into_any_element()
+            }
+            _ => muted_box(
+                &t,
+                crate::theme::size::CONTROL_LG,
+                10.,
+                text(ty::BASE, t.text_tertiary).child("Loading offers…"),
+            )
+            .bg(t.bg_inset)
+            .border_color(t.line_default)
+            .into_any_element(),
         };
         let gpu_help = match (error_on(ComputeField::Gpu), &offer) {
-            (Some(e), _) => danger(e),
+            (Some(e), _) => danger(e.into()),
             (None, Some(o)) if o.price_per_hour.is_none() => quiet("Not billed: a machine of yours".into()),
             (None, Some(o)) if o.availability == crate::api::CloudAvailability::Low => {
                 quiet("Low stock: the provider may refuse to start it".into())
             }
             _ => quiet("Billed by the hour while its instance exists".into()),
         };
-        let right = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label("GPU"))
-            .child(gpu)
-            .child(gpu_help);
-        // Stop after: the run's time limit, and so the most it can cost.
-        let fh = hours_input.read(cx).focus_handle(cx);
-        let ring = self.ring(&fh, window);
-        let focused = fh.is_focused(window);
+        let right = vstack(8.).child(field_label(&t, "GPU")).child(gpu).child(gpu_help);
         let bad = hours_bad || error_on(ComputeField::StopAfter).is_some();
-        let hours_box = div()
-            .relative()
+        let hours_box = self
+            .dialog_input_box(
+                &t,
+                hours_input,
+                crate::theme::size::CONTROL_MD,
+                8.,
+                ty::SM.size,
+                bad,
+                window,
+                cx,
+            )
             .w(px(84.))
-            .h(px(crate::theme::size::CONTROL_MD))
-            .px(px(8.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(if bad {
-                t.danger_solid
-            } else if focused {
-                t.accent_line
-            } else {
-                t.line_control
-            })
-            .text_size(px(ty::SM.size))
-            .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::MD)))
-            .child(hours_input);
+            .flex_none();
         let price = offer.as_ref().and_then(|o| o.price_per_hour);
-        let limit = match (provisions, price) {
+        let limit: SharedString = match (provisions, price) {
             (true, Some(p)) => format!(
                 "The run is stopped and the instance terminated after this long at the latest. It cannot cost more than {}.",
                 fmt_cost(p * hours as f64)
-            ),
-            (true, None) => {
-                "The run is stopped and the instance terminated after this long at the latest.".to_string()
-            }
-            (false, _) => "The run is stopped after this long at the latest.".to_string(),
+            )
+            .into(),
+            (true, None) => "The run is stopped and the instance terminated after this long at the latest.".into(),
+            (false, _) => "The run is stopped after this long at the latest.".into(),
         };
-        let stop_after = div().flex().flex_col().gap(px(8.)).child(label("Stop after")).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
+        let stop_after = vstack(8.).child(field_label(&t, "Stop after")).child(
+            hstack(12.)
                 .child(
-                    div()
-                        .flex()
+                    hstack(6.)
                         .flex_none()
-                        .items_center()
-                        .gap(px(6.))
                         .child(hours_box)
                         .child(text(ty::SM, t.text_secondary).child("hours")),
                 )
                 .child(match error_on(ComputeField::StopAfter) {
-                    Some(e) => danger(e).flex_1().min_w_0(),
+                    Some(e) => danger(e.into()).flex_1().min_w_0(),
                     None if hours_bad => danger("Enter hours from 0.25 to 720".into()).flex_1().min_w_0(),
                     None => quiet(limit).flex_1().min_w_0(),
                 }),
         );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(div().flex().gap(px(16.)).child(left).child(right))
-            .child(stop_after)
-            .into_any_element()
+        vstack(14.).child(two_col(left, right)).child(stop_after).into_any_element()
     }
 }

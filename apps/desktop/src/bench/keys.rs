@@ -1,6 +1,4 @@
-//! Esc and Ctrl+Enter on the Benchmarks screens' inline forms (New benchmark, New loop, Design with
-//! an agent) and on a delete waiting for its second click: the form on screen answers, as the
-//! dialogs do, before Esc goes back a page.
+//! Esc and Ctrl+Enter on the Benchmarks screens' inline forms and pending delete confirmations.
 
 use folo_ui::{Context, Window};
 
@@ -18,7 +16,6 @@ pub enum BenchForm {
 }
 
 impl BenchForm {
-    /// The button that opens it: the focus goes back to it when the form closes.
     fn opener(self) -> &'static str {
         match self {
             BenchForm::NewBench => "bench-new",
@@ -30,8 +27,7 @@ impl BenchForm {
 }
 
 impl FoloApp {
-    /// Closes `form` (Esc, Cancel, Close, Discard) and gives the focus back to the button that
-    /// opened it, as the dialogs do: its field had the focus and is gone with it.
+    /// Closes `form` and returns focus to the button that opened it.
     pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Context<Self>) {
         match form {
             BenchForm::Design => self.bench.design = None,
@@ -63,9 +59,7 @@ impl FoloApp {
         }
     }
 
-    /// Esc: closes a visible inline entry image preview, stands down a visible delete waiting for
-    /// its second click, or closes the inline form on screen, restoring focus to the triggering
-    /// control. False when none is open on this screen (Esc then goes back a page).
+    /// Esc: closes a visible entry image preview, stands down a pending delete, or closes the open form.
     pub fn dismiss_bench_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Route::BenchEntry(bid, eid) = &self.route
             && let Some((_, _, img_id)) =
@@ -74,7 +68,7 @@ impl FoloApp {
             let (bid, eid) = (bid.clone(), eid.clone());
             self.bench.selected_entry_image = None;
             self.bench.entry_image_reveal = None;
-            let entry_ready = self.bench.list.ready().is_some_and(|l| l.iter().any(|b| b.id == bid))
+            let entry_ready = self.bench_by_id(&bid).is_some()
                 && self
                     .bench
                     .entries
@@ -95,12 +89,9 @@ impl FoloApp {
                 );
             if visible {
                 self.bench.entry_image_reveal = Some(crate::bench::EntryImageReveal::Tile(img_id.clone()));
-                let key = if self.bench_image_failed(&bid, &img_id, None) {
-                    format!("eimg-retry-{img_id}")
-                } else {
-                    format!("eimg-open-{img_id}")
-                };
-                let fh = self.fh(key, cx);
+                let prefix =
+                    if self.bench_image_failed(&bid, &img_id, None) { "eimg-retry-" } else { "eimg-open-" };
+                let fh = self.fh(format!("{prefix}{img_id}"), cx);
                 window.focus(&fh);
                 cx.notify();
                 return true;
@@ -111,29 +102,13 @@ impl FoloApp {
         {
             let target = match item {
                 None => Some("bench-del".to_string()),
-                Some(id) => {
-                    let on_loop = self.bench.tab == BenchTab::Loops
-                        && self
-                            .bench
-                            .loops
-                            .get(&bench)
-                            .and_then(|l| l.ready())
-                            .is_some_and(|l| l.iter().any(|x| x.id == id));
-                    let on_entry = self.bench.tab == BenchTab::Leaderboard
-                        && self
-                            .bench
-                            .entries
-                            .get(&bench)
-                            .and_then(|l| l.ready())
-                            .is_some_and(|l| l.iter().any(|x| x.id == id));
-                    if on_loop {
-                        Some(format!("bench-loop-{id}-del"))
-                    } else if on_entry {
-                        Some(format!("bench-entry-{id}-del"))
-                    } else {
-                        None
-                    }
+                Some(id) if self.bench.tab == BenchTab::Loops && self.has_bench_loop(&bench, &id) => {
+                    Some(format!("bench-loop-{id}-del"))
                 }
+                Some(id) if self.bench.tab == BenchTab::Leaderboard && self.has_bench_entry(&bench, &id) => {
+                    Some(format!("bench-entry-{id}-del"))
+                }
+                Some(_) => None,
             };
             if let Some(target) = target {
                 let fh = self.fh(target, cx);
@@ -147,8 +122,7 @@ impl FoloApp {
         true
     }
 
-    /// Ctrl+Enter (and Enter in the New benchmark name): the form on screen does what its primary
-    /// button does. False when there was none.
+    /// Ctrl+Enter: submits the inline bench form on screen. False when none is open.
     pub fn submit_bench_form(&mut self, cx: &mut Context<Self>) -> bool {
         match self.shown_bench_form() {
             Some(BenchForm::NewBench) => self.submit_new_bench(cx),
@@ -156,8 +130,6 @@ impl FoloApp {
                 let Some(bench) = self.bench.new_loop.as_ref().map(|f| f.bench.clone()) else { return false };
                 self.submit_new_loop(&bench, cx);
             }
-            // Asking only: a proposal replaces the plan, so it is used with its own button after a
-            // look at it, and Ctrl+Enter then does nothing.
             Some(BenchForm::Design) => {
                 if self.bench.design.as_ref().is_some_and(|f| f.proposal.is_none()) {
                     self.ask_design(cx);

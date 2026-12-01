@@ -17,13 +17,7 @@ impl FoloApp {
         if !self.bench.busy.insert(key.clone()) {
             return;
         }
-        let is_loop = item.as_ref().is_some_and(|id| {
-            self.bench
-                .loops
-                .get(&bench)
-                .and_then(|l| l.ready())
-                .is_some_and(|l| l.iter().any(|x| &x.id == id))
-        });
+        let is_loop = item.as_deref().is_some_and(|id| self.has_bench_loop(&bench, id));
         let (b, i) = (bench.clone(), item.clone());
         self.fetch(
             cx,
@@ -43,26 +37,16 @@ impl FoloApp {
                         this.bench.entries.remove(&bench);
                         this.bench.loops.remove(&bench);
                         this.bench.previews.remove(&bench);
+                        this.bench.compare.remove(&bench);
                         this.bench.results.retain(|(b, _), _| *b != bench);
                         this.bench.entry_images.retain(|(b, _), _| *b != bench);
                         this.bench.expanded_errors.retain(|(b, _)| *b != bench);
                         this.bench.plan_preview_sev.retain(|(b, _), _| *b != bench);
-                        if this.bench.pinned_entry.as_ref().is_some_and(|(b, _)| *b == bench) {
-                            this.bench.pinned_entry = None;
-                        }
-                        if this.bench.selected_entry_image.as_ref().is_some_and(|(b, _, _)| *b == bench) {
-                            this.bench.selected_entry_image = None;
-                        }
-                        if this.bench.design.as_ref().is_some_and(|d| d.bench == bench) {
-                            this.bench.design = None;
-                        }
-                        if this.bench.new_loop.as_ref().is_some_and(|f| f.bench == bench) {
-                            this.bench.new_loop = None;
-                        }
-                        if this.bench.external.as_ref().is_some_and(|f| f.bench == bench) {
-                            this.bench.external = None;
-                        }
-                        this.bench.compare.remove(&bench);
+                        this.bench.pinned_entry.take_if(|(b, _)| *b == bench);
+                        this.bench.selected_entry_image.take_if(|(b, _, _)| *b == bench);
+                        this.bench.design.take_if(|d| d.bench == bench);
+                        this.bench.new_loop.take_if(|f| f.bench == bench);
+                        this.bench.external.take_if(|f| f.bench == bench);
                         if route_bench(&this.route) == Some(bench.as_str()) {
                             this.route_pending = Some(Route::Benches);
                         }
@@ -70,29 +54,13 @@ impl FoloApp {
                     }
                     (Ok(()), Some(id)) => {
                         this.forget(id);
-                        if let Some(list) = this.bench.entries.get_mut(&bench).and_then(|l| l.ready_mut()) {
-                            list.retain(|x| &x.id != id);
-                        }
-                        if let Some(list) = this.bench.loops.get_mut(&bench).and_then(|l| l.ready_mut()) {
-                            list.retain(|x| &x.id != id);
-                        }
-                        this.bench.results.remove(&(bench.clone(), id.clone()));
-                        this.bench.entry_images.remove(&(bench.clone(), id.clone()));
-                        this.bench.expanded_errors.remove(&(bench.clone(), id.clone()));
-                        if this.bench.pinned_entry.as_ref().is_some_and(|(b, e)| *b == bench && e == id) {
-                            this.bench.pinned_entry = None;
-                        }
-                        if let Some(cmp) = this.bench.compare.get_mut(&bench) {
-                            cmp.retain(|x| x != id);
-                        }
-                        if this
-                            .bench
-                            .selected_entry_image
-                            .as_ref()
-                            .is_some_and(|(b, e, _)| *b == bench && e == id)
-                        {
-                            this.bench.selected_entry_image = None;
-                        }
+                        this.remove_bench_item(&bench, id);
+                        let pair = (bench.clone(), id.clone());
+                        this.bench.results.remove(&pair);
+                        this.bench.entry_images.remove(&pair);
+                        this.bench.expanded_errors.remove(&pair);
+                        this.bench.pinned_entry.take_if(|(b, e)| *b == bench && e == id);
+                        this.bench.selected_entry_image.take_if(|(b, e, _)| *b == bench && e == id);
                         if matches!(&this.route, Route::BenchEntry(b, e) if *b == bench && e == id) {
                             this.route_pending = Some(Route::Bench(bench.clone()));
                         }

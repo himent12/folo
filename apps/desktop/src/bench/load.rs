@@ -1,5 +1,7 @@
 //! Loading: the list, the catalog, a benchmark's entries and loops, one reload at a time, and results.
 
+use std::collections::HashMap;
+
 use folo_ui::Context;
 
 use super::merge::{merge_snapshot, upsert_entry, upsert_loop};
@@ -16,7 +18,50 @@ pub fn route_bench(route: &Route) -> Option<&str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_map_reload<T: Clone>(
+    map: &mut HashMap<String, Load<Vec<T>>>,
+    early: &mut HashMap<String, Vec<T>>,
+    bench: String,
+    result: ApiResult<Vec<T>>,
+    since: u64,
+    touched: &HashMap<String, u64>,
+    removed: &HashMap<String, u64>,
+    id: impl Fn(&T) -> &str,
+    ended: impl Fn(&T) -> bool,
+    place: impl Fn(&mut Vec<T>, T),
+) -> bool {
+    match result {
+        Ok(fresh) => {
+            let current =
+                map.get(&bench).and_then(|l| l.ready()).or_else(|| early.get(&bench)).map(Vec::as_slice);
+            let (list, differs) = merge_snapshot(current, fresh, since, touched, removed, id, ended, place);
+            early.remove(&bench);
+            map.insert(bench, Load::Ready(list));
+            differs
+        }
+        Err(e) => {
+            if map.get(&bench).is_none_or(|l| l.ready().is_none()) {
+                map.insert(bench, Load::Failed(e));
+            }
+            false
+        }
+    }
+}
+
 impl FoloApp {
+    pub(super) fn bench_by_id(&self, id: &str) -> Option<&Bench> {
+        self.bench.list.ready()?.iter().find(|b| b.id == id)
+    }
+
+    pub(super) fn has_bench_entry(&self, bench: &str, id: &str) -> bool {
+        self.bench.entries.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id))
+    }
+
+    pub(super) fn has_bench_loop(&self, bench: &str, id: &str) -> bool {
+        self.bench.loops.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id))
+    }
+
     /// The server has the `/api/bench` endpoints.
     pub fn bench_on(&self) -> bool {
         self.store.features.iter().any(|f| f == FEATURE_VISION_BENCH)
@@ -28,16 +73,8 @@ impl FoloApp {
     }
 
     /// Why benchmark capability discovery failed before `/api/bench` could be requested.
-    ///
-    /// Benchmark routes wait for `/api/system` to advertise `vision_bench`. When that request fails
-    /// before capabilities are known, `bench.list` remains `Load::Idle`; surfacing the system error
-    /// lets benchmark screens render the standard error panel (with Retry and Connection settings)
-    /// instead of hanging on a loading skeleton.
     pub fn bench_blocked_error(&self) -> Option<&ApiError> {
-        if self.bench_on() || self.bench_unsupported() {
-            return None;
-        }
-        self.store.system.error()
+        (!self.bench_on() && !self.bench_unsupported()).then(|| self.store.system.error()).flatten()
     }
 
     /// True while benchmark capability discovery (`/api/system`) has not settled yet.
@@ -51,8 +88,6 @@ impl FoloApp {
             return;
         }
         if self.bench.list.needs_fetch() {
-            // Through the same merge as every later reload: an answer older than the stream's
-            // events never undoes them.
             self.bench.list = Load::Loading;
             self.refresh_benches(cx);
         }
@@ -79,6 +114,23 @@ impl FoloApp {
         }
     }
 
+    fn retry_bench_map(&mut self, id: &str, what: Reload, cx: &mut Context<Self>) {
+        if !self.bench_on() {
+            return;
+        }
+        match what {
+            Reload::Entries => {
+                self.bench.entries.insert(id.to_string(), Load::Loading);
+            }
+            Reload::Loops => {
+                self.bench.loops.insert(id.to_string(), Load::Loading);
+            }
+            Reload::List => {}
+        }
+        self.reload(id, what, cx);
+        cx.notify();
+    }
+
     /// (Re)loads a benchmark's leaderboard, merged with what the stream said meanwhile.
     pub fn load_bench_entries(&mut self, id: &str, cx: &mut Context<Self>) {
         self.reload(id, Reload::Entries, cx);
@@ -86,12 +138,7 @@ impl FoloApp {
 
     /// Retries a failed benchmark leaderboard load.
     pub fn retry_bench_entries(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.bench_on() {
-            return;
-        }
-        self.bench.entries.insert(id.to_string(), Load::Loading);
-        self.load_bench_entries(id, cx);
-        cx.notify();
+        self.retry_bench_map(id, Reload::Entries, cx);
     }
 
     /// (Re)loads a benchmark's loops, merged with what the stream said meanwhile.
@@ -101,12 +148,7 @@ impl FoloApp {
 
     /// Retries a failed benchmark loops load.
     pub fn retry_bench_loops(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.bench_on() {
-            return;
-        }
-        self.bench.loops.insert(id.to_string(), Load::Loading);
-        self.load_bench_loops(id, cx);
-        cx.notify();
+        self.retry_bench_map(id, Reload::Loops, cx);
     }
 
     /// Reloads the benchmark list in place (no loading state once it has one).
@@ -114,9 +156,6 @@ impl FoloApp {
         self.reload("", Reload::List, cx);
     }
 
-    /// One reload per list at a time: asked for while one is out, it runs once more after it (and
-    /// so does one whose snapshot disagreed with the stream on what has ended). A failed reload keeps
-    /// the list there is.
     fn reload(&mut self, bench: &str, what: Reload, cx: &mut Context<Self>) {
         let key = (bench.to_string(), what);
         if let Some(again) = self.bench.reloading.get_mut(&key) {
@@ -127,91 +166,57 @@ impl FoloApp {
         let since = self.bench.ev_seq;
         let b = bench.to_string();
         let finish = move |this: &mut Self, differs: bool, cx: &mut Context<Self>| {
-            let again = this.bench.reloading.remove(&key).unwrap_or(false);
-            if again || differs {
+            if this.bench.reloading.remove(&key).unwrap_or(false) || differs {
                 this.reload(&key.0, key.1, cx);
             }
         };
         match what {
-            Reload::Entries => self.fetch(
-                cx,
-                {
-                    let b = b.clone();
-                    move |api| api.bench_entries(&b)
-                },
-                move |this, r, cx| {
-                    let mut differs = false;
-                    match r {
-                        Ok(fresh) => {
-                            let s = &this.bench;
-                            let current = s
-                                .entries
-                                .get(&b)
-                                .and_then(|l| l.ready())
-                                .or_else(|| s.early_entries.get(&b))
-                                .map(Vec::as_slice);
-                            let (list, d) = merge_snapshot(
-                                current,
-                                fresh,
-                                since,
-                                &s.touched,
-                                &s.removed,
-                                |e: &BenchEntry| e.id.as_str(),
-                                |e| !e.status.is_active(),
-                                upsert_entry,
-                            );
-                            differs = d;
-                            this.bench.early_entries.remove(&b);
-                            this.bench.entries.insert(b, Load::Ready(list));
-                        }
-                        Err(e) => {
-                            if this.bench.entries.get(&b).is_none_or(|l| l.ready().is_none()) {
-                                this.bench.entries.insert(b, Load::Failed(e));
-                            }
-                        }
-                    }
-                    finish(this, differs, cx);
-                },
-            ),
-            Reload::Loops => self.fetch(
-                cx,
-                {
-                    let b = b.clone();
-                    move |api| api.bench_loops(&b)
-                },
-                move |this, r, cx| {
-                    match r {
-                        Ok(fresh) => {
-                            let s = &this.bench;
-                            let current = s
-                                .loops
-                                .get(&b)
-                                .and_then(|l| l.ready())
-                                .or_else(|| s.early_loops.get(&b))
-                                .map(Vec::as_slice);
-                            let (list, _) = merge_snapshot(
-                                current,
-                                fresh,
-                                since,
-                                &s.touched,
-                                &s.removed,
-                                |l: &BenchLoop| l.id.as_str(),
-                                |l| !l.status.is_active(),
-                                upsert_loop,
-                            );
-                            this.bench.early_loops.remove(&b);
-                            this.bench.loops.insert(b, Load::Ready(list));
-                        }
-                        Err(e) => {
-                            if this.bench.loops.get(&b).is_none_or(|l| l.ready().is_none()) {
-                                this.bench.loops.insert(b, Load::Failed(e));
-                            }
-                        }
-                    }
-                    // Loops are listed newest first: a kept version never moves one.
-                    finish(this, false, cx);
-                },
-            ),
+            Reload::Entries => {
+                let b_req = b.clone();
+                self.fetch(
+                    cx,
+                    move |api| api.bench_entries(&b_req),
+                    move |this, r, cx| {
+                        let s = &mut this.bench;
+                        let differs = apply_map_reload(
+                            &mut s.entries,
+                            &mut s.early_entries,
+                            b,
+                            r,
+                            since,
+                            &s.touched,
+                            &s.removed,
+                            |e: &BenchEntry| e.id.as_str(),
+                            |e| !e.status.is_active(),
+                            upsert_entry,
+                        );
+                        finish(this, differs, cx);
+                    },
+                );
+            }
+            Reload::Loops => {
+                let b_req = b.clone();
+                self.fetch(
+                    cx,
+                    move |api| api.bench_loops(&b_req),
+                    move |this, r, cx| {
+                        let s = &mut this.bench;
+                        apply_map_reload(
+                            &mut s.loops,
+                            &mut s.early_loops,
+                            b,
+                            r,
+                            since,
+                            &s.touched,
+                            &s.removed,
+                            |l: &BenchLoop| l.id.as_str(),
+                            |l| !l.status.is_active(),
+                            upsert_loop,
+                        );
+                        finish(this, false, cx);
+                    },
+                );
+            }
             Reload::List => self.fetch(
                 cx,
                 |api| api.benches(),
@@ -232,11 +237,8 @@ impl FoloApp {
                             this.bench.early_list.clear();
                             this.bench.list = Load::Ready(list);
                         }
-                        Err(e) => {
-                            if this.bench.list.ready().is_none() {
-                                this.bench.list = Load::Failed(e);
-                            }
-                        }
+                        Err(e) if this.bench.list.ready().is_none() => this.bench.list = Load::Failed(e),
+                        Err(_) => {}
                     }
                     finish(this, false, cx);
                 },
@@ -244,17 +246,26 @@ impl FoloApp {
         }
     }
 
-    /// Notes that `id` is gone (deleted here, or removed on the stream): older snapshots don't bring
-    /// it back.
     pub(super) fn forget(&mut self, id: &str) {
         self.touch(id);
         self.bench.removed.insert(id.to_string(), self.bench.ev_seq);
     }
 
-    /// Notes that the stream (or an answer) changed `id` now: older snapshots keep this version.
     pub(super) fn touch(&mut self, id: &str) {
         self.bench.ev_seq += 1;
         self.bench.touched.insert(id.to_string(), self.bench.ev_seq);
+    }
+
+    pub(super) fn remove_bench_item(&mut self, bench: &str, item_id: &str) {
+        if let Some(list) = self.bench.entries.get_mut(bench).and_then(|l| l.ready_mut()) {
+            list.retain(|x| x.id != item_id);
+        }
+        if let Some(list) = self.bench.loops.get_mut(bench).and_then(|l| l.ready_mut()) {
+            list.retain(|x| x.id != item_id);
+        }
+        if let Some(cmp) = self.bench.compare.get_mut(bench) {
+            cmp.retain(|x| x != item_id);
+        }
     }
 
     /// Loads a finished entry's full result, once.
@@ -289,53 +300,36 @@ impl FoloApp {
         self.bench = BenchState { tab, form_seq, image_sort, entry_image_order, ..BenchState::default() };
     }
 
-    /// The Benchmarks section shows the server as it is now (also when going back to it): the list
-    /// refreshes in place on the next render; a benchmark's page reloads when its stream opens.
+    /// Resets page-scoped benchmark state when navigating between routes.
     pub fn after_bench_navigate(&mut self) {
         self.bench.confirm_delete = None;
         let open_bench = route_bench(&self.route).map(str::to_string);
-        if self.bench.events.as_ref().is_some_and(|(id, _)| Some(id) != open_bench.as_ref()) {
-            self.bench.events = None;
-        }
+        self.bench.events.take_if(|(id, _)| Some(id.as_str()) != open_bench.as_deref());
         if open_bench.is_none() {
             self.bench.sub_for = None;
         }
-        // Forms belong to the page they were opened on.
-        if self.bench.design.as_ref().is_some_and(|f| route_bench(&self.route) != Some(f.bench.as_str())) {
-            self.bench.design = None;
-        }
+        self.bench.design.take_if(|f| open_bench.as_deref() != Some(f.bench.as_str()));
         if !matches!(self.route, Route::Bench(_)) {
             self.bench.new_loop = None;
         }
-        if self
-            .bench
-            .external
-            .as_ref()
-            .is_some_and(|f| !matches!(&self.route, Route::Bench(id) if id == &f.bench))
-        {
-            self.bench.external = None;
-        }
+        self.bench.external.take_if(|f| !matches!(&self.route, Route::Bench(id) if id == &f.bench));
         if !matches!(self.route, Route::BenchCompare(_)) {
             self.bench.compare_all_classes = false;
         }
-        if let Some((b, e, _)) = self.bench.selected_entry_image.as_ref()
-            && self.route != Route::BenchEntry(b.clone(), e.clone())
-        {
-            self.bench.selected_entry_image = None;
-        }
+        self.bench
+            .selected_entry_image
+            .take_if(|(b, e, _)| self.route != Route::BenchEntry(b.clone(), e.clone()));
         self.bench.entry_image_reveal = None;
         self.bench.entry_grid_min_h = None;
-        if matches!(self.route, Route::Benches) {
-            self.bench.list_stale = true;
+        match &self.route {
+            Route::Benches => self.bench.list_stale = true,
+            Route::Bench(_) => self.bench.tab = BenchTab::Leaderboard,
+            _ => {}
         }
-        if let Route::Bench(_) = self.route {
-            // A benchmark opens on its leaderboard, whatever tab the last one was on.
-            self.bench.tab = BenchTab::Leaderboard;
-        }
-        match route_bench(&self.route) {
-            Some(id) if self.bench.sort_bench.as_deref() != Some(id) => {
+        match open_bench {
+            Some(id) if self.bench.sort_bench.as_deref() != Some(id.as_str()) => {
                 self.bench.leaderboard_sort = None;
-                self.bench.sort_bench = Some(id.to_string());
+                self.bench.sort_bench = Some(id);
             }
             None => {
                 self.bench.leaderboard_sort = None;

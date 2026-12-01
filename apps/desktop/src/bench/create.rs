@@ -1,6 +1,6 @@
 //! New benchmark: where images can come from, and the form that creates one.
 
-use folo_ui::{AppContext, Context, Focusable, Window};
+use folo_ui::{AppContext, Context, Entity, Focusable, Window};
 
 use super::state::{BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchSourceKind, NewBenchForm};
 use crate::api::*;
@@ -8,23 +8,22 @@ use crate::app::{FoloApp, Route, SYNTH_CLASSES};
 use crate::input::TextInput;
 use crate::ui::Tone;
 
-/// Default benchmark name suggested when creating a generated-source benchmark.
 const GENERATED_SUGGESTED_NAME: &str = "generated-shapes";
 
-/// True when `source` is the wire representation of a server-generated synthetic benchmark
-/// (`{ "kind": "dataset", "dataset_id": "generated", "split": null }`).
+/// True when `source` is the wire representation of a server-generated synthetic benchmark.
 pub fn is_generated_source(source: &BenchSource) -> bool {
     matches!(source, BenchSource::Dataset { dataset_id, split: None } if dataset_id == GENERATED_BENCH_SOURCE_ID)
 }
 
-/// Parses a generated benchmark's image count (`1..=5000`), accepting plain digits or thousands
-/// grouped by `,`, `_`, or space (rejecting decimal commas like `1,5`).
-pub fn parse_bench_gen_images(s: &str) -> Option<u32> {
+fn trim_optional_plus(s: &str) -> Option<&str> {
     let t = s.trim();
     let t = t.strip_prefix('+').unwrap_or(t);
-    if t.is_empty() || t.starts_with('+') {
-        return None;
-    }
+    (!t.is_empty() && !t.starts_with('+')).then_some(t)
+}
+
+/// Parses a generated benchmark's image count (`1..=5000`), accepting optional thousands separators.
+pub fn parse_bench_gen_images(s: &str) -> Option<u32> {
+    let t = trim_optional_plus(s)?;
     let groups: Vec<&str> = t.split([',', '_', ' ']).collect();
     if let [head, rest @ ..] = groups.as_slice()
         && !rest.is_empty()
@@ -37,12 +36,7 @@ pub fn parse_bench_gen_images(s: &str) -> Option<u32> {
 
 /// Parses a generated benchmark's deterministic RNG seed (`0..=2^53 - 1`).
 pub fn parse_bench_gen_seed(s: &str) -> Option<u64> {
-    let t = s.trim();
-    let t = t.strip_prefix('+').unwrap_or(t);
-    if t.is_empty() || t.starts_with('+') {
-        return None;
-    }
-    t.parse::<u64>().ok().filter(|v| *v <= folo_bench::source::MAX_SEED)
+    trim_optional_plus(s)?.parse::<u64>().ok().filter(|v| *v <= folo_bench::source::MAX_SEED)
 }
 
 /// Parses comma-separated class names (`1..=8` unique non-empty names) for a generated benchmark.
@@ -59,14 +53,14 @@ pub fn parse_bench_gen_classes(s: &str) -> Result<Vec<String>, String> {
         }
         out.push(name.to_string());
     }
-    let probe = folo_bench::GeneratedSourceSpec {
+    folo_bench::GeneratedSourceSpec {
         images: 1,
         classes: out.clone(),
         imgsz: folo_bench::MIN_IMGSZ,
         seed: 0,
         vary_aspect: false,
-    };
-    probe.to_synthetic_config()?;
+    }
+    .to_synthetic_config()?;
     Ok(out)
 }
 
@@ -101,13 +95,7 @@ pub fn validate_generated_bench(
     if seed.is_none() {
         errs.seed = Some("Whole number 0 to 9,007,199,254,740,991");
     }
-    let classes = match parse_bench_gen_classes(classes_text) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            errs.classes = Some(e);
-            None
-        }
-    };
+    let classes = parse_bench_gen_classes(classes_text).map_err(|e| errs.classes = Some(e)).ok();
     if errs.any() {
         return Err(errs);
     }
@@ -128,22 +116,11 @@ pub fn validate_generated_bench(
 /// Where a benchmark's images, or a loop's pool, can come from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourcePick {
-    Dataset {
-        id: String,
-        name: String,
-        splits: Splits,
-    },
-    /// A labeling job's labeled images (for benchmarks) and total images (for loop pools).
-    Job {
-        id: String,
-        name: String,
-        labeled: u64,
-        images: u64,
-    },
+    Dataset { id: String, name: String, splits: Splits },
+    Job { id: String, name: String, labeled: u64, images: u64 },
 }
 
-/// Which source a form picked, by kind and id: a deletion that shrinks the list doesn't move the
-/// choice to another source.
+/// Which source a form picked, by kind and id.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceId {
     Dataset(String),
@@ -153,11 +130,8 @@ pub enum SourceId {
 /// What a form's source choice is in the current [`FoloApp::bench_sources`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SourceChoice {
-    /// The source picked (nothing picked yet: the first) is at this index.
     At(usize),
-    /// Nothing to pick from (or its list isn't in yet).
     Missing,
-    /// The source picked was deleted while the form was open: it asks for another.
     Deleted,
 }
 
@@ -184,7 +158,6 @@ impl SourcePick {
         }
     }
 
-    /// How many images it holds (a dataset in `split`; for a labeling job, its labeled images).
     pub fn images(&self, split: Split) -> u64 {
         match self {
             SourcePick::Dataset { splits, .. } => match split {
@@ -196,8 +169,6 @@ impl SourcePick {
         }
     }
 
-    /// How many images a self-improvement loop pool reads from this source (a dataset's `train`
-    /// split, or all images of a labeling job including unlabeled/pending ones).
     pub fn pool_images(&self) -> u64 {
         match self {
             SourcePick::Dataset { splits, .. } => splits.train,
@@ -205,14 +176,11 @@ impl SourcePick {
         }
     }
 
-    /// `split` (an index into [`BENCH_SPLITS`]) when it has images, else the first split that has
-    /// some (an empty one can't make a benchmark), else `split` as it is.
     pub fn split_with_images(&self, split: usize) -> usize {
         let has = |i: usize| self.images(BENCH_SPLITS[i]) > 0;
         if has(split) { split } else { (0..BENCH_SPLITS.len()).find(|&i| has(i)).unwrap_or(split) }
     }
 
-    /// The source a request sends.
     pub fn source(&self, split: Split) -> BenchSource {
         match self {
             SourcePick::Dataset { id, .. } => {
@@ -222,7 +190,6 @@ impl SourcePick {
         }
     }
 
-    /// The name the New benchmark form suggests for it.
     pub fn suggested_name(&self, split: Split) -> String {
         match self {
             SourcePick::Dataset { name, .. } => format!("{name} {}", split.as_str()),
@@ -231,9 +198,28 @@ impl SourcePick {
     }
 }
 
+fn prefilled_input(placeholder: &'static str, value: String, cx: &mut Context<FoloApp>) -> Entity<TextInput> {
+    cx.new(|cx| {
+        let mut i = TextInput::new(placeholder, cx);
+        i.set_text(value, cx);
+        i
+    })
+}
+
+fn maybe_update_name(
+    f: &NewBenchForm,
+    allow: impl FnOnce(&str) -> bool,
+    next: String,
+    cx: &mut Context<FoloApp>,
+) {
+    let current = f.name.read(cx).text().to_string();
+    if allow(&current) {
+        f.name.update(cx, |input, cx| input.set_text(next, cx));
+    }
+}
+
 impl FoloApp {
-    /// True when the connected server advertises `bench_generated_source` (`POST /api/bench/benchmarks`
-    /// with `source.kind == "generated"`).
+    /// True when the connected server advertises `bench_generated_source`.
     pub fn bench_generated_on(&self) -> bool {
         self.store.features.iter().any(|f| f == FEATURE_BENCH_GENERATED_SOURCE)
     }
@@ -256,8 +242,7 @@ impl FoloApp {
         datasets.chain(jobs).collect()
     }
 
-    /// Where a form's `picked` source is in `sources` (from [`Self::bench_sources`]): deleted when
-    /// the list it comes from is in without it.
+    /// Where a form's `picked` source is in `sources`.
     pub fn source_choice(&self, sources: &[SourcePick], picked: Option<&SourceId>) -> SourceChoice {
         let Some(id) = picked else {
             return if sources.is_empty() { SourceChoice::Missing } else { SourceChoice::At(0) };
@@ -272,11 +257,9 @@ impl FoloApp {
         if listed { SourceChoice::Deleted } else { SourceChoice::Missing }
     }
 
-    /// Opens the New benchmark form, named after the first source (or Generated when the workspace
-    /// has no datasets/labeling jobs yet and the server supports `bench_generated_source`).
+    /// Opens the New benchmark form.
     pub fn open_new_bench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_agents(cx);
-        // The first source's validation split, or the first of its splits that has images.
         let first = self.bench_sources().into_iter().next();
         let source_kind = if first.is_none() && self.bench_generated_on() {
             BenchSourceKind::Generated
@@ -290,37 +273,21 @@ impl FoloApp {
         } else {
             first.map_or_else(|| "benchmark".to_string(), |s| s.suggested_name(BENCH_SPLITS[split]))
         };
-        let input = cx.new(|cx| {
-            let mut i = TextInput::new("Benchmark name", cx);
-            i.set_text(name, cx);
-            i
-        });
-        let gen_images = cx.new(|cx| {
-            let mut i = TextInput::new("64", cx);
-            i.set_text(folo_bench::DEFAULT_IMAGES.to_string(), cx);
-            i
-        });
-        let gen_classes = cx.new(|cx| {
-            let mut i = TextInput::new("circle, square, triangle", cx);
-            i.set_text(folo_bench::DEFAULT_CLASSES.join(", "), cx);
-            i
-        });
-        let gen_seed = cx.new(|cx| {
-            let mut i = TextInput::new("0", cx);
-            i.set_text("0".to_string(), cx);
-            i
-        });
+        let input = prefilled_input("Benchmark name", name, cx);
+        let gen_images = prefilled_input("64", folo_bench::DEFAULT_IMAGES.to_string(), cx);
+        let gen_classes =
+            prefilled_input("circle, square, triangle", folo_bench::DEFAULT_CLASSES.join(", "), cx);
+        let gen_seed = prefilled_input("0", "0".to_string(), cx);
         let fh = input.read(cx).focus_handle(cx);
         self.bench.form_seq += 1;
-        let seq = self.bench.form_seq;
         self.bench.new_bench = Some(NewBenchForm {
             name: input,
-            seq,
+            seq: self.bench.form_seq,
             source_kind,
             source,
             split,
             gen_images,
-            gen_imgsz: 2, // 640 px
+            gen_imgsz: 2,
             gen_classes,
             gen_seed,
             gen_vary_aspect: false,
@@ -331,8 +298,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Switches the New benchmark form between Existing (dataset / labeling job) and Generated
-    /// scenes, updating the suggested name when the user hasn't edited it away from the old default.
+    /// Switches the New benchmark form between Existing and Generated scenes.
     pub fn pick_bench_source_kind(&mut self, kind: BenchSourceKind, cx: &mut Context<Self>) {
         if kind == BenchSourceKind::Generated && !self.bench_generated_on() {
             return;
@@ -345,37 +311,31 @@ impl FoloApp {
         let existing_suggested = self
             .source_choice(&sources, f.source.as_ref())
             .index()
-            .map(|i| sources[i].suggested_name(BENCH_SPLITS[f.split]))
-            .unwrap_or_else(|| "benchmark".to_string());
-        let old_suggested = match f.source_kind {
+            .map_or_else(|| "benchmark".to_string(), |i| sources[i].suggested_name(BENCH_SPLITS[f.split]));
+        let suggested = |k| match k {
             BenchSourceKind::Existing => existing_suggested.clone(),
             BenchSourceKind::Generated => GENERATED_SUGGESTED_NAME.to_string(),
         };
-        let next_suggested = match kind {
-            BenchSourceKind::Existing => existing_suggested,
-            BenchSourceKind::Generated => GENERATED_SUGGESTED_NAME.to_string(),
-        };
+        let (old_suggested, next_suggested) = (suggested(f.source_kind), suggested(kind));
         let Some(f) = self.bench.new_bench.as_mut() else { return };
         f.source_kind = kind;
         f.error = None;
-        let current = f.name.read(cx).text().to_string();
-        if current == old_suggested || current.trim().is_empty() {
-            f.name.update(cx, |input, cx| input.set_text(next_suggested, cx));
-        }
+        maybe_update_name(f, |cur| cur == old_suggested || cur.trim().is_empty(), next_suggested, cx);
         cx.notify();
     }
 
     /// Fills the generated-source Classes input with one of the built-in shape presets (`3`, `5`, `8`).
     pub fn set_bench_gen_class_preset(&mut self, preset: usize, cx: &mut Context<Self>) {
-        let Some(classes) = SYNTH_CLASSES.get(preset) else { return };
-        let Some(f) = self.bench.new_bench.as_mut() else { return };
+        let (Some(classes), Some(f)) = (SYNTH_CLASSES.get(preset), self.bench.new_bench.as_mut()) else {
+            return;
+        };
         let joined = classes.join(", ");
         f.gen_classes.update(cx, |input, cx| input.set_text(joined, cx));
         f.error = None;
         cx.notify();
     }
 
-    /// Sets the New benchmark form's source and split, and its name when the name still follows them.
+    /// Sets the New benchmark form's source and split, and updates its name if unedited.
     pub fn pick_bench_source(
         &mut self,
         source: Option<SourceId>,
@@ -392,16 +352,12 @@ impl FoloApp {
         let Some(f) = self.bench.new_bench.as_mut() else { return };
         f.source = source;
         f.split = split.unwrap_or(f.split).min(BENCH_SPLITS.len() - 1);
-        // Another source: off a split it has no images in (the control disables those).
         if source_changed && let Some(s) = &next {
             f.split = s.split_with_images(f.split);
         }
         f.error = None;
-        let current = f.name.read(cx).text().to_string();
-        if old.is_none_or(|o| o == current)
-            && let Some(next) = next.map(|s| s.suggested_name(BENCH_SPLITS[f.split]))
-        {
-            f.name.update(cx, |input, cx| input.set_text(next, cx));
+        if let Some(next_name) = next.map(|s| s.suggested_name(BENCH_SPLITS[f.split])) {
+            maybe_update_name(f, |cur| old.as_deref().is_none_or(|o| o == cur), next_name, cx);
         }
         cx.notify();
     }
@@ -410,22 +366,22 @@ impl FoloApp {
     pub fn submit_new_bench(&mut self, cx: &mut Context<Self>) {
         let generated_on = self.bench_generated_on();
         let sources = self.bench_sources();
-        let picked = self.bench.new_bench.as_ref().and_then(|f| f.source.as_ref());
-        let choice = self.source_choice(&sources, picked);
+        let choice =
+            self.source_choice(&sources, self.bench.new_bench.as_ref().and_then(|f| f.source.as_ref()));
         let Some(f) = self.bench.new_bench.as_mut() else { return };
         if f.submitting {
             return;
         }
+        let refuse = |f: &mut NewBenchForm, code: &'static str, msg: &'static str, cx: &mut Context<Self>| {
+            f.error = Some(ApiError::new(code, msg));
+            cx.notify();
+        };
         let name = f.name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            f.error = Some(ApiError::new("invalid_body", "Name the benchmark"));
-            cx.notify();
-            return;
+            return refuse(f, "invalid_body", "Name the benchmark", cx);
         }
         if name.chars().count() > 100 {
-            f.error = Some(ApiError::new("invalid_body", "Benchmark name must be at most 100 characters"));
-            cx.notify();
-            return;
+            return refuse(f, "invalid_body", "Benchmark name must be at most 100 characters", cx);
         }
         enum BenchCreateJob {
             Existing(CreateBench),
@@ -436,25 +392,20 @@ impl FoloApp {
                 let src = match choice {
                     SourceChoice::At(i) => &sources[i],
                     SourceChoice::Missing => {
-                        f.error = Some(ApiError::new(
+                        return refuse(
+                            f,
                             "invalid_body",
                             "Add a dataset or labeling job first: a benchmark copies its images",
-                        ));
-                        cx.notify();
-                        return;
+                            cx,
+                        );
                     }
                     SourceChoice::Deleted => {
-                        f.error =
-                            Some(ApiError::new("invalid_body", "That source was deleted: pick another"));
-                        cx.notify();
-                        return;
+                        return refuse(f, "invalid_body", "That source was deleted: pick another", cx);
                     }
                 };
                 let split = BENCH_SPLITS[f.split];
                 if src.images(split) == 0 {
-                    f.error = Some(ApiError::new("invalid_body", "That source has no images: pick another"));
-                    cx.notify();
-                    return;
+                    return refuse(f, "invalid_body", "That source has no images: pick another", cx);
                 }
                 BenchCreateJob::Existing(CreateBench {
                     name,
@@ -467,33 +418,27 @@ impl FoloApp {
             }
             BenchSourceKind::Generated => {
                 if !generated_on {
-                    f.error = Some(ApiError::new(
+                    return refuse(
+                        f,
                         "not_supported",
                         "This server doesn't advertise generated benchmark sources",
-                    ));
-                    cx.notify();
-                    return;
+                        cx,
+                    );
                 }
                 let imgsz = BENCH_GEN_IMGSZ[f.gen_imgsz.min(BENCH_GEN_IMGSZ.len() - 1)];
                 let images_text = f.gen_images.read(cx).text().to_string();
                 let seed_text = f.gen_seed.read(cx).text().to_string();
                 let classes_text = f.gen_classes.read(cx).text().to_string();
-                let spec = match validate_generated_bench(
+                let Ok(spec) = validate_generated_bench(
                     &images_text,
                     &seed_text,
                     &classes_text,
                     imgsz,
                     f.gen_vary_aspect,
-                ) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        // Local field errors are already shown inline beside the invalid controls;
-                        // keep the form banner reserved for server/request failures so fixing the
-                        // field never leaves a stale banner behind.
-                        f.error = None;
-                        cx.notify();
-                        return;
-                    }
+                ) else {
+                    f.error = None;
+                    cx.notify();
+                    return;
                 };
                 BenchCreateJob::Generated(CreateGeneratedBench {
                     name,
@@ -520,7 +465,6 @@ impl FoloApp {
                 BenchCreateJob::Generated(req) => api.create_generated_bench(req),
             },
             move |this, r, cx| {
-                // The form that asked, still open (a late answer leaves a newer form alone).
                 let mine = this.bench.new_bench.as_ref().is_some_and(|f| f.seq == seq);
                 match r {
                     Ok(b) => {
@@ -536,19 +480,18 @@ impl FoloApp {
                             this.route_pending = Some(Route::Bench(b.id));
                         }
                     }
-                    Err(e) => {
-                        if let Some(f) = this.bench.new_bench.as_mut().filter(|f| f.seq == seq) {
+                    Err(e) => match this.bench.new_bench.as_mut().filter(|f| f.seq == seq) {
+                        Some(f) => {
                             f.submitting = false;
                             f.error = Some(e);
-                        } else {
-                            this.toast(
-                                Tone::Danger,
-                                "Couldn't create the benchmark",
-                                Some(e.message.into()),
-                                cx,
-                            );
                         }
-                    }
+                        None => this.toast(
+                            Tone::Danger,
+                            "Couldn't create the benchmark",
+                            Some(e.message.into()),
+                            cx,
+                        ),
+                    },
                 }
             },
         );
@@ -568,12 +511,8 @@ mod tests {
             splits: Splits { train: 800, val: 200, test: 0 },
         };
         assert_eq!(ds.suggested_name(Split::Val), "pond val");
-        assert_eq!(ds.images(Split::Train), 800);
-        assert_eq!(ds.images(Split::Test), 0);
-        // BENCH_SPLITS is val, test, train: an empty test split gives way to val, an empty val
-        // and test to train.
-        assert_eq!(ds.split_with_images(1), 0);
-        assert_eq!(ds.split_with_images(2), 2);
+        assert_eq!((ds.images(Split::Train), ds.images(Split::Test)), (800, 0));
+        assert_eq!((ds.split_with_images(1), ds.split_with_images(2)), (0, 2));
         let train_only = SourcePick::Dataset {
             id: "ds_2".into(),
             name: "t".into(),
@@ -584,11 +523,9 @@ mod tests {
             ds.source(Split::Test),
             BenchSource::Dataset { dataset_id: "ds_1".into(), split: Some(Split::Test) }
         );
-        // A labeling job has no splits: its labeled images, whatever split the form shows.
         let job = SourcePick::Job { id: "lb_1".into(), name: "rejects".into(), labeled: 120, images: 150 };
         assert_eq!(job.suggested_name(Split::Val), "rejects");
-        assert_eq!(job.images(Split::Test), 120);
-        assert_eq!(job.pool_images(), 150);
+        assert_eq!((job.images(Split::Test), job.pool_images()), (120, 150));
         assert_eq!(job.source(Split::Val), BenchSource::LabelJob { job_id: "lb_1".into() });
     }
 }
