@@ -1,11 +1,13 @@
-// Sticky Summary rail, narrow-screen Summary sheet, bottom Start dock, review rows, and disabled-Start jump line for New run.
+// Sticky Summary rail, narrow-screen Summary sheet, bottom Start dock, estimate figures, review rows, and disabled-Start jump line.
 import ArrowRight from '$icons/arrow-right';
+import ChevronRight from '$icons/chevron-right';
 import ChevronUp from '$icons/chevron-up';
 import CircleAlert from '$icons/circle-alert';
 import Play from '$icons/play';
 import TriangleAlert from '$icons/triangle-alert';
-import { css, For } from 'fw';
-import { bytes, usdRange } from '$lib/format';
+import { computed, css, For } from 'fw';
+import { limitText, validHours } from '$lib/cloud';
+import { bytes, count, num, usdRange } from '$lib/format';
 import { useLabel } from '$lib/oom';
 import { prefs } from '$lib/prefs';
 import { dock } from '$lib/shell/dock';
@@ -15,23 +17,22 @@ import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import Field from '$lib/ui/Field.tsx';
 import Ident from '$lib/ui/Ident';
+import InfoButton from '$lib/ui/InfoButton';
 import Input from '$lib/ui/Input';
 import Meta from '$lib/ui/Meta';
+import NoValue from '$lib/ui/NoValue';
 import Panel from '$lib/ui/Panel';
+import Skeleton from '$lib/ui/Skeleton';
 import Spinner from '$lib/ui/Spinner';
 import { tooltip } from '$lib/ui/tooltip';
+import { accumulationText } from '../run/resolved';
 import CliCommand from './CliCommand';
-import EstimateFigures from './EstimateFigures';
+import { nameHint, runName, type FormErrors, type Jump } from './draft';
+import { aheadLine, roughBytes, type ReviewRow } from './estimate';
 import { START_KEYS, type RunNewState } from './state';
-import { aheadLine, roughBytes, type ReviewRow } from './summary';
-import { nameHint, runName, type FormErrors, type Jump } from './validation';
 
-export interface WhyLineProps {
-  id: string;
-  cls?: string;
-  why: { text: string; key: Jump; more?: number } | null;
-  jump: (key: Jump) => void;
-}
+export interface WhyLineProps { id: string; cls?: string; why: { text: string; key: Jump; more?: number } | null; jump: (key: Jump) => void; }
+export type EstimateFiguresState = Pick<RunNewState, 'noFigures' | 'estReady' | 'sched' | 'batchN' | 'est' | 'stepsOpen' | 'shown' | 'estStale' | 'estimating' | 'memShown' | 'vram' | 'onCloud' | 'cloudPick' | 'cloudCost' | 'gpuMem' | 'scale' | 'onCpu' | 'vramLevel' | 'vramPct' | 'noFit' | 'fix' | 'fixLoading' | 'short' | 'shortWhy' | 'epochs'>;
 
 /** First validation error beside a disabled Start button; clicking jumps straight to its field. */
 export function WhyLine(p: WhyLineProps) {
@@ -41,8 +42,7 @@ export function WhyLine(p: WhyLineProps) {
         <p class={`why ${p.cls ?? ''}`} id={p.id} role={p.id === 'start-why' ? 'status' : undefined}>
           <CircleAlert size={14} strokeWidth={2} aria-hidden="true" />
           <button type="button" class="why-go" onclick={() => p.why && p.jump(p.why.key)}>
-            {p.why?.text}
-            {(p.why?.more ?? 0) > 0 ? <span class="why-more"> (+{p.why?.more} more)</span> : null}
+            {p.why?.text}{(p.why?.more ?? 0) > 0 ? <span class="why-more"> (+{p.why?.more} more)</span> : null}
             <ArrowRight size={12} strokeWidth={2} aria-hidden="true" />
           </button>
         </p>
@@ -51,28 +51,99 @@ export function WhyLine(p: WhyLineProps) {
   );
 }
 
+/** Summary figures (rail and phone sheet): schedule, estimated time/basis, cloud cost/limit, GPU memory meter, and warnings. */
+export function EstimateFigures(props: { s: EstimateFiguresState; where: string }) {
+  const s = props.s;
+  const stepsWhy = computed(() => {
+    const batches = `${num(s.est.get().stepsPerEpoch)} ${s.est.get().stepsPerEpoch === 1 ? 'batch' : 'batches'} of ${s.batchN.get()}`;
+    return s.sched.get().accumulate > 1 ? `${batches} an epoch, ${s.sched.get().accumulate} to each optimizer step.` : `${batches} an epoch, one optimizer step each.`;
+  });
+
+  return (
+    <>
+      {s.noFigures.get() || !s.estReady.get() ? (
+        <dl class="est" aria-busy={!s.noFigures.get() || undefined}>
+          <dt>Schedule</dt><dd class="num">{s.noFigures.get() ? <NoValue label="no estimate" /> : <Skeleton w="88px" inline />}</dd>
+          <dt>Est. time</dt><dd class="num" class:rough={!s.noFigures.get()}>{s.noFigures.get() ? <NoValue label="no estimate" /> : 'Estimating…'}</dd>
+        </dl>
+      ) : (
+        <>
+          <dl class="est">
+            <dt>Schedule</dt>
+            <dd class="num sched">
+              <InfoButton label="How the steps are counted" controls={`${props.where}-steps-why`} bind:open={s.stepsOpen} class="steps" trigger={() => <>{count(s.sched.get().stepsPerEpoch, 'optimizer step')} <span class="faint">/ epoch</span></>} />
+            </dd>
+            {s.sched.get().accumulate > 1 ? <dd class="sched-acc num">{accumulationText(s.sched.get().accumulate, s.batchN.get())}</dd> : null}
+            {s.stepsOpen.get() ? <dd class="steps-why" id={`${props.where}-steps-why`}>{stepsWhy.get()}</dd> : null}
+            <dt>Est. time</dt>
+            <dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()} aria-busy={s.estimating.get() || undefined}>{timeRange(s.shown.get().lo, s.shown.get().hi)}</dd>
+            <dd class="basis">
+              <details class="est-how" class:stale={s.estStale.get()}>
+                <summary>{s.estStale.get() ? <span class="updating"><Spinner size={12} />Updating…</span> : <span>{s.shown.get().basis}</span>}<ChevronRight size={12} strokeWidth={2} aria-hidden="true" /></summary>
+                <dl class="how-list num">
+                  <For each={s.shown.get().phases} key={(p) => p.phase}>
+                    {(p) => <div><dt>{num(p().epochs)} {p().epochs === 1 ? 'epoch' : 'epochs'}, {p().phase === 'mosaic' ? 'mosaic' : 'no mosaic'}</dt><dd>{num(p().epoch_s, p().epoch_s < 10 ? 1 : 0)} s each · {num(p().train_imgs_per_s)} img/s</dd></div>}
+                  </For>
+                  <div><dt>Validation{s.shown.get().val.reference ? ', reference' : ''}</dt><dd>{count(s.shown.get().val.images, 'image')} · {num(s.shown.get().val.rate)} img/s</dd></div>
+                  <div><dt>First epoch</dt><dd>+{num(s.shown.get().startup, 1)} s startup</dd></div>
+                  {s.memShown.get() ? <div><dt>Peak GPU memory</dt><dd>{roughBytes(s.vram.get())} {s.shown.get().vramMeasured ? 'measured' : 'reference'}</dd></div> : null}
+                </dl>
+                <p class="how-note">{s.shown.get().how}{s.shown.get().updated ? ` Last measured ${s.shown.get().updated}.` : null}</p>
+              </details>
+            </dd>
+            {s.onCloud.get() && s.cloudPick.offer.get() ? (
+              <>
+                {s.cloudCost.get() ? <><dt>Est. cost</dt><dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</dd><dd class="cost-note">Training only: booting and the upload come on top.</dd></> : null}
+                {validHours(s.cloudPick.hours.get()) ? <><dt>Limit</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
+              </>
+            ) : null}
+            {s.memShown.get() ? (
+              <><dt>Est. GPU memory</dt><dd class="num" class:stale={s.estStale.get()}>{roughBytes(s.vram.get())}{s.gpuMem.get() ? <> <span class="faint">/ {bytes(s.gpuMem.get(), prefs.units)}</span></> : null}</dd></>
+            ) : null}
+          </dl>
+          {s.memShown.get() && !s.gpuMem.get() && s.onCloud.get() ? <p class="calib">The offer does not say how much memory its GPU has.</p> : null}
+          {s.scale.get() > 1 && !s.onCpu.get() ? <p class="calib">Scaled up from the failed run's settings, which did not fit.</p> : null}
+          {s.memShown.get() && s.gpuMem.get() ? <div class="vram" class:stale={s.estStale.get()} aria-hidden="true"><i class={s.vramLevel.get()} style:width={`${Math.round(Math.min(1, s.vramPct.get()) * 100)}%`}></i></div> : null}
+          {s.noFit.get() ? (
+            <p class="callout danger" id={`${props.where}-nofit`} role="alert">
+              <TriangleAlert size={14} aria-hidden="true" />
+              <span>Likely won't fit: {s.onCloud.get() && s.cloudPick.offer.get() ? `the ${s.cloudPick.offer.get()!.gpu}` : 'this GPU'} has {bytes(s.gpuMem.get(), prefs.units)}.{!s.fix.get() && !s.fixLoading.get() ? ' No smaller batch, image size or model fits with 10% to spare.' : null}</span>
+            </p>
+          ) : s.onCpu.get() ? (
+            <p class="callout"><TriangleAlert size={14} aria-hidden="true" /><span>Training on the CPU is roughly 14× slower than on a GPU.</span></p>
+          ) : null}
+        </>
+      )}
+      {s.short.get() ? (
+        <div class="short">
+          <p class="callout">
+            <TriangleAlert size={14} aria-hidden="true" />
+            <span>{s.short.get()!.scratch ? `Too short to learn: ${count(s.short.get()!.steps, 'optimizer step')}.` : `Mostly warmup: ${num(s.short.get()!.warmup)} of ${count(s.short.get()!.steps, 'optimizer step')}.`}</span>
+            <button type="button" class="more" aria-expanded={s.shortWhy.get()} aria-controls={`${props.where}-short-why`} onclick={() => s.shortWhy.set(!s.shortWhy.get())}>Why?</button>
+          </p>
+          {s.shortWhy.get() ? (
+            <div class="short-why" id={`${props.where}-short-why`}>
+              {s.short.get()!.scratch ? <p>{count(s.epochs.get(), 'epoch', 'epochs')} × {count(s.short.get()!.stepsPerEpoch, 'optimizer step')}. From scratch, a detector needs a few hundred, so expect an mAP near&nbsp;0.</p> : null}
+              {s.short.get()!.warmupHeavy ? <p>Warmup takes {num(s.short.get()!.warmup)} of the {count(s.short.get()!.steps, 'optimizer step')}, so the learning rate peaks late.</p> : null}
+              <button type="button" class="fix" onclick={() => s.epochs.set(s.short.get()!.epochs)}>Train {count(s.short.get()!.epochs, 'epoch', 'epochs')}</button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 function ReviewList(props: { withName: boolean; name: string; errors: FormErrors; review: ReviewRow[]; jump: (key: Jump) => void }) {
-  const rows = () =>
-    props.withName
-      ? [{ key: 'name' as const, label: 'Run name', value: props.name.trim() || '—', warn: !!props.errors.name }, ...props.review]
-      : props.review;
+  const rows = () => (props.withName ? [{ key: 'name' as const, label: 'Run name', value: props.name.trim() || '—', warn: !!props.errors.name }, ...props.review] : props.review);
   return (
     <ul class="review" aria-label="Settings">
       <For each={rows()} key={(r) => r.key}>
         {(r) => (
           <li>
-            <button
-              type="button"
-              class="rv"
-              class:warn={!!r().warn}
-              onclick={() => props.jump(r().key)}
-              aria-label={`${r().label}: ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}
-            >
+            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label}: ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
               <span class="rv-k">{r().label}</span>
-              <span class="rv-end">
-                {r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}
-                <span class="rv-v" class:mono={!!r().mono}>{r().value}</span>
-              </span>
+              <span class="rv-end">{r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}<span class="rv-v" class:mono={!!r().mono}>{r().value}</span></span>
             </button>
           </li>
         )}
@@ -90,18 +161,7 @@ export function SummaryRail(props: { s: RunNewState }) {
         <div class="sum">
           <div class="sum-col">
             <Field label="Run name" for="name" error={s.errors.get().name} hint={nameHint(s.name.get(), s.taken.get(), s.nameEdited.get()) ?? undefined}>
-              <Input
-                id="name"
-                bind:value={s.name}
-                oninput={() => s.nameEdited.set(true)}
-                onblur={() => {
-                  const n = runName(s.name.get());
-                  if (n && n !== s.name.get()) s.name.set(n);
-                }}
-                invalid={!!s.errors.get().name}
-                spellcheck="false"
-                autocomplete="off"
-              />
+              <Input id="name" bind:value={s.name} oninput={() => s.nameEdited.set(true)} onblur={() => { const n = runName(s.name.get()); if (n && n !== s.name.get()) s.name.set(n); }} invalid={!!s.errors.get().name} spellcheck="false" autocomplete="off" />
             </Field>
             <ReviewList withName={false} name={runName(s.name.get())} errors={s.errors.get()} review={s.review.get()} jump={s.jump} />
           </div>
@@ -115,32 +175,13 @@ export function SummaryRail(props: { s: RunNewState }) {
                 </Button>
               ) : null}
               <span class="start-tip" use:tooltip={{ text: s.startLabel.get(), keys: START_KEYS }}>
-                <Button
-                  type="submit"
-                  variant={s.noFit.get() ? 'secondary' : 'primary'}
-                  size="lg"
-                  icon={Play}
-                  block
-                  loading={s.submitting.get()}
-                  disabled={!s.valid.get()}
-                  aria-describedby={[s.showWhy.get() ? 'start-why' : '', s.noFit.get() ? 'rail-nofit' : ''].filter(Boolean).join(' ') || undefined}
-                >
+                <Button type="submit" variant={s.noFit.get() ? 'secondary' : 'primary'} size="lg" icon={Play} block loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={[s.showWhy.get() ? 'start-why' : '', s.noFit.get() ? 'rail-nofit' : ''].filter(Boolean).join(' ') || undefined}>
                   {s.startLabel.get()}
                 </Button>
               </span>
               <WhyLine id="start-why" why={s.showWhy.get() ? s.why.get() : null} jump={s.jump} />
             </div>
-            <CliCommand
-              cliParts={s.cli.parts.get()}
-              cli={s.cli.line.get()}
-              cliPlaceholder={s.cli.placeholder.get()}
-              onCpu={s.onCpu.get()}
-              onCloud={s.onCloud.get()}
-              pending={!s.prefilled.get() ? 'Loading run settings…' : s.pendingWeights.get() ? 'Waiting for linked weights to load…' : null}
-              seedMissing={!!s.errors.get().seed}
-              cloudBlocked={s.cliBlocked.get()}
-              cloudServer={s.cloudServerUrl.get()}
-            />
+            <CliCommand cliParts={s.cli.parts.get()} cli={s.cli.line.get()} cliPlaceholder={s.cli.placeholder.get()} onCpu={s.onCpu.get()} onCloud={s.onCloud.get()} pending={!s.prefilled.get() ? 'Loading run settings…' : s.pendingWeights.get() ? 'Waiting for linked weights to load…' : null} seedMissing={!!s.errors.get().seed} cloudBlocked={s.cliBlocked.get()} cloudServer={s.cloudServerUrl.get()} />
           </div>
         </div>
       </Panel>
@@ -150,34 +191,15 @@ export function SummaryRail(props: { s: RunNewState }) {
 
 /** Narrow-screen Summary dialog inside `<form>` so its Start button submits the form cleanly. */
 export function SummarySheet(props: { s: RunNewState }) {
-  const s = props.s;
-  const hasFix = () => s.noFit.get() && (s.fix.get() || s.fixLoading.get());
+  const s = props.s, hasFix = () => s.noFit.get() && (s.fix.get() || s.fixLoading.get());
   return (
-    <Dialog
-      bind:open={s.sumOpen}
-      title="Summary"
-      size="sm"
-      footer={() => (
-        <>
-          <Button variant="ghost" onclick={() => s.sumOpen.set(false)}>Keep editing</Button>
-          <Button
-            type="submit"
-            variant={hasFix() ? undefined : 'primary'}
-            icon={Play}
-            loading={s.submitting.get()}
-            disabled={!s.valid.get()}
-            aria-describedby={[s.showWhy.get() ? 'sheet-why' : '', hasFix() ? 'sheet-nofit' : ''].filter(Boolean).join(' ') || undefined}
-          >
-            {s.startLabel.get()}
-          </Button>
-          {hasFix() ? (
-            <Button variant="primary" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>
-              {s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}
-            </Button>
-          ) : null}
-        </>
-      )}
-    >
+    <Dialog bind:open={s.sumOpen} title="Summary" size="sm" footer={() => (
+      <>
+        <Button variant="ghost" onclick={() => s.sumOpen.set(false)}>Keep editing</Button>
+        <Button type="submit" variant={hasFix() ? undefined : 'primary'} icon={Play} loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={[s.showWhy.get() ? 'sheet-why' : '', hasFix() ? 'sheet-nofit' : ''].filter(Boolean).join(' ') || undefined}>{s.startLabel.get()}</Button>
+        {hasFix() ? <Button variant="primary" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>{s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}</Button> : null}
+      </>
+    )}>
       <div class="sum">
         <ReviewList withName name={runName(s.name.get())} errors={s.errors.get()} review={s.review.get()} jump={s.jump} />
         <EstimateFigures s={s} where="sheet" />
@@ -192,19 +214,8 @@ export function SummarySheet(props: { s: RunNewState }) {
 export function StartDock(props: { s: RunNewState }) {
   const s = props.s;
   return (
-    <div
-      use:dock
-      data-tip-chrome
-      class="dock cta-row"
-      class:away={s.startVisible.get()}
-      role="region"
-      aria-label="Start training"
-      inert={s.startVisible.get()}
-      style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}
-    >
-      {s.showWhy.get() && s.why.get() ? (
-        <WhyLine id="dock-why" cls="dock-why" why={s.why.get()} jump={s.jump} />
-      ) : (
+    <div use:dock data-tip-chrome class="dock cta-row" class:away={s.startVisible.get()} role="region" aria-label="Start training" inert={s.startVisible.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
+      {s.showWhy.get() && s.why.get() ? <WhyLine id="dock-why" cls="dock-why" why={s.why.get()} jump={s.jump} /> : (
         <button type="button" class="dock-est num" aria-haspopup="dialog" aria-label="Show the run summary" onclick={() => s.sumOpen.set(true)}>
           <Meta>
             <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>
@@ -212,38 +223,19 @@ export function StartDock(props: { s: RunNewState }) {
               {s.estReady.get() ? timeRange(s.shown.get().lo, s.shown.get().hi) : 'Estimating…'}
             </span>
             {s.estReady.get() && s.cloudCost.get() ? <span class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</span> : null}
-            {s.estReady.get() && s.memShown.get() ? (
-              <span class:stale={s.estStale.get()}>
-                {s.noFit.get() && s.gpuMem.get() ? `${roughBytes(s.vram.get())} / ${bytes(s.gpuMem.get(), prefs.units)}` : `${roughBytes(s.vram.get())} GPU memory`}
-              </span>
-            ) : null}
-            {s.estReady.get() && s.noFit.get() ? (
-              <span class="dock-warn danger"><TriangleAlert size={12} aria-hidden="true" />Likely won't fit</span>
-            ) : null}
-            {s.short.get() ? (
-              <span class="dock-warn"><TriangleAlert size={12} aria-hidden="true" />{s.short.get()!.scratch ? 'Too short to learn' : 'Mostly warmup'}</span>
-            ) : null}
-            {s.dataset.get() ? (
-              <span class="faint">
-                <Meta line>
-                  <span>{s.dataset.get()!.name}</span>
-                  <Ident value={s.arch.get()} />
-                </Meta>
-              </span>
-            ) : null}
+            {s.estReady.get() && s.memShown.get() ? <span class:stale={s.estStale.get()}>{s.noFit.get() && s.gpuMem.get() ? `${roughBytes(s.vram.get())} / ${bytes(s.gpuMem.get(), prefs.units)}` : `${roughBytes(s.vram.get())} GPU memory`}</span> : null}
+            {s.estReady.get() && s.noFit.get() ? <span class="dock-warn danger"><TriangleAlert size={12} aria-hidden="true" />Likely won't fit</span> : null}
+            {s.short.get() ? <span class="dock-warn"><TriangleAlert size={12} aria-hidden="true" />{s.short.get()!.scratch ? 'Too short to learn' : 'Mostly warmup'}</span> : null}
+            {s.dataset.get() ? <span class="faint"><Meta line><span>{s.dataset.get()!.name}</span><Ident value={s.arch.get()} /></Meta></span> : null}
           </Meta>
           <span class="dock-more"><ChevronUp size={14} strokeWidth={1.75} aria-hidden="true" /></span>
         </button>
       )}
       {s.noFit.get() && (s.fix.get() || s.fixLoading.get()) ? (
-        <Button variant="primary" size="lg" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>
-          {s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}
-        </Button>
+        <Button variant="primary" size="lg" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>{s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}</Button>
       ) : (
         <span class="start-tip" use:tooltip={{ text: s.startLabel.get(), keys: START_KEYS }}>
-          <Button type="submit" variant="primary" size="lg" icon={Play} loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={s.showWhy.get() ? 'dock-why' : undefined}>
-            {s.startLabel.get()}
-          </Button>
+          <Button type="submit" variant="primary" size="lg" icon={Play} loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={s.showWhy.get() ? 'dock-why' : undefined}>{s.startLabel.get()}</Button>
         </span>
       )}
     </div>
@@ -272,32 +264,56 @@ css`
   .why-more, .dock-est .stale { color: var(--text-tertiary); }
   .dock-spin { display: inline-flex; margin-right: var(--space-1); vertical-align: -2px; }
   .dock, .dock-est .faint { display: none; }
+  .est { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); display: grid; grid-template-columns: auto 1fr; gap: 6px var(--space-3); font-size: var(--type-sm-size); }
+  .est dt, .how-list dt { color: var(--text-tertiary); }
+  .est dd { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why, .est dd.basis { grid-column: 1 / -1; margin-top: -2px; white-space: normal; }
+  .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why { text-align: left; }
+  .est dd.rough, .est dd.steps-why { color: var(--text-secondary); }
+  .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
+  .est dd.steps-why { text-wrap: pretty; }
+  .est dd.basis, .est dd.sched { overflow: visible; }
+  .updating { display: inline-flex; align-items: center; gap: var(--space-1); }
+  .est-how summary { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; border-radius: var(--radius-xs); color: var(--text-tertiary); cursor: pointer; list-style: none; }
+  .est-how summary::-webkit-details-marker { display: none; }
+  .est-how summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .est-how summary :global(svg) { flex-shrink: 0; transition: transform var(--dur-fast) var(--ease-standard); }
+  .est-how[open] summary :global(svg) { transform: rotate(90deg); }
+  .est-how summary:hover { color: var(--text-secondary); }
+  .how-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--space-3); margin-top: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); text-align: left; }
+  .how-list > div { display: contents; }
+  .how-list dd { align-self: start; color: var(--text-secondary); text-align: right; white-space: nowrap; }
+  .how-note { max-inline-size: var(--measure); margin-top: var(--space-2); text-align: left; color: var(--text-tertiary); text-wrap: pretty; }
+  .vram { height: 4px; margin-top: calc(-1 * var(--space-2)); border-radius: 2px; background: var(--bg-active); overflow: hidden; }
+  .vram i { display: block; height: 100%; background: var(--text-secondary); transition: width var(--dur-chart) var(--ease-standard); }
+  .vram i.warning { background: var(--warning-solid); }
+  .vram i.danger { background: var(--danger-solid); }
+  .vram.stale i { background: var(--text-tertiary); }
+  .callout { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); text-wrap: pretty; }
+  .callout > :global(svg) { flex-shrink: 0; margin-top: 3px; /* grid-ok: the 14 px icon centred on the 20 px first line */ color: var(--warning-text); }
+  .callout.danger > :global(svg) { color: var(--danger-text); }
+  .callout > span { min-width: 0; }
+  .short { display: grid; gap: var(--space-2); }
+  .short-why { display: grid; justify-items: start; max-inline-size: calc(var(--measure) + 22px); gap: var(--space-2); padding-left: 22px; /* grid-ok: the icon (14) and the gap (8) */ font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); text-wrap: pretty; }
+  .more, .fix { color: var(--text-primary); text-decoration: underline; text-underline-offset: 3px; border-radius: var(--radius-xs); }
+  .more { flex-shrink: 0; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
+  .fix { font-weight: var(--weight-medium); text-align: left; text-decoration-color: var(--line-strong); }
+  .more:hover, .fix:hover { text-decoration-color: currentColor; }
+  .calib { margin-top: calc(-1 * var(--space-1)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   @media (pointer: coarse) {
     .rv.rv { height: 44px; }
     .why { align-items: center; }
     .why > :global(svg) { margin-top: 0; }
     .why-go { display: inline-block; min-height: 44px; padding-block: var(--space-3); }
+    .est-how summary, .fix, .more { min-height: 44px; }
   }
+  @media (max-width: 1279px) { .how-list { grid-template-columns: minmax(0, 1fr); row-gap: 0; } .how-list dd { text-align: left; white-space: normal; } .how-list > div + div > dt { margin-top: 6px; } }
   @media (max-width: 1023px) {
     .summary { position: static; }
     .summary .sum { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--space-6); }
+    .summary .est { padding-top: 0; border-top: 0; }
     .dock-why { flex: 1; min-width: 0; margin-top: 0; }
-    .dock {
-      position: fixed;
-      left: var(--dock-left, 0);
-      right: 0;
-      bottom: 0;
-      z-index: var(--z-sticky);
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: var(--space-4);
-      padding: var(--space-3) var(--space-4);
-      background: color-mix(in srgb, var(--bg-app) 90%, transparent);
-      backdrop-filter: blur(12px) saturate(1.4);
-      border-top: 1px solid var(--line-subtle);
-      transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out);
-    }
+    .dock { position: fixed; left: var(--dock-left, 0); right: 0; bottom: 0; z-index: var(--z-sticky); display: flex; align-items: center; justify-content: flex-end; gap: var(--space-4); padding: var(--space-3) var(--space-4); background: color-mix(in srgb, var(--bg-app) 90%, transparent); backdrop-filter: blur(12px) saturate(1.4); border-top: 1px solid var(--line-subtle); transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out); }
     .dock.away { transform: translateY(100%); opacity: 0; }
     .dock-est { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-lg); padding: 0 var(--space-2); border-radius: var(--radius-md); color: var(--text-secondary); font-size: var(--type-sm-size); text-align: left; }
     .dock-est:hover { background: var(--bg-hover); color: var(--text-primary); }
@@ -308,6 +324,7 @@ css`
   }
   @media (max-width: 767px) {
     .summary .sum { grid-template-columns: minmax(0, 1fr); }
+    .summary .est { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
     .dock { left: 0; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom)); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3); padding: var(--space-2) var(--space-4); }
     .dock-est { position: relative; flex-wrap: wrap; gap: 0 var(--space-3); min-width: 0; margin-left: calc(-1 * var(--space-2)); padding: var(--space-1) var(--space-6) var(--space-1) var(--space-2); line-height: var(--type-sm-line); }
     .dock-more { position: absolute; right: var(--space-2); top: 50%; transform: translateY(-50%); }
