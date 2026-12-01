@@ -4,7 +4,7 @@ import { createComponent } from 'fw/internal';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { render, type Rendered } from '../../../framework/testing';
 import type { Api, LabelEventHandlers } from '$lib/api/client';
-import { hub } from '$lib/api/index';
+import { hub, type Mode } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { LabelImage } from '$lib/api/types';
 import { parse, router } from '$lib/router';
@@ -15,6 +15,7 @@ import LabelJobPage from '../LabelJob';
 export interface LabelDomEnv {
   readonly target: HTMLElement;
   readonly api: MockApi;
+  setApi(next: MockApi): MockApi;
   onCleanup(fn: () => void): void;
   mount(view: () => JSX.Element): Rendered;
   open<P extends object>(comp: Component<P>, props?: P): Rendered;
@@ -37,6 +38,7 @@ function shimProto<T extends object, K extends keyof T>(obj: T, key: K, impl: T[
 export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpEpoch?: boolean } = {}): LabelDomEnv {
   let target!: HTMLElement;
   let api!: MockApi;
+  let prevHub: { api: Api; mode: Mode; features: readonly string[] | null } | undefined;
   let view: Rendered | undefined;
   let cleanups: Array<() => void> = [];
   let restores: Array<() => void> = [];
@@ -48,6 +50,7 @@ export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpE
   };
 
   beforeEach(() => {
+    prevHub = { api: hub.api, mode: hub.mode, features: hub.features };
     api = new MockApi(opts.scenario ?? 'normal', opts.latency ?? 0);
     hub.api = api;
     hub.mode = 'mock';
@@ -75,7 +78,17 @@ export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpE
     run(unmount);
     while (cleanups.length) run(cleanups.pop()!);
     run(() => target?.remove());
-    run(() => { hub.features = null; clearToasts(); });
+    run(() => {
+      if (prevHub) {
+        hub.api = prevHub.api;
+        hub.mode = prevHub.mode;
+        hub.features = prevHub.features;
+        prevHub = undefined;
+      } else {
+        hub.features = null;
+      }
+      clearToasts();
+    });
     run(revokePendingBlobUrls);
     run(() => vi.useRealTimers());
     run(() => vi.unstubAllGlobals());
@@ -87,6 +100,11 @@ export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpE
   const env: LabelDomEnv = {
     get target() { return target; },
     get api() { return api; },
+    setApi(next) {
+      api = next;
+      hub.api = next;
+      return next;
+    },
     onCleanup: (fn) => void cleanups.push(fn),
     mount(fn) {
       unmount();
@@ -144,14 +162,11 @@ export async function until<T>(get: () => T | null | undefined | false, what = '
 }
 
 export function stubClientSize(env: LabelDomEnv, w: number, h: number) {
-  const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-  const ch = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
-  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => w });
-  Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => h });
-  env.onCleanup(() => {
-    if (cw) Object.defineProperty(HTMLElement.prototype, 'clientWidth', cw);
-    if (ch) Object.defineProperty(HTMLElement.prototype, 'clientHeight', ch);
-  });
+  for (const [key, value] of [['clientWidth', w], ['clientHeight', h]] as const) {
+    const prev = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
+    Object.defineProperty(HTMLElement.prototype, key, { configurable: true, get: () => value });
+    env.onCleanup(() => (prev ? Object.defineProperty(HTMLElement.prototype, key, prev) : Reflect.deleteProperty(HTMLElement.prototype, key)));
+  }
 }
 
 export const makeLabelImage = (over: Partial<LabelImage> = {}): LabelImage => ({
@@ -177,13 +192,14 @@ export async function openEditor(env: LabelDomEnv, image = '1', job = 'lb_7c21',
   await until(() => editor()?.open && editor()?.querySelector('.ed'), 'editor open');
 }
 
-export async function openJobPage(env: LabelDomEnv, path: string, scenario?: Scenario) {
-  if (scenario) hub.api = new MockApi(scenario, 0);
+export async function openJobPage(env: LabelDomEnv, path: string, scenario?: Scenario): Promise<MockApi> {
+  if (scenario) env.setApi(new MockApi(scenario, 0));
   const at = `#${path}`;
   history.replaceState(history.state, '', at);
   router.route = parse(at);
   env.open(LabelJobPage);
   await until(() => document.querySelector('h1') && !document.querySelector('[aria-busy="true"][aria-label="Loading labeling job"]'), 'job page ready');
+  return env.api;
 }
 
 export function captureLabelStream(api: Api = hub.api) {

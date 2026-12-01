@@ -763,7 +763,7 @@ css`
   .sel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .foot { justify-items: start; }
   .state { margin-right: auto; align-self: center; }
-  @media (hover: hover) { .boxes button:hover { background: var(--bg-hover); } }
+  @media (hover: hover) { .boxes button:hover:not(.on) { background: var(--bg-hover); } }
   @media (pointer: coarse) { .boxes button { height: 44px; } }
   @media (max-width: 767px) {
     .ed { grid-template-columns: minmax(0, 1fr); }

@@ -139,9 +139,14 @@ describe('the editor canvas', () => {
 
     ptr(hit, 'pointerdown', [360, 10], mouse(8));
     ptr(hit, 'pointermove', [390, 40], mouse(8));
+    expect(canvas.querySelectorAll('.box').length).toBe(3);
     window.dispatchEvent(new Event('blur'));
     flushSync();
     expect(canvas.querySelectorAll('.box').length).toBe(2);
+    expect(onchange).not.toHaveBeenCalled();
+
+    gesture(hit, [360, 10], [390, 40]);
+    expect(onchange).toHaveBeenCalledTimes(1);
 
     let bubbled = 0;
     const onBubble = (e: KeyboardEvent) => { if (e.key === 'Escape') bubbled++; };
@@ -149,16 +154,17 @@ describe('the editor canvas', () => {
     env.onCleanup(() => window.removeEventListener('keydown', onBubble));
     ptr(hit, 'pointerdown', [360, 10], mouse(11));
     ptr(hit, 'pointermove', [390, 40], mouse(11));
+    expect(canvas.querySelectorAll('.box').length).toBe(3);
     const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
     window.dispatchEvent(esc);
     flushSync();
     expect([esc.defaultPrevented, bubbled, canvas.querySelectorAll('.box').length]).toEqual([true, 0, 2]);
-    expect(onchange).not.toHaveBeenCalled();
+    expect(onchange).toHaveBeenCalledTimes(1);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     expect(bubbled).toBe(1);
 
     gesture(hit, [360, 10], [390, 40]);
-    expect(onchange).toHaveBeenCalledTimes(1);
+    expect(onchange).toHaveBeenCalledTimes(2);
   });
 });
