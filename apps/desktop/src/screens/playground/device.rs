@@ -4,10 +4,11 @@ use std::rc::Rc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
+use super::{col, label_med, muted_wrap, row};
 use crate::api::PredictResponse;
 use crate::app::FoloApp;
 use crate::store::Load;
@@ -34,19 +35,20 @@ impl FoloApp {
         };
         let control = self.segmented_fill_with(
             "play-target",
-            // The built-in demo isn't a server: say what actually runs.
             &[if local { "Server" } else { "Demo" }, "Local GPU", "Local CPU"],
             selected,
             &[None, gpu_why, no_local],
             window,
             cx,
             Rc::new(|this, i, _, cx| {
-                let target = match i {
-                    1 => Some(Target::Gpu),
-                    2 => Some(Target::Cpu),
-                    _ => None,
-                };
-                this.set_play_target(target, cx);
+                this.set_play_target(
+                    match i {
+                        1 => Some(Target::Gpu),
+                        2 => Some(Target::Cpu),
+                        _ => None,
+                    },
+                    cx,
+                );
             }),
         );
         let help = self.help_icon(
@@ -56,39 +58,22 @@ impl FoloApp {
             cx,
         );
         let note = match (self.play_target, &self.local_gpu) {
-            // The caption also says why Local GPU and CPU are off, so keyboard users (whose arrows
-            // skip disabled options) learn it without the tooltip.
             (None, _) if !local => "Simulated demo · local runs need folo serve".into(),
             (None, _) => format!("On folo serve at {}", self.store.api.describe()),
-            (Some(Target::Gpu), Load::Ready(name)) => {
-                format!("In this app, on {}", crate::ui::short_gpu(name))
-            }
+            (Some(Target::Gpu), Load::Ready(name)) => format!("In this app, on {}", short_gpu(name)),
             (Some(Target::Gpu), _) => "In this app, on this PC's GPU".into(),
             (Some(Target::Cpu), _) => "In this app, on the CPU".into(),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Run on"))
-                    .child(help),
-            )
+        col(6.)
+            .child(row(4.).child(label_med(&t, "Run on")).child(help))
             .child(control)
-            // Wraps rather than truncating: text only ellipsizes against a known width, so a
-            // w_full note would hard-clip mid-word in a narrow rail.
-            .child(text(ty::SM, t.text_tertiary).w_full().whitespace_normal().child(note))
+            .child(muted_wrap(&t, note).w_full())
             .into_any_element()
     }
 }
 
 /// "gpu:0" as the adapter's name ("RTX 4080 SUPER"), "cpu" as "CPU"; anything else as given.
 pub(super) fn device_name(device: &str, system: Option<&crate::api::SystemInfo>) -> String {
-    // Local inference names its device itself.
     if let Some(name) = device.strip_prefix("local:") {
         return format!("{name} in this app");
     }
@@ -99,7 +84,7 @@ pub(super) fn device_name(device: &str, system: Option<&crate::api::SystemInfo>)
         .strip_prefix("gpu:")
         .and_then(|n| n.parse::<u32>().ok())
         .and_then(|n| system?.gpus.iter().find(|g| g.ordinal == n))
-        .map_or(device.to_string(), |g| crate::ui::short_gpu(&g.name))
+        .map_or_else(|| device.to_string(), |g| short_gpu(&g.name))
 }
 
 /// Latency breakdown strip at the foot of the Playground side rail.
@@ -120,11 +105,14 @@ pub(super) fn play_timing_panel(
         t.text_secondary,
         crate::theme::alpha(t.text_tertiary, 0.3),
     );
-    div()
+    let post_tip = if e2e { "Postprocess · box decoding" } else { "Postprocess · box decoding and NMS" };
+    let subtitle = if simulated {
+        "one image".to_string()
+    } else {
+        format!("{} · one image", device_name(&p.device, system))
+    };
+    col(8.)
         .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
         .px(px(16.))
         .py(px(12.))
         .border_t_1()
@@ -136,24 +124,11 @@ pub(super) fn play_timing_panel(
                 .items_start()
                 .gap(px(8.))
                 .child(
-                    div()
+                    col(2.)
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            text(ty::SM, t.text_secondary)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(if simulated { "Simulated latency" } else { "Latency" }),
-                        )
-                        .child(text(ty::SM, t.text_tertiary).tnum().whitespace_normal().child(
-                            if simulated {
-                                "one image".to_string()
-                            } else {
-                                format!("{} · one image", device_name(&p.device, system))
-                            },
-                        )),
+                        .child(label_med(t, if simulated { "Simulated latency" } else { "Latency" }))
+                        .child(muted_wrap(t, subtitle).tnum()),
                 )
                 .child(metric(t, format!("{:.1}", p.timing.total_ms), "ms", ty::LG, ty::SM)),
         )
@@ -173,26 +148,14 @@ pub(super) fn play_timing_panel(
                 [
                     ("Pre", "Preprocess", p.timing.preprocess_ms, c_pre),
                     ("Infer", "Inference", p.timing.inference_ms, c_model),
-                    (
-                        "Post",
-                        if e2e {
-                            "Postprocess · box decoding"
-                        } else {
-                            "Postprocess · box decoding and NMS"
-                        },
-                        p.timing.postprocess_ms,
-                        c_nms,
-                    ),
+                    ("Post", post_tip, p.timing.postprocess_ms, c_nms),
                 ]
                 .into_iter()
                 .map(|(n, full, v, c)| {
-                    div()
+                    row(5.)
                         .id(SharedString::from(format!("lat-{n}")))
                         .tooltip(crate::controls::tip(full, None))
-                        .flex()
                         .flex_none()
-                        .items_center()
-                        .gap(px(5.))
                         .whitespace_nowrap()
                         .child(
                             swatch(c, 8.).when(n == "Post", |d| d.border_1().border_color(t.text_tertiary)),

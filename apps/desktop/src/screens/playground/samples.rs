@@ -10,8 +10,13 @@ pub(crate) fn pick_val_samples(images: &[ImageInfo], cap: usize) -> Vec<ImageInf
     let mut out: Vec<ImageInfo> =
         images.iter().filter(|m| m.split == Split::Val && !m.boxes.is_empty()).take(cap).cloned().collect();
     if out.len() < cap {
-        let need = cap - out.len();
-        out.extend(images.iter().filter(|m| m.split == Split::Val && m.boxes.is_empty()).take(need).cloned());
+        out.extend(
+            images
+                .iter()
+                .filter(|m| m.split == Split::Val && m.boxes.is_empty())
+                .take(cap - out.len())
+                .cloned(),
+        );
     }
     out
 }
@@ -38,38 +43,35 @@ pub(crate) fn offered_conf(m: &ModelMetrics) -> Option<f32> {
 mod tests {
     use super::*;
 
-    fn val_img(id: &str, file: &str, split: Split, n_boxes: usize) -> ImageInfo {
-        ImageInfo {
-            id: id.into(),
-            file: file.into(),
-            split,
-            width: 640,
-            height: 480,
-            boxes: (0..n_boxes)
-                .map(|_| crate::api::BBox { class: 0, x1: 10., y1: 10., x2: 50., y2: 50. })
-                .collect(),
-        }
+    fn val_img(id: &str, file: &str, split: Split, n: usize) -> ImageInfo {
+        let b = crate::api::BBox { class: 0, x1: 10., y1: 10., x2: 50., y2: 50. };
+        ImageInfo { id: id.into(), file: file.into(), split, width: 640, height: 480, boxes: vec![b; n] }
     }
 
     #[test]
     fn best_f1_conf_is_offered_only_when_the_model_found_something() {
-        let m = |precision: f32, recall: f32| ModelMetrics {
-            map50: 0.,
-            map50_95: 0.,
-            precision,
-            recall,
-            best_f1_conf: Some(1.0),
-        };
-        // A model that learned nothing yet: its "best" threshold is 1.00, which shows no boxes.
-        assert_eq!(offered_conf(&m(0., 0.)), None);
-        assert_eq!(offered_conf(&m(0.4, 0.)), Some(1.0));
-        assert_eq!(offered_conf(&m(0.8, 0.6)), Some(1.0));
-        assert_eq!(offered_conf(&ModelMetrics { best_f1_conf: None, ..m(0.8, 0.6) }), None);
+        for (p, r, c, want) in [
+            (0., 0., Some(1.0), None),
+            (0.4, 0., Some(1.0), Some(1.0)),
+            (0.8, 0.6, Some(1.0), Some(1.0)),
+            (0.8, 0.6, None, None),
+        ] {
+            assert_eq!(
+                offered_conf(&ModelMetrics {
+                    map50: 0.,
+                    map50_95: 0.,
+                    precision: p,
+                    recall: r,
+                    best_f1_conf: c
+                }),
+                want
+            );
+        }
     }
 
     #[test]
     fn pick_val_samples_prefers_annotated_then_fills_with_background_val_images() {
-        let images = vec![
+        let images = [
             val_img("t1", "train/a.jpg", Split::Train, 2),
             val_img("bg1", "val/bg_1.jpg", Split::Val, 0),
             val_img("ann1", "val/ann_1.jpg", Split::Val, 3),
@@ -78,8 +80,10 @@ mod tests {
             val_img("bg3", "val/bg_3.jpg", Split::Val, 0),
         ];
         let picked = pick_val_samples(&images, 4);
-        let ids: Vec<&str> = picked.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["ann1", "ann2", "bg1", "bg2"]);
+        assert_eq!(
+            picked.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["ann1", "ann2", "bg1", "bg2"]
+        );
         assert_eq!(sample_tile_tip(&picked[0]), "ann_1.jpg · 3 boxes");
         assert_eq!(sample_tile_tip(&picked[1]), "ann_2.jpg · 1 box");
         assert_eq!(sample_tile_tip(&picked[2]), "bg_1.jpg · background · 0 boxes");
@@ -87,13 +91,14 @@ mod tests {
 
     #[test]
     fn pick_val_samples_handles_background_only_val_split() {
-        let images = vec![
+        let images = [
             val_img("t1", "train/a.jpg", Split::Train, 4),
             val_img("bg1", "val/empty_a.jpg", Split::Val, 0),
             val_img("bg2", "val/empty_b.jpg", Split::Val, 0),
         ];
-        let picked = pick_val_samples(&images, 4);
-        let ids: Vec<&str> = picked.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["bg1", "bg2"]);
+        assert_eq!(
+            pick_val_samples(&images, 4).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["bg1", "bg2"]
+        );
     }
 }
