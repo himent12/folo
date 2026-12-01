@@ -35,10 +35,12 @@ export function entriesPlugin(input) {
   };
 }
 
-/** Returns the value following `flag` in `args`, or `undefined`. */
+/** Returns the value following `flag` in `args`, or `undefined` when `flag` is absent. Throws if `flag` has no value. */
 export function opt(/** @type {string[]} */ args, /** @type {string} */ flag) {
-  const i = args.indexOf(flag);
-  return i >= 0 ? args[i + 1] : undefined;
+  const i = args.lastIndexOf(flag);
+  if (i < 0) return undefined;
+  if (i + 1 >= args.length) throw new Error(`${flag}: missing value`);
+  return args[i + 1];
 }
 
 /** Positional arguments, skipping flags and the values of `valued` flags. */

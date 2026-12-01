@@ -28,7 +28,9 @@ const themeMode = (() => {
 const ENTRY = '/';
 const SCOPE_PREFIXES = ['svelte-', process.env.FOLO_SCOPE_PREFIX ?? 'fw-'];
 const round = positionalArgs(args, VALUED)[0] ?? new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-const outDir = opt(args, '--out') ? resolve(/** @type {string} */ (opt(args, '--out'))) : resolve(root, 'shots', round);
+const outArg = opt(args, '--out');
+const outDir = outArg ? resolve(outArg) : resolve(root, 'shots', round);
+const jobsArg = opt(args, '--jobs');
 const paused = qa || exact;
 const started = Date.now();
 const FIXED_NOW = new Date('2026-11-08T14:30:00Z');
@@ -520,7 +522,7 @@ try {
   const [shard, shards] = (process.env.FOLO_QA_SHARD ?? '1/1').split('/').map(Number);
   if (!(Number.isInteger(shard) && Number.isInteger(shards) && shard >= 1 && shard <= shards)) throw new Error(`FOLO_QA_SHARD=${process.env.FOLO_QA_SHARD}: expected i/n with 1 <= i <= n`);
   const queue = [...qaJobs.filter((_, i) => i % shards === shard - 1), ...shotJobs];
-  const jobs = qa || exact ? Math.max(1, Number(opt(args, '--jobs')) || Number(process.env.FOLO_QA_JOBS) || Math.min(8, availableParallelism())) : 1;
+  const jobs = qa || exact ? Math.max(1, Number(jobsArg) || Number(process.env.FOLO_QA_JOBS) || Math.min(8, availableParallelism())) : 1;
   await Promise.all(Array.from({ length: jobs }, async () => { for (let job = queue.shift(); job; job = queue.shift()) await job(); }));
 } finally {
   await browser.close();

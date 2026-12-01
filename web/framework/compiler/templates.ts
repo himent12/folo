@@ -13,10 +13,10 @@ const DELEGATED = new Set(
 );
 
 /** Attributes set as DOM properties on HTML elements (Svelte's DOM_PROPERTIES), lowercased name → property. */
-const PROPS: Record<string, string> = Object.fromEntries(
+const PROPS = new Map(
   'allowFullscreen async autofocus autoplay checked controls default disabled formNoValidate indeterminate inert isMap loop multiple muted noModule noValidate open playsInline readOnly required reversed selected value volume defaultValue defaultChecked srcObject innerHTML textContent innerText'
     .split(' ')
-    .map((p) => [p.toLowerCase(), p]),
+    .map((p) => [p.toLowerCase(), p] as const),
 );
 
 /** Properties a template attribute does not set: always set from JS even when static. */
@@ -28,7 +28,7 @@ const BOOLEAN_ATTRS = new Set(
 );
 
 const SIZE_BINDS = new Set(['clientWidth', 'clientHeight', 'offsetWidth', 'offsetHeight']);
-const BIND_HELPERS: Record<string, string> = { this: 'ref', value: 'bindValue', checked: 'bindChecked', open: 'bindOpen' };
+const BIND_HELPERS = new Map([['this', 'ref'], ['value', 'bindValue'], ['checked', 'bindChecked'], ['open', 'bindOpen']]);
 const NOT_IN_P = new Set(
   'address article aside blockquote details dialog div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre section table ul'.split(' '),
 );
@@ -43,7 +43,7 @@ interface TNode {
 type ShapeMap = Map<Node, { t: TNode; markers: Map<Node, TNode | null | undefined> }>;
 
 const propOnly = (a: Node, name: string, svg: boolean): boolean => {
-  const prop = svg ? undefined : PROPS[name.toLowerCase()];
+  const prop = svg ? undefined : PROPS.get(name.toLowerCase());
   return prop !== undefined && (a.value?.type === 'JSXExpressionContainer' || TEMPLATE_CANNOT_SET.has(prop));
 };
 
@@ -311,7 +311,8 @@ export class Template {
       }
       if (ns === 'bind') {
         if (!expr) c.fail(a, 'bind:x takes an expression: bind:x={signal}');
-        if (BIND_HELPERS[name]) op([`${c.h(BIND_HELPERS[name]!)}(${el()}, `, ...c.paren(expr, svg), ');']);
+        const helper = BIND_HELPERS.get(name);
+        if (helper) op([`${c.h(helper)}(${el()}, `, ...c.paren(expr, svg), ');']);
         else if (name === 'group') {
           if (!flags.hasValueAttr) c.fail(a, 'bind:group needs a value on the same element');
           groupSig = `_g$${++c.uid}`;
@@ -372,7 +373,7 @@ export class Template {
         continue;
       }
       const sv = this.staticValue(a);
-      const prop = !svg ? PROPS[name.toLowerCase()] : undefined;
+      const prop = !svg ? PROPS.get(name.toLowerCase()) : undefined;
       if (typeof sv === 'boolean' && a.value != null && !BOOLEAN_ATTRS.has(name.toLowerCase())) {
         op([`${c.h('setAttribute')}(${el()}, ${JSON.stringify(name)}, ${sv});`]);
         continue;

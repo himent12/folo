@@ -151,6 +151,8 @@ describe('expressions', () => {
     expect(code).toContain('_$transition(_el$1, fly, () => ({ y: 8 }), 3)');
     expect(code).toContain('_$ref(_el$1, (r))');
     expect(code).toContain('_$bindValue(_el$1, (v))');
+    expect(() => compile('const x = <input bind:toString={v} />;')).toThrow(/bind:toString is not supported/);
+    expect(() => compile('const x = <input bind:constructor={v} />;')).toThrow(/bind:constructor is not supported/);
   });
 
   it('deduplicates identical templates per module while keeping HTML and SVG templates distinct', () => {

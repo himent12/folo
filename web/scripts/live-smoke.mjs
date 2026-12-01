@@ -13,6 +13,8 @@ const out = resolve(root, positionalArgs(args, ['--epochs', '--watch', '--weight
 const epochs = Number(opt(args, '--epochs') ?? 3);
 const watchS = Number(opt(args, '--watch') ?? 120);
 const weights = opt(args, '--weights') ?? null;
+if (!(epochs > 0)) throw new Error('--epochs: expected a positive number');
+if (!(watchS >= 0)) throw new Error('--watch: expected a non-negative number');
 mkdirSync(out, { recursive: true });
 
 const ds = (await fetch(`${api}/api/datasets`).then((r) => r.json())).datasets[0];

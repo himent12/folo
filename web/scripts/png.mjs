@@ -52,14 +52,27 @@ export function decodePng(buf) {
     }
   }
   if (type === 6) return { width, height, data: px };
+  if (type === 3 && !palette) throw new Error('PNG palette missing');
   const data = new Uint8Array(width * height * 4);
   for (let i = 0, j = 0; i < px.length; i += ch, j += 4) {
-    if (type === 2) [data[j], data[j + 1], data[j + 2], data[j + 3]] = [px[i], px[i + 1], px[i + 2], 255];
-    else if (type === 0 || type === 4) [data[j], data[j + 1], data[j + 2], data[j + 3]] = [px[i], px[i], px[i], type === 4 ? px[i + 1] : 255];
-    else {
-      if (!palette) throw new Error('PNG palette missing');
+    if (type === 2) {
+      data[j] = px[i];
+      data[j + 1] = px[i + 1];
+      data[j + 2] = px[i + 2];
+      data[j + 3] = 255;
+    } else if (type === 0 || type === 4) {
+      const v = px[i];
+      data[j] = v;
+      data[j + 1] = v;
+      data[j + 2] = v;
+      data[j + 3] = type === 4 ? px[i + 1] : 255;
+    } else {
       const k = px[i];
-      [data[j], data[j + 1], data[j + 2], data[j + 3]] = [palette[k * 3], palette[k * 3 + 1], palette[k * 3 + 2], trns && k < trns.length ? trns[k] : 255];
+      const p = /** @type {Buffer} */ (palette);
+      data[j] = p[k * 3];
+      data[j + 1] = p[k * 3 + 1];
+      data[j + 2] = p[k * 3 + 2];
+      data[j + 3] = trns && k < trns.length ? trns[k] : 255;
     }
   }
   return { width, height, data };

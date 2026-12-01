@@ -22,6 +22,8 @@ const DEFAULT_BASELINE = 'D:/folo-build/ui-fast-runtime/baseline';
 const MAX_RETRY = 150;
 const run = args.includes('--run');
 const self = args.includes('--self');
+const jobsArg = opt(args, '--jobs');
+const retries = run ? Number(opt(args, '--retries') ?? 1) : 0;
 
 /** @type {string} */ let dirA;
 /** @type {string} */ let dirB;
@@ -58,7 +60,7 @@ async function serve() {
 /** @param {{ app: string, dir: string }[]} jobs @param {string | undefined} filter @param {string} label */
 async function shootAll(jobs, filter, label) {
   served ??= await serve();
-  const pool = Number(opt(args, '--jobs')) || Math.max(2, Math.min(16, availableParallelism() - 4));
+  const pool = Number(jobsArg) || Math.max(2, Math.min(16, availableParallelism() - 4));
   const each = Math.max(1, Math.floor(pool / jobs.length));
   await Promise.all(
     jobs.map(async ({ app, dir }) => {
@@ -184,7 +186,6 @@ try {
   mkdirSync(diffDir, { recursive: true });
   rows = all.map((name) => compareOne(name, A, B));
 
-  const retries = run ? Number(opt(args, '--retries') ?? 1) : 0;
   for (let round = 1; round <= retries; round++) {
     const again = rows.filter((r) => r.result === 'differs' || r.result === 'size').map((r) => r.name);
     if (!again.length) break;
