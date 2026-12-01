@@ -1,5 +1,4 @@
-//! The MCP `ServerHandler`: tools, resources (with subscriptions), prompts and logging on top of a
-//! [`Store`](folo_server::Store).
+//! The MCP `ServerHandler`: tools, resources (with subscriptions), prompts, and logging on top of a [`Store`].
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -37,7 +36,6 @@ use crate::{Options, prompts};
 
 /// The revisions this server implements and tests (docs/MCP.md).
 pub static VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
-
 /// The most often a subscribed resource is checked for changes, and poll period without live events.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const SAFETY_POLL: u64 = 10;
@@ -60,11 +58,10 @@ pub struct Inner {
 
 impl Inner {
     /// Runs a store call on the blocking pool.
-    pub async fn blocking<T, F>(&self, f: F) -> Result<T, Error>
-    where
-        T: Send + 'static,
-        F: FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
-    {
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || f(&*store)).await.map_err(tools::join)?
     }
@@ -102,16 +99,12 @@ impl Inner {
         Some(fp)
     }
 
-    async fn follow(&self, uris: &[FoloUri]) -> Follow {
-        follow_with(uris, |id| self.blocking(move |s| s.subscribe(&id))).await
-    }
-
     async fn watch<F, Fut>(self: Arc<Self>, uris: Vec<FoloUri>, mut notify: F)
     where
         F: FnMut(String) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let follow = self.follow(&uris).await;
+        let follow = follow_with(&uris, |id| self.blocking(move |s| s.subscribe(&id))).await;
         let (mut last, mut dirty) = (vec![None::<Option<u64>>; uris.len()], vec![true; uris.len()]);
         let mut tick = tokio::time::interval(WATCH_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -201,7 +194,6 @@ struct Follow {
     streamed: Arc<Vec<AtomicBool>>,
     tasks: Vec<AbortHandle>,
 }
-
 impl Drop for Follow {
     fn drop(&mut self) {
         self.tasks.iter().for_each(AbortHandle::abort);
@@ -251,7 +243,7 @@ impl FoloMcp {
         }
     }
 
-    /// Stops runs this session started that are still active and aborts any legacy subscriptions.
+    /// Stops active runs started by this session and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
         if !ids.is_empty() {
@@ -283,16 +275,12 @@ impl FoloMcp {
         }
     }
 
-    async fn read_blocking<T, F>(
+    async fn read_blocking<T: Send + 'static>(
         &self,
         uri: &str,
         target: Option<NotFoundTarget>,
-        f: F,
-    ) -> Result<T, McpError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
-    {
+        f: impl FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, McpError> {
         match self.inner.blocking(f).await {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -306,18 +294,28 @@ impl FoloMcp {
         }
     }
 
-    async fn read_json<T, F>(
+    async fn read_json<T: Serialize + Send + 'static>(
         &self,
         uri: String,
         target: Option<NotFoundTarget>,
-        f: F,
-    ) -> Result<ResourceContents, McpError>
-    where
-        T: Serialize + Send + 'static,
-        F: FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
-    {
+        f: impl FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
+    ) -> Result<ResourceContents, McpError> {
         let v = self.read_blocking(&uri, target, f).await?;
         Ok(json_resource(uri, serde_json::to_value(v).unwrap_or_default()))
+    }
+
+    async fn read_confined_ds<T: Send + 'static>(
+        &self,
+        uri: &str,
+        id: String,
+        f: impl FnOnce(&dyn Store, &str) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, McpError> {
+        let c = self.inner.confinement.clone();
+        self.read_blocking(uri, Some(NotFoundTarget::Dataset(id.clone())), move |s| {
+            c.dataset(s, &id)?;
+            f(s, &id)
+        })
+        .await
     }
 }
 
@@ -350,12 +348,10 @@ fn resource_error(uri: &str, e: Error) -> McpError {
 fn not_found(uri: &str) -> McpError {
     McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })))
 }
-
 fn json_resource(uri: String, mut v: Value) -> ResourceContents {
     folo_api::json::clean_floats(&mut v);
     ResourceContents::text(v.to_string(), uri).with_mime_type("application/json")
 }
-
 fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents {
     ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime)
 }
@@ -459,14 +455,13 @@ impl ServerHandler for FoloMcp {
         request: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let cursor = request.and_then(|r| r.cursor);
         let c = self.inner.confinement.clone();
         let all = self
             .inner
             .blocking(move |s| resources::list(s, &|id| c.dataset(s, id).is_ok()))
             .await
             .map_err(|e| McpError::internal_error(e.body.message, None))?;
-        let offset = match cursor.as_deref() {
+        let offset = match request.and_then(|r| r.cursor).as_deref() {
             None => 0,
             Some(c) => c
                 .strip_prefix('o')
@@ -497,20 +492,22 @@ impl ServerHandler for FoloMcp {
         let c = self.inner.confinement.clone();
         let contents = match parsed {
             FoloUri::Dataset(id) => {
-                self.read_json(uri, Some(NotFoundTarget::Dataset(id.clone())), move |s| {
-                    c.dataset(s, &id)?;
-                    s.get_dataset(&id)
-                })
-                .await?
+                let d = self.read_confined_ds(&uri, id, |s, id| s.get_dataset(id)).await?;
+                json_resource(uri, serde_json::to_value(d).unwrap_or_default())
             }
             FoloUri::Image(id, image_id, size) => {
                 let img = self
-                    .read_blocking(&uri, Some(NotFoundTarget::Dataset(id.clone())), move |s| {
-                        c.dataset(s, &id)?;
-                        s.image(&id, &image_id, size.thumb())
-                    })
+                    .read_confined_ds(&uri, id, move |s, id| s.image(id, &image_id, size.thumb()))
                     .await?;
                 blob_resource(uri, &img.bytes, img.content_type)
+            }
+            FoloUri::Estimate(id, fields) => {
+                let est = self
+                    .read_confined_ds(&uri, id, move |s, id| {
+                        s.estimate_run(resources::estimate_config(id, &fields)?)
+                    })
+                    .await?;
+                json_resource(uri, serde_json::to_value(est).unwrap_or_default())
             }
             FoloUri::Run(id) => {
                 let mut snap = self
@@ -550,8 +547,7 @@ impl ServerHandler for FoloMcp {
                     BatchLookup::Evicted => {
                         return Err(McpError::resource_not_found(
                             format!(
-                                "resource not found: {uri} (evicted from cache; at most {MAX_BATCHES} recent \
-                             predict_batch results / {} MiB are kept)",
+                                "resource not found: {uri} (evicted from cache; at most {MAX_BATCHES} recent predict_batch results / {} MiB are kept)",
                                 MAX_BATCH_BYTES / (1024 * 1024)
                             ),
                             Some(json!({ "uri": uri, "evicted": true })),
@@ -574,13 +570,6 @@ impl ServerHandler for FoloMcp {
                 ResourceContents::text(text, uri).with_mime_type("text/markdown")
             }
             FoloUri::Throughput => self.read_json(uri, None, |s| s.throughput()).await?,
-            FoloUri::Estimate(id, fields) => {
-                self.read_json(uri, Some(NotFoundTarget::Dataset(id.clone())), move |s| {
-                    c.dataset(s, &id)?;
-                    s.estimate_run(resources::estimate_config(&id, &fields)?)
-                })
-                .await?
-            }
         };
         Ok(ReadResourceResult::new(vec![contents]).into())
     }
@@ -674,17 +663,12 @@ impl ServerHandler for FoloMcp {
         request: rmcp::model::CustomRequest,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CustomResult, McpError> {
-        let legacy = context
-            .protocol_version()
-            .as_ref()
-            .is_some_and(|v| v.as_str() < ProtocolVersion::V_2026_07_28.as_str())
-            && !context
-                .meta
-                .protocol_version()
-                .as_ref()
-                .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        let v2026 = ProtocolVersion::V_2026_07_28.as_str();
+        let legacy = context.protocol_version().as_ref().is_some_and(|v| v.as_str() < v2026)
+            && !context.meta.protocol_version().as_ref().is_some_and(|v| v.as_str() >= v2026);
+        let m = request.method.as_str();
         let known = matches!(
-            request.method.as_str(),
+            m,
             "logging/setLevel"
                 | "tools/list"
                 | "tools/call"
@@ -694,13 +678,10 @@ impl ServerHandler for FoloMcp {
                 | "prompts/list"
                 | "prompts/get"
         ) || (legacy
-            && matches!(
-                request.method.as_str(),
-                "initialize" | "ping" | "resources/subscribe" | "resources/unsubscribe"
-            ))
-            || (!legacy && matches!(request.method.as_str(), "server/discover" | "subscriptions/listen"));
+            && matches!(m, "initialize" | "ping" | "resources/subscribe" | "resources/unsubscribe"))
+            || (!legacy && matches!(m, "server/discover" | "subscriptions/listen"));
         if known {
-            Err(McpError::invalid_params(format!("invalid params for {}", request.method), None))
+            Err(McpError::invalid_params(format!("invalid params for {m}"), None))
         } else {
             Err(McpError::new(rmcp::model::ErrorCode::METHOD_NOT_FOUND, request.method, None))
         }
@@ -777,11 +758,13 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_watchers_release_their_event_streams() {
-        let store = Arc::new(MockStore::new());
-        let home = TestDir::new("mcp-watch");
+        let (store, home) = (Arc::new(MockStore::new()), TestDir::new("mcp-watch"));
         let server = test_server(store.clone(), &home, false);
-        let uris = vec![FoloUri::Run("run_3c02".into()), FoloUri::Metrics("run_3c02".into())];
-        let watch = tokio::spawn(server.inner.clone().watch(uris, |_| async { true }));
+        let watch =
+            tokio::spawn(server.inner.clone().watch(
+                vec![FoloUri::Run("run_3c02".into()), FoloUri::Metrics("run_3c02".into())],
+                |_| async { true },
+            ));
         wait_until(|| store.hub_state("run_3c02").0 >= 2, "the watcher never subscribed").await;
         watch.abort();
         let _ = watch.await;
@@ -799,27 +782,23 @@ mod tests {
             let text = test_server(Arc::new(MockStore::new()), &home, read_only)
                 .get_info()
                 .instructions
-                .expect("server provides instructions");
+                .expect("instructions");
             let listed_tools: HashSet<&str> = tools::listed(read_only).map(|t| t.name).collect();
             let listed_prompts: Vec<String> = prompts::list(read_only).into_iter().map(|p| p.name).collect();
             let listed_prompts_set: HashSet<&str> = listed_prompts.iter().map(String::as_str).collect();
             let (mut n_tools, mut n_prompts) = (0usize, 0usize);
             for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                 if all_tools.contains(tok) {
-                    assert!(listed_tools.contains(tok), "read_only={read_only} mentions hidden `{tok}`");
+                    assert!(listed_tools.contains(tok));
                     n_tools += 1;
                 }
                 if all_prompts_set.contains(tok) {
-                    assert!(
-                        listed_prompts_set.contains(tok),
-                        "read_only={read_only} mentions hidden `{tok}`"
-                    );
+                    assert!(listed_prompts_set.contains(tok));
                     n_prompts += 1;
                 }
             }
-            assert!(n_tools > 0 && n_prompts > 0);
             let (a, b) = if read_only { ("read-only", "diagnose_run") } else { ("train", "label_folder") };
-            assert!(text.contains(a) && text.contains(b), "{text}");
+            assert!(n_tools > 0 && n_prompts > 0 && text.contains(a) && text.contains(b), "{text}");
         }
     }
 }

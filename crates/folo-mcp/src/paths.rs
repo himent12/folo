@@ -1,8 +1,8 @@
-//! Input paths: relative ones resolve against `--data-dir`, and `--confine` keeps reads inside it, comparing
-//! canonical paths (symlinks and junctions resolved) so `..`, links and junctions cannot escape.
+//! Input path resolution and `--confine` sandbox enforcement (canonicalizing symlinks and junctions so `..`,
+//! links, and junctions cannot escape `--data-dir`).
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use http::StatusCode;
@@ -12,10 +12,11 @@ use crate::errors::{Error, invalid_arguments};
 /// Largest number of images `predict_batch` accepts (after glob expansion).
 pub const MAX_BATCH: usize = 256;
 
-/// Maximum symlink hops followed while checking confinement of a missing/broken path.
-const MAX_SYMLINK_HOPS: u8 = 40;
+/// Shared hint for `--confine` `path_outside_data_dir` errors.
+pub(crate) const CONFINE_HINT: &str =
+    "`folo mcp --confine` only reads inside --data-dir; copy the files there or restart without --confine";
 
-/// Largest number of path segments accepted in a glob pattern.
+const MAX_SYMLINK_HOPS: u8 = 40;
 const MAX_GLOB_SEGMENTS: usize = 256;
 
 /// Outcome of resolving one `predict_batch` path entry under [`PathPolicy`].
@@ -36,60 +37,37 @@ pub struct PathPolicy {
 }
 
 impl PathPolicy {
-    /// Resolves `input` for reading: relative to `data_dir`, and with `confine` canonicalised and checked. The
-    /// result is absolute when `data_dir` is.
-    pub fn resolve(&self, input: &str) -> Result<PathBuf, Error> {
+    fn join_input(&self, input: &str) -> Result<PathBuf, Error> {
         if input.trim().is_empty() {
             return Err(invalid_arguments("path must not be empty"));
         }
         let p = Path::new(input);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) };
+        Ok(if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) })
+    }
+
+    /// Resolves `input` for reading: relative to `data_dir`, canonicalized and confined when `confine` is set.
+    pub fn resolve(&self, input: &str) -> Result<PathBuf, Error> {
+        let joined = self.join_input(input)?;
         if !self.confine {
             return Ok(joined);
         }
-        let canon = std::fs::canonicalize(&joined).map_err(|_| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "path_not_found",
-                format!("{} does not exist", folo_api::json::path(&joined)),
-            )
-        })?;
-        self.check_inside(&canon)?;
+        let canon = std::fs::canonicalize(&joined).map_err(|_| missing_path_err(&joined))?;
+        outside_error(&self.canonical_root()?, &canon)?;
         Ok(canon)
     }
 
-    /// Resolves one `predict_batch` path entry: empty paths and paths escaping `--data-dir` (existing or missing,
-    /// including broken symlinks pointing outside) fail the whole call; missing paths inside `--data-dir` return
-    /// [`BatchPath::Missing`] so they are recorded in `failed[]` rather than aborting the batch.
+    /// Resolves one `predict_batch` path entry: escaping paths fail the call; missing confined paths return
+    /// [`BatchPath::Missing`].
     pub fn resolve_for_batch(&self, input: &str) -> Result<BatchPath, Error> {
-        if input.trim().is_empty() {
-            return Err(invalid_arguments("path must not be empty"));
-        }
-        let p = Path::new(input);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) };
+        let joined = self.join_input(input)?;
         if !self.confine {
             return Ok(BatchPath::Ready(joined));
         }
         let root = self.canonical_root()?;
-        if let Ok(canon) = std::fs::canonicalize(&joined) {
-            outside_error(&root, &canon)?;
-            return Ok(BatchPath::Ready(canon));
-        }
-        match resolve_nonexistent(&joined, 0) {
-            Some(target) => outside_error(&root, &target)?,
-            None => return Err(path_outside_error(&root, &joined)),
-        }
-        Ok(BatchPath::Missing(Error::new(
-            StatusCode::NOT_FOUND,
-            "path_not_found",
-            format!("{} does not exist", folo_api::json::path(&joined)),
-        )))
-    }
-
-    /// With `confine`, fails with `path_outside_data_dir` unless the canonical path `canon` is inside the canonical
-    /// data dir.
-    fn check_inside(&self, canon: &Path) -> Result<(), Error> {
-        outside_error(&self.canonical_root()?, canon)
+        Ok(match check_confined(&root, &joined)? {
+            Some(canon) => BatchPath::Ready(canon),
+            None => BatchPath::Missing(missing_path_err(&joined)),
+        })
     }
 
     /// The canonical data dir (created if missing).
@@ -99,25 +77,15 @@ impl PathPolicy {
             .map_err(|e| Error::internal(format!("data dir {}: {e}", folo_api::json::path(&self.data_dir))))
     }
 
-    /// With `confine`, fails with `path_outside_data_dir` unless `dir` (which may not exist yet; symlinks and
-    /// junctions along its existing ancestors are resolved) lies inside the canonical data dir.
+    /// With `confine`, fails unless `dir` (which may not exist yet) resolves inside the canonical data dir.
     pub fn check_dir_inside(&self, dir: &Path) -> Result<(), Error> {
         if !self.confine {
             return Ok(());
         }
-        let root = self.canonical_root()?;
-        if let Ok(canon) = std::fs::canonicalize(dir) {
-            return outside_error(&root, &canon);
-        }
-        match resolve_nonexistent(dir, 0) {
-            Some(target) => outside_error(&root, &target),
-            None => Err(path_outside_error(&root, dir)),
-        }
+        check_confined(&self.canonical_root()?, dir).map(|_| ())
     }
 
-    /// With `confine`, fails closed with `path_outside_data_dir` unless `path` can be canonicalized locally and
-    /// lies inside the canonical data dir. Used where an unresolvable path (permission denied, separate mount
-    /// namespace) must never bypass confinement.
+    /// With `confine`, fails closed unless `path` canonicalizes locally inside the canonical data dir.
     pub fn check_existing_inside(&self, path: &Path) -> Result<PathBuf, Error> {
         let root = self.canonical_root()?;
         if !self.confine {
@@ -128,40 +96,24 @@ impl PathPolicy {
         Ok(canon)
     }
 
-    /// With `confine`, checks `path` whenever an entry exists at `path` (including dangling symlinks or
-    /// unreadable symlink targets, detected via `symlink_metadata`), failing closed unless its resolved target
-    /// lies inside the canonical data dir. Truly absent paths (`NotFound`) are skipped.
+    /// With `confine`, checks `path` whenever an entry exists (including dangling symlinks); skips `NotFound`
+    /// and fails closed on other metadata errors (e.g. `PermissionDenied`).
     pub fn check_path_if_present(&self, path: &Path) -> Result<(), Error> {
         if !self.confine {
             return Ok(());
         }
         let root = self.canonical_root()?;
         match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                if let Ok(canon) = std::fs::canonicalize(path) {
-                    outside_error(&root, &canon)
-                } else {
-                    match resolve_nonexistent(path, 0) {
-                        Some(target) => outside_error(&root, &target),
-                        None => Err(path_outside_error(&root, path)),
-                    }
-                }
-            }
+            Ok(_) => check_confined(&root, path).map(|_| ()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            // PermissionDenied or other metadata errors on an existing parent/entry fail closed.
             Err(_) => {
-                if let Ok(canon) = std::fs::canonicalize(path) {
-                    outside_error(&root, &canon)
-                } else {
-                    Err(path_outside_error(&root, path))
-                }
+                let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(&root, path))?;
+                outside_error(&root, &canon)
             }
         }
     }
 
-    /// With `confine`, checks that every existing path in `files` resolves (symlinks and junctions followed) inside
-    /// the data dir. Paths that cannot be resolved (missing, or not a valid name on this OS) are skipped: they cannot
-    /// be read either.
+    /// With `confine`, verifies every resolvable path in `files` lies inside the data dir.
     pub fn check_files<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> Result<(), Error> {
         if !self.confine {
             return Ok(());
@@ -175,14 +127,8 @@ impl PathPolicy {
         Ok(())
     }
 
-    /// Expands a glob into at most [`MAX_BATCH`] files (sorted), each checked like [`PathPolicy::resolve`].
-    ///
-    /// Relative patterns resolve `self.data_dir` natively and apply the caller's glob below it, so metacharacters
-    /// or differing letter case in `data_dir`'s name and traverse-only parent folders never break matching.
-    /// With `confine`, directory boundaries are enforced before enumerating any directory for both relative and
-    /// absolute patterns, so an outside pattern fails with `path_outside_data_dir` whether or not anything matches.
-    /// `**` matches zero or more directories and a terminal `**` matches all files beneath it, identically for
-    /// relative and absolute patterns. Duplicate symlink aliases are preserved and counted toward [`MAX_BATCH`].
+    /// Expands a glob into at most [`MAX_BATCH`] sorted files, enforcing `--confine` boundaries before
+    /// enumerating any directory.
     pub fn expand_glob(&self, pattern: &str) -> Result<Vec<PathBuf>, Error> {
         if pattern.trim().is_empty() {
             return Err(invalid_arguments("glob must not be empty"));
@@ -190,27 +136,20 @@ impl PathPolicy {
         glob::Pattern::new(pattern)
             .map_err(|e| invalid_arguments(format!("glob `{pattern}` is invalid: {e}")))?;
         let parsed = parse_glob(&self.data_dir, pattern)?;
-        let root = if self.confine { Some(self.canonical_root()?) } else { None };
+        let root = self.confine.then(|| self.canonical_root()).transpose()?;
         let first_wild = parsed
             .segs
             .iter()
             .position(|s| matches!(s, Seg::Pattern(_) | Seg::GlobStar))
             .unwrap_or(parsed.segs.len());
-        let static_segs = &parsed.segs[..first_wild];
-        let wild_segs = &parsed.segs[first_wild..];
+        let (static_segs, wild_segs) = parsed.segs.split_at(first_wild);
 
         let base = resolve_static_prefix(&parsed, static_segs, root.as_deref())?;
-        if base.crossed_missing_dir || !base.exists {
-            return Ok(Vec::new());
-        }
-        if parsed.trailing_sep && root.is_none() {
+        if base.crossed_missing_dir || !base.exists || (parsed.trailing_sep && root.is_none()) {
             return Ok(Vec::new());
         }
         if wild_segs.is_empty() {
-            if parsed.trailing_sep {
-                return Ok(Vec::new());
-            }
-            return if base.dir.is_file() { Ok(vec![base.dir]) } else { Ok(Vec::new()) };
+            return Ok(if !parsed.trailing_sep && base.dir.is_file() { vec![base.dir] } else { Vec::new() });
         }
         if !base.dir.is_dir() {
             return Ok(Vec::new());
@@ -231,101 +170,105 @@ impl PathPolicy {
     }
 }
 
-/// Strips a Windows drive or UNC `\\?\` verbatim prefix before `Path::components()` so `.`, `..`, and `/` are
-/// parsed identically to normal paths (while `Component::RootDir` re-canonicalizes back to `\\?\`).
+/// Checks `path` against `root`: returns `Ok(Some(canon))` if it canonicalizes inside `root`, `Ok(None)` if it
+/// does not exist yet but resolves inside `root`, or `Err(path_outside_data_dir)` if it escapes or cannot resolve.
+fn check_confined(root: &Path, path: &Path) -> Result<Option<PathBuf>, Error> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        outside_error(root, &canon)?;
+        return Ok(Some(canon));
+    }
+    let target = resolve_nonexistent(path, 0).ok_or_else(|| path_outside_error(root, path))?;
+    outside_error(root, &target)?;
+    Ok(None)
+}
+
+fn missing_path_err(path: &Path) -> Error {
+    Error::new(
+        StatusCode::NOT_FOUND,
+        "path_not_found",
+        format!("{} does not exist", folo_api::json::path(path)),
+    )
+}
+
+/// Strips a Windows drive or UNC `\\?\` verbatim prefix before `Path::components()` so `.`, `..`, and `/` parse
+/// identically to normal paths.
 fn normalize_verbatim_for_components(p: &Path) -> PathBuf {
     #[cfg(windows)]
-    {
-        if let Some(s) = p.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
-                return PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                let bytes = rest.as_bytes();
-                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                    return PathBuf::from(rest);
-                }
+    if let Some(s) = p.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
             }
         }
     }
     p.to_path_buf()
 }
 
-/// Resolves a path that failed `std::fs::canonicalize` left-to-right so symlinks and Windows junctions
-/// (including broken ones) are followed before `..` and confinement checks never leak existence of files
-/// outside `--data-dir`.
+fn step_canon_parent(cur: &mut PathBuf, missing: &mut bool) {
+    let _ = cur.pop();
+    if let Ok(canon) = std::fs::canonicalize(&*cur) {
+        *cur = canon;
+        *missing = false;
+    } else {
+        *missing = true;
+    }
+}
+
+/// Appends one literal segment to `cur`, following symlinks and Windows junctions when `!missing`.
+/// Returns `None` if a symlink cannot be resolved safely (e.g. cycle or unreadable symlink target).
+fn step_confined_literal(cur: &mut PathBuf, missing: &mut bool, part: &OsStr, depth: u8) -> Option<()> {
+    cur.push(part);
+    if !*missing {
+        if let Ok(canon) = std::fs::canonicalize(&*cur) {
+            *cur = canon;
+        } else if let Ok(target) = std::fs::read_link(&*cur) {
+            let next = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().unwrap_or(Path::new("")).join(target)
+            };
+            *cur = resolve_nonexistent(&next, depth + 1)?;
+            *missing = !cur.exists();
+        } else if std::fs::symlink_metadata(&*cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        } else {
+            *missing = true;
+        }
+    }
+    Some(())
+}
+
+/// Resolves a path that failed `canonicalize` left-to-right so symlinks and Windows junctions (live or broken)
+/// are followed before `..`.
 pub(crate) fn resolve_nonexistent(p: &Path, depth: u8) -> Option<PathBuf> {
     if depth >= MAX_SYMLINK_HOPS || p.as_os_str().is_empty() {
         return None;
     }
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let decomposed = normalize_verbatim_for_components(&abs);
-    let mut cur = PathBuf::new();
-    let mut missing = false;
-    for c in decomposed.components() {
+    let (mut cur, mut missing) = (PathBuf::new(), false);
+    for c in normalize_verbatim_for_components(&abs).components() {
         match c {
             Component::CurDir => {}
+            Component::Normal(part) if part == "." => {}
             Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
             Component::RootDir => {
                 cur.push(Component::RootDir);
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
-                    missing = false;
+                    (cur, missing) = (canon, false);
                 } else {
                     missing = true;
                 }
             }
-            Component::ParentDir => {
-                // When `!missing`, `cur` is already canonical (no symlinks remain), so popping avoids Win32
-                // rejecting `..` after a `\\?\` verbatim prefix while preserving symlink-before-`..` semantics.
-                let _ = cur.pop();
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
-                    missing = false;
-                } else {
-                    missing = true;
-                }
-            }
-            Component::Normal(part) => {
-                if part == "." {
-                    continue;
-                }
-                if part == ".." {
-                    let _ = cur.pop();
-                    if let Ok(canon) = std::fs::canonicalize(&cur) {
-                        cur = canon;
-                        missing = false;
-                    } else {
-                        missing = true;
-                    }
-                    continue;
-                }
-                cur.push(part);
-                if !missing {
-                    if let Ok(canon) = std::fs::canonicalize(&cur) {
-                        cur = canon;
-                    } else if let Ok(target) = std::fs::read_link(&cur) {
-                        // `read_link` resolves both symlinks and Windows directory junctions.
-                        let next = if target.is_absolute() {
-                            target
-                        } else {
-                            cur.parent().unwrap_or(Path::new("")).join(target)
-                        };
-                        cur = resolve_nonexistent(&next, depth + 1)?;
-                        missing = !cur.exists();
-                    } else if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                        return None;
-                    } else {
-                        missing = true;
-                    }
-                }
-            }
+            Component::ParentDir => step_canon_parent(&mut cur, &mut missing),
+            Component::Normal(part) if part == ".." => step_canon_parent(&mut cur, &mut missing),
+            Component::Normal(part) => step_confined_literal(&mut cur, &mut missing, part, depth)?,
         }
     }
-    if cur.as_os_str().is_empty() {
-        return None;
-    }
-    if missing && !cur.ancestors().skip(1).any(Path::exists) {
+    if cur.as_os_str().is_empty() || (missing && !cur.ancestors().skip(1).any(Path::exists)) {
         return None;
     }
     Some(cur)
@@ -345,8 +288,6 @@ struct ParsedGlob {
     segs: Vec<Seg>,
 }
 
-/// Decodes a glob path segment whose only metacharacters are single-character bracket escapes (`[[]`, `[]]`,
-/// `[*]`, `[?]`) produced by `glob::Pattern::escape` into its literal name; returns `None` for true wildcards.
 fn unescape_glob_literal(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -369,8 +310,7 @@ fn unescape_glob_literal(raw: &str) -> Option<String> {
 fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
     let trailing_sep = pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\'));
     let mut comps = Path::new(pattern).components().peekable();
-    let mut prefix_path = PathBuf::new();
-    let mut has_prefix_or_root = false;
+    let (mut prefix_path, mut has_prefix_or_root) = (PathBuf::new(), false);
     if let Some(Component::Prefix(p)) = comps.peek().copied() {
         prefix_path.push(p.as_os_str());
         comps.next();
@@ -387,18 +327,20 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
         data_dir.to_path_buf()
     };
 
-    let mut segs = Vec::new();
-    let mut raw_count = 0usize;
+    let (mut segs, mut raw_count) = (Vec::new(), 0usize);
+    let mut bump = || -> Result<(), Error> {
+        raw_count += 1;
+        (raw_count <= MAX_GLOB_SEGMENTS).then_some(()).ok_or_else(|| {
+            invalid_arguments(format!(
+                "glob `{pattern}` has too many path segments (max {MAX_GLOB_SEGMENTS})"
+            ))
+        })
+    };
     for comp in comps {
         match comp {
-            Component::CurDir => continue,
+            Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
             Component::ParentDir => {
-                raw_count += 1;
-                if raw_count > MAX_GLOB_SEGMENTS {
-                    return Err(invalid_arguments(format!(
-                        "glob `{pattern}` has too many path segments (max {MAX_GLOB_SEGMENTS})"
-                    )));
-                }
+                bump()?;
                 segs.push(Seg::Parent);
             }
             Component::Normal(os) => {
@@ -406,12 +348,7 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
                 if raw == "." {
                     continue;
                 }
-                raw_count += 1;
-                if raw_count > MAX_GLOB_SEGMENTS {
-                    return Err(invalid_arguments(format!(
-                        "glob `{pattern}` has too many path segments (max {MAX_GLOB_SEGMENTS})"
-                    )));
-                }
+                bump()?;
                 if raw == ".." {
                     segs.push(Seg::Parent);
                 } else if raw == "**" {
@@ -426,17 +363,14 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
                     if let Some(lit) = unescape_glob_literal(&raw) {
                         segs.push(Seg::Literal(OsString::from(lit)));
                     } else {
-                        segs.push(Seg::Pattern(
-                            glob::Pattern::new(&raw).map_err(|e| {
-                                invalid_arguments(format!("glob `{pattern}` is invalid: {e}"))
-                            })?,
-                        ));
+                        let pat = glob::Pattern::new(&raw)
+                            .map_err(|e| invalid_arguments(format!("glob `{pattern}` is invalid: {e}")))?;
+                        segs.push(Seg::Pattern(pat));
                     }
                 } else {
                     segs.push(Seg::Literal(os.to_os_string()));
                 }
             }
-            Component::Prefix(_) | Component::RootDir => {}
         }
     }
     Ok(ParsedGlob { start_dir, has_prefix_or_root, trailing_sep, segs })
@@ -454,8 +388,7 @@ fn resolve_static_prefix(
     root: Option<&Path>,
 ) -> Result<StaticBase, Error> {
     let Some(root) = root else {
-        let mut cur = parsed.start_dir.clone();
-        let mut crossed_missing_dir = false;
+        let (mut cur, mut crossed_missing_dir) = (parsed.start_dir.clone(), false);
         for seg in static_segs {
             match seg {
                 Seg::Literal(lit) => cur.push(lit),
@@ -487,24 +420,8 @@ fn resolve_static_prefix(
     for seg in static_segs {
         match seg {
             Seg::Literal(lit) => {
-                cur.push(lit);
-                if !missing {
-                    if let Ok(canon) = std::fs::canonicalize(&cur) {
-                        cur = canon;
-                    } else if let Ok(target) = std::fs::read_link(&cur) {
-                        let next = if target.is_absolute() {
-                            target
-                        } else {
-                            cur.parent().unwrap_or(Path::new("")).join(target)
-                        };
-                        cur = resolve_nonexistent(&next, 1).ok_or_else(|| path_outside_error(root, &cur))?;
-                        missing = !cur.exists();
-                    } else if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                        return Err(path_outside_error(root, &cur));
-                    } else {
-                        missing = true;
-                    }
-                }
+                step_confined_literal(&mut cur, &mut missing, lit, 0)
+                    .ok_or_else(|| path_outside_error(root, &cur))?;
                 if !parsed.has_prefix_or_root {
                     outside_error(root, &cur)?;
                 }
@@ -517,13 +434,7 @@ fn resolve_static_prefix(
                 if missing || !cur.is_dir() {
                     crossed_missing_dir = true;
                 }
-                let _ = cur.pop();
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
-                    missing = false;
-                } else {
-                    missing = true;
-                }
+                step_canon_parent(&mut cur, &mut missing);
                 outside_error(root, &cur)?;
             }
             Seg::GlobStar | Seg::Pattern(_) => unreachable!("static prefix has no wildcards"),
@@ -533,37 +444,33 @@ fn resolve_static_prefix(
     Ok(StaticBase { dir: cur, exists: !missing, crossed_missing_dir })
 }
 
-fn is_verbatim(path: &Path) -> bool {
-    cfg!(windows) && path.as_os_str().to_string_lossy().starts_with(r"\\?\")
-}
-
 fn step_unconfined_parent(cur: &mut PathBuf) {
-    if is_verbatim(cur) {
+    if cfg!(windows) && cur.as_os_str().to_string_lossy().starts_with(r"\\?\") {
         let _ = cur.pop();
     } else {
         cur.push("..");
     }
 }
 
-/// Under `--confine`, rejects any symlink or Windows directory junction (live or dangling) whose resolved
-/// target escapes `root`.
 fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> {
     if std::fs::read_link(path).is_ok()
         || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
     {
-        match std::fs::canonicalize(path).ok().or_else(|| resolve_nonexistent(path, 0)) {
-            Some(target) => outside_error(root, &target)?,
-            None => return Err(path_outside_error(root, path)),
-        }
+        check_confined(root, path)?;
     }
     Ok(())
+}
+
+fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> {
+    let mut names: Vec<OsString> =
+        std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    names.sort();
+    Some(names)
 }
 
 struct Frame {
     dir: PathBuf,
     seg_idx: usize,
-    /// Canonical directories on the active branch of the current `Seg::GlobStar` segment (empty outside `**`),
-    /// reclaimed automatically when each frame completes.
     star_ancestors: Vec<PathBuf>,
 }
 
@@ -572,60 +479,42 @@ struct GlobWalker<'a> {
     pattern: &'a str,
     trailing_sep: bool,
     opts: glob::MatchOptions,
-    /// Visited `(traversed_dir, seg_idx)` states, preventing redundant multi-`**` traversal while keeping
-    /// distinct symlink aliases separate.
     visited: HashSet<(PathBuf, usize)>,
     seen: HashSet<PathBuf>,
     out: Vec<PathBuf>,
 }
 
 impl GlobWalker<'_> {
-    /// Checks confinement (before any directory enumeration) and optional symlink-cycle protection when entering a
-    /// directory. Keeps the traversed path `next` so duplicate symlink aliases remain distinct in `seen` and count
-    /// toward [`MAX_BATCH`].
     fn enter_dir(
         &mut self,
         next: PathBuf,
         star_ancestors: Option<&[PathBuf]>,
     ) -> Result<Option<(PathBuf, PathBuf)>, Error> {
-        if let Some(root) = self.root {
-            match std::fs::canonicalize(&next) {
-                Ok(canon) => {
-                    outside_error(root, &canon)?;
-                    if !canon.is_dir() {
-                        return Ok(None);
-                    }
-                    if star_ancestors.is_some_and(|anc| anc.iter().any(|a| a == &canon)) {
-                        return Ok(None);
-                    }
-                    Ok(Some((next, canon)))
-                }
-                Err(_) => {
-                    match resolve_nonexistent(&next, 0) {
-                        Some(target) => outside_error(root, &target)?,
-                        None => return Err(path_outside_error(root, &next)),
-                    }
-                    Ok(None)
-                }
+        let canon = if let Some(root) = self.root {
+            let Some(canon) = check_confined(root, &next)? else { return Ok(None) };
+            if !canon.is_dir() {
+                return Ok(None);
             }
+            canon
         } else {
             if !next.is_dir() {
                 return Ok(None);
             }
             let Ok(canon) = std::fs::canonicalize(&next) else { return Ok(None) };
-            if star_ancestors.is_some_and(|anc| anc.iter().any(|a| a == &canon)) {
-                return Ok(None);
-            }
-            Ok(Some((next, canon)))
+            canon
+        };
+        if star_ancestors.is_some_and(|anc| anc.iter().any(|a| a == &canon)) {
+            return Ok(None);
         }
+        Ok(Some((next, canon)))
     }
 
     fn enter_parent(&mut self, dir: &Path) -> Result<Option<PathBuf>, Error> {
         if let Some(root) = self.root {
-            let mut canon = match std::fs::canonicalize(dir) {
-                Ok(c) => c,
-                Err(_) => resolve_nonexistent(dir, 0).ok_or_else(|| path_outside_error(root, dir))?,
-            };
+            let mut canon = std::fs::canonicalize(dir)
+                .ok()
+                .or_else(|| resolve_nonexistent(dir, 0))
+                .ok_or_else(|| path_outside_error(root, dir))?;
             let _ = canon.pop();
             outside_error(root, &canon)?;
             Ok(canon.is_dir().then_some(canon))
@@ -637,41 +526,36 @@ impl GlobWalker<'_> {
     }
 
     fn push_file(&mut self, path: PathBuf) -> Result<(), Error> {
-        if let Some(root) = self.root {
+        let (key, value) = if let Some(root) = self.root {
             match std::fs::canonicalize(&path) {
                 Ok(canon) => {
                     outside_error(root, &canon)?;
                     if !canon.is_file() {
                         return Ok(());
                     }
-                    if !self.seen.insert(path) {
-                        return Ok(());
-                    }
-                    if self.out.len() == MAX_BATCH {
-                        return Err(too_many_inputs(format!(
-                            "glob `{}` matches more than {MAX_BATCH} files",
-                            self.pattern
-                        )));
-                    }
-                    self.out.push(canon);
+                    (path, canon)
                 }
-                Err(_) => check_link_confined(root, &path)?,
+                Err(_) => {
+                    check_link_confined(root, &path)?;
+                    return Ok(());
+                }
             }
         } else {
             if !path.is_file() {
                 return Ok(());
             }
-            if !self.seen.insert(path.clone()) {
-                return Ok(());
-            }
-            if self.out.len() == MAX_BATCH {
-                return Err(too_many_inputs(format!(
-                    "glob `{}` matches more than {MAX_BATCH} files",
-                    self.pattern
-                )));
-            }
-            self.out.push(path);
+            (path.clone(), path)
+        };
+        if !self.seen.insert(key) {
+            return Ok(());
         }
+        if self.out.len() == MAX_BATCH {
+            return Err(too_many_inputs(format!(
+                "glob `{}` matches more than {MAX_BATCH} files",
+                self.pattern
+            )));
+        }
+        self.out.push(value);
         Ok(())
     }
 
@@ -688,51 +572,44 @@ impl GlobWalker<'_> {
                 continue;
             }
             let is_last = frame.seg_idx + 1 == segs.len();
+            let push_next = |stack: &mut Vec<Frame>, dir: PathBuf| {
+                stack.push(Frame { dir, seg_idx: frame.seg_idx + 1, star_ancestors: Vec::new() });
+            };
             match &segs[frame.seg_idx] {
                 Seg::Literal(lit) => {
                     let next = frame.dir.join(lit);
                     if is_last && !self.trailing_sep {
                         self.push_file(next)?;
                     } else if let Some((dir, _)) = self.enter_dir(next, None)? {
-                        stack.push(Frame { dir, seg_idx: frame.seg_idx + 1, star_ancestors: Vec::new() });
+                        push_next(&mut stack, dir);
                     }
                 }
                 Seg::Parent => {
                     if let Some(dir) = self.enter_parent(&frame.dir)?
                         && !is_last
                     {
-                        stack.push(Frame { dir, seg_idx: frame.seg_idx + 1, star_ancestors: Vec::new() });
+                        push_next(&mut stack, dir);
                     }
                 }
                 Seg::Pattern(pat) => {
-                    let Ok(rd) = std::fs::read_dir(&frame.dir) else { continue };
-                    let mut names: Vec<OsString> = rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
-                    names.sort();
-                    if is_last && !self.trailing_sep {
-                        for name in names {
-                            if pat.matches_with(&name.to_string_lossy(), self.opts) {
-                                self.push_file(frame.dir.join(name))?;
-                            }
+                    let Some(names) = sorted_dir_names(&frame.dir) else { continue };
+                    let mut next_frames = Vec::new();
+                    for name in names {
+                        if !pat.matches_with(&name.to_string_lossy(), self.opts) {
+                            continue;
                         }
-                    } else {
-                        let mut next_frames = Vec::new();
-                        for name in names {
-                            if !pat.matches_with(&name.to_string_lossy(), self.opts) {
-                                continue;
-                            }
-                            let next = frame.dir.join(name);
-                            if let Some((dir, _)) = self.enter_dir(next, None)? {
-                                next_frames.push(Frame {
-                                    dir,
-                                    seg_idx: frame.seg_idx + 1,
-                                    star_ancestors: Vec::new(),
-                                });
-                            }
-                        }
-                        for f in next_frames.into_iter().rev() {
-                            stack.push(f);
+                        let next = frame.dir.join(name);
+                        if is_last && !self.trailing_sep {
+                            self.push_file(next)?;
+                        } else if let Some((dir, _)) = self.enter_dir(next, None)? {
+                            next_frames.push(Frame {
+                                dir,
+                                seg_idx: frame.seg_idx + 1,
+                                star_ancestors: Vec::new(),
+                            });
                         }
                     }
+                    stack.extend(next_frames.into_iter().rev());
                 }
                 Seg::GlobStar => {
                     let mut star_anc = frame.star_ancestors;
@@ -741,18 +618,12 @@ impl GlobWalker<'_> {
                     {
                         star_anc.push(canon);
                     }
-                    let Ok(rd) = std::fs::read_dir(&frame.dir) else {
+                    let Some(names) = sorted_dir_names(&frame.dir) else {
                         if !is_last {
-                            stack.push(Frame {
-                                dir: frame.dir,
-                                seg_idx: frame.seg_idx + 1,
-                                star_ancestors: Vec::new(),
-                            });
+                            push_next(&mut stack, frame.dir);
                         }
                         continue;
                     };
-                    let mut names: Vec<OsString> = rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
-                    names.sort();
                     let mut next_frames = Vec::new();
                     for name in names {
                         let next = frame.dir.join(name);
@@ -775,15 +646,9 @@ impl GlobWalker<'_> {
                             }
                         }
                     }
-                    for f in next_frames.into_iter().rev() {
-                        stack.push(f);
-                    }
+                    stack.extend(next_frames.into_iter().rev());
                     if !is_last {
-                        stack.push(Frame {
-                            dir: frame.dir,
-                            seg_idx: frame.seg_idx + 1,
-                            star_ancestors: Vec::new(),
-                        });
+                        push_next(&mut stack, frame.dir);
                     }
                 }
             }
@@ -796,20 +661,13 @@ fn path_outside_error(root: &Path, path: &Path) -> Error {
     Error::new(
         StatusCode::FORBIDDEN,
         "path_outside_data_dir",
-        format!(
-            "{} is outside the data dir {}",
-            folo_api::json::path(path),
-            folo_api::json::path(root)
-        ),
+        format!("{} is outside the data dir {}", folo_api::json::path(path), folo_api::json::path(root)),
     )
-    .hint("`folo mcp --confine` only reads inside --data-dir; copy the files there or restart without --confine")
+    .hint(CONFINE_HINT)
 }
 
 fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
-    if canon.starts_with(root) {
-        return Ok(());
-    }
-    Err(path_outside_error(root, canon))
+    if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) }
 }
 
 /// `too_many_inputs`.

@@ -1,5 +1,4 @@
-//! Prompts (docs/MCP.md "Prompts"): `train_on_folder`, `label_folder` and `diagnose_run`. Retrieval only builds
-//! messages: it never starts jobs or touches files.
+//! Prompts (docs/MCP.md "Prompts"): `train_on_folder`, `label_folder`, and `diagnose_run`.
 
 use folo_server::store::{LogsQuery, MetricsQuery};
 use rmcp::ErrorData as McpError;
@@ -9,7 +8,11 @@ use serde_json::json;
 use crate::server::Inner;
 use crate::tools::{self, NotFoundTarget};
 
-/// The prompts a server lists (`train_on_folder` and `label_folder` change state, so read-only servers hide them).
+fn prompt_arg(name: &str, desc: &str, required: bool) -> PromptArgument {
+    PromptArgument::new(name).with_description(desc).with_required(required)
+}
+
+/// The prompts a server lists (read-only servers hide `train_on_folder` and `label_folder`).
 pub fn list(read_only: bool) -> Vec<Prompt> {
     let mut out = Vec::new();
     if !read_only {
@@ -17,38 +20,24 @@ pub fn list(read_only: bool) -> Vec<Prompt> {
             "train_on_folder",
             Some("Register a dataset folder, choose a model scale and image size from its stats and the devices, and train."),
             Some(vec![
-                PromptArgument::new("folder_path")
-                    .with_description("The dataset folder (YOLO or COCO), absolute or relative to --data-dir.")
-                    .with_required(true),
-                PromptArgument::new("goal")
-                    .with_description("Free text, e.g. \"fast on CPU\" or \"best accuracy\".")
-                    .with_required(false),
+                prompt_arg("folder_path", "The dataset folder (YOLO or COCO), absolute or relative to --data-dir.", true),
+                prompt_arg("goal", "Free text, e.g. \"fast on CPU\" or \"best accuracy\".", false),
             ]),
         ));
-    }
-    if !read_only {
         out.push(Prompt::new(
             "label_folder",
             Some("Label a folder of unlabeled images with a coding agent, review the boxes, export a dataset and train."),
             Some(vec![
-                PromptArgument::new("folder_path")
-                    .with_description("The folder of images on the server's machine, absolute or relative to --data-dir.")
-                    .with_required(true),
-                PromptArgument::new("classes")
-                    .with_description("The classes to find, comma-separated, e.g. \"car, person\".")
-                    .with_required(true),
-                PromptArgument::new("instructions")
-                    .with_description("What counts as each class and what to skip, in the user's words.")
-                    .with_required(false),
+                prompt_arg("folder_path", "The folder of images on the server's machine, absolute or relative to --data-dir.", true),
+                prompt_arg("classes", "The classes to find, comma-separated, e.g. \"car, person\".", true),
+                prompt_arg("instructions", "What counts as each class and what to skip, in the user's words.", false),
             ]),
         ));
     }
     out.push(Prompt::new(
         "diagnose_run",
         Some("Summarise a run's metrics and logs and propose a concrete TrainConfig change."),
-        Some(vec![
-            PromptArgument::new("run_id").with_description("The run to diagnose.").with_required(true),
-        ]),
+        Some(vec![prompt_arg("run_id", "The run to diagnose.", true)]),
     ));
     out
 }
@@ -57,16 +46,21 @@ fn arg(req: &GetPromptRequestParams, name: &str) -> Option<String> {
     req.arguments.as_ref()?.get(name)?.as_str().map(str::to_string).filter(|s| !s.trim().is_empty())
 }
 
-fn missing(prompt: &str, name: &str) -> McpError {
-    McpError::invalid_params(format!("prompt `{prompt}` needs the `{name}` argument"), None)
+fn req_arg(req: &GetPromptRequestParams, prompt: &str, name: &str) -> Result<String, McpError> {
+    arg(req, name).ok_or_else(|| {
+        McpError::invalid_params(format!("prompt `{prompt}` needs the `{name}` argument"), None)
+    })
+}
+
+fn prompt_ok(desc: impl Into<String>, text: String) -> Result<GetPromptResult, McpError> {
+    Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description(desc))
 }
 
 /// `prompts/get`.
 pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPromptResult, McpError> {
     match req.name.as_ref() {
         "train_on_folder" if !inner.opts.read_only => {
-            let folder = arg(&req, "folder_path").ok_or_else(|| missing("train_on_folder", "folder_path"))?;
-            let goal = arg(&req, "goal");
+            let folder = req_arg(&req, "train_on_folder", "folder_path")?;
             let folder_json = serde_json::to_string(&folder).expect("strings serialize");
             let mut text = format!(
                 "Train a FOLO object detector on the dataset folder {folder_json}.\n\n\
@@ -82,23 +76,22 @@ pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPrompt
                  `run_status` (or subscribe to `folo://runs/{{run_id}}`).\n\
                  6. Explain your choices to the user in two or three sentences."
             );
-            if let Some(g) = goal {
+            if let Some(g) = arg(&req, "goal") {
                 text.push_str(&format!(
                     "\n\nThe user's goal: {g}. Let it guide the scale, image size and epochs."
                 ));
             }
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description("Register a folder and train on it"))
+            prompt_ok("Register a folder and train on it", text)
         }
         "label_folder" if !inner.opts.read_only => {
-            let folder = arg(&req, "folder_path").ok_or_else(|| missing("label_folder", "folder_path"))?;
-            let classes = arg(&req, "classes").ok_or_else(|| missing("label_folder", "classes"))?;
-            let classes: Vec<&str> = classes.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
-            let instructions = arg(&req, "instructions").unwrap_or_default();
+            let folder = req_arg(&req, "label_folder", "folder_path")?;
+            let raw_classes = req_arg(&req, "label_folder", "classes")?;
+            let classes: Vec<&str> =
+                raw_classes.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
             let create = json!({
                 "name": std::path::Path::new(&folder).file_name().and_then(|n| n.to_str()).unwrap_or("images"),
                 "classes": classes,
-                "instructions": instructions,
+                "instructions": arg(&req, "instructions").unwrap_or_default(),
                 "paths": [folder],
             });
             let text = format!(
@@ -127,11 +120,10 @@ pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPrompt
                  for picking a scale and image size), and tell the user the tokens used (`label_status` tokens), \
                  how many boxes you corrected, and the run id."
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description("Label a folder, review, export and train"))
+            prompt_ok("Label a folder, review, export and train", text)
         }
         "diagnose_run" => {
-            let run_id = arg(&req, "run_id").ok_or_else(|| missing("diagnose_run", "run_id"))?;
+            let run_id = req_arg(&req, "diagnose_run", "run_id")?;
             let id = run_id.clone();
             let (run, metrics, logs) = match inner
                 .blocking(move |s| {
@@ -150,28 +142,22 @@ pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPrompt
                     return Err(McpError::invalid_params(msg, Some(json!({ "error": e.body }))));
                 }
             };
-            // Keep the embedded summary short: every epoch's headline numbers, not the per-class rows.
             let epochs: Vec<_> = metrics
                 .epochs
                 .iter()
                 .map(|e| {
                     json!({
-                        "epoch": e.epoch,
-                        "train_loss": e.train_loss,
-                        "map50": e.val.map50,
-                        "map50_95": e.val.map50_95,
-                        "precision": e.val.precision,
-                        "recall": e.val.recall,
+                        "epoch": e.epoch, "train_loss": e.train_loss, "map50": e.val.map50,
+                        "map50_95": e.val.map50_95, "precision": e.val.precision, "recall": e.val.recall,
                     })
                 })
                 .collect();
-            let last_per_class = metrics.epochs.last().map(|e| &e.val.per_class);
             let summary = json!({
                 "run": { "id": run.id, "name": run.name, "status": run.status, "epoch": run.epoch,
                          "epochs": run.epochs, "best": run.best, "error": run.error },
                 "config": run.config,
                 "epochs": epochs,
-                "last_epoch_per_class": last_per_class,
+                "last_epoch_per_class": metrics.epochs.last().map(|e| &e.val.per_class),
                 "last_step": metrics.steps.last(),
             });
             let log: Vec<String> =
@@ -187,8 +173,7 @@ pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPrompt
                 serde_json::to_string_pretty(&summary).expect("JSON serializes"),
                 if log.is_empty() { "(none)".to_string() } else { log.join("\n") }
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description(format!("Diagnose run {run_id}")))
+            prompt_ok(format!("Diagnose run {run_id}"), text)
         }
         other => {
             let available: &[&str] = if inner.opts.read_only {

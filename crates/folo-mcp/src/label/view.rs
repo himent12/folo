@@ -1,5 +1,4 @@
-//! An image of a labeling job as an agent (or a person) checks it: its boxes outlined in class colours and
-//! numbered from 1 in list order, and ticks at round pixel steps along the edges to read coordinates off.
+//! Annotated labeling image view: class-coloured outlines, 1-based number tags, and edge pixel ticks.
 
 use std::io::Cursor;
 
@@ -7,7 +6,7 @@ use image::{Rgb, RgbImage};
 
 use crate::errors::Error;
 
-/// `--class-0` ... `--class-11` of the design system (as the sample grid uses them).
+/// `--class-0` ... `--class-11` of the design system.
 const CLASS_COLORS: [[u8; 3]; 12] = [
     [0x4c, 0xc9, 0xf0],
     [0xf7, 0x25, 0x85],
@@ -23,7 +22,7 @@ const CLASS_COLORS: [[u8; 3]; 12] = [
     [0xff, 0x5d, 0x8f],
 ];
 
-/// 3 × 5 digits, one row per entry, bit 2 = the left column.
+/// 3 × 5 digits, bit 2 = left column.
 const DIGITS: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b101, 0b101, 0b111],
     [0b010, 0b110, 0b010, 0b010, 0b111],
@@ -51,16 +50,15 @@ fn fill(img: &mut RgbImage, x1: i64, y1: i64, x2: i64, y2: i64, c: [u8; 3]) {
     }
 }
 
-/// One box to draw: its class and its corners in pixels of the view, unrounded.
+/// One box to draw: its class and unrounded corners in view pixels.
 pub type DrawBox = (u32, [f32; 4]);
 
-/// The tick spacing of a view whose long side is `long` pixels: a round step that gives at most 12 ticks.
+/// Round tick spacing giving at most 12 ticks along a side of length `long`.
 pub fn tick_step(long: u32) -> u32 {
     [10, 20, 25, 50, 100, 200, 250, 500, 1000].into_iter().find(|s| long / s <= 12).unwrap_or(1000)
 }
 
-/// Decodes the JPEG `jpeg`, scales it to `frame` (`[width, height]`) when it is another size, draws `boxes` and
-/// encodes the result as a JPEG.
+/// Decodes `jpeg`, resizes to `frame` if needed, draws `boxes`, and re-encodes as JPEG.
 pub fn render(jpeg: &[u8], frame: [u32; 2], boxes: &[DrawBox]) -> Result<Vec<u8>, Error> {
     let mut img = image::load_from_memory(jpeg)
         .map_err(|e| Error::internal(format!("decoding the image to view: {e}")))?
@@ -76,14 +74,11 @@ pub fn render(jpeg: &[u8], frame: [u32; 2], boxes: &[DrawBox]) -> Result<Vec<u8>
     Ok(out.into_inner())
 }
 
-/// Draws the ticks (every [`tick_step`] pixels on all four edges), then every box with its number from 1 (the
-/// last box on top).
+/// Draws edge pixel ticks and numbered class-coloured boxes.
 pub fn draw(img: &mut RgbImage, boxes: &[DrawBox]) {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let long = w.max(h);
-    let step = tick_step(long as u32) as i64;
-    // Ticks: white on a dark edge, so they show on any background.
-    let tick = (long / 60).max(4);
+    let (step, tick) = (tick_step(long as u32) as i64, (long / 60).max(4));
     for (along, x_axis) in [(w, true), (h, false)] {
         for v in (1..).map(|k| k * step).take_while(|v| *v < along) {
             let marks = if x_axis {
@@ -97,21 +92,19 @@ pub fn draw(img: &mut RgbImage, boxes: &[DrawBox]) {
             }
         }
     }
-    let t = (long / 400).max(2);
-    let scale = (long / 256).clamp(2, 6);
+    let (t, scale) = ((long / 400).max(2), (long / 256).clamp(2, 6));
+    let (gw, gh) = (4 * scale, 5 * scale);
     for (n, (class, corners)) in boxes.iter().enumerate() {
         let c = class_color(*class);
         let [x1, y1, x2, y2] = corners.map(|v| v.round() as i64);
-        fill(img, x1, y1, x2, y1 + t, c);
-        fill(img, x1, y2 - t, x2, y2, c);
-        fill(img, x1, y1, x1 + t, y2, c);
-        fill(img, x2 - t, y1, x2, y2, c);
-        // The number in a tag at the top-left corner: above the box when there is room, else inside it.
+        for (a, b, d, e) in
+            [(x1, y1, x2, y1 + t), (x1, y2 - t, x2, y2), (x1, y1, x1 + t, y2), (x2 - t, y1, x2, y2)]
+        {
+            fill(img, a, b, d, e, c);
+        }
         let label = (n + 1).to_string();
-        let (gw, gh) = (4 * scale, 5 * scale);
         let (tag_w, tag_h) = (label.len() as i64 * gw + scale, gh + 2 * scale);
-        let ty = if y1 - tag_h >= 0 { y1 - tag_h } else { y1 };
-        let tx = x1.min(w - tag_w).max(0);
+        let (tx, ty) = (x1.min(w - tag_w).max(0), if y1 - tag_h >= 0 { y1 - tag_h } else { y1 });
         fill(img, tx, ty, tx + tag_w, ty + tag_h, c);
         let ink = if c[0] as u32 * 299 + c[1] as u32 * 587 + c[2] as u32 * 114 > 140_000 {
             [0; 3]
@@ -119,9 +112,8 @@ pub fn draw(img: &mut RgbImage, boxes: &[DrawBox]) {
             [255; 3]
         };
         for (i, ch) in label.bytes().enumerate() {
-            let g = DIGITS[(ch - b'0') as usize];
             let gx = tx + scale + i as i64 * gw;
-            for (row, bits) in g.iter().enumerate() {
+            for (row, bits) in DIGITS[(ch - b'0') as usize].iter().enumerate() {
                 for col in 0..3 {
                     if bits & (0b100 >> col) != 0 {
                         let (x, y) = (gx + col * scale, ty + scale + row as i64 * scale);
@@ -142,27 +134,21 @@ mod tests {
         let mut img = RgbImage::from_pixel(400, 200, Rgb([10, 10, 10]));
         draw(&mut img, &[(1, [100.0, 100.0, 300.0, 180.0])]);
         let c = Rgb(class_color(1));
-        // The left and right edges, half way down the box.
-        assert_eq!(*img.get_pixel(100, 140), c);
-        assert_eq!(*img.get_pixel(299, 140), c);
-        // Inside the box nothing is drawn.
-        assert_eq!(*img.get_pixel(200, 140), Rgb([10, 10, 10]));
-        // The tag with the number sits above the top edge (y = 100).
-        assert_eq!(*img.get_pixel(101, 98), c);
-        // A tick at x = 50 (400 px wide: every 50) on the top edge.
-        assert_eq!(tick_step(400), 50);
-        assert_eq!(*img.get_pixel(50, 1), Rgb([255; 3]));
-        assert_eq!(tick_step(1024), 100);
-        let jpeg = {
-            let mut out = Cursor::new(Vec::new());
-            image::codecs::jpeg::JpegEncoder::new(&mut out).encode_image(&img).unwrap();
-            out.into_inner()
-        };
-        let drawn = render(&jpeg, [400, 200], &[]).unwrap();
-        assert_eq!(&drawn[..2], &[0xff, 0xd8]);
-        assert_eq!(image::load_from_memory(&drawn).unwrap().width(), 400);
-        // A thumbnail a pixel off the frame is scaled to it.
-        let drawn = render(&jpeg, [401, 200], &[]).unwrap();
-        assert_eq!(image::load_from_memory(&drawn).unwrap().width(), 401);
+        assert_eq!(
+            (*img.get_pixel(100, 140), *img.get_pixel(299, 140), *img.get_pixel(200, 140)),
+            (c, c, Rgb([10; 3]))
+        );
+        assert_eq!((*img.get_pixel(101, 98), *img.get_pixel(50, 1)), (c, Rgb([255; 3])));
+        assert_eq!((tick_step(400), tick_step(1024)), (50, 100));
+        let mut out = Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new(&mut out).encode_image(&img).unwrap();
+        let jpeg = out.into_inner();
+        for w in [400, 401] {
+            let drawn = render(&jpeg, [w, 200], &[]).unwrap();
+            assert_eq!(
+                (&drawn[..2], image::load_from_memory(&drawn).unwrap().width()),
+                (&[0xff, 0xd8][..], w)
+            );
+        }
     }
 }

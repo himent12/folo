@@ -36,7 +36,6 @@ impl Reply {
     }
 }
 
-/// Loopback mock API server that drains request bodies (preventing TCP RST on close) and shuts down on drop.
 struct MockApi {
     addr: SocketAddr,
     base: String,
@@ -53,13 +52,6 @@ impl MockApi {
         })
     }
 
-    fn with_body(h: impl Fn(&str, &str, usize) -> (&'static str, String) + Send + 'static) -> MockApi {
-        Self::raw(move |req, body, idx| {
-            let (st, res) = h(req, body, idx);
-            Reply::json(st, res)
-        })
-    }
-
     fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> MockApi {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -67,11 +59,10 @@ impl MockApi {
         let (recorded, done) = (Arc::clone(&log), Arc::clone(&stop));
         let handle = std::thread::spawn(move || {
             let mut idx = 0usize;
-            for stream in listener.incoming() {
+            for mut s in listener.incoming().flatten() {
                 if done.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(mut s) = stream else { continue };
                 let Some((req, body)) = read_req(&mut s) else { continue };
                 recorded.lock().unwrap().push(req.clone());
                 let reply = h(&req, &body, idx);
@@ -81,9 +72,7 @@ impl MockApi {
                     head.push_str(&format!("{hdr}\r\n"));
                 }
                 head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", reply.body.len()));
-                let _ = s.write_all(head.as_bytes());
-                let _ = s.write_all(&reply.body);
-                let _ = s.flush();
+                let _ = (s.write_all(head.as_bytes()), s.write_all(&reply.body), s.flush());
             }
         });
         MockApi { addr, base: format!("http://{addr}"), log, stop, handle: Some(handle) }
@@ -136,19 +125,15 @@ fn read_req(s: &mut TcpStream) -> Option<(String, String)> {
     ))
 }
 
+fn old_proxy() -> HttpStore {
+    HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![])
+}
 fn health_json(mock: bool, features: &[&str]) -> String {
     json!({ "status": "ok", "version": "0.1.0", "mock": mock, "features": features }).to_string()
 }
-
 fn system_json(features: &[&str]) -> String {
-    json!({
-        "cpu": { "name": "test", "threads": 4, "util": 0.1 },
-        "memory": { "used_bytes": 512, "total_bytes": 1024 },
-        "gpus": [], "data_dir": null, "features": features, "capabilities": null, "gpu_pool": null
-    })
-    .to_string()
+    json!({ "cpu": { "name": "test", "threads": 4, "util": 0.1 }, "memory": { "used_bytes": 512, "total_bytes": 1024 }, "gpus": [], "data_dir": null, "features": features, "capabilities": null, "gpu_pool": null }).to_string()
 }
-
 fn run_json(id: &str, status: &str, config: Value, extra: Option<(&str, Value)>) -> String {
     let mut v = json!({
         "id": id, "name": "r", "status": status, "config": config, "created": "2026-11-27T00:00:00Z",
@@ -160,7 +145,6 @@ fn run_json(id: &str, status: &str, config: Value, extra: Option<(&str, Value)>)
     }
     v.to_string()
 }
-
 fn model_json(id: &str, arch: &str, arch_name: Option<&str>, bytes: usize) -> Value {
     let mut v = json!({
         "id": id, "name": id, "arch": arch, "imgsz": 64, "classes": ["circle"], "params": 1000,
@@ -171,7 +155,6 @@ fn model_json(id: &str, arch: &str, arch_name: Option<&str>, bytes: usize) -> Va
     }
     v
 }
-
 fn obj(v: Value) -> Map<String, Value> {
     v.as_object().unwrap().clone()
 }
@@ -206,10 +189,12 @@ fn feature_and_mock_probes_share_cache_across_until_and_export() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let s = HttpStore::new(&srv.base, None);
-    let dl = Instant::now() + Duration::from_secs(5);
-    assert!(s.is_mock() && s.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap());
-    assert!(s.until(dl).has_feature(FEATURE_VISION_BENCH).unwrap());
+    let (s, dl) = (HttpStore::new(&srv.base, None), Instant::now() + Duration::from_secs(5));
+    assert!(
+        s.is_mock()
+            && s.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap()
+            && s.until(dl).has_feature(FEATURE_VISION_BENCH).unwrap()
+    );
     assert_eq!(
         s.export_model("m1", onnx(OnnxSwitches { half: true, ..Default::default() })).unwrap().path,
         "/tmp/m1-f16.onnx"
@@ -236,7 +221,7 @@ fn legacy_server_falls_back_to_system_once_and_caches_missing_export_feature() {
 
 #[test]
 fn older_server_rejects_val_diagnostics_and_split_dynamic_axes() {
-    let s = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
+    let s = old_proxy();
     let vr = ValRequest {
         model_id: "m1".into(),
         dataset_id: "ds1".into(),
@@ -277,8 +262,7 @@ fn concurrent_legacy_feature_checks_probe_system_only_once() {
     let srv = MockApi::start(move |req, _| match req {
         "GET /api/health" => ("200 OK", health_json(false, &[])),
         "GET /api/system" => {
-            let _ = etx.send(());
-            let _ = rrx.lock().unwrap().recv();
+            let _ = (etx.send(()), rrx.lock().unwrap().recv());
             ("200 OK", system_json(&[FEATURE_VISION_BENCH]))
         }
         other => panic!("unexpected: {other}"),
@@ -302,8 +286,7 @@ fn in_flight_probe_does_not_repopulate_after_clear_probe_cache() {
     let rrx = Mutex::new(rrx);
     let srv = MockApi::start(move |req, idx| match (req, idx) {
         ("GET /api/health", 0) => {
-            let _ = etx.send(());
-            let _ = rrx.lock().unwrap().recv();
+            let _ = (etx.send(()), rrx.lock().unwrap().recv());
             ("200 OK", health_json(false, &["stale_feature"]))
         }
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
@@ -334,7 +317,7 @@ fn multipart_rejects_header_injection_and_avoids_boundary_collision() {
 
 #[test]
 fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
-    let older = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
+    let older = old_proxy();
     let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
     let v2 = RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
     assert_not_impl(older.create_run_with_options(cfg.clone(), v2.clone()).unwrap_err());
@@ -354,11 +337,15 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
         ),
         other => panic!("unexpected: {other}"),
     });
-    let v1_run = HttpStore::new(&v1_srv.base, None)
-        .assume_features(vec![])
-        .create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
-        .unwrap();
-    assert_eq!(v1_run.config.arch, folo_api::Arch::S);
+    assert_eq!(
+        HttpStore::new(&v1_srv.base, None)
+            .assume_features(vec![])
+            .create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
+            .unwrap()
+            .config
+            .arch,
+        folo_api::Arch::S
+    );
 
     let hdr_srv = MockApi::raw(|req, _, _| {
         match req {
@@ -369,9 +356,12 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
     });
     let hp = HttpStore::new(&hdr_srv.base, None);
     assert_eq!(hp.model_arch("m_v2").unwrap(), "folo2-n");
-    let listed = hp.list_models_with_arch().unwrap();
     assert_eq!(
-        listed.iter().map(|(m, a)| (m.id.as_str(), a.as_str())).collect::<Vec<_>>(),
+        hp.list_models_with_arch()
+            .unwrap()
+            .iter()
+            .map(|(m, a)| (m.id.as_str(), a.as_str()))
+            .collect::<Vec<_>>(),
         [("m_v2", "folo2-n"), ("m_legacy", "folo-s")]
     );
 
@@ -415,7 +405,7 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
 
 #[test]
 fn spot_resume_capability_gating_preemption_and_system_simd() {
-    let older = HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
+    let older = old_proxy();
     let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
     let (cloud_cfg, local_cfg): (TrainConfig, TrainConfig) = (
         serde_json::from_value(cloud_j.clone()).unwrap(),
@@ -434,15 +424,15 @@ fn spot_resume_capability_gating_preemption_and_system_simd() {
     for (feats, expect_null) in [(&[][..], false), (&[FEATURE_CLOUD_SPOT_RESUME][..], true)] {
         let saw = Arc::new(AtomicBool::new(false));
         let (saw_c, cfg_c) = (saw.clone(), cloud_j.clone());
-        let srv = MockApi::with_body(move |req, body, _| {
+        let srv = MockApi::raw(move |req, body, _| {
             match req {
             "POST /api/runs" => {
                 let v: Value = serde_json::from_str(body).unwrap();
                 saw_c.store(if expect_null { v.get("max_preempt_retries") == Some(&Value::Null) } else { v.get("max_preempt_retries").is_some() }, Ordering::SeqCst);
-                ("200 OK", run_json("run_c1", "queued", cfg_c.clone(), None))
+                Reply::json("200 OK", run_json("run_c1", "queued", cfg_c.clone(), None))
             }
-            "GET /api/runs/run_c1" => ("200 OK", run_json("run_c1", "running", cfg_c.clone(), Some(("cloud_preemption", json!({ "retries": 1, "max_retries": 5, "recovering": true, "preempted_instances": ["ci_old1"] }))))),
-            "GET /api/system" => ("200 OK", json!({ "cpu": { "name": "T", "threads": 8, "util": 0.1 }, "memory": { "used_bytes": 1, "total_bytes": 2 }, "gpus": [], "data_dir": "/tmp/folo", "features": [FEATURE_CLOUD_SPOT_RESUME], "capabilities": null, "gpu_pool": null, "cpu_simd": { "avx2": true, "avx_vnni": true, "avx512_vnni": true, "neon": false, "int8_fast": true, "int8_kernel": "AVX-512 VNNI (512-bit)" } }).to_string()),
+            "GET /api/runs/run_c1" => Reply::json("200 OK", run_json("run_c1", "running", cfg_c.clone(), Some(("cloud_preemption", json!({ "retries": 1, "max_retries": 5, "recovering": true, "preempted_instances": ["ci_old1"] }))))),
+            "GET /api/system" => Reply::json("200 OK", json!({ "cpu": { "name": "T", "threads": 8, "util": 0.1 }, "memory": { "used_bytes": 1, "total_bytes": 2 }, "gpus": [], "data_dir": "/tmp/folo", "features": [FEATURE_CLOUD_SPOT_RESUME], "capabilities": null, "gpu_pool": null, "cpu_simd": { "avx2": true, "avx_vnni": true, "avx512_vnni": true, "neon": false, "int8_fast": true, "int8_kernel": "AVX-512 VNNI (512-bit)" } }).to_string()),
             other => panic!("unexpected: {other}"),
         }
         });
