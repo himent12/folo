@@ -1,6 +1,4 @@
-//! The Win32 platform's run loop without any window on screen (its message window is message-only):
-//! main-thread tasks from another thread run in order on the loop's thread, a timer fires on the pool,
-//! `quit` ends the loop and `on_quit` runs.
+//! The Win32 platform's run loop without any window on screen: main-thread task order, pool timer, quit.
 #![cfg(windows)]
 
 use folo_ui::windows::WindowsPlatform;
@@ -12,9 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A text system nothing asks for anything.
 struct NoText;
-
 impl PlatformTextSystem for NoText {
     fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
         Ok(())
@@ -55,25 +51,30 @@ impl PlatformTextSystem for NoText {
     }
 }
 
+fn spawn_detached<F, S>(fut: F, sched: S)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+    S: Fn(async_task::Runnable) + Send + Sync + 'static,
+{
+    let (runnable, task) = async_task::spawn(fut, sched);
+    task.detach();
+    runnable.schedule();
+}
+
 #[test]
 fn the_loop_runs_tasks_in_order_and_quits() {
     let platform = Rc::new(WindowsPlatform::new(Arc::new(NoText)).unwrap());
     let quit_ran = Rc::new(Cell::new(false));
-    platform.on_quit(Box::new({
-        let quit_ran = quit_ran.clone();
-        move || quit_ran.set(true)
-    }));
+    let q = quit_ran.clone();
+    platform.on_quit(Box::new(move || q.set(true)));
     let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let start = Instant::now();
-    let p = platform.clone();
-    let s = seen.clone();
+    let (p, s) = (platform.clone(), seen.clone());
     platform.run(Box::new(move || {
         let d = p.dispatcher();
         assert!(d.is_main_thread());
-        // Quits once the timer has fired: a main-thread task waiting on a channel.
         let (tx, rx) = oneshot::channel::<()>();
-        let quitter = p.clone();
-        let dd = d.clone();
+        let (quitter, dd) = (p.clone(), d.clone());
         let (runnable, task) = async_task::spawn_local(
             async move {
                 let _ = rx.await;
@@ -83,37 +84,31 @@ fn the_loop_runs_tasks_in_order_and_quits() {
         );
         task.detach();
         runnable.schedule();
+
         std::thread::spawn(move || {
             for i in 0..100 {
-                let (s, main) = (s.clone(), d.clone());
-                let dd = d.clone();
-                let (runnable, task) = async_task::spawn(
+                let (s, main, dd) = (s.clone(), d.clone(), d.clone());
+                spawn_detached(
                     async move { s.lock().push((format!("main {i}"), main.is_main_thread())) },
                     move |r| dd.dispatch_on_main_thread(r),
                 );
-                task.detach();
-                runnable.schedule();
             }
-            let dd = d.clone();
-            let (s, main) = (s.clone(), d.clone());
-            let (runnable, task) = async_task::spawn(
+            let (s, main, dd) = (s.clone(), d.clone(), d.clone());
+            spawn_detached(
                 async move {
                     s.lock().push(("timer".into(), main.is_main_thread()));
                     let _ = tx.send(());
                 },
                 move |r| dd.dispatch_after(Duration::from_millis(30), r),
             );
-            task.detach();
-            runnable.schedule();
         });
     }));
+
     let seen = seen.lock().clone();
-    assert!(quit_ran.get(), "on_quit ran");
-    assert_eq!(seen.len(), 101);
+    assert!(quit_ran.get() && seen.len() == 101);
     for (i, (name, on_main)) in seen[..100].iter().enumerate() {
         assert_eq!((name.as_str(), *on_main), (format!("main {i}").as_str(), true));
     }
-    assert_eq!(seen[100], ("timer".to_string(), false), "the timer runs on the pool");
-    // Not early (the deadline was taken after `start`); no upper bound, which a loaded machine breaks.
+    assert_eq!(seen[100], ("timer".to_string(), false));
     assert!(start.elapsed() >= Duration::from_millis(30));
 }

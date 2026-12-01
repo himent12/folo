@@ -8,7 +8,6 @@ use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
 mod seal {
-    /// Seals `InputEvent`: only this module's events implement it.
     pub trait Sealed {}
 }
 use seal::Sealed;
@@ -25,23 +24,63 @@ pub trait KeyEvent: InputEvent {}
 /// A mouse event from the platform.
 pub trait MouseEvent: InputEvent {}
 
+macro_rules! define_platform_input {
+    (
+        key: [ $( $(#[$kdoc:meta])* $kv:ident ($kty:ty) ),* $(,)? ],
+        mouse: [ $( $(#[$mdoc:meta])* $mv:ident ($mty:ty) ),* $(,)? ],
+    ) => {
+        /// An enum corresponding to all kinds of platform input events.
+        #[derive(Clone, Debug)]
+        pub enum PlatformInput {
+            $( $(#[$kdoc])* $kv($kty), )*
+            $( $(#[$mdoc])* $mv($mty), )*
+        }
+
+        impl PlatformInput {
+            /// The event as `Any`, if it is a mouse event.
+            pub fn mouse_event(&self) -> Option<&dyn Any> {
+                match self { $( Self::$mv(e) => Some(e), )* _ => None }
+            }
+            /// The event as `Any`, if it is a keyboard event.
+            pub fn keyboard_event(&self) -> Option<&dyn Any> {
+                match self { $( Self::$kv(e) => Some(e), )* _ => None }
+            }
+        }
+
+        $(
+            impl Sealed for $kty {}
+            impl InputEvent for $kty {
+                fn to_platform_input(self) -> PlatformInput { PlatformInput::$kv(self) }
+            }
+            impl KeyEvent for $kty {}
+        )*
+        $(
+            impl Sealed for $mty {}
+            impl InputEvent for $mty {
+                fn to_platform_input(self) -> PlatformInput { PlatformInput::$mv(self) }
+            }
+            impl MouseEvent for $mty {}
+        )*
+    };
+}
+
+macro_rules! impl_deref_modifiers {
+    ($($ty:ty),+) => {$(
+        impl Deref for $ty {
+            type Target = Modifiers;
+            fn deref(&self) -> &Self::Target { &self.modifiers }
+        }
+    )+};
+}
+
 /// The key down event equivalent for the platform.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyDownEvent {
     /// The keystroke that was generated.
     pub keystroke: Keystroke,
-
     /// Whether the key is currently held down.
     pub is_held: bool,
 }
-
-impl Sealed for KeyDownEvent {}
-impl InputEvent for KeyDownEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::KeyDown(self)
-    }
-}
-impl KeyEvent for KeyDownEvent {}
 
 /// The key up event equivalent for the platform.
 #[derive(Clone, Debug)]
@@ -50,41 +89,16 @@ pub struct KeyUpEvent {
     pub keystroke: Keystroke,
 }
 
-impl Sealed for KeyUpEvent {}
-impl InputEvent for KeyUpEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::KeyUp(self)
-    }
-}
-impl KeyEvent for KeyUpEvent {}
-
 /// The modifiers changed event equivalent for the platform.
 #[derive(Clone, Debug, Default)]
 pub struct ModifiersChangedEvent {
-    /// The new state of the modifier keys
+    /// The new state of the modifier keys.
     pub modifiers: Modifiers,
-    /// The new state of the capslock key
+    /// The new state of the capslock key.
     pub capslock: Capslock,
 }
 
-impl Sealed for ModifiersChangedEvent {}
-impl InputEvent for ModifiersChangedEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::ModifiersChanged(self)
-    }
-}
-impl KeyEvent for ModifiersChangedEvent {}
-
-impl Deref for ModifiersChangedEvent {
-    type Target = Modifiers;
-
-    fn deref(&self) -> &Self::Target {
-        &self.modifiers
-    }
-}
-
-/// The phase of a touch motion event.
-/// Based on the winit enum of the same name.
+/// The phase of a touch motion event (based on winit's `TouchPhase`).
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TouchPhase {
     /// The touch started.
@@ -92,194 +106,136 @@ pub enum TouchPhase {
     /// The touch event is moving.
     #[default]
     Moved,
-    /// The touch phase has ended
+    /// The touch phase has ended.
     Ended,
 }
 
-/// A mouse down event from the platform
+/// A mouse down event from the platform.
 #[derive(Clone, Debug, Default)]
 pub struct MouseDownEvent {
     /// Which mouse button was pressed.
     pub button: MouseButton,
-
-    /// The position of the mouse on the window.
+    /// Mouse position on the window.
     pub position: Point<Pixels>,
-
-    /// The modifiers that were held down when the mouse was pressed.
+    /// Modifiers held when pressed.
     pub modifiers: Modifiers,
-
-    /// The number of times the button has been clicked.
+    /// Number of consecutive clicks.
     pub click_count: usize,
-
     /// Whether this is the first, focusing click.
     pub first_mouse: bool,
 }
 
-impl Sealed for MouseDownEvent {}
-impl InputEvent for MouseDownEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseDown(self)
-    }
-}
-impl MouseEvent for MouseDownEvent {}
-
-/// A mouse up event from the platform
+/// A mouse up event from the platform.
 #[derive(Clone, Debug, Default)]
 pub struct MouseUpEvent {
     /// Which mouse button was released.
     pub button: MouseButton,
-
-    /// The position of the mouse on the window.
+    /// Mouse position on the window.
     pub position: Point<Pixels>,
-
-    /// The modifiers that were held down when the mouse was released.
+    /// Modifiers held when released.
     pub modifiers: Modifiers,
-
-    /// The number of times the button has been clicked.
+    /// Number of consecutive clicks.
     pub click_count: usize,
 }
-
-impl Sealed for MouseUpEvent {}
-impl InputEvent for MouseUpEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseUp(self)
-    }
-}
-impl MouseEvent for MouseUpEvent {}
 
 /// A click event, generated when a mouse button is pressed and released.
 #[derive(Clone, Debug, Default)]
 pub struct MouseClickEvent {
-    /// The mouse event when the button was pressed.
+    /// Mouse down event.
     pub down: MouseDownEvent,
-
-    /// The mouse event when the button was released.
+    /// Mouse up event.
     pub up: MouseUpEvent,
 }
 
-/// A click event that was generated by a keyboard button being pressed and released.
+/// A click event generated by a keyboard button being pressed and released.
 #[derive(Clone, Debug, Default)]
 pub struct KeyboardClickEvent {
-    /// The keyboard button that was pressed to trigger the click.
+    /// Keyboard button pressed to trigger the click.
     pub button: KeyboardButton,
-
-    /// The bounds of the element that was clicked.
+    /// Bounds of the clicked element.
     pub bounds: Bounds<Pixels>,
 }
 
-/// A click event, generated when a mouse button or keyboard button is pressed and released.
+/// A click event generated by a mouse or keyboard press-and-release.
 #[derive(Clone, Debug)]
 pub enum ClickEvent {
-    /// A click event trigger by a mouse button being pressed and released.
+    /// Triggered by a mouse button press and release.
     Mouse(MouseClickEvent),
-    /// A click event trigger by a keyboard button being pressed and released.
+    /// Triggered by a keyboard button press and release.
     Keyboard(KeyboardClickEvent),
 }
 
 impl Default for ClickEvent {
     fn default() -> Self {
-        ClickEvent::Keyboard(KeyboardClickEvent::default())
+        Self::Keyboard(KeyboardClickEvent::default())
     }
 }
 
 impl ClickEvent {
-    /// Returns the modifiers that were held during the click event
-    pub fn modifiers(&self) -> Modifiers {
+    fn mouse(&self) -> Option<&MouseClickEvent> {
         match self {
-            // Click events are only generated from keyboard events _without any modifiers_, so we know the modifiers are always Default
-            ClickEvent::Keyboard(_) => Modifiers::default(),
-            // Click events on the web only reflect the modifiers for the keyup event,
-            // tested via observing the behavior of the `ClickEvent.shiftKey` field in Chrome 138
-            // under various combinations of modifiers and keyUp / keyDown events.
-            ClickEvent::Mouse(event) => event.up.modifiers,
+            Self::Mouse(e) => Some(e),
+            Self::Keyboard(_) => None,
         }
     }
-
-    /// Returns the position of the click event
+    /// Returns the modifiers held during the click event.
+    pub fn modifiers(&self) -> Modifiers {
+        self.mouse().map_or_else(Modifiers::default, |e| e.up.modifiers)
+    }
+    /// Returns the position of the click event.
     pub fn position(&self) -> Point<Pixels> {
         match self {
-            ClickEvent::Keyboard(event) => event.bounds.bottom_left(),
-            ClickEvent::Mouse(event) => event.up.position,
+            Self::Keyboard(e) => e.bounds.bottom_left(),
+            Self::Mouse(e) => e.up.position,
         }
     }
-
-    /// Returns the mouse position of the click event
+    /// Returns the mouse position of the click event, if triggered by mouse.
     pub fn mouse_position(&self) -> Option<Point<Pixels>> {
-        match self {
-            ClickEvent::Keyboard(_) => None,
-            ClickEvent::Mouse(event) => Some(event.up.position),
-        }
+        self.mouse().map(|e| e.up.position)
     }
-
-    /// Returns if this was a right click
+    /// Returns whether this was a right click.
     pub fn is_right_click(&self) -> bool {
-        match self {
-            ClickEvent::Keyboard(_) => false,
-            ClickEvent::Mouse(event) => {
-                event.down.button == MouseButton::Right && event.up.button == MouseButton::Right
-            }
-        }
+        self.mouse().is_some_and(|e| e.down.button == MouseButton::Right && e.up.button == MouseButton::Right)
     }
-
-    /// Returns whether the click was a standard click
+    /// Returns whether the click was a standard click (keyboard or left mouse).
     pub fn standard_click(&self) -> bool {
-        match self {
-            ClickEvent::Keyboard(_) => true,
-            ClickEvent::Mouse(event) => {
-                event.down.button == MouseButton::Left && event.up.button == MouseButton::Left
-            }
-        }
+        self.mouse().is_none_or(|e| e.down.button == MouseButton::Left && e.up.button == MouseButton::Left)
     }
-
-    /// Returns whether the click focused the element
+    /// Returns whether the click focused the element.
     pub fn first_focus(&self) -> bool {
-        match self {
-            ClickEvent::Keyboard(_) => false,
-            ClickEvent::Mouse(event) => event.down.first_mouse,
-        }
+        self.mouse().is_some_and(|e| e.down.first_mouse)
     }
-
-    /// Returns the click count of the click event
+    /// Returns the click count of the click event.
     pub fn click_count(&self) -> usize {
-        match self {
-            ClickEvent::Keyboard(_) => 1,
-            ClickEvent::Mouse(event) => event.up.click_count,
-        }
+        self.mouse().map_or(1, |e| e.up.click_count)
     }
-
-    /// Returns whether the click event is generated by a keyboard event
+    /// Returns whether the click event was generated by a keyboard event.
     pub fn is_keyboard(&self) -> bool {
-        match self {
-            ClickEvent::Mouse(_) => false,
-            ClickEvent::Keyboard(_) => true,
-        }
+        self.mouse().is_none()
     }
 }
 
-/// An enum representing the keyboard button that was pressed for a click event.
+/// The keyboard button pressed for a click event.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, Default)]
 pub enum KeyboardButton {
-    /// Enter key was clicked
+    /// Enter key was clicked.
     #[default]
     Enter,
-    /// Space key was clicked
+    /// Space key was clicked.
     Space,
 }
 
-/// An enum representing the mouse button that was pressed.
+/// The mouse button that was pressed.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, Default)]
 pub enum MouseButton {
-    /// The left mouse button.
+    /// Left mouse button.
     #[default]
     Left,
-
-    /// The right mouse button.
+    /// Right mouse button.
     Right,
-
-    /// The middle mouse button.
+    /// Middle mouse button.
     Middle,
-
-    /// A navigation button, such as back or forward.
+    /// Navigation button (back or forward).
     Navigate(NavigationDirection),
 }
 
@@ -287,11 +243,11 @@ impl MouseButton {
     /// Get all the mouse buttons in a list.
     pub fn all() -> Vec<Self> {
         vec![
-            MouseButton::Left,
-            MouseButton::Right,
-            MouseButton::Middle,
-            MouseButton::Navigate(NavigationDirection::Back),
-            MouseButton::Navigate(NavigationDirection::Forward),
+            Self::Left,
+            Self::Right,
+            Self::Middle,
+            Self::Navigate(NavigationDirection::Back),
+            Self::Navigate(NavigationDirection::Forward),
         ]
     }
 }
@@ -302,31 +258,20 @@ pub enum NavigationDirection {
     /// The back button.
     #[default]
     Back,
-
     /// The forward button.
     Forward,
 }
 
-/// A mouse move event from the platform
+/// A mouse move event from the platform.
 #[derive(Clone, Debug, Default)]
 pub struct MouseMoveEvent {
-    /// The position of the mouse on the window.
+    /// Mouse position on the window.
     pub position: Point<Pixels>,
-
-    /// The mouse button that was pressed, if any.
+    /// Mouse button held down, if any.
     pub pressed_button: Option<MouseButton>,
-
-    /// The modifiers that were held down when the mouse was moved.
+    /// Modifiers held down when moved.
     pub modifiers: Modifiers,
 }
-
-impl Sealed for MouseMoveEvent {}
-impl InputEvent for MouseMoveEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseMove(self)
-    }
-}
-impl MouseEvent for MouseMoveEvent {}
 
 impl MouseMoveEvent {
     /// Returns true if the left mouse button is currently held down.
@@ -335,44 +280,25 @@ impl MouseMoveEvent {
     }
 }
 
-/// A mouse wheel event from the platform
+/// A mouse wheel event from the platform.
 #[derive(Clone, Debug, Default)]
 pub struct ScrollWheelEvent {
-    /// The position of the mouse on the window.
+    /// Mouse position on the window.
     pub position: Point<Pixels>,
-
-    /// The change in scroll wheel position for this event.
+    /// Change in scroll wheel position.
     pub delta: ScrollDelta,
-
-    /// The modifiers that were held down when the mouse was moved.
+    /// Modifiers held down during scrolling.
     pub modifiers: Modifiers,
-
-    /// The phase of the touch event.
+    /// Phase of the touch event.
     pub touch_phase: TouchPhase,
-}
-
-impl Sealed for ScrollWheelEvent {}
-impl InputEvent for ScrollWheelEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::ScrollWheel(self)
-    }
-}
-impl MouseEvent for ScrollWheelEvent {}
-
-impl Deref for ScrollWheelEvent {
-    type Target = Modifiers;
-
-    fn deref(&self) -> &Self::Target {
-        &self.modifiers
-    }
 }
 
 /// The scroll delta for a scroll wheel event.
 #[derive(Clone, Copy, Debug)]
 pub enum ScrollDelta {
-    /// An exact scroll delta in pixels.
+    /// Exact scroll delta in pixels.
     Pixels(Point<Pixels>),
-    /// An inexact scroll delta in lines.
+    /// Inexact scroll delta in lines.
     Lines(Point<f32>),
 }
 
@@ -385,72 +311,42 @@ impl Default for ScrollDelta {
 impl ScrollDelta {
     /// Returns true if this is a precise scroll delta in pixels.
     pub fn precise(&self) -> bool {
-        match self {
-            ScrollDelta::Pixels(_) => true,
-            ScrollDelta::Lines(_) => false,
-        }
+        matches!(self, Self::Pixels(_))
     }
-
     /// Converts this scroll event into exact pixels.
     pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
         match self {
-            ScrollDelta::Pixels(delta) => *delta,
-            ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            Self::Pixels(d) => *d,
+            Self::Lines(d) => point(line_height * d.x, line_height * d.y),
         }
     }
-
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Combines two scroll deltas: adds axes with matching signs, otherwise takes `other`.
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
+        macro_rules! merge {
+            ($a:expr, $b:expr) => {
+                point(
+                    if $a.x.signum() == $b.x.signum() { $a.x + $b.x } else { $b.x },
+                    if $a.y.signum() == $b.y.signum() { $a.y + $b.y } else { $b.y },
+                )
+            };
+        }
         match (self, other) {
-            (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() { a.x + b.x } else { b.x };
-
-                let y = if a.y.signum() == b.y.signum() { a.y + b.y } else { b.y };
-
-                ScrollDelta::Pixels(point(x, y))
-            }
-
-            (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() { a.x + b.x } else { b.x };
-
-                let y = if a.y.signum() == b.y.signum() { a.y + b.y } else { b.y };
-
-                ScrollDelta::Lines(point(x, y))
-            }
-
+            (Self::Pixels(a), Self::Pixels(b)) => Self::Pixels(merge!(a, b)),
+            (Self::Lines(a), Self::Lines(b)) => Self::Lines(merge!(a, b)),
             _ => other,
         }
     }
 }
 
-/// A mouse exit event from the platform, generated when the mouse leaves the window.
+/// A mouse exit event, generated when the mouse leaves the window.
 #[derive(Clone, Debug, Default)]
 pub struct MouseExitEvent {
-    /// The position of the mouse relative to the window.
+    /// Mouse position relative to the window.
     pub position: Point<Pixels>,
-    /// The mouse button that was pressed, if any.
+    /// Mouse button held down, if any.
     pub pressed_button: Option<MouseButton>,
-    /// The modifiers that were held down when the mouse was moved.
+    /// Modifiers held down when exited.
     pub modifiers: Modifiers,
-}
-
-impl Sealed for MouseExitEvent {}
-impl InputEvent for MouseExitEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseExited(self)
-    }
-}
-impl MouseEvent for MouseExitEvent {}
-
-impl Deref for MouseExitEvent {
-    type Target = Modifiers;
-
-    fn deref(&self) -> &Self::Target {
-        &self.modifiers
-    }
 }
 
 /// A collection of paths from the platform, such as from a file drop.
@@ -458,210 +354,130 @@ impl Deref for MouseExitEvent {
 pub struct ExternalPaths(pub(crate) SmallVec<[PathBuf; 2]>);
 
 impl ExternalPaths {
-    /// The paths of a drop (a test simulating one).
+    /// The paths of a drop (e.g. a test simulating one).
     pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        ExternalPaths(paths.into_iter().collect())
+        Self(paths.into_iter().collect())
     }
-
     /// Convert this collection of paths into a slice.
     pub fn paths(&self) -> &[PathBuf] {
         &self.0
     }
 }
 
-/// A file drop event from the platform, generated when files are dragged and dropped onto the window.
+/// A file drop event generated when files are dragged and dropped onto the window.
 #[derive(Debug, Clone)]
 pub enum FileDropEvent {
-    /// The files have entered the window.
+    /// Files have entered the window.
     Entered {
-        /// The position of the mouse relative to the window.
+        /// Mouse position relative to the window.
         position: Point<Pixels>,
-        /// The paths of the files that are being dragged.
+        /// Paths of dragged files.
         paths: ExternalPaths,
     },
-    /// The files are being dragged over the window
+    /// Files are being dragged over the window.
     Pending {
-        /// The position of the mouse relative to the window.
+        /// Mouse position relative to the window.
         position: Point<Pixels>,
     },
-    /// The files have been dropped onto the window.
+    /// Files have been dropped onto the window.
     Submit {
-        /// The position of the mouse relative to the window.
+        /// Mouse position relative to the window.
         position: Point<Pixels>,
     },
-    /// The user has stopped dragging the files over the window.
+    /// User stopped dragging files over the window.
     Exited,
 }
 
-impl Sealed for FileDropEvent {}
-impl InputEvent for FileDropEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::FileDrop(self)
-    }
+define_platform_input! {
+    key: [
+        /// A key was pressed.
+        KeyDown(KeyDownEvent),
+        /// A key was released.
+        KeyUp(KeyUpEvent),
+        /// Keyboard modifiers changed.
+        ModifiersChanged(ModifiersChangedEvent),
+    ],
+    mouse: [
+        /// Mouse button was pressed.
+        MouseDown(MouseDownEvent),
+        /// Mouse button was released.
+        MouseUp(MouseUpEvent),
+        /// Mouse moved.
+        MouseMove(MouseMoveEvent),
+        /// Mouse exited the window.
+        MouseExited(MouseExitEvent),
+        /// Scroll wheel was used.
+        ScrollWheel(ScrollWheelEvent),
+        /// Files were dragged and dropped onto the window.
+        FileDrop(FileDropEvent),
+    ],
 }
-impl MouseEvent for FileDropEvent {}
+impl_deref_modifiers!(ModifiersChangedEvent, ScrollWheelEvent, MouseExitEvent);
 
-/// An enum corresponding to all kinds of platform input events.
-#[derive(Clone, Debug)]
-pub enum PlatformInput {
-    /// A key was pressed.
-    KeyDown(KeyDownEvent),
-    /// A key was released.
-    KeyUp(KeyUpEvent),
-    /// The keyboard modifiers were changed.
-    ModifiersChanged(ModifiersChangedEvent),
-    /// The mouse was pressed.
-    MouseDown(MouseDownEvent),
-    /// The mouse was released.
-    MouseUp(MouseUpEvent),
-    /// The mouse was moved.
-    MouseMove(MouseMoveEvent),
-    /// The mouse exited the window.
-    MouseExited(MouseExitEvent),
-    /// The scroll wheel was used.
-    ScrollWheel(ScrollWheelEvent),
-    /// Files were dragged and dropped onto the window.
-    FileDrop(FileDropEvent),
-}
-
-impl PlatformInput {
-    /// The event as `Any`, if it is a mouse event.
-    pub fn mouse_event(&self) -> Option<&dyn Any> {
-        match self {
-            PlatformInput::KeyDown { .. } => None,
-            PlatformInput::KeyUp { .. } => None,
-            PlatformInput::ModifiersChanged { .. } => None,
-            PlatformInput::MouseDown(event) => Some(event),
-            PlatformInput::MouseUp(event) => Some(event),
-            PlatformInput::MouseMove(event) => Some(event),
-            PlatformInput::MouseExited(event) => Some(event),
-            PlatformInput::ScrollWheel(event) => Some(event),
-            PlatformInput::FileDrop(event) => Some(event),
-        }
-    }
-
-    /// The event as `Any`, if it is a keyboard event.
-    pub fn keyboard_event(&self) -> Option<&dyn Any> {
-        match self {
-            PlatformInput::KeyDown(event) => Some(event),
-            PlatformInput::KeyUp(event) => Some(event),
-            PlatformInput::ModifiersChanged(event) => Some(event),
-            PlatformInput::MouseDown(_) => None,
-            PlatformInput::MouseUp(_) => None,
-            PlatformInput::MouseMove(_) => None,
-            PlatformInput::MouseExited(_) => None,
-            PlatformInput::ScrollWheel(_) => None,
-            PlatformInput::FileDrop(_) => None,
-        }
-    }
-}
-
-/// The style of the cursor (pointer)
+/// The style of the cursor (pointer).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum CursorStyle {
-    /// The default cursor
+    /// Default arrow cursor.
     #[default]
     Arrow,
-
-    /// A text input cursor
-    /// corresponds to the CSS cursor value `text`
+    /// Text input cursor (CSS `text`).
     IBeam,
-
-    /// A crosshair cursor
-    /// corresponds to the CSS cursor value `crosshair`
+    /// Crosshair cursor (CSS `crosshair`).
     Crosshair,
-
-    /// A closed hand cursor
-    /// corresponds to the CSS cursor value `grabbing`
+    /// Closed hand cursor (CSS `grabbing`).
     ClosedHand,
-
-    /// An open hand cursor
-    /// corresponds to the CSS cursor value `grab`
+    /// Open hand cursor (CSS `grab`).
     OpenHand,
-
-    /// A pointing hand cursor
-    /// corresponds to the CSS cursor value `pointer`
+    /// Pointing hand cursor (CSS `pointer`).
     PointingHand,
-
-    /// A resize left cursor
-    /// corresponds to the CSS cursor value `w-resize`
+    /// Resize left cursor (CSS `w-resize`).
     ResizeLeft,
-
-    /// A resize right cursor
-    /// corresponds to the CSS cursor value `e-resize`
+    /// Resize right cursor (CSS `e-resize`).
     ResizeRight,
-
-    /// A resize cursor to the left and right
-    /// corresponds to the CSS cursor value `ew-resize`
+    /// Horizontal resize cursor (CSS `ew-resize`).
     ResizeLeftRight,
-
-    /// A resize up cursor
-    /// corresponds to the CSS cursor value `n-resize`
+    /// Resize up cursor (CSS `n-resize`).
     ResizeUp,
-
-    /// A resize down cursor
-    /// corresponds to the CSS cursor value `s-resize`
+    /// Resize down cursor (CSS `s-resize`).
     ResizeDown,
-
-    /// A resize cursor directing up and down
-    /// corresponds to the CSS cursor value `ns-resize`
+    /// Vertical resize cursor (CSS `ns-resize`).
     ResizeUpDown,
-
-    /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// Diagonal resize cursor (CSS `nesw-resize`).
     ResizeUpLeftDownRight,
-
-    /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// Diagonal resize cursor (CSS `nwse-resize`).
     ResizeUpRightDownLeft,
-
-    /// A cursor indicating that the item/column can be resized horizontally.
-    /// corresponds to the CSS cursor value `col-resize`
+    /// Column resize cursor (CSS `col-resize`).
     ResizeColumn,
-
-    /// A cursor indicating that the item/row can be resized vertically.
-    /// corresponds to the CSS cursor value `row-resize`
+    /// Row resize cursor (CSS `row-resize`).
     ResizeRow,
-
-    /// A text input cursor for vertical layout
-    /// corresponds to the CSS cursor value `vertical-text`
+    /// Vertical text input cursor (CSS `vertical-text`).
     IBeamCursorForVerticalLayout,
-
-    /// A cursor indicating that the operation is not allowed
-    /// corresponds to the CSS cursor value `not-allowed`
+    /// Operation not allowed cursor (CSS `not-allowed`).
     OperationNotAllowed,
-
-    /// A cursor indicating that the operation will result in a link
-    /// corresponds to the CSS cursor value `alias`
+    /// Link drag cursor (CSS `alias`).
     DragLink,
-
-    /// A cursor indicating that the operation will result in a copy
-    /// corresponds to the CSS cursor value `copy`
+    /// Copy drag cursor (CSS `copy`).
     DragCopy,
-
-    /// A cursor indicating that the operation will result in a context menu
-    /// corresponds to the CSS cursor value `context-menu`
+    /// Context menu cursor (CSS `context-menu`).
     ContextualMenu,
-
-    /// Hide the cursor
+    /// Hide the cursor.
     None,
 }
 
-/// A type of window control area that corresponds to the platform window.
+/// A type of window control area corresponding to the platform window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowControlArea {
-    /// An area that allows dragging of the platform window.
+    /// Allows dragging the platform window.
     Drag,
-    /// An area that allows closing of the platform window.
+    /// Allows closing the platform window.
     Close,
-    /// An area that allows maximizing of the platform window.
+    /// Allows maximizing the platform window.
     Max,
-    /// An area that allows minimizing of the platform window.
+    /// Allows minimizing the platform window.
     Min,
 }
 
-/// What dispatching one platform input did: whether it should go on to the platform (`propagate`)
-/// and whether a handler prevented its default (a caption press then stays with the app).
+/// Result of dispatching one platform input event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchEventResult {
     /// The event was not stopped; the platform may handle it too.

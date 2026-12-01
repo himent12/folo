@@ -1,10 +1,5 @@
 //! The public harness over the headless platform: what the app's `--shot` mode and every test use.
 //! Owner tag: `"elements"`.
-//!
-//! A frozen-clock screenshot settles like this: `update` builds the state, `run_until_idle` pumps the main
-//! queue and waits for the background jobs (tasks that wait on timers stay parked: the clock does not move
-//! by itself), then `frame` draws the window if it is dirty and returns the framebuffer. Animations see the
-//! same clock, so a frame is a pure function of the state and the time the test advanced to.
 
 use std::{
     rc::Rc,
@@ -14,14 +9,14 @@ use std::{
 
 use crate::{
     AnyWindowHandle, App, AppCell, AppContext, AssetSource, Framebuffer, Pixels, PlatformInput,
-    RequestFrameOptions, Scene, Size,
+    RequestFrameOptions, Scene, Size, Window,
     platform::headless::{HeadlessDispatcher, HeadlessPlatform},
 };
 
 /// Which text backend headless windows shape with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextBackend {
-    /// The platform's own (DirectWrite on Windows, cosmic-text elsewhere): screenshots match the real app.
+    /// The platform's own (DirectWrite on Windows, cosmic-text elsewhere).
     #[default]
     Native,
     /// cosmic-text everywhere (feature `portable-text` on Windows): identical pixels on every OS.
@@ -43,7 +38,7 @@ pub struct HeadlessOptions {
 
 impl Default for HeadlessOptions {
     fn default() -> Self {
-        HeadlessOptions {
+        Self {
             size: crate::size(crate::px(1280.), crate::px(800.)),
             scale_factor: 1.0,
             text: TextBackend::default(),
@@ -53,13 +48,9 @@ impl Default for HeadlessOptions {
 
 /// An app on the headless platform, driven by the test.
 pub struct HeadlessApp {
-    /// The app.
     pub(crate) app: Rc<AppCell>,
-    /// The platform (for its dispatcher and windows).
     pub(crate) platform: Rc<HeadlessPlatform>,
-    /// A copy of the last framebuffer `frame` returned.
     framebuffer: Framebuffer,
-    /// A copy of the last scene `scene` returned.
     scene: Scene,
 }
 
@@ -68,12 +59,12 @@ impl HeadlessApp {
     pub fn new(options: HeadlessOptions) -> Self {
         let platform = Rc::new(HeadlessPlatform::from_options(options));
         let app = App::new_app(platform.clone(), Arc::new(()));
-        HeadlessApp { app, platform, framebuffer: Framebuffer::default(), scene: Scene::default() }
+        Self::from_parts(app, platform)
     }
 
     /// A harness around an app already built on `platform` (what `--shot` runs).
     pub(crate) fn from_parts(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>) -> Self {
-        HeadlessApp { app, platform, framebuffer: Framebuffer::default(), scene: Scene::default() }
+        Self { app, platform, framebuffer: Framebuffer::default(), scene: Scene::default() }
     }
 
     /// Sets the asset source.
@@ -87,7 +78,7 @@ impl HeadlessApp {
         self.platform.headless_dispatcher()
     }
 
-    /// The headless platform (its clipboard, cursor style, prompt answers, opened URLs).
+    /// The headless platform (clipboard, cursor style, prompt answers, opened URLs).
     pub fn platform(&self) -> &HeadlessPlatform {
         &self.platform
     }
@@ -102,30 +93,28 @@ impl HeadlessApp {
         f(&self.app.borrow())
     }
 
-    /// Pumps the main and background queues until both are empty and no background job is outstanding.
+    /// Pumps the main and background queues until empty and no background job is outstanding.
     pub fn run_until_idle(&mut self) {
         self.dispatcher().run_until_idle();
     }
 
-    /// `run_until_idle`, but done once no more than `held` background jobs are left: those a test holds back
-    /// to release later (a slow answer that lands after others).
+    /// `run_until_idle`, stopping once at most `held` background jobs remain.
     pub fn run_until_held(&mut self, held: usize) {
         self.dispatcher().run_until_held(held);
     }
 
-    /// Pumps queued foreground work and due timers, waiting up to `timeout` for dispatcher progress
-    /// when background jobs are still running. Returns `true` if any work ran or completed.
+    /// Pumps queued foreground work and due timers, waiting up to `timeout` for progress.
     pub fn pump_progress(&mut self, timeout: Duration) -> bool {
         self.dispatcher().pump_progress(timeout)
     }
 
-    /// Advances the fake clock (due timers run, in order, each followed by a pump), then `run_until_idle`.
+    /// Advances the fake clock and pumps until idle.
     pub fn advance_clock(&mut self, duration: Duration) {
         self.dispatcher().advance_clock(duration);
         self.run_until_idle();
     }
 
-    /// `advance_clock` with `held` background jobs held back on purpose (`run_until_held`).
+    /// `advance_clock` with `held` background jobs held back on purpose.
     pub fn advance_clock_held(&mut self, duration: Duration, held: usize) {
         self.dispatcher().advance_clock_held(duration, held);
         self.run_until_held(held);
@@ -136,70 +125,68 @@ impl HeadlessApp {
         crate::PlatformDispatcher::now(self.dispatcher().as_ref())
     }
 
+    #[track_caller]
+    fn with_window<R>(
+        &mut self,
+        window: AnyWindowHandle,
+        op: &str,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> R {
+        self.app
+            .update(|cx| cx.update_window(window, |_, w, cx| f(w, cx)))
+            .unwrap_or_else(|_| panic!("{op}: the window is not open"))
+    }
+
+    fn window_flag(&self, window: AnyWindowHandle, f: impl FnOnce(&Window) -> bool) -> bool {
+        matches!(self.app.borrow().windows.get(&window.id), Some(Some(w)) if f(w))
+    }
+
     /// Delivers `input` to `window` as the platform would, then `run_until_idle`.
     #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: PlatformInput) {
-        self.app
-            .update(|cx| cx.update_window(window, |_, window, cx| window.dispatch_event(input, cx)))
-            .expect("simulate_input: the window is not open");
+        self.with_window(window, "simulate_input", |w, cx| w.dispatch_event(input, cx));
         self.run_until_idle();
     }
 
     /// Whether `window` would draw at its next refresh.
     pub fn is_dirty(&self, window: AnyWindowHandle) -> bool {
-        match self.app.borrow().windows.get(&window.id) {
-            Some(Some(window)) => window.dirty.get(),
-            _ => false,
-        }
+        self.window_flag(window, |w| w.dirty.get())
     }
 
-    /// Whether `window` asks for its next refresh: it is dirty, or a paint animation
-    /// (`with_opacity_animation`) is running.
+    /// Whether `window` asks for its next refresh (dirty or running a paint animation).
     pub fn wants_frame(&self, window: AnyWindowHandle) -> bool {
-        match self.app.borrow().windows.get(&window.id) {
-            Some(Some(window)) => window.dirty.get() || window.has_running_paint_animations(),
-            _ => false,
-        }
+        self.window_flag(window, |w| w.dirty.get() || w.has_running_paint_animations())
     }
 
-    /// Draws `window` if it is dirty (or advances its paint animations) and returns its framebuffer.
+    /// Draws `window` if dirty (or advances paint animations) and returns its framebuffer.
     #[track_caller]
     pub fn frame(&mut self, window: AnyWindowHandle) -> &Framebuffer {
-        let framebuffer = &mut self.framebuffer;
-        self.app
-            .update(|cx| {
-                cx.update_window(window, |_, window, cx| {
-                    window.on_request_frame(RequestFrameOptions::default(), cx);
-                    framebuffer.clone_from(&window.framebuffer);
-                })
-            })
-            .expect("frame: the window is not open");
+        let mut fb = std::mem::take(&mut self.framebuffer);
+        self.with_window(window, "frame", |w, cx| {
+            w.on_request_frame(RequestFrameOptions::default(), cx);
+            fb.clone_from(&w.framebuffer);
+        });
+        self.framebuffer = fb;
         &self.framebuffer
     }
 
-    /// The last painted display list of `window` (exact assertions on primitives).
+    /// The last painted display list of `window`.
     #[track_caller]
     pub fn scene(&mut self, window: AnyWindowHandle) -> &Scene {
-        let scene = &mut self.scene;
-        self.app
-            .update(|cx| {
-                cx.update_window(window, |_, window, _| scene.clone_from(&window.rendered_frame.scene))
-            })
-            .expect("scene: the window is not open");
+        let mut sc = std::mem::take(&mut self.scene);
+        self.with_window(window, "scene", |w, _| sc.clone_from(&w.rendered_frame.scene));
+        self.scene = sc;
         &self.scene
     }
 
-    /// Settles `window` for a frozen-clock screenshot: pumps until idle and draws until two consecutive
-    /// frames are identical (or the window stops being dirty), at most `max_frames` frames. Returns whether
-    /// it settled. The clock does not move.
+    /// Draws until two consecutive frames match or `window` stops wanting frames (up to `max_frames`).
     pub fn settle(&mut self, window: AnyWindowHandle, max_frames: usize) -> bool {
         self.run_until_idle();
         let mut previous: Option<Framebuffer> = None;
         for _ in 0..max_frames {
             let frame = self.frame(window).clone();
             self.run_until_idle();
-            let same = previous.as_ref() == Some(&frame);
-            if same || !self.wants_frame(window) {
+            if previous.as_ref() == Some(&frame) || !self.wants_frame(window) {
                 return true;
             }
             previous = Some(frame);
@@ -207,11 +194,7 @@ impl HeadlessApp {
         false
     }
 
-    /// Settles `window` for a screenshot of the app as a person would see it a moment after launch: frames
-    /// are drawn while the fake clock advances in `step`s, until the window stops asking for frames (every
-    /// one-shot animation has finished) or `max_time` has passed (a repeating animation never finishes; it
-    /// is shown at that time). Returns whether it went idle. Timers the app set fire as the clock passes
-    /// them (the app's frozen scenarios set none).
+    /// Draws while advancing the fake clock in `step` increments until idle or `max_time` elapses.
     pub fn settle_advancing(&mut self, window: AnyWindowHandle, max_time: Duration, step: Duration) -> bool {
         self.run_until_idle();
         let mut elapsed = Duration::ZERO;
@@ -234,37 +217,25 @@ impl HeadlessApp {
         self.app.borrow().windows()
     }
 
-    /// The system turns `appearance` (light or dark), delivered to every window through the
-    /// platform's appearance callback as a real OS change is, then `run_until_idle`.
+    /// Changes system appearance, notifying every window, then `run_until_idle`.
     pub fn set_system_appearance(&mut self, appearance: crate::WindowAppearance) {
         self.platform.set_appearance(appearance);
         self.run_until_idle();
     }
 
-    /// Resizes `window` to `size` (logical px), delivering the platform resize callback as a real
-    /// OS resize does so layout, framebuffer, and resize listeners run on the next frame.
+    /// Resizes `window` to `size` (logical px), delivering the platform resize callback.
     #[track_caller]
     pub fn resize_window(&mut self, window: AnyWindowHandle, size: Size<Pixels>) {
-        self.app
-            .update(|cx| {
-                cx.update_window(window, |_, window, cx| {
-                    let scale = window.scale_factor();
-                    window.platform_window.resize(size);
-                    window.on_resize(size, scale, cx);
-                })
-            })
-            .expect("resize_window: the window is not open");
+        self.with_window(window, "resize_window", |w, cx| {
+            let scale = w.scale_factor();
+            w.platform_window.resize(size);
+            w.on_resize(size, scale, cx);
+        });
     }
 
-    /// Delivers a platform window hover-status change (e.g. cursor leaving or re-entering `window`).
+    /// Delivers a platform window hover-status change.
     #[track_caller]
     pub fn set_window_hovered(&mut self, window: AnyWindowHandle, hovered: bool) {
-        self.app
-            .update(|cx| {
-                cx.update_window(window, |_, window, cx| {
-                    window.on_hover_status_change(hovered, cx);
-                })
-            })
-            .expect("set_window_hovered: the window is not open");
+        self.with_window(window, "set_window_hovered", |w, cx| w.on_hover_status_change(hovered, cx));
     }
 }

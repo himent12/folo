@@ -1,22 +1,12 @@
 //! Views as elements: `AnyView` (an entity plus its render function) and `Entity<V: Render>` as a child.
 //! Owner tag: `"elements"`.
-//!
-//! There is no per-view caching: any `notify` redraws the whole window (DESIGN.md, the runtime's rule), so a
-//! view element just renders its entity every frame under `ElementId::View(entity_id)`.
 
-use std::panic;
-
-use crate::{
-    AnyElement, AnyEntity, App, Bounds, Element, ElementId, Entity, EntityId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Render, Window,
-};
+use crate::{AnyElement, AnyEntity, App, ElementId, Entity, EntityId, IntoElement, Render, Window};
 
 /// A type-erased view: the entity and the function that renders it.
 #[derive(Clone)]
 pub struct AnyView {
-    /// The view's entity.
     pub(crate) entity: AnyEntity,
-    /// Leases the entity, calls `Render::render` and erases the result.
     pub(crate) render: fn(&AnyView, &mut Window, &mut App) -> AnyElement,
 }
 
@@ -28,20 +18,16 @@ impl AnyView {
 
     /// The typed entity, if the view is a `T`.
     pub fn downcast<T: 'static>(self) -> Result<Entity<T>, Self> {
-        match self.entity.downcast::<T>() {
-            Ok(entity) => Ok(entity),
-            Err(entity) => Err(AnyView { entity, render: self.render }),
-        }
+        self.entity.downcast::<T>().map_err(|entity| Self { entity, render: self.render })
     }
 }
 
 impl<V: Render> From<Entity<V>> for AnyView {
     fn from(value: Entity<V>) -> Self {
-        AnyView { entity: value.into_any(), render: render_view::<V> }
+        Self { entity: value.into_any(), render: render_view::<V> }
     }
 }
 
-/// `AnyView::render` for views of type `V`.
 fn render_view<V: Render>(view: &AnyView, window: &mut Window, cx: &mut App) -> AnyElement {
     let view = view.clone().downcast::<V>().unwrap_or_else(|_| panic!("AnyView of the wrong type"));
     let start = std::time::Instant::now();
@@ -52,65 +38,18 @@ fn render_view<V: Render>(view: &AnyView, window: &mut Window, cx: &mut App) -> 
     element
 }
 
-impl Element for AnyView {
-    /// The rendered tree of this frame.
-    type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some(ElementId::View(self.entity_id()))
+crate::element::impl_simple_element!(
+    for () AnyView,
+    req_state = Option<AnyElement>,
+    id(this) { Some(ElementId::View(this.entity_id())) },
+    request_layout(this, window, cx) {
+        let mut el = (this.render)(this, window, cx);
+        (el.request_layout(window, cx), Some(el))
+    },
+    prepaint(_this, el, window, cx) {
+        if let Some(el) = el { el.prepaint(window, cx); }
+    },
+    paint(_this, el, window, cx) {
+        if let Some(el) = el { el.paint(window, cx); }
     }
-
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut element = (self.render)(self, window, cx);
-        let layout_id = element.request_layout(window, cx);
-        (layout_id, Some(element))
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(element) = request_layout {
-            element.prepaint(window, cx);
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(element) = request_layout {
-            element.paint(window, cx);
-        }
-    }
-}
-
-impl IntoElement for AnyView {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+);

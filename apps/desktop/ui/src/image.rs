@@ -11,12 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageId(pub u64);
 
-/// A decoded image ready to draw: one frame, or several for an animation. Each frame's bytes are BGRA
-/// (as GPUI's), straight alpha, held in the frame's `RgbaImage` buffer.
+/// A decoded image ready to draw: one or more BGRA straight-alpha frames.
 pub struct RenderImage {
-    /// The image's process-unique id.
+    /// Process-unique id.
     pub id: ImageId,
-    /// The scale factor of this image on render.
+    /// Scale factor on render.
     pub scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
 }
@@ -26,7 +25,6 @@ impl PartialEq for RenderImage {
         self.id == other.id
     }
 }
-
 impl Eq for RenderImage {}
 
 impl RenderImage {
@@ -35,28 +33,23 @@ impl RenderImage {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self { id: ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed)), scale_factor: 1.0, data: data.into() }
     }
-
     /// The bytes of frame `frame_index` (BGRA), if it exists.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         self.data.get(frame_index).map(|frame| frame.buffer().as_raw().as_slice())
     }
-
     /// The size of frame `frame_index`, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         let (width, height) = self.data[frame_index].buffer().dimensions();
         size(width.into(), height.into())
     }
-
-    /// The size of frame `frame_index` for display, adjusted for the scale factor.
+    /// The display size of frame `frame_index`, adjusted for `scale_factor`.
     pub fn render_size(&self, frame_index: usize) -> Size<Pixels> {
         self.size(frame_index).map(|v| (v.0 as f32 / self.scale_factor).into())
     }
-
     /// The delay of frame `frame_index` from the previous one.
     pub fn delay(&self, frame_index: usize) -> Delay {
         self.data[frame_index].delay()
     }
-
     /// How many frames the image has.
     pub fn frame_count(&self) -> usize {
         self.data.len()

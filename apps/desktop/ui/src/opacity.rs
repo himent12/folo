@@ -1,39 +1,29 @@
 //! Opacity groups: an opacity that can change after paint without repainting the UI (the breathing status
 //! dot, fades, shimmers: `AnimationExt::with_opacity_animation`). Owner tag: `"window"`.
 //!
-//! The window paints a group's content at its base colours (element opacity 1) and records which spans of
-//! the scene's primitives belong to which group. After paint, `seal_opacity_groups` keeps those base
-//! primitives aside and writes the faded ones into the scene; a later factor change re-fades the spans from
-//! the base copies (`apply_opacity_groups`). The renderer sees ordinary primitives, so their tile signatures
-//! change exactly where the group's primitives are, and only those tiles are repainted.
-//!
-//! Exactness: a group's opacity is `(parent's opacity * outer) * factor`, where `outer` is the element
-//! opacity in effect where a top-level group starts (1 for a nested one); an element opacity set inside a
-//! group becomes a nested group of its own (`Window::with_element_opacity`). Every primitive's colour is
-//! therefore faded by the same product, multiplied in the same order, as when the element opacity was
-//! applied at paint time, so the pixels are identical.
+//! A group's content is painted at base colours (element opacity 1) and its primitive spans recorded.
+//! `seal_opacity_groups` stores the base copies and writes faded primitives; later factor changes re-fade
+//! from the base copies (`apply_opacity_groups`). Exactness: a group's opacity is `(parent * outer) * factor`,
+//! multiplying in the same order as paint-time element opacity.
 
 use crate::{Primitive, Scene};
 
 /// One opacity group of a scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpacityGroup {
-    /// The group it is nested in.
+    /// Enclosing group, if nested.
     pub parent: Option<u32>,
-    /// The element opacity where it started (a top-level group's; 1 for a nested group).
+    /// Element opacity where this group started (1 for nested groups).
     pub outer: f32,
-    /// Its own factor (the animated value).
+    /// Animated factor.
     pub factor: f32,
 }
 
-/// A span of the scene's primitives painted inside a group (its innermost one).
+/// A span of the scene's primitives painted inside its innermost group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GroupSpan {
-    /// The first primitive.
     pub(crate) start: u32,
-    /// One past the last primitive.
     pub(crate) end: u32,
-    /// The group.
     pub(crate) group: u32,
 }
 
@@ -44,8 +34,7 @@ impl Scene {
         self.opacity_groups.len() as u32 - 1
     }
 
-    /// Records that the primitives from `start` to the end of the scene belong to `group` (nothing when
-    /// that is empty).
+    /// Records that `start..self.primitives.len()` belongs to `group` (skipped if empty).
     pub(crate) fn push_group_span(&mut self, group: u32, start: usize) {
         let end = self.primitives.len();
         if end > start {
@@ -53,20 +42,18 @@ impl Scene {
         }
     }
 
-    /// The opacity group `group`'s primitives are faded by: its factor times its parents', multiplied as
-    /// the window multiplies element opacity.
+    /// The effective opacity of `group`: its factor times its parents'.
     pub fn group_opacity(&self, group: u32) -> f32 {
         let g = self.opacity_groups[group as usize];
-        let parent = g.parent.map_or(1.0, |parent| self.group_opacity(parent));
-        parent * g.outer * g.factor
+        g.parent.map_or(1.0, |p| self.group_opacity(p)) * g.outer * g.factor
     }
 
-    /// Sets a group's factor (the scene changes at the next `apply_opacity_groups`).
+    /// Sets a group's factor (applied on the next `apply_opacity_groups`).
     pub(crate) fn set_group_factor(&mut self, group: u32, factor: f32) {
         self.opacity_groups[group as usize].factor = factor;
     }
 
-    /// After paint: keeps the grouped primitives at their base colours and fades them in the scene.
+    /// After paint: snapshots grouped primitives at their base colours and fades them.
     pub(crate) fn seal_opacity_groups(&mut self) {
         self.group_base.clear();
         for span in &self.group_spans {
@@ -80,11 +67,10 @@ impl Scene {
         if self.group_spans.is_empty() {
             return;
         }
-        let mut opacity: Vec<f32> = Vec::with_capacity(self.opacity_groups.len());
+        let mut opacity = Vec::with_capacity(self.opacity_groups.len());
         for g in &self.opacity_groups {
-            // Parents come first (a group is added when it starts).
-            let parent = g.parent.map_or(1.0, |parent| opacity[parent as usize]);
-            opacity.push(parent * g.outer * g.factor);
+            // Parents precede children (groups are pushed on entry).
+            opacity.push(g.parent.map_or(1.0, |p| opacity[p as usize]) * g.outer * g.factor);
         }
         let mut base = self.group_base.iter();
         for span in &self.group_spans {
@@ -96,20 +82,18 @@ impl Scene {
     }
 }
 
-/// `dst` becomes `base` with every colour faded by `factor`, as the paint functions fade by the element
-/// opacity (`Hsla::opacity`, `Background::opacity`; an image's or emoji's opacity is multiplied).
 fn fade(dst: &mut Primitive, base: &Primitive, factor: f32) {
     dst.clone_from(base);
     match dst {
-        Primitive::Quad(quad) => {
-            quad.background = quad.background.opacity(factor);
-            quad.border_color = quad.border_color.opacity(factor);
+        Primitive::Quad(q) => {
+            q.background = q.background.opacity(factor);
+            q.border_color = q.border_color.opacity(factor);
         }
-        Primitive::Shadow(shadow) => shadow.color = shadow.color.opacity(factor),
-        Primitive::MonoSprite(sprite) => sprite.color = sprite.color.opacity(factor),
-        Primitive::ColorSprite(sprite) => sprite.opacity *= factor,
-        Primitive::Image(image) => image.opacity *= factor,
-        Primitive::Path(path) => path.paint = path.paint.opacity(factor),
-        Primitive::Underline(underline) => underline.color = underline.color.opacity(factor),
+        Primitive::Shadow(s) => s.color = s.color.opacity(factor),
+        Primitive::MonoSprite(s) => s.color = s.color.opacity(factor),
+        Primitive::ColorSprite(s) => s.opacity *= factor,
+        Primitive::Image(i) => i.opacity *= factor,
+        Primitive::Path(p) => p.paint = p.paint.opacity(factor),
+        Primitive::Underline(u) => u.color = u.color.opacity(factor),
     }
 }
