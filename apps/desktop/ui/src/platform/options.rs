@@ -9,37 +9,26 @@ use crate::{Bounds, DisplayId, Pixels, Point, SharedString, Size};
 pub struct WindowOptions {
     /// The bounds and mode of the window (`None`: the display's default bounds, windowed).
     pub window_bounds: Option<WindowBounds>,
-
     /// The titlebar configuration of the window.
     pub titlebar: Option<TitlebarOptions>,
-
     /// Whether the window should be focused when created.
     pub focus: bool,
-
     /// Whether the window should be shown when created.
     pub show: bool,
-
     /// The kind of window to create.
     pub kind: WindowKind,
-
     /// Whether the window should be movable by the user.
     pub is_movable: bool,
-
     /// Whether the window should be resizable by the user.
     pub is_resizable: bool,
-
     /// Whether the window should be minimized by the user.
     pub is_minimizable: bool,
-
     /// The display to create the window on (`None`: the primary display).
     pub display_id: Option<DisplayId>,
-
     /// The appearance of the window background.
     pub window_background: WindowBackgroundAppearance,
-
     /// Application identifier of the window (Linux: the Wayland app id / X11 class).
     pub app_id: Option<String>,
-
     /// Window minimum size.
     pub window_min_size: Option<Size<Pixels>>,
 }
@@ -48,11 +37,7 @@ impl Default for WindowOptions {
     fn default() -> Self {
         Self {
             window_bounds: None,
-            titlebar: Some(TitlebarOptions {
-                title: Default::default(),
-                appears_transparent: Default::default(),
-                traffic_light_position: Default::default(),
-            }),
+            titlebar: Some(TitlebarOptions::default()),
             focus: true,
             show: true,
             kind: WindowKind::Normal,
@@ -72,34 +57,24 @@ impl Default for WindowOptions {
 pub struct WindowParams {
     /// The window's bounds in screen logical pixels (the restored bounds when maximized).
     pub bounds: Bounds<Pixels>,
-
     /// The titlebar configuration of the window.
     pub titlebar: Option<TitlebarOptions>,
-
     /// The kind of window to create.
     pub kind: WindowKind,
-
     /// Whether the window should be movable by the user.
     pub is_movable: bool,
-
     /// Whether the window should be resizable by the user.
     pub is_resizable: bool,
-
     /// Whether the window should be minimized by the user.
     pub is_minimizable: bool,
-
     /// Whether the window should be focused when created.
     pub focus: bool,
-
     /// Whether the window should be shown when created.
     pub show: bool,
-
     /// The display to create the window on.
     pub display_id: Option<DisplayId>,
-
     /// Window minimum size.
     pub window_min_size: Option<Size<Pixels>>,
-
     /// Application identifier of the window (GPUI sets it after creation; winit needs it up front).
     pub app_id: Option<String>,
 }
@@ -117,17 +92,15 @@ pub enum WindowBounds {
 
 impl Default for WindowBounds {
     fn default() -> Self {
-        WindowBounds::Windowed(Bounds::default())
+        Self::Windowed(Bounds::default())
     }
 }
 
 impl WindowBounds {
     /// Retrieve the inner bounds.
     pub fn get_bounds(&self) -> Bounds<Pixels> {
-        match self {
-            WindowBounds::Windowed(bounds) => *bounds,
-            WindowBounds::Maximized(bounds) => *bounds,
-            WindowBounds::Fullscreen(bounds) => *bounds,
+        match *self {
+            Self::Windowed(b) | Self::Maximized(b) | Self::Fullscreen(b) => b,
         }
     }
 }
@@ -137,10 +110,8 @@ impl WindowBounds {
 pub struct TitlebarOptions {
     /// The initial title of the window.
     pub title: Option<SharedString>,
-
     /// Should the default system titlebar be hidden to allow for a custom-drawn titlebar?
     pub appears_transparent: bool,
-
     /// The position of the macOS traffic light buttons.
     pub traffic_light_position: Option<Point<Pixels>>,
 }
@@ -150,10 +121,8 @@ pub struct TitlebarOptions {
 pub enum WindowKind {
     /// A normal application window.
     Normal,
-
     /// A window that appears above all other windows, usually used for alerts or popups.
     PopUp,
-
     /// A floating window that appears on top of its parent window.
     Floating,
 }
@@ -164,13 +133,10 @@ pub enum WindowAppearance {
     /// A light appearance.
     #[default]
     Light,
-
     /// A light appearance with vibrant colors (macOS).
     VibrantLight,
-
     /// A dark appearance.
     Dark,
-
     /// A dark appearance with vibrant colors (macOS).
     VibrantDark,
 }

@@ -43,14 +43,8 @@ impl ClipboardItem {
 
     /// Concatenates together all the ClipboardString entries in the item. `None` if there are none.
     pub fn text(&self) -> Option<String> {
-        let mut answer = String::new();
-        let mut any_entries = false;
-        for entry in self.entries.iter() {
-            let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry;
-            answer.push_str(text);
-            any_entries = true;
-        }
-        if any_entries { Some(answer) } else { None }
+        (!self.entries.is_empty())
+            .then(|| self.entries.iter().map(|ClipboardEntry::String(s)| s.text.as_str()).collect())
     }
 
     /// If this item is one string entry, its metadata.

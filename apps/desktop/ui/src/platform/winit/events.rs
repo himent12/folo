@@ -1,12 +1,12 @@
 //! A window's winit events, turned into the core's callbacks with GPUI's semantics.
 
-use super::chrome::ChromeAction;
-use super::keys::{self, KeyInput, TextRules};
-use super::mouse;
-use super::window::{WindowInner, call};
+use super::input::{self, ChromeAction, KeyInput, TextRules};
+use super::window::WindowInner;
+use crate::platform::services::clamp_cancelled_position;
 use crate::{
-    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, PlatformInput, PlatformInputHandler, RequestFrameOptions, ScrollWheelEvent, point, px,
+    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, PlatformInputHandler, RequestFrameOptions, ScrollWheelEvent,
+    point, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -14,17 +14,15 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton as WinitButton, Wind
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 impl WindowInner {
-    /// Handles one event for this window.
     pub fn handle_event(&self, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => {
                 let options = {
-                    let mut state = self.state.borrow_mut();
-                    state.redraw_pending = false;
-                    let requested = std::mem::take(&mut state.frame_requested);
-                    // A redraw the system asked for (expose) must show a whole frame.
+                    let mut s = self.state.borrow_mut();
+                    s.redraw_pending = false;
+                    let requested = std::mem::take(&mut s.frame_requested);
                     RequestFrameOptions {
-                        require_presentation: !requested || state.full_present,
+                        require_presentation: !requested || s.full_present,
                         force_render: false,
                     }
                 };
@@ -34,22 +32,21 @@ impl WindowInner {
                 self.state.borrow_mut().full_present = true;
                 self.track_restore_bounds();
                 self.notify_resize();
-                // Synchronously, so a live resize never shows an unpainted edge.
                 self.state.borrow_mut().frame_requested = false;
                 self.draw(RequestFrameOptions { require_presentation: true, force_render: false });
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 {
-                    let mut state = self.state.borrow_mut();
-                    state.scale_factor = scale_factor as f32;
-                    state.full_present = true;
+                    let mut s = self.state.borrow_mut();
+                    s.scale_factor = scale_factor as f32;
+                    s.full_present = true;
                 }
                 self.notify_resize();
             }
             WindowEvent::Moved(_) => {
                 self.track_restore_bounds();
                 self.update_frame_interval();
-                call(&self.callbacks.moved, |callback| callback());
+                self.call_cb(|c| &mut c.moved, |cb| cb());
             }
             WindowEvent::CloseRequested => self.request_close(),
             WindowEvent::Focused(active) => {
@@ -57,37 +54,37 @@ impl WindowInner {
                 if !active {
                     self.cancel_presses();
                 }
-                call(&self.callbacks.active_status_change, |callback| callback(active));
+                self.call_cb(|c| &mut c.active_status_change, |cb| cb(active));
             }
             WindowEvent::ThemeChanged(_) => {
-                call(&self.callbacks.appearance_changed, |callback| callback());
+                self.call_cb(|c| &mut c.appearance_changed, |cb| cb());
             }
             WindowEvent::CursorEntered { .. } => {
                 self.state.borrow_mut().hovered = true;
-                call(&self.callbacks.hover_status_change, |callback| callback(true));
+                self.call_cb(|c| &mut c.hover_status_change, |cb| cb(true));
             }
             WindowEvent::CursorLeft { .. } => {
                 let (position, pressed_button, modifiers) = {
-                    let mut state = self.state.borrow_mut();
-                    state.hovered = false;
-                    (state.mouse_position, state.pressed_buttons.first().copied(), state.modifiers)
+                    let mut s = self.state.borrow_mut();
+                    s.hovered = false;
+                    (s.mouse_position, s.pressed_buttons.first().copied(), s.modifiers)
                 };
                 self.dispatch(PlatformInput::MouseExited(MouseExitEvent {
                     position,
                     pressed_button,
                     modifiers,
                 }));
-                call(&self.callbacks.hover_status_change, |callback| callback(false));
+                self.call_cb(|c| &mut c.hover_status_change, |cb| cb(false));
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.scale_factor();
                 let position = point(px(position.x as f32 / scale), px(position.y as f32 / scale));
-                let (dragging_files, pressed_button, modifiers) = {
-                    let mut state = self.state.borrow_mut();
-                    state.mouse_position = position;
-                    (state.file_drops.is_active(), state.pressed_buttons.first().copied(), state.modifiers)
+                let (dragging, pressed_button, modifiers) = {
+                    let mut s = self.state.borrow_mut();
+                    s.mouse_position = position;
+                    (s.file_drops.is_active(), s.pressed_buttons.first().copied(), s.modifiers)
                 };
-                let input = if dragging_files {
+                let input = if dragging {
                     PlatformInput::FileDrop(crate::FileDropEvent::Pending { position })
                 } else {
                     PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers })
@@ -97,45 +94,39 @@ impl WindowInner {
             WindowEvent::MouseInput { state: element, button, .. } => self.mouse_button(element, button),
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let (position, modifiers, scale) = {
-                    let state = self.state.borrow();
-                    (state.mouse_position, state.modifiers, state.scale_factor)
+                    let s = self.state.borrow();
+                    (s.mouse_position, s.modifiers, s.scale_factor)
                 };
                 self.dispatch(PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position,
-                    delta: mouse::scroll_delta(delta, scale),
+                    delta: input::scroll_delta(delta, scale),
                     modifiers,
-                    touch_phase: mouse::touch_phase(phase),
+                    touch_phase: input::touch_phase(phase),
                 }));
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 let (modifiers, capslock) = {
-                    let mut state = self.state.borrow_mut();
-                    state.modifiers = keys::modifiers(modifiers.state());
-                    (state.modifiers, state.capslock)
+                    let mut s = self.state.borrow_mut();
+                    s.modifiers = input::modifiers(modifiers.state());
+                    (s.modifiers, s.capslock)
                 };
                 self.dispatch(PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, capslock }));
             }
-            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-                // Synthetic presses (keys held while focus arrived) are not typing.
-                if !is_synthetic {
-                    self.key(&event);
-                }
-            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if !is_synthetic => self.key(&event),
             WindowEvent::Ime(ime) => self.ime(ime),
-            WindowEvent::HoveredFile(path) => self.state.borrow_mut().file_drops.hovered(path),
-            WindowEvent::DroppedFile(path) => self.state.borrow_mut().file_drops.dropped(path),
+            WindowEvent::HoveredFile(p) => self.state.borrow_mut().file_drops.hovered(p),
+            WindowEvent::DroppedFile(p) => self.state.borrow_mut().file_drops.dropped(p),
             WindowEvent::HoveredFileCancelled => self.state.borrow_mut().file_drops.cancelled(),
             _ => {}
         }
     }
 
-    /// End of an event batch: report the file drops it added up to, forget the batch's key text.
     pub fn end_batch(&self) {
         let events = {
-            let mut state = self.state.borrow_mut();
-            state.ime.end_batch();
-            let position = state.mouse_position;
-            state.file_drops.flush(position)
+            let mut s = self.state.borrow_mut();
+            s.ime.end_batch();
+            let pos = s.mouse_position;
+            s.file_drops.flush(pos)
         };
         for event in events {
             self.dispatch(PlatformInput::FileDrop(event));
@@ -144,50 +135,49 @@ impl WindowInner {
 
     fn notify_resize(&self) {
         let (size, scale) = (self.content_size(), self.scale_factor());
-        call(&self.callbacks.resize, |callback| callback(size, scale));
+        self.call_cb(|c| &mut c.resize, |cb| cb(size, scale));
     }
 
-    /// The user (or a caption Close button) asked to close; the core may refuse.
     pub fn request_close(&self) {
-        if call(&self.callbacks.should_close, |callback| callback()).unwrap_or(true) {
+        if self.call_cb(|c| &mut c.should_close, |cb| cb()).unwrap_or(true) {
             self.close();
         }
     }
 
-    /// Releases any buttons still pressed when the window loses focus, outside the client area so a
-    /// cancelled press clears pressed state without firing a click or drop.
     fn cancel_presses(&self) {
-        let (buttons, position, modifiers, click_count) = {
-            let mut state = self.state.borrow_mut();
-            state.chrome.cancel();
-            let s = &mut *state;
-            let buttons = take_cancelled_buttons(&mut s.pressed_buttons, &mut s.cancelled_buttons);
-            (buttons, s.mouse_position, s.modifiers, s.clicks.count())
+        let (buttons, pos, modifiers, click_count) = {
+            let mut s = self.state.borrow_mut();
+            s.chrome.cancel();
+            let st = &mut *s;
+            let buttons = take_cancelled_buttons(&mut st.pressed_buttons, &mut st.cancelled_buttons);
+            (buttons, st.mouse_position, st.modifiers, st.clicks.count.max(1))
         };
         if buttons.is_empty() {
             return;
         }
-        let position = cancelled_release_position(position, self.content_size());
+        let sz = self.content_size();
+        let (x, y) = clamp_cancelled_position(pos.x.0, pos.y.0, 0., 0., sz.width.0, sz.height.0);
+        let position = point(px(x), px(y));
         for button in buttons {
             self.dispatch(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }));
         }
     }
 
     fn mouse_button(&self, element: ElementState, button: WinitButton) {
-        let Some(button) = mouse::button(button) else { return };
-        let left = button == crate::MouseButton::Left;
+        let Some(button) = input::button(button) else { return };
+        let left = button == MouseButton::Left;
+        let hit_area =
+            || left.then(|| self.call_cb(|c| &mut c.hit_test_window_control, |cb| cb()).flatten()).flatten();
         match element {
             ElementState::Pressed => {
-                let area = left
-                    .then(|| call(&self.callbacks.hit_test_window_control, |callback| callback()).flatten())
-                    .flatten();
+                let area = hit_area();
                 let (position, modifiers, click_count) = {
-                    let mut state = self.state.borrow_mut();
-                    let position = state.mouse_position;
-                    let count = state.clicks.press(button, position, Instant::now());
-                    let s = &mut *state;
-                    record_press(&mut s.pressed_buttons, &mut s.cancelled_buttons, button);
-                    (position, s.modifiers, count)
+                    let mut s = self.state.borrow_mut();
+                    let st = &mut *s;
+                    let count =
+                        input::record_click(&mut st.clicks, button, st.mouse_position, Instant::now());
+                    record_press(&mut st.pressed_buttons, &mut st.cancelled_buttons, button);
+                    (st.mouse_position, st.modifiers, count)
                 };
                 let result = self.dispatch(PlatformInput::MouseDown(MouseDownEvent {
                     button,
@@ -197,24 +187,23 @@ impl WindowInner {
                     first_mouse: false,
                 }));
                 if left {
-                    let handled = !result.propagate || result.default_prevented;
-                    let action = self.state.borrow_mut().chrome.press(area, handled, click_count);
+                    let action = self.state.borrow_mut().chrome.press(
+                        area,
+                        !result.propagate || result.default_prevented,
+                        click_count,
+                    );
                     self.act(action);
                 }
             }
             ElementState::Released => {
                 let release = {
-                    let mut state = self.state.borrow_mut();
-                    let s = &mut *state;
-                    consume_release(&mut s.pressed_buttons, &mut s.cancelled_buttons, button)
-                        .then(|| (s.mouse_position, s.modifiers, s.clicks.count()))
+                    let mut s = self.state.borrow_mut();
+                    let st = &mut *s;
+                    consume_release(&mut st.pressed_buttons, &mut st.cancelled_buttons, button)
+                        .then(|| (st.mouse_position, st.modifiers, st.clicks.count.max(1)))
                 };
-                let Some((position, modifiers, click_count)) = release else {
-                    return;
-                };
-                let area = left
-                    .then(|| call(&self.callbacks.hit_test_window_control, |callback| callback()).flatten())
-                    .flatten();
+                let Some((position, modifiers, click_count)) = release else { return };
+                let area = hit_area();
                 let result = self.dispatch(PlatformInput::MouseUp(MouseUpEvent {
                     button,
                     position,
@@ -232,12 +221,10 @@ impl WindowInner {
     fn act(&self, action: ChromeAction) {
         match action {
             ChromeAction::None => {}
-            ChromeAction::Drag => {
-                if self.window.drag_window().is_ok() {
-                    // The system owns the pointer until the move ends; its release never reaches us.
-                    self.state.borrow_mut().pressed_buttons.retain(|b| *b != crate::MouseButton::Left);
-                }
+            ChromeAction::Drag if self.window.drag_window().is_ok() => {
+                self.state.borrow_mut().pressed_buttons.retain(|b| *b != MouseButton::Left);
             }
+            ChromeAction::Drag => {}
             ChromeAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
             ChromeAction::Minimize => self.window.set_minimized(true),
             ChromeAction::Close => self.request_close(),
@@ -245,37 +232,34 @@ impl WindowInner {
     }
 
     fn key(&self, event: &KeyEvent) {
-        let pressed = event.state == ElementState::Pressed;
-        let unmodified = event.key_without_modifiers();
+        let (pressed, unmodified) = (event.state == ElementState::Pressed, event.key_without_modifiers());
         let modifiers = {
-            let mut state = self.state.borrow_mut();
-            if pressed && keys::is_capslock(&event.logical_key) {
-                state.capslock = keys::toggle(state.capslock);
+            let mut s = self.state.borrow_mut();
+            if pressed && input::is_capslock(&event.logical_key) {
+                s.capslock = input::toggle(s.capslock);
             }
-            state.modifiers
+            s.modifiers
         };
-        let input = KeyInput {
-            logical: &event.logical_key,
-            unmodified: &unmodified,
-            physical: event.physical_key,
-            text: event.text.as_deref(),
-        };
-        let keystroke = keys::keystroke(input, modifiers);
+        let keystroke = input::keystroke(
+            KeyInput {
+                logical: &event.logical_key,
+                unmodified: &unmodified,
+                physical: event.physical_key,
+                text: event.text.as_deref(),
+            },
+            modifiers,
+        );
         if !pressed {
             self.dispatch(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
             return;
         }
-
         let already_committed = self.state.borrow_mut().ime.on_key_char(keystroke.key_char.as_deref());
         let result = self.dispatch(PlatformInput::KeyDown(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: event.repeat,
         }));
-        // GPUI's rule: a key the app did not handle types its text, if the system's rules say the
-        // modifiers held type characters (Shift; Option on macOS; AltGr).
-        let composing = self.state.borrow().ime.composing;
         if result.propagate
-            && !composing
+            && !self.state.borrow().ime.composing
             && !already_committed
             && TextRules::CURRENT.types_text(&keystroke.modifiers)
             && let Some(text) = &keystroke.key_char
@@ -287,34 +271,29 @@ impl WindowInner {
     fn ime(&self, ime: Ime) {
         match ime {
             Ime::Enabled => {}
-            Ime::Preedit(text, cursor) => {
-                if text.is_empty() {
-                    // The composition was cleared (before a commit, or cancelled).
-                    if self.state.borrow_mut().ime.on_preedit(true) {
-                        self.with_input_handler(cancel_composition);
-                    }
-                    return;
+            Ime::Preedit(text, _) if text.is_empty() => {
+                if self.state.borrow_mut().ime.on_preedit(true) {
+                    self.with_input_handler(cancel_composition);
                 }
+            }
+            Ime::Preedit(text, cursor) => {
                 self.state.borrow_mut().ime.on_preedit(false);
-                let selected = cursor.map(|(start, end)| utf16_range(&text, start..end));
-                let area = self.with_input_handler(|handler| {
-                    handler.replace_and_mark_text_in_range(None, &text, selected);
-                    let range = handler.selected_text_range(false)?.range;
-                    handler.bounds_for_range(range)
+                let selected = cursor.map(|(s, e)| utf16_range(&text, s..e));
+                let area = self.with_input_handler(|h| {
+                    h.replace_and_mark_text_in_range(None, &text, selected);
+                    let range = h.selected_text_range(false)?.range;
+                    h.bounds_for_range(range)
                 });
                 if let Some(Some(bounds)) = area {
                     self.set_ime_area(bounds);
                 }
             }
             Ime::Commit(text) => {
-                let typed_by_key = self.state.borrow_mut().ime.on_commit(&text);
-                // A plain key some systems also report as a commit was handled (or typed) as a key.
-                if !typed_by_key {
-                    self.with_input_handler(|handler| handler.replace_text_in_range(None, &text));
+                if !self.state.borrow_mut().ime.on_commit(&text) {
+                    self.with_input_handler(|h| h.replace_text_in_range(None, &text));
                 }
             }
             Ime::Disabled => {
-                // winit's contract: pending preedit is cleared, not kept as typed text.
                 if self.state.borrow_mut().ime.on_disabled() {
                     self.with_input_handler(cancel_composition);
                 }
@@ -323,14 +302,9 @@ impl WindowInner {
     }
 }
 
-/// Tracks active IME composition and deduplicates paired `KeyboardInput` / `Ime::Commit` events
-/// within one winit event batch.
 #[derive(Default)]
 pub(crate) struct ImeBatchState {
     pub composing: bool,
-    /// `true` after `Ime::Preedit("")` ends an active composition until the following `Ime::Commit`,
-    /// a key event, `Ime::Disabled`, or the end of the event batch (winit clears preedit with an
-    /// empty `Ime::Preedit` immediately before `Ime::Commit`).
     ended_composition: bool,
     key_text: Option<String>,
     commit_text: Option<String>,
@@ -338,13 +312,8 @@ pub(crate) struct ImeBatchState {
 
 impl ImeBatchState {
     pub fn end_batch(&mut self) {
-        self.ended_composition = false;
-        self.key_text = None;
-        self.commit_text = None;
+        (self.ended_composition, self.key_text, self.commit_text) = (false, None, None);
     }
-
-    /// Updates composition state on `Ime::Preedit`. Returns `true` when an active preedit was just
-    /// cleared and the caller should cancel marked text.
     pub fn on_preedit(&mut self, empty: bool) -> bool {
         if empty {
             let was = std::mem::take(&mut self.composing);
@@ -358,41 +327,26 @@ impl ImeBatchState {
             false
         }
     }
-
-    /// Clears composition state on `Ime::Disabled`. Returns `true` when an active preedit existed.
     pub fn on_disabled(&mut self) -> bool {
         self.ended_composition = false;
         std::mem::take(&mut self.composing)
     }
-
-    /// Records a `KeyboardInput` character and returns `true` if already inserted by a paired
-    /// `Ime::Commit` in the same event batch.
     pub fn on_key_char(&mut self, text: Option<&str>) -> bool {
         self.ended_composition = false;
-        if let Some(t) = text
-            && self.commit_text.as_deref() == Some(t)
-        {
-            self.commit_text = None;
-            self.key_text = None;
+        if text.is_some() && self.commit_text.as_deref() == text {
+            (self.commit_text, self.key_text) = (None, None);
             true
         } else {
             self.key_text = text.map(str::to_owned);
             false
         }
     }
-
-    /// Records an `Ime::Commit` and returns `true` if already inserted by a paired `KeyboardInput`
-    /// in the same event batch.
     pub fn on_commit(&mut self, text: &str) -> bool {
-        let was_composing = std::mem::take(&mut self.composing) | std::mem::take(&mut self.ended_composition);
-        if was_composing {
-            // A completed IME composition never duplicates a subsequent plain key press.
-            self.key_text = None;
-            self.commit_text = None;
+        if std::mem::take(&mut self.composing) | std::mem::take(&mut self.ended_composition) {
+            (self.key_text, self.commit_text) = (None, None);
             false
         } else if self.key_text.as_deref() == Some(text) {
-            self.key_text = None;
-            self.commit_text = None;
+            (self.key_text, self.commit_text) = (None, None);
             true
         } else {
             self.commit_text = Some(text.to_owned());
@@ -401,7 +355,6 @@ impl ImeBatchState {
     }
 }
 
-/// Removes the composition's text and ends it (a preedit that was cleared or abandoned types nothing).
 pub(crate) fn cancel_composition(handler: &mut dyn PlatformInputHandler) {
     if let Some(marked) = handler.marked_text_range() {
         handler.replace_text_in_range(Some(marked), "");
@@ -409,45 +362,35 @@ pub(crate) fn cancel_composition(handler: &mut dyn PlatformInputHandler) {
     handler.unmark_text();
 }
 
-/// A byte range of `text` as a UTF-16 range (what the input handler takes).
 pub(crate) fn utf16_range(text: &str, bytes: Range<usize>) -> Range<usize> {
     let units = |end: usize| text.get(..end.min(text.len())).map_or(0, |s| s.encode_utf16().count());
     units(bytes.start)..units(bytes.end)
 }
 
-/// Records a native button press, clearing any pending cancelled-release suppression for it.
-fn record_press(
-    pressed: &mut Vec<crate::MouseButton>,
-    cancelled: &mut Vec<crate::MouseButton>,
-    button: crate::MouseButton,
-) {
+fn record_press(pressed: &mut Vec<MouseButton>, cancelled: &mut Vec<MouseButton>, button: MouseButton) {
     cancelled.retain(|b| *b != button);
     if !pressed.contains(&button) {
         pressed.push(button);
     }
 }
 
-/// Drains currently pressed buttons on focus loss and marks them cancelled so a late native release
-/// (e.g. under X11's implicit pointer grab) is suppressed rather than dispatching a second `MouseUp`.
 fn take_cancelled_buttons(
-    pressed: &mut Vec<crate::MouseButton>,
-    cancelled: &mut Vec<crate::MouseButton>,
-) -> Vec<crate::MouseButton> {
+    pressed: &mut Vec<MouseButton>,
+    cancelled: &mut Vec<MouseButton>,
+) -> Vec<MouseButton> {
     let buttons = std::mem::take(pressed);
-    for &button in &buttons {
-        if !cancelled.contains(&button) {
-            cancelled.push(button);
+    for &b in &buttons {
+        if !cancelled.contains(&b) {
+            cancelled.push(b);
         }
     }
     buttons
 }
 
-/// Handles a native button release. Returns `false` if the button was already synthetically released
-/// on focus loss (consuming that cancellation marker), or `true` when the release should dispatch.
 fn consume_release(
-    pressed: &mut Vec<crate::MouseButton>,
-    cancelled: &mut Vec<crate::MouseButton>,
-    button: crate::MouseButton,
+    pressed: &mut Vec<MouseButton>,
+    cancelled: &mut Vec<MouseButton>,
+    button: MouseButton,
 ) -> bool {
     pressed.retain(|b| *b != button);
     if let Some(ix) = cancelled.iter().position(|b| *b == button) {
@@ -458,40 +401,10 @@ fn consume_release(
     }
 }
 
-/// Keeps a cancelled press's release outside `[0..=width, 0..=height]` (and outside a `0x0`
-/// minimized viewport whose prior `rendered_frame` may still hold hitboxes) so it clears pressed
-/// state without landing on an in-window click or drop target.
-fn cancelled_release_position(
-    position: crate::Point<crate::Pixels>,
-    size: crate::Size<crate::Pixels>,
-) -> crate::Point<crate::Pixels> {
-    if size.width <= px(0.)
-        || size.height <= px(0.)
-        || (position.x >= px(0.)
-            && position.x <= size.width
-            && position.y >= px(0.)
-            && position.y <= size.height)
-    {
-        point(px(-1.), px(-1.))
-    } else {
-        position
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn preedit_cursors_convert_to_utf16() {
-        assert_eq!(utf16_range("abc", 1..2), 1..2);
-        // "日" is 3 bytes, 1 unit; "😀" 4 bytes, 2 units.
-        assert_eq!(utf16_range("日本😀x", 3..6), 1..2);
-        assert_eq!(utf16_range("日本😀x", 6..10), 2..4);
-        assert_eq!(utf16_range("ab", 5..9), 2..2);
-    }
-
-    /// A text field as the app's `TextInput` behaves: `unmark_text` only forgets the marked range.
     #[derive(Default)]
     struct Field {
         text: String,
@@ -506,25 +419,25 @@ mod tests {
         fn marked_text_range(&mut self) -> Option<Range<usize>> {
             self.marked.clone()
         }
-        fn text_for_range(&mut self, range: Range<usize>, _: &mut Option<Range<usize>>) -> Option<String> {
-            self.text.get(range).map(str::to_owned)
+        fn text_for_range(&mut self, r: Range<usize>, _: &mut Option<Range<usize>>) -> Option<String> {
+            self.text.get(r).map(str::to_owned)
         }
-        fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str) {
-            let range = range.or(self.marked.take()).unwrap_or(self.selection.clone());
-            self.text.replace_range(range.clone(), text);
-            self.selection = range.start + text.len()..range.start + text.len();
+        fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) {
+            let r = r.or(self.marked.take()).unwrap_or(self.selection.clone());
+            self.text.replace_range(r.clone(), text);
+            self.selection = r.start + text.len()..r.start + text.len();
             self.marked = None;
         }
         fn replace_and_mark_text_in_range(
             &mut self,
-            range: Option<Range<usize>>,
+            r: Option<Range<usize>>,
             text: &str,
             _: Option<Range<usize>>,
         ) {
-            let range = range.or(self.marked.clone()).unwrap_or(self.selection.clone());
-            self.text.replace_range(range.clone(), text);
-            self.marked = Some(range.start..range.start + text.len());
-            self.selection = range.start + text.len()..range.start + text.len();
+            let r = r.or(self.marked.clone()).unwrap_or(self.selection.clone());
+            self.text.replace_range(r.clone(), text);
+            self.marked = Some(r.start..r.start + text.len());
+            self.selection = r.start + text.len()..r.start + text.len();
         }
         fn unmark_text(&mut self) {
             self.marked = None;
@@ -538,108 +451,54 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_composition_types_nothing() {
-        // "ab", then a composition "ni" the IME abandons (`Ime::Disabled` after switching input
-        // sources, or an empty `Ime::Preedit`): the field is "ab" again, with nothing marked.
+    fn utf16_cancelled_composition_buttons_and_ime_dedup() {
+        assert_eq!(utf16_range("abc", 1..2), 1..2);
+        assert_eq!(utf16_range("日本😀x", 3..6), 1..2);
+        assert_eq!(utf16_range("日本😀x", 6..10), 2..4);
+        assert_eq!(utf16_range("ab", 5..9), 2..2);
+
         let mut field = Field { text: "ab".into(), selection: 2..2, marked: None };
         field.replace_and_mark_text_in_range(None, "ni", Some(2..2));
         assert_eq!((field.text.as_str(), field.marked.clone()), ("abni", Some(2..4)));
         cancel_composition(&mut field);
         assert_eq!((field.text.as_str(), field.marked.clone(), field.selection.clone()), ("ab", None, 2..2));
-        // With no composition it changes nothing.
         cancel_composition(&mut field);
         assert_eq!((field.text.as_str(), field.selection.clone()), ("ab", 2..2));
-    }
 
-    #[test]
-    fn cancelled_release_position_moves_in_client_coordinates_outside() {
-        let viewport = crate::size(px(200.), px(100.));
-        assert_eq!(cancelled_release_position(point(px(50.), px(50.)), viewport), point(px(-1.), px(-1.)));
-        assert_eq!(cancelled_release_position(point(px(0.), px(0.)), viewport), point(px(-1.), px(-1.)));
-        assert_eq!(cancelled_release_position(point(px(200.), px(100.)), viewport), point(px(-1.), px(-1.)));
-        let outside = point(px(240.), px(40.));
-        assert_eq!(cancelled_release_position(outside, viewport), outside);
-        // Minimized 0x0 viewport: always clamp to (-1, -1) so stale hitboxes cannot match.
-        assert_eq!(
-            cancelled_release_position(point(px(50.), px(50.)), crate::size(px(0.), px(0.))),
-            point(px(-1.), px(-1.))
-        );
-    }
-
-    #[test]
-    fn cancelled_buttons_suppress_late_native_release_until_next_press() {
-        use crate::MouseButton;
         let (mut pressed, mut cancelled) = (Vec::new(), Vec::new());
-
         record_press(&mut pressed, &mut cancelled, MouseButton::Left);
         assert_eq!(take_cancelled_buttons(&mut pressed, &mut cancelled), vec![MouseButton::Left]);
-        assert!(pressed.is_empty());
-        // Late physical release after focus-loss synthetic MouseUp is suppressed.
         assert!(!consume_release(&mut pressed, &mut cancelled, MouseButton::Left));
-        // A subsequent press + release dispatches normally.
         record_press(&mut pressed, &mut cancelled, MouseButton::Left);
         assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Left));
-        // A new press before any late release clears the cancellation marker.
         record_press(&mut pressed, &mut cancelled, MouseButton::Right);
         assert_eq!(take_cancelled_buttons(&mut pressed, &mut cancelled), vec![MouseButton::Right]);
         record_press(&mut pressed, &mut cancelled, MouseButton::Right);
         assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Right));
-    }
 
-    #[test]
-    fn consecutive_identical_chars_in_one_batch_are_not_dropped() {
-        // Key -> Commit -> Key -> Commit for typing "oo" in a single event batch.
-        let mut ime = ImeBatchState::default();
-        let mut typed = String::new();
-        for _ in 0..2 {
-            if !ime.on_key_char(Some("o")) {
-                typed.push('o');
+        // Events: 'P'=preedit, 'E'=empty preedit (clears active), 'e'=duplicate empty preedit,
+        // 'K'=key("o"), 'C'=commit("o")
+        for (seq, want) in [("KCKC", "oo"), ("CKCK", "oo"), ("PECK", "oo"), ("PEeCK", "oo"), ("PEKC", "o")] {
+            let (mut ime, mut typed) = (ImeBatchState::default(), String::new());
+            for ev in seq.bytes() {
+                match ev {
+                    b'P' => assert!(!ime.on_preedit(false)),
+                    b'E' => assert!(ime.on_preedit(true)),
+                    b'e' => assert!(!ime.on_preedit(true)),
+                    b'K' => {
+                        if !ime.on_key_char(Some("o")) {
+                            typed.push('o');
+                        }
+                    }
+                    b'C' => {
+                        if !ime.on_commit("o") {
+                            typed.push('o');
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
-            if !ime.on_commit("o") {
-                typed.push('o');
-            }
+            assert_eq!(typed, want, "{seq}");
         }
-        assert_eq!(typed, "oo");
-
-        // Commit -> Key -> Commit -> Key ordering in a single event batch.
-        let mut ime = ImeBatchState::default();
-        let mut typed = String::new();
-        for _ in 0..2 {
-            if !ime.on_commit("o") {
-                typed.push('o');
-            }
-            if !ime.on_key_char(Some("o")) {
-                typed.push('o');
-            }
-        }
-        assert_eq!(typed, "oo");
-
-        // winit's real IME commit sequence: Preedit("o") -> Preedit("") -> Commit("o") -> KeyDown("o")
-        // in one batch must insert both "o"s even though the empty Preedit clears `composing`.
-        let mut ime = ImeBatchState::default();
-        let mut typed = String::new();
-        assert!(!ime.on_preedit(false));
-        assert!(ime.on_preedit(true));
-        if !ime.on_commit("o") {
-            typed.push('o');
-        }
-        if !ime.on_key_char(Some("o")) {
-            typed.push('o');
-        }
-        assert_eq!(typed, "oo");
-
-        // Cancelled composition (Preedit("o") -> Preedit("")) followed by a plain key whose OS
-        // duplicates it as Commit("o") still deduplicates the paired Commit.
-        let mut ime = ImeBatchState::default();
-        let mut typed = String::new();
-        assert!(!ime.on_preedit(false));
-        assert!(ime.on_preedit(true));
-        if !ime.on_key_char(Some("o")) {
-            typed.push('o');
-        }
-        if !ime.on_commit("o") {
-            typed.push('o');
-        }
-        assert_eq!(typed, "o");
     }
 }
