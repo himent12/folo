@@ -1,4 +1,4 @@
-// The fw side of the benchmark: the js-framework-benchmark table, written idiomatically.
+// The fw side of the js-framework-benchmark table, written idiomatically.
 import { flush, For, render, signal, type Signal } from 'fw';
 import { labels, type Ops } from './data';
 
@@ -9,7 +9,6 @@ interface Row {
 
 let nextId = 1;
 const build = (n: number): Row[] => labels(n).map((l) => ({ id: nextId++, label: signal(l) }));
-
 const data = signal<Row[]>([]);
 const selected = signal<number | null>(null);
 
@@ -25,9 +24,7 @@ const ops: Ops = {
   swapRows: () => {
     const d = data.peek().slice();
     if (d.length > 998) {
-      const t = d[1]!;
-      d[1] = d[998]!;
-      d[998] = t;
+      [d[1], d[998]] = [d[998]!, d[1]!];
       data.set(d);
     }
   },
@@ -45,9 +42,7 @@ function App() {
             return (
               <tr class={selected.get() === id ? 'danger' : ''}>
                 <td class="col-md-1">{id}</td>
-                <td class="col-md-4">
-                  <a onclick={() => selected.set(id)}>{label.get()}</a>
-                </td>
+                <td class="col-md-4"><a onclick={() => selected.set(id)}>{label.get()}</a></td>
                 <td class="col-md-1">
                   <a onclick={() => ops.remove(data.peek().findIndex((r) => r.id === id))}>
                     <span class="glyphicon glyphicon-remove" aria-hidden="true" />

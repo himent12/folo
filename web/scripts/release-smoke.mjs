@@ -1,34 +1,28 @@
-// Checks a release build's embedded Studio end to end (docs/RELEASE.md): starts `<folo> serve` on a throwaway data
-// dir holding a synthetic dataset and the given model, opens the Playground in headless Chrome and detects a sample
-// image on the server, then in the browser through folo-wasm on WebGPU and on the CPU. Reports page errors, console
-// errors and failed requests; exits non-zero on any of them or when a backend does not finish.
-//   node web/scripts/release-smoke.mjs --folo <folo binary> --weights <model.folo> [--backends server,webgpu,cpu]
-//        [--shots <dir>] [--keep] [--verbose]
-// Uses the installed Chrome (playwright-core from web/node_modules, channel "chrome"); no browser download.
+// Checks a release build's embedded Studio end to end (server, WebGPU, and CPU Playground detection).
+//   node web/scripts/release-smoke.mjs --folo <folo binary> --weights <model.folo> [--backends server,webgpu,cpu] [--shots <dir>] [--keep] [--verbose]
 import { spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { chromium } from 'playwright-core';
+import { launchBrowser, opt, watchPage } from './entries.mjs';
 
 const args = process.argv.slice(2);
-const opt = (name) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : undefined);
-const folo = opt('folo');
-const weights = opt('weights');
+const folo = opt(args, '--folo');
+const weights = opt(args, '--weights');
 if (!folo || !weights) {
   console.error('usage: node web/scripts/release-smoke.mjs --folo <folo binary> --weights <model.folo> [--backends server,webgpu,cpu] [--shots <dir>] [--keep]');
   process.exit(2);
 }
 /** @type {Record<string, string>} */
 const LABEL = { server: 'Server', webgpu: 'WebGPU', cpu: 'CPU' };
-const backends = (opt('backends') ?? 'server,webgpu,cpu').split(',');
+const backends = (opt(args, '--backends') ?? 'server,webgpu,cpu').split(',');
 const bad = backends.filter((b) => !LABEL[b]);
 if (bad.length) {
   console.error(`unknown backends: ${bad.join(', ')} (server, webgpu, cpu)`);
   process.exit(2);
 }
-const shotsArg = opt('shots');
+const shotsArg = opt(args, '--shots');
 const shots = shotsArg ? resolve(shotsArg) : undefined;
 if (shots) mkdirSync(shots, { recursive: true });
 
@@ -36,10 +30,10 @@ const dataDir = mkdtempSync(join(tmpdir(), 'folo-release-smoke-'));
 mkdirSync(join(dataDir, 'models'));
 copyFileSync(weights, join(dataDir, 'models', basename(weights)));
 
-// The binary's own Studio: no --web-dir, so an embed-web build serves the copy compiled into it.
 const server = spawn(resolve(folo), ['serve', '--data-dir', dataDir, '--port', '0', '--json'], {
   stdio: ['ignore', 'pipe', args.includes('--verbose') ? 'inherit' : 'ignore'],
 });
+/** @type {string[]} */
 const problems = [];
 let browser;
 try {
@@ -56,7 +50,7 @@ try {
   console.log(`folo serve ${base} (web_source: ${listening.web_source})`);
   if (listening.web_source !== 'embedded') problems.push(`web_source is ${listening.web_source}, not the embedded Studio`);
 
-  const api = async (path, init) => {
+  const api = async (/** @type {string} */ path, /** @type {RequestInit | undefined} */ init = undefined) => {
     const r = await fetch(`${base}/api${path}`, init);
     if (!r.ok) throw new Error(`${init?.method ?? 'GET'} /api${path}: ${r.status} ${await r.text()}`);
     return r.json();
@@ -70,17 +64,10 @@ try {
   if (!model) throw new Error(`folo serve lists no model for ${weights}`);
   console.log(`model ${model.id} (${model.name}, ${model.arch})`);
 
-  // Headless Chrome exposes WebGPU only with this flag.
-  browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--enable-unsafe-webgpu'] });
+  browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] });
   const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })).newPage();
-  page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
-  page.on('console', (m) => m.type() === 'error' && problems.push(`console: ${m.text()}`));
-  // ERR_ABORTED is the Playground cancelling a request it no longer needs (switching backends supersedes it).
-  page.on('requestfailed', (r) => {
-    const why = r.failure()?.errorText ?? '';
-    if (!why.includes('ERR_ABORTED')) problems.push(`failed: ${r.method()} ${r.url().replace(base, '')} (${why})`);
-  });
-  page.on('response', (r) => r.status() >= 400 && problems.push(`${r.status()} ${r.request().method()} ${r.url().replace(base, '')}`));
+  watchPage(page, problems, { base, apiOnly: false, watchFailed: true });
+  /** @type {string[]} */
   const wasm = [];
   page.on('response', (r) => r.url().includes('/folo-wasm/') && wasm.push(`${r.status()} ${r.headers()['content-type']} ${r.url().replace(base, '')}`));
 
@@ -93,12 +80,7 @@ try {
     await page.getByRole('radio', { name: LABEL[b] }).click();
     const done = b === 'server' ? 'server' : `browser · ${LABEL[b]}`;
     try {
-      await page.waitForFunction(
-        // The Timing panel's meta says where the shown result ran ("server", "browser · WebGPU", ...).
-        (done) => !document.querySelector('.busy') && document.querySelector('.timing')?.textContent?.includes(done),
-        done,
-        { timeout: 180_000 },
-      );
+      await page.waitForFunction((d) => !document.querySelector('.busy') && document.querySelector('.timing')?.textContent?.includes(d), done, { timeout: 180_000 });
     } catch {
       const shown = (await page.locator('main').first().innerText()).replace(/\s+/g, ' ').slice(0, 400);
       problems.push(`${b}: no result within 180 s; the page shows: ${shown}`);
@@ -118,8 +100,7 @@ try {
   else console.log(`data dir kept: ${dataDir}`);
 }
 if (problems.length) {
-  console.log(`${problems.length} problems:`);
-  for (const p of problems) console.log(`  ${p}`);
+  console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`);
   process.exit(1);
 }
 console.log('the embedded Playground ran on every backend; no page errors, console errors or failed requests');

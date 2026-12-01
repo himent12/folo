@@ -1,28 +1,16 @@
-// The lucide icons the app draws, vendored: framework/icons/lucide.json holds each icon's data (name, size, node,
-// aliases) as lucide publishes it, for every `$icons/<name>` the app and the framework import. The fw Vite plugin
-// builds `$icons/<name>` from it, so the build needs no icon package.
-//
-//   node framework/tools/icons.mjs            checks that every imported icon is vendored (exit 1 if not)
-//   node framework/tools/icons.mjs --add      vendors the missing ones (and drops the ones no longer imported), from the
-//                                             plain `lucide` package at LUCIDE (fetched with `npm pack` into a temp dir)
-//
-// Data comes from lucide's ESM build: an icon's node list, its canonical name (an alias import such as
-// `triangle-alert` resolves to `triangle-exclamation-point`, whose name is the icon's `lucide-<name>` class). Lucide's
-// published package does not carry the `aliases` list @lucide/svelte added as classes (`lucide-check-circle-2`); the
-// icons vendored from @lucide/svelte 1.70.0 keep theirs, a newly added one has none.
+// Checks or updates vendored lucide icons in framework/icons/lucide.json for every `$icons/<name>` import.
+//   node framework/tools/icons.mjs        check (exit 1 if any imported icon is missing)
+//   node framework/tools/icons.mjs --add  vendor missing icons and drop unused ones from `lucide@LUCIDE`
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** The lucide release the vendored icons come from. */
 const LUCIDE = '1.70.0';
-
 const web = fileURLToPath(new URL('../..', import.meta.url));
 const file = resolve(web, 'framework/icons/lucide.json');
 
-/** Every `$icons/<name>` imported under src/ and framework/. */
 function imported() {
   const set = new Set();
   const walk = (d) => {
@@ -52,8 +40,7 @@ if (!process.argv.includes('--add')) {
   process.exit(0);
 }
 
-const out = {};
-for (const n of wanted) if (n in vendored) out[n] = vendored[n];
+const out = Object.fromEntries(wanted.filter((n) => n in vendored).map((n) => [n, vendored[n]]));
 if (missing.length) {
   const tmp = mkdtempSync(join(tmpdir(), 'lucide-'));
   try {
@@ -71,8 +58,7 @@ if (missing.length) {
     for (const n of missing) {
       const canonical = aliases.get(pascal(n));
       if (!canonical) throw new Error(`no lucide icon "${n}" in lucide ${LUCIDE}`);
-      const mod = readFileSync(join(pkg, `icons/${canonical}.mjs`), 'utf8');
-      const lit = mod.match(/const \w+ = (\[[\s\S]*?\]);\n/)?.[1];
+      const lit = readFileSync(join(pkg, `icons/${canonical}.mjs`), 'utf8').match(/const \w+ = (\[[\s\S]*?\]);\n/)?.[1];
       if (!lit) throw new Error(`no icon data in lucide's icons/${canonical}.mjs`);
       out[n] = { name: canonical, size: 24, node: new Function(`return ${lit}`)() };
     }

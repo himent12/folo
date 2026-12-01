@@ -1,33 +1,13 @@
-// The JSX transform. Each outermost JSX expression becomes: a module-level template (static HTML, the file's scope
-// class baked in) cloned once per use, a walk to the nodes with dynamic parts (`firstChild` / `nextSibling`), and one
-// binding per dynamic part, in source order. Components become calls with getter props; their children a function.
-//
-// Only the JSX spans are rewritten (magic-string), and every embedded JS expression keeps its original text in place:
-// generated code is written into the gaps between expressions, so the source map stays exact for all of them.
+// The JSX transform: module-level cloned HTML templates, firstChild/nextSibling walks, fine-grained bindings,
+// component getter props, and magic-string rewriting that preserves original expression spans for exact source maps.
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import MagicString from 'magic-string';
 import { parseSync } from 'oxc-parser';
 import {
-  analyze,
-  attrName,
-  bare,
-  containsJsx,
-  eachChild,
-  evaluatesJsx,
-  hasCall,
-  isComponentTag,
-  isDynamic,
-  isFunctionExpr,
-  isJsx,
-  jsxWithin,
-  literal,
-  memberName,
-  needsDerived,
-  propKey,
-  tagName,
-  type Knowledge,
+  analyze, attrName, bare, containsJsx, eachChild, evaluatesJsx, hasCall, isComponentTag, isDynamic,
+  isFunctionExpr, isJsx, jsxWithin, literal, memberName, needsDerived, propKey, tagName, type Knowledge,
 } from './ast.ts';
 import { cleanJsxText, decodeEntities, SVG } from './html.ts';
 import { Template } from './templates.ts';
@@ -52,16 +32,17 @@ export interface JsxOptions {
 
 class CompileError extends Error {}
 
-// ---------------------------------------------------------------------------------------------------------------------
-
-/** A part of a text run: static text, or an expression. */
 type RunPart = { text: string } | { node: Node };
-
-/**
- * A child of an element or fragment after JSX whitespace and fragments are resolved. A `run` is what Svelte makes one
- * text node of: adjacent static text and expressions (`Epoch {a}/{b}`), keyed by its first expression.
- */
 type Item = { kind: 'text'; text: string } | { kind: 'el'; node: Node } | { kind: 'dyn'; node: Node } | { kind: 'run'; node: Node; parts: RunPart[] };
+
+const joinChunks = (parts: Chunk[][], sep = ', '): Chunk[] => {
+  const out: Chunk[] = [];
+  parts.forEach((p, i) => {
+    if (i) out.push(sep);
+    out.push(...p);
+  });
+  return out;
+};
 
 export class Compiler {
   readonly s: MagicString;
@@ -71,11 +52,11 @@ export class Compiler {
   readonly templates: string[] = [];
   readonly templateIds = new Map<string, string>();
   readonly events = new Set<string>();
-  /** Text runs by their key (first expression), and every expression that belongs to a run. */
   readonly runs = new Map<Node, RunPart[]>();
   readonly runMembers = new Set<Node>();
   readonly known: Knowledge;
   uid = 0;
+
   constructor(code: string, s: MagicString, scope: string | undefined, known: Knowledge) {
     this.code = code;
     this.s = s;
@@ -83,11 +64,7 @@ export class Compiler {
     this.known = known;
   }
 
-  /**
-   * Whether an expression renders more than text, as far as the file shows: JSX in it, a snippet's call or a snippet
-   * prop (`{link()}`, `{props.children}`, `{props.row(item)}`), or a conditional with one in a branch. Such an
-   * expression is a block (Svelte's `{#if}` / `{@render}`), never part of a text run.
-   */
+  /** Whether an expression renders more than text (JSX, local snippet, snippet prop, or conditional containing one). */
   isBlock(n: Node): boolean {
     const b = bare(n);
     if (!b || typeof b !== 'object') return false;
@@ -114,13 +91,11 @@ export class Compiler {
     return m !== null && this.known.snippetProps.has(m);
   }
 
-  /** A conditional's branch: JSX compiled, nested conditionals/&& delegated, a dynamic value as a function (its own memo), so the branch's memo tracks only the condition. */
+  /** A conditional branch: JSX compiled, nested conditionals/&& delegated, dynamic value wrapped as a function. */
   branchValue(n: Node, svg: boolean): Chunk[] {
     const b = bare(n);
     if (isJsx(b)) return this.jsx(b, svg);
-    if (b.type === 'ConditionalExpression' || (b.type === 'LogicalExpression' && b.operator === '&&')) {
-      return this.childValue(b, svg);
-    }
+    if (b.type === 'ConditionalExpression' || (b.type === 'LogicalExpression' && b.operator === '&&')) return this.childValue(b, svg);
     return isDynamic(n) ? ['() => ', ...this.paren(n, svg)] : this.paren(n, svg);
   }
 
@@ -143,12 +118,10 @@ export class Compiler {
 
   fail(n: Node, msg: string): never {
     const before = this.code.slice(0, n.start);
-    const line = before.split('\n').length;
-    const col = n.start - before.lastIndexOf('\n');
-    throw new CompileError(`${msg} (${line}:${col})`);
+    throw new CompileError(`${msg} (${before.split('\n').length}:${n.start - before.lastIndexOf('\n')})`);
   }
 
-  /** `n`'s source, with the JSX inside it compiled. */
+  /** `n`'s source, with any JSX inside it compiled. */
   expr(n: Node, svg: boolean): Chunk[] {
     if (isJsx(n)) return this.jsx(n, svg);
     const out: Chunk[] = [];
@@ -162,7 +135,6 @@ export class Compiler {
     return out;
   }
 
-  /** `(expr)`. */
   paren(n: Node, svg: boolean): Chunk[] {
     return ['(', ...this.expr(n, svg), ')'];
   }
@@ -175,11 +147,7 @@ export class Compiler {
     return this.element(n, svg);
   }
 
-  /**
-   * The children of an element or fragment, as items, with text runs merged as Svelte merges its text sequences:
-   * adjacent static text and expressions become one text node (Chrome shapes each text node on its own, so this is
-   * what keeps glyphs identical). An expression with JSX in it is a block (an `{#if}`, a list), never part of a run.
-   */
+  /** Children as items, merging adjacent static text and non-block expressions into one text run. */
   items(children: Node[]): Item[] {
     const out: Item[] = [];
     const flat = this.rawItems(children);
@@ -192,12 +160,12 @@ export class Compiler {
       let j = i;
       while (j < flat.length && textLike(flat[j]!)) j++;
       const seg = flat.slice(i, j);
-      const exprs = seg.filter((it) => it.kind === 'dyn');
+      const exprs = seg.filter((it): it is { kind: 'dyn'; node: Node } => it.kind === 'dyn');
       if (seg.length >= 2 && exprs.length > 0) {
         const parts: RunPart[] = seg.map((it) => (it.kind === 'text' ? { text: it.text } : { node: (it as { node: Node }).node }));
-        const key = (exprs[0] as { node: Node }).node;
+        const key = exprs[0]!.node;
         this.runs.set(key, parts);
-        for (const e of exprs) this.runMembers.add((e as { node: Node }).node);
+        for (const e of exprs) this.runMembers.add(e.node);
         out.push({ kind: 'run', node: key, parts });
       } else out.push(...seg);
       i = j;
@@ -205,16 +173,8 @@ export class Compiler {
     return out;
   }
 
-  /** A text run's parts as an array: static text as strings, every expression as a function. */
   runParts(parts: RunPart[], svg: boolean): Chunk[] {
-    const out: Chunk[] = ['['];
-    parts.forEach((pt, i) => {
-      if (i) out.push(', ');
-      if ('text' in pt) out.push(JSON.stringify(pt.text));
-      else out.push('() => ', ...this.paren(pt.node, svg));
-    });
-    out.push(']');
-    return out;
+    return ['[', ...joinChunks(parts.map((pt) => ('text' in pt ? [JSON.stringify(pt.text)] : ['() => ', ...this.paren(pt.node, svg)]))), ']'];
   }
 
   rawItems(children: Node[]): Item[] {
@@ -232,16 +192,11 @@ export class Compiler {
         if (c.expression.type === 'JSXEmptyExpression') continue;
         const lit = literal(c.expression);
         if (lit && (typeof lit.value === 'string' || typeof lit.value === 'number')) pushText(String(lit.value));
-        else if (lit && (lit.value === null || lit.value === undefined || typeof lit.value === 'boolean')) continue;
-        else out.push({ kind: 'dyn', node: c.expression });
+        else if (!lit) out.push({ kind: 'dyn', node: c.expression });
       } else if (c.type === 'JSXFragment') {
-        for (const it of this.rawItems(c.children)) {
-          if (it.kind === 'text') pushText(it.text);
-          else out.push(it);
-        }
+        for (const it of this.rawItems(c.children)) it.kind === 'text' ? pushText(it.text) : out.push(it);
       } else if (c.type === 'JSXElement') {
-        if (isComponentTag(c.openingElement.name)) out.push({ kind: 'dyn', node: c });
-        else out.push({ kind: 'el', node: c });
+        out.push({ kind: isComponentTag(c.openingElement.name) ? 'dyn' : 'el', node: c });
       } else if (c.type === 'JSXSpreadChild') this.fail(c, 'spread children are not supported');
     }
     return out;
@@ -253,31 +208,26 @@ export class Compiler {
     return decodeEntities(raw);
   }
 
-  /** A child value for `insert` or an array: static as is, dynamic as a function, conditionals memoized. */
+  /** A child value for `insert` or an array: static as is, dynamic as a function, block conditionals memoized. */
   childValue(n: Node, svg: boolean): Chunk[] {
     const e = bare(n);
     if (isJsx(e)) return this.jsx(e, svg);
-    // A conditional that renders blocks is an `{#if}`: a branch is created when the condition flips. One that renders
-    // text is a text expression, as in Svelte (one effect); `a && b` renders nothing for any falsy `a`.
-    if (e.type === 'ConditionalExpression' && isDynamic(e.test)) {
-      return this.isBlock(e) ? this.conditional(e, svg) : ['() => ', ...this.paren(n, svg)];
-    }
-    // A static test (`i > 0` with a plain `i`) picks its branch once; the branch is a child value of its own.
-    if (e.type === 'ConditionalExpression' && this.isBlock(e)) {
-      return ['(', ...this.paren(e.test, svg), ' ? ', ...this.childValue(e.consequent, svg), ' : ', ...this.childValue(e.alternate, svg), ')'];
+    if (e.type === 'ConditionalExpression') {
+      if (isDynamic(e.test)) return this.isBlock(e) ? this.conditional(e, svg) : ['() => ', ...this.paren(n, svg)];
+      if (this.isBlock(e)) return ['(', ...this.paren(e.test, svg), ' ? ', ...this.childValue(e.consequent, svg), ' : ', ...this.childValue(e.alternate, svg), ')'];
     }
     if (e.type === 'LogicalExpression' && e.operator === '&&') {
-      if (isDynamic(e.left)) {
-        if (!this.isBlock(e.right)) return ['() => (', ...this.paren(e.left, svg), ' ? ', ...this.paren(e.right, svg), ' : null)'];
+      const dynLeft = isDynamic(e.left);
+      const block = this.isBlock(e.right);
+      if (dynLeft && block) {
         const c = `_c$${++this.uid}`;
         return [`(() => { const ${c} = ${this.h('cond')}(() => `, ...this.paren(e.left, svg), `); return ${this.h('memo')}(() => ${c}() ? `, ...this.branchValue(e.right, svg), ` : null); })()`];
       }
-      if (this.isBlock(e.right)) return ['(', ...this.paren(e.left, svg), ' ? ', ...this.childValue(e.right, svg), ' : null)'];
-      if (isDynamic(e.right)) return ['() => (', ...this.paren(e.left, svg), ' ? ', ...this.paren(e.right, svg), ' : null)'];
-      return ['(', ...this.paren(e.left, svg), ' ? ', ...this.paren(e.right, svg), ' : null)'];
+      if (!dynLeft && block) return ['(', ...this.paren(e.left, svg), ' ? ', ...this.childValue(e.right, svg), ' : null)'];
+      const prefix = dynLeft || isDynamic(e.right) ? '() => (' : '(';
+      return [prefix, ...this.paren(e.left, svg), ' ? ', ...this.paren(e.right, svg), ' : null)'];
     }
-    if (isDynamic(n)) return ['() => ', ...this.paren(n, svg)];
-    return this.paren(n, svg);
+    return isDynamic(n) ? ['() => ', ...this.paren(n, svg)] : this.paren(n, svg);
   }
 
   /** `a ? b : c ? d : e` as a memo that re-creates a branch only when a condition flips. */
@@ -299,37 +249,27 @@ export class Compiler {
   }
 
   fragment(children: Node[], svg: boolean): Chunk[] {
-    const items = this.items(children);
-    const parts = items.map((it): Chunk[] => {
-      if (it.kind === 'text') return [JSON.stringify(it.text)];
-      if (it.kind === 'el') return this.element(it.node, svg);
-      if (it.kind === 'run') return [`${this.h('runNode')}(`, ...this.runParts(it.parts, svg), ')'];
-      return this.childValue(it.node, svg);
-    });
-    if (parts.length === 1) return parts[0]!;
-    const out: Chunk[] = ['['];
-    parts.forEach((p, i) => {
-      if (i) out.push(', ');
-      out.push(...p);
-    });
-    out.push(']');
-    return out;
+    const parts = this.items(children).map((it): Chunk[] =>
+      it.kind === 'text'
+        ? [JSON.stringify(it.text)]
+        : it.kind === 'el'
+          ? this.element(it.node, svg)
+          : it.kind === 'run'
+            ? [`${this.h('runNode')}(`, ...this.runParts(it.parts, svg), ')']
+            : this.childValue(it.node, svg),
+    );
+    return parts.length === 1 ? parts[0]! : ['[', ...joinChunks(parts), ']'];
   }
-
-  // -------------------------------------------------------------------------------------------------------------------
-  // Components
 
   component(n: Node, svg: boolean): Chunk[] {
     const opening = n.openingElement;
     const segments: Chunk[][] = [];
     let obj: Chunk[] | null = null;
     const prop = (chunks: Chunk[]) => {
-      if (obj === null) obj = ['{ '];
-      else obj.push(', ');
-      obj.push(...chunks);
+      obj = obj ? [...obj, ', ', ...chunks] : ['{ ', ...chunks];
     };
     const close = () => {
-      if (obj !== null) {
+      if (obj) {
         obj.push(' }');
         segments.push(obj);
         obj = null;
@@ -339,9 +279,9 @@ export class Compiler {
     for (const a of opening.attributes) {
       if (a.type === 'JSXSpreadAttribute') {
         close();
-        // A spread with a call is memoized (Svelte's `$.derived`), so its keys read one evaluation.
-        if (isDynamic(a.argument) && hasCall(a.argument) && !containsJsx(a.argument)) segments.push([`${this.h('derive')}(() => `, ...this.paren(a.argument, svg), ')']);
-        else segments.push(isDynamic(a.argument) ? ['() => ', ...this.paren(a.argument, svg)] : this.paren(a.argument, svg));
+        const arg = a.argument;
+        if (isDynamic(arg) && hasCall(arg) && !containsJsx(arg)) segments.push([`${this.h('derive')}(() => `, ...this.paren(arg, svg), ')']);
+        else segments.push(isDynamic(arg) ? ['() => ', ...this.paren(arg, svg)] : this.paren(arg, svg));
         continue;
       }
       const { ns, name: key } = attrName(a);
@@ -355,7 +295,7 @@ export class Compiler {
       if (key === 'children') this.fail(a, 'pass children as JSX children');
       if (key === 'ref' && name !== 'Dynamic') this.fail(a, 'ref is not supported on a component (pass a callback prop)');
       const k = propKey(key);
-      if (a.value === null || a.value === undefined) prop([`${k}: true`]);
+      if (a.value == null) prop([`${k}: true`]);
       else if (a.value.type === 'Literal' || a.value.type === 'StringLiteral') prop([`${k}: ${JSON.stringify(this.decode(a.value, a.value.value))}`]);
       else if (a.value.type === 'JSXExpressionContainer') {
         const x = a.value.expression;
@@ -371,17 +311,12 @@ export class Compiler {
     if (kids) prop(['children: ', ...kids]);
     close();
     const tag: Chunk = { s: opening.name.start, e: opening.name.end };
-    let props: Chunk[];
-    if (segments.length === 0) props = ['{}'];
-    else if (segments.length === 1 && segments[0]![0] === '{ ') props = segments[0]!;
-    else {
-      props = [`${this.h('mergeProps')}(`];
-      segments.forEach((sg, i) => {
-        if (i) props.push(', ');
-        props.push(...sg);
-      });
-      props.push(')');
-    }
+    const props: Chunk[] =
+      segments.length === 0
+        ? ['{}']
+        : segments.length === 1 && segments[0]![0] === '{ '
+          ? segments[0]!
+          : [`${this.h('mergeProps')}(`, ...joinChunks(segments), ')'];
     return [`${this.h('createComponent')}(`, tag, ', ', ...props, ')'];
   }
 
@@ -396,25 +331,17 @@ export class Compiler {
     }
     const items = this.items(kids);
     if (items.length === 1 && items[0]!.kind === 'text') return [JSON.stringify(items[0]!.text)];
-    return ['() => ', ...wrapParen(this.fragment(kids, svg))];
+    return ['() => (', ...this.fragment(kids, svg), ')'];
   }
-
-  // -------------------------------------------------------------------------------------------------------------------
-  // Elements
 
   element(n: Node, svgCtx: boolean): Chunk[] {
     const tag = n.openingElement.name.name as string;
     const svg = svgCtx || (SVG.has(tag) && tag !== 'svg');
-    const t = new Template(this, svg && tag !== 'svg');
-    return t.build(n, svgCtx || tag === 'svg' || SVG.has(tag));
+    return new Template(this, svg && tag !== 'svg').build(n, svgCtx || tag === 'svg' || SVG.has(tag));
   }
 }
 
-function wrapParen(c: Chunk[]): Chunk[] {
-  return ['(', ...c, ')'];
-}
-
-/** Finds `css\`...\`` statements (the tag imported from 'fw'): returns their content and removes them. */
+/** Finds `css\`...\`` statements (imported from 'fw'): returns their content and removes them. */
 function extractCss(program: Node, code: string, s: MagicString, runtime: string): string | undefined {
   let local: string | null = null;
   for (const st of program.body) {
@@ -428,7 +355,6 @@ function extractCss(program: Node, code: string, s: MagicString, runtime: string
     const e = st.type === 'ExpressionStatement' ? st.expression : null;
     if (e?.type === 'TaggedTemplateExpression' && e.tag.type === 'Identifier' && e.tag.name === local) {
       if (e.quasi.expressions.length) throw new CompileError('css`` cannot contain ${...}');
-      // The raw text with the template's own escapes undone (\` \${ \\), so the CSS is exactly what was written.
       parts.push(code.slice(e.quasi.start + 1, e.quasi.end - 1).replace(/\\(`|\\|\$\{)/g, '$1'));
       s.remove(st.start, st.end);
     }
@@ -436,47 +362,39 @@ function extractCss(program: Node, code: string, s: MagicString, runtime: string
   return parts.length ? parts.join('\n') : undefined;
 }
 
-/** Writes chunks over the source span [start, end): kept ranges stay, generated text fills the gaps. */
+/** Writes chunks over [start, end): kept ranges stay in place, generated text fills the gaps. */
 function apply(s: MagicString, start: number, end: number, chunks: Chunk[]): void {
   let pos = start;
   let buf = '';
+  const flushSpan = (to: number) => {
+    if (to > pos) buf ? s.overwrite(pos, to, buf) : s.remove(pos, to);
+    else if (buf) s.appendLeft(to, buf);
+    buf = '';
+  };
   for (const ch of chunks) {
     if (typeof ch === 'string') {
       buf += ch;
       continue;
     }
     if (ch.s < pos) throw new CompileError('internal: out-of-order chunk');
-    if (ch.s > pos) {
-      if (buf) s.overwrite(pos, ch.s, buf);
-      else s.remove(pos, ch.s);
-    } else if (buf) s.appendLeft(pos, buf);
-    buf = '';
+    flushSpan(ch.s);
     pos = ch.e;
   }
-  if (end > pos) {
-    if (buf) s.overwrite(pos, end, buf);
-    else s.remove(pos, end);
-  } else if (buf) s.appendLeft(end, buf);
+  flushSpan(end);
 }
 
 /** Compiles the JSX and `css` tags of a `.tsx` module. */
 export function transformJsx(code: string, id: string, options: JsxOptions = {}): JsxResult {
   const runtime = options.runtime ?? 'fw/internal';
   const parsed = parseSync(id, code, { sourceType: 'module', lang: 'tsx' } as any);
-  if (parsed.errors.length) {
-    const e = parsed.errors[0] as any;
-    throw new CompileError(`${id}: ${e.message}`);
-  }
+  if (parsed.errors.length) throw new CompileError(`${id}: ${(parsed.errors[0] as any).message}`);
   const program = parsed.program as Node;
   const s = new MagicString(code);
   const css = extractCss(program, code, s, runtime);
   const c = new Compiler(code, s, css !== undefined ? options.scope : undefined, analyze(program));
   try {
     const roots: Node[] = [];
-    const visit = (n: Node) => {
-      if (isJsx(n)) roots.push(n);
-      else eachChild(n, visit);
-    };
+    const visit = (n: Node) => (isJsx(n) ? roots.push(n) : eachChild(n, visit));
     eachChild(program, visit);
     for (const r of roots) apply(s, r.start, r.end, c.jsx(r, false));
   } catch (e) {

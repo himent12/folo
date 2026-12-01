@@ -1,6 +1,5 @@
-// The fw Vite plugin: compiles JSX in `.tsx` files (templates + fine-grained bindings), scopes each file's
-// `css\`...\`` as Svelte 5 would and serves it as a CSS module the file imports, and serves lucide icons as
-// `$icons/<name>` modules (lucide's data, vendored in ../icons/lucide.json).
+// The fw Vite plugin: compiles JSX in `.tsx` files, scopes `css\`...\`` as virtual `.fw.css` modules,
+// and serves vendored lucide icons as `$icons/<name>` modules.
 
 import { existsSync, readFileSync as read, realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
@@ -15,33 +14,26 @@ export { transformJsx } from './jsx.ts';
 /** The prefix of every scope class (`fw-1x2y3z`). */
 export const SCOPE_PREFIX = 'fw-';
 
-/** The scope class of a file: a short, stable hash of its path relative to the app root. */
+/** The scope class of a file: a short, stable FNV-1a hash of its path relative to the app root. */
 export function scopeClass(file: string, root: string): string {
   const rel = relative(root, file).replace(/\\/g, '/');
   let h = 0x811c9dc5;
-  for (let i = 0; i < rel.length; i++) {
-    h ^= rel.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
+  for (let i = 0; i < rel.length; i++) h = Math.imul(h ^ rel.charCodeAt(i), 0x01000193);
   return SCOPE_PREFIX + (h >>> 0).toString(36);
 }
 
 const realCache = new Map<string, string | null>();
-/** The file's name as it is on disk (its real case), or null if it cannot be read. */
 function realCase(file: string): string | null {
-  let name = realCache.get(file);
-  if (name === undefined) {
+  if (!realCache.has(file)) {
     try {
-      name = basename(realpathSync.native(file));
+      realCache.set(file, basename(realpathSync.native(file)));
     } catch {
-      name = null;
+      realCache.set(file, null);
     }
-    realCache.set(file, name);
   }
-  return name;
+  return realCache.get(file)!;
 }
 
-/** A file's scoped CSS is the module `<file>.fw.css` (virtual; a query on a .tsx id would be taken for TSX). */
 const CSS_QUERY = '.fw.css';
 const ICON = '\0fw-icon:';
 
@@ -54,14 +46,11 @@ export function fw(options: FwOptions = {}): Plugin {
   let root = process.cwd();
   const css = new Map<string, string>();
   const include = options.include ?? ((id: string) => id.endsWith('.tsx') && !id.includes('/node_modules/'));
-  /** The vendored lucide icons (../icons/lucide.json; `node framework/tools/icons.mjs --add` vendors a new one). */
   let icons: Record<string, unknown> | undefined;
 
-  /** The .tsx file a `<file>.fw.css` id belongs to. The import is absolute; a server may hand it back root-relative. */
   const cssFile = (id: string) => {
     const file = id.slice(0, -CSS_QUERY.length);
-    if (isAbsolute(file) && existsSync(file)) return file;
-    return resolve(root, '.' + file).split('\\').join('/');
+    return isAbsolute(file) && existsSync(file) ? file : resolve(root, '.' + file).split('\\').join('/');
   };
 
   const compile = (code: string, file: string) => {
@@ -81,8 +70,6 @@ export function fw(options: FwOptions = {}): Plugin {
     async resolveId(id, importer, options) {
       if (id.startsWith('$icons/')) return ICON + id.slice('$icons/'.length);
       if (id.endsWith(CSS_QUERY)) return cssFile(id) + CSS_QUERY;
-      // On a case-insensitive disk `$lib/ui/Field` can resolve to `field.ts` (`.ts` is tried before `.tsx`): an import
-      // must name the file it gets, case included, or it is an error (and on Linux it would be another module).
       if (!importer || importer.includes('/node_modules/') || !(id.startsWith('./') || id.startsWith('../') || id.startsWith('$lib'))) return undefined;
       const r = await this.resolve(id, importer, { ...options, skipSelf: true });
       if (!r || r.external) return r;
@@ -90,10 +77,11 @@ export function fw(options: FwOptions = {}): Plugin {
       const real = realCase(file);
       const want = basename(id);
       if (real !== null && basename(file) !== real && real.toLowerCase() === basename(file).toLowerCase()) {
+        const prefix = id.slice(0, id.length - want.length);
         const ext = real.slice(real.lastIndexOf('.'));
         this.error(
           `fw: "${id}" in ${relative(root, importer)} resolves to ${real} (the disk ignores case).` +
-            ` Import the file you mean with its extension (e.g. "${id.slice(0, id.length - want.length)}${want}.tsx"), or "${id.slice(0, id.length - want.length)}${real.slice(0, -ext.length)}" for ${real}.`,
+            ` Import the file you mean with its extension (e.g. "${prefix}${want}.tsx"), or "${prefix}${real.slice(0, -ext.length)}" for ${real}.`,
         );
       }
       return r;
@@ -114,7 +102,6 @@ export function fw(options: FwOptions = {}): Plugin {
       return undefined;
     },
     handleHotUpdate(ctx) {
-      // An edited .tsx also changes its CSS module.
       if (!include(ctx.file)) return undefined;
       const mod = ctx.server.moduleGraph.getModuleById(ctx.file + CSS_QUERY);
       return mod ? [...ctx.modules, mod] : undefined;
@@ -124,8 +111,6 @@ export function fw(options: FwOptions = {}): Plugin {
       if (file !== id || !include(file)) return undefined;
       const out = compile(code, file);
       if (out.css === undefined) return { code: out.code, map: out.map };
-      // After the module's own imports, as vite-plugin-svelte does: the CSS of the components a file imports comes
-      // first in the bundle, so the file's own rules win ties of specificity over theirs (the cascade Svelte gives).
       return { code: `${out.code}\nimport ${JSON.stringify(file + CSS_QUERY)};\n`, map: out.map };
     },
   };

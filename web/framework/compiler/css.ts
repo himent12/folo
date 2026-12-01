@@ -1,13 +1,6 @@
-// Scoped CSS with Svelte 5's semantics, mirrored from svelte/src/compiler/phases/{2-analyze,3-transform}/css: the
-// first scoped compound of a selector gets `.scope` (a +0-1-0 specificity bump, as Svelte's hash class), every later
-// one `:where(.scope)`; nested rules under a local rule get `:where(.scope)` only; `:global(...)`, `:global` blocks and
-// `:global` at either end of a selector stay unscoped; `:is/:where/:has` arguments are scoped like the selector,
-// `:not` arguments only when they are complex; `@keyframes` names get the scope as a prefix (`-global-` opts out) and
-// `animation` / `animation-name` follow.
-//
-// One difference by design: Svelte drops (comments out) selectors that match no element of its component, and leaves
-// `:is()` alternatives that match nothing unscoped. We cannot see the elements, so we keep and scope them all. A
-// dropped selector matched nothing in Svelte; here it is scoped, so it still only matches this file's elements.
+// Scoped CSS with Svelte 5's semantics (first scoped compound gets `.scope`, later ones `:where(.scope)`,
+// nested local rules `:where(.scope)`, `:global` unscoped, `:is/:where/:has` scoped, complex `:not` scoped,
+// `@keyframes` and `animation(-name)` prefixed unless `-global-`).
 
 import postcss, { type AtRule, type ChildNode, type Container, type Declaration, type Rule } from 'postcss';
 import selectorParser from 'postcss-selector-parser';
@@ -15,6 +8,7 @@ import selectorParser from 'postcss-selector-parser';
 type SNode = selectorParser.Node;
 type Selector = selectorParser.Selector;
 type Pseudo = selectorParser.Pseudo;
+type Spec = [number, number, number];
 
 interface Rel {
   comb: selectorParser.Combinator | null;
@@ -25,21 +19,26 @@ interface Rel {
 }
 
 interface RuleInfo {
-  rule: Rule;
   parent: RuleInfo | null;
   complexes: { sel: Selector; rels: Rel[] }[];
   globalBlock: boolean;
   hasLocal: boolean;
+  root: selectorParser.Root;
 }
 
-const VIEW_TRANSITION = ['view-transition', 'view-transition-group', 'view-transition-old', 'view-transition-new', 'view-transition-image-pair'];
+const VIEW_TRANSITION = new Set(['view-transition', 'view-transition-group', 'view-transition-old', 'view-transition-new', 'view-transition-image-pair']);
+const SCOPED_PSEUDOS = new Set(['is', 'where', 'has', 'not']);
+const SPEC_PSEUDOS = new Set(['is', 'not', 'has', 'matches', 'any', 'nth-child', 'nth-last-child']);
+const LEGACY_ELEMENTS = new Set(['before', 'after', 'first-line', 'first-letter']);
 const PREFIX = /^-((webkit)|(moz)|(o)|(ms))-/;
 
 const isPseudo = (n: SNode): n is Pseudo => n.type === 'pseudo';
 const isElement = (n: SNode) => isPseudo(n) && n.value.startsWith('::');
+const isPseudoClass = (n: SNode): n is Pseudo => isPseudo(n) && !isElement(n);
 const pname = (n: Pseudo) => n.value.replace(/^::?/, '').toLowerCase();
 const hasArgs = (n: Pseudo) => n.nodes.length > 0;
-const isGlobalPseudo = (n: SNode): n is Pseudo => isPseudo(n) && !isElement(n) && pname(n) === 'global';
+const isGlobalPseudo = (n: SNode): n is Pseudo => isPseudoClass(n) && pname(n) === 'global';
+const parseSelector = (s: string): selectorParser.Root => selectorParser().astSync(s, { lossless: true });
 
 /** Splits a complex selector into Svelte's relative selectors (a combinator and a compound). */
 function split(sel: Selector): Rel[] {
@@ -60,56 +59,42 @@ function split(sel: Selector): Rel[] {
 
 function complexRels(sel: Selector): Rel[] {
   const rels = split(sel);
-  for (const r of rels) analyzeRel(r);
+  for (const r of rels) {
+    r.global = relIsGlobal(r, false);
+    if (r.nodes.every(isPseudo)) {
+      const first = r.nodes[0] as Pseudo;
+      if ((!isElement(first) && pname(first) === 'host') || (isElement(first) && VIEW_TRANSITION.has(pname(first)))) r.globalLike = true;
+    }
+    if (r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'root') && !r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'has')) r.globalLike = true;
+  }
   return rels;
 }
 
 /** Svelte's `is_unscoped_pseudo_class`. */
 function unscopedPseudoClass(n: SNode): boolean {
-  if (!isPseudo(n) || isElement(n)) return false;
+  if (!isPseudoClass(n)) return false;
   const name = pname(n);
   if (!hasArgs(n)) return true;
   if (name !== 'has' && name !== 'is' && name !== 'where' && (name !== 'not' || (n.nodes as Selector[]).every((c) => split(c).length === 1))) return true;
   return (n.nodes as Selector[]).every((c) => complexRels(c).every((r) => r.global));
 }
 
-/** Svelte's `is_global`: `:global` / `:global(...)` with only unscoped pseudos after it. */
-function relIsGlobal(r: Rel): boolean {
+/** Svelte's `is_global` (`outer = false`) and `is_outer_global` (`outer = true`). */
+function relIsGlobal(r: Rel, outer: boolean): boolean {
   const first = r.nodes[0];
   if (!first || !isGlobalPseudo(first)) return false;
-  return !hasArgs(first) || r.nodes.every((s) => unscopedPseudoClass(s) || isElement(s));
+  return !hasArgs(first) || r.nodes.every((s) => (outer ? isPseudo(s) : unscopedPseudoClass(s) || isElement(s)));
 }
 
-/** Svelte's `is_outer_global`. */
-function relIsOuterGlobal(r: Rel): boolean {
-  const first = r.nodes[0];
-  if (!first || !isGlobalPseudo(first)) return false;
-  return !hasArgs(first) || r.nodes.every((s) => isPseudo(s));
-}
-
-function analyzeRel(r: Rel): void {
-  r.global = relIsGlobal(r);
-  if (r.nodes.every(isPseudo)) {
-    const first = r.nodes[0] as Pseudo;
-    if ((!isElement(first) && pname(first) === 'host') || (isElement(first) && VIEW_TRANSITION.includes(pname(first)))) r.globalLike = true;
-  }
-  if (r.nodes.some((s) => isPseudo(s) && !isElement(s) && pname(s) === 'root') && !r.nodes.some((s) => isPseudo(s) && !isElement(s) && pname(s) === 'has')) r.globalLike = true;
-}
-
-/** Svelte's `truncate`: drops trailing global relatives (they do not scope). */
-function truncate(rels: Rel[]): Rel[] {
+/** Svelte's `truncate`: drops trailing global relatives, then marks remaining local ones scoped. */
+function markScoped(rels: Rel[]): void {
   let i = rels.length - 1;
   while (i >= 0) {
     const r = rels[i]!;
-    const first = r.nodes[0]!;
-    if (!r.globalLike && !(isGlobalPseudo(first) && !hasArgs(first)) && !r.global) break;
+    if (!r.globalLike && !(isGlobalPseudo(r.nodes[0]!) && !hasArgs(r.nodes[0]!)) && !r.global) break;
     i--;
   }
-  return rels.slice(0, i + 1);
-}
-
-function parseSelector(s: string): selectorParser.Root {
-  return selectorParser().astSync(s, { lossless: true });
+  for (let k = 0; k <= i; k++) if (!relIsGlobal(rels[k]!, true) && !rels[k]!.globalLike) rels[k]!.scoped = true;
 }
 
 class Scoper {
@@ -121,8 +106,7 @@ class Scoper {
 
   modifier(bumped: boolean): SNode {
     const cls = selectorParser.className({ value: this.hash });
-    if (!bumped) return cls;
-    return selectorParser.pseudo({ value: ':where', nodes: [selectorParser.selector({ nodes: [cls], value: '' })] });
+    return bumped ? selectorParser.pseudo({ value: ':where', nodes: [selectorParser.selector({ nodes: [cls], value: '' })] }) : cls;
   }
 
   info(rule: Rule, parent: RuleInfo | null): RuleInfo {
@@ -133,30 +117,23 @@ class Scoper {
       let afterMarker = false;
       for (const r of rels) {
         if (afterMarker) r.globalLike = true;
-        const idx = r.nodes.findIndex((n) => isGlobalPseudo(n) && !hasArgs(n));
-        if (idx === 0) globalBlock = afterMarker = true;
+        if (r.nodes.findIndex((n) => isGlobalPseudo(n) && !hasArgs(n)) === 0) globalBlock = afterMarker = true;
       }
     }
     const hasLocal = complexes.some(({ rels }) => !rels.every((r) => r.global || r.globalLike));
-    const info: RuleInfo = { rule, parent, complexes, globalBlock, hasLocal };
-    (rule as Rule & { __root?: selectorParser.Root }).__root = root;
-    return info;
+    return { parent, complexes, globalBlock, hasLocal, root };
   }
 
   run(root: postcss.Root): void {
-    // Keyframes declared here (not -global-, not inside a :global block) are scoped.
     const collect = (node: Container, inGlobal: boolean) => {
       node.each((child: ChildNode) => {
         if (child.type === 'atrule') {
           if (child.name.replace(PREFIX, '') === 'keyframes') {
             const name = child.params.trim();
             if (!name.startsWith('-global-') && !inGlobal) this.keyframes.push(name);
-            return;
-          }
-          if (child.nodes) collect(child, inGlobal);
+          } else if (child.nodes) collect(child, inGlobal);
         } else if (child.type === 'rule') {
-          const sel = parseSelector(child.selector);
-          const block = sel.nodes.some((s) => split(s).some((r) => isGlobalPseudo(r.nodes[0]!) && !hasArgs(r.nodes[0] as Pseudo)));
+          const block = parseSelector(child.selector).nodes.some((s) => split(s).some((r) => isGlobalPseudo(r.nodes[0]!) && !hasArgs(r.nodes[0]!)));
           collect(child, inGlobal || block);
         }
       });
@@ -178,9 +155,7 @@ class Scoper {
       const name = node.params.trim();
       if (name.startsWith('-global-')) node.params = node.params.replace('-global-', '');
       else if (!inGlobal) node.params = node.params.replace(name, `${this.hash}-${name}`);
-      return;
-    }
-    if (node.nodes) this.container(node, parent, inGlobal);
+    } else if (node.nodes) this.container(node, parent, inGlobal);
   }
 
   decl(node: Declaration): void {
@@ -206,16 +181,13 @@ class Scoper {
 
   rule(rule: Rule, parent: RuleInfo | null, inGlobal: boolean): void {
     const info = this.info(rule, parent);
-    const root = (rule as Rule & { __root?: selectorParser.Root }).__root!;
     if (inGlobal) {
       for (const { rels } of info.complexes) this.stripGlobals(rels);
-      rule.selector = root.toString();
+      rule.selector = info.root.toString();
       this.container(rule, info, true);
       return;
     }
-    const lone = info.complexes.length === 1 && info.complexes[0]!.rels.length === 1 && info.complexes[0]!.rels[0]!.nodes.length === 1 && info.globalBlock;
-    if (lone) {
-      // `:global { ... }`: its content, unscoped, in its place.
+    if (info.globalBlock && info.complexes.length === 1 && info.complexes[0]!.rels.length === 1 && info.complexes[0]!.rels[0]!.nodes.length === 1) {
       this.container(rule, info, true);
       rule.replaceWith(...(rule.nodes ?? []));
       return;
@@ -223,10 +195,10 @@ class Scoper {
     let bumped = false;
     for (let r = parent; r !== null; r = r.parent) if (r.hasLocal) bumped = true;
     for (const { sel, rels } of info.complexes) {
-      for (const r of truncate(rels)) if (!relIsOuterGlobal(r) && !r.globalLike) r.scoped = true;
+      markScoped(rels);
       this.complex(sel, rels, { bumped }, parent !== null);
     }
-    rule.selector = root.toString();
+    rule.selector = info.root.toString();
     this.container(rule, info, info.globalBlock);
   }
 
@@ -236,35 +208,26 @@ class Scoper {
     const pseudos: { p: Pseudo; name: string }[] = [];
     for (const r of rels)
       for (const n of r.nodes) {
-        if (isPseudo(n) && !isElement(n) && hasArgs(n)) {
-          const name = pname(n);
-          if (name === 'is' || name === 'where' || name === 'has' || name === 'not') pseudos.push({ p: n, name });
-        }
+        if (isPseudoClass(n) && hasArgs(n) && SCOPED_PSEUDOS.has(pname(n))) pseudos.push({ p: n, name: pname(n) });
       }
     for (const r of rels) {
       if (r.global) {
         const g = r.nodes[0] as Pseudo;
         if (!hasArgs(g)) {
-          if (nested && r.comb === null) {
-            const amp = selectorParser.nesting({ value: '&' });
-            g.parent!.insertBefore(g, amp);
-          }
+          if (nested && r.comb === null) g.parent!.insertBefore(g, selectorParser.nesting({ value: '&' }));
           if (r.comb && r.comb.value.trim() === '') r.comb.remove();
           g.remove();
-          const next = r.nodes[1];
-          if (next && !r.comb) next.spaces.before = g.spaces.before;
+          if (r.nodes[1] && !r.comb) r.nodes[1].spaces.before = g.spaces.before;
         } else this.unwrap(g, sel);
         continue;
       }
-      if (r.scoped && !(r.nodes.length === 1 && isPseudo(r.nodes[0]!) && ['is', 'where'].includes(pname(r.nodes[0] as Pseudo))) && !r.nodes.some((n) => n.type === 'nesting')) {
+      if (r.scoped && !(r.nodes.length === 1 && isPseudo(r.nodes[0]!) && (pname(r.nodes[0]!) === 'is' || pname(r.nodes[0]!) === 'where')) && !r.nodes.some((n) => n.type === 'nesting')) {
         const mod = this.modifier(state.bumped);
         state.bumped = true;
-        let i = r.nodes.length;
-        while (i--) {
+        for (let i = r.nodes.length - 1; i >= 0; i--) {
           const n = r.nodes[i]!;
           if (isPseudo(n)) {
-            const name = pname(n);
-            if (name !== 'root' && name !== 'host' && i === 0) {
+            if (i === 0 && pname(n) !== 'root' && pname(n) !== 'host') {
               mod.spaces.before = n.spaces.before;
               n.spaces.before = '';
               n.parent!.insertBefore(n, mod);
@@ -288,9 +251,7 @@ class Scoper {
     for (const { p, name } of pseudos) {
       for (const arg of p.nodes as Selector[]) {
         const argRels = complexRels(arg);
-        const t = truncate(argRels);
-        // Svelte scopes `:not` arguments only when complex, and nothing nested inside a `:not` argument.
-        if (!inNot && (name !== 'not' || argRels.length > 1)) for (const r of t) if (!relIsOuterGlobal(r) && !r.globalLike) r.scoped = true;
+        if (!inNot && (name !== 'not' || argRels.length > 1)) markScoped(argRels);
         this.complex(arg, argRels, state, nested, inNot || name === 'not');
       }
     }
@@ -300,22 +261,15 @@ class Scoper {
   /** `:global(x)` → `x` (in place). */
   unwrap(g: Pseudo, sel: Selector): void {
     if (!g.parent) return;
-    if (!hasArgs(g)) {
-      g.remove();
-      return;
-    }
+    if (!hasArgs(g)) return void g.remove();
     const args = g.nodes as Selector[];
     if (args.length > 1 && sel.nodes.filter((n) => n.type !== 'comment').length === 1) {
-      // A standalone `:global(a, b)`: the selector list itself.
-      const root = sel.parent!;
-      for (const a of args) root.insertBefore(sel, a.clone() as Selector);
-      sel.remove();
-      return;
+      for (const a of args) sel.parent!.insertBefore(sel, a.clone() as Selector);
+      return void sel.remove();
     }
     const inner = args[0]!.nodes.map((n) => n.clone());
     if (inner[0]) inner[0].spaces.before = g.spaces.before;
-    const last = inner[inner.length - 1];
-    if (last) last.spaces.after = g.spaces.after;
+    if (inner.length) inner[inner.length - 1]!.spaces.after = g.spaces.after;
     let ref: SNode = g;
     for (const n of inner) {
       g.parent!.insertAfter(ref, n);
@@ -332,13 +286,13 @@ class Scoper {
         this.unwrap(n, n.parent as Selector);
       }
       for (const n of r.nodes) {
-        if (isPseudo(n) && hasArgs(n) && ['is', 'where', 'has', 'not'].includes(pname(n))) for (const arg of n.nodes as Selector[]) this.stripGlobals(complexRels(arg));
+        if (isPseudo(n) && hasArgs(n) && SCOPED_PSEUDOS.has(pname(n))) for (const arg of n.nodes as Selector[]) this.stripGlobals(complexRels(arg));
       }
     }
   }
 }
 
-/** Scopes a component's CSS (the content of its `css\`\`` or `<style>`) with `hash` as Svelte 5 would. */
+/** Scopes a component's CSS (`css\`\``) with `hash` as Svelte 5 would. */
 export function scopeCss(css: string, hash: string): string {
   const root = postcss.parse(css);
   new Scoper(hash).run(root);
@@ -346,49 +300,29 @@ export function scopeCss(css: string, hash: string): string {
 }
 
 /** Specificity [a, b, c] of one complex selector, per Selectors 4 (`:where` 0, `:is/:not/:has` their most specific). */
-export function specificity(selector: string): [number, number, number] {
-  const root = parseSelector(selector);
-  const of = (sel: Selector): [number, number, number] => {
-    let a = 0;
-    let b = 0;
-    let c = 0;
+export function specificity(selector: string): Spec {
+  const of = (sel: Selector): Spec => {
+    let a = 0, b = 0, c = 0;
     for (const n of sel.nodes) {
-      switch (n.type) {
-        case 'id':
-          a++;
-          break;
-        case 'class':
-        case 'attribute':
-          b++;
-          break;
-        case 'tag':
-          c++;
-          break;
-        case 'pseudo': {
-          const name = pname(n);
-          if (isElement(n) || ['before', 'after', 'first-line', 'first-letter'].includes(name)) c++;
-          else if (name === 'where') break;
-          else if (['is', 'not', 'has', 'matches', 'any', 'nth-child', 'nth-last-child'].includes(name) && hasArgs(n)) {
-            let best: [number, number, number] = [0, 0, 0];
-            const args = name.startsWith('nth') ? [] : (n.nodes as Selector[]);
-            for (const s of args) {
-              const sp = of(s);
-              if (cmp(sp, best) > 0) best = sp;
-            }
-            if (name.startsWith('nth')) b++;
-            a += best[0];
-            b += best[1];
-            c += best[2];
-          } else b++;
-          break;
-        }
+      if (n.type === 'id') a++;
+      else if (n.type === 'class' || n.type === 'attribute') b++;
+      else if (n.type === 'tag') c++;
+      else if (n.type === 'pseudo') {
+        const name = pname(n);
+        if (isElement(n) || LEGACY_ELEMENTS.has(name)) c++;
+        else if (name === 'where') continue;
+        else if (SPEC_PSEUDOS.has(name) && hasArgs(n)) {
+          let best: Spec = [0, 0, 0];
+          if (name.startsWith('nth')) b++;
+          else for (const s of n.nodes as Selector[]) {
+            const sp = of(s);
+            if ((sp[0] - best[0] || sp[1] - best[1] || sp[2] - best[2]) > 0) best = sp;
+          }
+          a += best[0]; b += best[1]; c += best[2];
+        } else b++;
       }
     }
     return [a, b, c];
   };
-  return of(root.nodes[0]!);
-}
-
-function cmp(x: [number, number, number], y: [number, number, number]): number {
-  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+  return of(parseSelector(selector).nodes[0]!);
 }
