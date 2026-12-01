@@ -10,18 +10,19 @@ export function setContext<T>(key: unknown, value: T): T {
   return value;
 }
 
+function findContext(key: unknown): Map<unknown, unknown> | null {
+  for (let o = getOwner(); o !== null; o = o._parent) if (o._ctx !== null && o._ctx.has(key)) return o._ctx;
+  return null;
+}
+
 /** The nearest context value for `key` above the current owner (port of `getContext`). Call it at component init. */
 export function getContext<T>(key: unknown): T | undefined {
-  for (let o = getOwner(); o !== null; o = o._parent) {
-    if (o._ctx !== null && o._ctx.has(key)) return o._ctx.get(key) as T;
-  }
-  return undefined;
+  return findContext(key)?.get(key) as T | undefined;
 }
 
 /** Whether a context value for `key` is set above the current owner. */
 export function hasContext(key: unknown): boolean {
-  for (let o = getOwner(); o !== null; o = o._parent) if (o._ctx !== null && o._ctx.has(key)) return true;
-  return false;
+  return findContext(key) !== null;
 }
 
 export interface Context<T> {

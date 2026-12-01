@@ -338,6 +338,16 @@ function cleanChildren(parent: Node, current: Current, marker: Node | null | und
   return [node];
 }
 
+function matchesNodes(a: Node[], aOff: number, b: Node[], bOff: number, count: number): boolean {
+  for (let k = 0; k < count; k++) if (a[aOff + k] !== b[bOff + k]) return false;
+  return true;
+}
+
+function clearAndAppend(parent: Node, b: Node[]): void {
+  parent.textContent = '';
+  appendNodes(parent, b, null);
+}
+
 type Focusable = Element & { focus?: (options?: FocusOptions) => void };
 
 /** The active element if it is a focusable descendant inside `parent`, computed once per reconcile before moving nodes. */
@@ -443,35 +453,17 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
   }
   if (aLen === n && n >= 3) {
     // Single-node rotate right (moved earlier in the list) or left (moved later): 1 move, no map or LIS.
-    if (a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent) {
-      let ok = true;
-      for (let k = 0; k < n - 1; k++) {
-        if (a[aStart + k] !== b[bStart + 1 + k]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        if (active === undefined) active = findFocused(parent);
-        move(parent, b[bStart]!, a[aStart]!, active);
-        return;
-      }
+    if (a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent && matchesNodes(a, aStart, b, bStart + 1, n - 1)) {
+      if (active === undefined) active = findFocused(parent);
+      move(parent, b[bStart]!, a[aStart]!, active);
+      return;
     }
     if (a[aStart] === b[bEnd - 1]) {
       const ref = bEnd < b.length ? b[bEnd]! : after;
-      if (ref === null || ref.parentNode === parent) {
-        let ok = true;
-        for (let k = 0; k < n - 1; k++) {
-          if (a[aStart + 1 + k] !== b[bStart + k]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          if (active === undefined) active = findFocused(parent);
-          move(parent, b[bEnd - 1]!, ref, active);
-          return;
-        }
+      if ((ref === null || ref.parentNode === parent) && matchesNodes(a, aStart + 1, b, bStart, n - 1)) {
+        if (active === undefined) active = findFocused(parent);
+        move(parent, b[bEnd - 1]!, ref, active);
+        return;
       }
     }
   }
@@ -479,25 +471,9 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
   // and every outgoing node is in `parent`, the sets are guaranteed disjoint (`reused === 0`), skipping Map/Int32Array.
   if (marker === undefined && aStart === 0 && aEnd === a.length && leaving === 0) {
     let disjoint = true;
-    for (let i = bStart; i < bEnd; i++) {
-      if (b[i]!.parentNode !== null) {
-        disjoint = false;
-        break;
-      }
-    }
-    if (disjoint) {
-      for (let i = aStart; i < aEnd; i++) {
-        if (a[i]!.parentNode !== parent) {
-          disjoint = false;
-          break;
-        }
-      }
-    }
-    if (disjoint) {
-      parent.textContent = '';
-      appendNodes(parent, b, null);
-      return;
-    }
+    for (let i = bStart; i < bEnd; i++) if (b[i]!.parentNode !== null) { disjoint = false; break; }
+    if (disjoint) for (let i = aStart; i < aEnd; i++) if (a[i]!.parentNode !== parent) { disjoint = false; break; }
+    if (disjoint) return clearAndAppend(parent, b);
   }
   const index = new Map<Node, number>();
   for (let i = bStart; i < bEnd; i++) index.set(b[i]!, i);
@@ -520,9 +496,7 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
   }
   if (reused === 0 && marker === undefined && aStart === 0 && aEnd === a.length && leaving === 0) {
     // Nothing kept and the insert owns the parent: one clear, then append.
-    parent.textContent = '';
-    appendNodes(parent, b, null);
-    return;
+    return clearAndAppend(parent, b);
   }
   if (reused < aEnd - aStart) {
     for (let i = aStart; i < aEnd; i++) if (!index.has(a[i]!)) removeNode(a[i]!, owned);
@@ -738,22 +712,36 @@ function writeClass(el: Element, c: string | null): void {
   else el.setAttribute('class', c);
 }
 
+/** Internal: applies a class string plus scope and `class:` directives, toggling only changed directives when base is unchanged. */
+export function applyClass(
+  el: Element,
+  value: string,
+  scope: string | undefined,
+  d: Record<string, unknown> | undefined,
+  prevValue: string | undefined,
+  prevDirs: Record<string, unknown> | undefined,
+): void {
+  let dropped = false;
+  if (prevDirs !== undefined) {
+    for (const k in prevDirs) if (d === undefined || !(k in d)) { dropped = true; break; }
+  }
+  if (value !== prevValue || dropped) writeClass(el, toClass(value, scope, d));
+  else if (d !== undefined) {
+    for (const k in d) if (prevDirs === undefined || !(k in prevDirs) || !d[k] !== !prevDirs[k]) el.classList.toggle(k, !!d[k]);
+  }
+}
+
 /**
  * Internal: a reactive `class` (plus the file's scope class, plus `class:` directives when the element has both).
  * Directive-only changes toggle just those classes, as Svelte does.
  */
 export function className(el: Element, fn: () => unknown, scope?: string, dirs?: () => Record<string, unknown>): void {
-  let prevValue: unknown = UNSET;
+  let prevValue: string | undefined;
   let prevDirs: Record<string, unknown> | undefined;
   renderEffect(() => {
     const value = clsx(fn() as ClassValue);
     const d = dirs?.();
-    let dropped = false;
-    if (prevDirs !== undefined) for (const k in prevDirs) if (d === undefined || !(k in d)) { dropped = true; break; }
-    if (value !== prevValue || dropped) writeClass(el, toClass(value, scope, d));
-    else if (d !== undefined) {
-      for (const k in d) if (prevDirs === undefined || !(k in prevDirs) || !d[k] !== !prevDirs[k]) el.classList.toggle(k, !!d[k]);
-    }
+    applyClass(el, value, scope, d, prevValue, prevDirs);
     prevValue = value;
     prevDirs = d;
   });
@@ -863,25 +851,7 @@ function hasStyleValue(v: unknown): boolean {
   return v != null && v !== '';
 }
 
-function updateStyles(el: HTMLElement, prev: Styles | undefined, next: Styles | undefined, priority?: string): void {
-  if (next !== undefined) {
-    for (const key in next) {
-      const value = next[key];
-      if ((prev === undefined ? undefined : prev[key]) !== value) {
-        if (!hasStyleValue(value)) el.style.removeProperty(key);
-        else el.style.setProperty(key, String(value), priority);
-      }
-    }
-  }
-  // Keys a style object no longer has (or all keys when a style object transitions to `''`).
-  if (prev !== undefined) {
-    for (const key in prev) {
-      if ((next === undefined || !(key in next)) && hasStyleValue(prev[key])) el.style.removeProperty(key);
-    }
-  }
-}
-
-/** Reconciles overlapping normal and `!important` keys by effective value and priority in cascade order. */
+/** Reconciles normal and `!important` style maps by effective value and priority in cascade order. */
 function updateStyleMap(
   el: HTMLElement,
   prev: Styles | undefined,
@@ -889,31 +859,27 @@ function updateStyleMap(
   prevImportant: Styles | undefined,
   nextImportant: Styles | undefined,
 ): void {
-  // 1. Remove keys no longer active in either normal or `!important` declarations.
-  const removeIfGone = (key: string) => {
-    if (!hasStyleValue(next?.[key]) && !hasStyleValue(nextImportant?.[key])) el.style.removeProperty(key);
-  };
-  if (prev !== undefined) for (const k in prev) if (hasStyleValue(prev[k])) removeIfGone(k);
-  if (prevImportant !== undefined) for (const k in prevImportant) if (hasStyleValue(prevImportant[k])) removeIfGone(k);
-
-  // 2. Apply normal declarations in `next` order (skipping keys overridden by `nextImportant`).
+  const style = el.style;
+  if (prev !== undefined) {
+    for (const k in prev) if (hasStyleValue(prev[k]) && !hasStyleValue(next?.[k]) && !hasStyleValue(nextImportant?.[k])) style.removeProperty(k);
+  }
+  if (prevImportant !== undefined) {
+    for (const k in prevImportant) if (hasStyleValue(prevImportant[k]) && !hasStyleValue(next?.[k]) && !hasStyleValue(nextImportant?.[k])) style.removeProperty(k);
+  }
   if (next !== undefined) {
     for (const k in next) {
       const nVal = next[k];
       if (!hasStyleValue(nVal) || hasStyleValue(nextImportant?.[k])) continue;
       const wasImp = hasStyleValue(prevImportant?.[k]);
       const pVal = wasImp ? prevImportant![k] : prev?.[k];
-      if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) el.style.setProperty(k, String(nVal));
+      if (wasImp || !hasStyleValue(pVal) || pVal !== nVal) style.setProperty(k, String(nVal), undefined);
     }
   }
-
-  // 3. Apply `!important` declarations in `nextImportant` order.
   if (nextImportant !== undefined) {
     for (const k in nextImportant) {
       const nVal = nextImportant[k];
       if (!hasStyleValue(nVal)) continue;
-      const wasImp = hasStyleValue(prevImportant?.[k]);
-      if (!wasImp || prevImportant![k] !== nVal) el.style.setProperty(k, String(nVal), 'important');
+      if (!hasStyleValue(prevImportant?.[k]) || prevImportant![k] !== nVal) style.setProperty(k, String(nVal), 'important');
     }
   }
 }
@@ -934,11 +900,7 @@ export function setStyle(el: Element, value: unknown, prev: Styles | undefined, 
     e.$$style = value;
     return;
   }
-  if (!prevImportant && !nextImportant) {
-    if (next || prev) updateStyles(e, prev, next);
-  } else {
-    updateStyleMap(e, prev, next, prevImportant, nextImportant);
-  }
+  if (prev || next || prevImportant || nextImportant) updateStyleMap(e, prev, next, prevImportant, nextImportant);
 }
 
 /** Internal: sets one static `style:prop={value}` directive without an effect (ignores `null`/`undefined`/`''`). */
@@ -969,13 +931,7 @@ export function bindStyle(el: Element, value: (() => StyleValue) | string | null
   let prev: Styles | undefined;
   let prevImportant: Styles | undefined;
   renderEffect(() => {
-    let v: unknown = typeof value === 'function' ? value() : value;
-    let next = dirs?.();
-    if (v !== null && typeof v === 'object') {
-      const o = objectStyles(v as Record<string, unknown>);
-      next = next === undefined ? o : Object.assign(o, next);
-      v = '';
-    } else if (v === false) v = null;
+    const [v, next] = styleParts(typeof value === 'function' ? value() : value, dirs?.());
     const nextImportant = important?.();
     setStyle(el, v, prev, next, prevImportant, nextImportant);
     prev = next;

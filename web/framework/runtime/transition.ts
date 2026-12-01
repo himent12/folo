@@ -321,6 +321,10 @@ export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P
   }
   if (branchActive) (branchManagers ??= []).push(manager);
   if (flags & IN && intro) {
+    const stopIntro = () => {
+      introAnim?.abort();
+      introAnim = options = undefined;
+    };
     effectNow(() => {
       let disposed = false;
       untrack(() => {
@@ -333,25 +337,16 @@ export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P
           1,
           () => {
             el.dispatchEvent(new CustomEvent('introend'));
-            introAnim?.abort();
-            introAnim = options = undefined;
+            stopIntro();
           },
           flags & OUT ? () => disposed && outroAnim === undefined : undefined,
         );
       });
-      if (!(flags & OUT)) {
-        return () => {
-          introAnim?.abort();
-          introAnim = options = undefined;
-        };
-      }
+      if (!(flags & OUT)) return stopIntro;
       return () => {
         disposed = true;
         queueMicrotask(() => {
-          if (outroAnim === undefined) {
-            introAnim?.abort();
-            introAnim = options = undefined;
-          }
+          if (outroAnim === undefined) stopIntro();
         });
       };
     });

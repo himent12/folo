@@ -6,7 +6,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { onCleanup, renderEffect, runWithOwner } from './core';
-import { clsx, hasSetter, propName, setAttribute, setStyle, setValue, styleParts, toClass, type ClassValue } from './dom';
+import { applyClass, clsx, hasSetter, propName, setAttribute, setStyle, setValue, styleParts, type ClassValue } from './dom';
 import { DELEGATED, on, setDelegated } from './events';
 import { eventOf } from './names';
 
@@ -31,11 +31,13 @@ function normalizePropKey(el: Element, key: string): string {
   if (key.length > 2 && key[0] === 'o' && key[1] === 'n') {
     const low = key.slice(2).toLowerCase();
     const ev = eventOf(low);
-    if (DELEGATED.has(ev.type) || STANDARD_EVENTS.has(ev.type) || 'on' + ev.type in el) {
-      return 'on' + low;
-    }
+    if (DELEGATED.has(ev.type) || STANDARD_EVENTS.has(ev.type) || 'on' + ev.type in el) return 'on' + low;
   }
   return key;
+}
+
+function clearDelegated(el: Element, type: string, handler: unknown): void {
+  if (handler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined);
 }
 
 /**
@@ -62,12 +64,9 @@ export function spread(
   onCleanup(() => {
     for (const off of listeners.values()) off();
     listeners.clear();
-    for (const [type, handler] of delegated) {
-      if ((el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined);
-    }
+    for (const [type, handler] of delegated) clearDelegated(el, type, handler);
     delegated.clear();
   });
-  let classSet = false;
   let prevClass: string | undefined;
   let prevDirs: Record<string, unknown> | undefined;
   renderEffect(() => {
@@ -76,44 +75,23 @@ export function spread(
     for (const rawKey in src) if (!SKIP.has(rawKey)) next[normalizePropKey(el, rawKey)] = src[rawKey];
     for (const key in prev) if (!(key in next)) next[key] = undefined;
     const d = dirs?.();
-    if (!classSet || 'class' in next || d !== undefined || prevDirs !== undefined) {
+    if (prevClass === undefined || 'class' in next || d !== undefined || prevDirs !== undefined) {
       // A `class` key that went is `undefined` here: its classes go, the scope class and directives stay on.
       const cls = clsx(next.class as ClassValue);
-      let dropped = false;
-      if (prevDirs !== undefined) {
-        for (const k in prevDirs) {
-          if (d === undefined || !(k in d)) {
-            dropped = true;
-            break;
-          }
-        }
-      }
-      if (!classSet || cls !== prevClass || dropped) {
-        const c = toClass(cls, scope, d);
-        if (c === null) el.removeAttribute('class');
-        else if (el.namespaceURI === 'http://www.w3.org/1999/xhtml') (el as HTMLElement).className = c;
-        else el.setAttribute('class', c);
-        classSet = true;
-        prevClass = cls;
-      } else if (d !== undefined) {
-        for (const k in d) if (prevDirs === undefined || !(k in prevDirs) || !d[k] !== !prevDirs[k]) el.classList.toggle(k, !!d[k]);
-      }
+      applyClass(el, cls, scope, d, prevClass, prevDirs);
+      prevClass = cls;
       prevDirs = d;
     }
     for (const key in next) {
-      if (key === 'class') continue;
+      if (key === 'class' || key === 'style') continue;
       const value = next[key];
-      if (key === 'style') continue;
       const hasAttr = key.startsWith('xlink:') ? el.hasAttributeNS(XLINK_NS, key.slice(6)) : el.hasAttribute(key);
       if (value === prev[key] && !(value === undefined && hasAttr)) continue;
       if (key.length > 2 && key[0] === 'o' && key[1] === 'n') {
         const { type, capture } = eventOf(key.slice(2));
         if (!capture && DELEGATED.has(type)) {
           if (value == null) {
-            const prevHandler = delegated.get(type);
-            if (prevHandler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === prevHandler) {
-              setDelegated(el, type, undefined);
-            }
+            clearDelegated(el, type, delegated.get(type));
             delegated.delete(type);
           } else {
             setDelegated(el, type, value);
@@ -146,11 +124,7 @@ export function spread(
           input.defaultValue = d;
           input.value = prev[key] === undefined ? d : '';
           input.__value = undefined;
-        } else {
-          // As `value={...}` without a spread: the typed value is kept (`__value`, what a bound <select> compares),
-          // and an <option> that loses it takes '' (as Svelte: without the attribute, its text would be its value).
-          setValue(el, value);
-        }
+        } else setValue(el, value);
         continue;
       }
       if (key === 'checked') {
@@ -166,8 +140,7 @@ export function spread(
       const name = el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? (propName(key) ?? key) : key;
       if (value == null) {
         if (typeof prev[key] === 'boolean' && hasSetter(el, name)) (el as any)[name] = false;
-        if (key.startsWith('xlink:')) el.removeAttributeNS(XLINK_NS, key.slice(6));
-        else el.removeAttribute(key);
+        setAttribute(el, key, null);
       } else if (typeof value !== 'string' && hasSetter(el, name)) (el as any)[name] = value;
       else if (typeof value !== 'function') setAttribute(el, name, value);
     }

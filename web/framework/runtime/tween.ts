@@ -192,6 +192,16 @@ export class Tween<T> {
     let started = false;
     let aborted = false;
     let activePrev = this.#task;
+    const abortPrev = () => {
+      const p = activePrev;
+      activePrev = null;
+      p?.abort();
+    };
+    const complete = () => {
+      this.#current.set(value);
+      if (this.#task === handle) this.#task = null;
+      return false;
+    };
     const raw = loop((t) => {
       try {
         if (aborted) return false;
@@ -201,24 +211,14 @@ export class Tween<T> {
           const prev = this.#current.peek();
           if (typeof duration === 'function') duration = duration(prev, value);
           if (aborted) return false;
-          const p = activePrev;
-          activePrev = null;
-          p?.abort();
+          abortPrev();
           if (aborted) return false;
-          if (!(t - start < (duration as number))) {
-            this.#current.set(value);
-            if (this.#task === handle) this.#task = null;
-            return false;
-          }
+          if (!(t - start < (duration as number))) return complete();
           fn = interpolate(prev, value);
           if (aborted) return false;
         }
         const elapsed = t - start;
-        if (!(elapsed < (duration as number))) {
-          this.#current.set(value);
-          if (this.#task === handle) this.#task = null;
-          return false;
-        }
+        if (!(elapsed < (duration as number))) return complete();
         const eased = easing(elapsed / (duration as number));
         if (aborted) return false;
         const next = fn(eased);
@@ -236,9 +236,7 @@ export class Tween<T> {
       abort() {
         aborted = true;
         raw.abort();
-        const p = activePrev;
-        activePrev = null;
-        p?.abort();
+        abortPrev();
       },
     };
     this.#task = handle;

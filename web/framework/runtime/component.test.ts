@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createRoot, deep, effect, flush, signal } from 'fw';
+import { deep, flush, signal } from 'fw';
 import { bindable, bound, defaults, mergeProps, propMemo, PROXY, splitProps } from './component';
+import { useRuntimeTest } from './testHelpers.testing';
+
+const env = useRuntimeTest();
+const isProxyObj = (o: object) => (o as Record<PropertyKey, unknown>)[PROXY];
 
 describe('defaults & splitProps static fast path', () => {
   it('returns plain non-PROXY objects with plain data descriptors for static props', () => {
@@ -16,23 +20,14 @@ describe('defaults & splitProps static fast path', () => {
     }
     const raw: StaticProps = { variant: 'primary', count: 0, flag: false, empty: '', nil: null, explicitUndef: undefined, class: 'btn' };
     const p = defaults(raw, { variant: 'default', size: 'md', count: 5, flag: true, empty: 'x', nil: 'y', explicitUndef: 'fb' });
-    expect((p as Record<PropertyKey, unknown>)[PROXY]).toBeUndefined();
-    expect(p).toEqual({
-      variant: 'primary',
-      count: 0,
-      flag: false,
-      empty: '',
-      nil: null,
-      explicitUndef: 'fb',
-      class: 'btn',
-      size: 'md',
-    });
+    expect(isProxyObj(p)).toBeUndefined();
+    expect(p).toEqual({ variant: 'primary', count: 0, flag: false, empty: '', nil: null, explicitUndef: 'fb', class: 'btn', size: 'md' });
     expect(Object.keys(p)).toEqual(['variant', 'count', 'flag', 'empty', 'nil', 'explicitUndef', 'class', 'size']);
     expect(Object.getOwnPropertyDescriptor(p, 'variant')?.get).toBeUndefined();
     expect(Object.getOwnPropertyDescriptor(p, 'size')?.get).toBeUndefined();
 
     const [local, rest] = splitProps(p, ['variant', 'size', 'missing' as keyof typeof p]);
-    expect((rest as Record<PropertyKey, unknown>)[PROXY]).toBeUndefined();
+    expect(isProxyObj(rest)).toBeUndefined();
     expect(local).toEqual({ variant: 'primary', size: 'md', missing: undefined });
     expect('missing' in local).toBe(true);
     expect(Object.getOwnPropertyDescriptor(local, 'variant')?.get).toBeUndefined();
@@ -45,70 +40,55 @@ describe('defaults & splitProps static fast path', () => {
     const boundSig = signal<number | undefined>(undefined);
     const memoFn = vi.fn(() => `${v.get() ?? 'none'}!`);
     const props = {
-      staticKey: 'ok',
-      get label() {
-        return v.get();
-      },
-      get derived() {
-        return propMemo(this, 'derived', memoFn);
-      },
+      get label() { return v.get(); },
+      get derived() { return propMemo(this, 'derived', memoFn); },
     };
-    const boundNum = bound('num', boundSig);
     const getterReads = vi.fn(() => 'lazy-fallback');
     const fallbacks = {
       label: 'default-label',
       num: 10,
-      get unused() {
-        return getterReads();
-      },
-      get used() {
-        return getterReads();
-      },
+      get unused() { return getterReads(); },
+      get used() { return getterReads(); },
     };
-    // Creating defaults + splitProps must not eagerly evaluate any getters.
-    const rawWithUnused = Object.defineProperties(
+    const raw = Object.defineProperties(
       { staticKey: 'ok', unused: 'present' },
       {
         label: Object.getOwnPropertyDescriptor(props, 'label')!,
         derived: Object.getOwnPropertyDescriptor(props, 'derived')!,
-        num: Object.getOwnPropertyDescriptor(boundNum, 'num')!,
+        num: Object.getOwnPropertyDescriptor(bound('num', boundSig), 'num')!,
       },
     ) as { staticKey: string; unused?: string; used?: string; label?: string; derived: string; num?: number };
 
-    const p = defaults(rawWithUnused, fallbacks);
+    const p = defaults(raw, fallbacks);
     expect(memoFn).not.toHaveBeenCalled();
     expect(getterReads).not.toHaveBeenCalled();
-    expect((p as Record<PropertyKey, unknown>)[PROXY]).toBeUndefined();
+    expect(isProxyObj(p)).toBeUndefined();
     expect(p.unused).toBe('present');
     expect(getterReads).not.toHaveBeenCalled();
     expect(p.used).toBe('lazy-fallback');
     expect(getterReads).toHaveBeenCalledTimes(1);
 
     const [mine, rest] = splitProps(p, ['label', 'num']);
-    expect((rest as Record<PropertyKey, unknown>)[PROXY]).toBeUndefined();
+    expect(isProxyObj(rest)).toBeUndefined();
     expect(mine.label).toBe('default-label');
     expect(rest.derived).toBe('none!');
-    expect(rawWithUnused.derived).toBe('none!');
-    // propMemo shares its cache on the original props holder (only 1 evaluation).
+    expect(raw.derived).toBe('none!');
     expect(memoFn).toHaveBeenCalledTimes(1);
-    // Primed MEMOS symbol on source is never leaked by defaults or splitProps.
-    const primedDef = defaults(rawWithUnused, {});
-    const [, primedRest] = splitProps(rawWithUnused, ['staticKey']);
-    expect(Object.getOwnPropertySymbols(rawWithUnused)).toHaveLength(1);
-    expect(Object.getOwnPropertySymbols(primedDef)).toEqual([]);
-    expect(Object.getOwnPropertySymbols(primedRest)).toEqual([]);
 
-    // Bound prop still reads fallback and writes through to parent signal.
+    // Primed MEMOS symbol on source is never leaked by defaults or splitProps.
+    expect(Object.getOwnPropertySymbols(raw)).toHaveLength(1);
+    expect(Object.getOwnPropertySymbols(defaults(raw, {}))).toEqual([]);
+    expect(Object.getOwnPropertySymbols(splitProps(raw, ['staticKey'])[1])).toEqual([]);
+
+    // Bound prop reads fallback and writes through; setter on fallbacks is NOT forwarded.
     const b = bindable(mine, 'num', 99);
     expect(b.get()).toBe(10);
     b.set(42);
     expect(boundSig.get()).toBe(42);
     expect(mine.num).toBe(42);
 
-    // A setter on `fallbacks` is NOT forwarded onto defaults output (bindable stays local).
     const fbSig = signal(7);
-    const withBoundFb = defaults({} as { x?: number }, bound('x', fbSig) as { x: number });
-    const localBind = bindable(withBoundFb, 'x', 0);
+    const localBind = bindable(defaults({} as { x?: number }, bound('x', fbSig) as { x: number }), 'x', 0);
     expect(localBind.get()).toBe(7);
     localBind.set(99);
     expect(localBind.get()).toBe(99);
@@ -117,15 +97,11 @@ describe('defaults & splitProps static fast path', () => {
     // Multi-list splitProps and Object.create(null) take the static path cleanly.
     const nullProto = Object.assign(Object.create(null), { a: 1, b: 2, c: 3 }) as { a: number; b: number; c: number };
     const [pA, pB, pC] = splitProps(nullProto, ['a'], ['b']);
-    expect(pA).toEqual({ a: 1 });
-    expect(pB).toEqual({ b: 2 });
-    expect(pC).toEqual({ c: 3 });
-    expect((pC as Record<PropertyKey, unknown>)[PROXY]).toBeUndefined();
+    expect([pA, pB, pC]).toEqual([{ a: 1 }, { b: 2 }, { c: 3 }]);
+    expect(isProxyObj(pC)).toBeUndefined();
 
     // Reactive getter transitions undefined -> value -> undefined cleanly.
-    const seen: string[] = [];
-    createRoot(() => effect(() => void seen.push(mine.label)));
-    flush();
+    const seen = env.watch(() => mine.label);
     v.set('hi');
     flush();
     v.set(undefined);
@@ -135,23 +111,15 @@ describe('defaults & splitProps static fast path', () => {
 
   it('keeps Proxy path for dynamic mergeProps, deep() proxies, and reactive fallbacks', () => {
     const dyn = signal<Record<string, unknown>>({ a: 1, b: 2 });
-    const merged = mergeProps(() => dyn.get());
-    const p = defaults(merged, { c: 3 });
-    const [aPart, rest] = splitProps(p, ['a']);
-    const seen: string[] = [];
-    createRoot(() => effect(() => void seen.push(`${aPart.a}:${Object.keys(rest).sort().join(',')}`)));
-    flush();
+    const [aPart, rest] = splitProps(defaults(mergeProps(() => dyn.get()), { c: 3 }), ['a']);
+    const seen = env.watch(() => `${aPart.a}:${Object.keys(rest).sort().join(',')}`);
     dyn.set({ a: 9, d: 4 });
     flush();
     expect(seen).toEqual(['1:b,c', '9:c,d']);
 
-    // deep() proxy stays reactive through defaults and splitProps (both as props and as fallbacks).
     const dp = deep<{ x?: number; y: number }>({ y: 1 });
-    const dpDef = defaults(dp, { x: 5 });
-    const [xPart, yRest] = splitProps(dpDef, ['x']);
-    const deepSeen: string[] = [];
-    createRoot(() => effect(() => void deepSeen.push(`${xPart.x}:${yRest.y}`)));
-    flush();
+    const [xPart, yRest] = splitProps(defaults(dp, { x: 5 }), ['x']);
+    const deepSeen = env.watch(() => `${xPart.x}:${yRest.y}`);
     dp.x = 7;
     dp.y = 2;
     flush();
@@ -159,9 +127,7 @@ describe('defaults & splitProps static fast path', () => {
 
     const fbDeep = deep({ a: 10 });
     const withDeepFb = defaults({ a: undefined as number | undefined }, fbDeep);
-    const fbSeen: number[] = [];
-    createRoot(() => effect(() => void fbSeen.push(withDeepFb.a)));
-    flush();
+    const fbSeen = env.watch(() => withDeepFb.a);
     fbDeep.a = 20;
     flush();
     expect(fbSeen).toEqual([10, 20]);

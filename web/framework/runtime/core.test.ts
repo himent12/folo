@@ -1,53 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  computed,
-  createContext,
-  createRoot,
-  effect,
-  flush,
-  getContext,
-  memo,
-  onCleanup,
-  onMount,
-  renderEffect,
-  setContext,
-  signal,
-  tick,
-  untrack,
-  watchedSignal,
+  computed, createContext, createRoot, effect, flush, getContext, memo, onCleanup,
+  onMount, renderEffect, setContext, signal, tick, untrack, watchedSignal,
 } from './core';
 import { createComponent } from './component';
 import { compareJobs, sortJobs, type TreeNode } from './flushOrder';
+import { useRuntimeTest } from './testHelpers.testing';
 
-describe('signal', () => {
-  it('reads, writes, updates with a function, and skips equal writes', () => {
+const env = useRuntimeTest();
+
+describe('signal & computed', () => {
+  it('reads, writes, updates with a function, skips equal writes, and honours equals: false', () => {
     const s = signal(1);
     expect(s.get()).toBe(1);
     s.set(2);
     expect(s.peek()).toBe(2);
     s.set((v) => v + 1);
     expect(s.get()).toBe(3);
+
     const runs = vi.fn();
-    createRoot(() => effect(() => runs(s.get())));
+    env.root(() => effect(() => runs(s.get())));
     flush();
     s.set(3);
     flush();
     expect(runs).toHaveBeenCalledTimes(1);
+
+    const raw = signal({ n: 1 }, { equals: false });
+    const rawRuns = vi.fn();
+    env.root(() => effect(() => rawRuns(raw.get())));
+    flush();
+    raw.set(raw.peek());
+    flush();
+    expect(rawRuns).toHaveBeenCalledTimes(2);
   });
 
-  it('equals: false notifies on every write', () => {
-    const s = signal({ n: 1 }, { equals: false });
-    const runs = vi.fn();
-    createRoot(() => effect(() => runs(s.get())));
-    flush();
-    s.set(s.peek());
-    flush();
-    expect(runs).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe('computed', () => {
-  it('is lazy and memoized', () => {
+  it('computed is lazy, memoized, glitch-free across diamonds, and stops unchanged downstream effects', () => {
     const s = signal(1);
     const fn = vi.fn(() => s.get() * 2);
     const c = computed(fn);
@@ -59,111 +46,116 @@ describe('computed', () => {
     expect(fn).toHaveBeenCalledTimes(1);
     expect(c.get()).toBe(4);
     expect(fn).toHaveBeenCalledTimes(2);
-  });
 
-  it('is glitch-free: a diamond recomputes once and an effect sees consistent values', () => {
     const a = signal(1);
     const b = computed(() => a.get() + 1);
-    const c = computed(() => a.get() * 10);
-    const d = vi.fn(() => `${b.get()}/${c.get()}`);
+    const m = computed(() => a.get() * 10);
+    const d = vi.fn(() => `${b.get()}/${m.get()}`);
     const dc = computed(d);
-    const seen: string[] = [];
-    createRoot(() => effect(() => void seen.push(dc.get())));
-    flush();
+    const seen = env.watch(() => dc.get());
     a.set(2);
     a.set(3);
     flush();
     expect(seen).toEqual(['2/10', '4/30']);
     expect(d).toHaveBeenCalledTimes(2);
+
+    const n = signal(1);
+    const parity = computed(() => n.get() % 2);
+    const parityRuns = vi.fn();
+    env.root(() => effect(() => parityRuns(parity.get())));
+    flush();
+    n.set(3);
+    flush();
+    expect(parityRuns).toHaveBeenCalledTimes(1);
+    n.set(4);
+    flush();
+    expect(parityRuns).toHaveBeenCalledTimes(2);
   });
 
-  it('stops an effect re-running when the computed value did not change', () => {
-    const s = signal(1);
-    const parity = computed(() => s.get() % 2);
-    const runs = vi.fn();
-    createRoot(() => effect(() => runs(parity.get())));
-    flush();
-    s.set(3);
-    flush();
-    expect(runs).toHaveBeenCalledTimes(1);
-    s.set(4);
-    flush();
-    expect(runs).toHaveBeenCalledTimes(2);
-  });
-
-  it('drops dependencies it no longer reads', () => {
+  it('drops unread dependencies, rethrows errors until a source changes, and detects cycles', () => {
     const which = signal(true);
     const a = signal(1);
     const b = signal(2);
     const fn = vi.fn(() => (which.get() ? a.get() : b.get()));
     const c = computed(fn);
-    createRoot(() => effect(() => void c.get()));
-    flush();
+    env.watch(() => c.get());
     which.set(false);
     flush();
-    const n = fn.mock.calls.length;
+    const count = fn.mock.calls.length;
     a.set(10);
     flush();
-    expect(fn.mock.calls.length).toBe(n);
+    expect(fn.mock.calls.length).toBe(count);
     b.set(20);
     flush();
     expect(c.peek()).toBe(20);
-  });
 
-  it('rethrows an error until a source changes', () => {
-    const s = signal(0);
-    const c = computed(() => {
-      if (s.get() === 0) throw new Error('zero');
-      return s.get();
+    const z = signal(0);
+    const errC = computed(() => {
+      if (z.get() === 0) throw new Error('zero');
+      return z.get();
     });
-    expect(() => c.get()).toThrow('zero');
-    expect(() => c.get()).toThrow('zero');
-    s.set(1);
-    expect(c.get()).toBe(1);
+    expect(() => errC.get()).toThrow('zero');
+    expect(() => errC.get()).toThrow('zero');
+    z.set(1);
+    expect(errC.get()).toBe(1);
+
+    const cyc: { get(): number } = computed((): number => cyc.get() + 1);
+    expect(() => cyc.get()).toThrow();
   });
 
-  it('detects cycles', () => {
-    const c: { get(): number } = computed((): number => c.get() + 1);
-    expect(() => c.get()).toThrow();
+  it('clears stale NOTIFIED flags when a non-owning computed loses its last subscriber before flush', () => {
+    const s = signal(1);
+    const doubled = computed(() => s.get() * 2);
+    const seen1 = env.watch(() => doubled.get());
+    expect(seen1).toEqual([2]);
+
+    s.set(2);
+    seen1.dispose();
+    flush();
+
+    const seen2 = env.watch(() => doubled.get());
+    expect(seen2).toEqual([4]);
+    s.set(3);
+    flush();
+    expect(seen2).toEqual([4, 6]);
   });
 });
 
 describe('effects', () => {
-  it('run after a microtask or flush(), and again on change', async () => {
+  it('run after a microtask or flush(), render before user, and effect.pre synchronously before render', async () => {
     const s = signal(1);
     const seen: number[] = [];
-    createRoot(() => effect(() => void seen.push(s.get())));
+    env.root(() => effect(() => void seen.push(s.get())));
     expect(seen).toEqual([]);
     await Promise.resolve();
     expect(seen).toEqual([1]);
     s.set(2);
     await tick();
     expect(seen).toEqual([1, 2]);
-  });
 
-  it('runs render effects before user effects in a flush', () => {
-    const s = signal(0);
+    const s2 = signal(0);
     const order: string[] = [];
-    createRoot(() => {
-      effect(() => void order.push(`user ${s.get()}`));
-      renderEffect(() => void order.push(`render ${s.get()}`));
+    env.root(() => {
+      effect(() => void order.push(`user ${s2.get()}`));
+      effect.pre(() => void order.push(`pre ${s2.get()}`));
+      renderEffect(() => void order.push(`render ${s2.get()}`));
     });
+    expect(order).toEqual(['pre 0', 'render 0']);
     flush();
-    s.set(1);
+    s2.set(1);
     flush();
-    expect(order).toEqual(['render 0', 'user 0', 'render 1', 'user 1']);
+    expect(order).toEqual(['pre 0', 'render 0', 'user 0', 'pre 1', 'render 1', 'user 1']);
   });
 
-  it('runs a cleanup before the next run and on dispose, children first', () => {
+  it('runs cleanups children-first, parents before children, and disposes children on parent re-run', () => {
     const s = signal(0);
     const log: string[] = [];
-    const dispose = createRoot((d) => {
+    const dispose = env.root(() => {
       effect(() => {
         const v = s.get();
         effect(() => () => log.push(`child ${v} cleanup`));
         return () => log.push(`cleanup ${v}`);
       });
-      return d;
     });
     flush();
     s.set(1);
@@ -173,90 +165,62 @@ describe('effects', () => {
     expect(log).toEqual(['child 0 cleanup', 'cleanup 0', 'child 1 cleanup', 'cleanup 1']);
     s.set(2);
     flush();
-    expect(log.length).toBe(4);
-  });
+    expect(log).toHaveLength(4);
 
-  it('runs parents before children; a child disposed by its parent does not run', () => {
-    const s = signal(0);
-    const log: string[] = [];
-    createRoot(() =>
+    const p = signal(0);
+    const pLog: string[] = [];
+    env.root(() =>
       effect(() => {
-        const v = s.get();
-        log.push(`parent ${v}`);
-        effect(() => void log.push(`child ${v} sees ${s.get()}`));
+        const v = p.get();
+        pLog.push(`parent ${v}`);
+        effect(() => void pLog.push(`child ${v} sees ${p.get()}`));
       }),
     );
     flush();
-    s.set(1);
+    p.set(1);
     flush();
-    expect(log).toEqual(['parent 0', 'child 0 sees 0', 'parent 1', 'child 1 sees 1']);
+    expect(pLog).toEqual(['parent 0', 'child 0 sees 0', 'parent 1', 'child 1 sees 1']);
   });
 
-  it('settles effects that write what other effects read', () => {
+  it('settles chained writes, throws on infinite loops, and supports untrack, onMount, and onCleanup', () => {
     const a = signal(1);
     const b = signal(0);
-    const seen: number[] = [];
-    createRoot(() => {
-      effect(() => b.set(a.get() * 2));
-      effect(() => void seen.push(b.get()));
-    });
-    flush();
+    env.root(() => effect(() => b.set(a.get() * 2)));
+    const seen = env.watch(() => b.get());
     a.set(2);
     flush();
     expect(seen.at(-1)).toBe(4);
-  });
 
-  it('throws on an infinite update loop', () => {
-    const s = signal(0);
-    createRoot(() => effect(() => s.set(s.get() + 1)));
+    const loop = signal(0);
+    env.root(() => effect(() => loop.set(loop.get() + 1)));
     expect(() => flush()).toThrow(/1000/);
-  });
 
-  it('untrack reads without subscribing', () => {
-    const a = signal(1);
-    const b = signal(1);
+    const x = signal(1);
+    const y = signal(1);
     const runs = vi.fn();
-    createRoot(() => effect(() => runs(a.get() + untrack(() => b.get()))));
+    env.root(() => effect(() => runs(x.get() + untrack(() => y.get()))));
     flush();
-    b.set(2);
+    y.set(2);
     flush();
     expect(runs).toHaveBeenCalledTimes(1);
-    a.set(2);
+    x.set(2);
     flush();
     expect(runs).toHaveBeenLastCalledWith(4);
-  });
 
-  it('effect.pre runs synchronously, before render effects of the same flush', () => {
-    const s = signal(0);
-    const log: string[] = [];
-    createRoot(() => {
-      effect.pre(() => void log.push(`pre ${s.get()}`));
-      renderEffect(() => void log.push(`render ${s.get()}`));
-    });
-    expect(log).toEqual(['pre 0', 'render 0']);
-    s.set(1);
-    flush();
-    expect(log).toEqual(['pre 0', 'render 0', 'pre 1', 'render 1']);
-  });
-
-  it('onMount runs once, untracked; its cleanup on dispose', () => {
-    const s = signal(0);
-    const log: string[] = [];
-    const dispose = createRoot((d) => {
+    const mSig = signal(0);
+    const mLog: string[] = [];
+    const dMount = env.root(() => {
       onMount(() => {
-        log.push(`mount ${s.get()}`);
-        return () => log.push('unmount');
+        mLog.push(`mount ${mSig.get()}`);
+        return () => mLog.push('unmount');
       });
-      return d;
     });
     flush();
-    s.set(1);
+    mSig.set(1);
     flush();
-    dispose();
-    expect(log).toEqual(['mount 0', 'unmount']);
-  });
+    dMount();
+    expect(mLog).toEqual(['mount 0', 'unmount']);
 
-  it('onCleanup of a root runs on dispose', () => {
     const fn = vi.fn();
     createRoot((d) => {
       onCleanup(fn);
@@ -264,93 +228,103 @@ describe('effects', () => {
     });
     expect(fn).toHaveBeenCalledOnce();
   });
+
+  it('rolls back partial onCleanup callbacks and child effects when an effect throws, then recovers', () => {
+    const fail = signal(true);
+    const childTick = signal(0);
+    const events: string[] = [];
+
+    const stop = env.root(() => {
+      effect(() => {
+        const shouldFail = fail.get();
+        events.push(`outer:start:${shouldFail}`);
+        onCleanup(() => events.push(`outer:cleanup:${shouldFail}`));
+        effect(() => {
+          events.push(`child:run:${shouldFail}:${childTick.get()}`);
+          return () => events.push(`child:cleanup:${shouldFail}`);
+        });
+        if (shouldFail) throw new Error('outer boom');
+        events.push('outer:done');
+      });
+    });
+
+    expect(() => flush()).toThrow('outer boom');
+    expect(events).toEqual(['outer:start:true', 'outer:cleanup:true']);
+
+    childTick.set(1);
+    flush();
+    expect(events).toEqual(['outer:start:true', 'outer:cleanup:true']);
+
+    fail.set(false);
+    flush();
+    expect(events).toEqual(['outer:start:true', 'outer:cleanup:true', 'outer:start:false', 'outer:done', 'child:run:false:1']);
+
+    stop();
+    expect(events).toEqual([
+      'outer:start:true', 'outer:cleanup:true', 'outer:start:false', 'outer:done',
+      'child:run:false:1', 'child:cleanup:false', 'outer:cleanup:false',
+    ]);
+  });
 });
 
-describe('context', () => {
-  it('is scoped to the component that sets it and what it renders', () => {
+describe('context, memo & steady-state links', () => {
+  it('scopes context to components and applies createContext defaults', () => {
     const KEY = Symbol();
     let inChild: unknown;
     let inSibling: unknown;
-    const Child = () => {
-      inChild = getContext(KEY);
-      return null;
-    };
-    const Parent = () => {
-      setContext(KEY, 'parent');
-      createComponent(Child, {});
-      return null;
-    };
-    const Sibling = () => {
-      inSibling = getContext(KEY);
-      return null;
-    };
-    createRoot(() => {
+    const Child = () => ((inChild = getContext(KEY)), null);
+    const Parent = () => (setContext(KEY, 'parent'), createComponent(Child, {}), null);
+    const Sibling = () => ((inSibling = getContext(KEY)), null);
+    env.root(() => {
       createComponent(Parent, {});
       createComponent(Sibling, {});
     });
     expect(inChild).toBe('parent');
     expect(inSibling).toBeUndefined();
-  });
 
-  it('createContext has a default', () => {
     const Theme = createContext('dark');
     let seen = '';
-    createRoot(() => {
+    env.root(() => {
       seen = Theme.get();
       createComponent(() => {
         Theme.set('light');
-        createComponent(() => {
-          seen += ' ' + Theme.get();
-          return null;
-        }, {});
+        createComponent(() => ((seen += ' ' + Theme.get()), null), {});
         return null;
       }, {});
     });
     expect(seen).toBe('dark light');
   });
-});
 
-describe('memo', () => {
-  it('owns what it creates: disposed when it re-runs, kept while read again', () => {
+  it('memo owns what it creates and steady-state effect re-runs reuse dependency links without allocating', () => {
     const s = signal(0);
     const cleanups: number[] = [];
     let creations = 0;
-    const read = createRoot(() =>
-      memo(() => {
+    let read!: () => number;
+    env.root(() => {
+      read = memo(() => {
         const v = s.get();
         creations++;
         onCleanup(() => cleanups.push(v));
         return v;
-      }),
-    );
+      });
+    });
     expect(read()).toBe(0);
     expect(read()).toBe(0);
     expect(creations).toBe(1);
     s.set(1);
     expect(read()).toBe(1);
     expect(cleanups).toEqual([0]);
-  });
-});
 
-describe('steady state', () => {
-  it('re-running with the same dependencies keeps the same links (no allocation)', () => {
     const a = signal(1);
     const b = signal(2);
-    let node: unknown;
-    createRoot(() =>
-      effect(() => {
-        a.get();
-        b.get();
-      }),
-    );
+    env.root(() => effect(() => void (a.get(), b.get())));
     flush();
-    // The effect is the only subscriber of `a`: its link object stays the same across runs.
-    node = (a as unknown as { _targets: unknown })._targets;
+    const link = (a as unknown as { _targets: unknown })._targets;
     for (let i = 0; i < 5; i++) {
       a.set(a.peek() + 1);
       flush();
     }
-    expect((a as unknown as { _targets: unknown })._targets).toBe(node);
+    expect((a as unknown as { _targets: unknown })._targets).toBe(link);
   });
 });
 
@@ -363,66 +337,23 @@ describe('flushOrder', () => {
   const refCompare = (a: TreeNode, b: TreeNode): number => {
     const pa = refPath(a);
     const pb = refPath(b);
-    const len = Math.min(pa.length, pb.length);
-    for (let i = 0; i < len; i++) if (pa[i] !== pb[i]) return pa[i]! - pb[i]!;
+    for (let i = 0, len = Math.min(pa.length, pb.length); i < len; i++) if (pa[i] !== pb[i]) return pa[i]! - pb[i]!;
     return pa.length - pb.length;
   };
 
   it('matches lexicographic path order across depths, separate roots, and shared-id memo branches', () => {
-    const mk = (id: number, parent: TreeNode | null): TreeNode => ({
-      _id: id,
-      _parent: parent,
-      _depth: parent === null ? 0 : parent._depth + 1,
-    });
-    const r1 = mk(1, null);
-    const r2 = mk(2, null);
-    // Top-level memo and branch root sharing `_id = 12` at `_parent: null, _depth: 0`.
-    const topMemo = mk(12, null);
-    const topMemoRoot = mk(12, null);
-    const topMemoChild = mk(13, topMemoRoot);
-    const a = mk(3, r1);
-    const b = mk(4, r1);
-    // Owning memo `m` and two branch roots `mRoot1` (old) / `mRoot2` (recreated) share `_id = 5` under `a`.
-    const m = mk(5, a);
-    const mRoot1 = mk(5, a);
-    const mRoot2 = mk(5, a);
-    const mChild1 = mk(6, mRoot1);
-    const mChild2 = mk(7, mRoot2);
-    const mDeep = mk(8, mChild2);
-    // Shallower diff (`a._id = 3` vs `b._id = 4`) above a shared-id layer (`5`) and opposite deeper diff (`7` vs `6`).
-    const bShared = mk(5, b);
-    const bSharedChild = mk(6, bShared);
-    const bChild = mk(9, b);
-    const r2Child = mk(10, r2);
-    const r2Grand = mk(11, r2Child);
+    const mk = (id: number, parent: TreeNode | null): TreeNode => ({ _id: id, _parent: parent, _depth: parent === null ? 0 : parent._depth + 1 });
+    const r1 = mk(1, null), r2 = mk(2, null);
+    const topMemo = mk(12, null), topMemoRoot = mk(12, null), topMemoChild = mk(13, topMemoRoot);
+    const a = mk(3, r1), b = mk(4, r1);
+    const m = mk(5, a), mRoot1 = mk(5, a), mRoot2 = mk(5, a);
+    const mChild1 = mk(6, mRoot1), mChild2 = mk(7, mRoot2), mDeep = mk(8, mChild2);
+    const bShared = mk(5, b), bSharedChild = mk(6, bShared), bChild = mk(9, b);
+    const r2Child = mk(10, r2), r2Grand = mk(11, r2Child);
+    const nodes = [r1, r2, topMemo, topMemoRoot, topMemoChild, a, b, m, mRoot1, mRoot2, mChild1, mChild2, mDeep, bShared, bSharedChild, bChild, r2Child, r2Grand];
 
-    const nodes = [
-      r1,
-      r2,
-      topMemo,
-      topMemoRoot,
-      topMemoChild,
-      a,
-      b,
-      m,
-      mRoot1,
-      mRoot2,
-      mChild1,
-      mChild2,
-      mDeep,
-      bShared,
-      bSharedChild,
-      bChild,
-      r2Child,
-      r2Grand,
-    ];
-    for (const x of nodes) {
-      for (const y of nodes) {
-        expect(compareJobs(x, y)).toBe(refCompare(x, y));
-      }
-    }
+    for (const x of nodes) for (const y of nodes) expect(compareJobs(x, y)).toBe(refCompare(x, y));
 
-    // 2-element fast path (ordered and reversed) and general sort
     const pairOrdered = [m, mDeep];
     sortJobs(pairOrdered);
     expect(pairOrdered).toEqual([m, mDeep]);
@@ -435,34 +366,27 @@ describe('flushOrder', () => {
     sortJobs(reversed);
     expect(reversed).toEqual([...nodes].sort(refCompare));
 
-    // Already-ordered fast path leaves the array intact
     const ordered = [...reversed];
     sortJobs(ordered);
     expect(ordered).toEqual(reversed);
   });
 
-  it('flushes sibling, cousin, nested unattached root, and memo-branch effects in strict tree order', () => {
+  it('flushes sibling, nested unattached root, and memo-branch effects in strict tree order', () => {
     const s = signal(0);
     const show = signal(true);
     const log: string[] = [];
-
-    createRoot(() => {
-      // Memo created first: even after recreating its branch, its effects run before later siblings.
+    env.root(() => {
       const branch = memo(() => {
         if (!show.get()) return null;
         renderEffect(() => void log.push(`memo-branch ${s.get()}`));
         return 1;
       });
       renderEffect(() => void branch());
-      // Nested unattached root inside the outer root (inherits `_parent = owner` without `attach`).
-      createRoot(() => {
-        renderEffect(() => void log.push(`nested-root ${s.get()}`));
-      });
+      env.root(() => renderEffect(() => void log.push(`nested-root ${s.get()}`)));
       renderEffect(() => void log.push(`tail-sibling ${s.get()}`));
     });
     flush();
 
-    // Recreate the memo branch so its effects have newer `_id`s than `nested-root` and `tail-sibling`.
     show.set(false);
     flush();
     show.set(true);
@@ -475,87 +399,61 @@ describe('flushOrder', () => {
   });
 
   it('evaluates an owning memo before effects inside its branch even when the branch effect queues first', () => {
-    // Start false so `branch` subscribes to `cond` via the reader effect first; when `cond` turns true, `inner`
-    // subscribes to `cond` AFTER `branch` (at the head of `cond._targets`), so toggling `cond` back to false notifies
-    // `inner` BEFORE `branch` (LIFO). Tree order must still run `branch` first, disposing `inner` before it can run.
     const cond = signal(false);
     const log: string[] = [];
-
-    createRoot(() => {
+    env.root(() => {
       const branch = memo(() => {
         const on = cond.get();
         log.push(`memo ${on}`);
-        if (on) {
-          renderEffect(() => {
-            log.push(`inner ${cond.get()}`);
-          });
-        }
+        if (on) renderEffect(() => void log.push(`inner ${cond.get()}`));
         return on;
       });
       renderEffect(() => void branch());
     });
     flush();
-
     cond.set(true);
     flush();
     expect(log).toEqual(['memo false', 'memo true', 'inner true']);
     log.length = 0;
-
     cond.set(false);
     flush();
     expect(log).toEqual(['memo false']);
   });
 });
 
-describe('scheduler & component perf fast paths', () => {
+describe('scheduler, component deferral & memo cleanup recovery', () => {
   it('reuses flush buffers across steady-state and burst (>256) flushes without losing updates', () => {
     const sigs = Array.from({ length: 300 }, (_, i) => signal(i));
     let renderTotal = 0;
     let userTotal = 0;
-    const dispose = createRoot((d) => {
-      for (let i = 0; i < sigs.length; i++) {
-        const s = sigs[i]!;
-        renderEffect(() => {
-          renderTotal += s.get();
-        });
-        effect(() => {
-          userTotal += s.get();
-        });
+    env.root(() => {
+      for (const s of sigs) {
+        renderEffect(() => { renderTotal += s.get(); });
+        effect(() => { userTotal += s.get(); });
       }
-      return d;
     });
     flush();
-    const expected0 = (299 * 300) / 2;
-    expect(renderTotal).toBe(expected0);
-    expect(userTotal).toBe(expected0);
+    expect(renderTotal).toBe((299 * 300) / 2);
+    expect(userTotal).toBe((299 * 300) / 2);
 
-    // Burst (> MAX_SPARE_QUEUE = 256) in one flush
-    renderTotal = 0;
-    userTotal = 0;
+    renderTotal = userTotal = 0;
     for (let i = 0; i < sigs.length; i++) sigs[i]!.set(i + 1);
     flush();
-    const expected1 = (300 * 301) / 2;
-    expect(renderTotal).toBe(expected1);
-    expect(userTotal).toBe(expected1);
+    expect(renderTotal).toBe((300 * 301) / 2);
+    expect(userTotal).toBe((300 * 301) / 2);
 
-    // Steady-state single-signal updates after burst
     for (let step = 0; step < 50; step++) {
-      renderTotal = 0;
-      userTotal = 0;
+      renderTotal = userTotal = 0;
       sigs[0]!.set(step + 10);
       flush();
       expect(renderTotal).toBe(step + 10);
       expect(userTotal).toBe(step + 10);
     }
-    dispose();
   });
 
   it('defers component effects in order, skips empty deferral cleanly, and restores state on throw', () => {
     const log: string[] = [];
-    const Leaf = (p: { id: string }) => {
-      log.push(`render:${p.id}`);
-      return null;
-    };
+    const Leaf = (p: { id: string }) => (log.push(`render:${p.id}`), null);
     const WithEffect = (p: { id: string }) => {
       log.push(`render:${p.id}`);
       effect(() => void log.push(`effect:${p.id}`));
@@ -566,23 +464,13 @@ describe('scheduler & component perf fast paths', () => {
       effect(() => void log.push('never'));
       throw new Error('boom');
     };
-
-    const dispose = createRoot((d) => {
+    env.root(() => {
       createComponent(WithEffect, { id: 'a' });
       expect(() => createComponent(Failing, {})).toThrow('boom');
       createComponent(WithEffect, { id: 'b' });
-      return d;
     });
     flush();
-    expect(log).toEqual([
-      'render:a',
-      'render:a-leaf',
-      'render:b',
-      'render:b-leaf',
-      'effect:a',
-      'effect:b',
-    ]);
-    dispose();
+    expect(log).toEqual(['render:a', 'render:a-leaf', 'render:b', 'render:b-leaf', 'effect:a', 'effect:b']);
   });
 
   it('disposes partial effects, cleanups, and subscriptions when createRoot initializer throws', () => {
@@ -590,7 +478,6 @@ describe('scheduler & component perf fast paths', () => {
     const s = watchedSignal(1, (on) => (subs += on ? 1 : -1));
     const cleaned = vi.fn();
     const runs = vi.fn();
-
     expect(() =>
       createRoot(() => {
         onCleanup(cleaned);
@@ -599,23 +486,22 @@ describe('scheduler & component perf fast paths', () => {
         throw new Error('root-init-boom');
       }),
     ).toThrow('root-init-boom');
-
     expect(cleaned).toHaveBeenCalledTimes(1);
     expect(runs).toHaveBeenCalledTimes(1);
     expect(subs).toBe(0);
-
     s.set(2);
     flush();
     expect(runs).toHaveBeenCalledTimes(1);
     expect(subs).toBe(0);
   });
 
-  it('recovers cleanly when a memo branch cleanup throws on re-evaluation', () => {
+  it('recovers when a memo branch cleanup throws, writes a dependency before throwing, or skips a dirty upstream computed', () => {
+    // 1. Plain throwing cleanup recovers on next source change.
     const branch = signal(1);
     let throwOnce = true;
     const cleanups: number[] = [];
     let read!: () => number;
-    const stop = createRoot((d) => {
+    const stop = env.root(() => {
       read = memo(() => {
         const b = branch.get();
         onCleanup(() => {
@@ -627,139 +513,84 @@ describe('scheduler & component perf fast paths', () => {
         });
         return b * 10;
       });
-      return d;
     });
-
     expect(read()).toBe(10);
     branch.set(2);
     expect(() => read()).toThrow('memo-cleanup-boom');
     expect(cleanups).toEqual([1]);
-
     branch.set(3);
     expect(read()).toBe(30);
     stop();
     expect(cleanups).toEqual([1, 3]);
-  });
 
-  it('keeps tracked memo reactive when cleanup writes a dependency before throwing or a dirty upstream computed was skipped', () => {
-    // Case 1a: direct read — cleanup mutates a tracked dependency before throwing; next read must recompute to 30.
-    const dep = signal(1);
-    let throwOnce = true;
-    let read1!: () => number;
-    const stop1 = createRoot((d) => {
-      read1 = memo(() => {
-        const v = dep.get();
-        onCleanup(() => {
-          if (v === 1 && throwOnce) {
-            throwOnce = false;
-            dep.set(3);
-            throw new Error('cleanup-write-boom');
-          }
+    // 2. Cleanup mutating tracked dependency before throwing (direct read & nested computed).
+    const makeWriteThrowMemo = (msg: string) => {
+      const dep = signal(1);
+      let armed = true;
+      let r!: () => number;
+      env.root(() => {
+        r = memo(() => {
+          const v = dep.get();
+          onCleanup(() => {
+            if (v === 1 && armed) {
+              armed = false;
+              dep.set(3);
+              throw new Error(msg);
+            }
+          });
+          return v * 10;
         });
-        return v * 10;
       });
-      return d;
-    });
-    expect(read1()).toBe(10);
-    dep.set(2);
-    expect(() => read1()).toThrow('cleanup-write-boom');
-    // The write to dep=3 happened during teardown, so the next read must recompute to 30 without needing another write.
-    expect(read1()).toBe(30);
-    stop1();
+      return { dep, read: r };
+    };
+    const direct = makeWriteThrowMemo('cleanup-write-boom');
+    expect(direct.read()).toBe(10);
+    direct.dep.set(2);
+    expect(() => direct.read()).toThrow('cleanup-write-boom');
+    expect(direct.read()).toBe(30);
 
-    // Case 1b: nested computed reading a memo whose cleanup writes its dependency before throwing must not stay stuck throwing.
-    const depB = signal(1);
-    let throwB = true;
-    let readB!: () => number;
-    const stopB = createRoot((d) => {
-      readB = memo(() => {
-        const v = depB.get();
-        onCleanup(() => {
-          if (v === 1 && throwB) {
-            throwB = false;
-            depB.set(3);
-            throw new Error('nested-cleanup-write-boom');
-          }
-        });
-        return v * 10;
-      });
-      return d;
-    });
-    const outer = computed(() => readB());
+    const nested = makeWriteThrowMemo('nested-cleanup-write-boom');
+    const outer = computed(() => nested.read());
     expect(outer.get()).toBe(10);
-    depB.set(2);
+    nested.dep.set(2);
     expect(outer.get()).toBe(30);
-    stopB();
 
-    // Case 2: tracked memo reads signal s1 and computed d2; both change before flush, s1 short-circuits needsToRecompute,
-    // cleanup throws, and subsequent updates to s2 alone must still notify and recover the memo.
-    const s1 = signal(1);
-    const s2 = signal(1);
-    const d2 = computed(() => s2.get() * 10);
-    let throwOnCleanup = true;
-    const seen: number[] = [];
-    const stop2 = createRoot((d) => {
-      const m = memo(() => {
-        const a = s1.get();
-        const b = d2.get();
-        onCleanup(() => {
-          if (throwOnCleanup) {
-            throwOnCleanup = false;
-            throw new Error('upstream-notified-boom');
-          }
+    // 3. Tracked memo reads s1 + computed(s2): s1 short-circuits needsToRecompute, cleanup throws, later s2 write recovers;
+    //    and variant where cleanup itself writes s2 before throwing so memo requeues in the same flush.
+    for (const writeInCleanup of [false, true]) {
+      const s1 = signal(1);
+      const s2 = signal(1);
+      const d2 = computed(() => s2.get() * 10);
+      let armed = true;
+      const seen: number[] = [];
+      env.root(() => {
+        const m = memo(() => {
+          const a = s1.get();
+          const b = d2.get();
+          onCleanup(() => {
+            if (armed) {
+              armed = false;
+              if (writeInCleanup) s2.set(3);
+              throw new Error(writeInCleanup ? 'upstream-write-boom' : 'upstream-notified-boom');
+            }
+          });
+          return a + b;
         });
-        return a + b;
+        effect(() => void seen.push(m()));
       });
-      effect(() => {
-        seen.push(m());
-      });
-      return d;
-    });
-    flush();
-    expect(seen).toEqual([11]);
-
-    s1.set(2);
-    s2.set(2);
-    expect(() => flush()).toThrow('upstream-notified-boom');
-
-    // Only s2 changes now — d2 must propagate notification to m so the effect recovers to 2 + 30 = 32.
-    s2.set(3);
-    flush();
-    expect(seen).toEqual([11, 32]);
-    stop2();
-
-    // Case 3: cleanup writes to the source of an upstream NOTIFIED computed before throwing — tracked memo must requeue and recover.
-    const a3 = signal(1);
-    const b3 = signal(1);
-    const c3 = computed(() => b3.get() * 10);
-    let throw3 = true;
-    const seen3: number[] = [];
-    const stop3 = createRoot((d) => {
-      const m = memo(() => {
-        const x = a3.get();
-        const y = c3.get();
-        onCleanup(() => {
-          if (throw3) {
-            throw3 = false;
-            b3.set(3);
-            throw new Error('upstream-write-boom');
-          }
-        });
-        return x + y;
-      });
-      effect(() => {
-        seen3.push(m());
-      });
-      return d;
-    });
-    flush();
-    expect(seen3).toEqual([11]);
-
-    a3.set(2);
-    b3.set(2);
-    flush();
-    // The write to b3=3 during cleanup invalidated and requeued m, so it recovered to 2 + 30 = 32 instead of stranding in HAS_ERROR.
-    expect(seen3).toEqual([11, 32]);
-    stop3();
+      flush();
+      expect(seen).toEqual([11]);
+      s1.set(2);
+      s2.set(2);
+      if (writeInCleanup) {
+        flush();
+        expect(seen).toEqual([11, 32]);
+      } else {
+        expect(() => flush()).toThrow('upstream-notified-boom');
+        s2.set(3);
+        flush();
+        expect(seen).toEqual([11, 32]);
+      }
+    }
   });
 });
