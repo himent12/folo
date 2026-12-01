@@ -98,6 +98,7 @@ describe('Settings › Throughput', () => {
 
   it('ignores a stale benchmark completion after epoch change and disables Measure now while connecting', async () => {
     const api = new MockApi('normal', 0);
+    const tpSpy = vi.spyOn(api, 'throughput');
     const gate1 = deferred();
     const real = api.benchmark.bind(api);
     const spy = vi.spyOn(api, 'benchmark').mockImplementationOnce(async (b) => { await gate1.promise; return real(b); });
@@ -109,9 +110,15 @@ describe('Settings › Throughput', () => {
     hub.epoch++;
     flushSync();
     expect(measureBtn()!.getAttribute('aria-busy')).toBeNull();
+    await tpSpy.mock.results.at(-1)!.value;
+    flushSync();
+    const tpAfterEpoch = tpSpy.mock.calls.length;
+
     gate1.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await spy.mock.results[0]!.value;
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+    expect(tpSpy).toHaveBeenCalledTimes(tpAfterEpoch);
     expect(toast.items).toEqual([]);
 
     const gate2 = deferred();
@@ -120,15 +127,17 @@ describe('Settings › Throughput', () => {
     flushSync();
     expect(measureBtn()!.getAttribute('aria-busy')).toBe('true');
 
+    const tpBeforeConnect = tpSpy.mock.calls.length;
     hub.mode = 'connecting';
     flushSync();
     expect([measureBtn()!.disabled, measureBtn()!.getAttribute('aria-busy')]).toEqual([true, null]);
     measureBtn()!.click();
     expect(spy).toHaveBeenCalledTimes(2);
     gate2.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await spy.mock.results[1]!.value;
+    await new Promise((r) => setTimeout(r, 0));
     flushSync();
+    expect(tpSpy).toHaveBeenCalledTimes(tpBeforeConnect);
     expect(toast.items).toEqual([]);
   });
 });

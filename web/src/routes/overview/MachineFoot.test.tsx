@@ -49,7 +49,7 @@ const foot = () =>
   });
 
 describe('MachineFoot', () => {
-  it('shows GPU load for the run adapter, omits GPU on CPU or unknown adapters, and skips polling for cloud runs', async () => {
+  it('shows GPU load and memory bar for the run adapter', async () => {
     await mountFoot((r) => ({ ...r, config: { ...r.config, device: 'gpu:0' } }));
     const el = await foot();
     expect(el.querySelectorAll('.meter').length).toBe(3);

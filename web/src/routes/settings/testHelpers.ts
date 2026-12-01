@@ -10,6 +10,7 @@ import { revokePendingBlobUrls } from '$lib/tableExport';
 import { gridView } from '$lib/ui/gridView';
 import { toast } from '$lib/ui/toast';
 
+/** Per-test DOM host and teardown handle returned by {@link useSettingsDom}. */
 export interface SettingsDomEnv {
   readonly target: HTMLElement;
   mount(fn: () => JSX.Element, opts?: { flush?: boolean }): Rendered;
@@ -19,33 +20,45 @@ export interface SettingsDomEnv {
   setWidth(width: number): void;
 }
 
+/** Dismisses every active toast and releases toast hover-hold. */
 export const clearToasts = () => {
   for (const t of [...toast.items]) toast.dismiss(t.id);
   toast.hold(false);
 };
 
+/** Returns normalized, whitespace-collapsed text content for an element. */
 export const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+
+/** Finds the first button under `root` whose normalized text equals `name`. */
 export const btn = (root: ParentNode, name: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => text(b) === name);
+
+/** Finds the first button under `root` whose normalized text includes `sub`. */
 export const btnHas = (root: ParentNode, sub: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => text(b).includes(sub));
+
+/** Returns the currently open `<dialog>` element, if any. */
 export const dialog = () => document.querySelector<HTMLDialogElement>('dialog[open]');
 
+/** Drains two microtask turns and flushes reactive updates synchronously. */
 export async function flushMicro() {
   await Promise.resolve();
   await Promise.resolve();
   flushSync();
 }
 
+/** Sets an input's value, dispatches a bubbling `input` event, and flushes synchronously. */
 export function typeIn(input: HTMLInputElement, value: string) {
   input.value = value;
   input.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
 }
 
+/** Dispatches a cancelable `submit` event on the first form under `root` and flushes synchronously. */
 export function submitForm(root: ParentNode) {
   root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
   flushSync();
 }
 
+/** Polls `get()` with synchronous flushes until it returns a truthy value or times out. */
 export async function until<T>(get: () => T | null | undefined | false, what = 'condition'): Promise<T> {
   let v: T | null | undefined | false = undefined;
   await vi.waitFor(
@@ -59,6 +72,7 @@ export async function until<T>(get: () => T | null | undefined | false, what = '
   return v as T;
 }
 
+/** Creates an externally resolvable/rejectable Promise tuple for gating async calls in tests. */
 export function deferred<T = void>() {
   let resolve!: (v: T) => void;
   let reject!: (e: unknown) => void;
@@ -135,12 +149,12 @@ export function useSettingsDom(opts: { scenario?: Scenario; version?: string } =
       try { fn(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } }
     };
     run(unmount);
+    run(() => vi.unstubAllGlobals());
+    run(() => vi.restoreAllMocks());
     while (cleanups.length) run(cleanups.pop()!);
     run(clearToasts);
     run(revokePendingBlobUrls);
     run(() => vi.useRealTimers());
-    run(() => vi.unstubAllGlobals());
-    run(() => vi.restoreAllMocks());
     if (hasErr) throw firstErr;
   });
 

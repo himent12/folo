@@ -214,6 +214,7 @@ describe('importing large picks and failed saves', () => {
     await importFiles([['dusk.json', themeJson({ id: 'dusk', name: 'Dusk' })]]);
     expect(q('.result')?.textContent).toBe('Installed Dusk (dusk.json)');
 
+    resetThemes();
     let refuse = true;
     const real = localStorage;
     vi.stubGlobal('localStorage', {
@@ -227,7 +228,15 @@ describe('importing large picks and failed saves', () => {
     show();
     expect(q('.unsaved')).toBeNull();
     await importFiles([['night.json', themeJson()]]);
-    expect([q('.unsaved')?.textContent, q('.themes .t-name')?.textContent]).toEqual(["Couldn't save to this browser's storage; your custom themes last until you close this tab.", 'Dusk']);
+    expect([
+      q('.unsaved')?.textContent,
+      [...env.target.querySelectorAll('#appearance .themes .t-name')].map((n) => n.textContent),
+    ]).toEqual([
+      "Couldn't save to this browser's storage; your custom themes last until you close this tab.",
+      ['Night'],
+    ]);
+    choose('dark', 'night');
+    expect(prefs.activeTheme.id).toBe('night');
     refuse = false;
     await importFiles([['dusk2.json', themeJson({ id: 'dusk2', name: 'Dusk 2' })]]);
     expect(q('.unsaved')).toBeNull();

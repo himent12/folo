@@ -93,12 +93,15 @@ export default function Throughput(props: { benchmark?: boolean }) {
   const range = (r: Row) => ('amp' in r ? (r.mosaic && r.mosaic.samples > 1 ? `${num(r.mosaic.low)}–${num(r.mosaic.high)}` : null) : r.samples > 1 ? latencyRange(r.latency_ms_low, r.latency_ms_high) : null);
   const figure = (r: Row) => ('amp' in r ? num(r.imgs_per_s) : latencyMs(r.latency_ms));
 
-  const measureButton = () =>
-    p.benchmark ? (
-      <Button size="sm" icon={Gauge} loading={measuring.get()} disabled={reconnecting.get()} onclick={measure}>
-        {measuring.get() ? 'Measuring' : 'Measure now'}
-      </Button>
-    ) : null;
+  const measureButton = () => (
+    <>
+      {p.benchmark ? (
+        <Button size="sm" icon={Gauge} loading={measuring.get()} disabled={reconnecting.get()} onclick={measure}>
+          {measuring.get() ? 'Measuring' : 'Measure now'}
+        </Button>
+      ) : null}
+    </>
+  );
 
   return (
     <Panel
