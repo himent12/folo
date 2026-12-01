@@ -80,8 +80,13 @@ export function captureDownloads(env?: DatasetDomEnv) {
   const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => { const url = `blob:test/${blobs.size}`; blobs.set(url, b as Blob); return url; });
   const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    const blob = blobs.get(this.getAttribute('href') ?? '');
-    if (blob) raw.push({ filename: this.download, type: blob.type, blob });
+    const href = this.getAttribute('href') ?? '';
+    const blob = blobs.get(href);
+    if (!blob) {
+      if (this.hasAttribute('download')) throw new Error(`Unexpected <a download> click with uncaptured href: ${href}`);
+      return;
+    }
+    raw.push({ filename: this.download, type: blob.type, blob });
   });
   const cleanup = () => { try { revokePendingBlobUrls(); } finally { createSpy.mockRestore(); revokeSpy.mockRestore(); clickSpy.mockRestore(); } };
   env?.onCleanup(cleanup);

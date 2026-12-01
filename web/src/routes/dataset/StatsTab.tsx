@@ -603,11 +603,11 @@ css`
   .h-more :global(svg), .haction :global(.ev-chev) { transition: transform var(--dur-fast) var(--ease-standard); }
   .stats details[open] .h-more :global(svg), .haction[aria-expanded='true'] :global(.ev-chev) { transform: rotate(180deg); }
   .hitems { display: grid; gap: var(--space-4); padding: var(--space-3) var(--space-4) var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .hitems li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--space-3); align-items: start; }
+  .hitems > li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--space-3); align-items: start; }
   @media (min-width: 768px) { .hitems { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense; gap: var(--space-4) var(--space-8); } }
   .hicon { display: grid; place-items: center; height: 20px; }
   .htext { display: grid; justify-items: start; gap: 2px; min-width: 0; }
-  .hitems li.evidence { display: block; grid-column: 1 / -1; min-width: 0; margin-top: calc(-1 * var(--space-2)); padding-left: calc(16px + var(--space-3)); }
+  .hitems > li.evidence { display: block; grid-column: 1 / -1; min-width: 0; margin-top: calc(-1 * var(--space-2)); padding-left: calc(16px + var(--space-3)); }
   .htitle, .cname { font-weight: var(--weight-medium); }
   .hdetail { max-inline-size: var(--measure); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .hacts { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); margin-top: 2px; }
@@ -633,7 +633,7 @@ css`
   .bars:hover button:not(:hover) .fill { opacity: 0.45; }
   .stats .sw { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
   .track { height: 12px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
-  .fill { display: block; height: 100%; border-radius: 2px; transition: opacity var(--dur-fast) var(--ease-standard); }
+  .stats .fill { display: block; height: 100%; border-radius: 2px; transition: opacity var(--dur-fast) var(--ease-standard); }
   .count { text-align: right; }
   .pct { text-align: right; color: var(--text-secondary); }
   .pct small { font-size: var(--type-sm-size); }

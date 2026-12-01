@@ -177,7 +177,14 @@ describe('Inspector', () => {
     expect(box(0).classList.contains('selected')).toBe(true);
     for (let i = 1; i < s3.img.boxes.length; i++) expect(box(i).classList.contains('recede')).toBe(true);
     lbls[0]!.dispatchEvent(new FocusEvent('blur')); lbls[2]!.dispatchEvent(new PointerEvent('pointerenter')); flushSync();
-    expect([box(2).classList.contains('active'), box(0).classList.contains('selected'), box(1).classList.contains('recede')]).toEqual([true, true, true]);
+    expect([
+      box(2).classList.contains('active'),
+      box(2).classList.contains('selected'),
+      box(2).classList.contains('recede'),
+      box(0).classList.contains('selected'),
+      box(0).classList.contains('dim'),
+      box(1).classList.contains('recede'),
+    ]).toEqual([true, false, false, true, false, true]);
     click(lbls[0]!); lbls[0]!.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true })); q('.labels', env.target).dispatchEvent(new PointerEvent('pointerleave')); flushSync();
     expect(qa('.stage .box.selected, .stage .box.recede', env.target)).toHaveLength(0);
     const bBtn = () => q<HTMLButtonElement>('.head-zoom button[aria-keyshortcuts="B"]', env.target);
@@ -208,7 +215,7 @@ describe('Inspector', () => {
     mouse('click', 2); mouse('dblclick', 2); flushSync();
     expect(zoomBtn().textContent).toBe(zoomedOnce);
     mouse('click', 1); mouse('click', 2); mouse('dblclick', 2); flushSync();
-    expect(zoomBtn().textContent).not.toBe(zoomedOnce);
+    expect([zoomBtn().textContent !== zoomedOnce, zoomBtn().textContent !== 'Fit']).toEqual([true, true]);
     pressKey(vp, '0');
     expect([zoomBtn().textContent, vp.classList.contains('zoomed')]).toEqual(['Fit', false]);
 

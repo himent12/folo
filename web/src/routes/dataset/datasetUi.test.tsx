@@ -237,7 +237,7 @@ describe('DatasetInsights, CLI curation, IssueList, and StatsTab', () => {
     expect(cleared).toBe(1);
     click(q<HTMLButtonElement>('[data-dataset-report-export="csv"]', env.target));
     click(q<HTMLButtonElement>('[data-dataset-report-export="json"]', env.target));
-    expect(dl.raw).toHaveLength(2);
+    expect([dl.clickSpy.mock.calls.length, dl.raw.length]).toEqual([2, 2]);
     click(q<HTMLButtonElement>('[data-stats-curate-toggle]', env.target));
     click(radio('Convert', q('[data-dataset-curate-cli]', env.target))!);
     expect(q('[data-dataset-curate-cli] pre.line', env.target)?.textContent).toContain('folo dataset convert');
@@ -295,6 +295,7 @@ describe('RemoveDialog', () => {
     env.open(RemoveDialog, { open: true, dataset: userDs });
     click(button(/Remove/, q('dialog footer'))!);
     router.go('/runs');
+    expect([router.location.path, router.route.path]).toEqual(['/runs', '/datasets/ds_x']);
     const goSpy = vi.spyOn(router, 'go');
     g2.resolve(); await Promise.resolve(); await Promise.resolve();
     expect([goSpy.mock.calls.length, router.location.path]).toEqual([0, '/runs']);

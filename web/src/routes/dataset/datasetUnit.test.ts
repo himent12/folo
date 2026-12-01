@@ -111,6 +111,9 @@ describe('Dataset health, insights, and report export', () => {
     expect(future.check_issues?.by_kind.find((e) => e.kind === 'future_check')).toEqual({ kind: 'future_check', label: 'Future check', severity: 'unknown', count: 2 });
 
     const rows = buildDatasetHealthReportCsvRows(rDs, rSt, rCounts);
+    expect(rows.some((r) => r[0] === 'split' && r[1] === 'train' && r[2] === 80)).toBe(true);
+    expect(rows.some((r) => r[0] === 'class' && r[1] === '=nut' && r[2] === 50)).toBe(true);
+    expect(rows.some((r) => r[0] === 'check_issue' && r[1] === 'Clipped box' && r[2] === 3)).toBe(true);
     const csv = toCsv(DATASET_REPORT_CSV_HEADERS, rows);
     expect(csv).toContain('section,name,count,share_pct,severity,detail\r\n');
     expect(csv).toContain("class,'=nut,50,7.69,warning,fewer than 100 boxes\r\n");

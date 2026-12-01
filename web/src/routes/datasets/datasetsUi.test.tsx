@@ -22,6 +22,7 @@ describe('AddDatasetDialog', () => {
 
   async function register(path: string, known?: { id: string; name: string }[]) {
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
+    go.mockClear();
     env.open(AddDatasetDialog, { open: true, known });
     typeInput(pathInput(), path);
     submitForm(pathInput().form!);
@@ -69,8 +70,10 @@ describe('AddDatasetDialog', () => {
     expect(q<HTMLInputElement>('input[id$="-name"]').placeholder).toBe('shapes');
     clearToasts();
     go = await register(' "D:\\data\\shapes" ', [{ id: 'ds_fasteners', name: 'fasteners' }]);
+    expect(go).toHaveBeenCalledWith('/datasets/ds_shapes');
     expect(toast.items[0]).toMatchObject({ tone: 'success', title: 'Dataset registered' });
 
+    env.resetSubcase();
     const create = vi.spyOn(env.api, 'createDataset');
     create.mockRejectedValueOnce(new ApiError(400, 'unknown_format', "'D:/data/images-only' has 2 images but no labels", 'label them first'));
     await register('D:/data/images-only', []);
