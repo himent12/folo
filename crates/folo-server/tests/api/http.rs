@@ -1,116 +1,81 @@
 //! HTTP around the API: static files, CORS and compression, origins and hosts, malformed requests.
 
-use std::sync::Arc;
-
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use folo_server::api::*;
-use folo_server::{Cors, MockStore, Options, Server, WebSource};
+use folo_server::{Cors, Options, WebSource};
 use folo_test_support::TestDir;
 use serde_json::json;
 use tower::ServiceExt;
 
-use super::harness::{err, get, mock, ok, send};
+use super::common::{Http, get_h, get_req, multipart, req_h};
+
+const VITE_PAGE: &str = r#"<!doctype html><title>Studio</title><script type="module" crossorigin src="/assets/app-1a2b3c4d.js"></script>"#;
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+fn web_app(dir: &std::path::Path) -> Http {
+    Http::mock_opts(Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() })
+}
+
+fn web_dir(tag: &str, html: &str, files: &[(&str, &str)]) -> (TestDir, Http) {
+    let dir = TestDir::new(tag);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), html).unwrap();
+    for (p, body) in files {
+        std::fs::write(dir.join(p), body).unwrap();
+    }
+    let c = web_app(&dir);
+    (dir, c)
+}
+
+fn cache_of(h: &HeaderMap) -> &str {
+    h[header::CACHE_CONTROL].to_str().unwrap()
+}
 
 #[tokio::test]
 async fn static_files_spa_fallback() {
-    let dir = TestDir::new("web");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::write(dir.join("index.html"), "<!doctype html><title>Studio</title>").unwrap();
-    std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
-    let server = Server::new(
-        Arc::new(MockStore::new()),
-        Options {
-            web: WebSource::Dir(dir.to_path_buf()),
-            cors: Cors::Loopback,
-            token: None,
-            ..Options::default()
-        },
-    );
-    let app = server.router();
-    let (s, _, b) = send(&app, get("/")).await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&b).contains("Studio"));
-    let (s, h, b) = send(&app, get("/assets/app.js")).await;
-    assert_eq!((s, b.as_slice()), (StatusCode::OK, b"console.log(1)".as_slice()));
-    assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("javascript"));
-    let (s, _, b) = send(&app, get("/runs/run_1a01")).await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&b).contains("Studio"), "SPA fallback");
-    // `web_wasm` only when the served build has the in-browser runtime.
-    let wasm = |app: &axum::Router| {
-        let app = app.clone();
-        async move {
-            let s: SystemResponse = ok(&app, get("/api/system")).await;
-            s.features.iter().any(|f| f == FEATURE_WEB_WASM)
-        }
+    let (dir, c) =
+        web_dir("web", "<!doctype html><title>Studio</title>", &[("assets/app.js", "console.log(1)")]);
+    assert!(String::from_utf8_lossy(&c.bytes("/").await.1).contains("Studio"));
+    let (h, b) = c.bytes("/assets/app.js").await;
+    assert!(b == b"console.log(1)" && h[header::CONTENT_TYPE].to_str().unwrap().contains("javascript"));
+    assert!(String::from_utf8_lossy(&c.bytes("/runs/run_1a01").await.1).contains("Studio"));
+
+    let has_wasm = |cli: Http| async move {
+        cli.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_WEB_WASM)
     };
-    assert!(!wasm(&app).await);
+    assert!(!has_wasm(c.clone()).await);
     std::fs::create_dir_all(dir.join("folo-wasm")).unwrap();
     for f in ["folo-wasm/folo_wasm.js", "folo-wasm/folo_wasm_bg.wasm"] {
         std::fs::write(dir.join(f), "x").unwrap();
     }
-    let with = Server::new(
-        Arc::new(MockStore::new()),
-        Options {
-            web: WebSource::Dir(dir.to_path_buf()),
-            cors: Cors::Loopback,
-            token: None,
-            ..Options::default()
-        },
-    );
-    assert!(wasm(&with.router()).await);
-    err(&app, get("/api/not-a-route"), StatusCode::NOT_FOUND, "route_not_found").await;
+    assert!(has_wasm(web_app(&dir)).await);
+    c.err_get("/api/not-a-route", 404, "route_not_found").await;
 
-    // Without a built web app: a plain 404 with a hint, API unaffected.
-    let bare = Server::new(Arc::new(MockStore::new()), Options::default()).router();
-    let (s, _, b) = send(&bare, get("/")).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    assert!(String::from_utf8_lossy(&b).contains("not built"));
-    std::fs::remove_dir_all(&dir).unwrap();
+    let (s, _, b) = Http::mock_app().send(get_req("/")).await;
+    assert!(s == StatusCode::NOT_FOUND && String::from_utf8_lossy(&b).contains("not built"));
 
-    // The embedded web app (only present in `embed-web` builds) serves the same way.
-    let embedded = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::Embedded, cors: Cors::Loopback, token: None, ..Options::default() },
-    )
-    .router();
-    let (s, h, b) = send(&embedded, get("/runs/run_1a01")).await;
+    let emb = Http::mock_opts(Options { web: WebSource::Embedded, ..Options::default() });
+    let (s, h, b) = emb.send(get_req("/runs/run_1a01")).await;
     if folo_server::web::embedded().is_some() {
-        assert_eq!(s, StatusCode::OK);
-        assert!(h[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/html"));
-        assert!(String::from_utf8_lossy(&b).to_ascii_lowercase().contains("<html"), "SPA fallback");
+        assert!(s == StatusCode::OK && h[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/html"));
+        assert!(String::from_utf8_lossy(&b).to_ascii_lowercase().contains("<html"));
     } else {
-        assert_eq!(s, StatusCode::NOT_FOUND);
-        assert!(String::from_utf8_lossy(&b).contains("embed-web"));
+        assert!(s == StatusCode::NOT_FOUND && String::from_utf8_lossy(&b).contains("embed-web"));
     }
-    err(&embedded, get("/api/not-a-route"), StatusCode::NOT_FOUND, "route_not_found").await;
+    emb.err_get("/api/not-a-route", 404, "route_not_found").await;
 }
 
-/// A Vite build's `index.html`: its entry is a module with a hashed name under `assets/`.
-const VITE_PAGE: &str = r#"<!doctype html><title>Studio</title><script type="module" crossorigin src="/assets/app-1a2b3c4d.js"></script>"#;
-
-/// `folo serve --web-dir` on a Vite build (issue #309): the hashed `assets/` for a year, everything else revalidated
-/// (`no-cache`), and an asset name that is no file falls back to `index.html` without being kept.
 #[tokio::test]
 async fn web_dir_cache_headers() {
-    let dir = TestDir::new("web-cache");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::write(dir.join("index.html"), VITE_PAGE).unwrap();
-    std::fs::write(dir.join("assets/app-1a2b3c4d.js"), "console.log(1)").unwrap();
-    std::fs::write(dir.join("favicon.svg"), "<svg/>").unwrap();
-    let app = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() },
-    )
-    .router();
-    let cache = |h: &axum::http::HeaderMap| h[header::CACHE_CONTROL].to_str().unwrap().to_string();
-    let immutable = "public, max-age=31536000, immutable";
-
-    let (s, h, b) = send(&app, get("/assets/app-1a2b3c4d.js")).await;
-    assert_eq!((s, b.as_slice()), (StatusCode::OK, b"console.log(1)".as_slice()));
-    assert_eq!(cache(&h), immutable);
-    for path in [
+    let (dir, c) = web_dir(
+        "web-cache",
+        VITE_PAGE,
+        &[("assets/app-1a2b3c4d.js", "console.log(1)"), ("favicon.svg", "<svg/>")],
+    );
+    let (h, b) = c.bytes("/assets/app-1a2b3c4d.js").await;
+    assert_eq!((cache_of(&h), b.as_slice()), (IMMUTABLE, b"console.log(1)".as_slice()));
+    for p in [
         "/",
         "/index.html",
         "/runs/run_1a01",
@@ -118,294 +83,179 @@ async fn web_dir_cache_headers() {
         "/assets/app-old99999.js",
         "/assets/../index.html",
     ] {
-        let (s, h, _) = send(&app, get(path)).await;
-        assert_eq!(s, StatusCode::OK, "{path}");
-        assert_eq!(cache(&h), "no-cache", "{path}");
-        assert!(h.contains_key(header::LAST_MODIFIED), "{path} has a validator");
+        let (h, _) = c.bytes(p).await;
+        assert!(cache_of(&h) == "no-cache" && h.contains_key(header::LAST_MODIFIED), "{p}");
     }
 
-    // A source map is named after its chunk's hash, not its own: revalidated, also asked for percent-encoded (review of
-    // #393, round 2: `ServeDir` decodes it).
     std::fs::write(dir.join("assets/app-1a2b3c4d.js.map"), "{}").unwrap();
-    for path in ["/assets/app-1a2b3c4d.js.map", "/assets/app-1a2b3c4d.js%2Emap", "/assets/app%2D1a2b3c4d.js"]
-    {
-        let (s, h, _) = send(&app, get(path)).await;
-        assert_eq!((s, cache(&h).as_str()), (StatusCode::OK, "no-cache"), "{path}");
+    for p in ["/assets/app-1a2b3c4d.js.map", "/assets/app-1a2b3c4d.js%2Emap", "/assets/app%2D1a2b3c4d.js"] {
+        assert_eq!(cache_of(&c.bytes(p).await.0), "no-cache", "{p}");
     }
-    // Round 3: names a case-insensitive or Windows volume resolves to that map or to the chunk (`.MAP`, a trailing dot)
-    // are never kept for a year, whatever this volume answers.
-    for path in ["/assets/app-1a2b3c4d.js.MAP", "/assets/app-1a2b3c4d.js.", "/assets/APP-1A~1.JS"] {
-        let (s, h, _) = send(&app, get(path)).await;
+    for p in ["/assets/app-1a2b3c4d.js.MAP", "/assets/app-1a2b3c4d.js.", "/assets/APP-1A~1.JS"] {
+        let (s, h, _) = c.send(get_req(p)).await;
         if s.is_success() {
-            assert_eq!(cache(&h), "no-cache", "{path}");
+            assert_eq!(cache_of(&h), "no-cache", "{p}");
         }
     }
-    // A folder under `assets/` with an `index.html`: `ServeDir` redirects to the slash and serves that file there.
     std::fs::create_dir_all(dir.join("assets/help")).unwrap();
     std::fs::write(dir.join("assets/help/index.html"), "<p>help</p>").unwrap();
-    let (s, _, _) = send(&app, get("/assets/help")).await;
-    assert!(s.is_redirection(), "{s}");
-    let (s, h, b) = send(&app, get("/assets/help/")).await;
-    assert_eq!(
-        (s, cache(&h).as_str(), b.as_slice()),
-        (StatusCode::OK, "no-cache", b"<p>help</p>".as_slice())
-    );
+    assert!(c.send(get_req("/assets/help")).await.0.is_redirection());
+    let (h, b) = c.bytes("/assets/help/").await;
+    assert_eq!((cache_of(&h), b.as_slice()), ("no-cache", b"<p>help</p>".as_slice()));
 
-    // Review of #393, round 1: a browser caches the fallback under an asset's name before that asset exists, then the
-    // asset is restored from a build older than the fallback's date. Revalidating with the fallback's date gets the
-    // asset in full, not a 304 that would keep the HTML under the asset's name for a year; `index.html` is sent in
-    // full the same way (a rollback to an older file).
-    let (s, h, b) = send(&app, get("/assets/app-later777.js")).await;
-    assert_eq!((s, cache(&h).as_str()), (StatusCode::OK, "no-cache"));
-    assert!(b.starts_with(b"<!doctype html>"));
+    let (h, b) = c.bytes("/assets/app-later777.js").await;
+    assert!(cache_of(&h) == "no-cache" && b.starts_with(b"<!doctype html>"));
     let since = h[header::LAST_MODIFIED].to_str().unwrap().to_string();
     let restored = dir.join("assets/app-later777.js");
     std::fs::write(&restored, "console.log(7)").unwrap();
     let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
     std::fs::File::options().write(true).open(&restored).unwrap().set_modified(old).unwrap();
-    for (path, body) in [("/assets/app-later777.js", "console.log(7)"), ("/", VITE_PAGE)] {
-        let req = Request::builder()
-            .uri(path)
-            .header(header::IF_MODIFIED_SINCE, &since)
-            .body(Body::empty())
-            .unwrap();
-        let (s, _, b) = send(&app, req).await;
-        assert_eq!((s, b.as_slice()), (StatusCode::OK, body.as_bytes()), "{path}");
+    for (p, body) in [("/assets/app-later777.js", "console.log(7)"), ("/", VITE_PAGE)] {
+        let (s, _, b) = c.send(get_h(p, header::IF_MODIFIED_SINCE, &since)).await;
+        assert_eq!((s, b.as_slice()), (StatusCode::OK, body.as_bytes()), "{p}");
     }
-    let (s, h, b) = send(&app, get("/assets/app-later777.js")).await;
-    assert_eq!((s, b.as_slice()), (StatusCode::OK, b"console.log(7)".as_slice()));
-    assert_eq!(cache(&h), immutable);
-    // An API answer is not the web app's to cache.
-    let (_, h, _) = send(&app, get("/api/health")).await;
-    assert_ne!(h.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some(immutable));
-    std::fs::remove_dir_all(&dir).unwrap();
+    let (h, b) = c.bytes("/assets/app-later777.js").await;
+    assert_eq!((cache_of(&h), b.as_slice()), (IMMUTABLE, b"console.log(7)".as_slice()));
+    let h = c.bytes("/api/health").await.0;
+    assert_ne!(h.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some(IMMUTABLE));
 }
 
-/// A folder need not be a Vite build: nothing in a hand-made one is kept for a year, whatever its files are called, and
-/// neither is a file of a Vite build whose name has no hash.
 #[tokio::test]
 async fn web_dir_keeps_only_a_vite_builds_hashed_files() {
-    let dir = TestDir::new("web-plain");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::write(dir.join("index.html"), r#"<!doctype html><script src="/assets/app.js"></script>"#)
-        .unwrap();
-    for f in ["assets/app.js", "assets/hero-Banner01.png", "assets/logo.svg"] {
-        std::fs::write(dir.join(f), "x").unwrap();
+    let html = r#"<!doctype html><script src="/assets/app.js"></script>"#;
+    let (dir, c) = web_dir(
+        "web-plain",
+        html,
+        &[("assets/app.js", "x"), ("assets/hero-Banner01.png", "x"), ("assets/logo.svg", "x")],
+    );
+    for p in ["/assets/app.js", "/assets/hero-Banner01.png", "/assets/logo.svg"] {
+        assert_eq!(cache_of(&c.bytes(p).await.0), "no-cache", "{p}");
     }
-    let app = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() },
-    )
-    .router();
-    for path in ["/assets/app.js", "/assets/hero-Banner01.png", "/assets/logo.svg"] {
-        let (s, h, _) = send(&app, get(path)).await;
-        assert_eq!((s, h[header::CACHE_CONTROL].to_str().unwrap()), (StatusCode::OK, "no-cache"), "{path}");
-    }
-    // The folder is rebuilt with Vite while the server runs: its hashed files are kept from then on, the others are not.
     std::fs::write(dir.join("index.html"), VITE_PAGE).unwrap();
     std::fs::write(dir.join("assets/app-1a2b3c4d.js"), "x").unwrap();
-    for (path, want) in
-        [("/assets/app-1a2b3c4d.js", "public, max-age=31536000, immutable"), ("/assets/logo.svg", "no-cache")]
-    {
-        let (_, h, _) = send(&app, get(path)).await;
-        assert_eq!(h[header::CACHE_CONTROL], want, "{path}");
+    for (p, want) in [("/assets/app-1a2b3c4d.js", IMMUTABLE), ("/assets/logo.svg", "no-cache")] {
+        assert_eq!(cache_of(&c.bytes(p).await.0), want, "{p}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Only the start of `index.html` is read: a module tag that ends at the bound makes a Vite page, one a byte later does
-/// not, and the folder's hashed file is then only revalidated.
 #[tokio::test]
 async fn web_dir_reads_a_bounded_head_of_the_page() {
-    let dir = TestDir::new("web-head");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::write(dir.join("assets/app-1a2b3c4d.js"), "x").unwrap();
-    std::fs::write(dir.join("index.html"), VITE_PAGE).unwrap();
-    let app = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() },
-    )
-    .router();
+    let (dir, c) = web_dir("web-head", VITE_PAGE, &[("assets/app-1a2b3c4d.js", "x")]);
     let tag = r#"<script type="module" crossorigin src="/assets/app-1a2b3c4d.js">"#;
     let at_bound = folo_server::web::VITE_HEAD_BYTES - tag.len();
-    for (pad, want) in [(at_bound, "public, max-age=31536000, immutable"), (at_bound + 1, "no-cache")] {
+    for (pad, want) in [(at_bound, IMMUTABLE), (at_bound + 1, "no-cache")] {
         std::fs::write(dir.join("index.html"), format!("{}{tag}</script>", " ".repeat(pad))).unwrap();
-        let (s, h, _) = send(&app, get("/assets/app-1a2b3c4d.js")).await;
-        assert_eq!((s, h[header::CACHE_CONTROL].to_str().unwrap()), (StatusCode::OK, want), "pad {pad}");
+        assert_eq!(cache_of(&c.bytes("/assets/app-1a2b3c4d.js").await.0), want, "pad {pad}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn cors_and_gzip() {
-    let (server, _) = mock();
-    let app = server.router();
-    let preflight = |origin: &str| {
-        Request::builder()
-            .method("OPTIONS")
-            .uri("/api/runs")
-            .header(header::ORIGIN, origin)
-            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
-            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
-            .body(Body::empty())
-            .unwrap()
+    let c = Http::mock_app();
+    let pre = |origin: &str| {
+        let hs = [
+            (header::ORIGIN, origin),
+            (header::ACCESS_CONTROL_REQUEST_METHOD, "POST"),
+            (header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type"),
+        ];
+        req_h("OPTIONS", "/api/runs", &hs, Body::empty())
     };
-    let (_, h, _) = send(&app, preflight("http://localhost:5173")).await;
-    assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://localhost:5173");
-    let (_, h, _) = send(&app, preflight("https://evil.example")).await;
-    assert!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    let acao = header::ACCESS_CONTROL_ALLOW_ORIGIN;
+    assert_eq!(c.send(pre("http://localhost:5173")).await.1[&acao], "http://localhost:5173");
+    assert!(c.send(pre("https://evil.example")).await.1.get(&acao).is_none());
+    let any = Http::mock_opts(Options { cors: Cors::Any, ..Options::default() });
+    assert_eq!(any.send(pre("https://elsewhere.example")).await.1[&acao], "*");
 
-    let any = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::None, cors: Cors::Any, token: None, ..Options::default() },
-    )
-    .router();
-    let (_, h, _) = send(&any, preflight("https://elsewhere.example")).await;
-    assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    let (s, h, _) = c.send(get_h("/api/runs", header::ACCEPT_ENCODING, "gzip")).await;
+    assert_eq!((s, h[header::CONTENT_ENCODING].to_str().unwrap()), (StatusCode::OK, "gzip"));
+    let id = c.get::<RunList>("/api/runs").await.runs[0].id.clone();
+    let sse = get_h(&format!("/api/runs/{id}/events"), header::ACCEPT_ENCODING, "gzip");
+    assert!(c.0.clone().oneshot(sse).await.unwrap().headers().get(header::CONTENT_ENCODING).is_none());
+}
 
-    let req = Request::get("/api/runs").header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
-    let (s, h, _) = send(&app, req).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(h[header::CONTENT_ENCODING], "gzip");
-
-    // SSE is never compressed (it would buffer events).
-    let list: RunList = ok(&app, get("/api/runs")).await;
-    let req = Request::get(format!("/api/runs/{}/events", list.runs[0].id))
-        .header(header::ACCEPT_ENCODING, "gzip")
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(req).await.unwrap();
-    assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+fn post_with(uri: &str, origin: &str, host: &str, ct: &str, body: &str) -> axum::http::Request<Body> {
+    let hs = [(header::ORIGIN, origin), (header::HOST, host), (header::CONTENT_TYPE, ct)];
+    req_h("POST", uri, &hs, body.to_string())
 }
 
 #[tokio::test]
 async fn cross_origin_mutations_are_refused() {
-    let (server, _) = mock();
-    let app = server.router();
-    let list: RunList = ok(&app, get("/api/runs")).await;
-    let live = list.runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
-    // A "simple" form POST needs no preflight, so CORS alone would let it through.
-    let form_post = |origin: &str, host: &str| {
-        Request::post(format!("/api/runs/{live}/stop"))
-            .header(header::ORIGIN, origin)
-            .header(header::HOST, host)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from("a=b"))
-            .unwrap()
-    };
-    err(&app, form_post("https://evil.example", "127.0.0.1:7878"), StatusCode::FORBIDDEN, "forbidden_origin")
-        .await;
-    err(&app, form_post("null", "127.0.0.1:7878"), StatusCode::FORBIDDEN, "forbidden_origin").await;
-    let r: Run = ok(&app, get(&format!("/api/runs/{live}"))).await;
-    assert_eq!(r.status, RunStatus::Running, "the refused request had no effect");
-    // Reads are fine from anywhere (CORS hides the response).
-    let req = Request::get("/api/health")
-        .header(header::ORIGIN, "https://evil.example")
-        .body(Body::empty())
-        .unwrap();
-    let (s, _, _) = send(&app, req).await;
-    assert_eq!(s, StatusCode::OK);
-    // Same origin (Studio served by this server on a LAN address) and loopback origins may mutate.
-    let ds: DatasetList = ok(&app, get("/api/datasets")).await;
-    let create = |origin: &str, host: &str| {
-        Request::post("/api/runs")
-            .header(header::ORIGIN, origin)
-            .header(header::HOST, host)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "dataset_id": ds.datasets[0].id }).to_string()))
-            .unwrap()
-    };
-    let lan = Server::new(
-        Arc::new(MockStore::new()),
-        Options { bind: Some("0.0.0.0".parse().unwrap()), ..Options::default() },
-    )
-    .router();
-    let (s, _, _) = send(&lan, create("http://192.168.1.5:7878", "192.168.1.5:7878")).await;
-    assert_eq!(s, StatusCode::CREATED);
-    let (s, _, _) = send(&app, create("http://localhost:7878", "localhost:7878")).await;
-    assert_eq!(s, StatusCode::CREATED);
-    let (s, _, _) = send(&app, create("http://localhost:5173", "127.0.0.1:7878")).await;
-    assert_eq!(s, StatusCode::CREATED);
-    // --cors-any turns the guard off.
-    let any = Server::new(
-        Arc::new(MockStore::new()),
-        Options { web: WebSource::None, cors: Cors::Any, token: None, ..Options::default() },
-    )
-    .router();
-    let (s, _, _) = send(&any, create("https://elsewhere.example", "127.0.0.1:7878")).await;
-    assert_eq!(s, StatusCode::CREATED);
+    let c = Http::mock_app();
+    let live = c
+        .get::<RunList>("/api/runs")
+        .await
+        .runs
+        .into_iter()
+        .find(|r| r.status == RunStatus::Running)
+        .unwrap()
+        .id;
+    let stop_uri = format!("/api/runs/{live}/stop");
+    for origin in ["https://evil.example", "null"] {
+        let r = post_with(&stop_uri, origin, "127.0.0.1:7878", "application/x-www-form-urlencoded", "a=b");
+        c.err(r, 403, "forbidden_origin").await;
+    }
+    assert_eq!(c.get::<Run>(&format!("/api/runs/{live}")).await.status, RunStatus::Running);
+    assert_eq!(c.send(get_h("/api/health", header::ORIGIN, "https://evil.example")).await.0, StatusCode::OK);
+
+    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let body = json!({ "dataset_id": ds }).to_string();
+    let lan = Http::mock_opts(Options { bind: Some("0.0.0.0".parse().unwrap()), ..Options::default() });
+    let any = Http::mock_opts(Options { cors: Cors::Any, ..Options::default() });
+    for (cli, origin, host) in [
+        (&lan, "http://192.168.1.5:7878", "192.168.1.5:7878"),
+        (&c, "http://localhost:7878", "localhost:7878"),
+        (&c, "http://localhost:5173", "127.0.0.1:7878"),
+        (&any, "https://elsewhere.example", "127.0.0.1:7878"),
+    ] {
+        let r = post_with("/api/runs", origin, host, "application/json", &body);
+        assert_eq!(cli.send(r).await.0, StatusCode::CREATED);
+    }
 }
 
-/// DNS rebinding: a page on `evil.example` whose name re-resolves to 127.0.0.1 sends `Host: evil.example:7878`
-/// (and a matching `Origin`). A server on loopback refuses every such request before a handler runs: reads,
-/// changes, SSE and static files alike.
 #[tokio::test]
 async fn foreign_host_is_refused_on_a_loopback_server() {
-    let (server, _) = mock();
-    let app = server.router();
-    let list: RunList = ok(&app, get("/api/runs")).await;
+    let c = Http::mock_app();
+    let list: RunList = c.get("/api/runs").await;
     let live = list.runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
-    let ds: DatasetList = ok(&app, get("/api/datasets")).await;
-    let foreign = |req: axum::http::request::Builder| {
-        req.header(header::HOST, "evil.example:7878").header(header::ORIGIN, "http://evil.example:7878")
-    };
+    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let fh = [(header::HOST, "evil.example:7878"), (header::ORIGIN, "http://evil.example:7878")];
     for uri in ["/api/datasets", "/api/health", "/", "/runs/x"] {
-        let e = err(
-            &app,
-            foreign(Request::get(uri)).body(Body::empty()).unwrap(),
-            StatusCode::FORBIDDEN,
-            "forbidden_host",
-        )
-        .await;
-        let hint = e.hint.unwrap_or_default();
+        let hint = c
+            .err(req_h("GET", uri, &fh, Body::empty()), 403, "forbidden_host")
+            .await
+            .hint
+            .unwrap_or_default();
         assert!(hint.contains("--allow-host") && hint.contains("--token"), "{hint}");
     }
-    let create = foreign(Request::post("/api/runs"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "dataset_id": ds.datasets[0].id }).to_string()))
-        .unwrap();
-    err(&app, create, StatusCode::FORBIDDEN, "forbidden_host").await;
-    let sse = foreign(Request::get(format!("/api/runs/{live}/events"))).body(Body::empty()).unwrap();
-    let res = app.clone().oneshot(sse).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let after: RunList = ok(&app, get("/api/runs")).await;
-    assert_eq!(after.runs.len(), list.runs.len(), "the refused POST created nothing");
-    // CORS answers preflights itself: the host guard runs before it.
-    let preflight = Request::builder()
-        .method("OPTIONS")
-        .uri("/api/runs")
-        .header(header::HOST, "evil.example:7878")
-        .header(header::ORIGIN, "http://localhost:5173")
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
-        .body(Body::empty())
-        .unwrap();
-    err(&app, preflight, StatusCode::FORBIDDEN, "forbidden_host").await;
-    // Other spellings of a foreign name.
-    for host in [
+    let body = json!({ "dataset_id": ds }).to_string();
+    let post =
+        post_with("/api/runs", "http://evil.example:7878", "evil.example:7878", "application/json", &body);
+    c.err(post, 403, "forbidden_host").await;
+    let sse = req_h("GET", &format!("/api/runs/{live}/events"), &fh, Body::empty());
+    assert_eq!(c.0.clone().oneshot(sse).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), list.runs.len());
+
+    let pre_h = [
+        (header::HOST, "evil.example:7878"),
+        (header::ORIGIN, "http://localhost:5173"),
+        (header::ACCESS_CONTROL_REQUEST_METHOD, "POST"),
+    ];
+    c.err(req_h("OPTIONS", "/api/runs", &pre_h, Body::empty()), 403, "forbidden_host").await;
+    for h in [
         "evil.example",
         "localhost.evil.example",
         "127.0.0.1.evil.example:7878",
         "[::2]:7878",
         "0.0.0.0:7878",
     ] {
-        let req = Request::get("/api/health").header(header::HOST, host).body(Body::empty()).unwrap();
-        err(&app, req, StatusCode::FORBIDDEN, "forbidden_host").await;
+        c.err(get_h("/api/health", header::HOST, h), 403, "forbidden_host").await;
     }
 }
 
-/// What a server on loopback still answers: every spelling of a loopback name, no `Host` at all, and the
-/// `--allow-host` names; a server bound beyond loopback (`--host 0.0.0.0`, a cloud worker) checks no `Host`. The
-/// origin guard still applies to a request the host guard let through.
 #[tokio::test]
 async fn loopback_and_allowed_hosts_are_served() {
-    let health = |host: Option<&str>| {
-        let mut req = Request::get("/api/health");
-        if let Some(h) = host {
-            req = req.header(header::HOST, h);
-        }
-        req.body(Body::empty()).unwrap()
-    };
-    let loopback = [
+    let c = Http::mock_app();
+    for h in [
         "localhost",
         "localhost:7878",
         "LOCALHOST:7878",
@@ -417,92 +267,59 @@ async fn loopback_and_allowed_hosts_are_served() {
         "127.1.2.3:80",
         "[::1]",
         "[::1]:7878",
-    ];
-    let (server, _) = mock();
-    let app = server.router();
-    for host in loopback {
-        let (s, _, body) = send(&app, health(Some(host))).await;
-        assert_eq!(s, StatusCode::OK, "{host}: {}", String::from_utf8_lossy(&body));
+    ] {
+        assert_eq!(c.send(get_h("/api/health", header::HOST, h)).await.0, StatusCode::OK, "{h}");
     }
-    let (s, _, _) = send(&app, health(None)).await;
-    assert_eq!(s, StatusCode::OK, "no Host");
-    for host in ["localhost:x", "[::1", "[::1]x", ":7878", "localhost..", "127.0.0.1:99999"] {
-        let req = health(Some(host));
-        err(&app, req, StatusCode::FORBIDDEN, "forbidden_host").await;
+    assert_eq!(c.send(get_req("/api/health")).await.0, StatusCode::OK);
+    for h in ["localhost:x", "[::1", "[::1]x", ":7878", "localhost..", "127.0.0.1:99999"] {
+        c.err(get_h("/api/health", header::HOST, h), 403, "forbidden_host").await;
     }
-    for bind in ["127.0.0.1", "::1", "127.0.0.2"] {
-        let app = Server::new(
-            Arc::new(MockStore::new()),
-            Options { bind: Some(bind.parse().unwrap()), ..Options::default() },
-        )
-        .router();
-        err(&app, health(Some("evil.example")), StatusCode::FORBIDDEN, "forbidden_host").await;
-        let (s, _, _) = send(&app, health(Some("127.0.0.1:7878"))).await;
-        assert_eq!(s, StatusCode::OK, "bind {bind}");
+    for b in ["127.0.0.1", "::1", "127.0.0.2"] {
+        let r = Http::mock_opts(Options { bind: Some(b.parse().unwrap()), ..Options::default() });
+        r.err(get_h("/api/health", header::HOST, "evil.example"), 403, "forbidden_host").await;
+        assert_eq!(r.send(get_h("/api/health", header::HOST, "127.0.0.1:7878")).await.0, StatusCode::OK);
+    }
+    for b in ["0.0.0.0", "::", "192.168.1.5"] {
+        let r = Http::mock_opts(Options { bind: Some(b.parse().unwrap()), ..Options::default() });
+        assert_eq!(r.send(get_h("/api/health", header::HOST, "evil.example:7878")).await.0, StatusCode::OK);
     }
 
-    // Beyond loopback: no Host check (the user exposed the server; docs/CLOUD.md says to use --token).
-    for bind in ["0.0.0.0", "::", "192.168.1.5"] {
-        let app = Server::new(
-            Arc::new(MockStore::new()),
-            Options { bind: Some(bind.parse().unwrap()), ..Options::default() },
-        )
-        .router();
-        let (s, _, _) = send(&app, health(Some("evil.example:7878"))).await;
-        assert_eq!(s, StatusCode::OK, "bind {bind}");
-    }
-
-    // --allow-host: a tunnel that keeps its own Host. Case, a trailing dot and a port do not matter.
-    let tunnel = Server::new(
-        Arc::new(MockStore::new()),
-        Options {
-            bind: Some("127.0.0.1".parse().unwrap()),
-            allow_hosts: vec!["Folo.Tunnel.example".into(), "proxy.example:8443".into()],
-            ..Options::default()
-        },
-    )
-    .router();
-    for host in [
+    let tun = Http::mock_opts(Options {
+        bind: Some("127.0.0.1".parse().unwrap()),
+        allow_hosts: vec!["Folo.Tunnel.example".into(), "proxy.example:8443".into()],
+        ..Options::default()
+    });
+    for h in [
         "folo.tunnel.example",
         "FOLO.TUNNEL.EXAMPLE:443",
         "folo.tunnel.example.",
         "proxy.example",
         "localhost",
     ] {
-        let (s, _, _) = send(&tunnel, health(Some(host))).await;
-        assert_eq!(s, StatusCode::OK, "{host}");
+        assert_eq!(tun.send(get_h("/api/health", header::HOST, h)).await.0, StatusCode::OK, "{h}");
     }
-    err(&tunnel, health(Some("other.tunnel.example")), StatusCode::FORBIDDEN, "forbidden_host").await;
-    // ...and the origin guard runs after it: an allowed Host does not let a foreign page change state.
-    let stop = |origin: &str| {
-        Request::post("/api/runs/r_0001/stop")
-            .header(header::HOST, "folo.tunnel.example")
-            .header(header::ORIGIN, origin)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from("a=b"))
-            .unwrap()
-    };
-    err(&tunnel, stop("https://evil.example"), StatusCode::FORBIDDEN, "forbidden_origin").await;
+    tun.err(get_h("/api/health", header::HOST, "other.tunnel.example"), 403, "forbidden_host").await;
+    let stop = post_with(
+        "/api/runs/r_0001/stop",
+        "https://evil.example",
+        "folo.tunnel.example",
+        "application/x-www-form-urlencoded",
+        "a=b",
+    );
+    tun.err(stop, 403, "forbidden_origin").await;
 }
 
 #[tokio::test]
 async fn malformed_paths_and_oversized_uploads_use_the_envelope() {
-    let (server, _) = mock();
-    let app = server.router();
-    err(&app, get("/api/datasets/%FF"), StatusCode::BAD_REQUEST, "invalid_path").await;
-    err(&app, get("/api/runs/%FF/metrics"), StatusCode::BAD_REQUEST, "invalid_path").await;
-
-    let boundary = "XfoloBoundary";
-    let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"model_id\"\r\n\r\nm_31aa\r\n--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"image\"; filename=\"big.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
-    )
-    .into_bytes();
-    body.resize(body.len() + 65 * 1024 * 1024, 0);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let req = Request::post("/api/predict")
-        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-        .body(Body::from(body))
-        .unwrap();
-    err(&app, req, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").await;
+    let c = Http::mock_app();
+    for p in ["/api/datasets/%FF", "/api/runs/%FF/metrics"] {
+        c.err_get(p, 400, "invalid_path").await;
+    }
+    let big = vec![0u8; 65 * 1024 * 1024];
+    let r = multipart(
+        "/api/predict",
+        &[("model_id", "m_31aa")],
+        &[("image", "big.jpg", Some("image/jpeg"), &big)],
+    );
+    c.err(r, 413, "payload_too_large").await;
 }
