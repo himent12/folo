@@ -1,5 +1,4 @@
-// Same-turn GET read coalescing (`shareApi` + `together`), phase-aligned shared poll timers (`pollTogether`), and
-// structural sharing (`reuse`) for `Resource`.
+// Same-turn GET read coalescing (`shareApi` + `together`), phase-aligned shared poll timers (`pollTogether`), and structural sharing (`reuse`).
 import type { Api } from './client';
 
 const joinable = new Map<string, Shared>();
@@ -16,7 +15,6 @@ function endOfTurn() {
   });
 }
 
-/** Read-only (GET) `Api` methods eligible for same-turn coalescing. */
 const READS = new Set<string>([
   'system', 'throughput', 'datasets', 'dataset', 'datasetImages', 'datasetIssues',
   'models', 'model', 'modelEval', 'runs', 'run', 'runCli', 'runMetrics', 'runLogs', 'runSamples',
@@ -27,7 +25,6 @@ const READS = new Set<string>([
 ]);
 
 interface Shared { key: string; promise: Promise<unknown>; ctrl: AbortController; waiting: number; callers: number; }
-
 let scope: string[] | null = null;
 
 /** Runs `fn` with same-turn GET coalescing enabled on shared `Api` instances, returning `{ value, key }`. */
@@ -38,13 +35,8 @@ export function together<T>(fn: () => T): { value: T; key: string } {
   finally { scope = prev; }
 }
 
-/** Constructs a standard `AbortError` DOMException. */
 export const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
-
-const drop = (entry: Shared) => {
-  if (joinable.get(entry.key) === entry) joinable.delete(entry.key);
-  entry.ctrl.abort();
-};
+const drop = (entry: Shared) => { if (joinable.get(entry.key) === entry) joinable.delete(entry.key); entry.ctrl.abort(); };
 
 function join<T>(entry: Shared, signal: AbortSignal | undefined): Promise<T> {
   const first = entry.callers++ === 0;
@@ -55,10 +47,7 @@ function join<T>(entry: Shared, signal: AbortSignal | undefined): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const gaveUp = () => { reject(abortError()); if (--entry.waiting === 0) drop(entry); };
     signal.addEventListener('abort', gaveUp, { once: true });
-    answer.then(
-      (v) => { signal.removeEventListener('abort', gaveUp); resolve(v); },
-      (e) => { signal.removeEventListener('abort', gaveUp); reject(e); },
-    );
+    answer.then((v) => { signal.removeEventListener('abort', gaveUp); resolve(v); }, (e) => { signal.removeEventListener('abort', gaveUp); reject(e); });
   });
 }
 
@@ -104,8 +93,7 @@ export function shareApi(api: Api): Api {
             const call = [...args];
             if (signalAt >= 0) call[signalAt] = ctrl.signal;
             let promise: Promise<unknown>;
-            try { promise = Promise.resolve(method.apply(target, call)); }
-            catch (e) { promise = Promise.reject(e); }
+            try { promise = Promise.resolve(method.apply(target, call)); } catch (e) { promise = Promise.reject(e); }
             promise.catch(() => {});
             entry = { key, promise, ctrl, waiting: 0, callers: 0 };
             joinable.set(key, entry);
@@ -125,17 +113,9 @@ export function shareApi(api: Api): Api {
   return s;
 }
 
-/** Unwraps a `shareApi` proxy back to the underlying `Api`. */
 export const unshare = (api: Api): Api => unshared.get(api) ?? api;
 
-interface PollGroup {
-  every: number;
-  start: number;
-  ticks: Set<() => void>;
-  timer: ReturnType<typeof setInterval> | ReturnType<typeof setTimeout> | undefined;
-  open: boolean;
-}
-
+interface PollGroup { every: number; start: number; ticks: Set<() => void>; timer: ReturnType<typeof setInterval> | ReturnType<typeof setTimeout> | undefined; open: boolean; }
 let hiddenWatch = false;
 const running = new Set<PollGroup>();
 const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -148,11 +128,7 @@ function arm(g: PollGroup, now = Date.now()) {
   g.timer = setTimeout(() => { g.start = Date.now(); g.timer = setInterval(fire, g.every); fire(); }, g.every - (elapsed % g.every));
 }
 
-function disarm(g: PollGroup) {
-  clearTimeout(g.timer as ReturnType<typeof setTimeout>);
-  clearInterval(g.timer as ReturnType<typeof setInterval>);
-  g.timer = undefined;
-}
+function disarm(g: PollGroup) { clearTimeout(g.timer as ReturnType<typeof setTimeout>); clearInterval(g.timer as ReturnType<typeof setInterval>); g.timer = undefined; }
 
 function watchVisibility() {
   if (hiddenWatch || typeof document === 'undefined') return;
@@ -186,11 +162,7 @@ export function pollTogether(every: number, tick: () => void): () => void {
   };
 }
 
-const plain = (v: unknown): v is Record<string, unknown> => {
-  if (v === null || typeof v !== 'object') return false;
-  const p = Object.getPrototypeOf(v);
-  return p === Object.prototype || p === null;
-};
+const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 
 function same(prev: unknown, next: unknown): unknown {
   if (Object.is(prev, next)) return prev;
@@ -219,8 +191,7 @@ function same(prev: unknown, next: unknown): unknown {
       for (const _ in prev) m++;
       if (m !== n) changed = true;
     }
-    if (!changed) return prev;
-    return Object.getPrototypeOf(next) === null ? Object.assign(Object.create(null), out) : out;
+    return !changed ? prev : Object.getPrototypeOf(next) === null ? Object.assign(Object.create(null), out) : out;
   }
   return next;
 }

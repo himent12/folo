@@ -61,8 +61,8 @@ passed; a copy of it also goes out with the health, a round trip less on a remot
 when it is a FOLO server's (401: the wall; 200: none). Anything else (another status, no answer, or none within
 `TOKEN_GRACE`, 250 ms, of the health's) is set aside and the check after the health decides, as it always did: the
 table in `#reachServer`. A server that starts refusing Studio while it is open (a proxy that sent the token stops)
-is said in the same words, kept apart from whether it answers at all (`src/lib/api/reach.ts`, unchanged by it):
-`src/lib/api/access.ts` changes only on the token check's own answer (401 or 403: refused; 2xx: let in; anything else:
+is said in the same words, kept apart from whether it answers at all (`Reach` in `src/lib/api/reach.ts`, unchanged by it):
+`Access` (also in `src/lib/api/reach.ts`) changes only on the token check's own answer (401 or 403: refused; 2xx: let in; anything else:
 no change). A 401 or 403 on any `/api/` request only asks for that check (one at a time, and one more when the
 refused request went out after the check out had started), and while refused the check repeats until Studio is let in
 again, which brings it back by itself. Settings › Connection › Test asks both as well: no answer, a refusal (red), a
@@ -80,7 +80,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/routes.ts` | The route table: which file in `src/routes/` renders each route; each screen is a chunk of its own |
 | `src/ScreenError.tsx` | A screen whose chunk failed to load: Retry, or Reload when the module failed to evaluate or "Studio was updated"; `DemoError`, when the demo chunk threw while evaluating; `ScreenCrash`, a screen that threw while created |
 | `src/routes/` | The screens (table below); each screen's parts in the folder beside it |
-| `src/lib/api/` | `index.ts` (`hub`: live server or mock), `client.ts` (the `Api` interface and `HttpApi`), `archHydrate.ts` (bounded canonical `folo2-*` arch hydration), `types.ts` + `types/` (docs/API.md's types, by resource), `resource.ts`, `sse.ts`, `live*.ts`, `reach.ts`, `handshake.ts`, `upload.ts`, `mock/`, and `testHelpers.testing.tsx` for tests |
+| `src/lib/api/` | `index.ts` (`hub`: live server or mock), `client.ts` (the `Api` interface, `HttpApi`, and fetch-backed SSE `openEventStream`), `archHydrate.ts` (bounded canonical `folo2-*` arch hydration), `types.ts` (docs/API.md's types), `resource.ts`, `live*.ts`, `reach.ts` (`Reach` and `Access`), `handshake.ts`, `upload.ts`, `mock/`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/router.ts` | The hash router (`router`, `href`, `RouteName`) |
 | `src/lib/shell/` | App chrome: `Sidebar`, `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `index.tsx`, `scoring.ts`, `providers.ts`, `data.ts`, `types.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/ui/` | The design system's components (`Button`, `Panel`, `Dialog`, `Menu`, `Segmented`, `KpiStrip`, `Stat`, `StatusBadge`, `Field`, ...) and their helpers (`focus.ts`, `motion.ts`, `toast.ts`, `internal.ts`, and `testHelpers.testing.tsx` for tests) |
@@ -151,7 +151,7 @@ the stylesheet is gone, as before), and the stylesheet applies when it arrives. 
   that reads the same thing: the first fetch takes the answer it is loading, or one under 2 s old, and asks for itself
   when that read fails or has not answered by its first poll (Overview's run list from the shell, the machine foot's
   system info from Overview).
-- **Live updates (SSE):** `openEventStream` (`src/lib/api/sse.ts`) reads the stream with `fetch` (EventSource hides
+- **Live updates (SSE):** `openEventStream` (`src/lib/api/client.ts`) reads the stream with `fetch` (EventSource hides
   the server's 15 s keep-alive comments) and reopens, with exponential backoff, a stream that ended, failed, was refused
   or passed no byte for `STREAM_SILENCE_MS` (45 s: three keep-alives missed); each reopening asks its view to read the
   history again (`reconnect`). `LiveRun` (`live.ts`, a run's
@@ -173,12 +173,11 @@ section also gets an entry in `mainNav` (`src/lib/shell/nav.ts`). Add its states
 `scripts/smoke.mjs`.
 
 **Add an API call.** The endpoint is specified in [docs/API.md](../docs/API.md) first (its server side is
-`crates/folo-server/src/routes/` with types in `crates/folo-api`). In Studio: add the types to the matching file in
-`src/lib/api/types/` (it mirrors docs/API.md; change both together), the method to the `Api` interface and to `HttpApi`
-in `src/lib/api/client.ts` (as `throughput()`: `this.#req<ThroughputTable>('GET', '/system/throughput', undefined,
-signal)`), and the
-same method to the mock: `src/lib/api/mock/server.ts` (system, datasets, models), `trainingApi.ts` (runs, cloud) or
-`index.ts` (labeling, benchmarks, inference), answering through `this.call(...)` as `MockServer.throughput()` does.
+`crates/folo-server/src/routes/` with types in `crates/folo-api`). In Studio: add the types to
+`src/lib/api/types.ts` (it mirrors docs/API.md; change both together), the method to the `Api` interface and to `HttpApi`
+in `src/lib/api/client.ts` (as `throughput()`: `this.#get<ThroughputTable>('/system/throughput', signal)`), and the
+same method to the mock: `src/lib/api/mock/server.ts` (system, datasets, models, cloud) or
+`index.ts` (runs, labeling, benchmarks, inference), answering through `this.call(...)` as `MockServer.throughput()` does.
 `MockApi` implements `Api`, so tsc fails until the mock has the method too. A GET method also goes into `READS` in
 `src/lib/api/share.ts`; without it, identical requests issued together are not shared.
 
