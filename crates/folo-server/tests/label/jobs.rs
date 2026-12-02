@@ -9,7 +9,7 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use crate::common::{dir_names, hdr, req_h};
+use crate::common::{dir_names, dir_names_opt, hdr, req_h};
 use crate::{Step, fixture, png, upload};
 
 #[tokio::test]
@@ -302,7 +302,7 @@ async fn folder_images_are_read_in_place() {
     let named = e.message.strip_prefix("1 labeled image is no longer on disk, such as ").unwrap();
     assert!(
         Path::new(named).ends_with(Path::new("photos/day 2/a.png"))
-            && dir_names(&t.join("home/datasets")).is_empty()
+            && dir_names_opt(&t.join("home/datasets")).is_empty()
     );
     std::fs::rename(&away, &gone).unwrap();
     let ds: Dataset = f.app.created(&dataset, json!({ "val_fraction": 0 })).await;
@@ -354,7 +354,7 @@ async fn export_rejects_changed_and_corrupt_source_images() {
         let e = f.app.err_post(&export_uri, json!({}), st, code).await;
         assert!(e.message.contains(needle), "{needle}: {}", e.message);
         assert!(f.app.ds_list().await.is_empty() && f.job(&job.id).await.dataset_id.is_none());
-        assert!(dir_names(&t.join("home/datasets")).is_empty());
+        assert!(dir_names_opt(&t.join("home/datasets")).is_empty());
     }
 
     std::fs::write(&img_path, &orig).unwrap();

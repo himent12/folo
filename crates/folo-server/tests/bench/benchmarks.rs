@@ -7,7 +7,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::{
-    Fixture, Http, TIMEOUT, axis, dir_names, external, hdr, multipart, open_entry, small_plan,
+    Fixture, Http, TIMEOUT, axis, dir_names_opt, external, hdr, multipart, open_entry, small_plan,
     truth_predictions,
 };
 
@@ -353,7 +353,7 @@ async fn benchmark_from_label_job_rejects_changed_resized_corrupt_or_missing_ima
 
     assert!(
         c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty()
-            && dir_names(&home.join("bench")).is_empty()
+            && dir_names_opt(&home.join("bench")).is_empty()
     );
 }
 

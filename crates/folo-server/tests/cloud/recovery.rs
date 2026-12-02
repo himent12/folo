@@ -14,7 +14,7 @@ use folo_server::{RealStore, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, dir_names};
+use super::common::{Http, dir_names_opt};
 use super::harness::{
     Call, Env, Fault, TestCloud, cloud_run, connect, dataset, epochs, fast, finished, log_of, logged, no_gpu,
     offer, patch_json, phase, plane, record, rfc3339, run_of, steps, unix_now, until, wait_lock,
@@ -168,7 +168,7 @@ fn a_checkpoint_fetched_just_before_the_worker_is_lost_is_kept() {
     let run = e.start(2);
     let weights = e.weights(&run.id);
     until("checkpoint fetched", || {
-        dir_names(&weights)
+        dir_names_opt(&weights)
             .into_iter()
             .any(|n| n.starts_with(".last.folo.copy.") || n == "last.folo")
             .then_some(())

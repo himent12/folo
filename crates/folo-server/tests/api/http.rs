@@ -675,3 +675,11 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
     assert!(eof.is_ok(), "SSE stream over HTTPS did not close on shutdown");
     tokio::time::timeout(TIMEOUT, serve_task).await.expect("serve_tls shut down promptly").unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn bench_image_variant_query_validates_before_store_capability() {
+    let c = Http::mock_app();
+    c.err_get("/api/bench/benchmarks/bn_1/images?severity=1", 400, "invalid_query").await;
+    c.err_get("/api/bench/benchmarks/bn_1/images/000001?severity=1", 400, "invalid_query").await;
+    c.err_get("/api/bench/benchmarks/bn_1/images", 501, "not_implemented").await;
+}

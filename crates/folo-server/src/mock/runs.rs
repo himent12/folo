@@ -215,24 +215,17 @@ impl Hub {
             + self.sse_tx.as_ref().map_or(0, broadcast::Sender::receiver_count)
     }
 
-    fn senders(&self) -> (Option<broadcast::Sender<SseFrame>>, Option<broadcast::Sender<RunEvent>>) {
-        (
-            self.sse_tx.as_ref().filter(|s| s.receiver_count() > 0).cloned(),
-            self.tx.as_ref().filter(|s| s.receiver_count() > 0).cloned(),
-        )
-    }
-}
-
-fn send_event(
-    sse: Option<&broadcast::Sender<SseFrame>>,
-    tx: Option<&broadcast::Sender<RunEvent>>,
-    ev: RunEvent,
-) {
-    if let Some(sse) = sse {
-        let _ = sse.send(SseFrame::run(&ev));
-    }
-    if let Some(tx) = tx {
-        let _ = tx.send(ev);
+    fn broadcast(&self, ev: RunEvent) {
+        if let Some(sse) = &self.sse_tx
+            && sse.receiver_count() > 0
+        {
+            let _ = sse.send(SseFrame::run(&ev));
+        }
+        if let Some(tx) = &self.tx
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(ev);
+        }
     }
 }
 
@@ -331,8 +324,7 @@ impl SimRun {
     pub(super) fn note(&self, level: LogLevel, message: String) {
         let line = LogLine { t: rfc3339(unix_now()), level, message };
         self.notes.lock().unwrap().push(line.clone());
-        let (sse, tx) = self.hub.lock().unwrap().senders();
-        send_event(sse.as_ref(), tx.as_ref(), RunEvent::Log(line));
+        self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
     }
 
     #[cfg(test)]
@@ -722,17 +714,14 @@ async fn ticker(run: Arc<SimRun>, mut last: Snap) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let (sse, tx) = {
-            let mut hub = run.hub.lock().unwrap();
-            if run.deleted.load(Ordering::SeqCst) || hub.receiver_count() == 0 {
-                hub.ticking = false;
-                return;
-            }
-            hub.senders()
-        };
+        let mut hub = run.hub.lock().unwrap();
+        if run.deleted.load(Ordering::SeqCst) || hub.receiver_count() == 0 {
+            hub.ticking = false;
+            return;
+        }
         let now = run.snap();
         for ev in run.diff(&last, &now) {
-            send_event(sse.as_ref(), tx.as_ref(), ev);
+            hub.broadcast(ev);
         }
         last = now;
     }

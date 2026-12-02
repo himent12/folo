@@ -482,28 +482,28 @@ impl ProcDataset {
 
 pub(super) enum DatasetEntry {
     Proc(ProcDataset),
-    Disk(Dataset, Box<Index>),
+    Disk(Dataset, Box<Index>, Option<std::path::PathBuf>),
 }
 
 impl DatasetEntry {
     pub(super) fn meta(&self) -> &Dataset {
         match self {
             DatasetEntry::Proc(d) => &d.meta,
-            DatasetEntry::Disk(m, _) => m,
+            DatasetEntry::Disk(m, _, _) => m,
         }
     }
 
     pub(super) fn with_stats(&self) -> Dataset {
         let (meta, stats) = match self {
             DatasetEntry::Proc(d) => (&d.meta, &d.stats),
-            DatasetEntry::Disk(m, idx) => (m, &idx.stats),
+            DatasetEntry::Disk(m, idx, _) => (m, &idx.stats),
         };
         Dataset { stats: Some(stats.clone()), ..meta.clone() }
     }
 
     pub(super) fn list_images(&self, q: &ImageQuery) -> ImagePage {
         match self {
-            DatasetEntry::Disk(_, idx) => idx.list_images(q),
+            DatasetEntry::Disk(_, idx, _) => idx.list_images(q),
             DatasetEntry::Proc(d) => {
                 let matches = |i: u64| {
                     q.split.is_none_or(|s| s == d.split_of(i))
@@ -524,7 +524,7 @@ impl DatasetEntry {
 
     pub(super) fn image(&self, image_id: &str, thumb: Option<u32>) -> Result<ImageData> {
         match self {
-            DatasetEntry::Disk(_, idx) => read_image(&idx.image_path(image_id)?, thumb, None),
+            DatasetEntry::Disk(_, idx, _) => read_image(&idx.image_path(image_id)?, thumb, None),
             DatasetEntry::Proc(d) => {
                 let scene = Scene::generate(d.theme, &d.meta.classes, d.w, d.h, d.seed, d.index(image_id)?);
                 let bytes = scene.render(thumb).to_jpeg(if thumb.is_some() { 80 } else { 90 });
@@ -535,14 +535,14 @@ impl DatasetEntry {
 
     pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
         match self {
-            DatasetEntry::Disk(_, idx) => idx.truth(image_id),
+            DatasetEntry::Disk(_, idx, _) => idx.truth(image_id),
             DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())),
         }
     }
 
     pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage {
         match self {
-            DatasetEntry::Disk(_, idx) => idx.list_issues(q),
+            DatasetEntry::Disk(_, idx, _) => idx.list_issues(q),
             DatasetEntry::Proc(d) => q.page(d.issues().iter()),
         }
     }
@@ -580,11 +580,11 @@ impl MockStore {
     pub(super) fn register_dataset_impl(&self, mut req: RegisterDataset) -> Result<Dataset> {
         req.path = requested_path(&req.path)?;
         let want = std::fs::canonicalize(&req.path).ok();
-        let same = |list: &[Arc<DatasetEntry>]| {
-            let want = want.as_ref()?;
+        let same = |list: &[Arc<DatasetEntry>], want: Option<&std::path::PathBuf>| {
+            let want = want?;
             list.iter().find_map(|d| match &**d {
-                DatasetEntry::Disk(meta, _)
-                    if std::fs::canonicalize(&meta.path).ok().as_ref() == Some(want)
+                DatasetEntry::Disk(meta, _, canonical)
+                    if canonical.as_ref() == Some(want)
                         && (req.format == DatasetFormat::Auto || req.format == meta.format) =>
                 {
                     Some(d.with_stats())
@@ -592,17 +592,18 @@ impl MockStore {
                 _ => None,
             })
         };
-        if let Some(d) = same(&self.datasets.read().unwrap()) {
+        if let Some(d) = same(&self.datasets.read().unwrap(), want.as_ref()) {
             return Ok(d);
         }
         let index = Index::build(&req.path, req.format, &[])?;
+        let canonical = want.or_else(|| std::fs::canonicalize(&req.path).ok());
         let mut list = self.datasets.write().unwrap();
-        if let Some(d) = same(&list) {
+        if let Some(d) = same(&list, canonical.as_ref()) {
             return Ok(d);
         }
         let mut retired = self.retired.write().unwrap();
         let back = retired.iter().position(|(p, f, id)| {
-            p.is_some() && *p == want && *f == index.format && !list.iter().any(|d| d.meta().id == *id)
+            p.is_some() && *p == canonical && *f == index.format && !list.iter().any(|d| d.meta().id == *id)
         });
         let id = match back {
             Some(i) => retired.remove(i).2,
@@ -622,7 +623,7 @@ impl MockStore {
             stats: None,
             revision: None,
         };
-        let entry = DatasetEntry::Disk(meta, Box::new(index));
+        let entry = DatasetEntry::Disk(meta, Box::new(index), canonical);
         let out = entry.with_stats();
         list.push(Arc::new(entry));
         Ok(out)
@@ -693,7 +694,7 @@ impl MockStore {
         let i = ds.iter().position(|d| d.meta().id == id).ok_or_else(|| Error::not_found("dataset", id))?;
         let gone = ds.remove(i);
         let path = match &*gone {
-            DatasetEntry::Disk(m, _) => std::fs::canonicalize(&m.path).ok(),
+            DatasetEntry::Disk(_, _, canonical) => canonical.clone(),
             DatasetEntry::Proc(_) => None,
         };
         self.retired.write().unwrap().push((path, gone.meta().format, id.to_string()));

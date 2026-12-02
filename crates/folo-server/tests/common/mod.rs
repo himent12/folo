@@ -595,19 +595,38 @@ pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
     std::fs::write(path, v.to_string()).unwrap();
 }
 
-pub fn dir_names(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir).map_or_else(
-        |_| Vec::new(),
-        |d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
-    );
+fn read_dir_names(dir: &Path, rd: std::fs::ReadDir) -> Vec<String> {
+    let mut out: Vec<String> = rd
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("read_dir entry in {}: {e}", dir.display()))
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
     out.sort();
     out
 }
 
+pub fn dir_names(dir: &Path) -> Vec<String> {
+    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    read_dir_names(dir, rd)
+}
+
+pub fn dir_names_opt(dir: &Path) -> Vec<String> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => read_dir_names(dir, rd),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read_dir {}: {e}", dir.display()),
+    }
+}
+
 pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
+    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    for entry in rd {
+        let p = entry.unwrap_or_else(|e| panic!("read_dir entry in {}: {e}", dir.display())).path();
         if p.is_dir() {
             out.extend(walk_files(&p));
         } else {

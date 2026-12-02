@@ -20,8 +20,8 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Http, Live, dir_names, empty_req, put_bytes_req, req_h, save_model_at, tar_files, wait_async,
-    write_shapes,
+    Http, Live, dir_names, dir_names_opt, empty_req, put_bytes_req, req_h, save_model_at, tar_files,
+    wait_async, write_shapes,
 };
 
 const TOKEN: &str = "worker-token";
@@ -85,7 +85,7 @@ impl Up {
         e
     }
     fn staging(&self) -> Vec<String> {
-        dir_names(&self.home.join("uploads"))
+        dir_names_opt(&self.home.join("uploads"))
     }
 }
 
@@ -267,7 +267,7 @@ async fn hostile_archives_are_refused_and_leave_nothing() {
     assert!(!outside.exists() && !t.join("hard").exists());
     let noise: Vec<u8> = (0..2048u32).map(|i| (i * 7 + 3) as u8).collect();
     assert!(up.reject_ds_part("noise", noise).await.message.contains("not a readable tar archive"));
-    assert!(dir_names(&up.home.join("datasets")).is_empty());
+    assert!(dir_names_opt(&up.home.join("datasets")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -325,7 +325,7 @@ async fn an_archive_wrapping_the_dataset_in_a_folder_says_how_to_pack_it() {
             && hint.contains("top level")
             && hint.contains("upload it again")
     );
-    assert!(dir_names(&up.home.join("datasets")).is_empty());
+    assert!(dir_names_opt(&up.home.join("datasets")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -613,7 +613,7 @@ fn uploads_survive_a_lost_request_and_a_lost_answer() {
         seen,
         [(8 << 20, total), (total, total)].map(|(d, t)| TransferProgress { done_bytes: d, total_bytes: t })
     );
-    assert!(dir_names(&home.join("uploads")).is_empty());
+    assert!(dir_names_opt(&home.join("uploads")).is_empty());
 
     let mut no_send = |_: TransferProgress| panic!("nothing is sent");
     assert_eq!(
@@ -671,7 +671,7 @@ fn a_dataset_stream_uploads_and_a_stopped_upload_leaves_nothing() {
         bytes: None,
     };
     assert!(matches!(upload(&client, &model, |w| w.write_all(&big), &mut ctl), Err(TransferError::Stopped)));
-    assert!(dir_names(&home.join("uploads")).is_empty());
+    assert!(dir_names_opt(&home.join("uploads")).is_empty());
 }
 
 #[test]

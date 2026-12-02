@@ -11,7 +11,9 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use crate::common::{Http, create_dangling_link, dir_names, get_h, patch_json, read_json, write_shapes};
+use crate::common::{
+    Http, create_dangling_link, dir_names, dir_names_opt, get_h, patch_json, read_json, write_shapes,
+};
 
 fn write_coco(yolo: &Path, coco: &Path, images: usize) {
     write_shapes(yolo, images, 5);
@@ -439,9 +441,10 @@ async fn a_sample_set_has_few_tiny_boxes() {
     for imgsz in [640, 1024] {
         let req = json!({ "name": "shapes-synth", "images": 150, "imgsz": imgsz, "seed": 0 });
         let h = app.post::<Dataset>("/api/datasets/synthetic", req).await.stats.unwrap().box_size_hist;
+        let upper = &h.edges[1..];
+        assert_eq!(h.counts.len(), upper.len());
         let total: u64 = h.counts.iter().sum();
-        let tiny: u64 =
-            h.counts.iter().zip(&h.edges[1..]).filter(|(_, e)| **e <= 0.05 + 1e-9).map(|(c, _)| c).sum();
+        let tiny: u64 = h.counts.iter().zip(upper).filter(|(_, e)| **e <= 0.05 + 1e-9).map(|(c, _)| c).sum();
         assert!((tiny as f64 / total as f64) < 0.09, "{imgsz} px: {tiny}/{total}");
     }
 }
@@ -538,7 +541,7 @@ async fn a_damaged_registry_is_an_error_not_an_empty_list() {
             .unwrap()
             .contains("restart folo serve")
     );
-    assert_eq!(dir_names(&home.join("datasets")).len(), 0);
+    assert_eq!(dir_names_opt(&home.join("datasets")).len(), 0);
     assert!(
         app.err_get("/api/datasets", 500, "internal")
             .await

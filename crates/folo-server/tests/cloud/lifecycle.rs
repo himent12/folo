@@ -18,7 +18,7 @@ use folo_server::{Options, RealStore, Server, Store, Token};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, Live, dir_names, empty_req, merge, walk_files};
+use super::common::{Http, Live, dir_names_opt, empty_req, merge, walk_files};
 use super::harness::{
     Call, Env, Fault, SECRET, TestCloud, dataset, epochs, fast, finished, log_of, logged, no_gpu, phase,
     plane, record, resume, run_of, steps, until,
@@ -217,7 +217,7 @@ fn a_cloud_run_trains_on_an_instance_mirrors_it_and_releases_it() {
         assert_eq!(e.store.get_model(&id).unwrap().run_id.as_deref(), Some(run.id.as_str()));
     }
     let weights = e.weights(&run.id);
-    until("only two weights files", || (dir_names(&weights) == ["best.folo", "last.folo"]).then_some(()));
+    until("only two weights files", || (dir_names_opt(&weights) == ["best.folo", "last.folo"]).then_some(()));
     assert_eq!((e.cloud.live(), e.cloud.calls(Call::Terminate)), (0, 1));
     let instances = e.instances();
     assert_eq!(instances.len(), 1);

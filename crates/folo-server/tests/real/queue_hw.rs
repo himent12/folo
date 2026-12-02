@@ -11,7 +11,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Http, SseStream, dir_names, empty_req, merge, patch_json, read_json, save_model_at, wait_async,
+    Http, SseStream, dir_names_opt, empty_req, merge, patch_json, read_json, save_model_at, wait_async,
 };
 use crate::{TIMEOUT, tiny};
 
@@ -353,7 +353,7 @@ async fn amp_run_without_tensor_cores_is_refused_up_front() {
     let hint = e.hint.unwrap();
     assert!(e.message.contains("tensor cores") && e.message.contains("on the CPU"));
     assert!(hint.contains("`amp: false`") && hint.contains("--tensor-cores"));
-    assert!(s.list_runs().unwrap().is_empty() && dir_names(&home.join("runs")).is_empty());
+    assert!(s.list_runs().unwrap().is_empty() && dir_names_opt(&home.join("runs")).is_empty());
     assert!(
         app.err_post("/api/runs/estimate", cfg, 501, "not_supported").await.message.contains("tensor cores")
     );

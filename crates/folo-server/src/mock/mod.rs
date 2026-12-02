@@ -636,7 +636,7 @@ impl Store for MockStore {
     }
     fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
         Ok(match &*self.dataset(id)? {
-            DatasetEntry::Disk(_, idx) => Some(idx.root.clone()),
+            DatasetEntry::Disk(_, idx, _) => Some(idx.root.clone()),
             DatasetEntry::Proc(_) => None,
         })
     }

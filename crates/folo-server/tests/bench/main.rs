@@ -17,7 +17,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 pub(crate) use common::{
-    Http, Scripted, SseStream, Step, dir_names, hdr, multipart, paid, patch_json, post_req, read_json,
+    Http, Scripted, SseStream, Step, dir_names_opt, hdr, multipart, paid, patch_json, post_req, read_json,
     wait_async, walk_files,
 };
 
