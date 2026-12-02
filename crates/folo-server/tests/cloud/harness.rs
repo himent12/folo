@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
@@ -14,12 +13,12 @@ use axum::response::{IntoResponse, Response};
 use folo_cloud::{Account, ErrorKind, InstanceState, LaunchSpec, Provider, Values};
 use folo_server::api::*;
 use folo_server::cloud::Tuning;
-use folo_server::store::{LogsQuery, RunOptions};
+use folo_server::store::{LogsQuery, MetricsQuery, RunOptions};
 use folo_server::{Options, RealStore, Server, Store, Token};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-pub(super) use super::common::{patch_json, wait_sync};
+pub(super) use super::common::{Live, patch_json, wait_sync};
 
 const TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const SECRET: &str = "test-secret-key-0123456789";
@@ -46,29 +45,6 @@ pub(super) enum Fault {
     LostAnswer,
     Hidden,
     Panic,
-}
-
-pub(super) struct Live {
-    pub(super) url: String,
-    rt: Option<tokio::runtime::Runtime>,
-}
-
-impl Live {
-    pub(super) fn start(router: Router) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self { url, rt: Some(rt) }
-    }
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -207,20 +183,17 @@ impl TestCloud {
     pub(super) fn worker(&self, n: usize) -> Arc<RealStore> {
         self.script.lock().unwrap().instances.values().nth(n).expect("launched").store.clone()
     }
-
     pub(super) fn hold_epochs(&self, on: bool) {
         self.hold_epochs.store(on, Ordering::SeqCst);
         for i in self.script.lock().unwrap().instances.values() {
             i.store.hold_runs_after_epochs(on);
         }
     }
-
     pub(super) fn script_find(&self, name: &str, fails: &[usize], hides: &[usize]) {
         let mut s = self.script.lock().unwrap();
         s.find_fails.insert(name.into(), fails.to_vec());
         s.find_hides.insert(name.into(), hides.to_vec());
     }
-
     pub(super) fn hide(&self, name: &str, hidden: bool) {
         let mut s = self.script.lock().unwrap();
         if hidden {
@@ -229,7 +202,6 @@ impl TestCloud {
             s.hidden.remove(name);
         }
     }
-
     pub(super) fn launch_raw(&self, name: &str, lifetime_s: u64) -> String {
         let values = Values::from(BTreeMap::from([("api_key".into(), SECRET.into())]));
         let spec = LaunchSpec {
@@ -309,7 +281,6 @@ impl Provider for TestCloud {
             self_terminates: false,
         }
     }
-
     fn check(&self, values: &Values) -> folo_cloud::Result<Account> {
         self.call(Call::Check, "")?;
         if values.require("api_key")?.contains("bad") {
@@ -317,12 +288,10 @@ impl Provider for TestCloud {
         }
         Ok(Account { label: Some("tester@example.com".into()), balance_usd: Some(12.5), note: None })
     }
-
     fn offers(&self, _: &Values) -> folo_cloud::Result<Vec<CloudOffer>> {
         self.call(Call::Offers, "")?;
         Ok(vec![offer("cpu@test", CloudAvailability::High), offer("none@test", CloudAvailability::None)])
     }
-
     fn launch(&self, _: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
         let lost = self.call(Call::Launch, &spec.name)?;
         if spec.offer_id != "cpu@test" {
@@ -355,7 +324,6 @@ impl Provider for TestCloud {
         }
         Ok(r)
     }
-
     fn state(&self, _: &Values, r: &str) -> folo_cloud::Result<InstanceState> {
         self.call(Call::State, r)?;
         let mut s = self.script.lock().unwrap();
@@ -368,7 +336,6 @@ impl Provider for TestCloud {
             _ => InstanceState::Gone,
         })
     }
-
     fn find(&self, _: &Values, name: &str) -> folo_cloud::Result<Vec<String>> {
         if self.call(Call::Find, name)? {
             return Ok(Vec::new());
@@ -385,7 +352,6 @@ impl Provider for TestCloud {
             .map(|(r, _)| r.clone())
             .collect())
     }
-
     fn terminate(&self, _: &Values, r: &str) -> folo_cloud::Result<()> {
         self.call(Call::Terminate, r)?;
         self.stop_instance(r);
@@ -457,7 +423,6 @@ impl Env {
     pub(super) fn new(tag: &str) -> Self {
         Self::tuning(tag, |_| {})
     }
-
     pub(super) fn tuning(tag: &str, f: impl FnOnce(&mut Tuning)) -> Self {
         no_gpu();
         let dir = TestDir::new(tag);
@@ -469,36 +434,50 @@ impl Env {
         let (ds, conn) = (dataset(&store), connect(&store));
         Self { store, cloud, ds, conn, home, dir }
     }
-
     pub(super) fn start(&self, epochs: u32) -> Run {
         self.store.create_run(cloud_run(&self.ds, &self.conn.id, epochs)).unwrap()
     }
     pub(super) fn start_opts(&self, epochs: u32, opts: RunOptions) -> Run {
         self.store.create_run_with_options(cloud_run(&self.ds, &self.conn.id, epochs), opts).unwrap()
     }
+    pub(super) fn run(&self, id: &str) -> Run {
+        run_of(&self.store, id)
+    }
+    pub(super) fn finish(&self, id: &str) -> Run {
+        finished(&self.store, id)
+    }
+    pub(super) fn metrics(&self, id: &str) -> RunMetrics {
+        self.store.run_metrics(id, &MetricsQuery::default()).unwrap()
+    }
+    pub(super) fn logged(&self, id: &str, part: &str) -> bool {
+        logged(&self.store, id, part)
+    }
+    pub(super) fn instances(&self) -> Vec<CloudInstance> {
+        self.store.cloud_instances().unwrap()
+    }
+    pub(super) fn instance(&self, id: &str) -> Option<CloudInstance> {
+        self.instances().into_iter().find(|i| i.id == id)
+    }
     pub(super) fn wait_synced(&self, id: &str) -> String {
-        until("synced", || run_of(&self.store, id).cloud.and_then(|c| c.synced))
+        until("synced", || self.run(id).cloud.and_then(|c| c.synced))
     }
     pub(super) fn weights(&self, id: &str) -> PathBuf {
         self.home.join("runs").join(id).join("weights")
     }
-
     pub(super) fn wait_training(&self, id: &str, n: usize) {
         until(&format!("worker {n} training"), || {
-            (self.cloud.calls(Call::Launch) >= n && phase(&run_of(&self.store, id)) == CloudPhase::Training)
+            (self.cloud.calls(Call::Launch) >= n && phase(&self.run(id)) == CloudPhase::Training)
                 .then_some(())
         });
     }
-
     pub(super) fn start_synced(&self, epochs: u32) -> Run {
         self.cloud.hold_epochs(true);
         let run = self.start(epochs);
         self.wait_synced(&run.id);
         run
     }
-
     pub(super) fn assert_lost(&self, id: &str, launches: usize, needle: &str) -> Run {
-        let done = finished(&self.store, id);
+        let done = self.finish(id);
         assert_eq!(
             (done.status, done.error_code.as_deref()),
             (RunStatus::Failed, Some("cloud_instance_lost"))

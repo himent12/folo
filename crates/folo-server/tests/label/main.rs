@@ -1,10 +1,103 @@
 //! Agent labeling end to end over HTTP (docs/API.md, Agent labeling), with scripted agents in place of the
-//! Claude Code and Codex CLIs: jobs, uploads and folder imports, runs and what they do when calls fail, stopping,
-//! hand edits, events, and the dataset a job becomes.
+//! Claude Code and Codex CLIs: jobs, uploads and folder imports, runs and failures, stopping, hand edits,
+//! events, and the dataset a job becomes.
 
 #[path = "../common/mod.rs"]
 mod common;
-mod failures;
-mod harness;
 mod jobs;
 mod runs;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::Request;
+use folo_server::RealStore;
+use folo_server::api::*;
+use serde_json::{Value, json};
+
+pub(crate) use common::{Http, Scripted, Step, boxes_reply, paid, png_bytes as png, wait_async};
+
+pub(crate) struct Fixture {
+    pub(crate) app: Http,
+    pub(crate) store: Arc<RealStore>,
+    pub(crate) agent: Arc<Scripted>,
+}
+
+impl Fixture {
+    pub(crate) async fn job_with_images(&self, n: u8) -> LabelJob {
+        let body =
+            json!({ "name": "street", "classes": ["car", "person"], "instructions": "Only parked cars." });
+        let job: LabelJob = self.app.post("/api/label/jobs", body).await;
+        if n == 0 {
+            return job;
+        }
+        let files: Vec<(String, Vec<u8>)> =
+            (0..n).map(|i| (format!("img{i}.png"), png(i, 200, 100))).collect();
+        let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(k, b)| (k.as_str(), b.clone())).collect();
+        let added: LabelImagesAdded =
+            self.app.ok(upload(&format!("/api/label/jobs/{}/images", job.id), &refs)).await;
+        assert_eq!((added.added.len(), added.skipped.len()), (n as usize, 0));
+        added.job
+    }
+    pub(crate) async fn start(&self, id: &str, body: Value) -> LabelJob {
+        self.app.post(&format!("/api/label/jobs/{id}/start"), body).await
+    }
+    pub(crate) async fn run_idle(&self, id: &str, body: Value) -> LabelJob {
+        self.start(id, body).await;
+        self.idle(id).await
+    }
+    pub(crate) async fn claude(&self, id: &str) -> LabelJob {
+        self.run_idle(id, json!({ "agent": "claude" })).await
+    }
+    pub(crate) async fn idle(&self, id: &str) -> LabelJob {
+        let uri = format!("/api/label/jobs/{id}");
+        wait_async(&format!("job {id} idle"), Duration::from_secs(20), || async {
+            let j: LabelJob = self.app.get(&uri).await;
+            (j.status == LabelJobStatus::Idle).then_some(j)
+        })
+        .await
+    }
+    pub(crate) async fn job(&self, id: &str) -> LabelJob {
+        self.app.get(&format!("/api/label/jobs/{id}")).await
+    }
+    pub(crate) async fn images(&self, id: &str, q: &str) -> LabelImagePage {
+        self.app.get(&format!("/api/label/jobs/{id}/images{q}")).await
+    }
+    pub(crate) async fn logs(&self, id: &str) -> RunLogs {
+        self.app.get(&format!("/api/label/jobs/{id}/logs")).await
+    }
+    pub(crate) async fn put_img(&self, job: &str, img: &str, body: Value) -> LabelImage {
+        self.app.put(&format!("/api/label/jobs/{job}/images/{img}"), body).await
+    }
+    pub(crate) async fn review(&self, job: &str, body: Value) -> LabelReviewResult {
+        self.app.post(&format!("/api/label/jobs/{job}/review"), body).await
+    }
+}
+
+pub(crate) fn fixture(home: &Path, steps: Vec<Step>) -> Fixture {
+    fixture_with(home, steps, |s| s)
+}
+
+pub(crate) fn fixture_with(
+    home: &Path,
+    steps: Vec<Step>,
+    tune: impl FnOnce(RealStore) -> RealStore,
+) -> Fixture {
+    let agent = Scripted::new(LabelAgentId::Claude, true, steps);
+    let missing = Scripted::new(LabelAgentId::Codex, false, vec![]);
+    let store = Arc::new(tune(
+        RealStore::open(home.to_path_buf())
+            .recheck_every(Duration::ZERO)
+            .label_transient_backoff(Duration::from_millis(20))
+            .label_agents(vec![agent.clone(), missing]),
+    ));
+    Fixture { app: Http::from_store(store.clone()), store, agent }
+}
+
+pub(crate) fn upload(uri: &str, files: &[(&str, Vec<u8>)]) -> Request<Body> {
+    let parts: Vec<(&str, &str, Option<&str>, &[u8])> =
+        files.iter().map(|(n, b)| ("image", *n, Some("application/octet-stream"), b.as_slice())).collect();
+    common::multipart(uri, &[], &parts)
+}

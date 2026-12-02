@@ -1,4 +1,4 @@
-//! Jobs: upload, label, review and make a dataset; folder images read in place; the image filters.
+//! Jobs: upload, label, review and make a dataset; folder images read in place; image filters and revisions.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,8 +9,8 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::harness::{Step, fixture, png, upload};
-use crate::common::req_h;
+use crate::common::{dir_names, dir_names_opt, hdr, req_h};
+use crate::{Step, fixture, png, upload};
 
 #[tokio::test]
 async fn upload_label_review_and_make_a_dataset() {
@@ -91,7 +91,7 @@ async fn upload_label_review_and_make_a_dataset() {
         ]
     );
     assert_eq!(added.job.counts, LabelCounts { images: 5, pending: 5, ..Default::default() });
-    assert_eq!(std::fs::read_dir(home.join("label").join(&job.id).join("images")).unwrap().count(), 5);
+    assert_eq!(dir_names(&home.join("label").join(&job.id).join("images")).len(), 5);
     let again: LabelImagesAdded =
         f.app.ok(upload(&format!("{uri}/images"), &[("shot 0.png", png(9, 64, 64))])).await;
     assert_eq!(again.added[0].file, "shot_0-2.png");
@@ -105,7 +105,7 @@ async fn upload_label_review_and_make_a_dataset() {
 
     let first_uri = format!("{uri}/images/{}", a0.id);
     let (h, bytes) = f.app.bytes(&first_uri).await;
-    let etag = h[header::ETAG].to_str().unwrap().to_string();
+    let etag = hdr(&h, header::ETAG).to_string();
     assert!(
         etag.starts_with('"') && etag.ends_with('"') && !etag.starts_with("W/") && bytes == png(0, 200, 100)
     );
@@ -198,7 +198,7 @@ async fn upload_label_review_and_make_a_dataset() {
     );
     let stats = ds.stats.unwrap();
     assert_eq!((stats.boxes, stats.empty_images, stats.class_counts), (4, 1, vec![3, 1, 0]));
-    let in_ds: ImagePage = f.app.get(&format!("/api/datasets/{}/images", ds.id)).await;
+    let in_ds = f.app.ds_imgs(&ds.id, "").await;
     assert_eq!(in_ds.total, 5);
     let b = in_ds.images.iter().find(|i| i.file.ends_with("shot_1.png")).unwrap().boxes[0];
     assert!(
@@ -300,13 +300,17 @@ async fn folder_images_are_read_in_place() {
     let dataset = format!("/api/label/jobs/{}/dataset", job.id);
     let e = f.app.err_post(&dataset, json!({}), 404, "image_not_found").await;
     let named = e.message.strip_prefix("1 labeled image is no longer on disk, such as ").unwrap();
-    assert!(Path::new(named).ends_with(Path::new("photos/day 2/a.png")));
-    assert!(std::fs::read_dir(t.join("home/datasets")).into_iter().flatten().next().is_none());
+    assert!(
+        Path::new(named).ends_with(Path::new("photos/day 2/a.png"))
+            && dir_names_opt(&t.join("home/datasets")).is_empty()
+    );
     std::fs::rename(&away, &gone).unwrap();
     let ds: Dataset = f.app.created(&dataset, json!({ "val_fraction": 0 })).await;
     assert_eq!(ds.splits, Splits { train: 4, val: 0, test: 0 });
-    assert!(Path::new(&ds.path).join("images/train/a-2.png").is_file());
-    assert!(Path::new(&ds.path).join("labels/train/a-2.txt").is_file());
+    assert!(
+        Path::new(&ds.path).join("images/train/a-2.png").is_file()
+            && Path::new(&ds.path).join("labels/train/a-2.txt").is_file()
+    );
     f.app.del(&format!("/api/label/jobs/{}/images/{}", job.id, page.images[0].id)).await;
     f.app.del(&format!("/api/label/jobs/{}", job.id)).await;
     assert!(photos.join("a.png").is_file() && gone.is_file());
@@ -349,9 +353,8 @@ async fn export_rejects_changed_and_corrupt_source_images() {
         std::fs::write(&img_path, &bytes).unwrap();
         let e = f.app.err_post(&export_uri, json!({}), st, code).await;
         assert!(e.message.contains(needle), "{needle}: {}", e.message);
-        assert!(f.app.get::<DatasetList>("/api/datasets").await.datasets.is_empty());
-        assert!(f.job(&job.id).await.dataset_id.is_none());
-        assert!(std::fs::read_dir(t.join("home/datasets")).into_iter().flatten().next().is_none());
+        assert!(f.app.ds_list().await.is_empty() && f.job(&job.id).await.dataset_id.is_none());
+        assert!(dir_names_opt(&t.join("home/datasets")).is_empty());
     }
 
     std::fs::write(&img_path, &orig).unwrap();
@@ -383,8 +386,13 @@ async fn a_person_marks_images_reviewed_and_the_agent_relabeling_one_clears_it()
     let (a, b) = (page.images[0].id.clone(), page.images[1].id.clone());
     let a_uri = format!("/api/label/jobs/{}/images/{a}", job.id);
 
-    let e = f.app.err_put(&a_uri, json!({ "reviewed": true }), 400, "invalid_body").await;
-    assert!(e.message.contains("save its boxes"));
+    assert!(
+        f.app
+            .err_put(&a_uri, json!({ "reviewed": true }), 400, "invalid_body")
+            .await
+            .message
+            .contains("save its boxes")
+    );
     f.app.err_put(&a_uri, json!({}), 400, "invalid_body").await;
 
     f.claude(&job.id).await;
@@ -503,8 +511,7 @@ async fn review_false_refuses_unlabeled_images_and_keeps_active_run_waiting() {
     gate.store(true, Ordering::SeqCst);
     let done = f.idle(&job.id).await;
     let run = done.run.unwrap();
-    assert_eq!((run.total, run.done, run.failed), (2, 2, 0));
-    assert_eq!((done.counts.labeled, done.counts.pending), (2, 0));
+    assert_eq!((run.total, run.done, run.failed, done.counts.labeled, done.counts.pending), (2, 2, 0, 2, 0));
 
     assert!(f.put_img(&job.id, "1", json!({ "reviewed": true })).await.reviewed);
     assert!(!f.put_img(&job.id, "1", json!({ "reviewed": false })).await.reviewed);

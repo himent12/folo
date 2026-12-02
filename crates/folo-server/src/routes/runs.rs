@@ -8,10 +8,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use folo_api::{
-    LogLevel, LogLine, QueueRequest, Run, RunEstimate, RunEvent, RunList, RunLogs, RunMetrics, RunSamples,
-    TrainConfig,
-};
+use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunEstimate, RunEvent, RunList, TrainConfig};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -19,7 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::AppState;
-use crate::error::{ApiJson, ApiPath, ApiQuery, Error, Result};
+use crate::error::{ApiJson, ApiPath, Error, Result};
 use crate::store::{
     AutoBatchOptions, CloudPreemptionStatus, LogsQuery, MetricsQuery, QueueMove, RunOptions, RunSseStream,
     RunSseSubscription, SseFrame,
@@ -48,10 +45,26 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/runs/{id}/cli", get(handler!(json | s, id | s.run_cli(id))))
         .route("/runs/{id}/stop", post(handler!(json | s, id | s.stop_run(id))))
-        .route("/runs/{id}/queue", post(move_run))
-        .route("/runs/{id}/metrics", get(run_metrics))
-        .route("/runs/{id}/samples", get(run_samples))
-        .route("/runs/{id}/logs", get(run_logs))
+        .route(
+            "/runs/{id}/queue",
+            post(handler!(json |s, id, r: QueueRequest| s.move_run(id, QueueMove::parse(r)?))),
+        )
+        .route(
+            "/runs/{id}/metrics",
+            get(handler!(json |s, id, ?p: MetricsParams| s.run_metrics(id, &MetricsQuery {
+                every: p.every.unwrap_or(1).max(1), after_step: p.after_step, after_epoch: p.after_epoch
+            }))),
+        )
+        .route(
+            "/runs/{id}/samples",
+            get(handler!(json |s, id, ?p: SamplesParams| s.run_samples(id, p.epoch))),
+        )
+        .route(
+            "/runs/{id}/logs",
+            get(handler!(json |s, id, ?p: LogsParams| s.run_logs(id, &LogsQuery {
+                limit: p.limit.unwrap_or(DEFAULT_LOG_LINES).clamp(1, MAX_LOG_LINES), after: p.after
+            }))),
+        )
         .route("/runs/{id}/events", get(run_events))
 }
 
@@ -125,13 +138,16 @@ fn run_fields(body: Value, allow_run_controls: bool) -> Result<Map<String, Value
         )
         .hint("train with a teacher from the CLI: folo train --teacher <weights> (docs/CLI.md)"));
     }
-    let extra = if allow_run_controls { RUN_CONTROL_FIELDS } else { ESTIMATE_EXTRA_FIELDS };
-    check_known_keys("", &fields, TRAIN_CONFIG_FIELDS, extra)?;
-    if let Some(Value::Object(aug)) = fields.get("augment") {
-        check_known_keys("augment", aug, AUGMENT_FIELDS, &[])?;
-    }
-    if let Some(Value::Object(comp)) = fields.get("compute") {
-        check_known_keys("compute", comp, COMPUTE_FIELDS, &[])?;
+    check_known_keys(
+        "",
+        &fields,
+        TRAIN_CONFIG_FIELDS,
+        if allow_run_controls { RUN_CONTROL_FIELDS } else { ESTIMATE_EXTRA_FIELDS },
+    )?;
+    for (k, allowed) in [("augment", AUGMENT_FIELDS), ("compute", COMPUTE_FIELDS)] {
+        if let Some(Value::Object(sub)) = fields.get(k) {
+            check_known_keys(k, sub, allowed, &[])?;
+        }
     }
     Ok(fields)
 }
@@ -194,14 +210,13 @@ async fn create_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Resp
     let mut fields = run_fields(body, true)?;
     let (checkpoint, resume) =
         (string_field(&fields, "checkpoint")?, string_field(&fields, "resume_run_id")?);
-    if checkpoint.is_some() {
-        let with =
-            resume.as_ref().map(|_| "resume_run_id").or(string_field(&fields, "weights")?.map(|_| "weights"));
-        if let Some(with) = with {
-            return Err(invalid_body(format!("checkpoint cannot be combined with {with}")).hint(
-                "checkpoint starts a new run from a checkpoint's training state; leave the other field out",
-            ));
-        }
+    if checkpoint.is_some()
+        && let Some(with) =
+            resume.as_ref().map(|_| "resume_run_id").or(string_field(&fields, "weights")?.map(|_| "weights"))
+    {
+        return Err(invalid_body(format!("checkpoint cannot be combined with {with}")).hint(
+            "checkpoint starts a new run from a checkpoint's training state; leave the other field out",
+        ));
     }
     fields.remove("checkpoint");
     if let Some(rid) = resume {
@@ -238,15 +253,6 @@ struct RunWithPreemption {
     cloud_preemption: Option<CloudPreemptionStatus>,
 }
 
-async fn move_run(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiJson(req): ApiJson<QueueRequest>,
-) -> Result<Json<Run>> {
-    let mv = QueueMove::parse(req)?;
-    json(&st, move |s| s.move_run(&id, mv)).await
-}
-
 #[derive(Deserialize)]
 struct MetricsParams {
     every: Option<u64>,
@@ -254,39 +260,9 @@ struct MetricsParams {
     after_epoch: Option<u32>,
 }
 
-async fn run_metrics(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiQuery(p): ApiQuery<MetricsParams>,
-) -> Result<Json<RunMetrics>> {
-    let q = MetricsQuery {
-        every: p.every.unwrap_or(1).max(1),
-        after_step: p.after_step,
-        after_epoch: p.after_epoch,
-    };
-    json(&st, move |s| s.run_metrics(&id, &q)).await
-}
-
 #[derive(Deserialize)]
 struct SamplesParams {
     epoch: Option<u32>,
-}
-
-async fn run_samples(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiQuery(p): ApiQuery<SamplesParams>,
-) -> Result<Json<RunSamples>> {
-    json(&st, move |s| s.run_samples(&id, p.epoch)).await
-}
-
-async fn run_logs(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiQuery(p): ApiQuery<LogsParams>,
-) -> Result<Json<RunLogs>> {
-    let q = LogsQuery { limit: p.limit.unwrap_or(DEFAULT_LOG_LINES).clamp(1, MAX_LOG_LINES), after: p.after };
-    json(&st, move |s| s.run_logs(&id, &q)).await
 }
 
 fn lag_warning_frame(dropped: u64) -> SseFrame {

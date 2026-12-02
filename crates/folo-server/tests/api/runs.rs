@@ -1,14 +1,32 @@
-//! Runs: their lifecycle, SSE events, log history and queue control.
+//! Runs lifecycle, SSE events, log history, queue control, `folo2` end-to-end API, and mock cloud over HTTP.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use folo_server::api::*;
+use folo_server::mock::{MockCloud, PHASE_S};
+use folo_server::store::{FEATURE_FOLO2_ARCH, TileConfig, TtaConfig};
+use folo_server::{MockStore, Store};
+use folo_test_support::TestDir;
 use http_body_util::BodyExt;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::common::{Http, wait_async};
+use super::common::{Http, empty_req, merge, wait_async};
+
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value {
+    let (h, b) = c.bytes(&format!("/api/models/{id}")).await;
+    assert_eq!(h.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some(arch));
+    serde_json::from_slice(&b).unwrap()
+}
+
+fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) {
+    let store = Arc::new(MockStore::with_cloud(cloud));
+    (store.clone(), Http::from_store(store))
+}
 
 #[tokio::test]
 async fn runs_lifecycle() {
@@ -23,7 +41,7 @@ async fn runs_lifecycle() {
     assert!(live.epoch > 10 && live.eta_s.is_some() && live.best.is_some());
 
     let done = list.runs.iter().find(|r| r.status == RunStatus::Completed).unwrap();
-    let m: RunMetrics = c.get(&format!("/api/runs/{}/metrics", done.id)).await;
+    let m = c.run_metrics(&done.id).await;
     assert_eq!((m.steps.len() as u64, m.epochs.len() as u32), (done.step, done.epochs));
     let (first, last) = (&m.epochs[0], m.epochs.last().unwrap());
     assert!(last.train_loss.total < first.train_loss.total && last.val.map50_95 > first.val.map50_95);
@@ -38,38 +56,43 @@ async fn runs_lifecycle() {
     assert_eq!(c.get::<RunSamples>(&format!("/api/runs/{}/samples", done.id)).await.epoch, done.epochs);
     c.err_get(&format!("/api/runs/{}/samples?epoch=9999", done.id), 404, "epoch_not_available").await;
 
-    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let ds = c.ds_list().await[0].id.clone();
     let cfg = json!({ "dataset_id": ds, "arch": "folo-s", "epochs": 5 });
     let run: Run = c.created("/api/runs", cfg.clone()).await;
-    assert_eq!((run.status, &*run.name, run.config.batch), (RunStatus::Queued, "shapes-1k-s", 16));
-    assert_eq!(c.get::<RunList>("/api/runs").await.runs[0].id, run.id);
+    assert_eq!(
+        (run.status, &*run.name, run.config.batch, c.get::<RunList>("/api/runs").await.runs[0].id.as_str()),
+        (RunStatus::Queued, "shapes-1k-s", 16, run.id.as_str())
+    );
     c.del(&format!("/api/runs/{}", run.id)).await;
     c.err_get(&format!("/api/runs/{}", run.id), 404, "run_not_found").await;
 
     let run: Run = c.post("/api/runs", cfg).await;
     store.pass_time(Duration::from_secs(5));
-    assert_eq!(c.get::<Run>(&format!("/api/runs/{}", run.id)).await.status, RunStatus::Running);
+    assert_eq!(c.run_get(&run.id).await.status, RunStatus::Running);
     c.err_del(&format!("/api/runs/{}", run.id), 409, "run_active").await;
-    assert_eq!(c.post_empty::<Run>(&format!("/api/runs/{}/stop", run.id)).await.status, RunStatus::Stopping);
-    c.err(super::common::empty_req("POST", &format!("/api/runs/{}/stop", done.id)), 409, "run_not_active")
-        .await;
+    assert_eq!(c.run_stop(&run.id).await.status, RunStatus::Stopping);
+    c.err(empty_req("POST", &format!("/api/runs/{}/stop", done.id)), 409, "run_not_active").await;
     store.pass_time(Duration::from_secs(2));
-    assert_eq!(c.get::<Run>(&format!("/api/runs/{}", run.id)).await.status, RunStatus::Stopped);
+    assert_eq!(c.run_get(&run.id).await.status, RunStatus::Stopped);
     c.del(&format!("/api/runs/{}", run.id)).await;
     c.err_get(&format!("/api/runs/{}", run.id), 404, "run_not_found").await;
 
-    let e = c
-        .err_post("/api/runs", json!({ "dataset_id": ds, "name": "x".repeat(65) }), 400, "invalid_config")
-        .await;
-    assert_eq!(e.message, "name: must be at most 64 characters");
-    for (body, st, code, needle) in [
-        (json!({ "dataset_id": ds, "imgsz": 100 }), 400, "invalid_config", "imgsz"),
-        (json!({ "dataset_id": ds, "optimizer": "lion" }), 400, "invalid_config", "optimizer"),
-        (json!({ "dataset_id": "ds_none" }), 404, "dataset_not_found", ""),
-        (json!({ "epochs": 3 }), 422, "invalid_body", ""),
-    ] {
-        assert!(c.err_post("/api/runs", body, st, code).await.message.contains(needle));
-    }
+    assert_eq!(
+        c.err_post("/api/runs", json!({ "dataset_id": ds, "name": "x".repeat(65) }), 400, "invalid_config")
+            .await
+            .message,
+        "name: must be at most 64 characters"
+    );
+    c.err_posts(
+        "/api/runs",
+        &[
+            (json!({ "dataset_id": ds, "imgsz": 100 }), 400, "invalid_config", "imgsz"),
+            (json!({ "dataset_id": ds, "optimizer": "lion" }), 400, "invalid_config", "optimizer"),
+            (json!({ "dataset_id": "ds_none" }), 404, "dataset_not_found", ""),
+            (json!({ "epochs": 3 }), 422, "invalid_body", ""),
+        ],
+    )
+    .await;
     let fits: Run = c.post("/api/runs", json!({ "dataset_id": ds, "name": "é".repeat(64) })).await;
     assert_eq!(fits.name.chars().count(), 64);
     let long: Dataset = c
@@ -81,8 +104,10 @@ async fn runs_lifecycle() {
         c.post::<Run>("/api/runs", serde_json::to_value(&named.config).unwrap()).await.name,
         named.name
     );
-    let raw = Request::post("/api/runs").body(Body::from(r#"{"dataset_id":"x"}"#)).unwrap();
-    assert_eq!(c.send(raw).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        c.send(Request::post("/api/runs").body(Body::from(r#"{"dataset_id":"x"}"#)).unwrap()).await.0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 }
 
 #[tokio::test]
@@ -96,14 +121,11 @@ async fn sse_live_run_streams_and_cleans_up() {
         .find(|r| r.status == RunStatus::Running)
         .unwrap()
         .id;
-    let uri = format!("/api/runs/{live}/events");
-
-    let (mut s_a, mut s_b) = (c.sse(&uri).await, c.sse(&uri).await);
+    let (mut s_a, mut s_b) = (c.run_sse(&live).await, c.run_sse(&live).await);
     assert_eq!(store.hub_state(&live), (2, true));
     let (a, b) = (s_a.read_n(4, Duration::from_secs(5)).await, s_b.read_n(2, Duration::from_secs(5)).await);
     assert_eq!((a.len(), &*a[0].0, &*b[0].0), (4, "status", "status"));
-    let st: StatusEvent = serde_json::from_str(&a[0].1).unwrap();
-    let run: Run = c.get(&format!("/api/runs/{live}")).await;
+    let (st, run): (StatusEvent, Run) = (serde_json::from_str(&a[0].1).unwrap(), c.run_get(&live).await);
     assert!(run.steps_per_epoch > 0);
     assert_eq!(
         (st.status, st.epochs, st.steps_per_epoch),
@@ -111,8 +133,12 @@ async fn sse_live_run_streams_and_cleans_up() {
     );
     for (name, data) in &a[1..] {
         if let RunEvent::Step(s) = RunEvent::from_sse(name, data).unwrap().unwrap() {
-            assert!(s.step > 0 && s.lr > 0.0 && s.loss.total > 0.0);
-            assert_eq!((s.epochs, s.steps_per_epoch), (run.epochs, run.steps_per_epoch));
+            assert!(
+                s.step > 0
+                    && s.lr > 0.0
+                    && s.loss.total > 0.0
+                    && (s.epochs, s.steps_per_epoch) == (run.epochs, run.steps_per_epoch)
+            );
         }
     }
     assert!(a.iter().any(|(n, _)| n == "step"));
@@ -125,7 +151,7 @@ async fn sse_live_run_streams_and_cleans_up() {
     })
     .await;
 
-    let mut s_c = c.sse(&uri).await;
+    let mut s_c = c.run_sse(&live).await;
     assert_eq!(s_c.read_n(1, Duration::from_secs(5)).await.len(), 1);
     server.close_streams();
     assert!(
@@ -140,7 +166,7 @@ async fn sse_finished_run_and_errors() {
     let (c, _server, store) = Http::mock();
     let failed =
         c.get::<RunList>("/api/runs").await.runs.into_iter().find(|r| r.status == RunStatus::Failed).unwrap();
-    let mut s = c.sse(&format!("/api/runs/{}/events", failed.id)).await;
+    let mut s = c.run_sse(&failed.id).await;
     let st: StatusEvent = serde_json::from_str(&s.read_n(1, Duration::from_secs(2)).await[0].1).unwrap();
     assert!(
         st.status == RunStatus::Failed && st.error.is_some() && store.hub_state(&failed.id) == (1, false)
@@ -151,10 +177,10 @@ async fn sse_finished_run_and_errors() {
 #[tokio::test]
 async fn sse_first_subscriber_sees_queued_to_running() {
     let (c, _server, store) = Http::mock();
-    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let ds = c.ds_list().await[0].id.clone();
     let run: Run = c.post("/api/runs", json!({ "dataset_id": ds, "epochs": 3 })).await;
     assert_eq!(run.status, RunStatus::Queued);
-    let mut s = c.sse(&format!("/api/runs/{}/events", run.id)).await;
+    let mut s = c.run_sse(&run.id).await;
     store.pass_time(Duration::from_secs(2));
     let mut statuses = Vec::new();
     s.until(Duration::from_secs(5), |n, d| match n {
@@ -185,37 +211,39 @@ async fn run_logs_history() {
         c.get::<RunLogs>(&format!("/api/runs/{}/logs?limit=5", done.id)).await.lines,
         all.lines[all.lines.len() - 5..]
     );
-    assert_eq!(
-        c.get::<RunLogs>(&format!("/api/runs/{}/logs", done.id)).await.lines.len(),
-        all.lines.len().min(500)
-    );
+    assert_eq!(c.run_logs(&done.id).await.lines.len(), all.lines.len().min(500));
 
-    let failed: RunLogs = c.get(&format!("/api/runs/{}/logs", by(RunStatus::Failed).id)).await;
+    let failed = c.run_logs(&by(RunStatus::Failed).id).await;
     let last = failed.lines.last().unwrap();
     assert!(last.level == LogLevel::Error && last.message.contains("out of memory"));
-    let stopped: RunLogs = c.get(&format!("/api/runs/{}/logs", by(RunStatus::Stopped).id)).await;
-    assert!(stopped.lines.last().unwrap().message.starts_with("stopped at step"));
+    assert!(
+        c.run_logs(&by(RunStatus::Stopped).id)
+            .await
+            .lines
+            .last()
+            .unwrap()
+            .message
+            .starts_with("stopped at step")
+    );
 
     let live = by(RunStatus::Running);
-    let n = c
-        .get::<RunLogs>(&format!("/api/runs/{}/logs", live.id))
-        .await
-        .lines
-        .iter()
-        .filter(|l| l.message.starts_with("epoch "))
-        .count() as u32;
+    let n =
+        c.run_logs(&live.id).await.lines.iter().filter(|l| l.message.starts_with("epoch ")).count() as u32;
     assert!(n + 1 >= live.epoch.saturating_sub(1) && n <= live.epoch);
-    c.err_get(&format!("/api/runs/{}/logs?limit=x", done.id), 400, "invalid_query").await;
-    c.err_get("/api/runs/run_none/logs", 404, "run_not_found").await;
+    c.err_gets(&[
+        (&format!("/api/runs/{}/logs?limit=x", done.id), 400, "invalid_query"),
+        ("/api/runs/run_none/logs", 404, "run_not_found"),
+    ])
+    .await;
 }
 
 #[tokio::test]
 async fn logs_of_a_run_stopped_while_queued_match_sse() {
     let (c, _server, store) = Http::mock();
-    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let ds = c.ds_list().await[0].id.clone();
     let run: Run = c.post("/api/runs", json!({ "dataset_id": ds })).await;
-    let mut s = c.sse(&format!("/api/runs/{}/events", run.id)).await;
-    assert_eq!(c.post_empty::<Run>(&format!("/api/runs/{}/stop", run.id)).await.status, RunStatus::Stopping);
+    let mut s = c.run_sse(&run.id).await;
+    assert_eq!(c.run_stop(&run.id).await.status, RunStatus::Stopping);
 
     let mut sse_logs = Vec::new();
     s.until(Duration::from_secs(5), |n, d| match n {
@@ -234,23 +262,19 @@ async fn logs_of_a_run_stopped_while_queued_match_sse() {
         _ => false,
     })
     .await;
-    let hist: Vec<String> = c
-        .get::<RunLogs>(&format!("/api/runs/{}/logs", run.id))
-        .await
-        .lines
-        .into_iter()
-        .map(|l| l.message)
-        .collect();
+    let hist: Vec<String> = c.run_logs(&run.id).await.lines.into_iter().map(|l| l.message).collect();
     assert!(
-        hist.len() == 2 && hist[0].starts_with("stop requested") && hist[1].starts_with("stopped at step 0")
+        hist.len() == 2
+            && hist[0].starts_with("stop requested")
+            && hist[1].starts_with("stopped at step 0")
+            && hist == sse_logs
     );
-    assert_eq!(hist, sse_logs);
 }
 
 #[tokio::test]
 async fn mock_queue_control() {
     let (c, _server, store) = Http::mock();
-    let ds = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let ds = c.ds_list().await[0].id.clone();
     let mut ids = Vec::new();
     for (i, name) in ["qa", "qb", "qc"].into_iter().enumerate() {
         let r: Run = c.post("/api/runs", json!({ "dataset_id": ds, "name": name, "epochs": 50 })).await;
@@ -263,13 +287,18 @@ async fn mock_queue_control() {
     let (a, b, q) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
     let pos = |id: &str| {
         let (c, id) = (c.clone(), id.to_string());
-        async move { c.get::<Run>(&format!("/api/runs/{id}")).await.queue_position }
+        async move { c.run_get(&id).await.queue_position }
     };
 
     let list: RunList = c.get("/api/runs").await;
-    assert_eq!(list.runs.iter().find(|r| r.id == "run_3c02").unwrap().queue_position, None);
-    assert_eq!(list.runs.iter().find(|r| r.id == b).unwrap().queue_position, Some(2));
-    let mut events = c.sse(&format!("/api/runs/{b}/events")).await;
+    assert_eq!(
+        (
+            list.runs.iter().find(|r| r.id == "run_3c02").unwrap().queue_position,
+            list.runs.iter().find(|r| r.id == b).unwrap().queue_position
+        ),
+        (None, Some(2))
+    );
+    let mut events = c.run_sse(&b).await;
 
     assert_eq!(
         c.post::<Run>(&format!("/api/runs/{q}/queue"), json!({ "action": "top" })).await.queue_position,
@@ -289,11 +318,15 @@ async fn mock_queue_control() {
     let r: Run = c.post(&format!("/api/runs/{q}/queue"), json!({ "action": "start" })).await;
     assert_eq!((r.queue_position, r.status), (None, RunStatus::Running));
     let res = r.resolved.unwrap();
-    assert_ne!(serde_json::to_value(res.optimizer).unwrap(), "auto");
-    assert!(res.lr0 > 0.0 && res.accumulate >= 1 && res.warmup_iters > 0);
+    assert!(
+        serde_json::to_value(res.optimizer).unwrap() != "auto"
+            && res.lr0 > 0.0
+            && res.accumulate >= 1
+            && res.warmup_iters > 0
+    );
     assert_eq!((pos(&b).await, pos(&a).await), (Some(1), Some(2)));
     store.pass_time(Duration::from_millis(2500));
-    let rb: Run = c.get(&format!("/api/runs/{b}")).await;
+    let rb = c.run_get(&b).await;
     assert_eq!((rb.status, rb.queue_position), (RunStatus::Queued, Some(1)));
     let ra: Run = c.post(&format!("/api/runs/{a}/queue"), json!({ "action": "start" })).await;
     assert_eq!((ra.status, ra.queue_position), (RunStatus::Queued, Some(1)));
@@ -304,7 +337,7 @@ async fn mock_queue_control() {
                 && serde_json::from_str::<QueueEvent>(d).unwrap() == QueueEvent { position: 2, waiting: 2 }
         })
         .await;
-    let logs: RunLogs = c.get(&format!("/api/runs/{q}/logs")).await;
+    let logs = c.run_logs(&q).await;
     let msgs: Vec<&str> = logs.lines.iter().map(|l| l.message.as_str()).collect();
     assert!(
         msgs.contains(&"moved in the queue to position 1 of 3")
@@ -336,25 +369,389 @@ async fn mock_queue_control() {
         c.err_post(&format!("/api/runs/{id}/queue"), body, st, code).await;
     }
 
-    let _: Run = c.post_empty(&format!("/api/runs/{q}/stop")).await;
+    c.run_stop(&q).await;
     store.pass_time(Duration::from_millis(1800));
-    let ra: Run = c.get(&format!("/api/runs/{a}")).await;
+    let ra = c.run_get(&a).await;
     assert_eq!((ra.status, ra.queue_position, pos(&b).await), (RunStatus::Running, None, Some(1)));
     for id in [&a, &b] {
-        let _: Run = c.post_empty(&format!("/api/runs/{id}/stop")).await;
+        c.run_stop(id).await;
     }
 }
 
 #[tokio::test]
 async fn distillation_is_refused() {
     let c = Http::mock_app();
-    let before = c.get::<RunList>("/api/runs").await.runs.len();
-    let id = c.get::<DatasetList>("/api/datasets").await.datasets[0].id.clone();
+    let (before, id) = (c.get::<RunList>("/api/runs").await.runs.len(), c.ds_list().await[0].id.clone());
     for extra in [json!({}), json!({ "resume_run_id": "run_x" })] {
-        let mut body = json!({ "dataset_id": id, "distill": { "teacher": "folo-s-coco" } });
-        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let e = c.err_post("/api/runs", body, 400, "invalid_config").await;
+        let e = c
+            .err_post(
+                "/api/runs",
+                merge(json!({ "dataset_id": id, "distill": { "teacher": "folo-s-coco" } }), extra),
+                400,
+                "invalid_config",
+            )
+            .await;
         assert!(e.message.contains("distill") && e.hint.as_deref().unwrap_or("").contains("--teacher"));
     }
     assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), before);
+}
+
+// --- `folo2` end-to-end HTTP API ---
+
+#[tokio::test]
+async fn folo2_capability_estimate_cli_and_cloud_refusal_on_mock() {
+    let (c, _server, store) = Http::mock();
+    assert!(c.get::<Health>("/api/health").await.features.iter().any(|f| f == FEATURE_FOLO2_ARCH));
+    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_FOLO2_ARCH));
+    let ds = c.ds_list().await[0].id.clone();
+
+    assert!(
+        c.post::<Value>(
+            "/api/runs/estimate",
+            json!({ "dataset_id": ds, "arch": "folo2-s", "epochs": 2, "batch": 4, "imgsz": 64 })
+        )
+        .await
+        .is_object()
+    );
+    let cloud = json!({ "connection_id": "cc_4d2a", "offer_id": "gpu_rtx4090" });
+    c.err_post(
+        "/api/runs",
+        json!({ "dataset_id": ds, "arch": "folo2-n", "epochs": 1, "compute": cloud }),
+        400,
+        "invalid_config",
+    )
+    .await;
+
+    let run: Run = c
+        .post(
+            "/api/runs",
+            json!({ "dataset_id": ds, "name": "mock-v2", "arch": "folo2-n", "epochs": 1, "batch": 4 }),
+        )
+        .await;
+    assert!(
+        c.get::<Value>(&format!("/api/runs/{}/cli", run.id)).await["cli"]
+            .as_str()
+            .unwrap()
+            .contains("--model folo2-n")
+    );
+
+    store.pass_time(Duration::from_secs(60));
+    let done = c.run_get(&run.id).await;
+    assert_eq!(done.status, RunStatus::Completed, "{done:?}");
+    let scratch_res = done.resolved.as_ref().expect("mock folo2 scratch resolved");
+    assert_eq!(
+        (scratch_res.lr0, scratch_res.musgd.as_ref().map(|m| (m.muon, m.sgd))),
+        (folo_nn::optim::AUTO_V2_SCRATCH_LR0, Some((0.5, 0.5)))
+    );
+    assert!((scratch_res.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+    let mid = done.model_id.expect("mock folo2 model_id");
+    let mj = assert_arch(&c, &mid, "folo2-n").await;
+    assert_eq!(
+        (&mj["arch_name"], &mj["params"], &mj["flops_g"]),
+        (&json!("folo2-n"), &json!(1_980_992), &json!(5.43))
+    );
+    assert_eq!(
+        c.get::<Value>("/api/models").await["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == mid)
+            .unwrap()["arch_name"],
+        "folo2-n"
+    );
+
+    for path in ["/api/runs/estimate", "/api/runs"] {
+        c.err_post(
+            path,
+            json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "compute": cloud }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    }
+    let ft: Run =
+        c.post("/api/runs", json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "batch": 4 })).await;
+    assert!(ft.name.contains("folo2-n"), "mock fine-tune default name preserves folo2-n: {}", ft.name);
+    store.pass_time(Duration::from_secs(60));
+    let ft_done = c.run_get(&ft.id).await;
+    let ft_res = ft_done.resolved.as_ref().expect("mock folo2 fine-tune resolved");
+    assert_eq!((ft_res.lr0, ft_res.musgd.as_ref().map(|m| (m.muon, m.sgd))), (0.01, Some((0.2, 1.0))));
+    assert!((ft_res.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
+    let dir = TestDir::new("api-folo2-real");
+    let (c, store) = Http::real(dir.to_path_buf());
+    let ds: Dataset = c.post("/api/datasets/synthetic", json!({ "name": "v2-shapes", "images": 8, "imgsz": 64, "classes": ["circle", "square"], "seed": 14 })).await;
+    let run_cfg = |name: &str, epochs: u32| json!({ "dataset_id": ds.id, "name": name, "arch": "folo2-n", "epochs": epochs, "batch": 4, "imgsz": 64, "device": "cpu", "augment": { "close_mosaic": 1 } });
+    let created: Run = c.post("/api/runs", run_cfg("real-v2", 1)).await;
+    assert!(
+        c.get::<Value>(&format!("/api/runs/{}/cli", created.id)).await["cli"]
+            .as_str()
+            .unwrap()
+            .contains("--model folo2-n")
+    );
+
+    let done = c
+        .wait_run(&created.id, RUN_TIMEOUT, |r| !matches!(r.status, RunStatus::Queued | RunStatus::Running))
+        .await;
+    assert_eq!(done.status, RunStatus::Completed);
+    let mid = done.model_id.unwrap();
+    let mj = assert_arch(&c, &mid, "folo2-n").await;
+    assert_eq!((&mj["arch_name"], &mj["flops_g"]), (&json!("folo2-n"), &json!(0.05)));
+
+    let mdir = dir.join("models");
+    std::fs::create_dir_all(&mdir).unwrap();
+    std::fs::copy(mj["path"].as_str().unwrap(), mdir.join("fixture2.folo")).unwrap();
+    let list: Value = c.get("/api/models").await;
+    let arr = list["models"].as_array().unwrap();
+    for (k, v) in [("id", &*mid), ("id", &*format!("{mid}-last")), ("name", "fixture2")] {
+        assert_eq!(arr.iter().find(|m| m[k] == v).unwrap()["arch_name"], "folo2-n");
+    }
+
+    let cloud = json!({ "connection_id": "cc_missing", "offer_id": "off_missing" });
+    assert!(c.err_post("/api/runs", json!({ "dataset_id": ds.id, "arch": "folo2-n", "epochs": 1, "batch": 4, "imgsz": 64, "compute": cloud }), 400, "invalid_config").await.message.contains("folo2"));
+
+    let val: Value = c
+        .post("/api/val", json!({ "model_id": mid, "dataset_id": ds.id, "diagnostics": true, "worst": 2 }))
+        .await;
+    assert!(val["imgsz"] == 64 && val["diagnostics"]["images_diagnosed"].as_u64().unwrap() >= 1);
+
+    let img_id = c.ds_imgs(&ds.id, "?split=val&limit=1").await.images[0].id.clone();
+    let tile =
+        TileConfig { tile_width: 32, tile_height: 32, overlap_x: 0.2, overlap_y: 0.2, ..Default::default() };
+    let tta = TtaConfig { scales: vec![1.0], ..Default::default() };
+    for extra in [json!({}), json!({ "tile": tile }), json!({ "tta": tta })] {
+        let p: PredictResponse = c
+            .post(
+                "/api/predict",
+                merge(
+                    json!({ "model_id": mid, "dataset_id": ds.id, "image_id": img_id, "conf": 0.01 }),
+                    extra,
+                ),
+            )
+            .await;
+        assert_eq!((p.image.width, p.image.height), (64, 64));
+    }
+
+    let ex_f16: ExportResult =
+        c.post(&format!("/api/models/{mid}/export"), json!({ "format": "folo-f16" })).await;
+    let ex_onnx: ExportResult = c
+        .post(&format!("/api/models/{mid}/export"), json!({ "format": "onnx", "dynamic_batch": true }))
+        .await;
+    assert!(
+        std::path::Path::new(&ex_f16.path).is_file()
+            && ex_f16.bytes > 0
+            && ex_onnx.path.ends_with(".onnx")
+            && ex_onnx.bytes > 0
+    );
+    let has_names = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b);
+        s.contains("\"0\":\"circle\"") && s.contains("\"1\":\"square\"")
+    };
+    assert!(has_names(&std::fs::read(&ex_onnx.path).unwrap()));
+    for fmt in ["f16", "onnx"] {
+        let (_, b) = c.bytes(&format!("/api/models/{mid}/weights?format={fmt}")).await;
+        assert!(!b.is_empty() && (fmt != "onnx" || has_names(&b)));
+    }
+    assert!(c.get::<ModelEval>(&format!("/api/models/{mid}/eval")).await.images >= 1);
+    let tp: ThroughputTable = c.get("/api/system/throughput").await;
+    assert!(
+        tp.training.iter().all(|r| r.source != ThroughputSource::Measured)
+            && tp.inference.iter().all(|r| r.source != ThroughputSource::Measured)
+    );
+
+    // Tamper `folo.arch` to `"folo-n"` on a `folo2-n` checkpoint: `folo.config` still resolves `folo2-n`.
+    let src = std::fs::read(&ex_f16.path).unwrap();
+    let hlen = u64::from_le_bytes(src[..8].try_into().unwrap()) as usize;
+    let mut hdr: Value = serde_json::from_slice(&src[8..8 + hlen]).unwrap();
+    hdr["__metadata__"]["folo.arch"] = json!("folo-n");
+    let mut hb = serde_json::to_vec(&hdr).unwrap();
+    while !hb.len().is_multiple_of(8) {
+        hb.push(b' ');
+    }
+    std::fs::write(
+        mdir.join("tampered-v2.folo"),
+        [&(hb.len() as u64).to_le_bytes()[..], &hb, &src[8 + hlen..]].concat(),
+    )
+    .unwrap();
+    let tid = c
+        .get::<ModelList>("/api/models")
+        .await
+        .models
+        .into_iter()
+        .find(|m| m.name == "tampered-v2")
+        .unwrap()
+        .id;
+    assert_arch(&c, &tid, "folo2-n").await;
+    for w in [&mid, &tid] {
+        c.err_post("/api/runs", json!({ "dataset_id": ds.id, "weights": w, "epochs": 1, "batch": 4, "imgsz": 64, "compute": cloud }), 400, "invalid_config").await;
+    }
+
+    let long: Run = c.post("/api/runs", run_cfg("real-v2-resume", 200)).await;
+    c.wait_run(&long.id, RUN_TIMEOUT, |r| r.epoch >= 1).await;
+    c.run_stop(&long.id).await;
+    let stopped_ep = c.wait_run(&long.id, RUN_TIMEOUT, |r| r.status == RunStatus::Stopped).await.epoch;
+    c.err_posts(
+        "/api/runs",
+        &[
+            (json!({ "resume_run_id": long.id, "arch": "folo-n" }), 400, "invalid_config", ""),
+            (json!({ "resume_run_id": long.id, "compute": cloud }), 400, "invalid_config", ""),
+        ],
+    )
+    .await;
+    assert_eq!(
+        c.post::<Run>("/api/runs", json!({ "resume_run_id": long.id, "arch": "folo2-n" })).await.id,
+        long.id
+    );
+    c.wait_run(&long.id, RUN_TIMEOUT, |r| r.epoch > stopped_ep).await;
+    c.run_stop(&long.id).await;
+    c.wait_run(&long.id, RUN_TIMEOUT, |r| {
+        !matches!(r.status, RunStatus::Queued | RunStatus::Running | RunStatus::Stopping)
+    })
+    .await;
+    store.shutdown();
+}
+
+// --- Mock cloud over HTTP ---
+
+#[tokio::test]
+async fn the_mock_cloud_has_a_connection_offers_and_a_finished_cloud_run() {
+    let (_, app) = mock_cloud(MockCloud::On);
+    assert!(
+        app.get::<Value>("/api/system").await["features"].as_array().unwrap().iter().any(|f| f == "cloud")
+    );
+    let p: Value = app.get("/api/cloud/providers").await;
+    assert_eq!(
+        p["providers"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["runpod", "remote"]
+    );
+
+    let c = &app.get::<Value>("/api/cloud/connections").await["connections"][0];
+    assert_eq!(
+        (c["id"].as_str(), c["account"].as_str(), c["balance_usd"].as_f64()),
+        (Some("cc_4d2a"), Some("you@example.com"), Some(42.17))
+    );
+    let offers_v: Value = app.get("/api/cloud/connections/cc_4d2a/offers").await;
+    let offers = offers_v["offers"].as_array().unwrap();
+    assert_eq!(offers.iter().filter(|o| o["availability"] == "none").count(), 1);
+    let prices: Vec<f64> = offers.iter().map(|o| o["price_per_hour"].as_f64().unwrap()).collect();
+    assert!(prices.windows(2).all(|w| w[0] <= w[1]), "cheapest first: {prices:?}");
+
+    let connect = |key: &str| json!({ "provider": "runpod", "values": { "api_key": key } });
+    app.err_post("/api/cloud/connections", connect("rpa_bad_key"), 422, "cloud_auth_failed").await;
+    let made: Value = app.created("/api/cloud/connections", connect("rpa_0123456789wxyz")).await;
+    assert_eq!(
+        (made["name"].as_str(), made["values"]["api_key"].as_str()),
+        (Some("RunPod 2"), Some("••••wxyz"))
+    );
+    app.del(&format!("/api/cloud/connections/{}", made["id"].as_str().unwrap())).await;
+
+    let run: Value = app.get("/api/runs/run_3c01").await;
+    assert_eq!(
+        (
+            run["status"].as_str(),
+            run["config"]["compute"]["connection_id"].as_str(),
+            &run["cloud"]["phase"],
+            &run["cloud"]["ended_in"]
+        ),
+        (Some("completed"), Some("cc_4d2a"), &json!("released"), &json!("collecting"))
+    );
+    assert!(run["cloud"]["cost_usd"].as_f64().unwrap() > 0.0);
+    let i = &app.get::<Value>("/api/cloud/instances").await["instances"][0];
+    assert_eq!(
+        (i["run_id"].as_str(), i["status"].as_str(), &i["cost_usd"]),
+        (Some("run_3c01"), Some("terminated"), &run["cloud"]["cost_usd"])
+    );
+
+    let est: Value = app.post_ok("/api/runs/estimate", json!({ "dataset_id": "ds_5a1e", "compute": { "connection_id": "cc_4d2a", "offer_id": "NVIDIA GeForce RTX 4090@secure" } })).await;
+    assert_eq!((est["device"].as_str(), &est["cost"]["max_usd"]), (Some("cloud"), &json!(8.28)));
+}
+
+#[tokio::test]
+async fn a_mock_cloud_run_hands_over_and_fails_when_its_instance_is_terminated() {
+    let (store, app) = mock_cloud(MockCloud::On);
+    let compute = json!({ "connection_id": "cc_4d2a", "offer_id": "NVIDIA RTX A4000@community" });
+    let run: Value =
+        app.created("/api/runs", json!({ "dataset_id": "ds_5a1e", "epochs": 3, "compute": compute })).await;
+    let id = run["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (run["status"].as_str(), run["cloud"]["phase"].as_str(), run["queue_position"].is_null()),
+        (Some("queued"), Some("provisioning"), true)
+    );
+
+    let (mut sub, mut phases) = (store.subscribe(&id).unwrap(), Vec::new());
+    let mut next_phase = async |want: CloudPhase| {
+        store.pass_time(Duration::from_secs_f64(PHASE_S));
+        while phases.last() != Some(&want) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.events.recv()).await.unwrap().unwrap();
+            if let RunEvent::Cloud(c) = ev
+                && phases.last() != Some(&c.phase)
+            {
+                phases.push(c.phase);
+            }
+        }
+        app.get::<Value>(&format!("/api/runs/{id}")).await
+    };
+    next_phase(CloudPhase::Booting).await;
+    let syncing = next_phase(CloudPhase::Syncing).await;
+    assert_eq!(
+        (&syncing["status"], &syncing["cloud"]["phase"], &syncing["cloud"]["progress"]["total_bytes"]),
+        (&json!("queued"), &json!("syncing"), &json!(48_000_000))
+    );
+    let training = next_phase(CloudPhase::Training).await;
+    assert_eq!((&training["status"], &training["cloud"]["phase"]), (&json!("running"), &json!("training")));
+    assert!(
+        phases.ends_with(&[CloudPhase::Booting, CloudPhase::Syncing, CloudPhase::Training]),
+        "{phases:?}"
+    );
+    assert!(
+        app.get::<Value>(&format!("/api/runs/{id}/logs"))
+            .await
+            .to_string()
+            .contains("launching RTX A4000 at RunPod")
+    );
+
+    let i = &app.get::<Value>("/api/cloud/instances").await["instances"][0];
+    assert_eq!((i["run_id"].as_str(), i["status"].as_str()), (Some(id.as_str()), Some("running")));
+    app.err_del("/api/cloud/connections/cc_4d2a", 409, "connection_in_use").await;
+    let ended: Value =
+        app.ok(empty_req("DELETE", &format!("/api/cloud/instances/{}", i["id"].as_str().unwrap()))).await;
+    assert_eq!(ended["status"].as_str(), Some("terminated"));
+    let lost = wait_async(&format!("run {id} failed"), Duration::from_secs(30), || async {
+        let r: Value = app.get(&format!("/api/runs/{id}")).await;
+        (r["status"] == "failed").then_some(r)
+    })
+    .await;
+    assert_eq!(
+        (lost["error_code"].as_str(), lost["cloud"]["phase"].as_str(), lost["cloud"]["ended_in"].as_str()),
+        (Some("cloud_instance_lost"), Some("released"), Some("training"))
+    );
+    app.err_del("/api/cloud/instances/ci_none", 404, "instance_not_found").await;
+    app.err_post(
+        "/api/runs",
+        json!({ "dataset_id": "ds_5a1e", "device": "cpu", "compute": compute }),
+        400,
+        "invalid_config",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn folo_mock_cloud_none_and_off() {
+    assert_eq!(
+        (MockCloud::parse("NONE"), MockCloud::parse("off"), MockCloud::parse("")),
+        (MockCloud::NoConnection, MockCloud::Off, MockCloud::On)
+    );
+    let (store, app) = mock_cloud(MockCloud::NoConnection);
+    assert!(
+        store.cloud_connections().unwrap().is_empty()
+            && app.get::<Value>("/api/runs/run_3c01").await["cloud"]["phase"] == "released"
+    );
+    let (store, app) = mock_cloud(MockCloud::Off);
+    assert!(!store.features().contains(&"cloud"));
+    app.err_get("/api/cloud/providers", 501, "not_implemented").await;
+    let run: Value = app.get("/api/runs/run_3c01").await;
+    assert!(run.get("cloud").is_none() && run["config"].get("compute").is_none(), "{run}");
 }
