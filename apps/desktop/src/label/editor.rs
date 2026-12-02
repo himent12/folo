@@ -171,9 +171,13 @@ pub fn clamp_box_coords(
     {
         return None;
     }
+    let (x1, x2) = (p0.0.min(p1.0).clamp(0.0, img_w), p0.0.max(p1.0).clamp(0.0, img_w));
+    let (y1, y2) = (p0.1.min(p1.1).clamp(0.0, img_h), p0.1.max(p1.1).clamp(0.0, img_h));
+    if (x2 - x1) < MIN_BOX_PX || (y2 - y1) < MIN_BOX_PX {
+        return None;
+    }
     let r = |v: f32| (v * 10.0).round() / 10.0;
-    let (x1, x2) = (r(p0.0.min(p1.0).clamp(0.0, img_w)), r(p0.0.max(p1.0).clamp(0.0, img_w)));
-    let (y1, y2) = (r(p0.1.min(p1.1).clamp(0.0, img_h)), r(p0.1.max(p1.1).clamp(0.0, img_h)));
+    let (x1, y1, x2, y2) = (r(x1), r(y1), r(x2), r(y2));
     ((x2 - x1) >= MIN_BOX_PX && (y2 - y1) >= MIN_BOX_PX).then_some((x1, y1, x2, y2))
 }
 
@@ -647,6 +651,8 @@ mod tests {
         for (p0, p1, w) in [
             ((10.0, 10.0), (13.0, 50.0), 640.0),
             ((10.0, 10.0), (50.0, 13.5), 640.0),
+            ((10.04, 10.0), (13.96, 20.0), 640.0),
+            ((10.0, 10.04), (20.0, 13.96), 640.0),
             ((f32::NAN, 10.0), (50.0, 50.0), 640.0),
             ((10.0, 10.0), (50.0, f32::INFINITY), 640.0),
             ((10.0, 10.0), (50.0, 50.0), 2.0),
@@ -753,6 +759,7 @@ mod tests {
         assert_eq!(ed.draft, vec![b_remote]);
         assert!(!ed.changed_elsewhere);
         ed.add_box(bb(1, 200.0, 200.0, 300.0, 300.0));
+        assert!(ed.is_dirty());
         let remote_v2 = vec![b0, b_remote];
         ed.sync_image("lb_1", &sample_image("li_1", remote_v2.clone()), 3, false);
         assert!(
@@ -779,8 +786,8 @@ mod tests {
         ));
         ed.update_transform((220.0, 210.0), (220.0, 210.0));
         assert_eq!(
-            (ed.finish_transform(640.0, 480.0), ed.draft[0]),
-            (Some(0), bb(0, 70.0, 70.0, 220.0, 210.0))
+            (ed.finish_transform(640.0, 480.0), ed.draft[0], ed.undo.len()),
+            (Some(0), bb(0, 70.0, 70.0, 220.0, 210.0), 2)
         );
         assert!(ed.begin_transform(0, (70.0, 70.0), (70.0, 70.0), TransformKind::Resize(ResizeHandle::Nw)));
         ed.update_transform((10.0, 10.0), (10.0, 10.0));

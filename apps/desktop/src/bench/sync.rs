@@ -412,7 +412,7 @@ impl FoloApp {
             Route::Bench(_) => b.tab = BenchTab::Leaderboard,
             _ => {}
         }
-        if b.sort_bench != open {
+        if open.is_none() || b.sort_bench != open {
             b.leaderboard_sort = None;
             b.sort_bench = open;
         }

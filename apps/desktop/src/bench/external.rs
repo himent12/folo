@@ -449,7 +449,10 @@ pub fn upload_external_predictions(
             },
             Err(e) => return Err(e),
         };
-        check_cancel()?;
+        if let Err(e) = check_cancel() {
+            let _ = api.delete_bench_entry(bench_id, &eid);
+            return Err(e);
+        }
         Ok(done)
     })();
     if result.is_err() {
@@ -725,5 +728,101 @@ impl FoloApp {
             },
         );
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::api::mock::MockBackend;
+    use crate::app::test_helpers::delegate_backend_core;
+
+    struct CancelDuringFinishBackend {
+        inner: MockBackend,
+        cancel: Arc<AtomicBool>,
+        delete_calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for CancelDuringFinishBackend {
+        delegate_backend_core!();
+        fn health(&self) -> ApiResult<Health> {
+            self.inner.health()
+        }
+        fn system(&self) -> ApiResult<SystemResponse> {
+            self.inner.system()
+        }
+        fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult> {
+            self.inner.export_model(id, fmt)
+        }
+        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> {
+            self.inner.start_bench_entry(id, req)
+        }
+        fn send_bench_predictions(
+            &self,
+            id: &str,
+            entry_id: &str,
+            req: &BenchPredictions,
+        ) -> ApiResult<BenchEntry> {
+            self.inner.send_bench_predictions(id, entry_id, req)
+        }
+        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
+            let done = self.inner.finish_bench_entry(id, entry_id)?;
+            self.cancel.store(true, Ordering::Relaxed);
+            Ok(done)
+        }
+        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
+            self.inner.stop_bench_entry(id, entry_id)
+        }
+        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> {
+            if self.delete_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(ApiError {
+                    status: Some(503),
+                    ..ApiError::new("server_unreachable", "Transient delete failure")
+                });
+            }
+            self.inner.delete_bench_entry(id, entry_id)
+        }
+    }
+
+    #[test]
+    fn multipart_cancel_during_finish_retries_delete_on_transient_failure() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let backend = CancelDuringFinishBackend {
+            inner: MockBackend::new(4200, true),
+            cancel: cancel.clone(),
+            delete_calls: delete_calls.clone(),
+        };
+        let bench = backend.inner.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();
+        let imgs = backend.inner.bench_images(&bench.id, 0, 1000, None).unwrap().images;
+        let preds: Vec<_> = imgs
+            .iter()
+            .map(|im| BenchPrediction {
+                image: im.id.clone(),
+                condition: None,
+                severity: None,
+                boxes: vec![BenchDetection { class: 0, score: 0.85, x1: 8.0, y1: 8.0, x2: 32.0, y2: 32.0 }],
+            })
+            .collect();
+        assert!(parts_of(&preds, &bench.plan, 256).len() > 1);
+
+        let err = upload_external_predictions(
+            &backend,
+            &bench.id,
+            "cancel-during-finish".into(),
+            true,
+            &bench.plan,
+            &preds,
+            256,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(delete_calls.load(Ordering::Relaxed), 2);
+        assert!(
+            backend.inner.bench_entries(&bench.id).unwrap().iter().all(|e| e.name != "cancel-during-finish")
+        );
     }
 }
