@@ -16,18 +16,18 @@ Related: [Studio's README](../README.md) (the app built on it, and how to add a 
 | Path | What it holds |
 |---|---|
 | `runtime/` | The runtime, imported as `fw` (`runtime/index.ts`, the public exports) |
-| `runtime/core.ts`, `links.ts`, `context.ts`, `flushOrder.ts` | Signals, lazy computeds, effects, the owner tree, dependency links, context, the scheduler and tree-order job sorting without per-job path allocations |
-| `runtime/dom.ts` | Cloned templates, `insert` with the keyed list reconciler, attribute, property, class and style setters |
+| `runtime/core.ts`, `graph.ts` | Signals, lazy computeds, effects, the owner tree, context, dependency links, the scheduler and tree-order job sorting without per-job path allocations |
+| `runtime/dom.ts` | Cloned templates, outros, `insert` with the keyed list reconciler, `render` mounting, and text runs |
+| `runtime/attrs.ts` | Attribute, property, class and style setters, `{...spread}`, `ref`, `use:`, and `bind:` |
 | `runtime/events.ts` | Delegated events (one listener per type on each render root and the document) and direct ones |
 | `runtime/flow.ts` | `Show`, `For`, `Index`, `Switch`/`Match`, `Key`, `Dynamic`, `Portal` |
 | `runtime/component.ts` | Components and props helpers (`mergeProps`, `splitProps`, `defaults`, `bindable`, `field`) |
-| `runtime/bind.ts`, `spread.ts`, `text.ts` | `ref`, `use:` and `bind:`; `{...spread}` on an element; text runs |
-| `runtime/reactivity.ts` | `deep`, `ReactiveMap`, `ReactiveSet`, `MediaQuery` |
-| `runtime/transition.ts`, `tween.ts` | Transitions (`fade`, `fly`, easings) and `Tween` |
-| `runtime/icon.ts`, `render.ts`, `names.ts` | Lucide icons as components; `render`; names the compiler and the runtime share |
+| `runtime/reactivity.ts` | `deep`, `ReactiveMap`, `ReactiveSet`, `MediaQuery`, `createSubscriber` |
+| `runtime/motion.ts` | Transitions (`fade`, `fly`, easings) and `Tween` |
+| `runtime/icon.ts`, `names.ts` | Lucide icons as components; event-name helpers shared by the compiler and runtime |
 | `runtime/internal.ts` | `fw/internal`: what compiled JSX calls, not for application code |
 | `compiler/index.ts` | The Vite plugin `fw()`: compiles `.tsx`, serves each file's scoped CSS and the `$icons/<name>` modules |
-| `compiler/jsx.ts`, `templates.ts`, `ast.ts`, `html.ts` | The JSX transform (oxc-parser + magic-string, exact source maps), template emission/deduplication, and AST/HTML helpers |
+| `compiler/jsx.ts`, `ast.ts` | The JSX transform (oxc-parser + magic-string, exact source maps), template emission/deduplication, and AST/HTML helpers |
 | `compiler/css.ts` | Scoped CSS (postcss + postcss-selector-parser, mirrors Svelte 5's analyzer and transformer) |
 | `jsx.d.ts`, `icons.d.ts` | JSX types (Svelte 5's element attribute types from `vendor/`, plus fw's directives); `$icons/*` |
 | `icons/` | `lucide.json`, the icon data the plugin builds `$icons/<name>` from, and its licence |
@@ -180,7 +180,7 @@ trailing `:global` unscoped, `:is/:where/:has` arguments scoped like the selecto
 (and nothing nested inside them), `@keyframes` names prefixed (`-global-` opts out) and `animation(-name)` following.
 
 Until Studio left Svelte, a test compiled every `<style>` of every `.svelte` file of the app with the Svelte compiler
-and with ours: 171 files, 3,950 selectors, all identical in text and specificity. `compiler/css.test.ts` keeps each
+and with ours: 171 files, 3,950 selectors, all identical in text and specificity. `compiler/compiler.test.ts` keeps each
 rule of that scoping as Svelte 5 printed it. By design we keep selectors Svelte drops as unused (we do not see the
 elements); they are scoped, so they cannot match outside the file.
 
@@ -198,12 +198,12 @@ import { ... } from 'fw';
 | Effects | `effect(fn)` (after DOM updates; `fn` may return a cleanup) · `effect.pre(fn)` · `renderEffect` (internal) · `onMount` · `onCleanup` / `onDestroy` · `untrack` · `isTracking` | `runtime/core.ts` |
 | Scheduling | `flush()` (≙ `flushSync`) · `tick()` · `batch(fn)` | `runtime/core.ts` |
 | Ownership | `createRoot((dispose) => …, parent?)` · `getOwner` · `runWithOwner` · `dispose` · `memo` | `runtime/core.ts` |
-| Context | `setContext` · `getContext` · `hasContext` · `createContext(default)` | `runtime/context.ts` |
+| Context | `setContext` · `getContext` · `hasContext` · `createContext(default)` | `runtime/core.ts` |
 | Components | `Component<P>` · `ComponentProps<C>` · `ElementProps<'button'>` · `defaults(props, {...})` · `splitProps(props, keys)` · `mergeProps(...)` · `bindable(props, key, fallback?)` · `field(obj, key)` · `createUniqueId()` (`propsId`) | `runtime/component.ts`; `ElementProps`: `runtime/index.ts` |
 | Control flow | `<Show when keyed? fallback>` · `<For each key? fallback>{(item, i) => …}` · `<Index each fallback>` · `<Switch fallback><Match when>` · `<Key when>` · `<Dynamic component={tagOrComponent} …>` · `<Portal mount?>` | `runtime/flow.ts` |
-| DOM | `render(() => <App />, el)` → unmount · `on(target, type, fn)` · `onWindow` · `onDocument` · `clsx` | `runtime/render.ts`, `runtime/events.ts`, `runtime/dom.ts` |
+| DOM | `render(() => <App />, el)` → unmount · `on(target, type, fn)` · `onWindow` · `onDocument` · `clsx` | `runtime/dom.ts`, `runtime/events.ts`, `runtime/attrs.ts` |
 | Reactivity utils | `MediaQuery` / `mediaQuery(q)` (`.current`) · `ReactiveMap` · `ReactiveSet` · `createSubscriber` | `runtime/reactivity.ts` |
-| Motion | `fade` · `fly` · `linear` · `cubicOut` · `cubicInOut` · `Tween` | `runtime/transition.ts`, `runtime/tween.ts` |
+| Motion | `fade` · `fly` · `linear` · `cubicOut` · `cubicInOut` · `Tween` | `runtime/motion.ts` |
 | Styles | `` css`...` `` (compile-time) | `runtime/index.ts` (the marker), `compiler/css.ts` |
 | Icons | `import X from '$icons/x'` (lucide, from @lucide/svelte's data) · `IconComponent` | `runtime/icon.ts`, `compiler/index.ts` |
 | JSX attributes | `class` · `class:x` · `style` (string or object) · `style:prop` · `on<event>` / `on<event>capture` · `ref` · `use:action` / `use` · `bind:value/checked/group/open/this/clientWidth/clientHeight/offsetWidth/offsetHeight` · `transition:` / `in:` / `out:` · `{...spread}` · `innerHTML` | types `jsx.d.ts`; compiled by `compiler/jsx.ts` |

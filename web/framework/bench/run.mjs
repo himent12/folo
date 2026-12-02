@@ -1,5 +1,4 @@
 // fw on the js-framework-benchmark operations, in headless Chrome (playwright-core), production build.
-//   node framework/bench/run.mjs [--no-build] [--runs 15]
 import { execFileSync } from 'node:child_process';
 import { createReadStream, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -8,11 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const web = join(here, '..', '..');
-const dist = join(here, 'dist');
+const web = join(here, '..', '..'), dist = join(here, 'dist');
 const RUNS = process.argv.includes('--runs') ? Number(process.argv[process.argv.indexOf('--runs') + 1]) : 15;
-const WARMUP = 3;
-const REPEAT = 400;
+const WARMUP = 3, REPEAT = 400;
 
 if (!process.argv.includes('--no-build')) {
   execFileSync(process.execPath, [join(web, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '-c', join(here, 'vite.config.ts'), '--logLevel', 'warn'], { cwd: web, stdio: 'inherit' });
@@ -29,10 +26,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--js-flags=--expose-gc'] }).catch(() => chromium.launch({ headless: true }));
 
-const median = (xs) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
+const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
 
 async function withPage(setup, fn) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -42,9 +36,7 @@ async function withPage(setup, fn) {
     await p.waitForFunction(() => window.bench !== undefined);
     for (const [n, x] of setup) await p.evaluate(([op, arg]) => (window.bench[op](arg), document.body.offsetHeight), [n, x]);
     return await fn(p, context);
-  } finally {
-    await context.close();
-  }
+  } finally { await context.close(); }
 }
 
 const OPS = [
@@ -85,27 +77,17 @@ const repeated = [];
 for (const [name, op] of [['swap rows', ['swapRows']], ['select row', ['select', -1]], ['update every 10th row', ['update']], ['remove row', ['remove', 10]]]) {
   const all = [];
   for (let k = 0; k < 6; k++) {
-    all.push(
-      await withPage([], (p) =>
-        p.evaluate(
-          ([[n, x], times]) => {
-            const arg = (i) => (x === -1 ? i % 1000 : x);
-            const run = (layout) => {
-              window.bench.run();
-              void document.body.offsetHeight;
-              const t0 = performance.now();
-              for (let i = 0; i < times; i++) {
-                window.bench[n](arg(i));
-                if (layout) void document.body.offsetHeight;
-              }
-              return (performance.now() - t0) / times;
-            };
-            return [run(false), run(true)];
-          },
-          [op, REPEAT],
-        ),
-      ),
-    );
+    all.push(await withPage([], (p) => p.evaluate(([[n, x], times]) => {
+      const arg = (i) => (x === -1 ? i % 1000 : x);
+      const run = (layout) => {
+        window.bench.run();
+        void document.body.offsetHeight;
+        const t0 = performance.now();
+        for (let i = 0; i < times; i++) { window.bench[n](arg(i)); if (layout) void document.body.offsetHeight; }
+        return (performance.now() - t0) / times;
+      };
+      return [run(false), run(true)];
+    }, [op, REPEAT])));
   }
   const r = [median(all.map((x) => x[0])), median(all.map((x) => x[1]))];
   repeated.push([name, r]);
@@ -119,18 +101,12 @@ for (const [name, setup] of [
   ['10,000 rows', [['runLots']]],
   ['1,000 rows created and cleared 5x', Array.from({ length: 5 }, () => [['run'], ['clear']]).flat()],
 ]) {
-  const f = median(
-    await Promise.all(
-      [0, 1, 2].map(() =>
-        withPage(setup, async (p, ctx) => {
-          const cdp = await ctx.newCDPSession(p);
-          await cdp.send('HeapProfiler.collectGarbage');
-          await cdp.send('HeapProfiler.collectGarbage');
-          return (await cdp.send('Runtime.getHeapUsage')).usedSize / 1024 / 1024;
-        }),
-      ),
-    ),
-  );
+  const f = median(await Promise.all([0, 1, 2].map(() => withPage(setup, async (p, ctx) => {
+    const cdp = await ctx.newCDPSession(p);
+    await cdp.send('HeapProfiler.collectGarbage');
+    await cdp.send('HeapProfiler.collectGarbage');
+    return (await cdp.send('Runtime.getHeapUsage')).usedSize / 1024 / 1024;
+  }))));
   memory.push([name, f]);
   console.log(`heap ${name.padEnd(34)} ${f.toFixed(2).padStart(6)} MB`);
 }
@@ -138,10 +114,7 @@ for (const [name, setup] of [
 await browser.close();
 server.close();
 
-const printTable = (head, list, fmt) => {
-  console.log(`\n${head}`);
-  for (const [n, v] of list) console.log(`| ${n} | ${fmt(v)} |`);
-};
+const printTable = (head, list, fmt) => { console.log(`\n${head}`); for (const [n, v] of list) console.log(`| ${n} | ${fmt(v)} |`); };
 printTable(`| operation (median of ${RUNS}, ms) | total | script |\n|---|---:|---:|`, rows, (f) => `${f[0].toFixed(2)} | ${f[1].toFixed(2)}`);
 printTable(`| JS heap after GC (MB) | fw |\n|---|---:|`, memory, (f) => f.toFixed(2));
 printTable(`| small operation, mean of ${REPEAT} on 1k rows (ms) | script | + layout |\n|---|---:|---:|`, repeated, (f) => `${f[0].toFixed(3)} | ${f[1].toFixed(3)}`);

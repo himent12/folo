@@ -416,7 +416,7 @@ css`
 ```
 - The compiler extracts it, scopes it exactly as Svelte 5 does (same `:global`, nesting, `:is/:where/:has/:not`,
   `@keyframes` and specificity rules; every selector of every component of the app was checked against the Svelte
-  compiler before the switch, `framework/compiler/css.test.ts` keeps the rules), and removes the call. One per file,
+  compiler before the switch, `framework/compiler/compiler.test.ts` keeps the rules), and removes the call. One per file,
   top level, no `${}`.
 - Inside the template literal escape three things the way JS needs: `` ` `` → `` \` ``, `${` → `\${`, `\` → `\\`
   (CSS comments with backticks are common). The compiler undoes the escapes, so the CSS is what you wrote.

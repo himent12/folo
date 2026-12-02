@@ -1,5 +1,4 @@
-// The fw Vite plugin: compiles JSX in `.tsx` files, scopes `css\`...\`` as virtual `.fw.css` modules,
-// and serves vendored lucide icons as `$icons/<name>` modules.
+// fw Vite plugin: compiles `.tsx` JSX, scopes `css\`...\`` as virtual `.fw.css` modules, and serves `$icons/<name>`.
 
 import { existsSync, readFileSync as read, realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
@@ -11,10 +10,10 @@ import { transformJsx } from './jsx.ts';
 export { scopeCss, specificity } from './css.ts';
 export { transformJsx } from './jsx.ts';
 
-/** The prefix of every scope class (`fw-1x2y3z`). */
+/** Prefix of every scope class (`fw-1x2y3z`). */
 export const SCOPE_PREFIX = 'fw-';
 
-/** The scope class of a file: a short, stable FNV-1a hash of its path relative to the app root. */
+/** Stable FNV-1a scope class of `file` relative to `root`. */
 export function scopeClass(file: string, root: string): string {
   const rel = relative(root, file).replace(/\\/g, '/');
   let h = 0x811c9dc5;
@@ -25,11 +24,8 @@ export function scopeClass(file: string, root: string): string {
 const realCache = new Map<string, string | null>();
 function realCase(file: string): string | null {
   if (!realCache.has(file)) {
-    try {
-      realCache.set(file, basename(realpathSync.native(file)));
-    } catch {
-      realCache.set(file, null);
-    }
+    try { realCache.set(file, basename(realpathSync.native(file))); }
+    catch { realCache.set(file, null); }
   }
   return realCache.get(file)!;
 }
@@ -37,10 +33,7 @@ function realCase(file: string): string | null {
 const CSS_QUERY = '.fw.css';
 const ICON = '\0fw-icon:';
 
-export interface FwOptions {
-  /** Files to compile (default: every `.tsx` outside node_modules). */
-  include?: (id: string) => boolean;
-}
+export interface FwOptions { include?: (id: string) => boolean }
 
 export function fw(options: FwOptions = {}): Plugin {
   let root = process.cwd();
@@ -52,7 +45,6 @@ export function fw(options: FwOptions = {}): Plugin {
     const file = id.slice(0, -CSS_QUERY.length);
     return isAbsolute(file) && existsSync(file) ? file : resolve(root, '.' + file).split('\\').join('/');
   };
-
   const compile = (code: string, file: string) => {
     const scope = scopeClass(file, root);
     const out = transformJsx(code, file, { scope });
@@ -64,21 +56,16 @@ export function fw(options: FwOptions = {}): Plugin {
   return {
     name: 'fw',
     enforce: 'pre',
-    configResolved(config) {
-      root = config.root;
-    },
-    async resolveId(id, importer, options) {
+    configResolved(config) { root = config.root; },
+    async resolveId(id, importer, opts) {
       if (id.startsWith('$icons/')) return ICON + id.slice('$icons/'.length);
       if (id.endsWith(CSS_QUERY)) return cssFile(id) + CSS_QUERY;
       if (!importer || importer.includes('/node_modules/') || !(id.startsWith('./') || id.startsWith('../') || id.startsWith('$lib'))) return undefined;
-      const r = await this.resolve(id, importer, { ...options, skipSelf: true });
+      const r = await this.resolve(id, importer, { ...opts, skipSelf: true });
       if (!r || r.external) return r;
-      const file = r.id.split('?')[0]!;
-      const real = realCase(file);
-      const want = basename(id);
+      const file = r.id.split('?')[0]!, real = realCase(file), want = basename(id);
       if (real !== null && basename(file) !== real && real.toLowerCase() === basename(file).toLowerCase()) {
-        const prefix = id.slice(0, id.length - want.length);
-        const ext = real.slice(real.lastIndexOf('.'));
+        const prefix = id.slice(0, id.length - want.length), ext = real.slice(real.lastIndexOf('.'));
         this.error(
           `fw: "${id}" in ${relative(root, importer)} resolves to ${real} (the disk ignores case).` +
             ` Import the file you mean with its extension (e.g. "${prefix}${want}.tsx"), or "${prefix}${real.slice(0, -ext.length)}" for ${real}.`,
@@ -110,8 +97,7 @@ export function fw(options: FwOptions = {}): Plugin {
       const file = id.split('?')[0]!;
       if (file !== id || !include(file)) return undefined;
       const out = compile(code, file);
-      if (out.css === undefined) return { code: out.code, map: out.map };
-      return { code: `${out.code}\nimport ${JSON.stringify(file + CSS_QUERY)};\n`, map: out.map };
+      return out.css === undefined ? { code: out.code, map: out.map } : { code: `${out.code}\nimport ${JSON.stringify(file + CSS_QUERY)};\n`, map: out.map };
     },
   };
 }

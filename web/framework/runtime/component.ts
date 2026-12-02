@@ -1,6 +1,4 @@
-// Components and props. A component is a plain function `(props) => JSX.Element`, run once. Its props object has
-// getters for dynamic values (the compiler emits them), so reading `props.x` where it is used tracks it; never
-// destructure props at the top of a component (that reads them once). These helpers keep the getters intact.
+// Components and live props helpers (`mergeProps`, `splitProps`, `defaults`, `bindable`, `field`, `propMemo`, `propJsx`).
 
 import { computed, memo, onCleanup, propOwners, propScope, runComponent, runWithOwner, signal, untrack, type Owner, type Reader, type Signal } from './core';
 
@@ -23,8 +21,10 @@ export const PROXY = Symbol('fw.props');
 const DEEP = Symbol.for('fw.deep');
 const MEMOS = Symbol('fw.memos');
 const JSX_MEMOS = Symbol('fw.jsxMemos');
-
+const hasOwn = Object.prototype.hasOwnProperty;
 const isInternal = (k: PropertyKey) => k === MEMOS || k === JSX_MEMOS;
+const descriptor = (obj: object, key: PropertyKey) => Reflect.getOwnPropertyDescriptor(obj, key);
+const resolve = (s: Source) => (typeof s === 'function' ? s() : s);
 
 /** Internal: whether `o` is a reactive proxy (`mergeProps`, `splitProps`, `defaults`, `deep`, or custom prototype). */
 export function isProxy(o: AnyProps): boolean {
@@ -38,16 +38,6 @@ function setDataProp(target: AnyProps, key: PropertyKey, value: unknown, define 
   else Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
-function resolve(s: Source): AnyProps | null | undefined | false {
-  return typeof s === 'function' ? s() : s;
-}
-
-/** The descriptor `obj[key]` reads through (walking the prototype chain is not needed: props are own properties). */
-function descriptor(obj: object, key: PropertyKey): PropertyDescriptor | undefined {
-  return Reflect.getOwnPropertyDescriptor(obj, key);
-}
-
-/** The nearest component owner reading through a props wrapper (`splitProps`, `defaults`, `mergeProps`). */
 let activePropOwner: Owner | null = null;
 
 function readFrom(wrapper: object, src: AnyProps, key: PropertyKey): unknown {
@@ -55,21 +45,14 @@ function readFrom(wrapper: object, src: AnyProps, key: PropertyKey): unknown {
   const o = propOwners.get(wrapper);
   if (o === undefined) return src[key as string];
   activePropOwner = o;
-  try {
-    return src[key as string];
-  } finally {
-    activePropOwner = null;
-  }
+  try { return src[key as string]; } finally { activePropOwner = null; }
 }
 
-/** A live descriptor for `src[key]`: a getter, and a setter only if `src` has one (a bound prop). */
 function live(src: AnyProps, key: PropertyKey, d = descriptor(src, key)): PropertyDescriptor {
   return {
     configurable: true,
     enumerable: true,
-    get(this: object) {
-      return readFrom(this, src, key);
-    },
+    get(this: object) { return readFrom(this, src, key); },
     set: d?.set ? (v: unknown) => (src[key as string] = v) : undefined,
   };
 }
@@ -90,24 +73,16 @@ function makeSignalView<T>(get: () => T, write: (v: T) => void): Signal<T> {
   return {
     get,
     peek: () => untrack(get),
-    set(v) {
-      write(typeof v === 'function' ? (v as (p: T) => T)(untrack(get)) : v);
-    },
+    set(v) { write(typeof v === 'function' ? (v as (p: T) => T)(untrack(get)) : v); },
   };
 }
 
 type Merged<T extends unknown[]> = T extends [infer A, ...infer R] ? Omit<NonFunction<A>, keyof Merged<R>> & Merged<R> : unknown;
 type NonFunction<A> = A extends () => infer O ? NonNullable<O> : NonNullable<A>;
 
-/**
- * Merges props objects; a later one wins for every key it has (even `undefined`, as with Svelte's spread). Getters and
- * setters are kept, so the result stays reactive and `$bindable` writes still reach the parent. A function source is
- * a reactive spread (`{...obj}` of a changing object): then the result is a proxy that re-reads it.
- */
+/** Merges props objects keeping getters/setters live; later sources win. */
 export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
-  let dynamic = false;
-  for (const s of sources) if (typeof s === 'function' || (s && (s as AnyProps)[PROXY])) dynamic = true;
-  if (!dynamic) {
+  if (!sources.some((s) => typeof s === 'function' || (s && (s as AnyProps)[PROXY]))) {
     const out: AnyProps = {};
     for (const s of sources) {
       if (!s) continue;
@@ -123,16 +98,8 @@ export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
     return undefined;
   };
   const proxy: AnyProps = new Proxy({} as AnyProps, {
-    get(_, key) {
-      if (key === PROXY) return true;
-      const s = find(key);
-      return s ? readFrom(proxy, s, key) : undefined;
-    },
-    set(_, key, value) {
-      const s = find(key);
-      if (s) s[key as string] = value;
-      return true;
-    },
+    get: (_, key) => { if (key === PROXY) return true; const s = find(key); return s ? readFrom(proxy, s, key) : undefined; },
+    set: (_, key, value) => { const s = find(key); if (s) s[key as string] = value; return true; },
     has: (_, key) => find(key) !== undefined,
     ownKeys() {
       const keys = new Set<PropertyKey>();
@@ -142,18 +109,12 @@ export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
       }
       return [...keys] as (string | symbol)[];
     },
-    getOwnPropertyDescriptor(_, key) {
-      const s = find(key);
-      return s ? live(s, key) : undefined;
-    },
+    getOwnPropertyDescriptor: (_, key) => { const s = find(key); return s ? live(s, key) : undefined; },
   });
   return proxy as Merged<T>;
 }
 
-/**
- * Splits props into objects with the listed keys and one with the rest (port of `let { a, b, ...rest } = $props()`).
- * Every part stays live: reads go through to `props`, and so do writes (`$bindable`).
- */
+/** Splits props into live objects with listed keys and one with the rest (port of `let { a, ...rest } = $props()`). */
 export function splitProps<T extends object, K extends readonly (keyof T)[]>(props: T, keys: K): [Pick<T, K[number]>, Omit<T, K[number]>];
 export function splitProps<T extends object, K1 extends readonly (keyof T)[], K2 extends readonly (keyof T)[]>(
   props: T,
@@ -191,19 +152,15 @@ export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]):
 
 type WithDefaults<T, D> = Omit<T, keyof D> & { [K in keyof D & keyof T]-?: Exclude<T[K], undefined> };
 
-/**
- * Props with fallbacks: `props.x` is `defaults.x` while the parent passes `undefined` (or nothing), as with
- * `let { x = 1 } = $props()`. Other keys pass through; writes go to the parent.
- */
+/** Props with fallbacks while `undefined` or omitted (port of `let { x = 1 } = $props()`). */
 export function defaults<T extends object, const D extends Partial<T>>(props: T, fallbacks: D): WithDefaults<T, D> {
-  const p = props as AnyProps;
-  const d = fallbacks as AnyProps;
+  const p = props as AnyProps, d = fallbacks as AnyProps;
   if (!isProxy(p) && !isProxy(d)) {
     const out: AnyProps = {};
     for (const key of Reflect.ownKeys(p)) {
       if (isInternal(key)) continue;
       const dp = descriptor(p, key)!;
-      const hasFallback = Object.prototype.hasOwnProperty.call(d, key);
+      const hasFallback = hasOwn.call(d, key);
       if (dp.get === undefined && dp.set === undefined) {
         if (dp.value !== undefined || !hasFallback) setDataProp(out, key, dp.value);
         else copyFallback(out, d, key);
@@ -211,17 +168,12 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
         Object.defineProperty(out, key, {
           configurable: true,
           enumerable: true,
-          get(this: object) {
-            const v = readFrom(this, p, key);
-            return v === undefined ? d[key as string] : v;
-          },
+          get(this: object) { const v = readFrom(this, p, key); return v === undefined ? d[key as string] : v; },
           set: dp.set ? (v: unknown) => (p[key as string] = v) : undefined,
         });
       } else Object.defineProperty(out, key, live(p, key, dp));
     }
-    for (const key of Reflect.ownKeys(d)) {
-      if (!isInternal(key) && !Object.prototype.hasOwnProperty.call(p, key)) copyFallback(out, d, key);
-    }
+    for (const key of Reflect.ownKeys(d)) if (!isInternal(key) && !hasOwn.call(p, key)) copyFallback(out, d, key);
     return out as WithDefaults<T, D>;
   }
   const read = (wrapper: object, key: PropertyKey) => {
@@ -238,80 +190,48 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
   return defProxy as WithDefaults<T, D>;
 }
 
-/**
- * A `$bindable` prop as a signal. Bound by the parent (`bind:value={sig}`): reads and writes go to the parent's
- * signal. Not bound: writes are local, until the parent's value changes (Svelte's semantics: any change, even back to
- * the value the write was made over). `fallback` stands in while the value is `undefined`.
- */
+/** A `$bindable` prop as a signal: forwards writes when bound, holds local writes until parent changes otherwise. */
 export function bindable<T extends object, K extends keyof T>(props: T, key: K, fallback?: Exclude<T[K], undefined>): Signal<Exclude<T[K], undefined>>;
 export function bindable<T extends object, K extends keyof T>(props: T, key: K): Signal<T[K]>;
 export function bindable(props: AnyProps, key: string, fallback?: unknown): Signal<unknown> {
   if (descriptor(props, key)?.set) {
     return makeSignalView(
-      () => {
-        const v = props[key];
-        return v === undefined ? fallback : v;
-      },
-      (v) => {
-        props[key] = v;
-      },
+      () => { const v = props[key]; return v === undefined ? fallback : v; },
+      (v) => { props[key] = v; },
     );
   }
-  // As Svelte's prop: a local write holds until the parent's value changes, whatever it changes to (A → B → A too).
-  // The parent's value is boxed anew each time what it reads changes, so a write holds while the box it was made over
-  // is the current one.
   const parent = computed(() => ({ v: props[key] }));
   const local = signal<{ v: unknown; over: { v: unknown } } | null>(null, { equals: false });
   return makeSignalView(
     () => {
-      const p = parent.get();
-      const l = local.get();
+      const p = parent.get(), l = local.get();
       return l !== null && l.over === p ? l.v : p.v === undefined ? fallback : p.v;
     },
     (v) => local.set({ v, over: parent.peek() }),
   );
 }
 
-/**
- * Internal: a component prop memoized as Svelte 5 memoizes non-trivial prop expressions (`$.derived`): the getter
- * reads a lazy computed, so the child sees a new value (and its effects re-run) only when the value changed.
- */
+/** Internal: memoizes a non-trivial component prop expression (`$.derived`). */
 export function propMemo(holder: object, key: string, fn: () => unknown): unknown {
   let memos = (holder as Record<symbol, Record<string, ReturnType<typeof computed>> | undefined>)[MEMOS];
   if (memos === undefined) Object.defineProperty(holder, MEMOS, { value: (memos = {}) });
   return (memos[key] ??= computed(fn)).get();
 }
 
-interface SiteRec {
-  run: number;
-  occ: number;
-  list: (Reader<unknown> | undefined)[];
-}
+interface SiteRec { run: number; occ: number; list: (Reader<unknown> | undefined)[] }
+interface JsxSlot { cond: Map<Owner | null, { reader: Reader<unknown>; claimedBy: object | null }>; bySite: WeakMap<object, SiteRec> }
 
-interface JsxSlot {
-  cond: Map<Owner | null, { reader: Reader<unknown>; claimedBy: object | null }>;
-  bySite: WeakMap<object, SiteRec>;
-}
-
-/** Runs `fn` with `activePropOwner` cleared so nested JSX props resolve against their own component owner. */
 function withoutPropOwner<T>(fn: () => T): T {
   if (activePropOwner === null) return fn();
   const prev = activePropOwner;
   activePropOwner = null;
-  try {
-    return fn();
-  } finally {
-    activePropOwner = prev;
-  }
+  try { return fn(); } finally { activePropOwner = prev; }
 }
 
 function nextSiteSlot(bySite: WeakMap<object, SiteRec>, key: object, runId: number): [SiteRec, number] {
   let rec = bySite.get(key);
   if (rec === undefined) bySite.set(key, (rec = { run: runId, occ: 0, list: [] }));
-  else if (rec.run !== runId) {
-    rec.run = runId;
-    rec.occ = 0;
-  }
+  else if (rec.run !== runId) { rec.run = runId; rec.occ = 0; }
   return [rec, rec.occ++];
 }
 
@@ -327,22 +247,13 @@ function mountSiteMemo(rec: SiteRec, idx: number, targetOwner: Owner | null, fn:
   return withoutPropOwner(() => created());
 }
 
-/**
- * Internal: a component prop whose expression directly evaluates JSX. Runs lazily inside a raw owning memo so:
- * - A presence check (`props.x ?` inside `cond`/`computed`) runs under the enclosing owner (never `null`) and is
- *   claimed by the first live insertion under that owner (no double-mount, no leaked effects).
- * - Distinct sibling insertions or multiple reads within one insertion (`[props.x, props.x]`) keep distinct DOM nodes.
- * - Reactive updates inside an insertion reuse its memo on the stable enclosing owner without double-mounting, and
- *   unsubscribed memos dispose their subtree when hidden.
- * - Returned functions (e.g. `flag ? <em /> : callback`) are preserved without eager invocation.
- */
+/** Internal: lazily memoizes a component prop that directly evaluates JSX, claiming cond checks and preserving distinct sites. */
 export function propJsx(holder: object, key: string, fn: () => unknown): unknown {
   let slots = (holder as Record<symbol, Record<string, JsxSlot | undefined> | undefined>)[JSX_MEMOS];
   if (slots === undefined) Object.defineProperty(holder, JSX_MEMOS, { value: (slots = {}) });
   const slot = (slots[key] ??= { cond: new Map(), bySite: new WeakMap() });
   const [target, site, runId, computedKey] = propScope();
 
-  // Read inside a non-owning computed / cond (`owner === null`): attach to the computed's creation owner or consuming component owner.
   if (site === null) {
     const compOwner = target ?? activePropOwner ?? propOwners.get(holder) ?? null;
     if (computedKey !== null) {
@@ -366,12 +277,10 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
     return withoutPropOwner(() => entry!.reader());
   }
 
-  // Read at a concrete insertion / effect / component site: track occurrence within each evaluation run.
   const [rec, idx] = nextSiteSlot(slot.bySite, site, runId);
   const existing = rec.list[idx];
   if (existing !== undefined) return withoutPropOwner(() => existing());
 
-  // Claim an unclaimed `cond()` memo from an enclosing owner so `props.x ? <div>{props.x}</div> : null` mounts once.
   if (slot.cond.size > 0) {
     for (let cur = target; cur !== null; cur = cur._parent) {
       const entry = slot.cond.get(cur);
@@ -380,12 +289,10 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
         entry.claimedBy = claim;
         rec.list[idx] = entry.reader;
         if (target !== null) {
-          runWithOwner(target, () => {
-            onCleanup(() => {
-              if (entry.claimedBy === claim) entry.claimedBy = null;
-              if (rec.list[idx] === entry.reader) rec.list[idx] = undefined;
-            });
-          });
+          runWithOwner(target, () => onCleanup(() => {
+            if (entry.claimedBy === claim) entry.claimedBy = null;
+            if (rec.list[idx] === entry.reader) rec.list[idx] = undefined;
+          }));
         }
         return withoutPropOwner(() => entry.reader());
       }
@@ -403,23 +310,14 @@ export function derive(fn: () => unknown): () => unknown {
 
 /** Internal: a `bind:name={sig}` on a component, as a getter/setter pair for `mergeProps`. */
 export function bound(name: string, sig: { get(): unknown; set(v: unknown): void }): AnyProps {
-  const out: AnyProps = {};
-  Object.defineProperty(out, name, { configurable: true, enumerable: true, get: () => sig.get(), set: (v) => sig.set(v) });
-  return out;
+  return Object.defineProperty({}, name, { configurable: true, enumerable: true, get: () => sig.get(), set: (v) => sig.set(v) });
 }
 
-/** A `{get, set}` view of `obj[key]` (for `bind:value={field(form, 'name')}` on a `deep` object or a props object). */
+/** A `{get, set}` view of `obj[key]` (for `bind:value={field(form, 'name')}`). */
 export function field<T extends object, K extends keyof T>(obj: T, key: K): Signal<T[K]> {
-  return makeSignalView(
-    () => obj[key],
-    (v) => {
-      obj[key] = v;
-    },
-  );
+  return makeSignalView(() => obj[key], (v) => { obj[key] = v; });
 }
 
 let uid = 1;
-/** A unique id per call (port of `$props.id()`; the same `c1`, `c2`, ... sequence Svelte hands out). */
-export function createUniqueId(): string {
-  return `c${uid++}`;
-}
+/** A unique id per call (port of `$props.id()`: `c1`, `c2`, ...). */
+export function createUniqueId(): string { return `c${uid++}`; }
