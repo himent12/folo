@@ -1,31 +1,18 @@
-// The reactive core: signals, lazy computeds, effects, the owner tree and the scheduler.
-//
-// Push-pull, glitch-free, in the style of Preact Signals / alien-signals: a write bumps the signal's version and pushes
-// a "maybe stale" mark down the graph; nothing recomputes until it is read (computeds) or flushed (effects), and then
-// each node pulls: it re-runs only if one of its sources' versions actually moved. Dependencies are doubly linked
-// `Link` nodes shared between a source's subscriber list and a target's source list; a re-run reuses the links it
-// read last time (no allocation in steady state) and unlinks the ones it stopped reading.
-//
-// Short internal names keep the runtime small (property names survive minification):
-//   Link:   _s source, _ps/_ns prev/next in the target's source list, _t target, _pt/_nt prev/next in the source's
-//           subscriber list, _v the source version seen, _rb the link to restore on the source after an evaluation.
-//   Source: _value, _version, _node (the link to the target being evaluated), _targets (head of subscriber list).
-//   Owner:  _parent, _prev/_next siblings, _first/_last children, _cleanups, _ctx (context map).
+// Reactive core: signals, lazy computeds, effects, the owner tree, component context, and the scheduler.
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { sortJobs } from './flushOrder';
 import {
   ATTACHED, cleanupSources, clearUpstreamNotified, DISPOSED, dropSourcesThrough, FRESH, HAS_ERROR,
   linkDependency, needsToRecompute, NOTIFIED, OUTDATED, OWNING, prepareSources, retainSources, RUNNING,
-  subscribeLink, TRACKING, unsubscribeLink, unsubscribeSources, unsubscribeTarget, USER,
+  sortJobs, subscribeLink, TRACKING, unsubscribeLink, unsubscribeSources, unsubscribeTarget, USER,
   type Link, type Source, type Target,
-} from './links';
+} from './graph';
 export { dropSourcesThrough };
 
 export type Equals<T> = false | ((a: T, b: T) => boolean);
 export interface SignalOptions<T> {
-  /** When the new value counts as unchanged (no update). Default `Object.is`; `false` notifies on every write. */
+  /** When the new value counts as unchanged (default `Object.is`; `false` notifies on every write). */
   equals?: Equals<T>;
 }
 
@@ -34,24 +21,18 @@ export interface ReadSignal<T> {
   get(): T;
   peek(): T;
 }
-/** A writable reactive value. `set` takes a value or an updater `(prev) => next` (store a function as `set(() => fn)`). */
+/** A writable reactive value. `set` takes a value or an updater `(prev) => next`. */
 export interface Signal<T> extends ReadSignal<T> {
   set(v: T | ((prev: T) => T)): void;
 }
+export type Cleanup = () => void;
 
-/** The node being evaluated (a computed or an effect): what reads subscribe. */
 let listener: Target | undefined;
-/** The owner new effects, roots, components and cleanups belong to. */
 let owner: Owner | null = null;
-/** Bumped on every write; lets an untracked computed skip a check when nothing at all changed. */
 let globalVersion = 0;
 let nextId = 0;
 let runSeq = 0;
 let activeRun = 0;
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Dependency links
-
 let splitTarget: Target | undefined;
 let splitReads: Link[] | undefined;
 
@@ -64,8 +45,7 @@ function addDependency(source: Source): Link | undefined {
 
 /** Internal (text runs): runs `fn` while recording already-linked sources re-read on the active listener. */
 export function trackPartReads<T>(fn: () => T): [T, unknown[]] {
-  const prevTarget = splitTarget;
-  const prevReads = splitReads;
+  const prevTarget = splitTarget, prevReads = splitReads;
   const reads: Link[] = [];
   splitTarget = listener;
   splitReads = reads;
@@ -79,13 +59,12 @@ export function trackPartReads<T>(fn: () => T): [T, unknown[]] {
 
 /** Internal (text runs): the last source read so far, to pass to `dropSourcesThrough`. */
 export function sourceMark(): unknown {
-  // Every read moves its link to the tail: an unread tail (left from the previous run) means nothing was read yet.
   const tail = listener?._sources;
   return tail !== undefined && tail._v !== -1 ? tail : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Signals
+// Signals & Computeds
 
 const is = Object.is;
 
@@ -99,23 +78,15 @@ class SignalNode<T> implements Source, Signal<T> {
     this._value = value;
     this._equals = equals === undefined ? is : equals;
   }
-  _refresh(): boolean {
-    return true;
-  }
-  _subscribe(node: Link): void {
-    subscribeLink(this, node);
-  }
-  _unsubscribe(node: Link): void {
-    unsubscribeLink(this, node);
-  }
+  _refresh(): boolean { return true; }
+  _subscribe(node: Link): void { subscribeLink(this, node); }
+  _unsubscribe(node: Link): void { unsubscribeLink(this, node); }
   get(): T {
     const node = addDependency(this);
     if (node !== undefined) node._v = this._version;
     return this._value;
   }
-  peek(): T {
-    return this._value;
-  }
+  peek(): T { return this._value; }
   set(v: T | ((prev: T) => T)): void {
     const value = typeof v === 'function' ? (v as (p: T) => T)(this._value) : v;
     if (this._equals !== false && this._equals(this._value, value)) return;
@@ -126,7 +97,6 @@ class SignalNode<T> implements Source, Signal<T> {
   }
 }
 
-/** A signal that calls `watch(true)` when it gains its first subscriber and `watch(false)` when it loses the last. */
 class WatchedSignalNode<T> extends SignalNode<T> {
   _watch: (on: boolean) => void;
   _check: (() => boolean) | undefined;
@@ -135,9 +105,7 @@ class WatchedSignalNode<T> extends SignalNode<T> {
     this._watch = watch;
     this._check = check;
   }
-  override _refresh(): boolean {
-    return this._targets !== undefined || this._check === undefined || this._check();
-  }
+  override _refresh(): boolean { return this._targets !== undefined || this._check === undefined || this._check(); }
   override _subscribe(node: Link): void {
     const first = this._targets === undefined;
     subscribeLink(this, node);
@@ -150,14 +118,7 @@ class WatchedSignalNode<T> extends SignalNode<T> {
   }
 }
 
-/**
- * Internal: a signal that knows whether anything subscribes to it (an effect, or a computed an effect reads): `watch`
- * runs with `true` on the first subscriber and `false` when the last one goes. A computed read outside any effect does
- * not subscribe, so it starts nothing (and so leaks nothing). When `check` is given, an unsubscribed pull calls it and
- * treats `false` as stale so unwatched computeds still recompute when the backing store changed. Note: `ComputedNode`
- * short-circuits pulls while `globalVersion` is unchanged, so callers using `check` must also write a signal (such as a
- * collection version counter) on every backing-store mutation.
- */
+/** Internal: a signal that notifies `watch(true/false)` on first/last subscriber and optionally checks staleness when unwatched. */
 export function watchedSignal<T>(value: T, watch: (on: boolean) => void, check?: () => boolean): Signal<T> {
   return new WatchedSignalNode(value, watch, check);
 }
@@ -172,8 +133,8 @@ export function signal<T>(value?: T, options?: SignalOptions<T>): Signal<T> {
 /** Alias of `signal`, to read like the `$state` it replaces. */
 export const state: typeof signal = signal;
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Computeds
+const isBranchOwnerOf = (o: Owner, c: ComputedNode<unknown>) =>
+  (c._flags & OWNING) !== 0 && o._parent === c._parent && o._id === c._id;
 
 class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   _value: T = undefined as T;
@@ -181,7 +142,6 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   _globalVersion = globalVersion - 1;
   _flags = OUTDATED;
   _id = nextId++;
-  /** An owning computed's place: the owner it was created in (for tree-order flushing). */
   _parent: Owner | null = null;
   _depth = 0;
   _node: Link | undefined = undefined;
@@ -193,13 +153,12 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   constructor(fn: () => T, equals: Equals<T> | undefined) {
     this._fn = fn;
     this._equals = equals === undefined ? is : equals;
-    const base = owner !== null && listener instanceof ComputedNode && (listener._flags & OWNING) !== 0 && owner._parent === listener._parent && owner._id === listener._id ? owner._parent : owner;
+    const base = owner !== null && listener instanceof ComputedNode && isBranchOwnerOf(owner, listener) ? owner._parent : owner;
     this._parent = base ?? (listener instanceof ComputedNode ? listener._parent : null);
   }
   _refresh(): boolean {
     this._flags &= ~NOTIFIED;
     if (this._flags & RUNNING) return false;
-    // Subscribed and not marked: every source change would have reached it, so it is current.
     if ((this._flags & (OUTDATED | TRACKING)) === TRACKING) return true;
     this._flags &= ~OUTDATED;
     if (this._globalVersion === globalVersion) return true;
@@ -207,14 +166,11 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
     this._flags |= RUNNING;
     try {
       if (this._version > 0 && !needsToRecompute(this)) return true;
-      const prevListener = listener;
-      const prevOwner = owner;
-      const prevRun = activeRun;
+      const prevListener = listener, prevOwner = owner, prevRun = activeRun;
       activeRun = ++runSeq;
       try {
         prepareSources(this);
         listener = this;
-        // A computed owns nothing: effects must not be created while deriving a value.
         owner = null;
         const value = this._fn();
         if (this._flags & HAS_ERROR || this._version === 0 || this._equals === false || !this._equals(this._value, value)) {
@@ -244,8 +200,6 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   _subscribe(node: Link): void {
     if (this._targets === undefined) {
       this._flags |= OUTDATED | TRACKING;
-      // First subscriber: subscribe to the sources too (a computed nobody watches holds no subscriptions, so it can be
-      // garbage collected with whatever created it).
       for (let n = this._sources; n !== undefined; n = n._ns) n._s._subscribe(n);
     }
     subscribeLink(this, node);
@@ -254,17 +208,13 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
     if (this._targets === undefined) return;
     unsubscribeLink(this, node);
     if (this._targets === undefined) {
-      // Nobody reads it any more (its branch went): drop any queued/stale notification and unsubscribe from sources.
       this._flags = (this._flags & ~(NOTIFIED | TRACKING)) | OUTDATED;
       unsubscribeSources(this._sources, this._onEmpty);
     }
   }
   _notify(): void {
     if (!(this._flags & NOTIFIED)) {
-      if (this._flags & OWNING) {
-        renderQueue.push(this);
-        schedule();
-      }
+      if (this._flags & OWNING) { renderQueue.push(this); schedule(); }
       this._flags |= OUTDATED | NOTIFIED;
       for (let node = this._targets; node !== undefined; node = node._nt) node._t._notify();
     }
@@ -280,34 +230,23 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   peek(): T {
     const prev = listener;
     listener = undefined;
-    try {
-      return this.get();
-    } finally {
-      listener = prev;
-    }
+    try { return this.get(); } finally { listener = prev; }
   }
-  /** An owning computed's turn in the render phase (see OWNING): brought up to date if it is still read. */
   _update(): void {
     if ((this._flags & (NOTIFIED | TRACKING)) !== (NOTIFIED | TRACKING)) return;
     const prev = listener;
     listener = undefined;
-    try {
-      this._refresh();
-    } finally {
-      listener = prev;
-    }
+    try { this._refresh(); } finally { listener = prev; }
   }
 }
 
-/** A lazy, memoized derived value (port of `$derived` / `$derived.by`). Recomputes on read, only if a source changed. */
+/** A lazy, memoized derived value (port of `$derived` / `$derived.by`). */
 export function computed<T>(fn: () => T, options?: SignalOptions<T>): ReadSignal<T> {
   return new ComputedNode(fn, options?.equals);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Owners
-
-export type Cleanup = () => void;
+// Owners & Context
 
 /** A node of the owner tree: what effects, components and roots belong to, and are disposed with. */
 export class Owner {
@@ -320,14 +259,10 @@ export class Owner {
   _cleanups: Cleanup | Cleanup[] | null = null;
   _ctx: Map<unknown, unknown> | null = null;
   _flags = 0;
-  /**
-   * Its place among its siblings (creation order; a branch's root takes its memo's place): with its ancestors', its
-   * position in the tree, which is the order effects run in.
-   */
   _id = nextId++;
 }
 
-/** Internal: `c` owns what it creates (a list's rows): it is re-evaluated at its own place in the render phase. */
+/** Internal: marks `c` as an owning computed flushed at its tree position in the render phase. */
 export function owning(c: ReadSignal<unknown>): void {
   const n = c as ComputedNode<unknown>;
   n._flags |= OWNING;
@@ -339,10 +274,7 @@ function attach(parent: Owner | null, child: Owner): void {
   child._parent = parent;
   child._depth = parent === null ? 0 : parent._depth + 1;
   if (parent === null) return;
-  if (parent._flags & DISPOSED) {
-    child._flags |= DISPOSED;
-    return;
-  }
+  if (parent._flags & DISPOSED) { child._flags |= DISPOSED; return; }
   child._flags |= ATTACHED;
   child._prev = parent._last;
   if (parent._last !== null) parent._last._next = child;
@@ -368,45 +300,34 @@ function addCleanup(node: Owner, fn: Cleanup): void {
   else c.push(fn);
 }
 
-/** Disposes `node`'s children (in order), then runs its cleanups (in the order registered). */
 function cleanOwner(node: Owner): void {
-  const prevListener = listener;
-  const prevOwner = owner;
+  const prevListener = listener, prevOwner = owner;
   listener = undefined;
   owner = null;
-  let error: unknown;
+  let err: unknown;
+  let hasErr = false;
   try {
     while (node._first !== null) {
       const child = node._first;
       detach(child);
-      try {
-        disposeTree(child);
-      } catch (e) {
-        error ??= e;
-      }
+      try { disposeTree(child); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
     }
     const c = node._cleanups;
     if (c !== null) {
       node._cleanups = null;
-      try {
-        if (typeof c === 'function') c();
-        else
-          for (const fn of c) {
-            try {
-              fn();
-            } catch (e) {
-              error ??= e;
-            }
-          }
-      } catch (e) {
-        error ??= e;
+      if (typeof c === 'function') {
+        try { c(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
+      } else {
+        for (const fn of c) {
+          try { fn(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
+        }
       }
     }
   } finally {
     listener = prevListener;
     owner = prevOwner;
   }
-  if (error !== undefined) throw error;
+  if (hasErr) throw err;
 }
 
 function disposeTree(node: Owner): void {
@@ -414,23 +335,9 @@ function disposeTree(node: Owner): void {
   node._flags |= DISPOSED;
   let err: unknown;
   let hasErr = false;
-  try {
-    cleanOwner(node);
-  } catch (e) {
-    err = e;
-    hasErr = true;
-  }
-  // A currently running effect still has `_sources` pointing at its tail with active `_node`/`_rb` save slots;
-  // `EffectNode._run`'s `finally` will restore those links via `cleanupSources` and unsubscribe every source.
+  try { cleanOwner(node); } catch (e) { err = e; hasErr = true; }
   if (node instanceof EffectNode && !(node._flags & RUNNING)) {
-    try {
-      unsubscribeTarget(node);
-    } catch (e) {
-      if (!hasErr) {
-        err = e;
-        hasErr = true;
-      }
-    }
+    try { unsubscribeTarget(node); } catch (e) { if (!hasErr) { err = e; hasErr = true; } }
   }
   if (hasErr) throw err;
 }
@@ -442,37 +349,21 @@ export function dispose(node: Owner): void {
 }
 
 function disposeSafe(node: Owner): void {
-  try {
-    dispose(node);
-  } catch {
-    // Keep the primary error.
-  }
+  try { dispose(node); } catch { /* keep the primary error */ }
 }
 
 /** The current owner (to restore later with `runWithOwner`). */
-export function getOwner(): Owner | null {
-  return owner;
-}
+export function getOwner(): Owner | null { return owner; }
 
-/** Runs `fn` with `o` as the owner (and no tracking), e.g. to create effects from an event handler or a timer. */
+/** Runs `fn` with `o` as the owner and no tracking. */
 export function runWithOwner<T>(o: Owner | null, fn: () => T): T {
-  const prevOwner = owner;
-  const prevListener = listener;
+  const prevOwner = owner, prevListener = listener;
   owner = o;
   listener = undefined;
-  try {
-    return fn();
-  } finally {
-    owner = prevOwner;
-    listener = prevListener;
-  }
+  try { return fn(); } finally { owner = prevOwner; listener = prevListener; }
 }
 
-/**
- * Runs `fn` in a new root owner and returns its result; `dispose` tears everything created inside down (port of
- * `$effect.root`). A root is not disposed with the current owner (it only inherits its context), unless `parent` is
- * given: then it belongs to `parent` and goes with it.
- */
+/** Runs `fn` in a new root owner and returns its result (port of `$effect.root`). */
 export function createRoot<T>(fn: (dispose: () => void) => T, parent?: Owner | null): T {
   const root = new Owner();
   if (parent === undefined) {
@@ -487,17 +378,14 @@ export function createRoot<T>(fn: (dispose: () => void) => T, parent?: Owner | n
   }
 }
 
-/** Registers `fn` to run when the current owner (component, effect run, root) is disposed or re-runs. */
+/** Registers `fn` to run when the current owner is disposed or re-runs. */
 export function onCleanup(fn: Cleanup): void {
   if (owner === null) return;
   if (owner._flags & DISPOSED) runWithOwner(null, fn);
   else addCleanup(owner, fn);
 }
 
-/**
- * A function that only reads (a memo, a list's rows): calling it never creates DOM, so `insert` may call it inside the
- * effect that consumes it. Unmarked functions (snippets, render props) are called in an owner of their own.
- */
+/** A function that only reads (a memo or list accessor), safe to call inside a consuming effect. */
 export type Reader<T> = (() => T) & { $$r: 1 };
 
 /** Internal: marks `fn` as a reader. */
@@ -506,17 +394,12 @@ export function reader<T>(fn: () => T): Reader<T> {
   return fn as Reader<T>;
 }
 
-/** Whether `fn` is a reader (see `Reader`). */
+/** Whether `fn` is a reader. */
 export function isReader(fn: unknown): fn is Reader<unknown> {
   return typeof fn === 'function' && (fn as Reader<unknown>).$$r === 1;
 }
 
-/**
- * Internal: an owning memo. Like `computed`, but what `fn` creates (DOM, effects, components) belongs to the memo:
- * it is disposed when `fn` re-runs and when the current owner goes away. Branches (`Show`, conditionals, `Key`) are
- * memos, so reading one from several places, or again, never re-creates its content. A snippet `fn` returns is
- * wrapped in a memo of its own, so a branch's content is created once and read thereafter.
- */
+/** Internal: an owning memo whose created DOM/effects/components dispose on re-run or parent teardown. */
 export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolean }): Reader<T> {
   const parent = owner;
   let root: Owner | null = null;
@@ -527,7 +410,6 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
       try {
         dispose(prev);
       } catch (e) {
-        // `fn()` never ran, so `cleanupSources(c)` would otherwise unsubscribe every dependency and strand `c` in HAS_ERROR.
         const stale = (c._flags & OUTDATED) !== 0 || c._globalVersion !== globalVersion;
         retainSources(c, stale, clearUpstreamNotified);
         if (stale && (c._flags & TRACKING) !== 0 && (c._flags & OUTDATED) === 0) c._notify();
@@ -535,66 +417,93 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
       }
     }
     const r = new Owner();
-    // The branch stands where the memo was written, not where it was (re)created.
     r._id = c._id;
     const dead = parent !== null && (parent._flags & DISPOSED) !== 0;
     if (dead) r._flags |= DISPOSED;
-    else {
-      root = r;
-      attach(parent, r);
-    }
+    else { root = r; attach(parent, r); }
     owner = r;
     try {
       const v = fn();
       return (!options?.raw && typeof v === 'function' && !isReader(v) ? memo(v as () => unknown) : v) as T;
     } catch (e) {
-      if (!dead) {
-        disposeSafe(r);
-        root = null;
-      }
+      if (!dead) { disposeSafe(r); root = null; }
       throw e;
     }
   }, options?.equals);
   c._flags |= OWNING;
   c._parent = parent;
   c._depth = parent === null ? 0 : parent._depth + 1;
-  if (options?.raw) c._onEmpty = () => { if (root !== null) { const prev = root; root = null; c._version = 0; c._globalVersion = globalVersion - 1; dispose(prev); } };
-  // Created now, where it is written, as Svelte creates a block: what it renders comes before what follows it in the
-  // document (component order, `createUniqueId` numbering). Untracked: whoever reads it later subscribes then. An
-  // error is kept for that first read.
+  if (options?.raw) {
+    c._onEmpty = () => {
+      if (root === null) return;
+      const prev = root;
+      root = null;
+      c._version = 0;
+      c._globalVersion = globalVersion - 1;
+      dispose(prev);
+    };
+  }
   const prev = listener;
   listener = undefined;
-  try {
-    c._refresh();
-  } finally {
-    listener = prev;
-  }
+  try { c._refresh(); } finally { listener = prev; }
   return reader(() => c.get());
 }
 
-/** Internal: creates an attached child root owner (disposed with `parent` via `dispose(root)`). */
+/** Internal: creates an attached child root owner. */
 export function ownedRoot(parent: Owner | null): Owner {
   const root = new Owner();
   attach(parent, root);
   return root;
 }
 
-/** Internal: swaps the active owner for a zero-closure `try/finally` scope (caller must already be untracked). */
+/** Internal: swaps the active owner for a zero-closure `try/finally` scope. */
 export function swapOwner(next: Owner | null): Owner | null {
   const prev = owner;
   owner = next;
   return prev;
 }
 
+/** Sets a context value for the current component and its subtree (port of `setContext`). */
+export function setContext<T>(key: unknown, value: T): T {
+  if (owner === null) throw new Error('fw: setContext outside a component');
+  (owner._ctx ??= new Map()).set(key, value);
+  return value;
+}
+
+function findContext(key: unknown): Map<unknown, unknown> | null {
+  for (let o = owner; o !== null; o = o._parent) if (o._ctx !== null && o._ctx.has(key)) return o._ctx;
+  return null;
+}
+
+/** The nearest context value for `key` above the current owner (port of `getContext`). */
+export function getContext<T>(key: unknown): T | undefined { return findContext(key)?.get(key) as T | undefined; }
+
+/** Whether a context value for `key` is set above the current owner. */
+export function hasContext(key: unknown): boolean { return findContext(key) !== null; }
+
+export interface Context<T> {
+  readonly key: symbol;
+  readonly defaultValue: T;
+  set(value: T): T;
+  get(): T;
+}
+
+/** A typed context (port of Svelte's `createContext`). */
+export function createContext<T>(defaultValue: T): Context<T>;
+export function createContext<T>(): Context<T | undefined>;
+export function createContext<T>(defaultValue?: T): Context<T | undefined> {
+  const key = Symbol('context');
+  return {
+    key,
+    defaultValue,
+    set: (v) => setContext(key, v),
+    get: () => (hasContext(key) ? getContext<T>(key) : defaultValue),
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
-// Context (extracted to ./context.ts, re-exported here for callers importing from ./core)
+// Effects & Scheduler
 
-export { createContext, getContext, hasContext, setContext, type Context } from './context';
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Effects and the scheduler
-
-/** What the render phase runs, in creation order: DOM bindings, and owning computeds (branches, lists). */
 interface Job {
   readonly _id: number;
   readonly _parent: Owner | null;
@@ -611,6 +520,10 @@ let scheduled = false;
 let flushing = false;
 let batchDepth = 0;
 let batchFlush = false;
+let flushError: unknown;
+let hasFlushError = false;
+let deferredOwner: Owner | null | undefined = undefined;
+let deferredFns: (() => void | Cleanup)[] | null = null;
 const MAX_SPARE_QUEUE = 256;
 
 class EffectNode extends Owner implements Target {
@@ -639,9 +552,7 @@ class EffectNode extends Owner implements Target {
   _run(): void {
     cleanOwner(this);
     if (this._flags & DISPOSED) return;
-    const prevListener = listener;
-    const prevOwner = owner;
-    const prevRun = activeRun;
+    const prevListener = listener, prevOwner = owner, prevRun = activeRun;
     activeRun = ++runSeq;
     prepareSources(this);
     listener = this;
@@ -671,7 +582,6 @@ class EffectNode extends Owner implements Target {
           try { cleanOwner(this); } catch (e) { if (!threw) throw e; }
           finally { try { unsubscribeTarget(this); } catch (e) { if (!threw) throw e; } }
         } else if (threw) {
-          // Roll back partial child owners/cleanups while keeping this effect alive to recover on a later write.
           try { cleanOwner(this); } catch { /* keep the effect's own error */ }
         }
       }
@@ -691,35 +601,11 @@ function schedule(): void {
   }
 }
 
-let flushError: unknown;
-let hasFlushError = false;
-
 function recordFlushError(err: unknown): void {
-  if (!hasFlushError) {
-    hasFlushError = true;
-    flushError = err;
-  }
+  if (!hasFlushError) { hasFlushError = true; flushError = err; }
 }
 
-/**
- * Runs `q` in tree order, as Svelte walks its effect tree (parents before children, siblings in document order: a
- * branch created late runs at its memo's place), recording the first error for the active flush.
- */
-function run(q: Job[]): void {
-  sortJobs(q);
-  for (let i = 0; i < q.length; i++) {
-    try {
-      q[i]!._update();
-    } catch (e) {
-      recordFlushError(e);
-    }
-  }
-}
-
-/**
- * Internal: records a cleanup error to throw after the current flush finishes reconciling the DOM.
- * Outside an active flush, throws immediately so direct reads still observe the error.
- */
+/** Internal: records a cleanup error for after the current flush, or throws immediately outside flush. */
 export function deferFlushError(err: unknown): void {
   if (!flushing) throw err;
   recordFlushError(err);
@@ -731,7 +617,10 @@ function drain(isUser: boolean): void {
   if (isUser) userQueue = userSpare;
   else renderQueue = renderSpare;
   try {
-    run(q);
+    sortJobs(q);
+    for (let i = 0; i < q.length; i++) {
+      try { q[i]!._update(); } catch (e) { recordFlushError(e); }
+    }
   } finally {
     const spare = q.length <= MAX_SPARE_QUEUE ? ((q.length = 0), q) : [];
     if (isUser) userSpare = spare as EffectNode[];
@@ -739,20 +628,12 @@ function drain(isUser: boolean): void {
   }
 }
 
-/**
- * Runs every pending effect now, in cycles: the DOM bindings (render effects), then user effects; repeats while
- * effects write (port of `flushSync`). Writes otherwise flush on their own in a microtask. Effects run parent before child,
- * siblings in creation order.
- */
+/** Runs every pending effect synchronously in render-then-user cycles (port of `flushSync`). */
 export function flush(): void {
   if (flushing) return;
-  if (batchDepth > 0) {
-    batchFlush = true;
-    return;
-  }
+  if (batchDepth > 0) { batchFlush = true; return; }
   flushing = true;
-  const prevFlushError = flushError;
-  const prevHasFlushError = hasFlushError;
+  const prevFlushError = flushError, prevHasFlushError = hasFlushError;
   flushError = undefined;
   hasFlushError = false;
   let hasErr = false;
@@ -761,7 +642,6 @@ export function flush(): void {
   try {
     while (renderQueue.length > 0 || userQueue.length > 0) {
       if (++rounds > 1000) {
-        // Drop what is pending, or every later flush would loop again.
         for (const e of renderQueue) e._flags &= ~NOTIFIED;
         for (const e of userQueue) e._flags &= ~NOTIFIED;
         renderQueue = [];
@@ -770,8 +650,6 @@ export function flush(): void {
         userSpare = [];
         throw new Error('fw: effects kept writing what they read (more than 1000 rounds in one flush)');
       }
-      // One cycle, as Svelte's flush: the render jobs queued so far, then the user effects queued so far (those of
-      // components the render jobs just created included); what they queue in turn is the next cycle.
       drain(false);
       drain(true);
     }
@@ -791,10 +669,7 @@ export async function tick(): Promise<void> {
   flush();
 }
 
-/**
- * Groups writes. Any `flush()` called inside `fn` (including nested batches) is deferred until the outermost batch
- * finishes so observers never see torn intermediate state; computeds read inside `fn` still pull every write made so far.
- */
+/** Groups writes; any `flush()` inside `fn` is deferred until the outermost batch finishes without throwing. */
 export function batch<T>(fn: () => T): T {
   batchDepth++;
   let threw = false;
@@ -817,22 +692,13 @@ export function untrack<T>(fn: () => T): T {
   if (listener === undefined) return fn();
   const prev = listener;
   listener = undefined;
-  try {
-    return fn();
-  } finally {
-    listener = prev;
-  }
+  try { return fn(); } finally { listener = prev; }
 }
 
 /** Whether code runs inside an effect or computed that tracks reads. */
-export function isTracking(): boolean {
-  return listener !== undefined;
-}
+export function isTracking(): boolean { return listener !== undefined; }
 
-/**
- * Internal: a DOM binding. Runs now, synchronously, then again in the render phase of a flush whenever what it read
- * changed. `fn` gets the value it returned last time (initially `init`).
- */
+/** Internal: a DOM binding that runs synchronously now and in the render phase on updates. */
 export function renderEffect<T>(fn: (prev: T) => T, init?: T): void {
   if (owner !== null && (owner._flags & DISPOSED) !== 0) return;
   const e = new EffectNode(fn, init, 0);
@@ -840,14 +706,7 @@ export function renderEffect<T>(fn: (prev: T) => T, init?: T): void {
   e._run();
 }
 
-/**
- * A side effect (port of `$effect`): runs after the component is in the DOM, then whenever what it read changes, after
- * the DOM bindings of that flush. A returned function runs before the next run and when the owner goes away.
- *
- * Called in a component's body (not inside another effect), it is created once the component has rendered, as Svelte
- * defers a component's top-level `$effect` to its mount: the effects of what it renders (child components, actions)
- * come first, and so run first.
- */
+/** A side effect (port of `$effect`): runs after DOM updates; top-level component effects defer until after render. */
 export function effect(fn: () => void | Cleanup): void {
   if (deferredOwner !== undefined && owner === deferredOwner && listener === undefined) {
     if (deferredFns === null) deferredFns = [fn];
@@ -855,7 +714,7 @@ export function effect(fn: () => void | Cleanup): void {
   } else effectNow(fn);
 }
 
-/** Internal: a user effect created now, never deferred (actions and bindings, which Svelte creates in place). */
+/** Internal: a user effect created immediately without component-mount deferral. */
 export function effectNow(fn: () => void | Cleanup): void {
   if (owner !== null && (owner._flags & DISPOSED) !== 0) return;
   const e = new EffectNode(fn, undefined, USER);
@@ -865,10 +724,6 @@ export function effectNow(fn: () => void | Cleanup): void {
   schedule();
 }
 
-/** The component being created (`undefined` when inactive) and the effects its body asked for (lazily allocated). */
-let deferredOwner: Owner | null | undefined = undefined;
-let deferredFns: (() => void | Cleanup)[] | null = null;
-
 /** Internal: `[stableOwner, siteKey, runId, computedKey]` for `propJsx`. */
 export function propScope(): readonly [Owner | null, object | null, number, object | null] {
   if (owner === null) {
@@ -877,22 +732,19 @@ export function propScope(): readonly [Owner | null, object | null, number, obje
     return [p, null, activeRun, listener ?? null];
   }
   if ((owner as unknown) === listener) return [owner._parent, owner, activeRun, null];
-  if (listener instanceof ComputedNode && (listener._flags & OWNING) !== 0 && owner._parent === listener._parent && owner._id === listener._id) return [owner._parent, listener, activeRun, null];
+  if (listener instanceof ComputedNode && isBranchOwnerOf(owner, listener)) return [owner._parent, listener, activeRun, null];
   return [owner, owner, activeRun, null];
 }
 
 /** Internal: maps each component's props object to its component owner (used by `propJsx`). */
 export const propOwners = new WeakMap<object, Owner>();
 
-/** Internal: creates a component's owner, runs `Comp(props)` untracked with deferred effects, with zero wrapper closures. */
+/** Internal: creates a component owner and runs `Comp(props)` untracked with deferred effects. */
 export function runComponent<P>(Comp: (props: P) => JSX.Element, props: P): JSX.Element {
   const o = new Owner();
   attach(owner, o);
   if (props !== null && typeof props === 'object') propOwners.set(props as object, o);
-  const prevOwner = owner;
-  const prevListener = listener;
-  const prevDeferredOwner = deferredOwner;
-  const prevDeferredFns = deferredFns;
+  const prevOwner = owner, prevListener = listener, prevDeferredOwner = deferredOwner, prevDeferredFns = deferredFns;
   owner = o;
   listener = undefined;
   deferredOwner = o;
@@ -918,10 +770,7 @@ export function runComponent<P>(Comp: (props: P) => JSX.Element, props: P): JSX.
   }
 }
 
-/**
- * Like `effect`, but runs before the DOM bindings, and the first time synchronously (port of `$effect.pre`).
- * A returned function is its cleanup.
- */
+/** Like `effect`, but runs synchronously and before DOM bindings (port of `$effect.pre`). */
 effect.pre = function pre(fn: () => void | Cleanup): void {
   renderEffect<unknown>(() => {
     const r = fn();
@@ -930,10 +779,8 @@ effect.pre = function pre(fn: () => void | Cleanup): void {
   });
 };
 
-/** Runs `fn` once after the component is in the DOM, untracked; a returned function runs on teardown (port of `onMount`). */
-export function onMount(fn: () => void | Cleanup): void {
-  effect(() => untrack(fn));
-}
+/** Runs `fn` once after the component is in the DOM, untracked (port of `onMount`). */
+export function onMount(fn: () => void | Cleanup): void { effect(() => untrack(fn)); }
 
 /** Runs `fn` when the current component is torn down (port of `onDestroy`). */
 export const onDestroy = onCleanup;
