@@ -25,9 +25,10 @@ pub(crate) fn check_aliasing<'a>(
     written: impl IntoIterator<Item = &'a Tensor>,
     read: impl IntoIterator<Item = &'a Tensor>,
 ) -> (bool, bool) {
-    let mut keys = HashSet::new();
+    let iter = written.into_iter();
+    let mut keys = HashSet::with_capacity(iter.size_hint().0);
     let mut unique = true;
-    for t in written {
+    for t in iter {
         unique &= keys.insert(storage_key(t));
     }
     let clean = read.into_iter().all(|t| !keys.contains(&storage_key(t)));
@@ -102,13 +103,28 @@ impl ParamPlan {
 /// parameter's storage, or any updated parameter lives off the CPU (where sequential submission preserves
 /// strict canonical group order on the device queue).
 fn needs_serial_order(groups: &[ParamGroup], grads: &dyn GradSource) -> bool {
-    let active: Vec<(&Tensor, &Tensor)> =
-        groups.iter().flat_map(|g| &g.params).filter_map(|(_, p)| grads.grad(p).map(|g| (p, g))).collect();
-    if active.iter().any(|(p, _)| !p.device().is_cpu()) {
-        return true;
+    let total_params: usize = groups.iter().map(|g| g.params.len()).sum();
+    let mut written = HashSet::with_capacity(total_params);
+    for grp in groups {
+        for (_, p) in &grp.params {
+            if grads.grad(p).is_none() {
+                continue;
+            }
+            if !p.device().is_cpu() || !written.insert(storage_key(p)) {
+                return true;
+            }
+        }
     }
-    let (unique, clean) = check_aliasing(active.iter().map(|(p, _)| *p), active.iter().map(|(_, g)| *g));
-    !(unique && clean)
+    for grp in groups {
+        for (_, p) in &grp.params {
+            if let Some(g) = grads.grad(p)
+                && written.contains(&storage_key(g))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Run `f` for every `(group index, param index)` in `plan`, in parallel on the CPU when the step is large
@@ -356,8 +372,11 @@ pub(crate) fn step_many_per_param<'a>(
                         && it.st.len() == first.st.len()
                         && optim_step_bits_eq(&it.op, &first.op)
                 });
+            if !uniform {
+                break;
+            }
             let refs: Vec<&Item<'a>> = items.iter().collect();
-            if !uniform || !dispatch_items(&refs, &first.op, &mut done_params)? {
+            if !dispatch_items(&refs, &first.op, &mut done_params)? {
                 break;
             }
         }

@@ -233,10 +233,15 @@ fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> 
                     axpby_slice(x_b, bx_b, xi * inv_as[bi], inv_as[bi]);
                 })?;
             } else {
-                for_each_batch_slice(&aa, &am, batch, |_, aa_b, am_b| {
-                    axpby_slice(aa_b, am_b, 1.0, gamma);
-                    add_diag(aa_b, rmax, delta);
-                })?;
+                let am_stride = aa.numel() / batch;
+                am.with_f32_slice(|am_s| {
+                    aa.update_f32(|aa_s| {
+                        axpby_slice(aa_s, am_s, 1.0, gamma);
+                        for bi in 0..batch {
+                            add_diag(&mut aa_s[bi * am_stride..(bi + 1) * am_stride], rmax, delta);
+                        }
+                    })
+                })??;
                 let s2 = aa.matmul(&aa)?;
                 axpby_whole(&s2, &am, c4, eta)?;
                 axpby_whole(x, &s2.matmul(x)?, xi, 1.0)?;

@@ -163,7 +163,10 @@ fn scaled_sum_sq_extreme_and_nonfinite() {
     let huge = ScaledSumSq { scale: f64::MAX / 4.0, ssq: 1.0 };
     assert_rel(huge.merge(huge).merge(huge).merge(huge).norm(), f64::MAX / 2.0);
     let small = ScaledSumSq { scale: f64::MIN_POSITIVE, ssq: 1.0 };
-    assert_rel(small.merge(small).merge(small).merge(small).norm(), 2.0 * f64::MIN_POSITIVE);
+    assert!(
+        (small.merge(small).merge(small).merge(small).norm() - 2.0 * f64::MIN_POSITIVE).abs()
+            <= 1e-12 * f64::MIN_POSITIVE
+    );
     assert_eq!(
         (ScaledSumSq::ZERO.merge(big).norm(), big.merge(ScaledSumSq::ZERO).norm()),
         (big.norm(), big.norm())

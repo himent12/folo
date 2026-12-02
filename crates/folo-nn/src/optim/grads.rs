@@ -92,9 +92,15 @@ impl GradAccumulator {
         self.valid_bufs().collect()
     }
 
-    fn map_valid_bufs<T: Send>(&self, par: bool, f: impl Fn(&Tensor) -> Result<T> + Sync) -> Result<Vec<T>> {
+    fn fold_valid_bufs<T: Send, A>(
+        &self,
+        par: bool,
+        init: A,
+        f: impl Fn(&Tensor) -> Result<T> + Sync,
+        mut fold: impl FnMut(A, T) -> A,
+    ) -> Result<A> {
         if par {
-            folo_core::cpu::in_pool(|| {
+            let items: Vec<T> = folo_core::cpu::in_pool(|| {
                 self.slots
                     .par_iter()
                     .filter(|s| s.valid)
@@ -102,10 +108,11 @@ impl GradAccumulator {
                         let _g = no_grad();
                         f(s.buf.as_ref().expect("valid"))
                     })
-                    .collect()
-            })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            Ok(items.into_iter().fold(init, fold))
         } else {
-            self.valid_bufs().map(f).collect()
+            self.valid_bufs().try_fold(init, |acc, b| Ok(fold(acc, f(b)?)))
         }
     }
 
@@ -249,7 +256,7 @@ impl GradAccumulator {
         }
 
         if written_keys.len() == valid_count {
-            let fast_items: Vec<(usize, &Tensor, &Tensor)> = pairs
+            let cpu_fast_total: usize = pairs
                 .iter()
                 .enumerate()
                 .filter_map(|(pos, &(i, _))| {
@@ -257,15 +264,23 @@ impl GradAccumulator {
                         return None;
                     }
                     let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                    is_cpu_fast_pair(buf, g).then_some((pos, buf, g))
+                    is_cpu_fast_pair(buf, g).then_some(buf.numel())
                 })
-                .collect();
-            if fast_items.iter().map(|(_, b, _)| b.numel()).sum::<usize>() >= PAR_THRESHOLD {
-                for &(pos, _, _) in &fast_items {
-                    dev_done[pos] = true;
+                .sum();
+            if cpu_fast_total >= PAR_THRESHOLD {
+                let mut fast_items: Vec<(&Tensor, &Tensor)> = Vec::with_capacity(valid_count);
+                for (pos, &(i, _)) in pairs.iter().enumerate() {
+                    if dev_done[pos] || !self.slots[i].valid {
+                        continue;
+                    }
+                    let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                    if is_cpu_fast_pair(buf, g) {
+                        fast_items.push((buf, g));
+                        dev_done[pos] = true;
+                    }
                 }
                 folo_core::cpu::in_pool(|| {
-                    fast_items.par_iter().try_for_each(|&(_, buf, g)| -> Result<()> {
+                    fast_items.par_iter().try_for_each(|&(buf, g)| -> Result<()> {
                         let _g = no_grad();
                         g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
                         Ok(())
@@ -325,7 +340,13 @@ impl GradAccumulator {
 
     /// The global L2 norm `sqrt(Σ g²)` over every accumulated gradient (overflow- and underflow-safe).
     pub fn global_norm(&self) -> Result<f64> {
-        norm_of_bufs(&self.valid_bufs_vec())
+        if self.on_device()
+            && let Some(n) = device_global_norm(&self.valid_bufs_vec())?
+        {
+            return Ok(n);
+        }
+        let par = !self.on_device() && self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
+        self.fold_valid_bufs(par, ScaledSumSq::ZERO, scaled_sum_sq, ScaledSumSq::merge).map(ScaledSumSq::norm)
     }
 
     /// docs/MODEL.md §8.3: clip every gradient by `max_norm / (n + 1e-6)` when `n > max_norm` (`<= 0` disables).
@@ -361,17 +382,21 @@ impl GradAccumulator {
     fn scale_cpu_valid_f64(&self, c64: f64) -> Result<()> {
         let _g = no_grad();
         let par = self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
-        self.map_valid_bufs(par, |b| {
-            if cpu_fast(&[b]) {
-                b.update_f32(|s| scale_slice_f64(s, c64))?;
-            } else {
-                let mut vals = b.to_dtype(DType::F32)?.to_vec::<f32>()?;
-                scale_slice_f64(&mut vals, c64);
-                b.copy_from(&Tensor::from_vec(vals, b.shape().clone())?.to_dtype(b.dtype())?)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
+        self.fold_valid_bufs(
+            par,
+            (),
+            |b| {
+                if cpu_fast(&[b]) {
+                    b.update_f32(|s| scale_slice_f64(s, c64))?;
+                } else {
+                    let mut vals = b.to_dtype(DType::F32)?.to_vec::<f32>()?;
+                    scale_slice_f64(&mut vals, c64);
+                    b.copy_from(&Tensor::from_vec(vals, b.shape().clone())?.to_dtype(b.dtype())?)?;
+                }
+                Ok(())
+            },
+            |(), ()| (),
+        )
     }
 
     /// Mixed precision (docs/MODEL.md §8.8): unscale accumulated gradients by `inv_scale = 1 / S`, clip to
@@ -385,28 +410,32 @@ impl GradAccumulator {
             let par = self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
             let unit = inv_scale == 1.0;
             if max_norm <= 0.0 {
-                return Ok(self
-                    .map_valid_bufs(par, |b| {
+                return self.fold_valid_bufs(
+                    par,
+                    true,
+                    |b| {
                         Ok(if unit {
                             b.with_f32_slice(check_finite_slice)?
                         } else {
                             b.update_f32(|buf| unscale_check_slice(buf, inv_scale))?
                         })
-                    })?
-                    .into_iter()
-                    .all(|ok| ok));
+                    },
+                    |ok, f| ok & f,
+                );
             }
-            let (finite, acc_sq) = self
-                .map_valid_bufs(par, |b| {
+            let (finite, acc_sq) = self.fold_valid_bufs(
+                par,
+                (true, ScaledSumSq::ZERO),
+                |b| {
                     let (ok, sq) = if unit {
                         b.with_f32_slice(check_sum_sq_f64_slice)?
                     } else {
                         b.update_f32(|buf| unscale_check_sum_sq_slice(buf, inv_scale))?
                     };
                     Ok((ok, ScaledSumSq::from_sq_f64(sq)))
-                })?
-                .into_iter()
-                .fold((true, ScaledSumSq::ZERO), |(ok, acc), (f, q)| (ok & f, acc.merge(q)));
+                },
+                |(ok, acc), (f, q)| (ok & f, acc.merge(q)),
+            )?;
             let n = acc_sq.norm();
             if !finite || !n.is_finite() {
                 return Ok(false);
@@ -566,15 +595,11 @@ impl GradSource for GradAccumulator {
 /// The global L2 norm of the gradients of `params` found in `grads`.
 pub fn global_grad_norm(params: &[Tensor], grads: &dyn GradSource) -> Result<f64> {
     let gs: Vec<&Tensor> = params.iter().filter_map(|p| grads.grad(p)).collect();
-    norm_of_bufs(&gs)
-}
-
-fn norm_of_bufs(gs: &[&Tensor]) -> Result<f64> {
     if gs.is_empty() {
         return Ok(0.0);
     }
-    if gs.iter().any(|g| !g.device().is_cpu())
-        && let Some(n) = device_global_norm(gs)?
+    if !gs[0].device().is_cpu()
+        && let Some(n) = device_global_norm(&gs)?
     {
         return Ok(n);
     }

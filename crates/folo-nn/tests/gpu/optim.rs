@@ -438,3 +438,19 @@ fn amp_linear_bias_batchnorm_eval_and_conv_bn_act_gpu() {
     close(&got_fwd.to_dtype(DType::F32).unwrap(), &want_f32, 2e-2, 2e-2, "conv_bn_act eval autocast");
     close(&got_cat.to_dtype(DType::F32).unwrap(), &want_f32, 2e-2, 2e-2, "conv_bn_act cat eval autocast");
 }
+
+#[test]
+fn global_grad_norm_mixed_empty_cpu_and_gpu_uses_host_f64() {
+    let dev = gpu!();
+    let p_cpu = Tensor::zeros([0]).requires_grad_();
+    let p_gpu = gpu_zeros(&[2], dev).requires_grad_();
+    let small = 2.0f32.powi(-12);
+    let mut grads = Grads::default();
+    grads.insert(&p_cpu, Tensor::zeros([0]));
+    grads.insert(&p_gpu, to_dev(&Tensor::from_slice(&[1.0f32, small], [2]).unwrap(), dev));
+
+    let got = global_grad_norm(&[p_cpu, p_gpu], &grads).unwrap();
+    let want = (1.0f64 + (small as f64) * (small as f64)).sqrt();
+    assert_eq!(got.to_bits(), want.to_bits(), "got {got:?} != host f64 {want:?}");
+    assert_ne!(got, 1.0, "must not round to f32 GPU norm 1.0");
+}
