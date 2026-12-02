@@ -62,7 +62,7 @@ impl Args {
                 Some("test") => Split::Test,
                 _ => Split::Train,
             },
-            imgsz: num("--imgsz", 640) as u32,
+            imgsz: val("--imgsz").and_then(|v| v.parse().ok()).unwrap_or(640),
             workers,
             batches: num("--batches", usize::MAX),
             rounds: num("--rounds", 3).max(1),
@@ -136,7 +136,8 @@ fn main() -> folo_data::Result<()> {
         }
     };
     let t = Instant::now();
-    let train = Arc::new(open(&dir)?.split(args.split).clone());
+    let ds = open(&dir)?;
+    let train = Arc::new(ds.split(args.split).clone());
     let n = train.len();
     println!(
         "{}: {n} images ({} split), opened in {:.2}s; imgsz {s}\n",

@@ -184,13 +184,21 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn sum_block(p: *const u32, fx: usize) -> __m128i {
+    unsafe fn sum4_blocks(p0: *const u32, stride: usize, fx: usize) -> (__m128i, __m128i, __m128i, __m128i) {
         unsafe {
-            let mut a = _mm_loadu_si128(p as *const __m128i);
+            let (p1, p2, p3) = (p0.add(stride), p0.add(2 * stride), p0.add(3 * stride));
+            let mut a0 = _mm_loadu_si128(p0 as *const __m128i);
+            let mut a1 = _mm_loadu_si128(p1 as *const __m128i);
+            let mut a2 = _mm_loadu_si128(p2 as *const __m128i);
+            let mut a3 = _mm_loadu_si128(p3 as *const __m128i);
             for k in 1..fx {
-                a = _mm_add_epi32(a, _mm_loadu_si128(p.add(k * 3) as *const __m128i));
+                let off = k * 3;
+                a0 = _mm_add_epi32(a0, _mm_loadu_si128(p0.add(off) as *const __m128i));
+                a1 = _mm_add_epi32(a1, _mm_loadu_si128(p1.add(off) as *const __m128i));
+                a2 = _mm_add_epi32(a2, _mm_loadu_si128(p2.add(off) as *const __m128i));
+                a3 = _mm_add_epi32(a3, _mm_loadu_si128(p3.add(off) as *const __m128i));
             }
-            a
+            (a0, a1, a2, a3)
         }
     }
 
@@ -233,17 +241,11 @@ mod avx2 {
             // SAFETY: `x + 6 <= n_out`, `fx >= 2`, so every 128-bit source load and 16-byte destination store is in bounds.
             unsafe {
                 let p0 = bp.add(x * stride);
-                let (p1, p2, p3) = (p0.add(stride), p0.add(2 * stride), p0.add(3 * stride));
-                macro_rules! sum4 {
-                    ($k:expr) => {
-                        (sum_block(p0, $k), sum_block(p1, $k), sum_block(p2, $k), sum_block(p3, $k))
-                    };
-                }
                 let (s0, s1, s2, s3) = match fx {
-                    2 => sum4!(2),
-                    3 => sum4!(3),
-                    4 => sum4!(4),
-                    k => sum4!(k),
+                    2 => sum4_blocks(p0, stride, 2),
+                    3 => sum4_blocks(p0, stride, 3),
+                    4 => sum4_blocks(p0, stride, 4),
+                    k => sum4_blocks(p0, stride, k),
                 };
                 let s01 =
                     _mm256_and_si256(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s0), s1), mask_rgb0);

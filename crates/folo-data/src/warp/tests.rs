@@ -97,27 +97,39 @@ fn plane_warps_as_its_rendered_image() {
 
 #[test]
 fn plane_row_gap_fill_and_cropped_tiles_match_reference() {
-    let (a, b, c) = (pattern(12, 10), Image::new(10, 8, [10, 200, 50]), Image::new(8, 6, [240, 30, 120]));
+    let (a, b, c) = (pattern(16, 14), pattern(13, 11), pattern(11, 9));
     for fill in [[114, 114, 114], [17, 99, 211]] {
         let (mut disjoint, mut overlapping) = (PlaneTiles::new(), PlaneTiles::new());
         for t in [
-            Tile { img: &b, dst: [20, 2, 30, 10], src: [0, 0] },
-            Tile { img: &a, dst: [3, 0, 15, 10], src: [0, 0] },
-            Tile { img: &c, dst: [34, 4, 42, 10], src: [0, 0] },
+            Tile { img: &b, dst: [20, 2, 30, 10], src: [3, 2] },
+            Tile { img: &a, dst: [3, 0, 15, 10], src: [2, 3] },
+            Tile { img: &c, dst: [34, 4, 42, 10], src: [1, 2] },
         ] {
             disjoint.push(t);
         }
-        overlapping.push(Tile { img: &a, dst: [2, 1, 14, 11], src: [0, 0] });
-        overlapping.push(Tile { img: &b, dst: [8, 2, 18, 10], src: [0, 0] });
+        overlapping.push(Tile { img: &a, dst: [2, 1, 14, 11], src: [3, 2] });
+        overlapping.push(Tile { img: &b, dst: [8, 2, 18, 10], src: [2, 1] });
 
         for tiles in [disjoint, overlapping] {
             let plane = Plane { width: 48, height: 14, fill, tiles };
             for y in -1..15i64 {
                 for &(x0, cols) in &[(-4i64, 56usize), (0, 48), (6, 20), (15, 5)] {
-                    let (mut got, mut want) = (vec![0xFFu8; cols * 3], vec![0u8; cols * 3]);
+                    let mut got = vec![0xFFu8; cols * 3];
                     plane.row(y, x0, &mut got);
-                    fill_rgb(&mut want, fill);
-                    plane.overlay_tiles(y, x0, &mut want);
+                    let mut want = Vec::with_capacity(cols * 3);
+                    for col in 0..cols {
+                        let x = x0 + col as i64;
+                        let mut px = fill;
+                        for t in plane.tiles.iter() {
+                            let [tx0, ty0, tx1, ty1] = t.dst;
+                            if x >= tx0 && x < tx1 && y >= ty0 && y < ty1 {
+                                let sx = (x - tx0 + t.src[0]) as u32;
+                                let sy = (y - ty0 + t.src[1]) as u32;
+                                px = t.img.pixel(sx, sy);
+                            }
+                        }
+                        want.extend_from_slice(&px);
+                    }
                     assert_eq!(got, want, "fill={fill:?} y={y} x0={x0} cols={cols}");
                 }
             }
