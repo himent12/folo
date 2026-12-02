@@ -32,8 +32,7 @@ node tools/charts/render.mjs                 # see charts/README.md
 when nothing was left behind.
 
 `bench-ab.ps1` takes `-Runs "label=path;label=path"`, `-Rounds` (3), `-Threads` (`RAYON_NUM_THREADS`, 0 = unset),
-`-Affinity` (a hex mask), `-Priority` (`High`), `-Env "NAME=value;..."` and `-ExeArgs` (`--bench`); the header of the
-script has an example. `boat.py` needs `requests` and reads its key from `~/.folo/boat.key` (outside the repository)
+`-Affinity` (a hex mask), `-Priority` (`High`), `-Env "NAME=value;..."` and `-ExeArgs` (`--bench`). `boat.py` needs `requests` and reads its key from `~/.folo/boat.key` (outside the repository)
 when it is imported.
 
 [Back to the repository README](../README.md)

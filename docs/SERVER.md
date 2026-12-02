@@ -200,7 +200,7 @@ a run of this server.
   executor automatically releases the dead instance, rolls local metrics/progress back to the checkpoint, folds prior
   instance cost into `Run.cloud.cost_usd`, and re-provisions a replacement worker under the remaining `max_hours`
   deadline (up to `Tuning::max_preemption_retries = 3` attempts, honoring stop requests immediately during backoff).
-- Tests drive the whole lifecycle against an in-process worker (`tests/cloud/`, including `preemption.rs`).
+- Tests drive the whole lifecycle against an in-process worker (`tests/cloud/`, including preemption recovery in `recovery.rs`).
 
 ## Agent labeling
 `folo_server::label` ([LABELING.md](LABELING.md)): labeling jobs under `<data dir>/label/<id>/` (unlabeled images,
@@ -225,7 +225,7 @@ dataset that the store registers.
 `folo_server::bench` ([BENCH.md](BENCH.md)): benchmarks under `<data dir>/bench/<id>/` (the definition with every
 image's SHA-256 and truth, the copied images, one file per entry and per loop), made from a dataset split or a
 labeling job read through the `Store` and graded by folo-bench. `Benches` is the service behind `/api/bench`
-(`Store::benches`; the mock has none); its handlers are in `routes/bench.rs`.
+(`Store::benches`; the mock has none); its handlers are in `routes/bench_label.rs`.
 - **Model entries** queue for one worker thread that runs them on the store's inference device with validation's
   predictor settings, a preparing thread making the next batch of variants (decode, condition, canonical JPEG,
   decode) on the rayon pool while one is predicted, each variant graded (to its mAP pair) as soon as its pass ends.
@@ -301,11 +301,9 @@ instead. Tool calls go through the same `Store` methods as the HTTP handlers, an
 layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.md).
 
 ## Tests
-`crates/folo-server/tests/` holds the integration tests, each folder one test binary:
-- `api/`: every endpoint of API.md in mock mode through `tower::ServiceExt::oneshot`, plus SSE, the real store,
-  static files, CORS and compression;
-- `real_runs/`: the real store's runs, models and inference end to end on a tiny synthetic dataset;
-- `cloud/`: the cloud control plane against in-process workers;
+`crates/folo-server/tests/` holds the integration tests, grouped into five multi-file binaries plus three focused single-file binaries:
+- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation and prediction checks in `datasets_models.rs` and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
+- `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
+- `cloud/` (`lifecycle.rs`, `recovery.rs`, `harness.rs`): the cloud control plane against in-process workers;
 - `label/` and `bench/`: agent labeling and vision benchmarks over HTTP, with scripted agents;
-- single files: `issues.rs`, `mock_cloud.rs`, `real_datasets.rs`, `real_system.rs`, `tls.rs`, `token.rs`, `transfer.rs`,
-  `uploads.rs`, `weights.rs`, `worker.rs` and the ignored `label_live.rs`.
+- single files: `confined_diagnostics.rs`, `real_system.rs` and the ignored `label_live.rs`.

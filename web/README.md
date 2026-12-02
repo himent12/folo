@@ -82,9 +82,9 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/routes/` | The screens (table below); each screen's parts in the folder beside it |
 | `src/lib/api/` | `index.ts` (`hub`: live server or mock), `client.ts` (the `Api` interface, `HttpApi`, and fetch-backed SSE `openEventStream`), `archHydrate.ts` (bounded canonical `folo2-*` arch hydration), `types.ts` (docs/API.md's types), `resource.ts`, `live*.ts`, `reach.ts` (`Reach` and `Access`), `handshake.ts`, `upload.ts`, `mock/`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/router.ts` | The hash router (`router`, `href`, `RouteName`) |
-| `src/lib/shell/` | App chrome: `Sidebar`, `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `index.tsx`, `scoring.ts`, `providers.ts`, `data.ts`, `types.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch`, and `testHelpers.testing.tsx` for tests |
+| `src/lib/shell/` | App chrome: `Sidebar`, `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `providers.ts`, `scoring.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/ui/` | The design system's components (`Button`, `Panel`, `Dialog`, `Menu`, `Segmented`, `KpiStrip`, `Stat`, `StatusBadge`, `Field`, ...) and their helpers (`focus.ts`, `motion.ts`, `toast.ts`, `internal.ts`, and `testHelpers.testing.tsx` for tests) |
-| `src/lib/charts/` | SVG/canvas charts (`LineChart` + `LineEnds` + `ChartLegend` with folded `ChartTooltip`/`SeriesSwatch`, `Sparkline`, `Histogram` with folded category-bar geometry, `ConfusionMatrix` with folded overview paging, `XYChart`), their geometry/pointer helpers (`lineAxes.ts` with folded end-label layout, `linePaths.ts` with folded memoization, `pin.ts`, `domain.ts`, `endLabels.ts`, ...), and `testHelpers.testing.tsx` for tests |
+| `src/lib/charts/` | SVG/canvas charts (`LineChart` with folded end-label, legend, tooltip, and swatch rendering, `Sparkline`, `Histogram` with folded category-bar geometry, `ConfusionMatrix` with folded overview paging, `XYChart`), their geometry/pointer helpers (`lineAxes.ts` with folded end-label layout and path memoization, `lineHover.ts`, `pin.ts`, `domain.ts`, `endLabels.ts`, ...), and `testHelpers.testing.tsx` for tests |
 | `src/lib/detect/` | Images with detection boxes (`DetectionView`, `DatasetImage`), label chips, NMS run in the browser (the Playground filters the server's candidates with it) |
 | `src/lib/inference/` | `browser.ts`, `options.ts`: FOLO v1/v2 models in this browser through folo-wasm, on WebGPU or the wasm CPU (single-pass, SAHI tiled `detectTiled`, TTA `detectTta`, and `FoloTracker` ByteTrack with capability detection) |
 | `src/lib/bench/` | Vision benchmarks' rules, score functions, and external prediction validation (`external.ts`, `externalParse.ts`, `externalWorker.ts`), shared by the screens and the mock |
@@ -92,7 +92,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/lib/*.ts` | Shared rules and wording: `arch.ts` (FOLO v1/v2 architecture families, scales, and `folo2_arch` capability helpers), `chunkError.ts` (retryable chunk fetch vs reload-only evaluation errors), `failedStyles.ts` (stylesheets that failed to load, loaded again before the next chunk), `format.ts`, `prefs.ts` (preferences in localStorage: the mode, each mode's theme, the custom themes in `folo.themes`), `keys.ts`, `tableExport.ts` (CSV/JSON table export with RFC-4180 quoting and spreadsheet formula neutralization), `trainCli.ts`, `throughput.ts`, `cloud.ts`, `label.ts`, ... |
 | `framework/` | fw, the UI framework: [framework/README.md](framework/README.md) |
 | `public/` | Copied as is into `dist/`: `favicon.svg`, and `folo-wasm/` once `scripts/build-wasm.sh` has built it |
-| `scripts/` | `tokens.mjs` with `themes.mjs` (the built-in themes resolved), `lint-spacing.mjs`, `builtCss.mjs` (the build's CSS check), `shoot.mjs` with `scenes.mjs` and `scenes/` (screenshots and QA), `load-faults.mjs` (recovery from a stylesheet or the mock that failed to load), `parity.mjs`, `perf.mjs` with `perfWire.mjs` (what went over the network by a moment), `entries.mjs`, `png.mjs`, the smoke tests |
+| `scripts/` | `tokens.mjs` (built-in theme resolution and token generation), `lint-spacing.mjs`, `builtCss.mjs` (the build's CSS check), `shoot.mjs` with `scenes.mjs` and `scenes/` (screenshots and QA), `load-faults.mjs` (recovery from a stylesheet or the mock that failed to load), `parity.mjs` (with its PNG codec), `perf.mjs` (with CDP wire accounting), `entries.mjs`, `scripts.test.mjs`, the smoke tests |
 | `shots/`, `dist/` | Output of `npm run shoot` and `npm run build`; git-ignored |
 | `notes/` | The design review record: the rubric each round was scored against, and the log of the rounds |
 | `DESIGN_DIRECTION.md` | The design rules Studio's code follows |
@@ -186,7 +186,7 @@ default-exported function and one `css\`...\`` block of scoped styles that uses 
 (`var(--radius-sm)`, `var(--type-sm-size)`); `src/lib/ui/Badge.tsx` is a short example, and `framework/PORTING.md`
 lists more. `scripts/lint-spacing.mjs` (in `npm run check`) rejects px values off the grid and font sizes off the
 scale. A test is `<Name>.test.tsx` beside it, starting with `// @vitest-environment happy-dom` and using `mountUi` and
-`teardownUi` from `src/lib/ui/testHelpers.testing.tsx` (as `src/lib/ui/Segmented.test.tsx`) or `render` from
+`teardownUi` from `src/lib/ui/testHelpers.testing.tsx` (as `src/lib/ui/controls.test.tsx`) or `render` from
 `framework/testing.ts` and `flush` from `fw`.
 
 **Add or change a theme.** The built-in themes are `themes` in `design/tokens.json` (`design/THEMES.md`: a mode
@@ -195,13 +195,13 @@ tokens` (it writes one `:root[data-theme-id="<id>"]` block per non-default theme
 resolved palette, `themeIds` and `colorVars` into `tokens.ts`, and fails naming the path of a malformed theme), and
 `npm run check` (`design/contrast.mjs` holds every theme to its mode's pairings). `npm run tokens` also rewrites the
 data line (`const T = …`) of `index.html`'s first-paint script: the built-in ids, the id pattern (`THEME_ID` in
-`scripts/themes.mjs`, also `themeIdPattern` in `tokens.ts`, which `themes.ts` checks ids with) and every colour token's
+`scripts/tokens.mjs`, also `themeIdPattern` in `tokens.ts`, which `themes.ts` checks ids with) and every colour token's
 custom property, which it checks a stored custom theme against (`npm run check` fails while it is stale). The rules of a
 custom theme file are `checkCustomTheme` in `src/lib/design/themes.ts`, and a picked file's bytes go through
 `readThemeFile` (size, one byte order mark, strict UTF-8, `design/json-scan.mjs`'s check of what Desktop's JSON
 parser refuses, JSON; it never rejects, so one bad file can't stop a pick), both held to `design/theme-cases.json` (the same
-cases `contrast.mjs` and Desktop replay) by `themes.test.ts`; the first-paint script repeats the entry rules, and
-`firstPaint.test.ts` holds it to the app on every one of those cases; change them together. Settings › Appearance is
+cases `contrast.mjs` and Desktop replay) by `src/lib/design/design.test.ts`, which also holds the first-paint script
+(repeating the entry rules) to the app on every one of those cases; change them together. Settings › Appearance is
 `src/routes/settings/Appearance.tsx`, the palette's "Theme: …" commands `src/lib/shell/themeCommands.ts`. Colours reach
 components only as CSS variables, so a theme repaints everything; canvas or SVG code that needs a colour as a value
 reads `prefs.activeTheme.color`, never `color.dark` / `color.light` by mode. `node scripts/shoot.mjs --theme <id>`
@@ -274,7 +274,7 @@ node scripts/perf.mjs --folo <folo binary> --net 50,20 --only cold,warm   # serv
   start): the HTTP requests sent by then (each redirect hop one, one still waiting for its first byte too) and the
   bytes received by then as Chrome counts them on the wire (encoded; every response's headers and body, a redirect
   hop's too; a response still arriving with what had arrived; the document's own body, which Chrome reports only
-  whole, when it finished). `scripts/perfWire.mjs` does the counting (`perfWire.test.mjs`). `warm` is a reload of the
+  whole, when it finished). `wireOf` in `scripts/perf.mjs` does the counting (`scripts/scripts.test.mjs`). `warm` is a reload of the
   same build from a filled cache, after the first load went quiet (no request but an event stream out, nothing on the
   wire for 500 ms): the requests and KB that still went out (revalidations count, what the cache answered does not),
   not a return visit after a release, where a new build renames almost every chunk (on main too).

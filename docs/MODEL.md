@@ -455,7 +455,7 @@ the shape check of partial loading skips them.
 tensors. Head `Conv2d`s are unchanged.
 
 Implementation: `folo_vision::model` (`FoloModel`, the blocks in `model::blocks`, the head in `model::head`).
-`crates/folo-vision/tests/model.rs` checks §4's per-layer parameter counts and output shapes for every scale and the
+`crates/folo-vision/tests/model/v1.rs` checks §4's per-layer parameter counts and output shapes for every scale and the
 §10.1 / §10.2 cases; `tests/golden/folo-n-names.txt` is the reviewed `(name, shape)` list of folo-n (`nc = 80`),
 regenerated with `FOLO_BLESS=1` when a rename is intended.
 
@@ -520,7 +520,7 @@ both branches and are trained with dual assignment; `head = "o2m"` files (every 
   Weights after `e` completed epochs: `w_m = max(1 − e / max(E − 1, 1), 0) · (0.8 − 0.1) + 0.1`, `w_o = 1 − w_m`
   (starting at `w_m = 0.8`, ending at 0.1). The reported loss items (§7.4) are the same weighted sums of the two
   branches' items. With `amp` (§8.8) both branches run under autocast and both losses in f32 on f32 copies of their
-  outputs, like the o2m loss (`tests/gpu_amp.rs` trains a dual head under amp against the f32 run).
+  outputs, like the o2m loss (`tests/gpu/train_amp.rs` trains a dual head under amp against the f32 run).
 - Inference uses o2o only, with no NMS, and computes only that branch: take the `k = min(max_det, A)` anchors with
   the highest max-class score (ties: smaller anchor), then the top `k` (anchor, class) pairs among them (ties: the
   anchor's rank, then the class), then apply `conf` (validation: `conf = 0.001`, §9.3). Single-label prediction
@@ -535,7 +535,7 @@ both branches and are trained with dual assignment; `head = "o2m"` files (every 
   without `conf`), docs/CLI.md.
 - Implementation: `folo_vision::model::head` (`Detect::forward_o2o`, `HeadMode`), `assign::TalConfig::o2o` /
   `topk2`, `loss::dual_loss` / `o2m_weight`, `nms::topk_detections`; on a GPU the second filter is a step of the
-  device assigner (`tal_targets.wgsl`, `K2`). Tests: `crates/folo-vision/tests/o2o.rs`.
+  device assigner (`tal_targets.wgsl`, `K2`). Tests: `crates/folo-vision/tests/model/o2o.rs`.
 
 ## 7. Loss
 
@@ -637,7 +637,7 @@ An image with no gt has every anchor background. The assigner runs without autog
 
 Implementation: `folo_vision::assign` (`assign`, `TalConfig` with these defaults and `min_box_size = 16`,
 `candidate_box`, `dfl_targets`, `dfl_bins`), one image at a time on plain slices, everything in input pixels.
-`crates/folo-vision/tests/assign_cases.rs` has a hand-checked test for each step above.
+`crates/folo-vision/tests/train/assign_loss.rs` has a hand-checked test for each step above.
 
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
@@ -689,7 +689,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
   foreground aspect ratios back for `atan`, `rpiou` and `saeiou` read foreground boxes back for host `f64` evaluation,
   `wiou_v3` reads back the foreground mean IoU loss scalar, and `dfl_ot_weight > 0` (`reg_max > 2`) or
   `dfl_crps_weight > 0` with foreground anchors reads gathered foreground logits back for host `f64` evaluation).
-  `crates/folo-vision/tests/gpu_loss/`
+  `crates/folo-vision/tests/gpu/` (`loss.rs`, `loss_math.rs`)
   checks the device assignment against the host one (the same positives, gts and labels; `t` to 1e-5) on several
   sizes, class counts and settings, and the items and both gradients against the host loss. The positives are
   listed per gt slot rather than per anchor and the sums run in another (fixed) order, so values agree to float
@@ -723,7 +723,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
   Computing cumulative masses from both ends (`F_k` left-to-right, `S_k` right-to-left) ensures small tails never
   cancel against `1 − F_k`, runs in exact $O(R)$ time without logs or exponent-split arithmetic (`crps_dfl` in `f64` on
   CPU and fused in `det_box.wgsl` on GPU), and can be used standalone or alongside `dfl_ot_weight`.
-- `crates/folo-vision/tests/loss_cases.rs` checks the terms against an `f64` reference, the loss cases of §10.3, a
+- `crates/folo-vision/tests/train/assign_loss.rs` checks the terms against an `f64` reference, the loss cases of §10.3, a
   finite-difference gradient check of the whole loss, CIoU against `ciou_eps`, and determinism.
 
 ## 8. Training recipe
@@ -1238,7 +1238,7 @@ combines the partial sums, and the backward is two kernels writing the closed-fo
 probability tensor is formed.
 `H(p~)` and `ln s~` come from the teacher's logits (`p~ · softplus(−y) + (1 − p~) · softplus(y)`, log-sum-exp
 with the bins' maximum subtracted before dividing by `T`, or after it where that subtraction overflows), not from logarithms of rounded probabilities, so a GPU
-run agrees with the tensor path to float rounding, not bit for bit (`tests/gpu_distill.rs` checks values and
+run agrees with the tensor path to float rounding, not bit for bit (`tests/gpu/distill.rs` checks values and
 gradients to 1e-5 relative; the measured differences are under 1e-6). For teacher box logits near 2^24 with
 `T` ≠ 1 the tensor path's own rounding of `z / T` dominates and the fused value is the closer one (the test compares
 with the same logits without the offset). The term is non-finite (NaN, so the trainer skips the batch) for the same

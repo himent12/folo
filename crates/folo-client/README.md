@@ -37,13 +37,13 @@ as `412` / `416` on `/weights`), and a token is sent as
 |---|---|
 | Call a new API route | Nothing here: callers pass the path (`client.get::<DatasetList>("/datasets")`) and a folo-api type. The route itself is folo-server's |
 | Change the upload protocol | `upload`, `complete` and `Parts` in `src/transfer.rs` (the `/uploads` routes); the server side is folo-server's |
-| Change which failures are retried | `Error::is_transient` in `src/lib.rs` and its test `only_some_statuses_are_transient`; `crates/folo-server/tests/transfer.rs` exercises the retries |
+| Change which failures are retried | `Error::is_transient` in `src/lib.rs` and its test `only_some_statuses_are_transient`; `crates/folo-server/tests/real/uploads.rs` exercises the retries |
 
 ## Tests and benchmarks
 
 ```sh
 cargo test -p folo-client                       # unit tests: segment encoding, transient statuses, token redaction
-cargo test -p folo-server --test transfer       # upload and download against a real server and a lossy proxy
+cargo test -p folo-server --test real           # includes upload and download against a real server and a lossy proxy
 ```
 
 The transfer tests live in folo-server because they need a running server. Nothing needs a GPU or the network;

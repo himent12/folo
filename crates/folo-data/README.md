@@ -56,8 +56,8 @@ the determinism rules.
 
 | To do this | Touch these files |
 |---|---|
-| Add an augmentation | The function in `src/augment/` (a new file gets `mod` and `pub use` in `augment/mod.rs`); its parameter in `AugmentConfig` (`augment/mod.rs`); the step in `TrainTransform` (`augment/pipeline.rs`); a box / pixel check in `tests/augment.rs`; DATA.md (Augmentation) and MODEL.md §8.6. To expose it over the API: `Augment` in `crates/folo-api/src/runs.rs`, `TrainConfig::from_api` in `crates/folo-vision/src/train/config.rs`, and API.md |
-| Change how YOLO or COCO is read | `src/dataset/yolo.rs`, `labels.rs` or `coco.rs`; `tests/formats.rs`; DATA.md (Formats). When a probe or a label parse returns something else, bump `FORMAT` in `src/dataset/cache/mod.rs` |
+| Add an augmentation | The function in `src/augment/` (a new file gets `mod` and `pub use` in `augment/mod.rs`); its parameter in `AugmentConfig` (`augment/mod.rs`); the step in `TrainTransform` (`augment/pipeline.rs`); a box / pixel check in `tests/augment.rs`; DATA.md (Augmentation) and MODEL.md §8.6. To expose it over the API: `Augment` in `crates/folo-api/src/runs.rs`, `TrainConfig::from_api` in `crates/folo-vision/src/train/config/mod.rs`, and API.md |
+| Change how YOLO or COCO is read | `src/dataset/yolo.rs`, `labels.rs` or `coco/`; `tests/formats.rs`; DATA.md (Formats). When a probe or a label parse returns something else, bump `FORMAT` in `src/dataset/cache/mod.rs` |
 | Add a dataset check | `src/check.rs`; `tests/tools.rs`; DATA.md (Validation, auditing, splitting and conversion) |
 | Add a synthetic shape | `SHAPES` and `shape_prims` in `src/synthetic/mod.rs` (primitives in `raster.rs`); `tests/synthetic.rs`; DATA.md (Synthetic shapes) |
 

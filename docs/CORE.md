@@ -78,7 +78,7 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   dropped columns per output row; planes are spaced an odd number of cache lines apart so the rows do not alias in
   L1; stride-2 rows are padded once and both column phases dealt out in one pass).
 - Pointwise convs pack B as a plain copy.
-- Depthwise convs have a direct kernel (`cpu/conv/depthwise.rs`; at stride 1, the AVX2/FMA path pads the plane once,
+- Depthwise convs have a direct kernel (`cpu/conv/depthwise/`; at stride 1, the AVX2/FMA path pads the plane once,
   accumulates every output vector's taps in registers, and fuses bias / SiLU in registers — applying other activations
   such as ReLU in a post-store pass — while the Wasm SIMD128 `f32x4 × 4` path for overwriting stride-1 convs with
   finite weights and padded scratch ≤ 16 MiB fuses bias, SiLU, and ReLU in registers before storing).
@@ -170,7 +170,7 @@ channel slice of a tensor) in place, so `cat` + conv never writes the concatenat
   non-depthwise convs with stride 1 and `p <= d (k - 1)` on both axes run the forward kernel on the output gradient
   with the flipped, channel-swapped kernel (no col2im); the rest use an unfolded gradient and `col2im` with hoisted
   valid-column bounds and 16-wide AVX2 row accumulation (`add_row_avx2`, bit-exact with scalar `+`). Depthwise convs
-  have their own backward kernels (`cpu/conv/depthwise.rs`) with non-FMA bit-exact AVX2 row updates
+  have their own backward kernels (`cpu/conv/depthwise/`) with non-FMA bit-exact AVX2 row updates
   (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm SIMD128 `dot_wasm`).
 - The weight gradient of a non-pointwise stride-1 conv, or of a pointwise one with `C/groups >= 64`, is
   `dWᵀ = X_unfolded · gyᵀ` with the input's shifted rows as A, read in place by a 6x16 micro-kernel through six row
@@ -212,15 +212,15 @@ channel slice of a tensor) in place, so `cat` + conv never writes the concatenat
   (`inner > 1`) softmax tiles columns in stack-allocated `256`-float strips (`COL_TILE`, zero heap allocations).
   `Backend::softmax_backward` (`cpu/softmax/backward.rs`) is a fused single-allocation kernel eliminating 3
   intermediate tensors and 2 full-tensor memory passes compared to the composite autograd path.
-- **AVX2 max/min reductions & bounded-k `topk` (`cpu/reduce.rs`):** `Max` and `Min` reductions run 8-wide AVX2 loops
+- **AVX2 max/min reductions & bounded-k `topk` (`cpu/reduce/`):** `Max` and `Min` reductions run 8-wide AVX2 loops
   preserving exact scalar NaN and signed-zero semantics. `topk` uses a zero-allocation linear scan for `k == 1`, a
   bounded `k`-element binary heap when `1 < k <= 1024` and `4·k < d`, and `select_nth_unstable_by` otherwise.
-- **F16C casts (`cpu/cast.rs`):** CPU `f32 ↔ f16` conversions borrow contiguous inputs without copying, parallelise
+- **F16C casts (`cpu/cast/`):** CPU `f32 ↔ f16` conversions borrow contiguous inputs without copying, parallelise
   above `PAR_MIN`, and use hardware `F16C` (`VCVTPS2PH` / `VCVTPH2PS`, round-to-nearest-even) on `x86_64` CPUs with
   `avx + f16c`.
 
 ### BatchNorm statistics
-folo-nn's train-mode BatchNorm on the CPU (`crates/folo-nn/src/layers/batchnorm.rs`, [NN.md](NN.md)) is built on
+folo-nn's train-mode BatchNorm on the CPU (`crates/folo-nn/src/layers/batchnorm/`, [NN.md](NN.md)) is built on
 these kernels:
 - It takes its statistics in one read of x, in `f64` and in blocks of 256 floats per plane: the 8-lane plane sums of
   the old two-pass code (so the mean is bit for bit its mean), and each block's sum of squared deviations from its own
