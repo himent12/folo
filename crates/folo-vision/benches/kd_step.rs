@@ -1,15 +1,11 @@
-//! The distillation term of one COCO training batch on the GPU (docs/MODEL.md §8.9): the tensor path
-//! (`TeacherView` + `DistillTargets` + `distill_loss`, as the trainer ran it before the fused kernel) against the
-//! fused kernel (`distill_loss_fused`), forward, readback and backward, alternated round by round in one process.
-//! Run with `cargo bench -p folo-vision --bench kd_step` (`FOLO_BENCH_ROUNDS`, default 5, rounds of 30 calls per
-//! path). With `FOLO_GPU_PROFILE=1` it also prints the GPU
-//! time per kernel of one call of each path (slower end to end: every dispatch is timed).
-//!
-//! Inputs: folo-n's one-to-many head at 640 px, batch 16, 80 classes, 8400 anchors, `reg_max` 16, random logits;
-//! the teacher's outputs in f16 (the f16 teacher of a mixed-precision run), the student's f32 (its f32 head copies).
+//! The distillation term of one COCO training batch on the GPU (docs/MODEL.md §8.9): tensor path vs fused kernel.
+//! Run with `cargo bench -p folo-vision --bench kd_step` (`FOLO_BENCH_ROUNDS`, default 5; `FOLO_GPU_PROFILE=1`).
 
-use std::time::{Duration, Instant};
+mod common;
 
+use std::time::Instant;
+
+use common::{env, median_dur, stats_f64};
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -21,12 +17,6 @@ const NC: usize = 80;
 const A: usize = 8400;
 const R: usize = 16;
 
-fn median(mut t: Vec<Duration>) -> f64 {
-    t.sort();
-    t[t.len() / 2].as_secs_f64() * 1e3
-}
-
-/// One call: the term, its readback (inside both paths) and the backward, synchronised.
 fn call(dev: Device, fused: bool, s: &[Tensor; 2], t: &[Tensor; 2], cfg: &DistillConfig) -> f32 {
     let (z, x) = (s[0].detach().requires_grad_(), s[1].detach().requires_grad_());
     let out: DistillLoss = if fused {
@@ -36,8 +26,7 @@ fn call(dev: Device, fused: bool, s: &[Tensor; 2], t: &[Tensor; 2], cfg: &Distil
         let targets = DistillTargets::new(&view).expect("targets");
         distill_loss(&z, &x, &targets, 120.0, cfg).expect("tensor path")
     };
-    let g = out.total.backward().expect("backward");
-    drop(g);
+    drop(out.total.backward().expect("backward"));
     synchronize(dev).expect("sync");
     out.cls + out.dfl
 }
@@ -45,7 +34,7 @@ fn call(dev: Device, fused: bool, s: &[Tensor; 2], t: &[Tensor; 2], cfg: &Distil
 fn main() {
     let dev = folo_gpu::init().expect("a GPU");
     let ctx = folo_gpu::context_for(dev).expect("context");
-    let rounds: usize = std::env::var("FOLO_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let rounds: usize = env("FOLO_BENCH_ROUNDS", 5);
     let cfg = DistillConfig::new("t");
     println!("kd_step: {} ({}), B {B}, nc {NC}, A {A}, reg_max {R}", ctx.summary().name, dev);
     let rng = &mut Rng::seed(0);
@@ -85,13 +74,14 @@ fn main() {
     let (mut tp, mut fu) = (Vec::new(), Vec::new());
     for round in 0..rounds {
         for fused in [false, true] {
-            let mut times = Vec::new();
-            for _ in 0..30 {
-                let t0 = Instant::now();
-                call(dev, fused, &s, &t, &cfg);
-                times.push(t0.elapsed());
-            }
-            let m = median(times);
+            let times: Vec<_> = (0..30)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    call(dev, fused, &s, &t, &cfg);
+                    t0.elapsed()
+                })
+                .collect();
+            let m = median_dur(times);
             println!(
                 "round {round} {}: median {m:.3} ms per call",
                 if fused { "fused" } else { "tensor path" }
@@ -99,12 +89,13 @@ fn main() {
             if fused { fu.push(m) } else { tp.push(m) }
         }
     }
-    let stats = |v: &[f64]| {
-        let mut s = v.to_vec();
-        s.sort_by(f64::total_cmp);
-        (s[s.len() / 2], s[0], s[s.len() - 1])
-    };
-    let ((m0, lo0, hi0), (m1, lo1, hi1)) = (stats(&tp), stats(&fu));
-    println!("tensor path: median of round medians {m0:.3} ms (min {lo0:.3}, max {hi0:.3})");
-    println!("fused:       median of round medians {m1:.3} ms (min {lo1:.3}, max {hi1:.3}); {:.2}x", m0 / m1);
+    let (s0, s1) = (stats_f64(&mut tp), stats_f64(&mut fu));
+    let (hi0, hi1) = (*tp.last().unwrap(), *fu.last().unwrap());
+    println!("tensor path: median of round medians {:.3} ms (min {:.3}, max {hi0:.3})", s0.median, s0.min);
+    println!(
+        "fused:       median of round medians {:.3} ms (min {:.3}, max {hi1:.3}); {:.2}x",
+        s1.median,
+        s1.min,
+        s0.median / s1.median
+    );
 }

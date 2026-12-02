@@ -1,4 +1,4 @@
-//! Shared helpers for tests and benches: seeded RNG, tensor/detection assertions, model/int8/dataset/trainer
+//! Shared helpers for integration tests: seeded RNG, tensor/detection assertions, model/int8/dataset/trainer
 //! fixtures, and GPU test helpers.
 #![allow(dead_code, unused_imports)]
 
@@ -14,6 +14,7 @@ use folo_core::rng::Rng as CoreRng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{AugmentConfig, Image, Split};
+use folo_gpu::{MemoryBudget, MemoryLimits, MemoryUsage};
 use folo_nn::io::{BestState, CheckpointParts, FileKind, Metadata, ModelFile, RngState, save_checkpoint};
 use folo_nn::optim::OptimKind;
 use folo_nn::{Module, init};
@@ -39,7 +40,6 @@ impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
-
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -47,7 +47,6 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-
     pub fn f32(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
@@ -57,13 +56,11 @@ impl Rng {
     pub fn below(&mut self, n: usize) -> usize {
         (self.next_u64() % n as u64) as usize
     }
-
     pub fn bbox(&mut self, size: f32, min_side: f32, max_side: f32) -> Xyxy {
         let (w, h) = (self.range(min_side, max_side), self.range(min_side, max_side));
         let (x, y) = (self.range(0.0, size - w), self.range(0.0, size - h));
         Xyxy::new(x, y, x + w, y + h)
     }
-
     pub fn jitter(&mut self, b: &Xyxy, frac: f32) -> Xyxy {
         let (w, h) = (b.width(), b.height());
         Xyxy::new(
@@ -111,6 +108,10 @@ pub fn tensor_bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
+pub fn same_values(a: &Tensor, b: &Tensor) -> bool {
+    a.dims() == b.dims() && f32s(a) == f32s(b)
+}
+
 #[track_caller]
 pub fn assert_bits_eq(a: &Tensor, b: &Tensor, what: &str) {
     assert_eq!(tensor_bits(a), tensor_bits(b), "{what}: bit mismatch");
@@ -120,6 +121,27 @@ pub fn assert_bits_eq(a: &Tensor, b: &Tensor, what: &str) {
 pub fn assert_slice_bits_eq(a: &[f32], b: &[f32], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: length mismatch");
     assert!(a.iter().zip(b).all(|(u, v)| u.to_bits() == v.to_bits()), "{what}: bit mismatch");
+}
+
+#[track_caller]
+pub fn assert_batch_det_bits_eq(got: &[Vec<Detection>], want: &[Vec<Detection>], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: batch length");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(det_bits(g), det_bits(w), "{what} img {i}");
+    }
+}
+
+#[track_caller]
+pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: det count");
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        assert!(
+            a.class == b.class
+                && (a.score - b.score).abs() < score_tol
+                && a.bbox.to_array().into_iter().zip(b.bbox.to_array()).all(|(u, v)| (u - v).abs() < box_tol),
+            "{what}[{i}]: {a:?} vs {b:?}"
+        );
+    }
 }
 
 pub fn module_bits(m: &dyn Module) -> Vec<(String, Vec<usize>, Vec<u32>)> {
@@ -320,10 +342,8 @@ pub fn assert_dense_eq_lazy_v2(
     let _g = no_grad();
     let dense = m.forward(x).unwrap().detections(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
     let lazy = lazy_dets_v2(m, x, nms);
-    assert_eq!((dense.len(), lazy.len()), (x.dims()[0], x.dims()[0]), "{tag}: batch len");
-    for (i, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-        assert_eq!(det_bits(d), det_bits(l), "{tag} img {i}");
-    }
+    assert_eq!(dense.len(), x.dims()[0], "{tag}: batch len");
+    assert_batch_det_bits_eq(&dense, &lazy, tag);
     dense
 }
 
@@ -389,6 +409,7 @@ pub fn micro_train_cfg(epochs: u32) -> TrainConfig {
         batch: 4,
         nbs: 8,
         imgsz: 64,
+        device: "cpu".into(),
         optimizer: OptimizerChoice::Adamw,
         lr0: 0.002,
         momentum: 0.9,
@@ -456,8 +477,9 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     let groups =
         folo_nn::optim::StandardGroups::from_module(&v2).into_groups(cfg.lr0, cfg.momentum, cfg.weight_decay);
     let opt = folo_nn::optim::AdamW::new(groups).unwrap();
+    let steps = data.train.len().div_ceil(cfg.batch) as u64;
     let sched =
-        folo_nn::LrSchedule::new(folo_nn::DecayKind::Linear, cfg.epochs as u64, 2, 0.01, 0.0, 0.1, 0.8)
+        folo_nn::LrSchedule::new(folo_nn::DecayKind::Linear, cfg.epochs as u64, steps, 0.01, 0.0, 0.1, 0.8)
             .unwrap();
     let ema = folo_nn::ModelEma::with_params(shadow, &v2, 0.9999, 2000.0).unwrap();
     let rng = RngState { seed: cfg.seed, streams: Default::default() };
@@ -496,6 +518,10 @@ pub fn run_and_assert_resume_bit_exact(
     assert_eq!((sb2.status, sb2.epochs_completed), (RunStatus::Completed, epochs), "{tag}: resumed");
     assert_ckpts_eq(&dir_a.join("weights/last.folo"), &ckpt, tag);
     (log_a, log_b2)
+}
+
+pub fn mem_budget(vram: Option<u64>, max_buf: u64, storage: u64) -> MemoryBudget {
+    MemoryBudget::new(MemoryLimits::new(vram, max_buf, storage), MemoryUsage::default())
 }
 
 pub fn base_auto_batch_req(arch: &str) -> AutoBatchRequest {
