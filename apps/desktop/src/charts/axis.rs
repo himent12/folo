@@ -1,4 +1,21 @@
-//! Axes: nice tick steps, linear/integer/log2 tick generation, powers of ten, and formatting.
+//! Axes and fitted domains: nice tick steps, linear/integer/log2 ticks, powers of ten, and 0–1 metric fitting.
+
+/// Fitted axis domain, visible tick values, and uniform decimal precision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fit {
+    pub domain: (f32, f32),
+    pub ticks: Vec<f32>,
+    pub decimals: usize,
+}
+
+const MIN_GAP: f64 = 32.;
+pub const MAX_TICKS: usize = 5;
+const MIN_TICKS: usize = 3;
+const UNIT_STEPS: [f64; 12] = [0.001, 0.002, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5];
+const THIN: [usize; 3] = [1, 2, 5];
+
+pub const UNIT_ZOOM_BELOW: f32 = 0.25;
+pub const UNIT_ZOOM_NOTE: &str = "zoomed in · full scale 0–1";
 
 /// Round tick spacing near `range / n`: 1, 2, 2.5 or 5 × 10^k.
 pub fn nice_step(range: f32, n: usize) -> f32 {
@@ -190,12 +207,78 @@ pub fn format_tick(v: f32) -> String {
     }
 }
 
+/// Decimal places needed to represent `step` cleanly.
+pub fn step_decimals(step: f64) -> usize {
+    if !step.is_finite() || step <= 0. {
+        return 0;
+    }
+    let first = (-step.log10().floor()).max(0.) as usize;
+    (first..=first + 8)
+        .find(|&d| {
+            let x = step * 10f64.powi(d as i32);
+            (x - x.round()).abs() < 1e-6 * x.abs().max(1.)
+        })
+        .unwrap_or(first + 8)
+}
+
+/// Stepped y-axis ceiling for a 0–1 metric (max + 5% headroom quantized to a fifth of its decade, ≤ 1).
+pub fn unit_top(max: f32) -> f32 {
+    unit_top_f64(max) as f32
+}
+
+fn unit_top_f64(max: f32) -> f64 {
+    let max = max as f64;
+    if !max.is_finite() || max <= 0. {
+        return 1.;
+    }
+    let h = max * 1.05;
+    let q = 10f64.powf(h.log10().floor()) / 5.;
+    let top = ((h / q - 1e-9).ceil() * q).min(1.);
+    let p = 10f64.powi(5 - top.log10().floor() as i32);
+    (top * p).round() / p
+}
+
+/// Fit a 0–1 metric axis to `max` and `plot_px`, keeping 3–5 round ticks thinned for short plots.
+pub fn unit_domain(max: f32, plot_px: f32) -> Fit {
+    let top = unit_top_f64(max);
+    let mut best: Option<(f64, usize)> = None;
+    for step in UNIT_STEPS {
+        let n = (top / step + 1e-9).floor() as usize + 1;
+        if (MIN_TICKS..=MAX_TICKS).contains(&n)
+            && best.is_none_or(|(s, k)| (n - 1) as f64 * step > (k - 1) as f64 * s + 1e-9)
+        {
+            best = Some((step, n));
+        }
+    }
+    let Some((step, n)) = best else {
+        return Fit { domain: (0., top as f32), ticks: vec![0., top as f32], decimals: step_decimals(top) };
+    };
+    let d = step_decimals(step);
+    let scale = 10f64.powi(d as i32);
+    let all: Vec<f32> = (0..n).map(|k| ((k as f64 * step * scale).round() / scale) as f32).collect();
+    let every = THIN.into_iter().find(|&k| k < n && plot_px as f64 * step * k as f64 / top >= MIN_GAP);
+    let ticks = match every {
+        Some(k) => all.iter().enumerate().filter(|(i, _)| i % k == 0).map(|(_, v)| *v).collect(),
+        None => vec![0., all[n - 1]],
+    };
+    Fit { domain: (0., top as f32), ticks, decimals: d }
+}
+
+/// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
+pub fn unit_zoomed(max: f32) -> bool {
+    unit_top(max) < UNIT_ZOOM_BELOW - 1e-6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
     #[test]
-    fn nice_steps() {
+    fn ticks_powers_and_non_finite_edges() {
         assert_eq!((nice_step(1.0, 4), nice_step(100.0, 5), nice_step(7.0, 4)), (0.25, 20.0, 2.0));
         assert_eq!(ticks(0.0, 1.0, 4), [0.0, 0.25, 0.5, 0.75, 1.0]);
         for (v, s, want) in [(0.5, 0.25, "0.50"), (2.0, 1.0, "2"), (0.004, 0.002, "0.004"), (1.5, 0.5, "1.5")]
@@ -217,19 +300,12 @@ mod tests {
             assert_eq!(int_ticks(0.0, hi, n), want);
         }
         assert!(int_ticks(0.0, 5.0, 2).iter().all(|v| v.fract() == 0.0));
-    }
-
-    #[test]
-    fn log_axes_tick_at_powers_of_two() {
         assert_eq!(pow2_ticks(0.4, 9., 8), [0.5, 1., 2., 4., 8.]);
         assert_eq!(pow2_ticks(1., 1.5, 8), [1.]);
         assert_eq!(pow2_ticks(0.001, 10., 4), [2f32.powi(-9), 2f32.powi(-5), 0.5, 8.]);
         assert_eq!((pow2_stride(0.25, 8., 3), pow2_ticks(0.25, 8., 3)), (2, vec![0.5, 2., 8.]));
         assert_eq!(pow2_ticks(0.001, 2., 4), [2f32.powi(-8), 2f32.powi(-5), 0.25, 2.]);
-    }
 
-    #[test]
-    fn non_finite_and_extreme_ranges_terminate_cleanly() {
         assert!(ticks(f32::NAN, 1.0, 4).is_empty() && ticks(0.0, f32::INFINITY, 4).is_empty());
         assert!(even_ticks(0.0, 10.0, 0).iter().all(|v| v.is_finite()));
         assert!(int_ticks(f32::NAN, 10.0, 4).is_empty() && int_ticks(0.0, f32::INFINITY, 4).is_empty());
@@ -241,16 +317,13 @@ mod tests {
         assert!(!max_log.is_empty() && max_log.len() <= 6 && max_log.iter().all(|v| v.is_finite()));
         assert_eq!((format_step(f32::NAN, 1.0), format_step(1.5, f32::NAN)), ("–".into(), "1.5".into()));
         assert_eq!((format_tick(f32::INFINITY), in_pow(f64::NAN, -3)), ("–".into(), "–".into()));
-    }
 
-    #[test]
-    fn small_values_share_a_power_of_ten() {
         assert_eq!(superscript(-3), "⁻³");
         assert_eq!(
             (axis_pow(0., 0.012, 3), axis_pow(0., 0.0015, 3), axis_pow(0., 1., 4)),
             (Some(-2), Some(-3), None)
         );
-        let f = crate::charts::domain::unit_domain(3.9e-5, 200.);
+        let f = unit_domain(3.9e-5, 200.);
         assert_eq!(axis_pow(f.domain.0, f.domain.1, 4), Some(-5));
         assert_eq!(label_pow(true, false, false, f.domain.0, f.domain.1, 4), None);
         assert_eq!(label_pow(false, false, false, 0., 0.0015, 3), Some(-3));
@@ -260,6 +333,67 @@ mod tests {
             [(6.71e-4, "0.67×10⁻³"), (1.11e-3, "1.11×10⁻³"), (1.1e-5, "0.011×10⁻³"), (6.7e-6, "0.0067×10⁻³")]
         {
             assert_eq!(in_pow(v, -3), want);
+        }
+    }
+
+    #[test]
+    fn unit_domain_fits_thins_zooms_and_stays_stable() {
+        for (m, h, want) in
+            [(0.494, 290., 0.52), (0.606, 360., 0.64), (0.803, 122., 0.86), (0.081, 170., 0.086)]
+        {
+            assert!(close(unit_domain(m, h).domain.1, want));
+        }
+        for max in [0.004, 0.0099, 0.01, 0.037, 0.081, 0.1, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.88, 0.97] {
+            assert!(max / unit_domain(max, 290.).domain.1 > 0.8, "{max}");
+        }
+        assert_eq!(unit_top(0.99), 1.);
+        let near = |a: f32, b: f32| ((a - b) / b).abs() < 1e-5;
+        for (m, want) in [(0.000_000_37, 0.000_000_4), (0.000_003_3, 0.000_003_6), (0.000_068, 0.000_072)] {
+            assert!(near(unit_top(m), want), "{m} -> {}", unit_top(m));
+        }
+        assert!(close(unit_top(0.494), 0.52) && unit_domain(0.000_000_009_4, 290.).decimals == 8);
+        assert_eq!(unit_domain(0.494, 290.).ticks, vec![0., 0.25, 0.5]);
+        assert_eq!(unit_domain(0.606, 360.).ticks, vec![0., 0.2, 0.4, 0.6]);
+        let f = unit_domain(0.803, 290.);
+        assert_eq!((f.ticks, f.decimals), (vec![0., 0.2, 0.4, 0.6, 0.8], 1));
+        assert_eq!(unit_domain(0.081, 170.).ticks, vec![0., 0.02, 0.04, 0.06, 0.08]);
+        assert_eq!(unit_domain(0.803, 122.).ticks, vec![0., 0.4, 0.8]);
+        for max in [0.004, 0.0099, 0.037, 0.081, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.803, 0.88, 0.97, 1.] {
+            let wide = unit_domain(max, 360.);
+            assert!((MIN_TICKS..=MAX_TICKS).contains(&wide.ticks.len()), "{max}: {:?}", wide.ticks);
+            let top = *wide.ticks.last().unwrap();
+            assert!(top / wide.domain.1 >= 0.7 && top <= wide.domain.1 + 1e-6, "{max}");
+            let step = wide.ticks[1];
+            for h in [60., 96., 110., 122., 138., 170., 210., 290.] {
+                let f = unit_domain(max, h);
+                assert_eq!((f.domain, f.decimals), (wide.domain, wide.decimals), "{max} @ {h}");
+                assert!(f.ticks.iter().all(|t| wide.ticks.contains(t)) && f.ticks.len() >= 2, "{max} @ {h}");
+                let gap = f.ticks[1] - f.ticks[0];
+                assert!(((gap / step).round() * step - gap).abs() < 1e-5, "{max} @ {h}");
+                if h * 2. * step / wide.domain.1 >= 32. {
+                    assert!(h * gap / wide.domain.1 >= 32. - 1e-3, "{max} @ {h} gap");
+                }
+            }
+        }
+        assert!(unit_zoomed(0.081) && unit_zoomed(0.2) && !unit_zoomed(0.3));
+        assert_eq!(
+            unit_domain(1., 290.),
+            Fit { domain: (0., 1.), ticks: vec![0., 0.25, 0.5, 0.75, 1.], decimals: 2 }
+        );
+        assert_eq!((unit_domain(f32::NAN, 290.).domain, unit_domain(0., 290.).domain), ((0., 1.), (0., 1.)));
+        let mut best = 0f32;
+        let seen: Vec<f32> = [0.31, 0.42, 0.48, 0.47, 0.5, 0.55, 0.57]
+            .into_iter()
+            .map(|v| {
+                best = best.max(v);
+                unit_domain(best, 290.).domain.1
+            })
+            .collect();
+        let want = [0.34, 0.46, 0.52, 0.52, 0.54, 0.58, 0.6];
+        assert_eq!(seen.len(), want.len());
+        assert!(seen.iter().zip(want).all(|(a, b)| close(*a, b)), "{seen:?}");
+        for (s, d) in [(0.25, 2), (0.2, 1), (5., 0), (0.0025, 4), (2e-7, 7)] {
+            assert_eq!(step_decimals(s), d);
         }
     }
 }

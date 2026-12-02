@@ -9,24 +9,28 @@ use folo_ui::{
 
 use super::axis::{
     even_ticks, format_step, int_ticks, label_pow, nice_step, pow2_stride, pow2_ticks_every, superscript,
-    ticks,
+    ticks, unit_domain,
 };
-use super::cursor::{chip_label, cursor_value, cursor_x, finite_pt, nearest_in_range, series_data};
-use super::domain::unit_domain;
-use super::ease::ease;
-use super::end_labels::{end_gutter, paint_end_names};
-use super::marks::{End, disc, end_ink, end_radius, is_ink, merged_end, one_live, paint_best, paint_end};
-use super::smooth::{cached_envelope, memo, smoothed};
-use super::spec::{LineChart, Marker};
-use super::text::{elide_text, paint_text, text_width};
-use super::{hover_canvas, paint_rect};
+use super::marks::{
+    End, disc, end_gutter, end_ink, end_radius, is_ink, merged_end, one_live, paint_best, paint_end,
+    paint_end_names,
+};
+use super::series::{
+    cached_envelope, chip_label, cursor_value, cursor_x, ease, finite_pt, memo, nearest_in_range,
+    series_data, smoothed,
+};
+use super::{LineChart, Marker, Series, elide_text, hover_canvas, paint_rect, paint_text, text_width};
 use crate::theme::{Theme, alpha, ty};
 
 const LANE: f32 = 16.;
 const DASHED: &[f32] = &[4., 3.];
 const DOTTED: &[f32] = &[1.5, 3.];
 
-pub(super) fn last_x(series: &[super::spec::Series]) -> f32 {
+fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> {
+    Bounds::new(point(x, y), size(w, h))
+}
+
+fn last_x(series: &[Series]) -> f32 {
     series.iter().filter_map(|s| s.points.last().map(|p| p.0)).fold(f32::NEG_INFINITY, f32::max)
 }
 
@@ -43,10 +47,7 @@ fn base_domain(data: [f32; 4], x_range: Option<(f32, f32)>) -> [f32; 4] {
     if !y0.is_finite() {
         (x0, x1, y0, y1) = (0.0, 1.0, 0.0, 1.0);
     }
-    if let Some((a, b)) = x_range
-        && a.is_finite()
-        && b.is_finite()
-    {
+    if let Some((a, b)) = x_range.filter(|(a, b)| a.is_finite() && b.is_finite()) {
         (x0, x1) = (a, b);
     }
     [x0, x1, y0, y1]
@@ -136,10 +137,7 @@ fn resolve_y_axis(spec: &LineChart, mut y0: f32, mut y1: f32, height: f32) -> YA
     });
     if let Some(f) = &unit {
         (y0, y1) = f.domain;
-    } else if let Some((a, b)) = spec.y_range
-        && a.is_finite()
-        && b.is_finite()
-    {
+    } else if let Some((a, b)) = spec.y_range.filter(|(a, b)| a.is_finite() && b.is_finite()) {
         (y0, y1) = (a, b);
     } else {
         let pad = ((y1 - y0) * 0.08).max(1e-6);
@@ -156,8 +154,7 @@ fn resolve_y_axis(spec: &LineChart, mut y0: f32, mut y1: f32, height: f32) -> YA
     if y1 <= y0 {
         y1 = y0 + 1.0;
     }
-    let fit = ((height - 40.) / 22.).floor().max(2.) as usize;
-    let stride = pow2_stride(y0, y1, fit);
+    let stride = pow2_stride(y0, y1, ((height - 40.) / 22.).floor().max(2.) as usize);
     let (mut ly0, mut ly1) = if spec.log_y { (y0.max(1e-6).ln(), y1.max(1e-6).ln()) } else { (y0, y1) };
     if !ly0.is_finite() || !ly1.is_finite() {
         (ly0, ly1) = (0.0, 1.0);
@@ -256,49 +253,60 @@ impl PlotCtx<'_> {
         point(self.sx(x), self.sy(y))
     }
 
-    fn paint_hover(
-        &self,
-        chip_min: Pixels,
-        chip_max: Pixels,
-        max_chip_text: Pixels,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn chip_bounds(&self, window: &mut Window, snap: f32) -> Option<(Bounds<Pixels>, String)> {
+        let (fs, chip_min, chip_max) = (
+            ty::SM.size,
+            (self.plot.left() - px(4.)).max(self.bounds.left()),
+            self.plot.right().min(self.bounds.right()),
+        );
+        let fitted = elide_text(
+            window,
+            &chip_label(self.spec, snap),
+            fs,
+            (chip_max - chip_min - px(10.)).max(px(0.)),
+        )?;
+        let w = text_width(window, &fitted, fs) + px(10.);
+        Some((
+            rect(
+                clamp_in(self.sx(snap) - w / 2., chip_min, chip_max - w),
+                self.plot.bottom() + px(3.),
+                w,
+                px(16.),
+            ),
+            fitted,
+        ))
+    }
+
+    fn paint_hover(&self, window: &mut Window, cx: &mut App) {
         let Some(frac) = self.spec.hover.filter(|f| self.has_data && f.is_finite()) else { return };
         let hx = self.x0 + (self.x1 - self.x0) * frac;
         let (mut rows, mut point_ys, mut snap_x) = (Vec::new(), Vec::new(), None);
         for s in &self.spec.series {
             let data = series_data(s);
-            if let Some(i) = nearest_in_range(&data, hx, self.x0, self.x1) {
-                let (x, y) = data[i];
-                if !finite_pt(&(x, y))
-                    || !(self.x0..=self.x1).contains(&x)
-                    || ((x - hx).abs() > (self.x1 - self.x0) * 0.06 && s.points.len() > 1)
-                {
-                    continue;
-                }
-                snap_x.get_or_insert(x);
-                let c = self.pt(x, y);
-                point_ys.push(c.y);
-                disc(window, c, 4.5, self.t.bg_overlay);
-                disc(window, c, 3., s.color);
-                rows.push((
-                    s.color,
-                    s.name.to_string(),
-                    self.spec.value_fmt.map_or_else(|| format_step(y, self.ystep / 10.), |f| f(y)),
-                ));
+            let Some(i) = nearest_in_range(&data, hx, self.x0, self.x1) else { continue };
+            let (x, y) = data[i];
+            if !finite_pt(&(x, y))
+                || !(self.x0..=self.x1).contains(&x)
+                || ((x - hx).abs() > (self.x1 - self.x0) * 0.06 && s.points.len() > 1)
+            {
+                continue;
             }
+            snap_x.get_or_insert(x);
+            let c = self.pt(x, y);
+            point_ys.push(c.y);
+            disc(window, c, 4.5, self.t.bg_overlay);
+            disc(window, c, 3., s.color);
+            rows.push((
+                s.color,
+                s.name.to_string(),
+                self.spec.value_fmt.map_or_else(|| format_step(y, self.ystep / 10.), |f| f(y)),
+            ));
         }
         let Some(snap) = snap_x else { return };
         let (cx_px, fs, plot, bounds, t) = (self.sx(snap), ty::SM.size, self.plot, self.bounds, self.t);
         paint_rect(window, cx_px, plot.top(), px(1.), plot.size.height, t.chart_cursor);
         if !self.spec.readout {
-            if let Some(l) = elide_text(window, &chip_label(self.spec, snap), fs, max_chip_text) {
-                let w = text_width(window, &l, fs) + px(10.);
-                let chip = Bounds::new(
-                    point(clamp_in(cx_px - w / 2., chip_min, chip_max - w), plot.bottom() + px(3.)),
-                    size(w, px(16.)),
-                );
+            if let Some((chip, l)) = self.chip_bounds(window, snap) {
                 window.paint_quad(fill(chip, t.text_primary).corner_radii(px(3.)));
                 paint_text(
                     window,
@@ -341,7 +349,7 @@ impl PlotCtx<'_> {
             _ => vec![if flip { left_x } else { right_x }],
         };
         let covered = |bx: Pixels, by: Pixels| {
-            let r = Bounds::new(point(bx - px(4.), by - px(4.)), size(w + px(8.), h + px(8.)));
+            let r = rect(bx - px(4.), by - px(4.), w + px(8.), h + px(8.));
             self.spec
                 .series
                 .iter()
@@ -364,10 +372,9 @@ impl PlotCtx<'_> {
             .flat_map(|&x| [(x, top_y), (x, bot_y)])
             .min_by_key(|&(x, y)| covered(x, y))
             .unwrap_or((sides[0], top_y));
-        let rect = Bounds::new(point(bx, by), size(w, h));
         window.with_content_mask(Some(folo_ui::ContentMask { bounds }), |window| {
             window.paint_quad(folo_ui::quad(
-                rect,
+                rect(bx, by, w, h),
                 px(6.),
                 t.bg_overlay,
                 px(1.),
@@ -378,8 +385,7 @@ impl PlotCtx<'_> {
             for (i, (color, name, value)) in rows.iter().enumerate() {
                 let y = by + px(6.) + px(16.) * (i as f32 + 1.);
                 window.paint_quad(
-                    fill(Bounds::new(point(bx + px(10.), y + px(4.)), size(px(8.), px(8.))), *color)
-                        .corner_radii(px(2.)),
+                    fill(rect(bx + px(10.), y + px(4.), px(8.), px(8.)), *color).corner_radii(px(2.)),
                 );
                 paint_text(window, cx, name, point(bx + px(24.), y), t.text_secondary, fs, false);
                 paint_text(window, cx, value, point(bx + w - px(10.), y), t.text_primary, fs, true);
@@ -421,11 +427,10 @@ fn paint_line_chart(
     let avail_w = (bounds.right() - left - px(2.)).max(px(0.));
     let (named, gutter) = end_gutter(spec, window, x0, x1, avail_w);
     let plot_w = (avail_w - gutter).max(px(0.));
-    let sx0 = |x: f32| left + plot_w * ((x - x0) / (x1 - x0));
-
     let ms: Vec<&Marker> =
         spec.markers.iter().filter(|m| m.x.is_finite() && (x0..=x1).contains(&m.x)).collect();
-    let marker_layout = layout_markers(&ms, sx0, left, plot_w, bounds, window);
+    let marker_layout =
+        layout_markers(&ms, |x| left + plot_w * ((x - x0) / (x1 - x0)), left, plot_w, bounds, window);
     let band = marker_layout.iter().map(|l| l.2 + 1).max().unwrap_or(0).max(spec.min_lanes) as f32 * LANE;
     let pow_pad = if ya.ypow.is_some() && spec.pow_caption { label_size + 10. } else { 0. };
     let (top_pad, bottom_pad) = if spec.axis_titles.is_some() {
@@ -434,7 +439,7 @@ fn paint_line_chart(
         ((6. + band).max(pow_pad), 22.)
     };
     let plot_h = (bounds.size.height - px(top_pad) - px(bottom_pad)).max(px(0.));
-    let plot = Bounds::new(point(left, bounds.top() + px(top_pad)), size(plot_w, plot_h));
+    let plot = rect(left, bounds.top() + px(top_pad), plot_w, plot_h);
     if plot_w <= px(0.) || plot_h <= px(0.) {
         plot_cell.set(None);
         return;
@@ -514,19 +519,12 @@ fn paint_line_chart(
 
     let max_x = spec.x_ticks.unwrap_or(((plot.size.width / px(90.)) as usize).clamp(2, 8));
     let xt = if spec.x_int { int_ticks(x0, x1, max_x) } else { even_ticks(x0, x1, max_x) };
-    let (chip_min, chip_max) = ((plot.left() - px(4.)).max(bounds.left()), plot.right().min(bounds.right()));
-    let max_chip_text = (chip_max - chip_min - px(10.)).max(px(0.));
     let chip_span = (!spec.readout && has_data)
         .then_some(spec.hover)
         .flatten()
         .filter(|f| f.is_finite())
         .and_then(|f| cursor_x(&spec.series, x0 + (x1 - x0) * f, x0, x1))
-        .and_then(|v| {
-            let fitted = elide_text(window, &chip_label(spec, v), annot_size, max_chip_text)?;
-            let w = text_width(window, &fitted, annot_size) + px(10.);
-            let left = clamp_in(ctx.sx(v) - w / 2., chip_min, chip_max - w);
-            Some((left, left + w))
-        });
+        .and_then(|v| ctx.chip_bounds(window, v).map(|(b, _)| (b.left(), b.right())));
     for v in &xt {
         let x = ctx.sx(*v);
         paint_rect(window, x, plot.bottom(), px(1.), px(4.), t.chart_axis);
@@ -548,11 +546,9 @@ fn paint_line_chart(
             DASHED,
         );
     }
-    let mut ends: Vec<(Point<Pixels>, &super::spec::Series)> = Vec::new();
-    let mask = Bounds::new(
-        point(plot.left() - px(4.), plot.top() - px(4.)),
-        size(plot.size.width + px(8.), plot.size.height + px(5.)),
-    );
+    let mut ends: Vec<(Point<Pixels>, &Series)> = Vec::new();
+    let mask =
+        rect(plot.left() - px(4.), plot.top() - px(4.), plot.size.width + px(8.), plot.size.height + px(5.));
     window.with_content_mask(Some(folo_ui::ContentMask { bounds: mask }), |window| {
         for s in &spec.series {
             if s.points.is_empty() {
@@ -572,19 +568,14 @@ fn paint_line_chart(
             if s.area {
                 fill_area(window, &pts, plot.bottom(), s.color, t.chart_area_opacity * 1.6);
             }
-            stroke_path(
-                window,
-                &pts,
-                s.width,
-                s.color,
-                if s.dotted {
-                    DOTTED
-                } else if s.dashed {
-                    DASHED
-                } else {
-                    &[]
-                },
-            );
+            let dash = if s.dotted {
+                DOTTED
+            } else if s.dashed {
+                DASHED
+            } else {
+                &[]
+            };
+            stroke_path(window, &pts, s.width, s.color, dash);
             if s.points.len() < 5 {
                 for &(x, y) in s.points.iter().filter(|p| finite_pt(p)) {
                     disc(window, ctx.pt(x, y), 2.5, s.color);
@@ -642,10 +633,7 @@ fn paint_line_chart(
         }
     }
     for (lx, w, lane, fitted, m) in &marker_layout {
-        let r = Bounds::new(
-            point(*lx, plot.top() - px(band) - px(1.) + px(*lane as f32 * LANE)),
-            size(*w, px(15.)),
-        );
+        let r = rect(*lx, plot.top() - px(band) - px(1.) + px(*lane as f32 * LANE), *w, px(15.));
         window.paint_quad(fill(r, t.bg_panel).corner_radii(px(3.)));
         paint_text(
             window,
@@ -658,7 +646,7 @@ fn paint_line_chart(
         );
     }
 
-    ctx.paint_hover(chip_min, chip_max, max_chip_text, window, cx);
+    ctx.paint_hover(window, cx);
 }
 
 #[cfg(test)]

@@ -1,20 +1,17 @@
-//! Client-side state: backend fetches, live run data, and decoded images.
+//! Client-side state: backend fetches, model ranking, live run data, and decoded images.
 
-mod best;
-mod image_queue;
 mod images;
 mod live;
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::api::*;
 use crate::arch::ModelArch;
 
-pub use best::better_model;
-pub use image_queue::LoadQueue;
 pub use images::{
-    ImageCache, ImgKey, ImgKind, ImgSlot, decode_upright, to_render_image, to_render_image_within,
+    ImageCache, ImgKey, ImgKind, ImgSlot, LoadQueue, decode_upright, to_render_image, to_render_image_within,
 };
 pub use live::{Derived, LogHistory, RunData};
 
@@ -60,6 +57,24 @@ impl<T> From<ApiResult<T>> for Load<T> {
             Err(e) => Load::Failed(e),
         }
     }
+}
+
+/// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
+pub fn better_model(a: &Model, b: &Model) -> Ordering {
+    let score = |m: &Model| m.metrics.as_ref().map_or(-1., |x| x.map50_95);
+    let checkpoint = |m: &Model| {
+        if m.name.ends_with("-best") {
+            0
+        } else if m.name.ends_with("-last") {
+            2
+        } else {
+            1
+        }
+    };
+    score(b)
+        .total_cmp(&score(a))
+        .then_with(|| checkpoint(a).cmp(&checkpoint(b)))
+        .then_with(|| a.created.cmp(&b.created))
 }
 
 pub struct Store {
@@ -179,15 +194,9 @@ impl Store {
     /// Pull canonical `folo2-*` run/model architectures known to the backend into the store cache.
     pub fn sync_known_archs(&mut self) {
         let (runs, models) = self.api.known_archs();
-        let insert = |dst: &mut HashMap<String, ModelArch>, src: HashMap<String, String>| {
-            for (id, raw) in src {
-                if let Some(arch) = ModelArch::parse(&raw) {
-                    dst.insert(id, arch);
-                }
-            }
-        };
-        insert(&mut self.run_archs, runs);
-        insert(&mut self.model_archs, models);
+        for (dst, src) in [(&mut self.run_archs, runs), (&mut self.model_archs, models)] {
+            dst.extend(src.into_iter().filter_map(|(id, raw)| Some((id, ModelArch::parse(&raw)?))));
+        }
     }
 
     /// Record a run's canonical architecture (and its linked model's, if known).
@@ -239,6 +248,21 @@ impl Store {
 
     pub fn model(&self, id: &str) -> Option<&Model> {
         self.models.ready()?.iter().find(|m| m.id == id)
+    }
+
+    /// Dataset id a model was trained on (via its source run).
+    pub fn model_dataset(&self, m: &Model) -> Option<&str> {
+        m.run_id.as_ref().and_then(|r| self.run(r)).map(|r| r.config.dataset_id.as_str())
+    }
+
+    /// Best model among those trained on `dataset` if any, else overall.
+    pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> {
+        let models = self.models.ready()?;
+        models
+            .iter()
+            .filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d)))
+            .min_by(|a, b| better_model(a, b))
+            .or_else(|| models.iter().min_by(|a, b| better_model(a, b)))
     }
 
     pub fn dataset_summary(&self, id: &str) -> Option<&Dataset> {
@@ -312,12 +336,11 @@ mod tests {
 
     fn mock_store() -> (Arc<MockBackend>, Store) {
         let api = Arc::new(MockBackend::new(4200, true));
-        let store = Store::new(api.clone());
-        (api, store)
+        (api.clone(), Store::new(api))
     }
 
     #[test]
-    fn a_server_that_goes_away_mid_session_shows_as_unreachable_until_it_is_back() {
+    fn reachability_paths_and_removed_dataset_names() {
         let (api, mut store) = mock_store();
         store.health = api.health().into();
         let down = ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7911");
@@ -331,40 +354,20 @@ mod tests {
         assert!(store.health.ready().is_some());
         store.note_reachability(Some(&crate::api::http::needs_token()));
         assert!(matches!(&store.health, Load::Failed(e) if e.code == "unauthorized") && !store.unreachable());
-    }
 
-    #[test]
-    fn a_run_names_its_removed_dataset_by_the_name_it_recorded_never_by_id() {
-        let (api, mut store) = mock_store();
-        let mut run = api.runs().unwrap().into_iter().next().unwrap();
-        let datasets = api.datasets().unwrap();
-        let name = datasets.iter().find(|d| d.id == run.config.dataset_id).unwrap().name.clone();
-        run.dataset = Some(RunDataset { name: name.clone(), classes: Vec::new() });
-        assert_eq!(store.run_dataset_name(&run), name);
-        store.datasets = Load::Ready(datasets.clone());
-        assert_eq!(store.run_dataset_name(&run), name);
-        store.datasets =
-            Load::Ready(datasets.into_iter().filter(|d| d.id != run.config.dataset_id).collect());
-        assert_eq!(store.run_dataset_name(&run), format!("{name} (removed)"));
-        run.dataset = None;
-        assert_eq!(store.run_dataset_name(&run), "removed dataset");
-    }
-
-    #[test]
-    fn a_dataset_under_the_data_dirs_datasets_folder_was_written_by_the_server() {
         let dir = Some("D:/folo-ux/data2-v-desktop-e2e");
         assert!(written_by_server("D:\\folo-ux\\data2-v-desktop-e2e\\datasets\\Été 🎉 shapes", dir));
         assert!(written_by_server("d:/FOLO-UX/data2-v-desktop-e2e/datasets/shapes/", dir));
-        assert!(!written_by_server("D:/folo-data/finetune/BCCD", dir));
-        assert!(!written_by_server("D:/folo-ux/data2-v-desktop-e2e/datasets", dir));
-        assert!(!written_by_server("D:/folo-ux/data2-v-desktop-e2e-old/datasets/x", dir));
-        assert!(!written_by_server("D:/folo-ux/data2-v-desktop-e2e/datasets/x", None));
-        assert!(!written_by_server("/Srv/data/datasets/x", Some("/srv/data")));
-    }
+        for outside in [
+            ("D:/folo-data/finetune/BCCD", dir),
+            ("D:/folo-ux/data2-v-desktop-e2e/datasets", dir),
+            ("D:/folo-ux/data2-v-desktop-e2e-old/datasets/x", dir),
+            ("D:/folo-ux/data2-v-desktop-e2e/datasets/x", None),
+            ("/Srv/data/datasets/x", Some("/srv/data")),
+        ] {
+            assert!(!written_by_server(outside.0, outside.1));
+        }
 
-    #[test]
-    fn a_removed_dataset_is_named_by_what_its_runs_recorded() {
-        let (api, mut store) = mock_store();
         let datasets = api.datasets().unwrap();
         let mut runs = api.runs().unwrap();
         let id = runs[0].config.dataset_id.clone();
@@ -372,11 +375,59 @@ mod tests {
         for r in runs.iter_mut().filter(|r| r.config.dataset_id == id) {
             r.dataset = Some(RunDataset { name: name.clone(), classes: Vec::new() });
         }
+        let mut run = runs[0].clone();
+        assert_eq!(store.run_dataset_name(&run), name);
         store.runs = Load::Ready(runs);
         store.datasets = Load::Ready(datasets.clone());
-        assert_eq!(store.dataset_name(&id), name);
+        assert_eq!((store.run_dataset_name(&run), store.dataset_name(&id)), (name.clone(), name.clone()));
         store.datasets = Load::Ready(datasets.into_iter().filter(|d| d.id != id).collect());
-        assert_eq!(store.dataset_name(&id), format!("{name} (removed)"));
+        let removed = format!("{name} (removed)");
+        assert_eq!((store.run_dataset_name(&run), store.dataset_name(&id)), (removed.clone(), removed));
         assert_eq!(store.dataset_name("ds_none"), "ds_none");
+        run.dataset = None;
+        assert_eq!(store.run_dataset_name(&run), "removed dataset");
+    }
+
+    #[test]
+    fn the_best_model_is_the_highest_map_then_best_before_last() {
+        let (api, mut store) = mock_store();
+        let base = api.models().unwrap()[0].clone();
+        let model = |id: &str, name: &str, created: &str, map: Option<f32>| Model {
+            id: id.into(),
+            name: name.into(),
+            created: created.into(),
+            run_id: None,
+            metrics: map.map(|v| ModelMetrics {
+                map50: v,
+                map50_95: v,
+                precision: 0.,
+                recall: 0.,
+                best_f1_conf: None,
+            }),
+            ..base.clone()
+        };
+        let mut list = [
+            model("m_new", "bccd-n-last", "2026-11-10T02:00:00Z", Some(0.)),
+            model("m_tie", "bccd-n-best", "2026-11-10T02:00:01Z", Some(0.)),
+            model("m_raw", "imported", "2026-11-10T03:00:00Z", None),
+            model("m_good", "shapes-n-best", "2026-11-09T01:00:00Z", Some(0.254)),
+        ];
+        list.sort_by(better_model);
+        assert_eq!(
+            list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m_good", "m_tie", "m_new", "m_raw"]
+        );
+
+        let runs = api.runs().unwrap();
+        let on_ds = &runs[0];
+        let other = runs.iter().find(|r| r.config.dataset_id != on_ds.config.dataset_id).unwrap();
+        store.runs = Load::Ready(runs.clone());
+        store.models = Load::Ready(vec![
+            Model { run_id: Some(other.id.clone()), ..list[0].clone() },
+            Model { run_id: Some(on_ds.id.clone()), ..list[1].clone() },
+        ]);
+        assert_eq!(store.best_model(Some(&on_ds.config.dataset_id)).map(|m| m.id.as_str()), Some("m_tie"));
+        assert_eq!(store.best_model(None).map(|m| m.id.as_str()), Some("m_good"));
+        assert_eq!(store.best_model(Some("ds_none")).map(|m| m.id.as_str()), Some("m_good"));
     }
 }

@@ -1,11 +1,11 @@
-//! Keyboard activation, modal focus trap, select dismiss, and tiny-chart hover tests.
+//! Keyboard activation, modal focus trap, tabs, select dismiss, and tiny-chart hover tests.
 
 use folo_ui::{HeadlessApp, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, WindowHandle};
 
 use crate::app::tests::{drive, open};
 use crate::app::{FoloApp, Route};
 
-pub(super) fn press(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, key: &str) {
+fn press(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, key: &str) {
     let keystroke = Keystroke::parse(key).unwrap();
     for ev in [
         PlatformInput::KeyDown(KeyDownEvent { keystroke: keystroke.clone(), is_held: false }),
@@ -23,24 +23,14 @@ fn open_keyed() -> (HeadlessApp, WindowHandle<FoloApp>) {
     (app, window)
 }
 
-pub(super) fn nav(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, route: Route) {
+fn nav(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, route: Route) {
     drive(app, window, |this, w, cx| this.navigate(route, w, cx));
     app.frame(window.into());
 }
 
-pub(super) fn focus_and_frame(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, key: &'static str) {
+fn focus_and_frame(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, key: &'static str) {
     drive(app, window, |this, w, cx| w.focus(&this.fh(key, cx)));
     app.frame(window.into());
-}
-
-fn playground_focused(key: &'static str) -> (HeadlessApp, WindowHandle<FoloApp>) {
-    let (mut app, window) = open();
-    drive(&mut app, window, |this, w, cx| {
-        (this.navigate(Route::Playground, w, cx), this.pick_play_model("m_44c0".into(), cx))
-    });
-    app.frame(window.into());
-    focus_and_frame(&mut app, window, key);
-    (app, window)
 }
 
 fn new_bench_open() -> (HeadlessApp, WindowHandle<FoloApp>) {
@@ -52,7 +42,7 @@ fn new_bench_open() -> (HeadlessApp, WindowHandle<FoloApp>) {
 }
 
 #[test]
-fn esc_closes_the_new_benchmark_form_and_stays_on_the_list() {
+fn benchmark_dialogs_respect_escape_enter_and_palette_isolation() {
     let (mut app, window) = new_bench_open();
     press(&mut app, window, "escape");
     drive(&mut app, window, |this, w, cx| {
@@ -62,25 +52,34 @@ fn esc_closes_the_new_benchmark_form_and_stays_on_the_list() {
                 && this.fh("bench-new", cx).is_focused(w)
         );
     });
-}
 
-#[test]
-fn ctrl_enter_under_the_palette_creates_no_benchmark() {
     let (mut app, window) = new_bench_open();
-    let name = "typed under the palette";
+    let blocked = "typed under the palette";
     drive(&mut app, window, |this, w, cx| {
-        this.bench.new_bench.as_ref().unwrap().name.update(cx, |i, cx| i.set_text(name.to_string(), cx));
+        this.bench.new_bench.as_ref().unwrap().name.update(cx, |i, cx| i.set_text(blocked.to_string(), cx));
         this.open_palette(w, cx);
     });
     app.frame(window.into());
     assert!(drive(&mut app, window, |this, _, _| this.palette.is_some()));
     press(&mut app, window, "ctrl-enter");
     let api = drive(&mut app, window, |this, _, _| this.store.api.clone());
-    assert_eq!(api.benches().unwrap().into_iter().filter(|b| b.name == name).count(), 0);
-}
+    assert_eq!(api.benches().unwrap().into_iter().filter(|b| b.name == blocked).count(), 0);
 
-#[test]
-fn ctrl_enter_on_a_design_proposal_neither_uses_it_nor_asks_again() {
+    for key in ["enter", "ctrl-enter"] {
+        let (mut app, window) = new_bench_open();
+        let name = format!("made with {key}");
+        drive(&mut app, window, |this, _, cx| {
+            this.bench.new_bench.as_ref().unwrap().name.update(cx, |i, cx| i.set_text(name.clone(), cx));
+        });
+        app.frame(window.into());
+        press(&mut app, window, key);
+        let api = drive(&mut app, window, |this, _, _| {
+            assert!(this.bench.new_bench.is_none(), "{key}");
+            this.store.api.clone()
+        });
+        assert_eq!(api.benches().unwrap().into_iter().filter(|b| b.name == name).count(), 1, "{key}");
+    }
+
     let (mut app, window) = open_keyed();
     nav(&mut app, window, Route::Bench("bn_7a04".into()));
     let plan = |api: &std::sync::Arc<dyn crate::api::Backend>| {
@@ -110,30 +109,8 @@ fn ctrl_enter_on_a_design_proposal_neither_uses_it_nor_asks_again() {
         this.store.api.clone()
     });
     assert_eq!(plan(&api), before);
-}
 
-#[test]
-fn enter_or_ctrl_enter_in_the_new_benchmark_form_creates_it() {
-    for key in ["enter", "ctrl-enter"] {
-        let (mut app, window) = new_bench_open();
-        let name = format!("made with {key}");
-        drive(&mut app, window, |this, _, cx| {
-            this.bench.new_bench.as_ref().unwrap().name.update(cx, |i, cx| i.set_text(name.clone(), cx));
-        });
-        app.frame(window.into());
-        press(&mut app, window, key);
-        let api = drive(&mut app, window, |this, _, _| {
-            assert!(this.bench.new_bench.is_none(), "{key}");
-            this.store.api.clone()
-        });
-        assert_eq!(api.benches().unwrap().into_iter().filter(|b| b.name == name).count(), 1, "{key}");
-    }
-}
-
-#[test]
-fn esc_on_a_benchmark_stands_a_delete_and_the_new_loop_form_down_before_going_back() {
     let bench = Route::Bench("bn_5e12".into());
-    let (mut app, window) = open_keyed();
     nav(&mut app, window, bench.clone());
     drive(&mut app, window, |this, _, cx| {
         this.bench.tab = crate::bench::BenchTab::Loops;
@@ -152,8 +129,14 @@ fn esc_on_a_benchmark_stands_a_delete_and_the_new_loop_form_down_before_going_ba
 }
 
 #[test]
-fn enter_opens_a_select_and_enter_again_picks_once() {
-    let (mut app, window) = playground_focused("play-model");
+fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
+    let (mut app, window) = open_keyed();
+    drive(&mut app, window, |this, w, cx| {
+        (this.navigate(Route::Playground, w, cx), this.pick_play_model("m_44c0".into(), cx))
+    });
+    app.frame(window.into());
+
+    focus_and_frame(&mut app, window, "play-model");
     press(&mut app, window, "enter");
     assert_eq!(drive(&mut app, window, |this, _, _| this.menu_open), Some("play-model"));
     let before = drive(&mut app, window, |this, _, _| this.play_model.clone());
@@ -162,24 +145,22 @@ fn enter_opens_a_select_and_enter_again_picks_once() {
     drive(&mut app, window, |this, _, _| assert!(this.menu_open.is_none() && this.play_model != before));
     press(&mut app, window, "space");
     assert_eq!(drive(&mut app, window, |this, _, _| this.menu_open), Some("play-model"));
-}
+    press(&mut app, window, "escape");
+    for dismiss_key in ["escape", "tab"] {
+        press(&mut app, window, "enter");
+        assert!(drive(&mut app, window, |this, _, _| this.menu_trigger.get().is_some()));
+        press(&mut app, window, dismiss_key);
+        drive(&mut app, window, |this, _, _| {
+            assert!(this.menu_open.is_none() && this.menu_trigger.get().is_none(), "{dismiss_key}")
+        });
+    }
 
-#[test]
-fn enter_on_a_button_acts_once() {
-    let (mut app, window) = playground_focused("play-picker-toggle");
-    let before = drive(&mut app, window, |this, _, _| this.play_picker_open);
-    press(&mut app, window, "enter");
-    assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), !before);
-}
-
-#[test]
-fn modified_chords_do_not_nudge_sliders_or_activate_buttons() {
-    let (mut app, window) = open_keyed();
-    nav(&mut app, window, Route::Playground);
     focus_and_frame(&mut app, window, "play-picker-toggle");
     let picker_before = drive(&mut app, window, |this, _, _| this.play_picker_open);
     press(&mut app, window, "alt-enter");
     assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), picker_before);
+    press(&mut app, window, "enter");
+    assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), !picker_before);
 
     focus_and_frame(&mut app, window, "play-conf");
     let conf_before = drive(&mut app, window, |this, _, _| this.play_conf);
@@ -190,11 +171,32 @@ fn modified_chords_do_not_nudge_sliders_or_activate_buttons() {
     drive(&mut app, window, |this, _, _| {
         assert_eq!((this.play_conf, this.route.clone()), (conf_before, Route::Overview))
     });
-}
 
-#[test]
-fn modal_waiting_scrim_keeps_tab_focus_trapped() {
-    let (mut app, window) = open_keyed();
+    nav(&mut app, window, Route::Model("does-not-exist".into()));
+    drive(&mut app, window, |this, w, cx| this.focus_key("model-all", w, cx));
+    app.frame(window.into());
+    press(&mut app, window, "enter");
+    assert_eq!(drive(&mut app, window, |this, _, _| this.route.clone()), Route::Models);
+
+    nav(&mut app, window, Route::Bench("bn_3c90".into()));
+    app.run_until_idle();
+    app.frame(window.into());
+    focus_and_frame(&mut app, window, "bench-tab-0");
+    press(&mut app, window, "right");
+    drive(&mut app, window, |this, w, cx| {
+        assert_eq!(this.bench.tab, crate::bench::BenchTab::Plan);
+        assert!(this.fh("bench-tab-1", cx).is_focused(w));
+    });
+    for (key, want) in [
+        ("end", crate::bench::BenchTab::Loops),
+        ("right", crate::bench::BenchTab::Leaderboard),
+        ("left", crate::bench::BenchTab::Loops),
+        ("home", crate::bench::BenchTab::Leaderboard),
+    ] {
+        press(&mut app, window, key);
+        assert_eq!(drive(&mut app, window, |this, _, _| this.bench.tab), want);
+    }
+
     drive(&mut app, window, |this, w, cx| {
         this.store.images.insert("loading-ds".into(), crate::store::Load::Loading);
         this.inspector = Some(crate::app::Inspector {
@@ -219,26 +221,6 @@ fn modal_waiting_scrim_keeps_tab_focus_trapped() {
     app.frame(window.into());
     press(&mut app, window, "tab");
     drive(&mut app, window, |this, w, _| assert!(this.inspector_focus.is_focused(w)));
-}
-
-#[test]
-fn model_not_found_offers_all_models_recovery_and_select_clears_stale_trigger() {
-    let (mut app, window) = open_keyed();
-    nav(&mut app, window, Route::Playground);
-    focus_and_frame(&mut app, window, "play-model");
-    for dismiss_key in ["escape", "tab"] {
-        press(&mut app, window, "enter");
-        assert!(drive(&mut app, window, |this, _, _| this.menu_trigger.get().is_some()));
-        press(&mut app, window, dismiss_key);
-        drive(&mut app, window, |this, _, _| {
-            assert!(this.menu_open.is_none() && this.menu_trigger.get().is_none(), "{dismiss_key}")
-        });
-    }
-    nav(&mut app, window, Route::Model("does-not-exist".into()));
-    drive(&mut app, window, |this, w, cx| this.focus_key("model-all", w, cx));
-    app.frame(window.into());
-    press(&mut app, window, "enter");
-    assert_eq!(drive(&mut app, window, |this, _, _| this.route.clone()), Route::Models);
 }
 
 #[test]

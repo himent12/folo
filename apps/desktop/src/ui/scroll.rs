@@ -133,3 +133,93 @@ fn recently_scrolled(handle: &ScrollHandle, now: Instant) -> bool {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_ui::{
+        AnyWindowHandle, AppContext, Context, Framebuffer, HeadlessApp, InteractiveElement, IntoElement,
+        ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    };
+
+    struct View {
+        scroll: ScrollHandle,
+        clip: f32,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (t, paint) = (crate::theme::theme(cx), self.scroll.clone());
+            div().size_full().bg(t.bg_app).child(
+                div().w_full().h(px(self.clip)).overflow_hidden().child(
+                    div()
+                        .absolute()
+                        .left(px(40.))
+                        .top(px(40.))
+                        .w(px(100.))
+                        .h(px(60.))
+                        .child(
+                            div()
+                                .id("list")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children((0..10).map(|_| div().h(px(30.)).flex_none())),
+                        )
+                        .child(
+                            folo_ui::canvas(
+                                |_, _, _| (),
+                                move |_, _, w, cx| paint_thumb(&t, &paint, false, w, cx),
+                            )
+                            .absolute()
+                            .size_full(),
+                        ),
+                ),
+            )
+        }
+    }
+
+    fn thumb_shown(frame: &Framebuffer) -> bool {
+        let at = |x: u32, y: u32| frame.pixels[(y * frame.width + x) as usize];
+        let bg = at(136, 20);
+        (40..100).any(|y| at(136, y) != bg)
+    }
+
+    fn step_frames(app: &mut HeadlessApp, window: AnyWindowHandle, count: usize) {
+        for _ in 0..count {
+            app.advance_clock(Duration::from_millis(50));
+            app.frame(window);
+        }
+    }
+
+    #[test]
+    fn thumb_hides_on_clock_and_idles_when_clipped() {
+        let scroll = ScrollHandle::new();
+        let h = scroll.clone();
+        let (mut app, window, _) =
+            super::super::open_headless(1.0, false, |_| View { scroll: h, clip: 120. });
+        assert!(!thumb_shown(app.frame(window)));
+        scroll.set_offset(point(px(0.), px(-120.)));
+        app.update(|cx| cx.update_window(window, |_, w, _| w.refresh())).unwrap();
+        assert!(thumb_shown(app.frame(window)));
+        step_frames(&mut app, window, 14);
+        assert!(thumb_shown(app.frame(window)));
+        step_frames(&mut app, window, 4);
+        assert!(!thumb_shown(app.frame(window)) && !app.wants_frame(window));
+
+        let scroll2 = ScrollHandle::new();
+        let h2 = scroll2.clone();
+        let (mut app2, w2, view) =
+            super::super::open_headless(1.0, false, |_| View { scroll: h2, clip: 20. });
+        app2.frame(w2);
+        scroll2.set_offset(point(px(0.), px(-120.)));
+        app2.update(|cx| cx.update_window(w2, |_, w, _| w.refresh())).unwrap();
+        app2.frame(w2);
+        assert!(!app2.wants_frame(w2));
+        app2.advance_clock(Duration::from_millis(300));
+        app2.update(|cx| view.update(cx, |v, cx| (v.clip = 120., cx.notify())));
+        assert!(thumb_shown(app2.frame(w2)) && app2.wants_frame(w2));
+        step_frames(&mut app2, w2, 12);
+        assert!(!thumb_shown(app2.frame(w2)) && !app2.wants_frame(w2));
+    }
+}

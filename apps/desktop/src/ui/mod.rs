@@ -1,46 +1,30 @@
-//! Stateless building blocks: type, surfaces, badges, metrics, progress, placeholders.
+//! Stateless building blocks: type, surfaces, badges, metrics, progress, motion, and scroll chrome.
 
-mod cloud;
+mod elements;
 mod format;
-mod legend;
-mod metric;
-mod motion;
-#[cfg(test)]
-mod motion_tests;
 mod scroll;
-#[cfg(test)]
-mod scroll_tests;
-mod status;
-mod surface;
-mod text;
 
-pub use cloud::{
-    cloud_wait_title, fmt_cost, fmt_cost_range, fmt_hours, fmt_price, fmt_transfer, hours_value, offer_line,
-    offer_summary, transfer_frac,
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use folo_ui::{Animation, AnimationExt, AnyElement, IntoElement, SharedString, Styled};
+
+pub use elements::{
+    Ellipsis, KPI_HEADLINE, KPI_UNIT, KPI_VALUE, StatusKind, StyledExt, Tone, badge, badge_icon,
+    baseline_lift, best_legend, caption, chart_section, class_swatch, detail_line, dot, duration_metric,
+    e2e_tag, empty_state, icon, inline_link, kbd, kpi_label, kpi_note, kv, legend_value, line_swatch,
+    meta_row, metric, metric_pair, overline, panel, panel_header, path_text, progress, rich,
+    run_progress_cell, select_bar, shortcut, skeleton, stat_at, stat_sized, status_badge, status_badge_of,
+    status_cell, status_dot, status_label, status_mark, swatch, text, vline,
 };
 pub use format::{
-    bytes, count_si, counted, device_label, display_path, f3, fmt_aug, fmt_conf, fmt_ema_window, fmt_lr,
-    fmt_scale, fmt_score, fmt_score_on, gpu_label, int, latency_text, lr_sci, may_overflow, model_storage,
-    operating_conf, plural, pr_caption, push_csv_safe_text, queue_text, queue_wait_text, sci, score_delta,
-    share_spare, short_gpu, split_label, waiting_text,
+    bytes, cloud_wait_title, count_si, counted, device_label, display_path, f3, fmt_aug, fmt_conf, fmt_cost,
+    fmt_cost_range, fmt_ema_window, fmt_hours, fmt_lr, fmt_price, fmt_scale, fmt_score, fmt_score_on,
+    fmt_transfer, gpu_label, hours_value, int, latency_text, lr_sci, may_overflow, model_storage, offer_line,
+    offer_summary, operating_conf, plural, pr_caption, push_csv_safe_text, queue_text, queue_wait_text, sci,
+    score_delta, share_spare, short_gpu, split_label, transfer_frac, waiting_text,
 };
-pub use legend::{best_legend, class_swatch, legend_value, line_swatch, swatch};
-pub use metric::{
-    KPI_HEADLINE, KPI_UNIT, KPI_VALUE, baseline_lift, detail_line, duration_metric, kpi_label, kpi_note, kv,
-    metric, metric_pair, stat_at, stat_sized,
-};
-#[cfg(test)]
-pub(crate) use motion::override_reduce_motion_for_test;
-pub use motion::{appear, os_prefers_reduced_motion, reduce_motion, set_reduce_motion};
 pub use scroll::{ThumbGeo, paint_thumb, scroll_edges};
-pub use status::{
-    StatusKind, Tone, badge, badge_icon, dot, e2e_tag, run_progress_cell, status_badge, status_badge_of,
-    status_cell, status_dot, status_label, status_mark,
-};
-pub use surface::{chart_section, empty_state, panel, panel_header, progress, select_bar, skeleton, vline};
-pub use text::{
-    Ellipsis, StyledExt, caption, icon, inline_link, kbd, meta_row, overline, path_text, rich, shortcut, text,
-};
 
 pub(crate) mod ui_ext {
     use crate::theme::Theme;
@@ -65,6 +49,73 @@ pub(crate) mod ui_ext {
     }
 
     impl<T: Styled> LayoutExt for T {}
+}
+
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REDUCE_MOTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) struct ReduceMotionGuard(Option<bool>, std::marker::PhantomData<*const ()>);
+
+#[cfg(test)]
+impl Drop for ReduceMotionGuard {
+    fn drop(&mut self) {
+        TEST_REDUCE_MOTION.with(|c| c.set(self.0));
+    }
+}
+
+/// Pin [`reduce_motion`] on the current test thread so parallel tests cannot race it.
+#[cfg(test)]
+pub(crate) fn override_reduce_motion_for_test(on: bool) -> ReduceMotionGuard {
+    ReduceMotionGuard(TEST_REDUCE_MOTION.with(|c| c.replace(Some(on))), std::marker::PhantomData)
+}
+
+/// Whether the OS prefers reduced motion (deterministic `false` in unit tests).
+pub fn os_prefers_reduced_motion() -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut on: i32 = 1;
+        // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the pointed-to value.
+        unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) != 0
+                && on == 0
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    false
+}
+
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.store(on, Ordering::Relaxed);
+}
+
+pub fn reduce_motion() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_REDUCE_MOTION.with(|c| c.get()) {
+        return v;
+    }
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+/// Fade an overlay in over 160 ms (instant under Reduce motion).
+pub fn appear<E: IntoElement + Styled + 'static>(el: E, id: &str) -> AnyElement {
+    if reduce_motion() {
+        return el.into_any_element();
+    }
+    el.with_opacity_animation(
+        SharedString::from(id.to_string()),
+        Animation::new(Duration::from_millis(160)).with_easing(folo_ui::ease_out_quint()),
+        |p| p,
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -104,4 +155,104 @@ pub(super) fn open_headless<V: folo_ui::Render + 'static>(
         .into()
     });
     (app, window, view.expect("the view"))
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use std::time::Duration;
+
+    use folo_ui::{
+        Animation, AnimationExt, AnyElement, AppContext, Context, HeadlessApp, IntoElement, ParentElement,
+        Render, SharedString, Styled, Window, div, px,
+    };
+
+    use super::ui_ext::LayoutExt;
+    use crate::theme::radius;
+
+    struct View {
+        old: bool,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = crate::theme::theme(cx);
+            let panel =
+                div().p(px(12.)).bg(t.bg_raised).border_1().border_color(t.line_subtle).child("Appearing");
+            let (dot, panel, skeleton): (AnyElement, AnyElement, AnyElement) = if self.old {
+                (
+                    div()
+                        .size(px(9.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(t.accent_solid)
+                        .with_animation(
+                            folo_ui::ElementId::Name("breathe-run".into()),
+                            Animation::new(Duration::from_millis(2400)).repeat(),
+                            |d, p| d.opacity(0.7 + 0.3 * (p * std::f32::consts::TAU).cos()),
+                        )
+                        .into_any_element(),
+                    panel
+                        .with_animation(
+                            SharedString::from("in"),
+                            Animation::new(Duration::from_millis(160)).with_easing(folo_ui::ease_out_quint()),
+                            |d, p| d.opacity(p),
+                        )
+                        .into_any_element(),
+                    div()
+                        .size_full()
+                        .rounded(px(radius::SM))
+                        .bg(t.bg_active)
+                        .with_animation(
+                            folo_ui::ElementId::Name("skel-s".into()),
+                            Animation::new(Duration::from_millis(1400)).repeat(),
+                            |d, p| d.opacity(0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5)),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                (
+                    super::dot(t.accent_solid, 9., true, "run"),
+                    super::appear(panel, "in"),
+                    super::skeleton(&t, "s"),
+                )
+            };
+            div()
+                .size_full()
+                .p(px(10.))
+                .col()
+                .gap(px(8.))
+                .bg(t.bg_app)
+                .text_color(t.text_primary)
+                .child(dot)
+                .child(panel)
+                .child(div().w(px(80.)).h(px(20.)).child(skeleton))
+        }
+    }
+
+    #[test]
+    fn the_app_s_opacity_animations_look_as_they_did() {
+        let _reduce_motion = super::override_reduce_motion_for_test(false);
+        let (mut old, old_window, _) = super::open_headless(1.5, true, |_| View { old: true });
+        let (mut new, new_window, _) = super::open_headless(1.5, true, |_| View { old: false });
+        let mut shown = old.frame(old_window).clone();
+        assert!(new.frame(new_window) == &shown);
+        let frame_num = |app: &mut HeadlessApp| {
+            app.update(|cx| cx.update_window(new_window, |_, w, _| w.last_frame_times().frame)).unwrap()
+        };
+        let mut redraws = 0;
+        for step in 1..=120 {
+            old.advance_clock(Duration::from_millis(23));
+            new.advance_clock(Duration::from_millis(23));
+            let expected = old.frame(old_window).clone();
+            assert!(!new.is_dirty(new_window));
+            let before = frame_num(&mut new);
+            let frame = new.frame(new_window).clone();
+            if frame_num(&mut new) != before {
+                shown = expected;
+                redraws += 1;
+            }
+            assert!(frame == shown, "frame at {} ms", step * 23);
+        }
+        assert!(redraws > 60, "{redraws} redraws");
+    }
 }
