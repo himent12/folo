@@ -1,17 +1,5 @@
-//! `.folo` files (docs/FORMAT.md): the safetensors container, metadata, namespaces, strict and partial
-//! loading, checkpoints and export.
-//!
-//! - [`safetensors`]: the container, read with docs/FORMAT.md's acceptance rules and written in FOLO's layout.
-//! - `meta.rs`: `__metadata__` ([`Metadata`]), [`ModelConfig`] (`folo` v1 and `folo2` v2-Iso), and the scale
-//!   tables ([`scale_row`], [`scale_row_v2`]).
-//! - `file.rs`: [`ModelFile`], an opened file, its namespaces and the strict / partial loading rules
-//!   ([`LoadOptions`], [`LoadReport`]).
-//! - `checkpoint.rs`: the full training state ([`save_checkpoint`], [`checkpoint_contents`]).
-//! - `export.rs`: weights files and export ([`save_weights`], [`write_export`]): Conv+BN fusion, optional `F16`.
-//! - `replace.rs`: [`rename_over`], the temporary-file-then-rename step of every atomic write, retried while
-//!   another program holds the target open on Windows.
-//! - `publish.rs`: [`publish_new`] / [`publish_free`], giving a finished temporary file ([`temp_path`]) a name only
-//!   while no file has it, in one step: exports and uploaded models, which never replace a file.
+//! `.folo` files (docs/FORMAT.md): safetensors container, metadata, namespaces, loading, checkpoints, export,
+//! and atomic file replace/publish.
 
 mod checkpoint;
 mod export;
@@ -35,3 +23,55 @@ pub use meta::{
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::{Error, Result};
+
+pub(super) fn to_json<T: serde::Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).expect("header/metadata value serialises")
+}
+
+pub(super) fn parse_json<T: serde::de::DeserializeOwned>(key: &str, s: &str) -> Result<T> {
+    serde_json::from_str(s).map_err(|e| Error::Metadata(format!("{key}: {e}")))
+}
+
+pub(super) fn req_meta<'a>(map: &'a BTreeMap<String, String>, key: &str, prefix: &str) -> Result<&'a str> {
+    map.get(key).map(String::as_str).ok_or_else(|| Error::Metadata(format!("{prefix}`{key}`")))
+}
+
+macro_rules! ensure_err {
+    ($cond:expr, $variant:ident, $($arg:tt)+) => {
+        if !$cond {
+            return Err($crate::Error::$variant(format!($($arg)+)));
+        }
+    };
+}
+pub(super) use ensure_err;
+
+/// Create a uniquely named file with `create_new(true)` using a process-wide monotonic counter.
+pub(super) fn create_unique_temp(
+    mut make: impl FnMut(u64) -> PathBuf,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let tmp = make(NEXT.fetch_add(1, Ordering::Relaxed));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn dir_names(dir: &folo_test_support::TestDir) -> Vec<String> {
+    let mut n: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    n.sort();
+    n
+}

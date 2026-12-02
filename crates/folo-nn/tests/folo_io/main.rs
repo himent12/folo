@@ -1,10 +1,11 @@
-//! `.folo` files: compatibility both ways with safetensors, loading rules, export, and checkpoint resume.
+//! `.folo` files: safetensors compatibility both ways, loading rules, export, and checkpoint resume.
 
 mod checkpoint;
 mod format;
 mod musgd_resume;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
@@ -17,49 +18,55 @@ pub(crate) fn tmp(name: &str) -> TestFile {
     TestFile::new("nn-tests", name)
 }
 
-/// A tiny model with detector-style names: `backbone.stem.*`, `head.cls.p3.pw0.*`, `head.cls.p3.out.*`.
+fn build_net(nc: usize, fused: bool, rng: &mut Rng) -> Sequential {
+    let blk = |c1, c2, k, s, r: &mut Rng| {
+        if fused {
+            ConvBnAct::new_fused(c1, c2, k, s, 1, Activation::Silu, r)
+        } else {
+            ConvBnAct::new(c1, c2, k, s, 1, Activation::Silu, r)
+        }
+    };
+    let p3 = Sequential::new()
+        .push_named("pw0", blk(4, 4, 1, 1, rng))
+        .push_named("out", Conv2d::new(Conv2dConfig::new(4, nc, 1), rng));
+    Sequential::new()
+        .push_named("backbone", Sequential::new().push_named("stem", blk(3, 4, 3, 2, rng)))
+        .push_named("head", Sequential::new().push_named("cls", Sequential::new().push_named("p3", p3)))
+}
+
 pub(crate) fn net(nc: usize, rng: &mut Rng) -> Sequential {
-    let p3 = Sequential::new()
-        .push_named("pw0", ConvBnAct::new(4, 4, 1, 1, 1, Activation::Silu, rng))
-        .push_named("out", Conv2d::new(Conv2dConfig::new(4, nc, 1), rng));
-    Sequential::new()
-        .push_named(
-            "backbone",
-            Sequential::new().push_named("stem", ConvBnAct::new(3, 4, 3, 2, 1, Activation::Silu, rng)),
-        )
-        .push_named("head", Sequential::new().push_named("cls", Sequential::new().push_named("p3", p3)))
+    build_net(nc, false, rng)
 }
-
-/// The same model with fused Conv blocks (`conv.weight`, `conv.bias`).
 pub(crate) fn net_fused(nc: usize, rng: &mut Rng) -> Sequential {
-    let p3 = Sequential::new()
-        .push_named("pw0", ConvBnAct::new_fused(4, 4, 1, 1, 1, Activation::Silu, rng))
-        .push_named("out", Conv2d::new(Conv2dConfig::new(4, nc, 1), rng));
-    Sequential::new()
-        .push_named(
-            "backbone",
-            Sequential::new().push_named("stem", ConvBnAct::new_fused(3, 4, 3, 2, 1, Activation::Silu, rng)),
-        )
-        .push_named("head", Sequential::new().push_named("cls", Sequential::new().push_named("p3", p3)))
+    build_net(nc, true, rng)
 }
-
 pub(crate) fn classes(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("class{i}")).collect()
 }
-
 pub(crate) fn meta(kind: FileKind, nc: usize) -> Metadata {
     Metadata::new(kind, ModelConfig::new("n", nc).unwrap(), classes(nc), 64).unwrap()
 }
-
 pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
     t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
 }
-
 pub(crate) fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor))).collect()
 }
 
-/// Give BatchNorms non-trivial statistics and affine parameters.
+pub(crate) fn assert_snapshots_eq(got: &[(String, Vec<u32>)], want: &[(String, Vec<u32>)], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: snapshot len mismatch");
+    for ((n1, b1), (n2, b2)) in got.iter().zip(want) {
+        assert_eq!(n1, n2, "{label}: tensor name mismatch");
+        assert!(b1 == b2, "{label}: `{n1}` differs");
+    }
+}
+
+pub(crate) fn assert_max_diff(got: &[f32], want: &[f32], tol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(worst <= tol, "{label}: max diff {worst}");
+}
+
 pub(crate) fn perturb(m: &dyn Module, rng: &mut Rng) {
     m.train();
     for _ in 0..2 {
@@ -83,8 +90,6 @@ pub(crate) fn m_forward(m: &dyn Module, x: &Tensor) -> Tensor {
         .unwrap()
 }
 
-// ----- an independent safetensors reader (no folo-nn code) -----
-
 pub(crate) struct Parsed {
     pub(crate) header_len: usize,
     pub(crate) raw_header: Vec<u8>,
@@ -99,6 +104,11 @@ pub(crate) fn parse_independently(bytes: &[u8]) -> Parsed {
     Parsed { header_len: n, raw_header, header, data: bytes[8 + n..].to_vec() }
 }
 
+pub(crate) fn optim_json(path: &Path) -> Value {
+    let p = parse_independently(&std::fs::read(path).unwrap());
+    serde_json::from_str(p.header["__metadata__"]["folo.optim"].as_str().unwrap()).unwrap()
+}
+
 pub(crate) fn le_f32(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
@@ -107,4 +117,26 @@ pub(crate) fn rewrite(map: &BTreeMap<String, String>, tensors: &[(String, Tensor
     let mut buf = Vec::new();
     safetensors::write(&mut buf, Some(map), tensors).unwrap();
     ModelFile::from_bytes(buf)
+}
+
+pub(crate) fn patch_optim(
+    map: &BTreeMap<String, String>,
+    tensors: &[(String, Tensor)],
+    f: impl FnOnce(&mut Value),
+) -> Result<ModelFile> {
+    let mut m = map.clone();
+    let mut oj: Value = serde_json::from_str(&m["folo.optim"]).unwrap();
+    f(&mut oj);
+    m.insert("folo.optim".into(), oj.to_string());
+    rewrite(&m, tensors)
+}
+
+pub(crate) fn assert_optim_err(
+    map: &BTreeMap<String, String>,
+    tensors: &[(String, Tensor)],
+    f: impl FnOnce(&mut Value),
+    needle: &str,
+) {
+    let err = patch_optim(map, tensors, f).err().expect("expected error").to_string();
+    assert!(err.contains(needle), "expected `{needle}` in `{err}`");
 }

@@ -1,79 +1,57 @@
-//! Replacing a file by renaming a finished temporary file over it ([`rename_over`]), with a bounded retry while
-//! another program holds the target open.
-//!
-//! On Windows a rename over a file fails with `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) or
-//! `ERROR_LOCK_VIOLATION` (33) for as long as any process has the target open without `FILE_SHARE_DELETE`: Python's
-//! `open()`, an antivirus or backup scan, an editor. Such readers usually let go within milliseconds, so the rename
-//! is tried again with a growing wait. On other platforms a rename over an open file succeeds, and nothing is
-//! retried. The success path is a single `std::fs::rename`, as before: same atomicity, no extra sync.
+//! Atomic file replacement via rename ([`rename_over`]), with bounded retry while held open on Windows.
 
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How [`rename_over_with`] waits for a target that another program holds open: `first`, doubled after every
-/// attempt up to `cap`, until `budget` has passed since the first attempt.
+/// Backoff schedule for [`rename_over_with`]: `first`, doubled per attempt up to `cap`, until `budget`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenameRetry {
-    /// The wait after the first failed attempt.
+    /// Wait after the first failed attempt.
     pub first: Duration,
-    /// The longest single wait.
+    /// Longest single wait.
     pub cap: Duration,
-    /// The total time after which the rename gives up.
+    /// Total time budget before failing.
     pub budget: Duration,
 }
 
 impl RenameRetry {
-    /// 10 ms, doubling, at most 1 s per wait and 10 s in all. Readers seen in practice (a script that opens the
-    /// checkpoint for a few milliseconds, a virus scan) let go well within that; one that holds the file longer is
-    /// a real lock, and the trainer's epoch loop must then fail with an error that says so rather than hang
-    /// silently.
-    pub const DEFAULT: RenameRetry = RenameRetry {
+    /// 10 ms, doubling up to 1 s, 10 s total (checkpoints and weight files).
+    pub const DEFAULT: Self = Self {
         first: Duration::from_millis(10),
         cap: Duration::from_secs(1),
         budget: Duration::from_secs(10),
     };
 
-    /// 10 ms, doubling, at most 50 ms per wait and 250 ms in all: for small state files written while the caller
-    /// holds the lock of the state they persist (a server's `run.json`), where a long wait would stall everything
-    /// that waits for that lock. Such a write that fails is logged and made again with the next change.
-    pub const BRIEF: RenameRetry = RenameRetry {
+    /// 10 ms, doubling up to 50 ms, 250 ms total (small state files written under a lock).
+    pub const BRIEF: Self = Self {
         first: Duration::from_millis(10),
         cap: Duration::from_millis(50),
         budget: Duration::from_millis(250),
     };
 }
 
-/// Renames `tmp` over `path` ([`rename_over_with`] with [`RenameRetry::DEFAULT`]). The caller removes `tmp` when
-/// this fails.
+/// Rename `tmp` over `path` using [`RenameRetry::DEFAULT`]. Caller removes `tmp` on error.
 pub fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
     rename_over_with(tmp, path, RenameRetry::DEFAULT).map(drop)
 }
 
-/// The shortest wait between attempts, whatever [`RenameRetry`] says: a zero wait would spin.
 const MIN_WAIT: Duration = Duration::from_millis(1);
 
-/// Renames `tmp` over `path`, retrying while another program holds `path` open (Windows only, see the module
-/// docs) for at most `retry.budget`, and returns how long it waited (zero when the first attempt succeeded). Any
-/// other error is returned at once. The error after the budget names `path`, says another program may hold it
-/// open or its permissions may not allow replacing it (Windows gives the same error for both), and keeps the
-/// error of the last attempt. `tmp` is left in place either way: the caller removes it when this fails.
+/// Rename `tmp` over `path`, retrying on Windows held-file errors up to `retry.budget`.
 pub fn rename_over_with(tmp: &Path, path: &Path, retry: RenameRetry) -> io::Result<Duration> {
     rename_over_observed(tmp, path, retry, &mut || {})
 }
 
-/// [`rename_over_with`], calling `retrying` after every failed attempt that is tried again, before the wait (tests,
-/// here and in callers' crates, let go of the file there, so they know a first attempt failed).
+/// [`rename_over_with`], invoking `retrying` after each retryable failure before sleeping.
 pub fn rename_over_observed(
     tmp: &Path,
     path: &Path,
     retry: RenameRetry,
     retrying: &mut dyn FnMut(),
 ) -> io::Result<Duration> {
-    let start = Instant::now();
-    let cap = retry.cap.max(MIN_WAIT);
-    let mut wait = retry.first.clamp(MIN_WAIT, cap);
-    let mut waited = Duration::ZERO;
+    let (start, cap) = (Instant::now(), retry.cap.max(MIN_WAIT));
+    let (mut wait, mut waited) = (retry.first.clamp(MIN_WAIT, cap), Duration::ZERO);
     loop {
         let err = match std::fs::rename(tmp, path) {
             Ok(()) => return Ok(waited),
@@ -101,20 +79,11 @@ pub fn rename_over_observed(
     }
 }
 
-/// Whether `e`, from renaming over `path`, may mean another program holds `path` open (and may let go). Access
-/// denied is also what a directory or a read-only file at `path` gives: those fail at once. A file whose
-/// permissions (its ACL, or its folder's) do not allow replacing it gives the same error as a held one and cannot
-/// be told apart without a race, so it is retried for the budget too, and the final error mentions both.
 #[cfg(windows)]
 fn held_open(e: &io::Error, path: &Path) -> bool {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    const LOCK_VIOLATION: i32 = 33;
     match e.raw_os_error() {
-        Some(SHARING_VIOLATION | LOCK_VIOLATION) => true,
-        Some(ACCESS_DENIED) => {
-            std::fs::metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
-        }
+        Some(32 | 33) => true,
+        Some(5) => std::fs::metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly()),
         _ => false,
     }
 }
@@ -127,39 +96,45 @@ fn held_open(_: &io::Error, _: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use folo_test_support::TestDir;
 
     use super::RenameRetry;
+    use crate::io::dir_names;
     use crate::io::safetensors::{write, write_file, write_file_with};
-
-    fn meta(v: &str) -> BTreeMap<String, String> {
-        BTreeMap::from([("v".to_string(), v.to_string())])
-    }
-
-    /// The bytes [`write_file`] writes for `meta(v)` and no tensors.
-    fn bytes(v: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        write(&mut out, Some(&meta(v)), &[]).unwrap();
-        out
-    }
-
-    /// The names in `dir`, sorted (a temporary file left behind shows up here).
-    fn names(dir: &TestDir) -> Vec<String> {
-        let mut n: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        n.sort();
-        n
-    }
 
     const SHORT: RenameRetry = RenameRetry {
         first: Duration::from_millis(10),
         cap: Duration::from_millis(50),
         budget: Duration::from_millis(300),
     };
+
+    fn meta(v: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("v".into(), v.into())])
+    }
+
+    fn bytes(v: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        write(&mut out, Some(&meta(v)), &[]).unwrap();
+        out
+    }
+
+    #[cfg(windows)]
+    fn pair(tag: &str) -> (TestDir, PathBuf, PathBuf) {
+        let dir = TestDir::new(tag);
+        let (path, tmp) = (dir.join("last.folo"), dir.join(".last.folo.tmp"));
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        (dir, path, tmp)
+    }
+
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(path).unwrap()
+    }
 
     #[test]
     fn a_plain_write_replaces_the_file() {
@@ -168,61 +143,38 @@ mod tests {
         write_file(&path, Some(&meta("old")), &[]).unwrap();
         write_file(&path, Some(&meta("new")), &[]).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes("new"));
-        assert_eq!(names(&dir), ["last.folo"]);
+        assert_eq!(dir_names(&dir), ["last.folo"]);
     }
 
     #[test]
     fn an_error_that_is_not_a_held_file_fails_at_once() {
         let dir = TestDir::new("nn-replace-dir");
-        let path = dir.join("last.folo");
+        let (path, tmp) = (dir.join("last.folo"), dir.join(".last.folo.tmp"));
         std::fs::create_dir(&path).unwrap();
-        // Counted, not timed: a loaded machine can take a second to write and sync the temporary file.
-        let tmp = dir.join(".last.folo.tmp");
         std::fs::write(&tmp, b"new").unwrap();
         let slow = RenameRetry { budget: Duration::from_secs(5), ..SHORT };
         let mut retries = 0;
         assert!(super::rename_over_observed(&tmp, &path, slow, &mut || retries += 1).is_err());
-        assert_eq!(retries, 0, "a permanent error was tried again");
+        assert_eq!(retries, 0);
         std::fs::remove_file(&tmp).unwrap();
         assert!(write_file_with(&path, Some(&meta("new")), &[], slow).is_err());
-        assert_eq!(names(&dir), ["last.folo"]);
+        assert_eq!(dir_names(&dir), ["last.folo"]);
     }
 
-    /// `path` opened for reading the way Python's `open()` does: sharing read and write, not delete.
-    #[cfg(windows)]
-    fn hold(path: &std::path::Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_SHARE_WRITE: u32 = 2;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(path)
-            .unwrap()
-    }
-
-    /// A reader that lets go only once an attempt has failed (so a plain rename, which never tries again, fails
-    /// this every time, however the threads are scheduled).
     #[cfg(windows)]
     #[test]
     fn a_rename_waits_for_a_reader_that_lets_go() {
-        let dir = TestDir::new("nn-replace-reader");
-        let (path, tmp) = (dir.join("last.folo"), dir.join(".last.folo.tmp"));
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::write(&tmp, b"new").unwrap();
-        let mut held = Some(hold(&path));
-        let mut retries = 0;
-        // Only a hang uses up this budget: the reader lets go before the first wait. (`SHORT`'s 300 ms ran out on a
-        // busy machine before the second attempt.)
+        let (dir, path, tmp) = pair("nn-replace-reader");
+        let (mut held, mut retries) = (Some(hold(&path)), 0);
         let patient = RenameRetry { budget: Duration::from_secs(60), ..SHORT };
         super::rename_over_observed(&tmp, &path, patient, &mut || {
             retries += 1;
             held = None;
         })
         .unwrap();
-        assert!(retries >= 1 && held.is_none(), "the first attempt, with the file held, did not fail");
+        assert!(retries >= 1 && held.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert_eq!(names(&dir), ["last.folo"]);
+        assert_eq!(dir_names(&dir), ["last.folo"]);
     }
 
     #[cfg(windows)]
@@ -232,125 +184,91 @@ mod tests {
         let path = dir.join("last.folo");
         write_file(&path, Some(&meta("old")), &[]).unwrap();
         let held = hold(&path);
-        let t = std::time::Instant::now();
-        let (done, result) = std::sync::mpsc::channel();
-        let p = path.clone();
+        let (t, (done, result), p) = (std::time::Instant::now(), std::sync::mpsc::channel(), path.clone());
         std::thread::spawn(move || {
             let _ = done.send(write_file_with(&p, Some(&meta("new")), &[], SHORT).map_err(|e| e.to_string()));
         });
-        // A watchdog far above the 300 ms budget: a loop that never gives up fails here rather than hanging. Only a
-        // hang gets here: a busy disk can take seconds to write and sync the temporary file before the first attempt.
-        let err = result
-            .recv_timeout(Duration::from_secs(300))
-            .expect("the retry gave up within 300 s")
-            .unwrap_err();
-        assert!(t.elapsed() >= SHORT.budget, "gave up after {:?}", t.elapsed());
+        let err = result.recv_timeout(Duration::from_secs(300)).expect("retry gave up").unwrap_err();
+        assert!(t.elapsed() >= SHORT.budget);
         assert!(err.contains("another program may hold it open") && err.contains("last.folo"), "{err}");
-        assert!(err.contains("its permissions may not allow replacing it"), "{err}");
-        assert!(!err.contains("not a permissions problem"), "{err}");
+        assert!(
+            err.contains("its permissions may not allow replacing it")
+                && !err.contains("not a permissions problem"),
+            "{err}"
+        );
         drop(held);
         assert_eq!(std::fs::read(&path).unwrap(), bytes("old"));
-        assert_eq!(names(&dir), ["last.folo"]);
+        assert_eq!(dir_names(&dir), ["last.folo"]);
     }
 
-    /// `ERROR_ACCESS_DENIED` on a regular writable file is retried (since held files and ACL denials return the
-    /// same OS error), while a read-only file or a directory fails immediately.
     #[cfg(windows)]
     #[test]
     fn held_open_retries_writable_access_denied_but_not_readonly_or_dir() {
         let dir = TestDir::new("nn-replace-held-open");
         let file = dir.join("last.folo");
         std::fs::write(&file, b"old").unwrap();
-        let access_denied = std::io::Error::from_raw_os_error(5);
-        assert!(super::held_open(&access_denied, &file));
-
+        let e5 = std::io::Error::from_raw_os_error(5);
+        assert!(super::held_open(&e5, &file));
         let orig = std::fs::metadata(&file).unwrap().permissions();
         let mut ro = orig.clone();
         ro.set_readonly(true);
         std::fs::set_permissions(&file, ro).unwrap();
-        let retried_ro = super::held_open(&access_denied, &file);
+        let retried_ro = super::held_open(&e5, &file);
         std::fs::set_permissions(&file, orig).unwrap();
         assert!(!retried_ro);
-
         let sub = dir.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        assert!(!super::held_open(&access_denied, &sub));
+        assert!(!super::held_open(&e5, &sub));
     }
 
-    /// Denies everyone (`*S-1-1-0`) the rights to `paths` that replacing a file needs, until dropped.
     #[cfg(windows)]
-    struct Deny(Vec<std::path::PathBuf>);
+    struct Deny(Vec<PathBuf>);
 
     #[cfg(windows)]
     impl Deny {
-        /// `None` (the rules already set undone) where `icacls` cannot be run or cannot change the ACL: the
-        /// environment does not support the test, which then skips.
-        fn new(rules: &[(&std::path::Path, &str)]) -> Option<Deny> {
-            let mut deny = Deny(Vec::new());
-            for (p, rights) in rules {
-                let out = std::process::Command::new("icacls")
-                    .arg(p)
-                    .args(["/deny", &format!("*S-1-1-0:{rights}")])
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => deny.0.push(p.to_path_buf()),
-                    Ok(o) => {
-                        eprintln!(
-                            "skipped: icacls /deny on {}: {}",
-                            p.display(),
-                            String::from_utf8_lossy(&o.stdout)
-                        );
-                        return None;
-                    }
-                    Err(e) => {
-                        eprintln!("skipped: icacls cannot be run: {e}");
-                        return None;
-                    }
+        fn icacls(p: &Path, args: &[&str]) -> bool {
+            match std::process::Command::new("icacls").arg(p).args(args).output() {
+                Ok(o) if o.status.success() => true,
+                Ok(o) => {
+                    eprintln!("icacls {args:?} on {}: {}", p.display(), String::from_utf8_lossy(&o.stdout));
+                    false
                 }
+                Err(e) => {
+                    eprintln!("icacls {args:?} on {}: {e}", p.display());
+                    false
+                }
+            }
+        }
+
+        fn new(rules: &[(&Path, &str)]) -> Option<Self> {
+            let mut deny = Self(Vec::new());
+            for (p, rights) in rules {
+                if !Self::icacls(p, &["/deny", &format!("*S-1-1-0:{rights}")]) {
+                    return None;
+                }
+                deny.0.push(p.to_path_buf());
             }
             Some(deny)
         }
 
-        /// Whether this environment actually rejects `std::fs::rename` over a target denied `(DC)`/`(DE)` (some
-        /// elevated Windows CI tokens still permit rename despite the explicit deny ACE).
         fn enforces_rename_denial() -> bool {
-            let probe = TestDir::new("nn-replace-acl-probe");
-            let dst = probe.join("dst");
-            let src = probe.join("src");
-            std::fs::write(&dst, b"old").unwrap();
-            std::fs::write(&src, b"new").unwrap();
-            let Some(guard) = Deny::new(&[(probe.path(), "(DC)"), (&dst, "(DE)")]) else {
-                return false;
-            };
+            let (probe, dst, src) = pair("nn-replace-acl-probe");
+            let Some(guard) = Self::new(&[(probe.path(), "(DC)"), (&dst, "(DE)")]) else { return false };
             let denied = std::fs::rename(&src, &dst).is_err();
             drop(guard);
-            if !denied {
-                eprintln!("skipped: environment allowed std::fs::rename despite icacls /deny");
-            }
             denied
         }
     }
 
     #[cfg(windows)]
     impl Drop for Deny {
-        /// Restores the ACLs; a failure is said (with the path to fix by hand), never ignored.
         fn drop(&mut self) {
             for p in &self.0 {
-                match std::process::Command::new("icacls").arg(p).args(["/remove:d", "*S-1-1-0"]).output() {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => eprintln!(
-                        "could not restore the ACL of {} (icacls /remove:d *S-1-1-0): {}",
-                        p.display(),
-                        String::from_utf8_lossy(&o.stdout)
-                    ),
-                    Err(e) => eprintln!("could not restore the ACL of {}: {e}", p.display()),
-                }
+                Self::icacls(p, &["/remove:d", "*S-1-1-0"]);
             }
         }
     }
 
-    /// A target whose permissions deny replacing it fails with the same error as a held one: the final error says
-    /// it may be either, never that it is not a permissions problem.
     #[cfg(windows)]
     #[test]
     fn a_target_whose_permissions_deny_replacing_it_says_permissions_may_be_why() {
@@ -360,25 +278,22 @@ mod tests {
         let dir = TestDir::new("nn-replace-acl");
         let path = dir.join("last.folo");
         write_file(&path, Some(&meta("old")), &[]).unwrap();
-        let Some(deny) = Deny::new(&[(dir.path(), "(DC)"), (&path, "(DE)")]) else {
-            return;
-        };
+        let Some(deny) = Deny::new(&[(dir.path(), "(DC)"), (&path, "(DE)")]) else { return };
         let err = write_file_with(&path, Some(&meta("new")), &[], SHORT).unwrap_err().to_string();
         drop(deny);
-        assert!(err.contains("its permissions may not allow replacing it"), "{err}");
-        assert!(!err.contains("not a permissions problem"), "{err}");
+        assert!(
+            err.contains("its permissions may not allow replacing it")
+                && !err.contains("not a permissions problem"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), bytes("old"));
-        assert_eq!(names(&dir), ["last.folo"]);
+        assert_eq!(dir_names(&dir), ["last.folo"]);
     }
 
-    /// Zero waits do not spin (at least 1 ms between attempts), and huge ones do not overflow when doubled.
     #[cfg(windows)]
     #[test]
     fn retry_settings_out_of_range_neither_spin_nor_panic() {
-        let dir = TestDir::new("nn-replace-range");
-        let (path, tmp) = (dir.join("last.folo"), dir.join(".last.folo.tmp"));
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::write(&tmp, b"new").unwrap();
+        let (_dir, path, tmp) = pair("nn-replace-range");
         let held = hold(&path);
         let zero =
             RenameRetry { first: Duration::ZERO, cap: Duration::ZERO, budget: Duration::from_millis(50) };
