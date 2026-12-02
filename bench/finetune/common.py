@@ -1,25 +1,17 @@
-"""Bookkeeping shared by the runners and the renderer: run keys, result files, the summary.
-
-A run is one (tool, model, dataset, variant, seed): tool `folo` or `ultralytics`, model the architecture
-(`folo-n`, `folo-s`, ... for FOLO; the checkpoint's stem, `yolo26n`, `yolo26s`, ... for Ultralytics), variant
-`pretrained` (fine-tuned from COCO weights) or `scratch` (no weights: the control). Its result is one JSON file,
-`<model>-<dataset>-<variant>-s<seed>.json`, written atomically once the run is scored; a runner skips every run whose
-file exists, so a matrix can be stopped and started again. Variant `holdout` (FOLO only) is `pretrained` trained on the
-train split minus a seeded hold-out and choosing its best checkpoint there (holdout.py), so the scored split is one
-it never selected on; the published tables leave it out. Models of the same size letter (folo-n and yolo26n,
-folo-s and yolo26s) are compared in one table.
-"""
+"""Shared bookkeeping for the fine-tuning harness: run keys, atomic JSON, summaries, and file/val helpers."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import platform
+import shutil
 import statistics
+import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
-from pathlib import Path
 
 TOOLS = ("folo", "ultralytics")
 VARIANTS = ("pretrained", "scratch", "holdout")
@@ -33,8 +25,6 @@ class RunKey:
     dataset: str
     variant: str
     seed: int
-    # The hold-out split a `holdout` run chooses its best checkpoint on (holdout.split_label: `ho0`), part of its file
-    # name; empty for the other variants.
     split: str = ""
 
     def __post_init__(self):
@@ -49,30 +39,23 @@ class RunKey:
 
     @property
     def stem(self) -> str:
-        split = f"-{self.split}" if self.split else ""
-        return f"{self.model}-{self.dataset}-{self.variant}{split}-s{self.seed}"
+        return f"{self.model}-{self.dataset}-{self.variant}{f'-{self.split}' if self.split else ''}-s{self.seed}"
 
     def result_path(self, results_dir: Path) -> Path:
         return Path(results_dir) / f"{self.stem}.json"
 
 
 def from_weights(variant: str) -> bool:
-    """Whether runs of `variant` start from the --weights checkpoint (every variant but the scratch control)."""
     return variant != "scratch"
 
 
 def size_of(model: str) -> str:
-    """The size letter that pairs models across tools: `folo-n` and `yolo26n` are `n`; anything else is itself."""
     return model[-1] if model and model[-1] in "nsmlx" else model
 
 
 def parse_seeds(text: str) -> list[int]:
-    """`0,1,2` or `0-2` (or a mix: `0-2,5`) as a sorted list without repeats."""
     seeds: set[int] = set()
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
+    for part in (p.strip() for p in text.split(",") if p.strip()):
         if "-" in part:
             a, b = (int(x) for x in part.split("-", 1))
             if b < a:
@@ -86,19 +69,36 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def write_json_atomic(path: Path, obj) -> None:
-    """`obj` as indented JSON at `path`, through a temporary file of its own in the same folder and `os.replace`, so
-    a reader sees the old file or the new one, and two writers never share a temporary file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(obj, indent=2) + "\n")
-        os.chmod(tmp, 0o644)  # mkstemp's 0600 would make result files private on a pod
+        os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
+
+
+def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_path: Path, device: str, extra: tuple[str, ...] = ()) -> dict:
+    cmd = [folo, "val", "--model", str(model), "--data", str(data_dir), "--split", split, *extra,
+           "--device", device, "--save-json", str(det_path), "--json"]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"folo val failed ({p.returncode}): {p.stderr[-2000:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1])
 
 
 def now_iso() -> str:
@@ -109,29 +109,16 @@ def host_info() -> dict:
     return {"os": platform.platform(), "python": platform.python_version(), "machine": platform.node()}
 
 
+_RESULT_DEFAULTS = dict.fromkeys((
+    "epochs_planned", "epochs_run", "imgsz", "batch", "weights", "eval_split",
+    "metrics", "metrics_last", "tool_reported", "train_wall_s", "gpu", "versions", "compute",
+))
+
+
 def result_record(key: RunKey, **fields) -> dict:
-    """The shape every result file has (fields not known for a tool are None)."""
     rec = {
-        "version": RESULT_VERSION,
-        "tool": key.tool,
-        "model": key.model,
-        "dataset": key.dataset,
-        "variant": key.variant,
-        "seed": key.seed,
-        "epochs_planned": None,
-        "epochs_run": None,
-        "imgsz": None,
-        "batch": None,
-        "weights": None,  # what the run started from: a name / file and its sha256, or None from scratch
-        "eval_split": None,
-        "metrics": None,  # scorer.score(): the common pycocotools numbers, of the best checkpoint
-        "metrics_last": None,  # the same of the last epoch's checkpoint (no selection), where the runner has it
-        "tool_reported": None,  # the tool's own validation of its best checkpoint, for reference only
-        "train_wall_s": None,
-        "gpu": None,
-        "versions": None,
-        "compute": None,  # where it trained: local, or the cloud offer / instance / cost
-        "created": now_iso(),
+        "version": RESULT_VERSION, "tool": key.tool, "model": key.model, "dataset": key.dataset,
+        "variant": key.variant, "seed": key.seed, **_RESULT_DEFAULTS, "created": now_iso(),
     }
     unknown = set(fields) - set(rec)
     if unknown:
@@ -141,7 +128,6 @@ def result_record(key: RunKey, **fields) -> dict:
 
 
 def load_results(results_dir: Path) -> list[dict]:
-    """Every run result in `results_dir` (summary.json and other files without the run shape are skipped)."""
     out = []
     for p in sorted(Path(results_dir).glob("*.json")):
         try:
@@ -157,30 +143,21 @@ def _stat(values: list[float]) -> dict | None:
     if not values:
         return None
     return {
-        "mean": statistics.fmean(values),
-        "min": min(values),
-        "max": max(values),
-        "n": len(values),
-        "stdev": statistics.stdev(values) if len(values) > 1 else None,
+        "mean": statistics.fmean(values), "min": min(values), "max": max(values),
+        "n": len(values), "stdev": statistics.stdev(values) if len(values) > 1 else None,
     }
 
 
 def shared(r: dict) -> bool:
-    """The run trained side by side with others on one GPU."""
     return ((r.get("compute") or {}).get("concurrent_jobs") or 1) > 1
 
 
 def selection_of(r: dict) -> tuple | None:
-    """The hold-out a `holdout` run chose its best checkpoint on, as (seed, fraction, layout digest of the carved
-    folder); None for the other variants."""
     s = (r.get("versions") or {}).get("selection") if r.get("variant") == "holdout" else None
     return (s.get("seed"), s.get("fraction"), s.get("layout_sha256")) if s else None
 
 
 def summarize(results: list[dict], expected_seeds: int = 3) -> dict:
-    """Group runs by (dataset, tool, model, variant, and for `holdout` the hold-out split): AP / AP50 / AP75 /
-    training time over seeds, with which seeds are present, and `complete` once `expected_seeds` seeds are (1 for the
-    scratch control)."""
     groups: dict[tuple, list[dict]] = {}
     for r in results:
         groups.setdefault((r["dataset"], r["tool"], r["model"], r["variant"], selection_of(r)), []).append(r)
@@ -189,33 +166,16 @@ def summarize(results: list[dict], expected_seeds: int = 3) -> dict:
         rs = sorted(rs, key=lambda r: r["seed"])
         want = 1 if variant == "scratch" else expected_seeds
         metric = lambda k: [r["metrics"][k] for r in rs if r.get("metrics") and r["metrics"].get(k) is not None]
-        rows.append(
-            {
-                "dataset": dataset,
-                "tool": tool,
-                "model": model,
-                "variant": variant,
-                **(
-                    {"selection": dict(zip(("seed", "fraction", "layout_sha256"), selection))}
-                    if selection
-                    else {}
-                ),
-                "seeds": [r["seed"] for r in rs],
-                "complete": len(rs) >= want,
-                "eval_split": rs[0].get("eval_split"),
-                "ap": _stat(metric("ap")),
-                "ap50": _stat(metric("ap50")),
-                "ap75": _stat(metric("ap75")),
-                "ap_last": _stat(
-                    [r["metrics_last"]["ap"] for r in rs if (r.get("metrics_last") or {}).get("ap") is not None]
-                ),
-                # Training time of runs that had their GPU to themselves; runs trained side by side on one GPU
-                # (`compute.concurrent_jobs` > 1) are counted apart, since they share it.
-                "train_wall_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and not shared(r)]),
-                "train_wall_shared_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and shared(r)]),
-                "epochs_run": sorted({r.get("epochs_run") for r in rs if r.get("epochs_run") is not None}),
-                "epochs_planned": sorted({r.get("epochs_planned") for r in rs if r.get("epochs_planned") is not None}),
-                "gpus": sorted({r.get("gpu") for r in rs if r.get("gpu")}),
-            }
-        )
+        rows.append({
+            "dataset": dataset, "tool": tool, "model": model, "variant": variant,
+            **({"selection": dict(zip(("seed", "fraction", "layout_sha256"), selection))} if selection else {}),
+            "seeds": [r["seed"] for r in rs], "complete": len(rs) >= want, "eval_split": rs[0].get("eval_split"),
+            "ap": _stat(metric("ap")), "ap50": _stat(metric("ap50")), "ap75": _stat(metric("ap75")),
+            "ap_last": _stat([r["metrics_last"]["ap"] for r in rs if (r.get("metrics_last") or {}).get("ap") is not None]),
+            "train_wall_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and not shared(r)]),
+            "train_wall_shared_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and shared(r)]),
+            "epochs_run": sorted({r.get("epochs_run") for r in rs if r.get("epochs_run") is not None}),
+            "epochs_planned": sorted({r.get("epochs_planned") for r in rs if r.get("epochs_planned") is not None}),
+            "gpus": sorted({r.get("gpu") for r in rs if r.get("gpu")}),
+        })
     return {"version": RESULT_VERSION, "created": now_iso(), "runs": len(results), "groups": rows}

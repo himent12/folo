@@ -1,18 +1,15 @@
-"""Signed edge residuals (truth - B* box, outward positive, network pixels) of confident matched boxes, per side, to
-compare the label conventions of two box tables (e.g. --aug training views against dev).
-
-    python residuals.py <dump dir> [<dump dir> ...] [--min-score 0.25] [--min-iou 0.5]
-"""
+"""Signed edge residuals (truth - B* box, outward positive) of confident matched boxes across dumps."""
 
 import argparse
-import json
 import os
+from pathlib import Path
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
 
+from _common import read_jsonl  # noqa: E402
 from data import table  # noqa: E402
 
 N = np.array([-1.0, -1.0, 1.0, 1.0])
@@ -27,19 +24,17 @@ def main():
     for d in a.dumps:
         t = table(os.path.join(d, "boxes.npz"))
         m = (np.asarray(t["score"]) >= a.min_score) & (np.asarray(t["gt_iou"]) >= a.min_iou)
-        r = (np.asarray(t["gt"])[m] - np.asarray(t["box"])[m]) * N
         b = np.asarray(t["box"])[m]
-        size = np.stack([b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]] * 2, axis=1)[:, [0, 1, 2, 3]]
+        r = (np.asarray(t["gt"])[m] - b) * N
+        size = np.stack([b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]] * 2, axis=1)
         print(f"{os.path.basename(d)}: {m.sum()} boxes")
         print("   mean residual px (l t r b):", np.round(r.mean(0), 3), " median:", np.round(np.median(r, 0), 3))
         print("   mean residual / size:      ", np.round((r / size).mean(0), 4))
         print("   mean |residual| px:        ", np.round(np.abs(r).mean(0), 3))
-        with open(os.path.join(d, "images.jsonl"), encoding="utf-8") as f:
-            ims = [json.loads(l) for l in f if l.strip()]
+        ims = read_jsonl(os.path.join(d, "images.jsonl"))
         if "zoom" in ims[0]:
             img = np.repeat(np.arange(len(ims)), np.asarray(t["img_count"]))[m]
-            flip = np.array([im["flip"] for im in ims])[img]
-            zoom = np.array([im["zoom"] for im in ims])[img]
+            flip, zoom = np.array([im["flip"] for im in ims])[img], np.array([im["zoom"] for im in ims])[img]
             for lab, sel in (("flip", flip), ("no flip", ~flip), ("zoom < 0.9", zoom < 0.9),
                              ("zoom 0.9-1.1", (zoom >= 0.9) & (zoom < 1.1)), ("zoom > 1.1", zoom >= 1.1)):
                 print(f"   {lab:<13} n {sel.sum():>6} mean residual px", np.round(r[sel].mean(0), 3))

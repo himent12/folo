@@ -1,17 +1,15 @@
-"""The fusion lane's train-dev set: a fixed, seeded list of 5000 train2017 images and their COCO ground truth.
-
-    python make_traindev.py <coco root> <out dir> [--n 5000] [--seed 0] [--name traindev]
-
-Writes <out>/<name>.txt (image file names, sorted) and <out>/instances_<name>.json (the subset of
-instances_train2017.json: those images, their annotations, every category). Images without annotations are kept
-(val2017 has 48 of them too), so the set is a uniform sample of train2017.
-"""
+"""Write a fixed, seeded train-dev subset of COCO train2017 (<out>/<name>.txt and instances_<name>.json)."""
 
 import argparse
 import json
-import os
+from pathlib import Path
+import sys
 
 import numpy as np
+
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+
+from _common import write_coco_subset  # noqa: E402
 
 
 def main():
@@ -23,29 +21,13 @@ def main():
     ap.add_argument("--name", default="traindev")
     ap.add_argument("--exclude", help="a list file whose images must not be picked (for a second list)")
     a = ap.parse_args()
-    with open(os.path.join(a.coco, "annotations", "instances_train2017.json"), encoding="utf-8") as f:
-        gt = json.load(f)
+    gt = json.loads(Path(a.coco, "annotations", "instances_train2017.json").read_text(encoding="utf-8"))
     images = sorted(gt["images"], key=lambda im: im["id"])
     if a.exclude:
-        with open(a.exclude, encoding="utf-8") as f:
-            skip = {l.strip() for l in f if l.strip()}
+        skip = {l.strip() for l in Path(a.exclude).read_text(encoding="utf-8").splitlines() if l.strip()}
         images = [im for im in images if im["file_name"] not in skip]
-    rng = np.random.default_rng(a.seed)
-    pick = sorted(rng.choice(len(images), size=a.n, replace=False))
-    chosen = [images[i] for i in pick]
-    ids = {im["id"] for im in chosen}
-    sub = {
-        "info": gt.get("info", {}),
-        "licenses": gt.get("licenses", []),
-        "images": chosen,
-        "annotations": [an for an in gt["annotations"] if an["image_id"] in ids],
-        "categories": gt["categories"],
-    }
-    os.makedirs(a.out, exist_ok=True)
-    with open(os.path.join(a.out, f"{a.name}.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join(im["file_name"] + "\n" for im in sorted(chosen, key=lambda im: im["file_name"])))
-    with open(os.path.join(a.out, f"instances_{a.name}.json"), "w", encoding="utf-8", newline="\n") as f:
-        json.dump(sub, f)
+    chosen = [images[i] for i in sorted(np.random.default_rng(a.seed).choice(len(images), size=a.n, replace=False))]
+    sub = write_coco_subset(gt, chosen, a.out, a.name)
     print(f"{len(chosen)} images, {len(sub['annotations'])} annotations")
 
 

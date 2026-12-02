@@ -1,18 +1,23 @@
-"""Reading a feature dump (candidate_dump --features) and its box table (boxes.py) in image batches."""
+"""Reading a feature dump (`candidate_dump --features`) and its box table (`boxes.py`) in image batches."""
 
 import json
 import os
+from pathlib import Path
+import sys
 
 import numpy as np
 import torch
 
-LEVELS = ((80, 80), (40, 40), (20, 20))  # at 640: P3, P4, P5; channels c, 2c, 4c
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 
+from _common import read_jsonl  # noqa: E402
+
+LEVELS = ((80, 80), (40, 40), (20, 20))
 FIELDS = ("box", "sigma", "sigma_fused", "score", "level", "probs", "spread", "members", "gt", "gt_iou", "cls")
 
 
 def table(boxes_npz):
-    """The box table as memory-mapped arrays: the .npz is unpacked once into a folder of .npy files beside it."""
+    """Memory-mapped box table unpacked once into `<boxes_npz[:-4]>.npy.d`."""
     folder = boxes_npz[:-4] + ".npy.d"
     if not os.path.exists(os.path.join(folder, "complete")):
         os.makedirs(folder, exist_ok=True)
@@ -23,8 +28,17 @@ def table(boxes_npz):
     return {f[:-4]: np.load(os.path.join(folder, f), mmap_mode="r") for f in os.listdir(folder) if f.endswith(".npy")}
 
 
+def coco_sizes(t, mask):
+    """COCO size bucket ('S', 'M', 'L') for rows selected by `mask` in box table `t`."""
+    gt = np.asarray(t["gt"])[mask]
+    img = np.repeat(np.arange(len(t["img_count"])), np.asarray(t["img_count"]))[mask]
+    r = np.asarray(t["ratio"])[img]
+    area = (gt[:, 2] - gt[:, 0]) * (gt[:, 3] - gt[:, 1]) / (r[:, 0] * r[:, 1])
+    return np.where(area < 32 ** 2, "S", np.where(area < 96 ** 2, "M", "L"))
+
+
 class FeatureDump:
-    """Pickles as its paths (DataLoader workers on Windows are spawned) and reopens the memory maps."""
+    """Pickles as its paths (for spawned DataLoader workers) and reopens memory maps."""
 
     def __getstate__(self):
         return {"args": self.args}
@@ -34,50 +48,35 @@ class FeatureDump:
 
     def __init__(self, dump_dir, boxes_npz, inputs=False):
         self.args = (dump_dir, boxes_npz, inputs)
-        # Experiment H: the network inputs of the same views, in the sibling dump `<dump_dir>-in` (--input).
-        self.inp = None
-        if inputs:
-            self.inp = np.memmap(os.path.join(dump_dir + "-in", "input.bin"), dtype=np.uint8, mode="r")
-            self.inp = self.inp.reshape(-1, 3, 640, 640)
-        with open(os.path.join(dump_dir, "dump.json"), encoding="utf-8") as f:
-            self.header = json.load(f)
+        self.inp = (np.memmap(os.path.join(dump_dir + "-in", "input.bin"), dtype=np.uint8, mode="r").reshape(-1, 3, 640, 640)
+                    if inputs else None)
+        self.header = json.loads(Path(dump_dir, "dump.json").read_text(encoding="utf-8"))
         self.n = self.header["images"]
         raw = np.memmap(os.path.join(dump_dir, "feats.bin"), dtype="<f2", mode="r")
         self.per = raw.size // self.n
         assert self.per * self.n == raw.size
         c = self.per // 11200
         assert c * 11200 == self.per, self.per
-        self.channels = (c, 2 * c, 4 * c)
-        self.feats = raw.reshape(self.n, self.per)
-        self.t = table(boxes_npz)
+        self.channels, self.feats, self.t = (c, 2 * c, 4 * c), raw.reshape(self.n, self.per), table(boxes_npz)
         assert len(self.t["img_count"]) == self.n
-        with open(os.path.join(dump_dir, "images.jsonl"), encoding="utf-8") as f:
-            self.images = [json.loads(l) for l in f if l.strip()]
+        self.images = read_jsonl(os.path.join(dump_dir, "images.jsonl"))
 
     def inputs(self, idx):
-        """Network inputs of images `idx`, u8 [B, 3, 640, 640] (empty without inputs)."""
-        if self.inp is None:
-            return np.zeros((0,), dtype=np.uint8)
-        return np.stack([np.asarray(self.inp[i]) for i in idx])
+        return np.zeros((0,), dtype=np.uint8) if self.inp is None else np.stack([np.asarray(self.inp[i]) for i in idx])
 
     def pyramid(self, idx):
-        """Features of images `idx` as three f16 arrays [B, C, H, W]."""
-        x = np.stack([np.asarray(self.feats[i]) for i in idx])
-        out, o = [], 0
+        x, out, o = np.stack([np.asarray(self.feats[i]) for i in idx]), [], 0
         for c, (h, w) in zip(self.channels, LEVELS):
             out.append(x[:, o:o + c * h * w].reshape(len(idx), c, h, w))
             o += c * h * w
         return out
 
     def rows(self, idx, min_iou=None):
-        """Box rows of images `idx` (optionally only those with a truth at IoU >= min_iou), with `img` = position
-        in `idx` and `valid` = the image's area per box."""
-        t = self.t
-        sel, img = [], []
+        t, sel, img = self.t, [], []
         for k, i in enumerate(idx):
             s0, n = t["img_start"][i], t["img_count"][i]
             r = np.arange(s0, s0 + n)
-            if min_iou == "primary":  # each truth's top-scoring box (primary.py)
+            if min_iou == "primary":
                 r = r[t["primary"][r]]
             elif min_iou is not None:
                 r = r[t["gt_iou"][r] >= min_iou]
@@ -86,22 +85,16 @@ class FeatureDump:
         sel = np.concatenate(sel) if sel else np.zeros(0, dtype=np.int64)
         out = {f: np.asarray(t[f][sel]) for f in FIELDS}
         out["img"] = np.concatenate(img)
-        out["valid"] = t["valid"][np.asarray(idx)[out["img"]]]
-        out["row"] = sel
+        out["valid"], out["row"] = t["valid"][np.asarray(idx)[out["img"]]], sel
         return out
 
 
 def to_device(rows, dev):
-    out = {}
-    for k, v in rows.items():
-        dt = torch.int64 if k in ("img", "level", "members", "cls", "row") else torch.float32
-        out[k] = torch.as_tensor(v).to(dev).to(dt)
-    return out
+    return {k: torch.as_tensor(v).to(dev).to(torch.int64 if k in ("img", "level", "members", "cls", "row") else torch.float32)
+            for k, v in rows.items()}
 
 
 class Batches(torch.utils.data.Dataset):
-    """Item k: (pyramid, rows) of the k-th image batch of a fixed order."""
-
     def __init__(self, dump, order, batch, min_iou=None):
         self.dump, self.order, self.batch, self.min_iou = dump, order, batch, min_iou
 
@@ -115,6 +108,7 @@ class Batches(torch.utils.data.Dataset):
 
 def loader(dump, order, batch, min_iou=None, workers=6, start=0):
     ds = Batches(dump, order, batch, min_iou)
-    sub = torch.utils.data.Subset(ds, range(start, len(ds)))
-    return torch.utils.data.DataLoader(sub, batch_size=None, shuffle=False, num_workers=workers,
-                                       persistent_workers=False, prefetch_factor=4 if workers else None)
+    return torch.utils.data.DataLoader(
+        torch.utils.data.Subset(ds, range(start, len(ds))), batch_size=None, shuffle=False,
+        num_workers=workers, persistent_workers=False, prefetch_factor=4 if workers else None,
+    )
