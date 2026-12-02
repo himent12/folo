@@ -8,7 +8,9 @@ OUT="${1:-/workspace/finetune}"
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/log.txt") 2>&1
 echo "start $(date -u +%FT%TZ)"
-[ -n "${SERVE_PORT:-}" ] && (cd "$OUT" && python3 -m http.server "$SERVE_PORT" > /dev/null 2>&1) &
+if [ -n "${SERVE_PORT:-}" ]; then
+    (cd "$OUT" && python3 -m http.server "$SERVE_PORT" > /dev/null 2>&1) &
+fi
 
 python3 -m pip install -q "ultralytics==${ULTRALYTICS_VERSION:-8.4.198}" pycocotools requests
 python3 -m pip uninstall -y -q opencv-python || true
@@ -31,4 +33,6 @@ done
 tar czf "$OUT/results.tgz" -C "$OUT" results log.txt pip-freeze.txt gpu.txt work/logs
 echo "done $(date -u +%FT%TZ): $OUT/results.tgz"
 touch "$OUT/DONE"
-[ -n "${SERVE_PORT:-}" ] && wait
+if [ -n "${SERVE_PORT:-}" ]; then
+    wait
+fi

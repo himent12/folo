@@ -149,9 +149,7 @@ def environment() -> dict:
     }
 
 
-def _infer(m, x):
-    import torch
-
+def _infer(m, x, torch):
     with torch.inference_mode():
         return m(x)
 
@@ -184,7 +182,7 @@ def section_gpu_fwd(weights_dir: Path, quick: bool) -> list[dict]:
                 for batch in (1, 16):
                     x = torch.rand(batch, 3, IMGSZ, IMGSZ, device="cuda", dtype=torch.half if half else torch.float)
                     iters = (100 if batch == 1 else 30) // (4 if quick else 1)
-                    r = time_cuda(lambda m=m, x=x: _infer(m, x), batch, warmup=25 if batch == 1 else 10, iters=iters, tp_iters=iters)
+                    r = time_cuda(lambda m=m, x=x, torch=torch: _infer(m, x, torch), batch, warmup=25 if batch == 1 else 10, iters=iters, tp_iters=iters)
                     r.update(model=name, precision=precision, batch=batch, cudnn_benchmark=bench_on)
                     rows.append(WATCH.tag(r))
                     print(f"[gpu_fwd] {name} {precision:11s} b{batch:<2d} cudnn.bench={int(bench_on)}: median {r['median_ms']:.3f} ms, p90 {r['p90_ms']:.3f} ms, {r['throughput_images_per_s']:.0f} img/s", flush=True)
@@ -232,7 +230,7 @@ def section_cpu(weights_dir: Path, data_dir: Path, threads: list[int], quick: bo
         for name in MODELS:
             iters = cpu_iters[name] // (4 if quick else 1)
             m, x = load_detection_model(weights_dir / f"{name}.pt", "cpu", False), torch.rand(1, 3, IMGSZ, IMGSZ)
-            r = measure(lambda: time_host(lambda m=m, x=x: _infer(m, x), 1, warmup=5, iters=iters), dict(model=name, threads=nt, kind="forward", memory_format=mem_fmt))
+            r = measure(lambda: time_host(lambda m=m, x=x, torch=torch: _infer(m, x, torch), 1, warmup=5, iters=iters), dict(model=name, threads=nt, kind="forward", memory_format=mem_fmt))
             print(f"[cpu] {name} fwd threads={nt}: median {r['median_ms']:.2f} ms, p90 {r['p90_ms']:.2f} ms (cpu load before {r['system_cpu_pct_before']}%)", flush=True)
             r = measure(lambda: predict_e2e(weights_dir / f"{name}.pt", "cpu", False, 1, images, 3, iters, threads=nt), dict(model=name, threads=nt, kind="e2e"))
             print(f"[cpu] {name} e2e threads={nt}: median {r['median_ms']:.2f} ms, p90 {r['p90_ms']:.2f} ms", flush=True)
@@ -260,12 +258,15 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
             for p in m.parameters():
                 p.requires_grad_(True)
             m.args, per_img = get_cfg(), 8
+            img = torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda()
             n = batch * per_img
+            xy = torch.rand(n, 2, generator=g) * 0.8 + 0.1
+            wh = torch.rand(n, 2, generator=g) * 0.15 + 0.03
             targets = {
-                "img": torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda(),
+                "img": img,
                 "batch_idx": torch.arange(batch).repeat_interleave(per_img).float().cuda(),
                 "cls": torch.randint(0, len(m.names), (n, 1), generator=g).float().cuda(),
-                "bboxes": torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda(),
+                "bboxes": torch.cat([xy, wh], 1).cuda(),
             }
             opt = torch.optim.SGD(m.parameters(), lr=1e-3, momentum=0.937, nesterov=True, weight_decay=5e-4)
             scaler = torch.amp.GradScaler("cuda", enabled=amp)
@@ -327,10 +328,11 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
     model.train(data=str(data_yaml), imgsz=IMGSZ, epochs=epochs, batch=batch, workers=8, amp=amp, device=0,
                 optimizer="MuSGD", close_mosaic=0, val=False, plots=False, save=False,
                 project=str(work_dir / "runs"), name=f"{weights.stem}-amp{int(amp)}", exist_ok=True, verbose=False, seed=0)
+    total_train_call_s = time.perf_counter() - t0
     out_json.write_text(json.dumps({
         "model": weights.stem, "amp": amp, "batch": batch, "effective_batch": state.get("batch_size", batch),
         "imgsz": IMGSZ, "workers": 8, **summarize_training(stamps, counts, epoch_wall, epoch_cpu),
-        "total_train_call_s": round(time.perf_counter() - t0, 2), **mem, **WATCH.tag({}),
+        "total_train_call_s": round(total_train_call_s, 2), **mem, **WATCH.tag({}),
     }, indent=2))
 
 

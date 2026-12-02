@@ -16,7 +16,7 @@ import run_ultralytics  # noqa: E402
 
 def lay_out(coco: Path, dest: Path, limit: int | None) -> tuple[dict, Path]:
     gt = json.loads((coco / "annotations" / "instances_val2017.json").read_text())
-    images = sorted(gt["images"], key=lambda im: im["id"])[:limit]
+    images = sorted(gt["images"], key=lambda im: im["id"])[: limit or None]
     keep, cats = {im["id"] for im in images}, sorted(gt["categories"], key=lambda c: c["id"])
     cls_of = {c["id"]: i for i, c in enumerate(cats)}
     sub = {"info": gt.get("info", {}), "licenses": gt.get("licenses", []), "images": images,

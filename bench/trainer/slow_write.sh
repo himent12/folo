@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Slow-disk A/B of the checkpoint writer on the row-10 set (4 epochs); needs a binary built with slow_write.patch.
 # Usage: BIN=D:/folo-build/folo-slow-write.exe [ROUNDS=3] [DELAY_MS=1000] [OUT=runs-bench/slow-write] bench/trainer/slow_write.sh
-source "$(cd "$(dirname "$0")" && pwd)/_common.sh"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || exit 1
+source "$SCRIPT_DIR/_common.sh" || exit 1
 BIN=${BIN:?path of a folo.exe built with bench/trainer/slow_write.patch}
 OUT=${OUT:-runs-bench/slow-write}
 DELAY=${DELAY_MS:-1000}

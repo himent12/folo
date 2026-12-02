@@ -56,8 +56,9 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
         t0 = time.perf_counter()
         fn()
         ms.append((time.perf_counter() - t0) * 1e3)
+    total = time.perf_counter() - t_all
     res = summarize(ms, batch)
-    res["throughput_images_per_s"] = round(batch * iters / (time.perf_counter() - t_all), 2)
+    res["throughput_images_per_s"] = round(batch * iters / total, 2)
     return res
 
 

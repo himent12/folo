@@ -7,9 +7,16 @@ from pathlib import Path
 import statistics
 import sys
 
-sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 
-from _common import read_jsonl  # noqa: E402
+def first_done(path):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if r.get("event") == "done":
+                return r
+    return None
 
 
 def fmt(v):
@@ -20,7 +27,7 @@ def main(d):
     rows = {}
     for p in glob.glob(os.path.join(d, "predict-*.jsonl")):
         dev, conf, c, _ = os.path.basename(p)[len("predict-"):-len(".jsonl")].split("-")
-        r = next((x for x in read_jsonl(p) if x.get("event") == "done"), None)
+        r = first_done(p)
         if r is not None:
             t = r["mean_timing"]
             rows.setdefault(("predict", dev, conf, c), []).append((t["postprocess_ms"], t["total_ms"]))
