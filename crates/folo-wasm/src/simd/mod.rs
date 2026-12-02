@@ -25,15 +25,20 @@ pub(crate) struct RgbaScratch {
     pub(crate) rgba_work: Vec<u8>,
 }
 
+fn check_rgba_len(rgba: &[u8], width: u32, height: u32, ctx: &str) -> (usize, usize, usize) {
+    let (w, h) = (width as usize, height as usize);
+    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA image size overflow");
+    assert_eq!(rgba.len(), expected, "{ctx}: RGBA buffer length mismatch");
+    (w, h, expected)
+}
+
 /// Crop `rect` from an RGBA image (`width * height * 4` bytes) into reusable `dst` (`rect.width * rect.height * 4`
 /// bytes) using contiguous row copies.
 ///
 /// # Panics
 /// If `rgba.len() != width * height * 4` or `rect` is empty / out of bounds.
 pub(crate) fn crop_rgba_tile(rgba: &[u8], width: u32, height: u32, rect: TileRect, dst: &mut Vec<u8>) {
-    let (w, h) = (width as usize, height as usize);
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA image size overflow");
-    assert_eq!(rgba.len(), expected, "crop_rgba_tile: RGBA buffer length mismatch");
+    let (w, _, _) = check_rgba_len(rgba, width, height, "crop_rgba_tile");
     assert!(
         rect.width > 0
             && rect.height > 0
@@ -41,11 +46,8 @@ pub(crate) fn crop_rgba_tile(rgba: &[u8], width: u32, height: u32, rect: TileRec
             && rect.y.checked_add(rect.height).is_some_and(|e| e <= height),
         "crop_rgba_tile: tile {rect:?} out of bounds for {width}x{height}"
     );
-    let dst_row = rect.width as usize * 4;
-    let src_stride = w * 4;
-    let x_off = rect.x as usize * 4;
-    let total = dst_row.checked_mul(rect.height as usize).expect("tile RGBA size overflow");
-    dst.resize(total, 0);
+    let (dst_row, src_stride, x_off) = (rect.width as usize * 4, w * 4, rect.x as usize * 4);
+    dst.resize(dst_row.checked_mul(rect.height as usize).expect("tile RGBA size overflow"), 0);
     for row in 0..rect.height as usize {
         let src_start = (rect.y as usize + row) * src_stride + x_off;
         let dst_start = row * dst_row;
@@ -59,14 +61,12 @@ pub(crate) fn crop_rgba_tile(rgba: &[u8], width: u32, height: u32, rect: TileRec
 /// # Panics
 /// If `rgba.len() != width * height * 4`.
 pub(crate) fn flip_rgba_h(rgba: &[u8], width: u32, height: u32, dst: &mut Vec<u8>) {
-    let (w, h) = (width as usize, height as usize);
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA image size overflow");
-    assert_eq!(rgba.len(), expected, "flip_rgba_h: RGBA buffer length mismatch");
+    let (w, h, expected) = check_rgba_len(rgba, width, height, "flip_rgba_h");
     dst.resize(expected, 0);
     if h == 0 || w == 0 {
         return;
     }
-    let stride = w.checked_mul(4).expect("RGBA stride overflow");
+    let stride = w * 4;
     for y in 0..h {
         let src_row = &rgba[y * stride..(y + 1) * stride];
         let dst_row = &mut dst[y * stride..(y + 1) * stride];
@@ -98,11 +98,6 @@ pub(crate) fn rgba_to_rgb(rgba: &[u8], out: &mut [u8]) {
         wasm_simd::rgba_to_rgb_simd128(rgba, out, n);
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    rgba_to_rgb_scalar(rgba, out);
-}
-
-#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
-fn rgba_to_rgb_scalar(rgba: &[u8], out: &mut [u8]) {
     for (dst, src) in out.as_chunks_mut::<3>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
         dst[0] = src[0];
         dst[1] = src[1];
@@ -110,31 +105,13 @@ fn rgba_to_rgb_scalar(rgba: &[u8], out: &mut [u8]) {
     }
 }
 
-/// Letterbox an RGBA image (`width * height * 4` bytes, alpha ignored) directly into planar `[3, out_h, out_w]`
-/// `f32` scaled by `scale`, with zero intermediate RGB image allocation.
-///
-/// Bit-for-bit identical to stripping alpha with `rgba_to_image` and running
-/// `folo_data::Letterbox::apply_planar_f32`.
+/// Direct RGBA→planar-`f32` letterbox (bit-exact with `folo_data::Letterbox::apply_planar_f32`), reusing
+/// `scratch` across repeated frames (zero per-frame heap allocations for vertical blend and box-prefilter work
+/// buffers once warmed up).
 ///
 /// # Panics
 /// If `lb.orig != [width, height]`, `rgba.len() != width * height * 4`, `dst.len() != 3 * out_w * out_h`, or the
 /// letterbox window lies outside `lb.out`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn letterbox_rgba_planar_f32(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    lb: &Letterbox,
-    pad_value: u8,
-    scale: f32,
-    dst: &mut [f32],
-) {
-    let mut scratch = RgbaScratch::default();
-    letterbox_rgba_planar_f32_with_scratch(rgba, width, height, lb, pad_value, scale, dst, &mut scratch);
-}
-
-/// [`letterbox_rgba_planar_f32`] reusing `scratch` across repeated frames (zero per-frame heap allocations for
-/// vertical blend and box-prefilter work buffers once warmed up).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
     rgba: &[u8],
@@ -147,9 +124,7 @@ pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
     scratch: &mut RgbaScratch,
 ) {
     assert_eq!(lb.orig, [width, height], "letterbox geometry computed for another size");
-    let (w, h) = (width as usize, height as usize);
-    let expected_rgba = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA image size overflow");
-    assert_eq!(rgba.len(), expected_rgba, "RGBA buffer length mismatch");
+    let (w, h, _) = check_rgba_len(rgba, width, height, "letterbox_rgba_planar_f32");
     let [ow, oh] = lb.out.map(|v| v as usize);
     let [rw, rh] = lb.resized.map(|v| v as usize);
     let plane = ow.checked_mul(oh).expect("letterbox output size overflow");
@@ -182,20 +157,21 @@ pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
     fill_rows(0, top, r_plane, g_plane, b_plane);
     fill_rows(top + rh, oh, r_plane, g_plane, b_plane);
 
+    let pad_lr = |r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
+        for row in [r, g, b] {
+            row[..left].fill(pad);
+            row[left + rw..].fill(pad);
+        }
+    };
+
     // Identity resize: convert RGBA rows straight to planar f32.
     if width == lb.resized[0] && height == lb.resized[1] {
         let sstride = w * 4;
         for y in 0..rh {
             let oy = (top + y) * ow;
-            let r_row = &mut r_plane[oy..oy + ow];
-            let g_row = &mut g_plane[oy..oy + ow];
-            let b_row = &mut b_plane[oy..oy + ow];
-            r_row[..left].fill(pad);
-            r_row[left + rw..].fill(pad);
-            g_row[..left].fill(pad);
-            g_row[left + rw..].fill(pad);
-            b_row[..left].fill(pad);
-            b_row[left + rw..].fill(pad);
+            let (r_row, g_row, b_row) =
+                (&mut r_plane[oy..oy + ow], &mut g_plane[oy..oy + ow], &mut b_plane[oy..oy + ow]);
+            pad_lr(r_row, g_row, b_row);
             rgba_row_to_planar_f32_scale(
                 &rgba[y * sstride..(y + 1) * sstride],
                 scale,
@@ -247,15 +223,9 @@ pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
             cached = Some(key);
         }
         let oy = (top + y) * ow;
-        let r_row = &mut r_plane[oy..oy + ow];
-        let g_row = &mut g_plane[oy..oy + ow];
-        let b_row = &mut b_plane[oy..oy + ow];
-        r_row[..left].fill(pad);
-        r_row[left + rw..].fill(pad);
-        g_row[..left].fill(pad);
-        g_row[left + rw..].fill(pad);
-        b_row[..left].fill(pad);
-        b_row[left + rw..].fill(pad);
+        let (r_row, g_row, b_row) =
+            (&mut r_plane[oy..oy + ow], &mut g_plane[oy..oy + ow], &mut b_plane[oy..oy + ow]);
+        pad_lr(r_row, g_row, b_row);
         hinterp_rgba32_to_planar_f32_scale(
             v_row,
             &plan.x0,
@@ -479,12 +449,17 @@ mod tests {
         out
     }
 
+    fn rgb_vec(rgba: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; rgba.len() / 4 * 3];
+        rgba_to_rgb(rgba, &mut out);
+        out
+    }
+
     #[test]
     fn rgba_to_rgb_matches_scalar_across_lengths() {
         for n in [0usize, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 67] {
             let rgba: Vec<u8> = (0..n * 4).map(|i| (i * 29 + 7) as u8).collect();
-            let mut got = vec![0u8; n * 3];
-            rgba_to_rgb(&rgba, &mut got);
+            let got = rgb_vec(&rgba);
             let want: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             assert_eq!(got, want, "n={n}");
         }
@@ -494,21 +469,16 @@ mod tests {
     fn letterbox_rgba_matches_folo_data_bit_exact() {
         const INV_255: f32 = 1.0 / 255.0;
         let cases = [
-            // Identity
+            // Identity, upscaling, mild downscaling, heavy downscaling (box prefilter), extreme aspect, tiny 1x1
             (64u32, 64u32, 64u32, true),
-            // Upscaling
             (37, 29, 128, true),
-            // Mild downscaling (fx=1, fy=1)
             (199, 131, 128, true),
-            // Heavy downscaling with box prefilter (fx = 2, 3, 4, 5) and partial edge cells
             (321, 217, 96, true),
             (321, 217, 96, false),
             (403, 299, 96, true),
             (515, 387, 96, false),
-            // Extreme aspect ratios (single-axis prefilter: [2, 1] and [1, 2])
             (192, 9, 96, true),
             (9, 192, 96, true),
-            // Tiny 1x1
             (1, 1, 32, true),
         ];
         // Verify the two single-axis cases truly exercise `[2, 1]` and `[1, 2]` box prefiltering.
@@ -520,16 +490,23 @@ mod tests {
         assert_eq!(resize_plan(9, 192, lb_y.resized[0], lb_y.resized[1]).prefilter, [1, 2]);
         for (w, h, imgsz, rect) in cases {
             let rgba = pattern_rgba(w, h);
-            let mut rgb = vec![0u8; (w * h * 3) as usize];
-            rgba_to_rgb(&rgba, &mut rgb);
-            let img = Image { width: w, height: h, data: rgb };
+            let img = Image { width: w, height: h, data: rgb_vec(&rgba) };
             let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
             let lb = Letterbox::compute(w, h, imgsz, imgsz, &opts);
             let plane = lb.out[0] as usize * lb.out[1] as usize;
-            let mut want = vec![0.0f32; 3 * plane];
-            let mut got = vec![0.0f32; 3 * plane];
+            let (mut want, mut got) = (vec![0.0f32; 3 * plane], vec![0.0f32; 3 * plane]);
             lb.apply_planar_f32(&img, PAD_VALUE, INV_255, &mut want);
-            letterbox_rgba_planar_f32(&rgba, w, h, &lb, PAD_VALUE, INV_255, &mut got);
+            let mut scratch = RgbaScratch::default();
+            letterbox_rgba_planar_f32_with_scratch(
+                &rgba,
+                w,
+                h,
+                &lb,
+                PAD_VALUE,
+                INV_255,
+                &mut got,
+                &mut scratch,
+            );
             assert_eq!(
                 got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -543,12 +520,11 @@ mod tests {
         const INV_255: f32 = 1.0 / 255.0;
         let (w, h) = (321u32, 217u32);
         let rgba = pattern_rgba(w, h);
-        let opts = LetterboxOptions { stride: Some(32), ..LetterboxOptions::default() };
-        let lb = Letterbox::compute(w, h, 96, 96, &opts);
+        let lb =
+            Letterbox::compute(w, h, 96, 96, &LetterboxOptions { stride: Some(32), ..Default::default() });
         let plane = lb.out[0] as usize * lb.out[1] as usize;
         let mut scratch = RgbaScratch::default();
-        let mut first = vec![0.0f32; 3 * plane];
-        let mut second = vec![0.0f32; 3 * plane];
+        let (mut first, mut second) = (vec![0.0f32; 3 * plane], vec![0.0f32; 3 * plane]);
 
         letterbox_rgba_planar_f32_with_scratch(
             &rgba,
@@ -573,9 +549,9 @@ mod tests {
             &mut second,
             &mut scratch,
         );
-        let ptrs_after = (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr());
         assert_eq!(
-            ptrs_before, ptrs_after,
+            ptrs_before,
+            (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr()),
             "repeated frames must reuse scratch buffers without reallocating"
         );
         assert_eq!(first, second);
@@ -585,9 +561,7 @@ mod tests {
     fn crop_and_flip_rgba_match_folo_vision_and_data() {
         let (w, h) = (37u32, 23u32);
         let rgba = pattern_rgba(w, h);
-        let mut rgb = vec![0u8; (w * h * 3) as usize];
-        rgba_to_rgb(&rgba, &mut rgb);
-        let img = Image { width: w, height: h, data: rgb };
+        let img = Image { width: w, height: h, data: rgb_vec(&rgba) };
 
         // Tile crop parity + scratch reuse
         let rect = TileRect { x: 5, y: 3, width: 17, height: 11 };
@@ -596,25 +570,18 @@ mod tests {
         let ptr_before = tile_buf.as_ptr();
         crop_rgba_tile(&rgba, w, h, rect, &mut tile_buf);
         assert_eq!(tile_buf.as_ptr(), ptr_before, "tile scratch must not reallocate");
-        let mut tile_rgb = vec![0u8; (rect.width * rect.height * 3) as usize];
-        rgba_to_rgb(&tile_buf, &mut tile_rgb);
-        let want_crop = folo_vision::tile::crop_tile(&img, rect).unwrap();
-        assert_eq!(tile_rgb, want_crop.data);
+        assert_eq!(rgb_vec(&tile_buf), folo_vision::tile::crop_tile(&img, rect).unwrap().data);
 
         // Horizontal flip parity across non-multiple-of-4 widths + scratch reuse
         let mut flip_buf = Vec::new();
         for fw in [37u32, 19, 16, 5, 4, 3, 1] {
             let src = pattern_rgba(fw, 7);
-            let mut src_rgb = vec![0u8; (fw * 7 * 3) as usize];
-            rgba_to_rgb(&src, &mut src_rgb);
-            let want_flip = Image { width: fw, height: 7, data: src_rgb }.oriented(2);
+            let want_flip = Image { width: fw, height: 7, data: rgb_vec(&src) }.oriented(2);
             flip_rgba_h(&src, fw, 7, &mut flip_buf);
             let ptr_before = flip_buf.as_ptr();
             flip_rgba_h(&src, fw, 7, &mut flip_buf);
             assert_eq!(flip_buf.as_ptr(), ptr_before, "flip scratch must not reallocate at width={fw}");
-            let mut got_rgb = vec![0u8; (fw * 7 * 3) as usize];
-            rgba_to_rgb(&flip_buf, &mut got_rgb);
-            assert_eq!(got_rgb, want_flip.data, "flip mismatch at width={fw}");
+            assert_eq!(rgb_vec(&flip_buf), want_flip.data, "flip mismatch at width={fw}");
         }
     }
 }

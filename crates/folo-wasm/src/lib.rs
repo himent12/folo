@@ -44,17 +44,9 @@ pub use tracker::{
 const TS_TYPES: &'static str = r#"
 /** Options of `FoloDetector.load`. */
 export interface FoloLoadOptions {
-  /** "auto" (WebGPU when it works, else the CPU; the default), "webgpu" or "cpu". */
   backend?: "auto" | "webgpu" | "cpu";
-  /** Echoed as `model_id` in results (docs/API.md). */
   modelId?: string;
-  /** Letterbox size (a multiple of 32); defaults to the file's training size. */
   imgsz?: number;
-  /**
-   * "f32", "f16", or "int8" (omitted: "f32" on WebGPU, or "int8" on the CPU when the `.folo` file carries
-   * `folo.quant` calibration metadata). "f16" uses half precision on WebGPU with shader-f16 (f32 elsewhere);
-   * "int8" runs the quantized CPU backend (f32 on explicit WebGPU, see info()).
-   */
   precision?: "f32" | "f16" | "int8";
 }
 
@@ -63,67 +55,37 @@ export interface FoloDetectOptions {
   conf?: number;
   iou?: number;
   maxDet?: number;
-  /**
-   * Optional per-class confidence thresholds (`class_id -> conf`, finite values in `[0, 1]`).
-   * Classes present in this map use their mapped threshold instead of `conf`; other classes fall back to `conf`.
-   */
   perClassConf?: Record<number, number>;
-  /**
-   * Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
-   * (default `false`: strict `score > conf`).
-   */
   confInclusive?: boolean;
 }
 
-/** Overlap metric used when merging cross-tile detections. */
 export type FoloTileMergeMetric = "ios" | "iou";
-
-/** Box fusion rule used when merging multi-view (tiled or TTA) detections. */
 export type FoloBoxFusion = "none" | "vote" | "dfl" | "sebf";
 
 /** Options of `FoloDetector.detectTiled` (SAHI overlapping tiled inference). */
 export interface FoloTileDetectOptions extends FoloDetectOptions {
-  /** Square tile size in pixels (overridden by `tileWidth` / `tileHeight`; default 640). */
   tileSize?: number;
-  /** Target tile width in pixels (defaults to `tileSize` or 640). */
   tileWidth?: number;
-  /** Target tile height in pixels (defaults to `tileSize` or 640). */
   tileHeight?: number;
-  /** Symmetric overlap ratio in [0, 1) (overridden by `overlapX` / `overlapY`; default 0.2). */
   overlap?: number;
-  /** Horizontal overlap ratio in [0, 1). */
   overlapX?: number;
-  /** Vertical overlap ratio in [0, 1). */
   overlapY?: number;
-  /** Also run a full-image pass alongside the tiles (default true). */
   fullImage?: boolean;
-  /** Alias for `fullImage`. */
   fullImagePass?: boolean;
-  /** Maximum tiles predicted per WebGPU batch (default 8). */
   tileBatch?: number;
-  /** Cross-tile merge overlap metric ("ios" default, or "iou"). */
   mergeMetric?: FoloTileMergeMetric;
-  /** Cross-tile merge threshold in [0, 1] (default 0.5). */
   mergeThreshold?: number;
-  /** Alias for `mergeThreshold`. */
   mergeIou?: number;
-  /** Cross-tile box fusion rule ("vote" default, "none", "dfl", or "sebf"). */
   mergeFusion?: FoloBoxFusion;
-  /** Merge overlapping detections across different classes (default false). */
   classAgnostic?: boolean;
 }
 
 /** Options of `FoloDetector.detectTta` (Test-Time Augmentation). */
 export interface FoloTtaDetectOptions extends FoloDetectOptions {
-  /** Also evaluate a horizontally flipped copy at each scale (default true). */
   hflip?: boolean;
-  /** Multi-scale multipliers applied to `imgsz` (default [0.83, 1.0, 1.17]). */
   scales?: number[];
-  /** Cross-view merge IoU threshold in [0, 1] (defaults to `iou`). */
   mergeIou?: number;
-  /** Cross-view box fusion rule ("vote" default, "none", "dfl", or "sebf"). */
   mergeFusion?: FoloBoxFusion;
-  /** Merge overlapping detections across different classes (default false). */
   classAgnostic?: boolean;
 }
 
@@ -154,55 +116,36 @@ export interface FoloDetectorInfo {
   device: string;
   adapter: string | null;
   fallback: string | null;
-  /** The precision the model runs in. */
   precision: "f32" | "f16" | "int8";
-  /** Why a requested or embedded precision runs in f32 (e.g. f16 without shader-f16, or int8 on WebGPU), else null. */
   precisionFallback: string | null;
   simd128: boolean;
   threads: number;
-  /** Model family: "folo" (v1) or "folo2" (v2-Iso). */
   family: "folo" | "folo2";
-  /** Model architecture identifier, e.g. "folo-n" or "folo2-n". */
   arch: string;
-  /** Active evaluation head mode: "o2m" (NMS) or "o2o" (NMS-free top-k). */
   headMode: "o2m" | "o2o";
-  /** Whether the loaded model includes a one-to-one ("o2o") head branch. */
   hasO2o: boolean;
-  /** Whether the loaded FOLO v2 model includes an `iou_head` localization-quality branch. */
   hasIouHead: boolean;
   imgsz: number;
   classes: string[];
   modelId: string;
 }
 
-/** What `detect` accepts as an image: ImageData (or any { data, width, height }) or raw RGBA bytes. */
 export type FoloImage = ImageData | { data: Uint8Array | Uint8ClampedArray; width: number; height: number } | Uint8Array | Uint8ClampedArray;
 
 /** Options of `new FoloTracker(options?)` (ByteTrack multi-object tracking). */
 export interface FoloTrackOptions {
-  /** Minimum score for stage-1 high-confidence association (default 0.5, in [0, 1]). */
   highThresh?: number;
-  /** Minimum score for stage-2 low-confidence occlusion recovery (default min(0.1, highThresh), in [0, highThresh]). */
   lowThresh?: number;
-  /** Minimum score to spawn a new track (default max(0.6, highThresh), in [highThresh, 1]). */
   newTrackThresh?: number;
-  /** Minimum IoU for stage-1 association (default 0.2, in [0, 1]). */
   matchIou?: number;
-  /** Minimum IoU for stage-2 occlusion recovery (default 0.5, in [0, 1]). */
   secondMatchIou?: number;
-  /** Minimum IoU for tentative tracks (default 0.3, in [0, 1]). */
   tentativeMatchIou?: number;
-  /** Consecutive missed frames a lost track coasts before retiring (default 30). */
   trackBuffer?: number;
-  /** Consecutive matched detections required before confirming a new track (default 1, >= 1). */
   minHits?: number;
-  /** Require identical class ID when associating detections with tracks (default true). */
   classAware?: boolean;
-  /** Optional class names indexed by `class` (used to populate `FoloTrackedBox.name`). */
   classes?: string[];
 }
 
-/** Resolved validated configuration returned by `FoloTracker.config()`. */
 export interface FoloTrackConfig {
   highThresh: number;
   lowThresh: number;
@@ -215,7 +158,6 @@ export interface FoloTrackConfig {
   classAware: boolean;
 }
 
-/** Input box accepted by `FoloTracker.update(boxes)` (`FoloBox` is directly assignable). */
 export interface FoloTrackInputBox {
   class: number;
   name?: string;
@@ -226,45 +168,28 @@ export interface FoloTrackInputBox {
   y2: number;
 }
 
-/** Lifecycle state reported on emitted tracked boxes. */
 export type FoloTrackState = "tracked";
 
-/** One active tracked object returned by `FoloTracker.update(boxes)` (extends `FoloBox`). */
 export interface FoloTrackedBox extends FoloBox {
-  /** Persistent monotonically increasing track ID (starts at 1). */
   track_id: number;
-  /** Total frames elapsed since this track was created (1 on creation frame). */
   age: number;
-  /** Total matched detection updates accumulated by this track. */
   hits: number;
-  /** Lifecycle state of emitted active tracks ("tracked"). */
   state: FoloTrackState;
 }
 
-/** `FoloTracker.info()`. */
 export interface FoloTrackerInfo {
-  /** Number of frames processed since creation or the last `reset()`. */
   frameId: number;
-  /** Number of currently active confirmed tracks. */
   activeTracks: number;
-  /** Number of currently coasting lost tracks in the recovery buffer. */
   lostTracks: number;
-  /** Effective validated tracker configuration. */
   config: FoloTrackConfig;
 }
 
-// `load`, `detect`, `detectTiled`, and `detectTta` are declared here (merged into the class) because
-// wasm-bindgen cannot emit optional parameters with custom types.
 export interface FoloDetector {
-  /** Detect objects; `width` / `height` may be omitted for ImageData. Never throws: errors reject. */
   detect(image: FoloImage, width?: number, height?: number, options?: FoloDetectOptions): Promise<FoloDetectResult>;
-  /** Detect objects with SAHI overlapping tiled inference. Never throws: errors reject. */
   detectTiled(image: FoloImage, width?: number, height?: number, options?: FoloTileDetectOptions): Promise<FoloDetectResult>;
-  /** Detect objects with multi-scale / horizontal-flip Test-Time Augmentation. Never throws: errors reject. */
   detectTta(image: FoloImage, width?: number, height?: number, options?: FoloTtaDetectOptions): Promise<FoloDetectResult>;
 }
 export declare namespace FoloDetector {
-  /** Load a `.folo` file (`folo-*` or `folo2-*`) onto WebGPU or the CPU. */
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloLoadOptions): Promise<FoloDetector>;
 }
 "#;
@@ -333,14 +258,8 @@ impl FoloDetector {
             } else {
                 let data = js_sys::Reflect::get(&image, &"data".into())
                     .map_err(|_| js_err(format!("{op}: expected ImageData or RGBA bytes")))?;
-                let w = match w_arg {
-                    Some(v) => Some(v),
-                    None => object_dim(&image, op, "width")?,
-                };
-                let h = match h_arg {
-                    Some(v) => Some(v),
-                    None => object_dim(&image, op, "height")?,
-                };
+                let w = if w_arg.is_some() { w_arg } else { object_dim(&image, op, "width")? };
+                let h = if h_arg.is_some() { h_arg } else { object_dim(&image, op, "height")? };
                 (data, w, h)
             };
         let (w, h) = w.zip(h).ok_or_else(|| js_err(format!("{op}: width and height are required")))?;
@@ -350,24 +269,45 @@ impl FoloDetector {
             .filter(|&b| b <= isize::MAX as usize)
             .ok_or_else(|| js_err(format!("{op}: image is too large ({w}x{h})")))?;
         let (view, byte_len) = byte_view(&data, op)?;
+        let len_err = |got: usize| {
+            js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {got}"))
+        };
         if byte_len != expected {
-            return Err(js_err(format!(
-                "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {byte_len}"
-            )));
+            return Err(len_err(byte_len));
         }
         let opts: O = parse_options(options_.as_ref())?;
-        let mut buf = self.inner.take_rgba_buffer(expected);
+        let mut pooled =
+            PooledBytes { inner: self.inner.clone(), buf: self.inner.take_rgba_buffer(expected) };
         if let Some(view) = view {
             if view.length() as usize != expected {
-                self.inner.return_rgba_buffer(buf);
-                return Err(js_err(format!(
-                    "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {}",
-                    view.length()
-                )));
+                return Err(len_err(view.length() as usize));
             }
-            view.copy_to(&mut buf);
+            view.copy_to(&mut pooled.buf);
         }
-        Ok((PooledBytes { inner: self.inner.clone(), buf }, w, h, opts))
+        Ok((pooled, w, h, opts))
+    }
+
+    fn run_rgba_call<O, F, Fut>(
+        &self,
+        image: JsValue,
+        width: Option<JsValue>,
+        height: Option<JsValue>,
+        options_: Option<JsValue>,
+        op: &str,
+        run: F,
+    ) -> Promise
+    where
+        O: serde::de::DeserializeOwned + Default + 'static,
+        F: FnOnce(Rc<Detector>, PooledBytes, u32, u32, O) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<DetectResult, String>> + 'static,
+    {
+        let prepared = self.prepare_rgba_call::<O>(image, width, height, options_, op);
+        let inner = self.inner.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (rgba, w, h, opts) = prepared?;
+            let res = run(inner, rgba, w, h, opts).await.map_err(js_err)?;
+            to_js(&res)
+        })
     }
 }
 
@@ -406,13 +346,14 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let prepared = self.prepare_rgba_call::<DetectOptions>(image, width, height, options_, "detect");
-        let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
-            let (rgba, w, h, opts) = prepared?;
-            let res = inner.detect(&rgba.buf, w, h, opts).await.map_err(js_err)?;
-            to_js(&res)
-        })
+        self.run_rgba_call::<DetectOptions, _, _>(
+            image,
+            width,
+            height,
+            options_,
+            "detect",
+            |inner, rgba, w, h, opts| async move { inner.detect(&rgba.buf, w, h, opts).await },
+        )
     }
 
     /// Detect objects using SAHI overlapping tiled inference. Resolves to the /api/predict response shape.
@@ -425,14 +366,14 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let prepared =
-            self.prepare_rgba_call::<TileDetectOptions>(image, width, height, options_, "detectTiled");
-        let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
-            let (rgba, w, h, opts) = prepared?;
-            let res = inner.detect_tiled(&rgba.buf, w, h, opts).await.map_err(js_err)?;
-            to_js(&res)
-        })
+        self.run_rgba_call::<TileDetectOptions, _, _>(
+            image,
+            width,
+            height,
+            options_,
+            "detectTiled",
+            |inner, rgba, w, h, opts| async move { inner.detect_tiled(&rgba.buf, w, h, opts).await },
+        )
     }
 
     /// Detect objects using multi-scale and/or horizontal-flip Test-Time Augmentation. Resolves to the
@@ -445,14 +386,14 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let prepared =
-            self.prepare_rgba_call::<TtaDetectOptions>(image, width, height, options_, "detectTta");
-        let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
-            let (rgba, w, h, opts) = prepared?;
-            let res = inner.detect_tta(&rgba.buf, w, h, opts).await.map_err(js_err)?;
-            to_js(&res)
-        })
+        self.run_rgba_call::<TtaDetectOptions, _, _>(
+            image,
+            width,
+            height,
+            options_,
+            "detectTta",
+            |inner, rgba, w, h, opts| async move { inner.detect_tta(&rgba.buf, w, h, opts).await },
+        )
     }
 }
 

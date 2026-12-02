@@ -57,34 +57,21 @@ pub(crate) fn parse_class_id_key(key: &str) -> Option<u32> {
     key.parse::<u32>().ok()
 }
 
-/// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, validates canonical `u32` keys,
-/// and validates finite `[0, 1]` values in `f64` before narrowing to `f32`.
+/// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, and validates every entry's
+/// canonical `u32` key and finite `[0, 1]` `f64` value as it is read (before insertion into the `BTreeMap`, so
+/// duplicate keys cannot hide an earlier invalid value) before narrowing to `f32`.
 fn deserialize_per_class_conf<'de, D>(deserializer: D) -> Result<Option<BTreeMap<u32, f32>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct OptVisitor;
+    struct PerClassConfMap(BTreeMap<u32, f32>);
 
-    impl<'de> Visitor<'de> for OptVisitor {
-        type Value = Option<BTreeMap<u32, f32>>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("null or an object mapping non-negative integer class IDs to thresholds in [0, 1]")
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    impl<'de> Deserialize<'de> for PerClassConfMap {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             struct MapVisitor;
 
             impl<'de> Visitor<'de> for MapVisitor {
-                type Value = BTreeMap<u32, f32>;
+                type Value = PerClassConfMap;
 
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("an object mapping non-negative integer class IDs to thresholds in [0, 1]")
@@ -105,15 +92,15 @@ where
                         }
                         map.insert(id, v as f32);
                     }
-                    Ok(map)
+                    Ok(PerClassConfMap(map))
                 }
             }
 
-            deserializer.deserialize_map(MapVisitor).map(Some)
+            deserializer.deserialize_map(MapVisitor)
         }
     }
 
-    deserializer.deserialize_option(OptVisitor)
+    Ok(Option::<PerClassConfMap>::deserialize(deserializer)?.map(|m| m.0))
 }
 
 /// Converts a [`PredictConfig`] plus optional per-class thresholds and inclusive-threshold toggle into a

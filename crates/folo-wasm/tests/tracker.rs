@@ -33,16 +33,15 @@ fn matches_folo_vision_bytetracker_across_motion_occlusion_and_reset() {
     let mut wasm_trk = Tracker::new(opts.clone()).unwrap();
     let mut native_trk = ByteTracker::new(TrackConfig { track_buffer: 3, ..Default::default() }).unwrap();
 
-    assert_eq!(wasm_trk.info().frame_id, 0);
-    assert_eq!(wasm_trk.info().active_tracks, 0);
-    assert_eq!(wasm_trk.info().lost_tracks, 0);
+    assert_eq!(
+        (wasm_trk.info().frame_id, wasm_trk.info().active_tracks, wasm_trk.info().lost_tracks),
+        (0, 0, 0)
+    );
     assert_eq!(wasm_trk.config().track_buffer, 3);
 
-    let mut id_a = 0u64;
-    let mut id_b = 0u64;
+    let (mut id_a, mut id_b) = (0u64, 0u64);
     for f in 0..8u32 {
-        let ax = 50.0 + f as f32 * 12.0;
-        let bx = 170.0 - f as f32 * 12.0;
+        let (ax, bx) = (50.0 + f as f32 * 12.0, 170.0 - f as f32 * 12.0);
         let mut frame = vec![
             ibox(ax, 100.0, ax + 50.0, 160.0, 0.90, 0, None),
             ibox(bx, 110.0, bx + 50.0, 170.0, 0.88, 1, None),
@@ -54,15 +53,19 @@ fn matches_folo_vision_bytetracker_across_motion_occlusion_and_reset() {
         let got = wasm_trk.update(&frame);
         let want = native_trk.update(&native_dets);
 
-        assert_eq!(got.len(), want.len());
-        assert_eq!(got.len(), 2);
+        assert_eq!((got.len(), want.len()), (2, 2));
         for (g, w) in got.iter().zip(&want) {
-            assert_eq!(g.track_id, w.track_id);
-            assert_eq!(g.age, w.age);
-            assert_eq!(g.hits, w.hits);
-            assert_eq!(g.state, TrackStateLabel::Tracked);
-            assert_eq!(g.class, w.class_id);
-            assert_eq!(g.name, if w.class_id == 0 { "person" } else { "car" });
+            assert_eq!(
+                (g.track_id, g.age, g.hits, g.state, g.class, g.name.as_str()),
+                (
+                    w.track_id,
+                    w.age,
+                    w.hits,
+                    TrackStateLabel::Tracked,
+                    w.class_id,
+                    if w.class_id == 0 { "person" } else { "car" }
+                )
+            );
             assert_eq!(
                 (g.score, g.x1, g.y1, g.x2, g.y2),
                 (w.score, w.bbox.x1, w.bbox.y1, w.bbox.x2, w.bbox.y2)
@@ -215,13 +218,20 @@ fn parses_js_json_options_and_boxes_and_rejects_invalid_configs() {
     )
     .unwrap();
     let cfg = opts.to_track_config().unwrap();
-    assert_eq!(cfg.high_thresh, 0.55);
-    assert_eq!(cfg.low_thresh, 0.15);
-    assert_eq!(cfg.new_track_thresh, 0.65);
-    assert_eq!(cfg.match_iou, 0.25);
-    assert_eq!(cfg.second_match_iou, 0.45);
-    assert_eq!(cfg.tentative_match_iou, 0.35);
-    assert_eq!((cfg.track_buffer, cfg.min_hits, cfg.class_aware), (20, 2, false));
+    assert_eq!(
+        (
+            cfg.high_thresh,
+            cfg.low_thresh,
+            cfg.new_track_thresh,
+            cfg.match_iou,
+            cfg.second_match_iou,
+            cfg.tentative_match_iou,
+            cfg.track_buffer,
+            cfg.min_hits,
+            cfg.class_aware,
+        ),
+        (0.55, 0.15, 0.65, 0.25, 0.45, 0.35, 20, 2, false)
+    );
 
     // Input boxes accept `class`, `class_id`, or `classId`, with optional `name`.
     let boxes: Vec<TrackInputBox> = serde_json::from_str(

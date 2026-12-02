@@ -62,31 +62,9 @@ const GRID: usize = 101;
 /// Calibration bins `[0, 0.1)` to `[0.9, 1]`, and localization bins `[0.5, 0.55)` to `[0.95, 1]`.
 const BINS: usize = 10;
 /// Precomputed confidence bin edges (`k as f32 / BINS as f32`) for O(1) bin lookup.
-const CONF_EDGES: [f32; BINS] = [
-    0.0 / BINS as f32,
-    1.0 / BINS as f32,
-    2.0 / BINS as f32,
-    3.0 / BINS as f32,
-    4.0 / BINS as f32,
-    5.0 / BINS as f32,
-    6.0 / BINS as f32,
-    7.0 / BINS as f32,
-    8.0 / BINS as f32,
-    9.0 / BINS as f32,
-];
+const CONF_EDGES: [f32; BINS] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 /// Precomputed IoU bin edges (`(50 + 5 * k) as f64 / 100.0`) for O(1) bin lookup.
-const IOU_EDGES: [f64; BINS] = [
-    50.0 / 100.0,
-    55.0 / 100.0,
-    60.0 / 100.0,
-    65.0 / 100.0,
-    70.0 / 100.0,
-    75.0 / 100.0,
-    80.0 / 100.0,
-    85.0 / 100.0,
-    90.0 / 100.0,
-    95.0 / 100.0,
-];
+const IOU_EDGES: [f64; BINS] = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95];
 /// Images per evaluator when the images are evaluated in parallel (fixed, so the result is thread-count free).
 const CHUNK: usize = 64;
 /// The stream of the benchmark's seed the bootstrap draws from.
@@ -158,6 +136,14 @@ fn clean_score(score: f32, scored: bool) -> Option<f32> {
     Some(if clamped == 0.0 { 0.0 } else { clamped })
 }
 
+#[inline]
+fn valid_det_score(d: &BenchDetection, num_classes: usize, scored: bool) -> Option<f32> {
+    if !valid_box(d.x1, d.y1, d.x2, d.y2) || (d.class as usize) >= num_classes {
+        return None;
+    }
+    clean_score(d.score, scored)
+}
+
 /// The usable detections of a list at or above `min_score`, scores clamped (all 1 when unscored), in input order.
 fn clean_detections_above(
     dets: &[BenchDetection],
@@ -170,13 +156,10 @@ fn clean_detections_above(
     }
     let mut out = Vec::with_capacity(dets.len());
     for d in dets {
-        if valid_box(d.x1, d.y1, d.x2, d.y2) && (d.class as usize) < num_classes {
-            let Some(score) = clean_score(d.score, scored) else {
-                continue;
-            };
-            if score >= min_score {
-                out.push(BenchDetection { score, ..*d });
-            }
+        if let Some(score) = valid_det_score(d, num_classes, scored)
+            && score >= min_score
+        {
+            out.push(BenchDetection { score, ..*d });
         }
     }
     out
@@ -212,10 +195,7 @@ fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     }
     let mut dets = Vec::with_capacity(s.detections.len());
     for d in &s.detections {
-        if valid_box(d.x1, d.y1, d.x2, d.y2) && (d.class as usize) < num_classes {
-            let Some(score) = clean_score(d.score, scored) else {
-                continue;
-            };
+        if let Some(score) = valid_det_score(d, num_classes, scored) {
             dets.push(Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score, class: d.class });
         }
     }
@@ -226,9 +206,9 @@ fn prepare_all(samples: &[Sample], num_classes: usize, scored: bool) -> Vec<Prep
     samples.par_iter().map(|s| prepare(s, num_classes, scored)).collect()
 }
 
-/// IoU in f64 with precomputed truth area `b_area = (b.x2 - b.x1) * (b.y2 - b.y1)`, bit-exact with `iou`.
+/// IoU in f64 with precomputed areas, bit-exact with `folo_vision::metrics::iou_f64`.
 #[inline]
-fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
+pub(super) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
     let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64);
     if w <= 0.0 {
         return 0.0;
@@ -238,7 +218,8 @@ fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
         return 0.0;
     }
     let inter = w * h;
-    inter / (a_area + b_area - inter)
+    let union = a_area + b_area - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
 }
 
 #[inline]
@@ -453,17 +434,23 @@ fn percentile(sorted: &[f32], q: f64) -> f32 {
     (sorted[lo] as f64 + (sorted[hi] as f64 - sorted[lo] as f64) * f) as f32
 }
 
-/// The bin of a confidence: `k` for `k / 10 <= score < (k + 1) / 10` (edges as f32), 9 up to 1.
+/// O(1) bin lookup from an approximate `guess` against sorted `edges` (handles boundary rounding and NaN).
 #[inline]
-fn conf_bin(score: f32) -> usize {
-    let mut b = ((score * BINS as f32) as usize).min(BINS - 1);
-    while b + 1 < BINS && score >= CONF_EDGES[b + 1] {
+fn find_bin<T: PartialOrd>(val: T, guess: usize, edges: &[T; BINS]) -> usize {
+    let mut b = guess.min(BINS - 1);
+    while b + 1 < BINS && val >= edges[b + 1] {
         b += 1;
     }
-    while b > 0 && score < CONF_EDGES[b] {
+    while b > 0 && val < edges[b] {
         b -= 1;
     }
     b
+}
+
+/// The bin of a confidence: `k` for `k / 10 <= score < (k + 1) / 10` (edges as f32), 9 up to 1.
+#[inline]
+fn conf_bin(score: f32) -> usize {
+    find_bin(score, (score * BINS as f32) as usize, &CONF_EDGES)
 }
 
 /// ECE over the detections from [`CALIBRATION_FLOOR`] up; `None` when there are none.
@@ -504,14 +491,7 @@ fn calibration(recs: &[Rec]) -> Option<BenchCalibration> {
 /// The IoU bin of a right detection: `k` for `0.5 + 0.05 k <= iou < 0.5 + 0.05 (k + 1)`, 9 up to 1.
 #[inline]
 fn iou_bin(iou: f64) -> usize {
-    let mut b = (((iou - 0.5) * 20.0) as usize).min(BINS - 1);
-    while b + 1 < BINS && iou >= IOU_EDGES[b + 1] {
-        b += 1;
-    }
-    while b > 0 && iou < IOU_EDGES[b] {
-        b -= 1;
-    }
-    b
+    find_bin(iou, ((iou - 0.5) * 20.0) as usize, &IOU_EDGES)
 }
 
 /// Mean IoU and histogram of the right detections with a confidence of at least `conf`.
@@ -554,6 +534,15 @@ struct Kept {
 }
 
 impl Kept {
+    #[inline]
+    fn push(&mut self, iou: Option<f64>) {
+        self.labels += 1;
+        if let Some(v) = iou {
+            self.right += 1;
+            self.iou_sum += v;
+        }
+    }
+
     /// Precision at least [`TARGET_PRECISION`] (exactly, in integers: `10 · right >= 9 · labels`) on at least
     /// [`MIN_LABELS`] labels.
     fn precise(&self) -> bool {
@@ -578,12 +567,7 @@ fn self_labeling(recs: &[Rec], truths: u64, images: u64, scored: bool) -> BenchS
     let kept: Vec<Kept> = if scored {
         let mut at = vec![Kept::default(); GRID];
         for r in recs {
-            let k = &mut at[grid_index(r.score)];
-            k.labels += 1;
-            if let Some(v) = r.iou {
-                k.right += 1;
-                k.iou_sum += v;
-            }
+            at[grid_index(r.score)].push(r.iou);
         }
         for i in (0..GRID - 1).rev() {
             let next = at[i + 1];
@@ -595,11 +579,7 @@ fn self_labeling(recs: &[Rec], truths: u64, images: u64, scored: bool) -> BenchS
     } else {
         let mut k = Kept::default();
         for r in recs {
-            k.labels += 1;
-            if let Some(v) = r.iou {
-                k.right += 1;
-                k.iou_sum += v;
-            }
+            k.push(r.iou);
         }
         vec![k]
     };

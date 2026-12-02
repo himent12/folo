@@ -107,7 +107,14 @@ fn ref_taps(raw: &[u8], w: usize, h: usize, taps: &[(isize, isize, f32)]) -> Vec
     out
 }
 
-fn ref_resample(raw: &[u8], w: usize, h: usize, w2: usize, h2: usize, xt: &Taps, yt: &Taps) -> Vec<u8> {
+fn ref_resample<S: Copy>(
+    raw: &[S],
+    (w, h): (usize, usize),
+    (w2, h2): (usize, usize),
+    xt: &Taps,
+    yt: &Taps,
+    to_f32: impl Fn(S) -> f32,
+) -> Vec<u8> {
     let mut tmp = vec![0.0f32; h * w2 * 3];
     for y in 0..h {
         for x in 0..w2 {
@@ -115,7 +122,7 @@ fn ref_resample(raw: &[u8], w: usize, h: usize, w2: usize, h2: usize, xt: &Taps,
             for c in 0..3 {
                 let mut acc = 0.0f32;
                 for (j, &wj) in ws.iter().enumerate() {
-                    acc += wj * raw[(y * w + s + j) * 3 + c] as f32;
+                    acc += wj * to_f32(raw[(y * w + s + j) * 3 + c]);
                 }
                 tmp[(y * w2 + x) * 3 + c] = acc;
             }
@@ -175,39 +182,15 @@ fn register_tiled_convolutions_and_resample_match_reference_bit_exact() {
         let (xt, yt) = (area_taps(w, w2), area_taps(h, h2));
         assert_eq!(
             resample_u8_to_u8(&raw, w, h, w2, h2, &xt, &yt),
-            ref_resample(&raw, w, h, w2, h2, &xt, &yt),
+            ref_resample(&raw, (w, h), (w2, h2), &xt, &yt, |v| v as f32),
             "resample u8->u8 {w}x{h}->{w2}x{h2}"
         );
         let small = resample_u8_to_plane(&raw, w, h, w2, h2, &xt, &yt);
         let (bx, by) = (bilinear_taps(w2, w), bilinear_taps(h2, h));
-        let up = resample_plane_to_u8(&small, w, h, &bx, &by);
-        // Cross-check the two-stage plane resample against reference scalar formula on `small.data`.
-        let mut ref_up = vec![0u8; raw.len()];
-        let mut tmp = vec![0.0f32; h2 * w * 3];
-        for y in 0..h2 {
-            for x in 0..w {
-                let (s, ws) = bx.get(x);
-                for c in 0..3 {
-                    let mut acc = 0.0f32;
-                    for (j, &wj) in ws.iter().enumerate() {
-                        acc += wj * small.data[(y * w2 + s + j) * 3 + c];
-                    }
-                    tmp[(y * w + x) * 3 + c] = acc;
-                }
-            }
-        }
-        for y in 0..h {
-            let (s, ws) = by.get(y);
-            for x in 0..w {
-                for c in 0..3 {
-                    let mut acc = 0.0f32;
-                    for (j, &wj) in ws.iter().enumerate() {
-                        acc += wj * tmp[((s + j) * w + x) * 3 + c];
-                    }
-                    ref_up[(y * w + x) * 3 + c] = (acc.clamp(0.0, 255.0) + 0.5) as u8;
-                }
-            }
-        }
-        assert_eq!(up, ref_up, "resample plane->u8 {w}x{h}");
+        assert_eq!(
+            resample_plane_to_u8(&small, w, h, &bx, &by),
+            ref_resample(&small.data, (w2, h2), (w, h), &bx, &by, |v| v),
+            "resample plane->u8 {w}x{h}"
+        );
     }
 }

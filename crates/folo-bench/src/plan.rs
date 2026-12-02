@@ -32,35 +32,37 @@ pub fn catalog() -> BenchCatalog {
     }
 }
 
+const fn axis_meta(axis: BenchAxis) -> (&'static str, &'static str) {
+    match axis {
+        BenchAxis::Accuracy => {
+            ("Accuracy", "Does it find the objects, with tight boxes? mAP@0.5:0.95 on the unchanged images.")
+        }
+        BenchAxis::Robustness => (
+            "Robustness",
+            "How much of that accuracy survives the plan's conditions, as the weighted mean of the share kept.",
+        ),
+        BenchAxis::SelfLabeling => (
+            "Self-labeling",
+            "Could its own labels train a model? The share of all objects it labels while at least 9 in 10 of its \
+             labels are right.",
+        ),
+        BenchAxis::Calibration => {
+            ("Calibration", "Can you trust its confidence? One minus the expected calibration error.")
+        }
+        BenchAxis::Localization => {
+            ("Localization", "How tight are its correct boxes? Their mean IoU, rescaled from 0.5..1 to 0..1.")
+        }
+    }
+}
+
 /// The display name of an axis, e.g. `Self-labeling`.
 pub fn axis_name(axis: BenchAxis) -> &'static str {
-    match axis {
-        BenchAxis::Accuracy => "Accuracy",
-        BenchAxis::Robustness => "Robustness",
-        BenchAxis::SelfLabeling => "Self-labeling",
-        BenchAxis::Calibration => "Calibration",
-        BenchAxis::Localization => "Localization",
-    }
+    axis_meta(axis).0
 }
 
 /// What an axis measures, in a sentence (docs/BENCH.md, *The score*).
 pub fn axis_description(axis: BenchAxis) -> &'static str {
-    match axis {
-        BenchAxis::Accuracy => {
-            "Does it find the objects, with tight boxes? mAP@0.5:0.95 on the unchanged images."
-        }
-        BenchAxis::Robustness => {
-            "How much of that accuracy survives the plan's conditions, as the weighted mean of the share kept."
-        }
-        BenchAxis::SelfLabeling => {
-            "Could its own labels train a model? The share of all objects it labels while at least 9 in 10 of its \
-             labels are right."
-        }
-        BenchAxis::Calibration => "Can you trust its confidence? One minus the expected calibration error.",
-        BenchAxis::Localization => {
-            "How tight are its correct boxes? Their mean IoU, rescaled from 0.5..1 to 0..1."
-        }
-    }
+    axis_meta(axis).1
 }
 
 /// The plan of a benchmark that names none: every condition at severities 1, 3 and 5, weight 1.

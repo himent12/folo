@@ -39,6 +39,19 @@ fn own_enumerable_keys(v: &JsValue) -> Result<js_sys::Array, JsValue> {
         .map_err(|_| js_err("options must be an object"))
 }
 
+fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<serde_json::Value>, JsValue> {
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(serde_json::Value::Bool(b)));
+    }
+    if let Some(s) = v.as_string() {
+        return Ok(Some(serde_json::Value::String(s)));
+    }
+    if let Some(f) = v.as_f64() {
+        return json_number_from_f64(f, path).map(Some);
+    }
+    Ok(None)
+}
+
 /// Read a single JS value into a [`serde_json::Value`] once via catching `Reflect` calls, honouring `toJSON()`,
 /// unwrapping boxed primitives, and strictly rejecting `NaN` / `±Infinity` (unlike `JSON.stringify`, which turns
 /// them into `null`).
@@ -46,7 +59,6 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
     if depth > 8 {
         return Err(js_err("invalid options: object nesting too deep"));
     }
-    // Honour `toJSON()` once, just like `JSON.stringify`, then validate the returned value in the same pass.
     let owned;
     let cur = if v.is_object() {
         let to_json = js_sys::Reflect::get(v, &"toJSON".into())
@@ -68,14 +80,8 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
     if cur.is_null() {
         return Ok(Some(serde_json::Value::Null));
     }
-    if let Some(b) = cur.as_bool() {
-        return Ok(Some(serde_json::Value::Bool(b)));
-    }
-    if let Some(s) = cur.as_string() {
-        return Ok(Some(serde_json::Value::String(s)));
-    }
-    if let Some(f) = cur.as_f64() {
-        return json_number_from_f64(f, path).map(Some);
+    if let Some(prim) = try_js_primitive(cur, path)? {
+        return Ok(Some(prim));
     }
     if cur.is_bigint() {
         return Err(js_err(format!("invalid options: {path} cannot be a BigInt")));
@@ -88,20 +94,14 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
         || cur.is_instance_of::<js_sys::JsString>()
         || cur.is_instance_of::<js_sys::Boolean>()
     {
+        let unwrap_err = |_| js_err(format!("invalid options: cannot unwrap {path}"));
         let value_of = js_sys::Reflect::get(cur, &"valueOf".into())
-            .map_err(|_| js_err(format!("invalid options: cannot unwrap {path}")))?
+            .map_err(unwrap_err)?
             .dyn_into::<js_sys::Function>()
-            .map_err(|_| js_err(format!("invalid options: cannot unwrap {path}")))?;
-        let prim = js_sys::Reflect::apply(&value_of, cur, &js_sys::Array::new())
-            .map_err(|_| js_err(format!("invalid options: cannot unwrap {path}")))?;
-        if let Some(f) = prim.as_f64() {
-            return json_number_from_f64(f, path).map(Some);
-        }
-        if let Some(b) = prim.as_bool() {
-            return Ok(Some(serde_json::Value::Bool(b)));
-        }
-        if let Some(s) = prim.as_string() {
-            return Ok(Some(serde_json::Value::String(s)));
+            .map_err(unwrap_err)?;
+        let prim = js_sys::Reflect::apply(&value_of, cur, &js_sys::Array::new()).map_err(unwrap_err)?;
+        if let Some(val) = try_js_primitive(&prim, path)? {
+            return Ok(Some(val));
         }
     }
     if is_js_array(cur)? {
@@ -110,7 +110,7 @@ fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<serd
         let Some(len_f) = len_val.as_f64() else {
             return Err(js_err(format!("invalid options: {path}.length is not a number")));
         };
-        if !len_f.is_finite() || len_f < 0.0 || len_f > 10_000.0 || len_f.fract() != 0.0 {
+        if !len_f.is_finite() || !(0.0..=10_000.0).contains(&len_f) || len_f.fract() != 0.0 {
             return Err(js_err(format!("invalid options: invalid array length for {path}")));
         }
         let len = len_f as u32;
@@ -269,9 +269,9 @@ pub(crate) fn validate_track_option_f64_ranges(
     Ok(())
 }
 
-/// Parse a JS options object cleanly via single-pass catching `Reflect` traversal (undefined / null give defaults).
-pub(crate) fn parse_options<T: serde::de::DeserializeOwned + Default>(
+fn parse_options_with<T: serde::de::DeserializeOwned + Default>(
     v: Option<&JsValue>,
+    validate: fn(&serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
 ) -> Result<T, JsValue> {
     let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else { return Ok(T::default()) };
     if !v.is_object() || is_js_array(v)? {
@@ -280,25 +280,21 @@ pub(crate) fn parse_options<T: serde::de::DeserializeOwned + Default>(
     let Some(serde_json::Value::Object(map)) = js_to_json_value(v, "", 0)? else {
         return Err(js_err("options must be an object"));
     };
-    validate_option_f64_ranges(&map).map_err(js_err)?;
+    validate(&map).map_err(js_err)?;
     serde_json::from_value(serde_json::Value::Object(map))
         .map_err(|e| js_err(format!("invalid options: {e}")))
 }
 
+/// Parse a JS options object cleanly via single-pass catching `Reflect` traversal (undefined / null give defaults).
+pub(crate) fn parse_options<T: serde::de::DeserializeOwned + Default>(
+    v: Option<&JsValue>,
+) -> Result<T, JsValue> {
+    parse_options_with(v, validate_option_f64_ranges)
+}
+
 /// Parse and validate JS `FoloTrackOptions` (undefined / null give defaults).
 pub(crate) fn parse_track_options(v: Option<&JsValue>) -> Result<TrackerOptions, JsValue> {
-    let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else {
-        return Ok(TrackerOptions::default());
-    };
-    if !v.is_object() || is_js_array(v)? {
-        return Err(js_err("options must be an object"));
-    }
-    let Some(serde_json::Value::Object(map)) = js_to_json_value(v, "", 0)? else {
-        return Err(js_err("options must be an object"));
-    };
-    validate_track_option_f64_ranges(&map).map_err(js_err)?;
-    serde_json::from_value(serde_json::Value::Object(map))
-        .map_err(|e| js_err(format!("invalid options: {e}")))
+    parse_options_with(v, validate_track_option_f64_ranges)
 }
 
 /// Validate parsed JSON box entries (each must be a JSON object, and every float field must remain finite when
@@ -418,22 +414,21 @@ mod tests {
 
     #[test]
     fn f64_range_validator_catches_precision_narrowing_overflows() {
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"conf":1.0,"iou":0.0,"overlap":0.9999}"#)).is_ok());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"conf":1.00000001}"#)).is_err());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"iou":-1e-12}"#)).is_err());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"mergeThreshold":1.00000001}"#)).is_err());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"mergeIou":1.00000001}"#)).is_err());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"overlap":0.99999999}"#)).is_err());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"scales":[1e-50]}"#)).is_err());
-
-        // perClassConf validation: valid keys/ranges, plus strict key & f64-range rejection.
-        assert!(
-            validate_option_f64_ranges(&parse_map(r#"{"perClassConf":{"0":0.0,"2":0.65,"4294967295":1.0}}"#))
-                .is_ok()
-        );
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"perClassConf":{}}"#)).is_ok());
-        assert!(validate_option_f64_ranges(&parse_map(r#"{"perClassConf":null}"#)).is_ok());
+        for ok in [
+            r#"{"conf":1.0,"iou":0.0,"overlap":0.9999}"#,
+            r#"{"perClassConf":{"0":0.0,"2":0.65,"4294967295":1.0}}"#,
+            r#"{"perClassConf":{}}"#,
+            r#"{"perClassConf":null}"#,
+        ] {
+            assert!(validate_option_f64_ranges(&parse_map(ok)).is_ok(), "{ok}");
+        }
         for bad in [
+            r#"{"conf":1.00000001}"#,
+            r#"{"iou":-1e-12}"#,
+            r#"{"mergeThreshold":1.00000001}"#,
+            r#"{"mergeIou":1.00000001}"#,
+            r#"{"overlap":0.99999999}"#,
+            r#"{"scales":[1e-50]}"#,
             r#"{"perClassConf":[]}"#,
             r#"{"perClassConf":0.5}"#,
             r#"{"perClassConf":{"-1":0.5}}"#,
@@ -448,14 +443,9 @@ mod tests {
             r#"{"perClassConf":{"0":"0.5"}}"#,
             r#"{"perClassConf":{"0":null}}"#,
         ] {
-            assert!(
-                validate_option_f64_ranges(&parse_map(bad)).is_err(),
-                "expected perClassConf validation failure for {bad}"
-            );
+            assert!(validate_option_f64_ranges(&parse_map(bad)).is_err(), "{bad}");
         }
 
-        // Omitted JS values (`undefined`, functions, symbols, `toJSON() -> undefined`) inside `perClassConf`
-        // must be rejected instead of silently dropped, while top-level `perClassConf: undefined` stays optional.
         assert!(reject_omitted_js_field("", "perClassConf", true).is_ok());
         assert!(reject_omitted_js_field("", "perClassConf", false).is_err());
         assert!(reject_omitted_js_field("perClassConf", "0", true).is_err());
@@ -471,16 +461,14 @@ mod tests {
             ))
             .is_ok()
         );
-        assert!(validate_track_option_f64_ranges(&parse_map(r#"{"highThresh":1.00000001}"#)).is_err());
-        assert!(validate_track_option_f64_ranges(&parse_map(r#"{"lowThresh":-1e-12}"#)).is_err());
-        assert!(
-            validate_track_option_f64_ranges(&parse_map(r#"{"highThresh":0.5,"lowThresh":0.50000001}"#))
-                .is_err()
-        );
-        assert!(
-            validate_track_option_f64_ranges(&parse_map(r#"{"highThresh":0.5,"newTrackThresh":0.49999999}"#))
-                .is_err()
-        );
+        for bad in [
+            r#"{"highThresh":1.00000001}"#,
+            r#"{"lowThresh":-1e-12}"#,
+            r#"{"highThresh":0.5,"lowThresh":0.50000001}"#,
+            r#"{"highThresh":0.5,"newTrackThresh":0.49999999}"#,
+        ] {
+            assert!(validate_track_option_f64_ranges(&parse_map(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

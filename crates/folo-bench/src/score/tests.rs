@@ -470,6 +470,18 @@ fn naive_bootstrap(images: &[Prepared], num_classes: usize, seed: u64, measured:
     [at(0.025).min(measured), at(0.975).max(measured)]
 }
 
+fn assert_bootstrap_exact(label: &str, samples: &[Sample], num_classes: usize, scored: bool, seed: u64) {
+    let images = prepare_all(samples, num_classes, scored);
+    let rep = report(images.par_iter(), num_classes);
+    let fast = bootstrap(&images, num_classes, seed, rep.map50_95);
+    let want = naive_bootstrap(&images, num_classes, seed, rep.map50_95);
+    assert_eq!(
+        (fast[0].to_bits(), fast[1].to_bits()),
+        (want[0].to_bits(), want[1].to_bits()),
+        "{label}: fast={fast:?} want={want:?}"
+    );
+}
+
 #[test]
 fn fast_bootstrap_matches_evaluator_reference_bit_exact() {
     let mut rng = folo_core::rng::Rng::seed(99);
@@ -526,15 +538,7 @@ fn fast_bootstrap_matches_evaluator_reference_bit_exact() {
         ("tied_scores", &tied_samples, true),
         ("unscored", &scored_samples, false),
     ] {
-        let images = prepare_all(samples, 6, scored);
-        let rep = report(images.par_iter(), 6);
-        let fast = bootstrap(&images, 6, 42, rep.map50_95);
-        let want = naive_bootstrap(&images, 6, 42, rep.map50_95);
-        assert_eq!(
-            (fast[0].to_bits(), fast[1].to_bits()),
-            (want[0].to_bits(), want[1].to_bits()),
-            "{label}: fast={fast:?} want={want:?}"
-        );
+        assert_bootstrap_exact(label, samples, 6, scored, 42);
     }
 }
 
@@ -706,31 +710,19 @@ fn robustness_edge_cases_duplicate_runs_weights_and_non_finite() {
 
 #[test]
 fn score_and_localization_axis_sanitize_non_finite_values() {
-    assert_eq!(localization_axis(&BenchLocalization { mean_iou: None, matches: 0, histogram: vec![] }), 0.0);
-    assert_eq!(
-        localization_axis(&BenchLocalization { mean_iou: Some(f32::NAN), matches: 1, histogram: vec![] }),
-        0.0
-    );
-    assert_eq!(
+    let loc = |mean_iou: Option<f32>| {
         localization_axis(&BenchLocalization {
-            mean_iou: Some(f32::INFINITY),
-            matches: 1,
-            histogram: vec![]
-        }),
-        0.0
-    );
-    assert_eq!(
-        localization_axis(&BenchLocalization { mean_iou: Some(0.4), matches: 1, histogram: vec![] }),
-        0.0
-    );
-    assert!(close(
-        localization_axis(&BenchLocalization { mean_iou: Some(0.75), matches: 1, histogram: vec![] }),
-        0.5
-    ));
-    assert_eq!(
-        localization_axis(&BenchLocalization { mean_iou: Some(1.2), matches: 1, histogram: vec![] }),
-        1.0
-    );
+            mean_iou,
+            matches: usize::from(mean_iou.is_some()) as u64,
+            histogram: vec![],
+        })
+    };
+    for (mean_iou, want) in
+        [(None, 0.0), (Some(f32::NAN), 0.0), (Some(f32::INFINITY), 0.0), (Some(0.4), 0.0), (Some(1.2), 1.0)]
+    {
+        assert_eq!(loc(mean_iou), want, "mean_iou={mean_iou:?}");
+    }
+    assert!(close(loc(Some(0.75)), 0.5));
 
     let mut e = evaluate(&three_images(), 1, true, 0);
     e.accuracy.map50_95 = f32::NAN;
@@ -742,11 +734,10 @@ fn score_and_localization_axis_sanitize_non_finite_values() {
     let rob = BenchRobustness { retention: 1.5, conditions: vec![] };
     let sc = score(&e, Some(&rob), true);
     assert!(sc.total.is_finite() && (0.0..=100.0).contains(&sc.total));
-    assert_eq!(sc.axes[0].value, Some(0.0)); // NaN accuracy -> 0
-    assert_eq!(sc.axes[1].value, Some(1.0)); // 1.5 robustness -> clamped to 1
-    assert_eq!(sc.axes[2].value, Some(0.0)); // Inf self-labeling -> 0
-    assert_eq!(sc.axes[3].value, Some(0.0)); // 1 - (-Inf) = Inf calibration -> 0
-    assert_eq!(sc.axes[4].value, Some(0.0)); // NaN localization -> 0
+    assert_eq!(
+        sc.axes.iter().map(|a| a.value).collect::<Vec<_>>(),
+        [Some(0.0), Some(1.0), Some(0.0), Some(0.0), Some(0.0)]
+    );
 }
 
 #[test]
@@ -827,66 +818,32 @@ fn bootstrap_sparse_tp_matches_reference_with_all_fp_and_non_monotonic_tp() {
         },
     ];
     for scored in [true, false] {
-        let images = prepare_all(&samples, 3, scored);
-        let rep = report(images.par_iter(), 3);
-        let fast = bootstrap(&images, 3, 1234, rep.map50_95);
-        let want = naive_bootstrap(&images, 3, 1234, rep.map50_95);
-        assert_eq!(
-            (fast[0].to_bits(), fast[1].to_bits()),
-            (want[0].to_bits(), want[1].to_bits()),
-            "scored={scored}: fast={fast:?} want={want:?}"
-        );
+        assert_bootstrap_exact(&format!("scored={scored}"), &samples, 3, scored, 1234);
     }
 }
 
 #[test]
 fn calibration_floor_boundaries_and_extremes() {
-    // All detections strictly below CALIBRATION_FLOOR (0.1): calibration is not measured (`None`) and the entry
-    // is partial, even when `scored` is true.
-    let below_floor = vec![Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![d(0, 0.09, 0.0, 0.0, 10.0, 10.0), d(0, 0.0, 50.0, 50.0, 60.0, 60.0)],
-    }];
-    let ev = evaluate(&below_floor, 1, true, 0);
+    let one_gt = |dets| vec![Sample { truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)], detections: dets }];
+    let hit = |s| d(0, s, 0.0, 0.0, 10.0, 10.0);
+    let miss = |s| d(0, s, 50.0, 50.0, 60.0, 60.0);
+
+    // All detections strictly below CALIBRATION_FLOOR (0.1): unmeasured -> partial even when scored.
+    let ev = evaluate(&one_gt(vec![hit(0.09), miss(0.0)]), 1, true, 0);
     assert_eq!(ev.calibration, None);
     let sc = score(&ev, None, true);
     assert!(sc.partial && sc.axes[3].value.is_none());
 
     // Exact boundary at 0.1 enters bin 1 ([0.1, 0.2)); exact 1.0 enters bin 9 ([0.9, 1.0]).
-    let boundary = vec![Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![
-            d(0, 1.0, 0.0, 0.0, 10.0, 10.0),   // right at 1.0 -> |1.0 - 1.0| = 0
-            d(0, 0.1, 50.0, 50.0, 60.0, 60.0), // wrong at 0.1 -> |0.1 - 0.0| = 0.1
-        ],
-    }];
-    let cal = evaluate(&boundary, 1, true, 0).calibration.unwrap();
-    assert_eq!(cal.detections, 2);
-    assert_eq!((cal.bins[1].count, cal.bins[9].count), (1, 1));
+    let cal = evaluate(&one_gt(vec![hit(1.0), miss(0.1)]), 1, true, 0).calibration.unwrap();
+    assert_eq!((cal.detections, cal.bins[1].count, cal.bins[9].count), (2, 1, 1));
     assert!(close(cal.ece, 0.05), "{}", cal.ece);
 
-    // Perfect calibration: two detections at 0.5, one right and one wrong -> bin mean 0.5, precision 0.5 -> ECE 0.
-    let perfect = vec![Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![
-            d(0, 0.5, 0.0, 0.0, 10.0, 10.0),   // right
-            d(0, 0.5, 50.0, 50.0, 60.0, 60.0), // wrong
-        ],
-    }];
-    let ev = evaluate(&perfect, 1, true, 0);
-    let cal = ev.calibration.as_ref().unwrap();
-    assert!(close(cal.ece, 0.0), "{}", cal.ece);
-    let sc = score(&ev, None, true);
-    assert!(!sc.partial && close(sc.axes[3].value.unwrap(), 1.0));
-
-    // Completely overconfident false positives at 1.0 -> ECE 1.0, calibration axis 0.0.
-    let overconfident = vec![Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![d(0, 1.0, 50.0, 50.0, 60.0, 60.0)],
-    }];
-    let ev = evaluate(&overconfident, 1, true, 0);
-    let cal = ev.calibration.as_ref().unwrap();
-    assert!(close(cal.ece, 1.0), "{}", cal.ece);
-    let sc = score(&ev, None, true);
-    assert!(!sc.partial && close(sc.axes[3].value.unwrap(), 0.0));
+    // Perfect calibration (ECE 0 -> axis 1) and overconfident FP (ECE 1 -> axis 0).
+    for (dets, want_ece, want_axis) in [(vec![hit(0.5), miss(0.5)], 0.0, 1.0), (vec![miss(1.0)], 1.0, 0.0)] {
+        let ev = evaluate(&one_gt(dets), 1, true, 0);
+        assert!(close(ev.calibration.as_ref().unwrap().ece, want_ece));
+        let sc = score(&ev, None, true);
+        assert!(!sc.partial && close(sc.axes[3].value.unwrap(), want_axis));
+    }
 }
