@@ -10,7 +10,7 @@ reported in [docs/METRICS.md](../../docs/METRICS.md)
 
 | file | what it does |
 |---|---|
-| [`coco_reference.py`](coco_reference.py) | generates seeded detection scenarios, scores them with pycocotools' `COCOeval` and writes the fixtures `crates/folo-vision/tests/fixtures/coco/*.json` (read by `tests/coco_parity.rs`) and `tests/fixtures/coco_full/*.json` (read by `tests/coco_full.rs`); also stores Ultralytics' AP of each scenario, through the port |
+| [`coco_reference.py`](coco_reference.py) | generates seeded detection scenarios, scores them with pycocotools' `COCOeval` and writes the fixtures `crates/folo-vision/tests/fixtures/coco/*.json` and `crates/folo-vision/tests/fixtures/coco_full/*.json` (both read by `crates/folo-vision/tests/detect/metrics_coco.rs`); also stores Ultralytics' AP of each scenario, through the port |
 | [`ultralytics_port.py`](ultralytics_port.py) | a numpy port of Ultralytics' detection AP: version 8.4.198 and the older 8.x algorithm (a module, not run on its own) |
 | [`check_ultralytics_port.py`](check_ultralytics_port.py) | checks the port against a real `ultralytics` 8.4.198 install on every fixture: TP matrices and mAP |
 | [`onnx_check.py`](onnx_check.py) | runs exported ONNX models in onnxruntime (CPU) on fixed inputs and compares every output with the tensors FOLO wrote; prints one JSON report, exits 1 on a failure |
@@ -25,7 +25,7 @@ python -I bench/parity/coco_reference.py
 ```
 
 It rewrites the fixtures in `crates/folo-vision/tests/fixtures/coco/` and `coco_full/`, which `cargo test` then checks
-FOLO against; the script's docstring explains why both sides see bit-identical inputs. `check_ultralytics_port.py`
+FOLO against ([docs/METRICS.md](../../docs/METRICS.md#parity-with-pycocotools) explains why both sides see bit-identical inputs). `check_ultralytics_port.py`
 needs a Python with `ultralytics` (and torch) at exactly 8.4.198, the version the port asserts; it installs nothing
 and writes nothing:
 

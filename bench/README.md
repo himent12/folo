@@ -29,7 +29,7 @@ Three different things in this repository are called "bench":
 `fusion/` and `refine/` are the working code of two lanes of hill-climb 3. Each script's docstring says what
 it does; the notebooks above say how they were used. `fusion/` reads the dump that
 `cargo run -p folo-vision --example candidate_dump` writes, and `fusion/make_fixture.py` writes
-`crates/folo-vision/tests/fixtures/fusion/dfl.json`, which `crates/folo-vision/tests/fusion_reference.rs` reads.
+`crates/folo-vision/tests/fixtures/fusion/dfl.json`, which `crates/folo-vision/tests/detect/nms_fusion.rs` reads.
 
 ## Conventions
 

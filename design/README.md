@@ -14,7 +14,7 @@ files) and the shared look (`UNIFIED.md`). How the tokens reach each consumer:
   code). Both are committed; `web/src/main.tsx` imports the CSS. `npm run check` fails if the generated files are
   stale.
 - Desktop: a Rust generator (`apps/desktop/build.rs`, which cargo runs again whenever `tokens.json` changes) reads
-  `tokens.json` and writes the theme's tables to `$OUT_DIR/tokens.rs`, which `apps/desktop/src/theme.rs` includes.
+  `tokens.json` and writes the theme's tables to `$OUT_DIR/tokens.rs`, which `apps/desktop/src/theme/mod.rs` includes.
 - Docs site: `site/scripts/tokens.ts` turns `tokens.json` into CSS variables with the same names as Studio's, and
   `@font-face` rules, each time the site is generated (`npm run dev`, `build` or `check` in `site/`).
 - Contrast: `node design/contrast.mjs` measures every colour pairing documented under Colour below (WCAG 2: text
@@ -185,7 +185,7 @@ thing it found. The letters use `text.primary`; the dot is `accent.solid` in bot
   and the mark at least 16 px; below that use `logo-icon.svg`.
 - **Colour.** Letters in `text.primary` on the theme's surfaces, or everything in `accent.on` on an `accent.solid`
   field. Never recolour the dot, outline the letters, or set "folo" in a font in the logo's place.
-- Studio draws it in `web/src/lib/shell/Logo.tsx`, the docs site in `site/scripts/layout.ts`, and Desktop from the
+- Studio draws it in `web/src/lib/shell/Topbar.tsx` (`Logo`), the docs site in `site/scripts/layout.ts`, and Desktop from the
   masks `apps/desktop/assets/icons/logo-mark.svg` and `logo-wordmark.svg` (the letters only; the app draws the dot in
   the theme's accent). `apps/desktop/tools/make-icon.ps1` draws `folo.ico`. Change the geometry in all of them
   together.

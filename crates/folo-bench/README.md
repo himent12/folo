@@ -6,7 +6,7 @@ files, no threads of its own (rayon data parallelism only), no server types, and
 inputs alone. It depends on folo-api (the wire types the scores are returned in), folo-core (the seeded RNG),
 folo-data (the image decoder datasets use) and folo-vision (AP comes from its `Evaluator` and `CocoEval`, never a
 second implementation). folo-server depends on it: `src/bench/` stores and schedules benchmarks and
-`src/routes/bench.rs` serves `/api/bench`. FOLO Desktop uses it in `apps/desktop/src/api/mock_bench/`.
+`src/routes/bench_label.rs` serves `/api/bench`. FOLO Desktop uses it in `apps/desktop/src/api/mock_bench/`.
 
 ## Where things are
 

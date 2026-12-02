@@ -419,7 +419,7 @@ on the store (the GEMM and conv tiles are f32 in workgroup memory).
 
 ### GEMM design
 
-`kernels/gemm.rs` holds a single WGSL generator that covers every variant.
+`kernels/gemm/` (`mod.rs`, `config.rs`, `shader.rs`) holds a single WGSL generator that covers every variant.
 
 - A workgroup of 256 threads computes a `BM × BN` tile of C. Each thread owns a `TM × TN` block of `vec4<f32>`
   accumulators held in individual registers, arranged as interleaved vec4 groups so that workgroup reads have no
@@ -585,7 +585,7 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   `C32X32` / `C32X64` for other narrow weights, and `B_COL` column-major tiles), reducing f32 partial slabs through
   `conv2d_wgrad_reduce`. The loop bounds derive from `workgroup_id` and uniforms, so they stay uniform. The weight
   gradient is written as f32 (straight to the f32 master weight, no f16 rounding or overflow) or f16.
-  `src/tests/coop_conv.rs` checks both against an f64 CPU reference with the bound below, on every conv shape
+  `src/tests/coop_conv/` checks both against an f64 CPU reference with the bound below, on every conv shape
   folo-n / s use plus odd/ragged sub-pixel shapes, paddings, dilation, rectangular kernels, groups, depthwise and
   split-K cases, with tensor cores and with the regular f16 kernels; long reductions run on small integers whose
   sums are exact so a dropped chunk fails.
@@ -641,7 +641,7 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   reduction, every bias kind with SiLU / ReLU / sigmoid / identity and `alpha`, two-level batches with strides,
   offsets and padded leading dimensions, attention-shaped batched products, and every conv variant folo-n / s use
   (3×3 s1 / s2, the 3-channel stem, 1×1, ragged channel counts, groups, dilation, rectangular kernels) in f16 and
-  f32 output, through the routing and explicitly. `crates/folo-vision/tests/gpu_tensor_cores.rs` checks the whole
+  f32 output, through the routing and explicitly. `crates/folo-vision/tests/gpu/main.rs` checks the whole
   detector (decoded scores within 1.1e-5 of f32 on a random folo-n) and the end-to-end predictor; trained-model
   mAP is within 0.002 of f32 (docs/BENCHMARKS.md).
 
@@ -805,7 +805,7 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `shader-f16` folo-core refuses f16 compute (`DTypeMismatch`) and the predictor falls back
   to f32 (`predict::f16_unavailable` says why). `src/tests/f16.rs` checks every such op on f16 GPU tensors
   against the f32 CPU on the same f16-rounded inputs (`1e-3` relative for single roundings, `2e-3` plus a small
-  absolute term for accumulations), and `crates/folo-vision/tests/gpu_f16.rs` the detector (decoded boxes and
+  absolute term for accumulations), and `crates/folo-vision/tests/gpu/main.rs` the detector (decoded boxes and
   scores, the end-to-end predictor, f16 exports loading as f16, the CPU fallback).
 - **Prediction** (folo-core's detector hooks): `letterbox_rgb8` and `detect_candidates` are the two kernels above.
   `folo_vision::predict::Predictor` on the GPU uploads the decoded images as raw `u8` (a quarter of the f32
@@ -815,7 +815,7 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   plus up to `CANDIDATE_READBACK` (1024) records per image in one readback (a second one only for an image with
   more): about 28 KiB per image instead of the 2.8 MB of a decoded `[A, 4 + nc]` head. Nothing waits on the GPU
   before that readback. `src/tests` has no tests for these two; they are tested against the CPU path in
-  `crates/folo-vision/tests/gpu.rs` (letterbox bit for bit, candidates and detections to float rounding).
+  `crates/folo-vision/tests/gpu/main.rs` (letterbox bit for bit, candidates and detections to float rounding).
 - **Readback (deferred & single-submission batched).** `download` decodes the mapped staging buffer straight into typed host storage
   (`GpuContext::read_with`), and `Tensor::to_vec` takes that storage without another copy. For pipelined workloads and
   multi-tensor readbacks, `GpuContext::read_deferred` / `read_batch_deferred` / `read_batch` / `read_batch_async`
@@ -841,7 +841,7 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   folo-core's finite-difference `grad_check` through the GPU, and checks that folo-nn's SGD and AdamW steps on GPU
   parameters match the CPU. The fused ops are tested from folo-nn (`crates/folo-nn/tests/gpu/`: fused BatchNorm
   against composite ops and finite differences, Conv + BN + act inference parity, every optimizer variant, a moved
-  training setup against the CPU) and folo-vision (`crates/folo-vision/tests/gpu.rs`: the detector's eval forward,
+  training setup against the CPU) and folo-vision (`crates/folo-vision/tests/gpu/main.rs`: the detector's eval forward,
   a training step's loss and gradients, `.folo` loading onto the GPU).
 - **Moving whole models**: `Tensor::to_device_` moves a storage in place (identity kept), and folo-nn's
   `Module::to_device` / `Optimizer::to_device` / `ModelEma::to_device` build on it (docs/NN.md).
@@ -851,12 +851,12 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   assigner and the detection loss straight on the head outputs: `detect::assign` returns the assignment as device
   tensors, `detect::detection_loss` the total as a custom op (its backward is the BCE and box backward kernels)
   plus a 12-float `stats` tensor (items, positives, target score sum) that the caller reads once. folo-vision's
-  `detection_loss` takes this path for GPU tensors; `crates/folo-vision/tests/gpu_loss/` checks the assignment
+  `detection_loss` takes this path for GPU tensors; `crates/folo-vision/tests/gpu/` (`loss.rs`, `loss_math.rs`) checks the assignment
   against the host assigner (identical positives, gts and labels, soft targets to 1e-5) and the loss and both
   gradients against the host loss. Likewise, `folo_gpu::distill::{distill_loss, distill_loss_with_context}` runs the
   fused class + DFL KL distillation term against a frozen f32 or f16 teacher (docs/MODEL.md §8.9) as a custom op
   (`stats [4]` read once, with optional GT verification via `distill_loss_with_context`, tested in
-  `crates/folo-vision/tests/gpu_distill.rs`).
+  `crates/folo-vision/tests/gpu/distill.rs`).
 - **Staged uploads.** `GpuContext::stage(&[u8])` copies host data into a new mapped-at-creation staging buffer and
   touches neither the command batch nor the queue, so another thread can prepare the next batch while the GPU runs;
   `upload_staged` then encodes one buffer copy into a pooled buffer in stream order (no flush, no wait). The

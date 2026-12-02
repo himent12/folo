@@ -88,7 +88,7 @@ CPU int8 inference is also supported in `model::quant`):
 
 ### int8 inference (`model/quant/`)
 Post-training CPU int8 quantisation of the v1 backbone and neck (layers 0–22; the head stays `f32`, MODEL.md §9.6).
-A shared zero-allocation graph walk (`walk.rs`) drives calibration, sensitivity analysis, execution, and reference:
+A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity analysis, execution, and reference:
 - **Calibration & sensitivity (`calib.rs`, `sensitivity.rs`):** `Calibrator` runs two `f32` passes over sample images
   (min/max, then 2048-bin per-tensor and 256-bin per-channel histograms) and `Calibrator::finish` returns a `VERSION_V2`
   `Calibration` with per-channel `channel_ranges` and `u8_stem: true` (`f32_convs` empty, `weights: None`). `calibrate`
@@ -112,7 +112,7 @@ A shared zero-allocation graph walk (`walk.rs`) drives calibration, sensitivity 
   directly without a `u8` round-trip, while `upsample2_for` and `SPPF`/`C3k2` `ensure_u8` quantise deferred `f32`
   inputs once at the smaller resolution before `q8::upsample2`, `q8::max_pool`, or `narrow`. P3 and P4 (`x16`/`x19`) are
   dequantised while L2-hot right after `neck.down3`/`neck.down4` so their C4 buffers recycle immediately.
-  In `Attention` (`blocks.rs`, shared with `walk.rs`), eval-mode CPU `F32` forwards fuse `q^T k`, in-place scaled
+  In `Attention` (`blocks.rs`, shared with `walk/`), eval-mode CPU `F32` forwards fuse `q^T k`, in-place scaled
   softmax, `v @ attn^T`, and depthwise 3×3 `pe(v)` accumulation without intermediate Q/K/V/transpose/PE allocations.
   When `u8_stem` is enabled, the stem is eligible (`stem_int8_able`), and it is not listed in `f32_convs`,
   `features_rgb0_u8` runs `q8::stem_u8` directly on packed `[R, G, B, 0]` bytes from `Letterbox::apply_rgb0_u8`
@@ -370,13 +370,13 @@ and `HeadOutput::detections`, which reads the head outputs in place and extracts
   `WsQARepConv3x3`, is an error naming it.
 - `folo export --format onnx` and `POST /api/models/{id}/export` call `export_file` (which dispatches both `folo-*` and
   `folo2-*` via `Detector::from_file`); parity with onnxruntime is
-  `crates/folo-vision/tests/onnx_export.rs` (independent dynamic axes + `FoloV2Model`) and
+  `crates/folo-vision/tests/model/onnx.rs` (independent dynamic axes + `FoloV2Model`) and
   `crates/folo-cli/tests/onnx.rs` + `bench/parity/onnx_check.py` ([CLI.md](CLI.md#onnx-export)).
 - `.folo` export itself lives in folo-nn ([FORMAT.md](FORMAT.md), [NN.md](NN.md)).
 
 ## Tests
-The integration tests in `crates/folo-vision/tests/` are named for what they protect: `model.rs`, `model_v2.rs`,
-`folo2_e2e.rs`, `onnx_export.rs`, `loss_cases.rs`, `assign_cases.rs`, `distill.rs`, `wave7_train_algos.rs`, `nms_reference.rs`,
-`fusion_reference.rs`, `elc_postproc.rs`, `metrics_known.rs`, `coco_parity.rs`, `coco_full.rs`, `train/` (`main.rs`,
-`ema.rs`), `auto_batch.rs`, `o2o.rs`, `lazy_head.rs`, `int8.rs`, `harden_pipelines.rs`, `tiled_predict.rs`, `tta_predict.rs`,
-`track_and_eval.rs`, and the GPU ones (`gpu*.rs`).
+The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
+`v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,
+`auto_batch.rs`, `harden.rs`), `detect/` (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`,
+`metrics_coco.rs`, `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
+`loss_math.rs`, `distill.rs`, `train_amp.rs`).

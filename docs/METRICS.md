@@ -2,9 +2,8 @@
 
 Implementation: `crates/folo-vision/src/metrics.rs` (`Evaluator`; the full COCOeval with crowd regions, area
 buckets and AR is `CocoEval`, [below](#full-cocoeval-crowd-regions-area-buckets-ar)). Tests with hand-computed
-answers:
-`crates/folo-vision/tests/metrics_known.rs`; parity with pycocotools on 24 seeded scenarios:
-`crates/folo-vision/tests/coco_parity.rs` (see [Parity with pycocotools](#parity-with-pycocotools)).
+answers and parity with pycocotools on 24 seeded scenarios:
+`crates/folo-vision/tests/detect/metrics_coco.rs` (see [Parity with pycocotools](#parity-with-pycocotools)).
 
 **Short version:** mAP follows **pycocotools** (`COCOeval`, `iouType="bbox"`, area range `all`, `maxDets=100`, no
 crowd boxes), and matches it to f32 rounding (≤ 3e-8) for every box with area in `[0, 1e10]`. The one intentional
@@ -157,7 +156,7 @@ thresholds; crowded overlapping truths; perfect and all-wrong predictions; zero-
 boxes outside the area range. Coordinates are multiples of a power of two and scores have three decimals, so both
 sides see bit-identical inputs.
 
-`coco_parity.rs` evaluates every fixture in both modes and compares mAP50-95, mAP50, AP75, mAP at each threshold and
+`crates/folo-vision/tests/detect/metrics_coco.rs` evaluates every fixture in both modes and compares mAP50-95, mAP50, AP75, mAP at each threshold and
 every class's APs with a tolerance of 1e-7. The report's fields are f32, and rounding a value in `[0, 1]` to f32
 costs at most 3e-8. Result: the largest difference in any scenario is **3.0e-8**, in both modes, except
 `outside_area_range`, where the default is 0.07 off (as intended) and `coco_compatible` is again within 2e-8.
@@ -187,7 +186,7 @@ from the `Evaluator` above in exactly the places COCO's own numbers depend on:
 - Score ties across images are broken by image id (pass the COCO image id to `add_image`), then by rank in the image.
 
 It returns the twelve `COCOeval.stats` (`AP`, `AP50`, `AP75`, `APs`, `APm`, `APl`, `AR1`, `AR10`, `AR100`, `ARs`,
-`ARm`, `ARl`; `-1` when nothing qualifies) and per-class AP. `crates/folo-vision/tests/coco_full.rs` checks all
+`ARm`, `ARl`; `-1` when nothing qualifies) and per-class AP. `crates/folo-vision/tests/detect/metrics_coco.rs` checks all
 twelve against pycocotools to **1e-12** on the 24 fixtures above and on three more in `tests/fixtures/coco_full/`
 that have crowd regions and segmentation-like areas (`crowd_regions`, `bucket_edges` with areas exactly on 32² and
 96², `crowd_only_class`), written by the same script. On a real split, `folo val --coco --save-json dets.json` also

@@ -22,25 +22,23 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | --- | --- |
 | `src/lib.rs` | `run`, the app: arguments (`USAGE` is `--help`), the bundled fonts (`design/fonts`), the data source, the window, key bindings |
 | `src/main.rs` | the `folo-desktop` binary: `fn main` calls `folo_desktop::run`, and the `bench-alloc` allocator |
-| `src/app/` | `FoloApp`, the root view: `Route` and navigation, shared app state types (`types.rs`), title bar, sidebar, routing a route to its page (`page.rs`), fetching and the live event pump (`data/`: core fetches, dataset paging, image queue, run streams), a dataset card's first images (`previews.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `render.rs`), the forms' state; most of the app's behaviour tests (`tests.rs`, `*_tests.rs`) |
-| `src/arch.rs` | canonical FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`) architecture identity, `folo2_arch` feature constant, parameter/GFLOPs/VRAM reference specs, and CLI argv parsing |
+| `src/app/` | `FoloApp`, the root view: `Route` and navigation (`navigation.rs`), title bar and sidebar (`chrome.rs`), routing a route to its page and applying themes (`render.rs`), fetching and the live event pump (`data.rs`), dataset paging and card previews (`datasets.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `actions.rs`), lists/overlays/forms/playground state (`lists.rs`, `overlay_state.rs`, `new_run.rs`, `forms.rs`, `playground*.rs`); most of the app's behaviour tests (`tests.rs`, `*_tests.rs`) |
 | `src/screens/` | one folder per page, each `impl FoloApp` methods that return it: `overview/`, `datasets/` (the index, a dataset's images, statistics, class-balance & annotation quality strip in `balance.rs`, Health Report CSV/JSON export in `report.rs`, and verified `folo dataset` Curate, Convert & COCO Export CLI builder in `curate_cli/`), `runs/` (the list with v1/v2 family & scale filters, the live training dashboard with cloud spot preemption auto-resume status in `cloud.rs`, metrics CSV/JSON export & checkpoint CLI quick-copy in `export.rs`, per-image validation error explorer in `samples.rs`, and side-by-side Run Compare in `compare.rs` / `compare_data.rs`), `models/` (the list with v1/v2 family & scale filters, a model's evaluation with on-demand `POST /api/val` threshold calibration & Playground handoff in `pr.rs` / `detail.rs`, export, interactive Export / Validate (`--save-thresholds`) / Predict (`--thresholds`) CLI builder with selective-`f32` INT8 quantize presets in `export_builder/`, and side-by-side Model Compare with summary metrics, per-class AP deltas, and RFC 4180 CSV / GFM Markdown export in `compare/`), `bench/` (Benchmarks: the list, New benchmark supporting dataset splits, labeling jobs, and server-side generated scenes, a benchmark's leaderboard, external predictions import, side-by-side compare, plan and loops, an entry with error-analysis image filters and TP/FP/FN detail inspection in `entry_images.rs` / `entry_image_detail.rs` / `error_analysis.rs`), `playground/` (Single and side-by-side Model A/B Visual Compare with per-class confidence threshold overrides & `ThresholdCalibration` JSON import/copy/export in `thresholds.rs`, interactive `Both` / `Only A` / `Only B` class-diff filters and A/B JSON export in `compare.rs` / `compare_ui.rs`, multi-image / folder batch filmstrip, sequential Run All, and Batch QA filters (`All` / `With detections` / `Empty` / `By class`) in `batch.rs` / `batch_ui.rs`, plus annotated PNG, formatted JSON, and Batch JSON/CSV/Summary CSV export in `export.rs` / `batch_export.rs`), `label/` (Agent Labeling: job list, creation/import/export forms, interactive bounding-box review stage with draw, move, 8-handle resize, undo/redo, `1`–`9` class hotkeys, and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame) in `stage.rs` / `box_rail.rs` / `review.rs` / `notices.rs` / `filmstrip.rs` and agent panel), `settings/` (connection, throughput, cloud, appearance, shortcuts); `first_step.rs` is what an empty Runs or Models page asks for |
-| `src/overlays/` | what sits above the page: the command palette (`palette/`), the New run and Generate synthetic dialogs, the confirmations, the cloud dialogs, the image inspector (`inspector/`), toasts |
-| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key: buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
-| `src/ui/` | the app's stateless pieces: type, surfaces, badges and status, metrics, legends, number and text formatting, motion |
-| `src/charts/` | canvas charts: line (raw + smoothed, area, markers, hover cursor), sparkline, histogram |
+| `src/overlays/` | what sits above the page: the command palette (`palette.rs`), the New run dialog (`new_run.rs`, `new_run_footer.rs`), the Generate synthetic, confirmation and cloud dialogs (`dialogs.rs`), the image inspector (`inspector.rs`, `inspector_ui.rs`), and toasts (`mod.rs`) |
+| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`): buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
+| `src/ui/` | the app's stateless pieces (`mod.rs`, `elements.rs`, `format.rs`, `scroll.rs`): type, surfaces, badges and status, metrics, legends, number and text formatting, motion |
+| `src/charts/` | canvas charts (`mod.rs`, `line.rs`, `axis.rs`, `marks.rs`, `series.rs`): line (raw + smoothed, area, markers, hover cursor), sparkline, histogram |
 | `src/viz.rs` | images with detection boxes and label chips (the box spec of design/README.md) |
-| `src/store/` | client state: fetched values (`Load<T>`), live run data from the SSE events, the decoded-image cache, the "best model" rule |
-| `src/api/` | the `Backend` trait (`mod.rs`) and the wire types (`types.rs`, from `crates/folo-api`); `http/`, the client of `folo serve` (transport, SSE streams, images, inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
-| `src/bench/` | the state and actions behind the Benchmarks screens, and the open benchmark's event stream |
-| `src/label/` | the state, loading, live SSE stream, interactive box editor (`editor.rs`, `editor_geom.rs`, `editor_actions.rs`), sequence accelerators (`sequence.rs`), and review/form actions behind the Agent Labeling screens |
+| `src/store/` | client state (`mod.rs`, `live.rs`, `images.rs`): fetched values (`Load<T>`), live run data from the SSE events, the decoded-image cache, the "best model" rule |
+| `src/api/` | the `Backend` trait and wire types (`mod.rs`, with `pub mod types` re-exported from `crates/folo-api`), timestamps (`time.rs`); `http/`, the client of `folo serve` (`mod.rs` transport/SSE/images/inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
+| `src/bench/` | the state and actions behind the Benchmarks screens (`mod.rs`, `sync.rs`, `contestants.rs`, `compare.rs`, `external.rs`, `forms.rs`), and the open benchmark's event stream |
+| `src/label/` | the state, loading, live SSE stream (`mod.rs`, `sync.rs`), interactive box editor and sequence accelerators (`editor.rs`, `actions.rs`), and review/form actions (`review.rs`) behind the Agent Labeling screens |
 | `src/cloud.rs` | cloud compute: the state and rules Settings › Cloud, New run and a cloud run's page share |
-| `src/local.rs` | Playground's local inference: folo-vision's predictor in this process, on folo-gpu or the CPU |
+| `src/local.rs` | Playground's local inference (`folo-vision` predictor in process, on `folo-gpu` or the CPU), plus canonical FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`) architecture specs (`arch`) |
 | `src/input.rs` | the single-line text input (IME, selection, clipboard) and its key bindings |
-| `src/theme/` | the active theme over the generated token tables: the mode, colour helpers, the class palette (`mod.rs`); the themes to pick from and the mode / slot rules (`catalog.rs`); custom theme files (`custom.rs`), the Unicode ranges their names are checked against (`name_chars.rs`, generated by `tools/name-chars.mjs`) |
+| `src/theme/` | the active theme, catalog, mode/slot rules, colour helpers, and class palette (`mod.rs`); custom theme files (`custom.rs`), the Unicode ranges their names are checked against (`name_chars.rs`, generated by `tools/name-chars.mjs`) |
 | `src/window_state.rs` | the window and theme choice remembered in `desktop.json`, and where a saved window reopens |
-| `src/scenario.rs` | `--scenario` states for screenshots (`ALL` is the review set) |
-| `src/synth.rs` | procedural "shapes" scenes behind the demo's images |
+| `src/scenario.rs` | `--scenario` states for screenshots (`ALL` is the review set) and procedural "shapes" scenes (`synth`) behind the demo's images |
 | `build.rs` | generates the token tables from `design/tokens.json` (Design tokens, below), embeds `assets/icons/*.svg`, and on MSVC links `assets/folo.ico` and `assets/folo-desktop.manifest` into the executable |
 | `assets/` | the SVG icons (`LICENSE-lucide.txt` for the Lucide ones), the app icon, the application manifest (DPI awareness, Common Controls 6, the segment heap) |
 | `ui/` | folo-ui, the UI framework crate ([ui/README.md](ui/README.md)) |
@@ -76,11 +74,11 @@ other builds were running, so take the clean-build numbers as rough):
 - The app is a library (`src/lib.rs`, the whole app) and a thin `folo-desktop` binary (`src/main.rs`). Cargo starts
   compiling a library once its dependencies' metadata exists, a binary only after their code is built, so the app's
   front end and code generation overlap folo-ui's and folo-vision's.
-- The HTTP client parses every JSON body from bytes (`json` in `src/api/http/transport.rs`): ureq's `read_json` compiles
+- The HTTP client parses every JSON body from bytes (`json` in `src/api/http/mod.rs`): ureq's `read_json` compiles
   two serde parsers per response type, which were most of the client's machine code. Decode bodies through `json`, not
   `read_json` or `serde_json::from_str`. Both changes together: a release build from an empty target dir 122 s before,
   93 s after (a quiet machine); a release rebuild after one screen file changes 62 s, 42 s. Moving the API layer
-  (`src/api`, `src/synth.rs`) into a crate of its own gained about 3 s more on that rebuild, nothing on a clean build,
+  (`src/api`, `src/scenario.rs`) into a crate of its own gained about 3 s more on that rebuild, nothing on a clean build,
   and made a clean `cargo test --workspace` 15 to 25% slower (one more test binary), so the app stays one crate.
 - On Windows every build links with rust-lld, which ships with the toolchain (`linker` in the root
   `.cargo/config.toml`), and the dev profile keeps line tables only (file and line in backtraces, nothing for a
@@ -120,20 +118,20 @@ Each recipe names an existing example to copy.
 
 - **A screen.** Add a `Route` variant (and a `Section`, for a new sidebar entry) with its `--open` name in
   `Route::parse` (`src/app/mod.rs`); a folder under `src/screens/` declared in `screens/mod.rs`, whose
-  `impl FoloApp` method returns the page; its arm in `FoloApp::page` (`src/app/page.rs`). The compiler lists every
-  other exhaustive `match` on `Route` or `Section`. Then the sidebar's `nav` list (`src/app/sidebar.rs`), the
+  `impl FoloApp` method returns the page; its arm in `FoloApp::page` (`src/app/render.rs`). The compiler lists every
+  other exhaustive `match` on `Route` or `Section`. Then the sidebar's `nav` list (`src/app/chrome.rs`), the
   palette's (`palette_items` in `src/overlays/palette.rs`), `USAGE` in `src/lib.rs`, and a scenario in
   `src/scenario.rs` (`ALL` and `apply`). Example: Benchmarks (`Route::Benches`, `screens/bench/`).
-- **An API call.** Check the endpoint in docs/API.md and its types in `crates/folo-api`. `src/api/types.rs`
-  re-exports those types by name, so a new type goes into one of its `pub use folo_api::{…}` lists. Add the method
+- **An API call.** Check the endpoint in docs/API.md and its types in `crates/folo-api`. `src/api/mod.rs`
+  re-exports those types by name (`pub mod types`), so a new type goes into its `pub use folo_api::{…}` list. Add the method
   to `Backend` (`src/api/mod.rs`), with a default that answers `not_supported` when only some servers have it;
   implement it on `HttpBackend` (`src/api/http/`, through `self.get` / `self.post`) and on `MockBackend`
-  (`src/api/mock/backend.rs`). A page calls it on the background executor with `FoloApp::fetch` (`src/app/data/mod.rs`)
+  (`src/api/mock/backend.rs`). A page calls it on the background executor with `FoloApp::fetch` (`src/app/data.rs`)
   and keeps the answer in a `Load<T>` (`src/store/mod.rs`).
   Example: `throughput`, loaded by `load_throughput` in `src/screens/settings/throughput.rs`.
 - **A control.** An `impl FoloApp` method in a file under `src/controls/` that builds a `Stateful<Div>` with the
-  key as its id and passes it through `FoloApp::bind` (`controls/focus.rs`), which makes it focusable and
-  activatable by click, Enter and Space. Example: `chip` in `src/controls/toggle.rs`.
+  key as its id and passes it through `FoloApp::bind` (`src/controls/mod.rs`), which makes it focusable and
+  activatable by click, Enter and Space. Example: `chip` in `src/controls/mod.rs`.
 - **A command-palette command.** Push a `PaletteItem` (group, icon, title, keys, and an `act(...)` closure) in
   `palette_items` (`src/overlays/palette.rs`). Example: Toggle full screen. Icons are paths under
   `assets/icons/`, which `build.rs` embeds.
@@ -170,7 +168,7 @@ for its second click) or go up · `Ctrl Enter` submit the open dialog or form ·
 
 ## Window
 
-The app draws its own title bar (`titlebar()` in `src/app/titlebar.rs`) and tells Windows which parts of it are caption
+The app draws its own title bar (`titlebar()` in `src/app/chrome.rs`) and tells Windows which parts of it are caption
 areas: Minimize, Maximize / Restore and Close, and two drag areas, the title bar's empty space and the sidebar's
 FOLO row (drag to move, double-click to maximize or restore, hover Maximize for the snap layouts). The breadcrumbs
 and the search field in the title bar take their own clicks; a crumb that opens a page is not a caption area (it is
@@ -364,7 +362,7 @@ default plan). A benchmark's page has three underline tabs, each with its count:
 An entry's page shows the score and its axes, accuracy, self-labeling, robustness per condition and severity, per
 class, calibration and localization, then its images worst first with the truth (dashed) and its detections.
 Without the feature the section says so. The built-in demo has three benchmarks (`src/api/mock_bench/`, seeded in
-`src/api/mock_bench/seed.rs` and scored by `folo-bench` itself); `FOLO_SERVER=… cargo test real_server_bench -- --ignored`
+`src/api/mock_bench/scoring.rs` and scored by `folo-bench` itself); `FOLO_SERVER=… cargo test real_server_bench -- --ignored`
 checks every benchmark call against a real server.
 
 ## Cloud compute
@@ -404,7 +402,7 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
   callback ignores its own theme; the select itself calls back for a click on its chosen option, which other selects
   need, such as New run asking about its dataset again). The palette has "Theme: <name>" for every theme, offered for a query only (type "theme"); Ctrl Shift L and "Switch to light / dark
   theme" switch the mode only, to an explicit Dark or Light. The rules are `ThemePrefs` and `Catalog` in
-  `src/theme/catalog.rs`; `FoloApp::apply_theme` (`src/app/preferences.rs`) sets the `Theme` global.
+  `src/theme/mod.rs`; `FoloApp::apply_theme` (`src/app/render.rs`) sets the `Theme` global.
 - **System** follows the OS appearance live: folo-ui's `Window::on_appearance_changed` (Win32 `WM_SETTINGCHANGE`
   "ImmersiveColorSet"; winit's theme-changed event), registered by `app::follow_system_appearance`; the headless
   platform reports dark, so `--shot` with System shows the dark theme, and a test turns it with
