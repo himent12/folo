@@ -1,11 +1,11 @@
-//! The New run dialog's state: opening it (fresh, from a run, or as the kept draft), the config it
-//! makes, the server's estimate for it, and submitting it. `crate::overlays` draws it.
+//! The New run dialog's state: opening (fresh, from a run, or kept draft), config, estimate, and submit.
 
 use std::time::Duration;
 
 use folo_ui::{App, Context, Entity, Focusable, Subscription, Window, point, px};
 
 use crate::api::*;
+use crate::arch::{ArchFamily, ModelArch};
 use crate::input::{InputEvent, TextInput};
 use crate::store::*;
 use crate::ui::*;
@@ -22,8 +22,7 @@ fn sub_nr(
     cx: &mut Context<FoloApp>,
     f: impl Fn(&mut NewRunForm, &str, &mut Context<FoloApp>) + 'static,
 ) -> Subscription {
-    cx.subscribe(entity, move |this: &mut FoloApp, _, ev: &InputEvent, cx| {
-        let InputEvent::Changed(s) = ev;
+    cx.subscribe(entity, move |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
         if let Some(form) = this.new_run.as_mut() {
             f(form, s, cx);
             if notify {
@@ -49,36 +48,35 @@ impl FoloApp {
 
     /// Draft kept when the dialog closes without starting (none while a submission is pending).
     pub(super) fn keep_draft(&mut self, mut f: NewRunForm) -> Option<NewRunForm> {
-        if f.submitting {
-            return None;
-        }
-        f.error = None;
-        Some(f)
+        (!f.submitting).then(|| {
+            f.error = None;
+            f
+        })
     }
 
-    /// The New run form's dataset; none before the list is in, or once it was deleted.
     pub fn nr_dataset(&self) -> Option<&Dataset> {
         self.store.dataset_summary(&self.new_run.as_ref()?.dataset)
     }
 
-    /// True when the New run form's dataset was removed after opening or from a cached run.
     pub fn nr_dataset_gone(&self) -> bool {
         self.new_run.is_some() && self.store.datasets.ready().is_some() && self.nr_dataset().is_none()
     }
 
-    /// Name used for a removed dataset in the New run form.
     pub fn nr_gone_name(&self) -> String {
         let Some(id) = self.new_run.as_ref().map(|f| &f.dataset) else { return String::new() };
-        let recorded = || {
-            self.store
-                .runs
-                .ready()?
-                .iter()
-                .filter(|r| r.config.dataset_id == *id)
-                .find_map(|r| r.dataset.as_ref())
-                .map(|d| d.name.clone())
-        };
-        self.deleted.get(id).cloned().or_else(recorded).unwrap_or_else(|| "That dataset".into())
+        self.deleted
+            .get(id)
+            .cloned()
+            .or_else(|| {
+                self.store
+                    .runs
+                    .ready()?
+                    .iter()
+                    .filter(|r| r.config.dataset_id == *id)
+                    .find_map(|r| r.dataset.as_ref())
+                    .map(|d| d.name.clone())
+            })
+            .unwrap_or_else(|| "That dataset".into())
     }
 
     pub fn close_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -87,7 +85,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Opens the New run dialog prefilled from an earlier run (v1 test helper).
     #[cfg(test)]
     pub fn open_new_run_from(
         &mut self,
@@ -96,7 +93,7 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_new_run_from_arch(config, crate::arch::ModelArch::v1(config.arch), note, window, cx);
+        self.open_new_run_from_arch(config, ModelArch::v1(config.arch), note, window, cx);
     }
 
     /// Opens the New run dialog prefilled from an existing run, resolving its canonical arch.
@@ -108,11 +105,9 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let arch = self.store.run_arch(run);
-        self.open_new_run_from_arch(config, arch, note, window, cx);
+        self.open_new_run_from_arch(config, self.store.run_arch(run), note, window, cx);
         if let Some(f) = self.new_run.as_mut() {
-            f.source_run_id = Some(run.id.clone());
-            f.arch_touched = false;
+            (f.source_run_id, f.arch_touched) = (Some(run.id.clone()), false);
         }
         self.probe_missing_model_archs(cx);
         self.probe_run_arch(&run.id, cx);
@@ -125,14 +120,14 @@ impl FoloApp {
     pub fn open_new_run_from_arch(
         &mut self,
         config: &TrainConfig,
-        arch: crate::arch::ModelArch,
+        arch: ModelArch,
         note: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open_new_run(Some(&config.dataset_id), window, cx);
-        let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
-        let name = again_run_name(&config.name, runs);
+        let name =
+            again_run_name(&config.name, self.store.runs.ready().map(Vec::as_slice).unwrap_or_default());
         let cloud_on = self.cloud_on();
         if let Some(f) = self.new_run.as_mut() {
             f.arch_family = arch.family;
@@ -158,12 +153,14 @@ impl FoloApp {
             } else {
                 config.augment.close_mosaic
             };
-            let (ci, ei, li, ni) =
-                (f.close_input.clone(), f.epochs_input.clone(), f.lr_input.clone(), f.name.clone());
-            set_input(&ci, close.to_string(), cx);
-            set_input(&ei, config.epochs.to_string(), cx);
-            set_input(&li, format!("{}", config.lr0), cx);
-            set_input(&ni, name, cx);
+            for (input, text) in [
+                (f.close_input.clone(), close.to_string()),
+                (f.epochs_input.clone(), config.epochs.to_string()),
+                (f.lr_input.clone(), format!("{}", config.lr0)),
+                (f.name.clone(), name),
+            ] {
+                set_input(&input, text, cx);
+            }
             (f.mosaic, f.mixup, f.fliplr, f.scale) =
                 (config.augment.mosaic, config.augment.mixup, config.augment.fliplr, config.augment.scale);
             (f.close_mosaic, f.close_invalid, f.close_auto) =
@@ -172,11 +169,9 @@ impl FoloApp {
             (f.note, f.weights, f.base, f.name_suggested) =
                 (note, config.weights.clone(), Some(config.clone()), None);
             if let Some(c) = config.compute.as_ref().filter(|_| cloud_on) {
-                f.run_on = Some(c.connection_id.clone());
-                f.want_offer = Some(c.offer_id.clone());
-                (f.max_hours, f.hours_edited) = (c.max_hours, true);
-                let hi = f.hours_input.clone();
-                set_input(&hi, hours_value(c.max_hours), cx);
+                (f.run_on, f.want_offer, f.max_hours, f.hours_edited) =
+                    (Some(c.connection_id.clone()), Some(c.offer_id.clone()), c.max_hours, true);
+                set_input(&f.hours_input.clone(), hours_value(c.max_hours), cx);
             }
         }
         self.sync_compute(cx);
@@ -254,17 +249,19 @@ impl FoloApp {
             },
         };
         let (mut arch_family, arch, imgsz, epochs) =
-            self.new_run_last.unwrap_or((crate::arch::ArchFamily::Folo, 1, 2, 100.0));
+            self.new_run_last.unwrap_or((ArchFamily::Folo, 1, 2, 100.0));
         if self.store.system.ready().is_some() && !self.store.supports_folo2() {
-            arch_family = crate::arch::ArchFamily::Folo;
+            arch_family = ArchFamily::Folo;
         }
-        let model_arch = crate::arch::ModelArch::new(arch_family, ARCHS[arch]);
-        let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
-        let suggested = free_model_run_name(&ds_name, model_arch, runs);
+        let suggested = free_model_run_name(
+            &ds_name,
+            ModelArch::new(arch_family, ARCHS[arch]),
+            self.store.runs.ready().map(Vec::as_slice).unwrap_or_default(),
+        );
         let name = text_input("run name", suggested.clone(), cx);
         let fh = name.read(cx).focus_handle(cx);
-        let epochs_input = text_input("100", format!("{epochs:.0}"), cx);
         let close = auto_close_mosaic(epochs.round() as u32);
+        let epochs_input = text_input("100", format!("{epochs:.0}"), cx);
         let lr_input = text_input("0.01", "0.010", cx);
         let close_input = text_input("10", close.to_string(), cx);
         let hours_input = text_input("12", hours_value(folo_api::DEFAULT_MAX_HOURS), cx);
@@ -298,8 +295,7 @@ impl FoloApp {
                     None => f.epochs_invalid = true,
                 }
                 if let Some(v) = f.follow_epochs() {
-                    let ci = f.close_input.clone();
-                    set_input(&ci, v, cx);
+                    set_input(&f.close_input.clone(), v, cx);
                 } else if !f.close_auto {
                     let close = f.close_input.read(cx).text();
                     f.check_close(&close);
@@ -368,14 +364,16 @@ impl FoloApp {
     pub fn resuggest_run_name(&mut self, cx: &mut Context<Self>) {
         let Some(f) = self.new_run.as_mut() else { return };
         let Some(ds) = self.store.dataset_summary(&f.dataset) else { return };
-        let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
-        let name = free_model_run_name(&ds.name, f.model_arch(), runs);
+        let name = free_model_run_name(
+            &ds.name,
+            f.model_arch(),
+            self.store.runs.ready().map(Vec::as_slice).unwrap_or_default(),
+        );
         if f.name_suggested.as_ref().is_none_or(|s| *s == name) {
             return;
         }
         f.name_suggested = Some(name.clone());
-        let ni = f.name.clone();
-        set_input(&ni, name, cx);
+        set_input(&f.name.clone(), name, cx);
     }
 
     /// Reconciles an open New run form after an async `x-folo-arch` or `/cli` probe completes.
@@ -405,27 +403,23 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// True while an async HTTP architecture probe is still in flight for weights or source run.
     pub fn nr_arch_probe_pending(&self) -> bool {
         let Some(f) = self.new_run.as_ref() else { return false };
         if f.weights.as_deref().is_some_and(|w| self.store.probing_model_archs.contains(w)) {
             return true;
         }
-        if !f.arch_touched
-            && let Some(rid) = f.source_run_id.as_deref()
-        {
-            return self.store.probing_run_archs.contains(rid)
-                || self.store.run(rid).is_some_and(|run| {
-                    [run.model_id.as_deref(), run.config.weights.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|id| self.store.probing_model_archs.contains(id))
-                });
-        }
-        false
+        !f.arch_touched
+            && f.source_run_id.as_deref().is_some_and(|rid| {
+                self.store.probing_run_archs.contains(rid)
+                    || self.store.run(rid).is_some_and(|run| {
+                        [run.model_id.as_deref(), run.config.weights.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|id| self.store.probing_model_archs.contains(id))
+                    })
+            })
     }
 
-    /// Why a FOLO v2 selection cannot start on the current target, if it cannot.
     pub fn nr_folo2_blocked(&self) -> Option<&'static str> {
         let f = self.new_run.as_ref().filter(|f| f.arch_family.is_v2())?;
         if self.store.system.ready().is_some() && !self.store.supports_folo2() {
@@ -478,7 +472,6 @@ impl FoloApp {
         ))
     }
 
-    /// Note shown when the selected dataset has training images but no validation images.
     pub fn dataset_val_note(&self) -> Option<&'static str> {
         let f = self.new_run.as_ref()?;
         let ds = self.store.dataset_summary(&f.dataset)?;
@@ -487,13 +480,11 @@ impl FoloApp {
         )
     }
 
-    /// Why New run cannot train on its dataset (0 training images).
     pub fn dataset_blocked(&self) -> Option<String> {
         let ds = self.store.dataset_summary(&self.new_run.as_ref()?.dataset)?;
         (ds.splits.train == 0).then(|| format!("{} has no training images. Pick another dataset.", ds.name))
     }
 
-    /// Rechecks a dataset whose cached summary shows 0 training images in case images were added.
     pub fn nr_recheck_dataset(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.new_run.as_ref().map(|f| f.dataset.clone()) else { return };
         if self.store.dataset_summary(&id).is_none_or(|d| d.splits.train > 0) {
@@ -513,7 +504,6 @@ impl FoloApp {
         );
     }
 
-    /// Why New run cannot send its config yet due to compute selection.
     pub fn compute_blocked(&self) -> Option<&'static str> {
         let f = self.new_run.as_ref()?;
         let conn = f.run_on.as_deref().filter(|_| self.cloud_on())?;
@@ -528,7 +518,6 @@ impl FoloApp {
         }
     }
 
-    /// Shared numeric/config validity check gating both estimates and submission.
     fn nr_common_blocked(&self) -> bool {
         self.new_run.as_ref().is_some_and(|f| {
             f.epochs_invalid
@@ -540,8 +529,7 @@ impl FoloApp {
             || self.nr_folo2_blocked().is_some()
     }
 
-    /// Stable JSON cache key for `POST /api/runs/estimate` (name normalized away, arch family included).
-    fn estimate_key(&self, cx: &App) -> Option<(String, TrainConfig, crate::arch::ModelArch)> {
+    fn estimate_key(&self, cx: &App) -> Option<(String, TrainConfig, ModelArch)> {
         let arch = self.new_run.as_ref()?.model_arch();
         let mut config = self.form_config(cx)?;
         config.name = "estimate".into();
@@ -550,7 +538,6 @@ impl FoloApp {
         Some((key, config, arch))
     }
 
-    /// Requests a run-duration estimate for the current New run config once per distinct config.
     pub fn ensure_estimate(&mut self, cx: &mut Context<Self>) {
         if !self.store.features.iter().any(|f| f == "run_estimate") {
             return;
@@ -588,7 +575,7 @@ impl FoloApp {
         &mut self,
         key: String,
         config: TrainConfig,
-        arch: crate::arch::ModelArch,
+        arch: ModelArch,
         cx: &mut Context<Self>,
     ) {
         self.fetch(
@@ -659,10 +646,7 @@ impl FoloApp {
             || self.dataset_blocked().is_some()
             || self.nr_weights_gone().is_some()
             || self.nr_device_gone(cx).is_some();
-        let Some(form) = self.new_run.as_mut() else { return };
-        if form.submitting || blocked {
-            return;
-        }
+        let Some(form) = self.new_run.as_mut().filter(|f| !f.submitting && !blocked) else { return };
         let model_arch = form.model_arch();
         let Some(config) = config else { return };
         if let Some(why) = run_name_error(&config.name) {
@@ -691,10 +675,9 @@ impl FoloApp {
                         if mine {
                             this.new_run_last =
                                 this.new_run.as_ref().map(|f| (f.arch_family, f.arch, f.imgsz, f.epochs));
-                            this.new_run = None;
+                            (this.new_run, this.overlay_return, this.route_pending) =
+                                (None, None, Some(Route::Run(id)));
                             this.close_menus();
-                            this.overlay_return = None;
-                            this.route_pending = Some(Route::Run(id));
                         }
                     }
                     Err(e) if mine => {
@@ -726,7 +709,6 @@ impl FoloApp {
         self.store.system.ready().map(|s| s.gpus.len()).or(self.store.last_gpu_count)
     }
 
-    /// Why mixed precision cannot be used for a run on `device`, if it cannot.
     pub fn amp_blocked(&self, device: &str) -> Option<String> {
         if device == "cpu" {
             return Some("Off on the CPU: it needs a GPU with tensor cores".into());
@@ -739,12 +721,10 @@ impl FoloApp {
         })
     }
 
-    /// Why Device's "GPU 0" cannot be picked when the server reports 0 GPUs.
     pub fn nr_no_gpu(&self) -> Option<&'static str> {
         (self.known_gpu_count()? == 0).then_some("This server has no GPU: Auto and CPU train on its CPU")
     }
 
-    /// Static check before querying `/api/runs/estimate`: GPU index past `/system`'s count or unknown device.
     fn nr_device_local_gone(&self) -> Option<String> {
         let f = self.new_run.as_ref()?;
         if self.cloud_on() && f.run_on.is_some() {
@@ -766,7 +746,6 @@ impl FoloApp {
         }
     }
 
-    /// Why the form's local device is unavailable (statically or from `device_not_found` estimate).
     pub fn nr_device_gone(&self, cx: &App) -> Option<String> {
         if let Some(why) = self.nr_device_local_gone() {
             return Some(why);

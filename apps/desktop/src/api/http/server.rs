@@ -4,8 +4,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc::channel};
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::resolver::DefaultResolver;
@@ -17,7 +16,7 @@ use ureq::unversioned::transport::{
 use crate::api::*;
 
 use super::refused::{ConnectedStream, Found};
-use super::transport::{BODY_LIMIT, agent, json};
+use super::{BODY_LIMIT, agent, json};
 
 /// A local `folo serve` started by the app; stopped when dropped.
 pub struct ServerProcess {
@@ -40,14 +39,17 @@ impl Drop for ServerProcess {
 
 /// Runs on the server at `url` right now (1 s budget for window close); `None` on failure.
 pub fn runs_now(url: &str) -> Option<Vec<Run>> {
-    let runs = super::HttpBackend::new(url).url("/runs");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_millis(500)))
         .timeout_global(Some(Duration::from_secs(1)))
         .build()
         .into();
-    let mut r = agent.get(&runs).call().ok().filter(|r| r.status().is_success())?;
+    let mut r = agent
+        .get(&super::HttpBackend::new(url).url("/runs"))
+        .call()
+        .ok()
+        .filter(|r| r.status().is_success())?;
     json::<folo_api::RunList>(r.body_mut(), 64 << 20).ok().map(|l| l.runs)
 }
 
@@ -92,7 +94,6 @@ pub fn is_loopback(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
-/// Result of probing an address ([`probe`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
     Folo,
@@ -100,7 +101,6 @@ pub enum Probe {
     Nothing,
 }
 
-/// Probe `GET /api/health` at `url` using the environment proxy settings.
 pub fn probe(url: &str) -> Probe {
     probe_through(url, ureq::Proxy::try_from_env())
 }
@@ -165,17 +165,17 @@ struct PreconnectedConnector(Mutex<Option<ConnectedStream>>);
 
 impl Connector<()> for PreconnectedConnector {
     type Out = PreconnectedTransport;
-
     fn connect(&self, details: &ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
         let Some(conn) = self.0.lock().unwrap().take() else { return Ok(None) };
         if details.config.no_delay() {
             let _ = conn.stream().set_nodelay(true);
         }
-        let buffers =
-            LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
         let transport = PreconnectedTransport {
             stream: Arc::new(conn),
-            buffers,
+            buffers: LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            ),
             timeout_read: None,
             timeout_write: None,
         };
@@ -241,8 +241,7 @@ impl Transport for PreconnectedTransport {
             timeout,
             TcpStream::set_read_timeout,
         )?;
-        let started = Instant::now();
-        let buf = self.buffers.input_append_buf();
+        let (started, buf) = (Instant::now(), self.buffers.input_append_buf());
         let amount = loop {
             match self.stream.stream().read(buf) {
                 Ok(n) => break n,
@@ -301,16 +300,18 @@ fn bind_to_app(child: &Child) {
 #[cfg(not(windows))]
 fn bind_to_app(_child: &Child) {}
 
-/// Outcome of starting or finding a local `folo serve`.
 pub enum Spawned {
     Started(ServerProcess),
     Running(String),
 }
-
 enum Startup {
     Listening(String),
     InUse(Option<String>, Option<String>),
     Failed(String),
+}
+enum Attempt {
+    Started(ServerProcess),
+    InUse(Option<String>, Option<String>),
 }
 
 fn startup_record(line: &str) -> Option<Startup> {
@@ -362,12 +363,6 @@ fn serves(url: &str, dir: &str, budget: Duration) -> bool {
         .is_some_and(|d| same(&d, dir))
 }
 
-enum Attempt {
-    Started(ServerProcess),
-    InUse(Option<String>, Option<String>),
-}
-
-/// Build the `folo serve` command, stripping `FOLO_TOKEN` so the app can always talk to its own server.
 fn serve_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(SERVE_ARGS)
@@ -466,8 +461,7 @@ mod tests {
         let moved = format!(
             "HTTP/1.1 302 Found\r\nlocation: http://{to}/api/health\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         );
-        let ok = health_ok_response();
-        let stop = AtomicBool::new(false);
+        let (ok, stop) = (health_ok_response(), AtomicBool::new(false));
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
@@ -508,8 +502,10 @@ mod tests {
     #[test]
     fn a_missing_folo_names_what_was_looked_for() {
         let set = not_found(Some(std::ffi::OsStr::new(r"D:\nope\folo.exe")));
-        assert!(set.starts_with(r"FOLO_BIN names D:\nope\folo.exe, which isn't a file"), "{set}");
-        assert!(not_found(None).contains("set FOLO_BIN"));
+        assert!(
+            set.starts_with(r"FOLO_BIN names D:\nope\folo.exe, which isn't a file")
+                && not_found(None).contains("set FOLO_BIN")
+        );
         assert_eq!(not_found(Some(std::ffi::OsStr::new(""))), not_found(None));
     }
 
@@ -540,8 +536,10 @@ mod tests {
     #[test]
     fn the_started_server_never_inherits_a_token() {
         let cmd = serve_command(Path::new("folo"));
-        let token = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("FOLO_TOKEN"));
-        assert_eq!(token, Some((std::ffi::OsStr::new("FOLO_TOKEN"), None)));
+        assert_eq!(
+            cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("FOLO_TOKEN")),
+            Some((std::ffi::OsStr::new("FOLO_TOKEN"), None))
+        );
     }
 
     #[test]
@@ -563,8 +561,7 @@ mod tests {
 
     #[test]
     fn spawned_server_uses_the_real_store_not_mock() {
-        assert_eq!(SERVE_ARGS, ["--json", "serve", "--port", "0"]);
-        assert!(!SERVE_ARGS.contains(&"--mock"));
+        assert!(SERVE_ARGS == ["--json", "serve", "--port", "0"] && !SERVE_ARGS.contains(&"--mock"));
     }
 
     #[cfg(windows)]
@@ -619,7 +616,7 @@ mod tests {
             Err(ureq::Error::ConnectionFailed)
         }] {
             let (ans, calls) = ask_health(true, scripted(first));
-            assert_eq!((ans.ok(), calls), (Some("health"), 2));
+            assert_eq!((ans.unwrap(), calls), ("health", 2));
             let (ans, calls) = ask_health(false, scripted(first));
             assert!(ans.is_err() && calls == 1);
         }
@@ -632,7 +629,7 @@ mod tests {
             let (ans, calls) = ask_health(true, scripted(first));
             assert!(ans.is_err() && calls == 1);
         }
-        assert_eq!(ask_health(true, scripted(|| Ok("health"))).0.ok(), Some("health"));
-        assert_eq!(ask_health(true, scripted(|| Ok("health"))).1, 1);
+        let (ans, calls) = ask_health(true, scripted(|| Ok("health")));
+        assert_eq!((ans.unwrap(), calls), ("health", 1));
     }
 }

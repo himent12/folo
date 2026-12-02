@@ -4,6 +4,7 @@
 mod actions;
 #[cfg(test)]
 mod bench_tests;
+mod chrome;
 mod connection;
 #[cfg(test)]
 mod connection_and_rev_tests;
@@ -12,10 +13,7 @@ mod data;
 mod dataset_filters_tests;
 #[cfg(test)]
 mod dataset_loading_tests;
-mod deleted;
-mod descriptions;
-mod drag;
-mod focus;
+mod datasets;
 mod forms;
 #[cfg(test)]
 mod image_and_unavailable_tests;
@@ -31,7 +29,6 @@ mod lists_and_models_tests;
 mod navigation;
 mod new_run;
 mod overlay_state;
-mod page;
 mod playground;
 mod playground_batch;
 #[cfg(test)]
@@ -42,8 +39,6 @@ mod playground_tests;
 mod playground_thresholds;
 #[cfg(test)]
 mod playtest_ux_tests;
-mod preferences;
-mod previews;
 mod render;
 #[cfg(test)]
 mod run_actions_compare_tests;
@@ -51,18 +46,28 @@ mod run_actions_compare_tests;
 mod run_page_tests;
 #[cfg(test)]
 mod select_driving;
-mod sidebar;
-mod start_from;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod theme_tests;
-mod titlebar;
-mod types;
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+#[cfg(test)]
+mod previews {
+    pub(super) use super::datasets::PREVIEW_PAGE;
+}
+#[cfg(test)]
+mod titlebar {
+    pub(super) use super::chrome::TITLEBAR;
+}
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use folo_ui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding, Pixels, ScrollHandle, SharedString,
@@ -76,23 +81,22 @@ use crate::theme::{Mode, theme};
 use crate::ui::*;
 
 pub(crate) use actions::picked as picked_path;
+pub use chrome::logo;
 pub(crate) use connection::persistable_server_url;
 pub use connection::{Connector, Reason};
-pub use focus::focus_ring;
-pub(crate) use focus::reveal_bounds_in_scroll;
 pub use forms::{
     ARCHS, BATCHES, IMGSZ, NewRunForm, SYNTH_CLASSES, SYNTH_IMGSZ, SynthForm, device_label, format_lr,
     gpu_index, retry_batch, synth_errors,
 };
-pub use navigation::{Route, Section};
+pub(crate) use navigation::reveal_bounds_in_scroll;
+pub use navigation::{Route, Section, focus_ring};
+pub use overlay_state::{
+    DeleteTarget, Drag, DsTab, Inspector, LogFilter, Palette, PlayImage, RunFilter, SampleView, ServerMode,
+    SplitCounts, Toast,
+};
 pub use playground::{IMAGE_FORMATS, PLAY_CONF_FLOOR};
 pub(crate) use playground_compare::{export_default_dir, picked_save};
-pub use preferences::{follow_system_appearance, is_dark};
-pub use sidebar::logo;
-pub use types::{
-    DeleteTarget, Drag, DsTab, Inspector, LogFilter, Palette, PlayImage, RunFilter, SampleSnapshot,
-    SampleView, ServerMode, SplitCounts, Toast,
-};
+pub use render::{follow_system_appearance, is_dark};
 
 actions!(
     folo,
@@ -123,31 +127,20 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-k", OpenPalette, None),
-        KeyBinding::new("ctrl-p", OpenPalette, None),
-        KeyBinding::new("ctrl-n", NewRunAction, None),
-        KeyBinding::new("ctrl-1", GoOverview, None),
-        KeyBinding::new("ctrl-2", GoDatasets, None),
-        KeyBinding::new("ctrl-3", GoRuns, None),
-        KeyBinding::new("ctrl-4", GoModels, None),
-        KeyBinding::new("ctrl-5", GoBenchmarks, None),
-        KeyBinding::new("ctrl-6", GoPlayground, None),
-        KeyBinding::new("ctrl-7", GoLabeling, None),
-        KeyBinding::new("ctrl-,", GoSettings, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
-        KeyBinding::new("f11", ToggleFullscreen, None),
-        KeyBinding::new("alt-left", Back, None),
-        KeyBinding::new("alt-right", Forward, None),
-        KeyBinding::new("escape", Dismiss, None),
-        KeyBinding::new("ctrl-o", OpenImage, None),
-        KeyBinding::new("tab", FocusNext, None),
-        KeyBinding::new("shift-tab", FocusPrev, None),
-        KeyBinding::new("f6", NextRegion, None),
-        KeyBinding::new("shift-f6", PrevRegion, None),
-        KeyBinding::new("ctrl-enter", Submit, None),
-    ]);
+    macro_rules! binds {
+        ($($key:literal => $act:expr),* $(,)?) => {
+            cx.bind_keys([$(KeyBinding::new($key, $act, None)),*])
+        };
+    }
+    binds![
+        "ctrl-k" => OpenPalette, "ctrl-p" => OpenPalette, "ctrl-n" => NewRunAction,
+        "ctrl-1" => GoOverview, "ctrl-2" => GoDatasets, "ctrl-3" => GoRuns, "ctrl-4" => GoModels,
+        "ctrl-5" => GoBenchmarks, "ctrl-6" => GoPlayground, "ctrl-7" => GoLabeling, "ctrl-," => GoSettings,
+        "ctrl-b" => ToggleSidebar, "ctrl-shift-l" => ToggleTheme, "f11" => ToggleFullscreen,
+        "alt-left" => Back, "alt-right" => Forward, "escape" => Dismiss, "ctrl-o" => OpenImage,
+        "tab" => FocusNext, "shift-tab" => FocusPrev, "f6" => NextRegion, "shift-f6" => PrevRegion,
+        "ctrl-enter" => Submit,
+    ];
 }
 
 pub type Action = Rc<dyn Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>)>;
@@ -162,8 +155,7 @@ pub(super) fn text_input(
     initial: impl Into<SharedString>,
     cx: &mut Context<FoloApp>,
 ) -> Entity<TextInput> {
-    let placeholder = placeholder.into();
-    let initial = initial.into();
+    let (placeholder, initial) = (placeholder.into(), initial.into());
     cx.new(|cx| {
         let mut i = TextInput::new(placeholder, cx);
         i.set_text(initial, cx);
@@ -220,10 +212,10 @@ pub struct FoloApp {
     pub ds_fill: bool,
     pub ds_split_counts: RefCell<Option<SplitCounts>>,
     pub images_more: HashMap<String, u64>,
-    pub failed_pages: HashMap<String, data::FailedImagePage>,
+    pub failed_pages: HashMap<String, datasets::FailedImagePage>,
     pub images_seq: u64,
     pub preview_reads: HashMap<String, u64>,
-    pub ds_recheck: std::collections::HashSet<String>,
+    pub ds_recheck: HashSet<String>,
     pub ds_reads: HashMap<String, u64>,
     pub ds_read_seq: u64,
     pub issue_reads: HashMap<String, u64>,
@@ -233,7 +225,7 @@ pub struct FoloApp {
     pub ds_filter_cache: RefCell<Option<crate::screens::datasets::DatasetFilterCache>>,
     pub ds_cli: crate::screens::datasets::DatasetCliState,
     pub grid_scroll: folo_ui::UniformListScrollHandle,
-    pub ds_scroll_anchor: Option<data::DatasetScrollAnchor>,
+    pub ds_scroll_anchor: Option<datasets::DatasetScrollAnchor>,
     pub grid_width: Rc<std::cell::Cell<Pixels>>,
     pub inspector: Option<Inspector>,
     pub inspector_focus: FocusHandle,
@@ -275,9 +267,9 @@ pub struct FoloApp {
     pub model_search: Entity<TextInput>,
     pub bench_search: Entity<TextInput>,
     pub label_search: Entity<TextInput>,
-    pub model_classes_expanded: std::collections::HashSet<String>,
+    pub model_classes_expanded: HashSet<String>,
     pub export_open: bool,
-    pub exporting: std::collections::HashSet<(String, &'static str)>,
+    pub exporting: HashSet<(String, &'static str)>,
     pub model_cli: crate::screens::models::ModelCliState,
     pub model_compare: crate::screens::models::ModelCompareState,
     pub pr_hover: Option<f32>,
@@ -296,7 +288,7 @@ pub struct FoloApp {
     play_model_gone: Option<String>,
     pub play_conf: f32,
     pub play_fetched_floor: f32,
-    pub(crate) play_fetched_per_class: std::collections::BTreeMap<u32, f32>,
+    pub(crate) play_fetched_per_class: BTreeMap<u32, f32>,
     pub play_boxes: bool,
     pub play_labels: bool,
     pub play_class: Option<u32>,
@@ -304,7 +296,7 @@ pub struct FoloApp {
     pub play_iou: f32,
     pub(crate) play_iou_committed: f32,
     pub play_target: Option<crate::local::Target>,
-    play_line: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    play_line: Arc<std::sync::atomic::AtomicU64>,
     pub local_gpu: Load<String>,
     pub play_image: Option<PlayImage>,
     pub play_pred: Load<PredictResponse>,
@@ -375,7 +367,7 @@ pub struct FoloApp {
     pub bench: crate::bench::BenchState,
     pub label: crate::label::LabelState,
     pub route_pending: Option<Route>,
-    pub deleted: deleted::Deleted,
+    pub deleted: navigation::Deleted,
     pub tp_view: usize,
     pub tp_all: bool,
     pub bench_busy: bool,
@@ -405,9 +397,9 @@ pub struct FoloApp {
     pub slider_ranges: RefCell<HashMap<&'static str, (f32, f32)>>,
 
     subscriptions: HashMap<String, crate::api::Subscription>,
-    subscribing: std::collections::HashSet<String>,
-    stream_lost: std::collections::HashSet<String>,
-    history_retry: std::collections::HashSet<String>,
+    subscribing: HashSet<String>,
+    stream_lost: HashSet<String>,
+    history_retry: HashSet<String>,
     reconnects: u64,
     sub_attempt: HashMap<String, u64>,
     backend_gen: u64,
@@ -470,7 +462,7 @@ impl FoloApp {
             mode: theme(cx).mode,
             theme_prefs: Default::default(),
             themes: crate::theme::Catalog::builtin(),
-            system_dark: preferences::is_dark(window.appearance()),
+            system_dark: is_dark(window.appearance()),
             themes_loading: false,
             frame_mode: None,
             frozen,

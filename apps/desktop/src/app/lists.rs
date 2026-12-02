@@ -3,6 +3,7 @@
 use folo_ui::Context;
 
 use crate::api::*;
+use crate::arch::ModelArch;
 use crate::store::*;
 
 use super::FoloApp;
@@ -31,68 +32,53 @@ impl ListTickets {
         self.seq += 1;
         self.seq
     }
-
     pub fn list_installed(&self, list: List) -> u64 {
         self.installed[list as usize]
     }
-
     pub fn start_detail(&mut self, id: &str) -> u64 {
         let ticket = self.ask();
         self.detail_in_flight.insert(id.to_string(), ticket);
         ticket
     }
-
     pub fn detail_in_flight_older_than(&self, id: &str, list_ticket: u64) -> bool {
         self.detail_in_flight.get(id).is_some_and(|&t| t < list_ticket)
     }
-
     pub fn finish_detail(&mut self, id: &str, ticket: Option<u64>) {
         if ticket.is_none_or(|t| self.detail_in_flight.get(id) == Some(&t)) {
             self.detail_in_flight.remove(id);
         }
     }
-
     pub fn note_detail(&mut self, id: &str, ticket: u64) {
         self.finish_detail(id, Some(ticket));
         let e = self.detail_installed.entry(id.to_string()).or_insert(0);
         *e = (*e).max(ticket);
     }
-
     pub fn detail_ticket(&self, id: &str) -> u64 {
         self.detail_installed.get(id).copied().unwrap_or(0)
     }
-
     pub fn forget_detail(&mut self, id: &str) {
         self.detail_installed.remove(id);
         self.detail_in_flight.remove(id);
     }
-
     pub fn start(&mut self, list: List) -> u64 {
         let ticket = self.ask();
         self.in_flight[list as usize].push(ticket);
         ticket
     }
-
     pub fn refresh_if_idle(&mut self, list: List) -> Option<u64> {
         let i = list as usize;
-        if self.retrying[i] != 0 || self.in_flight[i].iter().any(|&t| self.current(list, t)) {
-            return None;
-        }
-        Some(self.start(list))
+        (self.retrying[i] == 0 && !self.in_flight[i].iter().any(|&t| self.current(list, t)))
+            .then(|| self.start(list))
     }
-
     pub fn current(&self, list: List, ticket: u64) -> bool {
         ticket > self.installed[list as usize] && ticket > self.changed[list as usize]
     }
-
     pub fn installed(&mut self, list: List, ticket: u64) {
         self.installed[list as usize] = ticket;
     }
-
     pub fn changed(&mut self, list: List) {
         self.changed[list as usize] = self.seq;
     }
-
     pub fn retry(&mut self, list: List) -> Option<u64> {
         if self.retrying[list as usize] != 0 {
             return None;
@@ -101,14 +87,12 @@ impl ListTickets {
         self.retrying[list as usize] = ticket;
         Some(ticket)
     }
-
     pub fn answered(&mut self, list: List, ticket: u64) {
         if self.retrying[list as usize] == ticket {
             self.retrying[list as usize] = 0;
         }
         self.in_flight[list as usize].retain(|&t| t != ticket);
     }
-
     pub fn restart(&mut self, list: List) {
         self.changed(list);
         self.in_flight[list as usize].clear();
@@ -121,11 +105,8 @@ impl ListTickets {
 }
 
 fn copy_dataset_summary(dst: &mut Dataset, src: &Dataset) {
-    dst.name = src.name.clone();
-    dst.path = src.path.clone();
-    dst.format = src.format;
-    dst.classes = src.classes.clone();
-    dst.splits = src.splits;
+    (dst.name, dst.path, dst.format, dst.classes, dst.splits) =
+        (src.name.clone(), src.path.clone(), src.format, src.classes.clone(), src.splits);
 }
 
 fn load_state<T>(l: &Load<T>) -> (bool, bool, bool) {
@@ -257,8 +238,8 @@ impl FoloApp {
     }
 
     pub(super) fn sync_dataset_summary(&mut self, fresh: &Dataset) {
-        if let Some(list) = self.store.datasets.ready_mut()
-            && let Some(item) = list.iter_mut().find(|d| d.id == fresh.id)
+        if let Some(item) =
+            self.store.datasets.ready_mut().and_then(|l| l.iter_mut().find(|d| d.id == fresh.id))
         {
             copy_dataset_summary(item, fresh);
         }
@@ -389,7 +370,7 @@ impl FoloApp {
         is_run: bool,
         probe_gen: u64,
         id: String,
-        r: ApiResult<Option<crate::arch::ModelArch>>,
+        r: ApiResult<Option<ModelArch>>,
         cx: &mut Context<Self>,
     ) {
         if self.store.arch_probe_gen != probe_gen {
@@ -405,11 +386,7 @@ impl FoloApp {
             Ok(arch) => {
                 probed.insert(id.clone());
                 if let Some(a) = arch {
-                    if is_run {
-                        self.store.note_run_arch(&id, a);
-                    } else {
-                        self.store.note_model_arch(&id, a);
-                    }
+                    if is_run { self.store.note_run_arch(&id, a) } else { self.store.note_model_arch(&id, a) }
                 }
                 self.sync_new_run_arch_after_probe(cx);
             }
@@ -436,7 +413,7 @@ impl FoloApp {
         let (probe_gen, id, mid) = (self.store.arch_probe_gen, id.to_string(), id.to_string());
         self.fetch(
             cx,
-            move |api| api.model_arch(&mid).map(|o| o.as_deref().and_then(crate::arch::ModelArch::parse)),
+            move |api| api.model_arch(&mid).map(|o| o.as_deref().and_then(ModelArch::parse)),
             move |this, r, cx| this.finish_arch_probe(false, probe_gen, id, r, cx),
         );
     }
@@ -492,7 +469,7 @@ impl FoloApp {
         let (probe_gen, rid, key) = (self.store.arch_probe_gen, run.id.clone(), run.id);
         self.fetch(
             cx,
-            move |api| api.run_cli(&rid).map(|c| crate::arch::ModelArch::from_cli_argv(&c.argv)),
+            move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)),
             move |this, r, cx| this.finish_arch_probe(true, probe_gen, key, r, cx),
         );
     }
@@ -532,7 +509,6 @@ impl FoloApp {
         self.settle_lost_streams(cx);
     }
 
-    /// Tears down live stream/retry tracking for `id` and invalidates any in-flight subscribe.
     pub(super) fn reset_run_stream(&mut self, id: &str) {
         self.subscriptions.remove(id);
         *self.sub_attempt.entry(id.to_string()).or_default() += 1;
@@ -541,7 +517,6 @@ impl FoloApp {
         self.history_retry.remove(id);
     }
 
-    /// Clears all per-run stream, metric, sample, and log caches for `id`.
     pub(super) fn purge_run_cache(&mut self, id: &str) {
         self.reset_run_stream(id);
         self.store.run_data.remove(id);
@@ -550,7 +525,6 @@ impl FoloApp {
         self.forget_history(id);
     }
 
-    /// Clears cached image/preview/issue/filter state for `id` and returns evicted textures.
     pub(super) fn clear_dataset_data_caches(
         &mut self,
         id: &str,
@@ -561,12 +535,10 @@ impl FoloApp {
         self.store.previews.remove(id);
         self.store.issues.remove(id);
         self.issue_reads.remove(id);
-        *self.ds_filter_cache.borrow_mut() = None;
-        *self.ds_split_counts.borrow_mut() = None;
+        (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None);
         self.store.images_px.forget_dataset(id)
     }
 
-    /// Clears all per-dataset caches, pending reads, inspector, and decoded textures for `id`.
     pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Context<Self>) {
         self.ds_recheck.remove(id);
         self.ds_reads.remove(id);
@@ -576,8 +548,7 @@ impl FoloApp {
         }
         if self.inspector.as_ref().is_some_and(|i| i.dataset == id) {
             self.take_inspector(cx);
-            self.inspector_return = None;
-            self.restore_pending = true;
+            (self.inspector_return, self.restore_pending) = (None, true);
         }
         self.store.dataset.remove(id);
         let textures = self.clear_dataset_data_caches(id);
@@ -611,8 +582,8 @@ fn gone_from<T>(
     new: &[T],
     key: impl Fn(&T) -> (&String, &String),
 ) -> Vec<(String, String)> {
-    let Some(old) = old else { return Vec::new() };
-    old.iter()
+    old.into_iter()
+        .flatten()
         .map(&key)
         .filter(|(id, _)| !new.iter().any(|n| key(n).0 == *id))
         .map(|(id, name)| (id.clone(), name.clone()))

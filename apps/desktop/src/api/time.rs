@@ -5,8 +5,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
@@ -14,12 +13,10 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 fn ymd_hms(t: i64) -> (i64, i64, i64, i64, i64, i64) {
@@ -34,8 +31,7 @@ pub fn parse(s: &str) -> Option<i64> {
         return None;
     }
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (h, mi, se) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
     let mut rest = &s[19..];
     if let Some(r) = rest.strip_prefix('.') {
         rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -44,9 +40,7 @@ pub fn parse(s: &str) -> Option<i64> {
         "Z" | "z" | "" => 0,
         _ => {
             let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let oh: i64 = rest.get(1..3)?.parse().ok()?;
-            let om: i64 = rest.get(4..6)?.parse().ok()?;
-            sign * (oh * 3600 + om * 60)
+            sign * (rest.get(1..3)?.parse::<i64>().ok()? * 3600 + rest.get(4..6)?.parse::<i64>().ok()? * 60)
         }
     };
     Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset)
@@ -105,8 +99,7 @@ fn local_offset_at(t: i64) -> i64 {
         return 0;
     }
     let days = days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64);
-    let lt = days * 86_400 + local.wHour as i64 * 3600 + local.wMinute as i64 * 60 + local.wSecond as i64;
-    lt - t
+    days * 86_400 + local.wHour as i64 * 3600 + local.wMinute as i64 * 60 + local.wSecond as i64 - t
 }
 
 #[cfg(not(windows))]
@@ -127,15 +120,10 @@ fn local_offset_at(t: i64) -> i64 {
     unsafe extern "C" {
         fn localtime_r(t: *const TimeT, out: *mut Tm) -> *mut Tm;
     }
-    let Some(tt) = TimeT::try_from(t).ok() else {
-        return 0;
-    };
+    let Ok(tt) = TimeT::try_from(t) else { return 0 };
     let mut tm = Tm { fields: [0; 9], gmtoff: 0, zone: std::ptr::null() };
     // SAFETY: live C-compatible pointers; only nullness of return value is checked.
-    if unsafe { localtime_r(&tt, &mut tm) }.is_null() {
-        return 0;
-    }
-    i64::from(tm.gmtoff)
+    if unsafe { localtime_r(&tt, &mut tm) }.is_null() { 0 } else { i64::from(tm.gmtoff) }
 }
 
 /// Human relative age ("just now", "4 min ago", "3 h ago", "yesterday", "5 d ago", or local date).
@@ -195,41 +183,49 @@ mod tests {
 
     #[test]
     fn a_live_runs_start_reads_like_its_elapsed_clock() {
-        assert_eq!(ago_live(100, 135), "35 s ago");
-        assert_eq!(ago(100, 135), "just now");
-        assert_eq!(ago_live(100, 190), "2 min ago");
+        assert_eq!(
+            (ago_live(100, 135), ago(100, 135), ago_live(100, 190)),
+            ("35 s ago".into(), "just now".into(), "2 min ago".into())
+        );
     }
 
     #[test]
     fn round_trip() {
         let t = parse("2026-11-08T06:00:00Z").unwrap();
         assert_eq!(format(t), "2026-11-08T06:00:00Z");
-        assert_eq!(parse("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse("2026-11-08T07:00:00+01:00"), Some(t));
-        assert_eq!(parse("2026-11-08T06:00:00.250Z"), Some(t));
-        assert_eq!(parse("nope"), None);
+        for (raw, want) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2026-11-08T07:00:00+01:00", Some(t)),
+            ("2026-11-08T06:00:00.250Z", Some(t)),
+            ("nope", None),
+        ] {
+            assert_eq!(parse(raw), want);
+        }
     }
 
     #[test]
     fn humanised() {
-        assert_eq!(ago(0, 10), "just now");
-        assert_eq!(ago(0, 600), "10 min ago");
-        assert_eq!(ago(0, 7200), "2 h ago");
-        assert_eq!(duration(1840.0), "30m 40s");
-        assert_eq!(duration(12_000.0), "3h 20m");
+        assert_eq!(
+            (ago(0, 10), ago(0, 600), ago(0, 7200)),
+            ("just now".into(), "10 min ago".into(), "2 h ago".into())
+        );
+        assert_eq!((duration(1840.0), duration(12_000.0)), ("30m 40s".into(), "3h 20m".into()));
     }
 
     #[test]
     fn ages_round_like_studio() {
-        let (h, day) = (3600, 86_400);
-        let now = parse("2026-11-15T12:00:00Z").unwrap();
-        assert_eq!(ago(now - (5 * day + 22 * h), now), "6 d ago");
-        assert_eq!(ago(now - (h + 40 * 60), now), "2 h ago");
-        assert_eq!(ago(now - (59 * 60 + 40), now), "1 h ago");
-        assert_eq!(ago(now - (23 * h + 45 * 60), now), "yesterday");
-        assert_eq!(ago(now - 30 * h, now), "yesterday");
-        assert_eq!(ago(now - 2 * day, now), "2 d ago");
-        assert_eq!(ago(now - 10 * day, now), "10 d ago");
+        let (h, day, now) = (3600, 86_400, parse("2026-11-15T12:00:00Z").unwrap());
+        for (dt, want) in [
+            (5 * day + 22 * h, "6 d ago"),
+            (h + 40 * 60, "2 h ago"),
+            (59 * 60 + 40, "1 h ago"),
+            (23 * h + 45 * 60, "yesterday"),
+            (30 * h, "yesterday"),
+            (2 * day, "2 d ago"),
+            (10 * day, "10 d ago"),
+        ] {
+            assert_eq!(ago(now - dt, now), want);
+        }
         let old = ago(now - (13 * day + 13 * h), now);
         assert!(old.starts_with("Nov ") && old.ends_with(", 2026"), "{old}");
     }
@@ -237,13 +233,16 @@ mod tests {
     #[test]
     fn an_old_date_is_the_local_calendar_date() {
         let h = 3600;
-        let late = parse("2026-11-01T23:30:00Z").unwrap();
-        let early = parse("2026-11-02T04:00:00Z").unwrap();
-        assert_eq!(calendar_date(late, 9 * h), "Nov 2, 2026");
-        assert_eq!(calendar_date(late, 0), "Nov 1, 2026");
-        assert_eq!(calendar_date(early, -8 * h), "Nov 1, 2026");
-        assert_eq!(calendar_date(early, 0), "Nov 2, 2026");
-        assert_eq!(calendar_date(parse("2027-01-01T02:00:00Z").unwrap(), -5 * h), "Dec 31, 2026");
+        let (late, early) = (parse("2026-11-01T23:30:00Z").unwrap(), parse("2026-11-02T04:00:00Z").unwrap());
+        for (t, off, want) in [
+            (late, 9 * h, "Nov 2, 2026"),
+            (late, 0, "Nov 1, 2026"),
+            (early, -8 * h, "Nov 1, 2026"),
+            (early, 0, "Nov 2, 2026"),
+            (parse("2027-01-01T02:00:00Z").unwrap(), -5 * h, "Dec 31, 2026"),
+        ] {
+            assert_eq!(calendar_date(t, off), want);
+        }
         let off = local_offset_at(early);
         assert!(off % 900 == 0 && off.abs() <= 14 * h, "{off}");
         assert_eq!(ago(early, early + 30 * 86_400), calendar_date(early, off));

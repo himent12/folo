@@ -19,12 +19,16 @@ pub const PLAY_CONF_FLOOR: f32 = 0.05;
 /// Supported image formats decoded by `folo_data::IMAGE_EXTENSIONS`.
 pub const IMAGE_FORMATS: &str = "JPEG, PNG, BMP or WebP";
 
+pub(super) struct OpenRequest {
+    pub(super) ticket: u64,
+    pub(super) model: Option<(String, String)>,
+}
+
 /// Decodes an encoded image upright ([`decode_upright`]) into a GPU-ready `RenderImage` with `(w, h)`.
 pub(super) fn upright_render(bytes: &[u8]) -> Option<(Arc<folo_ui::RenderImage>, u32, u32)> {
     let img = decode_upright(bytes)?;
     let (w, h) = img.dimensions();
-    let image = to_render_image(ImageData::Rgba { width: w, height: h, pixels: img.into_raw() })?;
-    Some((image, w, h))
+    Some((to_render_image(ImageData::Rgba { width: w, height: h, pixels: img.into_raw() })?, w, h))
 }
 
 /// Fetches and decodes a dataset image into a [`PlayImage`], keeping encoded bytes for local runs.
@@ -45,8 +49,15 @@ pub(super) fn fetch_dataset_play_image(
             (to_render_image(data).ok_or_else(failed)?, width, height, None)
         }
     };
-    let input = PredictInput::Dataset { dataset_id, image_id };
-    Ok(PlayImage { name, input, encoded, image, width, height, batch_ref })
+    Ok(PlayImage {
+        name,
+        input: PredictInput::Dataset { dataset_id, image_id },
+        encoded,
+        image,
+        width,
+        height,
+        batch_ref,
+    })
 }
 
 /// Reads and decodes a local file into a [`PlayImage`].
@@ -66,8 +77,15 @@ pub(super) fn read_local_play_image(
             ApiError::new("decode_failed", format!("{n2} could not be decoded"))
         }
     })?;
-    let input = PredictInput::File { name: n2, bytes: Arc::new(bytes) };
-    Ok(PlayImage { name, input, encoded: None, image, width, height, batch_ref })
+    Ok(PlayImage {
+        name,
+        input: PredictInput::File { name: n2, bytes: Arc::new(bytes) },
+        encoded: None,
+        image,
+        width,
+        height,
+        batch_ref,
+    })
 }
 
 /// Ensures every detection carries a non-empty class name ("class N" fallback).
@@ -165,7 +183,7 @@ impl FoloApp {
         )
     }
 
-    /// Dispatches a Model A or Model B prediction request and returns `(floor, key, meta)`.
+    /// Dispatches a Model A or Model B prediction request and returns `(floor, key)`.
     pub(super) fn dispatch_stage_predict(
         &mut self,
         model: String,
@@ -186,10 +204,8 @@ impl FoloApp {
             floor,
             per_class_conf: per_class,
         };
-        let target = self.play_target;
-        let generation = crate::local::generation();
-        let ticket = crate::local::Ticket::take(line);
-        let key_cb = key.clone();
+        let (target, generation, ticket, key_cb) =
+            (self.play_target, crate::local::generation(), crate::local::Ticket::take(line), key.clone());
         self.fetch(
             cx,
             move |api| execute_predict(api, &req, target, generation, &ticket),
@@ -200,9 +216,7 @@ impl FoloApp {
 
     /// Installs a cached or completed Model A prediction onto the stage with its metadata.
     pub(super) fn apply_pred_a_ready(&mut self, pred: PredictResponse, meta: PlayPredMeta) {
-        self.play_pred = Load::Ready(pred);
-        self.play_pred_pending = false;
-        self.play_pred_dim = false;
+        (self.play_pred, self.play_pred_pending, self.play_pred_dim) = (Load::Ready(pred), false, false);
         self.play_pred_for = Some((self.play_image_gen, meta.model_id.clone()));
         self.play_fetched_floor = meta.floor;
         self.play_fetched_per_class = meta.per_class_conf.clone();
@@ -276,9 +290,7 @@ impl FoloApp {
         if let Some(why) = self.open_image_blocked() {
             return self.toast(Tone::Neutral, blocked_title, Some(why.into()), cx);
         }
-        let req = self.open_request();
-        let handle = window.window_handle();
-        let rx = cx.prompt_for_paths(options);
+        let (req, handle, rx) = (self.open_request(), window.window_handle(), cx.prompt_for_paths(options));
         cx.spawn(async move |this, cx| {
             if let Some(paths) = super::playground_batch::picked_paths(&this, rx.await, cx) {
                 handle
@@ -304,8 +316,12 @@ impl FoloApp {
         image_id: &str,
         file: Option<&str>,
     ) -> SharedString {
-        let shown = file.filter(|f| !f.is_empty()).unwrap_or(image_id);
-        format!("{} / {shown}", self.store.dataset_name(dataset)).into()
+        format!(
+            "{} / {}",
+            self.store.dataset_name(dataset),
+            file.filter(|f| !f.is_empty()).unwrap_or(image_id)
+        )
+        .into()
     }
 
     pub(super) fn retry_failed_thumb(&mut self, thumb: &ImgKey) {
@@ -352,11 +368,13 @@ impl FoloApp {
     }
 
     fn clear_pred_a_state(&mut self) {
-        self.play_pred = Load::Idle;
-        self.play_pred_pending = false;
-        self.play_pred_dim = false;
-        self.play_pred_for = None;
-        self.play_compare.pred_a_meta = None;
+        (
+            self.play_pred,
+            self.play_pred_pending,
+            self.play_pred_dim,
+            self.play_pred_for,
+            self.play_compare.pred_a_meta,
+        ) = (Load::Idle, false, false, None, None);
     }
 
     fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> {
@@ -364,9 +382,7 @@ impl FoloApp {
         let old = std::mem::replace(&mut self.play_image, next).map(|p| p.image);
         self.clear_play_hover();
         self.clear_play_pred_b();
-        self.play_zoom = 1.0;
-        self.play_pan = (0., 0.);
-        self.play_drag = None;
+        (self.play_zoom, self.play_pan, self.play_drag) = (1.0, (0., 0.), None);
         old
     }
 
@@ -458,8 +474,7 @@ impl FoloApp {
 
     /// Returns the validation dataset offered for the active Playground model.
     pub fn play_sample_dataset(&self) -> Option<String> {
-        let model = self.play_shown_model()?;
-        let datasets = self.store.datasets.ready()?;
+        let (model, datasets) = (self.play_shown_model()?, self.store.datasets.ready()?);
         let of_run = model.run_id.as_ref().and_then(|r| self.store.run(r)).map(|r| &r.config.dataset_id);
         of_run
             .and_then(|id| datasets.iter().find(|d| d.id == *id && d.splits.val > 0))
@@ -511,7 +526,6 @@ impl FoloApp {
         }
     }
 
-    /// Returns the currently selected Model A if present in the loaded catalog.
     pub fn play_shown_model(&self) -> Option<&Model> {
         self.store.model(self.play_model.as_deref()?)
     }
@@ -524,7 +538,6 @@ impl FoloApp {
         self.play_shown_model_b().is_some_and(|m| self.model_e2e(m))
     }
 
-    /// Whether Model A was produced by `run`.
     pub(super) fn play_model_made_by(&self, run: &str, made: &[String]) -> bool {
         self.play_model.as_ref().is_some_and(|m| made.contains(m))
             || self.play_model_run.as_deref() == Some(run)
@@ -551,8 +564,7 @@ impl FoloApp {
                 self.toast(Tone::Neutral, format!("{gone} was deleted"), Some(body.into()), cx);
             }
             if let Some((id, _, run)) = best {
-                self.play_model = Some(id);
-                self.play_model_run = run;
+                (self.play_model, self.play_model_run) = (Some(id), run);
                 self.run_predict(cx);
             }
         }
@@ -561,14 +573,12 @@ impl FoloApp {
 
     /// Drops Model A and cancels its in-flight predictions and per-class threshold state.
     pub(super) fn drop_play_model(&mut self, name: Option<String>) {
-        self.play_model = None;
-        self.play_model_run = None;
-        self.play_model_gone = name;
+        (self.play_model, self.play_model_run, self.play_model_gone, self.play_class) =
+            (None, None, name, None);
         self.invalidate_play_batch();
         self.play_pred_seq += 1;
         self.clear_pred_a_state();
         self.clear_play_hover();
-        self.play_class = None;
         self.play_thresholds.per_class.clear();
         self.play_thresholds.clear_feedback();
         self.play_fetched_per_class.clear();
@@ -577,15 +587,12 @@ impl FoloApp {
 
     /// Reruns Model A from scratch, showing Loading meanwhile.
     pub fn rerun_predict(&mut self, cx: &mut Context<Self>) {
-        self.play_pred_for = None;
-        self.play_compare.pred_a_meta = None;
-        self.play_pred_dim = false;
+        (self.play_pred_for, self.play_compare.pred_a_meta, self.play_pred_dim) = (None, None, false);
         self.run_predict(cx);
     }
 
     pub(crate) fn clear_play_hover(&mut self) {
-        self.play_hover = None;
-        self.play_hover_from_stage = false;
+        (self.play_hover, self.play_hover_from_stage) = (None, false);
     }
 
     pub(crate) fn is_play_image_loading(&self) -> bool {
@@ -629,14 +636,10 @@ impl FoloApp {
 
     /// Runs inference for Model A on the staged image (server or local GPU/CPU).
     pub fn run_predict(&mut self, cx: &mut Context<Self>) {
-        let Some(model) = self.play_model.clone() else { return };
-        if self.play_image.is_none() {
-            return;
-        }
+        let Some(model) = self.play_model.clone().filter(|_| self.play_image.is_some()) else { return };
         let per_class = self.play_thresholds.per_class.clone();
         self.play_pred_seq += 1;
-        let seq = self.play_pred_seq;
-        let line = self.play_line.clone();
+        let (seq, line) = (self.play_pred_seq, self.play_line.clone());
         let Some((floor, key)) = self.dispatch_stage_predict(
             model,
             per_class.clone(),
@@ -649,11 +652,9 @@ impl FoloApp {
         ) else {
             return;
         };
-        self.play_fetched_floor = floor;
-        self.play_fetched_per_class = per_class;
+        (self.play_fetched_floor, self.play_fetched_per_class) = (floor, per_class);
         if self.play_pred_for.as_ref() != Some(&key) {
-            self.play_pred = Load::Loading;
-            self.play_compare.pred_a_meta = None;
+            (self.play_pred, self.play_compare.pred_a_meta) = (Load::Loading, None);
             self.clear_play_hover();
         }
         self.play_pred_pending = true;
@@ -685,10 +686,8 @@ impl FoloApp {
         });
         self.sync_stage_pred_to_batch(meta.as_ref(), &r);
         self.play_compare.pred_a_meta = if r.is_ok() { meta } else { None };
-        self.play_pred = r.into();
-        self.play_pred_for = Some(key);
-        self.play_pred_pending = false;
-        self.play_pred_dim = false;
+        (self.play_pred, self.play_pred_for, self.play_pred_pending, self.play_pred_dim) =
+            (r.into(), Some(key), false, false);
         self.clear_play_hover();
     }
 
@@ -760,9 +759,8 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         self.play_load_seq += 1;
-        let seq = self.play_load_seq;
+        let (seq, handle) = (self.play_load_seq, window.window_handle());
         self.play_loading = Some(None);
-        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let r = read.await;
             handle
@@ -815,11 +813,6 @@ impl FoloApp {
             _ => None,
         }
     }
-}
-
-pub(super) struct OpenRequest {
-    pub(super) ticket: u64,
-    pub(super) model: Option<(String, String)>,
 }
 
 #[cfg(test)]

@@ -131,9 +131,8 @@ impl State {
     }
 
     pub fn set_theme_prefs(&mut self, prefs: &ThemePrefs) {
-        self.theme = Some(prefs.mode.as_str().into());
-        self.dark_theme = Some(prefs.dark.clone());
-        self.light_theme = Some(prefs.light.clone());
+        (self.theme, self.dark_theme, self.light_theme) =
+            (Some(prefs.mode.as_str().into()), Some(prefs.dark.clone()), Some(prefs.light.clone()));
     }
 }
 
@@ -201,24 +200,29 @@ mod tests {
         Rect { x: 0., y: 0., width: 2560., height: 1440. },
         Rect { x: 1280., y: 0., width: 1920., height: 1080. },
     ];
-
     fn r(x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect { x, y, width, height }
     }
 
     #[test]
     fn saved_only_without_scenario_or_size() {
-        assert!(remembers(false, false));
-        assert!(!remembers(true, false) && !remembers(false, true) && !remembers(true, true));
+        assert!(
+            remembers(false, false)
+                && !remembers(true, false)
+                && !remembers(false, true)
+                && !remembers(true, true)
+        );
     }
 
     #[test]
     fn a_bad_field_drops_only_itself() {
         let s =
             parse(br#"{"window":{"x":5,"y":6,"width":1300,"height":810,"mode":"sideways"},"theme":"light"}"#);
-        assert_eq!(s.theme.as_deref(), Some("light"));
         let w = s.window.expect("bounds kept");
-        assert_eq!((w.x, w.y, w.width, w.height, w.mode), (5., 6., 1300., 810., WindowMode::Windowed));
+        assert_eq!(
+            (s.theme.as_deref(), w.x, w.y, w.width, w.height, w.mode),
+            (Some("light"), 5., 6., 1300., 810., WindowMode::Windowed)
+        );
         let s =
             parse(br#"{"window":{"x":"a","y":2,"width":3,"height":4},"theme":"light","spawn_server":"yes"}"#);
         assert_eq!((s.window, s.theme.as_deref(), s.spawn_server), (None, Some("light"), None));
@@ -226,17 +230,21 @@ mod tests {
             parse(br#"{"theme":42,"reduce_motion":true}"#),
             State { reduce_motion: Some(true), ..State::default() }
         );
-        assert_eq!(parse(b"{not json"), State::default());
-        assert_eq!(parse(b"[1,2]"), State::default());
+        assert_eq!((parse(b"{not json"), parse(b"[1,2]")), (State::default(), State::default()));
     }
 
     #[test]
     fn a_minimized_window_keeps_the_mode_it_was_shown_in() {
         use WindowMode::*;
-        assert_eq!(closing_mode(Windowed, Maximized), Maximized);
-        assert_eq!(closing_mode(Windowed, Windowed), Windowed);
-        assert_eq!(closing_mode(Fullscreen, Maximized), Fullscreen);
-        assert_eq!(closing_mode(Maximized, Windowed), Maximized);
+        assert_eq!(
+            (
+                closing_mode(Windowed, Maximized),
+                closing_mode(Windowed, Windowed),
+                closing_mode(Fullscreen, Maximized),
+                closing_mode(Maximized, Windowed)
+            ),
+            (Maximized, Windowed, Fullscreen, Maximized)
+        );
     }
 
     #[test]
@@ -272,8 +280,10 @@ mod tests {
         again.set_theme_prefs(&prefs);
         assert_eq!(again.theme_prefs(), prefs);
         std::fs::write(&path, r#"{"theme":"light","spawn_server":true}"#).unwrap();
-        assert_eq!(load(&path).reduce_motion, None);
-        assert_eq!(load(&path).theme_prefs(), ThemePrefs { mode: ModePref::Light, ..ThemePrefs::default() });
+        assert_eq!(
+            (load(&path).reduce_motion, load(&path).theme_prefs()),
+            (None, ThemePrefs { mode: ModePref::Light, ..ThemePrefs::default() })
+        );
         std::fs::write(&path, r#"{"theme":"sideways","dark_theme":7}"#).unwrap();
         assert_eq!(load(&path).theme_prefs(), ThemePrefs::default());
         let state2 = State { theme: Some("dark".into()), ..state.clone() };
@@ -310,18 +320,27 @@ mod tests {
     #[test]
     fn a_window_on_screen_stays_where_it_was() {
         let displays = [r(0., 0., 2560., 1400.), r(2560., 0., 1920., 1080.)];
-        let w = r(300., 200., 1280., 800.);
-        assert_eq!(place(w, &displays, 0, None, BAR), (0, w));
-        let up = r(100., -10., 1280., 800.);
-        assert_eq!(place(up, &displays, 0, None, BAR), (0, up));
-        let w2 = r(3500., 100., 1280., 800.);
-        assert_eq!(place(w2, &displays, 0, None, BAR), (1, w2));
+        let (w, up, w2) =
+            (r(300., 200., 1280., 800.), r(100., -10., 1280., 800.), r(3500., 100., 1280., 800.));
+        assert_eq!(
+            (
+                place(w, &displays, 0, None, BAR),
+                place(up, &displays, 0, None, BAR),
+                place(w2, &displays, 0, None, BAR)
+            ),
+            ((0, w), (0, up), (1, w2))
+        );
         assert_eq!(
             place(r(3900., 100., 1280., 800.), &displays, 0, None, BAR),
             (1, r(3839., 100., 1280., 800.))
         );
-        assert_eq!(place(r(2000., 100., 1280., 800.), &displays, 0, None, BAR).0, 1);
-        assert_eq!(place(r(1800., 100., 1280., 800.), &displays, 0, None, BAR).0, 0);
+        assert_eq!(
+            (
+                place(r(2000., 100., 1280., 800.), &displays, 0, None, BAR).0,
+                place(r(1800., 100., 1280., 800.), &displays, 0, None, BAR).0
+            ),
+            (1, 0)
+        );
     }
 
     #[test]
@@ -342,11 +361,15 @@ mod tests {
 
     #[test]
     fn mixed_scales_reopen_on_the_remembered_display() {
-        let w = r(1400., 100., 1000., 1200.);
-        assert_eq!(place(w, &MIXED, 0, Some(0), BAR), (0, w));
-        assert_eq!(place(w, &MIXED, 0, None, BAR), (0, w));
-        let w = r(1400., 100., 800., 500.);
-        assert_eq!(place(w, &MIXED, 0, Some(1), BAR), (1, w));
+        let (w1, w2) = (r(1400., 100., 1000., 1200.), r(1400., 100., 800., 500.));
+        assert_eq!(
+            (
+                place(w1, &MIXED, 0, Some(0), BAR),
+                place(w1, &MIXED, 0, None, BAR),
+                place(w2, &MIXED, 0, Some(1), BAR)
+            ),
+            ((0, w1), (0, w1), (1, w2))
+        );
     }
 
     #[test]
@@ -355,8 +378,10 @@ mod tests {
         assert_eq!(place(w, &MIXED, 0, None, BAR), (0, w));
         let displays = [r(0., 0., 2560., 1440.), r(2560., 0., 1280., 720.)];
         let w = r(300., 200., 1280., 800.);
-        assert_eq!(place(w, &displays, 0, Some(1), BAR), (0, w));
-        assert_eq!(place(w, &displays, 0, Some(5), BAR), (0, w));
+        assert_eq!(
+            (place(w, &displays, 0, Some(1), BAR), place(w, &displays, 0, Some(5), BAR)),
+            ((0, w), (0, w))
+        );
         assert_eq!(
             place(r(9000., 0., 1280., 800.), &displays, 0, Some(1), BAR),
             (0, r(640., 320., 1280., 800.))
@@ -374,21 +399,30 @@ mod tests {
             display: Some("6ba7b810-9dad-51d1-80b4-00c04fd430c8".into()),
         };
         let json = serde_json::to_string(&p).unwrap();
-        assert!(json.contains("\"display\":\"6ba7b810-9dad-51d1-80b4-00c04fd430c8\""), "{json}");
-        assert_eq!(serde_json::from_str::<Placement>(&json).unwrap(), p);
+        assert!(
+            json.contains("\"display\":\"6ba7b810-9dad-51d1-80b4-00c04fd430c8\"")
+                && serde_json::from_str::<Placement>(&json).unwrap() == p
+        );
         let old: Placement =
             serde_json::from_str(r#"{"x":1,"y":2,"width":3,"height":4,"mode":"maximized"}"#).unwrap();
-        assert_eq!((old.display.as_deref(), old.mode), (None, WindowMode::Maximized));
-        assert!(!serde_json::to_string(&old).unwrap().contains("display"));
+        assert_eq!(
+            (old.display.as_deref(), old.mode, serde_json::to_string(&old).unwrap().contains("display")),
+            (None, WindowMode::Maximized, false)
+        );
     }
 
     #[test]
     fn a_tie_goes_to_the_primary_display_then_the_lower_index() {
         let w = r(1400., 100., 800., 500.);
-        assert_eq!(place(w, &MIXED, 0, None, BAR).0, 0);
-        assert_eq!(place(w, &MIXED, 1, None, BAR).0, 1);
         let three = [MIXED[0], MIXED[1], r(-1920., 0., 1920., 1080.)];
-        assert_eq!(place(w, &three, 2, None, BAR).0, 0);
+        assert_eq!(
+            (
+                place(w, &MIXED, 0, None, BAR).0,
+                place(w, &MIXED, 1, None, BAR).0,
+                place(w, &three, 2, None, BAR).0
+            ),
+            (0, 1, 0)
+        );
     }
 
     #[test]

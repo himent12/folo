@@ -1,28 +1,161 @@
 //! [`Backend`] over HTTP + SSE against `folo serve` (docs/API.md), and a local server launcher.
 
-mod images;
-mod inference;
 mod refused;
 mod server;
-mod streams;
-mod transport;
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::sync::{Mutex, atomic::Ordering, mpsc::channel};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 
 pub use server::{Probe, ServerProcess, Spawned, is_loopback, probe, runs_now, spawn_server};
-pub(crate) use transport::address_ok;
-#[cfg(test)]
-pub(crate) use transport::needs_token;
-use transport::{BODY_LIMIT, agent, json, seg, server_error, status_error, stream_agent};
 
 const STREAM_HANDSHAKE: Duration = Duration::from_secs(5);
 const STREAM_SILENCE: Duration = Duration::from_secs(45);
+/// Unroutable scheme for invalid addresses so ureq rejects them before DNS or connect.
+const NOT_SENT: &str = "folo-not-sent";
+const BODY_LIMIT: u64 = 10 << 20;
+const IMAGE_LIMIT: u64 = 64 << 20;
+
+fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ureq::Error> {
+    serde_json::from_slice(&body.with_config().limit(limit).read_to_vec()?).map_err(ureq::Error::Json)
+}
+
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(2)))
+        .timeout_global(timeout)
+        .build()
+        .into()
+}
+
+fn stream_agent(headers: Duration, silence: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(2)))
+        .timeout_recv_response(Some(headers))
+        .timeout_per_read(Some(silence))
+        .build()
+        .into()
+}
+
+/// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
+fn sentence(s: &str) -> String {
+    let t = s.trim();
+    let mut chars = t.chars();
+    let mut out: String = match chars.next() {
+        None => return String::new(),
+        Some('`') => t.to_string(),
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+    };
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+pub(crate) fn needs_token() -> ApiError {
+    ApiError::new("unauthorized", "This server needs a token").with_hint(
+        "It was started with `folo serve --token`, and FOLO Desktop can't send one. Start it without `--token`, or connect to another server.",
+    )
+}
+
+fn status_error(status: u16) -> ApiError {
+    if status == 401 {
+        needs_token()
+    } else {
+        ApiError::new("http_error", format!("folo serve answered HTTP {status}")).with_status(status)
+    }
+}
+
+fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError {
+    if b.error.code == "unauthorized" {
+        return needs_token();
+    }
+    ApiError {
+        code: b.error.code,
+        message: sentence(&b.error.message),
+        hint: b.error.hint.as_deref().map(sentence),
+        status: Some(status),
+    }
+}
+
+/// Percent-encode one path segment.
+fn seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Whether `typed` names a valid `http`/`https` server (valid host/IPv6 and optional port 1..=65535).
+pub(crate) fn address_ok(typed: &str) -> bool {
+    let typed = typed.trim();
+    let url = if typed.contains("://") { typed.to_string() } else { format!("http://{typed}") };
+    url.parse::<ureq::http::Uri>().is_ok_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https"))
+            && u.host().is_some_and(|h| match h.strip_prefix('[') {
+                Some(v6) => v6.strip_suffix(']').is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok()),
+                None => !h.is_empty(),
+            })
+            && u.authority().is_some_and(|a| port_ok(a.as_str()))
+    })
+}
+
+fn port_ok(authority: &str) -> bool {
+    let hp = authority.rsplit('@').next().unwrap_or(authority);
+    let after = match hp.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
+        None => hp.find(':').map_or("", |i| &hp[i..]),
+    };
+    match after.strip_prefix(':') {
+        None => after.is_empty(),
+        Some(p) => {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+        }
+    }
+}
+
+/// Split an SSE stream into `(event, data)` pairs until EOF, `go` returns false, or `on_event` returns false.
+pub fn parse_sse_while(
+    reader: impl BufRead,
+    go: impl Fn() -> bool,
+    mut on_event: impl FnMut(&str, &str) -> bool,
+) {
+    let (mut event, mut data) = (String::new(), String::new());
+    for line in reader.lines() {
+        let Ok(line) = line else { return };
+        if !go() {
+            return;
+        }
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data.is_empty() && !on_event(if event.is_empty() { "message" } else { event.as_str() }, &data)
+            {
+                return;
+            }
+            event.clear();
+            data.clear();
+        } else if let Some(v) = line.strip_prefix("event:") {
+            event = v.trim_start().to_string();
+        } else if let Some(v) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(v.strip_prefix(' ').unwrap_or(v));
+        }
+    }
+}
 
 #[derive(Default)]
 struct ArchCache {
@@ -47,7 +180,7 @@ impl HttpBackend {
 
     fn with_stream_limits(base: &str, handshake: Duration, silence: Duration) -> Self {
         let typed = base.trim();
-        let not_an_address = (!transport::address_ok(typed)).then(|| typed.to_string());
+        let not_an_address = (!address_ok(typed)).then(|| typed.to_string());
         let base = match &not_an_address {
             Some(typed) => typed.clone(),
             None if typed.contains("://") => typed.trim_end_matches('/').to_string(),
@@ -62,9 +195,199 @@ impl HttpBackend {
         }
     }
 
-    /// Server base address with scheme added and no trailing `/`.
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    fn url(&self, path: &str) -> String {
+        if self.not_an_address.is_some() {
+            format!("{NOT_SENT}:///api{path}")
+        } else {
+            format!("{}/api{path}", self.base)
+        }
+    }
+
+    fn host(&self) -> String {
+        self.base.trim_start_matches("http://").trim_start_matches("https://").to_string()
+    }
+
+    /// Scheme + host + port only (never logs path, query, or userinfo, which may contain tokens).
+    fn origin(&self) -> String {
+        let uri = self.base.parse::<ureq::http::Uri>().ok();
+        let (scheme, host) =
+            uri.as_ref().map_or(("", ""), |u| (u.scheme_str().unwrap_or(""), u.host().unwrap_or("")));
+        let port = uri.as_ref().and_then(|u| u.port_u16()).map(|p| format!(":{p}")).unwrap_or_default();
+        format!("{scheme}://{host}{port}")
+    }
+
+    fn unreachable(&self, _e: &ureq::Error) -> ApiError {
+        if let Some(typed) = &self.not_an_address {
+            let what = if typed.is_empty() { "An empty address".to_string() } else { typed.clone() };
+            return ApiError::new("server_unreachable", format!("{what} {NOT_AN_ADDRESS}"))
+                .with_hint("Type it as http://host:port, like http://127.0.0.1:7878.");
+        }
+        ApiError::new("server_unreachable", format!("Could not reach folo serve at {}", self.host()))
+            .with_hint("Start it with `folo serve`, or switch to the built-in demo in Settings.")
+    }
+
+    fn not_folo(&self, status: u16) -> ApiError {
+        eprintln!("{}", self.not_folo_log(status));
+        let authority = self.base.find("://").map_or(0, |i| i + 3);
+        let hint = match self.base[authority..].find('/') {
+            Some(path) => format!(
+                "Check the address: folo serve answers at its base address. Try {}.",
+                &self.base[..authority + path]
+            ),
+            None => "Check the address: it should be folo serve's base address, like http://127.0.0.1:7878."
+                .into(),
+        };
+        ApiError::new("not_folo", format!("{} answered HTTP {status}, but not as a FOLO server", self.host()))
+            .with_hint(hint)
+    }
+
+    fn not_folo_log(&self, status: u16) -> String {
+        format!("folo-desktop: {} answered HTTP {status}, not as a FOLO server", self.origin())
+    }
+
+    fn error_response(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiError {
+        let status = resp.status().as_u16();
+        match json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).ok() {
+            Some(b) => server_error(b, status),
+            None => status_error(status),
+        }
+    }
+
+    fn check_status(
+        &self,
+        resp: ureq::http::Response<ureq::Body>,
+    ) -> ApiResult<ureq::http::Response<ureq::Body>> {
+        if resp.status().as_u16() >= 400 { Err(self.error_response(resp)) } else { Ok(resp) }
+    }
+
+    fn body_failed(&self, e: ureq::Error, what: &str) -> ApiError {
+        match e {
+            ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => {
+                self.unreachable(&e)
+            }
+            e => ApiError::new("bad_response", format!("{what}{e}")),
+        }
+    }
+
+    fn decode<T: DeserializeOwned>(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiResult<T> {
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.error_response(resp));
+        }
+        if status == 204 {
+            return serde_json::from_slice(b"null").map_err(|e| ApiError::new("bad_response", e.to_string()));
+        }
+        json(resp.body_mut(), 256 << 20)
+            .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: "))
+    }
+
+    fn finish<T: DeserializeOwned>(
+        &self,
+        res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> ApiResult<T> {
+        self.decode(res.map_err(|e| self.unreachable(&e))?)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
+        self.finish(self.agent.get(&self.url(path)).call())
+    }
+    fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
+        self.finish(self.agent.post(&self.url(path)).send_json(body))
+    }
+    fn post_slow<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
+        self.finish(agent(Some(Duration::from_secs(600))).post(&self.url(path)).send_json(body))
+    }
+    fn post_empty<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
+        self.finish(self.agent.post(&self.url(path)).header("Content-Type", "application/json").send("{}"))
+    }
+    fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
+        self.finish(self.agent.put(&self.url(path)).send_json(body))
+    }
+    fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
+        self.finish(self.agent.delete(&self.url(path)).call())
+    }
+
+    fn get_bytes(&self, path: &str, limit: u64) -> ApiResult<Vec<u8>> {
+        let mut resp =
+            self.check_status(self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?)?;
+        resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| self.body_failed(e, ""))
+    }
+
+    fn get_with_header<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        header: &str,
+    ) -> ApiResult<(T, Option<String>)> {
+        let resp = self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?;
+        let hdr = resp
+            .headers()
+            .get(header)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok((self.decode(resp)?, hdr))
+    }
+
+    /// Fetch up to `limit` (default 100) items across server pages capped at 1000 each.
+    fn paged<P: DeserializeOwned, T>(
+        &self,
+        offset: u32,
+        limit: u32,
+        mut make_path: impl FnMut(u64, u64) -> String,
+        mut split: impl FnMut(P) -> (u64, Vec<T>),
+    ) -> ApiResult<(u64, Vec<T>)> {
+        let want = if limit == 0 { 100 } else { limit } as u64;
+        let (mut items, mut cur) = (Vec::new(), offset as u64);
+        let mut total;
+        loop {
+            let (t, page_items) =
+                split(self.get::<P>(&make_path(cur, (want - items.len() as u64).min(1000)))?);
+            total = t;
+            let n = page_items.len() as u64;
+            items.extend(page_items);
+            cur += n;
+            if n == 0 || items.len() as u64 >= want || cur >= total {
+                break;
+            }
+        }
+        Ok((total, items))
+    }
+
+    fn sse_stream<E: Send + 'static>(
+        &self,
+        path: &str,
+        parse: fn(&str, &str) -> Option<Result<E, serde_json::Error>>,
+        is_final: fn(&E) -> bool,
+    ) -> ApiResult<EventStream<E>> {
+        let resp = self.check_status(
+            self.stream_agent
+                .get(&self.url(path))
+                .header("Accept", "text/event-stream")
+                .call()
+                .map_err(|e| self.unreachable(&e))?,
+        )?;
+        let (tx, rx) = channel();
+        let (sub, cancel) = EventStream::new(rx);
+        let reader = BufReader::new(resp.into_body().into_reader());
+        std::thread::spawn(move || {
+            parse_sse_while(
+                reader,
+                || !cancel.load(Ordering::Relaxed),
+                |name, data| match parse(name, data) {
+                    Some(Ok(ev)) if is_final(&ev) => {
+                        let _ = tx.send(ev);
+                        false
+                    }
+                    Some(Ok(ev)) => tx.send(ev).is_ok(),
+                    _ => true,
+                },
+            );
+        });
+        Ok(sub)
     }
 
     fn with_arch_body(config: &TrainConfig, arch: &str) -> ApiResult<serde_json::Value> {
@@ -91,20 +414,14 @@ impl HttpBackend {
 
 macro_rules! http_routes {
     (@body $self:ident, get($path:expr)) => { $self.get($path) };
-    (@body $self:ident, get_field($path:expr, $wrap:ty, $field:ident)) => {
-        $self.get::<$wrap>($path).map(|l| l.$field)
-    };
+    (@body $self:ident, get_field($path:expr, $wrap:ty, $field:ident)) => { $self.get::<$wrap>($path).map(|l| l.$field) };
     (@body $self:ident, post($path:expr, $body:expr)) => { $self.post($path, $body) };
     (@body $self:ident, post_slow($path:expr, $body:expr)) => { $self.post_slow($path, $body) };
     (@body $self:ident, post_empty($path:expr)) => { $self.post_empty($path) };
     (@body $self:ident, put($path:expr, $body:expr)) => { $self.put($path, $body) };
     (@body $self:ident, delete($path:expr)) => { $self.delete($path) };
     ($( fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty => $kind:ident ( $($args:tt)+ ); )+) => {
-        $(
-            fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> {
-                http_routes!(@body $self, $kind($($args)+))
-            }
-        )+
+        $( fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> { http_routes!(@body $self, $kind($($args)+)) } )+
     };
 }
 
@@ -112,15 +429,12 @@ impl Backend for HttpBackend {
     fn describe(&self) -> String {
         self.host()
     }
-
     fn now(&self) -> i64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
     }
-
     fn local_inference(&self) -> bool {
         true
     }
-
     fn is_remote(&self) -> bool {
         self.not_an_address.is_none() && !is_loopback(&self.base)
     }
@@ -364,11 +678,33 @@ impl Backend for HttpBackend {
     }
 
     fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
-        self.images_for(id, q)
+        let base = format!("/datasets/{}/images", seg(id));
+        let (total, images) = self.paged(
+            q.offset,
+            q.limit,
+            |offset, limit| {
+                let mut path = format!("{base}?offset={offset}&limit={limit}");
+                if let Some(s) = q.split {
+                    path.push_str(&format!("&split={}", s.as_str()));
+                }
+                if let Some(c) = q.class {
+                    path.push_str(&format!("&class={c}"));
+                }
+                path
+            },
+            |p: ImagePage| (p.total, p.images),
+        )?;
+        Ok(ImagePage { total, images })
     }
 
     fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        self.image_for(dataset_id, image_id, thumb)
+        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
+        Ok(ImageData::Encoded(
+            self.get_bytes(
+                &format!("/datasets/{}/images/{}{q}", seg(dataset_id), seg(image_id)),
+                IMAGE_LIMIT,
+            )?,
+        ))
     }
 
     fn bench_images(
@@ -392,7 +728,20 @@ impl Backend for HttpBackend {
         condition: Option<(&str, u8)>,
         thumb: Option<u32>,
     ) -> ApiResult<ImageData> {
-        self.bench_image_for(id, image_id, condition, thumb)
+        let mut path = format!("/bench/benchmarks/{}/images/{}", seg(id), seg(image_id));
+        let mut q = Vec::new();
+        if let Some((c, s)) = condition {
+            q.push(format!("condition={}", seg(c)));
+            q.push(format!("severity={s}"));
+        }
+        if let Some(t) = thumb {
+            q.push(format!("thumb={t}"));
+        }
+        if !q.is_empty() {
+            path.push('?');
+            path.push_str(&q.join("&"));
+        }
+        Ok(ImageData::Encoded(self.get_bytes(&path, IMAGE_LIMIT)?))
     }
 
     fn bench_events(&self, id: &str) -> ApiResult<BenchSubscription> {
@@ -416,10 +765,9 @@ impl Backend for HttpBackend {
 
     fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
         let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
-        Ok(ImageData::Encoded(self.get_bytes(
-            &format!("/label/jobs/{}/images/{}{q}", seg(job_id), seg(image_id)),
-            images::IMAGE_LIMIT,
-        )?))
+        Ok(ImageData::Encoded(
+            self.get_bytes(&format!("/label/jobs/{}/images/{}{q}", seg(job_id), seg(image_id)), IMAGE_LIMIT)?,
+        ))
     }
 
     fn label_events(&self, id: &str) -> ApiResult<LabelSubscription> {
@@ -427,7 +775,32 @@ impl Backend for HttpBackend {
     }
 
     fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> {
-        self.model_weights_for(id, etag)
+        let url = self.url(&format!("/models/{}/weights?format=f16", seg(id)));
+        let headers = if etag.is_some() { 15 } else { 300 };
+        let mut req = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_recv_response(Some(Duration::from_secs(headers)))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .new_agent()
+            .get(&url);
+        if let Some(e) = etag {
+            req = req.header("If-None-Match", e);
+        }
+        let resp = req.call().map_err(|e| self.unreachable(&e))?;
+        if resp.status().as_u16() == 304 {
+            return Ok(None);
+        }
+        let mut resp = self.check_status(resp)?;
+        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(2 << 30)
+            .read_to_vec()
+            .map_err(|e| self.body_failed(e, ""))?;
+        Ok(Some(Weights { bytes, etag }))
     }
 
     fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
@@ -444,7 +817,72 @@ impl Backend for HttpBackend {
     }
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
-        self.predict_for(req)
+        let per_class = req.per_class_conf.as_ref().filter(|m| !m.is_empty());
+        match &req.input {
+            PredictInput::Dataset { dataset_id, image_id } => {
+                #[derive(Serialize)]
+                struct JsonPredictBody<'a> {
+                    #[serde(flatten)]
+                    base: folo_api::PredictRequest,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    per_class_conf: Option<&'a BTreeMap<u32, f32>>,
+                    #[serde(skip_serializing_if = "std::ops::Not::not")]
+                    conf_inclusive: bool,
+                }
+                self.post(
+                    "/predict",
+                    &JsonPredictBody {
+                        base: folo_api::PredictRequest {
+                            model_id: req.model_id.clone(),
+                            dataset_id: dataset_id.clone(),
+                            image_id: image_id.clone(),
+                            conf: req.conf,
+                            iou: req.iou,
+                            max_det: req.max_det,
+                        },
+                        per_class_conf: per_class,
+                        conf_inclusive: req.conf_inclusive,
+                    },
+                )
+            }
+            PredictInput::File { name, bytes } => {
+                let boundary = format!("folo-{:016x}", crate::synth::hash(name) ^ bytes.len() as u64);
+                let mut body = Vec::with_capacity(bytes.len() + 1024);
+                let mut field = |k: &str, v: &str| {
+                    body.extend_from_slice(
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                };
+                for (k, v) in [
+                    ("model_id", req.model_id.as_str()),
+                    ("conf", &req.conf.to_string()),
+                    ("iou", &req.iou.to_string()),
+                    ("max_det", &req.max_det.to_string()),
+                ] {
+                    field(k, v);
+                }
+                if let Some(encoded) = per_class.and_then(|m| serde_json::to_string(m).ok()) {
+                    field("per_class_conf", &encoded);
+                }
+                if req.conf_inclusive {
+                    field("conf_inclusive", "true");
+                }
+                let safe_name = name.replace(['"', '\r', '\n'], "_");
+                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                let resp = self
+                    .agent
+                    .post(&self.url("/predict"))
+                    .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+                    .send(&body[..])
+                    .map_err(|e| self.unreachable(&e))?;
+                self.decode(resp)
+            }
+        }
     }
 }
 

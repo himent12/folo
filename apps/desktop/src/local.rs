@@ -1,4 +1,5 @@
-//! In-process Playground inference on local GPU (`folo-gpu`) or CPU, with ETag-revalidated weights.
+//! In-process Playground inference on local GPU (`folo-gpu`) or CPU, plus canonical model
+//! architectures (`arch`) across FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -12,6 +13,214 @@ use crate::api::{
     ApiError, ApiResult, Backend, ImageData, ImageSize, PredictInput, PredictRequest, PredictResponse,
     Weights,
 };
+
+pub mod arch {
+    //! Canonical model architectures across FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`).
+
+    use crate::api::Arch;
+
+    /// Feature flag advertised on `/api/system` when `folo2-*` training & inference are supported.
+    pub const FEATURE_FOLO2_ARCH: &str = "folo2_arch";
+
+    /// Model architecture family: FOLO v1 (`folo-*`) or FOLO v2-Iso (`folo2-*`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum ArchFamily {
+        #[default]
+        Folo,
+        Folo2,
+    }
+
+    impl ArchFamily {
+        pub const fn label(self) -> &'static str {
+            match self {
+                ArchFamily::Folo => "FOLO v1",
+                ArchFamily::Folo2 => "FOLO v2",
+            }
+        }
+        pub const fn short_label(self) -> &'static str {
+            match self {
+                ArchFamily::Folo => "v1",
+                ArchFamily::Folo2 => "v2",
+            }
+        }
+        pub const fn is_v2(self) -> bool {
+            matches!(self, ArchFamily::Folo2)
+        }
+    }
+
+    /// Full architecture identity (`folo-n..x` or `folo2-n..x`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ModelArch {
+        pub family: ArchFamily,
+        pub scale: Arch,
+    }
+
+    impl Default for ModelArch {
+        fn default() -> Self {
+            Self::v1(Arch::default())
+        }
+    }
+
+    /// `(name, suffix, fused_params, gflops_640, act_mib_640)` per family and scale.
+    struct ArchSpec(&'static str, &'static str, f64, f64, f64);
+
+    const SPECS: [[ArchSpec; 5]; 2] = [
+        [
+            ArchSpec("folo-n", "n", 2.62e6, 6.54, 210.0),
+            ArchSpec("folo-s", "s", 9.46e6, 21.59, 390.0),
+            ArchSpec("folo-m", "m", 20.1e6, 68.10, 740.0),
+            ArchSpec("folo-l", "l", 25.4e6, 87.15, 960.0),
+            ArchSpec("folo-x", "x", 57.0e6, 195.27, 1650.0),
+        ],
+        [
+            ArchSpec("folo2-n", "folo2-n", 1.98e6, 5.43, 180.0),
+            ArchSpec("folo2-s", "folo2-s", 7.18e6, 18.20, 330.0),
+            ArchSpec("folo2-m", "folo2-m", 18.2e6, 48.46, 620.0),
+            ArchSpec("folo2-l", "folo2-l", 25.1e6, 83.32, 840.0),
+            ArchSpec("folo2-x", "folo2-x", 47.2e6, 135.57, 1350.0),
+        ],
+    ];
+    const V2_TRAIN_PARAMS: [f64; 5] = [2.58e6, 9.05e6, 23.9e6, 33.3e6, 63.4e6];
+
+    impl ModelArch {
+        #[cfg(test)]
+        pub const ALL_V1: [ModelArch; 5] =
+            [Self::v1(Arch::N), Self::v1(Arch::S), Self::v1(Arch::M), Self::v1(Arch::L), Self::v1(Arch::X)];
+        #[cfg(test)]
+        pub const ALL_V2: [ModelArch; 5] =
+            [Self::v2(Arch::N), Self::v2(Arch::S), Self::v2(Arch::M), Self::v2(Arch::L), Self::v2(Arch::X)];
+
+        pub const fn new(family: ArchFamily, scale: Arch) -> Self {
+            Self { family, scale }
+        }
+        pub const fn v1(scale: Arch) -> Self {
+            Self::new(ArchFamily::Folo, scale)
+        }
+        pub const fn v2(scale: Arch) -> Self {
+            Self::new(ArchFamily::Folo2, scale)
+        }
+        pub const fn is_v2(self) -> bool {
+            self.family.is_v2()
+        }
+        const fn scale_idx(self) -> usize {
+            match self.scale {
+                Arch::N => 0,
+                Arch::S => 1,
+                Arch::M => 2,
+                Arch::L => 3,
+                Arch::X => 4,
+            }
+        }
+        const fn spec(self) -> &'static ArchSpec {
+            &SPECS[self.is_v2() as usize][self.scale_idx()]
+        }
+        pub const fn as_str(self) -> &'static str {
+            self.spec().0
+        }
+        pub const fn name_suffix(self) -> &'static str {
+            self.spec().1
+        }
+        pub const fn wire_override(self) -> Option<&'static str> {
+            if self.is_v2() { Some(self.as_str()) } else { None }
+        }
+        pub const fn params_f64(self) -> f64 {
+            self.spec().2
+        }
+        pub const fn train_params_f64(self) -> f64 {
+            if self.is_v2() { V2_TRAIN_PARAMS[self.scale_idx()] } else { self.params_f64() }
+        }
+        pub const fn gflops_640(self) -> f64 {
+            self.spec().3
+        }
+        pub const fn act_mib_640(self) -> f64 {
+            self.spec().4
+        }
+
+        pub fn parse(raw: &str) -> Option<Self> {
+            let s = raw.trim().to_ascii_lowercase();
+            let (family, rest) = match s.strip_prefix("folo2-") {
+                Some(r) => (ArchFamily::Folo2, r),
+                None => (ArchFamily::Folo, s.strip_prefix("folo-")?),
+            };
+            let scale = match rest {
+                "n" => Arch::N,
+                "s" => Arch::S,
+                "m" => Arch::M,
+                "l" => Arch::L,
+                "x" => Arch::X,
+                _ => return None,
+            };
+            Some(Self { family, scale })
+        }
+
+        pub fn from_cli_argv(argv: &[String]) -> Option<Self> {
+            let mut iter = argv.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--model" || arg == "--arch" {
+                    return iter.next().and_then(|v| Self::parse(v));
+                }
+                if let Some(rest) = arg.strip_prefix("--model=").or_else(|| arg.strip_prefix("--arch=")) {
+                    return Self::parse(rest);
+                }
+            }
+            None
+        }
+
+        pub fn matches_query(self, q_lower: &str) -> bool {
+            self.as_str().contains(q_lower)
+                || self.family.short_label() == q_lower
+                || self.family.label().to_ascii_lowercase().contains(q_lower)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_and_format_round_trip_for_v1_and_v2() {
+            for arch in ModelArch::ALL_V1.into_iter().chain(ModelArch::ALL_V2) {
+                assert_eq!(ModelArch::parse(arch.as_str()), Some(arch));
+                assert_eq!(ModelArch::parse(&arch.as_str().to_uppercase()), Some(arch));
+                assert_eq!(arch.is_v2(), arch.as_str().starts_with("folo2-"));
+                assert_eq!(arch.wire_override().is_some(), arch.is_v2());
+            }
+            assert_eq!((ModelArch::parse("folo3-n"), ModelArch::parse("yolo26n")), (None, None));
+            assert_eq!(
+                (ModelArch::v1(Arch::S).name_suffix(), ModelArch::v2(Arch::S).name_suffix()),
+                ("s", "folo2-s")
+            );
+        }
+
+        #[test]
+        fn from_cli_argv_reads_both_flag_forms() {
+            let argv = |a: &[&str]| a.iter().map(|s| (*s).into()).collect::<Vec<String>>();
+            assert_eq!(
+                ModelArch::from_cli_argv(&argv(&["folo", "train", "--model", "folo2-m", "--epochs", "50"])),
+                Some(ModelArch::v2(Arch::M))
+            );
+            assert_eq!(
+                ModelArch::from_cli_argv(&argv(&["folo", "train", "--model=folo2-x"])),
+                Some(ModelArch::v2(Arch::X))
+            );
+            assert_eq!(ModelArch::from_cli_argv(&argv(&["folo", "train", "--weights", "a.folo"])), None);
+        }
+
+        #[test]
+        fn v2_specs_scale_monotonically_and_are_more_compact_than_v1() {
+            let mut prev = (0.0, 0.0, 0.0);
+            for (v1, v2) in ModelArch::ALL_V1.into_iter().zip(ModelArch::ALL_V2) {
+                assert!(v2.params_f64() > prev.0 && v2.gflops_640() > prev.1 && v2.act_mib_640() > prev.2);
+                prev = (v2.params_f64(), v2.gflops_640(), v2.act_mib_640());
+                assert!(
+                    v2.params_f64() < v1.params_f64()
+                        && v2.gflops_640() < v1.gflops_640()
+                        && v2.act_mib_640() < v1.act_mib_640()
+                );
+            }
+        }
+    }
+}
 
 /// Where a local prediction runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,11 +240,9 @@ struct Loaded {
 }
 
 static CACHE: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
-/// Serializes weight downloads/revalidations and model builds so peak RAM/VRAM stays bounded.
 static LOAD: Mutex<()> = Mutex::new(());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Cache generation captured when a request is scheduled so backend switches discard stale loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
 
@@ -43,7 +250,6 @@ pub fn generation() -> Generation {
     Generation(GENERATION.load(Ordering::SeqCst))
 }
 
-/// Latest-wins ticket for a Playground line so superseded queued runs skip inference.
 #[derive(Clone, Debug)]
 pub struct Ticket {
     line: Arc<AtomicU64>,
@@ -97,19 +303,6 @@ fn device(target: Target) -> ApiResult<(Device, String)> {
                 .with_hint("Choose Local CPU, or run on the server.")
         }),
     }
-}
-
-fn predictor(
-    api: &dyn Backend,
-    model_id: &str,
-    target: Target,
-    generation: Generation,
-    ticket: &Ticket,
-) -> ApiResult<Arc<Mutex<Predictor>>> {
-    predictor_with(&api.describe(), model_id, target, generation, |etag| {
-        ticket.check()?;
-        api.model_weights(model_id, etag)
-    })
 }
 
 fn predictor_with(
@@ -195,7 +388,11 @@ pub fn predict(
             }
         },
     };
-    run(&*predictor(api, &req.model_id, target, generation, ticket)?, bytes, req, &name, ticket)
+    let pred = predictor_with(&api.describe(), &req.model_id, target, generation, |etag| {
+        ticket.check()?;
+        api.model_weights(&req.model_id, etag)
+    })?;
+    run(&pred, bytes, req, &name, ticket)
 }
 
 fn run(
@@ -291,8 +488,7 @@ mod tests {
         })
         .unwrap();
         let img = png(64, 48);
-        let req = test_req("m_v2", img.clone());
-        let r = run(&p, &img, &req, "CPU", &Ticket::take(&Arc::default())).unwrap();
+        let r = run(&p, &img, &test_req("m_v2", img.clone()), "CPU", &Ticket::take(&Arc::default())).unwrap();
         assert_eq!((r.image.width, r.image.height, r.device.as_str()), (64, 48, "local:CPU"));
     }
 
@@ -313,14 +509,23 @@ mod tests {
         })
         .unwrap();
         assert!(Arc::ptr_eq(&first, &same));
-        let offline = predictor_with(srv, "m_1", Target::Cpu, generation(), |_| {
-            Err(ApiError::new("server_unreachable", "x"))
-        });
-        assert!(Arc::ptr_eq(&first, &offline.unwrap()));
-        let gone = predictor_with(srv, "m_1", Target::Cpu, generation(), |_| {
-            Err(ApiError::new("model_not_found", "x"))
-        });
-        assert_eq!(gone.err().map(|e| e.code), Some("model_not_found".into()));
+        assert!(Arc::ptr_eq(
+            &first,
+            &predictor_with(srv, "m_1", Target::Cpu, generation(), |_| Err(ApiError::new(
+                "server_unreachable",
+                "x"
+            )))
+            .unwrap()
+        ));
+        assert_eq!(
+            predictor_with(srv, "m_1", Target::Cpu, generation(), |_| Err(ApiError::new(
+                "model_not_found",
+                "x"
+            )))
+            .err()
+            .map(|e| e.code),
+            Some("model_not_found".into())
+        );
         let retrained = predictor_with(srv, "m_1", Target::Cpu, generation(), |_| fresh("\"b\"")).unwrap();
         assert!(!Arc::ptr_eq(&first, &retrained));
         assert!(
@@ -330,13 +535,13 @@ mod tests {
             })
             .is_ok()
         );
-        let img = png(64, 48);
+        let (img, ticket) = (png(64, 48), Ticket::take(&Arc::default()));
         let req = test_req("m_1", img.clone());
-        let ticket = Ticket::take(&Arc::default());
         let r = run(&retrained, &img, &req, "CPU", &ticket).unwrap();
         assert_eq!((r.image.width, r.image.height, r.device.as_str()), (64, 48, "local:CPU"));
-        assert!(r.timing.total_ms > 0.);
-        assert!(r.boxes.iter().all(|b| b.score >= 0.05 && b.x1 >= 0. && b.x2 <= 64.));
+        assert!(
+            r.timing.total_ms > 0. && r.boxes.iter().all(|b| b.score >= 0.05 && b.x1 >= 0. && b.x2 <= 64.)
+        );
         assert_eq!(
             run(&retrained, b"not an image", &req, "CPU", &ticket).err().map(|e| e.code),
             Some("image_decode_failed".into())
@@ -351,9 +556,8 @@ mod tests {
             Ok(Some(Weights { bytes: bytes.clone(), etag: "\"t\"".into() }))
         })
         .unwrap();
-        let image = png(64, 48);
+        let (image, line) = (png(64, 48), Arc::default());
         let req = test_req("m_t", image.clone());
-        let line = Arc::default();
         let busy = lock(&*p);
         let tickets: Vec<Ticket> = (0..5).map(|_| Ticket::take(&line)).collect();
         let (shared, image, req) = (&*p, &image, &req);
@@ -392,9 +596,8 @@ mod tests {
     #[test]
     fn concurrent_requests_build_the_model_once() {
         let _serial = lock(&SERIAL);
-        let bytes = weights();
-        let fresh_loads = std::sync::atomic::AtomicUsize::new(0);
-        let started = std::sync::Barrier::new(2);
+        let (bytes, fresh_loads, started) =
+            (weights(), std::sync::atomic::AtomicUsize::new(0), std::sync::Barrier::new(2));
         let (a, b) = std::thread::scope(|s| {
             let load = || {
                 started.wait();
@@ -421,20 +624,24 @@ mod tests {
     #[test]
     fn a_load_across_a_backend_switch_is_not_kept() {
         let _serial = lock(&SERIAL);
-        let bytes = weights();
-        let srv = "test-switch";
-        let p = predictor_with(srv, "m_s", Target::Cpu, generation(), |_| {
-            forget_all();
-            Ok(Some(Weights { bytes: bytes.clone(), etag: "\"s\"".into() }))
-        });
-        assert!(p.is_ok());
+        let (bytes, srv) = (weights(), "test-switch");
+        assert!(
+            predictor_with(srv, "m_s", Target::Cpu, generation(), |_| {
+                forget_all();
+                Ok(Some(Weights { bytes: bytes.clone(), etag: "\"s\"".into() }))
+            })
+            .is_ok()
+        );
         assert!(!lock(&CACHE).iter().any(|l| l.server == srv));
         let scheduled = generation();
         forget_all();
-        let late = predictor_with(srv, "m_s", Target::Cpu, scheduled, |_| {
-            Ok(Some(Weights { bytes: bytes.clone(), etag: "\"s\"".into() }))
-        });
-        assert!(late.is_ok());
+        assert!(
+            predictor_with(srv, "m_s", Target::Cpu, scheduled, |_| Ok(Some(Weights {
+                bytes: bytes.clone(),
+                etag: "\"s\"".into()
+            })))
+            .is_ok()
+        );
         assert!(!lock(&CACHE).iter().any(|l| l.server == srv));
     }
 
@@ -443,8 +650,10 @@ mod tests {
     fn real_server_local_matches_the_server() {
         use crate::api::{Backend, ImageQuery, http::HttpBackend};
         let api = HttpBackend::new(&std::env::var("FOLO_SERVER").unwrap_or("http://127.0.0.1:7878".into()));
-        let model = api.models().unwrap().into_iter().next().expect("a trained model");
-        let ds = api.datasets().unwrap().into_iter().next().expect("a dataset");
+        let (model, ds) = (
+            api.models().unwrap().into_iter().next().expect("a trained model"),
+            api.datasets().unwrap().into_iter().next().expect("a dataset"),
+        );
         let image = api
             .images(&ds.id, &ImageQuery { split: None, offset: 0, limit: 1, class: None })
             .unwrap()
@@ -461,29 +670,13 @@ mod tests {
         };
         let server = api.predict(&req).unwrap();
         let top = |r: &PredictResponse| r.boxes.iter().filter(|b| b.score >= 0.25).count();
-        println!(
-            "server  {:>3} boxes, {:>3} >= 0.25, {:.1} ms on {}",
-            server.boxes.len(),
-            top(&server),
-            server.timing.total_ms,
-            server.device
-        );
         for target in [Target::Cpu, Target::Gpu] {
             if target == Target::Gpu && gpu().is_err() {
-                println!("no GPU: {:?}", gpu().err());
                 continue;
             }
             for _ in 0..2 {
                 let local =
                     predict(&api, &req, target, generation(), &Ticket::take(&Arc::default())).unwrap();
-                println!(
-                    "{:<7} {:>3} boxes, {:>3} >= 0.25, {:.1} ms on {}",
-                    format!("{target:?}"),
-                    local.boxes.len(),
-                    top(&local),
-                    local.timing.total_ms,
-                    local.device
-                );
                 assert_eq!(
                     (local.image.width, local.image.height),
                     (server.image.width, server.image.height)
@@ -493,9 +686,9 @@ mod tests {
                 assert_eq!(local.boxes.is_empty(), server.boxes.is_empty());
                 if let Some(a) = server.boxes.first() {
                     let b = &local.boxes[0];
-                    assert_eq!(a.class, b.class);
                     assert!(
-                        (a.score - b.score).abs() < 0.05
+                        a.class == b.class
+                            && (a.score - b.score).abs() < 0.05
                             && (a.x1 - b.x1).abs() < 2.
                             && (a.y2 - b.y2).abs() < 2.
                     );

@@ -1,14 +1,121 @@
-//! Opening and closing overlays (toasts, command palette, stop/delete confirmations, image
-//! inspector), focus saving/restoration, and Esc (`dismiss`). `crate::overlays` draws them.
+//! Shared app state types, run/model descriptions, overlay lifecycle (toasts, palette,
+//! confirmations, inspector), focus saving/restoration, and Esc (`dismiss`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use folo_ui::{App, AppContext, Context, FocusHandle, Focusable, ScrollHandle, SharedString, Window};
+use folo_ui::{
+    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, ScrollHandle, SharedString,
+    Subscription, Window,
+};
 
+use crate::api::*;
 use crate::input::{InputEvent, TextInput};
 use crate::ui::*;
 
-use super::{Action, FoloApp, Inspector, Palette, Route, Toast};
+use super::{Action, FoloApp, Route};
+
+/// What the delete confirmation targets.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DeleteTarget {
+    Run(String),
+    Dataset(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunFilter {
+    All,
+    Active,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DsTab {
+    Images,
+    Statistics,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampleView {
+    Predictions,
+    Truth,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogFilter {
+    All,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServerMode {
+    Mock,
+    Local,
+}
+
+pub struct Toast {
+    pub id: u64,
+    pub tone: Tone,
+    pub title: SharedString,
+    pub body: Option<SharedString>,
+    pub action: Option<(SharedString, Action)>,
+}
+
+/// Frozen filtered/sorted run-sample list captured when opening the inspector from a run's samples.
+#[derive(Clone, Debug)]
+pub struct SampleSnapshot {
+    pub epoch: u32,
+    pub conf: f32,
+    pub samples: Vec<Sample>,
+}
+
+/// Full-screen image inspector state over a dataset grid or run validation sample.
+pub struct Inspector {
+    pub dataset: String,
+    pub index: usize,
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub drag_from: Option<(folo_ui::Point<Pixels>, (f32, f32))>,
+    pub hover_box: Option<usize>,
+    pub hover_from_stage: bool,
+    pub focused_box: Option<usize>,
+    pub boxes: bool,
+    pub labels: bool,
+    pub want: Option<String>,
+    pub shown: Option<(String, Option<u32>, bool, String, crate::screens::datasets::ImageSort, usize)>,
+    pub sample: Option<(String, SampleView)>,
+    pub sample_snapshot: Option<SampleSnapshot>,
+}
+
+pub struct PlayImage {
+    pub name: SharedString,
+    pub input: PredictInput,
+    pub encoded: Option<Arc<Vec<u8>>>,
+    pub image: Arc<folo_ui::RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub batch_ref: Option<(u64, usize)>,
+}
+
+pub struct Palette {
+    pub input: Entity<TextInput>,
+    pub query: String,
+    pub selected: usize,
+    pub shown: Vec<(&'static str, String)>,
+    pub scroll: ScrollHandle,
+    pub(super) _sub: Subscription,
+}
+
+/// Active slider drag identifier.
+pub struct Drag {
+    pub id: &'static str,
+}
+
+/// Per-class box counts of one split, keyed by `(dataset, split, counts...)`.
+pub type SplitCounts = ((String, Split, usize, usize, usize), Vec<u64>);
 
 #[derive(Clone, PartialEq, Eq)]
 struct DetSig {
@@ -18,7 +125,6 @@ struct DetSig {
     coords_bits: [u32; 4],
 }
 
-/// Focus target saved before an overlay opened, with route and positional Playground row identity.
 pub(super) struct OverlayReturn {
     handle: FocusHandle,
     route: Route,
@@ -31,6 +137,58 @@ pub(super) fn toast_ttl(has_action: bool) -> Duration {
 }
 
 impl FoloApp {
+    pub const E2E_HELP: &'static str =
+        "End-to-end: predicts boxes directly, without non-maximum suppression (NMS)";
+
+    pub fn run_meta(&self, r: &Run) -> String {
+        format!("{} · {}", self.store.run_arch(r).as_str(), self.store.run_dataset_name(r))
+    }
+
+    pub fn eval_split(&self, r: &Run) -> &'static str {
+        self.store
+            .dataset_summary(&r.config.dataset_id)
+            .map_or("val", |d| if d.splits.val == 0 { "train" } else { "val" })
+    }
+
+    pub fn map_title(&self, r: &Run) -> &'static str {
+        if self.eval_split(r) == "train" { "mAP on training images" } else { "Validation mAP" }
+    }
+
+    pub fn run_subtitle(
+        &self,
+        t: &crate::theme::Theme,
+        r: &Run,
+        size: crate::theme::TypeStep,
+        color: folo_ui::Hsla,
+        id: &str,
+    ) -> folo_ui::Div {
+        let mut rest = vec![self.store.run_dataset_name(r)];
+        match &r.cloud {
+            Some(c) => rest.push(self.cloud_device(r, c)),
+            None if r.started.is_some() => rest.push(device_label(&r.device)),
+            None => {}
+        }
+        if r.config.amp {
+            rest.push("mixed precision".into());
+        }
+        if let Some(s) = r.started.as_deref().and_then(crate::api::time::parse) {
+            let now = self.store.api.now();
+            let when = if r.status.is_active() {
+                crate::api::time::ago_live(s, now)
+            } else {
+                crate::api::time::ago(s, now)
+            };
+            rest.push(format!("started {when}"));
+        }
+        let arch = self.store.run_arch(r);
+        let tag = (r.config.head == Head::O2o).then(|| e2e_tag(t, format!("e2e-{id}-{}", r.id)));
+        meta_row(size, color, arch.as_str(), tag, &rest)
+    }
+
+    pub fn model_e2e(&self, m: &Model) -> bool {
+        m.head == Head::O2o
+    }
+
     pub fn toast(
         &mut self,
         tone: Tone,
@@ -41,7 +199,7 @@ impl FoloApp {
         self.toast_with(tone, title, body, None, cx);
     }
 
-    pub(super) fn toast_api_err(&mut self, e: crate::api::ApiError, cx: &mut Context<Self>) {
+    pub(super) fn toast_api_err(&mut self, e: ApiError, cx: &mut Context<Self>) {
         self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
     }
 
@@ -70,17 +228,12 @@ impl FoloApp {
         if !self.frozen {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(ttl).await;
-                loop {
-                    let paused = this
-                        .update(cx, |this, _| {
-                            this.toast_hover == Some(id)
-                                || this.toast_focus == Some(id)
-                                || this.toast_stack_focus
-                        })
-                        .unwrap_or(false);
-                    if !paused {
-                        break;
-                    }
+                while this
+                    .update(cx, |this, _| {
+                        this.toast_hover == Some(id) || this.toast_focus == Some(id) || this.toast_stack_focus
+                    })
+                    .unwrap_or(false)
+                {
                     cx.background_executor().timer(Duration::from_millis(800)).await;
                 }
                 this.update(cx, |this, cx| {
@@ -166,7 +319,6 @@ impl FoloApp {
         }
     }
 
-    /// Saves the focused control before an overlay opens (preserving an earlier pre-overlay target on hand-off).
     pub fn remember_focus(&mut self, window: &Window, cx: &App) {
         self.close_menus();
         if self.any_overlay() && self.overlay_return.is_some() {
@@ -185,7 +337,6 @@ impl FoloApp {
         });
     }
 
-    /// Restores focus saved before an overlay opened, falling back to `root_focus` if stale or unmounted.
     pub fn restore_focus(&mut self, window: &mut Window) {
         self.close_menus();
         let target = self.overlay_return.take().and_then(|ret| {
@@ -195,7 +346,6 @@ impl FoloApp {
         self.focus_mounted_or_root(target, window);
     }
 
-    /// Opens the stop-run confirmation dialog, focusing Cancel.
     pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_focus(window, cx);
         self.confirm_stop = Some(id);
@@ -203,8 +353,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Opens the delete confirmation dialog, focusing Cancel.
-    pub fn ask_delete(&mut self, target: super::DeleteTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_focus(window, cx);
         self.palette = None;
         self.close_menus();
@@ -244,7 +393,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Opens the inspector on a run validation sample with a frozen gallery snapshot.
     pub fn open_sample(
         &mut self,
         dataset: String,
@@ -263,18 +411,15 @@ impl FoloApp {
             );
             let samples =
                 if ordered.iter().any(|s| s.image_id == image) { ordered } else { set.samples.clone() };
-            super::SampleSnapshot { epoch: set.epoch, conf: self.sample_conf, samples }
+            SampleSnapshot { epoch: set.epoch, conf: self.sample_conf, samples }
         });
         self.open_inspector(dataset.clone(), 0, window, cx);
         if let Some(i) = self.inspector.as_mut() {
-            i.want = Some(image);
-            i.sample = Some((run, view));
-            i.sample_snapshot = snapshot;
+            (i.want, i.sample, i.sample_snapshot) = (Some(image), Some((run, view)), snapshot);
         }
         self.ensure_dataset(&dataset, cx);
     }
 
-    /// Closes the inspector and triggers any dataset recheck deferred while it was open.
     pub(crate) fn take_inspector(&mut self, cx: &mut Context<Self>) -> Option<Inspector> {
         let closed = self.inspector.take();
         if let Some(i) = &closed
@@ -302,7 +447,7 @@ impl FoloApp {
             let fh = self.fh(format!("tile-{}", meta.id), cx);
             window.focus(&fh);
             if recheck_pending {
-                self.ds_scroll_anchor = Some(super::data::DatasetScrollAnchor {
+                self.ds_scroll_anchor = Some(super::datasets::DatasetScrollAnchor {
                     dataset,
                     file: meta.file,
                     split: meta.split,
@@ -503,11 +648,9 @@ mod tests {
             this.store.images.insert("ds_empty_auto".into(), crate::store::Load::Ready(Vec::new()));
             this.open_inspector("ds_empty_auto".into(), 0, w, cx);
         });
-        // One single frame triggers `inspector_waiting` auto-close; dispatch down/up directly
-        // against that exact frame with no intermediate hover frame.
         app.frame(window.into());
         drive(&mut app, window, |this, w, _| {
-            assert!(this.inspector.is_none() && !this.any_overlay() && this.root_focus.is_focused(w));
+            assert!(this.inspector.is_none() && !this.any_overlay() && this.root_focus.is_focused(w))
         });
         app.simulate_input(
             window.into(),

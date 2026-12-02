@@ -1,5 +1,5 @@
-//! Dataset record loading, label-issue counts, and paged image-list fetching with bounded
-//! automatic retries for transient failures and on-demand Retry for persistent page errors.
+//! Dataset record loading, label-issue counts, card previews, and paged image-list fetching with
+//! bounded automatic retries for transient failures and on-demand Retry for persistent page errors.
 
 use std::time::Duration;
 
@@ -8,13 +8,14 @@ use folo_ui::Context;
 use crate::api::*;
 use crate::store::*;
 
-use super::super::FoloApp;
-use super::super::connection::drop_textures;
-use super::super::lists::{List, dataset_summary_changed};
+use super::connection::drop_textures;
+use super::lists::{List, dataset_summary_changed};
+use super::{DsTab, FoloApp, Route};
 
 pub(crate) const IMAGE_PAGE: u32 = 10_000;
 const IMAGE_PAGE_RETRY: Duration = Duration::from_secs(3);
 pub(crate) const IMAGE_PAGE_MAX_RETRIES: u8 = 3;
+pub(crate) const PREVIEW_PAGE: u32 = 32;
 
 /// Later image page failure stored alongside loaded pages to surface an inline Retry action.
 #[derive(Clone, Debug)]
@@ -102,6 +103,55 @@ impl FoloApp {
             scroll.base_handle.set_offset(folo_ui::point(folo_ui::px(0.), -folo_ui::px(target_y)));
             target_y
         }
+    }
+
+    /// Ensures dataset `d`'s detail record and card preview images are loaded.
+    pub fn ensure_dataset_card(&mut self, d: &Dataset, cx: &mut Context<Self>) {
+        self.ensure_dataset_record(&d.id, cx);
+        if self.store.images.contains_key(&d.id)
+            || self.store.previews.get(&d.id).is_some_and(|l| !l.needs_fetch())
+        {
+            return;
+        }
+        self.store.previews.insert(d.id.clone(), Load::Loading);
+        self.images_seq += 1;
+        let ticket = self.images_seq;
+        self.preview_reads.insert(d.id.clone(), ticket);
+        let (a, b) = (d.id.clone(), d.id.clone());
+        self.fetch(
+            cx,
+            move |api| {
+                api.images(&a, &ImageQuery { limit: PREVIEW_PAGE, ..Default::default() }).map(|p| p.images)
+            },
+            move |this, r, _| {
+                if this.preview_reads.get(&b) != Some(&ticket) {
+                    return;
+                }
+                this.preview_reads.remove(&b);
+                if this.store.previews.get(&b).is_some_and(|l| l.is_loading()) {
+                    this.store.previews.insert(b, r.into());
+                }
+            },
+        );
+    }
+
+    /// Returns up to `n` preview images for dataset `id`, prioritizing images with boxes.
+    pub fn card_images(&self, id: &str, n: usize) -> Vec<ImageInfo> {
+        let Some(v) = self
+            .store
+            .images
+            .get(id)
+            .and_then(|l| l.ready())
+            .or_else(|| self.store.previews.get(id).and_then(|l| l.ready()))
+        else {
+            return Vec::new();
+        };
+        v.iter()
+            .filter(|m| !m.boxes.is_empty())
+            .chain(v.iter().filter(|m| m.boxes.is_empty()))
+            .take(n)
+            .cloned()
+            .collect()
     }
 
     /// Fetches label-issue counts for dataset `id` once, dropping stale results if files changed.
@@ -459,9 +509,7 @@ impl FoloApp {
     }
 
     fn capture_dataset_scroll_anchor(&mut self, id: &str) {
-        if !matches!(&self.route, super::super::Route::Dataset(cur) if cur == id)
-            || self.ds_tab != super::super::DsTab::Images
-        {
+        if !matches!(&self.route, Route::Dataset(cur) if cur == id) || self.ds_tab != DsTab::Images {
             return;
         }
         if let Some(existing) = self.ds_scroll_anchor.as_mut().filter(|a| a.dataset == id) {

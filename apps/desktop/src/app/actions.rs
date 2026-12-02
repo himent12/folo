@@ -25,18 +25,17 @@ impl FoloApp {
             );
         }
         self.remember_focus(window, cx);
-        let taken: Vec<String> = self
+        let taken: Vec<&str> = self
             .store
             .datasets
             .ready()
-            .map(|d| d.iter().map(|d| d.name.clone()).collect())
+            .map(|d| d.iter().map(|d| d.name.as_str()).collect())
             .unwrap_or_default();
         let default_name = (1..)
             .map(|n| if n == 1 { "shapes".to_string() } else { format!("shapes-{n}") })
-            .find(|n| !taken.contains(n))
+            .find(|n| !taken.contains(&n.as_str()))
             .unwrap_or_default();
-        let name = text_input("shapes", default_name, cx);
-        let images = text_input("1000", "1000", cx);
+        let (name, images) = (text_input("shapes", default_name, cx), text_input("1000", "1000", cx));
         window.focus(&name.read(cx).focus_handle(cx));
         self.synth_seq += 1;
         self.synth = Some(SynthForm {
@@ -66,17 +65,12 @@ impl FoloApp {
     }
 
     pub fn submit_synth(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(f) = self.synth.as_mut() else { return };
-        if f.submitting {
-            return;
-        }
+        let Some(f) = self.synth.as_mut().filter(|f| !f.submitting) else { return };
         let name = f.name.read(cx).text().trim().to_string();
         let (Some(images), false) = (parse_images(&f.images.read(cx).text()), name.is_empty()) else {
             return;
         };
-        f.submitting = true;
-        f.sent_name = name.clone();
-        f.error = None;
+        (f.submitting, f.sent_name, f.error) = (true, name.clone(), None);
         let form = f.id;
         let req = SyntheticDataset {
             name,
@@ -94,15 +88,13 @@ impl FoloApp {
                 match r {
                     Ok(ds) => {
                         if mine {
-                            this.synth = None;
-                            this.restore_pending = true;
+                            (this.synth, this.restore_pending) = (None, true);
                         }
                         this.dataset_added(ds, "Generated", cx);
                     }
                     Err(e) if mine => {
                         if let Some(f) = this.synth.as_mut() {
-                            f.submitting = false;
-                            f.error = Some(e);
+                            (f.submitting, f.error) = (false, Some(e));
                         }
                     }
                     Err(e) => this.toast_api_err(e, cx),
@@ -155,11 +147,10 @@ impl FoloApp {
     }
 
     pub(super) fn dataset_added(&mut self, ds: Dataset, verb: &str, cx: &mut Context<Self>) {
-        let (id, name) = (ds.id.clone(), ds.name.clone());
+        let (id, name, unusable) = (ds.id.clone(), ds.name.clone(), ds.splits.total() == 0);
         self.deleted.remove(&id);
         let body = format!("{} · {}", counted(ds.splits.total(), "image", "images"), ds.classes.join(", "));
         let existed = self.store.datasets.ready().map(|l| l.iter().any(|d| d.id == ds.id));
-        let unusable = ds.splits.total() == 0;
         if let Some(list) = self.store.datasets.ready_mut() {
             upsert_dataset(list, ds);
         }
@@ -168,8 +159,7 @@ impl FoloApp {
             _ if unusable => (
                 Tone::Warning,
                 format!("{name} has no usable images"),
-                "FOLO added it but can't read any of its images with their labels. Its page says what's wrong."
-                    .to_string(),
+                "FOLO added it but can't read any of its images with their labels. Its page says what's wrong.".into(),
             ),
             Some(true) => (Tone::Info, format!("{name} is already added"), body),
             Some(false) => (Tone::Accent, format!("{verb} {name}"), body),
@@ -294,7 +284,7 @@ impl FoloApp {
                         format!("Couldn't {verb} {name}"),
                         Some(removal_refused(&e, files).into()),
                         cx,
-                    )
+                    );
                 }
             },
         );
@@ -365,8 +355,7 @@ impl FoloApp {
     /// Removes a queued run that has not started yet.
     pub fn remove_queued(&mut self, id: String, cx: &mut Context<Self>) {
         self.confirm_stop = None;
-        let name = self.store.run(&id).map_or(id.clone(), |r| r.name.clone());
-        let rid = id.clone();
+        let (name, rid) = (self.store.run(&id).map_or(id.clone(), |r| r.name.clone()), id.clone());
         self.fetch(
             cx,
             move |api| api.delete_run(&rid),
@@ -621,7 +610,7 @@ mod tests {
                 "invalid_query",
                 "'D:/photos' is not a folder FOLO wrote into its data dir",
                 Some("unregister it without files=true"),
-                true,
+                true
             )
             .ends_with("with “Also delete” off.")
         );

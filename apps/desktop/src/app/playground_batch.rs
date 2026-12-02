@@ -94,8 +94,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         self.play_batch.load_gen += 1;
-        let load_gen = self.play_batch.load_gen;
-        let handle = window.window_handle();
+        let (load_gen, handle) = (self.play_batch.load_gen, window.window_handle());
         cx.spawn(async move |this, cx| {
             let scanned = cx.background_executor().spawn(async move { scan() }).await;
             handle
@@ -106,7 +105,7 @@ impl FoloApp {
                         }
                         match scanned {
                             Ok((paths, truncated)) if !paths.is_empty() => {
-                                this.apply_file_batch(paths, truncated, req, window, cx);
+                                this.apply_file_batch(paths, truncated, req, window, cx)
                             }
                             Ok(_) => this.toast(
                                 Tone::Neutral,
@@ -204,8 +203,7 @@ impl FoloApp {
         if paths.len() == 1 {
             return self.open_play_file(paths.into_iter().next().unwrap(), req, window, cx);
         }
-        let mut supported = paths;
-        let mut rejected = 0usize;
+        let (mut supported, mut rejected) = (paths, 0usize);
         supported.retain(|p| {
             if is_supported_image_ext(p) {
                 true
@@ -283,8 +281,7 @@ impl FoloApp {
             return self.install_dataset_batch(&ds_id, &imgs, cx);
         }
         self.play_batch.load_gen += 1;
-        let load_gen = self.play_batch.load_gen;
-        let ds_req = ds_id.clone();
+        let (load_gen, ds_req) = (self.play_batch.load_gen, ds_id.clone());
         self.fetch(
             cx,
             move |api| {
@@ -319,13 +316,14 @@ impl FoloApp {
         }
         let items = samples
             .into_iter()
-            .map(|m| {
-                let file = crate::screens::datasets::file_name(&m.file);
-                PlayBatchItem {
-                    name: self.dataset_image_label(ds_id, &m.id, Some(file)),
-                    source: PlayBatchSource::Dataset { dataset_id: ds_id.to_string(), image_id: m.id },
-                    status: BatchItemStatus::Pending,
-                }
+            .map(|m| PlayBatchItem {
+                name: self.dataset_image_label(
+                    ds_id,
+                    &m.id,
+                    Some(crate::screens::datasets::file_name(&m.file)),
+                ),
+                source: PlayBatchSource::Dataset { dataset_id: ds_id.to_string(), image_id: m.id },
+                status: BatchItemStatus::Pending,
             })
             .collect();
         self.install_play_batch(items, cx);
@@ -333,8 +331,7 @@ impl FoloApp {
 
     pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Context<Self>) {
         self.play_batch.clear();
-        self.play_batch.items = items;
-        self.play_batch.active = 0;
+        (self.play_batch.items, self.play_batch.active) = (items, 0);
         self.load_active_batch_item(cx);
         cx.notify();
     }
@@ -516,8 +513,7 @@ impl FoloApp {
         {
             return cx.drop_image(img.image, None);
         }
-        let img_hash = img.content_hash();
-        let e2e = self.play_a_e2e();
+        let (img_hash, e2e) = (img.content_hash(), self.play_a_e2e());
         let cached = self
             .play_model
             .as_deref()
@@ -576,8 +572,7 @@ impl FoloApp {
         if force_rerun {
             self.play_batch.invalidate_results();
         }
-        let e2e = self.play_a_e2e();
-        let Some(start_idx) = self.next_pending_batch_index(0, &model_id, e2e) else {
+        let Some(start_idx) = self.next_pending_batch_index(0, &model_id, self.play_a_e2e()) else {
             return self.toast(Tone::Neutral, "All batch images are already up to date", None, cx);
         };
         self.play_batch.run_gen += 1;
@@ -604,17 +599,19 @@ impl FoloApp {
         };
         let item = &mut self.play_batch.items[idx];
         item.status = BatchItemStatus::Running;
-        let (source, name) = (item.source.clone(), item.name.to_string());
-        let per_class = self.play_thresholds.per_class.clone();
+        let (source, name, per_class) =
+            (item.source.clone(), item.name.to_string(), self.play_thresholds.per_class.clone());
         let (req_template, floor) = self.build_predict_request(
             model_id.clone(),
             PredictInput::Dataset { dataset_id: String::new(), image_id: String::new() },
             &per_class,
         );
-        let (iou_bits, target, local_gen) =
-            (self.play_iou.to_bits(), self.play_target, crate::local::generation());
-        let ticket = crate::local::Ticket::take(&self.play_batch.line);
-
+        let (iou_bits, target, local_gen, ticket) = (
+            self.play_iou.to_bits(),
+            self.play_target,
+            crate::local::generation(),
+            crate::local::Ticket::take(&self.play_batch.line),
+        );
         self.fetch(
             cx,
             move |api| {
@@ -693,8 +690,12 @@ impl FoloApp {
                 e2e,
             );
             if s.failed > 0 {
-                let body = format!("{} succeeded · {} failed", s.done, s.failed);
-                self.toast(Tone::Warning, "Batch run finished with errors", Some(body.into()), cx);
+                self.toast(
+                    Tone::Warning,
+                    "Batch run finished with errors",
+                    Some(format!("{} succeeded · {} failed", s.done, s.failed).into()),
+                    cx,
+                );
             }
         }
     }
@@ -708,10 +709,10 @@ impl FoloApp {
         err_title: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let Some(res) = built else {
-            return self.toast(Tone::Neutral, empty_title, Some(empty_body.into()), cx);
-        };
-        self.save_text_export(res, ok_title, err_title, cx);
+        match built {
+            Some(res) => self.save_text_export(res, ok_title, err_title, cx),
+            None => self.toast(Tone::Neutral, empty_title, Some(empty_body.into()), cx),
+        }
     }
 
     pub fn export_play_batch_json(&mut self, cx: &mut Context<Self>) {

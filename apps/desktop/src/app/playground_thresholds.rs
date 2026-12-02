@@ -1,10 +1,10 @@
-//! Playground per-class confidence threshold mutations, cross-model class remapping,
-//! JSON import/copy/export, and calibrated Models -> Playground handoff.
+//! Playground per-class confidence thresholds, JSON import/export, and model calibration handoff.
 
 use std::collections::BTreeMap;
 
 use folo_ui::{Context, Window};
 
+use crate::api::*;
 use crate::screens::playground::{
     MAX_THRESHOLDS_JSON_BYTES, calibration_to_overrides, export_calibration_json, export_filename,
     export_thresholds_json, fmt_threshold, map_per_class_to_classes, parse_thresholds_json, round_conf,
@@ -12,12 +12,10 @@ use crate::screens::playground::{
 use crate::store::Load;
 use crate::ui::*;
 
-use super::playground::PLAY_CONF_FLOOR;
 use super::playground_batch::picked_paths;
-use super::{FoloApp, Route};
+use super::{FoloApp, PLAY_CONF_FLOOR, Route};
 
 impl FoloApp {
-    /// Resolves `(request_conf, request_per_class, request_inclusive, cache_floor)` for a `PredictRequest`.
     pub(crate) fn play_predict_threshold_params(
         &self,
         per_class: &BTreeMap<u32, f32>,
@@ -35,12 +33,10 @@ impl FoloApp {
                 .filter(|v| v.is_finite())
                 .fold(self.play_conf, f32::min)
                 .min(PLAY_CONF_FLOOR);
-            let req_floor = if raw_floor > 0.0 { (raw_floor - 1e-4).max(0.0) } else { 0.0 };
-            (req_floor, None, false, self.play_conf)
+            (if raw_floor > 0.0 { (raw_floor - 1e-4).max(0.0) } else { 0.0 }, None, false, self.play_conf)
         }
     }
 
-    /// Model B's effective per-class confidence overrides mapped from Model A's class list by name.
     pub(crate) fn play_per_class_b(&self) -> BTreeMap<u32, f32> {
         if self.play_thresholds.per_class.is_empty() {
             return BTreeMap::new();
@@ -50,7 +46,6 @@ impl FoloApp {
         map_per_class_to_classes(&self.play_thresholds.per_class, from, to)
     }
 
-    /// Remaps `play_thresholds.per_class` cleanly when Model A switches to `to_model_id`.
     pub(crate) fn remap_play_thresholds_for_model(
         &mut self,
         from_classes: Option<Vec<String>>,
@@ -96,18 +91,15 @@ impl FoloApp {
     }
 
     fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Context<Self>) {
-        self.play_thresholds.import_error = None;
-        self.play_thresholds.import_note = Some(note.clone());
+        (self.play_thresholds.import_error, self.play_thresholds.import_note) = (None, Some(note.clone()));
         self.toast(Tone::Success, title, Some(note.into()), cx);
     }
 
     fn set_threshold_import_error(&mut self, err: String, cx: &mut Context<Self>) {
-        self.play_thresholds.import_error = Some(err);
-        self.play_thresholds.import_note = None;
+        (self.play_thresholds.import_error, self.play_thresholds.import_note) = (Some(err), None);
         cx.notify();
     }
 
-    /// Sets a per-class confidence override for `class_id` (clamped to `[0, 1]`).
     pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Context<Self>) {
         let val = round_conf(conf);
         self.mutate_per_class(cx, |map| {
@@ -119,12 +111,10 @@ impl FoloApp {
         });
     }
 
-    /// Removes the per-class override for `class_id`.
     pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Context<Self>) {
         self.mutate_per_class(cx, |map| map.remove(&class_id).is_some());
     }
 
-    /// Clears all per-class confidence overrides.
     pub fn reset_all_play_class_conf(&mut self, cx: &mut Context<Self>) {
         self.mutate_per_class(cx, |map| {
             let had = !map.is_empty();
@@ -133,7 +123,6 @@ impl FoloApp {
         });
     }
 
-    /// Parses and applies `ThresholdCalibration` or `{ class: conf }` JSON into Playground.
     pub fn apply_play_thresholds_json(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
         self.play_thresh_import_seq += 1;
         let classes: Vec<String> = self.play_shown_model().map(|m| m.classes.clone()).unwrap_or_default();
@@ -167,7 +156,6 @@ impl FoloApp {
         }
     }
 
-    /// Prompts for a `.json` threshold file on disk and imports it into Playground.
     pub fn pick_play_thresholds_file(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.play_thresh_import_seq += 1;
         let (seq, backend_gen, active_model, handle) =
@@ -262,7 +250,6 @@ impl FoloApp {
         self.save_text_export(built, "Exported thresholds JSON", "Threshold export failed", cx);
     }
 
-    /// Opens `model_id` in Playground, optionally carrying calibrated or best-F1 thresholds.
     pub fn open_model_in_playground(
         &mut self,
         model_id: String,
@@ -326,12 +313,11 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Runs `POST /api/val` to compute calibrated per-class confidence thresholds for `model_id`.
     pub fn calibrate_model_thresholds(
         &mut self,
         model_id: String,
         dataset_id: String,
-        split: crate::api::Split,
+        split: Split,
         cx: &mut Context<Self>,
     ) {
         if self.hold_loading || matches!(self.store.calibrations.get(&model_id), Some(Load::Loading)) {
@@ -350,7 +336,7 @@ impl FoloApp {
                 }
                 let res = r.and_then(|opt| {
                     opt.ok_or_else(|| {
-                        crate::api::ApiError::new(
+                        ApiError::new(
                             "not_supported",
                             "This server did not return calibrated thresholds from /api/val.",
                         )
@@ -399,7 +385,7 @@ impl FoloApp {
         let note = format!(
             "global {} · {}",
             fmt_threshold(cal.global.best_conf),
-            counted(cal.per_class.len() as u64, "class", "classes"),
+            counted(cal.per_class.len() as u64, "class", "classes")
         );
         let res = export_calibration_json(&cal, classes).map(|json| (json, note));
         self.copy_json_toast(res, "Copied calibrated thresholds JSON", "Threshold copy failed", cx);

@@ -1,20 +1,56 @@
-//! [`Backend`] for the mock: every call answered from the fixtures and the simulated clock.
+//! [`Backend`] for the mock: every call answered from the fixtures, predictions, and simulated clock.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::api::time;
 use crate::api::*;
-use crate::synth::hash;
+use crate::synth::{Rng, hash};
 
-use super::cloud::{Ended, cloud_providers, no_connection, no_instance, offers_of, secret_hint, unencrypted};
-use super::predictions::fake_predictions;
-use super::throughput::with_reference;
-use super::training::{epoch_line, log_cloud_end};
+use super::cloud::{Ended, cloud_providers};
+use super::training::{epoch_line, log_cloud_end, with_reference};
 use super::{
     CPU_NAME, GPU_NAME, MOCK_NOW, MockBackend, STEP_DT, ensure, err, find_run, find_run_mut, log_line,
     thumb_size,
 };
+
+fn pr_params(ap: f32) -> (f32, f32) {
+    if ap * 7. / 6. <= 1. { (ap * 7. / 6., 6.) } else { (1., ap / (1. - ap).max(1e-3)) }
+}
+
+fn pr_at(r1: f32, k: f32, r: f32) -> f32 {
+    if r > r1 { 0. } else { 1. - (r / r1).powf(k) }
+}
+
+fn scored_box(class: u32, names: &[String], score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox {
+    ScoredBox { class, name: names.get(class as usize).cloned().unwrap_or_default(), score, x1, y1, x2, y2 }
+}
+
+fn fake_predictions(truth: &[BBox], w: u32, h: u32, q: f32, names: &[String], seed: u64) -> Vec<ScoredBox> {
+    let classes = names.len().max(1) as u32;
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::new();
+    for b in truth {
+        if b.class >= classes || rng.f32() > 0.55 + 0.44 * q {
+            continue;
+        }
+        let (bw, bh, j) = (b.x2 - b.x1, b.y2 - b.y1, (1.0 - q) * 0.12 + 0.015);
+        let x1 = (b.x1 + rng.normal() * j * bw).clamp(0.0, w as f32);
+        let y1 = (b.y1 + rng.normal() * j * bh).clamp(0.0, h as f32);
+        let x2 = (b.x2 + rng.normal() * j * bw).clamp(x1 + 1.0, w as f32);
+        let y2 = (b.y2 + rng.normal() * j * bh).clamp(y1 + 1.0, h as f32);
+        let class = if rng.f32() < (1.0 - q) * 0.18 { rng.below(classes) } else { b.class };
+        let score = (0.45 + 0.5 * q * rng.range(0.75, 1.0) + 0.04 * rng.normal()).clamp(0.26, 0.99);
+        out.push(scored_box(class, names, score, [x1, y1, x2, y2]));
+    }
+    let fps = if rng.f32() < (1.0 - q) * 0.9 { 1 + rng.below(2) } else { 0 };
+    for _ in 0..fps {
+        let s = w.min(h) as f32 * rng.range(0.05, 0.15);
+        let (x1, y1, c) = (rng.range(0.0, w as f32 - s), rng.range(0.0, h as f32 - s), rng.below(classes));
+        out.push(scored_box(c, names, rng.range(0.26, 0.48), [x1, y1, x1 + s, y1 + s]));
+    }
+    out
+}
 
 macro_rules! delegate_benches {
     ($(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
@@ -60,6 +96,7 @@ impl Backend for MockBackend {
     fn now(&self) -> i64 {
         self.sim_now()
     }
+
     fn health(&self) -> ApiResult<Health> {
         self.check()?;
         Ok(Health {
@@ -251,16 +288,167 @@ impl Backend for MockBackend {
     }
 
     fn model_eval(&self, id: &str) -> ApiResult<ModelEval> {
-        self.eval_for(id)
+        self.check()?;
+        let m = self.model(id)?;
+        let metrics = m.metrics.unwrap_or(ModelMetrics {
+            map50: 0.5,
+            map50_95: 0.3,
+            precision: 0.5,
+            recall: 0.5,
+            best_f1_conf: None,
+        });
+        let run_ds = self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|f| m.run_id.as_deref() == Some(&*f.run.id))
+            .map(|f| f.run.config.dataset_id.clone());
+        let ds = run_ds
+            .and_then(|id| self.fixture(&id).ok())
+            .or_else(|| self.datasets.iter().find(|d| d.ds.classes == m.classes))
+            .map(|d| &d.ds);
+        let split = if ds.is_some_and(|d| d.splits.val == 0) { Split::Train } else { Split::Val };
+        let images =
+            ds.map_or(800, |d| if split == Split::Val { d.splits.val } else { d.splits.train }) as u32;
+        let split_fallback = (split != Split::Val).then(|| {
+            folo_api::SplitFallback::empty_split(
+                Split::Val,
+                split,
+                ds.map_or("?", |d| &d.name),
+                images as u64,
+            )
+        });
+        let n = m.classes.len();
+        let mut rng = Rng::new(hash(id));
+        let spread: Vec<f32> = (0..n).map(|c| 1.0 + 0.07 * rng.normal() - 0.025 * c as f32).collect();
+        let mean = (spread.iter().sum::<f32>() / n.max(1) as f32).max(1e-3);
+        let per_class: Vec<ClassMetrics> = (0..n as u32)
+            .map(|c| {
+                let d = spread[c as usize] / mean;
+                let ap = (metrics.map50 * d).min(0.995);
+                let (r1, k) = pr_params(ap);
+                let (recall, precision) = (1..=200)
+                    .map(|i| (i as f32 / 200., pr_at(r1, k, i as f32 / 200.)))
+                    .max_by(|a, b| {
+                        (2. * a.0 * a.1 / (a.0 + a.1).max(1e-6))
+                            .total_cmp(&(2. * b.0 * b.1 / (b.0 + b.1).max(1e-6)))
+                    })
+                    .unwrap_or((metrics.recall, metrics.precision));
+                ClassMetrics {
+                    class: c,
+                    map50: ap,
+                    map50_95: (metrics.map50_95 * d).min(0.99),
+                    precision,
+                    recall,
+                }
+            })
+            .collect();
+        let pr = per_class
+            .iter()
+            .map(|cm| {
+                let (r1, k) = pr_params(cm.map50);
+                let mut recall: Vec<f32> =
+                    (0..=100).map(|i| i as f32 / 100.).take_while(|&r| r == 0. || r < r1).collect();
+                recall.push(r1);
+                let precision = recall.iter().map(|&r| if r >= r1 { 0. } else { pr_at(r1, k, r) }).collect();
+                PrCurve { class: cm.class, recall, precision, ap50: cm.map50 }
+            })
+            .collect();
+        let mut confusion = vec![vec![0u32; n + 1]; n + 1];
+        for t in 0..n {
+            let count = 900 + rng.below(500);
+            let hit = (count as f32 * per_class[t].recall) as u32;
+            confusion[t][t] = hit;
+            let mut left = count - hit;
+            for (p, cell) in confusion[t].iter_mut().enumerate().take(n) {
+                if p != t {
+                    let share = (left as f32 * rng.range(0.05, 0.25)) as u32;
+                    *cell += share;
+                    left -= share;
+                }
+            }
+            confusion[t][n] = left;
+            confusion[n][t] = (count as f32 * (1.0 - per_class[t].precision) * 0.6) as u32;
+        }
+        Ok(ModelEval {
+            pr,
+            confusion,
+            per_class,
+            images,
+            best_f1_conf: metrics.best_f1_conf,
+            dataset_id: ds.map(|d| d.id.clone()),
+            dataset_name: ds.map(|d| d.name.clone()),
+            split: Some(split),
+            split_fallback,
+            confusion_conf: Some(0.25),
+            confusion_iou: Some(0.45),
+        })
     }
+
     fn val_thresholds(
         &self,
-        m: &str,
-        d: &str,
-        s: Split,
+        model_id: &str,
+        dataset_id: &str,
+        split: Split,
     ) -> ApiResult<Option<folo_vision::ThresholdCalibration>> {
-        self.val_thresholds_for(m, d, s)
+        self.check()?;
+        let ds = self.fixture(dataset_id)?;
+        let images = match split {
+            Split::Train => ds.ds.splits.train,
+            Split::Val => ds.ds.splits.val,
+            Split::Test => ds.ds.splits.test,
+        };
+        ensure!(
+            images > 0,
+            err("invalid_dataset", format!("Dataset '{}' has no {} images", ds.ds.name, split.as_str()))
+        );
+        let (m, ev) = (self.model(model_id)?, self.model_eval(model_id)?);
+        let r3 = |v: f32| (v * 1000.0).round() / 1000.0;
+        let r4 = |v: f32| (v * 10000.0).round() / 10000.0;
+        let f1_of = |p: f32, r: f32| if p + r > 0.0 { r4(2.0 * p * r / (p + r)) } else { 0.0 };
+        let base_conf = m.metrics.and_then(|mm| mm.best_f1_conf).unwrap_or(0.35).clamp(0.05, 0.95);
+        let seed = hash(model_id) ^ hash(dataset_id);
+        let per_class: Vec<folo_vision::ClassThreshold> = ev
+            .per_class
+            .iter()
+            .map(|c| {
+                let jitter =
+                    ((hash(&format!("{seed}:{}:{}", c.class, split.as_str())) % 17) as f32 - 8.0) * 0.015;
+                let (precision, recall) = (c.precision.clamp(0.0, 1.0), c.recall.clamp(0.0, 1.0));
+                let truths = ((images.max(1) * 2) / ev.per_class.len().max(1) as u64).max(1);
+                let preds = ((truths as f32) * (recall / precision.max(0.05))).round().max(0.0) as u64;
+                folo_vision::ClassThreshold {
+                    class: c.class,
+                    best_conf: r3((base_conf + jitter).clamp(0.05, 0.95)),
+                    best_f1: f1_of(precision, recall),
+                    precision,
+                    recall,
+                    truths,
+                    preds,
+                }
+            })
+            .collect();
+        let macro_f1 = if per_class.is_empty() {
+            0.0
+        } else {
+            r4(per_class.iter().map(|c| c.best_f1).sum::<f32>() / per_class.len() as f32)
+        };
+        let (gp, gr) =
+            m.metrics.map_or((0.0, 0.0), |mm| (mm.precision.clamp(0.0, 1.0), mm.recall.clamp(0.0, 1.0)));
+        let global = if per_class.is_empty() {
+            folo_vision::OperatingPoint::default()
+        } else {
+            folo_vision::OperatingPoint {
+                best_conf: r3(base_conf),
+                best_f1: f1_of(gp, gr),
+                precision: gp,
+                recall: gr,
+            }
+        };
+        Ok(Some(folo_vision::ThresholdCalibration { global, per_class, macro_f1 }))
     }
+
     fn model_arch(&self, id: &str) -> ApiResult<Option<String>> {
         self.check()?;
         Ok(self.model_archs.lock().unwrap().get(id).cloned())
@@ -491,140 +679,120 @@ impl Backend for MockBackend {
     }
 
     fn connect_cloud(&self, req: &ConnectCloud) -> ApiResult<CloudConnection> {
-        self.check()?;
-        let provider = cloud_providers().into_iter().find(|p| p.id == req.provider).ok_or_else(|| {
-            err("provider_not_found", format!("No cloud provider {}", req.provider))
-                .with_hint("GET /api/cloud/providers lists them.")
-        })?;
-        let val = |k: &str| req.values.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
-        if let Some(f) = provider.fields.iter().find(|f| f.required && val(&f.key).is_none()) {
-            return Err(err("invalid_body", format!("{} is missing", f.label)));
-        }
-        if provider.fields.iter().any(|f| f.secret && val(&f.key).is_some_and(|v| v.contains("bad"))) {
-            return Err(err("cloud_auth_failed", format!("{} rejected these credentials", provider.name))
-                .with_hint("Check that the key is current and allowed to manage pods."));
-        }
-        let now = time::format(self.sim_now());
-        let url = val("url").map(str::to_string);
-        let mut conns = self.connections.lock().unwrap();
-        let base = if req.name.trim().is_empty() { provider.name.clone() } else { req.name.trim().into() };
-        let name = (1..)
-            .map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") })
-            .find(|n| !conns.iter().any(|c| &c.name == n))
-            .unwrap_or(base);
-        let conn = CloudConnection {
-            id: format!("cc_{:04x}", hash(&format!("{name}{}", conns.len())) & 0xFFFF),
-            provider: provider.id.clone(),
-            name,
-            created: now.clone(),
-            status: CloudConnectionStatus::Ok,
-            account: Some(match &url {
-                Some(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
-                None => "you@example.com".into(),
-            }),
-            balance_usd: provider.provisions.then_some(42.17),
-            error: None,
-            note: url.as_deref().filter(|u| unencrypted(u)).map(|_| {
-                "Unencrypted http://: the token and the data cross the network in the clear. Use https:// (a TLS proxy or a tunnel).".into()
-            }),
-            checked: Some(now),
-            values: provider
-                .fields
-                .iter()
-                .filter_map(|f| val(&f.key).map(|v| (f.key.clone(), if f.secret { secret_hint(v) } else { v.into() })))
-                .collect(),
-        };
-        conns.push(conn.clone());
-        Ok(conn)
+        self.connect_cloud_impl(req)
     }
 
     fn check_cloud(&self, id: &str) -> ApiResult<CloudConnection> {
-        self.check()?;
-        let mut conns = self.connections.lock().unwrap();
-        let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| no_connection(id))?;
-        c.checked = Some(time::format(self.sim_now()));
-        Ok(c.clone())
+        self.check_cloud_impl(id)
     }
 
     fn disconnect_cloud(&self, id: &str) -> ApiResult<()> {
-        self.check()?;
-        let name = self.connection(id)?.name;
-        let in_use = self.runs.lock().unwrap().iter().any(|f| {
-            f.cloud.as_ref().is_some_and(|s| s.base.connection_id == id)
-                && (Self::snapshot(f).status.is_active()
-                    || f.cloud
-                        .as_ref()
-                        .and_then(|s| s.instance(&f.run.id))
-                        .is_some_and(|i| i.status.is_alive()))
-        });
-        if in_use {
-            return Err(err("connection_in_use", format!("{name} has a live instance or an active run"))
-                .with_hint("Terminate its instances in Settings › Cloud, or wait for its runs to end."));
-        }
-        self.connections.lock().unwrap().retain(|c| c.id != id);
-        Ok(())
+        self.disconnect_cloud_impl(id)
     }
 
     fn cloud_offers(&self, connection: &str, _refresh: bool) -> ApiResult<CloudOfferList> {
-        self.check()?;
-        Ok(CloudOfferList {
-            offers: offers_of(&self.connection(connection)?)?,
-            fetched: time::format(self.sim_now()),
-        })
+        self.cloud_offers_impl(connection)
     }
 
     fn cloud_instances(&self) -> ApiResult<Vec<CloudInstance>> {
-        self.check()?;
-        Self::take_fault(&self.faults.fail_instances)?;
-        self.list_or_empty("instances", || {
-            let week_ago = time::format(self.sim_now() - 7 * 86_400);
-            let mut list: Vec<CloudInstance> = self
-                .runs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|f| f.cloud.as_ref().map(|s| (s, &f.run.id)))
-                .flat_map(|(s, id)| s.instance(id).into_iter().chain(s.prior_instances(id)))
-                .filter(|i| i.ended.as_ref().is_none_or(|e| *e >= week_ago))
-                .collect();
-            list.sort_by(|a, b| {
-                b.status.is_alive().cmp(&a.status.is_alive()).then(b.created.cmp(&a.created))
-            });
-            list
-        })
+        self.cloud_instances_impl()
     }
 
     fn terminate_instance(&self, id: &str) -> ApiResult<CloudInstance> {
-        self.check()?;
-        let mut runs = self.runs.lock().unwrap();
-        let f = runs
-            .iter_mut()
-            .find(|f| f.cloud.as_ref().is_some_and(|s| s.base.instance_id.as_deref() == Some(id)))
-            .ok_or_else(|| no_instance(id))?;
-        let run_id = f.run.id.clone();
-        if let Some(sim) =
-            f.cloud.as_mut().filter(|s| s.instance(&run_id).is_some_and(|i| i.status.is_alive()))
-        {
-            let now = sim.elapsed();
-            sim.release_error = None;
-            if sim.released_by(now).is_none() {
-                super::training::log_cloud_end_at(f, now);
-                let sim = f.cloud.as_mut().unwrap();
-                sim.ended = Some((sim.ended.map_or(now, |(e, _)| e.min(now)), Ended::InstanceLost));
-                sim.lost_at = Some(now);
-                let t = sim.at(now);
-                f.logs.push(log_line(
-                    t,
-                    LogLevel::Error,
-                    format!("cloud: instance {id} was terminated by hand"),
-                ));
-            }
-        }
-        f.cloud.as_ref().and_then(|s| s.instance(&run_id)).ok_or_else(|| no_instance(id))
+        self.terminate_instance_impl(id)
     }
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
-        let r = self.predict_for(req);
+        let r = (|| {
+            self.check()?;
+            let m = self.model(&req.model_id)?;
+            let q = m.metrics.as_ref().map_or(0.5, |m| m.map50_95 / 0.8).clamp(0.1, 1.0);
+            let (w, h, raw, seed) = match &req.input {
+                PredictInput::Dataset { dataset_id, image_id } => {
+                    let im = self
+                        .fixture(dataset_id)?
+                        .images
+                        .iter()
+                        .find(|im| &im.id == image_id)
+                        .ok_or_else(|| err("image_not_found", format!("No image {image_id}")))?;
+                    let p = fake_predictions(
+                        &im.boxes,
+                        im.width,
+                        im.height,
+                        q,
+                        &m.classes,
+                        hash(image_id) ^ hash(&m.id),
+                    );
+                    (im.width, im.height, p, hash(image_id))
+                }
+                PredictInput::File { name, bytes } => {
+                    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                        .ok_or_else(|| {
+                            err("unsupported_image", format!("Could not decode {name}"))
+                                .with_hint("FOLO reads JPEG and PNG images.")
+                        })?;
+                    let seed = bytes.iter().step_by(97).fold(hash(name), |h, &b| h.rotate_left(5) ^ b as u64);
+                    let mut rng = Rng::new(seed);
+                    let (n, s) = (2 + rng.below(4), w.min(h) as f32);
+                    let p = (0..n)
+                        .map(|_| {
+                            let bw = rng.range(0.12, 0.32) * s;
+                            let bh = bw * rng.range(0.7, 1.4);
+                            let (x1, y1) =
+                                (rng.range(0.0, w as f32 - bw), rng.range(0.0, (h as f32 - bh).max(1.0)));
+                            scored_box(
+                                rng.below(m.classes.len() as u32),
+                                &m.classes,
+                                rng.range(0.3, 0.92),
+                                [x1, y1, x1 + bw, (y1 + bh).min(h as f32)],
+                            )
+                        })
+                        .collect();
+                    (w, h, p, seed)
+                }
+            };
+            let mut boxes: Vec<ScoredBox> = raw
+                .into_iter()
+                .filter(|b| {
+                    let t = req
+                        .per_class_conf
+                        .as_ref()
+                        .and_then(|m| m.get(&b.class).copied())
+                        .unwrap_or(req.conf);
+                    if req.conf_inclusive { b.score >= t } else { b.score > t }
+                })
+                .collect();
+            boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
+            boxes.truncate(req.max_det as usize);
+            let scale = match m.arch.as_str() {
+                "folo-n" => 1.0,
+                "folo-s" => 1.7,
+                "folo-m" => 3.1,
+                _ => 5.4,
+            } * (m.imgsz as f32 / 640.0).powi(2);
+            let mut rng = Rng::new(seed ^ 0x71);
+            let (pre, inf, post) = (
+                0.62 + 0.1 * rng.f32(),
+                2.9 * scale * (1.0 + 0.05 * rng.normal()),
+                0.14 + 0.02 * boxes.len() as f32,
+            );
+            Ok(PredictResponse {
+                model_id: m.id.clone(),
+                image: ImageSize { width: w, height: h },
+                boxes,
+                timing: Timing {
+                    preprocess_ms: pre as f64,
+                    inference_ms: inf as f64,
+                    postprocess_ms: post as f64,
+                    total_ms: (pre + inf + post) as f64,
+                },
+                device: "gpu:0".into(),
+                cold: false,
+            })
+        })();
         self.hold_point("predict");
         r
     }
