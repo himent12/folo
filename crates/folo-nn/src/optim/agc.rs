@@ -17,7 +17,7 @@
 
 use folo_core::{DType, Tensor, no_grad};
 
-use super::cpu_fast;
+use super::cpu_fast_disjoint;
 use super::simd::{scale_slice_f64, sum_sq_f64_slice};
 use crate::{Error, Result};
 
@@ -77,12 +77,9 @@ fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps:
     let unit_len = w.len() / num_units;
     debug_assert_eq!(unit_len * num_units, w.len());
 
-    let mut clipped = 0usize;
-    let mut max_ratio = 0.0f64;
-
+    let (mut clipped, mut max_ratio) = (0usize, 0.0f64);
     for (wu, gu) in w.chunks_exact(unit_len).zip(g.chunks_exact_mut(unit_len)) {
-        let w_norm = sum_sq_f64_slice(wu).sqrt();
-        let g_norm = sum_sq_f64_slice(gu).sqrt();
+        let (w_norm, g_norm) = (sum_sq_f64_slice(wu).sqrt(), sum_sq_f64_slice(gu).sqrt());
         if !w_norm.is_finite() || !g_norm.is_finite() {
             max_ratio = f64::NAN;
             continue;
@@ -100,12 +97,10 @@ fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps:
         }
         let max_norm = clip_factor * w_star;
         if g_norm > max_norm {
-            let scale = max_norm / g_norm;
-            scale_slice_f64(gu, scale);
+            scale_slice_f64(gu, max_norm / g_norm);
             clipped += 1;
         }
     }
-
     AgcStats { clipped_units: clipped, total_units: num_units, max_ratio }
 }
 
@@ -149,10 +144,9 @@ pub fn clip_grad_agc_tensor(param: &Tensor, grad: &Tensor, clip_factor: f64, eps
     let num_units = if dims.len() >= 2 { dims[0] } else { 1 };
     let _g = no_grad();
 
-    if cpu_fast(&[grad]) && param.device().is_cpu() && !param.same_storage(grad) {
-        let stats = param
-            .with_f32_slice(|ws| grad.update_f32(|gs| agc_slices(ws, gs, num_units, clip_factor, eps)))??;
-        return Ok(stats);
+    if cpu_fast_disjoint(&[grad], param) {
+        return Ok(param
+            .with_f32_slice(|ws| grad.update_f32(|gs| agc_slices(ws, gs, num_units, clip_factor, eps)))??);
     }
 
     // Aliased CPU storage, non-contiguous tensor, or device tensor: evaluate exact f64 per-unit norms on host
@@ -161,8 +155,7 @@ pub fn clip_grad_agc_tensor(param: &Tensor, grad: &Tensor, clip_factor: f64, eps
     let mut g_vec = grad.to_vec::<f32>()?;
     let stats = agc_slices(&w_vec, &mut g_vec, num_units, clip_factor, eps);
     if stats.clipped_units > 0 {
-        let updated = Tensor::from_vec(g_vec, grad.shape().clone())?.to_device(grad.device())?;
-        grad.copy_from(&updated)?;
+        grad.copy_from(&Tensor::from_vec(g_vec, grad.shape().clone())?.to_device(grad.device())?)?;
     }
     Ok(stats)
 }
@@ -175,23 +168,14 @@ mod tests {
 
     #[test]
     fn agc_exact_per_unit_math_and_floor() {
-        // 2 output units of length 3:
-        // Unit 0: w = [3, 4, 0] (||w|| = 5), g = [6, 8, 0] (||g|| = 10), ratio = 2.0 > clip = 0.1
-        //   -> target ||g|| = 0.1 * 5 = 0.5 -> scale = 0.05 -> g' = [0.3, 0.4, 0.0].
-        // Unit 1: w = [0, 0, 0] (||w|| = 0 -> w* = eps = 1e-2), g = [0, 3e-4, 4e-4] (||g|| = 5e-4)
-        //   -> max_norm = 0.1 * 1e-2 = 1e-3 >= 5e-4 -> UNCHANGED!
         let w = Tensor::from_slice(&[3.0f32, 4.0, 0.0, 0.0, 0.0, 0.0], [2, 3]).unwrap();
         let g = Tensor::from_slice(&[6.0f32, 8.0, 0.0, 0.0, 3e-4, 4e-4], [2, 3]).unwrap();
         let stats = clip_grad_agc_tensor(&w, &g, 0.1, 1e-2).unwrap();
-        assert_eq!(stats.clipped_units, 1);
-        assert_eq!(stats.total_units, 2);
+        assert_eq!((stats.clipped_units, stats.total_units), (1, 2));
         assert!((stats.max_ratio - 2.0).abs() < 1e-12);
         let gv = g.to_vec::<f32>().unwrap();
-        assert!((gv[0] - 0.3).abs() < 1e-6);
-        assert!((gv[1] - 0.4).abs() < 1e-6);
-        assert_eq!(gv[2], 0.0);
-        assert_eq!(gv[4], 3e-4);
-        assert_eq!(gv[5], 4e-4);
+        assert!((gv[0] - 0.3).abs() < 1e-6 && (gv[1] - 0.4).abs() < 1e-6 && gv[2] == 0.0);
+        assert_eq!((gv[4], gv[5]), (3e-4, 4e-4));
     }
 
     #[test]
@@ -199,46 +183,36 @@ mod tests {
         let mut rng = Rng::seed(42);
         let w4 = Tensor::rand_uniform([4, 2, 3, 3], -1.0, 1.0, &mut rng).requires_grad_();
         let b1 = Tensor::zeros([4]).requires_grad_();
-        let g_w4 = Tensor::from_vec(vec![10.0f32; 4 * 2 * 3 * 3], [4, 2, 3, 3]).unwrap();
-        let g_b1 = Tensor::from_vec(vec![10.0f32; 4], [4]).unwrap();
-
         let mut grads = Grads::default();
-        grads.insert(&w4, g_w4);
-        grads.insert(&b1, g_b1);
+        grads.insert(&w4, Tensor::from_vec(vec![10.0f32; 4 * 2 * 3 * 3], [4, 2, 3, 3]).unwrap());
+        grads.insert(&b1, Tensor::from_vec(vec![10.0f32; 4], [4]).unwrap());
 
         let mut acc = GradAccumulator::new(&[w4.clone(), b1.clone()]);
         acc.add(&grads).unwrap();
         let stats = acc.clip_grad_agc(0.01, 1e-3, true).unwrap();
-        assert_eq!(stats.total_units, 4, "1D bias skipped when skip_1d=true");
-        assert_eq!(stats.clipped_units, 4);
-        // Bias gradient untouched:
+        assert_eq!((stats.total_units, stats.clipped_units), (4, 4));
         assert_eq!(acc.grad(&b1).unwrap().to_vec::<f32>().unwrap(), vec![10.0; 4]);
-        // Each conv output channel unit has ||g_i|| <= 0.01 * max(||w_i||, 1e-3):
-        let wv = w4.to_vec::<f32>().unwrap();
-        let gv = acc.grad(&w4).unwrap().to_vec::<f32>().unwrap();
+        let (wv, gv) = (w4.to_vec::<f32>().unwrap(), acc.grad(&w4).unwrap().to_vec::<f32>().unwrap());
         for c in 0..4 {
             let wn = sum_sq_f64_slice(&wv[c * 18..(c + 1) * 18]).sqrt().max(1e-3);
             let gn = sum_sq_f64_slice(&gv[c * 18..(c + 1) * 18]).sqrt();
             assert!((gn - 0.01 * wn).abs() < 1e-5 * wn, "unit {c}: gn={gn} vs {}", 0.01 * wn);
         }
 
-        // With skip_1d=false on a fresh copy, all 5 units (4 conv channels + 1 bias unit) are clipped.
         let mut acc2 = GradAccumulator::new(&[w4.clone(), b1.clone()]);
         acc2.add(&grads).unwrap();
         let stats2 = acc2.clip_grad_agc(0.01, 1e-3, false).unwrap();
-        assert_eq!(stats2.total_units, 5);
-        assert_eq!(stats2.clipped_units, 5);
+        assert_eq!((stats2.total_units, stats2.clipped_units), (5, 5));
         let bn = sum_sq_f64_slice(&acc2.grad(&b1).unwrap().to_vec::<f32>().unwrap()).sqrt();
         assert!((bn - 1e-5).abs() < 1e-8);
     }
 
     #[test]
     fn agc_extreme_scales_nonfinite_aliasing_and_validation() {
-        // Extreme f32::MAX/4 gradient with tiny weight -> subnormal scale handled cleanly without NaN.
+        // Extreme f32 gradient with tiny weight -> subnormal scale handled cleanly without NaN.
         let w_tiny = Tensor::from_slice(&[1e-20f32, 0.0], [1, 2]).unwrap();
         let g_huge = Tensor::from_slice(&[1e35f32, 0.0], [1, 2]).unwrap();
-        let st = clip_grad_agc_tensor(&w_tiny, &g_huge, 0.01, 0.0).unwrap();
-        assert_eq!(st.clipped_units, 1);
+        assert_eq!(clip_grad_agc_tensor(&w_tiny, &g_huge, 0.01, 0.0).unwrap().clipped_units, 1);
         let gv = g_huge.to_vec::<f32>().unwrap();
         assert!(gv[0].is_finite() && (gv[0] - 1e-22).abs() < 1e-25, "got {gv:?}");
 
@@ -246,16 +220,13 @@ mod tests {
         let w = Tensor::from_slice(&[1.0f32, 0.0, 1.0, 0.0], [2, 2]).unwrap();
         let g = Tensor::from_slice(&[f32::INFINITY, 1.0, 100.0, 0.0], [2, 2]).unwrap();
         let st_nf = clip_grad_agc_tensor(&w, &g, 0.1, 1e-3).unwrap();
-        assert_eq!(st_nf.clipped_units, 1, "finite unit 1 still clipped");
-        assert!(st_nf.max_ratio.is_nan());
+        assert!(st_nf.clipped_units == 1 && st_nf.max_ratio.is_nan());
         let gv_nf = g.to_vec::<f32>().unwrap();
-        assert!(gv_nf[0].is_infinite(), "non-finite unit untouched");
-        assert!((gv_nf[2] - 0.1).abs() < 1e-6);
+        assert!(gv_nf[0].is_infinite() && (gv_nf[2] - 0.1).abs() < 1e-6);
 
         // Aliased storage (param == grad) does not deadlock and clips cleanly.
         let aliased = Tensor::from_slice(&[3.0f32, 4.0], [1, 2]).unwrap();
-        let st_al = clip_grad_agc_tensor(&aliased, &aliased, 0.5, 1e-3).unwrap();
-        assert_eq!(st_al.clipped_units, 1);
+        assert_eq!(clip_grad_agc_tensor(&aliased, &aliased, 0.5, 1e-3).unwrap().clipped_units, 1);
         let av = aliased.to_vec::<f32>().unwrap();
         assert!((av[0] - 1.5).abs() < 1e-6 && (av[1] - 2.0).abs() < 1e-6);
 
@@ -263,37 +234,31 @@ mod tests {
         let wz = Tensor::zeros([2, 2]);
         let gz = Tensor::from_slice(&[3.0f32, 4.0, 0.0, 0.0], [2, 2]).unwrap();
         let st_z = clip_grad_agc_tensor(&wz, &gz, 0.01, 0.0).unwrap();
-        assert_eq!(st_z.clipped_units, 1);
-        assert!(st_z.max_ratio.is_infinite() && st_z.max_ratio.is_sign_positive());
+        assert!(st_z.clipped_units == 1 && st_z.max_ratio.is_infinite() && st_z.max_ratio.is_sign_positive());
         assert_eq!(gz.to_vec::<f32>().unwrap(), vec![0.0; 4]);
         let st_zz = clip_grad_agc_tensor(&wz, &gz, 0.01, 0.0).unwrap();
-        assert_eq!(st_zz.clipped_units, 0);
-        assert_eq!(st_zz.max_ratio, 0.0);
+        assert_eq!((st_zz.clipped_units, st_zz.max_ratio), (0, 0.0));
 
         // NaN weight leaves unit untouched and propagates NaN to max_ratio.
         let w_nan = Tensor::from_slice(&[f32::NAN, 1.0], [1, 2]).unwrap();
         let g_ok = Tensor::from_slice(&[10.0f32, 0.0], [1, 2]).unwrap();
         let st_wn = clip_grad_agc_tensor(&w_nan, &g_ok, 0.1, 1e-3).unwrap();
-        assert_eq!(st_wn.clipped_units, 0);
-        assert!(st_wn.max_ratio.is_nan());
+        assert!(st_wn.clipped_units == 0 && st_wn.max_ratio.is_nan());
         assert_eq!(g_ok.to_vec::<f32>().unwrap(), vec![10.0, 0.0]);
 
         // Non-contiguous (transposed) tensors match contiguous per-unit AGC.
         let w_nc = Tensor::from_slice(&[3.0f32, 0.0, 4.0, 0.0], [2, 2]).unwrap().t().unwrap();
         let g_nc = Tensor::from_slice(&[6.0f32, 0.0, 8.0, 0.0], [2, 2]).unwrap().t().unwrap();
-        let st_nc = clip_grad_agc_tensor(&w_nc, &g_nc, 0.1, 1e-3).unwrap();
-        assert_eq!(st_nc.clipped_units, 1);
+        assert_eq!(clip_grad_agc_tensor(&w_nc, &g_nc, 0.1, 1e-3).unwrap().clipped_units, 1);
         let gv_nc = g_nc.to_vec::<f32>().unwrap();
         assert!((gv_nc[0] - 0.3).abs() < 1e-6 && (gv_nc[1] - 0.4).abs() < 1e-6);
 
         // Zero-length tensor and invalid parameters.
         let empty = Tensor::zeros([0, 4]);
         assert_eq!(clip_grad_agc_tensor(&empty, &empty, 0.01, 1e-3).unwrap(), AgcStats::default());
-        assert!(clip_grad_agc_tensor(&w, &w, 0.0, 1e-3).is_err());
-        assert!(clip_grad_agc_tensor(&w, &w, -0.1, 1e-3).is_err());
-        assert!(clip_grad_agc_tensor(&w, &w, f64::NAN, 1e-3).is_err());
-        assert!(clip_grad_agc_tensor(&w, &w, 0.01, -1e-3).is_err());
-        assert!(clip_grad_agc_tensor(&w, &w, 0.01, f64::INFINITY).is_err());
+        for (cf, eps) in [(0.0, 1e-3), (-0.1, 1e-3), (f64::NAN, 1e-3), (0.01, -1e-3), (0.01, f64::INFINITY)] {
+            assert!(clip_grad_agc_tensor(&w, &w, cf, eps).is_err());
+        }
         assert!(clip_grad_agc_tensor(&w, &Tensor::zeros([2, 3]), 0.01, 1e-3).is_err());
     }
 }
