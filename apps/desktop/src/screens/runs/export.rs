@@ -4,7 +4,7 @@
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{RunDivExt, hwrap, vstack};
+use super::{RunDivExt, hwrap, mono_sm, vstack};
 use crate::api::{
     BestEpoch, ClassMetrics, Dataset, Epoch, Loss, Model, ModelSource, ResolvedTrain, Run, RunStatus,
     TrainConfig,
@@ -196,13 +196,10 @@ pub fn build_run_metrics_json(
         best_f1_conf: Option<f32>,
     }
     #[derive(serde::Serialize)]
-    struct ClassExport {
-        class: u32,
+    struct ClassExport<'a> {
         name: String,
-        map50: f32,
-        map50_95: f32,
-        precision: f32,
-        recall: f32,
+        #[serde(flatten)]
+        m: &'a ClassMetrics,
     }
     #[derive(serde::Serialize)]
     struct EpochExport<'a> {
@@ -210,7 +207,7 @@ pub fn build_run_metrics_json(
         duration_s: f64,
         train_loss: &'a Loss,
         val: ValExport,
-        per_class: Vec<ClassExport>,
+        per_class: Vec<ClassExport<'a>>,
     }
     #[derive(serde::Serialize)]
     struct Payload<'a> {
@@ -256,14 +253,7 @@ pub fn build_run_metrics_json(
                     .val
                     .per_class
                     .iter()
-                    .map(|c| ClassExport {
-                        class: c.class,
-                        name: class_name(classes, c.class),
-                        map50: c.map50,
-                        map50_95: c.map50_95,
-                        precision: c.precision,
-                        recall: c.recall,
-                    })
+                    .map(|m| ClassExport { name: class_name(classes, m.class), m })
                     .collect(),
             })
             .collect(),
@@ -297,6 +287,19 @@ fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) {
     }
 }
 
+fn resolve_cli_path(
+    path: Option<&str>,
+    tag: &str,
+    fallback: impl FnOnce() -> (String, Option<String>),
+) -> (String, Option<String>, Option<String>) {
+    if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+        let (arg, note) = quote_or_note(p, tag);
+        return (arg, None, note);
+    }
+    let (arg, placeholder) = fallback();
+    (arg, placeholder, None)
+}
+
 /// Builds shell-safe `folo val` and `folo predict` commands for a run's saved checkpoint.
 pub fn build_checkpoint_cli(
     r: &Run,
@@ -305,39 +308,29 @@ pub fn build_checkpoint_cli(
     eval_split: &str,
 ) -> Option<CheckpointCliBundle> {
     let _mid = r.model_id.as_deref()?;
-    let (mut model_placeholder, mut model_quote_note) = (None, None);
-    let model_arg = if let Some(path) = model.and_then(|m| m.path.as_deref()).filter(|p| !p.trim().is_empty())
-    {
-        let (arg, note) = quote_or_note(path, "<model>");
-        model_quote_note = note;
-        arg
-    } else if let Some(m) = model.filter(|m| m.source == Some(ModelSource::Published))
-        && let Some(q) = folo_api::json::quote_path(&m.id)
-    {
-        q
-    } else {
-        let fallback = model
-            .map(|m| m.name.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() });
-        model_placeholder = Some(format!("{fallback}.folo"));
-        "<model>".into()
-    };
-    let (mut data_placeholder, mut data_quote_note) = (None, None);
-    let data_arg = if let Some(path) = dataset.map(|d| d.path.as_str()).filter(|p| !p.trim().is_empty()) {
-        let (arg, note) = quote_or_note(path, "<dataset>");
-        data_quote_note = note;
-        arg
-    } else {
-        let ds_label = r
-            .dataset
-            .as_ref()
-            .map(|d| d.name.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&r.config.dataset_id);
-        data_placeholder = Some(ds_label.into());
-        "<dataset>".into()
-    };
+    let (model_arg, model_placeholder, model_quote_note) =
+        resolve_cli_path(model.and_then(|m| m.path.as_deref()), "<model>", || {
+            if let Some(m) = model.filter(|m| m.source == Some(ModelSource::Published))
+                && let Some(q) = folo_api::json::quote_path(&m.id)
+            {
+                return (q, None);
+            }
+            let fb = model
+                .map(|m| m.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() });
+            ("<model>".into(), Some(format!("{fb}.folo")))
+        });
+    let (data_arg, data_placeholder, data_quote_note) =
+        resolve_cli_path(dataset.map(|d| d.path.as_str()), "<dataset>", || {
+            let ds = r
+                .dataset
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&r.config.dataset_id);
+            ("<dataset>".into(), Some(ds.into()))
+        });
     let split = if eval_split == "train" { " --split train" } else { "" };
     Some(CheckpointCliBundle {
         val: format!("folo val --model {model_arg} --data {data_arg}{split}"),
@@ -351,23 +344,14 @@ pub fn build_checkpoint_cli(
 
 impl FoloApp {
     pub(crate) fn run_classes(&self, r: &Run) -> Vec<String> {
+        let non_empty = |v: &[String]| (!v.is_empty()).then(|| v.to_vec());
         r.dataset
             .as_ref()
-            .filter(|d| !d.classes.is_empty())
-            .map(|d| d.classes.clone())
+            .and_then(|d| non_empty(&d.classes))
             .or_else(|| {
-                r.model_id
-                    .as_deref()
-                    .and_then(|mid| self.store.model(mid))
-                    .filter(|m| !m.classes.is_empty())
-                    .map(|m| m.classes.clone())
+                r.model_id.as_deref().and_then(|id| self.store.model(id)).and_then(|m| non_empty(&m.classes))
             })
-            .or_else(|| {
-                self.store
-                    .dataset_summary(&r.config.dataset_id)
-                    .filter(|d| !d.classes.is_empty())
-                    .map(|d| d.classes.clone())
-            })
+            .or_else(|| self.store.dataset_summary(&r.config.dataset_id).and_then(|d| non_empty(&d.classes)))
             .unwrap_or_default()
     }
 
@@ -612,12 +596,7 @@ impl FoloApp {
                                 .pad_xy(10., 8.)
                                 .rounded(px(radius::MD))
                                 .surface(t.bg_inset, t.line_subtle)
-                                .child(
-                                    text(ty::SM, t.text_primary)
-                                        .font_family(crate::theme::MONO)
-                                        .whitespace_normal()
-                                        .child(cmd),
-                                ),
+                                .child(mono_sm(t.text_primary, cmd).whitespace_normal()),
                         )
                         .when_some(hint, |d, h| {
                             d.child(text(ty::XS, t.text_tertiary).whitespace_normal().child(h))

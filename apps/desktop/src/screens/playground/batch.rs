@@ -1,22 +1,15 @@
-//! Playground multi-image / folder batch state, folder scanner, and compact filmstrip UI.
+//! Playground multi-image / folder batch state, folder scanner, and QA filter logic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use folo_ui::{Context, SharedString};
 
-use super::thresholds::{filter_detections_with_per_class, thresholds_match};
-use super::{BtnState, between, col, opt_tip, row, surface};
+use super::thresholds::{effective_conf, filter_detections_with_per_class, thresholds_match};
 use crate::api::{ApiError, ApiResult, PredictResponse};
-use crate::app::{FoloApp, act};
-use crate::controls::Btn;
-use crate::theme::{Theme, alpha, radius, ty};
-use crate::ui::*;
+use crate::app::FoloApp;
 
 /// Maximum image files loaded from a single folder pick to keep UI responsive.
 pub const MAX_BATCH_FILES: usize = 500;
@@ -56,6 +49,29 @@ pub enum PlayBatchSource {
 /// Fast 64-bit FNV-1a fingerprint of raw file bytes so in-place file replacements invalidate caches.
 pub fn bytes_fingerprint(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+/// Active QA filter on the Playground batch filmstrip and Batch Summary CSV export.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BatchQaFilter {
+    #[default]
+    All,
+    /// Completed fresh images with at least one detection above the active confidence/class filter.
+    WithDetections,
+    /// Completed fresh images with zero detections above the active confidence/class filter.
+    Empty,
+    /// Completed fresh images containing at least one detection of `class_id` above `conf`.
+    ByClass(u32),
+}
+
+/// Live match counts for the Playground batch QA filter strip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchQaCounts {
+    pub all: usize,
+    pub with_detections: usize,
+    pub empty: usize,
+    /// `(class_id, class_name, matching_image_count)` sorted by `matching_image_count DESC, class_id ASC`.
+    pub by_class: Vec<(u32, String, usize)>,
 }
 
 /// Completed inference result for one batch item, tagged with its exact request parameters.
@@ -126,7 +142,7 @@ pub struct PlayBatchState {
     pub items: Vec<PlayBatchItem>,
     pub active: usize,
     /// Active QA filter (`All` / `With detections` / `Empty` / `By class`) on the filmstrip and CSV.
-    pub qa_filter: super::batch_qa::BatchQaFilter,
+    pub qa_filter: BatchQaFilter,
     /// True while sequential `Run All` is actively running.
     pub running: bool,
     /// Generation counter bumped on start, cancel, clear, or parameter/route/backend change.
@@ -201,7 +217,7 @@ impl PlayBatchState {
     pub fn clear(&mut self) {
         self.cancel();
         (self.batch_id, self.load_gen, self.active, self.qa_filter) =
-            (self.batch_id + 1, self.load_gen + 1, 0, super::batch_qa::BatchQaFilter::All);
+            (self.batch_id + 1, self.load_gen + 1, 0, BatchQaFilter::All);
         self.items.clear();
     }
 
@@ -229,6 +245,14 @@ impl PlayBatchState {
             {
                 item.status = BatchItemStatus::Pending;
             }
+        }
+    }
+
+    /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
+    pub fn effective_class(&self, play_class: Option<u32>) -> Option<u32> {
+        match self.qa_filter {
+            BatchQaFilter::ByClass(cid) => Some(cid),
+            _ => play_class,
         }
     }
 
@@ -285,6 +309,127 @@ impl PlayBatchState {
         }
         s
     }
+
+    /// True when batch item `idx` matches `filter` under the current Playground settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn item_matches_qa(
+        &self,
+        idx: usize,
+        filter: BatchQaFilter,
+        model_id: Option<&str>,
+        iou: f32,
+        target: Option<crate::local::Target>,
+        conf: f32,
+        per_class: &BTreeMap<u32, f32>,
+        play_class: Option<u32>,
+        e2e: bool,
+    ) -> bool {
+        if filter == BatchQaFilter::All {
+            return idx < self.items.len();
+        }
+        let Some(res) =
+            model_id.and_then(|mid| self.fresh_result(idx, mid, iou, target, conf, per_class, e2e))
+        else {
+            return false;
+        };
+        let has_det =
+            |cls| !filter_detections_with_per_class(&res.pred.boxes, conf, per_class, cls).is_empty();
+        match filter {
+            BatchQaFilter::All => true,
+            BatchQaFilter::WithDetections => has_det(play_class),
+            BatchQaFilter::Empty => !has_det(play_class),
+            BatchQaFilter::ByClass(cid) => has_det(Some(cid)),
+        }
+    }
+
+    /// Indices into `self.items` matching `self.qa_filter` under the current Playground settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn filtered_indices(
+        &self,
+        model_id: Option<&str>,
+        iou: f32,
+        target: Option<crate::local::Target>,
+        conf: f32,
+        per_class: &BTreeMap<u32, f32>,
+        play_class: Option<u32>,
+        e2e: bool,
+    ) -> Vec<usize> {
+        (0..self.items.len())
+            .filter(|&i| {
+                self.item_matches_qa(
+                    i,
+                    self.qa_filter,
+                    model_id,
+                    iou,
+                    target,
+                    conf,
+                    per_class,
+                    play_class,
+                    e2e,
+                )
+            })
+            .collect()
+    }
+
+    /// Computes live match counts for `All`, `With detections`, `Empty`, and each detected class
+    /// across fresh completed batch items.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qa_counts(
+        &self,
+        model_id: Option<&str>,
+        iou: f32,
+        target: Option<crate::local::Target>,
+        conf: f32,
+        per_class: &BTreeMap<u32, f32>,
+        play_class: Option<u32>,
+        e2e: bool,
+        model_classes: &[String],
+    ) -> BatchQaCounts {
+        let mut counts = BatchQaCounts { all: self.items.len(), ..Default::default() };
+        let mut class_imgs: BTreeMap<u32, (String, usize)> = BTreeMap::new();
+        let fallback =
+            |cid: u32| model_classes.get(cid as usize).cloned().unwrap_or_else(|| format!("class {cid}"));
+        for item in &self.items {
+            let BatchItemStatus::Done(res) = &item.status else { continue };
+            if !model_id.is_some_and(|m| res.matches_current(m, iou, target, conf, per_class, e2e)) {
+                continue;
+            }
+            if filter_detections_with_per_class(&res.pred.boxes, conf, per_class, play_class).is_empty() {
+                counts.empty += 1;
+            } else {
+                counts.with_detections += 1;
+            }
+            let mut seen = BTreeSet::new();
+            for b in res.pred.boxes.iter().filter(|b| b.score >= effective_conf(conf, per_class, b.class)) {
+                if seen.insert(b.class) {
+                    let name = if b.name.trim().is_empty() { fallback(b.class) } else { b.name.clone() };
+                    class_imgs.entry(b.class).and_modify(|(_, c)| *c += 1).or_insert((name, 1));
+                }
+            }
+        }
+        if let BatchQaFilter::ByClass(cid) = self.qa_filter {
+            class_imgs.entry(cid).or_insert_with(|| (fallback(cid), 0));
+        }
+        counts.by_class = class_imgs.into_iter().map(|(cid, (name, n))| (cid, name, n)).collect();
+        counts.by_class.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        counts
+    }
+
+    /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
+    pub fn next_filtered_index(&self, filtered: &[usize], delta: i32) -> Option<usize> {
+        if filtered.is_empty() {
+            return None;
+        }
+        if let Some(pos) = filtered.iter().position(|&i| i == self.active) {
+            return (filtered.len() > 1)
+                .then(|| filtered[((pos as i32 + delta).rem_euclid(filtered.len() as i32)) as usize]);
+        }
+        if delta >= 0 {
+            filtered.iter().copied().find(|&i| i > self.active).or_else(|| filtered.first().copied())
+        } else {
+            filtered.iter().copied().rev().find(|&i| i < self.active).or_else(|| filtered.last().copied())
+        }
+    }
 }
 
 /// Computes how many compact 124 px batch tiles (with 6 px gaps) fit inside `stage_w` cleanly.
@@ -310,341 +455,79 @@ pub(crate) fn batch_action_labels(
 }
 
 impl FoloApp {
-    /// Persistent failure banner shown whenever the active batch item failed to load or decode.
-    pub(super) fn play_batch_failed_banner(
-        &self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.play_batch.is_active() {
-            return None;
-        }
-        let idx = self.play_batch.active;
-        let item = self.play_batch.items.get(idx)?;
-        let BatchItemStatus::Failed(msg) = &item.status else { return None };
-        if self.play_image.as_ref().and_then(|i| i.batch_ref) == Some((self.play_batch.batch_id, idx)) {
-            return None;
-        }
-        let detail = match self.play_image.as_ref() {
-            Some(prev) => format!(
-                "{msg} · Showing previous image ({}) until you retry or switch.",
-                batch_tile_label(prev.name.as_ref())
-            ),
-            None => msg.clone(),
-        };
-        let retry = self.sec_btn(
-            "play-batch-retry-active",
-            "Retry",
-            "icons/refresh-cw.svg",
-            BtnState::Plain,
-            window,
-            cx,
-            act(move |this, _, cx| this.select_play_batch_item(idx, cx)),
-        );
-        let next = self.sec_btn(
-            "play-batch-skip-next",
-            "Next image",
-            "icons/chevron-right.svg",
-            BtnState::Plain,
-            window,
-            cx,
-            act(|this, _, cx| this.step_play_batch(1, cx)),
-        );
-        Some(
-            surface(t.danger_muted, alpha(t.danger_fill, 0.35), radius::MD)
-                .flex_none()
-                .px(px(12.))
-                .py(px(8.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    col(2.)
-                        .min_w_0()
-                        .flex_1()
-                        .child(text(ty::SM, t.danger_text).child(format!("Could not load {}", item.name)))
-                        .child(text(ty::XS, t.text_secondary).whitespace_normal().child(detail)),
-                )
-                .child(row(6.).flex_none().child(retry).child(next))
-                .into_any_element(),
+    pub(super) fn play_res_is_fresh(&self, res: &BatchItemResult, e2e: bool) -> bool {
+        self.play_model.as_deref().is_some_and(|m| {
+            res.matches_current(
+                m,
+                self.play_iou,
+                self.play_target,
+                self.play_conf,
+                &self.play_thresholds.per_class,
+                e2e,
+            )
+        })
+    }
+
+    pub(super) fn play_batch_summary(&self, e2e: bool) -> BatchSummary {
+        self.play_batch.summary(
+            self.play_model.as_deref(),
+            self.play_iou,
+            self.play_target,
+            self.play_conf,
+            &self.play_thresholds.per_class,
+            self.play_batch.effective_class(self.play_class),
+            e2e,
         )
     }
 
-    /// Compact batch filmstrip rendered below the Playground stage when 2+ images are loaded.
-    pub(super) fn play_batch_filmstrip(
-        &mut self,
-        t: &Theme,
-        stage_w: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let total = self.play_batch.items.len();
-        let active = self.play_batch.active.min(total.saturating_sub(1));
-        let running = self.play_batch.running;
-        let has_model = self.play_model.is_some();
-        let eff_class = self.play_batch.effective_class(self.play_class);
-        let e2e = self.play_e2e();
-        let summary = self.play_batch_summary(e2e);
+    pub(super) fn play_batch_qa_counts(&self, e2e: bool) -> BatchQaCounts {
+        let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
+        self.play_batch.qa_counts(
+            self.play_model.as_deref(),
+            self.play_iou,
+            self.play_target,
+            self.play_conf,
+            &self.play_thresholds.per_class,
+            self.play_class,
+            e2e,
+            classes,
+        )
+    }
 
-        let prev_btn = self.icon_button(
-            "play-batch-prev",
-            "icons/chevron-left.svg",
-            "Previous image (← or [)",
-            window,
-            cx,
-            act(|this, _, cx| this.step_play_batch(-1, cx)),
-        );
-        let next_btn = self.icon_button(
-            "play-batch-next",
-            "icons/chevron-right.svg",
-            "Next image (→ or ])",
-            window,
-            cx,
-            act(|this, _, cx| this.step_play_batch(1, cx)),
-        );
-        let clear_btn = self.icon_button(
-            "play-batch-clear",
-            "icons/x.svg",
-            "Close batch strip",
-            window,
-            cx,
-            act(|this, _, cx| {
-                this.clear_play_batch();
-                cx.notify();
-            }),
-        );
-
-        let run_disabled = !running && !has_model;
-        if running && self.fh("play-batch-run-all", cx).is_focused(window) {
-            window.focus(&self.fh("play-batch-cancel", cx));
-        } else if !running && self.fh("play-batch-cancel", cx).is_focused(window) {
-            window.focus(
-                &self.fh(if run_disabled { "play-batch-run-all-disabled" } else { "play-batch-run-all" }, cx),
-            );
-        } else if !running {
-            self.sync_disabled_focus("play-batch-run-all", !run_disabled, window, cx);
+    /// Updates the Single-mode class filter (or clears both `play_class` and any active
+    /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
+    pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Context<Self>) {
+        self.play_class = class;
+        if matches!(self.play_batch.qa_filter, BatchQaFilter::ByClass(_)) {
+            self.play_batch.qa_filter = BatchQaFilter::All;
         }
+        self.clear_play_hover();
+        self.play_compare.clear_hover();
+        self.reconcile_play_batch_active(cx);
+        cx.notify();
+    }
 
-        let compare_on = self.play_compare_on();
-        let run_action = if running {
-            self.play_btn(
-                "play-batch-cancel",
-                "Cancel",
-                Btn::Danger,
-                "icons/square.svg",
-                BtnState::Tip("Cancel remaining batch inference".into(), Some("Esc")),
-                window,
-                cx,
-                act(|this, _, cx| {
-                    this.cancel_play_batch();
-                    this.toast(Tone::Neutral, "Batch run cancelled", None, cx);
-                    cx.notify();
-                }),
-            )
-        } else {
-            let all_fresh = has_model && summary.done == total && summary.failed == 0;
-            let (label, _, _) = batch_action_labels(compare_on, all_fresh);
-            let tip = if compare_on {
-                "Run Model A sequentially across every batch image"
-            } else {
-                "Run the active model sequentially across every batch image"
-            };
-            let kind = if all_fresh || !has_model { Btn::Secondary } else { Btn::Primary };
-            self.play_btn(
-                "play-batch-run-all",
-                label,
-                kind,
-                "icons/play.svg",
-                opt_tip(has_model, tip, "Select a model first"),
-                window,
-                cx,
-                act(move |this, _, cx| this.start_play_batch(all_fresh, cx)),
-            )
-        };
-
-        let model_prefix = if compare_on { "Model A · " } else { "" };
-        let status_label = if running {
-            let cur = self
-                .play_batch
-                .items
-                .iter()
-                .position(|it| matches!(it.status, BatchItemStatus::Running))
-                .map_or(summary.done + 1, |i| i + 1);
-            format!("{model_prefix}Running {cur} / {total}…")
-        } else if summary.failed > 0 {
-            format!("{model_prefix}{} / {total} run · {} failed", summary.done, summary.failed)
-        } else if summary.done > 0 {
-            format!(
-                "{model_prefix}{} / {total} run · {}",
-                summary.done,
-                plural(summary.total_detections, "det")
-            )
-        } else {
-            format!("{total} images ready")
-        };
-
-        let qa_counts = self.play_batch_qa_counts(e2e);
-        let filtered = self.play_batch_filtered_indices();
-        let qa_filter_row = self.play_batch_qa_filter_row(t, &qa_counts, window, cx);
-        let counter_label = if self.play_batch.qa_filter != super::batch_qa::BatchQaFilter::All {
-            if filtered.is_empty() {
-                format!("0 / 0 ({total} total)")
-            } else if let Some(pos) = filtered.iter().position(|&i| i == active) {
-                format!("{} / {} ({total} total)", pos + 1, filtered.len())
-            } else {
-                format!("{} / {total} · {} match", active + 1, filtered.len())
-            }
-        } else {
-            format!("{} / {total}", active + 1)
-        };
-        if !filtered.is_empty() && self.fh("play-batch-qa-reset", cx).is_focused(window) {
-            window.focus(&self.fh("play-batch-qa-all", cx));
-        }
-
-        let max_tiles = batch_filmstrip_max_tiles(stage_w);
-        let tile_row = if filtered.is_empty() {
-            let show_all = self.sec_btn(
-                "play-batch-qa-reset",
-                "Show all",
-                "",
-                BtnState::Plain,
-                window,
-                cx,
-                act(|this, w, cx| {
-                    this.set_play_batch_qa_filter(super::batch_qa::BatchQaFilter::All, cx);
-                    this.focus_key("play-batch-qa-all", w, cx);
-                }),
-            );
-            row(8.)
-                .h(px(32.))
-                .child(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."))
-                .child(show_all)
-                .into_any_element()
-        } else {
-            let active_pos = filtered.iter().position(|&i| i == active).unwrap_or(0);
-            let start =
-                active_pos.saturating_sub(max_tiles / 2).min(filtered.len().saturating_sub(max_tiles));
-            let tiles: Vec<AnyElement> = filtered[start..(start + max_tiles).min(filtered.len())]
-                .iter()
-                .map(|&idx| {
-                    let item = &self.play_batch.items[idx];
-                    let (is_cur, is_failed) =
-                        (idx == active, matches!(item.status, BatchItemStatus::Failed(_)));
-                    let (dot_color, count_str, tip_detail) = match &item.status {
-                        BatchItemStatus::Pending => (t.text_disabled, "—".into(), "Not run yet".into()),
-                        BatchItemStatus::Running => (t.accent_solid, "…".into(), "Detecting…".into()),
-                        BatchItemStatus::Failed(err) => {
-                            (t.danger_solid, "!".into(), format!("Failed: {err}"))
-                        }
-                        BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => {
-                            let n = self.play_filter_a(&res.pred.boxes, eff_class).len();
-                            (t.success_solid, n.to_string(), plural(n, "detection"))
-                        }
-                        BatchItemStatus::Done(_) => {
-                            (t.text_disabled, "—".into(), "Needs re-run for current settings".into())
-                        }
-                    };
-                    let key = format!("play-batch-item-{idx}");
-                    let el = surface(
-                        if is_cur { t.bg_active } else { t.bg_raised },
-                        if is_cur { t.accent_solid } else { alpha(t.line_default, 0.8) },
-                        radius::SM,
-                    )
-                    .id(SharedString::from(key.clone()))
-                    .tooltip(crate::controls::tip(format!("{} · {tip_detail}", item.name.as_ref()), None))
-                    .w(px(124.))
-                    .h(px(32.))
-                    .flex_none()
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(if is_cur { t.accent_solid } else { t.line_strong }))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().flex_none().bg(dot_color))
-                    .child(
-                        text(ty::XS, if is_cur { t.text_primary } else { t.text_secondary })
-                            .font_family(crate::theme::MONO)
-                            .font_weight(if is_cur { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                            .flex_1()
-                            .min_w_0()
-                            .ellipsis()
-                            .child(batch_tile_label(item.name.as_ref()).to_string()),
-                    )
-                    .child(
-                        text(ty::XS, if is_failed { t.danger_text } else { t.text_tertiary })
-                            .tnum()
-                            .flex_none()
-                            .child(count_str),
-                    );
-                    self.bind(
-                        el,
-                        &key,
-                        radius::SM,
-                        window,
-                        cx,
-                        act(move |this, _, cx| this.select_play_batch_item(idx, cx)),
-                    )
-                    .into_any_element()
-                })
-                .collect();
-            row(6.).overflow_hidden().children(tiles).into_any_element()
-        };
-
-        col(6.)
-            .id("play-batch-strip")
-            .flex_none()
-            .bg(t.bg_panel)
-            .border_t_1()
-            .border_color(t.line_subtle)
-            .px(px(12.))
-            .py(px(8.))
-            .child(
-                between(8.)
-                    .child(
-                        row(6.)
-                            .min_w_0()
-                            .child(prev_btn)
-                            .child(
-                                text(ty::SM, t.text_primary)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .tnum()
-                                    .flex_none()
-                                    .child(counter_label),
-                            )
-                            .child(next_btn)
-                            .child(
-                                text(
-                                    ty::XS,
-                                    if summary.failed > 0 && !running {
-                                        t.danger_text
-                                    } else {
-                                        t.text_tertiary
-                                    },
-                                )
-                                .tnum()
-                                .min_w_0()
-                                .ellipsis()
-                                .child(status_label),
-                            ),
-                    )
-                    .child(row(6.).flex_none().child(run_action).child(clear_btn)),
-            )
-            .child(qa_filter_row)
-            .child(tile_row)
-            .into_any_element()
+    /// Returns the currently filtered Playground batch indices under `play_batch.qa_filter`.
+    pub(crate) fn play_batch_filtered_indices(&self) -> Vec<usize> {
+        self.play_batch.filtered_indices(
+            self.play_model.as_deref(),
+            self.play_iou,
+            self.play_target,
+            self.play_conf,
+            &self.play_thresholds.per_class,
+            self.play_class,
+            self.play_e2e(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_util::{batch_result, sbox, sbox_rect};
+    use super::super::test_util::{batch_done, batch_result, sbox, sbox_rect};
     use super::*;
 
     #[test]
-    fn disambiguate_file_labels_expands_multi_level_collisions() {
+    fn scan_freshness_summary_and_qa_filters() {
         let paths = [
             PathBuf::from("lot-a/images/frame.png"),
             PathBuf::from("lot-b/images/frame.png"),
@@ -652,27 +535,21 @@ mod tests {
         ];
         assert_eq!(
             disambiguate_file_labels(&paths).iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
-            vec!["lot-a/images/frame.png", "lot-b/images/frame.png", "unique.png"]
+            ["lot-a/images/frame.png", "lot-b/images/frame.png", "unique.png"]
         );
-    }
 
-    #[test]
-    fn folder_scanner_filters_supported_extensions_and_sorts_deterministically() {
         let dir = folo_test_support::TestDir::new("desktop-play-batch-scan");
         for f in ["z_img.JPG", "a_img.png", "m_img.webp", "b_img.bmp", "notes.txt", "anim.gif", "c.jpeg"] {
             std::fs::write(dir.path().join(f), b"x").unwrap();
         }
         std::fs::create_dir(dir.path().join("subdir.png")).unwrap();
-        let (paths, truncated) = scan_image_folder(dir.path()).unwrap();
+        let (found, truncated) = scan_image_folder(dir.path()).unwrap();
         assert_eq!(truncated, 0);
         assert_eq!(
-            paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
-            vec!["a_img.png", "b_img.bmp", "c.jpeg", "m_img.webp", "z_img.JPG"]
+            found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            ["a_img.png", "b_img.bmp", "c.jpeg", "m_img.webp", "z_img.JPG"]
         );
-    }
 
-    #[test]
-    fn batch_result_freshness_respects_model_iou_target_and_floor() {
         let res = batch_result(
             "m_1",
             0.7,
@@ -691,21 +568,13 @@ mod tests {
         ] {
             assert_eq!(res.matches_current(model, iou, target, conf, pc, e2e), want);
         }
-    }
 
-    #[test]
-    fn batch_state_cancel_and_summary_filter_by_conf() {
         let mut st = PlayBatchState {
             items: vec![
                 PlayBatchItem {
                     name: "shapes / a.png".into(),
                     source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: "i1".into() },
-                    status: BatchItemStatus::Done(batch_result(
-                        "m_1",
-                        0.7,
-                        0.05,
-                        vec![sbox(0, "circle", 0.9), sbox_rect(1, "square", 0.2, [60., 10., 90., 40.])],
-                    )),
+                    status: BatchItemStatus::Done(res),
                 },
                 PlayBatchItem {
                     name: "b.png".into(),
@@ -717,8 +586,49 @@ mod tests {
             ..Default::default()
         };
         assert!(st.is_active() && batch_tile_label("shapes / a.png") == "a.png");
-        let s = st.summary(Some("m_1"), 0.7, None, 0.25, &BTreeMap::new(), None, false);
+        let s = st.summary(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
         assert_eq!((s.total, s.done, s.running, s.total_detections), (2, 1, 1, 1));
         assert!(st.cancel() && !st.running && matches!(st.items[1].status, BatchItemStatus::Pending));
+
+        let mut qa = PlayBatchState {
+            items: vec![
+                batch_done("a.jpg", vec![sbox(0, "circle", 0.9)]),
+                batch_done("b.jpg", vec![]),
+                batch_done(
+                    "c.jpg",
+                    vec![sbox(0, "circle", 0.85), sbox_rect(1, "square", 0.75, [60., 10., 100., 50.])],
+                ),
+                PlayBatchItem {
+                    name: "d.jpg".into(),
+                    source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: "d".into() },
+                    status: BatchItemStatus::Pending,
+                },
+            ],
+            ..Default::default()
+        };
+        let counts = qa.qa_counts(
+            Some("m_1"),
+            0.7,
+            None,
+            0.25,
+            &empty,
+            None,
+            false,
+            &["circle".into(), "square".into()],
+        );
+        assert_eq!((counts.all, counts.with_detections, counts.empty), (4, 2, 1));
+        assert_eq!(counts.by_class, [(0, "circle".into(), 2), (1, "square".into(), 1)]);
+        qa.qa_filter = BatchQaFilter::WithDetections;
+        let dets = qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
+        assert_eq!(
+            (&dets, qa.next_filtered_index(&dets, 1), qa.next_filtered_index(&dets, -1)),
+            (&vec![0, 2], Some(2), Some(2))
+        );
+        qa.active = 1;
+        assert_eq!((qa.next_filtered_index(&dets, 1), qa.next_filtered_index(&dets, -1)), (Some(2), Some(0)));
+        qa.qa_filter = BatchQaFilter::Empty;
+        assert_eq!(qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false), [1]);
+        qa.qa_filter = BatchQaFilter::ByClass(1);
+        assert_eq!(qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false), [2]);
     }
 }

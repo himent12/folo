@@ -3,47 +3,37 @@
 
 mod batch;
 mod batch_export;
-mod batch_qa;
+mod batch_ui;
 mod compare;
-mod device;
+mod compare_ui;
 mod export;
-mod export_text;
 mod page;
-mod samples;
 mod side;
-mod side_compare;
 mod stage;
-mod stage_compare;
 mod thresholds;
-mod thresholds_ui;
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Bounds, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseMoveEvent,
-    ParentElement, Pixels, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    canvas, div, px, relative,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use crate::api::{Model, ScoredBox};
-use crate::app::{Action, FoloApp, act};
+use crate::app::{FoloApp, act};
 use crate::controls::{Btn, tip};
 use crate::screens::th;
 use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
-use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image};
 
 #[cfg(test)]
 pub(crate) use batch::batch_action_labels;
 pub use batch::{
-    BatchItemResult, BatchItemStatus, MAX_BATCH_FILES, PlayBatchItem, PlayBatchSource, PlayBatchState,
-    bytes_fingerprint, disambiguate_file_labels, is_supported_image_ext, scan_image_folder,
+    BatchItemResult, BatchItemStatus, BatchQaFilter, MAX_BATCH_FILES, PlayBatchItem, PlayBatchSource,
+    PlayBatchState, bytes_fingerprint, disambiguate_file_labels, is_supported_image_ext, scan_image_folder,
 };
-pub use batch_qa::BatchQaFilter;
 pub use compare::{
     CompareClassFilter, ComparePaneCaption, CompareSideExport, PlayCompareState, PlayPredMeta,
     compare_detections_json, compare_pane_caption_parts, pick_default_model_b, summarize_comparison,
@@ -52,18 +42,48 @@ pub use export::{
     ExportPalette, export_filename, render_annotated_compare_png, render_annotated_single_png,
     render_image_to_rgba, write_export_bytes,
 };
-pub(crate) use page::detections_json;
 #[cfg(test)]
 pub(crate) use page::filter_detections;
-pub(crate) use samples::pick_val_samples;
+pub(crate) use page::{detections_json, pick_val_samples};
 pub use thresholds::{
     MAX_THRESHOLDS_JSON_BYTES, PlayThresholdsState, calibration_to_overrides, effective_conf,
     export_calibration_json, export_thresholds_json, filter_detections_with_per_class, fmt_threshold,
     map_per_class_to_classes, parse_thresholds_json, round_conf, thresholds_match,
 };
 
+pub(super) trait PlayDivExt: Styled {
+    fn col(self) -> Self {
+        self.flex().flex_col()
+    }
+    fn pad(self, p: f32) -> Self {
+        self.p(px(p))
+    }
+    fn pad_xy(self, x: f32, y: f32) -> Self {
+        self.px(px(x)).py(px(y))
+    }
+    fn rule_b(self, t: &Theme) -> Self {
+        self.border_b_1().border_color(t.line_subtle)
+    }
+    fn rule_t(self, t: &Theme) -> Self {
+        self.border_t_1().border_color(t.line_subtle)
+    }
+    fn grow_min0(self) -> Self {
+        self.flex_1().min_w_0()
+    }
+    fn w_fix(self, w: f32) -> Self {
+        self.w(px(w)).flex_none()
+    }
+    fn med(self) -> Self {
+        self.font_weight(FontWeight::MEDIUM)
+    }
+    fn mono(self) -> Self {
+        self.font_family(crate::theme::MONO)
+    }
+}
+impl<T: Styled> PlayDivExt for T {}
+
 pub(super) fn col(gap: f32) -> Div {
-    div().flex().flex_col().gap(px(gap))
+    div().col().gap(px(gap))
 }
 pub(super) fn row(gap: f32) -> Div {
     div().flex().items_center().gap(px(gap))
@@ -78,16 +98,45 @@ pub(super) fn surface(bg: Hsla, border: Hsla, r: f32) -> Div {
     div().rounded(px(r)).bg(bg).border_1().border_color(border)
 }
 pub(super) fn section_bar(t: &Theme, py: f32) -> Div {
-    div().px(px(12.)).py(px(py)).border_b_1().border_color(t.line_subtle)
+    div().pad_xy(12., py).rule_b(t)
+}
+pub(super) fn toolbar_bar(t: &Theme, gap: f32) -> Div {
+    row(gap).h(px(40.)).flex_none().px(px(12.)).bg(t.bg_panel).rule_b(t)
 }
 pub(super) fn rule_v(t: &Theme) -> Div {
     div().flex_none().w(px(1.)).h(px(16.)).bg(t.line_subtle)
 }
 pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.into())
+    text(ty::SM, t.text_secondary).med().child(s.into())
 }
 pub(super) fn muted_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
     text(ty::SM, t.text_tertiary).whitespace_normal().child(s.into())
+}
+pub(super) fn tnum_sm(ink: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, ink).tnum().child(s.into())
+}
+pub(super) fn tnum_xs(ink: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::XS, ink).tnum().child(s.into())
+}
+pub(super) fn ell_sm(ink: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, ink).min_w_0().ellipsis().child(s.into())
+}
+pub(super) fn right_tnum(ink: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
+    tnum_sm(ink, s).w(px(w)).text_right()
+}
+pub(super) fn card_box(bg: Hsla, border: Hsla, pad: f32, gap: f32) -> Div {
+    surface(bg, border, radius::MD).col().gap(px(gap)).pad(pad)
+}
+pub(super) fn center_box() -> Div {
+    div().flex().items_center().justify_center()
+}
+pub(super) fn bar_4px(track: Hsla, frac: f32, fill: Hsla) -> Div {
+    div()
+        .flex_1()
+        .h(px(4.))
+        .rounded_full()
+        .bg(track)
+        .child(div().h_full().w(relative(frac)).rounded_full().bg(fill))
 }
 pub(super) fn rail_width(window: &Window) -> f32 {
     if window.viewport_size().width < px(1100.) { 280. } else { 320. }
@@ -98,21 +147,16 @@ pub(super) fn safe_score(s: f32) -> f32 {
 pub(super) fn box_class_name(b: &ScoredBox) -> Cow<'_, str> {
     if b.name.trim().is_empty() { Cow::Owned(format!("class {}", b.class)) } else { Cow::Borrowed(&b.name) }
 }
-
 pub(super) fn stage_frame(t: &Theme) -> Stateful<Div> {
     surface(folo_ui::transparent_black(), t.line_default, radius::LG)
         .id("stage")
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
+        .grow_min0()
+        .col()
         .overflow_hidden()
 }
-
 pub(super) fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
     el.rounded(px(radius::SM)).cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
 }
-
 pub(super) fn err_panel(
     t: &Theme,
     pad: f32,
@@ -122,7 +166,7 @@ pub(super) fn err_panel(
     actions: AnyElement,
 ) -> AnyElement {
     col(gap)
-        .p(px(pad))
+        .pad(pad)
         .items_start()
         .child(text(ty::SM, t.danger_text).whitespace_normal().child(msg))
         .when_some(hint, |d, h| d.child(muted_wrap(t, h)))
@@ -159,23 +203,147 @@ pub(super) fn opt_tip(ok: bool, msg: impl Into<SharedString>, why: &'static str)
     if ok { BtnState::Tip(msg.into(), None) } else { BtnState::Off(why) }
 }
 
-pub(super) struct CanvasPaneArgs {
-    pub id: &'static str,
-    pub is_b: bool,
-    pub image: Arc<RenderImage>,
-    pub dims: (f32, f32),
-    pub boxes: Vec<DrawBox>,
-    pub show_labels: bool,
-    pub dim: bool,
-    pub pad_px: f32,
-    pub zoom: f32,
-    pub pan: (f32, f32),
-    pub bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub hint: &'static str,
-    pub overlay: Option<AnyElement>,
+/// Short-lived control builder binding `(app, window, cx)` so repeated buttons/chips stay concise.
+pub(super) struct PlayCtx<'a, 'w, 'c, 'cx> {
+    pub app: &'a FoloApp,
+    pub w: &'w Window,
+    pub cx: &'c mut Context<'cx, FoloApp>,
+}
+
+impl PlayCtx<'_, '_, '_, '_> {
+    pub fn btn(
+        &mut self,
+        k: &str,
+        lbl: impl Into<SharedString>,
+        kind: Btn,
+        ic: &'static str,
+        st: BtnState,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        let ic = (!ic.is_empty()).then_some(ic);
+        match st {
+            BtnState::Off(why) => {
+                self.app.button_disabled(k, lbl, kind, ic, why, self.w, self.cx).into_any_element()
+            }
+            BtnState::Tip(m, kbd) => self
+                .app
+                .button(k, lbl, kind, ic, self.w, self.cx, act(f))
+                .tooltip(tip(m, kbd))
+                .into_any_element(),
+            BtnState::Plain => self.app.button(k, lbl, kind, ic, self.w, self.cx, act(f)).into_any_element(),
+        }
+    }
+    pub fn sec(
+        &mut self,
+        k: &str,
+        lbl: impl Into<SharedString>,
+        ic: &'static str,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        self.btn(k, lbl, Btn::Secondary, ic, BtnState::Plain, f)
+    }
+    pub fn sec_st(
+        &mut self,
+        k: &str,
+        lbl: impl Into<SharedString>,
+        ic: &'static str,
+        st: BtnState,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        self.btn(k, lbl, Btn::Secondary, ic, st, f)
+    }
+    pub fn sec_tip(
+        &mut self,
+        k: &str,
+        lbl: impl Into<SharedString>,
+        ic: &'static str,
+        msg: impl Into<SharedString>,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        self.sec_st(k, lbl, ic, BtnState::Tip(msg.into(), None), f)
+    }
+    pub fn retry(
+        &mut self,
+        k: &str,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        self.sec(k, "Retry", "icons/refresh-cw.svg", f)
+    }
+    pub fn ico(
+        &mut self,
+        k: &str,
+        ic: &'static str,
+        msg: &'static str,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> Stateful<Div> {
+        self.app.icon_button(k, ic, msg, self.w, self.cx, act(f))
+    }
+    pub fn chip(
+        &mut self,
+        k: &str,
+        lbl: impl Into<SharedString>,
+        on: bool,
+        cls: Option<u32>,
+        cnt: Option<u64>,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        self.app.chip(k, lbl, on, cls, cnt, self.w, self.cx, act(f)).into_any_element()
+    }
+    pub fn bind(
+        &mut self,
+        el: Stateful<Div>,
+        k: &str,
+        r: f32,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> Stateful<Div> {
+        self.app.bind(el, k, r, self.w, self.cx, act(f))
+    }
+    pub fn link(
+        &mut self,
+        t: &Theme,
+        k: &'static str,
+        lbl: impl Into<SharedString>,
+        mr: f32,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> AnyElement {
+        let el =
+            hover_bg(t, div().id(k).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, lbl)));
+        self.bind(el, k, radius::SM, f).into_any_element()
+    }
+    pub fn sec_bar<const N: usize>(
+        &mut self,
+        gap: f32,
+        specs: [(&str, &str, &'static str, BtnState, crate::app::Action); N],
+    ) -> Div {
+        wrap_row(gap).children(specs.into_iter().map(|(k, lbl, ic, st, a)| {
+            let ic = (!ic.is_empty()).then_some(ic);
+            match st {
+                BtnState::Off(why) => self
+                    .app
+                    .button_disabled(k, lbl.to_string(), Btn::Secondary, ic, why, self.w, self.cx)
+                    .into_any_element(),
+                BtnState::Tip(m, kbd) => self
+                    .app
+                    .button(k, lbl.to_string(), Btn::Secondary, ic, self.w, self.cx, a)
+                    .tooltip(tip(m, kbd))
+                    .into_any_element(),
+                BtnState::Plain => self
+                    .app
+                    .button(k, lbl.to_string(), Btn::Secondary, ic, self.w, self.cx, a)
+                    .into_any_element(),
+            }
+        }))
+    }
 }
 
 impl FoloApp {
+    pub(super) fn play_ctx<'a, 'w, 'c, 'cx>(
+        &'a self,
+        w: &'w Window,
+        cx: &'c mut Context<'cx, Self>,
+    ) -> PlayCtx<'a, 'w, 'c, 'cx> {
+        PlayCtx { app: self, w, cx }
+    }
     pub(super) fn play_compare_on(&self) -> bool {
         self.play_compare.enabled && self.store.models.ready().is_none_or(|m| !m.is_empty())
     }
@@ -185,51 +353,10 @@ impl FoloApp {
     pub(super) fn play_e2e(&self) -> bool {
         self.play_shown_model().is_some_and(|m| self.model_e2e(m))
     }
-
     pub(super) fn play_filter_a<'a>(&self, boxes: &'a [ScoredBox], class: Option<u32>) -> Vec<&'a ScoredBox> {
         filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, class)
     }
-
-    pub(super) fn play_res_is_fresh(&self, res: &BatchItemResult, e2e: bool) -> bool {
-        self.play_model.as_deref().is_some_and(|m| {
-            res.matches_current(
-                m,
-                self.play_iou,
-                self.play_target,
-                self.play_conf,
-                &self.play_thresholds.per_class,
-                e2e,
-            )
-        })
-    }
-
-    pub(super) fn play_batch_summary(&self, e2e: bool) -> batch::BatchSummary {
-        self.play_batch.summary(
-            self.play_model.as_deref(),
-            self.play_iou,
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_batch.effective_class(self.play_class),
-            e2e,
-        )
-    }
-
-    pub(super) fn play_batch_qa_counts(&self, e2e: bool) -> batch_qa::BatchQaCounts {
-        let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        self.play_batch.qa_counts(
-            self.play_model.as_deref(),
-            self.play_iou,
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_class,
-            e2e,
-            classes,
-        )
-    }
-
-    fn hover_slot(&mut self, is_b: bool) -> (&mut Option<usize>, &mut bool) {
+    pub(super) fn hover_slot(&mut self, is_b: bool) -> (&mut Option<usize>, &mut bool) {
         if is_b {
             (&mut self.play_compare.hover_b, &mut self.play_compare.hover_b_from_stage)
         } else {
@@ -253,64 +380,6 @@ impl FoloApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn play_btn(
-        &self,
-        key: &str,
-        label: impl Into<SharedString>,
-        kind: Btn,
-        icon_path: &'static str,
-        state: BtnState,
-        window: &Window,
-        cx: &mut Context<Self>,
-        action: Action,
-    ) -> AnyElement {
-        let ic = (!icon_path.is_empty()).then_some(icon_path);
-        match state {
-            BtnState::Off(why) => {
-                self.button_disabled(key, label, kind, ic, why, window, cx).into_any_element()
-            }
-            BtnState::Tip(msg, kbd) => self
-                .button(key, label, kind, ic, window, cx, action)
-                .tooltip(tip(msg, kbd))
-                .into_any_element(),
-            BtnState::Plain => self.button(key, label, kind, ic, window, cx, action).into_any_element(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sec_btn(
-        &self,
-        key: &str,
-        label: impl Into<SharedString>,
-        ic: &'static str,
-        state: BtnState,
-        w: &Window,
-        cx: &mut Context<Self>,
-        a: Action,
-    ) -> AnyElement {
-        self.play_btn(key, label, Btn::Secondary, ic, state, w, cx, a)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn play_inline_link(
-        &self,
-        t: &Theme,
-        key: &'static str,
-        label: impl Into<SharedString>,
-        mr: f32,
-        w: &Window,
-        cx: &mut Context<Self>,
-        a: Action,
-    ) -> AnyElement {
-        let el = hover_bg(
-            t,
-            div().id(key).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, label)),
-        );
-        self.bind(el, key, radius::SM, w, cx, a).into_any_element()
-    }
-
-    /// Model dropdown shared by Model A (`side.rs`) and Model B (`side_compare.rs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn play_model_select(
         &self,
@@ -351,7 +420,6 @@ impl FoloApp {
         .into_any_element()
     }
 
-    /// Compact model metadata subtitle (`arch · imgsz px · storage`).
     pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> AnyElement {
         let st = model_storage(m).map_or(String::new(), |s| format!(" · {s}"));
         text(ty::SM, t.text_tertiary)
@@ -367,40 +435,24 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let boxes = self.chip(
-            "play-boxes",
-            "Boxes",
-            self.play_boxes,
-            None,
-            None,
-            w,
-            cx,
-            act(|this, _, cx| {
-                this.play_boxes = !this.play_boxes;
-                if !this.play_boxes {
-                    this.clear_play_hover();
-                    this.play_compare.clear_hover();
-                }
-                cx.notify();
-            }),
-        );
-        let labels = self.chip(
-            "play-labels",
-            "Labels",
-            self.play_boxes && self.play_labels,
-            None,
-            None,
-            w,
-            cx,
-            act(|this, _, cx| {
-                if !this.play_boxes {
-                    (this.play_boxes, this.play_labels) = (true, true);
+        let mut u = self.play_ctx(w, cx);
+        let boxes = u.chip("play-boxes", "Boxes", self.play_boxes, None, None, |a, _, cx| {
+            a.play_boxes = !a.play_boxes;
+            if !a.play_boxes {
+                a.clear_play_hover();
+                a.play_compare.clear_hover();
+            }
+            cx.notify();
+        });
+        let labels =
+            u.chip("play-labels", "Labels", self.play_boxes && self.play_labels, None, None, |a, _, cx| {
+                if !a.play_boxes {
+                    (a.play_boxes, a.play_labels) = (true, true);
                 } else {
-                    this.play_labels = !this.play_labels;
+                    a.play_labels = !a.play_labels;
                 }
                 cx.notify();
-            }),
-        );
+            });
         section_bar(t, 6.)
             .flex()
             .when(wrap, |d| d.flex_wrap())
@@ -427,8 +479,8 @@ impl FoloApp {
             row(8.)
                 .h(px(20.))
                 .px(px(8.))
-                .child(th(t, "Class").w(px(84.)).flex_none())
-                .child(th(t, "Size (px)").w(px(size_w)).flex_none())
+                .child(th(t, "Class").w_fix(84.))
+                .child(th(t, "Size (px)").w_fix(size_w))
                 .child(th(t, "Confidence").flex_1().text_right())
         });
         let (prefix, n_vis) = (if is_b { "det-b" } else { "det" }, vis.len());
@@ -496,224 +548,20 @@ impl FoloApp {
                     }))
                     .child(class_swatch(t, b.class, 8.))
                     .child(text(ty::SM, t.text_primary).w(px(68.)).ellipsis().child(b.name.clone()))
-                    .child(
-                        text(ty::SM, if hot { t.text_secondary } else { t.text_tertiary })
-                            .tnum()
-                            .w(px(size_w))
-                            .flex_none()
-                            .child(dims),
-                    )
-                    .child(
-                        div().flex_1().h(px(4.)).rounded_full().bg(t.bg_inset).child(
-                            div()
-                                .h_full()
-                                .w(relative(score))
-                                .rounded_full()
-                                .bg(t.class_on(b.class, crate::theme::Surface::Panel)),
-                        ),
-                    )
-                    .child(
-                        text(ty::SM, t.text_primary)
-                            .tnum()
-                            .w(px(36.))
-                            .text_right()
-                            .child(format!("{score:.2}")),
-                    );
-                self.bind(
-                    el,
-                    &key,
-                    radius::SM,
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
-                        let (hover, from_stage) = this.hover_slot(is_b);
+                    .child(tnum_sm(if hot { t.text_secondary } else { t.text_tertiary }, dims).w_fix(size_w))
+                    .child(bar_4px(t.bg_inset, score, t.class_on(b.class, crate::theme::Surface::Panel)))
+                    .child(tnum_sm(t.text_primary, format!("{score:.2}")).w(px(36.)).text_right());
+                self.play_ctx(window, cx)
+                    .bind(el, &key, radius::SM, move |a, _, cx| {
+                        let (hover, from_stage) = a.hover_slot(is_b);
                         *from_stage = false;
                         *hover = (*hover != Some(i)).then_some(i);
                         cx.notify();
-                    }),
-                )
-                .into_any_element()
+                    })
+                    .into_any_element()
             })
             .collect();
         (header, rows)
-    }
-
-    /// Shared zoom controls toolbar (`help`, `zoom-out`, `Fit / %`, `zoom-in`).
-    pub(super) fn play_zoom_bar(
-        &self,
-        help_tip: &'static str,
-        zoom: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        if zoom <= 1.0 && self.fh("play-fit", cx).is_focused(window) {
-            window.focus(&self.fh("play-zoom-in", cx));
-        }
-        row(2.)
-            .child(div().pr(px(4.)).child(self.help_icon("play-view-help", help_tip, window, cx)))
-            .child(self.icon_button(
-                "play-zoom-out",
-                "icons/zoom-out.svg",
-                "Zoom out (−)",
-                window,
-                cx,
-                act(|this, _, cx| this.play_zoom_by(1.0 / 1.4, cx)),
-            ))
-            .child(self.zoom_readout(
-                "play-fit",
-                zoom,
-                window,
-                cx,
-                act(|this, _, cx| {
-                    (this.play_zoom, this.play_pan, this.play_drag) = (1.0, (0., 0.), None);
-                    cx.notify();
-                }),
-            ))
-            .child(self.icon_button(
-                "play-zoom-in",
-                "icons/zoom-in.svg",
-                "Zoom in (+)",
-                window,
-                cx,
-                act(|this, _, cx| this.play_zoom_by(1.4, cx)),
-            ))
-    }
-
-    /// Shared interactive canvas pane with wheel zoom, drag pan, detection hit-testing, focus ring,
-    /// keyboard hint, and optional top overlay.
-    pub(super) fn play_canvas_pane(
-        &self,
-        t: &Theme,
-        args: CanvasPaneArgs,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (tt, fh) = (*t, self.fh(args.id, cx));
-        let (focused, ring) = (fh.is_focused(window), self.ring(&fh, window));
-        let (paint_cell, wheel_cell, bounds_cell) =
-            (args.bounds_cell.clone(), args.bounds_cell.clone(), args.bounds_cell);
-        let (hover_boxes, paint_boxes) = (args.boxes.clone(), args.boxes);
-        let (dims, zoom, pan, is_b, pad_px, show_labels, image) =
-            (args.dims, args.zoom, args.pan, args.is_b, args.pad_px, args.show_labels, args.image);
-
-        div()
-            .id(SharedString::from(args.id))
-            .track_focus(&fh)
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .bg(t.bg_inset)
-            .cursor(if zoom > 1.0 { folo_ui::CursorStyle::OpenHand } else { folo_ui::CursorStyle::Arrow })
-            .on_scroll_wheel(cx.listener(move |this, ev: &folo_ui::ScrollWheelEvent, w, cx| {
-                let Some(b) = wheel_cell.get() else { return };
-                let dy = f32::from(ev.delta.pixel_delta(w.line_height()).y);
-                let nz = (this.play_zoom * (1.0 + dy * 0.0025).clamp(0.5, 2.0)).clamp(1.0, 12.0);
-                this.play_pan =
-                    crate::viz::zoom_about(b, dims, this.play_zoom, this.play_pan, ev.position, nz);
-                (this.play_zoom, this.play_drag) = (nz, None);
-                w.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .on_mouse_down(
-                folo_ui::MouseButton::Left,
-                cx.listener(move |this, ev: &folo_ui::MouseDownEvent, w, _| {
-                    w.focus(&fh);
-                    this.play_drag = Some((ev.position, this.play_pan));
-                }),
-            )
-            .on_mouse_up(folo_ui::MouseButton::Left, cx.listener(|this, _, _, _| this.play_drag = None))
-            .on_mouse_up_out(folo_ui::MouseButton::Left, cx.listener(|this, _, _, _| this.play_drag = None))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = this.play_drag {
-                    if ev.pressed_button == Some(folo_ui::MouseButton::Left) {
-                        if this.play_zoom > 1.0 {
-                            let (p, d) = stage::clamp_and_rebase_drag(
-                                drag,
-                                ev.position,
-                                bounds_cell.get(),
-                                dims,
-                                this.play_zoom,
-                            );
-                            (this.play_pan, this.play_drag) = (p, Some(d));
-                            cx.notify();
-                            return;
-                        }
-                    } else {
-                        this.play_drag = None;
-                    }
-                }
-                let Some(b) = bounds_cell.get() else { return };
-                let hit = b
-                    .contains(&ev.position)
-                    .then(|| {
-                        let (x, y) =
-                            to_image(b, dims, Fit::Contain, this.play_zoom, this.play_pan, ev.position);
-                        hit_box(&hover_boxes, x, y)
-                    })
-                    .flatten();
-                let (hover, from_stage) = this.hover_slot(is_b);
-                if hit != *hover || (hit.is_some() && !*from_stage) {
-                    (*hover, *from_stage, this.kb) = (hit, hit.is_some(), false);
-                    cx.notify();
-                }
-            }))
-            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                if !*h {
-                    let (hover, from_stage) = this.hover_slot(is_b);
-                    if std::mem::replace(from_stage, false) && hover.take().is_some() {
-                        cx.notify();
-                    }
-                }
-            }))
-            .child(
-                div().size_full().when(args.dim, |d| d.opacity(0.5)).child(
-                    canvas(
-                        |_, _, _| (),
-                        move |b, _, window, cx| {
-                            let (px_x, px_y) =
-                                ((b.size.width / 2.).min(px(pad_px)), (b.size.height / 2.).min(px(pad_px)));
-                            let inner = Bounds::new(
-                                b.origin + folo_ui::point(px_x, px_y),
-                                b.size - folo_ui::size(px_x * 2., px_y * 2.),
-                            );
-                            paint_cell.set(Some(inner));
-                            paint_image_with_boxes(
-                                &tt,
-                                window,
-                                cx,
-                                inner,
-                                Some(&image),
-                                dims,
-                                &paint_boxes,
-                                Fit::Contain,
-                                zoom,
-                                pan,
-                                show_labels,
-                                false,
-                                0.,
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-            )
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(ring, |d| d.border_2())
-                        .when(!ring, |d| d.border_1())
-                        .border_color(t.focus),
-                )
-            })
-            .when(ring, |d| {
-                self.hint_keys(args.hint);
-                d
-            })
-            .children(args.overlay)
-            .into_any_element()
     }
 }
 

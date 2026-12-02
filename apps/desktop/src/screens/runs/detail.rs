@@ -1,11 +1,14 @@
-//! A run's page: its header and actions, the failure banner and the KPI strip.
+//! A run's page: header and actions, failure banner, KPI strip, and config panel (`folo train` CLI).
 
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{RunDivExt, delta_color, duration_of, hstack, vstack};
+use super::{
+    RunDivExt, delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm,
+    mosaic_label, precision_label, tnum_sm, two_col, vstack,
+};
 use crate::api::{Head, QueueAction, Run, RunExt, RunStatus, time};
 use crate::app::{DeleteTarget, FoloApp, Route};
 use crate::charts::sparkline;
@@ -322,7 +325,14 @@ impl FoloApp {
             None => logs,
         };
         let config = self.config_panel(&r, &ds_name, window, cx);
-        body = body.child(two_thirds(samples, per_class, stack)).child(two_thirds(logs_col, config, stack));
+        body = body.child(two_col(samples, per_class, 2. / 3., 1. / 3., stack, true)).child(two_col(
+            logs_col,
+            config,
+            2. / 3.,
+            1. / 3.,
+            stack,
+            true,
+        ));
         self.page_frame(&t, header, body, cx)
     }
 
@@ -392,7 +402,7 @@ impl FoloApp {
                     div()
                         .flex()
                         .gap(px(4.))
-                        .child(text(ty::SM, delta_color(&t, dir)).tnum().child(format!("{s} vs last")))
+                        .child(tnum_sm(delta_color(&t, dir), format!("{s} vs last")))
                         .child(kpi_note(&t).child(best)),
                 )
             }
@@ -531,6 +541,101 @@ impl FoloApp {
         }
         panel(&t).col().children(rows).into_any_element()
     }
+
+    fn copy_run_cli(&mut self, id: String, cx: &mut Context<Self>) {
+        let rid = id.clone();
+        self.fetch(
+            cx,
+            move |api| api.run_cli(&id),
+            move |this, r, cx| match r {
+                Ok(c) => {
+                    this.store.sync_known_archs();
+                    if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&c.argv) {
+                        this.store.note_run_arch(&rid, arch);
+                    }
+                    cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(c.cli.clone()));
+                    this.toast(
+                        Tone::Neutral,
+                        "Copied the training command",
+                        Some("Paste it in a terminal on the server's machine.".into()),
+                        cx,
+                    );
+                }
+                Err(e) => this.toast(Tone::Danger, "Couldn't get the command", Some(e.message.into()), cx),
+            },
+        );
+    }
+
+    fn config_panel(&self, r: &Run, ds_name: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let (c, a) = (&r.config, &r.config.augment);
+        let mv = |s: String| sci(ty::SM, t.text_primary, s).into_any_element();
+        let arch = self.store.run_arch(r);
+        let arch_el = hstack(6.)
+            .justify_end()
+            .child(mv(arch.as_str().into()))
+            .when(arch.is_v2(), |d| d.child(badge(&t, "v2", Tone::Accent)))
+            .into_any_element();
+        let weights = c.weights.as_deref().map_or("none".into(), |w| self.model_name_or_id(w));
+        let lr0 = r.resolved.as_ref().map_or(c.lr0 as f64, |s| s.lr0);
+        let close_n = r.close_mosaic_epochs();
+        let close_mosaic = if a.mosaic <= 0. {
+            "–".into()
+        } else if close_n < a.close_mosaic {
+            format!("last {close_n} epochs ({} capped at half)", a.close_mosaic)
+        } else {
+            format!("last {close_n} epochs")
+        };
+
+        let mut rows: Vec<(&str, AnyElement)> = vec![
+            ("Dataset", mv(ds_name.into())),
+            ("Architecture", arch_el),
+            ("Pretrained weights", mv(weights)),
+            ("Head", mv(head_label(c.head).into())),
+            ("Seed", mv(c.seed.to_string())),
+            ("Device", mv(c.device.clone())),
+            ("Epochs", mv(c.epochs.to_string())),
+            ("Batch", mv(c.batch.to_string())),
+            ("Image size", mv(format!("{} px", c.imgsz))),
+            ("Precision", mv(precision_label(c.amp).into())),
+            ("Optimizer", mv(format!("{} · lr0 {}", fmt_optimizer_name(r), fmt_lr(lr0)))),
+        ];
+        if let Some(w) = fmt_ema_window(r.resolved.as_ref().and_then(|s| s.ema_decay)) {
+            rows.push(("EMA", mv(w)));
+        }
+        if let Some(m) = r.resolved.as_ref().and_then(|s| s.musgd) {
+            rows.push(("MuSGD steps", mv(format!("muon {} · sgd {}", m.muon, m.sgd))));
+        }
+        rows.extend([
+            ("Mosaic", mv(mosaic_label(a.mosaic))),
+            ("Close mosaic", mv(close_mosaic)),
+            ("Mixup", mv(fmt_aug(a.mixup))),
+            ("Horizontal flip", mv(fmt_aug(a.fliplr))),
+            ("HSV (h / s / v)", mv(format!("{:.3} / {:.2} / {:.2}", a.hsv[0], a.hsv[1], a.hsv[2]))),
+            ("Scale", mv(fmt_scale(a.scale))),
+        ]);
+
+        let copy_cli = self.store.features.iter().any(|f| f == "run_cli").then(|| {
+            let rid = r.id.clone();
+            self.ui_ctx(window, cx).sec_tip(
+                "run-copy-cli",
+                "Copy command",
+                Some("icons/copy.svg"),
+                "The folo train command for this run's settings, for a terminal on the server's machine",
+                move |this, _, cx| this.copy_run_cli(rid.clone(), cx),
+            )
+        });
+        flex_panel(&t)
+            .child(
+                panel_header(&t, "Config").child(
+                    hstack(12.)
+                        .child(mono_sm(t.text_tertiary, r.id.clone()).min_w_0().ellipsis())
+                        .children(copy_cli),
+                ),
+            )
+            .child(div().col().pad_xy(16., 8.).children(rows.into_iter().map(|(k, v)| kv(&t, k, v))))
+            .into_any_element()
+    }
 }
 
 fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> AnyElement {
@@ -547,15 +652,6 @@ fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: Strin
                 .child(text(ty::SM, t.text_secondary).child(detail)),
         )
         .into_any_element()
-}
-
-fn two_thirds(a: AnyElement, b: AnyElement, stack: bool) -> folo_ui::Div {
-    if stack {
-        return vstack(16.).child(div().flex().child(a)).child(div().flex().child(b));
-    }
-    let cell =
-        |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e);
-    div().flex().gap(px(16.)).child(cell(a, 2. / 3.)).child(cell(b, 1. / 3.))
 }
 
 fn is_gpu_oom(message: &str) -> bool {

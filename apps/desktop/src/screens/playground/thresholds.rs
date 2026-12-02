@@ -1,13 +1,25 @@
 //! Playground per-class confidence threshold state, effective filtering, cross-model class
-//! remapping, and JSON import/export compatible with `folo_vision::ThresholdCalibration`
-//! (`folo val --save-thresholds` / `folo predict --thresholds`) and Studio (`folo.thresholds.v1`).
+//! remapping, JSON import/export (`folo_vision::ThresholdCalibration` / `folo.thresholds.v1`),
+//! and collapsible side-rail threshold drawer UI.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use folo_ui::prelude::FluentBuilder;
+use folo_ui::{
+    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 use folo_vision::{OperatingPoint, ThresholdCalibration};
 use serde_json::Value;
 
+use super::{
+    BtnState, PlayDivExt, bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row,
+};
 use crate::api::ScoredBox;
+use crate::app::FoloApp;
+use crate::controls::Btn;
+use crate::theme::{Theme, radius, ty};
+use crate::ui::*;
 
 /// Maximum JSON bytes accepted when importing a thresholds file from disk.
 pub const MAX_THRESHOLDS_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -15,28 +27,20 @@ pub const MAX_THRESHOLDS_JSON_BYTES: u64 = 4 * 1024 * 1024;
 /// Playground per-class confidence override state owned by `FoloApp`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayThresholdsState {
-    /// Active per-class overrides keyed by Model A's class index (`0..classes.len()`).
     pub per_class: BTreeMap<u32, f32>,
-    /// Whether the collapsible "Per-class thresholds" panel is expanded in the side rail.
     pub expanded: bool,
-    /// Whether the inline JSON paste/file import form is currently open.
     pub import_open: bool,
-    /// Validation error from the most recent JSON import attempt.
     pub import_error: Option<String>,
-    /// Concise confirmation note after importing thresholds or handing off calibrated thresholds.
     pub import_note: Option<String>,
 }
 
 impl PlayThresholdsState {
-    /// Number of active per-class overrides.
     pub fn override_count(&self) -> usize {
         self.per_class.len()
     }
-    /// Resets overrides and transient UI state (used on backend switch).
     pub fn reset_for_backend(&mut self) {
         *self = Self::default();
     }
-    /// Clears transient import status/error messages without disturbing overrides.
     pub fn clear_feedback(&mut self) {
         (self.import_error, self.import_note) = (None, None);
     }
@@ -131,7 +135,7 @@ pub fn map_per_class_to_classes(
         .collect()
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct ClassExport<'a> {
     class: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,11 +183,7 @@ pub fn export_thresholds_json(
         class,
         name: classes.get(class as usize).map(String::as_str),
         best_conf: round_conf(val),
-        best_f1: 0.0,
-        precision: 0.0,
-        recall: 0.0,
-        truths: 0,
-        preds: 0,
+        ..Default::default()
     };
     let entries = if !per_class.is_empty() {
         per_class.iter().filter(|(_, v)| valid_unit(**v)).map(|(&c, &v)| mk(c, v)).collect()
@@ -220,11 +220,8 @@ pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -
 /// Parsed result from [`parse_thresholds_json`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedThresholds {
-    /// Global confidence threshold in `[0, 1]` when supplied by the JSON, else `None`.
     pub global_conf: Option<f32>,
-    /// Per-class confidence overrides keyed by resolved class ID.
     pub per_class: BTreeMap<u32, f32>,
-    /// Non-fatal notes (for example, skipped unknown or out-of-range classes).
     pub warnings: Vec<String>,
 }
 
@@ -337,14 +334,12 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
 
     let mut global_conf = match root.get("global").filter(|v| !v.is_null()) {
         Some(gv) if gv.is_number() => Some(req_unit(gv, "global threshold")?),
-        Some(gv) if gv.is_object() => {
-            let gobj = gv.as_object().unwrap();
-            gobj.get("best_conf")
-                .or_else(|| gobj.get("conf"))
-                .filter(|v| !v.is_null())
-                .map(|v| req_unit(v, "global.best_conf"))
-                .transpose()?
-        }
+        Some(Value::Object(o)) => o
+            .get("best_conf")
+            .or_else(|| o.get("conf"))
+            .filter(|v| !v.is_null())
+            .map(|v| req_unit(v, "global.best_conf"))
+            .transpose()?,
         Some(_) => return Err("global must be an object with best_conf or a number in [0, 1].".into()),
         None => None,
     };
@@ -355,16 +350,15 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
     }
 
     let mut per_class = BTreeMap::new();
-    if let Some(raw_pc) = root.get("per_class").filter(|v| !v.is_null()) {
-        if let Some(arr) = raw_pc.as_array() {
-            parse_class_array(arr, classes, &mut per_class, &mut warnings)?;
-        } else if let Some(map) = raw_pc.as_object() {
-            parse_class_map(map, classes, &mut per_class, &mut warnings, false)?;
-        } else {
+    match root.get("per_class").filter(|v| !v.is_null()) {
+        Some(Value::Array(arr)) => parse_class_array(arr, classes, &mut per_class, &mut warnings)?,
+        Some(Value::Object(map)) => parse_class_map(map, classes, &mut per_class, &mut warnings, false)?,
+        Some(_) => {
             return Err(
                 "per_class must be an array of { class, best_conf } objects or a { class: conf } map.".into(),
             );
         }
+        None => {}
     }
     if let Some(g) = global_conf
         && root.get("schema").and_then(Value::as_str) == Some("folo.thresholds.v1")
@@ -402,25 +396,24 @@ fn parse_class_array(
             }
             _ => return Err(format!("per_class[{i}].class is required.")),
         };
-        let resolved = if classes.is_empty() {
-            class_id
-        } else if let Some(name) = rec.get("name").and_then(Value::as_str) {
-            if classes.get(class_id as usize).is_some_and(|c| c == name) {
-                class_id
-            } else if let Some(idx) = classes.iter().position(|c| c == name) {
-                idx as u32
-            } else {
-                warnings.push(format!("Skipped class \"{name}\" (id {class_id}) not in this model."));
+        let resolved = match (classes.is_empty(), rec.get("name").and_then(Value::as_str)) {
+            (true, _) => class_id,
+            (false, Some(name)) if classes.get(class_id as usize).is_some_and(|c| c == name) => class_id,
+            (false, Some(name)) => match classes.iter().position(|c| c == name) {
+                Some(idx) => idx as u32,
+                None => {
+                    warnings.push(format!("Skipped class \"{name}\" (id {class_id}) not in this model."));
+                    continue;
+                }
+            },
+            (false, None) if (class_id as usize) >= classes.len() => {
+                warnings.push(format!(
+                    "Skipped out-of-range class id {class_id} (model has {} classes).",
+                    classes.len()
+                ));
                 continue;
             }
-        } else if (class_id as usize) >= classes.len() {
-            warnings.push(format!(
-                "Skipped out-of-range class id {class_id} (model has {} classes).",
-                classes.len()
-            ));
-            continue;
-        } else {
-            class_id
+            (false, None) => class_id,
         };
         let conf = rec
             .get("best_conf")
@@ -499,13 +492,296 @@ pub fn calibration_to_overrides(
     (global, map)
 }
 
+fn thresh_step_btn(
+    u: &mut super::PlayCtx<'_, '_, '_, '_>,
+    t: &Theme,
+    cid: u32,
+    name: &str,
+    delta: f32,
+    off: bool,
+) -> AnyElement {
+    let (tag, glyph, tip_s) = if delta < 0.0 {
+        ("dec", "−", format!("Lower {name} threshold (−0.05)"))
+    } else {
+        (
+            "inc",
+            "+",
+            if off {
+                "Already at maximum threshold (1.00)".into()
+            } else {
+                format!("Raise {name} threshold (+0.05)")
+            },
+        )
+    };
+    let key = format!("play-cls-thr-{tag}-{cid}");
+    let b = surface(t.bg_raised, if off { t.line_subtle } else { t.line_control }, radius::SM)
+        .id(SharedString::from(key.clone()))
+        .size(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(crate::controls::tip(tip_s, None));
+    if off {
+        return b
+            .opacity(0.45)
+            .cursor_not_allowed()
+            .child(text(ty::XS, t.text_tertiary).child(glyph))
+            .into_any_element();
+    }
+    u.bind(
+        hover_bg(t, b).child(text(ty::XS, t.text_primary).child(glyph)),
+        &key,
+        radius::SM,
+        move |a, _, cx| {
+            let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
+            a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
+        },
+    )
+    .into_any_element()
+}
+
+impl FoloApp {
+    /// Compact inline toggle placed on the left of the row below the Confidence slider.
+    pub(super) fn play_per_class_toggle(
+        &mut self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (ov, expanded) = (self.play_thresholds.override_count(), self.play_thresholds.expanded);
+        let el = hover_bg(t, row(4.).id("play-per-class-toggle").h(px(22.)).ml(px(-4.)).px(px(4.)))
+            .tooltip(crate::controls::tip(
+                "Adjust per-class confidence thresholds or import/export calibrated JSON",
+                None,
+            ))
+            .child(icon(
+                if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                12.,
+                t.text_tertiary,
+            ))
+            .child(
+                text(ty::SM, if ov > 0 || expanded { t.text_primary } else { t.text_secondary })
+                    .med()
+                    .child("Per-class"),
+            )
+            .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
+        self.play_ctx(window, cx)
+            .bind(el, "play-per-class-toggle", radius::SM, |a, _, cx| {
+                a.play_thresholds.expanded = !a.play_thresholds.expanded;
+                cx.notify();
+            })
+            .into_any_element()
+    }
+
+    /// Expanded per-class threshold drawer (actions, JSON import/export, class list).
+    pub(super) fn play_per_class_drawer(
+        &mut self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.play_thresholds.expanded {
+            return None;
+        }
+        let classes: Vec<String> = self.play_shown_model().map(|m| m.classes.clone()).unwrap_or_default();
+        let (ov, import_open) = (self.play_thresholds.override_count(), self.play_thresholds.import_open);
+
+        let (actions, import_box) = {
+            let (err_msg, input_el) =
+                (self.play_thresholds.import_error.clone(), self.play_thresh_json.clone());
+            let mut u = self.play_ctx(window, cx);
+            let reset_st =
+                if ov == 0 { BtnState::Off("No per-class overrides active") } else { BtnState::Plain };
+            let import_lbl = if import_open { "Hide import" } else { "Import" };
+            let actions = wrap_row(4.)
+                .child(u.sec_tip(
+                    "play-thr-import",
+                    import_lbl,
+                    "icons/file-text.svg",
+                    "Paste or load ThresholdCalibration JSON from `folo val --save-thresholds`",
+                    |a, w, cx| {
+                        (a.play_thresholds.import_open, a.play_thresholds.import_error) =
+                            (!a.play_thresholds.import_open, None);
+                        if a.play_thresholds.import_open {
+                            w.focus(&a.play_thresh_json.read(cx).focus_handle(cx));
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(u.sec_tip(
+                    "play-thr-copy",
+                    "Copy",
+                    "icons/copy.svg",
+                    "Copy ThresholdCalibration JSON (compatible with `folo predict --thresholds`)",
+                    |a, _, cx| a.copy_play_thresholds_json(cx),
+                ))
+                .child(u.sec_tip(
+                    "play-thr-export",
+                    "Export",
+                    "icons/download.svg",
+                    "Save ThresholdCalibration JSON file for `folo predict --thresholds`",
+                    |a, _, cx| a.export_play_thresholds_json(cx),
+                ))
+                .child(u.sec_st(
+                    "play-thr-reset-all",
+                    "Reset all",
+                    "icons/refresh-cw.svg",
+                    reset_st,
+                    |a, w, cx| {
+                        a.reset_all_play_class_conf(cx);
+                        a.focus_key("play-per-class-toggle", w, cx);
+                    },
+                ));
+            let import_box = import_open.then(|| {
+                let apply =
+                    u.btn("play-thr-apply", "Apply", Btn::Primary, "", BtnState::Plain, |a, w, cx| {
+                        let raw = a.play_thresh_json.read(cx).text();
+                        if a.apply_play_thresholds_json(&raw, cx) {
+                            a.focus_key("play-thr-import", w, cx);
+                        }
+                    });
+                let load = u.sec("play-thr-load-file", "Load .json", "icons/folder-open.svg", |a, w, cx| {
+                    a.pick_play_thresholds_file(w, cx)
+                });
+                let cancel = u.sec("play-thr-cancel", "Cancel", "", |a, w, cx| {
+                    a.play_thresh_import_seq += 1;
+                    (a.play_thresholds.import_open, a.play_thresholds.import_error) = (false, None);
+                    a.focus_key("play-thr-import", w, cx);
+                    cx.notify();
+                });
+                card_box(t.bg_inset, t.line_subtle, 8., 6.)
+                    .child(input_el)
+                    .when_some(err_msg, |d, msg| {
+                        d.child(text(ty::XS, t.danger_text).whitespace_normal().child(msg))
+                    })
+                    .child(wrap_row(6.).child(apply).child(load).child(cancel))
+            });
+            (actions, import_box)
+        };
+
+        let note = self.play_thresholds.import_note.clone().map(|msg| {
+            div()
+                .pad_xy(8., 5.)
+                .rounded(px(radius::SM))
+                .bg(t.accent_muted)
+                .child(text(ty::XS, t.accent_text).whitespace_normal().child(msg))
+        });
+        let legacy_note = (!self.play_thresholds.per_class.is_empty() && self.play_target.is_none() && !self.store.supports_threshold_calibration()).then(|| {
+            surface(t.bg_raised, t.line_subtle, radius::SM)
+                .pad_xy(8., 5.)
+                .child(text(ty::XS, t.text_secondary).whitespace_normal().child("Desktop filters per-class overrides after the server's 300-box cap; switch to Local inference or update folo serve for exact pre-cap filtering."))
+        });
+
+        let filter_query = if classes.len() > 8 {
+            self.play_thresh_filter.read(cx).text().trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let filter_box = (classes.len() > 8).then(|| div().child(self.play_thresh_filter.clone()));
+        let mut class_ids: Vec<(u32, String)> =
+            classes.iter().enumerate().map(|(i, n)| (i as u32, n.clone())).collect();
+        class_ids.extend(
+            self.play_thresholds
+                .per_class
+                .keys()
+                .filter(|&&c| (c as usize) >= classes.len())
+                .map(|&c| (c, format!("class {c}"))),
+        );
+        if !filter_query.is_empty() {
+            class_ids.retain(|(cid, name)| {
+                name.to_ascii_lowercase().contains(&filter_query) || cid.to_string() == filter_query
+            });
+        }
+
+        let global_conf = self.play_conf;
+        let rows: Vec<AnyElement> = class_ids
+            .into_iter()
+            .map(|(cid, name)| {
+                let overridden = self.play_thresholds.per_class.contains_key(&cid);
+                let eff = effective_conf(global_conf, &self.play_thresholds.per_class, cid);
+                let at_max = eff >= 1.0 - 1e-6;
+                let mut u = self.play_ctx(window, cx);
+                let dec = thresh_step_btn(&mut u, t, cid, &name, -0.05, false);
+                let inc = thresh_step_btn(&mut u, t, cid, &name, 0.05, at_max);
+                let rst = overridden.then(|| {
+                    let k = format!("play-cls-thr-rst-{cid}");
+                    let el = hover_bg(t, center_box().id(SharedString::from(k.clone())).size(px(20.)))
+                        .tooltip(crate::controls::tip(
+                            format!("Reset {name} to global ({})", fmt_threshold(global_conf)),
+                            None,
+                        ))
+                        .child(icon("icons/x.svg", 11., t.text_tertiary));
+                    u.bind(el, &k, radius::SM, move |a, w, cx| {
+                        a.clear_play_class_conf(cid, cx);
+                        let p =
+                            if a.play_conf >= 1.0 - 1e-6 { "play-cls-thr-dec" } else { "play-cls-thr-inc" };
+                        a.focus_key(&format!("{p}-{cid}"), w, cx);
+                    })
+                });
+                let bar_c =
+                    if overridden { t.class_on(cid, crate::theme::Surface::Panel) } else { t.text_tertiary };
+                row(6.)
+                    .h(px(28.))
+                    .px(px(6.))
+                    .rounded(px(radius::SM))
+                    .when(overridden, |d| d.bg(t.bg_inset))
+                    .child(class_swatch(t, cid, 8.))
+                    .child(
+                        text(ty::XS, if overridden { t.text_primary } else { t.text_secondary })
+                            .w_fix(68.)
+                            .ellipsis()
+                            .child(name),
+                    )
+                    .child(bar_4px(t.line_subtle, eff.clamp(0.0, 1.0), bar_c).min_w(px(24.)))
+                    .child(dec)
+                    .child(
+                        tnum_xs(if overridden { t.accent_text } else { t.text_tertiary }, fmt_threshold(eff))
+                            .w_fix(34.)
+                            .text_right(),
+                    )
+                    .child(inc)
+                    .children(rst)
+                    .into_any_element()
+            })
+            .collect();
+
+        let list_body = if rows.is_empty() {
+            let msg = if classes.is_empty() {
+                "Select a model to customize class thresholds."
+            } else {
+                "No classes match that filter."
+            };
+            div().pad(4.).child(text(ty::XS, t.text_tertiary).child(msg)).into_any_element()
+        } else {
+            col(2.)
+                .id("play-thr-list")
+                .max_h(px(210.))
+                .overflow_y_scroll()
+                .track_scroll(&self.play_thresh_scroll)
+                .children(rows)
+                .into_any_element()
+        };
+
+        Some(
+            card_box(t.bg_inset, t.line_subtle, 8., 8.)
+                .child(actions)
+                .children(import_box)
+                .children(note)
+                .children(legacy_note)
+                .children(filter_box)
+                .child(list_body)
+                .into_any_element(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_util::sbox;
     use super::*;
 
     #[test]
-    fn effective_conf_filtering_and_min_floor_respect_overrides() {
+    fn overrides_remapping_round_trip_parsing_and_formatting() {
         let ov = BTreeMap::from([(0, 0.70), (1, 0.02)]);
         assert_eq!(
             (effective_conf(0.25, &ov, 0), effective_conf(0.25, &ov, 1), effective_conf(0.25, &ov, 2)),
@@ -527,25 +803,20 @@ mod tests {
                 .iter()
                 .map(|b| (b.class, b.score))
                 .collect::<Vec<_>>(),
-            vec![(0, 0.75), (1, 0.03), (2, 0.30)]
+            [(0, 0.75), (1, 0.03), (2, 0.30)]
         );
-    }
 
-    #[test]
-    fn model_switch_remaps_by_class_name_and_drops_incompatible_classes() {
         let (from, to) = (
             vec!["circle".into(), "square".into(), "triangle".into()],
             vec!["triangle".into(), "circle".into(), "star".into()],
         );
-        let ov = BTreeMap::from([(0, 0.40), (1, 0.60), (2, 0.15)]);
-        assert_eq!(map_per_class_to_classes(&ov, &from, &to), BTreeMap::from([(0, 0.15), (1, 0.40)]));
-        assert!(map_per_class_to_classes(&ov, &from, &["person".into(), "car".into()]).is_empty());
-    }
+        let remap = BTreeMap::from([(0, 0.40), (1, 0.60), (2, 0.15)]);
+        assert_eq!(map_per_class_to_classes(&remap, &from, &to), BTreeMap::from([(0, 0.15), (1, 0.40)]));
+        assert!(map_per_class_to_classes(&remap, &from, &["person".into(), "car".into()]).is_empty());
 
-    #[test]
-    fn exported_json_deserializes_directly_into_folo_vision_threshold_calibration() {
-        let (classes, ov) = (vec!["circle".into(), "square".into()], BTreeMap::from([(0, 0.375), (1, 0.62)]));
-        let json = export_thresholds_json(0.30, &ov, &classes).unwrap();
+        let (classes2, ov2) =
+            (vec!["circle".into(), "square".into()], BTreeMap::from([(0, 0.375), (1, 0.62)]));
+        let json = export_thresholds_json(0.30, &ov2, &classes2).unwrap();
         let cal: ThresholdCalibration = serde_json::from_str(&json).expect("valid ThresholdCalibration");
         cal.validate().expect("passes folo_vision validation");
         assert!(
@@ -554,12 +825,9 @@ mod tests {
                 && cal.per_class[0].class == 0
                 && (cal.per_class[0].best_conf - 0.375).abs() < 1e-5
         );
-        let p = parse_thresholds_json(&json, &classes).expect("round-trip parse");
-        assert_eq!((p.global_conf, p.per_class, p.warnings.is_empty()), (Some(0.30), ov, true));
-    }
+        let p = parse_thresholds_json(&json, &classes2).expect("round-trip parse");
+        assert_eq!((p.global_conf, p.per_class, p.warnings.is_empty()), (Some(0.30), ov2, true));
 
-    #[test]
-    fn parser_accepts_calibration_default_conf_val_json_and_flat_maps_and_rejects_bad_inputs() {
         let classes = vec!["circle".into(), "square".into(), "triangle".into()];
         for (raw, g, pc, w) in [
             (
@@ -601,10 +869,6 @@ mod tests {
         ] {
             assert!(parse_thresholds_json(bad, &classes).is_err(), "expected error for {bad}");
         }
-    }
-
-    #[test]
-    fn fmt_threshold_preserves_fine_calibration_precision() {
         for (v, want) in [(0.25, "0.25"), (0.4, "0.40"), (0.375, "0.375"), (0.0025, "0.0025")] {
             assert_eq!(fmt_threshold(v), want);
         }
