@@ -1,19 +1,23 @@
-//! Shared HTTP client, SSE reader, model, dataset, link-guard, JSON, and polling helpers for integration tests.
+//! Shared HTTP client, loopback server, scripted agent, SSE reader, dataset/model/FS, and polling helpers.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, Request, StatusCode, header};
-use folo_server::api::{ApiError, ErrorBody, Run};
+use folo_server::api::*;
+use folo_server::label::agent::{Failure, fault_hint};
+use folo_server::label::{Agent, AgentError, AgentReply, AgentRequest};
 use folo_server::{MockStore, Options, RealStore, Server, Store};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[derive(Clone)]
@@ -25,29 +29,22 @@ impl Http {
         let server = Server::new(store.clone() as Arc<dyn Store>, Options::default());
         (Self(server.router()), server, store)
     }
-
     pub fn mock_app() -> Self {
         Self::mock().0
     }
-
     pub fn mock_opts(opts: Options) -> Self {
         Self(Server::new(Arc::new(MockStore::new()), opts).router())
     }
-
     pub fn from_store(store: Arc<dyn Store>) -> Self {
         Self(Server::new(store, Options::default()).router())
     }
-
     pub fn real(dir: PathBuf) -> (Self, Arc<RealStore>) {
         let store = Arc::new(RealStore::open(dir));
         (Self::from_store(store.clone()), store)
     }
-
     pub fn real_recheck(dir: &Path) -> Self {
-        let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO));
-        Self::from_store(store)
+        Self::from_store(Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO)))
     }
-
     pub fn real_cpu(dir: &Path) -> (Self, Arc<RealStore>) {
         let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu"));
         (Self::from_store(store.clone()), store)
@@ -107,14 +104,6 @@ impl Http {
     pub async fn put_bytes<T: DeserializeOwned>(&self, uri: &str, bytes: Vec<u8>) -> T {
         self.ok(put_bytes_req(uri, bytes)).await
     }
-    pub async fn wait_run(&self, id: &str, timeout: Duration, done: impl Fn(&Run) -> bool) -> Run {
-        let uri = format!("/api/runs/{id}");
-        wait_async(&format!("run {id}"), timeout, || async {
-            let run: Run = self.get(&uri).await;
-            done(&run).then_some(run)
-        })
-        .await
-    }
 
     pub async fn del(&self, uri: &str) {
         let (st, _, b) = self.send(empty_req("DELETE", uri)).await;
@@ -127,11 +116,15 @@ impl Http {
         (h, b)
     }
 
+    pub async fn send_get_h(&self, uri: &str, hs: &[(HeaderName, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.send(req_h("GET", uri, hs, Body::empty())).await
+    }
+
     pub async fn err(&self, req: Request<Body>, status: u16, code: &str) -> ApiError {
         let lbl = format!("{} {}", req.method(), req.uri());
         let (got, h, b) = self.send(req).await;
         assert_eq!(got.as_u16(), status, "{lbl}: {}", String::from_utf8_lossy(&b));
-        assert!(h[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"), "{lbl}");
+        assert!(hdr(&h, header::CONTENT_TYPE).starts_with("application/json"), "{lbl}");
         let e: ErrorBody = serde_json::from_slice(&b).unwrap();
         assert_eq!(e.error.code, code, "{lbl}: {}", e.error.message);
         assert!(!e.error.message.is_empty(), "{lbl}");
@@ -158,14 +151,20 @@ impl Http {
         }
     }
 
+    pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) {
+        for &(uri, st, code) in cases {
+            self.err_get(uri, st, code).await;
+        }
+    }
+
     pub async fn check_304(&self, uri: &str, etag: &str, gzip: bool) -> HeaderMap {
         let mut hs = vec![(header::IF_NONE_MATCH, etag)];
         if gzip {
             hs.push((header::ACCEPT_ENCODING, "gzip"));
         }
-        let (st, h, b) = self.send(req_h("GET", uri, &hs, Body::empty())).await;
+        let (st, h, b) = self.send_get_h(uri, &hs).await;
         assert_eq!(
-            (st, h[header::ETAG].to_str().unwrap(), b.is_empty()),
+            (st, hdr(&h, header::ETAG), b.is_empty()),
             (StatusCode::NOT_MODIFIED, etag, true),
             "{uri}"
         );
@@ -174,10 +173,243 @@ impl Http {
 
     pub async fn sse(&self, uri: &str) -> SseStream {
         let res = self.0.clone().oneshot(get_req(uri)).await.unwrap();
-        let ct = res.headers()[header::CONTENT_TYPE].to_str().unwrap();
-        assert_eq!((res.status(), ct), (StatusCode::OK, "text/event-stream"), "SSE {uri}");
+        assert_eq!(
+            (res.status(), hdr(res.headers(), header::CONTENT_TYPE)),
+            (StatusCode::OK, "text/event-stream"),
+            "SSE {uri}"
+        );
         SseStream { body: res.into_body(), buf: String::new() }
     }
+
+    // Domain shortcuts
+    pub async fn synth_ds(&self, name: &str, images: u32) -> Dataset {
+        self.post("/api/datasets/synthetic", json!({ "name": name, "images": images, "imgsz": 64, "classes": ["circle", "square"], "seed": 5 })).await
+    }
+    pub async fn reg_ds(&self, path: &Path) -> Dataset {
+        self.post("/api/datasets", json!({ "path": path })).await
+    }
+    pub async fn ds_get(&self, id: &str) -> Dataset {
+        self.get(&format!("/api/datasets/{id}")).await
+    }
+    pub async fn ds_imgs(&self, id: &str, q: &str) -> ImagePage {
+        self.get(&format!("/api/datasets/{id}/images{q}")).await
+    }
+    pub async fn ds_list(&self) -> Vec<Dataset> {
+        self.get::<DatasetList>("/api/datasets").await.datasets
+    }
+    pub async fn run_get(&self, id: &str) -> Run {
+        self.get(&format!("/api/runs/{id}")).await
+    }
+    pub async fn run_stop(&self, id: &str) -> Run {
+        self.post_empty(&format!("/api/runs/{id}/stop")).await
+    }
+    pub async fn run_logs(&self, id: &str) -> RunLogs {
+        self.get(&format!("/api/runs/{id}/logs")).await
+    }
+    pub async fn run_metrics(&self, id: &str) -> RunMetrics {
+        self.get(&format!("/api/runs/{id}/metrics")).await
+    }
+    pub async fn run_sse(&self, id: &str) -> SseStream {
+        self.sse(&format!("/api/runs/{id}/events")).await
+    }
+    pub async fn wait_run(&self, id: &str, timeout: Duration, done: impl Fn(&Run) -> bool) -> Run {
+        let uri = format!("/api/runs/{id}");
+        wait_async(&format!("run {id}"), timeout, || async {
+            let run: Run = self.get(&uri).await;
+            done(&run).then_some(run)
+        })
+        .await
+    }
+    pub async fn wait_run_status(&self, id: &str, timeout: Duration, statuses: &[&str]) -> String {
+        let mut sse = self.run_sse(id).await;
+        sse.until_status(timeout, statuses).await.last().unwrap().1["status"].as_str().unwrap().to_string()
+    }
+}
+
+pub struct Live {
+    pub url: String,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl Live {
+    pub fn start(router: Router) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { url, rt: Some(rt) }
+    }
+    pub fn client(&self, token: &str) -> folo_client::Client {
+        folo_client::Client::new(&self.url).token(token)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+pub enum Step {
+    Reply(String),
+    Fail(&'static str),
+    FailPaid(&'static str),
+    FailStatus(&'static str, u16),
+    Timeout,
+    Hold,
+    Until(Arc<AtomicBool>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub prompt: String,
+    pub images: usize,
+    pub model: Option<String>,
+    pub effort: LabelEffort,
+    pub fast: bool,
+    pub system: String,
+    pub schema: Value,
+}
+
+pub struct Scripted {
+    id: LabelAgentId,
+    available: bool,
+    steps: Mutex<VecDeque<Step>>,
+    pub asked: Mutex<Vec<Asked>>,
+    calls: AtomicUsize,
+    pub slow_probe: Mutex<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
+}
+
+impl Scripted {
+    pub fn new(id: LabelAgentId, available: bool, steps: Vec<Step>) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            available,
+            steps: Mutex::new(steps.into()),
+            asked: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            slow_probe: Mutex::default(),
+        })
+    }
+    pub fn script(&self, steps: Vec<Step>) {
+        *self.steps.lock().unwrap() = steps.into();
+    }
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+    pub async fn wait_calls(&self, n: usize) {
+        wait_async(&format!("{n} calls"), Duration::from_secs(20), || async {
+            (self.calls() == n).then_some(())
+        })
+        .await;
+    }
+}
+
+pub fn boxes_reply(images: usize, label: &str) -> String {
+    let entries: Vec<Value> = (1..=images)
+        .map(|i| json!({ "image": i, "boxes": [{ "label": label, "box": [50, 10, 150, 60] }] }))
+        .collect();
+    json!({ "images": entries }).to_string()
+}
+
+pub fn paid() -> LabelUsage {
+    LabelUsage {
+        calls: 1,
+        input_tokens: 300,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: Some(0.002),
+    }
+}
+
+impl Agent for Scripted {
+    fn id(&self) -> LabelAgentId {
+        self.id
+    }
+    fn default_batch(&self) -> usize {
+        2
+    }
+    fn info(&self) -> LabelAgent {
+        if let Some((begun, go)) = self.slow_probe.lock().unwrap().take() {
+            begun.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        LabelAgent {
+            id: self.id,
+            name: self.id.display_name().into(),
+            available: self.available,
+            version: self.available.then(|| "1.0.0".into()),
+            models: vec![LabelModel { id: "small".into(), label: "Small".into(), fast: false }],
+            default_model: Some("small".into()),
+            default_effort: LabelEffort::Medium,
+            fast: false,
+            hint: (!self.available).then(|| "install it".into()),
+        }
+    }
+    fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(req.scratch.is_dir() && req.images.iter().all(|j| j.starts_with(&[0xff, 0xd8])));
+        self.asked.lock().unwrap().push(Asked {
+            prompt: req.prompt.to_string(),
+            images: req.images.len(),
+            model: req.model.map(str::to_string),
+            effort: req.effort,
+            fast: req.fast,
+            system: req.system.to_string(),
+            schema: req.schema.clone(),
+        });
+        let step = self.steps.lock().unwrap().pop_front();
+        let text = match step {
+            Some(Step::Reply(t)) => t,
+            Some(Step::Fail(w)) => return Err(AgentError::failed(w)),
+            Some(Step::FailPaid(w)) => {
+                return Err(AgentError::Failed(Failure { used: paid(), ..Failure::new(w) }));
+            }
+            Some(Step::FailStatus(w, s)) => {
+                return Err(AgentError::Failed(Failure { status: Some(s), ..Failure::new(w) }));
+            }
+            Some(Step::Timeout) => return Err(AgentError::Timeout(Default::default())),
+            Some(Step::Hold) => {
+                while !req.cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(AgentError::Cancelled(Default::default()));
+            }
+            Some(Step::Until(_)) | None => {
+                if let Some(Step::Until(open)) = &step {
+                    while !open.load(Ordering::SeqCst) {
+                        if req.cancel.load(Ordering::Relaxed) {
+                            return Err(AgentError::Cancelled(Default::default()));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let first = req.prompt.lines().next().unwrap().trim_start_matches("Classes: ");
+                boxes_reply(req.images.len(), first.split(", ").next().unwrap())
+            }
+        };
+        Ok(AgentReply {
+            text,
+            usage: LabelUsage {
+                calls: 1,
+                input_tokens: 1000,
+                cached_input_tokens: 400,
+                output_tokens: 50,
+                cost_usd: Some(0.01),
+            },
+        })
+    }
+    fn hint(&self, msg: &str) -> Option<String> {
+        msg.contains("/login").then(|| "sign in first".into()).or_else(|| fault_hint(msg, None))
+    }
+}
+
+pub fn hdr(h: &HeaderMap, name: HeaderName) -> &str {
+    h.get(&name).unwrap_or_else(|| panic!("missing header {name}")).to_str().unwrap()
 }
 
 pub fn req_h(
@@ -217,8 +449,7 @@ pub fn multipart(
     fields: &[(&str, &str)],
     files: &[(&str, &str, Option<&str>, &[u8])],
 ) -> Request<Body> {
-    let b = "XfoloBoundary";
-    let mut body = Vec::new();
+    let (b, mut body) = ("XfoloBoundary", Vec::new());
     for (k, v) in fields {
         body.extend_from_slice(
             format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
@@ -226,9 +457,10 @@ pub fn multipart(
     }
     for (k, name, ct, data) in files {
         let ct = ct.map_or(String::new(), |c| format!("Content-Type: {c}\r\n"));
-        let hdr =
-            format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"; filename=\"{name}\"\r\n{ct}\r\n");
-        body.extend_from_slice(hdr.as_bytes());
+        body.extend_from_slice(
+            format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"; filename=\"{name}\"\r\n{ct}\r\n")
+                .as_bytes(),
+        );
         body.extend_from_slice(data);
         body.extend_from_slice(b"\r\n");
     }
@@ -273,8 +505,7 @@ impl SseStream {
     }
 
     pub async fn read_n(&mut self, n: usize, timeout: Duration) -> Vec<(String, String)> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut out = Vec::with_capacity(n);
+        let (deadline, mut out) = (tokio::time::Instant::now() + timeout, Vec::with_capacity(n));
         while out.len() < n {
             let Some(ev) =
                 self.next_raw(deadline.saturating_duration_since(tokio::time::Instant::now())).await
@@ -289,8 +520,10 @@ impl SseStream {
     pub async fn until(&mut self, timeout: Duration, mut stop: impl FnMut(&str, &str) -> bool) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let (n, d) = self.next_raw(left).await.expect("expected SSE event before timeout");
+            let (n, d) = self
+                .next_raw(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .await
+                .expect("expected SSE event before timeout");
             if stop(&n, &d) {
                 return;
             }
@@ -298,11 +531,9 @@ impl SseStream {
     }
 
     pub async fn until_status(&mut self, timeout: Duration, statuses: &[&str]) -> Vec<(String, Value)> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut seen = Vec::new();
+        let (deadline, mut seen) = (tokio::time::Instant::now() + timeout, Vec::new());
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let ev = self.next_json(left).await;
+            let ev = self.next_json(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
             let done = ev.0 == "status" && statuses.contains(&ev.1["status"].as_str().unwrap());
             seen.push(ev);
             if done {
@@ -314,8 +545,8 @@ impl SseStream {
     pub async fn until_event(&mut self, timeout: Duration, event: &str) -> Value {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let (n, v) = self.next_json(left).await;
+            let (n, v) =
+                self.next_json(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
             if n == event {
                 return v;
             }
@@ -349,6 +580,54 @@ pub fn wait_sync<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option
     }
 }
 
+pub fn merge(mut base: Value, extra: Value) -> Value {
+    base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    base
+}
+
+pub fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
+    let mut v = read_json(path);
+    f(&mut v);
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
+pub fn dir_names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+    );
+    out.sort();
+    out
+}
+
+pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn build_model(size: &str, classes: &[&str], imgsz: u32, seed: u64) -> folo_vision::FoloModel {
+    let mut m = folo_vision::FoloModel::with_rng(
+        folo_nn::io::ModelConfig::new(size, classes.len()).unwrap(),
+        &mut folo_core::rng::Rng::seed(seed),
+    )
+    .unwrap();
+    m.set_classes(classes.iter().map(|c| (*c).to_string()).collect()).unwrap();
+    m.set_imgsz(imgsz);
+    m
+}
+
 pub fn save_model(
     home: &Path,
     name: &str,
@@ -357,13 +636,7 @@ pub fn save_model(
     seed: u64,
     confident: bool,
 ) -> PathBuf {
-    let mut m = folo_vision::FoloModel::with_rng(
-        folo_nn::io::ModelConfig::new("n", classes.len()).unwrap(),
-        &mut folo_core::rng::Rng::seed(seed),
-    )
-    .unwrap();
-    m.set_classes(classes.iter().map(|c| c.to_string()).collect()).unwrap();
-    m.set_imgsz(imgsz);
+    let m = build_model("n", classes, imgsz, seed);
     if confident {
         for (p, t) in folo_nn::Module::named_parameters(&m) {
             if p.contains(".cls.") && p.ends_with("out.bias") {
@@ -386,42 +659,16 @@ pub fn save_model(
     path
 }
 
-pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(walk_files(&p));
-        } else {
-            out.push(p);
-        }
+pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
     }
-    out
-}
-
-pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
-    let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    f(&mut v);
-    std::fs::write(path, v.to_string()).unwrap();
+    build_model(size, classes, imgsz, seed).save(path).unwrap();
 }
 
 pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
     let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
     folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
-}
-
-pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
-    let mut m = folo_vision::FoloModel::with_rng(
-        folo_nn::io::ModelConfig::new(size, classes.len()).unwrap(),
-        &mut folo_core::rng::Rng::seed(seed),
-    )
-    .unwrap();
-    m.set_classes(classes.iter().map(|c| (*c).to_string()).collect()).unwrap();
-    m.set_imgsz(imgsz);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    m.save(path).unwrap();
 }
 
 pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> {
@@ -453,8 +700,6 @@ impl Drop for DanglingLinkGuard {
 }
 
 pub fn create_dangling_link(link: &Path, target: &Path) -> DanglingLinkGuard {
-    // Construct the cleanup guard before spawning `mklink /j` so unwinding reaps `ChildGuard` first
-    // and then removes the junction before `TestDir` cleans up.
     let guard = DanglingLinkGuard(link.to_path_buf());
     #[cfg(windows)]
     {

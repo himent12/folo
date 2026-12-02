@@ -1,19 +1,19 @@
-//! The mock's cloud compute (docs/API.md, Mock mode -> Cloud): the real providers, one RunPod connection
-//! ([`CONNECTION`]) with a fixed list of offers, and cloud runs whose hand-over and instance are pure functions
-//! of the run's timeline and the clock.
+//! The mock's cloud compute (docs/API.md, Mock mode -> Cloud): providers, demo connection/offers,
+//! pure-function cloud run simulation ([`SimCloud`]), and [`MockStore`] cloud operations.
 
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
 use folo_api::{
     CloudAvailability, CloudConnection, CloudConnectionStatus, CloudInstance, CloudInstanceStatus,
-    CloudOffer, CloudPhase, CloudProvider, ConnectCloud, RunCloud, RunStatus, TransferProgress,
+    CloudOffer, CloudPhase, CloudProvider, Compute, ConnectCloud, RunCloud, RunStatus, TrainConfig,
+    TransferProgress,
 };
 
-use super::r2;
 use super::runs::Snap;
+use super::{MockStore, r2};
 use crate::error::{Error, Result};
-use crate::util::rfc3339;
+use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
 /// Environment variable that picks how much of the cloud the mock serves ([`MockCloud`]).
 pub const ENV_MOCK_CLOUD: &str = "FOLO_MOCK_CLOUD";
@@ -100,7 +100,7 @@ pub fn seeded(now: f64) -> CloudConnection {
     }
 }
 
-pub fn connect(
+fn connect(
     req: ConnectCloud,
     provider: &CloudProvider,
     id: String,
@@ -163,7 +163,7 @@ pub struct SimCloud {
 impl SimCloud {
     pub fn new(run_id: &str, connection_id: &str, offer: CloudOffer, max_hours: f32) -> Self {
         let suffix = run_id.strip_prefix("run_").unwrap_or(run_id);
-        let h = crate::util::fnv1a(run_id.as_bytes());
+        let h = fnv1a(run_id.as_bytes());
         Self {
             connection_id: connection_id.into(),
             offer,
@@ -261,5 +261,116 @@ impl SimCloud {
             ),
             CloudPhase::Unknown => return None,
         })
+    }
+}
+
+impl MockStore {
+    pub(super) fn providers(&self) -> Result<Vec<CloudProvider>> {
+        if self.cloud == MockCloud::Off {
+            return Err(off());
+        }
+        Ok(folo_cloud::providers().iter().map(|p| p.info()).collect())
+    }
+
+    pub(super) fn connection(&self, id: &str) -> Result<CloudConnection> {
+        self.providers()?;
+        self.connections
+            .read()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| crate::cloud::connection_not_found(id))
+    }
+
+    pub(super) fn offers_of(c: &CloudConnection) -> Vec<CloudOffer> {
+        if c.provider == "remote" {
+            return vec![CloudOffer {
+                id: "gpu".into(),
+                gpu: "NVIDIA GeForce RTX 3090".into(),
+                gpu_count: 1,
+                vram_bytes: 24 << 30,
+                price_per_hour: None,
+                region: None,
+                detail: None,
+                availability: CloudAvailability::High,
+            }];
+        }
+        offers()
+    }
+
+    pub(super) fn cloud_offer(&self, config: &TrainConfig, compute: &Compute) -> Result<CloudOffer> {
+        crate::cloud::check_device(config)?;
+        crate::cloud::check_limits(compute)?;
+        crate::cloud::find_offer(Self::offers_of(&self.connection(&compute.connection_id)?), compute)
+    }
+
+    pub(super) fn instances(&self) -> Vec<CloudInstance> {
+        let runs: Vec<_> = self.runs.read().unwrap().iter().map(|(r, _)| r.clone()).collect();
+        let mut all: Vec<CloudInstance> = runs.into_iter().filter_map(|r| r.instance()).collect();
+        all.sort_by(|a, b| {
+            (b.status.is_alive(), &b.created, &b.id).cmp(&(a.status.is_alive(), &a.created, &a.id))
+        });
+        all
+    }
+
+    pub(super) fn connect_cloud_impl(&self, req: ConnectCloud) -> Result<CloudConnection> {
+        let provider = self.providers()?.into_iter().find(|p| p.id == req.provider).ok_or_else(|| {
+            Error::not_found("provider", &req.provider).hint("GET /api/cloud/providers lists the providers")
+        })?;
+        let mut list = self.connections.write().unwrap();
+        let id = unique_id("cc", fnv1a(req.provider.as_bytes()) ^ unix_now().to_bits(), |id| {
+            list.iter().any(|c| c.id == id)
+        });
+        let c = connect(req, &provider, id, &list, unix_now())?;
+        list.push(c.clone());
+        Ok(c)
+    }
+
+    pub(super) fn check_cloud_impl(&self, id: &str) -> Result<CloudConnection> {
+        self.connection(id)?;
+        let mut list = self.connections.write().unwrap();
+        let c = list.iter_mut().find(|c| c.id == id).ok_or_else(|| crate::cloud::connection_not_found(id))?;
+        c.checked = Some(rfc3339(unix_now()));
+        Ok(c.clone())
+    }
+
+    pub(super) fn disconnect_cloud_impl(&self, id: &str) -> Result<()> {
+        self.connection(id)?;
+        let runs: Vec<_> = self
+            .runs
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| r.cloud().is_some_and(|c| c.connection_id == id))
+            .map(|(r, _)| r.clone())
+            .collect();
+        let busy: Vec<String> = runs
+            .into_iter()
+            .filter(|r| r.is_active() || r.instance().is_some_and(|i| i.status.is_alive()))
+            .map(|r| r.id.clone())
+            .collect();
+        if !busy.is_empty() {
+            let msg = format!("connection '{id}' has active run(s) {}", busy.join(", "));
+            return Err(Error::conflict("connection_in_use", msg).hint(
+                "stop its runs and wait until GET /api/cloud/instances shows its instances terminated",
+            ));
+        }
+        self.connections.write().unwrap().retain(|c| c.id != id);
+        Ok(())
+    }
+
+    pub(super) fn terminate_instance_impl(&self, id: &str) -> Result<CloudInstance> {
+        self.providers()?;
+        let run = self
+            .runs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(r, _)| r.cloud().is_some_and(|c| c.instance_id == id))
+            .map(|(r, _)| r.clone())
+            .ok_or_else(|| crate::cloud::instance_not_found(id))?;
+        run.lose();
+        Ok(run.instance().expect("a cloud run has its instance"))
     }
 }

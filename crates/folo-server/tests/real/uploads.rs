@@ -1,18 +1,31 @@
-//! `/api/uploads` on the real store: a packed dataset sent in parts registers like its source, the part protocol,
-//! hostile archives, model uploads, fingerprints (also after a restart), expiry and cleanup of session folders.
+//! `/api/uploads` on the real store (part protocol, hostile archives, model uploads, fingerprints, expiry)
+//! and `folo_client::transfer` against a live loopback server (lossy retries, stops, `Range` downloads).
 
-mod common;
-
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::http::{Request, header};
-use common::{Http, empty_req, put_bytes_req, req_h, save_model_at, tar_files, wait_async};
-use folo_server::RealStore;
+use axum::Router;
+use axum::extract::Request as ExtractRequest;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::IntoResponse;
+use folo_client::Client;
+use folo_client::transfer::{Control, PART_BYTES, TransferError, download, upload};
 use folo_server::api::*;
+use folo_server::{Options, RealStore, Server, Token};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
+
+use crate::common::{
+    Http, Live, dir_names, empty_req, put_bytes_req, req_h, save_model_at, tar_files, wait_async,
+    write_shapes,
+};
+
+const TOKEN: &str = "worker-token";
+const BACKOFF: Duration = Duration::from_millis(10);
 
 struct Up {
     http: Http,
@@ -72,10 +85,7 @@ impl Up {
         e
     }
     fn staging(&self) -> Vec<String> {
-        std::fs::read_dir(self.home.join("uploads")).map_or_else(
-            |_| Vec::new(),
-            |rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
-        )
+        dir_names(&self.home.join("uploads"))
     }
 }
 
@@ -108,6 +118,49 @@ fn hostile(name: &str, kind: tar::EntryType, link: Option<&str>) -> Vec<u8> {
     out.extend_from_slice(data);
     out.resize(out.len().div_ceil(512) * 512 + 1024, 0);
     out
+}
+
+fn live_router(home: &Path) -> Router {
+    let store = RealStore::open(home.to_path_buf()).recheck_every(Duration::ZERO).device("cpu");
+    Server::new(Arc::new(store), Options { token: Token::new(TOKEN), ..Options::default() }).router()
+}
+
+fn lossy(router: Router, lost: usize, unanswered: usize) -> Router {
+    let puts = Arc::new(AtomicUsize::new(0));
+    router.layer(axum::middleware::from_fn(move |req: ExtractRequest, next: Next| {
+        let puts = puts.clone();
+        async move {
+            if req.method() != Method::PUT {
+                return next.run(req).await;
+            }
+            let n = puts.fetch_add(1, Ordering::SeqCst);
+            if n == lost {
+                return (StatusCode::BAD_GATEWAY, "proxy: no upstream").into_response();
+            }
+            let res = next.run(req).await;
+            if n == unanswered {
+                return (StatusCode::BAD_GATEWAY, "proxy: upstream reset").into_response();
+            }
+            res
+        }
+    }))
+}
+
+fn never() -> bool {
+    false
+}
+
+fn ctl<'a>(progress: &'a mut dyn FnMut(TransferProgress), stop: &'a dyn Fn() -> bool) -> Control<'a> {
+    Control { progress, stop, backoff: BACKOFF }
+}
+
+fn dl(
+    client: &Client,
+    uri: &str,
+    dest: &Path,
+    mut on_p: impl FnMut(TransferProgress),
+) -> Result<folo_client::transfer::Downloaded, TransferError> {
+    download(client, uri, dest, &mut ctl(&mut on_p, &never))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -147,9 +200,10 @@ async fn a_packed_dataset_uploaded_in_parts_registers_like_its_source() {
     let shape = |p: ImagePage| {
         p.images.into_iter().map(|i| (i.split, i.width, i.height, i.boxes)).collect::<Vec<_>>()
     };
-    let a: ImagePage = up.http.get(&format!("/api/datasets/{}/images?limit=1000", src.id)).await;
-    let b: ImagePage = up.http.get(&format!("/api/datasets/{}/images?limit=1000", ds.id)).await;
-    assert_eq!(shape(a), shape(b));
+    assert_eq!(
+        shape(up.http.ds_imgs(&src.id, "?limit=1000").await),
+        shape(up.http.ds_imgs(&ds.id, "?limit=1000").await)
+    );
 
     let again = json!({ "kind": "dataset", "name": "other name", "fingerprint": "fp-shapes" });
     let ex = up.existing(again.clone()).await;
@@ -213,7 +267,7 @@ async fn hostile_archives_are_refused_and_leave_nothing() {
     assert!(!outside.exists() && !t.join("hard").exists());
     let noise: Vec<u8> = (0..2048u32).map(|i| (i * 7 + 3) as u8).collect();
     assert!(up.reject_ds_part("noise", noise).await.message.contains("not a readable tar archive"));
-    assert!(std::fs::read_dir(up.home.join("datasets")).into_iter().flatten().next().is_none());
+    assert!(dir_names(&up.home.join("datasets")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -266,9 +320,12 @@ async fn an_archive_wrapping_the_dataset_in_a_folder_says_how_to_pack_it() {
     up.part(&u.id, 0, &bytes).await;
     let e = up.err_complete(&u.id, 400, "unknown_format").await;
     let hint = e.hint.unwrap();
-    assert!(e.message.contains("its folder 'my-set' holds one"));
-    assert!(hint.contains("top level") && hint.contains("upload it again"));
-    assert!(std::fs::read_dir(up.home.join("datasets")).into_iter().flatten().next().is_none());
+    assert!(
+        e.message.contains("its folder 'my-set' holds one")
+            && hint.contains("top level")
+            && hint.contains("upload it again")
+    );
+    assert!(dir_names(&up.home.join("datasets")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -456,8 +513,14 @@ async fn legacy_persisted_fingerprints_remain_reachable_on_create_upload() {
         let res = up.existing(json!({ "kind": "model", "name": "retry", "fingerprint": fp })).await;
         assert_eq!(res.existing.unwrap().model.unwrap().id, model_id, "{fp:?}");
     }
-    let bad = json!({ "kind": "model", "name": "new", "fingerprint": "\t" });
-    up.http.err_post("/api/uploads", bad, 400, "invalid_body").await;
+    up.http
+        .err_post(
+            "/api/uploads",
+            json!({ "kind": "model", "name": "new", "fingerprint": "\t" }),
+            400,
+            "invalid_body",
+        )
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -521,4 +584,205 @@ async fn modified_uploaded_dataset_and_model_are_not_reused_by_fingerprint() {
     save_model_at(&home.join("models/pets.folo"), "n", &["cat", "dog"], 320, 99);
     let fresh: UploadCreated = up.http.created("/api/uploads", m_req).await;
     assert!(fresh.existing.is_none() && fresh.upload.is_some());
+}
+
+#[test]
+fn uploads_survive_a_lost_request_and_a_lost_answer() {
+    let t = TestDir::new("transfer-up");
+    let (home, file) = (t.join("home"), t.join("pets.folo"));
+    save_model_at(&file, "n", &["cat", "dog"], 640, 1);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(bytes.len() > 8 << 20 && bytes.len() < 16 << 20, "two parts: {}", bytes.len());
+    let live = Live::start(lossy(live_router(&home), 0, 1));
+    let client = live.client(TOKEN);
+
+    let mut seen = Vec::new();
+    let req = CreateUpload {
+        kind: UploadKind::Model,
+        name: "pets".into(),
+        format: DatasetFormat::Auto,
+        fingerprint: Some("sha-pets".into()),
+        bytes: Some(bytes.len() as u64),
+    };
+    let mut on_p = |p: TransferProgress| seen.push(p);
+    let model =
+        upload(&client, &req, |w| w.write_all(&bytes), &mut ctl(&mut on_p, &never)).unwrap().model.unwrap();
+    assert_eq!(std::fs::read(home.join("models/pets.folo")).unwrap(), bytes);
+    let total = bytes.len() as u64;
+    assert_eq!(
+        seen,
+        [(8 << 20, total), (total, total)].map(|(d, t)| TransferProgress { done_bytes: d, total_bytes: t })
+    );
+    assert!(dir_names(&home.join("uploads")).is_empty());
+
+    let mut no_send = |_: TransferProgress| panic!("nothing is sent");
+    assert_eq!(
+        upload(&client, &req, |_| panic!("not produced"), &mut ctl(&mut no_send, &never))
+            .unwrap()
+            .model
+            .unwrap()
+            .id,
+        model.id
+    );
+
+    let mut noop = |_: TransferProgress| {};
+    match upload(&Client::new(&live.url), &req, |_| panic!("not produced"), &mut ctl(&mut noop, &never)) {
+        Err(TransferError::Failed(e)) => assert_eq!(e.code(), "unauthorized"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_dataset_stream_uploads_and_a_stopped_upload_leaves_nothing() {
+    let t = TestDir::new("transfer-ds");
+    let home = t.join("home");
+    write_shapes(&t.join("src"), 10, 2);
+    let ds = folo_data::open(t.join("src")).unwrap();
+    let live = Live::start(live_router(&home));
+    let client = live.client(TOKEN);
+
+    let req = CreateUpload {
+        kind: UploadKind::Dataset,
+        name: "shapes".into(),
+        format: DatasetFormat::Yolo,
+        fingerprint: None,
+        bytes: Some(folo_data::pack::packed_len(&ds).unwrap()),
+    };
+    let mut ctl = Control { progress: &mut |_| {}, stop: &never, backoff: BACKOFF };
+    let pack = |w: &mut dyn Write| folo_data::pack::pack(&ds, w).map(|_| ()).map_err(std::io::Error::other);
+    let done = upload(&client, &req, pack, &mut ctl).unwrap().dataset.unwrap();
+    let [train, val, _] = ds.split_sizes();
+    assert_eq!(
+        (done.format, done.classes, done.splits.train, done.splits.val),
+        (DatasetFormat::Yolo, ds.classes, train as u64, val as u64)
+    );
+
+    let parts = Arc::new(AtomicBool::new(false));
+    let sent = parts.clone();
+    let mut progress = move |_: TransferProgress| sent.store(true, Ordering::SeqCst);
+    let stop = move || parts.load(Ordering::SeqCst);
+    let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: BACKOFF };
+    let big = vec![7u8; (8 << 20) + 10];
+    let model = CreateUpload {
+        kind: UploadKind::Model,
+        name: "big".into(),
+        format: DatasetFormat::Auto,
+        fingerprint: None,
+        bytes: None,
+    };
+    assert!(matches!(upload(&client, &model, |w| w.write_all(&big), &mut ctl), Err(TransferError::Stopped)));
+    assert!(dir_names(&home.join("uploads")).is_empty());
+}
+
+#[test]
+fn downloads_in_parts_start_over_when_the_file_is_replaced() {
+    let t = TestDir::new("transfer-down");
+    let home = t.join("home");
+    let path = home.join("models/pets.folo");
+    save_model_at(&path, "n", &["cat", "dog"], 640, 1);
+    let live = Live::start(live_router(&home));
+    let client = live.client(TOKEN);
+    let uri = format!("/models/{}/weights", client.get::<ModelList>("/models").unwrap().models[0].id);
+    let dest = t.join("out/pets.folo");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let leftovers = || dir_names(dest.parent().unwrap()).len();
+
+    let mut parts = 0;
+    let first = dl(&client, &uri, &dest, |_| parts += 1).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    assert!(std::fs::read(&dest).unwrap() == on_disk && first.etag.starts_with('"'));
+    assert_eq!((first.bytes, parts, leftovers()), (on_disk.len() as u64, 2, 1));
+
+    let mut replaced = false;
+    let second = dl(&client, &uri, &dest, |_| {
+        if !std::mem::replace(&mut replaced, true) {
+            save_model_at(&path, "n", &["cat", "dog"], 640, 2);
+        }
+    })
+    .unwrap();
+    let new = std::fs::read(&path).unwrap();
+    assert!(
+        new != on_disk
+            && std::fs::read(&dest).unwrap() == new
+            && second.etag != first.etag
+            && leftovers() == 1
+    );
+
+    let (mut seed, mut seen) = (10, Vec::new());
+    let racing = dl(&client, &uri, &dest, |p| {
+        seen.push(p.done_bytes);
+        if p.done_bytes < p.total_bytes {
+            seed += 1;
+            save_model_at(&path, "n", &["cat", "dog"], 640, seed);
+        }
+    })
+    .unwrap();
+    assert!(std::fs::read(&dest).unwrap() == std::fs::read(&path).unwrap() && leftovers() == 1);
+    assert_eq!(seen, [PART_BYTES, racing.bytes]);
+
+    save_model_at(&path, "s", &["cat", "dog"], 640, 3);
+    let large = std::fs::read(&path).unwrap();
+    assert!(large.len() as u64 > 3 * PART_BYTES);
+    let mut seen = Vec::new();
+    let third = dl(&client, &uri, &dest, |p| seen.push((p.done_bytes, p.total_bytes))).unwrap();
+    let len = large.len() as u64;
+    assert_eq!(seen, [(PART_BYTES, len), (len, len)]);
+    assert!(third.bytes == len && std::fs::read(&dest).unwrap() == large && leftovers() == 1);
+
+    let out = dest.parent().unwrap();
+    std::fs::write(out.join(".pets.folo.4242.0.download"), b"half").unwrap();
+    std::fs::write(out.join(".keep"), b"").unwrap();
+    folo_client::transfer::remove_partial(out);
+    assert!(out.join(".keep").exists() && dest.exists() && leftovers() == 2);
+    std::fs::remove_file(out.join(".keep")).unwrap();
+    folo_client::transfer::remove_partial(&t.join("no-such-dir"));
+
+    let other = t.join("out/other.folo");
+    assert!(matches!(
+        download(&client, &uri, &other, &mut ctl(&mut |_| {}, &|| true)),
+        Err(TransferError::Stopped)
+    ));
+    match dl(&client, "/models/m_none/weights", &other, |_| {}) {
+        Err(TransferError::Failed(e)) => assert_eq!(e.code(), "model_not_found"),
+        r => panic!("{r:?}"),
+    }
+    assert!(!other.exists() && leftovers() == 1);
+}
+
+#[test]
+fn streaming_download_rewinds_partial_bytes_before_retrying() {
+    let t = TestDir::new("transfer-stream-rewind");
+    let part = PART_BYTES as usize;
+    let payload: Vec<u8> = (0..(part + 128 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let total = payload.len();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = payload.clone();
+    let server_thread = std::thread::spawn(move || {
+        for (start, end, trunc) in [
+            (0, part, None),
+            (part, total, Some(64 * 1024)),
+            (part, total, Some(16 * 1024)),
+            (part, total, None),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 2048]);
+            let slice = &body[start..end];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nETag: \"v-stream\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                end - 1,
+                slice.len(),
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(trunc.map_or(slice, |n| &slice[..n]));
+            let _ = stream.flush();
+        }
+    });
+
+    let dest = t.join("weights.folo");
+    let got = dl(&Client::new(&format!("http://{addr}")), "/models/m_1/weights", &dest, |_| {}).unwrap();
+    server_thread.join().unwrap();
+    assert_eq!((got.bytes, got.etag.as_str()), (total as u64, "\"v-stream\""));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }

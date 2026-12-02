@@ -1,21 +1,82 @@
-//! The seeded catalogue: three datasets, the finished runs and their models, and the live run.
+//! Mock seeding (catalog datasets, runs, models), throughput table, benchmark probe, and run estimates.
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use folo_api::{Arch, Compute, Head, Model, ModelPrecision, ModelSource, RunStatus, Splits, TrainConfig};
+use axum::http::StatusCode;
+use folo_api::{
+    Arch, BenchmarkReport, BenchmarkRequest, Compute, Head, InferPrecision, Model, ModelPrecision,
+    ModelSource, PhaseKind, RunEstimate, RunStatus, Splits, TrainConfig,
+};
 
-use crate::util::{fnv1a, parse_rfc3339, rfc3339, unix_now};
+use crate::error::{Error, Result};
+use crate::store::RunOptions;
+use crate::throughput::{
+    self as tp, DeviceId, InferKey, InferRecord, InferSample, Series, TableFile, TrainKey, TrainRecord,
+    TrainSample, reference as tp_ref,
+};
+use crate::util::{fnv1a, noise, parse_rfc3339, rfc3339, unix_now};
 
 use super::cloud::{self, CONNECTION, MockCloud, SEEDED_OFFER, SimCloud};
-use super::datasets::{DatasetEntry, ProcDataset};
-use super::models::{EvalBasis, StaticModel};
+use super::datasets::{DatasetEntry, ProcDataset, Theme};
+use super::models::{EvalBasis, MockWeights, StaticModel};
 use super::runs::{LiveClock, SimRun, Timeline};
-use super::scene::Theme;
 use super::{
-    CLOUD_RUN, DEVICE, MockStore, MockTensorCores, model_bytes, run_device, steps_per_epoch, throughput,
-    weights,
+    CLOUD_RUN, DEVICE, MOCK_GPU, MockStore, MockTensorCores, model_bytes, run_device, steps_per_epoch,
+    train_cli,
 };
-use crate::store::RunOptions;
+
+pub(super) fn gpu() -> DeviceId {
+    DeviceId { device: "gpu:0".into(), device_name: MOCK_GPU.into() }
+}
+
+pub(super) fn cpu() -> DeviceId {
+    DeviceId { device: "cpu".into(), device_name: tp_ref::CPU_NAME.into() }
+}
+
+fn series(seed: u64, base: f64, spread: f64, count: u64) -> Series {
+    let mut s = Series::default();
+    for i in 0..count {
+        s.push((base * (1.0 + spread * noise(&[seed, i]) as f64) * 10.0).round() / 10.0);
+    }
+    s
+}
+
+fn table() -> TableFile {
+    use Arch::{N, S};
+    let training = [
+        (0x7c01, N, 640, false, (212., 81), (219., 18), (281., 99), 3_652_000_000, 0, "2026-11-07T21:14:09Z"),
+        (0x3c01, S, 640, false, (108., 54), (0., 0), (146., 54), 6_871_000_000, 0, "2026-11-06T17:40:51Z"),
+        (0x5a03, N, 320, true, (415., 1), (0., 0), (0., 0), 1_103_000_000, 1, "2026-11-08T04:02:33Z"),
+    ]
+    .into_iter()
+    .map(|(seed, arch, imgsz, amp, m, c, v, mem, probes, updated)| TrainRecord {
+        key: TrainKey { device: gpu(), arch, imgsz, batch: 16, amp },
+        mosaic: series(seed, m.0, 0.04, m.1),
+        close_mosaic: series(seed + 1, c.0, 0.03, c.1),
+        val: series(seed + 2, v.0, 0.05, v.1),
+        startup: series(seed + 3, 5.4, 0.2, v.1.min(3)),
+        peak_vram_bytes: Some(mem),
+        probes,
+        updated: updated.into(),
+    })
+    .collect();
+    TableFile {
+        version: 1,
+        training,
+        inference: vec![InferRecord {
+            key: InferKey {
+                device: gpu(),
+                arch: N,
+                imgsz: 640,
+                precision: InferPrecision::F32,
+                tensor_cores: false,
+            },
+            total: series(0x31aa, 6.1, 0.12, 214),
+            inference: series(0x31ab, 3.1, 0.1, 214),
+            updated: "2026-11-08T05:51:12Z".into(),
+        }],
+    }
+}
 
 enum End {
     Completed,
@@ -194,9 +255,9 @@ impl MockStore {
             models: RwLock::new(models),
             runs: RwLock::new(runs),
             queue: Mutex::default(),
-            weights: weights::MockWeights::new(),
+            weights: MockWeights::new(),
             tensor_cores: MockTensorCores::from_env(),
-            throughput: crate::throughput::Throughput::in_memory(throughput::table()),
+            throughput: crate::throughput::Throughput::in_memory(table()),
             connections: RwLock::new(if cloud == MockCloud::On {
                 vec![cloud::seeded(unix_now())]
             } else {
@@ -204,5 +265,96 @@ impl MockStore {
             }),
             cloud,
         }
+    }
+
+    pub(super) fn estimate_run_impl(&self, config: TrainConfig, options: RunOptions) -> Result<RunEstimate> {
+        let (config, options, ds, offer) = self.prepare_run(config, options, false)?;
+        let (meta, splits) = (ds.meta(), ds.meta().splits);
+        let aug =
+            folo_data::AugmentConfig { close_mosaic: config.augment.close_mosaic, ..Default::default() };
+        let device = match (&offer, config.device.as_str()) {
+            (Some(offer), _) => crate::cloud::estimate_device(offer),
+            (None, "cpu") => cpu(),
+            _ => gpu(),
+        };
+        let mut estimate = self.throughput.estimate(&tp::EstimateInput {
+            device,
+            arch: config.arch,
+            imgsz: config.imgsz,
+            amp: config.amp,
+            batch: config.batch,
+            epochs: config.epochs,
+            mosaic: config.augment.mosaic > 0.0,
+            close_mosaic_epochs: aug.close_mosaic_epochs(config.epochs),
+            train_images: splits.train,
+            val_images: if splits.val == 0 { splits.train } else { splits.val },
+        });
+        estimate.cli = Some(train_cli(&config, meta, options.arch.as_deref(), options.auto_batch).cli);
+        Ok(match (offer, &config.compute) {
+            (Some(offer), Some(c)) => crate::cloud::cloud_estimate(estimate, &offer, c.max_hours),
+            _ => estimate,
+        })
+    }
+
+    pub(super) fn benchmark_impl(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
+        crate::probe::check(&req)?;
+        if self.active_user_run().is_some() {
+            return Err(Error::conflict(
+                "run_active",
+                "a training run is queued or running; a probe now would measure both slower",
+            )
+            .hint("wait until it finishes (or stop it), then probe again"));
+        }
+        let amp = req.amp && self.tensor_cores == MockTensorCores::On;
+        if req.amp && !amp {
+            let reason = self.tensor_cores.capabilities().amp.reason.unwrap_or_default();
+            return Err(Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", reason));
+        }
+        let gpu = gpu();
+        let seed = fnv1a(format!("{:?}{}{}{}", req.arch, req.imgsz, req.batch, amp).as_bytes());
+        let ips = (tp_ref::train(true, req.arch, req.imgsz, amp).mosaic
+            * (1.0 + 0.04 * noise(&[seed, 1]) as f64)
+            * 10.0)
+            .round()
+            / 10.0;
+        let trained = self.throughput.record_train(TrainSample {
+            key: TrainKey { device: gpu.clone(), arch: req.arch, imgsz: req.imgsz, batch: req.batch, amp },
+            phase: PhaseKind::Mosaic,
+            train_imgs_per_s: Some(ips),
+            val_imgs_per_s: None,
+            startup_s: None,
+            peak_vram_bytes: Some(tp_ref::memory(req.arch, req.imgsz, req.batch, amp)),
+            probe: true,
+        });
+        let (latency, forward, _) = tp_ref::infer(true, req.arch, req.imgsz, InferPrecision::F32);
+        let calls = (req.budget_s * 0.4 * 1000.0 / latency).clamp(5.0, 500.0) as u64;
+        let key = InferKey {
+            device: gpu.clone(),
+            arch: req.arch,
+            imgsz: req.imgsz,
+            precision: InferPrecision::F32,
+            tensor_cores: false,
+        };
+        let mut inferred = None;
+        for i in 0..calls.min(tp::WINDOW as u64) {
+            let k = 1.0 + 0.08 * noise(&[seed, 100 + i]) as f64;
+            inferred = Some(self.throughput.record_infer(InferSample {
+                key: key.clone(),
+                total_ms: (latency + 0.9) * k,
+                inference_ms: forward * k,
+            }));
+        }
+        let inference = tp::infer_row(&inferred.expect("at least 5 predictions"));
+        Ok(BenchmarkReport {
+            device: gpu.device,
+            device_name: gpu.device_name,
+            train_imgs_per_s: ips,
+            train_batches: ((req.budget_s * 0.6 * 0.7 * ips) / req.batch as f64).max(1.0) as u64,
+            latency_ms: inference.latency_ms,
+            predictions: calls,
+            elapsed_s: ((req.budget_s + 1.8) * 10.0).round() / 10.0,
+            training: tp::train_row(&trained),
+            inference,
+        })
     }
 }

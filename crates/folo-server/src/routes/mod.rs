@@ -1,100 +1,109 @@
 //! HTTP handlers for every endpoint of `docs/API.md`.
 //!
-//! [`api`] is the `/api` router: every path and the handler it calls. A handler parses the request, calls the
-//! [`Store`] (through [`blocking`] when the call may read files or burn CPU) and turns the answer into JSON, SSE or
-//! bytes; errors leave as [`Error`]. One file per area, named for the `docs/API.md` section it serves:
-//! - `system`: *System* (`/health`, `/system`) and *Throughput and estimates* (`/system/throughput`,
-//!   `/system/benchmark`);
-//! - `datasets`: *Datasets*; `models`: *Models* (`/models`) and *Validation* (`/val`); `inference`: *Inference*;
-//! - `runs`: *Training runs* (also `/runs/estimate` of *Throughput and estimates*), with the SSE stream of a run;
-//! - `uploads`: *Uploads*; `cloud`: *Cloud compute*; `label`: *Agent labeling*;
-//! - `bench`: *Vision benchmarks* (its own [`Router`], merged into [`api`]).
+//! [`api`] is the `/api` router. Handlers parse the request, call [`Store`] (via [`blocking`] when touching disk or
+//! CPU), and turn the answer into JSON, SSE, or bytes; errors leave as [`Error`]. Files by area:
+//! - `system`: `/health`, `/system`, `/system/throughput`, `/system/benchmark` (plus [`system::Preparation`]);
+//! - `assets`: `/datasets*`, `/models*`, `/val`, `/predict*`, plus shared `serve_image`;
+//! - `runs`: `/runs*` and `/runs/estimate` with live SSE;
+//! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
+//! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
 macro_rules! handler {
-    (sync |$s:ident| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St| async move {
-            let $s: &dyn crate::store::Store = &*st.store;
-            let v: crate::error::Result<_> = $b;
-            Ok::<_, crate::error::Error>(axum::Json(v?))
-        }
+    (@call sync $st:ident, |$s:ident| $b:expr) => {{
+        let $s: &dyn crate::store::Store = &*$st.store;
+        let v: crate::error::Result<_> = $b;
+        Ok::<_, crate::error::Error>(axum::Json(v?))
+    }};
+    (@call $k:ident $st:ident, |$s:ident| $b:expr) => {
+        crate::routes::$k(&$st, move |$s| $b).await
     };
-    (sync |$s:ident, $id:ident| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1| async move {
-            let ($s, $id): (&dyn crate::store::Store, &str) = (&*st.store, &$id);
-            let v: crate::error::Result<_> = $b;
-            Ok::<_, crate::error::Error>(axum::Json(v?))
-        }
-    };
-    (sync |$s:ident, $a:ident, $c:ident| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2| async move {
-            let ($s, $a, $c): (&dyn crate::store::Store, &str, &str) = (&*st.store, &$a, &$c);
-            let v: crate::error::Result<_> = $b;
-            Ok::<_, crate::error::Error>(axum::Json(v?))
+    (img |$s:ident, $a:ident, $c:ident, $th:ident| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St,
+         crate::error::ApiPath(($a, $c)): crate::routes::Path2,
+         crate::error::ApiQuery(p): crate::error::ApiQuery<crate::routes::ThumbParams>,
+         h: axum::http::HeaderMap| async move {
+            let $th = crate::routes::clamp_thumb(p.thumb);
+            crate::routes::serve_image(&st, &h, move |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b }).await
         }
     };
     ($k:ident |$s:ident| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St| async move { crate::routes::$k(&st, move |$s| $b).await }
+        |axum::extract::State(st): crate::routes::St| async move { handler!(@call $k st, |$s| $b) }
     };
     ($k:ident |$s:ident, $id:ident| $b:expr) => {
         |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1| async move {
-            crate::routes::$k(&st, move |$s| { let $id: &str = &$id; $b }).await
+            handler!(@call $k st, |$s| { let $id: &str = &$id; $b })
         }
     };
     ($k:ident |$s:ident, $a:ident, $c:ident| $b:expr) => {
         |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2| async move {
-            crate::routes::$k(&st, move |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b }).await
+            handler!(@call $k st, |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b })
         }
     };
     ($k:ident |$s:ident, $r:ident: $t:ty| $b:expr) => {
         |axum::extract::State(st): crate::routes::St, crate::error::ApiJson($r): crate::error::ApiJson<$t>| async move {
-            crate::routes::$k(&st, move |$s| $b).await
+            handler!(@call $k st, |$s| $b)
         }
     };
     ($k:ident |$s:ident, $id:ident, $r:ident: $t:ty| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St,
-         crate::error::ApiPath($id): crate::routes::Path1,
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1,
          crate::error::ApiJson($r): crate::error::ApiJson<$t>| async move {
-            crate::routes::$k(&st, move |$s| { let $id: &str = &$id; $b }).await
+            handler!(@call $k st, |$s| { let $id: &str = &$id; $b })
         }
     };
     ($k:ident |$s:ident, $a:ident, $c:ident, $r:ident: $t:ty| $b:expr) => {
-        |axum::extract::State(st): crate::routes::St,
-         crate::error::ApiPath(($a, $c)): crate::routes::Path2,
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2,
          crate::error::ApiJson($r): crate::error::ApiJson<$t>| async move {
-            crate::routes::$k(&st, move |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b }).await
+            handler!(@call $k st, |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b })
+        }
+    };
+    ($k:ident |$s:ident, $id:ident, ?$q:ident: $t:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1,
+         crate::error::ApiQuery($q): crate::error::ApiQuery<$t>| async move {
+            handler!(@call $k st, |$s| { let $id: &str = &$id; $b })
+        }
+    };
+    ($k:ident |$s:ident, $a:ident, $c:ident, ?$q:ident: $t:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2,
+         crate::error::ApiQuery($q): crate::error::ApiQuery<$t>| async move {
+            handler!(@call $k st, |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b })
+        }
+    };
+    ($k:ident |$s:ident, $id:ident, ?$q:ident: $t:ty, $r:ident: $rt:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1,
+         crate::error::ApiQuery($q): crate::error::ApiQuery<$t>, crate::error::ApiJson($r): crate::error::ApiJson<$rt>| async move {
+            handler!(@call $k st, |$s| { let $id: &str = &$id; $b })
         }
     };
 }
 
-mod bench;
-mod cloud;
-mod datasets;
-mod inference;
-mod label;
-mod models;
+mod assets;
+mod bench_label;
 mod runs;
 pub(crate) mod system;
-mod uploads;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, OriginalUri, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use folo_api::{
+    CloudConnectionList, CloudInstanceList, CloudProviderList, ConnectCloud, CreateUpload, Upload,
+};
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::AppState;
-use crate::error::{ApiPath, Error, Result};
+use crate::error::{ApiBytes, ApiJson, ApiPath, Error, Result};
 use crate::store::{SseFrame, Store};
+use crate::uploads::MAX_PART_BYTES;
 
-pub(crate) use datasets::serve_image;
+pub(crate) use assets::serve_image;
 
 pub(super) type St = State<AppState>;
 pub(super) type Path1 = ApiPath<String>;
@@ -102,9 +111,9 @@ pub(super) type Path2 = ApiPath<(String, String)>;
 
 /// Largest accepted request body for uploads (`POST /api/predict`, images of a labeling job).
 pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
-/// Default and maximum page size of `GET /api/datasets/{id}/images`.
+/// Default page size of paginated list endpoints.
 pub const DEFAULT_LIMIT: u64 = 100;
-/// Maximum page size of `GET /api/datasets/{id}/images`.
+/// Maximum page size of paginated list endpoints.
 pub const MAX_LIMIT: u64 = 1000;
 /// SSE keep-alive comment interval.
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -122,17 +131,59 @@ pub fn api() -> Router<AppState> {
         .route("/system", get(system::system))
         .route("/system/throughput", get(handler!(json | s | s.throughput())))
         .route("/system/benchmark", post(handler!(json |s, r: folo_api::BenchmarkRequest| s.benchmark(r))))
-        .route("/predict", post(inference::predict).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)))
-        .route("/predict/stream", get(inference::predict_stream))
-        .merge(datasets::routes())
-        .merge(models::routes())
+        .route("/uploads", post(create_upload))
+        .route(
+            "/uploads/{id}",
+            get(handler!(json | s, id | s.get_upload(id)))
+                .delete(handler!(no_content | s, id | s.delete_upload(id))),
+        )
+        .route("/uploads/{id}/parts/{n}", put(upload_part).layer(DefaultBodyLimit::max(MAX_PART_BYTES)))
+        .route("/uploads/{id}/complete", post(handler!(created | s, id | s.complete_upload(id))))
+        .route(
+            "/cloud/providers",
+            get(handler!(sync | s | Ok(CloudProviderList { providers: s.cloud_providers()? }))),
+        )
+        .route(
+            "/cloud/connections",
+            get(handler!(json | s | Ok(CloudConnectionList { connections: s.cloud_connections()? })))
+                .post(handler!(created |s, r: ConnectCloud| s.connect_cloud(r))),
+        )
+        .route("/cloud/connections/{id}", delete(handler!(no_content | s, id | s.disconnect_cloud(id))))
+        .route("/cloud/connections/{id}/check", post(handler!(json | s, id | s.check_cloud(id))))
+        .route(
+            "/cloud/connections/{id}/offers",
+            get(handler!(json |s, id, ?p: OffersParams| s.cloud_offers(id, p.refresh))),
+        )
+        .route(
+            "/cloud/instances",
+            get(handler!(json | s | Ok(CloudInstanceList { instances: s.cloud_instances()? }))),
+        )
+        .route("/cloud/instances/{id}", delete(handler!(json | s, id | s.terminate_instance(id))))
+        .merge(assets::routes())
         .merge(runs::routes())
-        .merge(uploads::routes())
-        .merge(cloud::routes())
-        .merge(label::routes())
-        .merge(bench::routes())
+        .merge(bench_label::routes())
         .fallback(api_not_found)
         .method_not_allowed_fallback(method_not_allowed)
+}
+
+#[derive(Deserialize)]
+struct OffersParams {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn create_upload(State(st): St, ApiJson(req): ApiJson<CreateUpload>) -> Result<Response> {
+    let created = blocking(&st, move |s| s.create_upload(req)).await?;
+    let status = if created.upload.is_some() { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(created)).into_response())
+}
+
+async fn upload_part(
+    State(st): St,
+    ApiPath((id, n)): ApiPath<(String, u32)>,
+    ApiBytes(bytes): ApiBytes,
+) -> Result<Json<Upload>> {
+    json(&st, move |s| s.upload_part(&id, n, bytes)).await
 }
 
 /// Runs a store call on the blocking pool (stores may read files or burn CPU).
@@ -171,11 +222,12 @@ pub(super) async fn no_content(
 pub(super) fn bad_query(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::BAD_REQUEST, "invalid_query", msg)
 }
-
 pub(super) fn invalid_body(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
 }
-
+pub(super) fn field_err(name: &str, e: impl std::fmt::Display) -> Error {
+    invalid_body(format!("field `{name}`: {e}"))
+}
 pub(super) fn deserialize_err(e: impl std::fmt::Display) -> Error {
     Error::new(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -183,11 +235,12 @@ pub(super) fn deserialize_err(e: impl std::fmt::Display) -> Error {
         format!("Failed to deserialize the JSON body into the target type: {e}"),
     )
 }
-
-pub(super) fn page_limit(limit: Option<u64>) -> u64 {
-    limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)
+pub(super) fn is_multipart(req: &Request) -> bool {
+    req.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"))
 }
-
 pub(super) fn clamp_thumb(thumb: Option<u32>) -> Option<u32> {
     thumb.map(|t| t.clamp(16, 2048))
 }
@@ -218,8 +271,7 @@ pub(super) fn conditional_response(
     content_type: &'static str,
     body: Vec<u8>,
 ) -> Response {
-    let etag_val = HeaderValue::from_str(etag).expect("ASCII ETag");
-    let cc = HeaderValue::from_static(cache);
+    let (etag_val, cc) = (HeaderValue::from_str(etag).expect("ASCII ETag"), HeaderValue::from_static(cache));
     let mut res = if !crate::web::if_match(headers, etag) {
         (
             StatusCode::PRECONDITION_FAILED,
@@ -289,8 +341,8 @@ pub(super) fn sse_response<T: Stream<Item = SseFrame> + Send + 'static>(
     let stopped = async move {
         let _ = shutdown.wait_for(|v| *v).await;
     };
-    let events = frames.map(|f| Ok(f.to_sse())).take_until(stopped);
-    Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("keep-alive"))
+    Sse::new(frames.map(|f| Ok(f.to_sse())).take_until(stopped))
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("keep-alive"))
 }
 
 async fn api_not_found(OriginalUri(uri): OriginalUri, method: Method) -> Error {
@@ -306,15 +358,19 @@ async fn method_not_allowed(OriginalUri(uri): OriginalUri, method: Method) -> Er
     )
 }
 
-#[derive(Deserialize)]
-struct ThumbParams {
-    thumb: Option<u32>,
+pub(super) fn clamp_limit(limit: Option<u64>) -> u64 {
+    limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)
 }
 
 #[derive(Deserialize)]
-struct LogsParams {
-    limit: Option<usize>,
-    after: Option<u64>,
+pub(super) struct ThumbParams {
+    pub(super) thumb: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LogsParams {
+    pub(super) limit: Option<usize>,
+    pub(super) after: Option<u64>,
 }
 
 #[cfg(test)]
@@ -384,8 +440,9 @@ pub(super) mod test_util {
         assert!(Arc::ptr_eq(&f1.last().unwrap().data, &f2.last().unwrap().data));
 
         let (tx_del, rx_del) = broadcast::channel::<SseFrame>(1);
-        let _ = tx_del.send(SseFrame::new("stale", "{}"));
-        let _ = tx_del.send(SseFrame::new("stale", "{}"));
+        for _ in 0..2 {
+            let _ = tx_del.send(SseFrame::new("stale", "{}"));
+        }
         drop(tx_del);
         let del: Vec<SseFrame> = build(initial.clone(), rx_del, None).collect().await;
         assert_eq!(del.iter().map(|f| f.event).collect::<Vec<_>>(), [initial.event]);
@@ -411,67 +468,57 @@ pub(super) mod test_util {
 
     #[tokio::test]
     async fn conditional_response_handles_strong_weak_if_none_match_and_if_match() {
+        let hdrs = |pairs: &[(header::HeaderName, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(k, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
         for (etag, vary, cache, ct) in [
             ("\"abc\"", false, "no-cache", "image/jpeg"),
             ("W/\"abc\"", true, "no-cache", "application/json"),
         ] {
-            let res = conditional_response(&HeaderMap::new(), etag, cache, vary, ct, b"hi".to_vec());
+            let go = |hs: &[(header::HeaderName, &str)], cc: &'static str| {
+                conditional_response(&hdrs(hs), etag, cc, vary, ct, b"hi".to_vec())
+            };
+            let res = go(&[], cache);
             assert_eq!(
-                (res.status(), &res.headers()[header::ETAG], &res.headers()[header::CONTENT_TYPE]),
-                (StatusCode::OK, &HeaderValue::from_str(etag).unwrap(), &HeaderValue::from_static(ct))
+                (
+                    res.status(),
+                    res.headers()[header::ETAG].to_str().unwrap(),
+                    res.headers()[header::CONTENT_TYPE].to_str().unwrap()
+                ),
+                (StatusCode::OK, etag, ct)
             );
-            assert_eq!(res.headers().contains_key(header::VARY), vary);
-            assert_eq!(body_bytes(res).await, b"hi");
+            assert!(res.headers().contains_key(header::VARY) == vary && body_bytes(res).await == b"hi");
 
             let alt = etag.strip_prefix("W/").map_or_else(|| format!("W/{etag}"), str::to_string);
             for inm in [etag.to_string(), alt, format!("\"other\", {etag}"), "*".into()] {
-                let mut h = HeaderMap::new();
-                h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&inm).unwrap());
-                let res = conditional_response(&h, etag, cache, vary, ct, b"hi".to_vec());
+                let res = go(&[(header::IF_NONE_MATCH, &inm)], cache);
                 assert_eq!(
                     (res.status(), res.headers()[header::CACHE_CONTROL].to_str().unwrap()),
                     (StatusCode::NOT_MODIFIED, cache),
                     "{inm}"
                 );
-                assert_eq!(res.headers().contains_key(header::VARY), vary);
-                assert!(body_bytes(res).await.is_empty());
+                assert!(res.headers().contains_key(header::VARY) == vary && body_bytes(res).await.is_empty());
             }
 
-            let mut stale = HeaderMap::new();
-            stale.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
-            let res = conditional_response(
-                &stale,
-                etag,
-                "public, max-age=31536000, immutable",
-                vary,
-                ct,
-                b"hi".to_vec(),
-            );
+            let imm = "public, max-age=31536000, immutable";
+            let res = go(&[(header::IF_NONE_MATCH, "\"stale\"")], imm);
             assert_eq!(
                 (res.status(), res.headers()[header::CACHE_CONTROL].to_str().unwrap()),
-                (StatusCode::OK, "public, max-age=31536000, immutable")
+                (StatusCode::OK, imm)
             );
 
-            // If-Match failure takes precedence over If-None-Match (RFC 9110 §13.2.2), and 412 is never cached.
-            let mut im = HeaderMap::new();
-            im.insert(
-                header::IF_MATCH,
-                HeaderValue::from_static(if etag.starts_with("W/") { etag } else { "\"stale\"" }),
-            );
-            im.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-            let res = conditional_response(&im, etag, cache, vary, ct, b"hi".to_vec());
+            let bad_im = if etag.starts_with("W/") { etag } else { "\"stale\"" };
+            let res = go(&[(header::IF_MATCH, bad_im), (header::IF_NONE_MATCH, "*")], cache);
             assert_eq!(
                 (res.status(), res.headers()[header::CACHE_CONTROL].to_str().unwrap()),
                 (StatusCode::PRECONDITION_FAILED, "no-store")
             );
             assert!(body_bytes(res).await.is_empty());
-
-            let mut im_star = HeaderMap::new();
-            im_star.insert(header::IF_MATCH, HeaderValue::from_static("*"));
-            assert_eq!(
-                conditional_response(&im_star, etag, cache, vary, ct, b"hi".to_vec()).status(),
-                StatusCode::OK
-            );
+            assert_eq!(go(&[(header::IF_MATCH, "*")], cache).status(), StatusCode::OK);
         }
     }
 }

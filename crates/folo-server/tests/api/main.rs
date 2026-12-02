@@ -1,12 +1,8 @@
-//! Integration tests: every endpoint of docs/API.md in mock mode through `tower::ServiceExt::oneshot`, plus SSE,
-//! the real store, static files, CORS and compression.
+//! End-to-end HTTP, system, auth/TLS, dataset, model, metrics, run, folo2, and mock-cloud API tests.
 
 #[path = "../common/mod.rs"]
 mod common;
-mod datasets;
-mod folo2;
+
+mod datasets_models;
 mod http;
-mod metrics;
-mod models;
 mod runs;
-mod system;
