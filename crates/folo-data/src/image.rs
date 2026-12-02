@@ -119,72 +119,46 @@ impl Image {
                 let sy = h - 1 - y;
                 dst_row.copy_from_slice(&self.data[sy * sstride..(sy + 1) * sstride]);
             }),
-            _ => {
-                // Orientations 5–8 transpose `(w, h) -> (h, w)`. 32x32 cache-blocked tiles keep both
-                // source and destination blocks (~3 KiB each) resident in L1d cache instead of striding
-                // across cache lines per pixel.
-                const TILE: usize = 32;
-                let src = &self.data;
-                crate::par::for_bands(&mut out, ostride, |y0, band| {
-                    let band_h = band.len() / ostride;
-                    for ty in (0..band_h).step_by(TILE) {
-                        let y_end = (ty + TILE).min(band_h);
-                        for tx in (0..ow).step_by(TILE) {
-                            let x_end = (tx + TILE).min(ow);
-                            match orientation {
-                                5 => {
-                                    for ly in ty..y_end {
-                                        let sx = y0 + ly;
-                                        let drow = &mut band[ly * ostride..][..ostride];
-                                        for x in tx..x_end {
-                                            let s = (x * w + sx) * 3;
-                                            let d = x * 3;
-                                            drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                                        }
-                                    }
-                                }
-                                6 => {
-                                    for ly in ty..y_end {
-                                        let sx = y0 + ly;
-                                        let drow = &mut band[ly * ostride..][..ostride];
-                                        for x in tx..x_end {
-                                            let s = ((h - 1 - x) * w + sx) * 3;
-                                            let d = x * 3;
-                                            drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                                        }
-                                    }
-                                }
-                                7 => {
-                                    for ly in ty..y_end {
-                                        let sx = w - 1 - (y0 + ly);
-                                        let drow = &mut band[ly * ostride..][..ostride];
-                                        for x in tx..x_end {
-                                            let s = ((h - 1 - x) * w + sx) * 3;
-                                            let d = x * 3;
-                                            drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    // 8
-                                    for ly in ty..y_end {
-                                        let sx = w - 1 - (y0 + ly);
-                                        let drow = &mut band[ly * ostride..][..ostride];
-                                        for x in tx..x_end {
-                                            let s = (x * w + sx) * 3;
-                                            let d = x * 3;
-                                            drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
+            5 => transpose_tiles::<false, false>(&self.data, &mut out, w, h, ow, ostride),
+            6 => transpose_tiles::<false, true>(&self.data, &mut out, w, h, ow, ostride),
+            7 => transpose_tiles::<true, true>(&self.data, &mut out, w, h, ow, ostride),
+            _ => transpose_tiles::<true, false>(&self.data, &mut out, w, h, ow, ostride),
         }
         Image { width: ow as u32, height: oh as u32, data: out }
     }
+}
+
+/// Cache-blocked 32x32 transpose for EXIF orientations 5–8 (`(w, h) -> (h, w)`), keeping both source and
+/// destination tiles (~3 KiB each) resident in L1d cache.
+#[inline(always)]
+fn transpose_tiles<const FLIP_SX: bool, const FLIP_SY: bool>(
+    src: &[u8],
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    ow: usize,
+    ostride: usize,
+) {
+    const TILE: usize = 32;
+    crate::par::for_bands(out, ostride, |y0, band| {
+        let band_h = band.len() / ostride;
+        for ty in (0..band_h).step_by(TILE) {
+            let y_end = (ty + TILE).min(band_h);
+            for tx in (0..ow).step_by(TILE) {
+                let x_end = (tx + TILE).min(ow);
+                for ly in ty..y_end {
+                    let sx = if FLIP_SX { w - 1 - (y0 + ly) } else { y0 + ly };
+                    let drow = &mut band[ly * ostride..][..ostride];
+                    for x in tx..x_end {
+                        let sy = if FLIP_SY { h - 1 - x } else { x };
+                        let s = (sy * w + sx) * 3;
+                        let d = x * 3;
+                        drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Fills an interleaved RGB slice with one colour using doubling `copy_within` (`memcpy`) for non-grey fills.
@@ -266,86 +240,32 @@ fn decode_dynamic(dec: impl image::ImageDecoder) -> image::ImageResult<Image> {
     })
 }
 
-/// `image::load_from_memory(bytes)?.into_rgb8()` for an RGB or greyscale JPEG (the same decoder, limits, bytes and
-/// errors), decoding into a buffer from [`crate::buffers`]; `None` for anything else.
-fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
-    use image::{ColorType, ImageDecoder};
-    if image::guess_format(bytes).ok()? != image::ImageFormat::Jpeg {
-        return None;
-    }
-    let open = || {
-        let mut dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes))?;
-        // What `ImageReader::decode` checks and sets.
-        let mut limits = image::Limits::default();
-        limits.reserve(dec.total_bytes())?;
-        dec.set_limits(limits)?;
-        Ok(dec)
-    };
-    let dec = match open() {
-        Ok(d) => d,
-        Err(e) => return Some(Err(e)),
-    };
+fn reserve_limits(dec: &mut impl image::ImageDecoder, mut limits: image::Limits) -> image::ImageResult<()> {
+    limits.reserve(dec.total_bytes())?;
+    dec.set_limits(limits)
+}
+
+fn decode_pooled(dec: impl image::ImageDecoder, zeroed: bool, fast_rgba: bool) -> image::ImageResult<Image> {
+    use image::ColorType;
     let (width, height) = dec.dimensions();
-    let Some(n) = (width as usize).checked_mul(height as usize) else {
-        return Some(decode_dynamic(dec));
-    };
-    let Some(rgb_bytes) = n.checked_mul(3) else {
-        return Some(decode_dynamic(dec));
-    };
-    // `zune-jpeg` can return `Ok(())` on truncated or malformed multi-SOS streams (even with a trailing EOI)
-    // without writing remaining rows, so JPEG output stays zeroed to match `image::load_from_memory` byte for byte.
-    Some(match dec.color_type() {
+    let Some(n) = (width as usize).checked_mul(height as usize) else { return decode_dynamic(dec) };
+    let Some(rgb_bytes) = n.checked_mul(3) else { return decode_dynamic(dec) };
+    let alloc = |len: usize| if zeroed { crate::buffers::zeroed(len) } else { crate::buffers::scratch(len) };
+    match dec.color_type() {
         ColorType::Rgb8 => {
-            let mut data = crate::buffers::zeroed(rgb_bytes);
+            let mut data = alloc(rgb_bytes);
             dec.read_image(&mut data).map(|()| Image { width, height, data })
         }
         ColorType::L8 => {
-            let mut luma = crate::buffers::zeroed(n);
+            let mut luma = alloc(n);
             dec.read_image(&mut luma).map(|()| {
-                // `into_rgb8` of a greyscale image: the level in all three channels.
                 let mut data = crate::buffers::scratch(rgb_bytes);
                 crate::simd::planar::luma_to_rgb(&luma, &mut data);
                 crate::buffers::recycle(luma);
                 Image { width, height, data }
             })
         }
-        _ => decode_dynamic(dec),
-    })
-}
-
-/// `image::load_from_memory(bytes)?.into_rgb8()` for an RGB, RGBA or greyscale PNG (the same decoder, limits, bytes
-/// and errors), decoding into pooled buffers from [`crate::buffers`] with AVX2 `RGBA`/`L8` → `RGB` conversion; `None`
-/// for anything else.
-fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
-    use image::{ColorType, ImageDecoder};
-    if image::guess_format(bytes).ok()? != image::ImageFormat::Png {
-        return None;
-    }
-    let open = || {
-        let mut limits = image::Limits::default();
-        let mut dec =
-            image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits.clone())?;
-        limits.reserve(dec.total_bytes())?;
-        dec.set_limits(limits)?;
-        Ok(dec)
-    };
-    let dec = match open() {
-        Ok(d) => d,
-        Err(e) => return Some(Err(e)),
-    };
-    let (width, height) = dec.dimensions();
-    let Some(n) = (width as usize).checked_mul(height as usize) else {
-        return Some(decode_dynamic(dec));
-    };
-    let Some(rgb_bytes) = n.checked_mul(3) else {
-        return Some(decode_dynamic(dec));
-    };
-    Some(match dec.color_type() {
-        ColorType::Rgb8 => {
-            let mut data = crate::buffers::scratch(rgb_bytes);
-            dec.read_image(&mut data).map(|()| Image { width, height, data })
-        }
-        ColorType::Rgba8 => match n.checked_mul(4) {
+        ColorType::Rgba8 if fast_rgba => match n.checked_mul(4) {
             Some(rgba_bytes) => {
                 let mut rgba = crate::buffers::scratch(rgba_bytes);
                 dec.read_image(&mut rgba).map(|()| {
@@ -357,17 +277,34 @@ fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
             }
             None => decode_dynamic(dec),
         },
-        ColorType::L8 => {
-            let mut luma = crate::buffers::scratch(n);
-            dec.read_image(&mut luma).map(|()| {
-                let mut data = crate::buffers::scratch(rgb_bytes);
-                crate::simd::planar::luma_to_rgb(&luma, &mut data);
-                crate::buffers::recycle(luma);
-                Image { width, height, data }
-            })
-        }
         _ => decode_dynamic(dec),
-    })
+    }
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
+    if image::guess_format(bytes).ok()? != image::ImageFormat::Jpeg {
+        return None;
+    }
+    let dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).and_then(|mut d| {
+        reserve_limits(&mut d, image::Limits::default())?;
+        Ok(d)
+    });
+    // `zune-jpeg` can return `Ok(())` on truncated/malformed multi-SOS streams without writing remaining rows,
+    // so JPEG output stays zeroed to match `image::load_from_memory` byte for byte.
+    Some(dec.and_then(|d| decode_pooled(d, true, false)))
+}
+
+fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
+    if image::guess_format(bytes).ok()? != image::ImageFormat::Png {
+        return None;
+    }
+    let limits = image::Limits::default();
+    let dec = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits.clone())
+        .and_then(|mut d| {
+            reserve_limits(&mut d, limits)?;
+            Ok(d)
+        });
+    Some(dec.and_then(|d| decode_pooled(d, false, true)))
 }
 
 /// Reads and decodes an image file.
@@ -408,6 +345,16 @@ pub(crate) fn header_reader<'a>(
     image::ImageReader::new(Box::new(src))
 }
 
+#[inline]
+fn is_standalone_marker(m: u8) -> bool {
+    m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01
+}
+
+#[inline]
+fn exif_from_app1(seg: &[u8]) -> Option<u8> {
+    (seg.len() > 6 && &seg[..6] == b"Exif\0\0").then(|| tiff_orientation(&seg[6..]))?
+}
+
 /// Streams the JPEG markers before the first scan (seeking over payloads) and returns the EXIF orientation, if any.
 /// Unlike a fixed-size prefix this finds EXIF after large ICC or other APP segments.
 fn read_jpeg_exif_orientation<R: Read + std::io::Seek>(r: &mut R) -> Option<u8> {
@@ -427,7 +374,7 @@ fn read_jpeg_exif_orientation<R: Read + std::io::Seek>(r: &mut R) -> Option<u8> 
             r.read_exact(&mut b).ok()?;
             marker = b[0];
         }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+        if is_standalone_marker(marker) {
             continue;
         }
         if marker == 0xDA || marker == 0xD9 {
@@ -441,15 +388,56 @@ fn read_jpeg_exif_orientation<R: Read + std::io::Seek>(r: &mut R) -> Option<u8> 
         if marker == 0xE1 {
             let mut seg = vec![0u8; len - 2];
             r.read_exact(&mut seg).ok()?;
-            if seg.len() > 6
-                && &seg[..6] == b"Exif\0\0"
-                && let Some(o) = tiff_orientation(&seg[6..])
-            {
+            if let Some(o) = exif_from_app1(&seg) {
                 return Some(o);
             }
         } else {
             r.seek(std::io::SeekFrom::Current(len as i64 - 2)).ok()?;
         }
+    }
+}
+
+enum JpegStep<'a> {
+    Segment(u8, &'a [u8]),
+    Sos(&'a [u8]),
+    Eoi,
+    Truncated,
+    Invalid,
+}
+
+fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
+    loop {
+        if *i + 2 > bytes.len() {
+            return JpegStep::Truncated;
+        }
+        if bytes[*i] != 0xFF {
+            return JpegStep::Invalid;
+        }
+        let marker = bytes[*i + 1];
+        if marker == 0xFF {
+            *i += 1;
+            continue;
+        }
+        if is_standalone_marker(marker) {
+            *i += 2;
+            continue;
+        }
+        if marker == 0xD9 {
+            return JpegStep::Eoi;
+        }
+        if *i + 4 > bytes.len() {
+            return JpegStep::Truncated;
+        }
+        let len = u16::from_be_bytes([bytes[*i + 2], bytes[*i + 3]]) as usize;
+        if marker == 0xDA {
+            return JpegStep::Sos(&bytes[(*i + 2 + len).min(bytes.len())..]);
+        }
+        if len < 2 {
+            return JpegStep::Invalid;
+        }
+        let seg = &bytes[*i + 4..(*i + 2 + len).min(bytes.len())];
+        *i += 2 + len;
+        return JpegStep::Segment(marker, seg);
     }
 }
 
@@ -460,38 +448,17 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u8> {
         return None;
     }
     let mut i = 2;
-    while i + 4 <= bytes.len() {
-        if bytes[i] != 0xFF {
-            return None;
+    loop {
+        match next_jpeg_marker(bytes, &mut i) {
+            JpegStep::Segment(0xE1, seg) => {
+                if let Some(o) = exif_from_app1(seg) {
+                    return Some(o);
+                }
+            }
+            JpegStep::Segment(..) => {}
+            _ => return None,
         }
-        let marker = bytes[i + 1];
-        if marker == 0xFF {
-            i += 1; // fill byte
-            continue;
-        }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            i += 2;
-            continue;
-        }
-        if marker == 0xDA || marker == 0xD9 {
-            return None; // start of scan / end of image: no EXIF before the pixel data
-        }
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if len < 2 {
-            return None;
-        }
-        let seg_end = (i + 2 + len).min(bytes.len());
-        let seg = &bytes[i + 4..seg_end];
-        if marker == 0xE1
-            && seg.len() > 6
-            && &seg[..6] == b"Exif\0\0"
-            && let Some(o) = tiff_orientation(&seg[6..])
-        {
-            return Some(o);
-        }
-        i += 2 + len;
     }
-    None
 }
 
 /// True for a JPEG whose data ends before its end-of-image marker: the file was cut off mid-scan (a partial
@@ -505,36 +472,12 @@ pub fn jpeg_truncated(bytes: &[u8]) -> bool {
     }
     let mut i = 2;
     loop {
-        if i + 2 > bytes.len() {
-            return true; // the headers themselves are cut off
+        match next_jpeg_marker(bytes, &mut i) {
+            JpegStep::Segment(..) => {}
+            JpegStep::Sos(scan) => return !scan.windows(2).any(|w| w == [0xFF, 0xD9]),
+            JpegStep::Truncated => return true,
+            JpegStep::Eoi | JpegStep::Invalid => return false,
         }
-        if bytes[i] != 0xFF {
-            return false; // not a marker: leave it to the decoder
-        }
-        let marker = bytes[i + 1];
-        if marker == 0xFF {
-            i += 1;
-            continue;
-        }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            i += 2;
-            continue;
-        }
-        if marker == 0xD9 {
-            return false; // EOI before any scan
-        }
-        if i + 4 > bytes.len() {
-            return true;
-        }
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if marker == 0xDA {
-            let scan = (i + 2 + len).min(bytes.len());
-            return !bytes[scan..].windows(2).any(|w| w == [0xFF, 0xD9]);
-        }
-        if len < 2 {
-            return false;
-        }
-        i += 2 + len;
     }
 }
 
@@ -653,30 +596,57 @@ mod tests {
         assert!(decode(&png[..png.len() / 2]).is_err());
     }
 
+    fn generic_decode(bytes: &[u8]) -> image::ImageResult<(u32, u32, Vec<u8>)> {
+        image::load_from_memory(bytes).map(|d| {
+            let rgb = d.into_rgb8();
+            (rgb.width(), rgb.height(), rgb.into_raw())
+        })
+    }
+
+    fn assert_matches_generic(got: image::ImageResult<Image>, bytes: &[u8], full_len: usize) {
+        match (got, generic_decode(bytes)) {
+            (Ok(a), Ok((w, h, data))) => assert_eq!((a.width, a.height, a.data), (w, h, data)),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!("{} of {full_len} bytes: {:?} against {:?}", bytes.len(), a.err(), b.err()),
+        }
+    }
+
+    fn encode_png_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
+        out
+    }
+
+    fn encode_jpeg_l8(luma: &[u8], w: u32, h: u32) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+            .write_image(luma, w, h, image::ExtendedColorType::L8)
+            .unwrap();
+        out
+    }
+
+    fn pattern_img(w: u32, h: u32, step: usize) -> Image {
+        let mut img = Image::new(w, h, [0, 0, 0]);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(step) % 251) as u8;
+        }
+        img
+    }
+
     /// The JPEG path decodes as `image::load_from_memory` + `into_rgb8` does: colour and greyscale, files from
     /// another encoder with 4:2:0, 4:2:2 and 4:4:4 chroma, progressive, and CMYK (`tests/fixtures/jpeg`, written by
     /// Pillow), whole and cut short (a cut scan still decodes), and fails where it fails.
     #[test]
     fn jpeg_decodes_as_the_generic_path() {
-        use image::ImageEncoder;
-        let generic = |bytes: &[u8]| {
-            image::load_from_memory(bytes).map(|d| {
-                let rgb = d.into_rgb8();
-                (rgb.width(), rgb.height(), rgb.into_raw())
-            })
-        };
-        let mut img = Image::new(61, 37, [0, 0, 0]);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i * 37 % 251) as u8;
-        }
+        let img = pattern_img(61, 37, 37);
         let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
-        let mut files =
-            vec![encode(&img, ImageFormat::Jpeg(90)).unwrap(), encode(&img, ImageFormat::Jpeg(100)).unwrap()];
-        let mut grey = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut grey, 85)
-            .write_image(&luma, 61, 37, image::ExtendedColorType::L8)
-            .unwrap();
-        files.push(grey);
+        let mut files = vec![
+            encode(&img, ImageFormat::Jpeg(90)).unwrap(),
+            encode(&img, ImageFormat::Jpeg(100)).unwrap(),
+            encode_jpeg_l8(&luma, 61, 37),
+        ];
         files.extend(
             [
                 &include_bytes!("../tests/fixtures/jpeg/s420.jpg")[..],
@@ -689,13 +659,7 @@ mod tests {
         );
         for f in files {
             for bytes in [&f[..], &f[..f.len() * 2 / 3], &f[..f.len() / 4], &f[..3]] {
-                match (decode_jpeg(bytes).unwrap(), generic(bytes)) {
-                    (Ok(a), Ok((w, h, data))) => assert_eq!((a.width, a.height, a.data), (w, h, data)),
-                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-                    (a, b) => {
-                        panic!("{} of {} bytes: {:?} against {:?}", bytes.len(), f.len(), a.err(), b.err())
-                    }
-                }
+                assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
             }
         }
         assert!(decode_jpeg(&encode(&img, ImageFormat::Png).unwrap()).is_none());
@@ -766,40 +730,22 @@ mod tests {
 
     #[test]
     fn png_decodes_as_the_generic_path() {
-        use image::{ExtendedColorType, ImageEncoder};
-        let generic = |bytes: &[u8]| {
-            image::load_from_memory(bytes).map(|d| {
-                let rgb = d.into_rgb8();
-                (rgb.width(), rgb.height(), rgb.into_raw())
-            })
-        };
+        use image::ExtendedColorType;
         let (w, h) = (73u32, 41u32);
         let n = (w * h) as usize;
-        let rgb: Vec<u8> = (0..n * 3).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
-        let rgba: Vec<u8> = (0..n * 4).map(|i| (i.wrapping_mul(53) % 251) as u8).collect();
-        let luma: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(29) % 251) as u8).collect();
-        let la: Vec<u8> = (0..n * 2).map(|i| (i.wrapping_mul(19) % 251) as u8).collect();
-        let rgb16: Vec<u8> = (0..n * 6).map(|i| (i.wrapping_mul(41) % 251) as u8).collect();
-
-        let encode_png = |buf: &[u8], ct: ExtendedColorType| {
-            let mut out = Vec::new();
-            image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
-            out
+        let pat = |len: usize, mul: usize| -> Vec<u8> {
+            (0..len).map(|i| (i.wrapping_mul(mul) % 251) as u8).collect()
         };
         let files = [
-            encode_png(&rgb, ExtendedColorType::Rgb8),
-            encode_png(&rgba, ExtendedColorType::Rgba8),
-            encode_png(&luma, ExtendedColorType::L8),
-            encode_png(&la, ExtendedColorType::La8),
-            encode_png(&rgb16, ExtendedColorType::Rgb16),
+            encode_png_ct(&pat(n * 3, 37), w, h, ExtendedColorType::Rgb8),
+            encode_png_ct(&pat(n * 4, 53), w, h, ExtendedColorType::Rgba8),
+            encode_png_ct(&pat(n, 29), w, h, ExtendedColorType::L8),
+            encode_png_ct(&pat(n * 2, 19), w, h, ExtendedColorType::La8),
+            encode_png_ct(&pat(n * 6, 41), w, h, ExtendedColorType::Rgb16),
         ];
         for f in &files {
             for bytes in [&f[..], &f[..f.len() * 2 / 3], &f[..12]] {
-                match (decode_png(bytes).unwrap(), generic(bytes)) {
-                    (Ok(a), Ok((gw, gh, gdata))) => assert_eq!((a.width, a.height, a.data), (gw, gh, gdata)),
-                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-                    (a, b) => panic!("{} of {} bytes: {:?} vs {:?}", bytes.len(), f.len(), a.err(), b.err()),
-                }
+                assert_matches_generic(decode_png(bytes).unwrap(), bytes, f.len());
             }
         }
         assert!(decode_png(&encode(&grid(), ImageFormat::Jpeg(90)).unwrap()).is_none());
@@ -841,41 +787,22 @@ mod tests {
     /// JPEGs (scratch path), truncated JPEGs (zeroed fallback), or PNGs (scratch path).
     #[test]
     fn pooled_dirty_buffers_decode_identically_to_generic() {
-        use image::{ExtendedColorType, ImageEncoder};
+        use image::ExtendedColorType;
         let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let generic = |bytes: &[u8]| {
-            image::load_from_memory(bytes).map(|d| {
-                let rgb = d.into_rgb8();
-                (rgb.width(), rgb.height(), rgb.into_raw())
-            })
-        };
         // Large enough (> 64 KiB `buffers::MIN_LEN`) to exercise the pooled scratch/zeroed paths.
         let (w, h) = (200u32, 160u32);
         let n = (w * h) as usize;
-        let mut img = Image::new(w, h, [0, 0, 0]);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i.wrapping_mul(37) % 251) as u8;
-        }
+        let img = pattern_img(w, h, 37);
         let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
         let rgba: Vec<u8> = img.data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 200]).collect();
 
         let jpg_rgb = encode(&img, ImageFormat::Jpeg(90)).unwrap();
-        let mut jpg_luma = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_luma, 85)
-            .write_image(&luma, w, h, ExtendedColorType::L8)
-            .unwrap();
-        let mut png_rgb = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png_rgb)
-            .write_image(&img.data, w, h, ExtendedColorType::Rgb8)
-            .unwrap();
-        let mut png_rgba = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png_rgba)
-            .write_image(&rgba, w, h, ExtendedColorType::Rgba8)
-            .unwrap();
-        let mut png_luma = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png_luma)
-            .write_image(&luma, w, h, ExtendedColorType::L8)
-            .unwrap();
+        let jpg_luma = encode_jpeg_l8(&luma, w, h);
+        let pngs = [
+            encode_png_ct(&img.data, w, h, ExtendedColorType::Rgb8),
+            encode_png_ct(&rgba, w, h, ExtendedColorType::Rgba8),
+            encode_png_ct(&luma, w, h, ExtendedColorType::L8),
+        ];
 
         let dirty_seed = |len: usize| {
             let mut b = crate::buffers::scratch(len);
@@ -890,19 +817,14 @@ mod tests {
                 for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_with_eoi[..]] {
                     dirty_seed(n * 3);
                     dirty_seed(n);
-                    let got = decode_jpeg(bytes).unwrap().unwrap();
-                    let (gw, gh, gdata) = generic(bytes).unwrap();
-                    assert_eq!((got.width, got.height, got.data), (gw, gh, gdata));
+                    assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
                 }
             }
-            // PNGs (scratch path).
-            for f in [&png_rgb, &png_rgba, &png_luma] {
-                dirty_seed(n * 4);
-                dirty_seed(n * 3);
-                dirty_seed(n);
-                let got = decode_png(f).unwrap().unwrap();
-                let (gw, gh, gdata) = generic(f).unwrap();
-                assert_eq!((got.width, got.height, got.data), (gw, gh, gdata));
+            for f in &pngs {
+                for len in [n * 4, n * 3, n] {
+                    dirty_seed(len);
+                }
+                assert_matches_generic(decode_png(f).unwrap(), f, f.len());
             }
         });
     }

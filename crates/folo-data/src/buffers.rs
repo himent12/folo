@@ -49,7 +49,7 @@ struct TlsPool {
 const TLS_FILE_BUF_MAX_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
-struct TlsScratch {
+pub(crate) struct TlsScratch {
     u8s: Vec<Vec<u8>>,
     u32s: Vec<Vec<u32>>,
     file_buf: Vec<u8>,
@@ -217,57 +217,81 @@ pub(crate) fn recycle(buf: Vec<u8>) {
     }
 }
 
-/// Reusable per-thread `u8` scratch buffer checked out from TLS and returned on drop without truncating its
+pub(crate) trait ScratchElem: Copy + Default + 'static {
+    const MAX_ELEMS: usize;
+    const SLOTS: usize;
+    fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>>;
+}
+
+impl ScratchElem for u8 {
+    const MAX_ELEMS: usize = TLS_SCRATCH_U8_MAX_BYTES;
+    const SLOTS: usize = TLS_SCRATCH_U8_SLOTS;
+    #[inline]
+    fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> {
+        &mut ts.u8s
+    }
+}
+
+impl ScratchElem for u32 {
+    const MAX_ELEMS: usize = TLS_SCRATCH_U32_MAX_ELEMS;
+    const SLOTS: usize = TLS_SCRATCH_U32_SLOTS;
+    #[inline]
+    fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> {
+        &mut ts.u32s
+    }
+}
+
+/// Reusable per-thread scratch buffer checked out from TLS and returned on drop without truncating its
 /// initialised length, so steady-state row/band scratch incurs zero allocations and zero zeroing.
-pub(crate) struct ScratchU8 {
-    buf: Vec<u8>,
+pub(crate) struct ScratchBuf<T: ScratchElem> {
+    buf: Vec<T>,
     len: usize,
 }
 
-impl ScratchU8 {
-    /// Empty handle that performs no TLS checkout until grown via [`ScratchU8::ensure`].
+impl<T: ScratchElem> ScratchBuf<T> {
+    /// Empty handle that performs no TLS checkout until grown via [`ScratchBuf::ensure`].
     #[inline]
     pub(crate) const fn empty() -> Self {
-        ScratchU8 { buf: Vec::new(), len: 0 }
+        ScratchBuf { buf: Vec::new(), len: 0 }
     }
 
-    /// Checks out a buffer with at least `len` accessible bytes (contents unspecified).
+    /// Checks out a buffer with at least `len` accessible elements (contents unspecified).
     #[inline]
     pub(crate) fn new(len: usize) -> Self {
         if len == 0 {
             return Self::empty();
         }
-        if len > TLS_SCRATCH_U8_MAX_BYTES {
-            return ScratchU8 { buf: vec![0; len], len };
+        if len > T::MAX_ELEMS {
+            return ScratchBuf { buf: vec![T::default(); len], len };
         }
         let mut buf = TLS_SCRATCH
             .try_with(|ts| {
                 let mut ts = ts.borrow_mut();
-                let best = ts
-                    .u8s
+                let pool = T::pool(&mut ts);
+                let best = pool
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, v)| (usize::from(v.len() < len), v.capacity().abs_diff(len)))
                     .map(|(i, _)| i)?;
-                Some(ts.u8s.swap_remove(best))
+                Some(pool.swap_remove(best))
             })
             .ok()
             .flatten()
             .unwrap_or_default();
         if buf.len() < len {
-            buf.resize(len, 0);
+            buf.resize(len, T::default());
         }
-        ScratchU8 { buf, len }
+        ScratchBuf { buf, len }
     }
 
-    /// Ensures at least `len` bytes are accessible (contents unspecified) and returns `&mut [u8]` of length `len`.
+    /// Ensures at least `len` elements are accessible (contents unspecified) and returns `&mut [T]` of length `len`.
     #[inline]
-    pub(crate) fn ensure(&mut self, len: usize) -> &mut [u8] {
+    pub(crate) fn ensure(&mut self, len: usize) -> &mut [T] {
         if self.buf.is_empty() && len > 0 {
             *self = Self::new(len);
         } else {
             if self.buf.len() < len {
-                self.buf.resize(len, 0);
+                self.buf.resize(len, T::default());
             }
             self.len = len;
         }
@@ -275,133 +299,44 @@ impl ScratchU8 {
     }
 }
 
-impl Deref for ScratchU8 {
-    type Target = [u8];
+impl<T: ScratchElem> Deref for ScratchBuf<T> {
+    type Target = [T];
     #[inline]
-    fn deref(&self) -> &[u8] {
+    fn deref(&self) -> &[T] {
         &self.buf[..self.len]
     }
 }
 
-impl DerefMut for ScratchU8 {
+impl<T: ScratchElem> DerefMut for ScratchBuf<T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] {
+    fn deref_mut(&mut self) -> &mut [T] {
         &mut self.buf[..self.len]
     }
 }
 
-impl Drop for ScratchU8 {
+impl<T: ScratchElem> Drop for ScratchBuf<T> {
     fn drop(&mut self) {
         let cap = self.buf.capacity();
-        if cap == 0 || cap > TLS_SCRATCH_U8_MAX_BYTES {
+        if cap == 0 || cap > T::MAX_ELEMS {
             return;
         }
         let buf = std::mem::take(&mut self.buf);
         let _ = TLS_SCRATCH.try_with(|ts| {
             let mut ts = ts.borrow_mut();
-            if ts.u8s.len() < TLS_SCRATCH_U8_SLOTS {
-                ts.u8s.push(buf);
-            } else if let Some((idx, smallest)) = ts.u8s.iter().enumerate().min_by_key(|(_, v)| v.capacity())
+            let pool = T::pool(&mut ts);
+            if pool.len() < T::SLOTS {
+                pool.push(buf);
+            } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, v)| v.capacity())
                 && smallest.capacity() < cap
             {
-                ts.u8s[idx] = buf;
+                pool[idx] = buf;
             }
         });
     }
 }
 
-/// Reusable per-thread `u32` scratch buffer (vertical blend rows, resize taps, box-filter accumulators) checked out
-/// from TLS and returned on drop with its initialised length intact.
-pub(crate) struct ScratchU32 {
-    buf: Vec<u32>,
-    len: usize,
-}
-
-impl ScratchU32 {
-    /// Empty handle that performs no TLS checkout until grown via [`ScratchU32::ensure`].
-    #[inline]
-    pub(crate) const fn empty() -> Self {
-        ScratchU32 { buf: Vec::new(), len: 0 }
-    }
-
-    /// Checks out a buffer with at least `len` accessible `u32`s (contents unspecified).
-    #[inline]
-    pub(crate) fn new(len: usize) -> Self {
-        if len == 0 {
-            return Self::empty();
-        }
-        if len > TLS_SCRATCH_U32_MAX_ELEMS {
-            return ScratchU32 { buf: vec![0; len], len };
-        }
-        let mut buf = TLS_SCRATCH
-            .try_with(|ts| {
-                let mut ts = ts.borrow_mut();
-                let best = ts
-                    .u32s
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, v)| (usize::from(v.len() < len), v.capacity().abs_diff(len)))
-                    .map(|(i, _)| i)?;
-                Some(ts.u32s.swap_remove(best))
-            })
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if buf.len() < len {
-            buf.resize(len, 0);
-        }
-        ScratchU32 { buf, len }
-    }
-
-    /// Ensures at least `len` `u32`s are accessible (contents unspecified) and returns `&mut [u32]` of length `len`.
-    #[inline]
-    pub(crate) fn ensure(&mut self, len: usize) -> &mut [u32] {
-        if self.buf.is_empty() && len > 0 {
-            *self = Self::new(len);
-        } else {
-            if self.buf.len() < len {
-                self.buf.resize(len, 0);
-            }
-            self.len = len;
-        }
-        &mut self.buf[..len]
-    }
-}
-
-impl Deref for ScratchU32 {
-    type Target = [u32];
-    #[inline]
-    fn deref(&self) -> &[u32] {
-        &self.buf[..self.len]
-    }
-}
-
-impl DerefMut for ScratchU32 {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [u32] {
-        &mut self.buf[..self.len]
-    }
-}
-
-impl Drop for ScratchU32 {
-    fn drop(&mut self) {
-        let cap = self.buf.capacity();
-        if cap == 0 || cap > TLS_SCRATCH_U32_MAX_ELEMS {
-            return;
-        }
-        let buf = std::mem::take(&mut self.buf);
-        let _ = TLS_SCRATCH.try_with(|ts| {
-            let mut ts = ts.borrow_mut();
-            if ts.u32s.len() < TLS_SCRATCH_U32_SLOTS {
-                ts.u32s.push(buf);
-            } else if let Some((idx, smallest)) = ts.u32s.iter().enumerate().min_by_key(|(_, v)| v.capacity())
-                && smallest.capacity() < cap
-            {
-                ts.u32s[idx] = buf;
-            }
-        });
-    }
-}
+pub(crate) type ScratchU8 = ScratchBuf<u8>;
+pub(crate) type ScratchU32 = ScratchBuf<u32>;
 
 /// Checks out a reusable per-thread `u8` scratch buffer of `len` bytes.
 #[inline]
@@ -496,43 +431,26 @@ mod tests {
 
     #[test]
     fn thread_local_scratch_reuses_without_reallocation() {
-        let p_u8 = {
-            let mut s = scratch_u8(1920);
-            s.fill(0xAB);
-            s.as_ptr()
-        };
-        {
-            let s = scratch_u8(1200);
-            assert_eq!(s.as_ptr(), p_u8, "smaller checkout reuses existing ScratchU8 allocation");
-            assert!(s.iter().all(|&b| b == 0xAB), "ScratchU8 preserves initialised bytes without re-zeroing");
+        fn check_reuse<T: ScratchElem + PartialEq>(hi: usize, lo: usize, fill: T) {
+            let p = {
+                let mut s = ScratchBuf::<T>::new(hi);
+                s.fill(fill);
+                s.as_ptr()
+            };
+            for len in [lo, hi] {
+                let s = ScratchBuf::<T>::new(len);
+                assert_eq!(s.as_ptr(), p);
+                assert!(s.iter().all(|&v| v == fill));
+            }
         }
-        {
-            let s = scratch_u8(1920);
-            assert_eq!(s.as_ptr(), p_u8, "return to prior len reuses without re-zeroing");
-            assert!(s.iter().all(|&b| b == 0xAB));
-        }
-        let p_u32 = {
-            let mut s = scratch_u32(4096);
-            s.fill(0xCAFE_BABE);
-            s.as_ptr()
-        };
-        {
-            let s = scratch_u32(2048);
-            assert_eq!(s.as_ptr(), p_u32, "smaller checkout reuses existing ScratchU32 allocation");
-            assert!(s.iter().all(|&v| v == 0xCAFE_BABE));
-        }
-        {
-            let s = scratch_u32(4096);
-            assert_eq!(s.as_ptr(), p_u32);
-            assert!(s.iter().all(|&v| v == 0xCAFE_BABE));
-        }
+        check_reuse(1920, 1200, 0xABu8);
+        check_reuse(4096, 2048, 0xCAFE_BABEu32);
     }
 
     #[test]
     fn read_file_bytes_reuses_tls_buffer_and_clears_on_leave_pooled() {
         let dir = folo_test_support::TestDir::new("folo-data-read-file-bytes");
-        let big = dir.path().join("big.bin");
-        let small = dir.path().join("small.bin");
+        let (big, small) = (dir.path().join("big.bin"), dir.path().join("small.bin"));
         let big_data: Vec<u8> = (0..12_000usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
         let small_data: Vec<u8> = (0..1_024usize).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
         std::fs::write(&big, &big_data).unwrap();
@@ -540,29 +458,17 @@ mod tests {
 
         let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         pooled(|| {
-            let first_ptr = read_file_bytes(&big, |bytes| {
-                assert_eq!(bytes, big_data.as_slice());
-                Ok(bytes.as_ptr())
-            })
-            .unwrap();
-            let second_ptr = read_file_bytes(&small, |bytes| {
-                assert_eq!(bytes, small_data.as_slice());
-                Ok(bytes.as_ptr())
-            })
-            .unwrap();
-            assert_eq!(second_ptr, first_ptr, "smaller file read reuses TLS file_buf without reallocating");
-            let third_ptr = read_file_bytes(&big, |bytes| {
-                assert_eq!(bytes, big_data.as_slice());
-                Ok(bytes.as_ptr())
-            })
-            .unwrap();
-            assert_eq!(
-                third_ptr, first_ptr,
-                "equal-sized file read reuses TLS file_buf without reallocating"
-            );
+            let read_ptr = |p: &std::path::Path, want: &[u8]| {
+                read_file_bytes(p, |bytes| {
+                    assert_eq!(bytes, want);
+                    Ok(bytes.as_ptr())
+                })
+                .unwrap()
+            };
+            let first = read_ptr(&big, &big_data);
+            assert_eq!(read_ptr(&small, &small_data), first);
+            assert_eq!(read_ptr(&big, &big_data), first);
         });
-        // Leaving `pooled` frees the thread-local file buffer.
-        let cap_after = TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity());
-        assert_eq!(cap_after, 0);
+        assert_eq!(TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity()), 0);
     }
 }

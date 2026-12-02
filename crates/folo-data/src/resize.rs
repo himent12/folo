@@ -91,19 +91,23 @@ pub struct ResizePlan {
     pub wy: Vec<u32>,
 }
 
+fn prefilter_grid(src_w: u32, src_h: u32, width: u32, height: u32) -> (u32, u32, u32, u32, f64, f64) {
+    let fx = (src_w / width).max(1);
+    let fy = (src_h / height).max(1);
+    if fx >= 2 || fy >= 2 {
+        (fx, fy, src_w.div_ceil(fx), src_h.div_ceil(fy), src_w as f64 / fx as f64, src_h as f64 / fy as f64)
+    } else {
+        (fx, fy, src_w, src_h, src_w as f64, src_h as f64)
+    }
+}
+
 /// The [`ResizePlan`] of a `src_w x src_h` → `width x height` resize.
 ///
 /// # Panics
 /// If any size is zero.
 pub fn resize_plan(src_w: u32, src_h: u32, width: u32, height: u32) -> ResizePlan {
     assert!(width > 0 && height > 0 && src_w > 0 && src_h > 0, "resize to or from an empty image");
-    let fx = (src_w / width).max(1);
-    let fy = (src_h / height).max(1);
-    let (pw, ph, ext_w, ext_h) = if fx >= 2 || fy >= 2 {
-        (src_w.div_ceil(fx), src_h.div_ceil(fy), src_w as f64 / fx as f64, src_h as f64 / fy as f64)
-    } else {
-        (src_w, src_h, src_w as f64, src_h as f64)
-    };
+    let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src_w, src_h, width, height);
     let xt = taps(width, pw, ext_w);
     let yt = taps(height, ph, ext_h);
     ResizePlan { prefilter: [fx, fy], x0: xt.i0, x1: xt.i1, wx: xt.w, y0: yt.i0, y1: yt.i1, wy: yt.w }
@@ -206,8 +210,7 @@ impl<'a> RowResizer<'a> {
         if src.width == width && src.height == height {
             return RowResizer { src, filtered: None, plan: None, width: width as usize };
         }
-        let fx = (src.width / width).max(1);
-        let fy = (src.height / height).max(1);
+        let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src.width, src.height, width, height);
         // Integer box prefilter for large reductions.
         let filtered = (fx >= 2 || fy >= 2).then(|| box_downsample(src, fx, fy));
         if let Some(ref f) = filtered
@@ -218,16 +221,6 @@ impl<'a> RowResizer<'a> {
         {
             return RowResizer { src, filtered, plan: None, width: width as usize };
         }
-        let (pw, ph, ext_w, ext_h) = if fx >= 2 || fy >= 2 {
-            (
-                src.width.div_ceil(fx),
-                src.height.div_ceil(fy),
-                src.width as f64 / fx as f64,
-                src.height as f64 / fy as f64,
-            )
-        } else {
-            (src.width, src.height, src.width as f64, src.height as f64)
-        };
         let (w, h) = (width as usize, height as usize);
         let total = 2usize
             .checked_mul(w)
@@ -248,11 +241,22 @@ impl<'a> RowResizer<'a> {
         RowResizer { src, filtered, plan: Some(plan), width: w }
     }
 
+    #[inline]
+    fn src_img(&self) -> &Image {
+        self.filtered.as_ref().unwrap_or(self.src)
+    }
+
+    #[inline]
+    fn src_row(&self, y: usize) -> &[u8] {
+        let stride = self.width * 3;
+        &self.src_img().data[y * stride..(y + 1) * stride]
+    }
+
     /// Checks out reusable vertical-blend scratch for a band of rows.
     pub(crate) fn band_scratch(&self) -> RowScratch {
         let v = match &self.plan {
             None => ScratchU32::empty(),
-            Some(_) => scratch_u32((self.filtered.as_ref().unwrap_or(self.src).width as usize + 1) * 4),
+            Some(_) => scratch_u32((self.src_img().width as usize + 1) * 4),
         };
         RowScratch { v, cached: None }
     }
@@ -262,7 +266,7 @@ impl<'a> RowResizer<'a> {
     fn fill_v<'b>(&self, y: usize, plan: &RowPlan, scratch: &'b mut RowScratch) -> &'b [u32] {
         let (y0, y1, wy) = (plan.y0()[y], plan.y1()[y], plan.wy()[y]);
         let key = (y0, y1, wy);
-        let s = self.filtered.as_ref().unwrap_or(self.src);
+        let s = self.src_img();
         let sw = s.width as usize;
         let need = (sw + 1) * 4;
         if scratch.v.len() < need {
@@ -291,8 +295,7 @@ impl<'a> RowResizer<'a> {
     pub(crate) fn row_with_scratch(&self, y: usize, out: &mut [u8], scratch: &mut RowScratch) {
         let out = &mut out[..self.width * 3];
         let Some(plan) = &self.plan else {
-            let s = self.filtered.as_ref().unwrap_or(self.src);
-            out.copy_from_slice(&s.data[y * out.len()..(y + 1) * out.len()]);
+            out.copy_from_slice(self.src_row(y));
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -311,9 +314,7 @@ impl<'a> RowResizer<'a> {
         scratch: &mut RowScratch,
     ) {
         let Some(plan) = &self.plan else {
-            let s = self.filtered.as_ref().unwrap_or(self.src);
-            let stride = self.width * 3;
-            rgb_to_planar_u8(&s.data[y * stride..(y + 1) * stride], r, g, b, false);
+            rgb_to_planar_u8(self.src_row(y), r, g, b, false);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -333,9 +334,7 @@ impl<'a> RowResizer<'a> {
         scratch: &mut RowScratch,
     ) {
         let Some(plan) = &self.plan else {
-            let s = self.filtered.as_ref().unwrap_or(self.src);
-            let stride = self.width * 3;
-            rgb_to_planar_f32_scale(&s.data[y * stride..(y + 1) * stride], r, g, b, scale);
+            rgb_to_planar_f32_scale(self.src_row(y), r, g, b, scale);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -354,9 +353,7 @@ impl<'a> RowResizer<'a> {
         scratch: &mut RowScratch,
     ) {
         let Some(plan) = &self.plan else {
-            let s = self.filtered.as_ref().unwrap_or(self.src);
-            let stride = self.width * 3;
-            rgb_to_planar_f32_div255(&s.data[y * stride..(y + 1) * stride], r, g, b, false);
+            rgb_to_planar_f32_div255(self.src_row(y), r, g, b, false);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -368,9 +365,7 @@ impl<'a> RowResizer<'a> {
     #[inline]
     pub(crate) fn row_rgb0_u32(&self, y: usize, dst: &mut [u32], scratch: &mut RowScratch) {
         let Some(plan) = &self.plan else {
-            let s = self.filtered.as_ref().unwrap_or(self.src);
-            let stride = self.width * 3;
-            rgb_to_rgb0_u32(&s.data[y * stride..(y + 1) * stride], dst);
+            rgb_to_rgb0_u32(self.src_row(y), dst);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -420,49 +415,43 @@ fn box_downsample(src: &Image, fx: u32, fy: u32) -> Image {
             if !row_body.is_empty() && !box_hreduce_u32_to_u8(body, row_body, fx, full_n) {
                 let full = RoundDiv::new(full_n);
                 if fx == 2 && full_n.is_power_of_two() {
-                    let shift = full_n.trailing_zeros();
-                    let half = full_n >> 1;
-                    for (px, block) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0)
-                    {
-                        px[0] = ((block[0] + block[3] + half) >> shift) as u8;
-                        px[1] = ((block[1] + block[4] + half) >> shift) as u8;
-                        px[2] = ((block[2] + block[5] + half) >> shift) as u8;
+                    let (shift, half) = (full_n.trailing_zeros(), full_n >> 1);
+                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
+                        for c in 0..3 {
+                            px[c] = ((b[c] + b[c + 3] + half) >> shift) as u8;
+                        }
                     }
                 } else if fx == 2 {
-                    for (px, block) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0)
-                    {
-                        px[0] = full.div(block[0] + block[3]) as u8;
-                        px[1] = full.div(block[1] + block[4]) as u8;
-                        px[2] = full.div(block[2] + block[5]) as u8;
+                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
+                        for c in 0..3 {
+                            px[c] = full.div(b[c] + b[c + 3]) as u8;
+                        }
                     }
                 } else if fx == 3 {
-                    for (px, block) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<9>().0)
-                    {
-                        px[0] = full.div(block[0] + block[3] + block[6]) as u8;
-                        px[1] = full.div(block[1] + block[4] + block[7]) as u8;
-                        px[2] = full.div(block[2] + block[5] + block[8]) as u8;
+                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<9>().0) {
+                        for c in 0..3 {
+                            px[c] = full.div(b[c] + b[c + 3] + b[c + 6]) as u8;
+                        }
                     }
                 } else {
-                    for (px, block) in
-                        row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.chunks_exact(fx * 3))
-                    {
+                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.chunks_exact(fx * 3)) {
                         let mut s = [0u32; 3];
-                        for p in block.as_chunks::<3>().0 {
-                            s[0] += p[0];
-                            s[1] += p[1];
-                            s[2] += p[2];
+                        for p in b.as_chunks::<3>().0 {
+                            for c in 0..3 {
+                                s[c] += p[c];
+                            }
                         }
-                        px[0] = full.div(s[0]) as u8;
-                        px[1] = full.div(s[1]) as u8;
-                        px[2] = full.div(s[2]) as u8;
+                        for c in 0..3 {
+                            px[c] = full.div(s[c]) as u8;
+                        }
                     }
                 }
             }
             let mut s = [0u32; 3];
             for p in tail.as_chunks::<3>().0 {
-                s[0] += p[0];
-                s[1] += p[1];
-                s[2] += p[2];
+                for c in 0..3 {
+                    s[c] += p[c];
+                }
             }
             for c in 0..3 {
                 row_tail[c] = last.div(s[c]) as u8;
@@ -649,22 +638,19 @@ mod tests {
 
     #[test]
     fn exact_integer_downscale_fast_path_matches_bilinear_reference() {
-        for &(sw, sh, dw, dh) in
-            &[(2u32, 2u32, 1u32, 1u32), (6, 4, 3, 2), (64, 36, 32, 18), (96, 60, 32, 20), (130, 62, 65, 31)]
+        for (sw, sh, dw, dh) in
+            [(2, 2, 1, 1), (6, 4, 3, 2), (64, 36, 32, 18), (96, 60, 32, 20), (130, 62, 65, 31)]
         {
-            let mut img = Image::new(sw, sh, [0, 0, 0]);
+            let mut img = Image::new(sw, sh, [0; 3]);
             for (i, v) in img.data.iter_mut().enumerate() {
                 *v = (i.wrapping_mul(2654435761) >> 11) as u8;
             }
             let got = resize(&img, dw, dh);
             let plan = resize_plan(sw, sh, dw, dh);
-            let pre = box_downsample(&img, plan.prefilter[0], plan.prefilter[1]);
-            assert_eq!(got, pre, "exact downscale {sw}x{sh} -> {dw}x{dh}");
-            // Verify RowResizer planar & rgb0 outputs match `got` bit for bit.
+            assert_eq!(got, box_downsample(&img, plan.prefilter[0], plan.prefilter[1]));
             let rows = RowResizer::new(&img, dw, dh);
-            assert!(rows.plan.is_none(), "exact integer downscale should skip tap interpolation");
-            let mut scratch = rows.band_scratch();
-            let w = dw as usize;
+            assert!(rows.plan.is_none());
+            let (mut scratch, w) = (rows.band_scratch(), dw as usize);
             let (mut r8, mut g8, mut b8) = (vec![0u8; w], vec![0u8; w], vec![0u8; w]);
             let (mut rf, mut gf, mut bf) = (vec![0f32; w], vec![0f32; w], vec![0f32; w]);
             let (mut rs, mut gs, mut bs) = (vec![0f32; w], vec![0f32; w], vec![0f32; w]);
@@ -678,20 +664,12 @@ mod tests {
                     let px = got.pixel(x as u32, y as u32);
                     assert_eq!([r8[x], g8[x], b8[x]], px);
                     assert_eq!(
-                        [rf[x].to_bits(), gf[x].to_bits(), bf[x].to_bits()],
-                        [
-                            (px[0] as f32 / 255.0).to_bits(),
-                            (px[1] as f32 / 255.0).to_bits(),
-                            (px[2] as f32 / 255.0).to_bits()
-                        ]
+                        [rf[x], gf[x], bf[x]].map(f32::to_bits),
+                        px.map(|v| (v as f32 / 255.0).to_bits())
                     );
                     assert_eq!(
-                        [rs[x].to_bits(), gs[x].to_bits(), bs[x].to_bits()],
-                        [
-                            (px[0] as f32 * (1.0 / 255.0)).to_bits(),
-                            (px[1] as f32 * (1.0 / 255.0)).to_bits(),
-                            (px[2] as f32 * (1.0 / 255.0)).to_bits()
-                        ]
+                        [rs[x], gs[x], bs[x]].map(f32::to_bits),
+                        px.map(|v| (v as f32 * (1.0 / 255.0)).to_bits())
                     );
                     assert_eq!(rgb0[x], u32::from_le_bytes([px[0], px[1], px[2], 0]));
                 }

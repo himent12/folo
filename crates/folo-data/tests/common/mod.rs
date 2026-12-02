@@ -1,7 +1,7 @@
-//! Shared test helpers: temporary directories, fixture images and a pixel/box consistency checker.
+//! Shared test helpers: temporary directories, dataset/image/XML/JSON fixtures, and consistency/box assertions.
 #![allow(dead_code)]
 
-use folo_data::{BBox, Image, ImageFormat, Sample, encode};
+use folo_data::{BBox, Image, ImageFormat, Sample, encode, write_image};
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
 
@@ -12,11 +12,9 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         TempDir(TestDir::new(&format!("data-{tag}")))
     }
-
     pub fn path(&self) -> &Path {
         self.0.path()
     }
-
     pub fn join(&self, p: impl AsRef<Path>) -> PathBuf {
         self.0.join(p)
     }
@@ -33,14 +31,154 @@ pub fn write_png(path: &Path, w: u32, h: u32, color: [u8; 3]) {
     write(path, encode(&Image::new(w, h, color), ImageFormat::Png).unwrap());
 }
 
+/// Encodes and writes `img` to `path`, creating parent directories.
+pub fn save_img(img: &Image, path: &Path, fmt: ImageFormat) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_image(img, path, fmt).unwrap();
+}
+
+/// Serialises a JSON value and writes it to `path`.
+pub fn write_json(path: &Path, val: &serde_json::Value) {
+    write(path, serde_json::to_vec(val).unwrap());
+}
+
+/// Writes a YOLO image PNG under `root/images/<split>/<name>` and optional label under `root/labels/<split>/<stem>.txt`.
+pub fn write_yolo_item(
+    root: &Path,
+    split: &str,
+    name: &str,
+    w: u32,
+    h: u32,
+    color: [u8; 3],
+    label: Option<&str>,
+) {
+    write_png(&root.join(format!("images/{split}/{name}")), w, h, color);
+    if let Some(txt) = label {
+        let rel = Path::new(name);
+        let stem = rel.file_stem().unwrap().to_string_lossy();
+        let lpath = match rel.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                root.join(format!("labels/{split}")).join(p).join(format!("{stem}.txt"))
+            }
+            _ => root.join(format!("labels/{split}/{stem}.txt")),
+        };
+        write(&lpath, txt);
+    }
+}
+
+/// `(split, relative_name, (w, h), rgb, optional_label_txt)` entry for [`write_yolo_ds`].
+pub type YoloItem<'a> = (&'a str, &'a str, (u32, u32), [u8; 3], Option<&'a str>);
+
+/// Writes `data.yaml` (if non-empty) plus a slice of YOLO items.
+pub fn write_yolo_ds(root: &Path, yaml: &str, items: &[YoloItem<'_>]) {
+    if !yaml.is_empty() {
+        write(&root.join("data.yaml"), yaml);
+    }
+    for &(split, name, (w, h), rgb, lbl) in items {
+        write_yolo_item(root, split, name, w, h, rgb, lbl);
+    }
+}
+
+/// Asserts a [`LoadedDataset`]'s classes and split sizes match.
+pub fn assert_ds(ds: &folo_data::LoadedDataset, classes: &[&str], splits: [usize; 3]) {
+    assert_eq!(ds.classes, classes);
+    assert_eq!(ds.split_sizes(), splits, "{:#?}", ds.report);
+}
+
+/// Writes a minimal Pascal VOC `<annotation>` XML document.
+pub fn voc_xml(filename: &str, size: Option<(u32, u32)>, objects: &[(&str, [f32; 4], bool)]) -> String {
+    let mut s = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<annotation>\n  <filename>{filename}</filename>\n"
+    );
+    if let Some((w, h)) = size {
+        s.push_str(&format!("  <size><width>{w}</width><height>{h}</height><depth>3</depth></size>\n"));
+    }
+    for (name, [x1, y1, x2, y2], diff) in objects {
+        let d = usize::from(*diff);
+        s.push_str(&format!(
+            "  <object><name>{name}</name><difficult>{d}</difficult>\
+             <bndbox><xmin>{x1}</xmin><ymin>{y1}</ymin><xmax>{x2}</xmax><ymax>{y2}</ymax></bndbox></object>\n"
+        ));
+    }
+    s.push_str("</annotation>\n");
+    s
+}
+
+/// Inserts an EXIF APP1 segment with the given orientation right after the JPEG SOI marker.
+pub fn with_exif_orientation(jpeg: &[u8], orientation: u16, big_endian: bool) -> Vec<u8> {
+    assert!(jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+    let u16b = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let u32b = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let mut seg = b"Exif\0\0".to_vec();
+    seg.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    seg.extend_from_slice(&u16b(42));
+    seg.extend_from_slice(&u32b(8));
+    seg.extend_from_slice(&u16b(1));
+    seg.extend_from_slice(&u16b(0x0112));
+    seg.extend_from_slice(&u16b(3));
+    seg.extend_from_slice(&u32b(1));
+    seg.extend_from_slice(&u16b(orientation));
+    seg.extend_from_slice(&[0, 0]);
+    seg.extend_from_slice(&u32b(0));
+    let mut out = Vec::with_capacity(jpeg.len() + seg.len() + 4);
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&seg);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// Asserts two box slices match in length, class, and coordinates within `tol`.
+pub fn assert_boxes_close(a: &[BBox], b: &[BBox], tol: f32) {
+    assert_eq!(a.len(), b.len(), "box count mismatch: {a:?} vs {b:?}");
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!(x.class, y.class);
+        for (p, q) in [(x.cx, y.cx), (x.cy, y.cy), (x.w, y.w), (x.h, y.h)] {
+            assert!((p - q).abs() < tol, "{x:?} vs {y:?} (tol={tol})");
+        }
+    }
+}
+
+/// Asserts `dir` contains no leftover `.tmp` files.
+pub fn assert_no_tmp_files(dir: &Path) {
+    let leftover: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover tmp files in {}: {leftover:?}", dir.display());
+}
+
+/// Creates a relative file symlink, returning `false` if the OS denies symlink creation.
+pub fn try_symlink_file(target_unix: &str, link: &Path) -> bool {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let res = std::os::unix::fs::symlink(target_unix, link);
+    #[cfg(windows)]
+    let res = std::os::windows::fs::symlink_file(target_unix.replace('/', "\\"), link);
+    res.is_ok()
+}
+
+/// Sorted relative `/` paths of all regular files under `dir`.
+pub fn sorted_files(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| !e.file_type().is_dir())
+        .map(|e| e.path().strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    out.sort();
+    out
+}
+
 /// Pure, easily separable colours per class.
 pub const CLASS_COLORS: [[u8; 3]; 4] = [[250, 0, 0], [0, 250, 0], [0, 0, 250], [250, 250, 0]];
 pub const BACKGROUND: [u8; 3] = [20, 20, 20];
 
 /// Which class colour (if any) a pixel clearly is.
 pub fn class_of(p: [u8; 3]) -> Option<usize> {
-    let hi = |v: u8| v > 190;
-    let lo = |v: u8| v < 50;
+    let (hi, lo) = (|v: u8| v > 190, |v: u8| v < 50);
     match (hi(p[0]), hi(p[1]), hi(p[2])) {
         (true, false, false) if lo(p[1]) && lo(p[2]) => Some(0),
         (false, true, false) if lo(p[0]) && lo(p[2]) => Some(1),
@@ -69,15 +207,13 @@ pub fn random_rect_sample(seed: u64, w: u32, h: u32, n: usize) -> Sample {
         if rects.len() == n {
             break;
         }
-        let rw = rng.range_inclusive(8, (w / 3) as i64);
-        let rh = rng.range_inclusive(8, (h / 3) as i64);
-        let x = rng.range_inclusive(0, w as i64 - rw);
-        let y = rng.range_inclusive(0, h as i64 - rh);
+        let (rw, rh) = (rng.range_inclusive(8, (w / 3) as i64), rng.range_inclusive(8, (h / 3) as i64));
+        let (x, y) = (rng.range_inclusive(0, w as i64 - rw), rng.range_inclusive(0, h as i64 - rh));
         let r = [x, y, x + rw, y + rh];
-        let overlaps = rects
+        if !rects
             .iter()
-            .any(|(_, o)| r[0] < o[2] + 2 && o[0] < r[2] + 2 && r[1] < o[3] + 2 && o[1] < r[3] + 2);
-        if !overlaps {
+            .any(|(_, o)| r[0] < o[2] + 2 && o[0] < r[2] + 2 && r[1] < o[3] + 2 && o[1] < r[3] + 2)
+        {
             rects.push((rng.below(4) as u32, r));
         }
     }
@@ -104,10 +240,9 @@ pub fn assert_consistent(s: &Sample, tol: f32, min_fill: f32, what: &str) {
         for x in 0..w {
             let Some(c) = class_of(s.image.pixel(x, y)) else { continue };
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let inside = px_boxes.iter().any(|&(bc, [x1, y1, x2, y2])| {
+            if !px_boxes.iter().any(|&(bc, [x1, y1, x2, y2])| {
                 bc == c && fx >= x1 - tol && fx <= x2 + tol && fy >= y1 - tol && fy <= y2 + tol
-            });
-            if !inside {
+            }) {
                 orphans.push((x, y, c));
             }
         }
