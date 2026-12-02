@@ -34,16 +34,17 @@ function wrapStorage(over: Partial<Pick<Storage, 'getItem' | 'setItem' | 'remove
 }
 
 afterEach(() => {
-  while (cleanups.length) {
-    try { cleanups.pop()!(); } catch { /* drain all LIFO cleanups */ }
-  }
-  revokePendingBlobUrls();
-  document.head.replaceChildren();
-  toast.items = [];
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-  realStorage.clear();
+  let firstErr: unknown;
+  const run = (fn: () => void) => { try { fn(); } catch (err) { firstErr ??= err; } };
+  while (cleanups.length) run(cleanups.pop()!);
+  run(revokePendingBlobUrls);
+  run(() => document.head.replaceChildren());
+  run(() => { toast.items = []; });
+  run(() => vi.useRealTimers());
+  run(() => vi.unstubAllGlobals());
+  run(() => vi.restoreAllMocks());
+  run(() => realStorage.clear());
+  if (firstErr !== undefined) throw firstErr;
 });
 
 describe('failedStyles', () => {
@@ -436,7 +437,7 @@ describe('router & navigation guards', () => {
       router.go(`${JOB}?image=3`);
     });
 
-    it('holds go/replace, followed links, and Back/Forward (including -2 and chained guards)', async () => {
+    it('holds router.go and replace, continuing when the page proceeds', () => {
       const { held } = hold();
       router.go('/runs');
       expect([router.route.path, location.hash, held.map((h) => h.to)]).toEqual([JOB, `#${JOB}?image=3`, ['/runs']]);
@@ -447,11 +448,33 @@ describe('router & navigation guards', () => {
       expect(router.route.query.get('image')).toBe('3');
       held.at(-1)!.proceed();
       expect([router.route.query.get('image'), tab.hashes()]).toEqual(['4', ['#/', '#/datasets', `#${JOB}?image=3`, `#${JOB}?image=4`]]);
+    });
 
-      tab.follow('#/models'); await tab.settle();
-      expect(router.route.path).toBe(JOB);
-      held.at(-1)!.proceed(); await tab.settle();
-      expect([router.route.path, location.hash]).toEqual(['/models', '#/models']);
+    it('holds a followed link and continues to it when the page proceeds', async () => {
+      const { held } = hold();
+      tab.follow('#/runs');
+      await tab.settle();
+      expect([router.route.path, location.hash, held.map((h) => h.to), tab.at()]).toEqual([JOB, `#${JOB}?image=3`, ['/runs'], 2]);
+      held[0]!.proceed();
+      await tab.settle();
+      expect([router.route.path, location.hash, tab.at()]).toEqual(['/runs', '#/runs', 3]);
+      expect(tab.hashes()).toEqual(['#/', '#/datasets', `#${JOB}?image=3`, '#/runs']);
+    });
+
+    it('lets everything through once the guard is removed, or while it says yes', async () => {
+      const off = addGuard(() => true);
+      router.go('/models');
+      expect(router.route.path).toBe('/models');
+      off();
+      hold().off();
+      router.go('/runs');
+      expect(router.route.path).toBe('/runs');
+      tab.follow('#/settings');
+      await tab.settle();
+      expect(router.route.path).toBe('/settings');
+      tab.back();
+      await tab.settle();
+      expect(router.route.path).toBe('/runs');
     });
 
     it('preserves history on held Back, supports multi-step Back, microtask proceed/go, pre-app entries, non-canonical hash, and guard chaining', async () => {
@@ -468,6 +491,7 @@ describe('router & navigation guards', () => {
       expect([h2.held.map((h) => h.to), router.route.path, tab.at()]).toEqual([['/'], JOB, 2]);
       h2.held[0]!.proceed(); await tab.settle();
       expect([router.route.path, location.hash, tab.at()]).toEqual(['/', '#/', 0]);
+      expect(tab.hashes()).toEqual(['#/', '#/datasets', `#${JOB}?image=3`]);
       tab.forward(); await tab.settle();
       expect([h2.held.map((h) => h.to), router.route.path, tab.at()]).toEqual([['/', '/datasets'], '/', 0]);
       h2.off();
@@ -477,6 +501,7 @@ describe('router & navigation guards', () => {
       let offM = addGuard((_to, proceed) => (asked++ ? true : (queueMicrotask(proceed), false)));
       tab.back(); await tab.settle();
       expect([router.route.path, location.hash, tab.at()]).toEqual(['/datasets', '#/datasets', 1]);
+      expect(tab.hashes()).toEqual(['#/', '#/datasets', `#${JOB}?image=3`]);
       asked = 0; offM();
       offM = addGuard((_to, proceed) => (asked++ ? true : (queueMicrotask(() => (proceed(), router.go('/models'))), false)));
       tab.back(); await tab.settle();

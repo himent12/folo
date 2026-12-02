@@ -322,9 +322,9 @@ describe('shortcuts', () => {
     key('R', { shiftKey: true }); expect([gChord.get(), go.mock.calls[0]]).toEqual([false, ['/runs']]);
     go.mockClear();
 
-    key('g'); vi.advanceTimersByTime(G_CHORD_MS); expect(gChord.get()).toBe(false);
-    key('g'); key('Escape'); expect([gChord.get(), go.mock.calls.length]).toEqual([false, 0]);
-    key('g'); window.dispatchEvent(new Event('blur')); expect(gChord.get()).toBe(false);
+    key('g'); expect(gChord.get()).toBe(true); vi.advanceTimersByTime(G_CHORD_MS); expect(gChord.get()).toBe(false);
+    key('g'); expect(gChord.get()).toBe(true); key('Escape'); expect([gChord.get(), go.mock.calls.length]).toEqual([false, 0]);
+    key('g'); expect(gChord.get()).toBe(true); window.dispatchEvent(new Event('blur')); expect(gChord.get()).toBe(false);
 
     onGChord.mockClear();
     const input = hostEl('input'); input.focus(); key('g', {}, input); expect([gChord.get(), onGChord.mock.calls.length]).toEqual([false, 0]); input.remove();

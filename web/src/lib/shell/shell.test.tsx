@@ -169,8 +169,11 @@ describe('Shell chrome: Runs badge, scroll padding, Topbar, ConnectionStatus, Pa
     expect(badge.classList.contains('held')).toBe(false);
     s3.unmount();
 
+    watched.runs = []; flush();
     const tb = mountShell(() => <TabBar />);
     const tab = runsRow(tb.target);
+    expect([tab.querySelector('.live-dot'), tab.getAttribute('aria-label')]).toEqual([null, null]);
+    watched.runs = await makeMockRuns(1, 1); flush();
     expect([tab.querySelector('.live-dot') !== null, tab.getAttribute('aria-label')]).toEqual([true, 'Runs, 1 training, 1 queued']);
   });
 
