@@ -1,5 +1,4 @@
-// Error screens for route chunk load failures (Retry, or Reload on eval error / updated Studio),
-// demo module eval failures (DemoError), and synchronous screen render crashes (ScreenCrash).
+// Error screens for route chunk load failures (Retry / Reload), demo module eval failures (DemoError), and render crashes (ScreenCrash).
 import RotateCw from '$icons/rotate-cw';
 import { computed, effect, signal, type Component } from 'fw';
 import { isChunkEvalError } from '$lib/chunkError';
@@ -16,17 +15,12 @@ const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 function useSectionNav(getName: () => RouteName = () => router.route.name) {
   const nav = computed(() => ALL_NAV.find((n) => n.id === section(getName())));
-  effect(() => {
-    const n = nav.get();
-    setCrumbs(n ? { label: n.label, path: n.path } : { label: 'Error' });
-  });
+  effect(() => { const n = nav.get(); setCrumbs(n ? { label: n.label, path: n.path } : { label: 'Error' }); });
   return nav;
 }
 
 const ReloadButton: Component<Record<string, never>> = () => (
-  <Button size="sm" variant="primary" icon={RotateCw} onclick={() => location.reload()}>
-    Reload
-  </Button>
+  <Button size="sm" variant="primary" icon={RotateCw} onclick={() => location.reload()}>Reload</Button>
 );
 
 /** Removes `?mock` and `?scenario` from a Studio URL while keeping the path, other query params, and hash route. */
@@ -46,14 +40,7 @@ export function DemoError(props: { error: unknown }) {
         error={toError(props.error)}
         title="Could not load demo data"
         hint="The built-in demo module failed to start. Reload the page to try again, or leave demo data to connect to a server."
-        actions={
-          <>
-            <ReloadButton />
-            <Button size="sm" onclick={() => location.assign(leaveDemoUrl(location.href))}>
-              Leave demo data
-            </Button>
-          </>
-        }
+        actions={<><ReloadButton /><Button size="sm" onclick={() => location.assign(leaveDemoUrl(location.href))}>Leave demo data</Button></>}
       />
     </Page>
   );
@@ -88,19 +75,14 @@ export async function studioReplaced(): Promise<boolean> {
     const res = await fetch(location.pathname, { cache: 'no-store' });
     const theirs = res.ok ? entryScript(await res.text()) : null;
     return theirs !== null && theirs !== mine;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 export default function ScreenError(props: { screens: Screens }) {
   const name = computed(() => router.route.name as ScreenName);
   const nav = useSectionNav(() => name.get());
   const failure = computed(() => props.screens.failure(name.get()));
-  const evalFailed = computed(() => {
-    const f = failure.get();
-    return f ? isChunkEvalError(f.error) : false;
-  });
+  const evalFailed = computed(() => { const f = failure.get(); return f ? isChunkEvalError(f.error) : false; });
   const replaced = signal(false);
 
   effect(() => {
@@ -111,26 +93,11 @@ export default function ScreenError(props: { screens: Screens }) {
   return (
     <Page title={nav.get()?.label ?? 'FOLO Studio'}>
       {replaced.get() ? (
-        <ErrorState
-          error={new Error('This page runs an older version of Studio than the one the server now serves.')}
-          title="Studio was updated"
-          hint="Reload the page to use the new version."
-          actions={<ReloadButton />}
-        />
+        <ErrorState error={new Error('This page runs an older version of Studio than the one the server now serves.')} title="Studio was updated" hint="Reload the page to use the new version." actions={<ReloadButton />} />
       ) : evalFailed.get() ? (
-        <ErrorState
-          error={failure.get()?.error}
-          title="This screen could not be loaded"
-          hint="The screen's module failed to start. Reload the page to try again."
-          actions={<ReloadButton />}
-        />
+        <ErrorState error={failure.get()?.error} title="This screen could not be loaded" hint="The screen's module failed to start. Reload the page to try again." actions={<ReloadButton />} />
       ) : (
-        <ErrorState
-          error={failure.get()?.error}
-          title="Could not load this screen"
-          hint="Check the connection to the FOLO server, then retry."
-          retry={() => void props.screens.preload(name.get()).catch(() => {})}
-        />
+        <ErrorState error={failure.get()?.error} title="Could not load this screen" hint="Check the connection to the FOLO server, then retry." retry={() => void props.screens.preload(name.get()).catch(() => {})} />
       )}
     </Page>
   );

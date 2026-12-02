@@ -1,17 +1,16 @@
 // Spacing, type-scale, layout-tier, and 12 px text-floor lint (`npm run check`).
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, relative, resolve } from 'node:path';
+import { isMain, rootFrom } from './entries.mjs';
 
 const ALLOWED = new Set([0, 1, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 44, 48, 56, 64]);
 const PROP = /^(?:padding|margin|inset)(?:-[a-z-]+)?$|^(?:gap|row-gap|column-gap|top|right|bottom|left)$/;
 const STYLE = /(^|\n)css`((?:[^`\\]|\\[\s\S])*)`;|<style[^>]*>([\s\S]*?)<\/style>/g;
 const SMALL_REASONS = { 'chart tick': ['xs'], 'image chip': ['xs', 'micro'], 'keycap mark': ['micro'] };
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const root = rootFrom(import.meta.url);
 const src = join(root, 'src');
-const tokens = JSON.parse(readFileSync(resolve(root, '..', 'design', 'tokens.json'), 'utf8'));
-const TIERS = Object.entries(tokens.breakpoint).filter(([k]) => !k.startsWith('$')).map(([, v]) => v);
+const TIERS = Object.entries(JSON.parse(readFileSync(resolve(root, '..', 'design', 'tokens.json'), 'utf8')).breakpoint).filter(([k]) => !k.startsWith('$')).map(([, v]) => v);
 const MIN_OK = new Set(TIERS);
 const MAX_OK = new Set(TIERS.map((v) => v - 1));
 
@@ -36,16 +35,9 @@ function dropVarMath(value) {
   let out = '';
   for (let i = 0; i < value.length; ) {
     const m = /^(?:calc|min|max|clamp)\(/.exec(value.slice(i));
-    if (!m) {
-      out += value[i++];
-      continue;
-    }
-    let depth = 0;
-    let j = i + m[0].length - 1;
-    for (; j < value.length; j++) {
-      if (value[j] === '(') depth++;
-      else if (value[j] === ')' && --depth === 0) break;
-    }
+    if (!m) { out += value[i++]; continue; }
+    let depth = 0, j = i + m[0].length - 1;
+    for (; j < value.length; j++) if (value[j] === '(') depth++; else if (value[j] === ')' && --depth === 0) break;
     const group = value.slice(i, j + 1);
     out += group.includes('var(') ? ' ' : group;
     i = j + 1;
@@ -63,11 +55,8 @@ export function lintCss(css, file, startLine = 1) {
     const [, prop, value] = m;
     const size = prop === 'font-size' || prop === 'font';
     if (!PROP.test(prop) && !size) continue;
-    const first = lineAt(m.index + m[0].indexOf(prop));
-    const last = lineAt(m.index + m[0].length);
-    let skip = false;
-    for (let k = first; k <= last; k++) if (exempt.has(k)) skip = true;
-    if (skip) continue;
+    const first = lineAt(m.index + m[0].indexOf(prop)), last = lineAt(m.index + m[0].length);
+    if ([...exempt].some((k) => k >= first && k <= last)) continue;
     const where = locate(file, startLine + first);
     if (size) {
       if (/\d*\.?\d+px\b/.test(dropVarMath(value))) problems.push(`${where}  ${prop}: ${value.trim()}  (use a --type-*-size token)`);
@@ -93,8 +82,7 @@ function offTier(query) {
 
 /** Lints `@media` queries for tier-boundary widths. */
 export function lintMedia(css, file, startLine = 1) {
-  const problems = [];
-  const code = blankComments(css);
+  const problems = [], code = blankComments(css);
   for (const m of code.matchAll(/@media\b([^{;]*)/g)) {
     const bad = offTier(m[1]);
     if (bad) problems.push(`${locate(file, startLine + code.slice(0, m.index).split('\n').length - 1)}  @media ${m[1].trim()}  (${bad} is not a tier boundary)`);
@@ -104,37 +92,30 @@ export function lintMedia(css, file, startLine = 1) {
 
 /** Lints script media-query strings (must use `media` from `$lib/design/tokens`). */
 export function lintScriptMedia(text, file) {
-  const problems = [];
-  const code = blankComments(text, true);
+  const problems = [], code = blankComments(text, true);
   for (const m of code.matchAll(/(['"`])([^'"`\n]*\b(?:min-|max-)?width\s*[:<>=][^'"`\n]*)\1/g)) {
     const bare = /MediaQuery\(\s*$/.test(code.slice(0, m.index));
     if (!bare && !/\(\s*(?:min-|max-)?width\s*[:<>=]/.test(m[2])) continue;
     const bad = offTier(bare && !m[2].includes('(') ? `(${m[2]})` : m[2]);
-    const line = code.slice(0, m.index).split('\n').length;
-    problems.push(`${locate(file, line)}  '${m[2]}'  (${bad ? `${bad} is not a tier boundary; ` : ''}use \`media\` from $lib/design/tokens)`);
+    problems.push(`${locate(file, code.slice(0, m.index).split('\n').length)}  '${m[2]}'  (${bad ? `${bad} is not a tier boundary; ` : ''}use \`media\` from $lib/design/tokens)`);
   }
   return problems;
 }
 
 /** Lints the 12 px text floor (`--type-xs-*`/`--type-micro-*` annotations and non-stylesheet px font sizes). */
 export function lintSmallText(text, file, { css = false } = {}) {
-  const problems = [];
-  const raw = text.split('\n');
-  const code = blankComments(text, !css).split('\n');
+  const problems = [], raw = text.split('\n'), code = blankComments(text, !css).split('\n');
   const style = css ? null : blankStyles(text).split('\n');
   const reasons = (k) => [raw[k], k > 0 ? raw[k - 1] : ''].flatMap((l) => [...l.matchAll(/small:\s*([a-z]+(?: [a-z]+)*)/g)].map((r) => r[1]));
   code.forEach((line, k) => {
     for (const m of line.matchAll(/--type-(xs|micro)-(?:size|line)\b/g)) {
-      const step = m[1];
-      const given = reasons(k);
+      const step = m[1], given = reasons(k);
       if (given.some((r) => SMALL_REASONS[r]?.includes(step))) continue;
-      const why = given.length ? `"small: ${given.join('", "')}" does not allow ${step}` : `unannotated ${step === 'xs' ? 11 : 10} px text`;
-      problems.push(`${locate(file, k + 1)}  ${m[0]}  (${why})`);
+      problems.push(`${locate(file, k + 1)}  ${m[0]}  (${given.length ? `"small: ${given.join('", "')}" does not allow ${step}` : `unannotated ${step === 'xs' ? 11 : 10} px text`})`);
     }
     const outside = style ? blankComments(style[k], true) : '';
-    for (const d of outside.matchAll(/font(?:-size)?\s*[=:]\s*["'`]?([^;\n"'`]*)/g)) {
+    for (const d of outside.matchAll(/font(?:-size)?\s*[=:]\s*["'`]?([^;\n"'`]*)/g))
       if (/\b\d+(?:\.\d+)?px/.test(d[1])) problems.push(`${locate(file, k + 1)}  ${d[0].trim()}  (a font size in px outside a stylesheet; use a --type-*-size token)`);
-    }
   });
   return problems;
 }
@@ -155,13 +136,12 @@ export function lintAll() {
   for (const file of walk(src, ['.ts', '.css'])) {
     if (/\.test\.ts$|[\\/]tokens\.(?:ts|css)$/.test(file)) continue;
     const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-    if (file.endsWith('.css')) problems.push(...lintCss(text, file), ...lintMedia(text, file), ...lintSmallText(text, file, { css: true }));
-    else problems.push(...lintScriptMedia(text, file), ...lintSmallText(text, file));
+    problems.push(...(file.endsWith('.css') ? [...lintCss(text, file), ...lintMedia(text, file), ...lintSmallText(text, file, { css: true })] : [...lintScriptMedia(text, file), ...lintSmallText(text, file)]));
   }
   return problems;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const problems = lintAll();
   if (problems.length) {
     const smallHint = 'xs (11 px) only with /* small: chart tick */ or /* small: image chip */, micro (10 px) only with /* small: image chip */ or /* small: keycap mark */';

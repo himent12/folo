@@ -1,19 +1,15 @@
 // Live smoke test of agent labeling against a real `folo serve` and a real agent CLI (spends tokens).
 //   FOLO_API=http://127.0.0.1:7979 npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes person,car] [--count 6]
 import { mkdirSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { launchBrowser, opt, positionalArgs, serveVite, watchPage } from './entries.mjs';
+import { join, resolve } from 'node:path';
+import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } from './entries.mjs';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const api = process.env.FOLO_API ?? 'http://127.0.0.1:7878';
-const args = process.argv.slice(2);
+const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--agent', '--classes', '--images', '--count'])[0] ?? 'shots/label-live');
 const agent = opt(args, '--agent') ?? 'claude';
 const agentName = new Map([['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]).get(agent);
 const classes = (opt(args, '--classes') ?? 'person,car').split(',');
-const folder = opt(args, '--images');
-const count = Number(opt(args, '--count') ?? 6);
+const folder = opt(args, '--images'), count = Number(opt(args, '--count') ?? 6);
 if (!folder || !agentName) throw new Error('usage: npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes a,b] [--count 6]');
 const files = readdirSync(folder).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(f)).slice(0, count).map((f) => join(folder, f));
 if (files.length < 2) throw new Error(`${folder} needs at least 2 images`);
@@ -22,10 +18,8 @@ mkdirSync(out, { recursive: true });
 const found = (await fetch(`${api}/api/label/agents`).then((r) => r.json())).agents.find((/** @type {{ id: string }} */ a) => a.id === agent);
 if (!found?.available) throw new Error(`${agentName} is not available on ${api}: ${found?.hint ?? 'the server has no agent labeling'}`);
 
-const server = await serveVite({ root, port: 5197 });
-const browser = await launchBrowser({ fallback: false });
-/** @type {string[]} */
-const problems = [];
+const server = await serveVite({ root, port: 5197 }), browser = await launchBrowser({ fallback: false });
+/** @type {string[]} */ const problems = [];
 let n = 0;
 const shot = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) =>
   page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
@@ -42,15 +36,11 @@ async function idle(/** @type {import('playwright-core').Page} */ page, /** @typ
 try {
   const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })).newPage();
   watchPage(page, problems, { base: server.base });
-
   await page.goto(`${server.base}/#/datasets/label`, { waitUntil: 'networkidle' });
   await page.getByRole('button', { name: 'New labeling job' }).first().click();
   const dialog = page.locator('dialog[open]');
   await dialog.getByLabel('Name').fill(`label-smoke-${agent}`);
-  for (const c of classes) {
-    await dialog.getByLabel('Classes').fill(c);
-    await dialog.getByLabel('Classes').press('Enter');
-  }
+  for (const c of classes) (await dialog.getByLabel('Classes').fill(c), await dialog.getByLabel('Classes').press('Enter'));
   await dialog.getByLabel('Instructions for the agent').fill('Everyday photos. Label every instance, also partly hidden ones.');
   await shot(page, 'new-job');
   await dialog.getByRole('button', { name: 'Create job' }).click();
@@ -59,7 +49,7 @@ try {
   console.log(`job: ${id} (${files.length} images, classes ${classes.join(', ')})`);
 
   await page.locator('input[type=file][multiple]').setInputFiles(files);
-  await page.waitForFunction((count) => document.querySelectorAll('[role=gridcell]').length >= count, files.length, { timeout: 60_000 });
+  await page.waitForFunction((c) => document.querySelectorAll('[role=gridcell]').length >= c, files.length, { timeout: 60_000 });
   await shot(page, 'uploaded');
 
   await page.getByRole('radio', { name: agentName }).click();
@@ -91,8 +81,7 @@ try {
     await editor.getByRole('button', { name: 'Save', exact: true }).click();
     await page.waitForFunction(
       async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((/** @type {{ source: string, boxes: unknown[] }} */ i) => i.source === 'manual' && i.boxes.length === want),
-      { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 },
-      { timeout: 15_000 },
+      { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 },
     );
     await editor.getByLabel('Ask the agent again').fill('Keep the boxes tight around the visible part.');
     await editor.getByRole('button', { name: `Ask ${agentName}` }).click();
@@ -127,8 +116,5 @@ try {
 }
 
 console.log(`${n} shots -> ${out}`);
-if (problems.length) {
-  console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`);
-  process.exit(1);
-}
+if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
 console.log('no page errors, console errors or failed API calls');
