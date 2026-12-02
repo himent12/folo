@@ -3,15 +3,13 @@ let holds = 0;
 
 function sync() {
   if (typeof document === 'undefined') return;
-  const root = document.documentElement;
-  root.toggleAttribute('data-dock', holds > 0);
-  if (holds === 0) root.style.removeProperty('--dock-h');
+  document.documentElement.toggleAttribute('data-dock', holds > 0);
+  if (holds === 0) document.documentElement.style.removeProperty('--dock-h');
 }
 
 /** Hides the phone tab bar until the returned idempotent release callback is called. Holds nest. */
 export function holdDock(): () => void {
-  holds++;
-  sync();
+  holds++; sync();
   let released = false;
   return () => { if (!released) ((released = true), holds--, sync()); };
 }

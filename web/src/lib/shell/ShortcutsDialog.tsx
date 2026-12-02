@@ -9,26 +9,13 @@ import { shortcutList } from './shortcuts';
 export default function ShortcutsDialog(props: { open?: boolean }) {
   const open = bindable(props, 'open', false);
   const working = computed(() =>
-    keyPrefs.singleKeys
-      ? shortcutList
-      : shortcutList.filter((s) => !s.single || s.also).map((s) => (s.single && s.also ? { ...s, keys: s.also, also: undefined } : s)),
+    keyPrefs.singleKeys ? shortcutList : shortcutList.filter((s) => !s.single || s.also).map((s) => (s.single && s.also ? { ...s, keys: s.also, also: undefined } : s)),
   );
   const off = computed(() => (keyPrefs.singleKeys ? [] : shortcutList.filter((s) => s.single).map((s) => ({ ...s, also: undefined }))));
   const groups = computed(() => [...new Set(working.get().map((s) => s.group))]);
-  const paletteKeys = isApple ? '⌘ K' : 'Ctrl K';
 
   return (
-    <Dialog
-      bind:open={open}
-      title="Keyboard shortcuts"
-      description={
-        keyPrefs.singleKeys
-          ? 'Everything in Studio works from the keyboard.'
-          : `Single-key shortcuts are off in Settings. ${paletteKeys}, the arrow keys and the image inspector's keys still work.`
-      }
-      size="lg"
-      class="shortcuts"
-    >
+    <Dialog bind:open={open} title="Keyboard shortcuts" description={keyPrefs.singleKeys ? 'Everything in Studio works from the keyboard.' : `Single-key shortcuts are off in Settings. ${isApple ? '⌘ K' : 'Ctrl K'}, the arrow keys and the image inspector's keys still work.`} size="lg" class="shortcuts">
       <div class="groups">
         <For each={groups.get()} key={(g) => g}>
           {(g) => (
@@ -39,10 +26,7 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
                   {(s) => (
                     <li>
                       <span>{s().label}</span>
-                      <span class="keys">
-                        <Kbd keys={s().keys} />
-                        {s().also ? <><span class="or">or</span><Kbd keys={s().also ?? ''} /></> : null}
-                      </span>
+                      <span class="keys"><Kbd keys={s().keys} />{s().also ? <><span class="or">or</span><Kbd keys={s().also ?? ''} /></> : null}</span>
                     </li>
                   )}
                 </For>
@@ -55,12 +39,7 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
             <h3 class="overline">Disabled in Settings</h3>
             <ul>
               <For each={off.get()} key={(s) => s.keys + s.label}>
-                {(s) => (
-                  <li>
-                    <span>{s().label}<span class="sr-only">, disabled in Settings</span></span>
-                    <Kbd keys={s().keys} off />
-                  </li>
-                )}
+                {(s) => <li><span>{s().label}<span class="sr-only">, disabled in Settings</span></span><Kbd keys={s().keys} off /></li>}
               </For>
             </ul>
           </section>
@@ -81,7 +60,5 @@ css`
   .or { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   li:last-child { border-bottom: 0; }
   .off li { color: var(--text-tertiary); }
-  @media (max-width: 767px) {
-    :global(dialog.shortcuts.lg) { width: 100%; }
-  }
+  @media (max-width: 767px) { :global(dialog.shortcuts.lg) { width: 100%; } }
 `;

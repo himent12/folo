@@ -1,11 +1,8 @@
-/** Phone-only underline section switcher for routes grouped under one phone tab (`nav.ts` `tabUnder`). */
+// Phone-only underline section switcher for routes grouped under one phone tab (`nav.ts` `tabUnder`).
 import { css, For } from 'fw';
 import { href } from '$lib/router';
 
-export interface PhoneSectionsProps {
-  items: { label: string; path: string; current: boolean }[];
-  label: string;
-}
+export interface PhoneSectionsProps { items: { label: string; path: string; current: boolean }[]; label: string }
 
 export default function PhoneSections(props: PhoneSectionsProps) {
   return (

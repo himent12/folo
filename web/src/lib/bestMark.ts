@@ -1,12 +1,6 @@
-// Identifies best / joint-best values in comparable groups and picks enough decimals to distinguish the best from runners-up.
+// Identifies best / joint-best values in comparable groups and expands decimals to distinguish runners-up.
+export interface BestMark { best: Set<number>; joint: boolean; decimals: number }
 
-export interface BestMark {
-  best: Set<number>;
-  joint: boolean;
-  decimals: number;
-}
-
-/** Finds highest finite positive value(s) among ≥2 values and expands `decimals` (up to `max`) to break display ties. */
 export function bestMark(values: readonly (number | null | undefined)[], decimals = 3, max = 6): BestMark {
   const finite = values.flatMap((v, i) => (v != null && Number.isFinite(v) ? [{ v, i }] : []));
   const top = finite.length >= 2 ? Math.max(...finite.map((f) => f.v)) : 0;
@@ -18,5 +12,4 @@ export function bestMark(values: readonly (number | null | undefined)[], decimal
   return { best, joint: best.size > 1, decimals: d };
 }
 
-/** The word beside a best value: "best", or "joint best" for a tie. */
 export const bestWord = (m: Pick<BestMark, 'joint'>) => (m.joint ? 'joint best' : 'best');

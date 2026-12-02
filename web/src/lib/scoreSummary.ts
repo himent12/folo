@@ -1,5 +1,4 @@
 // Evaluation context, grouping, ranking, and picker labels for model scores across Overview, Models, Playground, New run, and palette.
-
 import type { Dataset, Model, Run, Split } from '$lib/api/types';
 import { metric } from '$lib/format';
 import { splitWord } from '$lib/evaluated';
@@ -12,6 +11,8 @@ export interface ScoreContext {
   /** Evaluated split, or null when unknown (never assumed to be `val`). */
   split: Split | null;
 }
+export interface ScoreGroup<T> { key: string; ctx: ScoreContext; items: T[]; }
+export interface ModelChoice<M> { model: M; ctx: ScoreContext; group: string; label: string; short: string; meta: string | null; }
 
 /** Resolves a model's evaluation context from its run and dataset without inferring unknown splits. */
 export function scoreContext(
@@ -33,28 +34,23 @@ export const rankKey = (c: ScoreContext): string | null =>
   c.kind === 'run' && c.datasetId && c.split ? `${c.datasetId}:${c.split}` : null;
 
 /** Capitalized split label ("Validation split", "Training split", "Test split"). */
-export function splitLabel(s: Split): string {
-  const w = splitWord(s);
-  return `${w.charAt(0).toUpperCase()}${w.slice(1)} split`;
-}
+export const splitLabel = (s: Split): string => { const w = splitWord(s); return `${w.charAt(0).toUpperCase()}${w.slice(1)} split`; };
 
 /** Tag beside non-validation scores ("Training split", "Split unknown"); null on validation. */
 export const scoreTag = (c: ScoreContext): string | null => (c.split === 'val' ? null : c.split ? splitLabel(c.split) : 'Split unknown');
 
 /** Comparable group heading ("Validation split of fasteners", "Imported · split unknown", etc.). */
-export function groupLabel(c: ScoreContext): string {
-  if (c.kind === 'published') return 'Published weights · split unknown';
-  if (c.kind === 'imported') return 'Imported · split unknown';
-  return c.split ? `${splitLabel(c.split)} of ${c.datasetName}` : `${c.datasetName ?? 'Unknown dataset'} · split unknown`;
-}
+export const groupLabel = (c: ScoreContext): string =>
+  c.kind === 'published' ? 'Published weights · split unknown'
+    : c.kind === 'imported' ? 'Imported · split unknown'
+      : c.split ? `${splitLabel(c.split)} of ${c.datasetName}` : `${c.datasetName ?? 'Unknown dataset'} · split unknown`;
 
 /** Short filter label ("fasteners", "fasteners-mini · training split", "Imported", "Published weights"). */
-export function filterLabel(c: ScoreContext): string {
-  if (c.kind === 'published') return 'Published weights';
-  if (c.kind === 'imported') return 'Imported';
-  if (!c.split) return `${c.datasetName ?? 'Unknown dataset'} · split unknown`;
-  return c.split === 'val' ? (c.datasetName ?? '') : `${c.datasetName} · ${splitWord(c.split)} split`;
-}
+export const filterLabel = (c: ScoreContext): string =>
+  c.kind === 'published' ? 'Published weights'
+    : c.kind === 'imported' ? 'Imported'
+      : !c.split ? `${c.datasetName ?? 'Unknown dataset'} · split unknown`
+        : c.split === 'val' ? (c.datasetName ?? '') : `${c.datasetName} · ${splitWord(c.split)} split`;
 
 /** Key for every group (ranked or unranked). */
 export const groupKey = (c: ScoreContext): string =>
@@ -64,36 +60,23 @@ export const groupKey = (c: ScoreContext): string =>
 export function scoreText(score: number | null | undefined, c: ScoreContext): string {
   const s = `mAP50-95 ${metric(score)}`;
   const tag = scoreTag(c)?.toLowerCase();
-  if (c.kind === 'run' && c.datasetName && c.split) return `${s} on ${c.datasetName}${tag ? ` · ${tag}` : ''}`;
-  return `${s} · ${tag ?? 'split unknown'}`;
+  return c.kind === 'run' && c.datasetName && c.split ? `${s} on ${c.datasetName}${tag ? ` · ${tag}` : ''}` : `${s} · ${tag ?? 'split unknown'}`;
 }
 
 /** Meta line under a closed picker ("mAP50-95 0.606 · shapes-hard, validation split"), or null without a score. */
 export function scoreMeta(score: number | null | undefined, c: ScoreContext): string | null {
   if (score == null) return null;
-  const on =
-    c.kind === 'published'
-      ? 'published weights, split unknown'
-      : c.kind === 'imported'
-        ? 'imported, split unknown'
-        : `${c.datasetName ?? 'unknown dataset'}, ${c.split ? `${splitWord(c.split)} split` : 'split unknown'}`;
+  const on = c.kind === 'published' ? 'published weights, split unknown'
+    : c.kind === 'imported' ? 'imported, split unknown'
+      : `${c.datasetName ?? 'unknown dataset'}, ${c.split ? `${splitWord(c.split)} split` : 'split unknown'}`;
   return `mAP50-95 ${metric(score)} · ${on}`;
-}
-
-export interface ScoreGroup<T> {
-  key: string;
-  ctx: ScoreContext;
-  items: T[];
 }
 
 /** Tie-break order for a run's checkpoints: `-best` first, `-last` last. */
 export const checkpointOrder = (name: string) => (name.endsWith('-best') ? 0 : name.endsWith('-last') ? 2 : 1);
 
 /** Comparator matching Desktop's `better_model`: higher mAP50-95, then `-best` over `-last`, then earlier `created`. */
-export const betterModel = (
-  a: Pick<Model, 'name' | 'created' | 'metrics'>,
-  b: Pick<Model, 'name' | 'created' | 'metrics'>,
-): number =>
+export const betterModel = (a: Pick<Model, 'name' | 'created' | 'metrics'>, b: Pick<Model, 'name' | 'created' | 'metrics'>): number =>
   (b.metrics?.map50_95 ?? -1) - (a.metrics?.map50_95 ?? -1) || checkpointOrder(a.name) - checkpointOrder(b.name) || a.created.localeCompare(b.created);
 
 const splitOrder = (s: Split | null) => (s === 'val' ? 0 : s === 'test' ? 1 : 2);
@@ -123,15 +106,6 @@ export function rankByContext<T>(
   return { groups, unranked };
 }
 
-export interface ModelChoice<M> {
-  model: M;
-  ctx: ScoreContext;
-  group: string;
-  label: string;
-  short: string;
-  meta: string | null;
-}
-
 /** Ordered picker choices: ranked comparable groups first, then published/imported/unknown-split groups. */
 export function modelChoices<M extends Pick<Model, 'id' | 'name' | 'created' | 'metrics'>>(
   models: readonly M[],
@@ -139,12 +113,9 @@ export function modelChoices<M extends Pick<Model, 'id' | 'name' | 'created' | '
 ): ModelChoice<M>[] {
   const { groups, unranked } = rankByContext(models, ctxOf, (m) => m.metrics?.map50_95, (m) => m.created, (m) => m.name);
   const choice = (model: M, ctx: ScoreContext): ModelChoice<M> => ({
-    model,
-    ctx,
-    group: groupLabel(ctx),
+    model, ctx, group: groupLabel(ctx),
     label: model.metrics ? `${model.name} · ${scoreText(model.metrics.map50_95, ctx)}` : model.name,
-    short: model.name,
-    meta: scoreMeta(model.metrics?.map50_95, ctx),
+    short: model.name, meta: scoreMeta(model.metrics?.map50_95, ctx),
   });
   const order = (c: ScoreContext) => (c.kind === 'published' ? 0 : c.kind === 'imported' ? 1 : 2);
   const rest = unranked

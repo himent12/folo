@@ -1,5 +1,4 @@
 // Resolves a run's starting weights (`config.weights`) to scratch, a known/unknown model, or a `.folo` file.
-
 import type { Model } from '$lib/api/types';
 
 /** Shared scratch wording (sentence case for values, lowercase for meta lines). */
@@ -15,8 +14,7 @@ export type Origin =
 export function origin(weights: string | null | undefined, models: Map<string, Model> | readonly Pick<Model, 'id' | 'name'>[] = []): Origin {
   const w = weights?.trim();
   if (!w) return { kind: 'scratch', label: 'scratch' };
-  const byId: Map<string, Pick<Model, 'id' | 'name'>> = models instanceof Map ? models : new Map(models.map((m) => [m.id, m]));
-  const m = byId.get(w);
+  const m = (models instanceof Map ? models : new Map(models.map((x) => [x.id, x]))).get(w);
   if (m) return { kind: 'model', id: m.id, label: m.name };
   if (/[/\\]/.test(w) || /\.folo$/i.test(w)) return { kind: 'file', path: w, label: w.split(/[/\\]/).filter(Boolean).pop() ?? w };
   return { kind: 'model', id: w, label: w };
