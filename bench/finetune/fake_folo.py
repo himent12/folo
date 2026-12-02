@@ -1,51 +1,55 @@
-"""A fake FOLO server for the run_folo.py tests (test_run_folo*.py): the run and cloud endpoints it calls, in memory,
-with the failures the tests need. No test in here."""
+"""Fake FOLO server and test base class for run_folo.py tests (test_run_folo*.py, test_holdout.py)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
-import unittest
-from pathlib import Path
 from types import SimpleNamespace
+import unittest
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
 import common  # noqa: E402
+import datasets  # noqa: E402
+from folo_api import ApiError, TransportError  # noqa: E402
 import run_folo  # noqa: E402
 import run_state  # noqa: E402
-from folo_api import ApiError, TransportError  # noqa: E402
 
 KEY = common.RunKey("folo", "folo-n", "bccd", "scratch", 0)
 OTHER = common.RunKey("folo", "folo-n", "signature", "scratch", 0)
 LAYOUT = "ab" * 32
 
 
+def toy_spec(classes=("thing",), eval_split="val", sha256="0" * 64, layout_sha256="") -> datasets.Spec:
+    return datasets.Spec("toy", "Toy", "test", "https://example.invalid/toy.zip", sha256, "MIT", "", "",
+                         "yolo_zip", classes, eval_split, layout_sha256)
+
+
+def make_toy_src(root: Path, splits=(("train", 2), ("val", 1))) -> None:
+    from PIL import Image
+
+    for split, n in splits:
+        (root / "images" / split).mkdir(parents=True)
+        (root / "labels" / split).mkdir(parents=True)
+        for i in range(n):
+            Image.new("RGB", (40, 20), (i * 50, 0, 0)).save(root / "images" / split / f"{i:04d}.jpg")
+            if i == 0:
+                (root / "labels" / split / f"{i:04d}.txt").write_text("0 0.5 0.5 0.5 0.5\n0 0.5 0.5 0.5 0.5\n")
+
+
 class FakeServer:
-    """The run and cloud endpoints run_folo.py calls, in memory. Failures:
-    - `lose`: the next creations take effect, then raise TransportError (the answer lost);
-    - `late`: the next creations raise TransportError before taking effect and commit later: at the next POST
-      (`late_commits_on_post`) or at `commit_late()` (a request the server was still processing);
-    - `fail_create_5xx`: the next creations answer 502 and create nothing;
-    - `create_gate`: creations wait for this event (a POST that hangs) before taking effect;
-    - `create_delay_s`: creations take this long (launches side by side);
-    - `fail_stop`: stops of a run id raise TransportError that many times (-1: always);
-    - `fail_get`: GET /api/runs/<id> of these ids raises TransportError;
-    - `list_fails`: GET /api/runs raises TransportError."""
+    """In-memory mock of run_folo.py's run and cloud endpoints with configurable failure injection."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.runs: list[dict] = []  # oldest first; listed newest first
+        self.runs: list[dict] = []
         self.instances: list[dict] = []
-        self.posts = 0
-        self.lose = 0
-        self.late = 0
+        self.posts = self.lose = self.late = self.fail_create_5xx = 0
         self.late_commits_on_post = True
         self.pending: list[dict] = []
-        self.fail_create_5xx = 0
         self.create_gate: threading.Event | None = None
         self.fail_stop: dict[str, int] = {}
         self.fail_get: set[str] = set()
@@ -59,9 +63,8 @@ class FakeServer:
             rid = f"run_{len(self.runs) + 1}"
             run = {"id": rid, "name": name, "status": status, "config": {}, "epoch": 0, "epochs": 1}
             if cloud:
-                run["cloud"] = {"phase": "training" if status not in run_folo.TERMINAL else "released"}
-                if cost is not None:
-                    run["cloud"]["cost_usd"] = cost
+                run["cloud"] = {"phase": "training" if status not in run_folo.TERMINAL else "released",
+                                **({"cost_usd": cost} if cost is not None else {})}
                 self.instances.append({"id": f"ci_{rid}", "name": f"pod-{rid}", "run_id": rid, "status": "running"})
             self.runs.append(run)
             return run
@@ -104,8 +107,7 @@ class FakeServer:
         if method == "POST" and path.endswith("/stop"):
             rid = path.split("/")[3]
             with self.lock:
-                left = self.fail_stop.get(rid, 0)
-                if left:
+                if left := self.fail_stop.get(rid, 0):
                     self.fail_stop[rid] = left - 1 if left > 0 else left
                     raise TransportError(f"POST {path}: no answer: connection refused")
                 run = self.run(rid)
@@ -164,21 +166,15 @@ def identity(m: run_folo.Matrix, key=KEY):
 
 
 class Case(unittest.TestCase):
-    """A temporary root and a fake server; `matrix()` makes a Matrix on a work dir under it that is released (its
-    work-dir lock too) when the test ends."""
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)  # registered first: runs after every matrix is released
-        self.root = Path(tmp.name)
-        self.server = FakeServer()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.server = Path(tmp.name), FakeServer()
 
     def matrix(self, work: Path | str = "a", server: FakeServer | None = None, **over) -> run_folo.Matrix:
-        work = self.root / work
-        m = run_folo.Matrix(args(work, **over), api=server or self.server)
+        m = run_folo.Matrix(args(self.root / work, **over), api=server or self.server)
         self.addCleanup(m.release)
-        m.layouts = {"bccd": LAYOUT, "signature": LAYOUT}  # instead of hashing a real dataset
-        m.pause = lambda s: None
-        m.log = lambda msg: m.logged.append(msg)
-        m.logged = []
+        m.layouts = {"bccd": LAYOUT, "signature": LAYOUT}
+        m.pause, m.logged = lambda s: None, []
+        m.log = m.logged.append
         return m

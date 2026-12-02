@@ -1,7 +1,4 @@
-"""Tests for render_tables.py (pure Python, no torch).
-
-    python -m unittest discover -s bench/baselines -p "test_*.py"
-"""
+"""Tests for render_tables.py (pure Python, no torch)."""
 
 from __future__ import annotations
 
@@ -16,30 +13,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_tables as rt  # noqa: E402
 
 ENV = {
-    "gpu": "GPU-A",
-    "nvidia_smi": {"memory.total": "16376", "driver_version": "1.0"},
-    "cpu": "CPU-A",
-    "cpu_physical": 20,
-    "cpu_logical": 28,
-    "os": "OS",
-    "python": "3.12",
-    "torch": "2.11",
-    "torch_cuda": "12.8",
-    "cudnn": 1,
-    "ultralytics": "8.4",
+    "gpu": "GPU-A", "nvidia_smi": {"memory.total": "16376", "driver_version": "1.0"},
+    "cpu": "CPU-A", "cpu_physical": 20, "cpu_logical": 28, "os": "OS", "python": "3.12",
+    "torch": "2.11", "torch_cuda": "12.8", "cudnn": 1, "ultralytics": "8.4",
 }
 CFG = {"synthetic_dataset": {"train": 256, "val": 32}, "epochs": 3, "quick": False}
 
 
 def train_row(**kw):
-    epoch = {
-        "images_per_s": 100.0,
-        "median_batch_ms": 80.0,
-        "cpu_cores_busy": {"ours": 2.0, "others": 1.0},
-    }
-    row = {"model": "yolo26n", "amp": True, "repeat": 0, "batch": 16, "steady_images_per_s": 120.0, "epochs": [epoch]}
-    row.update(kw)
-    return row
+    epoch = {"images_per_s": 100.0, "median_batch_ms": 80.0, "cpu_cores_busy": {"ours": 2.0, "others": 1.0}}
+    return {"model": "yolo26n", "amp": True, "repeat": 0, "batch": 16, "steady_images_per_s": 120.0, "epochs": [epoch], **kw}
 
 
 def render(d: dict) -> str:
@@ -64,11 +47,8 @@ class ContentionLabelTest(unittest.TestCase):
 class RenderTest(unittest.TestCase):
     def doc(self, rows, meta_env=None):
         return {
-            "date": "today",
-            "environment": ENV,
-            "config": CFG,
-            "sections_meta": {"train": {"environment": meta_env or ENV, "config": CFG}},
-            "train": rows,
+            "date": "today", "environment": ENV, "config": CFG,
+            "sections_meta": {"train": {"environment": meta_env or ENV, "config": CFG}}, "train": rows,
         }
 
     def test_trainer_table_uses_effective_batch_config_and_unknown_contention(self):
@@ -76,9 +56,9 @@ class RenderTest(unittest.TestCase):
         self.assertIn("synthetic 256-image set, batch 16 requested", out)
         self.assertIn("epoch-3 img/s", out)
         lines = [ln for ln in out.splitlines() if ln.startswith("| yolo26n")]
-        self.assertIn("| 8 |", lines[0])  # OOM-halved batch is shown
+        self.assertIn("| 8 |", lines[0])
         self.assertIn("unobserved (3 failed queries)", lines[0])
-        self.assertIn("| 16 |", lines[1])  # older rows fall back to the requested batch
+        self.assertIn("| 16 |", lines[1])
         self.assertIn("none seen (legacy sampler)", lines[1])
 
     def test_mixed_environments_are_not_merged(self):

@@ -1,19 +1,16 @@
-"""pycocotools scoring of post-processed dumps, and a paired bootstrap over images.
-
-`detections_array` turns per-image (boxes, scores, classes) into loadRes' N x 7 array exactly as folo writes its
-results file (crates/folo-cli/src/coco.rs write_results: x, y in f64 of the f32 corner, w = x2 - x1 in f64, score
-f64 of the f32). `evaluate` runs COCOeval and returns the 12 stats plus the per-image match records the bootstrap
-needs. `bootstrap` recomputes AP (IoU 0.50:0.95, area all, 100 detections) on image resamples, paired across
-configurations, from those records, with pycocotools' accumulate arithmetic (a resampled image counts as many
-times as it is drawn).
-"""
+"""pycocotools scoring of post-processed dumps, and a paired bootstrap over images."""
 
 import contextlib
 import io
+from pathlib import Path
+import sys
 
 import numpy as np
 from pycocotools.coco import COCO
-from pycocotools.cocoeval import COCOeval
+
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+
+from _common import run_cocoeval_quiet  # noqa: E402
 
 
 class Truth:
@@ -26,50 +23,30 @@ class Truth:
 
 
 def detections_array(truth, files, results):
-    rows = []
-    cats = np.array(truth.cat_ids, dtype=np.float64)
+    rows, cats = [], np.array(truth.cat_ids, dtype=np.float64)
     for file, (boxes, scores, classes) in zip(files, results):
         if len(scores) == 0:
             continue
-        img = truth.id_of_file[file]
         b = boxes.astype(np.float64)
         r = np.empty((len(scores), 7))
-        r[:, 0] = img
-        r[:, 1] = b[:, 0]
-        r[:, 2] = b[:, 1]
-        r[:, 3] = b[:, 2] - b[:, 0]
-        r[:, 4] = b[:, 3] - b[:, 1]
-        r[:, 5] = scores.astype(np.float64)
-        r[:, 6] = cats[classes]
+        r[:, 0], r[:, 1], r[:, 2] = truth.id_of_file[file], b[:, 0], b[:, 1]
+        r[:, 3], r[:, 4], r[:, 5], r[:, 6] = b[:, 2] - b[:, 0], b[:, 3] - b[:, 1], scores.astype(np.float64), cats[classes]
         rows.append(r)
     return np.concatenate(rows) if rows else np.zeros((0, 7))
 
 
 def evaluate(truth, dets, quiet=True):
-    sink = io.StringIO() if quiet else None
-    with contextlib.redirect_stdout(sink) if quiet else contextlib.nullcontext():
-        res = truth.coco.loadRes(dets)
-        ev = COCOeval(truth.coco, res, "bbox")
-        ev.evaluate()
-        ev.accumulate()
-        ev.summarize()
-    return ev
+    return run_cocoeval_quiet(truth.coco, dets, quiet=quiet)
 
 
 def match_records(ev):
-    """Per category, for area 'all' and maxDet 100: the detections (score, image position, matched per IoU
-    threshold, ignored per threshold) and the number of non-ignored truths per image."""
+    """Per-category match records for area 'all' and maxDet 100, for paired image bootstrapping."""
     p = ev.params
-    n_img = len(p.imgIds)
-    n_area = len(p.areaRng)
-    a0 = 0  # area 'all'
-    md = p.maxDets[-1]
-    img_pos = {i: k for k, i in enumerate(p.imgIds)}
-    recs = []
-    for ci, _ in enumerate(p.catIds):
-        E = [ev.evalImgs[ci * n_area * n_img + a0 * n_img + i] for i in range(n_img)]
-        scores, imgs, tp, ig = [], [], [], []
-        npig = np.zeros(n_img, dtype=np.int64)
+    n_img, n_area, md = len(p.imgIds), len(p.areaRng), p.maxDets[-1]
+    img_pos, recs = {i: k for k, i in enumerate(p.imgIds)}, []
+    for ci in range(len(p.catIds)):
+        E = [ev.evalImgs[ci * n_area * n_img + i] for i in range(n_img)]
+        scores, imgs, tp, ig, npig = [], [], [], [], np.zeros(n_img, dtype=np.int64)
         for i, e in enumerate(E):
             if e is None:
                 continue
@@ -82,8 +59,7 @@ def match_records(ev):
         if not scores:
             recs.append(None)
             continue
-        scores = np.concatenate(scores)
-        order = np.argsort(-scores, kind="mergesort")
+        order = np.argsort(-np.concatenate(scores), kind="mergesort")
         recs.append({
             "imgs": np.concatenate(imgs)[order],
             "tp": np.concatenate(tp, axis=1)[:, order],
@@ -94,29 +70,18 @@ def match_records(ev):
 
 
 def ap_from_records(recs, weights, rec_thrs):
-    """pycocotools' accumulate (precision at 101 recall points, mean over categories with truths) with image
-    weights (counts in a resample)."""
     aps = []
     for r in recs:
-        if r is None:
-            continue
-        npig = float((r["npig"] * weights).sum())
-        if npig == 0:
+        if r is None or (npig := float((r["npig"] * weights).sum())) == 0:
             continue
         w = weights[r["imgs"]].astype(np.float64)
-        tps = np.logical_and(r["tp"], ~r["ig"]) * w
-        fps = np.logical_and(~r["tp"], ~r["ig"]) * w
-        tp_sum = np.cumsum(tps, axis=1)
-        fp_sum = np.cumsum(fps, axis=1)
-        # Detections of weight 0 must not add precision points: keep only columns with weight > 0.
-        keep = w > 0
-        tp_sum, fp_sum = tp_sum[:, keep], fp_sum[:, keep]
+        tp_sum = np.cumsum(np.logical_and(r["tp"], ~r["ig"]) * w, axis=1)[:, w > 0]
+        fp_sum = np.cumsum(np.logical_and(~r["tp"], ~r["ig"]) * w, axis=1)[:, w > 0]
         T, nd = tp_sum.shape
         prec_all = np.zeros((T, len(rec_thrs)))
         if nd:
             rc = tp_sum / npig
-            pr = tp_sum / (fp_sum + tp_sum + np.spacing(1))
-            pr = np.maximum.accumulate(pr[:, ::-1], axis=1)[:, ::-1]
+            pr = np.maximum.accumulate((tp_sum / (fp_sum + tp_sum + np.spacing(1)))[:, ::-1], axis=1)[:, ::-1]
             for t in range(T):
                 inds = np.searchsorted(rc[t], rec_thrs, side="left")
                 valid = inds < nd
@@ -126,9 +91,8 @@ def ap_from_records(recs, weights, rec_thrs):
 
 
 def bootstrap(rec_sets, n_img, n=1000, seed=0):
-    """AP of each record set on the same n image resamples. Returns an (n, k) array."""
     rng = np.random.default_rng(seed)
-    rec_thrs = np.linspace(0.0, 1.00, int(np.round((1.00 - 0.0) / 0.01)) + 1, endpoint=True)
+    rec_thrs = np.linspace(0.0, 1.00, 101, endpoint=True)
     out = np.zeros((n, len(rec_sets)))
     for b in range(n):
         wts = np.bincount(rng.integers(0, n_img, n_img), minlength=n_img)

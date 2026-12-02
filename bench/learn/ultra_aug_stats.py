@@ -1,8 +1,4 @@
-"""The incumbent's side of crates/folo-data/examples/aug_stats.rs: boxes per image and box-size quantiles of
-Ultralytics' training transform (default hyperparameters) on a YOLO-layout data file.
-
-    YOLO_CONFIG_DIR=<scratch> python bench/learn/ultra_aug_stats.py --data mini320.yaml --imgsz 320 --samples 4000 [--no-mosaic]
-"""
+"""Boxes per image and box-size quantiles of Ultralytics' training transform on a YOLO data file."""
 
 import argparse
 import json
@@ -22,15 +18,14 @@ def main():
     from ultralytics.data.build import build_yolo_dataset
     from ultralytics.data.utils import check_det_dataset
 
-    cfg = get_cfg(overrides={"imgsz": a.imgsz, "mosaic": 0.0 if a.no_mosaic else 1.0})
     data = check_det_dataset(a.data, autodownload=False)
-    ds = build_yolo_dataset(cfg, data["train"], 64, data, mode="train", stride=32)
+    ds = build_yolo_dataset(get_cfg(overrides={"imgsz": a.imgsz, "mosaic": 0.0 if a.no_mosaic else 1.0}),
+                            data["train"], 64, data, mode="train", stride=32)
     random.seed(0)
     np.random.seed(0)
     counts, side, ws, hs = [], [], [], []
     for _ in range(a.samples):
-        s = ds[random.randrange(len(ds))]
-        b = s["bboxes"].numpy()  # normalised xywh
+        b = ds[random.randrange(len(ds))]["bboxes"].numpy()
         counts.append(len(b))
         if len(b):
             w, h = b[:, 2] * a.imgsz, b[:, 3] * a.imgsz

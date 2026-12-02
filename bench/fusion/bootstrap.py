@@ -1,24 +1,15 @@
-"""Paired bootstrap over images of AP (IoU 0.50:0.95, all areas, 100 detections) between configurations.
-
-    python bootstrap.py <records dir> <baseline name> <name> [<name> ...] [--n 1000] [--seed 0] [--workers 8]
-                        [--pair A:B ...]
-
-Reads the match records run.py --records wrote. Prints, per configuration, AP with all images and the difference to
-the baseline with its 95% percentile interval over the resamples (the same resamples for every configuration, so
-the comparison is paired); `--pair A:B` also prints B minus A on the same resamples. The resample weights are drawn
-in order from one generator (`--seed`), so the result does not depend on `--workers`.
-"""
+"""Paired bootstrap over images of AP between configurations from run.py --records pickles."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import os
+from pathlib import Path
 import pickle
 import sys
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import coco  # noqa: E402
 
 REC_THRS = np.linspace(0.0, 1.00, 101, endpoint=True)
@@ -26,7 +17,7 @@ _sets = None
 
 
 def _load(records, names):
-    sets = []
+    sets, img_pos = [], {}
     for n in names:
         with open(os.path.join(records, f"{n}.pkl"), "rb") as f:
             recs, img_pos = pickle.load(f)
@@ -66,9 +57,8 @@ def main():
     def show(x, y, label):
         d = boot[:, col[y]] - boot[:, col[x]]
         lo, hi = np.percentile(d, [2.5, 97.5])
-        p_le0 = float((d <= 0).mean())
         print(f"{label:<32} AP {full[col[y]]:.4f}  diff {full[col[y]] - full[col[x]]:+.4f}  95% [{lo:+.4f}, {hi:+.4f}]  "
-              f"P(diff<=0) {p_le0:.3f}  ({a.n} paired image resamples)")
+              f"P(diff<=0) {float((d <= 0).mean()):.3f}  ({a.n} paired image resamples)")
 
     print(f"{a.base:<32} AP {full[0]:.4f}")
     for n in a.names:

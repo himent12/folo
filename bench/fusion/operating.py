@@ -1,26 +1,19 @@
-"""The user-facing operating point: what `folo predict` returns at conf 0.25 (single-label, NMS IoU 0.7, 300
-detections), with and without box fusion, against the val2017 truths.
-
-Per configuration: detections, true positives at IoU 0.5 (each truth matched once, greedily by score, per class;
-a detection overlapping a crowd region by 0.5 of its own area left out, as COCOeval does), precision at IoU 0.5
-and at 0.75 (the share of the remaining detections that match a truth that well), recall at 0.5,
-and the mean IoU of the true positives at 0.5 (how tight the boxes a user sees are). Usage:
-
-    python operating.py --dump <val dump> --gt instances_val2017.json --configs <json> [--workers 8]
-"""
+"""User-facing operating point (`folo predict` at conf 0.25) with and without box fusion."""
 
 import argparse
-import json
-import os
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+import sys
 
 import numpy as np
 
-from dump import Dump
-from post import postprocess
+sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
 
-_D = None
-_CFGS = None
+from _common import load_coco_truths, load_json_arg, write_json  # noqa: E402
+from dump import Dump  # noqa: E402
+from post import postprocess  # noqa: E402
+
+_D = _CFGS = None
 
 
 def _init(dump_path, cfgs):
@@ -34,25 +27,21 @@ def _post(i):
 
 
 def iou_xyxy(a, b, crowd=None):
-    """IoU of every box in a (n x 4) with every box in b (m x 4), f64. Against a crowd region (`crowd[j]`), the
-    overlap is the intersection over the detection's own area, as COCOeval computes it."""
     a, b = a.astype(np.float64), b.astype(np.float64)
-    ix = np.clip(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), 0, None)
-    iy = np.clip(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), 0, None)
-    inter = ix * iy
-    area = lambda x: (x[:, 2] - x[:, 0]) * (x[:, 3] - x[:, 1])
-    union = area(a)[:, None] + area(b)[None, :] - inter
+    inter = (
+        np.clip(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), 0, None)
+        * np.clip(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), 0, None)
+    )
+    area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    union = area_a[:, None] + ((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1]))[None, :] - inter
     if crowd is not None:
-        union = np.where(crowd[None, :], np.broadcast_to(area(a)[:, None], union.shape), union)
+        union = np.where(crowd[None, :], np.broadcast_to(area_a[:, None], union.shape), union)
     return np.where(union > 0, inter / np.where(union > 0, union, 1), 0.0)
 
 
 def match(boxes, scores, classes, gt_boxes, gt_classes, gt_crowd):
-    """Per detection: the IoU with the truth it matches at 0.5 (0 if none), and whether it matched a crowd region
-    (then it is neither a true nor a false positive)."""
     n = len(scores)
-    best = np.zeros(n)
-    ignore = np.zeros(n, dtype=bool)
+    best, ignore = np.zeros(n), np.zeros(n, dtype=bool)
     for c in np.unique(classes):
         d = np.nonzero(classes == c)[0]
         d = d[np.argsort(-scores[d], kind="stable")]
@@ -60,14 +49,12 @@ def match(boxes, scores, classes, gt_boxes, gt_classes, gt_crowd):
         if len(g) == 0:
             continue
         crowd = gt_crowd[g]
-        iou = iou_xyxy(boxes[d], gt_boxes[g], crowd)
-        used = np.zeros(len(g), dtype=bool)
+        iou, used = iou_xyxy(boxes[d], gt_boxes[g], crowd), np.zeros(len(g), dtype=bool)
         for r, k in enumerate(d):
             cand = np.where(~used & ~crowd, iou[r], -1.0)
             j = int(np.argmax(cand)) if len(cand) else -1
             if j >= 0 and cand[j] >= 0.5:
-                used[j] = True
-                best[k] = cand[j]
+                used[j], best[k] = True, cand[j]
             elif crowd.any() and np.max(np.where(crowd, iou[r], 0.0)) >= 0.5:
                 ignore[k] = True
     return best, ignore
@@ -81,19 +68,11 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--out")
     a = ap.parse_args()
-    cfgs = json.load(open(a.configs)) if os.path.exists(a.configs) else json.loads(a.configs)
-    gt = json.load(open(a.gt, encoding="utf-8"))
-    cats = sorted(c["id"] for c in gt["categories"])
-    cls_of = {c: i for i, c in enumerate(cats)}
-    id_of = {im["file_name"]: im["id"] for im in gt["images"]}
-    truths = {}
-    for an in gt["annotations"]:
-        x, y, w, h = an["bbox"]
-        truths.setdefault(an["image_id"], []).append((x, y, x + w, y + h, cls_of[an["category_id"]], an["iscrowd"]))
+    cfgs = load_json_arg(a.configs)
+    gt, id_of, truths = load_coco_truths(a.gt, include_crowd=True)
     n_truth = sum(1 for an in gt["annotations"] if not an["iscrowd"])
-    d = Dump(a.dump)
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(a.dump, cfgs)) as ex:
-        results = list(ex.map(_post, range(len(d)), chunksize=16))
+        results = list(ex.map(_post, range(len(Dump(a.dump))), chunksize=16))
     rows = []
     for k, c in enumerate(cfgs):
         n = tp = tp75 = ign = 0
@@ -108,15 +87,16 @@ def main():
             tp75 += int((best >= 0.75).sum())
             ious.extend(best[best >= 0.5].tolist())
         scored = n - ign
-        row = {"name": c["name"], "detections": n, "crowd_matched": ign, "tp50": tp,
-               "precision50": tp / max(scored, 1), "precision75": tp75 / max(scored, 1), "recall50": tp / n_truth,
-               "mean_iou_tp": float(np.mean(ious)) if ious else 0.0}
+        row = {
+            "name": c["name"], "detections": n, "crowd_matched": ign, "tp50": tp,
+            "precision50": tp / max(scored, 1), "precision75": tp75 / max(scored, 1), "recall50": tp / n_truth,
+            "mean_iou_tp": float(np.mean(ious)) if ious else 0.0,
+        }
         rows.append(row)
         print(f"{c['name']:<12} dets {n:7d}  P50 {row['precision50']:.4f}  P75 {row['precision75']:.4f}  "
               f"R50 {row['recall50']:.4f}  mean IoU of TPs {row['mean_iou_tp']:.4f}")
     if a.out:
-        with open(a.out, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(rows, f, indent=1)
+        write_json(a.out, rows, indent=1)
 
 
 if __name__ == "__main__":
