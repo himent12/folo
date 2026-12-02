@@ -310,14 +310,7 @@ fn orphan_labels(scan: &yolo::YoloScan) -> Vec<CheckIssue> {
 fn check_loaded(
     path: &Path,
     format: Format,
-    opts: &CheckOptions,
-    on_mismatch: impl Fn(
-        &crate::ImageEntry,
-        (u32, u32),
-        (u32, u32),
-        &mut Vec<CheckIssue>,
-    ) -> (Option<usize>, Option<PathBuf>)
-    + Sync,
+    run: impl for<'a> FnOnce(&[(Split, &'a crate::ImageEntry)], &mut Vec<CheckIssue>) -> Vec<ImageCheck>,
 ) -> Result<CheckReport> {
     let ds = open_with(path, &OpenOptions { format, verify_images: false })?;
     let mut issues: Vec<CheckIssue> = ds.report.issues.iter().map(from_load_issue).collect();
@@ -328,97 +321,113 @@ fn check_loaded(
         splits[s as usize] = entries.len();
         images.extend(entries.iter().map(|e| (s, e)));
     }
-    let results: Vec<(ImageCheck, Option<PathBuf>)> = images
-        .par_iter()
-        .map(|(_, e)| {
-            let mut c = read_image_file(&e.image, opts);
-            let mut reconciled = None;
-            let mut effective_boxes = e.boxes.len();
-            if let (Some(declared), Some(actual)) = (e.size, c.size)
-                && declared != actual
-            {
-                let (boxes, label) = on_mismatch(e, declared, actual, &mut c.issues);
-                if let Some(n) = boxes {
-                    effective_boxes = n;
-                }
-                reconciled = label;
-            }
-            if effective_boxes == 0 && c.hash.is_some() {
-                c.issues.push(CheckIssue::new(
-                    CheckKind::EmptyImage,
-                    &e.image,
-                    None,
-                    "no annotations (background image)".into(),
-                    None,
-                ));
-            }
-            (c, reconciled)
-        })
-        .collect();
-    let mut stale: HashSet<PathBuf> = HashSet::new();
-    let checks: Vec<ImageCheck> = results
-        .into_iter()
-        .map(|(c, r)| {
-            if let Some(p) = r {
-                stale.insert(p);
-            }
-            c
-        })
-        .collect();
-    if !stale.is_empty() {
-        issues.retain(|i| !(i.kind == CheckKind::ZeroSizeBox && stale.contains(&i.file)));
-    }
+    let checks = run(&images, &mut issues);
     merge(&mut issues, images.iter().map(|(s, e)| (*s, e.image.as_path())), checks, &ds.root);
     Ok(CheckReport { format, root: ds.root, classes: ds.classes, splits, issues })
 }
 
-fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
-    check_loaded(path, Format::Coco, opts, |e, declared, actual, out| {
-        out.push(CheckIssue::new(
-            CheckKind::Other,
+fn check_loaded_image<'a>(
+    e: &'a crate::ImageEntry,
+    opts: &CheckOptions,
+    on_mismatch: impl FnOnce(&'a crate::ImageEntry, (u32, u32), (u32, u32), &mut Vec<CheckIssue>) -> Option<usize>,
+) -> ImageCheck {
+    let mut c = read_image_file(&e.image, opts);
+    let mut effective_boxes = e.boxes.len();
+    if let (Some(declared), Some(actual)) = (e.size, c.size)
+        && declared != actual
+        && let Some(n) = on_mismatch(e, declared, actual, &mut c.issues)
+    {
+        effective_boxes = n;
+    }
+    if effective_boxes == 0 && c.hash.is_some() {
+        c.issues.push(CheckIssue::new(
+            CheckKind::EmptyImage,
             &e.image,
             None,
-            format!("JSON says {}x{} but the image is {}x{}", declared.0, declared.1, actual.0, actual.1),
-            Some(format!("set width {} and height {} in the JSON", actual.0, actual.1)),
+            "no annotations (background image)".into(),
+            None,
         ));
-        (None, None)
+    }
+    c
+}
+
+fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
+    check_loaded(path, Format::Coco, |images, _| {
+        images
+            .par_iter()
+            .map(|(_, e)| {
+                check_loaded_image(e, opts, |e, declared, actual, out| {
+                    out.push(CheckIssue::new(
+                        CheckKind::Other,
+                        &e.image,
+                        None,
+                        format!(
+                            "JSON says {}x{} but the image is {}x{}",
+                            declared.0, declared.1, actual.0, actual.1
+                        ),
+                        Some(format!("set width {} and height {} in the JSON", actual.0, actual.1)),
+                    ));
+                    None
+                })
+            })
+            .collect()
     })
 }
 
 fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
-    check_loaded(path, Format::Voc, opts, |e, declared, actual, out| {
-        out.push(CheckIssue::new(
-            CheckKind::Other,
-            &e.image,
-            None,
-            format!("XML says {}x{} but the image is {}x{}", declared.0, declared.1, actual.0, actual.1),
-            Some(format!("set <width>{}</width> and <height>{}</height> in the XML", actual.0, actual.1)),
-        ));
-        // Re-evaluate boxes against actual dimensions so zero-size drops and empty-image diagnostics match
-        // `open(..., verify_images: true)`.
-        let Some(xml_path) = e.label.as_deref() else { return (None, None) };
-        let Ok(ann) = crate::dataset::voc::read_and_parse_xml(xml_path) else { return (None, None) };
-        let (fw, fh) = (actual.0 as f32, actual.1 as f32);
-        let (mut kept, mut dropped) = (0usize, 0usize);
-        for obj in ann.objects {
-            let [x1, y1, x2, y2] =
-                crate::dataset::voc::voc_box_to_xyxy(obj.bbox, crate::VocCoordMode::default());
-            if x2.clamp(0.0, fw) <= x1.clamp(0.0, fw) || y2.clamp(0.0, fh) <= y1.clamp(0.0, fh) {
-                dropped += 1;
-            } else {
-                kept += 1;
-            }
+    check_loaded(path, Format::Voc, |images, issues| {
+        let stale: std::sync::Mutex<HashSet<&Path>> = std::sync::Mutex::new(HashSet::new());
+        let checks: Vec<ImageCheck> = images
+            .par_iter()
+            .map(|(_, e)| {
+                check_loaded_image(e, opts, |e, declared, actual, out| {
+                    out.push(CheckIssue::new(
+                        CheckKind::Other,
+                        &e.image,
+                        None,
+                        format!(
+                            "XML says {}x{} but the image is {}x{}",
+                            declared.0, declared.1, actual.0, actual.1
+                        ),
+                        Some(format!(
+                            "set <width>{}</width> and <height>{}</height> in the XML",
+                            actual.0, actual.1
+                        )),
+                    ));
+                    // Re-evaluate boxes against actual dimensions so zero-size drops and empty-image
+                    // diagnostics match `open(..., verify_images: true)`.
+                    let xml_path = e.label.as_deref()?;
+                    let ann = crate::dataset::voc::read_and_parse_xml(xml_path).ok()?;
+                    let (fw, fh) = (actual.0 as f32, actual.1 as f32);
+                    let (mut kept, mut dropped) = (0usize, 0usize);
+                    for obj in ann.objects {
+                        let [x1, y1, x2, y2] =
+                            crate::dataset::voc::voc_box_to_xyxy(obj.bbox, crate::VocCoordMode::default());
+                        if x2.clamp(0.0, fw) <= x1.clamp(0.0, fw) || y2.clamp(0.0, fh) <= y1.clamp(0.0, fh) {
+                            dropped += 1;
+                        } else {
+                            kept += 1;
+                        }
+                    }
+                    if dropped > 0 {
+                        out.push(CheckIssue::new(
+                            CheckKind::ZeroSizeBox,
+                            xml_path,
+                            None,
+                            format!("{dropped} zero-size box(es) dropped"),
+                            Some("remove the degenerate annotation".into()),
+                        ));
+                    }
+                    stale.lock().unwrap_or_else(|p| p.into_inner()).insert(xml_path);
+                    Some(kept)
+                })
+            })
+            .collect();
+        let stale = stale.into_inner().unwrap_or_else(|p| p.into_inner());
+        if !stale.is_empty() {
+            issues.retain(|i| !(i.kind == CheckKind::ZeroSizeBox && stale.contains(i.file.as_path())));
         }
-        if dropped > 0 {
-            out.push(CheckIssue::new(
-                CheckKind::ZeroSizeBox,
-                xml_path,
-                None,
-                format!("{dropped} zero-size box(es) dropped"),
-                Some("remove the degenerate annotation".into()),
-            ));
-        }
-        (Some(kept), Some(xml_path.to_path_buf()))
+        checks
     })
 }
 

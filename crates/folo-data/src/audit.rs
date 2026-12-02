@@ -481,10 +481,11 @@ struct PerceptualEntry {
 }
 
 fn distinct_splits_of(splits: impl Iterator<Item = Split>) -> Vec<Split> {
-    let mut distinct: Vec<Split> = splits.collect();
-    distinct.sort();
-    distinct.dedup();
-    distinct
+    let mut present = [false; 3];
+    for split in splits {
+        present[split as usize] = true;
+    }
+    Split::ALL.into_iter().filter(|&s| present[s as usize]).collect()
 }
 
 /// Disjoint-set union over `0..n`.

@@ -611,6 +611,13 @@ mod tests {
         }
     }
 
+    fn assert_ok_matches_generic(got: image::ImageResult<Image>, bytes: &[u8], label: &str) {
+        let a = got.unwrap_or_else(|e| panic!("{label}: fast decoder failed: {e}"));
+        let (w, h, data) =
+            generic_decode(bytes).unwrap_or_else(|e| panic!("{label}: generic decoder failed: {e}"));
+        assert_eq!((a.width, a.height, a.data), (w, h, data), "{label}");
+    }
+
     fn encode_png_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Vec<u8> {
         use image::ImageEncoder;
         let mut out = Vec::new();
@@ -811,20 +818,26 @@ mod tests {
         };
         crate::buffers::pooled(|| {
             // Complete JPEGs, truncated JPEGs, and truncated JPEGs with a trailing EOI (zeroed path).
-            for f in [&jpg_rgb, &jpg_luma] {
+            for (kind, f) in [("rgb", &jpg_rgb), ("luma", &jpg_luma)] {
                 let mut trunc_with_eoi = f[..f.len() * 2 / 3].to_vec();
                 trunc_with_eoi.extend_from_slice(&[0xFF, 0xD9]);
-                for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_with_eoi[..]] {
+                for (case, bytes) in
+                    [("full", &f[..]), ("trunc", &f[..f.len() * 2 / 3]), ("trunc_eoi", &trunc_with_eoi[..])]
+                {
                     dirty_seed(n * 3);
                     dirty_seed(n);
-                    assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
+                    assert_ok_matches_generic(
+                        decode_jpeg(bytes).unwrap(),
+                        bytes,
+                        &format!("jpeg {kind} {case}"),
+                    );
                 }
             }
-            for f in &pngs {
+            for (i, f) in pngs.iter().enumerate() {
                 for len in [n * 4, n * 3, n] {
                     dirty_seed(len);
                 }
-                assert_matches_generic(decode_png(f).unwrap(), f, f.len());
+                assert_ok_matches_generic(decode_png(f).unwrap(), f, &format!("png[{i}]"));
             }
         });
     }
