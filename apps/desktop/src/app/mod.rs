@@ -3,42 +3,36 @@
 
 mod actions;
 #[cfg(test)]
-mod bench_compare_tests;
-#[cfg(test)]
-mod class_filter_tests;
+mod bench_tests;
 mod connection;
 #[cfg(test)]
-mod connection_tests;
+mod connection_and_rev_tests;
 mod data;
 #[cfg(test)]
-mod dataset_paging_tests;
+mod dataset_filters_tests;
 #[cfg(test)]
-mod dataset_tests;
+mod dataset_loading_tests;
 mod deleted;
 mod descriptions;
 mod drag;
 mod focus;
 mod forms;
 #[cfg(test)]
-mod image_tests;
+mod image_and_unavailable_tests;
+#[cfg(test)]
+mod inputs_and_overlays_tests;
 #[cfg(test)]
 mod label_editor_tests;
 #[cfg(test)]
-mod label_tests;
-#[cfg(test)]
-mod list_filter_tests;
-#[cfg(test)]
-mod list_tests;
+mod label_jobs_tests;
 mod lists;
+#[cfg(test)]
+mod lists_and_models_tests;
 mod navigation;
 mod new_run;
-#[cfg(test)]
-mod overlay_press_tests;
 mod overlay_state;
 mod page;
 mod playground;
-#[cfg(test)]
-mod playground_ab_tests;
 mod playground_batch;
 #[cfg(test)]
 mod playground_batch_tests;
@@ -52,41 +46,21 @@ mod preferences;
 mod previews;
 mod render;
 #[cfg(test)]
-mod revision_tests;
-#[cfg(test)]
-mod run_charts_tests;
-#[cfg(test)]
-mod run_compare_tests;
-#[cfg(test)]
-mod run_control_tests;
+mod run_actions_compare_tests;
 #[cfg(test)]
 mod run_page_tests;
 #[cfg(test)]
 mod select_driving;
-#[cfg(test)]
-mod select_tests;
 mod sidebar;
-#[cfg(test)]
-mod sprint14_tests;
-#[cfg(test)]
-mod sprint16_tests;
-#[cfg(test)]
-mod sprint17_tests;
-#[cfg(test)]
-mod sprint18_tests;
 mod start_from;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
-mod text_input_tests;
-#[cfg(test)]
 mod theme_tests;
 mod titlebar;
 mod types;
-#[cfg(test)]
-mod unavailable_tests;
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
