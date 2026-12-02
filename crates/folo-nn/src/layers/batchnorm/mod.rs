@@ -1,8 +1,4 @@
 //! 2-D batch normalisation, its fused CPU kernel, and the running-statistics guard for non-finite batches.
-//!
-//! - `mod.rs`: [`BatchNorm2d`], [`BN_EPS`], [`BN_MOMENTUM`], forward dispatch and eval affine helpers.
-//! - `cpu.rs`: fused CPU training forward + backward kernel (one-read Chan moments, AVX2 + channel-parallel).
-//! - `stats.rs`: [`RunningStats`], reusable buffer snapshots and device/host finiteness checks.
 
 mod cpu;
 mod stats;
@@ -25,15 +21,13 @@ thread_local! {
     static BN_STATS_UPDATE_DISABLED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Whether [`BatchNorm2d`] updates its running statistics during training-mode forward passes on the current
-/// thread (`true` by default; `false` while any [`NoBnStatsGuard`] is live).
+/// Whether [`BatchNorm2d`] updates its running statistics during training forward on this thread.
 #[inline]
 pub fn is_bn_stats_update_enabled() -> bool {
     BN_STATS_UPDATE_DISABLED.with(|c| c.get() == 0)
 }
 
-/// RAII guard returned by [`no_bn_stats_update`] that suppresses [`BatchNorm2d`] running-statistics updates on
-/// the current thread while keeping training-mode batch normalization active.
+/// RAII guard returned by [`no_bn_stats_update`] suppressing running-stats updates on the current thread.
 #[must_use = "the guard immediately restores BN stats updates if dropped"]
 pub struct NoBnStatsGuard {
     _not_send: PhantomData<*const ()>,
@@ -45,8 +39,8 @@ impl Drop for NoBnStatsGuard {
     }
 }
 
-/// Temporarily suppress [`BatchNorm2d`] running-statistics updates on the current thread while still normalizing
-/// with batch statistics in training mode. Nesting-safe and panic-safe.
+/// Suppress [`BatchNorm2d`] running-statistics updates on this thread while still using batch statistics in
+/// training mode. Nesting-safe and panic-safe.
 #[inline]
 pub fn no_bn_stats_update() -> NoBnStatsGuard {
     BN_STATS_UPDATE_DISABLED.with(|c| c.set(c.get() + 1));
@@ -55,22 +49,12 @@ pub fn no_bn_stats_update() -> NoBnStatsGuard {
 
 /// docs/MODEL.md §2.1: `eps = 1e-3`.
 pub const BN_EPS: f64 = 1e-3;
-/// docs/MODEL.md §2.1: `momentum = 0.03` (PyTorch convention, the weight of the new batch statistic).
+/// docs/MODEL.md §2.1: `momentum = 0.03` (PyTorch convention: weight of the new batch statistic).
 pub const BN_MOMENTUM: f64 = 0.03;
 
-/// Batch normalisation over the channels of `NCHW` input (docs/MODEL.md §2.1).
+/// Batch normalisation over `NCHW` channels (docs/MODEL.md §2.1).
 ///
-/// - **Training**: normalise with the batch mean and the *biased* batch variance over `N·H·W`, then update
-///   the running statistics under `no_grad`: `running = (1 − momentum) · running + momentum · stat`, with the
-///   *unbiased* variance (`· n / (n − 1)`). A batch with `N·H·W < 2` is an error. On the CPU this is one fused
-///   kernel with a hand-written backward (statistics accumulated in `f64`). On a device whose backend has
-///   the fused BatchNorm kernels (folo-gpu) it is those, with the running update inside the kernel and the
-///   following activation fused in when called through [`BatchNorm2d::forward_act`]; other devices compose
-///   tensor ops.
-/// - **Evaluation**: normalise with the running statistics.
-///
-/// Tensor names: `weight` (γ), `bias` (β), `running_mean`, `running_var` (buffers). `num_batches_tracked` is
-/// not kept: the momentum update does not need it, and `.folo` files do not store it.
+/// Tensor names: `weight` (γ), `bias` (β), `running_mean`, `running_var` (buffers).
 pub struct BatchNorm2d {
     /// γ, `[C]`, initialised to 1.
     pub weight: Tensor,
@@ -80,7 +64,7 @@ pub struct BatchNorm2d {
     pub running_mean: Tensor,
     /// Running (unbiased) variance, `[C]`, initialised to 1.
     pub running_var: Tensor,
-    /// Added to the variance before the square root.
+    /// Added to variance before square root.
     pub eps: f64,
     /// Weight of the batch statistic in the running update.
     pub momentum: f64,
@@ -95,7 +79,7 @@ impl BatchNorm2d {
 
     /// `channels` with an explicit `eps` and `momentum`.
     pub fn with_options(channels: usize, eps: f64, momentum: f64) -> Self {
-        BatchNorm2d {
+        Self {
             weight: Tensor::ones([channels]).requires_grad_(),
             bias: Tensor::zeros([channels]).requires_grad_(),
             running_mean: Tensor::zeros([channels]),
@@ -106,7 +90,7 @@ impl BatchNorm2d {
         }
     }
 
-    /// A BatchNorm over existing tensors (all `[C]`, `F32`).
+    /// A BatchNorm over existing `[C]` `F32` tensors.
     pub fn from_tensors(
         weight: Tensor,
         bias: Tensor,
@@ -130,7 +114,7 @@ impl BatchNorm2d {
                 )));
             }
         }
-        Ok(BatchNorm2d { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
+        Ok(Self { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
     }
 
     /// Number of channels.
@@ -152,7 +136,7 @@ impl BatchNorm2d {
     }
 
     /// Per-channel `(scale, shift)` for evaluation: `scale = γ / sqrt(running_var + eps)`,
-    /// `shift = β − running_mean · scale`. Gradients flow to γ and β.
+    /// `shift = β − running_mean · scale`.
     pub fn eval_scale_shift(&self) -> Result<(Tensor, Tensor)> {
         let inv = self.running_var.add_scalar(self.eps as f32)?.rsqrt()?;
         let scale = self.weight.mul(&inv)?;
@@ -160,10 +144,7 @@ impl BatchNorm2d {
         Ok((scale, shift))
     }
 
-    /// `act(BatchNorm(x))`. In training mode on a device with fused kernels (see the type docs) the
-    /// normalisation, the running-statistics update and `act` (SiLU, ReLU or none; others run separately)
-    /// are one kernel set, recorded as one [`Tensor::custom_op`] whose hand-written backward also runs fused.
-    /// Everywhere else it is the BatchNorm forward followed by `act`.
+    /// `act(BatchNorm(x))`, fusing activation and running-stats update where supported.
     pub fn forward_act(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
         if self.mode.is_training() && !x.device().is_cpu() {
             let (_, n) = self.check_input(x)?;
@@ -181,7 +162,6 @@ impl BatchNorm2d {
         if applied { Ok(y) } else { act.forward(&y) }
     }
 
-    /// The fused device kernels, or `None` when the backend lacks them (or this activation).
     fn train_fused(&self, x: &Tensor, act: Option<UnaryOp>) -> Result<Option<Tensor>> {
         let running =
             is_bn_stats_update_enabled().then_some((&self.running_mean, &self.running_var, self.momentum));
@@ -199,16 +179,13 @@ impl BatchNorm2d {
         Ok(Some(y))
     }
 
-    /// The BatchNorm forward, and whether `act` has been applied too (by the fused CPU training kernel, for
-    /// the identity, SiLU and ReLU).
     fn forward_plain(&self, x: &Tensor, act: Activation) -> Result<(Tensor, bool)> {
         let (c, n) = self.check_input(x)?;
         if x.dtype() == DType::F16 && self.weight.dtype() == DType::F32 {
             if self.mode.is_training() {
                 check_train_count(n, x)?;
             }
-            let x32 = x.to_dtype(DType::F32)?;
-            let (y32, applied) = self.forward_plain(&x32, act)?;
+            let (y32, applied) = self.forward_plain(&x.to_dtype(DType::F32)?, act)?;
             return Ok((y32.to_dtype(DType::F16)?, applied));
         }
         let bshape = [1, c, 1, 1];
@@ -225,9 +202,7 @@ impl BatchNorm2d {
             Activation::Relu => Some(ACT_RELU),
             _ => None,
         };
-        let applied = fused && cpu_act.is_some();
-        let m = self.momentum as f32;
-        let keep = 1.0 - m;
+        let (m, keep) = (self.momentum as f32, 1.0 - self.momentum as f32);
         let unbias = (n as f64 / (n as f64 - 1.0)) as f32;
         let update_stats = is_bn_stats_update_enabled();
         if fused {
@@ -242,7 +217,7 @@ impl BatchNorm2d {
                 update_running_cpu_or_tensor(&self.running_mean, &mean, keep, m)?;
                 update_running_cpu_or_tensor(&self.running_var, &var, keep, m * unbias)?;
             }
-            return Ok((y, applied));
+            return Ok((y, cpu_act.is_some()));
         }
 
         let mean = x.mean([0, 2, 3], true)?;
@@ -259,7 +234,7 @@ impl BatchNorm2d {
             self.running_var.mul_scalar_assign(keep)?;
             self.running_var.add_scaled_assign(&var, m * unbias)?;
         }
-        Ok((y, applied))
+        Ok((y, false))
     }
 }
 
@@ -282,9 +257,6 @@ impl Forward for BatchNorm2d {
     }
 }
 
-/// Update a running buffer in place: `dst[i] = dst[i] * keep + stat[i] * alpha`, matching the exact two-step
-/// rounding of `mul_scalar_assign(keep)` followed by `add_scaled_assign(&stat, alpha)`. Avoids wrapping `stat`
-/// in a temporary `Tensor` when `dst` is a contiguous CPU `F32` buffer.
 fn update_running_cpu_or_tensor(dst: &Tensor, stat: &[f32], keep: f32, alpha: f32) -> Result<()> {
     if dst.device().is_cpu() && dst.dtype() == DType::F32 && dst.is_contiguous() && dst.dims() == [stat.len()]
     {

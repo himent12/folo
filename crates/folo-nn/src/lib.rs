@@ -1,18 +1,4 @@
-//! FOLO neural-network layers, optimizers, schedules, EMA and the `.folo` weight format.
-//!
-//! Everything the detector and the trainer need below the model definition (docs/NN.md has the overview):
-//! - [`Module`] / [`Forward`]: stable dotted names, parameters vs buffers, train/eval propagation, visitors.
-//! - Layers: [`Conv2d`], [`BatchNorm2d`], [`Linear`], [`Activation`], [`MaxPool2d`], [`Upsample`],
-//!   [`Concat`], [`Identity`], [`Sequential`], [`ModuleList`], and [`ConvBnAct`] (docs/MODEL.md's `Conv`).
-//! - [`init`]: seeded Kaiming / Xavier / Orthogonal initialisation and the head priors.
-//! - [`optim`]: [`optim::Sgd`], [`optim::AdamW`], [`optim::MuSgd`], parameter groups, gradient accumulation and
-//!   clipping.
-//! - [`LrSchedule`] (warmup + linear / cosine / WSD / cosine-restarts) and [`ModelEma`].
-//! - [`amp`]: [`GradScaler`], the dynamic loss scaling of mixed-precision training.
-//! - [`io`]: `.folo` read / write, strict and partial loading, checkpoints, export with Conv+BN fusion.
-//!
-//! Files: `module.rs` ([`Module`], [`Forward`]), `layers/`, `init.rs`, `optim/`, `sched.rs` ([`LrSchedule`]),
-//! `ema.rs` ([`ModelEma`]), `amp.rs`, `io/` and `error.rs` ([`Error`]). `crates/folo-nn/README.md` maps them.
+//! FOLO neural-network layers, initialisation, optimizers, schedules, EMA, AMP, and `.folo` I/O.
 //!
 //! ```
 //! use folo_core::{rng::Rng, Tensor};

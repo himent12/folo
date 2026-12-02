@@ -10,8 +10,7 @@ use crate::init;
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
 
-/// A fully connected layer: `y = x · Wᵀ + b` over the last dimension. Weight `[out, in]`, bias `[out]`.
-/// Tensor names: `weight`, `bias`.
+/// Fully connected layer `y = x · Wᵀ + b` over the last dimension. Tensor names: `weight`, `bias`.
 pub struct Linear {
     /// `[out, in]`.
     pub weight: Tensor,
@@ -23,9 +22,10 @@ impl Linear {
     /// PyTorch's default init: weight then bias, `U(−b, b)` with `b = 1 / sqrt(in)`.
     pub fn new(in_features: usize, out_features: usize, bias: bool, rng: &mut Rng) -> Self {
         let b = init::default_conv_bound(in_features);
-        let weight = init::uniform([out_features, in_features], b, rng).requires_grad_();
-        let bias = bias.then(|| init::uniform([out_features], b, rng).requires_grad_());
-        Linear { weight, bias }
+        Self {
+            weight: init::uniform([out_features, in_features], b, rng).requires_grad_(),
+            bias: bias.then(|| init::uniform([out_features], b, rng).requires_grad_()),
+        }
     }
 
     /// A layer over existing tensors.
@@ -38,7 +38,7 @@ impl Linear {
         {
             return Err(Error::Invalid(format!("Linear: bias {:?} does not match [{o}]", b.dims())));
         }
-        Ok(Linear { weight, bias })
+        Ok(Self { weight, bias })
     }
 }
 
@@ -68,10 +68,7 @@ impl Forward for Linear {
             && rows > 0
             && i > 0
             && o > 0
-            && x.device().is_cpu()
-            && x.dtype() == DType::F32
-            && self.weight.device().is_cpu()
-            && self.weight.dtype() == DType::F32
+            && [x, &self.weight].iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32)
             && !x.same_storage(&self.weight)
             && self.bias.as_ref().is_none_or(|b| {
                 b.device().is_cpu()
@@ -84,9 +81,17 @@ impl Forward for Linear {
             let mut out = folo_core::cpu::take_buffer(rows * o);
             x.with_f32_slice(|xs| {
                 self.weight.with_f32_slice(|ws| {
-                    let lhs = Strided::lhs(xs, 0, i, 1);
-                    let rhs = Strided::rhs(ws, 0, 1, i);
-                    gemm(rows, o, i, &lhs, &rhs, &mut out, o, false, true);
+                    gemm(
+                        rows,
+                        o,
+                        i,
+                        &Strided::lhs(xs, 0, i, 1),
+                        &Strided::rhs(ws, 0, 1, i),
+                        &mut out,
+                        o,
+                        false,
+                        true,
+                    );
                 })
             })??;
             if let Some(b) = &self.bias {
@@ -124,12 +129,12 @@ impl Forward for Linear {
     }
 }
 
-/// An elementwise activation (no tensors).
+/// Elementwise activation (no tensors).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activation {
-    /// `x` (docs/MODEL.md `act=none`).
+    /// `x`.
     Identity,
-    /// `x · sigmoid(x)`, the FOLO default.
+    /// `x · sigmoid(x)` (FOLO default).
     Silu,
     /// `max(x, 0)`.
     Relu,
@@ -144,17 +149,16 @@ pub enum Activation {
 }
 
 impl Activation {
-    /// The folo-core op this activation applies (`None` for the identity), for fused kernels
-    /// ([`Tensor::conv2d_act`], [`Tensor::batch_norm_act_train`]).
+    /// The folo-core op this activation applies (`None` for identity), for fused kernels.
     pub fn unary_op(self) -> Option<UnaryOp> {
         Some(match self {
-            Activation::Identity => return None,
-            Activation::Silu => UnaryOp::Silu,
-            Activation::Relu => UnaryOp::Relu,
-            Activation::LeakyRelu(s) => UnaryOp::LeakyRelu(s),
-            Activation::Sigmoid => UnaryOp::Sigmoid,
-            Activation::Tanh => UnaryOp::Tanh,
-            Activation::Hardswish => UnaryOp::Hardswish,
+            Self::Identity => return None,
+            Self::Silu => UnaryOp::Silu,
+            Self::Relu => UnaryOp::Relu,
+            Self::LeakyRelu(s) => UnaryOp::LeakyRelu(s),
+            Self::Sigmoid => UnaryOp::Sigmoid,
+            Self::Tanh => UnaryOp::Tanh,
+            Self::Hardswish => UnaryOp::Hardswish,
         })
     }
 }
@@ -164,13 +168,13 @@ impl Module for Activation {}
 impl Forward for Activation {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match *self {
-            Activation::Identity => x.clone(),
-            Activation::Silu => x.silu()?,
-            Activation::Relu => x.relu()?,
-            Activation::LeakyRelu(s) => x.leaky_relu(s)?,
-            Activation::Sigmoid => x.sigmoid()?,
-            Activation::Tanh => x.tanh()?,
-            Activation::Hardswish => x.hardswish()?,
+            Self::Identity => x.clone(),
+            Self::Silu => x.silu()?,
+            Self::Relu => x.relu()?,
+            Self::LeakyRelu(s) => x.leaky_relu(s)?,
+            Self::Sigmoid => x.sigmoid()?,
+            Self::Tanh => x.tanh()?,
+            Self::Hardswish => x.hardswish()?,
         })
     }
 }
@@ -178,16 +182,14 @@ impl Forward for Activation {
 /// Returns its input.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Identity;
-
 impl Module for Identity {}
-
 impl Forward for Identity {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(x.clone())
     }
 }
 
-/// Max pooling with a square window. Padded positions count as −∞, so padding never wins (docs/MODEL.md §2.5).
+/// Max pooling with a square window (padded positions are −∞, docs/MODEL.md §2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxPool2d {
     /// Window size.
@@ -201,19 +203,18 @@ pub struct MaxPool2d {
 impl MaxPool2d {
     /// A `kernel × kernel` max pool.
     pub fn new(kernel: usize, stride: usize, padding: usize) -> Self {
-        MaxPool2d { kernel, stride, padding }
+        Self { kernel, stride, padding }
     }
 }
 
 impl Module for MaxPool2d {}
-
 impl Forward for MaxPool2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(x.max_pool2d(self.kernel, self.stride, self.padding)?)
     }
 }
 
-/// Nearest-neighbour upsampling by an integer factor: `out[y][x] = in[y / s][x / s]` (docs/MODEL.md §2.8).
+/// Nearest-neighbour upsampling by an integer factor (docs/MODEL.md §2.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Upsample {
     /// Scale factor on both axes.
@@ -223,30 +224,28 @@ pub struct Upsample {
 impl Upsample {
     /// Nearest upsampling by `scale`.
     pub fn nearest(scale: usize) -> Self {
-        Upsample { scale }
+        Self { scale }
     }
 }
 
 impl Module for Upsample {}
-
 impl Forward for Upsample {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(x.upsample_nearest2d(self.scale)?)
     }
 }
 
-/// Concatenation along a dimension (channels, `dim = 1`, in FOLO), operands in the order given. It has
-/// several inputs, so it is not a [`Forward`]; call [`Concat::forward`] with a slice.
+/// Concatenation along `dim` (channels = 1 in FOLO). Multi-input, so not [`Forward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Concat {
-    /// The dimension to concatenate along.
+    /// Dimension to concatenate along.
     pub dim: usize,
 }
 
 impl Concat {
     /// Concatenate along channels (`dim = 1` of `NCHW`).
     pub fn channels() -> Self {
-        Concat { dim: 1 }
+        Self { dim: 1 }
     }
 
     /// Concatenate `xs` in order.
@@ -275,11 +274,9 @@ mod tests {
             let y = lin.forward(&x).unwrap();
             assert_eq!(y.dtype(), DType::F32);
             let grads = y.backward_with(&g_up).unwrap();
-            let gb = grads.get(lin.bias.as_ref().unwrap()).unwrap();
-            assert_eq!(gb.dtype(), DType::F32);
+            let (gb, gw) = (grads.get(lin.bias.as_ref().unwrap()).unwrap(), grads.get(&lin.weight).unwrap());
+            assert_eq!((gb.dtype(), gw.dtype()), (DType::F32, DType::F32));
             assert_eq!(gb.to_vec::<f32>().unwrap(), vec![131_072.0; 4]);
-            let gw = grads.get(&lin.weight).unwrap();
-            assert_eq!(gw.dtype(), DType::F32);
             assert_eq!(gw.to_vec::<f32>().unwrap(), vec![131_072.0; 16]);
         }
     }

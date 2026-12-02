@@ -5,7 +5,7 @@ use folo_core::Tensor;
 use crate::Result;
 use crate::module::{Forward, Layer, Module};
 
-/// Layers applied in order. Children are named by position (`0`, `1`, ...) unless pushed with a name.
+/// Layers applied in order, named by position (`0`, `1`, ...) unless pushed with an explicit name.
 #[derive(Default)]
 pub struct Sequential {
     layers: Vec<(String, Box<dyn Layer>)>,
@@ -18,10 +18,9 @@ impl Sequential {
     }
 
     /// Append a layer named by its position.
-    pub fn push(mut self, layer: impl Layer) -> Self {
+    pub fn push(self, layer: impl Layer) -> Self {
         let name = self.layers.len().to_string();
-        self.layers.push((name, Box::new(layer)));
-        self
+        self.push_named(name, layer)
     }
 
     /// Append a layer with an explicit name.
@@ -35,7 +34,7 @@ impl Sequential {
         self.layers.len()
     }
 
-    /// True if there are no layers.
+    /// True if empty.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -56,19 +55,11 @@ impl Module for Sequential {
 
 impl Forward for Sequential {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut y = x.clone();
-        for (_, l) in &self.layers {
-            y = l.forward(&y)?;
-        }
-        Ok(y)
+        self.layers.iter().try_fold(x.clone(), |y, (_, l)| l.forward(&y))
     }
 }
 
-/// A list of modules of one type, named `<prefix><index>` (`block0`, `block1`, ... with prefix `block`;
-/// PyTorch-style `0`, `1`, ... with an empty prefix).
-///
-/// A parent that wants the items directly under its own prefix (docs/MODEL.md: `<p>.block0.*`, not
-/// `<p>.blocks.block0.*`) forwards the list's children from its own `visit_children`:
+/// A list of homogeneous modules named `<prefix><index>`.
 ///
 /// ```
 /// use folo_core::rng::Rng;
@@ -99,7 +90,7 @@ impl<M> ModuleList<M> {
 
     /// Items named `<prefix>0`, `<prefix>1`, ...
     pub fn with_prefix(prefix: impl Into<String>, items: Vec<M>) -> Self {
-        ModuleList { prefix: prefix.into(), items }
+        Self { prefix: prefix.into(), items }
     }
 
     /// The items.
@@ -107,7 +98,7 @@ impl<M> ModuleList<M> {
         &self.items
     }
 
-    /// Mutable access to the items (to replace a layer, e.g. after fusion).
+    /// Mutable access to the items (e.g. for replacing layers after fusion).
     pub fn items_mut(&mut self) -> &mut [M] {
         &mut self.items
     }
@@ -144,12 +135,7 @@ impl<M: Module> Module for ModuleList<M> {
 }
 
 impl<M: Layer> Forward for ModuleList<M> {
-    /// Apply the items in sequence.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut y = x.clone();
-        for m in &self.items {
-            y = m.forward(&y)?;
-        }
-        Ok(y)
+        self.items.iter().try_fold(x.clone(), |y, m| m.forward(&y))
     }
 }

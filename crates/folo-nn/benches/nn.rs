@@ -1,7 +1,4 @@
 //! folo-nn hot paths: `cargo bench -p folo-nn --bench nn`.
-//!
-//! BatchNorm train forward + backward (fused CPU kernel vs the composite-op path), optimizer steps and the EMA
-//! update over a folo-n-sized parameter set (2.6M scalars in 255 tensors), and `.folo` save / load.
 
 use std::time::{Duration, Instant};
 
@@ -13,9 +10,7 @@ use folo_nn::{Activation, BatchNorm2d, Conv2d, Conv2dConfig, Forward, ModelEma, 
 
 fn bench(budget: Duration, mut f: impl FnMut()) -> Duration {
     f();
-    let mut best = Duration::MAX;
-    let start = Instant::now();
-    let mut runs = 0;
+    let (mut best, start, mut runs) = (Duration::MAX, Instant::now(), 0);
     while runs < 3 || start.elapsed() < budget {
         let t = Instant::now();
         f();
@@ -29,7 +24,6 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-/// The composite-op BatchNorm the fused kernel replaces (what non-CPU devices run).
 fn bn_composite(x: &Tensor, bn: &BatchNorm2d) -> Tensor {
     let c = bn.channels();
     let mean = x.mean([0, 2, 3], true).unwrap();
@@ -67,11 +61,13 @@ fn main() {
         );
     }
 
-    // 255 tensors, 2.6M scalars: a 3x3 conv weight stack shaped like folo-n's parameter count.
-    let convs: Vec<Conv2d> =
-        (0..255).map(|_| Conv2d::new(Conv2dConfig::new(32, 36, 3).bias(false), &mut rng)).collect();
-    let model = ModuleList::new(convs);
-    let params: Vec<(String, Tensor)> = folo_nn::Module::named_parameters(&model);
+    let mk_stack = |rng: &mut Rng| {
+        ModuleList::new(
+            (0..255).map(|_| Conv2d::new(Conv2dConfig::new(32, 36, 3).bias(false), rng)).collect(),
+        )
+    };
+    let model = mk_stack(&mut rng);
+    let params = folo_nn::Module::named_parameters(&model);
     let numel: usize = params.iter().map(|(_, t)| t.numel()).sum();
     let mut grads = Grads::default();
     for (_, p) in &params {
@@ -79,12 +75,14 @@ fn main() {
     }
     println!("optimizer step over {} tensors, {:.2}M scalars", params.len(), numel as f64 / 1e6);
     let group = || vec![ParamGroup::new("decay", params.clone()).lr(1e-3).momentum(0.9).weight_decay(5e-4)];
-    let mut sgd = Sgd::new(group()).unwrap();
-    println!("  SGD (Nesterov, L2): {:.2} ms", ms(bench(budget, || sgd.step(&grads).unwrap())));
-    let mut adamw = AdamW::new(group()).unwrap();
-    println!("  AdamW: {:.2} ms", ms(bench(budget, || adamw.step(&grads).unwrap())));
-    let mut musgd = MuSgd::new(group()).unwrap();
-    println!("  MuSGD (Polar4): {:.2} ms", ms(bench(budget, || musgd.step(&grads).unwrap())));
+    let mut optims: [(&str, Box<dyn Optimizer>); 3] = [
+        ("SGD (Nesterov, L2)", Box::new(Sgd::new(group()).unwrap())),
+        ("AdamW", Box::new(AdamW::new(group()).unwrap())),
+        ("MuSGD (Polar4)", Box::new(MuSgd::new(group()).unwrap())),
+    ];
+    for (name, opt) in &mut optims {
+        println!("  {name}: {:.2} ms", ms(bench(budget, || opt.step(&grads).unwrap())));
+    }
     let p_only: Vec<Tensor> = params.iter().map(|(_, p)| p.clone()).collect();
     let mut acc = GradAccumulator::new(&p_only);
     acc.add(&grads).unwrap();
@@ -94,10 +92,7 @@ fn main() {
             let _ = acc.unscale_clip(1.0, 10.0).unwrap();
         }))
     );
-    let shadow = ModuleList::new(
-        (0..255).map(|_| Conv2d::new(Conv2dConfig::new(32, 36, 3).bias(false), &mut rng)).collect::<Vec<_>>(),
-    );
-    let mut ema = ModelEma::new(shadow, &model).unwrap();
+    let mut ema = ModelEma::new(mk_stack(&mut rng), &model).unwrap();
     println!("  EMA update: {:.2} ms", ms(bench(budget, || ema.update(&model).unwrap())));
 
     let dir = std::env::temp_dir().join("folo-nn-bench");
@@ -109,8 +104,7 @@ fn main() {
     println!(
         "  open + strict load: {:.2} ms",
         ms(bench(budget, || {
-            let f = ModelFile::open(&path).unwrap();
-            f.load(&model, &LoadOptions::strict(Purpose::Training)).unwrap();
+            ModelFile::open(&path).unwrap().load(&model, &LoadOptions::strict(Purpose::Training)).unwrap();
         }))
     );
 }

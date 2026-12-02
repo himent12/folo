@@ -6,12 +6,13 @@ use std::path::Path;
 use folo_core::{DType, Tensor, no_grad};
 
 use super::checkpoint::{self, CheckpointMeta};
+use super::ensure_err;
 use super::meta::{FileKind, Metadata};
 use super::safetensors::{Container, FileDType, TensorInfo, decode};
 use crate::module::Module;
 use crate::{Error, Result};
 
-/// The namespace of a tensor name, decided by its first dotted segment (docs/FORMAT.md).
+/// Tensor namespace, decided by the first dotted segment (docs/FORMAT.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Namespace {
     /// Model parameters and buffers.
@@ -28,16 +29,13 @@ pub enum Namespace {
 
 impl Namespace {
     /// The namespace of `name`.
-    pub fn of(name: &str) -> Namespace {
-        let first = name.split('.').next().unwrap_or("");
-        if first.starts_with("__") {
-            return Namespace::Reserved;
-        }
-        match first {
-            "ema" => Namespace::Ema,
-            "optim" => Namespace::Optim,
-            "sched" => Namespace::Sched,
-            _ => Namespace::Model,
+    pub fn of(name: &str) -> Self {
+        match name.split('.').next().unwrap_or("") {
+            s if s.starts_with("__") => Self::Reserved,
+            "ema" => Self::Ema,
+            "optim" => Self::Optim,
+            "sched" => Self::Sched,
+            _ => Self::Model,
         }
     }
 }
@@ -45,37 +43,34 @@ impl Namespace {
 /// Why loading needs the tensors (docs/FORMAT.md loading rule 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    /// Inference or export: the EMA weights if present, otherwise the model namespace. Fused files are allowed.
+    /// Inference or export: EMA weights if present, else model namespace. Fused files allowed.
     Inference,
-    /// Training (resume or fine-tune): the model namespace. Fused files are refused.
+    /// Training (resume or fine-tune): model namespace. Fused files refused.
     Training,
 }
 
 /// Options for [`ModelFile::load`].
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
-    /// Strict (the default): every name must match with the same shape, and the class lists must agree.
-    /// Partial (`false`, transfer learning): load what matches, skip and report the rest.
+    /// Strict (default) vs partial (transfer) loading.
     pub strict: bool,
     /// Which tensors to load.
     pub purpose: Purpose,
-    /// The target model's class list, if it has one. Strict loading requires `folo.classes` to equal it;
-    /// partial loading skips the class-output layers when they differ.
+    /// Target model's class list, if known.
     pub classes: Option<Vec<String>>,
-    /// Which tensors are the classification output layers (docs/MODEL.md §5); defaults to
-    /// [`is_class_output`].
+    /// Predicate identifying classification output layers (defaults to [`is_class_output`]).
     pub class_output: fn(&str) -> bool,
 }
 
 impl LoadOptions {
     /// Strict loading for `purpose`.
     pub fn strict(purpose: Purpose) -> Self {
-        LoadOptions { strict: true, purpose, classes: None, class_output: is_class_output }
+        Self { strict: true, purpose, classes: None, class_output: is_class_output }
     }
 
     /// Partial (transfer) loading for `purpose`.
     pub fn partial(purpose: Purpose) -> Self {
-        LoadOptions { strict: false, ..Self::strict(purpose) }
+        Self { strict: false, ..Self::strict(purpose) }
     }
 
     /// Set the target model's class list.
@@ -85,9 +80,7 @@ impl LoadOptions {
     }
 }
 
-/// docs/MODEL.md §5: the class-dependent output layers `head.cls.{p3,p4,p5}.out.{weight,bias}` (v1 and v2),
-/// v1's one-to-one `head.o2o.cls.{p3,p4,p5}.out.{weight,bias}` (§6.6), and v2's one-to-one
-/// `head.o2o.{p3,p4,p5}.cls.out.{weight,bias}` and `head.o2o.{p3,p4,p5}.suppress.alpha_raw` (§11).
+/// Class-dependent output layers for v1 and v2 (`o2m` and `o2o`, docs/MODEL.md §5/§6.6/§11).
 pub fn is_class_output(name: &str) -> bool {
     if let Some(r) = name.strip_prefix("head.o2o.cls.").or_else(|| name.strip_prefix("head.cls.")) {
         let mut p = r.split('.');
@@ -107,7 +100,7 @@ pub fn is_class_output(name: &str) -> bool {
     false
 }
 
-/// Where the loaded tensors came from.
+/// Where loaded tensors came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// The model namespace.
@@ -116,10 +109,10 @@ pub enum Source {
     Ema,
 }
 
-/// Why a tensor was not loaded (partial loading).
+/// Why a tensor was skipped (partial loading).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// The model has no tensor of that name.
+    /// Not in the target model.
     NotInModel,
     /// Same name, different shape.
     ShapeMismatch {
@@ -128,18 +121,18 @@ pub enum SkipReason {
         /// Shape in the model.
         model: Vec<usize>,
     },
-    /// The file dtype does not convert to the model's (only `F16 → F32` and identical dtypes do).
+    /// Incompatible dtype (only identical dtypes and `F16 → F32` convert).
     DTypeMismatch {
         /// Dtype in the file.
         file: &'static str,
         /// Dtype in the model.
         model: DType,
     },
-    /// A classification output layer, skipped because the class lists differ.
+    /// Classification output layer skipped because class lists differ.
     ClassMismatch,
 }
 
-/// A tensor of the file that was not loaded.
+/// A file tensor that was not loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     /// Model name (EMA prefix stripped).
@@ -148,16 +141,16 @@ pub struct Skipped {
     pub reason: SkipReason,
 }
 
-/// What [`ModelFile::load`] did.
+/// Report returned by [`ModelFile::load`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadReport {
-    /// Which namespace was read.
+    /// Source namespace read.
     pub source: Source,
-    /// Loaded tensors, in the model's canonical order.
+    /// Loaded tensors in canonical order.
     pub loaded: Vec<String>,
-    /// File tensors not loaded, sorted by name.
+    /// Unloaded file tensors, sorted by name.
     pub skipped: Vec<Skipped>,
-    /// Model tensors that received no value, in canonical order.
+    /// Unfilled model tensors in canonical order.
     pub missing: Vec<String>,
 }
 
@@ -170,20 +163,13 @@ impl std::ops::Deref for Bytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Bytes::Mapped(m) => m,
-            Bytes::Owned(v) => v,
+            Self::Mapped(m) => m,
+            Self::Owned(v) => v,
         }
     }
 }
 
-/// An opened, validated `.folo` file.
-///
-/// Opening checks the container (docs/FORMAT.md reader acceptance rules), the metadata, the namespaces
-/// (a weights file holds only the model namespace; a checkpoint's EMA set is complete and its contracts
-/// agree with its counters), and `folo.dtype`. Tensors are decoded on demand.
-///
-/// On Windows a memory-mapped file cannot be replaced while it is open: drop the `ModelFile` (for example
-/// after resuming) before writing a new checkpoint to the same path.
+/// An opened, validated `.folo` file (tensors decoded on demand; drop before replacing on Windows).
 pub struct ModelFile {
     bytes: Bytes,
     container: Container,
@@ -194,17 +180,12 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
-    /// Open `path`, memory-mapping it.
+    /// Open `path`, memory-mapping it (falling back to reading into memory).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-        // SAFETY: the map is read-only and private to this value. As with every memory-mapped reader
-        // (safetensors included), another process truncating or rewriting the file while it is mapped is
-        // outside what Rust can guard against; FOLO's own writers never modify a file in place: they write
-        // a fresh temporary file and rename it over the old file, which leaves an existing mapping intact on Unix and is
-        // refused while the file is mapped on Windows.
-        let map = unsafe { memmap2::Mmap::map(&f) };
-        let bytes = match map {
+        // SAFETY: read-only private mapping; FOLO writers replace atomically via rename.
+        let bytes = match unsafe { memmap2::Mmap::map(&f) } {
             Ok(m) => Bytes::Mapped(m),
             Err(_) => Bytes::Owned(std::fs::read(path).map_err(|e| Error::io(path, e))?),
         };
@@ -216,14 +197,13 @@ impl ModelFile {
         Self::from_parts(Bytes::Owned(bytes), None)
     }
 
-    /// The import path for a plain safetensors file (no `folo.*` metadata): the caller supplies the metadata
-    /// the file would have had (`folo import --config <json> --classes <json>`). Must be a `weights` file.
+    /// Import a plain safetensors file with caller-supplied `weights` metadata.
     pub fn import(bytes: Vec<u8>, meta: Metadata) -> Result<Self> {
-        if meta.kind != FileKind::Weights {
-            return Err(Error::Metadata(
-                "import produces a weights file; folo.kind must be `weights`".into(),
-            ));
-        }
+        ensure_err!(
+            meta.kind == FileKind::Weights,
+            Metadata,
+            "import produces a weights file; folo.kind must be `weights`"
+        );
         Self::from_parts(Bytes::Owned(bytes), Some(meta))
     }
 
@@ -233,52 +213,44 @@ impl ModelFile {
             Some(m) => m,
             None => Metadata::from_map(container.metadata.as_ref().unwrap_or(&BTreeMap::new()))?,
         };
-        let mut warnings = Vec::new();
+        let (mut warnings, mut non_model) = (Vec::new(), Vec::new());
         let mut index = HashMap::with_capacity(container.tensors.len());
-        let mut counts: HashMap<Namespace, usize> = HashMap::new();
         for (i, t) in container.tensors.iter().enumerate() {
-            let ns = Namespace::of(&t.name);
-            *counts.entry(ns).or_default() += 1;
-            match ns {
+            match Namespace::of(&t.name) {
                 Namespace::Reserved => warnings.push(format!("ignoring reserved tensor `{}`", t.name)),
-                Namespace::Model if t.name.is_empty() || t.name.split('.').any(str::is_empty) => {
-                    return Err(Error::Metadata(format!("invalid tensor name `{}`", t.name)));
-                }
-                Namespace::Model
-                    if t.dtype.to_core().is_some_and(|d| d.is_float())
-                        && t.dtype.to_core() != Some(meta.dtype.core()) =>
-                {
-                    return Err(Error::Metadata(format!(
+                Namespace::Model => {
+                    ensure_err!(
+                        !t.name.is_empty() && !t.name.split('.').any(str::is_empty),
+                        Metadata,
+                        "invalid tensor name `{}`",
+                        t.name
+                    );
+                    ensure_err!(
+                        !t.dtype.to_core().is_some_and(DType::is_float)
+                            || t.dtype.to_core() == Some(meta.dtype.core()),
+                        Metadata,
                         "tensor `{}` is {}, but folo.dtype is {}",
                         t.name,
                         t.dtype.as_str(),
                         meta.dtype.as_str()
-                    )));
+                    );
                 }
-                Namespace::Ema | Namespace::Optim | Namespace::Sched if !t.name.contains('.') => {
-                    return Err(Error::Metadata(format!("invalid tensor name `{}`", t.name)));
+                Namespace::Ema | Namespace::Optim | Namespace::Sched => {
+                    ensure_err!(t.name.contains('.'), Metadata, "invalid tensor name `{}`", t.name);
+                    if meta.kind == FileKind::Weights {
+                        non_model.push(t.name.as_str());
+                    }
                 }
-                _ => {}
             }
             index.insert(t.name.clone(), i);
         }
-        if meta.kind == FileKind::Weights {
-            let extra: Vec<&str> = container
-                .tensors
-                .iter()
-                .filter(|t| {
-                    matches!(Namespace::of(&t.name), Namespace::Ema | Namespace::Optim | Namespace::Sched)
-                })
-                .map(|t| t.name.as_str())
-                .collect();
-            if !extra.is_empty() {
-                return Err(Error::Metadata(format!(
-                    "a weights file holds only the model namespace, but it has {}",
-                    extra.join(", ")
-                )));
-            }
-        }
-        let mut file = ModelFile { bytes, container, meta, index, warnings, checkpoint: None };
+        ensure_err!(
+            non_model.is_empty(),
+            Metadata,
+            "a weights file holds only the model namespace, but it has {}",
+            non_model.join(", ")
+        );
+        let mut file = Self { bytes, container, meta, index, warnings, checkpoint: None };
         if file.meta.kind == FileKind::Checkpoint {
             file.checkpoint = Some(checkpoint::validate(&file)?);
         }
@@ -290,7 +262,7 @@ impl ModelFile {
         &self.meta
     }
 
-    /// The parsed checkpoint contracts (`None` for a weights file).
+    /// Parsed checkpoint contracts (`None` for a weights file).
     pub fn checkpoint(&self) -> Option<&CheckpointMeta> {
         self.checkpoint.as_ref()
     }
@@ -305,7 +277,7 @@ impl ModelFile {
         &self.container.tensors
     }
 
-    /// The entry of `name`.
+    /// Entry of `name`.
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|&i| &self.container.tensors[i])
     }
@@ -334,17 +306,17 @@ impl ModelFile {
         decode(info, self.container.data(&self.bytes, info))
     }
 
-    /// A scalar `I64` counter such as `optim.__step`.
     pub(crate) fn counter(&self, name: &str) -> Result<u64> {
         let info = self.info(name).ok_or_else(|| Error::Metadata(format!("checkpoint has no `{name}`")))?;
-        if info.dtype != FileDType::I64 || !info.shape.is_empty() {
-            return Err(Error::Metadata(format!("`{name}` must be a scalar I64")));
-        }
+        ensure_err!(
+            info.dtype == FileDType::I64 && info.shape.is_empty(),
+            Metadata,
+            "`{name}` must be a scalar I64"
+        );
         let v = self.tensor(name)?.item::<i64>()?;
         u64::try_from(v).map_err(|_| Error::Metadata(format!("`{name}` is negative ({v})")))
     }
 
-    /// `(model name, file name)` of the chosen source, sorted by model name.
     pub(crate) fn source_names(&self, source: Source) -> Vec<(String, &str)> {
         let mut out: Vec<(String, &str)> = match source {
             Source::Model => self.names(Namespace::Model).into_iter().map(|n| (n.to_string(), n)).collect(),
@@ -359,38 +331,31 @@ impl ModelFile {
         out
     }
 
-    /// Load the file into `model` following docs/FORMAT.md's loading rules (source selection, strict or
-    /// partial, class-list checks, `F16 → F32` conversion, fused files for inference only). The values are
-    /// written into the model's tensors in place, under `no_grad`. Strict loading checks everything before
-    /// writing anything, and its error lists every offending name.
+    /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.
     pub fn load(&self, model: &dyn Module, opts: &LoadOptions) -> Result<LoadReport> {
-        if self.meta.fused && opts.purpose == Purpose::Training {
-            return Err(Error::Load(
-                "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
-                 inference; load an unfused weights file or a checkpoint to train"
-                    .into(),
-            ));
-        }
+        ensure_err!(
+            !(self.meta.fused && opts.purpose == Purpose::Training),
+            Load,
+            "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
+             inference; load an unfused weights file or a checkpoint to train"
+        );
         let source =
             if opts.purpose == Purpose::Inference && self.has_ema() { Source::Ema } else { Source::Model };
         let file_names = self.source_names(source);
         let by_name: HashMap<&str, &str> = file_names.iter().map(|(m, f)| (m.as_str(), *f)).collect();
         let classes_differ = opts.classes.as_ref().is_some_and(|c| *c != self.meta.classes);
-        if opts.strict && classes_differ {
-            return Err(Error::Load(format!(
-                "the file's classes {:?} differ from the model's {:?}; use partial loading (strict: false) to \
-                 transfer the other weights",
-                self.meta.classes,
-                opts.classes.as_ref().expect("checked")
-            )));
-        }
+        ensure_err!(
+            !(opts.strict && classes_differ),
+            Load,
+            "the file's classes {:?} differ from the model's {:?}; use partial loading (strict: false) to \
+             transfer the other weights",
+            self.meta.classes,
+            opts.classes.as_ref().expect("checked")
+        );
 
         let targets = model.named_tensors();
-        let mut model_names = BTreeSet::new();
-        let mut plan: Vec<(&Tensor, &str, &str)> = Vec::new();
-        let mut skipped = Vec::new();
-        let mut absent = Vec::new();
-        let mut problems = Vec::new();
+        let (mut model_names, mut plan, mut skipped, mut absent, mut problems) =
+            (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for t in &targets {
             model_names.insert(t.name.as_str());
             let Some(&fname) = by_name.get(t.name.as_str()) else {
@@ -402,7 +367,9 @@ impl ModelFile {
                 Some(SkipReason::ClassMismatch)
             } else if info.shape != t.tensor.dims() {
                 Some(SkipReason::ShapeMismatch { file: info.shape.clone(), model: t.tensor.dims().to_vec() })
-            } else if !converts(info.dtype, t.tensor.dtype()) {
+            } else if !(info.dtype.to_core() == Some(t.tensor.dtype())
+                || (info.dtype == FileDType::F16 && t.tensor.dtype() == DType::F32))
+            {
                 Some(SkipReason::DTypeMismatch { file: info.dtype.as_str(), model: t.tensor.dtype() })
             } else {
                 None
@@ -427,15 +394,12 @@ impl ModelFile {
         }
         if opts.strict {
             problems.extend(absent.iter().map(|n| format!("missing `{n}`")));
-            if !problems.is_empty() {
-                return Err(Error::Load(format!("strict load failed: {}", problems.join("; "))));
-            }
+            ensure_err!(problems.is_empty(), Load, "strict load failed: {}", problems.join("; "));
         }
         let _g = no_grad();
         let mut loaded = Vec::with_capacity(plan.len());
         for (dst, name, fname) in plan {
-            let src = self.tensor(fname)?.to_dtype(dst.dtype())?.to_device(dst.device())?;
-            dst.copy_from(&src)?;
+            dst.copy_from(&self.tensor(fname)?.to_dtype(dst.dtype())?.to_device(dst.device())?)?;
             loaded.push(name.to_string());
         }
         skipped.sort_by(|a, b| a.name.cmp(&b.name));
@@ -444,10 +408,6 @@ impl ModelFile {
             targets.iter().filter(|t| !done.contains(t.name.as_str())).map(|t| t.name.clone()).collect();
         Ok(LoadReport { source, loaded, skipped, missing })
     }
-}
-
-fn converts(file: FileDType, model: DType) -> bool {
-    file.to_core() == Some(model) || (file == FileDType::F16 && model == DType::F32)
 }
 
 fn describe(name: &str, r: &SkipReason) -> String {
@@ -469,21 +429,33 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(Namespace::of("backbone.stem.conv.weight"), Namespace::Model);
-        assert_eq!(Namespace::of("ema.backbone.stem.conv.weight"), Namespace::Ema);
-        assert_eq!(Namespace::of("optim.__step"), Namespace::Optim);
-        assert_eq!(Namespace::of("sched.__step"), Namespace::Sched);
-        assert_eq!(Namespace::of("__future"), Namespace::Reserved);
-        assert_eq!(Namespace::of("emax.w"), Namespace::Model);
-        assert!(is_class_output("head.cls.p3.out.weight"));
-        assert!(is_class_output("head.o2o.cls.p5.out.bias"));
-        assert!(is_class_output("head.o2o.p3.cls.out.weight"));
-        assert!(is_class_output("head.o2o.p4.cls.out.bias"));
-        assert!(is_class_output("head.o2o.p5.suppress.alpha_raw"));
-        assert!(!is_class_output("head.cls.p3.pw1.conv.weight"));
-        assert!(!is_class_output("head.o2o.p3.cls.c1.conv.weight"));
-        assert!(!is_class_output("head.o2o.p3.suppress.gate.weight"));
-        assert!(!is_class_output("head.box.p3.out.bias"));
-        assert!(!is_class_output("head.cls.p6.out.bias"));
+        for (n, want) in [
+            ("backbone.stem.conv.weight", Namespace::Model),
+            ("ema.backbone.stem.conv.weight", Namespace::Ema),
+            ("optim.__step", Namespace::Optim),
+            ("sched.__step", Namespace::Sched),
+            ("__future", Namespace::Reserved),
+            ("emax.w", Namespace::Model),
+        ] {
+            assert_eq!(Namespace::of(n), want);
+        }
+        for ok in [
+            "head.cls.p3.out.weight",
+            "head.o2o.cls.p5.out.bias",
+            "head.o2o.p3.cls.out.weight",
+            "head.o2o.p4.cls.out.bias",
+            "head.o2o.p5.suppress.alpha_raw",
+        ] {
+            assert!(is_class_output(ok), "{ok}");
+        }
+        for no in [
+            "head.cls.p3.pw1.conv.weight",
+            "head.o2o.p3.cls.c1.conv.weight",
+            "head.o2o.p3.suppress.gate.weight",
+            "head.box.p3.out.bias",
+            "head.cls.p6.out.bias",
+        ] {
+            assert!(!is_class_output(no), "{no}");
+        }
     }
 }
