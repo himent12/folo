@@ -632,7 +632,8 @@ fn bench_narrow_viewports_leaderboard_plan_show_more_kpi_and_compare_headers() {
             page.total = page.images.len() as u64 + 12;
         }
     });
-    h.scroll_page_to_bottom();
+    let offset = h.scroll_page_to_bottom();
+    assert!(offset < 0.0, "expected scrollable benchmark entry page, got offset {offset}");
     h.settle();
     assert!(h.is_mounted("entry-img-more"));
     let btn = quads_in(h.scene(), |q| {

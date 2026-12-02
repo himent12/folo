@@ -15,7 +15,7 @@ use crate::ui::Tone;
 const BIG_ID: &str = "ds_8f2c";
 
 fn loaded_all(t: &FoloApp) -> bool {
-    t.img_len(BIG_ID) == t.ds_total(BIG_ID)
+    matches!((t.img_len(BIG_ID), t.ds_total(BIG_ID)), (Some(n), Some(total)) if n == total)
         && !t.images_pending(BIG_ID)
         && t.failed_image_page(BIG_ID).is_none()
 }
@@ -43,7 +43,13 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
         t.ensure_dataset(BIG_ID, cx);
     });
     h.release(second);
-    h.check(|t| t.img_len(BIG_ID) == t.ds_total(BIG_ID) && !t.images_pending(BIG_ID));
+    h.read(|t| {
+        assert_eq!(
+            t.img_len(BIG_ID).expect("loaded images after releasing held page"),
+            t.ds_total(BIG_ID).expect("loaded dataset summary after releasing held page")
+        );
+        assert!(!t.images_pending(BIG_ID));
+    });
 
     for remove_mid in [false, true] {
         let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
@@ -64,7 +70,10 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
             if remove_mid {
                 assert!(!t.store.images.contains_key(BIG_ID));
             } else {
-                assert_eq!(t.img_len(BIG_ID), t.ds_total(BIG_ID));
+                assert_eq!(
+                    t.img_len(BIG_ID).expect("loaded images after transient failure retry"),
+                    t.ds_total(BIG_ID).expect("loaded dataset summary after transient failure retry")
+                );
             }
         });
     }

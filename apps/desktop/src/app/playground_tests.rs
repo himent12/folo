@@ -492,18 +492,28 @@ fn playground_overlays_copy_json_hover_shortcuts_and_failed_datasets_retry() {
     h.hover(260., 70.);
     h.check_eq(|t| (t.play_hover, t.play_hover_from_stage), (None, false));
 
+    let mut h = AppHarness::open();
+    let _ = h.stage_play_image();
+    h.frame();
+
     h.notify_frame(|t, _| t.menu_open = Some("play-model"));
     h.key_down("=");
     h.check_eq(|t| t.play_zoom, 1.0);
     h.notify_frame(|t, _| t.menu_open = None);
 
     let seq0 = h.drive_frame(|t, w, cx| {
+        assert!(!t.play_a_e2e(), "expected NMS model so play-iou slider is mounted");
         t.play_iou = 0.30;
         t.focus_key("play-iou", w, cx);
+        cx.notify();
         t.play_pred_seq
     });
+    assert!(h.is_mounted("play-iou") && h.is_focused("play-iou"));
     h.key_down("left");
-    h.check_eq(|t| t.play_pred_seq, seq0);
+    h.check_eq(|t| (t.play_iou, t.play_pred_seq), (0.30, seq0));
+    h.key_down("right");
+    h.check(|t| (t.play_iou - 0.31).abs() < 1e-4 && t.play_pred_seq == seq0 + 1);
+    h.settle();
 
     h.resize(1280., 420.);
     let n_vis = h.drive_frame(|t, w, cx| {
