@@ -32,7 +32,7 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `src/store/` | client state (`mod.rs`, `live.rs`, `images.rs`): fetched values (`Load<T>`), live run data from the SSE events, the decoded-image cache, the "best model" rule |
 | `src/api/` | the `Backend` trait and wire types (`mod.rs`, with `pub mod types` re-exported from `crates/folo-api`), timestamps (`time.rs`); `http/`, the client of `folo serve` (`mod.rs` transport/SSE/images/inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
 | `src/bench/` | the state and actions behind the Benchmarks screens (`mod.rs`, `sync.rs`, `contestants.rs`, `compare.rs`, `external.rs`, `forms.rs`), and the open benchmark's event stream |
-| `src/label/` | the state, loading, live SSE stream (`mod.rs`, `sync.rs`), interactive box editor and sequence accelerators (`editor.rs`, `actions.rs`), and review/form actions (`review.rs`) behind the Agent Labeling screens |
+| `src/label/` | the state, loading, live SSE stream (`mod.rs`, `sync.rs`), interactive box editor (`editor.rs`), review actions and sequence accelerators (`review.rs`), and mutations/form actions (`actions.rs`) behind the Agent Labeling screens |
 | `src/cloud.rs` | cloud compute: the state and rules Settings › Cloud, New run and a cloud run's page share |
 | `src/local.rs` | Playground's local inference (`folo-vision` predictor in process, on `folo-gpu` or the CPU), plus canonical FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`) architecture specs (`arch`) |
 | `src/input.rs` | the single-line text input (IME, selection, clipboard) and its key bindings |
@@ -78,7 +78,7 @@ other builds were running, so take the clean-build numbers as rough):
   two serde parsers per response type, which were most of the client's machine code. Decode bodies through `json`, not
   `read_json` or `serde_json::from_str`. Both changes together: a release build from an empty target dir 122 s before,
   93 s after (a quiet machine); a release rebuild after one screen file changes 62 s, 42 s. Moving the API layer
-  (`src/api`, `src/scenario.rs`) into a crate of its own gained about 3 s more on that rebuild, nothing on a clean build,
+  (`src/api` and `src/synth.rs`, the latter now in `src/scenario.rs`) into a crate of its own gained about 3 s more on that rebuild, nothing on a clean build,
   and made a clean `cargo test --workspace` 15 to 25% slower (one more test binary), so the app stays one crate.
 - On Windows every build links with rust-lld, which ships with the toolchain (`linker` in the root
   `.cargo/config.toml`), and the dev profile keeps line tables only (file and line in backtraces, nothing for a
@@ -117,7 +117,7 @@ The release workflow (`.github/workflows/release.yml`) builds `--profile dist` o
 Each recipe names an existing example to copy.
 
 - **A screen.** Add a `Route` variant (and a `Section`, for a new sidebar entry) with its `--open` name in
-  `Route::parse` (`src/app/mod.rs`); a folder under `src/screens/` declared in `screens/mod.rs`, whose
+  `Route::parse` (`src/app/navigation.rs`); a folder under `src/screens/` declared in `screens/mod.rs`, whose
   `impl FoloApp` method returns the page; its arm in `FoloApp::page` (`src/app/render.rs`). The compiler lists every
   other exhaustive `match` on `Route` or `Section`. Then the sidebar's `nav` list (`src/app/chrome.rs`), the
   palette's (`palette_items` in `src/overlays/palette.rs`), `USAGE` in `src/lib.rs`, and a scenario in

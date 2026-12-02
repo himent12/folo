@@ -33,7 +33,7 @@ dev-dependency to check that its demo lists the real providers.
 
 | to do this | touch these files |
 |---|---|
-| Add a provider | A type implementing `Provider` (a new module, like `src/remote.rs` or `src/runpod/`) and its entry in `providers()` (`src/lib.rs`); unit tests against `crate::fixture::Fixture`; the provider ids asserted in `providers_have_unique_ids_and_secret_fields_are_marked` (`src/lib.rs`), `crates/folo-cli/tests/cloud.rs` and `crates/folo-server/tests/api/runs.rs`; the mock store's offers in `MockStore::offers_of` (`crates/folo-server/src/mock/mod.rs`); the Providers section of docs/CLOUD.md. FOLO Desktop's `the_demo_lists_the_real_providers` (`apps/desktop/src/api/mock/mod.rs`) compares its demo list with `providers()` |
+| Add a provider | A type implementing `Provider` (a new module, like `src/remote.rs` or `src/runpod/`) and its entry in `providers()` (`src/lib.rs`); unit tests against `crate::fixture::Fixture`; the provider ids asserted in `providers_have_unique_ids_and_secret_fields_are_marked` (`src/lib.rs`), `crates/folo-cli/tests/cloud.rs` and `crates/folo-server/tests/api/runs.rs`; the mock store's offers in `MockStore::offers_of` (`crates/folo-server/src/mock/cloud.rs`); the Providers section of docs/CLOUD.md. FOLO Desktop's `the_demo_lists_the_real_providers` (`apps/desktop/src/api/mock/tests.rs`) compares its demo list with `providers()` |
 | Map a new provider failure | An `ErrorKind` variant and its code in `Error::code` (`src/lib.rs`), the code in `crates/folo-api/src/codes.rs`, and its hint in `provider_error_of` (`crates/folo-server/src/cloud/mod.rs`) |
 | Change what a worker runs at boot | `src/bootstrap.rs` and its tests there (`bash_parses_the_script` needs bash); docs/CLOUD.md |
 

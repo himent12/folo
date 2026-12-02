@@ -299,7 +299,7 @@ by name, terminate) plus an entry in `folo_cloud::providers()`. The lifecycle ab
 not included yet. A new id
 also goes into the provider lists that tests assert (`crates/folo-cloud/src/lib.rs`, `crates/folo-cli/tests/cloud.rs`
 and `crates/folo-server/tests/api/runs.rs`), and its mock offers into `MockStore::offers_of`
-(`crates/folo-server/src/mock/mod.rs`).
+(`crates/folo-server/src/mock/cloud.rs`).
 
 ## Securing a server (`--token` and native TLS)
 `folo serve --token <secret>` (or `FOLO_TOKEN`) requires `Authorization: Bearer <secret>` on every `/api` request

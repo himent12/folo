@@ -302,7 +302,7 @@ layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.m
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into five multi-file binaries plus three focused single-file binaries:
-- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`): every endpoint of API.md in mock mode through `tower::ServiceExt::oneshot`, plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression;
+- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation and prediction checks in `datasets_models.rs` and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
 - `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
 - `cloud/` (`lifecycle.rs`, `recovery.rs`, `harness.rs`): the cloud control plane against in-process workers;
 - `label/` and `bench/`: agent labeling and vision benchmarks over HTTP, with scripted agents;
