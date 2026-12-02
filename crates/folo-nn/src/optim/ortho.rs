@@ -4,7 +4,7 @@ use folo_core::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
 use super::cpu_fast;
-use super::simd::{axpby_slice, ortho_normalize_batch, sum_sq_f32_slice};
+use super::simd::{BIG_THRESH, DOWN_SCALE, axpby_slice, ortho_normalize_batch, sum_sq_f32_slice};
 use crate::{Error, Result};
 
 /// Geometric spectral conditioning mode of [`super::MuSgd`] (`Conv-GeoMuon`).
@@ -39,18 +39,14 @@ pub const NS_STEPS: usize = 5;
 pub const NS_COEFFS: (f32, f32, f32) = (3.4445, -4.7750, 2.0315);
 /// Fixed 5-step Newton–Schulz schedule (`NS_COEFFS` repeated 5 times).
 pub const NS5_SCHEDULE: [(f32, f32, f32); NS_STEPS] = [NS_COEFFS; NS_STEPS];
-/// Polar-FOLO 4-step minimax Remez odd-quintic schedule (`l₀ = 5e-3`, safety cushion `1.005`, paired with step-0
-/// Schatten-4 spectral rescaling): 12 GEMMs (20% fewer than `NS5`) with ~3× lower polar Frobenius distance and
-/// tighter spectral accuracy across `κ = 10..10⁴`.
+/// Polar-FOLO 4-step minimax Remez odd-quintic schedule (`l₀ = 5e-3`, step-0 Schatten-4 spectral rescaling).
 pub const POLAR4_COEFFS: [(f32, f32, f32); 4] = [
     (4.216_272_4, -12.289_586, 9.009_986),
     (4.152_54, -11.770_327, 8.558_353),
     (3.887_979, -9.771_957, 6.839_154_7),
     (3.287_126, -5.261_409, 3.046_717_4),
 ];
-/// Polar-FOLO 5-step minimax Remez odd-quintic schedule (`l₀ = 1e-3`, safety cushion `1.005`, paired with step-0
-/// Schatten-4 spectral rescaling): 15 GEMMs with ultra-sharp orthogonalisation (`≤ 0.12` spectral error down to
-/// `κ = 100`, 3.3× lower polar error at `κ = 1000`).
+/// Polar-FOLO 5-step minimax Remez odd-quintic schedule (`l₀ = 1e-3`, step-0 Schatten-4 spectral rescaling).
 pub const POLAR5_COEFFS: [(f32, f32, f32); 5] = [
     (4.232_037, -12.420_36, 9.124_008),
     (4.219_302, -12.314_649, 9.031_83),
@@ -61,10 +57,8 @@ pub const POLAR5_COEFFS: [(f32, f32, f32); 5] = [
 /// Completed-Square degree-9 coefficients `(gamma, delta, eta, xi, c4)` for one `Polar3-CS9` step.
 pub type Cs9StepCoeffs = (f32, f32, f32, f32, f32);
 
-/// Polar3-CS9 3-step Completed-Square Paterson–Stockmeyer degree-9 odd polynomial schedule
-/// (`l₀ = 4e-3`, safety cushion `1.005`, paired with step-0 Schatten-8 spectral rescaling):
-/// `(gamma, delta, eta, xi, c4)` with `S = delta·I + gamma·A + A²`, `q4(A) = xi·I + eta·A + c4·S²`, `X' = q4(A)·X`.
-/// Uses 6 wide `r × c` GEMMs (vs 8 in `Polar4`) for total degree `729 > 625`.
+/// Polar3-CS9 3-step Completed-Square Paterson–Stockmeyer degree-9 odd polynomial schedule (`l₀ = 4e-3`,
+/// step-0 Schatten-8 spectral rescaling).
 pub const POLAR3_CS9_COEFFS: [Cs9StepCoeffs; 3] = [
     (-1.149_836, 0.234_306_05, -0.042_710_006, 0.069_763_21, 135.661_48),
     (-1.158_462, 0.242_525_31, -0.298_174_05, 0.491_120_82, 113.502_03),
@@ -79,16 +73,14 @@ const BUCKET_SPAN: usize = 16;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MuonOrtho {
-    /// Legacy fixed 5-step quintic Newton–Schulz `(3.4445, -4.7750, 2.0315)` (15 GEMMs).
+    /// Legacy fixed 5-step quintic Newton–Schulz `(3.4445, -4.7750, 2.0315)`.
     Ns5,
-    /// Default Polar-FOLO 4-step minimax Remez odd-quintic schedule with step-0 Schatten-4 spectral rescaling
-    /// (12 GEMMs, 20% fewer GEMMs than `Ns5` with ~3× lower polar Frobenius error).
+    /// Default Polar-FOLO 4-step minimax Remez odd-quintic schedule with step-0 Schatten-4 spectral rescaling.
     #[default]
     Polar4,
-    /// Polar-FOLO 5-step minimax Remez odd-quintic schedule with step-0 Schatten-4 spectral rescaling (15 GEMMs).
+    /// Polar-FOLO 5-step minimax Remez odd-quintic schedule with step-0 Schatten-4 spectral rescaling.
     Polar5,
-    /// Polar3-CS9 3-step Completed-Square Paterson–Stockmeyer degree-9 odd polynomial with step-0 Schatten-8
-    /// spectral rescaling (6 wide `r × c` GEMMs, total degree 729).
+    /// Polar3-CS9 3-step Completed-Square degree-9 odd polynomial with step-0 Schatten-8 spectral rescaling.
     #[serde(rename = "polar3_cs9")]
     Polar3Cs9,
 }
@@ -111,10 +103,7 @@ impl MuonOrtho {
 
     /// Per-step Completed-Square degree-9 coefficients `(gamma, delta, eta, xi, c4)` when `Polar3Cs9`.
     pub fn cs9_schedule(self) -> Option<&'static [Cs9StepCoeffs]> {
-        match self {
-            MuonOrtho::Polar3Cs9 => Some(&POLAR3_CS9_COEFFS),
-            _ => None,
-        }
+        matches!(self, MuonOrtho::Polar3Cs9).then_some(&POLAR3_CS9_COEFFS[..])
     }
 
     /// True when this schedule uses the Completed-Square degree-9 polynomial (`Polar3Cs9`).
@@ -138,54 +127,203 @@ impl MuonOrtho {
     }
 }
 
-/// The scale [`super::MuSgd`] gives a parameter's orthogonalised update: `sqrt(max(1, d₋₂ / d₋₁))` of its last two
-/// dimensions.
+/// The scale [`super::MuSgd`] gives a parameter's orthogonalised update: `sqrt(max(1, d₋₂ / d₋₁))`.
 pub fn muon_scale(dims: &[usize]) -> f32 {
     let n = dims.len();
-    if n < 2 {
-        return 1.0;
-    }
-    (dims[n - 2] as f32 / dims[n - 1] as f32).max(1.0).sqrt()
+    if n < 2 { 1.0 } else { (dims[n - 2] as f32 / dims[n - 1] as f32).max(1.0).sqrt() }
 }
 
-/// True 2-D flattened aspect scale for `Conv-GeoMuon`: `sqrt(max(1, m / n))` where `m = dims[0]` and
-/// `n = prod(dims[1..])`.
+/// True 2-D flattened aspect scale for `Conv-GeoMuon`: `sqrt(max(1, m / n))`.
 pub fn muon_scale_geo(dims: &[usize]) -> f32 {
     if dims.len() < 2 {
         return 1.0;
     }
     let rows = dims[0];
     let cols = dims.iter().product::<usize>() / rows.max(1);
-    if cols == 0 {
-        return 1.0;
-    }
-    (rows as f32 / cols as f32).max(1.0).sqrt()
+    if cols == 0 { 1.0 } else { (rows as f32 / cols as f32).max(1.0).sqrt() }
 }
 
-/// Newton–Schulz orthogonalisation of one matrix `g` (`[rows, cols]`): `X = g / (‖g‖_F + 1e-7)`, transposed so
-/// that `rows ≤ cols`, then [`NS_STEPS`] times `A = X·Xᵀ`, `X = a·X + (b·A + c·A·A)·X` with [`NS_COEFFS`], and
-/// transposed back. In `f32` (the reference computes in `bfloat16`).
+/// Newton–Schulz orthogonalisation of one matrix `g` using [`MuonOrtho::Ns5`].
 pub fn orthogonalize(g: &Tensor) -> Result<Tensor> {
     orthogonalize_with(g, MuonOrtho::Ns5)
 }
 
-/// [`orthogonalize`] with a chosen [`MuonOrtho`] schedule (e.g. [`MuonOrtho::Polar4`] or [`MuonOrtho::Polar5`]).
+/// [`orthogonalize`] with a chosen [`MuonOrtho`] schedule.
 pub fn orthogonalize_with(g: &Tensor, ortho: MuonOrtho) -> Result<Tensor> {
     Ok(orthogonalize_many_with(std::slice::from_ref(g), ortho)?.remove(0))
 }
 
-/// [`super::MuSgd`]'s update directions for `us` (any shapes of rank ≥ 2) using the legacy [`MuonOrtho::Ns5`]
-/// schedule.
+/// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using legacy [`MuonOrtho::Ns5`].
 pub fn orthogonalize_many(us: &[Tensor]) -> Result<Vec<Tensor>> {
     orthogonalize_many_with(us, MuonOrtho::Ns5)
 }
 
-/// [`super::MuSgd`]'s update directions for `us` (any shapes of rank ≥ 2): each flattened to `[d₀, rest]`,
-/// orthogonalised with `ortho`, scaled by [`muon_scale`] and reshaped back. Matrices are oriented so that
-/// rows ≤ cols and batched by column count, zero-padding the rows (a zero row changes neither the Frobenius norm,
-/// nor the Schatten-4 norm `‖X·Xᵀ‖_F^(1/2)`, nor the other rows' result).
+/// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using `ortho` and [`muon_scale`].
 pub fn orthogonalize_many_with(us: &[Tensor], ortho: MuonOrtho) -> Result<Vec<Tensor>> {
     orthogonalize_many_geo(us, ortho, MuonGeoMode::Legacy)
+}
+
+#[inline]
+fn inv_alpha_powers(alpha: f32) -> (f32, f32, f32) {
+    let inv_a = if alpha == 0.0 { 0.0 } else { 1.0 / alpha };
+    let ia2 = inv_a * inv_a;
+    (inv_a, ia2, ia2 * ia2)
+}
+
+#[inline]
+fn add_diag(aa_b: &mut [f32], rmax: usize, delta: f32) {
+    for r in 0..rmax {
+        aa_b[r * rmax + r] += delta;
+    }
+}
+
+fn axpby_whole(dst: &Tensor, src: &Tensor, a: f32, b: f32) -> Result<()> {
+    src.with_f32_slice(|s| dst.update_f32(|d| axpby_slice(d, s, a, b)))??;
+    Ok(())
+}
+
+fn for_each_batch_slice(
+    dst: &Tensor,
+    src: &Tensor,
+    batch: usize,
+    mut f: impl FnMut(usize, &mut [f32], &[f32]),
+) -> Result<()> {
+    let stride = dst.numel() / batch;
+    src.with_f32_slice(|s| {
+        dst.update_f32(|d| {
+            for bi in 0..batch {
+                f(bi, &mut d[bi * stride..(bi + 1) * stride], &s[bi * stride..(bi + 1) * stride]);
+            }
+        })
+    })??;
+    Ok(())
+}
+
+fn tensor_inv_alpha(alpha: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    let zeros = Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?;
+    let inv_a = alpha.eq_scalar(0.0)?.where_cond(&zeros, &alpha.recip()?)?;
+    let ia2 = inv_a.square()?;
+    Ok((inv_a, ia2.clone(), ia2.square()?))
+}
+
+fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> {
+    let batch = x.dims()[0];
+    let stride = x.numel() / batch;
+    let use_s4 = ortho.schatten4();
+    let (norms, eps_ss) = x.update_f32(|xs| ortho_normalize_batch(xs, batch, stride, use_s4, NS_EPS))?;
+    if let Some(cs9) = ortho.cs9_schedule() {
+        for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
+            let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+            let aa = am.matmul(&am)?;
+            if step == 0 {
+                let mut inv_as = Vec::with_capacity(batch);
+                for_each_batch_slice(&aa, &am, batch, |bi, aa_b, am_b| {
+                    let alpha8 = sum_sq_f32_slice(aa_b, 1.0).sqrt().sqrt().sqrt() + eps_ss[bi] / norms[bi];
+                    let (inv_a, ia2, ia4) = inv_alpha_powers(alpha8);
+                    axpby_slice(aa_b, am_b, ia4, gamma * ia2);
+                    add_diag(aa_b, rmax, delta);
+                    inv_as.push(inv_a);
+                })?;
+                let s2 = aa.matmul(&aa)?;
+                for_each_batch_slice(&s2, &am, batch, |bi, s2_b, am_b| {
+                    axpby_slice(s2_b, am_b, c4, eta * inv_as[bi] * inv_as[bi]);
+                })?;
+                let bx = s2.matmul(x)?;
+                for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| {
+                    axpby_slice(x_b, bx_b, xi * inv_as[bi], inv_as[bi]);
+                })?;
+            } else {
+                for_each_batch_slice(&aa, &am, batch, |_, aa_b, am_b| {
+                    axpby_slice(aa_b, am_b, 1.0, gamma);
+                    add_diag(aa_b, rmax, delta);
+                })?;
+                let s2 = aa.matmul(&aa)?;
+                axpby_whole(&s2, &am, c4, eta)?;
+                axpby_whole(x, &s2.matmul(x)?, xi, 1.0)?;
+            }
+        }
+        return Ok(());
+    }
+    for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
+        let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+        let aa = am.matmul(&am)?;
+        if step == 0 && use_s4 {
+            let mut inv_as = Vec::with_capacity(batch);
+            for_each_batch_slice(&aa, &am, batch, |bi, aa_b, am_b| {
+                let alpha = sum_sq_f32_slice(am_b, 1.0).sqrt().sqrt() + eps_ss[bi] / norms[bi];
+                let (inv_a, inv_a2, inv_a4) = inv_alpha_powers(alpha);
+                axpby_slice(aa_b, am_b, c * inv_a4, b * inv_a2);
+                inv_as.push(inv_a);
+            })?;
+            let bx = aa.matmul(x)?;
+            for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| {
+                axpby_slice(x_b, bx_b, a * inv_as[bi], inv_as[bi]);
+            })?;
+        } else {
+            axpby_whole(&aa, &am, c, b)?;
+            axpby_whole(x, &aa.matmul(x)?, a, 1.0)?;
+        }
+    }
+    Ok(())
+}
+
+fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Tensor> {
+    let use_s4 = ortho.schatten4();
+    let (norm, eps_s) = if use_s4 {
+        let max_abs = x.abs()?.max([1, 2], true)?;
+        let one = max_abs.ones_like()?;
+        let scale = max_abs.gt_scalar(BIG_THRESH)?.where_cond(&one.mul_scalar(DOWN_SCALE)?, &one)?;
+        let (xs, eps_s) = (x.mul(&scale)?, scale.mul_scalar(NS_EPS)?);
+        let norm = xs.square()?.sum([1, 2], true)?.sqrt()?.add(&eps_s)?;
+        x = xs.div(&norm)?;
+        (norm, Some(eps_s))
+    } else {
+        let norm = x.square()?.sum([1, 2], true)?.sqrt()?.add_scalar(NS_EPS)?;
+        x = x.div(&norm)?;
+        (norm, None)
+    };
+    if let Some(cs9) = ortho.cs9_schedule() {
+        let mut eye_v = vec![0.0f32; rmax * rmax];
+        add_diag(&mut eye_v, rmax, 1.0);
+        let eye = Tensor::from_vec(eye_v, [1, rmax, rmax])?.to_device(x.device())?;
+        for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
+            let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+            let a2 = am.matmul(&am)?;
+            if step == 0 {
+                let alpha = a2
+                    .square()?
+                    .sum([1, 2], true)?
+                    .sqrt()?
+                    .sqrt()?
+                    .sqrt()?
+                    .add(&eps_s.as_ref().unwrap().div(&norm)?)?;
+                let (inv_a, ia2, ia4) = tensor_inv_alpha(&alpha)?;
+                let s0 =
+                    eye.mul_scalar(delta)?.add(&am.mul(&ia2.mul_scalar(gamma)?)?)?.add(&a2.mul(&ia4)?)?;
+                let bm = am.mul(&ia2.mul_scalar(eta)?)?.add(&s0.matmul(&s0)?.mul_scalar(c4)?)?;
+                x = x.mul(&inv_a.mul_scalar(xi)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
+            } else {
+                let sm = eye.mul_scalar(delta)?.add(&am.mul_scalar(gamma)?)?.add(&a2)?;
+                let bm = am.mul_scalar(eta)?.add(&sm.matmul(&sm)?.mul_scalar(c4)?)?;
+                x = x.mul_scalar(xi)?.add(&bm.matmul(&x)?)?;
+            }
+        }
+        return Ok(x);
+    }
+    for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
+        let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+        if step == 0 && use_s4 {
+            let alpha =
+                am.square()?.sum([1, 2], true)?.sqrt()?.sqrt()?.add(&eps_s.as_ref().unwrap().div(&norm)?)?;
+            let (inv_a, ia2, ia4) = tensor_inv_alpha(&alpha)?;
+            let bm = am.mul(&ia2.mul_scalar(b)?)?.add(&am.matmul(&am)?.mul(&ia4.mul_scalar(c)?)?)?;
+            x = x.mul(&inv_a.mul_scalar(a)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
+        } else {
+            let bm = am.mul_scalar(b)?.add(&am.matmul(&am)?.mul_scalar(c)?)?;
+            x = x.mul_scalar(a)?.add(&bm.matmul(&x)?)?;
+        }
+    }
+    Ok(x)
 }
 
 /// [`orthogonalize_many_with`] extended with [`MuonGeoMode`] (true 2-D aspect scaling).
@@ -201,8 +339,7 @@ pub(super) fn orthogonalize_many_geo(
         if d.len() < 2 {
             return Err(Error::Invalid(format!("musgd: orthogonalize needs rank >= 2, got {d:?}")));
         }
-        let rows = d[0];
-        let m = u.reshape([rows, u.numel() / rows.max(1)])?;
+        let m = u.reshape([d[0], u.numel() / d[0].max(1)])?;
         let t = m.dims()[0] > m.dims()[1];
         let m = if t { m.transpose(0, 1)?.contiguous()? } else { m.contiguous()? };
         mats.push((i, m, t));
@@ -218,9 +355,6 @@ pub(super) fn orthogonalize_many_geo(
         }
     }
     let mut out: Vec<Option<Tensor>> = vec![None; us.len()];
-    let schedule = ortho.schedule();
-    let cs9_schedule = ortho.cs9_schedule();
-    let use_s4 = ortho.schatten4();
     for (_, ks) in by_cols {
         let rmax = mats[ks[0]].1.dims()[0];
         let padded = ks
@@ -236,201 +370,20 @@ pub(super) fn orthogonalize_many_geo(
             && padded[0].device().is_cpu()
             && padded[0].dtype() == DType::F32
         {
-            // `Tensor::stack` of a single tensor returns an `unsqueeze(0)` view sharing storage with the
-            // caller's input; allocate a private copy before mutating `x` in place.
-            let c = padded[0].dims()[1];
-            let data = padded[0].with_f32_slice(<[f32]>::to_vec)?;
-            Tensor::from_vec(data, [1, rmax, c])?
+            Tensor::from_vec(padded[0].with_f32_slice(<[f32]>::to_vec)?, [1, rmax, padded[0].dims()[1]])?
         } else {
             Tensor::stack(&padded, 0)?
         };
-        if x.numel() > 0 && cpu_fast(&[&x]) {
-            let batch = x.dims()[0];
-            let stride = x.numel() / batch;
-            let (norms, eps_ss) =
-                x.update_f32(|xs| ortho_normalize_batch(xs, batch, stride, use_s4, NS_EPS))?;
-            if let Some(cs9) = cs9_schedule {
-                for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
-                    let xt = x.transpose(1, 2)?.contiguous()?;
-                    let am = x.matmul(&xt)?;
-                    let aa = am.matmul(&am)?;
-                    let am_stride = am.numel() / batch;
-                    if step == 0 {
-                        let mut inv_as = Vec::with_capacity(batch);
-                        am.with_f32_slice(|am_s| {
-                            aa.update_f32(|aa_s| {
-                                for bi in 0..batch {
-                                    let am_b = &am_s[bi * am_stride..(bi + 1) * am_stride];
-                                    let aa_b = &mut aa_s[bi * am_stride..(bi + 1) * am_stride];
-                                    // Schatten-8 norm: ||A_2||_F^(1/4) = (sum(A_2^2))^(1/8).
-                                    let alpha8 = sum_sq_f32_slice(aa_b, 1.0).sqrt().sqrt().sqrt()
-                                        + eps_ss[bi] / norms[bi];
-                                    let inv_a = if alpha8 == 0.0 { 0.0 } else { 1.0 / alpha8 };
-                                    let ia2 = inv_a * inv_a;
-                                    let ia4 = ia2 * ia2;
-                                    axpby_slice(aa_b, am_b, ia4, gamma * ia2);
-                                    for r in 0..rmax {
-                                        aa_b[r * rmax + r] += delta;
-                                    }
-                                    inv_as.push(inv_a);
-                                }
-                            })
-                        })??;
-                        let s2 = aa.matmul(&aa)?;
-                        am.with_f32_slice(|am_s| {
-                            s2.update_f32(|s2_s| {
-                                for (bi, &inv_a) in inv_as.iter().enumerate() {
-                                    let am_b = &am_s[bi * am_stride..(bi + 1) * am_stride];
-                                    let s2_b = &mut s2_s[bi * am_stride..(bi + 1) * am_stride];
-                                    axpby_slice(s2_b, am_b, c4, eta * inv_a * inv_a);
-                                }
-                            })
-                        })??;
-                        let bx = s2.matmul(&x)?;
-                        bx.with_f32_slice(|bx_s| {
-                            x.update_f32(|x_s| {
-                                for (bi, &inv_a) in inv_as.iter().enumerate() {
-                                    let x_b = &mut x_s[bi * stride..(bi + 1) * stride];
-                                    let bx_b = &bx_s[bi * stride..(bi + 1) * stride];
-                                    axpby_slice(x_b, bx_b, xi * inv_a, inv_a);
-                                }
-                            })
-                        })??;
-                    } else {
-                        am.with_f32_slice(|am_s| {
-                            aa.update_f32(|aa_s| {
-                                axpby_slice(aa_s, am_s, 1.0, gamma);
-                                for bi in 0..batch {
-                                    let aa_b = &mut aa_s[bi * am_stride..(bi + 1) * am_stride];
-                                    for r in 0..rmax {
-                                        aa_b[r * rmax + r] += delta;
-                                    }
-                                }
-                            })
-                        })??;
-                        let s2 = aa.matmul(&aa)?;
-                        am.with_f32_slice(|am_s| s2.update_f32(|s2_s| axpby_slice(s2_s, am_s, c4, eta)))??;
-                        let bx = s2.matmul(&x)?;
-                        bx.with_f32_slice(|bx_s| x.update_f32(|x_s| axpby_slice(x_s, bx_s, xi, 1.0)))??;
-                    }
-                }
+        if x.numel() > 0 {
+            if cpu_fast(&[&x]) {
+                ortho_cpu_batch(&mut x, rmax, ortho)?;
             } else {
-                for (step, &(a, b, c)) in schedule.iter().enumerate() {
-                    let xt = x.transpose(1, 2)?.contiguous()?;
-                    let am = x.matmul(&xt)?;
-                    let aa = am.matmul(&am)?;
-                    if step == 0 && use_s4 {
-                        let am_stride = am.numel() / batch;
-                        let mut inv_as = Vec::with_capacity(batch);
-                        am.with_f32_slice(|am_s| {
-                            aa.update_f32(|aa_s| {
-                                for bi in 0..batch {
-                                    let am_b = &am_s[bi * am_stride..(bi + 1) * am_stride];
-                                    let aa_b = &mut aa_s[bi * am_stride..(bi + 1) * am_stride];
-                                    let a_frob = sum_sq_f32_slice(am_b, 1.0).sqrt();
-                                    let alpha = a_frob.sqrt() + eps_ss[bi] / norms[bi];
-                                    let inv_a = if alpha == 0.0 { 0.0 } else { 1.0 / alpha };
-                                    let inv_a2 = inv_a * inv_a;
-                                    let inv_a4 = inv_a2 * inv_a2;
-                                    axpby_slice(aa_b, am_b, c * inv_a4, b * inv_a2);
-                                    inv_as.push(inv_a);
-                                }
-                            })
-                        })??;
-                        let bx = aa.matmul(&x)?;
-                        bx.with_f32_slice(|bx_s| {
-                            x.update_f32(|x_s| {
-                                for (bi, &inv_a) in inv_as.iter().enumerate() {
-                                    let x_b = &mut x_s[bi * stride..(bi + 1) * stride];
-                                    let bx_b = &bx_s[bi * stride..(bi + 1) * stride];
-                                    axpby_slice(x_b, bx_b, a * inv_a, inv_a);
-                                }
-                            })
-                        })??;
-                    } else {
-                        am.with_f32_slice(|am_s| aa.update_f32(|aa_s| axpby_slice(aa_s, am_s, c, b)))??;
-                        let bx = aa.matmul(&x)?;
-                        bx.with_f32_slice(|bx_s| x.update_f32(|x_s| axpby_slice(x_s, bx_s, a, 1.0)))??;
-                    }
-                }
-            }
-        } else if x.numel() > 0 {
-            let (norm, eps_s) = if use_s4 {
-                const BIG_THRESH: f32 = f32::from_bits(0x5780_0000);
-                const DOWN_SCALE: f32 = f32::from_bits(0x1780_0000);
-                let max_abs = x.abs()?.max([1, 2], true)?;
-                let is_big = max_abs.gt_scalar(BIG_THRESH)?;
-                let one = max_abs.ones_like()?;
-                let scale = is_big.where_cond(&one.mul_scalar(DOWN_SCALE)?, &one)?;
-                let xs = x.mul(&scale)?;
-                let eps_s = scale.mul_scalar(NS_EPS)?;
-                let norm = xs.square()?.sum([1, 2], true)?.sqrt()?.add(&eps_s)?;
-                x = xs.div(&norm)?;
-                (norm, Some(eps_s))
-            } else {
-                let norm = x.square()?.sum([1, 2], true)?.sqrt()?.add_scalar(NS_EPS)?;
-                x = x.div(&norm)?;
-                (norm, None)
-            };
-            if let Some(cs9) = cs9_schedule {
-                let mut eye_v = vec![0.0f32; rmax * rmax];
-                for r in 0..rmax {
-                    eye_v[r * rmax + r] = 1.0;
-                }
-                let eye = Tensor::from_vec(eye_v, [1, rmax, rmax])?.to_device(x.device())?;
-                for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
-                    let xt = x.transpose(1, 2)?.contiguous()?;
-                    let am = x.matmul(&xt)?;
-                    let a2 = am.matmul(&am)?;
-                    if step == 0 {
-                        let a2_frob = a2.square()?.sum([1, 2], true)?.sqrt()?;
-                        let eps_s = eps_s.as_ref().expect("set when cs9");
-                        let alpha = a2_frob.sqrt()?.sqrt()?.add(&eps_s.div(&norm)?)?;
-                        let zeros = Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?;
-                        let inv_a = alpha.eq_scalar(0.0)?.where_cond(&zeros, &alpha.recip()?)?;
-                        let ia2 = inv_a.square()?;
-                        let ia4 = ia2.square()?;
-                        let s0 = eye
-                            .mul_scalar(delta)?
-                            .add(&am.mul(&ia2.mul_scalar(gamma)?)?)?
-                            .add(&a2.mul(&ia4)?)?;
-                        let s2 = s0.matmul(&s0)?;
-                        let bm = am.mul(&ia2.mul_scalar(eta)?)?.add(&s2.mul_scalar(c4)?)?;
-                        x = x.mul(&inv_a.mul_scalar(xi)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
-                    } else {
-                        let sm = eye.mul_scalar(delta)?.add(&am.mul_scalar(gamma)?)?.add(&a2)?;
-                        let s2 = sm.matmul(&sm)?;
-                        let bm = am.mul_scalar(eta)?.add(&s2.mul_scalar(c4)?)?;
-                        x = x.mul_scalar(xi)?.add(&bm.matmul(&x)?)?;
-                    }
-                }
-            } else {
-                for (step, &(a, b, c)) in schedule.iter().enumerate() {
-                    let xt = x.transpose(1, 2)?.contiguous()?;
-                    let am = x.matmul(&xt)?;
-                    if step == 0 && use_s4 {
-                        let a_frob = am.square()?.sum([1, 2], true)?.sqrt()?;
-                        let eps_s = eps_s.as_ref().expect("set when use_s4");
-                        let alpha = a_frob.sqrt()?.add(&eps_s.div(&norm)?)?;
-                        let zeros = Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?;
-                        let inv_a = alpha.eq_scalar(0.0)?.where_cond(&zeros, &alpha.recip()?)?;
-                        let inv_a2 = inv_a.square()?;
-                        let inv_a4 = inv_a2.square()?;
-                        let bm = am
-                            .mul(&inv_a2.mul_scalar(b)?)?
-                            .add(&am.matmul(&am)?.mul(&inv_a4.mul_scalar(c)?)?)?;
-                        x = x.mul(&inv_a.mul_scalar(a)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
-                    } else {
-                        let bm = am.mul_scalar(b)?.add(&am.matmul(&am)?.mul_scalar(c)?)?;
-                        x = x.mul_scalar(a)?.add(&bm.matmul(&x)?)?;
-                    }
-                }
+                x = ortho_tensor_batch(x, rmax, ortho)?;
             }
         }
         for (j, &k) in ks.iter().enumerate() {
             let (i, m, t) = &mats[k];
-            let r = m.dims()[0];
-            let c = m.dims()[1];
+            let (r, c) = (m.dims()[0], m.dims()[1]);
             let o = x.narrow(0, j, 1)?.narrow(1, 0, r)?.reshape([r, c])?;
             let o = if *t { o.transpose(0, 1)? } else { o };
             let u = &us[*i];

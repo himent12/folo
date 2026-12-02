@@ -6,30 +6,22 @@ use folo_core::backend::OptimStep;
 use folo_core::{DType, Tensor};
 
 use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
-use super::simd::adamw_slice;
+use super::simd::{AdamWParams, adamw_slice};
 use super::{
-    GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract, cpu_fast,
-    for_each_param_planned, group_contract, step_many_per_param, take_state, validate_groups,
+    GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
+    check_grad_shape, collect_state, cpu_fast_disjoint, for_each_param_planned, group_contract,
+    step_many_per_param, validate_groups,
 };
 use crate::{Error, Result};
 
-/// AdamW, docs/MODEL.md §8.2, with each parameter's own step counter `t` = number of updates that parameter has
-/// received + 1 (so parameters frozen during early epochs keep exact bias correction when unfrozen) and the
-/// group's current `lr`, `β1` (its `momentum`, which warmup ramps), `β2`, `ε`:
-/// ```text
-/// p = p · (1 − lr · wd)                                    (if the group's weight_decay > 0: decoupled)
-/// m = β1 · m + (1 − β1) · g;   v = β2 · v + (1 − β2) · g²
-/// p = p − lr · (m / (1 − β1^t)) / (sqrt(v / (1 − β2^t)) + ε)
-/// ```
-/// The last line is evaluated as PyTorch does: `p − (lr / (1 − β1^t)) · m / (sqrt(v) / sqrt(1 − β2^t) + ε)`.
+/// AdamW, docs/MODEL.md §8.2, with per-parameter step counters `t` (preserving exact bias correction across
+/// selective freezing) and PyTorch's evaluation order:
+/// `p = p · (1 − lr · wd)`, `m = β1·m + (1 − β1)·g`, `v = β2·v + (1 − β2)·g²`,
+/// `p = p − (lr / (1 − β1^t)) · m / (sqrt(v) / sqrt(1 − β2^t) + ε)`.
 pub struct AdamW {
     groups: Vec<ParamGroup>,
-    /// `(exp_avg, exp_avg_sq)` per parameter.
     state: Vec<Vec<(Tensor, Tensor)>>,
-    /// Completed updates per parameter (for accurate bias correction when parameters are selectively frozen).
     param_steps: Vec<Vec<u64>>,
-    /// Pending `(contract_step, param_steps)` overrides validated in [`Optimizer::apply_contract`] for
-    /// [`Optimizer::load_state`].
     loaded_param_steps: Option<(u64, BTreeMap<String, u64>)>,
     plan: ParamPlan,
     step: u64,
@@ -56,10 +48,10 @@ impl AdamW {
     }
 }
 
-fn coef_for(g: &ParamGroup, step_before: u64) -> Coef {
-    let t = (step_before.saturating_add(1)).min(i32::MAX as u64) as i32;
+fn params_for(g: &ParamGroup, step_before: u64) -> AdamWParams {
+    let t = step_before.saturating_add(1).min(i32::MAX as u64) as i32;
     let (b1, b2) = (g.momentum, g.beta2);
-    Coef {
+    AdamWParams {
         decay: (g.weight_decay != 0.0).then_some((1.0 - g.lr * g.weight_decay) as f32),
         b1: b1 as f32,
         one_minus_b1: (1.0 - b1) as f32,
@@ -68,7 +60,19 @@ fn coef_for(g: &ParamGroup, step_before: u64) -> Coef {
         step_size: (g.lr / (1.0 - b1.powi(t))) as f32,
         bc2_sqrt: (1.0 - b2.powi(t)).sqrt() as f32,
         eps: g.eps as f32,
-        cautious: g.cautious,
+    }
+}
+
+fn to_optim_step(c: AdamWParams) -> OptimStep {
+    OptimStep::AdamW {
+        decay: c.decay,
+        beta1: c.b1,
+        one_minus_beta1: c.one_minus_b1,
+        beta2: c.b2,
+        one_minus_beta2: c.one_minus_b2,
+        step_size: c.step_size,
+        bc2_sqrt: c.bc2_sqrt,
+        eps: c.eps,
     }
 }
 
@@ -89,85 +93,17 @@ fn zero_state(groups: &[ParamGroup]) -> Result<Vec<Vec<(Tensor, Tensor)>>> {
         .collect()
 }
 
-struct Coef {
-    decay: Option<f32>,
-    b1: f32,
-    one_minus_b1: f32,
-    b2: f32,
-    one_minus_b2: f32,
-    step_size: f32,
-    bc2_sqrt: f32,
-    eps: f32,
-    cautious: bool,
-}
-
-fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: &Coef) -> Result<()> {
-    if cpu_fast(&[p, m, v])
-        && g.device().is_cpu()
-        && g.dtype() == DType::F32
-        && !p.same_storage(g)
-        && !p.same_storage(m)
-        && !p.same_storage(v)
-        && !m.same_storage(g)
-        && !m.same_storage(v)
-        && !v.same_storage(g)
-    {
+fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautious: bool) -> Result<()> {
+    if cpu_fast_disjoint(&[p, m, v], g) {
+        let kernel = if cautious { adamw_cautious_slice } else { adamw_slice };
         return g.with_f32_slice(|g| -> Result<()> {
-            m.update_f32(|m| {
-                v.update_f32(|v| {
-                    p.update_f32(|p| {
-                        if c.cautious {
-                            adamw_cautious_slice(
-                                p,
-                                g,
-                                m,
-                                v,
-                                c.decay,
-                                c.b1,
-                                c.one_minus_b1,
-                                c.b2,
-                                c.one_minus_b2,
-                                c.step_size,
-                                c.bc2_sqrt,
-                                c.eps,
-                            );
-                        } else {
-                            adamw_slice(
-                                p,
-                                g,
-                                m,
-                                v,
-                                c.decay,
-                                c.b1,
-                                c.one_minus_b1,
-                                c.b2,
-                                c.one_minus_b2,
-                                c.step_size,
-                                c.bc2_sqrt,
-                                c.eps,
-                            );
-                        }
-                    })
-                })
-            })???;
+            m.update_f32(|m| v.update_f32(|v| p.update_f32(|p| kernel(p, g, m, v, c))))???;
             Ok(())
         })?;
     }
     let g = g.to_dtype(DType::F32)?;
-    if !c.cautious && !p.device().is_cpu() {
-        let step = OptimStep::AdamW {
-            decay: c.decay,
-            beta1: c.b1,
-            one_minus_beta1: c.one_minus_b1,
-            beta2: c.b2,
-            one_minus_beta2: c.one_minus_b2,
-            step_size: c.step_size,
-            bc2_sqrt: c.bc2_sqrt,
-            eps: c.eps,
-        };
-        if p.optimizer_step_(&g, &[m, v], &step)? {
-            return Ok(());
-        }
+    if !cautious && !p.device().is_cpu() && p.optimizer_step_(&g, &[m, v], &to_optim_step(c))? {
+        return Ok(());
     }
     if let Some(d) = c.decay {
         p.mul_scalar_assign(d)?;
@@ -176,12 +112,10 @@ fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: &Coef) -> Result<()
     m.add_scaled_assign(&g, c.one_minus_b1)?;
     v.mul_scalar_assign(c.b2)?;
     v.add_scaled_assign(&g.square()?, c.one_minus_b2)?;
-    let denom = v.sqrt()?.div_scalar(c.bc2_sqrt)?.add_scalar(c.eps)?;
-    let u = m.div(&denom)?;
-    if c.cautious {
+    let u = m.div(&v.sqrt()?.div_scalar(c.bc2_sqrt)?.add_scalar(c.eps)?)?;
+    if cautious {
         let (mask, scale) = cautious_mask_and_scale_tensor(&u, &g)?;
-        let neg_step = scale.mul_scalar(-c.step_size)?;
-        p.add_assign(&u.mul(&mask)?.mul(&neg_step)?)?;
+        p.add_assign(&u.mul(&mask)?.mul(&scale.mul_scalar(-c.step_size)?)?)?;
     } else {
         p.add_scaled_assign(&u, -c.step_size)?;
     }
@@ -203,51 +137,34 @@ impl Optimizer for AdamW {
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
         self.plan.sync(&self.groups);
-        // Preflight every active gradient shape before any parameter or moment buffer is mutated.
         for g in &self.groups {
             for (name, p) in &g.params {
-                if let Some(grad) = grads.grad(p)
-                    && grad.shape() != p.shape()
-                {
-                    return Err(Error::Invalid(format!(
-                        "adamw: gradient of `{name}` is {:?}, parameter is {:?}",
-                        grad.dims(),
-                        p.dims()
-                    )));
+                if let Some(grad) = grads.grad(p) {
+                    check_grad_shape("adamw", name, grad, p)?;
                 }
             }
         }
         let (groups, state, param_steps, plan) = (&self.groups, &self.state, &self.param_steps, &self.plan);
-        let adamw = |gi: usize, pi: usize| {
-            let c = coef_for(&groups[gi], param_steps[gi][pi]);
-            OptimStep::AdamW {
-                decay: c.decay,
-                beta1: c.b1,
-                one_minus_beta1: c.one_minus_b1,
-                beta2: c.b2,
-                one_minus_beta2: c.one_minus_b2,
-                step_size: c.step_size,
-                bc2_sqrt: c.bc2_sqrt,
-                eps: c.eps,
-            }
-        };
         let done = if groups.iter().any(|g| g.cautious) {
             None
         } else {
-            step_many_per_param("adamw", groups, grads, adamw, |gi, pi| {
-                vec![&state[gi][pi].0, &state[gi][pi].1]
-            })?
+            step_many_per_param(
+                "adamw",
+                groups,
+                grads,
+                |gi, pi| to_optim_step(params_for(&groups[gi], param_steps[gi][pi])),
+                |gi, pi| vec![&state[gi][pi].0, &state[gi][pi].1],
+            )?
         };
         if done.as_ref().is_none_or(|d| !d.all_done()) {
             for_each_param_planned(plan, groups, grads, |gi, pi| {
                 if done.as_ref().is_some_and(|d| d.is_done(gi, pi)) {
                     return Ok(());
                 }
-                let (_, p) = &groups[gi].params[pi];
-                let Some(g) = grads.grad(p) else { return Ok(()) };
+                let grp = &groups[gi];
+                let Some(g) = grads.grad(&grp.params[pi].1) else { return Ok(()) };
                 let (m, v) = &state[gi][pi];
-                let c = coef_for(&groups[gi], param_steps[gi][pi]);
-                update(p, g, m, v, &c)
+                update(&grp.params[pi].1, g, m, v, params_for(grp, param_steps[gi][pi]), grp.cautious)
             })?;
         }
         for (gi, g) in self.groups.iter().enumerate() {
@@ -322,7 +239,6 @@ impl Optimizer for AdamW {
     }
 
     fn load_state(&mut self, step: u64, state: &HashMap<String, Tensor>) -> Result<()> {
-        // Consume any stashed contract overrides up front so a failed load never leaves stale overrides armed.
         let overrides = self.loaded_param_steps.take();
         if let Some((expected_step, ref map)) = overrides {
             if expected_step != step {
@@ -338,25 +254,18 @@ impl Optimizer for AdamW {
                 }
             }
         }
-        let mut problems = Vec::new();
-        let mut loaded = Vec::new();
-        for (gi, g) in self.groups.iter().enumerate() {
-            for (pi, (name, p)) in g.params.iter().enumerate() {
-                for (k, what) in ["exp_avg", "exp_avg_sq"].into_iter().enumerate() {
-                    if let Some(t) = take_state(state, name, p, what, step > 0, &mut problems) {
-                        loaded.push((gi, pi, k, t));
-                    }
-                }
-            }
-        }
-        if !problems.is_empty() {
-            return Err(Error::Load(format!("AdamW state: {}", problems.join("; "))));
-        }
+        let loaded = collect_state(
+            &self.groups,
+            state,
+            "AdamW",
+            &["exp_avg", "exp_avg_sq"],
+            |_, _| true,
+            |_| step > 0,
+        )?;
         let fresh = zero_state(&self.groups)?;
         let _g = folo_core::no_grad();
         for (gi, pi, k, t) in loaded {
-            let (m, v) = &fresh[gi][pi];
-            let dst = if k == 0 { m } else { v };
+            let dst = if k == 0 { &fresh[gi][pi].0 } else { &fresh[gi][pi].1 };
             dst.copy_from(&t.to_device(dst.device())?)?;
         }
         self.param_steps = self
@@ -365,9 +274,7 @@ impl Optimizer for AdamW {
             .map(|g| {
                 g.params
                     .iter()
-                    .map(|(name, _)| {
-                        overrides.as_ref().and_then(|(_, m)| m.get(name).copied()).unwrap_or(step)
-                    })
+                    .map(|(n, _)| overrides.as_ref().and_then(|(_, m)| m.get(n).copied()).unwrap_or(step))
                     .collect()
             })
             .collect();

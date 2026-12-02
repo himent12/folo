@@ -7,7 +7,7 @@ use folo_core::backend::OptimStep;
 use folo_core::{DType, Device, Tensor};
 
 use super::{GradSource, ParamGroup};
-use crate::Result;
+use crate::{Error, Result};
 
 /// Stable storage identity key while `t` is alive (two live tensors share storage iff their keys match).
 ///
@@ -19,6 +19,54 @@ pub(crate) fn storage_key(t: &Tensor) -> usize {
 
 /// Above this many parameter elements in one step, parameters are updated in parallel.
 pub(crate) const PAR_THRESHOLD: usize = 1 << 16;
+
+/// Check storage aliasing in O(N): returns `(all_written_unique, no_read_aliases_written)`.
+pub(crate) fn check_aliasing<'a>(
+    written: impl IntoIterator<Item = &'a Tensor>,
+    read: impl IntoIterator<Item = &'a Tensor>,
+) -> (bool, bool) {
+    let mut keys = HashSet::new();
+    let mut unique = true;
+    for t in written {
+        unique &= keys.insert(storage_key(t));
+    }
+    let clean = read.into_iter().all(|t| !keys.contains(&storage_key(t)));
+    (unique, clean)
+}
+
+/// Verify that gradient `g` has the exact same shape as parameter `p`.
+#[inline]
+pub(crate) fn check_grad_shape(what: &str, name: &str, g: &Tensor, p: &Tensor) -> Result<()> {
+    if g.shape() != p.shape() {
+        return Err(Error::Invalid(format!(
+            "{what}: gradient of `{name}` is {:?}, parameter is {:?}",
+            g.dims(),
+            p.dims()
+        )));
+    }
+    Ok(())
+}
+
+/// True if every tensor is a contiguous CPU `F32` tensor (the fused-kernel fast path applies).
+#[inline]
+pub(crate) fn cpu_fast(ts: &[&Tensor]) -> bool {
+    ts.iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32 && t.is_contiguous())
+}
+
+/// True if `rw` are contiguous CPU `F32` tensors, `ro` is a CPU `F32` tensor, and all storages in `rw` are
+/// pairwise disjoint and disjoint from `ro`.
+#[inline]
+pub(crate) fn cpu_fast_disjoint(rw: &[&Tensor], ro: &Tensor) -> bool {
+    if !cpu_fast(rw) || !ro.device().is_cpu() || ro.dtype() != DType::F32 {
+        return false;
+    }
+    for (i, a) in rw.iter().enumerate() {
+        if a.same_storage(ro) || rw[i + 1..].iter().any(|b| a.same_storage(b)) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Reusable flat `(group_index, param_index)` schedule so steady-state CPU optimizer steps perform zero heap
 /// allocations even when parallelizing across parameter groups.
@@ -42,13 +90,10 @@ impl ParamPlan {
         }
         self.group_lens.clear();
         self.group_lens.extend(groups.iter().map(|g| g.params.len()));
-        let total_params: usize = self.group_lens.iter().sum();
         self.items.clear();
-        self.items.reserve(total_params);
+        self.items.reserve(self.group_lens.iter().sum());
         for (gi, g) in groups.iter().enumerate() {
-            for pi in 0..g.params.len() {
-                self.items.push((gi, pi));
-            }
+            self.items.extend((0..g.params.len()).map(|pi| (gi, pi)));
         }
     }
 }
@@ -57,28 +102,13 @@ impl ParamPlan {
 /// parameter's storage, or any updated parameter lives off the CPU (where sequential submission preserves
 /// strict canonical group order on the device queue).
 fn needs_serial_order(groups: &[ParamGroup], grads: &dyn GradSource) -> bool {
-    let total_params: usize = groups.iter().map(|g| g.params.len()).sum();
-    let mut written = HashSet::with_capacity(total_params);
-    for grp in groups {
-        for (_, p) in &grp.params {
-            if grads.grad(p).is_none() {
-                continue;
-            }
-            if !p.device().is_cpu() || !written.insert(storage_key(p)) {
-                return true;
-            }
-        }
+    let active: Vec<(&Tensor, &Tensor)> =
+        groups.iter().flat_map(|g| &g.params).filter_map(|(_, p)| grads.grad(p).map(|g| (p, g))).collect();
+    if active.iter().any(|(p, _)| !p.device().is_cpu()) {
+        return true;
     }
-    for grp in groups {
-        for (_, p) in &grp.params {
-            if let Some(g) = grads.grad(p)
-                && written.contains(&storage_key(g))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let (unique, clean) = check_aliasing(active.iter().map(|(p, _)| *p), active.iter().map(|(_, g)| *g));
+    !(unique && clean)
 }
 
 /// Run `f` for every `(group index, param index)` in `plan`, in parallel on the CPU when the step is large
@@ -136,57 +166,60 @@ impl<'a> GradRef<'a> {
 fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
     match (a, b) {
         (
-            OptimStep::Sgd { lr: a_lr, momentum: a_m, weight_decay: a_wd, nesterov: a_n },
-            OptimStep::Sgd { lr: b_lr, momentum: b_m, weight_decay: b_wd, nesterov: b_n },
-        ) => {
-            a_lr.to_bits() == b_lr.to_bits()
-                && a_m.to_bits() == b_m.to_bits()
-                && a_wd.to_bits() == b_wd.to_bits()
-                && a_n == b_n
-        }
+            OptimStep::Sgd { lr: a0, momentum: a1, weight_decay: a2, nesterov: a3 },
+            OptimStep::Sgd { lr: b0, momentum: b1, weight_decay: b2, nesterov: b3 },
+        ) => (a0.to_bits(), a1.to_bits(), a2.to_bits(), a3) == (b0.to_bits(), b1.to_bits(), b2.to_bits(), b3),
         (
-            OptimStep::SgdDecoupled { lr: a_lr, momentum: a_m, wd_step: a_wd, nesterov: a_n, cautious: a_c },
-            OptimStep::SgdDecoupled { lr: b_lr, momentum: b_m, wd_step: b_wd, nesterov: b_n, cautious: b_c },
+            OptimStep::SgdDecoupled { lr: a0, momentum: a1, wd_step: a2, nesterov: a3, cautious: a4 },
+            OptimStep::SgdDecoupled { lr: b0, momentum: b1, wd_step: b2, nesterov: b3, cautious: b4 },
         ) => {
-            a_lr.to_bits() == b_lr.to_bits()
-                && a_m.to_bits() == b_m.to_bits()
-                && a_wd.to_bits() == b_wd.to_bits()
-                && a_n == b_n
-                && a_c == b_c
+            (a0.to_bits(), a1.to_bits(), a2.to_bits(), a3, a4)
+                == (b0.to_bits(), b1.to_bits(), b2.to_bits(), b3, b4)
         }
         (
             OptimStep::AdamW {
-                decay: a_d,
-                beta1: a_b1,
-                one_minus_beta1: a_ob1,
-                beta2: a_b2,
-                one_minus_beta2: a_ob2,
-                step_size: a_ss,
-                bc2_sqrt: a_bc2,
-                eps: a_eps,
+                decay: a0,
+                beta1: a1,
+                one_minus_beta1: a2,
+                beta2: a3,
+                one_minus_beta2: a4,
+                step_size: a5,
+                bc2_sqrt: a6,
+                eps: a7,
             },
             OptimStep::AdamW {
-                decay: b_d,
-                beta1: b_b1,
-                one_minus_beta1: b_ob1,
-                beta2: b_b2,
-                one_minus_beta2: b_ob2,
-                step_size: b_ss,
-                bc2_sqrt: b_bc2,
-                eps: b_eps,
+                decay: b0,
+                beta1: b1,
+                one_minus_beta1: b2,
+                beta2: b3,
+                one_minus_beta2: b4,
+                step_size: b5,
+                bc2_sqrt: b6,
+                eps: b7,
             },
         ) => {
-            a_d.map(f32::to_bits) == b_d.map(f32::to_bits)
-                && a_b1.to_bits() == b_b1.to_bits()
-                && a_ob1.to_bits() == b_ob1.to_bits()
-                && a_b2.to_bits() == b_b2.to_bits()
-                && a_ob2.to_bits() == b_ob2.to_bits()
-                && a_ss.to_bits() == b_ss.to_bits()
-                && a_bc2.to_bits() == b_bc2.to_bits()
-                && a_eps.to_bits() == b_eps.to_bits()
+            (
+                a0.map(f32::to_bits),
+                a1.to_bits(),
+                a2.to_bits(),
+                a3.to_bits(),
+                a4.to_bits(),
+                a5.to_bits(),
+                a6.to_bits(),
+                a7.to_bits(),
+            ) == (
+                b0.map(f32::to_bits),
+                b1.to_bits(),
+                b2.to_bits(),
+                b3.to_bits(),
+                b4.to_bits(),
+                b5.to_bits(),
+                b6.to_bits(),
+                b7.to_bits(),
+            )
         }
         (OptimStep::Axpby { a: a1, b: b1 }, OptimStep::Axpby { a: a2, b: b2 }) => {
-            a1.to_bits() == a2.to_bits() && b1.to_bits() == b2.to_bits()
+            (a1.to_bits(), b1.to_bits()) == (a2.to_bits(), b2.to_bits())
         }
         _ => false,
     }
@@ -258,7 +291,7 @@ pub(crate) fn step_many_per_param<'a>(
     }
 
     let mut done_params: Vec<Vec<bool>> = groups.iter().map(|g| vec![false; g.params.len()]).collect();
-    let mut group_items: Vec<(usize, Vec<Item<'a>>)> = Vec::new();
+    let mut group_items: Vec<Vec<Item<'a>>> = Vec::new();
     let mut has_mixed_dev_group = false;
 
     for (gi, grp) in groups.iter().enumerate() {
@@ -271,16 +304,8 @@ pub(crate) fn step_many_per_param<'a>(
                 done_params[gi][pi] = true;
                 continue;
             };
-            if g.shape() != p.shape() {
-                return Err(crate::Error::Invalid(format!(
-                    "{what}: gradient of `{name}` is {:?}, parameter is {:?}",
-                    g.dims(),
-                    p.dims()
-                )));
-            }
-            if p.device().is_cpu() {
-                has_mixed_dev_group = true;
-            }
+            check_grad_shape(what, name, g, p)?;
+            has_mixed_dev_group |= p.device().is_cpu();
             items.push(Item {
                 gi,
                 pi,
@@ -292,51 +317,38 @@ pub(crate) fn step_many_per_param<'a>(
             });
         }
         if !items.is_empty() {
-            group_items.push((gi, items));
+            group_items.push(items);
         }
     }
 
-    let total_items: usize = group_items.iter().map(|(_, v)| v.len()).sum();
-    if total_items == 0 {
+    if group_items.is_empty() {
         return Ok(Some(StepDone { params: done_params }));
     }
 
-    let mut globally_disjoint = !has_mixed_dev_group
-        && group_items
-            .iter()
-            .all(|(_, items)| items.iter().all(|it| !it.dev.is_cpu() && it.g.as_tensor().is_contiguous()));
-    if globally_disjoint {
-        let mut all_written: HashSet<usize> = HashSet::with_capacity(total_items * 3);
-        'check: for (_, items) in &group_items {
-            for it in items {
-                if !all_written.insert(storage_key(it.p)) {
-                    globally_disjoint = false;
-                    break 'check;
-                }
-                for s in &it.st {
-                    if !all_written.insert(storage_key(s)) {
-                        globally_disjoint = false;
-                        break 'check;
-                    }
-                }
-            }
+    let all_items = || group_items.iter().flatten();
+    let globally_disjoint = !has_mixed_dev_group
+        && all_items().all(|it| !it.dev.is_cpu() && it.g.as_tensor().is_contiguous())
+        && {
+            let (unique, clean) = check_aliasing(
+                all_items().flat_map(|it| std::iter::once(it.p).chain(it.st.iter().copied())),
+                all_items().map(|it| it.g.as_tensor()),
+            );
+            unique && clean
+        };
+
+    let dispatch_items = |items: &[&Item<'a>], op: &OptimStep, done: &mut [Vec<bool>]| -> Result<bool> {
+        let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
+        let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
+        let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| it.st.clone()).collect();
+        let ok = Tensor::optimizer_step_many_(&ps, &gr, &ss, op)?;
+        if ok {
+            items.iter().for_each(|it| done[it.gi][it.pi] = true);
         }
-        if globally_disjoint {
-            'gcheck: for (_, items) in &group_items {
-                for it in items {
-                    if all_written.contains(&storage_key(it.g.as_tensor())) {
-                        globally_disjoint = false;
-                        break 'gcheck;
-                    }
-                }
-            }
-        }
-    }
+        Ok(ok)
+    };
 
     if !globally_disjoint {
-        // Preserve strict canonical group order: dispatch contiguous uniform prefix groups and hand any
-        // remaining groups to the serial per-parameter fallback.
-        for (_, items) in &group_items {
+        for items in &group_items {
             let first = &items[0];
             let uniform = !first.dev.is_cpu()
                 && items.iter().all(|it| {
@@ -344,69 +356,27 @@ pub(crate) fn step_many_per_param<'a>(
                         && it.st.len() == first.st.len()
                         && optim_step_bits_eq(&it.op, &first.op)
                 });
-            if !uniform {
-                break;
-            }
-            let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
-            let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
-            let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| it.st.clone()).collect();
-            if Tensor::optimizer_step_many_(&ps, &gr, &ss, &first.op)? {
-                for it in items {
-                    done_params[it.gi][it.pi] = true;
-                }
-            } else {
+            let refs: Vec<&Item<'a>> = items.iter().collect();
+            if !uniform || !dispatch_items(&refs, &first.op, &mut done_params)? {
                 break;
             }
         }
         return Ok(Some(StepDone { params: done_params }));
     }
 
-    // Coalesce all disjoint non-CPU items by bitwise-identical (OptimStep, Device, state arity).
-    struct Bucket<'a> {
-        dev: Device,
-        state_arity: usize,
-        op: OptimStep,
-        coords: Vec<(usize, usize)>,
-        ps: Vec<&'a Tensor>,
-        gr: Vec<&'a Tensor>,
-        ss: Vec<Vec<&'a Tensor>>,
-    }
-    let mut buckets: Vec<Bucket<'_>> = Vec::new();
-    for (_, items) in &group_items {
-        for it in items {
-            let arity = it.st.len();
-            if let Some(b) = buckets
-                .iter_mut()
-                .find(|b| b.dev == it.dev && b.state_arity == arity && optim_step_bits_eq(&b.op, &it.op))
-            {
-                b.coords.push((it.gi, it.pi));
-                b.ps.push(it.p);
-                b.gr.push(it.g.as_tensor());
-                b.ss.push(it.st.clone());
-            } else {
-                buckets.push(Bucket {
-                    dev: it.dev,
-                    state_arity: arity,
-                    op: it.op,
-                    coords: vec![(it.gi, it.pi)],
-                    ps: vec![it.p],
-                    gr: vec![it.g.as_tensor()],
-                    ss: vec![it.st.clone()],
-                });
-            }
+    let mut buckets: Vec<(Device, usize, OptimStep, Vec<&Item<'a>>)> = Vec::new();
+    for it in all_items() {
+        let arity = it.st.len();
+        if let Some(b) =
+            buckets.iter_mut().find(|b| b.0 == it.dev && b.1 == arity && optim_step_bits_eq(&b.2, &it.op))
+        {
+            b.3.push(it);
+        } else {
+            buckets.push((it.dev, arity, it.op, vec![it]));
         }
     }
-    for b in &buckets {
-        if Tensor::optimizer_step_many_(&b.ps, &b.gr, &b.ss, &b.op)? {
-            for &(gi, pi) in &b.coords {
-                done_params[gi][pi] = true;
-            }
-        }
+    for (_, _, op, items) in &buckets {
+        dispatch_items(items, op, &mut done_params)?;
     }
     Ok(Some(StepDone { params: done_params }))
-}
-
-/// True if every tensor is a contiguous CPU `F32` tensor (the fused-kernel fast path applies).
-pub(crate) fn cpu_fast(ts: &[&Tensor]) -> bool {
-    ts.iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32 && t.is_contiguous())
 }
