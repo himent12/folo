@@ -55,9 +55,10 @@ pub(super) fn synth_detections(
             rng.range(0.15, 0.85) * im.height as f32,
             rng.range(18.0, 52.0),
         );
+        let score = if entry.scored { rng.range(floor.max(0.28), 0.72) } else { 1.0 };
         out.push(BenchDetection {
             class: rng.below(im.classes.max(1)),
-            score: if entry.scored { rng.range(floor.max(0.28), 0.72) } else { 1.0 },
+            score,
             x1: (cx - r).max(0.0),
             y1: (cy - r).max(0.0),
             x2: (cx + r).min(im.width as f32),
@@ -186,11 +187,8 @@ pub(super) fn synthesize_result(
                 return None;
             }
             let unk = missing_lc.contains(&cname.to_lowercase());
-            let cm = if unk {
-                0.0
-            } else {
-                (map * (1.0 + 0.08 * rng.normal() - 0.02 * i as f32)).clamp(0.04, 0.98)
-            };
+            let jitter = 1.0 + 0.08 * rng.normal() - 0.02 * i as f32;
+            let cm = if unk { 0.0 } else { (map * jitter).clamp(0.04, 0.98) };
             Some(BenchClassAccuracy {
                 class: i as u32,
                 truths,
