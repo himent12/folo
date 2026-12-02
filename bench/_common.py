@@ -60,7 +60,10 @@ def load_json_arg(arg: str):
 def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, trailing_nl: bool = False) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(obj, indent=indent, separators=separators) + ("\n" if trailing_nl else ""), encoding="utf-8", newline="\n")
+    with p.open("w", encoding="utf-8", newline="\n") as f:
+        json.dump(obj, f, indent=indent, separators=separators)
+        if trailing_nl:
+            f.write("\n")
 
 
 def read_jsonl(path: str | Path) -> list[dict]:

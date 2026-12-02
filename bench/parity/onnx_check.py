@@ -1,4 +1,37 @@
-"""Parity check of `folo export --format onnx` against FOLO's own forward pass in onnxruntime (CPU)."""
+"""Parity check of `folo export --format onnx` against FOLO's own forward pass (docs/CLI.md, export).
+
+Runs an exported model in onnxruntime (CPU) on fixed inputs and compares every output with tensors FOLO dumped
+for the same inputs. The Rust integration test `crates/folo-cli/tests/onnx.rs` writes the inputs, the expected
+outputs and a manifest per group of cases, then runs this script once per manifest, side by side; it can also be
+run by hand on such a directory.
+
+Usage:
+    python bench/parity/onnx_check.py MANIFEST.json [--bench N]
+
+The manifest:
+    {"cases": [{"name": "folo-n-f32-raw", "model": "x.onnx", "dtype": "float32" | "float16",
+                "tolerance": 1e-4, "mean_tolerance": null,             # optional bound on the mean error
+                "inputs": [{"file": "in.f32", "shape": [B, 3, H, W]}, ...],      # one run per input
+                "expected": [{"box_raw": {"file": "a.f32", "shape": [...]}, ...}, ...]}]}  # one per input
+Data files are raw little-endian float32, row-major. A model is checked with `onnx.checker.check_model`
+(`full_check=True`, which also runs shape inference), then every output must satisfy
+`|onnx - folo| <= tolerance * max(|onnx|, |folo|, 1)` element-wise (relative, with a floor of one unit so values
+near zero are not held to a tighter absolute bound than their neighbours; the same rule as the Rust model tests),
+and, when the case has a `mean_tolerance`, the mean of that element-wise error must be within it too.
+
+An expected output with `"match": "rows"` is an end-to-end detection list `[B, K, 6]` (`x1, y1, x2, y2, score,
+class`, sorted by score; the one-to-one head, docs/MODEL.md §6.6), compared so that runtimes may order near-equal
+scores differently: per image the sorted score columns must agree element-wise; every ONNX row must be a row of
+FOLO's longer list (`"pool"`: the top K plus a few more, same class, score and box under the same relative rule),
+and every FOLO row of the top K must be in the ONNX output, except one whose score is within the tolerance of the
+K-th (it may have swapped with a pool row just past the cutoff). `bench/parity/test_onnx_check.py` tests this.
+
+`--bench N` also times N onnxruntime CPU runs of each case's first input (after 5 warm-up runs) and reports the
+median latency in milliseconds.
+
+Prints one JSON object (`{"ok": bool, "cases": [...]}`) on stdout; exits 1 when any case fails.
+Needs `pip install onnx onnxruntime numpy` (the FOLO dev venv is D:/folo-venvs/onnx).
+"""
 
 import argparse
 import json
