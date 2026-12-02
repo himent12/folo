@@ -2,17 +2,12 @@
 // and optionally runs in-browser folo-wasm inference on WebGPU and CPU.
 //   FOLO_API=http://127.0.0.1:7979 npm run live-smoke -- <out dir> [--epochs 3] [--watch 120] [--weights <.folo>]
 import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { launchBrowser, opt, positionalArgs, serveVite, watchPage } from './entries.mjs';
+import { resolve } from 'node:path';
+import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } from './entries.mjs';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const api = process.env.FOLO_API ?? 'http://127.0.0.1:7878';
-const args = process.argv.slice(2);
+const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--epochs', '--watch', '--weights'])[0] ?? 'shots/live');
-const epochs = Number(opt(args, '--epochs') ?? 3);
-const watchS = Number(opt(args, '--watch') ?? 120);
-const weights = opt(args, '--weights') ?? null;
+const epochs = Number(opt(args, '--epochs') ?? 3), watchS = Number(opt(args, '--watch') ?? 120), weights = opt(args, '--weights') ?? null;
 if (!(epochs > 0)) throw new Error('--epochs: expected a positive number');
 if (!(watchS >= 0)) throw new Error('--watch: expected a non-negative number');
 mkdirSync(out, { recursive: true });
@@ -22,17 +17,12 @@ if (!ds) throw new Error(`No dataset on ${api}; create one first (see the header
 
 const server = await serveVite({ root, port: 5196 });
 const browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] });
-/** @type {string[]} */
-const problems = [];
+/** @type {string[]} */ const problems = [];
 let n = 0;
 
 async function shot(/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) {
-  const vp = page.viewportSize();
-  const h = await page.evaluate(() => document.documentElement.scrollHeight);
-  if (vp && h > vp.height) {
-    await page.setViewportSize({ width: vp.width, height: Math.min(h, 8000) });
-    await page.waitForTimeout(600);
-  }
+  const vp = page.viewportSize(), h = await page.evaluate(() => document.documentElement.scrollHeight);
+  if (vp && h > vp.height) (await page.setViewportSize({ width: vp.width, height: Math.min(h, 8000) }), await page.waitForTimeout(600));
   await page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
   if (vp) await page.setViewportSize(vp);
 }
@@ -76,13 +66,8 @@ try {
     }
     await p.goto(`${server.base}/#/playground${models[0] ? `?model=${models[0].id}` : ''}`, { waitUntil: 'networkidle' });
     const sample = p.locator('button.sample').first();
-    try {
-      await sample.waitFor({ timeout: 10_000 });
-      await sample.click();
-      await p.waitForTimeout(4000);
-    } catch {
-      problems.push(`${vp}: no playground sample to try`);
-    }
+    try { await sample.waitFor({ timeout: 10_000 }); await sample.click(); await p.waitForTimeout(4000); }
+    catch { problems.push(`${vp}: no playground sample to try`); }
     await shot(p, `${vp}-playground`);
   }
 
@@ -97,8 +82,7 @@ try {
       const need = page.getByRole('button', { name: 'Choose .folo file' });
       if (backend === 'WebGPU' && (await need.waitFor({ timeout: 5000 }).then(() => true, () => false))) await page.locator('input[accept=".folo"]').setInputFiles(weights);
       await page.waitForFunction((b) => !document.querySelector('.busy') && document.body.innerText.includes(`browser · ${b}`), backend, { timeout: 120_000 });
-      const timing = (await page.locator('.timing').first().innerText()).replace(/\s+/g, ' ');
-      console.log(`  in the browser, ${backend}: ready in ${Date.now() - start} ms; ${timing}`);
+      console.log(`  in the browser, ${backend}: ready in ${Date.now() - start} ms; ${(await page.locator('.timing').first().innerText()).replace(/\s+/g, ' ')}`);
       await shot(page, `desktop-playground-${backend.toLowerCase()}`);
     }
   }
@@ -108,8 +92,5 @@ try {
 }
 
 console.log(`${n} shots -> ${out}`);
-if (problems.length) {
-  console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`);
-  process.exit(1);
-}
+if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
 console.log('no page errors, console errors or failed API calls');

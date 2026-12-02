@@ -5,18 +5,9 @@
  *   fullPage?: boolean, keepScroll?: boolean, touch?: false, setup?: (page: import('playwright-core').Page, ctx: { vp: string, theme: string }) => Promise<void> }} Scene
  */
 
-import { overviewScenes } from './scenes/overview.mjs';
-import { datasetScenes } from './scenes/datasets.mjs';
-import { runScenes } from './scenes/runs.mjs';
-import { runNewScenes } from './scenes/runNew.mjs';
-import { runCompareScenes } from './scenes/runCompare.mjs';
-import { modelScenes } from './scenes/models.mjs';
-import { playgroundScenes } from './scenes/playground.mjs';
-import { settingsScenes } from './scenes/settings.mjs';
-import { labelScenes } from './scenes/label.mjs';
-import { benchScenes } from './scenes/bench.mjs';
-import { shellScenes } from './scenes/shell.mjs';
-import { stateScenes } from './scenes/states.mjs';
+import { overviewScenes, runCompareScenes, runNewScenes, runScenes } from './scenes/training.mjs';
+import { benchScenes, datasetScenes, labelScenes, modelScenes } from './scenes/catalog.mjs';
+import { playgroundScenes, settingsScenes, shellScenes, stateScenes } from './scenes/app.mjs';
 
 /** @type {Scene[]} */
 export const scenes = [

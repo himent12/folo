@@ -6,52 +6,33 @@ import { parse, type RouteName } from '$lib/router';
 /** Every route except not-found (App renders that itself), mapped to its file under src/routes/ (no extension). */
 export const ROUTES: Record<Exclude<RouteName, 'not-found'>, string> = {
   'bench-compare': 'BenchCompare', 'bench-entry': 'BenchEntry', 'bench-loop': 'BenchLoop',
-  benchmark: 'Benchmark', benchmarks: 'Benchmarks',
-  dataset: 'Dataset', datasets: 'Datasets',
-  'label-job': 'LabelJob', 'label-jobs': 'LabelJobs',
-  model: 'Model', models: 'Models',
+  benchmark: 'Benchmark', benchmarks: 'Benchmarks', dataset: 'Dataset', datasets: 'Datasets',
+  'label-job': 'LabelJob', 'label-jobs': 'LabelJobs', model: 'Model', models: 'Models',
   overview: 'Overview', playground: 'Playground',
-  run: 'Run', 'run-compare': 'RunCompare', 'run-new': 'RunNew', runs: 'Runs',
-  settings: 'Settings',
+  run: 'Run', 'run-compare': 'RunCompare', 'run-new': 'RunNew', runs: 'Runs', settings: 'Settings',
 };
 
-export type ScreenModule = { default: Component<Record<string, never>> };
 export type ScreenName = Exclude<RouteName, 'not-found'>;
 type ScreenComponent = Component<Record<string, never>>;
-
-interface ScreenState {
-  comp?: ScreenComponent;
-  failed?: { error: unknown };
-}
+export type ScreenModule = { default: ScreenComponent };
+export interface StaggerOptions { batch?: number; delayMs?: number; order?: readonly ScreenName[] }
 
 const NAV_ORDER: readonly ScreenName[] = ['overview', 'datasets', 'runs', 'models', 'benchmarks', 'playground', 'settings'];
-const STAGGER_ORDER: readonly ScreenName[] = [
-  ...NAV_ORDER,
-  ...(Object.keys(ROUTES) as ScreenName[]).filter((name) => !NAV_ORDER.includes(name)),
-];
-
-export interface StaggerOptions {
-  /** Routes to fetch per idle step (default 2). */
-  batch?: number;
-  /** Pause between batches in milliseconds (default 250). */
-  delayMs?: number;
-  /** Explicit route order (default: top-level nav screens first, then detail screens). */
-  order?: readonly ScreenName[];
-}
+const STAGGER_ORDER: readonly ScreenName[] = [...NAV_ORDER, ...(Object.keys(ROUTES) as ScreenName[]).filter((n) => !NAV_ORDER.includes(n))];
 
 /** Reactive lazy screen chunk loader with per-route caching, failure tracking, and idle staggered preloading. */
 export class Screens {
   readonly #loaderOf: (name: ScreenName) => (() => Promise<ScreenModule>) | undefined;
-  readonly #states = new Map<ScreenName, Signal<ScreenState>>();
+  readonly #states = new Map<ScreenName, Signal<{ comp?: ScreenComponent; failed?: { error: unknown } }>>();
   readonly #loading = new Map<ScreenName, Promise<ScreenComponent | null>>();
 
   constructor(loaderOf: (name: ScreenName) => (() => Promise<ScreenModule>) | undefined) {
     this.#loaderOf = loaderOf;
   }
 
-  #state(name: ScreenName): Signal<ScreenState> {
+  #state(name: ScreenName) {
     let s = this.#states.get(name);
-    if (s === undefined) this.#states.set(name, (s = signal<ScreenState>({})));
+    if (s === undefined) this.#states.set(name, (s = signal({})));
     return s;
   }
 
@@ -74,10 +55,7 @@ export class Screens {
     const load = this.#loaderOf(name);
     p = load
       ? load().then(
-          (m) => {
-            this.#state(name).set({ comp: m.default });
-            return m.default;
-          },
+          (m) => (this.#state(name).set({ comp: m.default }), m.default),
           (e: unknown) => {
             this.#loading.delete(name);
             if (!untrack(() => this.#state(name).get().comp)) this.#state(name).set({ failed: { error: e } });
@@ -103,24 +81,16 @@ export class Screens {
 
   /** Preloads remaining screens in small idle batches (nav screens first). Returns a cancel function. */
   preloadStaggered(opts: StaggerOptions = {}): () => void {
-    const batch = Math.max(1, opts.batch ?? 2);
-    const delayMs = opts.delayMs ?? 250;
+    const batch = Math.max(1, opts.batch ?? 2), delayMs = opts.delayMs ?? 250;
     const queue = (opts.order ?? STAGGER_ORDER).filter((name) => !!this.#loaderOf(name));
-    let i = 0;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let idleId: number | undefined;
-    const g = globalThis as {
-      requestIdleCallback?: (f: () => void, o?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
+    let i = 0, cancelled = false, timer: ReturnType<typeof setTimeout> | undefined, idleId: number | undefined;
+    const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
 
     const nextIdle = () => {
       if (cancelled || i >= queue.length) return;
       if (g.requestIdleCallback) idleId = g.requestIdleCallback(() => ((idleId = undefined), step()), { timeout: 2000 });
       else step();
     };
-
     const step = () => {
       if (cancelled) return;
       const pending: Promise<unknown>[] = [];
@@ -129,10 +99,7 @@ export class Screens {
         if (this.#loading.has(name) || untrack(() => this.#state(name).get().comp) !== undefined) continue;
         pending.push(this.preload(name).catch(() => {}));
       }
-      if (i >= queue.length) return;
-      void Promise.allSettled(pending).then(() => {
-        if (!cancelled) timer = setTimeout(() => ((timer = undefined), nextIdle()), delayMs);
-      });
+      if (i < queue.length) void Promise.allSettled(pending).then(() => { if (!cancelled) timer = setTimeout(() => ((timer = undefined), nextIdle()), delayMs); });
     };
 
     nextIdle();
