@@ -2,17 +2,15 @@
 //! OS System following, custom themes & Reload, and failed-file wrapping/RTL glyph rendering.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use folo_test_support::TestDir;
 use folo_ui::{
-    AnyWindowHandle, AppContext, Bounds, HeadlessApp, HeadlessOptions, IntoElement, ParentElement, Primitive,
-    Render, SpriteKind, Styled, WindowAppearance, WindowBounds, WindowOptions, div, point, px, size,
+    AnyWindowHandle, AppContext, HeadlessApp, HeadlessOptions, IntoElement, ParentElement, Primitive, Render,
+    SpriteKind, Styled, WindowAppearance, div, px, size,
 };
 
-use super::test_helpers::{AppHarness, sp};
-use super::{FoloApp, Route, follow_system_appearance};
-use crate::api::mock::MockBackend;
+use super::test_helpers::{AppHarness, sp, span, win_opts};
+use super::{Route, follow_system_appearance};
 use crate::theme::{Catalog, Mode, ModePref, Theme, rgba32, theme, ty};
 use crate::ui::text;
 
@@ -43,56 +41,45 @@ fn state(h: &mut AppHarness) -> (String, ModePref, String, String) {
     let (dark, light) = h.read(|t| (t.theme_prefs.dark.clone(), t.theme_prefs.light.clone()));
     (id, mode, dark, light)
 }
-fn headless(width: f32) -> (HeadlessApp, Bounds<folo_ui::Pixels>) {
-    let sz = size(px(width), px(3200.));
-    let mut app = HeadlessApp::new(HeadlessOptions { size: sz, ..Default::default() });
-    app.update(|cx| {
-        cx.text_system()
-            .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-            .unwrap();
-        cx.set_global(Theme::new(Mode::Dark));
-    });
-    (app, Bounds::new(point(px(0.), px(0.)), sz))
-}
 fn settings_at(width: f32, folder: &Path) -> AppHarness {
-    let (mut app, bounds) = headless(width);
-    let window = app.update(|cx| {
-        let opts =
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        let api = Arc::new(MockBackend::new(4200, true));
-        cx.open_window(opts, |w, cx| cx.new(|cx| FoloApp::new(api, true, w, cx))).expect("open window")
-    });
-    let mut h = AppHarness { app, window };
+    let mut h = AppHarness::open_fonts(width, 3200.);
     let folder = folder.to_path_buf();
     h.drive(move |t, w, cx| {
-        t.ensure_core(cx);
         t.themes = Catalog::load(&folder);
         t.navigate(Route::Settings, w, cx);
     });
     h
 }
-fn glyphs(app: &mut HeadlessApp, window: AnyWindowHandle) -> [(usize, usize); 2] {
+struct GlyphStats {
+    counts: [(usize, usize); 2],
+    danger: Vec<(f32, f32)>,
+    sec: Vec<(f32, f32)>,
+}
+fn glyph_stats(app: &mut HeadlessApp, window: AnyWindowHandle) -> GlyphStats {
     app.frame(window);
     app.run_until_idle();
     app.frame(window);
     let th = app.update(|cx| theme(cx));
-    let mut n = [(0, 0); 2];
+    let (mut counts, mut danger, mut sec) = ([(0, 0); 2], Vec::new(), Vec::new());
     for p in &app.scene(window).primitives {
-        if let Primitive::MonoSprite(s) = p
-            && s.kind == SpriteKind::Glyph
+        if let Primitive::MonoSprite(g) = p
+            && g.kind == SpriteKind::Glyph
         {
-            let ink = if s.color == th.danger_text {
+            let pt = (sp(g.bounds.origin.x), sp(g.bounds.origin.y));
+            let ink = if g.color == th.danger_text {
+                danger.push(pt);
                 0
-            } else if s.color == th.text_secondary {
+            } else if g.color == th.text_secondary {
+                sec.push(pt);
                 1
             } else {
                 continue;
             };
-            n[ink].0 += usize::from(s.bounds.is_contained_within(&s.clip));
-            n[ink].1 += 1;
+            counts[ink].0 += usize::from(g.bounds.is_contained_within(&g.clip));
+            counts[ink].1 += 1;
         }
     }
-    n
+    GlyphStats { counts, danger, sec }
 }
 
 struct Reference(Vec<(String, String)>);
@@ -119,25 +106,39 @@ fn ref_glyphs(folder: &Path, expect_failed: usize) -> [(usize, usize); 2] {
         .iter()
         .map(|f| (f.file.clone(), f.error.strip_prefix("(file): ").unwrap_or(&f.error).to_string()))
         .collect();
-    let (mut app, bounds) = headless(8000.);
+    let sz = size(px(8000.), px(3200.));
+    let mut app = HeadlessApp::new(HeadlessOptions { size: sz, ..Default::default() });
     let win = app.update(|cx| {
-        let opts =
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        cx.open_window(opts, |_, cx| cx.new(|_| Reference(rows))).expect("open window")
+        cx.text_system()
+            .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
+            .unwrap();
+        cx.set_global(Theme::new(Mode::Dark));
+        cx.open_window(win_opts(sz), |_, cx| cx.new(|_| Reference(rows))).expect("open window")
     });
-    let res = glyphs(&mut app, win.into());
+    let res = glyph_stats(&mut app, win.into()).counts;
     assert!(res[0].1 > 0 && res[1].1 > 0 && res[0].0 == res[0].1 && res[1].0 == res[1].1);
     res
+}
+fn write_files(dir: &Path, sub: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let f = dir.join(sub);
+    std::fs::create_dir_all(&f).unwrap();
+    for (name, body) in files {
+        std::fs::write(f.join(name), body).unwrap();
+    }
+    f
 }
 
 #[test]
 fn settings_appearance_mode_slot_rules_reload_os_system_and_repick() {
     let dir = TestDir::new("desktop-theme-settings");
-    let folder = dir.path().join("themes");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("night.json"), night("night-shift", "Night shift")).unwrap();
-    std::fs::write(folder.join("typo.json"), r#"{"folo_theme": 1, "id": "t", "name": "T", "mode": "dim"}"#)
-        .unwrap();
+    let folder = write_files(
+        dir.path(),
+        "themes",
+        &[
+            ("night.json", &night("night-shift", "Night shift")),
+            ("typo.json", r#"{"folo_theme": 1, "id": "t", "name": "T", "mode": "dim"}"#),
+        ],
+    );
     let mut h = on_settings(&folder);
     h.settle();
     h.assert_keys(&["set-theme", "set-dark-theme", "set-light-theme", "set-themes-reload", "set-motion"]);
@@ -186,13 +187,12 @@ fn settings_appearance_mode_slot_rules_reload_os_system_and_repick() {
     h.settle();
     h.assert_keys(&["set-dark-theme"]);
 
-    let reload_dir = dir.path().join("reload");
-    std::fs::create_dir_all(&reload_dir).unwrap();
+    let reload_dir = write_files(dir.path(), "reload", &[]);
     let mut h = on_settings(&reload_dir);
-    assert_eq!(h.read(|t| t.themes.custom_count()), 0);
+    h.check_eq(|t| t.themes.custom_count(), 0);
     std::fs::write(reload_dir.join("night.json"), night("night-shift", "Night shift")).unwrap();
     h.drive(|t, _, cx| t.reload_themes(cx));
-    assert_eq!(h.read(|t| (t.themes.custom_count(), t.themes_loading)), (1, false));
+    h.check_eq(|t| (t.themes.custom_count(), t.themes_loading), (1, false));
     h.drive(|t, _, cx| t.pick_theme("night-shift", cx));
     assert!(h.drive(|_, _, cx| theme(cx).bg_app) == rgba32(0x0B0D12FF) && shown(&mut h).0 == "night-shift");
     std::fs::remove_file(reload_dir.join("night.json")).unwrap();
@@ -223,18 +223,15 @@ fn settings_appearance_mode_slot_rules_reload_os_system_and_repick() {
     assert_eq!(state(&mut h), start);
     h.click_option("set-light-theme", 0);
     assert_eq!(state(&mut h), start);
-    h.drive(|t, w, cx| w.focus(&t.fh("set-light-theme", cx)));
+    h.focus("set-light-theme");
     for k in ["enter", "space"] {
-        h.press(k);
-        h.press(k);
+        h.press_all(&[k, k]);
         assert!(h.read(|t| t.menu_open.is_none()) && state(&mut h) == start);
     }
     h.click_option("set-light-theme", 1);
     assert_eq!(state(&mut h), ("paper".into(), ModePref::Light, "dark".into(), "paper".into()));
-    h.drive(|t, w, cx| w.focus(&t.fh("set-dark-theme", cx)));
-    for k in ["enter", "down", "enter"] {
-        h.press(k);
-    }
+    h.focus("set-dark-theme");
+    h.press_all(&["enter", "down", "enter"]);
     let midnight = ("midnight".into(), ModePref::Dark, "midnight".into(), "paper".into());
     assert_eq!(state(&mut h), midnight);
     h.click_option("set-light-theme", 1);
@@ -248,87 +245,54 @@ fn failed_theme_files_long_short_and_rtl_names_render_unclipped_and_aligned() {
     let long_key = format!("invalid option {}", "with detailed reason text ".repeat(6));
     let check_delta = |folder: &Path, w: f32, expect: [(usize, usize); 2]| {
         let mut h = settings_at(w, folder);
-        let [wr, wn] = glyphs(&mut h.app, h.window.into());
+        let [wr, wn] = glyph_stats(&mut h.app, h.window.into()).counts;
         h.notify(|t, _| t.themes = Catalog::load(&empty));
-        let [or, on] = glyphs(&mut h.app, h.window.into());
+        let [or, on] = glyph_stats(&mut h.app, h.window.into()).counts;
         assert_eq!((wr.0 - or.0, wn.0 - on.0), (expect[0].1, expect[1].1));
     };
 
-    let f_long = dir.path().join("a");
-    std::fs::create_dir_all(&f_long).unwrap();
-    std::fs::write(
-        f_long.join(format!("broken-theme-{}case.json", "filename-".repeat(17))),
-        r#"{"folo_theme":1,"id":"long","name":"B","mode":"chartreuse"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        f_long.join(format!("broken theme {}case.json", "file name ".repeat(12))),
-        r#"{"folo_theme":2,"id":"spaced","name":"S","mode":"dark"}"#,
-    )
-    .unwrap();
+    let n1 = format!("broken-theme-{}case.json", "filename-".repeat(17));
+    let n2 = format!("broken theme {}case.json", "file name ".repeat(12));
+    let f_long = write_files(
+        dir.path(),
+        "a",
+        &[
+            (&n1, r#"{"folo_theme":1,"id":"long","name":"B","mode":"chartreuse"}"#),
+            (&n2, r#"{"folo_theme":2,"id":"spaced","name":"S","mode":"dark"}"#),
+        ],
+    );
     let expected = ref_glyphs(&f_long, 2);
     for w in [960., 1280.] {
         check_delta(&f_long, w, expected);
     }
 
-    let f_short = dir.path().join("b");
-    std::fs::create_dir_all(&f_short).unwrap();
-    std::fs::write(
-        f_short.join("bad.json"),
-        format!(r#"{{"{long_key}":true,"folo_theme":1,"id":"s","name":"S","mode":"dark"}}"#),
-    )
-    .unwrap();
+    let body_s = format!(r#"{{"{long_key}":true,"folo_theme":1,"id":"s","name":"S","mode":"dark"}}"#);
+    let f_short = write_files(dir.path(), "b", &[("bad.json", &body_s)]);
     let [ref_r, ref_n] = ref_glyphs(&f_short, 1);
     for w in [960., 1280.] {
         let mut h = settings_at(w, &f_short);
-        let [wr, wn] = glyphs(&mut h.app, h.window.into());
-        let th = h.app.update(|cx| theme(cx));
-        let pts = |h: &mut AppHarness| {
-            let (mut d, mut s) = (Vec::new(), Vec::new());
-            for p in &h.scene().primitives {
-                if let Primitive::MonoSprite(g) = p
-                    && g.kind == SpriteKind::Glyph
-                {
-                    let pt = (sp(g.bounds.origin.x), sp(g.bounds.origin.y));
-                    if g.color == th.danger_text {
-                        d.push(pt);
-                    } else if g.color == th.text_secondary {
-                        s.push(pt);
-                    }
-                }
-            }
-            (d, s)
-        };
-        let (danger, with_sec) = pts(&mut h);
+        let GlyphStats { counts: [wr, wn], danger, sec: with_sec } = glyph_stats(&mut h.app, h.window.into());
         h.notify(|t, _| t.themes = Catalog::load(&empty));
-        let [or, on] = glyphs(&mut h.app, h.window.into());
-        let (_, without_sec) = pts(&mut h);
+        let GlyphStats { counts: [or, on], sec: without_sec, .. } = glyph_stats(&mut h.app, h.window.into());
         assert_eq!((wr.0 - or.0, wn.0 - on.0, or.1), (ref_r.1, ref_n.1, 0));
 
         let lh = ty::SM.line;
-        let col_left = danger.iter().map(|&(x, _)| x).fold(f32::INFINITY, f32::min);
-        let top = danger.iter().map(|&(_, y)| y).fold(f32::INFINITY, f32::min);
-        let bottom = danger.iter().map(|&(_, y)| y).fold(f32::NEG_INFINITY, f32::max);
+        let (col_left, _) = span(danger.iter().map(|&(x, _)| x));
+        let (top, bottom) = span(danger.iter().map(|&(_, y)| y));
         let on_first = |y: f32| y >= top - 4. && y < top + lh * 0.85;
-        let first_x =
-            danger.iter().filter(|&&(_, y)| on_first(y)).map(|&(x, _)| x).fold(f32::INFINITY, f32::min);
+        let (first_x, _) = span(danger.iter().filter(|&&(_, y)| on_first(y)).map(|&(x, _)| x));
         let in_slot = |&(x, y): &(f32, f32)| x >= col_left - 2. && x < first_x && on_first(y);
-        assert!(
-            bottom - top >= lh * 0.75
-                && first_x > col_left + 20.
-                && (
-                    without_sec.iter().filter(|pt| in_slot(pt)).count(),
-                    with_sec.iter().filter(|pt| in_slot(pt)).count()
-                ) == (0, ref_n.1)
+        assert!(bottom - top >= lh * 0.75 && first_x > col_left + 20.);
+        assert_eq!(
+            (
+                without_sec.iter().filter(|pt| in_slot(pt)).count(),
+                with_sec.iter().filter(|pt| in_slot(pt)).count()
+            ),
+            (0, ref_n.1)
         );
     }
 
-    let f_rtl = dir.path().join("c");
-    std::fs::create_dir_all(&f_rtl).unwrap();
-    std::fs::write(
-        f_rtl.join("אx.json"),
-        format!(r#"{{"{long_key}":true,"folo_theme":1,"id":"r","name":"R","mode":"dark"}}"#),
-    )
-    .unwrap();
+    let body_r = format!(r#"{{"{long_key}":true,"folo_theme":1,"id":"r","name":"R","mode":"dark"}}"#);
+    let f_rtl = write_files(dir.path(), "c", &[("אx.json", &body_r)]);
     check_delta(&f_rtl, 960., ref_glyphs(&f_rtl, 1));
 }
