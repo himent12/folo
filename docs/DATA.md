@@ -58,7 +58,7 @@ produces plain buffers that the trainer wraps in tensors.
 - Image ids are numbers or strings; an integral float is its integer (`"image_id": 1.0` names `"id": 1`). Two
   `images` entries with one id: the first is kept with every annotation of the id, the second is left out and
   reported (`other`).
-- COCO files are parsed in a single streaming pass (`dataset/coco/`: `mod.rs`, `parse.rs`, `fields.rs`) without
+- COCO files are parsed in a single streaming pass (`dataset/coco/`: `mod.rs`, `parse.rs`) without
   building `serde_json::Value` trees for `images` or `annotations` and without double-scanning huge `segmentation`
   arrays — reading only `image_id`, `category_id`, `bbox` and `iscrowd`, validating UTF-8 up front across the entire
   file, and isolating an overflowing numeric field in a single row via per-entry fallback so the rest of the split is

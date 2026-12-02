@@ -1,22 +1,13 @@
 //! Procedural shapes datasets: deterministic, no downloads, good-looking.
 //!
-//! Each image is a textured or gradient background with a handful of anti-aliased shapes (circle, square,
-//! triangle, star, ring, cross, hexagon, heart) in random colours, sizes (including small objects), rotations and
-//! positions, with soft shadows, partial occlusion, objects cut by the frame and some empty images. Everything is a
-//! pure function of `(config, seed, index)`.
-//!
-//! Use [`write_yolo`] to write a standard YOLO folder (`images/`, `labels/`, `data.yaml`) or [`SyntheticDataset`]
-//! to render samples on demand in memory.
-//!
-//! `raster.rs` holds the anti-aliased signed-distance rasteriser and the procedural backgrounds, `math.rs` the sine,
-//! cosine and powers of two they use: built from IEEE basic operations, so a seed gives the same bytes in every
-//! build and on every machine (the generator takes no approximation from the platform's libm; `sqrt` is
-//! correctly rounded, `floor`, `ceil`, `round` and a remainder are exact).
+//! `raster.rs` holds the anti-aliased signed-distance rasteriser and procedural backgrounds, `math.rs` the IEEE
+//! basic-operation sine, cosine and powers of two so a seed gives the same bytes on every build and platform.
 
 mod math;
 mod raster;
 
 use crate::bbox::BBox;
+use crate::convert::{format_yolo_yaml, mkdir};
 use crate::dataset::{Dataset, Split};
 use crate::error::{DataError, Result};
 use crate::image::{ImageFormat, Sample, write_image};
@@ -25,13 +16,13 @@ use raster::{Background, Canvas, Paint, Prim, bounds_of, hsv_to_rgb, luma};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Shape classes the generator can draw.
 pub const SHAPES: [&str; 8] = ["circle", "square", "triangle", "star", "ring", "cross", "hexagon", "heart"];
 
-/// Generator settings. The JSON shape accepts the `POST /api/datasets/synthetic` body (`images`, `classes`,
-/// `imgsz`, `seed`); the other fields have defaults.
+/// Generator settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyntheticConfig {
@@ -61,8 +52,7 @@ pub struct SyntheticConfig {
     pub val_fraction: f32,
     /// Sensor grain amplitude in 8-bit levels.
     pub grain: f32,
-    /// Display names written to `data.yaml` and returned by [`Dataset::class_names`], one per entry of `classes`
-    /// (empty: the shape names themselves). [`shapes_for`] picks shapes for arbitrary names.
+    /// Display names written to `data.yaml` and returned by [`Dataset::class_names`] (empty: shape names).
     pub names: Vec<String>,
 }
 
@@ -93,7 +83,6 @@ impl SyntheticConfig {
         self.kinds().map(drop)
     }
 
-    /// Checks the settings and resolves class names to shape kinds.
     fn kinds(&self) -> Result<Vec<usize>> {
         if self.classes.is_empty() {
             return Err(DataError::Config("synthetic dataset needs at least one class".into()));
@@ -107,14 +96,13 @@ impl SyntheticConfig {
         if self.min_objects > self.max_objects {
             return Err(DataError::Config("min_objects must not exceed max_objects".into()));
         }
-        let fractions = [
+        for (name, f) in [
             ("empty_fraction", self.empty_fraction),
             ("small_fraction", self.small_fraction),
             ("max_occlusion", self.max_occlusion),
             ("edge_fraction", self.edge_fraction),
             ("val_fraction", self.val_fraction),
-        ];
-        for (name, f) in fractions {
+        ] {
             if !(0.0..=1.0).contains(&f) {
                 return Err(DataError::Config(format!("{name} must be in [0, 1], got {f}")));
             }
@@ -176,9 +164,7 @@ fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     Ok(())
 }
 
-/// Shapes for arbitrary class names, for [`SyntheticConfig::classes`] (with the names in
-/// [`SyntheticConfig::names`]): a name that is a shape (any case) gets that shape, every other name the first shape
-/// in [`SHAPES`] order that no name has claimed. At most `SHAPES.len()` distinct, non-empty names.
+/// Shapes for arbitrary class names, for [`SyntheticConfig::classes`].
 pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
     if names.is_empty() {
         return Err(DataError::Config("synthetic dataset needs at least one class".into()));
@@ -220,7 +206,6 @@ struct Object {
     val: f32,
 }
 
-/// A laid-out image: everything needed to render it and its labels.
 struct Scene {
     width: u32,
     height: u32,
@@ -244,7 +229,6 @@ fn regular(n: usize, phase: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// Primitives of a shape of kind `k` with circumradius `r` at `c`, rotated by `rot`.
 fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Prim> {
     match SHAPES[k] {
         "circle" => vec![Prim::Disc { c, r }],
@@ -285,7 +269,6 @@ fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Pr
             vec![Prim::Poly(rotate_pts(&pts, c, r * std::f32::consts::FRAC_1_SQRT_2 * 1.3, rot))]
         }
         _ => {
-            // Heart, point down: a diamond plus two discs (an exact union), centred on its bounding box.
             let s = r / 0.6;
             let diamond = [[0.0, 0.552], [0.5, 0.052], [0.0, -0.448], [-0.5, 0.052]];
             let mut prims = vec![Prim::Poly(rotate_pts(&diamond, c, s, rot))];
@@ -299,17 +282,15 @@ fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Pr
 
 fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
     let mut rng = Rng::derive(&[cfg.seed, index as u64, 0x5CE4E]);
-    let long = cfg.imgsz as f32;
     let (aw, ah) = if cfg.vary_aspect {
         [(1.0, 1.0), (4.0, 3.0), (3.0, 4.0), (16.0, 9.0), (3.0, 2.0), (1.0, 1.0)][rng.below(6)]
     } else {
         (1.0, 1.0)
     };
-    let scale = long / f32::max(aw, ah);
+    let scale = cfg.imgsz as f32 / f32::max(aw, ah);
     let (width, height) = (((aw * scale).round() as u32).max(16), ((ah * scale).round() as u32).max(16));
     let (w, h) = (width as f32, height as f32);
 
-    // Background: muted colours so the shapes stand out without being trivially easy.
     let base_h = rng.f32();
     let bg_col = |rng: &mut Rng, dh: f32| {
         hsv_to_rgb(base_h + rng.uniform(-dh, dh), rng.uniform(0.05, 0.45), rng.uniform(0.2, 0.92))
@@ -331,8 +312,7 @@ fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
     } else {
         cfg.min_objects + rng.below(cfg.max_objects - cfg.min_objects + 1)
     };
-    let mut objects: Vec<Object> = Vec::with_capacity(n);
-    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(n);
+    let (mut objects, mut placed) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let min_side = w.min(h);
     for _ in 0..n {
         for _attempt in 0..24 {
@@ -340,11 +320,9 @@ fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
             let r = if rng.chance(cfg.small_fraction) {
                 rng.uniform(4.0, 14.0)
             } else {
-                // Log-uniform between 3% and 24% of the short side.
                 (min_side * 0.03) * math::exp2(3.0 * rng.f32())
             };
-            let edge = rng.chance(cfg.edge_fraction);
-            let m = if edge { -0.4 * r } else { r + 1.0 };
+            let m = if rng.chance(cfg.edge_fraction) { -0.4 * r } else { r + 1.0 };
             if w - 2.0 * m <= 0.0 || h - 2.0 * m <= 0.0 {
                 continue;
             }
@@ -356,8 +334,7 @@ fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
             if clipped[2] - clipped[0] < 3.0 || clipped[3] - clipped[1] < 3.0 {
                 continue;
             }
-            // The new object is drawn on top: it must not hide too much of any earlier one.
-            let occludes = placed.iter().any(|o| {
+            let occludes = placed.iter().any(|o: &[f32; 4]| {
                 let iw = (o[2].min(clipped[2]) - o[0].max(clipped[0])).max(0.0);
                 let ih = (o[3].min(clipped[3]) - o[1].max(clipped[1])).max(0.0);
                 iw * ih > cfg.max_occlusion * (o[2] - o[0]) * (o[3] - o[1])
@@ -386,7 +363,6 @@ fn render_into(scene: &Scene, grain: f32, canvas: &mut Canvas) -> Sample {
         let size = (b[2] - b[0]).max(b[3] - b[1]);
         let under = luma(canvas.mean_under(b));
         let mut color = hsv_to_rgb(o.hue, o.sat, o.val);
-        // Keep enough contrast with what is underneath.
         if (luma(color) - under).abs() < 0.22 {
             color = if under > 0.5 {
                 hsv_to_rgb(o.hue, o.sat, o.val * 0.35)
@@ -407,14 +383,12 @@ fn render_into(scene: &Scene, grain: f32, canvas: &mut Canvas) -> Sample {
 }
 
 fn render(scene: &Scene, grain: f32) -> Sample {
-    let mut canvas = Canvas::new(0, 0);
-    render_into(scene, grain, &mut canvas)
+    render_into(scene, grain, &mut Canvas::new(0, 0))
 }
 
 /// Generates image `index` (global index over train + val) of the dataset described by `cfg`.
 pub fn generate(cfg: &SyntheticConfig, index: usize) -> Result<Sample> {
-    let kinds = cfg.kinds()?;
-    Ok(render(&layout(cfg, &kinds, index), cfg.grain))
+    Ok(render(&layout(cfg, &cfg.kinds()?, index), cfg.grain))
 }
 
 /// A synthetic split rendered on demand (labels are laid out up front, pixels on [`Dataset::get`]).
@@ -433,14 +407,15 @@ impl SyntheticDataset {
         let kinds = cfg.kinds()?;
         let range = cfg.split_range(split);
         let start = range.start;
-        let scenes: Vec<(Vec<BBox>, (u32, u32))> = range
+        let (boxes, sizes) = range
             .into_par_iter()
             .map(|i| {
                 let s = layout(&cfg, &kinds, i);
                 (s.boxes, (s.width, s.height))
             })
-            .collect();
-        let (boxes, sizes) = scenes.into_iter().unzip();
+            .collect::<Vec<_>>()
+            .into_iter()
+            .unzip();
         Ok(SyntheticDataset { cfg, kinds, split, start, boxes, sizes })
     }
 
@@ -454,26 +429,21 @@ impl Dataset for SyntheticDataset {
     fn len(&self) -> usize {
         self.boxes.len()
     }
-
     fn get(&self, index: usize) -> Result<Sample> {
         if index >= self.len() {
             return Err(DataError::OutOfRange { index, len: self.len() });
         }
         Ok(render(&layout(&self.cfg, &self.kinds, self.start + index), self.cfg.grain))
     }
-
     fn boxes(&self, index: usize) -> &[BBox] {
         &self.boxes[index]
     }
-
     fn class_names(&self) -> &[String] {
         self.cfg.class_names()
     }
-
     fn split(&self) -> Split {
         self.split
     }
-
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         self.sizes.get(index).copied()
     }
@@ -492,17 +462,13 @@ pub struct WrittenDataset {
     pub boxes: usize,
 }
 
-/// Writes a YOLO-format dataset to `dir`: `images/{train,val}/NNNNNN.jpg|png`, `labels/{train,val}/NNNNNN.txt` and
-/// a `data.yaml` with the class names. Images are rendered and encoded in parallel; output is deterministic. `dir`
-/// must be missing or empty: it is claimed before the first file ([`crate::unfinished::claim`]).
+/// Writes a deterministic YOLO-format synthetic shapes dataset to `dir`.
 pub fn write_yolo(cfg: &SyntheticConfig, dir: &Path, format: ImageFormat) -> Result<WrittenDataset> {
     cfg.check()?;
     write_yolo_with_progress(cfg, crate::unfinished::claim(dir)?, format, |_| {})
 }
 
-/// [`write_yolo`] into a folder the caller claimed, that calls `progress(done)` after each image is written. Calls
-/// come from worker threads and `done` counts up to `cfg.images`. Check `cfg` first ([`SyntheticConfig::check`]):
-/// like any error here, a refused config leaves the folder marked unfinished.
+/// [`write_yolo`] into a folder the caller claimed, calling `progress(done)` after each image is written.
 pub fn write_yolo_with_progress(
     cfg: &SyntheticConfig,
     out: crate::unfinished::Claim,
@@ -514,8 +480,7 @@ pub fn write_yolo_with_progress(
     let dir = out.dir();
     for split in ["train", "val"] {
         for kind in ["images", "labels"] {
-            let d = dir.join(kind).join(split);
-            std::fs::create_dir_all(&d).map_err(|e| DataError::io(&d, e))?;
+            mkdir(&dir.join(kind).join(split))?;
         }
     }
     let ntrain = cfg.train_count();
@@ -531,7 +496,6 @@ pub fn write_yolo_with_progress(
                 write_image(&s.image, &img_path, format)?;
                 let mut text = String::with_capacity(s.boxes.len() * 40);
                 for b in &s.boxes {
-                    use std::fmt::Write;
                     let _ = writeln!(text, "{} {:.6} {:.6} {:.6} {:.6}", b.class, b.cx, b.cy, b.w, b.h);
                 }
                 let lbl = dir.join("labels").join(split).join(format!("{name}.txt"));
@@ -541,14 +505,11 @@ pub fn write_yolo_with_progress(
             },
         )
         .collect::<Result<_>>()?;
-    let mut yaml = format!(
-        "# FOLO synthetic shapes dataset: {} images, seed {}, imgsz {}\ntrain: images/train\nval: images/val\nnames:\n",
+    let header = format!(
+        "# FOLO synthetic shapes dataset: {} images, seed {}, imgsz {}",
         cfg.images, cfg.seed, cfg.imgsz
     );
-    for (i, c) in cfg.class_names().iter().enumerate() {
-        // JSON strings are valid YAML double-quoted scalars, so any name reads back unchanged.
-        yaml.push_str(&format!("  {i}: {}\n", serde_json::to_string(c).expect("strings serialize")));
-    }
+    let yaml = format_yolo_yaml(&header, "train: images/train\nval: images/val\n", cfg.class_names());
     let yaml_path = dir.join("data.yaml");
     std::fs::write(&yaml_path, yaml).map_err(|e| DataError::io(&yaml_path, e))?;
     let root = dir.to_path_buf();
