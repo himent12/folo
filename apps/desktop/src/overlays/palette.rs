@@ -15,6 +15,7 @@ use crate::ui::*;
 
 use super::{fill_layer, hstack, overlay_panel};
 
+/// One selectable command or destination in the command palette.
 pub struct PaletteItem {
     pub group: &'static str,
     pub icon: &'static str,
@@ -101,18 +102,15 @@ pub fn rank(q: &str, items: Vec<PaletteItem>) -> Vec<PaletteItem> {
 
 const PALETTE_PAGE_STEP: usize = 8;
 
-fn reveal_palette_item(p: &mut crate::app::Palette, row_child: &[usize], moving_down: bool) {
+fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) {
+    if n == 0 {
+        return;
+    }
+    let prev = p.selected.min(n - 1);
+    p.selected = target.min(n - 1);
     if let Some(&ix) = row_child.get(p.selected) {
         let first_in_group = ix > 0 && (p.selected == 0 || row_child[p.selected - 1] + 1 != ix);
-        p.scroll.scroll_to_item(if !moving_down && first_in_group { ix - 1 } else { ix });
-    }
-}
-
-fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) {
-    if n > 0 {
-        let prev = p.selected.min(n - 1);
-        p.selected = target.min(n - 1);
-        reveal_palette_item(p, row_child, p.selected > prev);
+        p.scroll.scroll_to_item(if p.selected <= prev && first_in_group { ix - 1 } else { ix });
     }
 }
 
@@ -146,7 +144,7 @@ impl FoloApp {
                 "icons/git-compare-arrows.svg",
                 "Compare runs",
                 "Overlay loss & mAP curves",
-                |t, w, cx| { t.open_run_compare(None, w, cx) }
+                |t, w, cx| t.open_run_compare(None, w, cx)
             );
         }
         if self.store.models.ready().is_some_and(|l| l.len() >= 2) {
@@ -168,13 +166,13 @@ impl FoloApp {
             "Open images in Playground",
             "Single image or multi-file batch",
             &["Ctrl", "O"],
-            |t, w, cx| { t.pick_image(w, cx) }
+            |t, w, cx| t.pick_image(w, cx)
         );
         push_act!(
             "icons/folder-open.svg",
             "Open folder in Playground",
             "Run a model across a folder of images",
-            |t, w, cx| { t.pick_play_folder(w, cx) }
+            |t, w, cx| t.pick_play_folder(w, cx)
         );
         if self.play_sample_dataset().is_some() {
             let title = if self.server_mode == crate::app::ServerMode::Mock {
@@ -182,9 +180,8 @@ impl FoloApp {
             } else {
                 "Load validation batch in Playground"
             };
-            push_act!("icons/images.svg", title, "Sample images for batch filmstrip & export", |t, w, cx| {
-                t.load_play_demo_batch(w, cx)
-            });
+            push_act!("icons/images.svg", title, "Sample images for batch filmstrip & export", |t, w, cx| t
+                .load_play_demo_batch(w, cx));
         }
         let dark = self.mode == crate::theme::Mode::Dark;
         push_act!(
@@ -233,7 +230,7 @@ impl FoloApp {
                     "icons/download.svg",
                     "Export run metrics (CSV)",
                     format!("{} · {} epochs", r.name, d.metrics.epochs.len()),
-                    move |t, _, cx| { t.export_run_metrics_csv(&rid_csv, cx) }
+                    move |t, _, cx| t.export_run_metrics_csv(&rid_csv, cx)
                 );
                 if d.metrics.epochs.last().is_some_and(|e| !e.val.per_class.is_empty()) {
                     let rid_pc = id.clone();
@@ -241,14 +238,14 @@ impl FoloApp {
                         "icons/download.svg",
                         "Export run per-class AP (CSV)",
                         r.name.clone(),
-                        move |t, _, cx| { t.export_run_per_class_csv(&rid_pc, cx) }
+                        move |t, _, cx| t.export_run_per_class_csv(&rid_pc, cx)
                     );
                 }
                 push_act!(
                     "icons/file-text.svg",
                     "Export run metrics (JSON)",
                     format!("{} · config & epochs", r.name),
-                    move |t, _, cx| { t.export_run_metrics_json(&rid_json, cx) }
+                    move |t, _, cx| t.export_run_metrics_json(&rid_json, cx)
                 );
             }
             if r.model_id.is_some() {
@@ -303,7 +300,7 @@ impl FoloApp {
                 cx
             ));
         }
-        for (name, icon_path, route, keys) in [
+        for (name, ic, route, keys) in [
             ("Overview", "icons/layout-dashboard.svg", Route::Overview, &["Ctrl", "1"][..]),
             ("Datasets", "icons/images.svg", Route::Datasets, &["Ctrl", "2"]),
             ("Runs", "icons/activity.svg", Route::Runs, &["Ctrl", "3"]),
@@ -313,7 +310,7 @@ impl FoloApp {
             ("Labeling", "icons/sparkles.svg", Route::LabelJobs, &["Ctrl", "7"]),
             ("Settings", "icons/settings.svg", Route::Settings, &["Ctrl", ","]),
         ] {
-            push_nav!("Go to", icon_path, name, "", keys, route);
+            push_nav!("Go to", ic, name, "", keys, route);
         }
         for r in self.store.runs.ready().into_iter().flatten() {
             let detail = match r.status {
@@ -372,8 +369,7 @@ impl FoloApp {
             );
         }
         for e in self.themes.entries() {
-            let id = e.id.clone();
-            let dark = e.mode == crate::theme::Mode::Dark;
+            let (id, dark) = (e.id.clone(), e.mode == crate::theme::Mode::Dark);
             let mut detail = if dark { "dark theme" } else { "light theme" }.to_string();
             if e.custom {
                 detail.insert_str(0, "custom ");
@@ -431,8 +427,7 @@ impl FoloApp {
             .flex()
             .flex_col()
             .p(px(6.));
-        let mut row_child = Vec::with_capacity(n);
-        let (mut children, mut last_group) = (0usize, "");
+        let (mut row_child, mut children, mut last_group) = (Vec::with_capacity(n), 0usize, "");
         for (i, it) in items.into_iter().enumerate() {
             if it.group != last_group {
                 last_group = it.group;
@@ -551,8 +546,12 @@ impl FoloApp {
                                 jump_palette(p, &row_child, n, target);
                             }
                             "home" | "end" if no_extra && !m.shift && (m.control || p.query.is_empty()) => {
-                                let target = if ev.keystroke.key == "home" { 0 } else { n.saturating_sub(1) };
-                                jump_palette(p, &row_child, n, target);
+                                jump_palette(
+                                    p,
+                                    &row_child,
+                                    n,
+                                    if ev.keystroke.key == "home" { 0 } else { n.saturating_sub(1) },
+                                );
                             }
                             "enter" => {
                                 if let Some(a) = actions.get(p.selected.min(n.saturating_sub(1))).cloned() {
@@ -609,4 +608,193 @@ impl FoloApp {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::api::FEATURE_VISION_BENCH;
+    use crate::app::tests::{drive, open};
+    use crate::store::Load;
+    use crate::theme::ModePref;
+    use folo_ui::{KeyUpEvent, Keystroke, PlatformInput};
+
+    fn item(group: &'static str, title: &str) -> PaletteItem {
+        PaletteItem::new(group, "", title, "", &[], act(|_, _, _| {}))
+    }
+
+    #[test]
+    fn fuzzy_and_rank_group_order_cut_and_detail_matching() {
+        assert!(fuzzy("run", "Runs").unwrap() > fuzzy("run", "shapes-n-run").unwrap());
+        assert!(
+            fuzzy("shn", "shapes-n").is_some()
+                && fuzzy("zzz", "shapes").is_none()
+                && fuzzy("", "anything") == Some(0)
+        );
+
+        let ranked: Vec<(&str, String)> = rank(
+            "run",
+            vec![
+                item("Actions", "New training run"),
+                item("Go to", "Runs"),
+                item("Runs", "shapes-n"),
+                item("Runs", "shapes-mini-s"),
+            ],
+        )
+        .into_iter()
+        .map(|i| (i.group, i.title))
+        .collect();
+        assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), ["Go to", "Runs", "Runs", "Actions"]);
+        assert_eq!(ranked[1].1, "shapes-n");
+        let all = rank("", vec![item("Actions", "a"), item("Runs", "b"), item("Actions", "c")]);
+        assert_eq!(all.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+
+        let mut items = vec![item("Actions", "New training run"), item("Go to", "Runs"), item("Runs", "a")];
+        items.extend((0..39).map(|n| item("Runs", &format!("experiment-with-a-very-long-name-{n:03}"))));
+        assert!(fuzzy("run", "a Runs") > fuzzy("run", "New training run Actions"));
+        assert!(
+            fuzzy("run", "New training run Actions")
+                > fuzzy("run", "experiment-with-a-very-long-name-000 Runs")
+        );
+        let ranked = rank("run", items);
+        assert_eq!(ranked.len(), 40);
+        assert!(ranked.iter().any(|i| i.title == "New training run"));
+        let groups: Vec<&str> = ranked.iter().map(|i| i.group).collect();
+        assert_eq!((&groups[..3], groups.last()), (&["Go to", "Runs", "Runs"][..], Some(&"Actions")));
+
+        let (mut by_title, mut by_detail) =
+            (item("Models", "folo-s-demo"), item("Models", "street-detector"));
+        (by_title.detail, by_detail.detail) =
+            ("folo-n · mAP50-95 0.500".into(), "folo-s · mAP50-95 0.720".into());
+        let ranked = rank(
+            "folo-s",
+            vec![by_detail, item("Models", "other-model"), item("Runs", "exp-folo-s-baseline"), by_title],
+        );
+        assert_eq!(
+            ranked.iter().map(|i| (i.group, i.title.as_str())).collect::<Vec<_>>(),
+            [("Models", "folo-s-demo"), ("Runs", "exp-folo-s-baseline"), ("Details", "street-detector")]
+        );
+    }
+
+    #[test]
+    fn theme_commands_benchmarks_and_palette_navigation() {
+        let press = |app: &mut folo_ui::HeadlessApp, w: folo_ui::WindowHandle<FoloApp>, key: &str| {
+            let ks = Keystroke::parse(key).unwrap();
+            for ev in [
+                PlatformInput::KeyDown(KeyDownEvent { keystroke: ks.clone(), is_held: false }),
+                PlatformInput::KeyUp(KeyUpEvent { keystroke: ks }),
+            ] {
+                app.simulate_input(w.into(), ev);
+                app.run_until_idle();
+                app.frame(w.into());
+            }
+        };
+
+        let (mut app, window) = open();
+        let titles = drive(&mut app, window, |this, _, cx| {
+            let custom = crate::theme::custom::parse(
+                r#"{"folo_theme": 1, "id": "sepia-2", "name": "Sepia", "mode": "light", "base": "paper"}"#,
+            )
+            .unwrap();
+            this.themes = crate::theme::Catalog::with_custom(vec![custom]);
+            rank("theme", this.palette_items(theme(cx).id))
+                .into_iter()
+                .map(|i| (i.title, i.detail))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            titles.iter().filter_map(|(t, _)| t.strip_prefix("Theme: ")).collect::<Vec<_>>(),
+            [
+                "Dark",
+                "Midnight",
+                "Dim",
+                "High contrast dark",
+                "Light",
+                "Paper",
+                "High contrast light",
+                "Sepia"
+            ]
+        );
+        assert!(titles.iter().any(|(t, _)| t == "Switch to light theme"));
+        assert!(titles.iter().any(|(t, d)| t == "Theme: Dark" && d.ends_with("· current")));
+        assert!(titles.iter().any(|(t, d)| t == "Theme: Sepia" && d == "custom light theme"));
+        let unqueried = drive(&mut app, window, |this, _, cx| {
+            this.filtered_palette(theme(cx).id).iter().filter(|i| i.group == "Themes").count()
+        });
+        assert_eq!(unqueried, 0);
+        drive(&mut app, window, |this, w, cx| {
+            let sepia =
+                this.palette_items(theme(cx).id).into_iter().find(|i| i.title == "Theme: Sepia").unwrap();
+            (sepia.action)(this, w, cx);
+        });
+        assert_eq!(
+            drive(&mut app, window, |this, _, cx| (
+                theme(cx).id.as_str().to_string(),
+                this.theme_prefs.mode,
+                this.theme_prefs.light.clone()
+            )),
+            ("sepia-2".into(), ModePref::Light, "sepia-2".into())
+        );
+
+        let (mut app, window) = open();
+        app.update(|cx| {
+            crate::app::bind_keys(cx);
+            crate::input::bind_keys(cx);
+        });
+        drive(&mut app, window, |this, w, cx| {
+            this.store.features.retain(|f| f != FEATURE_VISION_BENCH);
+            this.bench.list = Load::Idle;
+            this.open_palette(w, cx);
+            assert!(this.bench.list.needs_fetch());
+        });
+        app.frame(window.into());
+        drive(&mut app, window, |this, _, cx| {
+            this.store.features.push(FEATURE_VISION_BENCH.into());
+            cx.notify();
+        });
+        app.frame(window.into());
+        app.run_until_idle();
+        app.frame(window.into());
+
+        let (total, first_bench_id, first_bench_name) = drive(&mut app, window, |this, _, cx| {
+            let benches = this.bench.list.ready().expect("benchmarks loaded while palette stayed open");
+            (this.filtered_palette(theme(cx).id).len(), benches[0].id.clone(), benches[0].name.clone())
+        });
+        assert!(total > PALETTE_PAGE_STEP + 2);
+        let sel = |app: &mut folo_ui::HeadlessApp| {
+            drive(app, window, |this, _, _| this.palette.as_ref().unwrap().selected)
+        };
+        for (key, want) in [("pagedown", PALETTE_PAGE_STEP), ("pageup", 0), ("end", total - 1), ("home", 0)] {
+            press(&mut app, window, key);
+            assert_eq!(sel(&mut app), want);
+        }
+        let bench_items = drive(&mut app, window, |this, _, cx| {
+            let p = this.palette.as_mut().unwrap();
+            p.query = "a".into();
+            p.input.update(cx, |i, cx| i.set_text("a", cx));
+            p.selected = 0;
+            this.filtered_palette(theme(cx).id).len()
+        });
+        assert!(bench_items > 1);
+        app.frame(window.into());
+        press(&mut app, window, "end");
+        assert_eq!(sel(&mut app), 0);
+        press(&mut app, window, "ctrl-end");
+        assert_eq!(sel(&mut app), bench_items - 1);
+
+        let route_before = drive(&mut app, window, |this, _, _| {
+            this.forward_history.push(Route::Runs);
+            this.route.clone()
+        });
+        press(&mut app, window, "alt-right");
+        drive(&mut app, window, |this, _, _| assert!(this.route == route_before && this.palette.is_some()));
+
+        drive(&mut app, window, |this, w, cx| {
+            let b = this
+                .palette_items(theme(cx).id)
+                .into_iter()
+                .find(|i| i.group == "Benchmarks" && i.title == first_bench_name)
+                .unwrap();
+            this.close_palette(w, cx);
+            (b.action)(this, w, cx);
+        });
+        assert_eq!(drive(&mut app, window, |this, _, _| this.route.clone()), Route::Bench(first_bench_id));
+    }
+}

@@ -1,96 +1,22 @@
-//! Mutations, filtering, form validation, and keyboard review actions for Agent Labeling.
+//! Mutations, inline form controllers, and run actions for Agent Labeling.
 
-use folo_ui::Context;
+use folo_ui::{AppContext, Context, Entity, FocusHandle, Focusable, Window};
 
-use super::load::route_label;
-use super::state::{LabelImageFilter, LabelJobFilter, SelectedBox};
+use super::editor::{EditTool, PendingImageSwitch};
+use super::sync::{route_label, upsert_by_id};
+use super::{
+    AddFolderForm, ExportDatasetForm, LABEL_VAL_FRACTIONS, NewLabelJobForm, SelectedBox, filter_label_images,
+    validate_new_job,
+};
 use crate::api::*;
-use crate::app::{FoloApp, Route};
+use crate::app::{FoloApp, Route, act};
+use crate::input::TextInput;
 use crate::ui::Tone;
 
-/// Validation split shares offered when exporting a labeling job to a YOLO dataset.
-pub const LABEL_VAL_FRACTIONS: [f32; 3] = [0.1, 0.2, 0.3];
-
-/// Parses a comma- or newline-separated class list into trimmed non-empty names.
-pub fn parse_class_list(raw: &str) -> Vec<String> {
-    raw.split([',', '\n', '\r']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
-
-/// Validates the New Labeling Job fields before submitting to `/api/label/jobs`.
-pub fn validate_new_job(name: &str, classes_raw: &str, instructions: &str) -> Result<Vec<String>, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a job name.".into());
-    }
-    if trimmed.chars().count() > 100 {
-        return Err("Job name must be at most 100 characters.".into());
-    }
-    let classes = parse_class_list(classes_raw);
-    if classes.is_empty() {
-        return Err("Add at least one class (comma-separated, e.g. car, person).".into());
-    }
-    if classes.len() > 80 {
-        return Err("A job can have at most 80 classes.".into());
-    }
-    let mut seen = std::collections::HashSet::new();
-    for c in &classes {
-        if c.chars().count() > 64 || c.contains(':') {
-            return Err(format!("Invalid class name `{c}` (max 64 chars, no colons)."));
-        }
-        if !seen.insert(c.to_lowercase()) {
-            return Err(format!("Duplicate class `{c}`."));
-        }
-    }
-    if instructions.chars().count() > 4000 {
-        return Err("Instructions must be at most 4000 characters.".into());
-    }
-    Ok(classes)
-}
-
-/// Classifies a job into the list toolbar's status filter buckets.
-pub fn job_filter_bucket(job: &LabelJob) -> LabelJobFilter {
-    if job.status.is_active() {
-        LabelJobFilter::Active
-    } else if job.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) {
-        LabelJobFilter::Failed
-    } else {
-        LabelJobFilter::Idle
-    }
-}
-
-/// Filters labeling jobs by status bucket and a case-insensitive substring query (name, id, or classes).
-pub fn filter_label_jobs<'a>(jobs: &'a [LabelJob], filter: LabelJobFilter, query: &str) -> Vec<&'a LabelJob> {
-    let q = query.trim().to_lowercase();
-    jobs.iter()
-        .filter(|j| filter == LabelJobFilter::All || job_filter_bucket(j) == filter)
-        .filter(|j| {
-            q.is_empty()
-                || j.name.to_lowercase().contains(&q)
-                || j.id.to_lowercase().contains(&q)
-                || j.classes.iter().any(|c| c.to_lowercase().contains(&q))
-        })
-        .collect()
-}
-
-/// Filters a labeling job's images by status/review bucket and optional class index.
-pub fn filter_label_images(
-    images: &[LabelImage],
-    filter: LabelImageFilter,
-    class_filter: Option<u32>,
-) -> Vec<&LabelImage> {
-    images
-        .iter()
-        .filter(|im| match filter {
-            LabelImageFilter::All => true,
-            LabelImageFilter::ToReview => im.status == LabelImageStatus::Labeled && !im.reviewed,
-            LabelImageFilter::Reviewed => im.status == LabelImageStatus::Labeled && im.reviewed,
-            LabelImageFilter::Pending => {
-                matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Labeling)
-            }
-            LabelImageFilter::Failed => im.status == LabelImageStatus::Failed,
-        })
-        .filter(|im| class_filter.is_none_or(|c| im.boxes.iter().any(|b| b.class == c)))
-        .collect()
+enum LabelFormKind {
+    NewJob,
+    AddFolder,
+    ExportDs,
 }
 
 impl FoloApp {
@@ -119,29 +45,24 @@ impl FoloApp {
         }
         let shown = self.current_filtered_label_images(job_id);
         if shown.is_empty() {
-            self.label.selected_image = None;
-            self.label.selected_box = None;
+            (self.label.selected_image, self.label.selected_box) = (None, None);
             return;
         }
         if !self.label.selected_image.as_deref().is_some_and(|sel| shown.iter().any(|im| im.id == sel)) {
             self.label.selected_image = Some(shown[0].id.clone());
             self.clear_box_selection();
-            self.label.zoom = 1.0;
-            self.label.pan = (0., 0.);
+            (self.label.zoom, self.label.pan) = (1.0, (0., 0.));
         }
     }
 
     /// Selects a specific image in the review workspace, resetting box selection, draft, and zoom.
     pub fn select_label_image(&mut self, image_id: String, cx: &mut Context<Self>) {
-        self.label.pending_advance = None;
-        self.label.editor.pending_switch = None;
+        (self.label.pending_advance, self.label.editor.pending_switch) = (None, None);
         if self.label.selected_image.as_deref() != Some(image_id.as_str()) {
             self.label.selected_image = Some(image_id);
             self.clear_box_selection();
-            self.label.zoom = 1.0;
-            self.label.pan = (0., 0.);
-            self.label.review_error = None;
-            self.label.confirm_delete_image = None;
+            (self.label.zoom, self.label.pan, self.label.review_error, self.label.confirm_delete_image) =
+                (1.0, (0., 0.), None, None);
             self.label.editor.clear_drag();
             cx.notify();
         }
@@ -173,11 +94,10 @@ impl FoloApp {
     ) {
         let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
         if self.label.editor.is_dirty_for(job_id, image_id) {
-            self.save_label_edits(job_id, image_id, advance, cx);
-            return;
+            return self.save_label_edits(job_id, image_id, advance, cx);
         }
         self.label.editor.pending_switch = None;
-        let next_after = if advance { self.next_image_after(job_id, image_id) } else { None };
+        let next_after = advance.then(|| self.next_image_after(job_id, image_id)).flatten();
         let expect = Some(label_box_revision(&im.boxes));
         let req = if im.status == LabelImageStatus::Labeled {
             UpdateLabelImage { boxes: None, reviewed: Some(!im.reviewed || advance), expect }
@@ -210,9 +130,9 @@ impl FoloApp {
         self.label.job_event_seq.get(job_id).copied().unwrap_or(0)
     }
 
-    pub(super) fn upsert_label_job_if_fresh(&mut self, job: LabelJob, seen_seq: u64) {
+    fn upsert_label_job_if_fresh(&mut self, job: LabelJob, seen_seq: u64) {
         if self.job_event_seq(&job.id) == seen_seq {
-            self.upsert_label_job(job);
+            self.upsert_label_job(job, false);
         }
     }
 
@@ -223,15 +143,14 @@ impl FoloApp {
         image_id: &str,
         req: UpdateLabelImage,
         advance_to: Option<String>,
-        then_switch: Option<super::editor::PendingImageSwitch>,
+        then_switch: Option<PendingImageSwitch>,
         clear_box: bool,
         cx: &mut Context<Self>,
     ) {
         let mseq = self.begin_label_mutation();
         let key = (job_id.to_string(), image_id.to_string());
         let seen_img_seq = self.label.image_event_seq.get(&key).copied().unwrap_or(0);
-        self.label.pending_advance =
-            advance_to.as_ref().map(|next| (job_id.to_string(), image_id.to_string(), next.clone()));
+        self.label.pending_advance = advance_to.as_ref().map(|n| (key.0.clone(), key.1.clone(), n.clone()));
         let ((jid, iid), (jid2, iid2)) = (key.clone(), key);
         cx.notify();
         self.fetch_label(
@@ -240,10 +159,10 @@ impl FoloApp {
             move |this, r, cx| {
                 this.end_label_mutation(mseq);
                 let on_job = route_label(&this.route) == Some(jid2.as_str());
-                let still_pending_advance = advance_to.as_ref().is_some_and(|next| {
-                    this.label.pending_advance.as_ref() == Some(&(jid2.clone(), iid2.clone(), next.clone()))
+                let still_adv = advance_to.as_ref().is_some_and(|n| {
+                    this.label.pending_advance.as_ref() == Some(&(jid2.clone(), iid2.clone(), n.clone()))
                 });
-                if still_pending_advance {
+                if still_adv {
                     this.label.pending_advance = None;
                 }
                 match r {
@@ -283,11 +202,10 @@ impl FoloApp {
                                     }
                                 }
                             }
-                            if let Some(pending_sw) = then_switch {
-                                this.execute_pending_label_switch(&jid2, pending_sw, cx);
+                            if let Some(sw) = then_switch {
+                                this.execute_pending_label_switch(&jid2, sw, cx);
                             } else if let Some(next_id) = advance_to
-                                && (still_pending_advance
-                                    || this.label.selected_image.as_deref() == Some(iid2.as_str()))
+                                && (still_adv || this.label.selected_image.as_deref() == Some(iid2.as_str()))
                             {
                                 this.select_label_image(next_id, cx);
                             }
@@ -344,10 +262,9 @@ impl FoloApp {
             return;
         }
         self.label.confirm_delete_image = None;
-        let mseq = self.begin_label_mutation();
-        let next = self.next_image_after(job_id, image_id);
-        let (jid, iid) = (job_id.to_string(), image_id.to_string());
-        let (jid2, iid2) = (jid.clone(), iid.clone());
+        let (mseq, next) = (self.begin_label_mutation(), self.next_image_after(job_id, image_id));
+        let ((jid, iid), (jid2, iid2)) =
+            ((job_id.to_string(), image_id.to_string()), (job_id.to_string(), image_id.to_string()));
         cx.notify();
         self.fetch_label(
             cx,
@@ -375,18 +292,17 @@ impl FoloApp {
             .selected_box
             .as_ref()
             .is_some_and(|s| s.image_id == image_id && s.index == index && s.revision == revision);
-        self.label.selected_box =
-            if already { None } else { Some(SelectedBox { image_id, index, revision }) };
+        self.label.selected_box = (!already).then_some(SelectedBox { image_id, index, revision });
     }
 
+    /// Starts an agent labeling run on `job_id` for `scope`.
     pub fn start_label_run(&mut self, job_id: &str, scope: LabelScope, cx: &mut Context<Self>) {
         if self.label.starting {
             return;
         }
         let Some(agent_id) = self.label.agent_id else {
             self.label.start_error = Some(ApiError::new("not_supported", "Pick an installed agent first."));
-            cx.notify();
-            return;
+            return cx.notify();
         };
         let agent = self.label.agents.ready().and_then(|l| l.iter().find(|a| a.id == agent_id)).cloned();
         let (model, fast_ok) = agent.as_ref().map_or((None, false), |a| {
@@ -409,9 +325,9 @@ impl FoloApp {
         };
         self.label.starting = true;
         self.label.starting_seq += 1;
-        let (sseq, seen_job_seq) = (self.label.starting_seq, self.job_event_seq(job_id));
         self.label.start_error = None;
-        let (jid, jid2) = (job_id.to_string(), job_id.to_string());
+        let (sseq, seen_job_seq, jid, jid2) =
+            (self.label.starting_seq, self.job_event_seq(job_id), job_id.to_string(), job_id.to_string());
         cx.notify();
         self.fetch_label(
             cx,
@@ -433,7 +349,7 @@ impl FoloApp {
                         this.toast(tone, msg, None, cx);
                     }
                     Err(e) if route_label(&this.route) == Some(jid2.as_str()) => {
-                        this.label.start_error = Some(e);
+                        this.label.start_error = Some(e)
                     }
                     Err(_) => {}
                 }
@@ -441,6 +357,7 @@ impl FoloApp {
         );
     }
 
+    /// Stops an active agent labeling run on `job_id`.
     pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Context<Self>) {
         if !self.label.busy.insert(job_id.to_string()) {
             return;
@@ -473,6 +390,7 @@ impl FoloApp {
         self.label.logs.remove(job_id);
     }
 
+    /// Deletes a labeling job (two-click confirmed).
     pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
         if !self.label.busy.insert(job_id.to_string()) {
             return;
@@ -503,5 +421,378 @@ impl FoloApp {
                 }
             },
         );
+    }
+
+    fn capture_label_return_focus(
+        &self,
+        openers: &[&'static str],
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<FocusHandle> {
+        let fh = window.focused(cx)?;
+        openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh)
+    }
+
+    fn restore_label_focus(
+        &mut self,
+        target: Option<FocusHandle>,
+        fallback_key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx));
+        window.focus(&fh);
+        self.verify_focus = Some(fh);
+    }
+
+    fn browse_label_folder(
+        &mut self,
+        path_input: Entity<TextInput>,
+        seq: u64,
+        is_new_job: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select image folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                let text = p.to_string_lossy().to_string();
+                let _ = this.update(cx, |this, cx| {
+                    let active = if is_new_job {
+                        this.label.new_job.as_ref().is_some_and(|f| f.seq == seq)
+                    } else {
+                        this.label.add_folder.as_ref().is_some_and(|f| f.seq == seq)
+                    };
+                    if active {
+                        path_input.update(cx, |i, cx| i.set_text(text, cx));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Context<Self>) {
+        let slot = match kind {
+            LabelFormKind::NewJob => self
+                .label
+                .new_job
+                .as_mut()
+                .filter(|f| f.seq == seq)
+                .map(|f| (&mut f.submitting, &mut f.error)),
+            LabelFormKind::AddFolder => self
+                .label
+                .add_folder
+                .as_mut()
+                .filter(|f| f.seq == seq)
+                .map(|f| (&mut f.submitting, &mut f.error)),
+            LabelFormKind::ExportDs => self
+                .label
+                .export_ds
+                .as_mut()
+                .filter(|f| f.seq == seq)
+                .map(|f| (&mut f.submitting, &mut f.error)),
+        };
+        if let Some((submitting, error)) = slot {
+            (*submitting, *error) = (false, Some(err));
+        } else {
+            self.toast(Tone::Danger, err.message, err.hint.map(Into::into), cx);
+        }
+    }
+
+    /// Opens the inline New labeling job form.
+    pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.label_on() {
+            return;
+        }
+        let return_focus = self.capture_label_return_focus(&["label-new", "label-empty-new"], window, cx);
+        self.label.form_seq += 1;
+        let name = cx.new(|cx| TextInput::new("e.g. street-scenes", cx));
+        window.focus(&name.read(cx).focus_handle(cx));
+        self.label.new_job = Some(NewLabelJobForm {
+            seq: self.label.form_seq,
+            name,
+            classes: cx.new(|cx| TextInput::new("car, person, bicycle", cx)),
+            path: cx.new(|cx| TextInput::new("Optional folder path on the server", cx)),
+            instructions: cx.new(|cx| {
+                TextInput::new("Optional instructions for the agent (what to include or skip)", cx)
+            }),
+            return_focus,
+            submitting: false,
+            touched: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Closes the New labeling job form and restores focus.
+    pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ret = self.label.new_job.take().and_then(|f| f.return_focus);
+        self.restore_label_focus(ret, "label-new", window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Add folder form and restores focus.
+    pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ret = self.label.add_folder.take().and_then(|f| f.return_focus);
+        self.restore_label_focus(ret, "label-add-folder", window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Export dataset form and restores focus.
+    pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ret = self.label.export_ds.take().and_then(|f| f.return_focus);
+        self.restore_label_focus(ret, "label-export-open", window, cx);
+        cx.notify();
+    }
+
+    /// Opens the native folder picker for the New labeling job form.
+    pub fn browse_new_label_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, seq)) = self.label.new_job.as_ref().map(|f| (f.path.clone(), f.seq)) {
+            self.browse_label_folder(path, seq, true, cx);
+        }
+    }
+
+    /// Validates and submits the New labeling job form.
+    pub fn submit_new_label_job(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.label.new_job.as_mut().filter(|f| !f.submitting) else { return };
+        form.touched = true;
+        let (name, classes_raw, path_raw, instructions) = (
+            form.name.read(cx).text().trim().to_string(),
+            form.classes.read(cx).text().to_string(),
+            form.path.read(cx).text().trim().to_string(),
+            form.instructions.read(cx).text().trim().to_string(),
+        );
+        let classes = match validate_new_job(&name, &classes_raw, &instructions) {
+            Ok(c) => c,
+            Err(msg) => {
+                form.error = Some(ApiError::new("invalid_body", msg));
+                return cx.notify();
+            }
+        };
+        (form.submitting, form.error) = (true, None);
+        let seq = form.seq;
+        let req =
+            CreateLabelJob { name, classes, instructions, path: (!path_raw.is_empty()).then_some(path_raw) };
+        cx.notify();
+        self.fetch_label(
+            cx,
+            move |api| api.create_label_job(&req),
+            move |this, r, cx| {
+                let mine = this.label.new_job.as_ref().is_some_and(|f| f.seq == seq);
+                match r {
+                    Ok(job) => {
+                        let (id, title, n_cls) = (job.id.clone(), job.name.clone(), job.classes.len());
+                        let had_list = this.label.jobs.ready().is_some();
+                        this.upsert_label_job(job, false);
+                        if !had_list {
+                            this.refresh_label_jobs(cx);
+                        }
+                        if mine {
+                            this.label.new_job = None;
+                            this.route_pending = Some(Route::LabelJob(id));
+                        }
+                        this.toast(
+                            Tone::Accent,
+                            format!("Created {title}"),
+                            Some(crate::ui::counted(n_cls as u64, "class", "classes").into()),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.fail_label_form(LabelFormKind::NewJob, seq, e, cx),
+                }
+            },
+        );
+    }
+
+    /// Opens the inline Add folder form for `job_id`.
+    pub fn open_add_label_folder(&mut self, job_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus =
+            self.capture_label_return_focus(&["label-add-folder", "label-imgs-empty-add"], window, cx);
+        self.label.export_ds = None;
+        self.label.form_seq += 1;
+        let path = cx.new(|cx| TextInput::new("Folder or image path on the server", cx));
+        window.focus(&path.read(cx).focus_handle(cx));
+        self.label.add_folder = Some(AddFolderForm {
+            job: job_id.to_string(),
+            seq: self.label.form_seq,
+            path,
+            return_focus,
+            submitting: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Opens the native folder picker for the Add folder form.
+    pub fn browse_add_label_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, seq)) = self.label.add_folder.as_ref().map(|f| (f.path.clone(), f.seq)) {
+            self.browse_label_folder(path, seq, false, cx);
+        }
+    }
+
+    /// Submits the Add folder form.
+    pub fn submit_add_label_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.label.add_folder.as_mut().filter(|f| !f.submitting) else { return };
+        let path = form.path.read(cx).text().trim().to_string();
+        if path.is_empty() {
+            form.error = Some(ApiError::new("invalid_body", "Enter a folder path."));
+            return cx.notify();
+        }
+        (form.submitting, form.error) = (true, None);
+        let (job_id, seq) = (form.job.clone(), form.seq);
+        let (seen_job_seq, req, jid) =
+            (self.job_event_seq(&job_id), ImportLabelImages { path }, job_id.clone());
+        cx.notify();
+        self.fetch_label(
+            cx,
+            move |api| api.import_label_images(&jid, &req),
+            move |this, r, cx| match r {
+                Ok(res) => {
+                    this.label.add_folder.take_if(|f| f.seq == seq);
+                    let (added_n, skipped_n) = (res.added.len(), res.skipped.len());
+                    this.upsert_label_job_if_fresh(res.job, seen_job_seq);
+                    this.reload_label_images(&job_id, cx);
+                    let body = (skipped_n > 0).then(|| format!("{skipped_n} skipped").into());
+                    this.toast(
+                        Tone::Success,
+                        format!("Added {}", crate::ui::counted(added_n as u64, "image", "images")),
+                        body,
+                        cx,
+                    );
+                }
+                Err(e) => this.fail_label_form(LabelFormKind::AddFolder, seq, e, cx),
+            },
+        );
+    }
+
+    /// Opens the inline Export dataset form for `job`.
+    pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = self.capture_label_return_focus(&["label-export-open"], window, cx);
+        self.label.add_folder = None;
+        self.label.form_seq += 1;
+        let default_name = job.name.clone();
+        let name = cx.new(|cx| {
+            let mut i = TextInput::new("Dataset name", cx);
+            i.set_text(default_name, cx);
+            i
+        });
+        window.focus(&name.read(cx).focus_handle(cx));
+        self.label.export_ds = Some(ExportDatasetForm {
+            job: job.id.clone(),
+            seq: self.label.form_seq,
+            name,
+            val_idx: 1,
+            return_focus,
+            submitting: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Validates and submits the Export dataset form.
+    pub fn submit_export_label_dataset(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.label.export_ds.as_mut().filter(|f| !f.submitting) else { return };
+        let job_id = form.job.clone();
+        if self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id.as_str()) {
+            form.error = Some(ApiError::new(
+                "unsaved_edits",
+                "Save or discard your unsaved box edits before creating a dataset.",
+            ));
+            return cx.notify();
+        }
+        let name = form.name.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            form.error = Some(ApiError::new("invalid_body", "Enter a dataset name."));
+            return cx.notify();
+        }
+        (form.submitting, form.error) = (true, None);
+        let seq = form.seq;
+        let val_fraction = LABEL_VAL_FRACTIONS[form.val_idx.min(LABEL_VAL_FRACTIONS.len() - 1)];
+        let (req, jid) = (LabelDatasetRequest { name: Some(name), val_fraction, seed: 0 }, job_id.clone());
+        cx.notify();
+        self.fetch_label(
+            cx,
+            move |api| api.create_label_dataset(&jid, &req),
+            move |this, r, cx| match r {
+                Ok(ds) => {
+                    this.label.export_ds.take_if(|f| f.seq == seq);
+                    let (ds_id, ds_name, total) = (ds.id.clone(), ds.name.clone(), ds.splits.total());
+                    if let Some(list) = this.store.datasets.ready_mut() {
+                        upsert_by_id(list, ds, |d| d.id.as_str(), false);
+                    }
+                    if let Some(job) =
+                        this.label.jobs.ready_mut().and_then(|js| js.iter_mut().find(|j| j.id == job_id))
+                    {
+                        this.label.jobs_seq += 1;
+                        job.dataset_id = Some(ds_id.clone());
+                    }
+                    this.refresh_label_jobs(cx);
+                    this.toast_with(
+                        Tone::Success,
+                        format!("Exported dataset {ds_name}"),
+                        Some(format!("{total} images registered and ready to train.").into()),
+                        Some((
+                            "Open dataset".into(),
+                            act(move |this, w, cx| this.navigate(Route::Dataset(ds_id.clone()), w, cx)),
+                        )),
+                        cx,
+                    );
+                }
+                Err(e) => this.fail_label_form(LabelFormKind::ExportDs, seq, e, cx),
+            },
+        );
+    }
+
+    /// Closes an inline labeling form or delete confirmation on `Esc`, restoring focus.
+    pub fn dismiss_label_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.label.new_job.is_some() {
+            self.close_new_label_job(window, cx);
+        } else if self.label.add_folder.is_some() {
+            self.close_add_label_folder(window, cx);
+        } else if self.label.export_ds.is_some() {
+            self.close_export_label_dataset(window, cx);
+        } else if self.label.confirm_delete_job.take().is_some() {
+            self.restore_label_focus(None, "label-del-job", window, cx);
+            cx.notify();
+        } else if self.label.confirm_delete_image.take().is_some() {
+            self.restore_label_focus(None, "label-rm-img", window, cx);
+            cx.notify();
+        } else if self.label.editor.cancel_transform()
+            || self.label.editor.cancel_draw()
+            || self.label.editor.pending_switch.take().is_some()
+            || self.label.selected_box.take().is_some()
+        {
+            (self.label.editor.hover_handle, self.label.editor.hover_move) = (None, false);
+            cx.notify();
+        } else if self.label.editor.tool == EditTool::Draw {
+            self.label.editor.tool = EditTool::Select;
+            (self.label.editor.hover_handle, self.label.editor.hover_move) = (None, false);
+            cx.notify();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Submits the open inline labeling form on `Ctrl+Enter`.
+    pub fn submit_label_form(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.label.new_job.is_some() {
+            self.submit_new_label_job(cx);
+        } else if self.label.add_folder.is_some() {
+            self.submit_add_label_folder(cx);
+        } else if self.label.export_ds.is_some() {
+            self.submit_export_label_dataset(cx);
+        } else {
+            return false;
+        }
+        true
     }
 }

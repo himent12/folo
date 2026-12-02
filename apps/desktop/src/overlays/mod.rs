@@ -1,14 +1,11 @@
 //! Overlays drawn above the page: command palette, dialogs, the image inspector and toasts.
 
-mod cloud_dialogs;
-mod confirm;
+mod dialogs;
 mod inspector;
+mod inspector_ui;
 mod new_run;
-mod new_run_compute;
 mod new_run_footer;
 mod palette;
-mod synth;
-mod toasts;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -17,13 +14,13 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
-use crate::app::{Action, FoloApp};
+use crate::app::{Action, FoloApp, act};
 use crate::controls::Btn;
 use crate::input::TextInput;
-use crate::theme::{Theme, radius, ty};
+use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 
-pub use confirm::closing_stops;
+pub use dialogs::closing_stops;
 pub use new_run_footer::estimate_arch;
 
 /// Guards overlays and the page underneath against taking the remaining presses of the click
@@ -77,22 +74,18 @@ impl OverlayPresses {
     }
 }
 
-/// Flex column with vertical `gap` (zero extra wrapper `Div`).
 pub(super) fn vstack(gap: f32) -> Div {
     div().flex().flex_col().gap(px(gap))
 }
 
-/// Vertically centered flex row with horizontal `gap` (zero extra wrapper `Div`).
 pub(super) fn hstack(gap: f32) -> Div {
     div().flex().items_center().gap(px(gap))
 }
 
-/// Full-window absolute overlay layer.
 pub(super) fn fill_layer() -> Div {
     div().absolute().top_0().left_0().size_full()
 }
 
-/// Two equal-width columns (`flex`, `gap 16`).
 pub(super) fn two_col(a: impl IntoElement, b: impl IntoElement) -> Div {
     div()
         .flex()
@@ -101,7 +94,6 @@ pub(super) fn two_col(a: impl IntoElement, b: impl IntoElement) -> Div {
         .child(div().flex_1().min_w_0().child(b))
 }
 
-/// Read-only bordered info box (matching control height & radius).
 pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) -> Div {
     div()
         .h(px(h))
@@ -114,7 +106,6 @@ pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) 
         .child(child)
 }
 
-/// Standard modal/floating panel shell (rounded XL, overlay bg, default border, lg shadow, occluded).
 pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -128,22 +119,26 @@ pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> Stateful<Div> {
         .shadow(t.shadow_lg())
 }
 
-/// Shared secondary medium field label (`ty::SM`), taking `impl Into<SharedString>`.
 pub(super) fn field_label(t: &Theme, s: impl Into<SharedString>) -> Div {
     text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.into())
 }
 
-/// Standard padded dialog body (`px 20`, `pb 20`), optionally a flex column with `gap`.
+pub(super) fn help_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, t.text_tertiary).whitespace_normal().child(s.into())
+}
+
+pub(super) fn danger_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, t.danger_text).whitespace_normal().child(s.into())
+}
+
 pub(super) fn dialog_body(gap: Option<f32>) -> Div {
     div().px(px(20.)).pb(px(20.)).when_some(gap, |d, g| d.flex().flex_col().gap(px(g)))
 }
 
-/// Standard wrapping body paragraph inside confirmation dialogs.
 pub(super) fn dialog_para(t: &Theme, s: impl Into<SharedString>) -> Div {
     text(ty::BASE, t.text_secondary).w_full().min_w_0().whitespace_normal().child(s.into())
 }
 
-/// A dialog's footer: its actions on the raised band under a hairline.
 pub(super) fn dialog_footer(t: &Theme) -> Div {
     hstack(8.)
         .px(px(20.))
@@ -154,7 +149,10 @@ pub(super) fn dialog_footer(t: &Theme) -> Div {
         .rounded_b(px(radius::XL - 1.))
 }
 
-/// A refusal inside a dialog: the server's message, and its hint (what to change) under it.
+pub(super) fn dialog_ok_footer(t: &Theme, cancel: impl IntoElement, ok: impl IntoElement) -> Div {
+    dialog_footer(t).justify_end().child(cancel).child(ok)
+}
+
 pub(super) fn error_note(t: &Theme, message: impl Into<SharedString>, hint: Option<String>) -> Div {
     div()
         .flex()
@@ -167,7 +165,7 @@ pub(super) fn error_note(t: &Theme, message: impl Into<SharedString>, hint: Opti
         .child(
             vstack(2.)
                 .min_w_0()
-                .child(text(ty::SM, t.danger_text).whitespace_normal().child(message.into()))
+                .child(danger_wrap(t, message))
                 .when_some(hint, |d, h| d.child(text(ty::SM, t.text_secondary).whitespace_normal().child(h))),
         )
 }
@@ -187,6 +185,7 @@ impl FoloApp {
             || self.palette.is_some()
     }
 
+    /// Renders all active overlays (toasts, inspector, dialogs, command palette) in stacking order.
     pub fn overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if !self.toasts.is_empty() {
@@ -276,7 +275,6 @@ impl FoloApp {
         .into_any_element()
     }
 
-    /// Drops presses continuing the click that opened the overlay (`OverlayPresses`).
     fn guard_presses(cx: &mut Context<Self>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
             if !this.overlay_presses.admits(ev.click_count) {
@@ -285,7 +283,6 @@ impl FoloApp {
         })
     }
 
-    /// Styled text-input wrapper shared across dialogs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dialog_input_box(
         &self,
@@ -321,7 +318,6 @@ impl FoloApp {
             .child(input)
     }
 
-    /// Button that renders disabled with `reason` when `disabled` is `Some`, else active.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn action_button(
         &self,
@@ -340,7 +336,6 @@ impl FoloApp {
         }
     }
 
-    /// Standard 440 px danger confirmation dialog with Cancel + DangerCommit buttons and shared close action.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn danger_confirm(
         &self,
@@ -372,11 +367,20 @@ impl FoloApp {
             cx,
             on_confirm,
         );
-        let footer = dialog_footer(t).justify_end().child(cancel).child(confirm);
-        self.dialog_frame(t, id, 440., title, None, body, footer, window, cx, on_close)
+        self.dialog_frame(
+            t,
+            id,
+            440.,
+            title,
+            None,
+            body,
+            dialog_ok_footer(t, cancel, confirm),
+            window,
+            cx,
+            on_close,
+        )
     }
 
-    /// Dimmed backdrop under an overlay's panel; a click dismisses (or closes an open menu first).
     fn scrim(
         &self,
         t: &Theme,
@@ -395,8 +399,7 @@ impl FoloApp {
                     .occlude()
                     .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                         if !this.overlay_presses.admits(ev.click_count) {
-                            cx.stop_propagation();
-                            return;
+                            return cx.stop_propagation();
                         }
                         if this.menu_open.is_some() || this.export_open {
                             this.menu_open = None;
@@ -509,31 +512,212 @@ impl FoloApp {
             &format!("{id}-in"),
         )
     }
+
+    fn toasts_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let toasts: Vec<_> = self
+            .toasts
+            .iter()
+            .map(|x| (x.id, x.tone, x.title.clone(), x.body.clone(), x.action.clone()))
+            .collect();
+        self.toast_focus = toasts.iter().map(|x| x.0).find(|id| {
+            [format!("toast-x-{id}"), format!("toast-act-{id}")]
+                .iter()
+                .any(|k| self.focus.borrow().get(k.as_str()).is_some_and(|f| f.is_focused(window)))
+        });
+        self.toast_stack_focus = ["toast-expand", "toast-dismiss-all"]
+            .iter()
+            .any(|k| self.focus.borrow().get(*k).is_some_and(|f| f.is_focused(window)));
+        let (older, expanded) = (toasts.len().saturating_sub(1), self.toasts_expanded);
+        let toasts: Vec<_> = toasts.into_iter().skip(if expanded { 0 } else { older }).collect();
+        let text_btn =
+            |this: &Self, key: &'static str, label: SharedString, cx: &mut Context<Self>, a: Action| {
+                let el = hstack(0.)
+                    .id(key)
+                    .px(px(6.))
+                    .h(px(22.))
+                    .rounded(px(radius::SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_hover))
+                    .active(|s| s.bg(t.bg_active))
+                    .child(text(ty::SM, t.text_secondary).child(label));
+                this.bind(el, key, radius::SM, window, cx, a).into_any_element()
+            };
+        let mut stack_ctrls = (older > 0).then(|| {
+            let show_label: SharedString = if expanded {
+                "Show latest only".into()
+            } else if older == 1 {
+                "Show 1 earlier".into()
+            } else {
+                format!("Show {older} earlier").into()
+            };
+            (
+                text_btn(
+                    self,
+                    "toast-expand",
+                    show_label,
+                    cx,
+                    act(|this, _, cx| {
+                        this.toasts_expanded = !this.toasts_expanded;
+                        cx.notify();
+                    }),
+                ),
+                text_btn(
+                    self,
+                    "toast-dismiss-all",
+                    "Dismiss all".into(),
+                    cx,
+                    act(|this, _, cx| {
+                        this.toasts.clear();
+                        this.toasts_expanded = false;
+                        cx.notify();
+                    }),
+                ),
+            )
+        });
+        let peeks = (older > 0 && !expanded).then(|| {
+            let edge = |inset: f32, a: f32| {
+                div()
+                    .occlude()
+                    .mx(px(inset))
+                    .h(px(6.))
+                    .rounded_t(px(radius::LG))
+                    .bg(if a < 1. {
+                        crate::theme::over(t.bg_raised, crate::theme::fade(t.bg_app, 1. - a))
+                    } else {
+                        t.bg_raised
+                    })
+                    .border_1()
+                    .border_b_0()
+                    .border_color(t.line_default)
+            };
+            div().flex().flex_col().when(older > 1, |d| d.child(edge(16., 0.6))).child(edge(8., 1.))
+        });
+        let newest = toasts.len().saturating_sub(1);
+        vstack(if peeks.is_some() { 0. } else { 8. })
+            .absolute()
+            .bottom(px(24.))
+            .right(px(24.))
+            .w(px(360.))
+            .children(peeks)
+            .children(toasts.into_iter().enumerate().map(|(i, (id, tone, title, body, action))| {
+                let ctrls = (i == newest).then(|| stack_ctrls.take()).flatten();
+                let action_btn = action.map(|(label, a)| {
+                    self.button(
+                        &format!("toast-act-{id}"),
+                        label,
+                        Btn::Secondary,
+                        None,
+                        window,
+                        cx,
+                        act(move |this, w, cx| {
+                            a(this, w, cx);
+                            this.dismiss_toast(id, cx);
+                        }),
+                    )
+                });
+                let (_, _, dotc) = tone.colors(&t);
+                let icon_path = match tone {
+                    Tone::Success => "icons/circle-check.svg",
+                    Tone::Danger => "icons/circle-x.svg",
+                    Tone::Warning => "icons/triangle-alert.svg",
+                    Tone::Accent => "icons/activity.svg",
+                    _ => "icons/info.svg",
+                };
+                crate::ui::appear(
+                    div()
+                        .id(("toast", id as usize))
+                        .occlude()
+                        .on_hover(cx.listener(move |this, h: &bool, _, _| {
+                            if *h {
+                                this.toast_hover = Some(id);
+                            } else if this.toast_hover == Some(id) {
+                                this.toast_hover = None;
+                            }
+                        }))
+                        .flex()
+                        .flex_col()
+                        .p(px(12.))
+                        .rounded(px(radius::LG))
+                        .bg(t.bg_overlay)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .shadow(t.shadow_lg())
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(div().pt(px(2.)).child(icon(
+                                    icon_path,
+                                    16.,
+                                    if tone == Tone::Neutral { t.text_secondary } else { dotc },
+                                )))
+                                .child(
+                                    vstack(2.)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            text(ty::BASE, t.text_primary)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(title),
+                                        )
+                                        .when_some(body, |d, b| {
+                                            d.child(text(ty::SM, t.text_secondary).child(b))
+                                        }),
+                                )
+                                .child(
+                                    self.icon_button(
+                                        &format!("toast-x-{id}"),
+                                        "icons/x.svg",
+                                        "Dismiss",
+                                        window,
+                                        cx,
+                                        act(move |this, _, cx| this.dismiss_toast(id, cx)),
+                                    )
+                                    .size(px(24.)),
+                                ),
+                        )
+                        .when(action_btn.is_some() || ctrls.is_some(), |d| {
+                            d.child(
+                                hstack(8.)
+                                    .pt(px(8.))
+                                    .pl(px(26.))
+                                    .justify_between()
+                                    .child(div().flex().children(action_btn))
+                                    .children(
+                                        ctrls.map(|(show, dismiss)| hstack(4.).child(show).child(dismiss)),
+                                    ),
+                            )
+                        }),
+                    &format!("toast-in-{id}"),
+                )
+            }))
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::OverlayPresses;
 
-    fn press(p: &mut OverlayPresses, click_count: usize) -> bool {
-        p.pointer(click_count, true);
-        p.admits(click_count)
+    fn press(p: &mut OverlayPresses, n: usize) -> bool {
+        p.pointer(n, true);
+        p.admits(n)
     }
 
-    fn click(p: &mut OverlayPresses, click_count: usize) -> bool {
-        let admitted = press(p, click_count);
-        p.pointer(click_count, false);
-        admitted
+    fn click(p: &mut OverlayPresses, n: usize) -> bool {
+        let ok = press(p, n);
+        p.pointer(n, false);
+        ok
     }
 
     #[test]
-    fn an_overlay_takes_no_more_presses_of_the_click_that_opened_it() {
+    fn overlay_press_guard_tracks_open_close_and_keyboard_opens() {
         let mut p = OverlayPresses::default();
         click(&mut p, 1);
         p.shown(Some("synth"));
-        assert!(!press(&mut p, 2), "the double-click that opened it");
-        assert!(!press(&mut p, 3), "and a triple click");
-        assert!(press(&mut p, 1) && press(&mut p, 2), "a double-click of its own");
+        assert!(!press(&mut p, 2) && !press(&mut p, 3) && press(&mut p, 1) && press(&mut p, 2));
         click(&mut p, 1);
         p.shown(Some("confirm-delete"));
         assert!(!press(&mut p, 2));
@@ -545,10 +729,7 @@ mod tests {
         click(&mut p, 1);
         p.shown(Some("synth"));
         assert!(!press(&mut p, 2) && press(&mut p, 1));
-    }
 
-    #[test]
-    fn the_page_takes_no_more_presses_of_the_click_that_closed_the_last_overlay() {
         let mut p = OverlayPresses::default();
         p.shown(Some("confirm-delete"));
         p.pointer(1, true);
@@ -557,16 +738,20 @@ mod tests {
         p.dispatched(1, true, false);
         p.shown(None);
         p.pointer(2, true);
-        assert!(!p.page_admits(2) && !p.page_admits(3), "the rest of that click");
-        assert!(press(&mut p, 1) && p.page_admits(1), "a click of its own");
-        assert!(p.page_admits(2), "and its own double-click");
+        assert!(
+            !p.page_admits(2)
+                && !p.page_admits(3)
+                && press(&mut p, 1)
+                && p.page_admits(1)
+                && p.page_admits(2)
+        );
         p.shown(Some("synth"));
         p.pointer(1, true);
         p.dispatched(1, true, false);
         p.pointer(1, false);
         p.dispatched(1, false, false);
         p.pointer(2, true);
-        assert!(!p.page_admits(2), "the second press before a frame");
+        assert!(!p.page_admits(2));
         p.shown(None);
         assert!(!p.page_admits(2));
         p.pointer(1, true);
@@ -585,15 +770,12 @@ mod tests {
         p.dispatched(1, false, false);
         p.shown(None);
         assert!(p.page_admits(2));
-    }
 
-    #[test]
-    fn an_overlay_that_no_press_opened_takes_every_press() {
         let mut p = OverlayPresses::default();
         click(&mut p, 1);
         p.shown(None);
         p.shown(Some("palette"));
-        assert!(press(&mut p, 2), "the next press of that click dismisses it");
+        assert!(press(&mut p, 2));
         p.shown(None);
         click(&mut p, 1);
         p.shown(Some("synth"));

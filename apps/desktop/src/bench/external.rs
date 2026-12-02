@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use folo_ui::{AppContext, Context, Focusable, Window};
 use serde::Deserialize;
 
-use super::state::ExternalEntryForm;
+use super::ExternalEntryForm;
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::input::TextInput;
@@ -18,10 +18,8 @@ use crate::ui::Tone;
 
 /// Payloads over 8 MiB of estimated JSON go as an open entry filled in parts (matches Studio).
 pub const PART_BYTES: usize = 8 * 1024 * 1024;
-
 /// Maximum boxes allowed in a single prediction record (matches `folo-server`).
 pub const MAX_BOXES_PER_RECORD: usize = 1000;
-
 /// Maximum length of an external entry's leaderboard name.
 pub const BENCH_NAME_MAX: usize = 80;
 
@@ -77,22 +75,26 @@ pub struct ParsedExternal {
     pub has_scores: bool,
 }
 
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err(format!($($arg)*))
+    };
+}
+
+fn strip_tail<'a>(s: &'a str, tails: &[&str]) -> &'a str {
+    let lower = s.to_ascii_lowercase();
+    tails.iter().find_map(|t| lower.ends_with(t).then(|| &s[..s.len() - t.len()])).unwrap_or(s)
+}
+
 /// Suggests a leaderboard name from a predictions file name (`yolo26n-predictions.json` -> `yolo26n`).
 pub fn suggest_external_name(filename: &str) -> String {
-    let raw = filename.trim();
-    let lower_raw = raw.to_ascii_lowercase();
-    let stem = [".jsonl", ".json"]
-        .iter()
-        .find_map(|ext| lower_raw.ends_with(ext).then(|| &raw[..raw.len() - ext.len()]))
-        .unwrap_or(raw);
-    let lower = stem.to_ascii_lowercase();
-    let trimmed =
-        ["-predictions", "_predictions", " predictions", "-prediction", "_prediction", " prediction"]
-            .iter()
-            .find_map(|sfx| lower.ends_with(sfx).then(|| &stem[..stem.len() - sfx.len()]))
-            .unwrap_or(stem)
-            .trim();
-    if trimmed.is_empty() { "external".to_string() } else { trimmed.chars().take(BENCH_NAME_MAX).collect() }
+    let stem = strip_tail(filename.trim(), &[".jsonl", ".json"]);
+    let trimmed = strip_tail(
+        stem,
+        &["-predictions", "_predictions", " predictions", "-prediction", "_prediction", " prediction"],
+    )
+    .trim();
+    if trimmed.is_empty() { "external".into() } else { trimmed.chars().take(BENCH_NAME_MAX).collect() }
 }
 
 /// Parses a JSON (`{ "predictions": [...] }` or `[...]`) or JSONL predictions file.
@@ -104,25 +106,24 @@ pub fn parse_predictions_text(text: &str) -> Result<ParsedExternal, String> {
     let records: Vec<RawPrediction> = if trimmed.starts_with('[') {
         serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON predictions array: {e}"))?
     } else if trimmed.starts_with('{') {
-        match serde_json::from_str::<RawWrapper>(trimmed) {
-            Ok(wrap) => wrap.predictions,
-            Err(_) => trimmed
+        serde_json::from_str::<RawWrapper>(trimmed).map(|w| w.predictions).or_else(|_| {
+            trimmed
                 .lines()
                 .enumerate()
-                .filter_map(|(line_no, line)| {
+                .filter_map(|(n, line)| {
                     let l = line.trim();
                     (!l.is_empty()).then(|| {
                         serde_json::from_str(l).map_err(|e| {
-                            if line_no == 0 {
+                            if n == 0 {
                                 format!("Expected {{\"predictions\": [...]}}, a JSON array, or JSONL records ({e}).")
                             } else {
-                                format!("Line {}: invalid prediction JSON ({e}).", line_no + 1)
+                                format!("Line {}: invalid prediction JSON ({e}).", n + 1)
                             }
                         })
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?,
-        }
+                .collect()
+        })?
     } else {
         return Err(
             "Expected a JSON object with a \"predictions\" array, a JSON array, or JSONL records.".into()
@@ -137,7 +138,6 @@ fn canonical_bits(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
 
-/// FNV-1a content digest of a record's boxes (matches `crates/folo-server/src/bench/external.rs`).
 fn boxes_digest(boxes: &[BenchDetection], scored: bool) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     let mut eat = |v: u64| {
@@ -172,7 +172,7 @@ pub fn parts_of(
     plan: &BenchPlan,
     max_bytes: usize,
 ) -> Vec<Vec<BenchPrediction>> {
-    let mut order: HashMap<(String, Option<u8>), usize> = HashMap::from([((String::new(), None), 0)]);
+    let mut order = HashMap::from([((String::new(), None), 0usize)]);
     for c in &plan.conditions {
         for &s in &c.severities {
             let next = order.len();
@@ -184,7 +184,7 @@ pub fn parts_of(
         let key = p.condition.as_ref().map_or((String::new(), None), |c| (c.clone(), p.severity));
         passes.entry(key).or_default().push(p.clone());
     }
-    let mut keys: Vec<(String, Option<u8>)> = passes.keys().cloned().collect();
+    let mut keys: Vec<_> = passes.keys().cloned().collect();
     let fallback = order.len();
     keys.sort_by(|a, b| {
         order
@@ -218,12 +218,7 @@ pub fn validate_box_scores(predictions: &[BenchPrediction]) -> Result<(), String
     for (i, p) in predictions.iter().enumerate() {
         for (bi, b) in p.boxes.iter().enumerate() {
             if !b.score.is_finite() || !(0.0..=1.0).contains(&b.score) {
-                return Err(format!(
-                    "Record {}, box {}: score {} must be between 0 and 1.",
-                    i + 1,
-                    bi + 1,
-                    b.score
-                ));
+                bail!("Record {}, box {}: score {} must be between 0 and 1.", i + 1, bi + 1, b.score);
             }
         }
     }
@@ -239,23 +234,21 @@ fn validate_record_condition(
 ) -> Result<(Option<String>, Option<u8>), String> {
     match (cond, sev) {
         (None, None) => Ok((None, None)),
-        (None, Some(_)) => Err(format!("Record {idx}: \"severity\" without a \"condition\".")),
-        (Some(c), None) => Err(format!("Record {idx}: condition \"{c}\" needs a \"severity\".")),
+        (None, Some(_)) => bail!("Record {idx}: \"severity\" without a \"condition\"."),
+        (Some(c), None) => bail!("Record {idx}: condition \"{c}\" needs a \"severity\"."),
         (Some(c), Some(s)) => {
             if !catalog_ids.is_empty() && !catalog_ids.iter().any(|x| x == &c) {
-                return Err(format!("Record {idx}: unknown condition \"{c}\"."));
+                bail!("Record {idx}: unknown condition \"{c}\".");
             }
             let sevs = planned
                 .get(c.as_str())
                 .ok_or_else(|| format!("Record {idx}: \"{c}\" is not in this benchmark's plan."))?;
             if !(1..=BENCH_SEVERITIES as i64).contains(&s) {
-                return Err(format!(
-                    "Record {idx}: \"severity\" must be a whole number from 1 to {BENCH_SEVERITIES}."
-                ));
+                bail!("Record {idx}: \"severity\" must be a whole number from 1 to {BENCH_SEVERITIES}.");
             }
             let s_u8 = s as u8;
             if !sevs.contains(&s_u8) {
-                return Err(format!("Record {idx}: \"{c}\" runs at severities {sevs:?}, not {s_u8}."));
+                bail!("Record {idx}: \"{c}\" runs at severities {sevs:?}, not {s_u8}.");
             }
             Ok((Some(c), Some(s_u8)))
         }
@@ -269,34 +262,25 @@ fn validate_record_boxes(
     scored: bool,
 ) -> Result<Vec<BenchDetection>, String> {
     if raw.len() > MAX_BOXES_PER_RECORD {
-        return Err(format!(
-            "Record {idx}: {} boxes (at most {MAX_BOXES_PER_RECORD} per record).",
-            raw.len()
-        ));
+        bail!("Record {idx}: {} boxes (at most {MAX_BOXES_PER_RECORD} per record).", raw.len());
     }
     raw.into_iter()
         .enumerate()
         .map(|(bi, b)| {
             let bidx = bi + 1;
             if b.class < 0 || (b.class as usize) >= classes {
-                return Err(format!(
-                    "Record {idx}, box {bidx}: class {} is outside 0..={}.",
-                    b.class,
-                    classes.saturating_sub(1)
-                ));
+                bail!("Record {idx}, box {bidx}: class {} is outside 0..={}.", b.class, classes.saturating_sub(1));
             }
             let (x1, y1, x2, y2) = (b.x1 as f32, b.y1 as f32, b.x2 as f32, b.y2 as f32);
             if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
-                return Err(format!("Record {idx}, box {bidx}: coordinates must be finite numbers."));
+                bail!("Record {idx}, box {bidx}: coordinates must be finite numbers.");
             }
             if x2 < x1 || y2 < y1 {
-                return Err(format!(
-                    "Record {idx}, box {bidx}: x2 ({x2}) or y2 ({y2}) is less than x1 ({x1}) or y1 ({y1}). Boxes use corners (x1, y1, x2, y2), not x, y, width, height."
-                ));
+                bail!("Record {idx}, box {bidx}: x2 ({x2}) or y2 ({y2}) is less than x1 ({x1}) or y1 ({y1}). Boxes use corners (x1, y1, x2, y2), not x, y, width, height.");
             }
             let score = b.score.unwrap_or(1.0) as f32;
             if scored && (!score.is_finite() || !(0.0..=1.0).contains(&score)) {
-                return Err(format!("Record {idx}, box {bidx}: score must be between 0 and 1."));
+                bail!("Record {idx}, box {bidx}: score must be between 0 and 1.");
             }
             Ok(BenchDetection { class: b.class as u32, score, x1, y1, x2, y2 })
         })
@@ -318,28 +302,27 @@ pub fn check_predictions(
     let planned: HashMap<&str, &[u8]> =
         bench.plan.conditions.iter().map(|c| (c.condition.as_str(), c.severities.as_slice())).collect();
     let (classes, mut total_boxes) = (bench.classes.len(), 0usize);
-    let mut seen = HashMap::new();
-    let mut clean: HashSet<String> = HashSet::new();
-    let mut under: HashMap<String, HashMap<u8, HashSet<String>>> = HashMap::new();
-    let mut out = Vec::with_capacity(parsed.records.len());
+    let (mut seen, mut clean, mut under, mut out) = (
+        HashMap::new(),
+        HashSet::new(),
+        HashMap::<String, HashMap<u8, HashSet<String>>>::new(),
+        Vec::with_capacity(parsed.records.len()),
+    );
 
     for (i, rec) in parsed.records.into_iter().enumerate() {
         let idx = i + 1;
         if rec.image.trim().is_empty() {
-            return Err(format!("Record {idx}: \"image\" must be a non-empty image id."));
+            bail!("Record {idx}: \"image\" must be a non-empty image id.");
         }
         if known.as_ref().is_some_and(|k| !k.contains(rec.image.as_str())) {
-            return Err(format!("Record {idx}: this benchmark has no image \"{}\".", rec.image));
+            bail!("Record {idx}: this benchmark has no image \"{}\".", rec.image);
         }
         let (cond, sev) = validate_record_condition(idx, rec.condition, rec.severity, &planned, catalog_ids)?;
         let boxes = validate_record_boxes(idx, rec.boxes, classes, scored)?;
         let (key, hash) = ((rec.image.clone(), cond.clone(), sev), boxes_digest(&boxes, scored));
         if let Some(&(first, prev_hash)) = seen.get(&key) {
             if prev_hash != hash {
-                return Err(format!(
-                    "Record {idx} repeats record {first} (image \"{}\") with different boxes.",
-                    rec.image
-                ));
+                bail!("Record {idx} repeats record {first} (image \"{}\") with different boxes.", rec.image);
             }
             continue;
         }
@@ -353,37 +336,34 @@ pub fn check_predictions(
         out.push(BenchPrediction { image: rec.image, condition: cond, severity: sev, boxes });
     }
 
-    let expected_images: Vec<&str> = match image_ids {
+    let expected: Vec<&str> = match image_ids {
         Some(ids) => ids.iter().map(String::as_str).collect(),
         None => clean.iter().map(String::as_str).collect(),
     };
-    if expected_images.is_empty() {
+    if expected.is_empty() {
         return Err(
             "No unchanged-image records found: every image must be answered without a condition.".into()
         );
     }
-    let missing_clean: Vec<&str> =
-        expected_images.iter().copied().filter(|id| !clean.contains(*id)).collect();
+    let missing_clean: Vec<&str> = expected.iter().copied().filter(|id| !clean.contains(*id)).collect();
     if !missing_clean.is_empty() {
         let more = if missing_clean.len() > 1 {
             format!(" (and {} more)", missing_clean.len() - 1)
         } else {
             String::new()
         };
-        return Err(format!(
+        bail!(
             "Image \"{}\" has no unchanged record{more}: every image must be answered (with empty \"boxes\" when nothing was found).",
             missing_clean[0]
-        ));
+        );
     }
     for (cond, by_sev) in &under {
         for &s in planned.get(cond.as_str()).copied().unwrap_or(&[]) {
             let got = by_sev.get(&s);
-            if let Some(gap) =
-                expected_images.iter().copied().find(|id| !got.is_some_and(|m| m.contains(*id)))
-            {
-                return Err(format!(
+            if let Some(gap) = expected.iter().copied().find(|id| !got.is_some_and(|m| m.contains(*id))) {
+                bail!(
                     "Condition \"{cond}\" is incomplete: image \"{gap}\" at severity {s} is missing. Answer every image at every planned severity or leave the condition out."
-                ));
+                );
             }
         }
     }
@@ -394,16 +374,23 @@ pub fn check_predictions(
     } else {
         0
     };
-    let summary = ExternalSummary {
-        images: expected_images.len(),
-        conditions,
-        missing_conditions,
-        boxes: total_boxes,
-        has_scores: parsed.has_scores,
-        record_count: out.len(),
-        parts_count,
-    };
-    Ok(CheckedExternal { predictions: Arc::new(out), summary, checked_scored: scored })
+    Ok(CheckedExternal {
+        summary: ExternalSummary {
+            images: expected.len(),
+            conditions,
+            missing_conditions,
+            boxes: total_boxes,
+            has_scores: parsed.has_scores,
+            record_count: out.len(),
+            parts_count,
+        },
+        predictions: Arc::new(out),
+        checked_scored: scored,
+    })
+}
+
+fn is_transient(e: &ApiError) -> bool {
+    e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500)
 }
 
 /// Uploads validated external predictions in one request or pass-by-pass parts.
@@ -419,63 +406,52 @@ pub fn upload_external_predictions(
     cancel: &AtomicBool,
 ) -> ApiResult<BenchEntry> {
     let cancelled = || cancel.load(Ordering::Relaxed);
-    let cancelled_err = || ApiError::new("cancelled", "Import cancelled.");
-    let start_req = |open: bool, preds: Vec<BenchPrediction>| StartBenchEntry {
+    let check_cancel =
+        || (!cancelled()).then_some(()).ok_or_else(|| ApiError::new("cancelled", "Import cancelled."));
+    let start_req = |open, preds| StartBenchEntry {
         contestant: BenchContestantSpec::External { scored, open, predictions: preds },
         name: Some(name.clone()),
         max_images: None,
         conditions: None,
     };
-    if cancelled() {
-        return Err(cancelled_err());
-    }
+    check_cancel()?;
     if estimate_prediction_bytes(predictions) <= max_bytes {
         let entry = api.start_bench_entry(bench_id, &start_req(false, predictions.to_vec()))?;
-        if cancelled() {
+        if let Err(e) = check_cancel() {
             let _ = api.delete_bench_entry(bench_id, &entry.id);
-            return Err(cancelled_err());
+            return Err(e);
         }
         return Ok(entry);
     }
     let parts = parts_of(predictions, plan, max_bytes);
     let eid = api.start_bench_entry(bench_id, &start_req(true, Vec::new()))?.id;
-    let retry_once = |f: &dyn Fn() -> ApiResult<()>| match f() {
-        Ok(()) => Ok(()),
-        Err(e) if !cancelled() && (e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500)) => {
-            f()
-        }
-        Err(e) => Err(e),
-    };
     let result: ApiResult<BenchEntry> = (|| {
         for part in parts {
-            if cancelled() {
-                return Err(cancelled_err());
-            }
+            check_cancel()?;
             let body = BenchPredictions { predictions: part };
-            retry_once(&|| api.send_bench_predictions(bench_id, &eid, &body).map(|_| ()))?;
+            let send = || api.send_bench_predictions(bench_id, &eid, &body).map(|_| ());
+            match send() {
+                Ok(()) => {}
+                Err(e) if !cancelled() && is_transient(&e) => send()?,
+                Err(e) => return Err(e),
+            }
         }
-        if cancelled() {
-            return Err(cancelled_err());
-        }
+        check_cancel()?;
         let done = match api.finish_bench_entry(bench_id, &eid) {
             Ok(done) => done,
-            Err(e)
-                if !cancelled() && (e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500)) =>
-            {
-                match api.finish_bench_entry(bench_id, &eid) {
-                    Ok(done) => done,
-                    Err(e2) if e2.code == "bench_entry_not_open" => {
-                        let cur = api.bench_entry(bench_id, &eid)?;
-                        if cur.status == BenchEntryStatus::Done { cur } else { return Err(e2) }
-                    }
-                    Err(e2) => return Err(e2),
+            Err(e) if !cancelled() && is_transient(&e) => match api.finish_bench_entry(bench_id, &eid) {
+                Ok(done) => done,
+                Err(e2) if e2.code == "bench_entry_not_open" => {
+                    let cur = api.bench_entry(bench_id, &eid)?;
+                    if cur.status == BenchEntryStatus::Done { cur } else { return Err(e2) }
                 }
-            }
+                Err(e2) => return Err(e2),
+            },
             Err(e) => return Err(e),
         };
-        if cancelled() {
+        if let Err(e) = check_cancel() {
             let _ = api.delete_bench_entry(bench_id, &eid);
-            return Err(cancelled_err());
+            return Err(e);
         }
         Ok(done)
     })();
@@ -491,14 +467,13 @@ impl FoloApp {
     pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.bench.form_seq += 1;
         let file_path = cx.new(|cx| TextInput::new("Path to predictions .json or .jsonl", cx));
-        let name = cx.new(|cx| TextInput::new("e.g. yolo26n", cx));
         let fh = file_path.read(cx).focus_handle(cx);
         self.bench.external = Some(ExternalEntryForm {
             bench: bench_id.to_string(),
             seq: self.bench.form_seq,
             file_path,
             checked_path: None,
-            name,
+            name: cx.new(|cx| TextInput::new("e.g. yolo26n", cx)),
             suggested_name: None,
             scored: true,
             scored_edited: false,
@@ -556,14 +531,10 @@ impl FoloApp {
             .unwrap_or_else(|| bench.plan.conditions.iter().map(|c| c.condition.clone()).collect());
         self.bench.form_seq += 1;
         let seq = self.bench.form_seq;
-        let f = self.bench.external.as_mut().unwrap();
-        f.seq = seq;
-        f.reading = true;
-        f.checked_path = Some(path.to_string_lossy().trim().to_string());
-        f.check = None;
-        f.error = None;
         let fname = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        f.file_name = Some(fname.clone());
+        let f = self.bench.external.as_mut().unwrap();
+        (f.seq, f.reading, f.checked_path, f.check, f.error, f.file_name) =
+            (seq, true, Some(path.to_string_lossy().trim().to_string()), None, None, Some(fname.clone()));
         let (scored, scored_edited) = (f.scored, f.scored_edited);
         cx.notify();
         self.fetch(
@@ -593,15 +564,17 @@ impl FoloApp {
                     Ok(p) => p,
                     Err(msg) => return Ok((len, Err(msg))),
                 };
-                let effective_scored = if scored_edited { scored } else { parsed.has_scores };
-                let checked = check_predictions(
-                    parsed,
-                    &bench,
-                    ok_ids.then_some(ids.as_slice()),
-                    &catalog_ids,
-                    effective_scored,
-                );
-                Ok((len, checked))
+                let eff_scored = if scored_edited { scored } else { parsed.has_scores };
+                Ok((
+                    len,
+                    check_predictions(
+                        parsed,
+                        &bench,
+                        ok_ids.then_some(ids.as_slice()),
+                        &catalog_ids,
+                        eff_scored,
+                    ),
+                ))
             },
             move |this, r, cx| {
                 let Some(f) = this.bench.external.as_mut().filter(|f| f.seq == seq) else { return };
@@ -613,10 +586,10 @@ impl FoloApp {
                             if !f.scored_edited {
                                 f.scored = ok.summary.has_scores;
                             }
-                            let cur_name = f.name.read(cx).text().trim().to_string();
-                            let can_replace =
-                                cur_name.is_empty() || f.suggested_name.as_deref() == Some(cur_name.as_str());
-                            if can_replace && !fname.is_empty() {
+                            let cur = f.name.read(cx).text().trim().to_string();
+                            if (cur.is_empty() || f.suggested_name.as_deref() == Some(cur.as_str()))
+                                && !fname.is_empty()
+                            {
                                 let suggested = suggest_external_name(&fname);
                                 f.name.update(cx, |i, cx| i.set_text(&suggested, cx));
                                 f.suggested_name = Some(suggested);
@@ -638,11 +611,10 @@ impl FoloApp {
         };
         if path.is_empty() {
             if let Some(f) = self.bench.external.as_mut() {
-                f.checked_path = None;
-                f.check = Some(Err("Choose or paste a path to a predictions JSON/JSONL file.".into()));
+                (f.checked_path, f.check) =
+                    (None, Some(Err("Choose or paste a path to a predictions JSON/JSONL file.".into())));
             }
-            cx.notify();
-            return;
+            return cx.notify();
         }
         self.load_external_file_path(PathBuf::from(path), cx);
     }
@@ -650,79 +622,70 @@ impl FoloApp {
     /// Updates whether the external entry uses confidences, re-validating when enabling on a checked file.
     pub fn set_external_scored(&mut self, scored: bool, cx: &mut Context<Self>) {
         let should_recheck = {
-            let Some(f) = self.bench.external.as_mut() else { return };
-            if f.submitting {
-                return;
-            }
+            let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting) else { return };
             let was_scored = std::mem::replace(&mut f.scored, scored);
-            f.scored_edited = true;
-            f.error = None;
-            let cur_path = f.file_path.read(cx).text().trim().to_string();
-            let same_checked =
-                !cur_path.is_empty() && f.checked_path.as_deref().map(str::trim) == Some(cur_path.as_str());
-            if scored && !was_scored && same_checked {
+            (f.scored_edited, f.error) = (true, None);
+            let cur = f.file_path.read(cx).text().trim().to_string();
+            if scored
+                && !was_scored
+                && !cur.is_empty()
+                && f.checked_path.as_deref().map(str::trim) == Some(cur.as_str())
+            {
                 true
             } else {
                 if scored
-                    && let Some(Ok(checked)) = f.check.as_ref()
-                    && let Err(msg) = validate_box_scores(&checked.predictions)
+                    && let Some(Ok(c)) = f.check.as_ref()
+                    && let Err(msg) = validate_box_scores(&c.predictions)
                 {
                     f.error = Some(ApiError::new("invalid_body", msg));
                 }
                 false
             }
         };
-        if should_recheck {
-            self.check_typed_external_file(cx);
-        } else {
-            cx.notify();
-        }
+        if should_recheck { self.check_typed_external_file(cx) } else { cx.notify() }
     }
 
     /// Submits the validated External Predictions entry to `/api/bench`.
     pub fn submit_external_entry(&mut self, cx: &mut Context<Self>) {
-        let refuse = |f: &mut ExternalEntryForm, msg: String, cx: &mut Context<Self>| {
-            f.error = Some(ApiError::new("invalid_body", msg));
-            cx.notify();
+        let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting && !f.reading) else { return };
+        let validated = (|| -> Result<(String, Arc<Vec<BenchPrediction>>), String> {
+            let cur = f.file_path.read(cx).text().trim().to_string();
+            if f.checked_path.as_deref().map(str::trim) != Some(cur.as_str()) {
+                return Err("The file path changed — click Check file before scoring.".into());
+            }
+            let name = f.name.read(cx).text().trim().to_string();
+            if name.is_empty() {
+                return Err("Enter a name for the leaderboard.".into());
+            }
+            if name.chars().count() > BENCH_NAME_MAX {
+                bail!("Name must be at most {BENCH_NAME_MAX} characters.");
+            }
+            let Some(Ok(checked)) = f.check.as_ref() else {
+                return Err("Choose and validate a predictions file first.".into());
+            };
+            if f.scored && !checked.checked_scored {
+                return Err(
+                    "Confidences were enabled after checking — click Check file to re-validate.".into()
+                );
+            }
+            if f.scored {
+                validate_box_scores(&checked.predictions)?;
+            }
+            Ok((name, checked.predictions.clone()))
+        })();
+        let (name, preds) = match validated {
+            Ok(v) => v,
+            Err(msg) => {
+                f.error = Some(ApiError::new("invalid_body", msg));
+                return cx.notify();
+            }
         };
-        let Some(f) = self.bench.external.as_mut() else { return };
-        if f.submitting || f.reading {
-            return;
-        }
-        let cur_path = f.file_path.read(cx).text().trim().to_string();
-        if f.checked_path.as_deref().map(str::trim) != Some(cur_path.as_str()) {
-            return refuse(f, "The file path changed — click Check file before scoring.".into(), cx);
-        }
-        let name = f.name.read(cx).text().trim().to_string();
-        if name.is_empty() {
-            return refuse(f, "Enter a name for the leaderboard.".into(), cx);
-        }
-        if name.chars().count() > BENCH_NAME_MAX {
-            return refuse(f, format!("Name must be at most {BENCH_NAME_MAX} characters."), cx);
-        }
-        let Some(Ok(checked)) = f.check.as_ref() else {
-            return refuse(f, "Choose and validate a predictions file first.".into(), cx);
-        };
-        if f.scored && !checked.checked_scored {
-            return refuse(
-                f,
-                "Confidences were enabled after checking — click Check file to re-validate.".into(),
-                cx,
-            );
-        }
-        if f.scored
-            && let Err(msg) = validate_box_scores(&checked.predictions)
-        {
-            return refuse(f, msg, cx);
-        }
-        let (bid, seq, scored, preds) = (f.bench.clone(), f.seq, f.scored, checked.predictions.clone());
+        let (bid, seq, scored) = (f.bench.clone(), f.seq, f.scored);
         let Some(plan) = self.bench_by_id(&bid).map(|b| b.plan.clone()) else { return };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         let f = self.bench.external.as_mut().unwrap();
-        f.submitting = true;
-        f.cancel = Some(cancel);
-        f.error = None;
+        (f.submitting, f.cancel, f.error) = (true, Some(cancel), None);
         let (since, bid_req) = (self.bench.ev_seq, bid.clone());
         self.fetch(
             cx,
@@ -733,13 +696,14 @@ impl FoloApp {
             },
             move |this, r, cx| {
                 let Some(f) = this.bench.external.as_mut().filter(|f| f.seq == seq) else { return };
-                f.submitting = false;
-                f.cancel = None;
+                (f.submitting, f.cancel) = (false, None);
                 match r {
                     Ok(entry) => {
                         if entry.status == BenchEntryStatus::Done {
-                            let label = entry.name.clone();
-                            let detail = entry.score.as_ref().map(|s| format!("Score {:.1}", s.total).into());
+                            let (label, detail) = (
+                                entry.name.clone(),
+                                entry.score.as_ref().map(|s| format!("Score {:.1}", s.total).into()),
+                            );
                             this.bench.external = None;
                             this.toast(Tone::Success, format!("{label} scored"), detail, cx);
                         } else {
@@ -764,5 +728,101 @@ impl FoloApp {
             },
         );
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::api::mock::MockBackend;
+    use crate::app::test_helpers::delegate_backend_core;
+
+    struct CancelDuringFinishBackend {
+        inner: MockBackend,
+        cancel: Arc<AtomicBool>,
+        delete_calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for CancelDuringFinishBackend {
+        delegate_backend_core!();
+        fn health(&self) -> ApiResult<Health> {
+            self.inner.health()
+        }
+        fn system(&self) -> ApiResult<SystemResponse> {
+            self.inner.system()
+        }
+        fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult> {
+            self.inner.export_model(id, fmt)
+        }
+        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> {
+            self.inner.start_bench_entry(id, req)
+        }
+        fn send_bench_predictions(
+            &self,
+            id: &str,
+            entry_id: &str,
+            req: &BenchPredictions,
+        ) -> ApiResult<BenchEntry> {
+            self.inner.send_bench_predictions(id, entry_id, req)
+        }
+        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
+            let done = self.inner.finish_bench_entry(id, entry_id)?;
+            self.cancel.store(true, Ordering::Relaxed);
+            Ok(done)
+        }
+        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
+            self.inner.stop_bench_entry(id, entry_id)
+        }
+        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> {
+            if self.delete_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(ApiError {
+                    status: Some(503),
+                    ..ApiError::new("server_unreachable", "Transient delete failure")
+                });
+            }
+            self.inner.delete_bench_entry(id, entry_id)
+        }
+    }
+
+    #[test]
+    fn multipart_cancel_during_finish_retries_delete_on_transient_failure() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let backend = CancelDuringFinishBackend {
+            inner: MockBackend::new(4200, true),
+            cancel: cancel.clone(),
+            delete_calls: delete_calls.clone(),
+        };
+        let bench = backend.inner.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();
+        let imgs = backend.inner.bench_images(&bench.id, 0, 1000, None).unwrap().images;
+        let preds: Vec<_> = imgs
+            .iter()
+            .map(|im| BenchPrediction {
+                image: im.id.clone(),
+                condition: None,
+                severity: None,
+                boxes: vec![BenchDetection { class: 0, score: 0.85, x1: 8.0, y1: 8.0, x2: 32.0, y2: 32.0 }],
+            })
+            .collect();
+        assert!(parts_of(&preds, &bench.plan, 256).len() > 1);
+
+        let err = upload_external_predictions(
+            &backend,
+            &bench.id,
+            "cancel-during-finish".into(),
+            true,
+            &bench.plan,
+            &preds,
+            256,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(delete_calls.load(Ordering::Relaxed), 2);
+        assert!(
+            backend.inner.bench_entries(&bench.id).unwrap().iter().all(|e| e.name != "cancel-during-finish")
+        );
     }
 }

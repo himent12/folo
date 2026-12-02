@@ -1,10 +1,6 @@
 //! The image inspector over a dataset grid: image with labels (and run predictions),
 //! zoom/pan, box/label toggles, click-to-zoom labels, Playground handoff, and stepping.
 
-mod header;
-mod sidebar;
-mod stage;
-
 use folo_ui::{
     AnyElement, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
     Styled, Window, div, px,
@@ -16,6 +12,7 @@ use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
+use super::inspector_ui::interrupt_stage_drag;
 use super::{fill_layer, hstack, overlay_panel};
 
 /// Computes `(zoom, pan)` to center and frame `box_xyxy` inside `bounds` (~45% fit, clamped `1.5×..=8×`).
@@ -46,16 +43,13 @@ impl FoloApp {
     pub(super) fn reset_inspector_view(&mut self, clear_hover: bool) {
         let mut was_dragging = false;
         if let Some(i) = self.inspector.as_mut() {
-            i.zoom = 1.0;
-            i.pan = (0., 0.);
+            (i.zoom, i.pan, i.focused_box) = (1.0, (0., 0.), None);
             was_dragging = i.drag_from.take().is_some();
-            i.focused_box = None;
             if clear_hover {
-                i.hover_box = None;
-                i.hover_from_stage = false;
+                (i.hover_box, i.hover_from_stage) = (None, false);
             }
         }
-        stage::interrupt_stage_drag(was_dragging);
+        interrupt_stage_drag(was_dragging);
     }
 
     fn land_inspector(&mut self, cx: &mut Context<Self>) {
@@ -75,8 +69,7 @@ impl FoloApp {
             {
                 let image = image.clone();
                 let i = self.inspector.as_mut().unwrap();
-                i.want = Some(image);
-                i.shown = None;
+                (i.want, i.shown) = (Some(image), None);
             }
         }
         let Some((ds, want)) =
@@ -105,8 +98,7 @@ impl FoloApp {
             (None, None) => 0,
         };
         if let Some(i) = self.inspector.as_mut() {
-            i.index = index;
-            i.want = None;
+            (i.index, i.want) = (index, None);
         }
     }
 
@@ -183,7 +175,7 @@ impl FoloApp {
             .image(&ds_id, &meta.id, ImgKind::Full, cx)
             .or_else(|| self.image(&ds_id, &meta.id, ImgKind::Thumb, cx));
         let dims = (meta.width as f32, meta.height as f32);
-        let make_box = |idx: usize, class: u32, (x1, y1, x2, y2), score: Option<f32>, truth: bool| DrawBox {
+        let make_box = |idx, class, (x1, y1, x2, y2), score, truth| DrawBox {
             label: classes.get(class as usize).cloned().map(Into::into),
             score,
             highlight: hover == Some(idx),
@@ -239,9 +231,10 @@ impl FoloApp {
             window,
             cx,
         );
-        let counter = match sample_set.as_ref().and_then(|(epoch, _, samples)| {
-            Some((samples.iter().position(|x| x.image_id == meta.id)?, samples.len(), *epoch))
-        }) {
+        let counter = match sample_set
+            .as_ref()
+            .and_then(|(ep, _, ss)| Some((ss.iter().position(|x| x.image_id == meta.id)?, ss.len(), *ep)))
+        {
             Some((at, len, epoch)) => format!("Sample {} of {len} · epoch {epoch}", at + 1),
             None => format!("{} of {}", int(index as u64 + 1), int(n as u64)),
         };
@@ -249,7 +242,7 @@ impl FoloApp {
             &t,
             &ds_id,
             &meta.id,
-            sample_ctx.as_ref().map(|(run, _)| run.as_str()),
+            sample_ctx.as_ref().map(|(r, _)| r.as_str()),
             counter,
             window,
             cx,
@@ -281,9 +274,9 @@ impl FoloApp {
                         .border_color(t.line_default)
                         .shadow(t.shadow_lg())
                         .overflow_hidden()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            this.inspector_key_down(ev, cx);
-                        }))
+                        .on_key_down(
+                            cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx)),
+                        )
                         .child(self.inspector_focus_guard())
                         .child(header)
                         .child(div().flex_1().min_h_0().flex().child(stage).child(side)),
@@ -310,9 +303,7 @@ impl FoloApp {
         fill_layer()
             .id("inspector")
             .track_focus(&self.inspector_focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.inspector_key_down(ev, cx);
-            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx)))
             .child(self.inspector_focus_guard())
     }
 
@@ -384,8 +375,8 @@ impl FoloApp {
         if mods.control || mods.alt || mods.platform {
             return;
         }
-        let zoomed = self.inspector.as_ref().is_some_and(|i| i.zoom > 1.0);
-        let d = if mods.shift { 128. } else { 32. };
+        let (zoomed, d) =
+            (self.inspector.as_ref().is_some_and(|i| i.zoom > 1.0), if mods.shift { 128. } else { 32. });
         let pan = |this: &mut Self, dx: f32, dy: f32| {
             let dims = this
                 .inspector
@@ -403,7 +394,7 @@ impl FoloApp {
                 was_dragging = i.drag_from.take().is_some();
                 i.focused_box = None;
             }
-            stage::interrupt_stage_drag(was_dragging);
+            interrupt_stage_drag(was_dragging);
         };
         match ev.keystroke.key.as_str() {
             "left" if zoomed => pan(self, d, 0.),
@@ -428,9 +419,7 @@ impl FoloApp {
         if let Some(i) = self.inspector.as_mut() {
             i.boxes = !i.boxes;
             if !i.boxes {
-                i.hover_box = None;
-                i.hover_from_stage = false;
-                i.focused_box = None;
+                (i.hover_box, i.hover_from_stage, i.focused_box) = (None, false, None);
             }
             cx.notify();
         }
@@ -439,12 +428,7 @@ impl FoloApp {
     /// Toggles label chips on bounding boxes in the inspector (`L`).
     pub fn toggle_inspector_labels(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.inspector.as_mut() {
-            if !i.boxes {
-                i.boxes = true;
-                i.labels = true;
-            } else {
-                i.labels = !i.labels;
-            }
+            (i.boxes, i.labels) = if !i.boxes { (true, true) } else { (true, !i.labels) };
             cx.notify();
         }
     }
@@ -459,17 +443,12 @@ impl FoloApp {
     ) {
         let bounds = self.insp_view.get();
         let Some(insp) = self.inspector.as_mut() else { return };
-        stage::interrupt_stage_drag(insp.drag_from.take().is_some());
+        interrupt_stage_drag(insp.drag_from.take().is_some());
         insp.hover_from_stage = false;
         if insp.focused_box == Some(box_idx) && insp.zoom > 1.0 {
-            insp.zoom = 1.0;
-            insp.pan = (0., 0.);
-            insp.focused_box = None;
-            insp.hover_box = Some(box_idx);
+            (insp.zoom, insp.pan, insp.focused_box, insp.hover_box) = (1.0, (0., 0.), None, Some(box_idx));
         } else {
-            insp.boxes = true;
-            insp.hover_box = Some(box_idx);
-            insp.focused_box = Some(box_idx);
+            (insp.boxes, insp.hover_box, insp.focused_box) = (true, Some(box_idx), Some(box_idx));
             if let Some(b) = bounds {
                 (insp.zoom, insp.pan) = focus_box_transform(b, dims, coords);
             }
@@ -477,10 +456,11 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// Steps the inspector backward (`-1`) or forward (`+1`) through samples or filtered images.
     pub fn step_inspector(&mut self, d: i32, cx: &mut Context<Self>) {
         self.land_inspector(cx);
         let next_sample = self.inspector.as_ref().and_then(|i| {
-            let samples: &[crate::api::Sample] = match i.sample_snapshot.as_ref() {
+            let samples = match i.sample_snapshot.as_ref() {
                 Some(snap) => snap.samples.as_slice(),
                 None => self.store.samples.get(&i.sample.as_ref()?.0)?.ready()?.samples.as_slice(),
             };
@@ -494,12 +474,10 @@ impl FoloApp {
         });
         if let Some(id) = next_sample {
             if let Some(i) = self.inspector.as_mut() {
-                i.want = Some(id);
-                i.shown = None;
+                (i.want, i.shown) = (Some(id), None);
             }
             self.reset_inspector_view(true);
-            cx.notify();
-            return;
+            return cx.notify();
         }
         let next_step = self.inspector.as_ref().and_then(|i| {
             let n = self.filtered_indices(&i.dataset).len();
@@ -523,12 +501,13 @@ impl FoloApp {
         }
     }
 
+    /// Multiplies the inspector zoom factor by `f`.
     pub fn zoom_by(&mut self, f: f32, cx: &mut Context<Self>) {
         if let Some(i) = self.inspector.as_mut() {
             (i.zoom, i.pan) = crate::viz::zoom_step(i.zoom, i.pan, f);
             let was_dragging = i.drag_from.take().is_some();
             i.focused_box = None;
-            stage::interrupt_stage_drag(was_dragging);
+            interrupt_stage_drag(was_dragging);
             cx.notify();
         }
     }
@@ -537,34 +516,31 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use super::focus_box_transform;
-    use crate::viz::{Fit, to_image};
-    use folo_ui::{Bounds, point, px, size};
+    use crate::app::tests::{drive, open};
+    use crate::viz::{Fit, image_rect, to_image};
+    use folo_ui::{
+        Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
+        Point, point, px, size,
+    };
 
     #[test]
     fn focus_box_transform_centers_and_clamps_zoom() {
         let bounds = Bounds::new(point(px(24.), px(24.)), size(px(800.), px(600.)));
         let dims = (640., 480.);
         let (z, pan) = focus_box_transform(bounds, dims, (160., 140., 260., 220.));
-        assert!((1.5..=8.0).contains(&z), "zoom={z}");
-        let center_pt =
+        assert!((1.5..=8.0).contains(&z));
+        let center =
             point(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y + bounds.size.height * 0.5);
-        let (ix, iy) = to_image(bounds, dims, Fit::Contain, z, pan, center_pt);
-        assert!((ix - 210.).abs() < 0.5 && (iy - 180.).abs() < 0.5, "mapped=({ix}, {iy})");
+        let (ix, iy) = to_image(bounds, dims, Fit::Contain, z, pan, center);
+        assert!((ix - 210.).abs() < 0.5 && (iy - 180.).abs() < 0.5);
         assert_eq!(focus_box_transform(bounds, dims, (318., 238., 322., 242.)).0, 8.0);
-        let (z_huge, pan_huge) = focus_box_transform(bounds, dims, (0., 0., 640., 480.));
-        assert!(z_huge == 1.5 && pan_huge.0.abs() < 0.01 && pan_huge.1.abs() < 0.01);
+        let (zh, ph) = focus_box_transform(bounds, dims, (0., 0., 640., 480.));
+        assert!(zh == 1.5 && ph.0.abs() < 0.01 && ph.1.abs() < 0.01);
         assert_eq!(focus_box_transform(bounds, (0., 480.), (0., 0., 10., 10.)), (1.0, (0., 0.)));
     }
 
     #[test]
     fn clicking_stage_box_zooms_and_toggles_fit_while_drag_pans() {
-        use crate::app::tests::{drive, open};
-        use crate::viz::{Fit, image_rect};
-        use folo_ui::{
-            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
-            Point, point, px,
-        };
-
         let (mut app, window) = open();
         let ds_id = drive(&mut app, window, |this, w, cx| {
             let ds = this.store.datasets.ready().unwrap()[0].clone();
@@ -580,9 +556,8 @@ mod tests {
             drive(app, window, |this, _, _| {
                 let insp = this.inspector.as_ref().unwrap();
                 let (z, p) = zoom_override.unwrap_or((insp.zoom, insp.pan));
-                let img = this.filtered_image(&ds_id, 0).expect("dataset image loaded");
-                let b = &img.boxes[0];
-                let view = this.insp_view.get().expect("inspector stage measured");
+                let img = this.filtered_image(&ds_id, 0).unwrap();
+                let (b, view) = (&img.boxes[0], this.insp_view.get().unwrap());
                 let rect = image_rect(view, img.width as f32, img.height as f32, Fit::Contain, z, p);
                 let (sx, sy) = (
                     f32::from(rect.size.width) / img.width as f32,
@@ -632,9 +607,9 @@ mod tests {
         let (click_pt, stage_bounds) = box0_screen(&mut app, Some((1.0, (0., 0.))));
         click(&mut app, click_pt);
         let (zoom1, pan1) = drive(&mut app, window, |this, _, _| {
-            let insp = this.inspector.as_ref().unwrap();
-            assert!(insp.zoom > 1.0 && insp.focused_box == Some(0));
-            (insp.zoom, insp.pan)
+            let i = this.inspector.as_ref().unwrap();
+            assert!(i.zoom > 1.0 && i.focused_box == Some(0));
+            (i.zoom, i.pan)
         });
 
         let center = point(
@@ -648,8 +623,8 @@ mod tests {
         app.simulate_input(window.into(), up(dragged));
         app.frame(window.into());
         drive(&mut app, window, |this, _, _| {
-            let insp = this.inspector.as_ref().unwrap();
-            assert!(insp.zoom == zoom1 && insp.pan != pan1 && insp.focused_box.is_none());
+            let i = this.inspector.as_ref().unwrap();
+            assert!(i.zoom == zoom1 && i.pan != pan1 && i.focused_box.is_none());
         });
 
         let (box0_pt, _) = box0_screen(&mut app, None);
@@ -664,23 +639,17 @@ mod tests {
             app.simulate_input(window.into(), ev);
         }
         app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
-            assert_eq!(this.inspector.as_ref().unwrap().focused_box, None);
-        });
+        drive(&mut app, window, |this, _, _| assert_eq!(this.inspector.as_ref().unwrap().focused_box, None));
 
         click(&mut app, box0_pt);
         drive(&mut app, window, |this, _, _| {
-            let insp = this.inspector.as_ref().unwrap();
-            assert!(insp.focused_box == Some(0) && insp.hover_from_stage == insp.hover_box.is_some());
+            let i = this.inspector.as_ref().unwrap();
+            assert!(i.focused_box == Some(0) && i.hover_from_stage == i.hover_box.is_some());
         });
         click(&mut app, center);
         drive(&mut app, window, |this, _, _| {
-            let insp = this.inspector.as_ref().unwrap();
-            assert!(
-                insp.zoom == 1.0
-                    && insp.focused_box.is_none()
-                    && insp.hover_from_stage == insp.hover_box.is_some()
-            );
+            let i = this.inspector.as_ref().unwrap();
+            assert!(i.zoom == 1.0 && i.focused_box.is_none() && i.hover_from_stage == i.hover_box.is_some());
         });
 
         app.simulate_input(window.into(), dn(box0_pt));
@@ -697,8 +666,6 @@ mod tests {
         }
         app.simulate_input(window.into(), up(box0_pt));
         app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
-            assert_eq!(this.inspector.as_ref().unwrap().focused_box, None);
-        });
+        drive(&mut app, window, |this, _, _| assert_eq!(this.inspector.as_ref().unwrap().focused_box, None));
     }
 }
