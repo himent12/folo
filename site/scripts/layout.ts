@@ -1,11 +1,10 @@
-// The HTML shell shared by every page: top bar, sidebar, table of contents, search dialog.
+// Shared HTML shell: top bar, sidebar, table of contents, search dialog.
 import { NAV, REPO_URL, slugFor } from './config.ts';
 import { relUrl } from './links.ts';
 import { escapeHtml, type Heading } from './markdown.ts';
 import { themeColors } from './tokens.ts';
 
 export const SITE_NAME = 'FOLO docs';
-
 const icon = (body: string, size = 16) =>
   `<svg viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
@@ -23,51 +22,28 @@ export const ICONS = {
   fileText: icon('<path d="M4 2h5.5L13 5.5V14H4V2Z"/><path d="M9.5 2v3.5H13M6 8.5h5M6 11h3.5"/>', 12),
 };
 
-// The wordmark (design/logo-wordmark.svg): "folo" with its last o as the accent dot.
 export const LOGO = `<svg class="logo" viewBox="0 0 207 93" width="35.6" height="16" fill="none" aria-hidden="true"><path d="M16 91V29A20 20 0 0 1 36 9h8" stroke="currentColor" stroke-width="16"/><path d="M0 38h38" stroke="currentColor" stroke-width="14"/><circle cx="74" cy="61" r="23" stroke="currentColor" stroke-width="16"/><path d="M125 1v90" stroke="currentColor" stroke-width="16"/><circle cx="176" cy="61" r="31" fill="var(--accent-solid)"/></svg>`;
 
-// Before first paint: the saved theme, else the system's (the CSS already follows the system without a script).
-function themeInitScript(darkBg: string, lightBg: string): string {
-  return `<script>try{let t;try{t=localStorage.getItem('folo.docs.theme')}catch{}const r=document.documentElement;if(t==='light'||t==='dark')r.dataset.theme=t;const m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='light'||(t!=='dark'&&matchMedia('(prefers-color-scheme: light)').matches)?'${lightBg}':'${darkBg}'}catch{}</script>`;
-}
+export interface ShellPage { slug: string; title: string; description: string; main: string; kind: 'doc' | 'landing' }
 
-export interface ShellPage {
-  /** Site path of this page ('' is the landing page). */
-  slug: string;
-  title: string;
-  description: string;
-  /** The <main> content. */
-  main: string;
-  /** Extra class on <body>. */
-  kind: 'doc' | 'landing';
-}
+const themeInitScript = (darkBg: string, lightBg: string) =>
+  `<script>try{let t;try{t=localStorage.getItem('folo.docs.theme')}catch{}const r=document.documentElement;if(t==='light'||t==='dark')r.dataset.theme=t;const m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='light'||(t!=='dark'&&matchMedia('(prefers-color-scheme: light)').matches)?'${lightBg}':'${darkBg}'}catch{}</script>`;
 
 function sidebar(slug: string): string {
-  const groups = NAV.map((g) => {
-    const items = g.pages
-      .map((p) => {
-        const to = slugFor(p.src);
-        const cur = to === slug ? ' aria-current="page"' : '';
-        return `<li><a href="${relUrl(slug, to)}"${cur}>${escapeHtml(p.label)}</a></li>`;
-      })
-      .join('');
-    return `<div class="nav-group"><h2 class="nav-title">${escapeHtml(g.title)}</h2><ul>${items}</ul></div>`;
-  }).join('');
+  const groups = NAV.map((g) => `<div class="nav-group"><h2 class="nav-title">${escapeHtml(g.title)}</h2><ul>${g.pages.map((p) => {
+    const to = slugFor(p.src);
+    return `<li><a href="${relUrl(slug, to)}"${to === slug ? ' aria-current="page"' : ''}>${escapeHtml(p.label)}</a></li>`;
+  }).join('')}</ul></div>`).join('');
   return `<aside class="sidebar" id="sidebar" aria-label="Documentation"><nav class="sidebar-nav">${groups}</nav></aside>`;
 }
 
-/** "On this page": H2s and H3s. Empty when there are fewer than two. */
 export function toc(headings: Heading[]): string {
   const items = headings.filter((h) => h.level === 2 || h.level === 3);
-  if (items.length < 2) return '';
-  return items
-    .map((h) => `<li class="toc-l${h.level}"><a href="#${h.id}">${escapeHtml(h.text)}</a></li>`)
-    .join('');
+  return items.length < 2 ? '' : items.map((h) => `<li class="toc-l${h.level}"><a href="#${h.id}">${escapeHtml(h.text)}</a></li>`).join('');
 }
 
 export function shell(p: ShellPage): string {
-  const { dark: darkBg, light: lightBg } = themeColors();
-  const root = relUrl(p.slug, '');
+  const { dark: darkBg, light: lightBg } = themeColors(), root = relUrl(p.slug, '');
   const title = p.slug === '' ? `${SITE_NAME}: FOLO Only Looks Once` : `${p.title} · ${SITE_NAME}`;
   return `<!doctype html>
 <html lang="en">
