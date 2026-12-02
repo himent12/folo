@@ -23,8 +23,13 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-const until = (get: () => unknown, what: string) =>
-  vi.waitFor(() => { flush(); if (!get()) throw new Error(`still waiting for ${what}`); }, { timeout: 3000, interval: 10 });
+const until = <T,>(get: () => T, what: string) =>
+  vi.waitFor(() => {
+    flush();
+    const v = get();
+    if (!v) throw new Error(`still waiting for ${what}`);
+    return v as NonNullable<Exclude<T, false | 0 | ''>>;
+  }, { timeout: 3000, interval: 10 });
 const settle = async () => { for (let i = 0; i < 5; i++) (await new Promise((r) => setTimeout(r, 0)), flush()); };
 const screen = (text: string): ScreenModule => ({ default: () => <p class="fake">{text}</p> });
 const headingScreen = (text: string): ScreenModule => ({ default: () => <h1 tabindex={-1} data-route-focus>{text}</h1> });
@@ -391,10 +396,11 @@ describe('G-chord, staggered route preloading, and lazy overlays', () => {
       expect(target.querySelector(`.lazy-${cfg.key}`)).toBeNull();
 
       cfg.first();
-      await until(() => toast.items.some((t) => t.tone === 'error' && t.title === cfg.title), 'error toast');
+      const errToast = await until(() => toast.items.find((t) => t.tone === 'error' && t.title === cfg.title), 'error toast');
       expect(loader).toHaveBeenCalledTimes(1);
       expect(target.querySelector(`.lazy-${cfg.key}`)).toBeNull();
-      expect(toast.items.find((t) => t.key === cfg.key)?.action).toBeUndefined();
+      expect(errToast.key).toBe(cfg.key);
+      expect(errToast.action).toBeUndefined();
 
       cfg.second();
       await until(() => target.querySelector(`.lazy-${cfg.key}[data-open="true"]`), `lazy ${cfg.key} open`);

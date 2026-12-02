@@ -1,10 +1,13 @@
 // Unit tests for web/scripts/: CLI helpers, builtCssCheck, load-faults reference, lint-spacing, perf wire accounting, themes, and PNG codec.
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transform } from 'lightningcss';
 import { describe, expect, it } from 'vitest';
 import { missingTwins } from './builtCss.mjs';
-import { opt } from './entries.mjs';
+import { isMain, opt, spawnFolo } from './entries.mjs';
 import { lintCss, lintMedia, lintScriptMedia, lintSmallText } from './lint-spacing.mjs';
 import { referenceGaps } from './load-faults.mjs';
 import { decodePng, encodePng } from './parity.mjs';
@@ -19,6 +22,78 @@ describe('opt', () => {
     expect(() => opt(['--images', 'dir', '--agent'], '--agent')).toThrow('--agent: missing value');
     expect(() => opt(['--epochs'], '--epochs')).toThrow('--epochs: missing value');
     expect(() => opt(['--count', '2', '--count'], '--count')).toThrow('--count: missing value');
+  });
+});
+
+describe('isMain', () => {
+  it('matches direct paths, Windows \\\\?\\ extended-length paths, and symlinks/junctions, and rejects non-matching paths', () => {
+    const herePath = fileURLToPath(import.meta.url);
+    expect(isMain(import.meta.url, herePath)).toBe(true);
+    expect(isMain(import.meta.url, `\\\\?\\${herePath}`)).toBe(true);
+    expect(isMain(import.meta.url)).toBe(false);
+    expect(isMain(import.meta.url, '')).toBe(false);
+    expect(isMain(import.meta.url, join(herePath, '..', 'entries.mjs'))).toBe(false);
+
+    const scratch = mkdtempSync(join(process.env.FOLO_TEST_TMP || tmpdir(), 'folo-ismain-'));
+    try {
+      const realDir = join(scratch, 'real');
+      const linkDir = join(scratch, 'link');
+      mkdirSync(realDir);
+      const realFile = join(realDir, 'entry.mjs');
+      writeFileSync(realFile, '');
+      symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      const linkedFile = join(linkDir, 'entry.mjs');
+      expect(isMain(pathToFileURL(realFile).href, linkedFile)).toBe(true);
+      expect(isMain(pathToFileURL(linkedFile).href, realFile)).toBe(true);
+      expect(isMain(pathToFileURL(realFile).href, `\\\\?\\${linkedFile}`)).toBe(true);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('spawnFolo', () => {
+  it('parses chunked, reordered listening JSON lines and closes promptly without waiting 5s', async () => {
+    const script = [
+      'process.stdout.write("booting...\\n");',
+      'process.stdout.write(\'{"url":"http://127.0.0.1:4321/",\');',
+      'setTimeout(() => process.stdout.write(\'"event":"listening"}\\n\'), 20);',
+      'setInterval(() => {}, 60_000);',
+    ].join('');
+    const started = await spawnFolo(process.execPath, ['-e', script], { stderr: 'ignore', timeoutMs: 5000 });
+    expect(started.base).toBe('http://127.0.0.1:4321');
+    expect(started.listening).toEqual({ url: 'http://127.0.0.1:4321/', event: 'listening' });
+    const t0 = Date.now();
+    await started.close();
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('kills the child process and rejects on startup timeout', async () => {
+    const scratch = mkdtempSync(join(process.env.FOLO_TEST_TMP || tmpdir(), 'folo-spawn-'));
+    try {
+      const pidFile = join(scratch, 'pid.txt');
+      const script = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 60_000);`;
+      await expect(spawnFolo(process.execPath, ['-e', script], { stderr: 'ignore', timeoutMs: 500 })).rejects.toThrow('did not say it listens');
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      const deadline = Date.now() + 2000;
+      let alive = true;
+      while (alive && Date.now() < deadline) {
+        try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 25)); } catch { alive = false; }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('zero-dependency scripts', () => {
+  it('tokens.mjs, lint-spacing.mjs, and entries.mjs have no top-level third-party imports', () => {
+    for (const file of ['entries.mjs', 'tokens.mjs', 'lint-spacing.mjs']) {
+      const src = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+      const imports = [...src.matchAll(/^\s*import\s+[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+      for (const spec of imports) expect(spec.startsWith('node:') || spec.startsWith('./'), `${file} imports ${spec}`).toBe(true);
+    }
   });
 });
 
