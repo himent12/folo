@@ -6,7 +6,9 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{RunDivExt, flex_panel, hbetween, hstack, hwrap, nbsp_count, scroll_key_offset};
+use super::{
+    RunDivExt, flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm,
+};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
 use crate::app::{FoloApp, LogFilter, act};
 use crate::controls::Btn;
@@ -129,20 +131,14 @@ impl FoloApp {
                         )
                     } else {
                         let rid = r.id.clone();
-                        let label = if filtered { "Copy matching" } else { "Copy log" };
-                        let tip_msg = if filtered {
-                            format!(
-                                "Copy {}",
-                                counted(matched as u64, "matching log line", "matching log lines")
-                            )
+                        let (label, prefix, unit) = if filtered {
+                            ("Copy matching", "Copy", ("matching log line", "matching log lines"))
                         } else if dropped > 0 {
-                            format!(
-                                "Copy the latest {}",
-                                counted(matched as u64, "loaded log line", "loaded log lines")
-                            )
+                            ("Copy log", "Copy the latest", ("loaded log line", "loaded log lines"))
                         } else {
-                            format!("Copy {}", counted(matched as u64, "log line", "log lines"))
+                            ("Copy log", "Copy", ("log line", "log lines"))
                         };
+                        let tip_msg = format!("{prefix} {}", counted(matched as u64, unit.0, unit.1));
                         Some(
                             ui.sec_tip(
                                 "log-copy",
@@ -294,14 +290,7 @@ impl FoloApp {
                 .child(text(ty::SM, t.text_tertiary).child("Following"))
                 .into_any_element()
         } else {
-            let el = hstack(4.)
-                .id("log-resume")
-                .px(px(6.))
-                .h(px(20.))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_hover))
-                .active(|s| s.bg(t.bg_active))
+            let el = hover_bg(&t, hstack(4.).id("log-resume").px(px(6.)).h(px(20.)).rounded(px(radius::SM)))
                 .child(text(ty::SM, t.text_secondary).child("Resume following"))
                 .child(icon("icons/chevron-down.svg", 12., t.text_secondary));
             self.bind(
@@ -340,7 +329,7 @@ impl FoloApp {
                             12.,
                             t.text_tertiary,
                         )))
-                        .child(text(ty::SM, t.text_tertiary).grow_min0().whitespace_normal().child(msg)),
+                        .child(wrap_sm(t.text_tertiary, msg).grow_min0()),
                 )
             })
             .child(body)
@@ -457,24 +446,21 @@ pub(crate) fn truncation_notice(
 ) -> Option<String> {
     let hidden = matched.saturating_sub(displayed) as u64;
     if filtered {
-        match (hidden > 0, dropped > 0) {
-            (true, true) => Some(format!(
-                "Showing the latest {} of {} matching lines ({} earlier omitted from history).",
-                int(displayed as u64),
-                int(matched as u64),
-                int(dropped)
-            )),
-            (true, false) => Some(format!(
-                "Showing the latest {} of {} matching lines.",
+        let drop_note = if dropped > 0 {
+            format!(" ({} earlier omitted from history)", int(dropped))
+        } else {
+            String::new()
+        };
+        if hidden > 0 {
+            Some(format!(
+                "Showing the latest {} of {} matching lines{drop_note}.",
                 int(displayed as u64),
                 int(matched as u64)
-            )),
-            (false, true) => Some(format!(
-                "Filtered over the latest {} lines ({} earlier omitted from history).",
-                int(buf_len as u64),
-                int(dropped)
-            )),
-            (false, false) => None,
+            ))
+        } else if dropped > 0 {
+            Some(format!("Filtered over the latest {} lines{drop_note}.", int(buf_len as u64)))
+        } else {
+            None
         }
     } else {
         let omitted = dropped.saturating_add(hidden);

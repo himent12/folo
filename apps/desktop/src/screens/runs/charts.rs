@@ -9,8 +9,8 @@ use folo_ui::{
 };
 
 use super::{
-    LOSS_EMA, RunDivExt, apply_loss_y, chart_card, epoch_tick, hover_cb, hstack, linear_top,
-    resolved_opt_name, run_end, vstack,
+    LOSS_EMA, RunDivExt, apply_loss_y, chart_card, epoch_tick, hover_bg, hover_cb, hstack, linear_top,
+    resolved_opt_name, run_end, tnum_sm, two_col, vstack,
 };
 use crate::api::{Optimizer, Run, RunExt, RunStatus, time};
 use crate::app::{FoloApp, act};
@@ -241,25 +241,24 @@ impl FoloApp {
                 } else {
                     "Show this series"
                 };
-                let el = hstack(5.)
-                    .id(SharedString::from(key.clone()))
-                    .h(px(20.))
-                    .px(px(6.))
-                    .rounded(px(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
-                    .active(|s| s.bg(t.bg_active))
-                    .tooltip(tip(tip_txt, None))
-                    .child(if on {
-                        line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
-                    } else {
-                        div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
-                    })
-                    .child(
-                        text(ty::SM, if on { t.text_secondary } else { t.text_tertiary })
-                            .child(name.to_string()),
-                    )
-                    .when_some(value, |d, val| d.child(text(ty::SM, t.text_primary).tnum().child(val)));
+                let el = hover_bg(
+                    &t,
+                    hstack(5.)
+                        .id(SharedString::from(key.clone()))
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(radius::SM)),
+                )
+                .tooltip(tip(tip_txt, None))
+                .child(if on {
+                    line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
+                } else {
+                    div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
+                })
+                .child(
+                    text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).child(name.to_string()),
+                )
+                .when_some(value, |d, val| d.child(tnum_sm(t.text_primary, val)));
                 self.bind(
                     el,
                     &key,
@@ -360,14 +359,7 @@ impl FoloApp {
         let stack = window.viewport_size().width < px(1120.);
         let pair_a = stack && short;
         let row = |a: AnyElement, b: AnyElement, ga: f32, gb: f32| {
-            if stack && !(pair_a && ga < 0.) {
-                vstack(16.).child(a).child(b)
-            } else {
-                let cell = |e: AnyElement, f: f32| {
-                    div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e)
-                };
-                div().flex().gap(px(16.)).child(cell(a, ga.abs())).child(cell(b, gb))
-            }
+            two_col(a, b, ga.abs(), gb, stack && !(pair_a && ga < 0.), false)
         };
         let show_x_switch = r.epoch > 0 && self.run_x_so_far(r) < r.epochs as f32;
         let (x_switch, loss_smooth_seg, loss_scale_seg) = {

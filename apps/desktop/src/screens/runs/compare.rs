@@ -1,23 +1,25 @@
 //! Side-by-side Multi-Run Compare screen (`Route::RunCompare`): overlaid mAP & training loss
-//! curves, selectable baseline, per-run chip isolation, and hyperparameter diff table.
+//! curves, selectable baseline, per-run chip isolation, and hyperparameter & outcome diff table.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::compare_data::{
-    CompareMapMetric, CompareXAxis, LossSeriesCacheKey, RUN_COMPARE_MAX, build_loss_points, build_map_points,
-    default_compare_runs, reconcile_compare_runs, same_dataset, shared_x_max,
+    CompareMapMetric, CompareXAxis, HyperparamRow, LossSeriesCacheKey, RUN_COMPARE_MAX, best_map_winners,
+    build_loss_points, build_map_points, default_compare_runs, hyperparam_rows_with_arch,
+    reconcile_compare_runs, same_dataset, shared_x_max,
 };
 use super::{
-    LOSS_EMA, RunDivExt, apply_loss_y, chart_card, epoch_tick, hover_cb, hstack, hwrap, run_end, vstack,
+    LOSS_EMA, RunDivExt, apply_loss_y, chart_card, delta_color, dot_px, duration_of, ell_sm, epoch_tick,
+    hover_cb, hstack, hwrap, pad_row, run_end, tnum_sm, vstack,
 };
-use crate::api::Run;
+use crate::api::{Run, time};
 use crate::app::{FoloApp, Route};
 use crate::charts::{LineChart, Series, line_chart};
 use crate::controls::tip;
@@ -27,7 +29,7 @@ use crate::ui::*;
 
 const RUN_SLOTS: [usize; 4] = [0, 1, 2, 4];
 
-pub(super) fn run_slot_color(t: &Theme, slot: usize) -> Hsla {
+fn run_slot_color(t: &Theme, slot: usize) -> Hsla {
     t.chart_series[RUN_SLOTS[slot % RUN_SLOTS.len()]]
 }
 
@@ -35,7 +37,12 @@ pub(crate) fn compare_legend_scope(hover: Option<f32>, has_data: bool) -> Option
     has_data.then(|| if hover.is_some_and(f32::is_finite) { "cursor" } else { "latest" })
 }
 
-pub(super) fn slot_swatch(color: Hsla, slot: usize) -> AnyElement {
+/// Badge label for the highest-mAP run in the comparison table.
+pub(crate) fn compare_best_badge_label(same_ds: bool) -> &'static str {
+    if same_ds { "best" } else { "best in dataset" }
+}
+
+fn slot_swatch(color: Hsla, slot: usize) -> AnyElement {
     line_swatch(color, slot == 1, slot == 2, if slot == 0 { 2.5 } else { 2.0 }).into_any_element()
 }
 
@@ -128,14 +135,17 @@ impl FoloApp {
             .into_any_element();
 
         if let Some(e) = self.store.runs.error().cloned() {
-            let header = page_header(&t, "Compare runs", "The run list didn't load", vec![back]);
             let body = self.error_panel(&e, "run-cmp-retry", window, cx);
-            return self.page_frame(&t, header, body, cx);
+            return self.page_frame(
+                &t,
+                page_header(&t, "Compare runs", "The run list didn't load", vec![back]),
+                body,
+                cx,
+            );
         }
         let Some(all_runs) = self.store.runs.ready().cloned() else {
-            let header = page_header(&t, "Compare runs", "Loading…", vec![back]);
             let body = panel(&t).child(loading_rows(&t, "run-cmp", 6)).into_any_element();
-            return self.page_frame(&t, header, body, cx);
+            return self.page_frame(&t, page_header(&t, "Compare runs", "Loading…", vec![back]), body, cx);
         };
 
         let mut reconciled = reconcile_compare_runs(&self.run_compare.ids, &all_runs);
@@ -200,7 +210,9 @@ impl FoloApp {
                 hstack(8.)
                     .pad_xy(16., 10.)
                     .child(icon("icons/triangle-alert.svg", 15., t.warning_text))
-                    .child(text(ty::SM, t.warning_text).whitespace_normal().child("Different datasets — mAP and loss values are only directly comparable on the same dataset.")),
+                    .child(text(ty::SM, t.warning_text).whitespace_normal().child(
+                        "Different datasets — mAP and loss values are only directly comparable on the same dataset.",
+                    )),
             )
         });
         let failed_banner = self.run_compare_metric_errors(&t, &chosen, window, cx);
@@ -246,22 +258,12 @@ impl FoloApp {
                     .then(|| rid_pin.clone());
                     cx.notify();
                 });
-            let best_el = match &r.best {
-                Some(b) => div()
-                    .id(("cmp-chip-best", slot))
-                    .flex_none()
+            let best_el = div().id(("cmp-chip-best", slot)).flex_none().map(|d| match &r.best {
+                Some(b) => d
                     .tooltip(tip(format!("Best mAP50-95: {} at epoch {}", f3(b.map50_95), b.epoch), None))
-                    .child(
-                        text(ty::SM, t.text_secondary)
-                            .tnum()
-                            .whitespace_nowrap()
-                            .child(format!("best {}", f3(b.map50_95))),
-                    ),
-                None => div()
-                    .id(("cmp-chip-best", slot))
-                    .flex_none()
-                    .child(text(ty::SM, t.text_tertiary).whitespace_nowrap().child("–")),
-            };
+                    .child(tnum_sm(t.text_secondary, format!("best {}", f3(b.map50_95))).whitespace_nowrap()),
+                None => d.child(text(ty::SM, t.text_tertiary).whitespace_nowrap().child("–")),
+            });
             bar = bar.child(
                 hstack(8.)
                     .pad_xy(10., 6.)
@@ -329,16 +331,11 @@ impl FoloApp {
             .into_iter()
             .map(|(r, err)| {
                 let rid = r.id.clone();
-                let retry = ui.sec(
-                    &format!("run-cmp-mretry-{}", r.id),
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    move |this, _, cx| {
-                        this.store.run_data.remove(&rid);
-                        this.ensure_run_data(&rid, cx);
-                        cx.notify();
-                    },
-                );
+                let retry = ui.retry(&format!("run-cmp-mretry-{}", r.id), move |this, _, cx| {
+                    this.store.run_data.remove(&rid);
+                    this.ensure_run_data(&rid, cx);
+                    cx.notify();
+                });
                 div()
                     .row_between(12.)
                     .child(
@@ -422,7 +419,8 @@ impl FoloApp {
             hover_cb(view.clone(), id, |this| (&mut this.run_compare.hover, &mut this.run_compare.hover_on))
         };
 
-        let style_series = |mut s: Series, slot: usize, run: &Run| -> Series {
+        let style_series = |slot: usize, run: &Run, pts: Arc<Vec<(f32, f32)>>, smooth: f32| -> Series {
+            let mut s = Series::new(run.name.clone(), run_slot_color(&t, slot), pts).smooth(smooth);
             if pinned.as_deref().is_some_and(|p| p != run.id) {
                 s.color = alpha(s.color, 0.25);
             }
@@ -454,13 +452,7 @@ impl FoloApp {
         let map_series = chosen
             .iter()
             .enumerate()
-            .map(|(slot, r)| {
-                style_series(
-                    Series::new(r.name.clone(), run_slot_color(&t, slot), Arc::new(map_pts[slot].clone())),
-                    slot,
-                    r,
-                )
-            })
+            .map(|(slot, r)| style_series(slot, r, Arc::new(map_pts[slot].clone()), 0.0))
             .collect();
         let mut map_chart = init_chart("cmp-map", map_series);
         map_chart.unit_max = Some(map_pts.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max));
@@ -468,14 +460,7 @@ impl FoloApp {
         let loss_series = chosen
             .iter()
             .enumerate()
-            .map(|(slot, r)| {
-                style_series(
-                    Series::new(r.name.clone(), run_slot_color(&t, slot), loss_arcs[slot].clone())
-                        .smooth(ema),
-                    slot,
-                    r,
-                )
-            })
+            .map(|(slot, r)| style_series(slot, r, loss_arcs[slot].clone(), ema))
             .collect();
         let loss_max = loss_arcs.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max);
         let loss_min = loss_arcs
@@ -503,12 +488,7 @@ impl FoloApp {
                 })
                 .children(chosen.iter().enumerate().zip(vals).map(|((slot, r), val)| {
                     hstack(5.)
-                        .child(line_swatch(
-                            run_slot_color(&t, slot),
-                            slot == 1,
-                            slot == 2,
-                            if slot == 0 { 2.5 } else { 2.0 },
-                        ))
+                        .child(slot_swatch(run_slot_color(&t, slot), slot))
                         .child(text(ty::SM, t.text_secondary).whitespace_nowrap().child(r.name.clone()))
                         .when_some(val, |d, v| d.child(sci(ty::SM, t.text_primary, v)))
                 }))
@@ -611,5 +591,220 @@ impl FoloApp {
         } else {
             div().flex().gap(px(16.)).child(map_card).child(loss_card).into_any_element()
         }
+    }
+
+    fn run_compare_table(
+        &mut self,
+        t: &Theme,
+        chosen: &[Run],
+        same_ds: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = *t;
+        let now = self.store.api.now();
+        let (lead_w, col_gap) = if self.content_width(window) < 880. { (120., 8.) } else { (164., 12.) };
+
+        let mut head = div()
+            .flex()
+            .items_end()
+            .gap(px(col_gap))
+            .pad_xy(16., 10.)
+            .rule_b(&t)
+            .child(div().w_fix(lead_w).child(caption(&t, "Setting")));
+        {
+            let mut ui = self.ui_ctx(window, cx);
+            for (slot, r) in chosen.iter().enumerate() {
+                let role = if slot == 0 {
+                    div()
+                        .h(px(crate::theme::size::CONTROL_MD))
+                        .flex()
+                        .items_center()
+                        .child(text(ty::SM, t.accent_text).child("Baseline"))
+                        .into_any_element()
+                } else {
+                    let rid = r.id.clone();
+                    ui.sec(&format!("run-cmp-base-{}", r.id), "Make baseline", None, move |this, _, cx| {
+                        this.run_compare_make_baseline(&rid, cx)
+                    })
+                    .into_any_element()
+                };
+                head = head.child(
+                    vstack(4.)
+                        .flex_1()
+                        .min_w(px(110.))
+                        .items_end()
+                        .child(
+                            hstack(6.)
+                                .justify_end()
+                                .w_full()
+                                .min_w_0()
+                                .child(slot_swatch(run_slot_color(&t, slot), slot))
+                                .child(ell_sm(t.text_primary, r.name.clone()).med().flex_shrink()),
+                        )
+                        .child(role),
+                );
+            }
+        }
+
+        let row_frame =
+            |label: &str, bold: bool, cells: Vec<AnyElement>| {
+                pad_row(&t, col_gap, 16., 10.)
+                    .child(
+                        text(ty::SM, if bold { t.text_primary } else { t.text_secondary })
+                            .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .w_fix(lead_w)
+                            .ellipsis()
+                            .child(label.to_string()),
+                    )
+                    .children(cells.into_iter().map(|c| {
+                        div().flex_1().min_w(px(110.)).overflow_hidden().flex().justify_end().child(c)
+                    }))
+            };
+        let winners = best_map_winners(chosen);
+        let base_best = chosen.first().and_then(|r| r.best.as_ref().map(|b| b.map50_95));
+        let dash = || text(ty::SM, t.text_tertiary).child("–").into_any_element();
+        let map_cells =
+            |f: &dyn Fn(usize, &Run) -> AnyElement| chosen.iter().enumerate().map(|(i, r)| f(i, r)).collect();
+
+        let status_cells =
+            map_cells(&|_, r| status_dot(&t, r, &format!("cmp-st-{}", r.id)).into_any_element());
+        let best_cells = map_cells(&|i, r| match &r.best {
+            None => dash(),
+            Some(b) => {
+                let delta = (i > 0 && same_ds)
+                    .then(|| base_best.map(|bv| score_delta(b.map50_95 - bv)))
+                    .flatten()
+                    .map(|(s, dir)| text(ty::XS, delta_color(&t, dir)).tnum().child(s));
+                let best_badge = winners[i].then(|| {
+                    let tip_text = if same_ds {
+                        format!("Highest mAP50-95 among compared runs ({})", f3(b.map50_95))
+                    } else {
+                        format!("Highest mAP50-95 among compared runs on {}", self.store.run_dataset_name(r))
+                    };
+                    div()
+                        .id(SharedString::from(format!("cmp-best-badge-{}", r.id)))
+                        .flex_none()
+                        .tooltip(tip(tip_text, None))
+                        .child(badge(&t, compare_best_badge_label(same_ds), Tone::Success))
+                });
+                vstack(1.)
+                    .items_end()
+                    .child(
+                        hwrap(6.).justify_end().children(best_badge).child(
+                            text(ty::MD, t.text_primary)
+                                .tnum()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(f3(b.map50_95)),
+                        ),
+                    )
+                    .child(
+                        hstack(6.)
+                            .children(delta)
+                            .child(text(ty::XS, t.text_tertiary).tnum().child(format!("ep {}", b.epoch))),
+                    )
+                    .into_any_element()
+            }
+        });
+        let pr_cells = map_cells(&|_, r| {
+            let v = r.best.as_ref().and_then(|b| {
+                self.ready_run_data(&r.id)?.metrics.epochs.iter().find(|e| e.epoch == b.epoch).map(|e| &e.val)
+            });
+            v.map_or_else(dash, |v| {
+                tnum_sm(t.text_primary, format!("{} · {}", f3(v.precision), f3(v.recall))).into_any_element()
+            })
+        });
+        let epoch_cells = map_cells(&|_, r| {
+            tnum_sm(t.text_primary, format!("{} / {}", r.epoch, r.epochs)).into_any_element()
+        });
+        let dur_cells = map_cells(&|_, r| {
+            tnum_sm(t.text_secondary, duration_of(r, now).map_or_else(|| "–".into(), time::duration))
+                .into_any_element()
+        });
+
+        let all_hp = hyperparam_rows_with_arch(
+            chosen,
+            |r| self.store.run_dataset_name(r),
+            |w| self.model_name_or_id(w),
+            |r| self.store.run_arch(r),
+        );
+        let (diff_rows, same_rows): (Vec<_>, Vec<_>) = all_hp.iter().partition(|r| r.differs);
+        let show_same = self.run_compare.show_identical;
+
+        let hp_row = |hp: &HyperparamRow, show_diff: bool| {
+            let is_sci = hp.label == "Learning rate";
+            let cells = hp
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, val)| {
+                    let off = show_diff && hp.off_base[i];
+                    let col = if show_diff && (i == 0 || off) { t.text_primary } else { t.text_tertiary };
+                    let value_el = if is_sci {
+                        sci(ty::SM, col, val.clone()).when(off, |d| d.med()).min_w_0().into_any_element()
+                    } else {
+                        tnum_sm(col, val.clone())
+                            .when(off, |d| d.med())
+                            .min_w_0()
+                            .ellipsis()
+                            .into_any_element()
+                    };
+                    div()
+                        .id(SharedString::from(format!("cmp-hp-{}-{}", hp.label, chosen[i].id)))
+                        .row_end()
+                        .when(show_diff, |d| d.gap(px(6.)))
+                        .min_w_0()
+                        .when(val.chars().count() > 10, |d| d.tooltip(tip(val.clone(), None)))
+                        .when(off, |d| d.child(dot_px(6., t.accent_solid)))
+                        .child(value_el)
+                        .into_any_element()
+                })
+                .collect();
+            row_frame(hp.label, false, cells)
+        };
+
+        let mut rows = div()
+            .col()
+            .children([
+                row_frame("Status", false, status_cells),
+                row_frame("Best mAP50-95", true, best_cells),
+                row_frame("Precision · recall", false, pr_cells),
+                row_frame("Epochs", false, epoch_cells),
+                row_frame("Duration", false, dur_cells),
+            ])
+            .children(diff_rows.iter().map(|hp| hp_row(hp, true)));
+
+        if !same_rows.is_empty() {
+            let n = same_rows.len();
+            let lbl = format!(
+                "{} {} identical {}",
+                if show_same { "Hide" } else { "Show" },
+                n,
+                if n == 1 { "setting" } else { "settings" }
+            );
+            let ic = if show_same { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
+            let toggle = self.ui_ctx(window, cx).sec("run-cmp-same-toggle", lbl, Some(ic), |this, _, cx| {
+                this.run_compare.show_identical = !this.run_compare.show_identical;
+                cx.notify();
+            });
+            rows = rows
+                .child(div().pad_xy(16., 6.).rule_b(&t).child(toggle))
+                .when(show_same, |d| d.children(same_rows.iter().map(|hp| hp_row(hp, false))));
+        }
+
+        let diff_summary = format!(
+            "{} {}",
+            counted(diff_rows.len() as u64, "setting", "settings"),
+            if diff_rows.len() == 1 { "differs" } else { "differ" }
+        );
+        panel(&t)
+            .overflow_hidden()
+            .child(
+                panel_header(&t, "Hyperparameters & results")
+                    .child(text(ty::SM, t.text_tertiary).child(diff_summary)),
+            )
+            .child(head)
+            .child(rows)
+            .into_any_element()
     }
 }

@@ -7,7 +7,7 @@ use folo_ui::{
     Window, div, px,
 };
 
-use super::{RunDivExt, flex_panel, hstack, scroll_key_offset};
+use super::{RunDivExt, flex_panel, hstack, right_tnum, scroll_key_offset, tnum_sm};
 use crate::api::{Epoch, Run};
 use crate::app::FoloApp;
 use crate::screens::{loading_rows, th};
@@ -92,12 +92,8 @@ impl FoloApp {
         let empty = |title, msg, tone| empty_state(&t, "icons/chart-line.svg", title, msg, tone);
         let body = match state {
             PerClass::Failed(message) => {
-                let retry = self.ui_ctx(window, cx).sec(
-                    "per-class-retry",
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    |this, _, cx| this.retry_all(cx),
-                );
+                let retry =
+                    self.ui_ctx(window, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));
                 empty("Per-class metrics unavailable", &message, Tone::Danger).child(retry).into_any_element()
             }
             PerClass::NoEval => {
@@ -122,9 +118,10 @@ impl FoloApp {
         });
         flex_panel(&t)
             .overflow_hidden()
-            .child(panel_header(&t, "Per class").when_some(epoch, |d, e| {
-                d.child(text(ty::SM, t.text_tertiary).tnum().child(format!("epoch {e}")))
-            }))
+            .child(
+                panel_header(&t, "Per class")
+                    .when_some(epoch, |d, e| d.child(tnum_sm(t.text_tertiary, format!("epoch {e}")))),
+            )
             .child(body)
             .children(export_footer)
             .into_any_element()
@@ -165,13 +162,7 @@ impl FoloApp {
                         .child(text(ty::BASE, t.text_primary).med().min_w_0().ellipsis().child(name)),
                 )
                 .child(text(ty::BASE, t.text_primary).med().tnum().w_fix(AP_W).text_right().child(f3(c.ap)))
-                .child(
-                    text(ty::SM, t.text_secondary)
-                        .tnum()
-                        .w_fix(DELTA_W)
-                        .text_right()
-                        .child(c.delta.map_or("–".into(), delta_text)),
-                )
+                .child(right_tnum(t.text_secondary, DELTA_W, c.delta.map_or("–".into(), delta_text)))
         };
         let scroll = self.per_class_scroll.clone();
         let list = div()

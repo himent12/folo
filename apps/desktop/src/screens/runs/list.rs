@@ -6,7 +6,7 @@ use folo_ui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{RunDivExt, duration_of, hstack, hwrap, nbsp_count, vstack};
+use super::{RunDivExt, duration_of, hover_bg, hstack, hwrap, nbsp_count, right_tnum, tnum_sm, vstack};
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
 use crate::app::{FoloApp, Route, RunFilter, act};
 use crate::arch::{ArchFamily, ModelArch};
@@ -258,109 +258,93 @@ impl FoloApp {
                 });
                 let is_pinned = self.run_compare.ids.iter().any(|x| x == &r.id);
                 let run_arch = self.store.run_arch(r);
-                let row = hstack(16.)
-                    .id(SharedString::from(key.clone()))
-                    .when_some(focus_text, |d, s| d.child(focus_tip(&t, s, 36.)))
-                    .px(px(16.))
-                    .h(px(36.))
-                    .rule_b(&t)
-                    .when(select_mode && is_pinned, |d| d.bg(t.accent_muted))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
-                    .active(|s| s.bg(t.bg_active))
-                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
-                        let m = &ev.keystroke.modifiers;
-                        if m.control || m.alt || m.platform || m.shift {
-                            return;
-                        }
-                        let next = match ev.keystroke.key.as_str() {
-                            "down" => i + 1,
-                            "up" if i > 0 => i - 1,
-                            "home" if i > 0 => 0,
-                            "end" if i + 1 < ids_up.len() => ids_up.len() - 1,
-                            _ => return,
-                        };
-                        if let Some(id) = ids_up.get(next) {
-                            this.focus_key_and_reveal(&format!("run-row-{id}"), w, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(
-                        hstack(8.)
-                            .id(SharedString::from(format!("rn-{}", r.id)))
-                            .flex_1()
-                            .min_w(px(RUN_NAME_MIN))
-                            .when(may_overflow(&r.name, ty::SM.size, name_w), |d| {
-                                d.tooltip(tip(r.name.clone(), None))
-                            })
-                            .when(select_mode, |d| {
-                                d.child(
-                                    div()
-                                        .size(px(16.))
-                                        .flex_none()
-                                        .rounded(px(4.))
-                                        .surface(
-                                            if is_pinned { t.accent_solid } else { t.bg_raised },
-                                            if is_pinned { t.accent_solid } else { t.line_control },
-                                        )
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(is_pinned, |d| {
-                                            d.child(icon("icons/check.svg", 11., t.accent_on))
-                                        }),
-                                )
-                            })
-                            .child(
-                                text(ty::SM, t.text_primary)
-                                    .med()
-                                    .grow_min0()
-                                    .ellipsis()
-                                    .child(r.name.clone()),
-                            ),
-                    )
-                    .child(
-                        hstack(4.)
-                            .w_fix(96.)
-                            .child(
-                                text(ty::SM, if run_arch.is_v2() { t.accent_text } else { t.text_secondary })
-                                    .whitespace_nowrap()
-                                    .child(run_arch.as_str()),
+                let row = hover_bg(
+                    &t,
+                    hstack(16.)
+                        .id(SharedString::from(key.clone()))
+                        .when_some(focus_text, |d, s| d.child(focus_tip(&t, s, 36.)))
+                        .px(px(16.))
+                        .h(px(36.))
+                        .rule_b(&t)
+                        .when(select_mode && is_pinned, |d| d.bg(t.accent_muted)),
+                )
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
+                    let m = &ev.keystroke.modifiers;
+                    if m.control || m.alt || m.platform || m.shift {
+                        return;
+                    }
+                    let next = match ev.keystroke.key.as_str() {
+                        "down" => i + 1,
+                        "up" if i > 0 => i - 1,
+                        "home" if i > 0 => 0,
+                        "end" if i + 1 < ids_up.len() => ids_up.len() - 1,
+                        _ => return,
+                    };
+                    if let Some(id) = ids_up.get(next) {
+                        this.focus_key_and_reveal(&format!("run-row-{id}"), w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    hstack(8.)
+                        .id(SharedString::from(format!("rn-{}", r.id)))
+                        .flex_1()
+                        .min_w(px(RUN_NAME_MIN))
+                        .when(may_overflow(&r.name, ty::SM.size, name_w), |d| {
+                            d.tooltip(tip(r.name.clone(), None))
+                        })
+                        .when(select_mode, |d| {
+                            d.child(
+                                div()
+                                    .size(px(16.))
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .surface(
+                                        if is_pinned { t.accent_solid } else { t.bg_raised },
+                                        if is_pinned { t.accent_solid } else { t.line_control },
+                                    )
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(is_pinned, |d| d.child(icon("icons/check.svg", 11., t.accent_on))),
                             )
-                            .when(run_arch.is_v2() && !is_e2e, |d| d.child(badge(&t, "v2", Tone::Accent)))
-                            .when(is_e2e, |d| d.child(e2e_tag(&t, format!("e2e-r-{}", r.id)))),
+                        })
+                        .child(
+                            text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(r.name.clone()),
+                        ),
+                )
+                .child(
+                    hstack(4.)
+                        .w_fix(96.)
+                        .child(
+                            text(ty::SM, if run_arch.is_v2() { t.accent_text } else { t.text_secondary })
+                                .whitespace_nowrap()
+                                .child(run_arch.as_str()),
+                        )
+                        .when(run_arch.is_v2() && !is_e2e, |d| d.child(badge(&t, "v2", Tone::Accent)))
+                        .when(is_e2e, |d| d.child(e2e_tag(&t, format!("e2e-r-{}", r.id)))),
+                )
+                .when(c.dataset, |d| d.child(text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(ds)))
+                .when(c.setup, |d| {
+                    d.child(
+                        tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
+                            .w_fix(120.)
+                            .whitespace_nowrap(),
                     )
-                    .when(c.dataset, |d| {
-                        d.child(text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(ds))
-                    })
-                    .when(c.setup, |d| {
-                        d.child(
-                            text(ty::SM, t.text_secondary)
-                                .w_fix(120.)
-                                .tnum()
-                                .whitespace_nowrap()
-                                .child(format!("{} px · {}", r.config.imgsz, r.config.batch)),
-                        )
-                    })
-                    .child(div().w_fix(96.).child(status_dot(&t, r, &format!("row-{}", r.id))))
-                    .child(div().w_fix(120.).child(progress_cell))
-                    .child(div().w_fix(96.).flex().justify_end().child(best))
-                    .children(trend.map(|el| div().w_fix(TREND_W).child(el)))
-                    .when(c.duration, |d| {
-                        d.child(text(ty::SM, t.text_secondary).tnum().w_fix(80.).text_right().child(dur))
-                    })
-                    .when(c.created, |d| {
-                        d.child(
-                            text(ty::SM, t.text_tertiary)
-                                .id(SharedString::from(format!("rc-{}", r.id)))
-                                .when_some(created_at, |d, ts| d.tooltip(tip(time::local_datetime(ts), None)))
-                                .tnum()
-                                .w_fix(80.)
-                                .whitespace_nowrap()
-                                .text_right()
-                                .child(created),
-                        )
-                    });
+                })
+                .child(div().w_fix(96.).child(status_dot(&t, r, &format!("row-{}", r.id))))
+                .child(div().w_fix(120.).child(progress_cell))
+                .child(div().w_fix(96.).flex().justify_end().child(best))
+                .children(trend.map(|el| div().w_fix(TREND_W).child(el)))
+                .when(c.duration, |d| d.child(right_tnum(t.text_secondary, 80., dur)))
+                .when(c.created, |d| {
+                    d.child(
+                        right_tnum(t.text_tertiary, 80., created)
+                            .id(SharedString::from(format!("rc-{}", r.id)))
+                            .when_some(created_at, |d, ts| d.tooltip(tip(time::local_datetime(ts), None)))
+                            .whitespace_nowrap(),
+                    )
+                });
                 self.bind(
                     row,
                     &key,

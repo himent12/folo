@@ -4,31 +4,25 @@ mod charts;
 mod cloud;
 mod compare;
 pub(crate) mod compare_data;
-mod compare_table;
-mod config;
 mod detail;
 pub(crate) mod export;
 mod list;
 mod logs;
 mod per_class;
-pub(crate) mod sample_errors;
-mod samples;
-pub(crate) mod spot;
+pub(crate) mod samples;
 
 pub(crate) use charts::RunChartOpts;
 #[cfg(test)]
-pub(crate) use compare::compare_legend_scope;
-pub(crate) use compare_data::RunCompareState;
+pub(crate) use cloud::{SpotRecoveryState, spot_recovery_status};
 #[cfg(test)]
-pub(crate) use compare_table::compare_best_badge_label;
+pub(crate) use compare::{compare_best_badge_label, compare_legend_scope};
+pub(crate) use compare_data::RunCompareState;
 pub(crate) use export::CheckpointCliMode;
 #[cfg(test)]
 pub(crate) use list::filter_runs;
 pub(crate) use logs::LogFilterCache;
-pub(crate) use sample_errors::{SampleErrorFilter, SampleSort};
-pub(crate) use samples::SAMPLE_CONF;
-#[cfg(test)]
-pub(crate) use spot::{SpotRecoveryState, spot_recovery_status};
+pub(crate) use samples as sample_errors;
+pub(crate) use samples::{SAMPLE_CONF, SampleErrorFilter, SampleSort};
 
 use std::cmp::Ordering;
 use std::fmt::Display;
@@ -45,7 +39,7 @@ use crate::charts::{End, HoverFn, LineChart};
 use crate::controls::{Btn, tip};
 use crate::store::RunData;
 use crate::theme::{Theme, ty};
-use crate::ui::{fmt_aug, panel, text};
+use crate::ui::{Ellipsis, StyledExt, fmt_aug, panel, text};
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
 pub(super) const LOSS_EMA: f32 = 0.98;
@@ -113,6 +107,42 @@ pub(super) fn hbetween(gap: f32) -> Div {
 }
 pub(super) fn flex_panel(t: &Theme) -> Div {
     panel(t).grow_min0().col()
+}
+pub(super) fn tnum_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, c).tnum().child(s.into())
+}
+pub(super) fn right_tnum(c: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
+    tnum_sm(c, s).w_fix(w).text_right()
+}
+pub(super) fn ell_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, c).min_w_0().ellipsis().child(s.into())
+}
+pub(super) fn wrap_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, c).whitespace_normal().child(s.into())
+}
+pub(super) fn mono_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
+    text(ty::SM, c).font_family(crate::theme::MONO).child(s.into())
+}
+pub(super) fn dot_px(sz: f32, bg: Hsla) -> Div {
+    div().size(px(sz)).flex_none().rounded_full().bg(bg)
+}
+pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div {
+    hstack(gap).pad_xy(x, y).rule_b(t)
+}
+pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> Stateful<Div> {
+    let (h, a) = (t.bg_hover, t.bg_active);
+    d.cursor_pointer().hover(move |s| s.bg(h)).active(move |s| s.bg(a))
+}
+pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div {
+    if stack {
+        if wrap_stack {
+            return vstack(16.).child(div().flex().child(a)).child(div().flex().child(b));
+        }
+        return vstack(16.).child(a).child(b);
+    }
+    let cell =
+        |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e);
+    div().flex().gap(px(16.)).child(cell(a, fa)).child(cell(b, fb))
 }
 
 /// Segmented-control label with a no-break space before its count for the quieter count style.
@@ -244,11 +274,9 @@ pub(super) fn fmt_optimizer_name(r: &Run) -> String {
 pub(super) fn head_label(head: Head) -> &'static str {
     if head == Head::O2o { "end-to-end (no NMS)" } else { "one-to-many + NMS" }
 }
-
 pub(super) fn precision_label(amp: bool) -> &'static str {
     if amp { "mixed (f16)" } else { "f32" }
 }
-
 pub(super) fn mosaic_label(mosaic: f32) -> String {
     if mosaic <= 0. { "off".into() } else { fmt_aug(mosaic) }
 }
@@ -309,6 +337,14 @@ impl RunCtx<'_, '_, '_, '_> {
         f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
     ) -> Stateful<Div> {
         self.sec(k, lbl, ic, f).tooltip(tip(tip_text, None))
+    }
+
+    pub fn retry(
+        &mut self,
+        k: &str,
+        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+    ) -> Stateful<Div> {
+        self.sec(k, "Retry", Some("icons/refresh-cw.svg"), f)
     }
 
     pub fn dis(
@@ -376,7 +412,7 @@ impl RunCtx<'_, '_, '_, '_> {
         msg: String,
         f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
     ) -> AnyElement {
-        let retry = self.sec(k, "Retry", Some("icons/refresh-cw.svg"), f);
+        let retry = self.retry(k, f);
         div()
             .row_between(12.)
             .pad(16.)
