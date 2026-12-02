@@ -17,40 +17,45 @@ pub(crate) enum PlanarDst<'a> {
     F32Div255 { r: &'a mut [f32], g: &'a mut [f32], b: &'a mut [f32] },
 }
 
+#[inline]
+fn split_planes<T>(buf: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) {
+    assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow"));
+    let (r, rest) = buf.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    (r, g, b)
+}
+
 impl<'a> PlanarDst<'a> {
-    /// Splits a contiguous `[3 * plane]` `u8` buffer into three plane slices.
     #[inline]
     pub(crate) fn from_u8(buf: &'a mut [u8], plane: usize) -> Self {
-        assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow"));
-        let (r, rest) = buf.split_at_mut(plane);
-        let (g, b) = rest.split_at_mut(plane);
+        let (r, g, b) = split_planes(buf, plane);
         PlanarDst::U8 { r, g, b }
     }
 
-    /// Splits a contiguous `[3 * plane]` `f32` buffer into three plane slices (`v as f32 / 255.0`).
     #[inline]
     pub(crate) fn from_f32_div255(buf: &'a mut [f32], plane: usize) -> Self {
-        assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow"));
-        let (r, rest) = buf.split_at_mut(plane);
-        let (g, b) = rest.split_at_mut(plane);
+        let (r, g, b) = split_planes(buf, plane);
         PlanarDst::F32Div255 { r, g, b }
     }
 
-    /// Borrows a sub-range of rows `[y0 .. y0 + rows]` (`width` pixels per row) across all three planes.
     #[inline]
     pub(crate) fn row_slices(&mut self, y: usize, width: usize) -> PlanarRow<'_> {
-        let off = y * width;
+        let rng = y * width..(y + 1) * width;
         match self {
-            PlanarDst::U8 { r, g, b } => PlanarRow::U8 {
-                r: &mut r[off..off + width],
-                g: &mut g[off..off + width],
-                b: &mut b[off..off + width],
-            },
-            PlanarDst::F32Div255 { r, g, b } => PlanarRow::F32Div255 {
-                r: &mut r[off..off + width],
-                g: &mut g[off..off + width],
-                b: &mut b[off..off + width],
-            },
+            PlanarDst::U8 { r, g, b } => {
+                PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
+            }
+            PlanarDst::F32Div255 { r, g, b } => {
+                PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rows(&self, width: usize) -> usize {
+        match self {
+            PlanarDst::U8 { r, .. } => r.len() / width,
+            PlanarDst::F32Div255 { r, .. } => r.len() / width,
         }
     }
 }
@@ -75,16 +80,15 @@ impl PlanarRow<'_> {
                 b[lo..hi].fill(rgb[2]);
             }
             PlanarRow::F32Div255 { r, g, b } => {
-                r[lo..hi].fill(rgb[0] as f32 / 255.0);
-                g[lo..hi].fill(rgb[1] as f32 / 255.0);
-                b[lo..hi].fill(rgb[2] as f32 / 255.0);
+                r[lo..hi].fill(DIV255_LUT[rgb[0] as usize]);
+                g[lo..hi].fill(DIV255_LUT[rgb[1] as usize]);
+                b[lo..hi].fill(DIV255_LUT[rgb[2] as usize]);
             }
         }
     }
 }
 
-/// Verifies `img.data` holds at least `img.width * img.height * 3` bytes (guards raw-pointer kernels against
-/// malformed public [`crate::image::Image`] structs).
+/// Verifies `img.data` holds at least `img.width * img.height * 3` bytes.
 #[inline]
 pub(crate) fn assert_image_data(img: &crate::image::Image) {
     let need = (img.width as usize)
@@ -100,15 +104,22 @@ pub(crate) fn assert_image_data(img: &crate::image::Image) {
     );
 }
 
-impl PlanarDst<'_> {
-    /// Number of rows held by this planar band for a row width of `width` pixels.
-    #[inline]
-    pub(crate) fn rows(&self, width: usize) -> usize {
-        match self {
-            PlanarDst::U8 { r, .. } => r.len() / width,
-            PlanarDst::F32Div255 { r, .. } => r.len() / width,
-        }
-    }
+fn par_band_chunks<T: Send>(
+    r: &mut [T],
+    g: &mut [T],
+    b: &mut [T],
+    width: usize,
+    bytes_per_px: usize,
+    f: impl Fn(usize, &mut [T], &mut [T], &mut [T]) + Sync,
+) {
+    use rayon::prelude::*;
+    let rows_per_band = (64 * 1024 / (bytes_per_px * width)).max(1);
+    let n = rows_per_band * width;
+    r.par_chunks_mut(n)
+        .zip(g.par_chunks_mut(n))
+        .zip(b.par_chunks_mut(n))
+        .enumerate()
+        .for_each(|(t, ((r, g), b))| f(t * rows_per_band, r, g, b));
 }
 
 /// Splits a [`PlanarDst`] into row bands (parallel with rayon when worthwhile and not in `par::serial`).
@@ -123,45 +134,14 @@ where
         f(0, dst);
         return;
     }
-    use rayon::prelude::*;
     match dst {
         PlanarDst::U8 { r, g, b } => {
-            let rows_per_band = (64 * 1024 / (3 * width)).max(1);
-            let n = rows_per_band * width;
-            r.par_chunks_mut(n)
-                .zip(g.par_chunks_mut(n))
-                .zip(b.par_chunks_mut(n))
-                .enumerate()
-                .for_each(|(t, ((r, g), b))| f(t * rows_per_band, &mut PlanarDst::U8 { r, g, b }));
+            par_band_chunks(r, g, b, width, 3, |y0, r, g, b| f(y0, &mut PlanarDst::U8 { r, g, b }));
         }
         PlanarDst::F32Div255 { r, g, b } => {
-            let rows_per_band = (64 * 1024 / (12 * width)).max(1);
-            let n = rows_per_band * width;
-            r.par_chunks_mut(n)
-                .zip(g.par_chunks_mut(n))
-                .zip(b.par_chunks_mut(n))
-                .enumerate()
-                .for_each(|(t, ((r, g), b))| f(t * rows_per_band, &mut PlanarDst::F32Div255 { r, g, b }));
+            par_band_chunks(r, g, b, width, 12, |y0, r, g, b| f(y0, &mut PlanarDst::F32Div255 { r, g, b }));
         }
     }
-}
-
-/// Whether this CPU supports AVX2 (cached once per process).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn has_avx2() -> bool {
-    use std::sync::OnceLock;
-    static AVX2: OnceLock<bool> = OnceLock::new();
-    *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
-}
-
-/// Whether this CPU supports both AVX2 and FMA (cached once per process).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn has_avx2_fma() -> bool {
-    use std::sync::OnceLock;
-    static AVX2_FMA: OnceLock<bool> = OnceLock::new();
-    *AVX2_FMA.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
 }
 
 /// Exact IEEE-754 `i as f32 / 255.0` lookup table for division-free scalar planar `f32` conversion.
@@ -175,12 +155,81 @@ pub(crate) const DIV255_LUT: [f32; 256] = {
     t
 };
 
-/// Exact two-term FMA reciprocal of `255.0` (`INV255_HI + INV255_LO ≈ 1/255` to ~48 bits, both positive).
-///
-/// Since `8421504 * 255 = 2^31 - 128`, `INV255_HI = 8421504 / 2^31` and the exact residual is
-/// `128 / (255 * 2^31) = 1 / (255 * 2^24)`. For every `x in 0..=255`,
-/// `fma(x as f32, INV255_HI, (x as f32) * INV255_LO)` matches `x as f32 / 255.0` bit-for-bit in IEEE-754 `f32`.
 #[cfg(target_arch = "x86_64")]
-pub(crate) const INV255_HI: f32 = f32::from_bits(0x3b80_8080);
+mod x86 {
+    use std::arch::x86_64::*;
+    use std::sync::OnceLock;
+
+    /// Exact two-term FMA reciprocal of `255.0` (`INV255_HI + INV255_LO ≈ 1/255` to ~48 bits, bit-exact for `0..=255`).
+    pub(crate) const INV255_HI: f32 = f32::from_bits(0x3b80_8080);
+    pub(crate) const INV255_LO: f32 = (1.0f64 / (255.0f64 * 16_777_216.0f64)) as f32;
+
+    #[inline]
+    pub(crate) fn has_avx2() -> bool {
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+    }
+
+    #[inline]
+    pub(crate) fn has_avx2_fma() -> bool {
+        static AVX2_FMA: OnceLock<bool> = OnceLock::new();
+        *AVX2_FMA
+            .get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn pack_16_i32_to_u8_avx2(lo: __m256i, hi: __m256i) -> __m128i {
+        let u16s = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(lo, hi));
+        _mm_packus_epi16(_mm256_castsi256_si128(u16s), _mm256_extracti128_si256::<1>(u16s))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn mask_rgb0_to_rgb() -> __m128i {
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn mask_rgb_to_rgb0() -> __m128i {
+        _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn mask_rev16() -> __m128i {
+        _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn mask_rev8() -> __m256i {
+        _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)
+    }
+
+    /// Expands 16 greyscale `u8` values in `v` into 48 interleaved `[l, l, l]` RGB bytes at `dst`.
+    /// # Safety
+    /// `dst` must point to at least 48 writable bytes and CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn store_luma16_as_rgb_avx2(v: __m128i, dst: *mut u8) {
+        let m0 = _mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5);
+        let m1 = _mm_setr_epi8(5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10);
+        let m2 = _mm_setr_epi8(10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 15);
+        unsafe {
+            _mm_storeu_si128(dst as *mut __m128i, _mm_shuffle_epi8(v, m0));
+            _mm_storeu_si128(dst.add(16) as *mut __m128i, _mm_shuffle_epi8(v, m1));
+            _mm_storeu_si128(dst.add(32) as *mut __m128i, _mm_shuffle_epi8(v, m2));
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    pub(crate) unsafe fn div255_8_avx2_fma(f: __m256, vhi: __m256, vlo: __m256) -> __m256 {
+        _mm256_fmadd_ps(f, vhi, _mm256_mul_ps(f, vlo))
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
-pub(crate) const INV255_LO: f32 = (1.0f64 / (255.0f64 * 16_777_216.0f64)) as f32;
+pub(crate) use x86::*;

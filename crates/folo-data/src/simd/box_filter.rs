@@ -1,45 +1,31 @@
 //! Bit-exact AVX2 vertical row accumulation and horizontal box-filter reduction kernels for `resize.rs`.
 //!
 //! For every `n in 2..=4096` and every block sum `x <= 255 * n`, rounded division `(x + n / 2) / n` is computed
-//! bit-exact via `((x + (n >> 1)) * ceil(2^32 / n)) >> 32` using `_mm256_mul_epu32`, or a plain shift when `n` is a
-//! power of two.
+//! bit-exact via `((x + (n >> 1)) * ceil(2^32 / n)) >> 32` using `_mm256_mul_epu32`, or a shift for powers of two.
 
-#[cfg(target_arch = "x86_64")]
-use super::bilinear::pack_4_rgb0_u8_avx2;
-#[cfg(target_arch = "x86_64")]
-use super::has_avx2;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
-/// Sums `ny` consecutive `stride`-byte rows from `src_band` (`ny * stride` bytes) directly into `acc` (`stride`
-/// `u32`s), overwriting `acc` without a separate zeroing pass.
+/// Sums `ny` consecutive `stride`-byte rows from `src_band` into `acc` (`stride` `u32`s), overwriting `acc`.
 #[inline]
 pub(crate) fn sum_rows_u8_to_u32(acc: &mut [u32], src_band: &[u8], stride: usize) {
-    assert_eq!(acc.len(), stride);
-    assert!(stride > 0 && src_band.len().is_multiple_of(stride));
-    let ny = src_band.len() / stride;
-    if ny == 0 {
-        acc.fill(0);
-        return;
-    }
-    if ny == 1 {
-        set_u8_to_u32(acc, src_band);
-        return;
-    }
-    sum2_u8_to_u32(acc, &src_band[..stride], &src_band[stride..2 * stride]);
-    for row in src_band[2 * stride..].chunks_exact(stride) {
-        add_u8_to_u32(acc, row);
+    assert!(acc.len() == stride && stride > 0 && src_band.len().is_multiple_of(stride));
+    match src_band.len() / stride {
+        0 => acc.fill(0),
+        1 => set_u8_to_u32(acc, src_band),
+        _ => {
+            sum2_u8_to_u32(acc, &src_band[..stride], &src_band[stride..2 * stride]);
+            for row in src_band[2 * stride..].chunks_exact(stride) {
+                add_u8_to_u32(acc, row);
+            }
+        }
     }
 }
 
-/// Widens `src` bytes into `acc` (`u32`s), overwriting `acc`.
 #[inline]
 fn set_u8_to_u32(acc: &mut [u32], src: &[u8]) {
     assert_eq!(acc.len(), src.len());
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && src.len() >= 16 {
+    if super::has_avx2() && src.len() >= 16 {
         // SAFETY: CPU supports AVX2 and lengths are asserted equal.
-        unsafe { set_u8_to_u32_avx2(acc, src) };
+        unsafe { avx2::set_u8_to_u32(acc, src) };
         return;
     }
     for (a, &v) in acc.iter_mut().zip(src) {
@@ -47,14 +33,13 @@ fn set_u8_to_u32(acc: &mut [u32], src: &[u8]) {
     }
 }
 
-/// Writes `a[i] as u32 + b[i] as u32` into `acc[i]` in a single pass.
 #[inline]
 fn sum2_u8_to_u32(acc: &mut [u32], a: &[u8], b: &[u8]) {
     assert!(acc.len() == a.len() && acc.len() == b.len());
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && a.len() >= 16 {
+    if super::has_avx2() && a.len() >= 16 {
         // SAFETY: CPU supports AVX2 and lengths are asserted equal.
-        unsafe { sum2_u8_to_u32_avx2(acc, a, b) };
+        unsafe { avx2::sum2_u8_to_u32(acc, a, b) };
         return;
     }
     for ((dst, &va), &vb) in acc.iter_mut().zip(a).zip(b) {
@@ -67,9 +52,9 @@ fn sum2_u8_to_u32(acc: &mut [u32], a: &[u8], b: &[u8]) {
 pub(crate) fn add_u8_to_u32(acc: &mut [u32], src: &[u8]) {
     assert_eq!(acc.len(), src.len());
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && src.len() >= 16 {
+    if super::has_avx2() && src.len() >= 16 {
         // SAFETY: CPU supports AVX2 and lengths are asserted equal.
-        unsafe { add_u8_to_u32_avx2(acc, src) };
+        unsafe { avx2::add_u8_to_u32(acc, src) };
         return;
     }
     for (a, &v) in acc.iter_mut().zip(src) {
@@ -77,10 +62,8 @@ pub(crate) fn add_u8_to_u32(acc: &mut [u32], src: &[u8]) {
     }
 }
 
-/// Horizontally reduces `body` (`n_out * fx * 3` `u32`s of vertically summed RGB pixels) by `fx` columns per output
-/// pixel and divides by `full_n` with exact rounding `(sum + full_n / 2) / full_n`, writing `row_body` (`n_out * 3`
-/// bytes). Returns `true` if AVX2 handled the full slice, or `false` if the caller should run the scalar path (e.g.
-/// `full_n > 4096` or non-AVX2 target).
+/// Horizontally reduces `body` (`n_out * fx * 3` `u32`s) by `fx` columns per output pixel and divides by `full_n`
+/// with exact rounding `(sum + full_n / 2) / full_n`. Returns `true` if AVX2 handled the full slice.
 #[inline]
 pub(crate) fn box_hreduce_u32_to_u8(body: &[u32], row_body: &mut [u8], fx: usize, full_n: u32) -> bool {
     let n_out = row_body.len() / 3;
@@ -91,331 +74,192 @@ pub(crate) fn box_hreduce_u32_to_u8(body: &[u32], row_body: &mut [u8], fx: usize
             && full_n >= 1
     );
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && full_n <= 4096 && ((fx == 1 && body.len() >= 16) || (fx >= 2 && n_out >= 6)) {
+    if super::has_avx2() && full_n <= 4096 && ((fx == 1 && body.len() >= 16) || (fx >= 2 && n_out >= 6)) {
         // SAFETY: CPU supports AVX2, `full_n <= 4096`, and slice lengths match `n_out * fx * 3` and `n_out * 3`.
-        unsafe { box_hreduce_u32_to_u8_avx2(body, row_body, fx, full_n) };
+        unsafe { avx2::box_hreduce_u32_to_u8(body, row_body, fx, full_n) };
         return true;
     }
     false
 }
 
-/// Scalar reference for [`box_hreduce_u32_to_u8`], used by tests and fallback paths.
-#[cfg(test)]
+/// Scalar reference for [`box_hreduce_u32_to_u8`], used by tests and tail paths.
+#[cfg(any(test, target_arch = "x86_64"))]
+#[inline]
 pub(crate) fn box_hreduce_u32_to_u8_scalar(body: &[u32], row_body: &mut [u8], fx: usize, full_n: u32) {
     let half = full_n / 2;
     for (px, block) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.chunks_exact(fx * 3)) {
         let mut s = [0u32; 3];
         for p in block.as_chunks::<3>().0 {
-            s[0] += p[0];
-            s[1] += p[1];
-            s[2] += p[2];
+            (s[0], s[1], s[2]) = (s[0] + p[0], s[1] + p[1], s[2] + p[2]);
         }
-        px[0] = ((s[0] + half) / full_n) as u8;
-        px[1] = ((s[1] + half) / full_n) as u8;
-        px[2] = ((s[2] + half) / full_n) as u8;
+        *px =
+            [((s[0] + half) / full_n) as u8, ((s[1] + half) / full_n) as u8, ((s[2] + half) / full_n) as u8];
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// AVX2 implementations
-// ------------------------------------------------------------------------------------------------
-
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn set_u8_to_u32_avx2(acc: &mut [u32], src: &[u8]) {
-    let n = src.len();
-    let ap = acc.as_mut_ptr();
-    let sp = src.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n == acc.len() == src.len()`.
+mod avx2 {
+    use super::box_hreduce_u32_to_u8_scalar;
+    use crate::simd::{mask_rgb0_to_rgb, pack_16_i32_to_u8_avx2};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn load16(sp: *const u8) -> (__m256i, __m256i) {
+        let b = unsafe { _mm_loadu_si128(sp as *const __m128i) };
+        (_mm256_cvtepu8_epi32(b), _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(b)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn store16(dp: *mut u32, lo: __m256i, hi: __m256i) {
         unsafe {
-            let b = _mm_loadu_si128(sp.add(i) as *const __m128i);
-            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_cvtepu8_epi32(b));
-            _mm256_storeu_si256(ap.add(i + 8) as *mut __m256i, _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(b)));
+            _mm256_storeu_si256(dp as *mut __m256i, lo);
+            _mm256_storeu_si256(dp.add(8) as *mut __m256i, hi);
         }
-        i += 16;
     }
-    while i < n {
-        acc[i] = src[i] as u32;
-        i += 1;
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sum2_u8_to_u32_avx2(acc: &mut [u32], a: &[u8], b: &[u8]) {
-    let n = a.len();
-    let dp = acc.as_mut_ptr();
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n == acc.len() == a.len() == b.len()`.
-        unsafe {
-            let va = _mm_loadu_si128(ap.add(i) as *const __m128i);
-            let vb = _mm_loadu_si128(bp.add(i) as *const __m128i);
-            let lo = _mm256_add_epi32(_mm256_cvtepu8_epi32(va), _mm256_cvtepu8_epi32(vb));
-            let hi = _mm256_add_epi32(
-                _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(va)),
-                _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vb)),
-            );
-            _mm256_storeu_si256(dp.add(i) as *mut __m256i, lo);
-            _mm256_storeu_si256(dp.add(i + 8) as *mut __m256i, hi);
-        }
-        i += 16;
-    }
-    while i < n {
-        acc[i] = a[i] as u32 + b[i] as u32;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_u8_to_u32_avx2(acc: &mut [u32], src: &[u8]) {
-    let n = src.len();
-    let ap = acc.as_mut_ptr();
-    let sp = src.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n == acc.len() == src.len()`.
-        unsafe {
-            let b = _mm_loadu_si128(sp.add(i) as *const __m128i);
-            let lo = _mm256_cvtepu8_epi32(b);
-            let hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(b));
-            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
-            let a1 = _mm256_loadu_si256(ap.add(i + 8) as *const __m256i);
-            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_add_epi32(a0, lo));
-            _mm256_storeu_si256(ap.add(i + 8) as *mut __m256i, _mm256_add_epi32(a1, hi));
-        }
-        i += 16;
-    }
-    while i < n {
-        acc[i] += src[i] as u32;
-        i += 1;
-    }
-}
-
-/// Exact rounded unsigned division `(x + n / 2) / n` on 8 `u32` lanes for `2 <= n <= 4096` and `x <= 255 * n`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn round_div_mul_u32_avx2(x: __m256i, vhalf: __m256i, vm: __m256i) -> __m256i {
-    let q = _mm256_add_epi32(x, vhalf);
-    let p_even = _mm256_mul_epu32(q, vm);
-    let p_odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(q), vm);
-    _mm256_blend_epi32::<0xAA>(_mm256_srli_epi64::<32>(p_even), p_odd)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn round_div_u32_avx2(
-    x: __m256i,
-    is_pow2: bool,
-    vhalf: __m256i,
-    vshift: __m128i,
-    vm: __m256i,
-) -> __m256i {
-    if is_pow2 {
-        _mm256_srl_epi32(_mm256_add_epi32(x, vhalf), vshift)
-    } else {
-        unsafe { round_div_mul_u32_avx2(x, vhalf, vm) }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn box_hreduce_u32_to_u8_avx2(body: &[u32], row_body: &mut [u8], fx: usize, full_n: u32) {
-    let is_pow2 = full_n.is_power_of_two();
-    let half = full_n >> 1;
-    let shift = full_n.trailing_zeros();
-    let m = if is_pow2 { 0u32 } else { (1u64 << 32).div_ceil(full_n as u64) as u32 };
-    let vhalf = _mm256_set1_epi32(half as i32);
-    let vshift = _mm_cvtsi32_si128(shift as i32);
-    let vm = _mm256_set1_epi32(m as i32);
-
-    if fx == 1 {
-        let n = body.len();
-        let bp = body.as_ptr();
-        let op = row_body.as_mut_ptr();
-        let mut i = 0usize;
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn set_u8_to_u32(acc: &mut [u32], src: &[u8]) {
+        let (n, ap, sp, mut i) = (src.len(), acc.as_mut_ptr(), src.as_ptr(), 0);
         while i + 16 <= n {
-            // SAFETY: `i + 16 <= n == body.len() == row_body.len()`.
+            // SAFETY: `i + 16 <= n == acc.len() == src.len()`.
             unsafe {
-                let a = _mm256_loadu_si256(bp.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(bp.add(i + 8) as *const __m256i);
-                let (qa, qb) = if full_n == 1 {
-                    (a, b)
-                } else {
-                    (
-                        round_div_u32_avx2(a, is_pow2, vhalf, vshift, vm),
-                        round_div_u32_avx2(b, is_pow2, vhalf, vshift, vm),
-                    )
-                };
-                let packed = pack_4_rgb0_u8_avx2(qa, qb);
-                _mm_storeu_si128(op.add(i) as *mut __m128i, packed);
+                let (lo, hi) = load16(sp.add(i));
+                store16(ap.add(i), lo, hi);
             }
             i += 16;
         }
-        while i < n {
-            row_body[i] = ((body[i] + half) / full_n) as u8;
-            i += 1;
+        for (a, &v) in acc[i..].iter_mut().zip(&src[i..]) {
+            *a = v as u32;
         }
-        return;
     }
 
-    let n_out = row_body.len() / 3;
-    let bp = body.as_ptr();
-    let op = row_body.as_mut_ptr();
-    let stride = fx * 3;
-    let mask_rgb0 = _mm256_setr_epi32(-1, -1, -1, 0, -1, -1, -1, 0);
-    let rgb0_to_rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum2_u8_to_u32(acc: &mut [u32], a: &[u8], b: &[u8]) {
+        let (n, dp, ap, bp, mut i) = (a.len(), acc.as_mut_ptr(), a.as_ptr(), b.as_ptr(), 0);
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n == acc.len() == a.len() == b.len()`.
+            unsafe {
+                let ((a0, a1), (b0, b1)) = (load16(ap.add(i)), load16(bp.add(i)));
+                store16(dp.add(i), _mm256_add_epi32(a0, b0), _mm256_add_epi32(a1, b1));
+            }
+            i += 16;
+        }
+        for ((d, &va), &vb) in acc[i..].iter_mut().zip(&a[i..]).zip(&b[i..]) {
+            *d = va as u32 + vb as u32;
+        }
+    }
 
-    let mut x = 0usize;
-    // 16-byte overshoot store at `x * 3` needs `x * 3 + 16 <= n_out * 3` => `x + 6 <= n_out`.
-    // Each 128-bit load at `(x + 3) * stride + (fx - 1) * 3` reads 4 `u32`s (ending at `(x + 4) * stride + 1`),
-    // which is strictly `<= n_out * stride` whenever `x + 5 <= n_out` and `fx >= 2`.
-    while x + 6 <= n_out {
-        // SAFETY: `x + 6 <= n_out`, `fx >= 2`, so every 128-bit source load and 16-byte destination store is in bounds.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_u8_to_u32(acc: &mut [u32], src: &[u8]) {
+        let (n, ap, sp, mut i) = (src.len(), acc.as_mut_ptr(), src.as_ptr(), 0);
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n == acc.len() == src.len()`.
+            unsafe {
+                let (lo, hi) = load16(sp.add(i));
+                let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+                let a1 = _mm256_loadu_si256(ap.add(i + 8) as *const __m256i);
+                store16(ap.add(i), _mm256_add_epi32(a0, lo), _mm256_add_epi32(a1, hi));
+            }
+            i += 16;
+        }
+        for (a, &v) in acc[i..].iter_mut().zip(&src[i..]) {
+            *a += v as u32;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn round_div(x: __m256i, is_pow2: bool, vhalf: __m256i, vshift: __m128i, vm: __m256i) -> __m256i {
+        let q = _mm256_add_epi32(x, vhalf);
+        if is_pow2 {
+            _mm256_srl_epi32(q, vshift)
+        } else {
+            let p_even = _mm256_mul_epu32(q, vm);
+            let p_odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(q), vm);
+            _mm256_blend_epi32::<0xAA>(_mm256_srli_epi64::<32>(p_even), p_odd)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn sum4_blocks(p0: *const u32, stride: usize, fx: usize) -> (__m128i, __m128i, __m128i, __m128i) {
         unsafe {
-            let p0 = bp.add(x * stride);
-            let p1 = p0.add(stride);
-            let p2 = p1.add(stride);
-            let p3 = p2.add(stride);
-
-            let (s0, s1, s2, s3) = match fx {
-                2 => (
-                    _mm_add_epi32(
-                        _mm_loadu_si128(p0 as *const __m128i),
-                        _mm_loadu_si128(p0.add(3) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_loadu_si128(p1 as *const __m128i),
-                        _mm_loadu_si128(p1.add(3) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_loadu_si128(p2 as *const __m128i),
-                        _mm_loadu_si128(p2.add(3) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_loadu_si128(p3 as *const __m128i),
-                        _mm_loadu_si128(p3.add(3) as *const __m128i),
-                    ),
-                ),
-                3 => (
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p0 as *const __m128i),
-                            _mm_loadu_si128(p0.add(3) as *const __m128i),
-                        ),
-                        _mm_loadu_si128(p0.add(6) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p1 as *const __m128i),
-                            _mm_loadu_si128(p1.add(3) as *const __m128i),
-                        ),
-                        _mm_loadu_si128(p1.add(6) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p2 as *const __m128i),
-                            _mm_loadu_si128(p2.add(3) as *const __m128i),
-                        ),
-                        _mm_loadu_si128(p2.add(6) as *const __m128i),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p3 as *const __m128i),
-                            _mm_loadu_si128(p3.add(3) as *const __m128i),
-                        ),
-                        _mm_loadu_si128(p3.add(6) as *const __m128i),
-                    ),
-                ),
-                4 => (
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p0 as *const __m128i),
-                            _mm_loadu_si128(p0.add(3) as *const __m128i),
-                        ),
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p0.add(6) as *const __m128i),
-                            _mm_loadu_si128(p0.add(9) as *const __m128i),
-                        ),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p1 as *const __m128i),
-                            _mm_loadu_si128(p1.add(3) as *const __m128i),
-                        ),
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p1.add(6) as *const __m128i),
-                            _mm_loadu_si128(p1.add(9) as *const __m128i),
-                        ),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p2 as *const __m128i),
-                            _mm_loadu_si128(p2.add(3) as *const __m128i),
-                        ),
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p2.add(6) as *const __m128i),
-                            _mm_loadu_si128(p2.add(9) as *const __m128i),
-                        ),
-                    ),
-                    _mm_add_epi32(
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p3 as *const __m128i),
-                            _mm_loadu_si128(p3.add(3) as *const __m128i),
-                        ),
-                        _mm_add_epi32(
-                            _mm_loadu_si128(p3.add(6) as *const __m128i),
-                            _mm_loadu_si128(p3.add(9) as *const __m128i),
-                        ),
-                    ),
-                ),
-                _ => {
-                    let mut a0 = _mm_loadu_si128(p0 as *const __m128i);
-                    let mut a1 = _mm_loadu_si128(p1 as *const __m128i);
-                    let mut a2 = _mm_loadu_si128(p2 as *const __m128i);
-                    let mut a3 = _mm_loadu_si128(p3 as *const __m128i);
-                    for k in 1..fx {
-                        let off = k * 3;
-                        a0 = _mm_add_epi32(a0, _mm_loadu_si128(p0.add(off) as *const __m128i));
-                        a1 = _mm_add_epi32(a1, _mm_loadu_si128(p1.add(off) as *const __m128i));
-                        a2 = _mm_add_epi32(a2, _mm_loadu_si128(p2.add(off) as *const __m128i));
-                        a3 = _mm_add_epi32(a3, _mm_loadu_si128(p3.add(off) as *const __m128i));
-                    }
-                    (a0, a1, a2, a3)
-                }
-            };
-
-            let s01 =
-                _mm256_and_si256(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s0), s1), mask_rgb0);
-            let s23 =
-                _mm256_and_si256(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s2), s3), mask_rgb0);
-            let q01 = round_div_u32_avx2(s01, is_pow2, vhalf, vshift, vm);
-            let q23 = round_div_u32_avx2(s23, is_pow2, vhalf, vshift, vm);
-            let rgba = pack_4_rgb0_u8_avx2(q01, q23);
-            let rgb = _mm_shuffle_epi8(rgba, rgb0_to_rgb);
-            _mm_storeu_si128(op.add(x * 3) as *mut __m128i, rgb);
+            let (p1, p2, p3) = (p0.add(stride), p0.add(2 * stride), p0.add(3 * stride));
+            let mut a0 = _mm_loadu_si128(p0 as *const __m128i);
+            let mut a1 = _mm_loadu_si128(p1 as *const __m128i);
+            let mut a2 = _mm_loadu_si128(p2 as *const __m128i);
+            let mut a3 = _mm_loadu_si128(p3 as *const __m128i);
+            for k in 1..fx {
+                let off = k * 3;
+                a0 = _mm_add_epi32(a0, _mm_loadu_si128(p0.add(off) as *const __m128i));
+                a1 = _mm_add_epi32(a1, _mm_loadu_si128(p1.add(off) as *const __m128i));
+                a2 = _mm_add_epi32(a2, _mm_loadu_si128(p2.add(off) as *const __m128i));
+                a3 = _mm_add_epi32(a3, _mm_loadu_si128(p3.add(off) as *const __m128i));
+            }
+            (a0, a1, a2, a3)
         }
-        x += 4;
     }
 
-    while x < n_out {
-        let block = &body[x * stride..(x + 1) * stride];
-        let mut s = [0u32; 3];
-        for p in block.as_chunks::<3>().0 {
-            s[0] += p[0];
-            s[1] += p[1];
-            s[2] += p[2];
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn box_hreduce_u32_to_u8(body: &[u32], row_body: &mut [u8], fx: usize, full_n: u32) {
+        let (is_pow2, half) = (full_n.is_power_of_two(), full_n >> 1);
+        let m = if is_pow2 { 0u32 } else { (1u64 << 32).div_ceil(full_n as u64) as u32 };
+        let vhalf = _mm256_set1_epi32(half as i32);
+        let vshift = _mm_cvtsi32_si128(full_n.trailing_zeros() as i32);
+        let vm = _mm256_set1_epi32(m as i32);
+        let (bp, op) = (body.as_ptr(), row_body.as_mut_ptr());
+
+        if fx == 1 {
+            let (n, mut i) = (body.len(), 0);
+            while i + 16 <= n {
+                // SAFETY: `i + 16 <= n == body.len() == row_body.len()`.
+                unsafe {
+                    let a = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+                    let b = _mm256_loadu_si256(bp.add(i + 8) as *const __m256i);
+                    let (qa, qb) = if full_n == 1 {
+                        (a, b)
+                    } else {
+                        (round_div(a, is_pow2, vhalf, vshift, vm), round_div(b, is_pow2, vhalf, vshift, vm))
+                    };
+                    _mm_storeu_si128(op.add(i) as *mut __m128i, pack_16_i32_to_u8_avx2(qa, qb));
+                }
+                i += 16;
+            }
+            for (o, &v) in row_body[i..].iter_mut().zip(&body[i..]) {
+                *o = ((v + half) / full_n) as u8;
+            }
+            return;
         }
-        row_body[x * 3] = ((s[0] + half) / full_n) as u8;
-        row_body[x * 3 + 1] = ((s[1] + half) / full_n) as u8;
-        row_body[x * 3 + 2] = ((s[2] + half) / full_n) as u8;
-        x += 1;
+
+        let (n_out, stride) = (row_body.len() / 3, fx * 3);
+        let mask_rgb0 = _mm256_setr_epi32(-1, -1, -1, 0, -1, -1, -1, 0);
+        let rgb0_to_rgb = unsafe { mask_rgb0_to_rgb() };
+        let mut x = 0usize;
+        while x + 6 <= n_out {
+            // SAFETY: `x + 6 <= n_out`, `fx >= 2`, so every 128-bit source load and 16-byte destination store is in bounds.
+            unsafe {
+                let p0 = bp.add(x * stride);
+                let (s0, s1, s2, s3) = match fx {
+                    2 => sum4_blocks(p0, stride, 2),
+                    3 => sum4_blocks(p0, stride, 3),
+                    4 => sum4_blocks(p0, stride, 4),
+                    k => sum4_blocks(p0, stride, k),
+                };
+                let s01 =
+                    _mm256_and_si256(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s0), s1), mask_rgb0);
+                let s23 =
+                    _mm256_and_si256(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s2), s3), mask_rgb0);
+                let q01 = round_div(s01, is_pow2, vhalf, vshift, vm);
+                let q23 = round_div(s23, is_pow2, vhalf, vshift, vm);
+                let rgb = _mm_shuffle_epi8(pack_16_i32_to_u8_avx2(q01, q23), rgb0_to_rgb);
+                _mm_storeu_si128(op.add(x * 3) as *mut __m128i, rgb);
+            }
+            x += 4;
+        }
+        if x < n_out {
+            box_hreduce_u32_to_u8_scalar(&body[x * stride..], &mut row_body[x * 3..], fx, full_n);
+        }
     }
 }

@@ -1,17 +1,19 @@
 //! Tap-based horizontal bilinear interpolation kernels for `resize.rs` and `letterbox.rs`.
 
-use super::{ROUND, SHIFT, WONE};
-#[cfg(target_arch = "x86_64")]
-use super::{interp_pair_avx2, pack_4_rgb0_u8_avx2, pack_8_i32_to_u64_avx2, transpose_8_rgb0_i32_avx2};
+use super::hinterp_px_scalar;
 use crate::simd::DIV255_LUT;
 #[cfg(target_arch = "x86_64")]
-use crate::simd::{INV255_HI, INV255_LO, has_avx2, has_avx2_fma};
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::simd::{has_avx2, has_avx2_fma};
 
-/// Horizontal interpolation from `v` (`(max_x0 + 2) * 4` `u32`s, where column `src_w` duplicates `src_w - 1` when
-/// clamped) using precomputed taps `x0`, `wx` (`len == out_rgb.len() / 3`), writing interleaved RGB `u8`.
-///
+#[inline]
+fn assert_taps_planar<T>(v: &[u32], x0: &[u32], wx: &[u32], r: &[T], g: &[T], b: &[T]) -> usize {
+    let w = x0.len();
+    assert!(wx.len() == w && r.len() == w && g.len() == w && b.len() == w);
+    debug_assert!(x0.iter().all(|&k| (k as usize + 2) * 4 <= v.len()));
+    w
+}
+
+/// Horizontal interpolation from `v` using taps `x0`, `wx`, writing interleaved RGB `u8`.
 /// # Safety
 /// Every `k` in `x0` must satisfy `(k as usize + 2) * 4 <= v.len()`.
 #[inline]
@@ -22,7 +24,7 @@ pub(crate) unsafe fn hinterp_taps_to_rgb(v: &[u32], x0: &[u32], wx: &[u32], out_
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 6 {
         // SAFETY: CPU supports AVX2; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_rgb_avx2(v, x0, wx, out_rgb) };
+        unsafe { avx2::to_rgb(v, x0, wx, out_rgb) };
         return;
     }
     hinterp_taps_to_rgb_scalar(v, x0, wx, out_rgb);
@@ -31,17 +33,11 @@ pub(crate) unsafe fn hinterp_taps_to_rgb(v: &[u32], x0: &[u32], wx: &[u32], out_
 #[inline]
 pub(crate) fn hinterp_taps_to_rgb_scalar(v: &[u32], x0: &[u32], wx: &[u32], out_rgb: &mut [u8]) {
     for (x, px) in out_rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let k = x0[x] as usize * 4;
-        let w = wx[x];
-        let iw = WONE - w;
-        for ch in 0..3 {
-            px[ch] = ((v[k + ch] * iw + v[k + 4 + ch] * w + ROUND) >> SHIFT) as u8;
-        }
+        *px = hinterp_px_scalar(v, x0[x] as usize * 4, wx[x]);
     }
 }
 
-/// Horizontal interpolation from `v` using taps `x0`, `wx` directly into planar `u8` (`r`, `g`, `b`).
-///
+/// Horizontal interpolation from `v` using taps `x0`, `wx` directly into planar `u8`.
 /// # Safety
 /// Every `k` in `x0` must satisfy `(k as usize + 2) * 4 <= v.len()`.
 #[inline]
@@ -53,28 +49,27 @@ pub(crate) unsafe fn hinterp_taps_to_planar_u8(
     g: &mut [u8],
     b: &mut [u8],
 ) {
-    let w = x0.len();
-    assert!(wx.len() == w && r.len() == w && g.len() == w && b.len() == w);
-    debug_assert!(x0.iter().all(|&k| (k as usize + 2) * 4 <= v.len()));
+    let w = assert_taps_planar(v, x0, wx, r, g, b);
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 8 {
         // SAFETY: CPU supports AVX2; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_planar_u8_avx2(v, x0, wx, r, g, b) };
+        unsafe { avx2::to_planar_u8(v, x0, wx, r, g, b) };
         return;
     }
-    for x in 0..w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        r[x] = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8;
-        g[x] = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8;
-        b[x] = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8;
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = w;
+    to_planar_u8_scalar(v, x0, wx, r, g, b);
+}
+
+#[inline]
+fn to_planar_u8_scalar(v: &[u32], x0: &[u32], wx: &[u32], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
+    for x in 0..x0.len() {
+        let px = hinterp_px_scalar(v, x0[x] as usize * 4, wx[x]);
+        (r[x], g[x], b[x]) = (px[0], px[1], px[2]);
     }
 }
 
-/// Horizontal interpolation from `v` using taps `x0`, `wx` directly into planar `f32` (`val as f32 * scale`,
-/// matching `Letterbox::apply_planar_f32` bit for bit).
-///
+/// Horizontal interpolation from `v` directly into planar `f32` (`val as f32 * scale`).
 /// # Safety
 /// Every `k` in `x0` must satisfy `(k as usize + 2) * 4 <= v.len()`.
 #[inline]
@@ -87,28 +82,19 @@ pub(crate) unsafe fn hinterp_taps_to_planar_f32_scale(
     g: &mut [f32],
     b: &mut [f32],
 ) {
-    let w = x0.len();
-    assert!(wx.len() == w && r.len() == w && g.len() == w && b.len() == w);
-    debug_assert!(x0.iter().all(|&k| (k as usize + 2) * 4 <= v.len()));
+    let w = assert_taps_planar(v, x0, wx, r, g, b);
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 8 {
         // SAFETY: CPU supports AVX2; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_planar_f32_avx2(v, x0, wx, Some(scale), r, g, b) };
+        unsafe { avx2::to_planar_f32_scale(v, x0, wx, scale, r, g, b) };
         return;
     }
-    for x in 0..w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        r[x] = (((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8) as f32 * scale;
-        g[x] = (((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8) as f32 * scale;
-        b[x] = (((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8) as f32 * scale;
-    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = w;
+    to_planar_f32_scalar(v, x0, wx, Some(scale), r, g, b);
 }
 
-/// Horizontal interpolation from `v` using taps `x0`, `wx` directly into planar `f32` (`val as f32 / 255.0`,
-/// matching `DataLoader` bit for bit).
-///
+/// Horizontal interpolation from `v` directly into planar `f32` (`val as f32 / 255.0`).
 /// # Safety
 /// Every `k` in `x0` must satisfy `(k as usize + 2) * 4 <= v.len()`.
 #[inline]
@@ -120,33 +106,46 @@ pub(crate) unsafe fn hinterp_taps_to_planar_f32_div255(
     g: &mut [f32],
     b: &mut [f32],
 ) {
-    let w = x0.len();
-    assert!(wx.len() == w && r.len() == w && g.len() == w && b.len() == w);
-    debug_assert!(x0.iter().all(|&k| (k as usize + 2) * 4 <= v.len()));
+    let w = assert_taps_planar(v, x0, wx, r, g, b);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && w >= 8 {
         // SAFETY: CPU supports AVX2+FMA; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_planar_f32_div255_avx2_fma(v, x0, wx, r, g, b) };
+        unsafe { avx2::to_planar_f32_div255_fma(v, x0, wx, r, g, b) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 8 {
         // SAFETY: CPU supports AVX2; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_planar_f32_avx2(v, x0, wx, None, r, g, b) };
+        unsafe { avx2::to_planar_f32_div255(v, x0, wx, r, g, b) };
         return;
     }
-    for x in 0..w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        r[x] = DIV255_LUT[((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8 as usize];
-        g[x] = DIV255_LUT[((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8 as usize];
-        b[x] = DIV255_LUT[((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8 as usize];
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = w;
+    to_planar_f32_scalar(v, x0, wx, None, r, g, b);
+}
+
+#[inline]
+fn to_planar_f32_scalar(
+    v: &[u32],
+    x0: &[u32],
+    wx: &[u32],
+    scale: Option<f32>,
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+) {
+    for x in 0..x0.len() {
+        let px = hinterp_px_scalar(v, x0[x] as usize * 4, wx[x]);
+        if let Some(s) = scale {
+            (r[x], g[x], b[x]) = (px[0] as f32 * s, px[1] as f32 * s, px[2] as f32 * s);
+        } else {
+            (r[x], g[x], b[x]) =
+                (DIV255_LUT[px[0] as usize], DIV255_LUT[px[1] as usize], DIV255_LUT[px[2] as usize]);
+        }
     }
 }
 
-/// Horizontal interpolation from `v` using taps `x0`, `wx` directly into packed `[R, G, B, 0]` `u32` words.
-///
+/// Horizontal interpolation from `v` directly into packed `[R, G, B, 0]` `u32` words.
 /// # Safety
 /// Every `k` in `x0` must satisfy `(k as usize + 2) * 4 <= v.len()`.
 #[inline]
@@ -157,339 +156,158 @@ pub(crate) unsafe fn hinterp_taps_to_rgb0_u32(v: &[u32], x0: &[u32], wx: &[u32],
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 4 {
         // SAFETY: CPU supports AVX2; caller guarantees `(x0[x] + 2) * 4 <= v.len()` and lengths are asserted.
-        unsafe { hinterp_taps_to_rgb0_u32_avx2(v, x0, wx, dst) };
+        unsafe { avx2::to_rgb0_u32(v, x0, wx, dst) };
         return;
     }
-    for x in 0..w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        let r = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8;
-        let g = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8;
-        let b = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8;
-        dst[x] = u32::from_le_bytes([r, g, b, 0]);
+    to_rgb0_u32_scalar(v, x0, wx, dst);
+}
+
+#[inline]
+fn to_rgb0_u32_scalar(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
+    for x in 0..x0.len() {
+        let px = hinterp_px_scalar(v, x0[x] as usize * 4, wx[x]);
+        dst[x] = u32::from_le_bytes([px[0], px[1], px[2], 0]);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn hinterp_taps_to_rgb_avx2(v: &[u32], x0: &[u32], wx: &[u32], out_rgb: &mut [u8]) {
-    let w = x0.len();
-    let vp = v.as_ptr();
-    let op = out_rgb.as_mut_ptr();
-    let vround = _mm256_set1_epi32(ROUND as i32);
-    let rgb0_to_rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
-    let mut x = 0usize;
-    // 16-byte overshoot store at `x * 3` needs `x * 3 + 16 <= w * 3` => `x + 6 <= w`.
-    while x + 6 <= w {
-        // SAFETY: `x + 4 <= w`, every `x0[x] + 1 < v.len() / 4`, and `x * 3 + 16 <= out_rgb.len()`.
+mod avx2 {
+    use super::*;
+    use crate::simd::bilinear::{ROUND, interp_pair_avx2, pack_8_i32_to_u64_avx2, transpose_8_rgb0_i32_avx2};
+    use crate::simd::{INV255_HI, INV255_LO, div255_8_avx2_fma, mask_rgb0_to_rgb, pack_16_i32_to_u8_avx2};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn pair(vp: *const u32, x0: &[u32], wx: &[u32], i: usize, j: usize, vround: __m256i) -> __m256i {
+        unsafe { interp_pair_avx2(vp, x0[i] as usize, wx[i] as i32, x0[j] as usize, wx[j] as i32, vround) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hinterp_4(vp: *const u32, x0: &[u32], wx: &[u32], x: usize, vround: __m256i) -> __m128i {
         unsafe {
-            let p01 = interp_pair_avx2(
-                vp,
-                x0[x] as usize,
-                wx[x] as i32,
-                x0[x + 1] as usize,
-                wx[x + 1] as i32,
-                vround,
-            );
-            let p23 = interp_pair_avx2(
-                vp,
-                x0[x + 2] as usize,
-                wx[x + 2] as i32,
-                x0[x + 3] as usize,
-                wx[x + 3] as i32,
-                vround,
-            );
-            let rgba = pack_4_rgb0_u8_avx2(p01, p23);
-            let rgb = _mm_shuffle_epi8(rgba, rgb0_to_rgb);
-            _mm_storeu_si128(op.add(x * 3) as *mut __m128i, rgb);
+            pack_16_i32_to_u8_avx2(pair(vp, x0, wx, x, x + 1, vround), pair(vp, x0, wx, x + 2, x + 3, vround))
         }
-        x += 4;
     }
-    while x < w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        out_rgb[x * 3] = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8;
-        out_rgb[x * 3 + 1] = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8;
-        out_rgb[x * 3 + 2] = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8;
-        x += 1;
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn hinterp_taps_to_planar_u8_avx2(
-    v: &[u32],
-    x0: &[u32],
-    wx: &[u32],
-    r: &mut [u8],
-    g: &mut [u8],
-    b: &mut [u8],
-) {
-    let w = x0.len();
-    let vp = v.as_ptr();
-    let (rp, gp, bp) = (r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
-    let vround = _mm256_set1_epi32(ROUND as i32);
-    let mut x = 0usize;
-    while x + 8 <= w {
-        // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hinterp_8(vp: *const u32, x0: &[u32], wx: &[u32], x: usize, vround: __m256i) -> [__m256i; 3] {
         unsafe {
-            let v0 = interp_pair_avx2(
-                vp,
-                x0[x] as usize,
-                wx[x] as i32,
-                x0[x + 4] as usize,
-                wx[x + 4] as i32,
-                vround,
+            let (r, g, b) = transpose_8_rgb0_i32_avx2(
+                pair(vp, x0, wx, x, x + 4, vround),
+                pair(vp, x0, wx, x + 1, x + 5, vround),
+                pair(vp, x0, wx, x + 2, x + 6, vround),
+                pair(vp, x0, wx, x + 3, x + 7, vround),
             );
-            let v1 = interp_pair_avx2(
-                vp,
-                x0[x + 1] as usize,
-                wx[x + 1] as i32,
-                x0[x + 5] as usize,
-                wx[x + 5] as i32,
-                vround,
-            );
-            let v2 = interp_pair_avx2(
-                vp,
-                x0[x + 2] as usize,
-                wx[x + 2] as i32,
-                x0[x + 6] as usize,
-                wx[x + 6] as i32,
-                vround,
-            );
-            let v3 = interp_pair_avx2(
-                vp,
-                x0[x + 3] as usize,
-                wx[x + 3] as i32,
-                x0[x + 7] as usize,
-                wx[x + 7] as i32,
-                vround,
-            );
-            let (vr, vg, vb) = transpose_8_rgb0_i32_avx2(v0, v1, v2, v3);
-            (rp.add(x) as *mut u64).write_unaligned(pack_8_i32_to_u64_avx2(vr, false));
-            (gp.add(x) as *mut u64).write_unaligned(pack_8_i32_to_u64_avx2(vg, false));
-            (bp.add(x) as *mut u64).write_unaligned(pack_8_i32_to_u64_avx2(vb, false));
+            [r, g, b]
         }
-        x += 8;
     }
-    while x < w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        r[x] = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8;
-        g[x] = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8;
-        b[x] = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8;
-        x += 1;
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn hinterp_taps_to_planar_f32_avx2(
-    v: &[u32],
-    x0: &[u32],
-    wx: &[u32],
-    scale: Option<f32>,
-    r: &mut [f32],
-    g: &mut [f32],
-    b: &mut [f32],
-) {
-    let w = x0.len();
-    let vp = v.as_ptr();
-    let (rp, gp, bp) = (r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
-    let vround = _mm256_set1_epi32(ROUND as i32);
-    let vparam = _mm256_set1_ps(scale.unwrap_or(255.0));
-    let mut x = 0usize;
-    while x + 8 <= w {
-        // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
-        unsafe {
-            let v0 = interp_pair_avx2(
-                vp,
-                x0[x] as usize,
-                wx[x] as i32,
-                x0[x + 4] as usize,
-                wx[x + 4] as i32,
-                vround,
-            );
-            let v1 = interp_pair_avx2(
-                vp,
-                x0[x + 1] as usize,
-                wx[x + 1] as i32,
-                x0[x + 5] as usize,
-                wx[x + 5] as i32,
-                vround,
-            );
-            let v2 = interp_pair_avx2(
-                vp,
-                x0[x + 2] as usize,
-                wx[x + 2] as i32,
-                x0[x + 6] as usize,
-                wx[x + 6] as i32,
-                vround,
-            );
-            let v3 = interp_pair_avx2(
-                vp,
-                x0[x + 3] as usize,
-                wx[x + 3] as i32,
-                x0[x + 7] as usize,
-                wx[x + 7] as i32,
-                vround,
-            );
-            let (vr, vg, vb) = transpose_8_rgb0_i32_avx2(v0, v1, v2, v3);
-            let (fr, fg, fb) = if scale.is_some() {
-                (
-                    _mm256_mul_ps(_mm256_cvtepi32_ps(vr), vparam),
-                    _mm256_mul_ps(_mm256_cvtepi32_ps(vg), vparam),
-                    _mm256_mul_ps(_mm256_cvtepi32_ps(vb), vparam),
-                )
-            } else {
-                (
-                    _mm256_div_ps(_mm256_cvtepi32_ps(vr), vparam),
-                    _mm256_div_ps(_mm256_cvtepi32_ps(vg), vparam),
-                    _mm256_div_ps(_mm256_cvtepi32_ps(vb), vparam),
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn to_rgb(v: &[u32], x0: &[u32], wx: &[u32], out_rgb: &mut [u8]) {
+        let (w, vp, op, mut x) = (x0.len(), v.as_ptr(), out_rgb.as_mut_ptr(), 0);
+        let (vround, mask) = (_mm256_set1_epi32(ROUND as i32), unsafe { mask_rgb0_to_rgb() });
+        while x + 6 <= w {
+            // SAFETY: `x + 4 <= w`, every `x0[x] + 1 < v.len() / 4`, and `x * 3 + 16 <= out_rgb.len()`.
+            unsafe {
+                _mm_storeu_si128(
+                    op.add(x * 3) as *mut __m128i,
+                    _mm_shuffle_epi8(hinterp_4(vp, x0, wx, x, vround), mask),
                 )
             };
-            _mm256_storeu_ps(rp.add(x), fr);
-            _mm256_storeu_ps(gp.add(x), fg);
-            _mm256_storeu_ps(bp.add(x), fb);
+            x += 4;
         }
-        x += 8;
+        hinterp_taps_to_rgb_scalar(v, &x0[x..], &wx[x..], &mut out_rgb[x * 3..]);
     }
-    while x < w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        let rv = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8 as f32;
-        let gv = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8 as f32;
-        let bv = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8 as f32;
-        if let Some(s) = scale {
-            r[x] = rv * s;
-            g[x] = gv * s;
-            b[x] = bv * s;
-        } else {
-            r[x] = rv / 255.0;
-            g[x] = gv / 255.0;
-            b[x] = bv / 255.0;
-        }
-        x += 1;
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn hinterp_taps_to_planar_f32_div255_avx2_fma(
-    v: &[u32],
-    x0: &[u32],
-    wx: &[u32],
-    r: &mut [f32],
-    g: &mut [f32],
-    b: &mut [f32],
-) {
-    let w = x0.len();
-    let vp = v.as_ptr();
-    let (rp, gp, bp) = (r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
-    let vround = _mm256_set1_epi32(ROUND as i32);
-    let vhi = _mm256_set1_ps(INV255_HI);
-    let vlo = _mm256_set1_ps(INV255_LO);
-    let mut x = 0usize;
-    while x + 8 <= w {
-        // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
-        unsafe {
-            let v0 = interp_pair_avx2(
-                vp,
-                x0[x] as usize,
-                wx[x] as i32,
-                x0[x + 4] as usize,
-                wx[x + 4] as i32,
-                vround,
-            );
-            let v1 = interp_pair_avx2(
-                vp,
-                x0[x + 1] as usize,
-                wx[x + 1] as i32,
-                x0[x + 5] as usize,
-                wx[x + 5] as i32,
-                vround,
-            );
-            let v2 = interp_pair_avx2(
-                vp,
-                x0[x + 2] as usize,
-                wx[x + 2] as i32,
-                x0[x + 6] as usize,
-                wx[x + 6] as i32,
-                vround,
-            );
-            let v3 = interp_pair_avx2(
-                vp,
-                x0[x + 3] as usize,
-                wx[x + 3] as i32,
-                x0[x + 7] as usize,
-                wx[x + 7] as i32,
-                vround,
-            );
-            let (vr, vg, vb) = transpose_8_rgb0_i32_avx2(v0, v1, v2, v3);
-            let fr = _mm256_cvtepi32_ps(vr);
-            let fg = _mm256_cvtepi32_ps(vg);
-            let fb = _mm256_cvtepi32_ps(vb);
-            _mm256_storeu_ps(rp.add(x), _mm256_fmadd_ps(fr, vhi, _mm256_mul_ps(fr, vlo)));
-            _mm256_storeu_ps(gp.add(x), _mm256_fmadd_ps(fg, vhi, _mm256_mul_ps(fg, vlo)));
-            _mm256_storeu_ps(bp.add(x), _mm256_fmadd_ps(fb, vhi, _mm256_mul_ps(fb, vlo)));
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn to_planar_u8(
+        v: &[u32],
+        x0: &[u32],
+        wx: &[u32],
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+    ) {
+        let (w, vp, ptrs, mut x) =
+            (x0.len(), v.as_ptr(), [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()], 0);
+        let vround = _mm256_set1_epi32(ROUND as i32);
+        while x + 8 <= w {
+            // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
+            unsafe {
+                for (ch, dp) in hinterp_8(vp, x0, wx, x, vround).into_iter().zip(ptrs) {
+                    (dp.add(x) as *mut u64).write_unaligned(pack_8_i32_to_u64_avx2(ch, false));
+                }
+            }
+            x += 8;
         }
-        x += 8;
+        to_planar_u8_scalar(v, &x0[x..], &wx[x..], &mut r[x..], &mut g[x..], &mut b[x..]);
     }
-    while x < w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        r[x] = DIV255_LUT[((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8 as usize];
-        g[x] = DIV255_LUT[((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8 as usize];
-        b[x] = DIV255_LUT[((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8 as usize];
-        x += 1;
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn hinterp_taps_to_rgb0_u32_avx2(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
-    let w = x0.len();
-    let vp = v.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let vround = _mm256_set1_epi32(ROUND as i32);
-    let mut x = 0usize;
-    while x + 4 <= w {
-        // SAFETY: `x + 4 <= w` and every `x0[x] + 1 < v.len() / 4`.
-        unsafe {
-            let p01 = interp_pair_avx2(
-                vp,
-                x0[x] as usize,
-                wx[x] as i32,
-                x0[x + 1] as usize,
-                wx[x + 1] as i32,
-                vround,
-            );
-            let p23 = interp_pair_avx2(
-                vp,
-                x0[x + 2] as usize,
-                wx[x + 2] as i32,
-                x0[x + 3] as usize,
-                wx[x + 3] as i32,
-                vround,
-            );
-            let rgba = pack_4_rgb0_u8_avx2(p01, p23);
-            _mm_storeu_si128(dp.add(x) as *mut __m128i, rgba);
-        }
-        x += 4;
+    macro_rules! impl_to_planar_f32 {
+        (
+            $(#[$meta:meta])*
+            pub(super) unsafe fn $name:ident($($arg:ident : $arg_ty:ty),*);
+            init: $pat:pat = $init:expr;
+            conv: |$f:ident| $conv:expr;
+            tail_scale: $tail_scale:expr;
+        ) => {
+            $(#[$meta])*
+            pub(super) unsafe fn $name(
+                v: &[u32], x0: &[u32], wx: &[u32], $($arg: $arg_ty,)* r: &mut [f32], g: &mut [f32], b: &mut [f32],
+            ) {
+                let (w, vp, ptrs, mut x) = (x0.len(), v.as_ptr(), [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()], 0);
+                let (vround, $pat) = (_mm256_set1_epi32(ROUND as i32), $init);
+                while x + 8 <= w {
+                    // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
+                    unsafe {
+                        for (ch, dp) in hinterp_8(vp, x0, wx, x, vround).into_iter().zip(ptrs) {
+                            let $f = _mm256_cvtepi32_ps(ch);
+                            _mm256_storeu_ps(dp.add(x), $conv);
+                        }
+                    }
+                    x += 8;
+                }
+                to_planar_f32_scalar(v, &x0[x..], &wx[x..], $tail_scale, &mut r[x..], &mut g[x..], &mut b[x..]);
+            }
+        };
     }
-    while x < w {
-        let k = x0[x] as usize * 4;
-        let wx = wx[x];
-        let iwx = WONE - wx;
-        let r = ((v[k] * iwx + v[k + 4] * wx + ROUND) >> SHIFT) as u8;
-        let g = ((v[k + 1] * iwx + v[k + 5] * wx + ROUND) >> SHIFT) as u8;
-        let b = ((v[k + 2] * iwx + v[k + 6] * wx + ROUND) >> SHIFT) as u8;
-        dst[x] = u32::from_le_bytes([r, g, b, 0]);
-        x += 1;
+
+    impl_to_planar_f32! {
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn to_planar_f32_scale(scale: f32);
+        init: vscale = _mm256_set1_ps(scale);
+        conv: |f| _mm256_mul_ps(f, vscale);
+        tail_scale: Some(scale);
+    }
+
+    impl_to_planar_f32! {
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn to_planar_f32_div255();
+        init: v255 = _mm256_set1_ps(255.0);
+        conv: |f| _mm256_div_ps(f, v255);
+        tail_scale: None;
+    }
+
+    impl_to_planar_f32! {
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn to_planar_f32_div255_fma();
+        init: (vhi, vlo) = (_mm256_set1_ps(INV255_HI), _mm256_set1_ps(INV255_LO));
+        conv: |f| div255_8_avx2_fma(f, vhi, vlo);
+        tail_scale: None;
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn to_rgb0_u32(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
+        let (w, vp, dp, vround, mut x) =
+            (x0.len(), v.as_ptr(), dst.as_mut_ptr(), _mm256_set1_epi32(ROUND as i32), 0);
+        while x + 4 <= w {
+            // SAFETY: `x + 4 <= w` and every `x0[x] + 1 < v.len() / 4`.
+            unsafe { _mm_storeu_si128(dp.add(x) as *mut __m128i, hinterp_4(vp, x0, wx, x, vround)) };
+            x += 4;
+        }
+        to_rgb0_u32_scalar(v, &x0[x..], &wx[x..], &mut dst[x..]);
     }
 }
