@@ -1,5 +1,4 @@
-// The docs site: scripts/generate.ts renders the repository's Markdown into .gen/ (the Vite root) and Vite bundles
-// the client script and styles. `vite` regenerates and reloads when a source Markdown file changes.
+// Vite config for FOLO docs: generates site/.gen from repo Markdown and reloads on source edits.
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import { DIST_DIR, GEN_DIR, REPO_DIR } from './scripts/config.ts';
@@ -28,15 +27,10 @@ export default defineConfig(async () => {
   const { inputs, sources } = await generate({ write: true });
   return {
     root: GEN_DIR,
-    // Relative asset URLs, so the built site works from any folder or subpath.
     base: './',
     publicDir: resolve(GEN_DIR, 'public'),
     plugins: [docs(sources)],
     server: { fs: { allow: [REPO_DIR] } },
-    build: {
-      outDir: DIST_DIR,
-      emptyOutDir: true,
-      rolldownOptions: { input: inputs },
-    },
+    build: { outDir: DIST_DIR, emptyOutDir: true, rolldownOptions: { input: inputs } },
   };
 });
