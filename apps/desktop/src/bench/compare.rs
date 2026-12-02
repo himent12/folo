@@ -115,8 +115,7 @@ fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
         return None;
     }
     let formatted = format!("{v:.decimals$}");
-    let digits: String = formatted.chars().filter(char::is_ascii_digit).collect();
-    let mag = digits.parse::<i64>().ok()?;
+    let mag = formatted.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().ok()?;
     Some(if formatted.starts_with('-') { -mag } else { mag })
 }
 
@@ -136,8 +135,7 @@ pub fn best_in_row(
                 .flatten()
         })
         .collect();
-    let valid_count = scaled.iter().filter(|s| s.is_some()).count();
-    if valid_count < 2 {
+    if scaled.iter().filter(|s| s.is_some()).count() < 2 {
         return vec![false; values.len()];
     }
     let best = if higher_is_better {
@@ -152,11 +150,9 @@ pub fn best_in_row(
 pub fn intervals_domain(shown: &[BenchEntry]) -> Option<(f32, f32)> {
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for e in shown {
-        if let Some([a, b]) = e.ci95 {
-            if a.is_finite() && b.is_finite() {
-                lo = lo.min(a).min(b);
-                hi = hi.max(a).max(b);
-            }
+        if let Some([a, b]) = e.ci95.filter(|[a, b]| a.is_finite() && b.is_finite()) {
+            lo = lo.min(a).min(b);
+            hi = hi.max(a).max(b);
         } else if let Some(m) = e.map50_95.filter(|v| v.is_finite()) {
             lo = lo.min(m);
             hi = hi.max(m);
@@ -210,16 +206,16 @@ pub fn compare_condition_rows(bench: &Bench, results: &[Option<&BenchResult>]) -
         .plan
         .conditions
         .iter()
-        .map(|pc| {
-            let values = results
+        .map(|pc| CompareCondRow {
+            condition: pc.condition.clone(),
+            values: results
                 .iter()
                 .map(|r| {
                     r.and_then(|res| res.robustness.as_ref())
                         .and_then(|rob| rob.conditions.iter().find(|c| c.condition == pc.condition))
                         .map(|c| c.retention)
                 })
-                .collect();
-            CompareCondRow { condition: pc.condition.clone(), values }
+                .collect(),
         })
         .collect()
 }

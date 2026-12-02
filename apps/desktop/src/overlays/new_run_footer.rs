@@ -1,4 +1,5 @@
-//! The New run dialog's footer: time/memory estimate, cloud cost, Cancel/Start, and frame.
+//! The New run dialog's Compute rows (cloud connections, GPU offers, Stop after), time/memory
+//! estimation, cost summary, Cancel/Start footer, and outer frame.
 
 use std::rc::Rc;
 
@@ -9,12 +10,13 @@ use folo_ui::{
 };
 
 use crate::api::RunStatus;
-use crate::app::{FoloApp, act};
+use crate::app::{FoloApp, Route, act};
 use crate::controls::Btn;
-use crate::theme::{Theme, radius, ty};
+use crate::store::Load;
+use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 
-use super::{hstack, vstack};
+use super::{danger_wrap, field_label, help_wrap, hstack, muted_box, two_col, vstack};
 
 fn rough_duration(secs: f64) -> String {
     if secs.round() < 60. {
@@ -67,10 +69,10 @@ pub fn estimate_arch(
     const ACT_MB_V1: [f32; 5] = [45., 80., 140., 210., 300.];
     let idx = crate::app::ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(1);
     let (gf, act_mb) = if arch.is_v2() {
-        let v1_ref = crate::arch::ModelArch::v1(arch.scale);
+        let v1 = crate::arch::ModelArch::v1(arch.scale);
         (
-            GFLOPS_V1[idx] * (arch.gflops_640() / v1_ref.gflops_640()) as f32,
-            ACT_MB_V1[idx] * (arch.act_mib_640() / v1_ref.act_mib_640()) as f32,
+            GFLOPS_V1[idx] * (arch.gflops_640() / v1.gflops_640()) as f32,
+            ACT_MB_V1[idx] * (arch.act_mib_640() / v1.act_mib_640()) as f32,
         )
     } else {
         (GFLOPS_V1[idx], ACT_MB_V1[idx])
@@ -80,7 +82,232 @@ pub fn estimate_arch(
     (epochs as f64 * images as f64 / ips as f64 * 1.08, 0.8 + batch as f32 * scale * act_mb / 1024.)
 }
 
+fn no_estimator(code: &str, local_amp: bool) -> bool {
+    code == "not_supported" && !local_amp
+}
+
 impl FoloApp {
+    pub(super) fn nr_compute_rows(
+        &mut self,
+        cloud: Option<&crate::api::CloudConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::cloud::ComputeField;
+        let t = theme(cx);
+        let Some(f) = self.new_run.as_ref() else { return div().into_any_element() };
+        let (offer_id, hours, hours_input, hours_bad, compute_error) =
+            (f.offer.clone(), f.max_hours, f.hours_input.clone(), f.hours_invalid, f.compute_error.clone());
+        let error_on =
+            |c: ComputeField| compute_error.as_ref().filter(|(k, _)| *k == c).map(|(_, m)| m.clone());
+        let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
+        let here = self
+            .store
+            .system
+            .ready()
+            .and_then(|s| s.gpus.first())
+            .map_or_else(|| "this PC".to_string(), |g| crate::ui::short_gpu(&g.name));
+        let (mut options, mut disabled) =
+            (vec![(SharedString::from("This machine"), Some(SharedString::from(here)))], vec![None]);
+        for c in &connections {
+            let failed = c.status == crate::api::CloudConnectionStatus::Error;
+            options.push((
+                c.name.clone().into(),
+                Some(if failed {
+                    "check failed".into()
+                } else {
+                    c.account.clone().unwrap_or_default().into()
+                }),
+            ));
+            disabled.push(
+                failed.then(|| c.error.clone().unwrap_or_else(|| "Its last check failed".into()).into()),
+            );
+        }
+        let selected = cloud.and_then(|c| connections.iter().position(|x| x.id == c.id)).map_or(0, |i| i + 1);
+        let ids: Vec<String> = connections.iter().map(|c| c.id.clone()).collect();
+        let run_on = self.select_with(
+            "nr-run-on",
+            cloud.map_or("This machine".into(), |c| c.name.clone().into()),
+            options,
+            selected,
+            &disabled,
+            window,
+            cx,
+            Rc::new(move |this, i, _, cx| {
+                if let Some(f) = this.new_run.as_mut() {
+                    f.run_on = i.checked_sub(1).and_then(|i| ids.get(i).cloned());
+                    (f.offer, f.want_offer, f.compute_error) = (None, None, None);
+                }
+                this.sync_compute(cx);
+            }),
+        );
+        let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
+        let run_on_help: SharedString = match cloud {
+            None => "Trains here, on the device chosen under Model".into(),
+            Some(c) if provisions => {
+                format!("A GPU rented from {} for this run, by the hour", self.provider_name(&c.provider))
+                    .into()
+            }
+            Some(_) => "That server trains it, in its own queue".into(),
+        };
+        let left = vstack(8.).child(field_label(&t, "Run on")).child(run_on).child(
+            match error_on(ComputeField::RunOn) {
+                Some(e) => danger_wrap(&t, e),
+                None => help_wrap(&t, run_on_help),
+            },
+        );
+        let Some(conn) = cloud else {
+            let right = self.cloud.connections.ready().is_some_and(|l| l.is_empty()).then(|| {
+                let link = div()
+                    .id("nr-cloud-settings")
+                    .mt(px(24.))
+                    .px(px(4.))
+                    .mx(px(-4.))
+                    .rounded(px(radius::SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_hover))
+                    .child(
+                        hstack(4.)
+                            .child(
+                                text(ty::SM, t.text_secondary)
+                                    .whitespace_normal()
+                                    .child("Connect a cloud in Settings to train on a rented GPU."),
+                            )
+                            .child(icon("icons/chevron-right.svg", 12., t.text_secondary)),
+                    );
+                self.bind(
+                    link,
+                    "nr-cloud-settings",
+                    radius::SM,
+                    window,
+                    cx,
+                    act(|this, w, cx| {
+                        this.close_new_run(w, cx);
+                        this.navigate(Route::Settings, w, cx);
+                    }),
+                )
+            });
+            return two_col(left, div().children(right)).into_any_element();
+        };
+        let offers = self.cloud.offers.get(&conn.id).cloned().unwrap_or(Load::Loading);
+        let offer =
+            offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == offer_id.as_ref()).cloned());
+        let gpu: AnyElement = match &offers {
+            Load::Ready(list) => {
+                let shown = crate::cloud::menu_order(&list.offers);
+                let opts = shown
+                    .iter()
+                    .map(|o| {
+                        let price = fmt_price(o.price_per_hour);
+                        let detail = match o.availability {
+                            crate::api::CloudAvailability::None => format!("none available now · {price}"),
+                            crate::api::CloudAvailability::Low => format!("low stock · {price}"),
+                            _ => price,
+                        };
+                        (SharedString::from(offer_line(o)), Some(SharedString::from(detail)))
+                    })
+                    .collect();
+                let off: Vec<Option<SharedString>> = shown
+                    .iter()
+                    .map(|o| {
+                        (o.availability == crate::api::CloudAvailability::None)
+                            .then(|| "None available now: launching would be refused".into())
+                    })
+                    .collect();
+                let picked = offer
+                    .as_ref()
+                    .and_then(|o| shown.iter().position(|x| x.id == o.id))
+                    .unwrap_or(shown.len());
+                let ids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
+                self.select_with(
+                    "nr-gpu",
+                    offer.as_ref().map_or("Choose a GPU".into(), |o| crate::ui::offer_summary(o).into()),
+                    opts,
+                    picked,
+                    &off,
+                    window,
+                    cx,
+                    Rc::new(move |this, i, _, _| {
+                        if let Some(f) = this.new_run.as_mut() {
+                            f.offer = ids.get(i).cloned();
+                            f.compute_error.take_if(|(c, _)| *c == ComputeField::Gpu);
+                        }
+                    }),
+                )
+            }
+            Load::Failed(e) => {
+                let id = conn.id.clone();
+                hstack(8.)
+                    .h(px(crate::theme::size::CONTROL_LG))
+                    .justify_between()
+                    .child(text(ty::SM, t.danger_text).flex_1().min_w_0().ellipsis().child(e.message.clone()))
+                    .child(self.button(
+                        "nr-offers-retry",
+                        "Retry",
+                        Btn::Secondary,
+                        Some("icons/refresh-cw.svg"),
+                        window,
+                        cx,
+                        act(move |this, _, cx| this.ensure_offers(&id, true, cx)),
+                    ))
+                    .into_any_element()
+            }
+            _ => muted_box(
+                &t,
+                crate::theme::size::CONTROL_LG,
+                10.,
+                text(ty::BASE, t.text_tertiary).child("Loading offers…"),
+            )
+            .bg(t.bg_inset)
+            .border_color(t.line_default)
+            .into_any_element(),
+        };
+        let gpu_help = match (error_on(ComputeField::Gpu), &offer) {
+            (Some(e), _) => danger_wrap(&t, e),
+            (None, Some(o)) if o.price_per_hour.is_none() => help_wrap(&t, "Not billed: a machine of yours"),
+            (None, Some(o)) if o.availability == crate::api::CloudAvailability::Low => {
+                help_wrap(&t, "Low stock: the provider may refuse to start it")
+            }
+            _ => help_wrap(&t, "Billed by the hour while its instance exists"),
+        };
+        let right = vstack(8.).child(field_label(&t, "GPU")).child(gpu).child(gpu_help);
+        let bad = hours_bad || error_on(ComputeField::StopAfter).is_some();
+        let hours_box = self
+            .dialog_input_box(
+                &t,
+                hours_input,
+                crate::theme::size::CONTROL_MD,
+                8.,
+                ty::SM.size,
+                bad,
+                window,
+                cx,
+            )
+            .w(px(84.))
+            .flex_none();
+        let price = offer.as_ref().and_then(|o| o.price_per_hour);
+        let limit: SharedString = match (provisions, price) {
+            (true, Some(p)) => format!("The run is stopped and the instance terminated after this long at the latest. It cannot cost more than {}.", fmt_cost(p * hours as f64)).into(),
+            (true, None) => "The run is stopped and the instance terminated after this long at the latest.".into(),
+            (false, _) => "The run is stopped after this long at the latest.".into(),
+        };
+        let stop_after = vstack(8.).child(field_label(&t, "Stop after")).child(
+            hstack(12.)
+                .child(
+                    hstack(6.)
+                        .flex_none()
+                        .child(hours_box)
+                        .child(text(ty::SM, t.text_secondary).child("hours")),
+                )
+                .child(match error_on(ComputeField::StopAfter) {
+                    Some(e) => danger_wrap(&t, e).flex_1().min_w_0(),
+                    None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").flex_1().min_w_0(),
+                    None => help_wrap(&t, limit).flex_1().min_w_0(),
+                }),
+        );
+        vstack(14.).child(two_col(left, right)).child(stop_after).into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn nr_preset_seg(
         &mut self,
@@ -92,7 +319,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
         fields: fn(&mut crate::app::NewRunForm) -> (&mut usize, &mut Option<u32>),
     ) -> AnyElement {
-        let mut vals: Vec<u32> = presets.to_vec();
+        let mut vals = presets.to_vec();
         if let Some(cv) = custom
             && !vals.contains(&cv)
         {
@@ -114,10 +341,7 @@ impl FoloApp {
                 {
                     let (idx_slot, custom_slot) = fields(f);
                     match presets.iter().position(|&p| p == v) {
-                        Some(pi) => {
-                            *idx_slot = pi;
-                            *custom_slot = None;
-                        }
+                        Some(pi) => (*idx_slot, *custom_slot) = (pi, None),
                         None => *custom_slot = Some(v),
                     }
                 }
@@ -156,8 +380,7 @@ impl FoloApp {
             f.hours_invalid && cloud.is_some(),
         );
         self.ensure_estimate(cx);
-        let images = ds.as_ref().map_or(0, |d| d.splits.train);
-        let cpu = device == "cpu" && cloud.is_none();
+        let (images, cpu) = (ds.as_ref().map_or(0, |d| d.splits.train), device == "cpu" && cloud.is_none());
         let (compute_blocked, dataset_blocked, weights_gone, device_gone, arch_probe_pending, folo2_blocked) = (
             self.compute_blocked(),
             self.dataset_blocked().is_some(),
@@ -191,16 +414,14 @@ impl FoloApp {
             msg("Estimating…", "", None)
         } else {
             match &self.nr_estimate {
-                Some((_, crate::store::Load::Ready(e))) => Est::Server(Box::new(e.clone()), false),
-                Some((_, crate::store::Load::Failed(e))) if no_estimator(&e.code, amp && cloud.is_none()) => {
-                    Est::Local
-                }
-                Some((_, crate::store::Load::Failed(e))) if e.code == "not_supported" => msg(
+                Some((_, Load::Ready(e))) => Est::Server(Box::new(e.clone()), false),
+                Some((_, Load::Failed(e))) if no_estimator(&e.code, amp && cloud.is_none()) => Est::Local,
+                Some((_, Load::Failed(e))) if e.code == "not_supported" => msg(
                     "Mixed precision isn't available",
                     "Turn it off to train on this device",
                     Some(e.message.clone()),
                 ),
-                Some((_, crate::store::Load::Failed(e))) => msg(
+                Some((_, Load::Failed(e))) => msg(
                     "No estimate for this config",
                     "The server couldn't estimate it",
                     Some(e.message.clone()),
@@ -369,15 +590,10 @@ impl FoloApp {
         });
         let cost_facts = runs_on.clone().map(|on| {
             let price = cloud_offer.as_ref().and_then(|o| o.price_per_hour);
-            let (hours, hours_bad) = self
-                .new_run
-                .as_ref()
-                .map_or((folo_api::DEFAULT_MAX_HOURS, false), |f| (f.max_hours, f.hours_invalid));
+            let (hours, hours_bad) = self.new_run.as_ref().map_or((folo_api::DEFAULT_MAX_HOURS, false), |f| (f.max_hours, f.hours_invalid));
             let est_cost: SharedString = match (&est, price) {
                 (_, None) => "not billed".into(),
-                (Est::Server(e, _), Some(_)) => {
-                    e.cost.as_ref().map_or("—".into(), |c| fmt_cost_range(c.est_usd_low, c.est_usd_high).into())
-                }
+                (Est::Server(e, _), Some(_)) => e.cost.as_ref().map_or("—".into(), |c| fmt_cost_range(c.est_usd_low, c.est_usd_high).into()),
                 _ => "…".into(),
             };
             let fact = |name: &'static str, value: SharedString| {
@@ -393,14 +609,12 @@ impl FoloApp {
                 .border_color(t.line_subtle)
                 .child(fact("Runs on", on.into()))
                 .child(fact("Est. cost", est_cost).child(
-                    div().size(px(20.)).flex_none().flex().items_center().justify_center().child(
-                        self.help_icon(
-                            "nr-help-cost",
-                            "Training only, from the time estimate: booting the instance and uploading the data come on top.",
-                            window,
-                            cx,
-                        ),
-                    ),
+                    div().size(px(20.)).flex_none().flex().items_center().justify_center().child(self.help_icon(
+                        "nr-help-cost",
+                        "Training only, from the time estimate: booting the instance and uploading the data come on top.",
+                        window,
+                        cx,
+                    )),
                 ))
                 .child(fact("Limit", limit_text(price, hours, hours_bad).into()))
         });
@@ -437,55 +651,41 @@ impl FoloApp {
     }
 }
 
-fn no_estimator(code: &str, local_amp: bool) -> bool {
-    code == "not_supported" && !local_amp
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn an_amp_refusal_is_said_and_not_taken_for_a_missing_estimator() {
-        assert!(no_estimator("not_supported", false));
-        assert!(!no_estimator("not_supported", true), "this machine cannot train these settings");
-        assert!(!no_estimator("invalid_config", false));
-    }
-
-    #[test]
-    fn rough_durations() {
-        assert_eq!(rough_duration(576.), "10 min");
-        assert_eq!(rough_duration(25.), "25 s");
-        assert_eq!(rough_duration(5100.), "1 h 25 min");
-    }
-
-    #[test]
-    fn a_point_estimate_stays_inside_its_range() {
-        assert_eq!(estimate_text(5., 50., 170.), ("1 min".into(), "1–3 min".into()));
-        assert_eq!(estimate_text(900., 420., 600.), ("10 min".into(), "7–10 min".into()));
-        assert_eq!(estimate_text(576., 420., 900.), ("10 min".into(), "7–15 min".into()));
-        assert_eq!(estimate_text(20., 10., 40.), ("20 s".into(), "10–40 s".into()));
-        assert_eq!(estimate_text(36., 32., 39.), ("36 s".into(), "32–39 s".into()));
+    fn estimate_duration_range_limit_and_amp_helpers() {
+        assert!(
+            no_estimator("not_supported", false)
+                && !no_estimator("not_supported", true)
+                && !no_estimator("invalid_config", false)
+        );
+        assert_eq!(
+            (rough_duration(576.), rough_duration(25.), rough_duration(5100.)),
+            ("10 min".into(), "25 s".into(), "1 h 25 min".into())
+        );
         assert_eq!((rough_duration(45.), rough_duration(59.6)), ("45 s".into(), "1 min".into()));
-    }
-
-    #[test]
-    fn the_limit_is_not_shown_for_a_stop_after_being_corrected() {
+        for ((p, lo, hi), want) in [
+            ((5., 50., 170.), ("1 min", "1–3 min")),
+            ((900., 420., 600.), ("10 min", "7–10 min")),
+            ((576., 420., 900.), ("10 min", "7–15 min")),
+            ((20., 10., 40.), ("20 s", "10–40 s")),
+            ((36., 32., 39.), ("36 s", "32–39 s")),
+        ] {
+            assert_eq!(estimate_text(p, lo, hi), (want.0.into(), want.1.into()));
+        }
         assert_eq!(
             limit_text(Some(0.17), 12., false),
             format!("{} at {}", fmt_cost(0.17 * 12.), fmt_hours(12.))
         );
-        assert_eq!(limit_text(Some(0.17), 100., true), "—");
-        assert_eq!(limit_text(None, 100., true), "—");
-        assert_eq!(limit_text(None, 8., false), fmt_hours(8.));
-    }
-
-    #[test]
-    fn estimates_flag_oversized_configs() {
-        assert!(estimate(2, 100., 32, 640, 3200).1 < 8.0);
-        assert!(estimate(3, 100., 64, 1024, 3200).1 > 16.0, "the failed fixture run should not fit");
-        let (s1, _) = estimate(0, 100., 16, 640, 800);
-        let (s2, _) = estimate(0, 200., 16, 640, 800);
+        assert_eq!(
+            (limit_text(Some(0.17), 100., true), limit_text(None, 100., true), limit_text(None, 8., false)),
+            ("—".into(), "—".into(), fmt_hours(8.))
+        );
+        assert!(estimate(2, 100., 32, 640, 3200).1 < 8.0 && estimate(3, 100., 64, 1024, 3200).1 > 16.0);
+        let (s1, s2) = (estimate(0, 100., 16, 640, 800).0, estimate(0, 200., 16, 640, 800).0);
         assert!((s2 / s1 - 2.0).abs() < 1e-6);
     }
 }

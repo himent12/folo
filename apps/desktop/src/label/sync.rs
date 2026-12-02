@@ -1,13 +1,15 @@
-//! Loading and caching for Agent Labeling: jobs, agents, paginated images, logs, and decoded pixels.
+//! Loading, pixel caching, live SSE event streaming, and route reset for Agent Labeling.
 
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 
 use folo_ui::{Context, RenderImage};
 
-use super::state::{LabelImageFilter, LabelState, PendingImageEvent};
+use super::{LabelImageFilter, LabelState, PendingImageEvent};
 use crate::api::*;
 use crate::app::{FoloApp, Route};
 use crate::store::{ImgKey, ImgKind, ImgSlot, Load};
+use crate::ui::Tone;
 
 /// The job id of a labeling route, if the route is a job detail page.
 pub fn route_label(route: &Route) -> Option<&str> {
@@ -17,9 +19,8 @@ pub fn route_label(route: &Route) -> Option<&str> {
     }
 }
 
-pub(super) fn cap_log_lines(lines: &mut Vec<LogLine>) {
-    if lines.len() > 500 {
-        let drop_n = lines.len() - 500;
+fn cap_log_lines(lines: &mut Vec<LogLine>) {
+    if let Some(drop_n) = lines.len().checked_sub(500).filter(|&n| n > 0) {
         lines.drain(..drop_n);
     }
 }
@@ -69,6 +70,7 @@ impl FoloApp {
             }
         });
     }
+
     /// Whether the connected server advertises `agent_labeling`.
     pub fn label_on(&self) -> bool {
         self.store.features.iter().any(|f| f == FEATURE_AGENT_LABELING)
@@ -262,7 +264,7 @@ impl FoloApp {
                         for ev in buffered {
                             match ev {
                                 PendingImageEvent::Updated(im) => {
-                                    upsert_by_id(&mut imgs, im, |x| x.id.as_str(), false);
+                                    upsert_by_id(&mut imgs, im, |x| x.id.as_str(), false)
                                 }
                                 PendingImageEvent::Removed(rid) => imgs.retain(|x| x.id != rid),
                             }
@@ -332,8 +334,8 @@ impl FoloApp {
         if self.hold_loading || !self.store.images_px.begin(&key) {
             return None;
         }
-        let thumb = (kind == ImgKind::Thumb).then_some(256);
-        let (jid, iid) = (job_id.to_string(), image_id.to_string());
+        let (thumb, jid, iid) =
+            ((kind == ImgKind::Thumb).then_some(256), job_id.to_string(), image_id.to_string());
         self.load_cached_image(key, move |api| api.label_image(&jid, &iid, thumb), cx);
         None
     }
@@ -361,39 +363,34 @@ impl FoloApp {
     /// Resets transient per-job UI state when navigating between routes.
     pub fn after_label_navigate(&mut self) {
         let open_job = route_label(&self.route).map(str::to_string);
-        self.label.events.take_if(|(id, _)| Some(id.as_str()) != open_job.as_deref());
-        if open_job.is_none() {
-            self.label.sub_for = None;
-        }
-        self.label.confirm_delete_job = None;
-        self.label.confirm_delete_image = None;
-        self.label.review_error = None;
-        self.label.start_error = None;
-        self.label.selected_image = None;
-        self.label.pending_advance = None;
         self.clear_box_selection();
-        self.label.zoom = 1.0;
-        self.label.pan = (0., 0.);
-        self.label.editor.reset();
-        self.label.scope = LabelScope::Unlabeled;
-        if !matches!(&self.route, Route::LabelJobs) {
-            self.label.new_job = None;
+        let l = &mut self.label;
+        l.events.take_if(|(id, _)| Some(id.as_str()) != open_job.as_deref());
+        if open_job.is_none() {
+            l.sub_for = None;
         }
-        self.label.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
-        self.label.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
+        (l.confirm_delete_job, l.confirm_delete_image, l.review_error, l.start_error) =
+            (None, None, None, None);
+        (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) =
+            (None, None, 1.0, (0., 0.), LabelScope::Unlabeled);
+        l.editor.reset();
+        if !matches!(&self.route, Route::LabelJobs) {
+            l.new_job = None;
+        }
+        l.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
+        l.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
         match &self.route {
-            Route::LabelJobs => self.label.list_stale = true,
+            Route::LabelJobs => l.list_stale = true,
             Route::LabelJob(id) => {
                 let jid = id.clone();
-                self.label.img_filter = LabelImageFilter::All;
-                self.label.class_filter = None;
+                (l.img_filter, l.class_filter) = (LabelImageFilter::All, None);
                 self.reconcile_selected_label_image(&jid);
             }
             _ => {}
         }
     }
 
-    fn upsert_label_job_inner(&mut self, job: LabelJob, from_event: bool) {
+    pub(super) fn upsert_label_job(&mut self, job: LabelJob, from_event: bool) {
         if self.label.removed.contains(&job.id) {
             return;
         }
@@ -406,14 +403,6 @@ impl FoloApp {
             }
             upsert_by_id(list, job, |j| j.id.as_str(), true);
         }
-    }
-
-    pub(super) fn upsert_label_job(&mut self, job: LabelJob) {
-        self.upsert_label_job_inner(job, false);
-    }
-
-    pub(super) fn upsert_label_job_from_event(&mut self, job: LabelJob) {
-        self.upsert_label_job_inner(job, true);
     }
 
     fn validate_selected_box(&mut self, job_id: &str, image: Option<&LabelImage>) {
@@ -429,7 +418,6 @@ impl FoloApp {
         }
     }
 
-    /// Syncs the active editor with a fresh server `LabelImage` and clears stale `selected_box`.
     pub(super) fn invalidate_stale_box_selection(&mut self, job_id: &str, image: &LabelImage) {
         if route_label(&self.route) != Some(job_id) {
             return;
@@ -443,10 +431,155 @@ impl FoloApp {
         }
     }
 
-    /// Upserts an image snapshot into `self.label.images[job_id]`.
     pub(super) fn upsert_label_image(&mut self, job_id: &str, image: LabelImage) {
         if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) {
             upsert_by_id(list, image, |i| i.id.as_str(), false);
         }
+    }
+
+    /// Called from the app's 100 ms pump: applies live events for the open labeling job, keeps its
+    /// SSE stream connected, and polls the jobs list every 5 s while on `Route::LabelJobs`.
+    pub fn label_pump(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+        if !self.label_on() {
+            self.label.events = None;
+            self.label.sub_for = None;
+            return false;
+        }
+        if matches!(self.route, Route::LabelJobs)
+            && tick.is_multiple_of(50)
+            && self.label.jobs.ready().is_some()
+        {
+            self.refresh_label_jobs(cx);
+        }
+        let open = route_label(&self.route).map(str::to_string);
+        self.label.events.take_if(|(id, _)| Some(id.as_str()) != open.as_deref());
+        let Some(id) = open else {
+            self.label.sub_for = None;
+            return false;
+        };
+        let (mut changed, mut ended, mut reload) = (false, false, false);
+        loop {
+            let ev = match self.label.events.as_ref().map(|(_, rx)| rx.try_recv()) {
+                Some(Ok(ev)) => ev,
+                Some(Err(TryRecvError::Empty)) | None => break,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    ended = true;
+                    break;
+                }
+            };
+            changed = true;
+            match ev {
+                LabelEvent::Job(job) => {
+                    let was_active =
+                        self.label_job_by_id(&job.id).is_some_and(|prev| prev.status.is_active());
+                    if was_active
+                        && !job.status.is_active()
+                        && let Some(run) = &job.run
+                    {
+                        match run.outcome {
+                            Some(LabelOutcome::Completed) => self.toast(
+                                Tone::Success,
+                                format!("{} finished labeling", job.name),
+                                Some(format!("{} of {} labeled", run.done, run.total).into()),
+                                cx,
+                            ),
+                            Some(LabelOutcome::Failed) => self.toast(
+                                Tone::Danger,
+                                format!("{} stopped on error", job.name),
+                                run.error.clone().map(Into::into),
+                                cx,
+                            ),
+                            Some(LabelOutcome::Stopped) => {
+                                self.toast(Tone::Neutral, format!("Stopped {}", job.name), None, cx)
+                            }
+                            None => {}
+                        }
+                    }
+                    self.upsert_label_job(*job, true);
+                }
+                LabelEvent::Image(img) => {
+                    *self.label.image_event_seq.entry((id.clone(), img.id.clone())).or_insert(0) += 1;
+                    if self.label.images_reqs.contains_key(&id) {
+                        self.label
+                            .pending_image_events
+                            .entry(id.clone())
+                            .or_default()
+                            .push(PendingImageEvent::Updated(img.clone()));
+                    }
+                    self.invalidate_stale_box_selection(&id, &img);
+                    self.upsert_label_image(&id, img);
+                    self.reconcile_selected_label_image(&id);
+                }
+                LabelEvent::Removed(r) => {
+                    if self.label.images_reqs.contains_key(&id) {
+                        self.label
+                            .pending_image_events
+                            .entry(id.clone())
+                            .or_default()
+                            .push(PendingImageEvent::Removed(r.id.clone()));
+                    }
+                    self.on_label_image_removed(&id, &r.id, None, true);
+                }
+                LabelEvent::Reload => reload = true,
+                LabelEvent::Log(line) => {
+                    if self.label.logs_reqs.contains_key(&id) {
+                        self.label.pending_log_events.entry(id.clone()).or_default().push(line.clone());
+                    }
+                    if let Some(Load::Ready(lines)) = self.label.logs.get_mut(&id) {
+                        lines.push(line);
+                        cap_log_lines(lines);
+                    }
+                }
+            }
+        }
+        if ended {
+            self.label.events = None;
+            self.refresh_label_jobs(cx);
+        }
+        if reload {
+            self.reload_label_images(&id, cx);
+            self.reload_label_logs(&id, cx);
+            self.refresh_label_jobs(cx);
+        }
+        let job_exists = !self.label.removed.contains(&id)
+            && self.label.jobs.ready().is_none_or(|l| l.iter().any(|j| j.id == id));
+        let first = self.label.sub_for.as_deref() != Some(id.as_str());
+        if job_exists
+            && self.label.events.is_none()
+            && self.label.subscribing.is_none()
+            && (first || tick.is_multiple_of(20))
+        {
+            self.subscribe_label(id, cx);
+        }
+        changed
+    }
+
+    fn subscribe_label(&mut self, id: String, cx: &mut Context<Self>) {
+        self.label.subscribing = Some(id.clone());
+        self.label.sub_for = Some(id.clone());
+        let jid = id.clone();
+        self.fetch_label(
+            cx,
+            move |api| api.label_events(&jid),
+            move |this, r, cx| {
+                this.label.subscribing.take_if(|s| s == &id);
+                match r {
+                    Ok(sub) if route_label(&this.route) == Some(id.as_str()) => {
+                        this.label.events = Some((id.clone(), sub));
+                        this.reload_label_images(&id, cx);
+                        this.reload_label_logs(&id, cx);
+                        this.refresh_label_jobs(cx);
+                    }
+                    Err(e) if e.code == "label_job_not_found" || e.status == Some(404) => {
+                        this.drop_label_job_cache(&id);
+                        if this.label.editor.job_id.as_deref() == Some(id.as_str()) {
+                            this.label.editor.reset();
+                        }
+                        this.refresh_label_jobs(cx);
+                    }
+                    _ => {}
+                }
+            },
+        );
     }
 }

@@ -1,11 +1,88 @@
-//! Interactive bounding-box editor and guarded-navigation actions for Agent Labeling.
+//! Interactive review actions, keyboard shortcuts, guarded navigation, stage drag handlers,
+//! and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame).
 
 use folo_ui::Context;
 
-use super::editor::{EditTool, PendingImageSwitch, PendingRouteNav};
-use super::state::{LabelImageFilter, SelectedBox};
+use super::editor::{
+    EditTool, LabelEditor, MIN_BOX_PX, PendingImageSwitch, PendingRouteNav, clamp_box_coords,
+};
+use super::{
+    LabelImageFilter, SelectedBox, is_unlabeled_image, next_unlabeled_image_id, previous_labeled_frame,
+};
 use crate::api::*;
 use crate::app::FoloApp;
+use crate::ui::{Tone, counted};
+
+const DUP_TOLERANCE_PX: f32 = 0.15;
+
+/// Computes a smart edge-aware offset duplicate of `orig` clamped inside `[0, img_w] × [0, img_h]`.
+pub fn duplicate_box_coords(orig: BBox, img_w: f32, img_h: f32) -> Option<BBox> {
+    if ![orig.x1, orig.y1, orig.x2, orig.y2, img_w, img_h].iter().all(|v| v.is_finite())
+        || img_w < MIN_BOX_PX
+        || img_h < MIN_BOX_PX
+    {
+        return None;
+    }
+    let (x1, x2) = (orig.x1.min(orig.x2).clamp(0.0, img_w), orig.x1.max(orig.x2).clamp(0.0, img_w));
+    let (y1, y2) = (orig.y1.min(orig.y2).clamp(0.0, img_h), orig.y1.max(orig.y2).clamp(0.0, img_h));
+    if (x2 - x1) < MIN_BOX_PX || (y2 - y1) < MIN_BOX_PX {
+        return None;
+    }
+    let delta = (img_w.min(img_h) * 0.025).clamp(8.0, 24.0);
+    let shift = |lo: f32, hi: f32, lim: f32| {
+        if hi + delta <= lim {
+            (lo + delta, hi + delta)
+        } else if lo - delta >= 0.0 {
+            (lo - delta, hi - delta)
+        } else if lim - hi >= 1.0 {
+            (lo + (lim - hi), lim)
+        } else if lo >= 1.0 {
+            (0.0, hi - lo)
+        } else {
+            (lo, hi)
+        }
+    };
+    let ((nx1, nx2), (ny1, ny2)) = (shift(x1, x2, img_w), shift(y1, y2, img_h));
+    let (cx1, cy1, cx2, cy2) = clamp_box_coords((nx1, ny1), (nx2, ny2), img_w, img_h)?;
+    Some(BBox { class: orig.class, x1: cx1, y1: cy1, x2: cx2, y2: cy2 })
+}
+
+fn boxes_near_duplicate(a: BBox, b: BBox) -> bool {
+    a.class == b.class
+        && (a.x1 - b.x1).abs() <= DUP_TOLERANCE_PX
+        && (a.y1 - b.y1).abs() <= DUP_TOLERANCE_PX
+        && (a.x2 - b.x2).abs() <= DUP_TOLERANCE_PX
+        && (a.y2 - b.y2).abs() <= DUP_TOLERANCE_PX
+}
+
+/// Scales `src_boxes` from `src_dims` to `dst_dims`, clamps them to image bounds, drops boxes
+/// smaller than `MIN_BOX_PX` or with out-of-range classes, and skips exact duplicates.
+pub fn copy_scaled_boxes(
+    src_boxes: &[BBox],
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    existing: &[BBox],
+    num_classes: usize,
+) -> Vec<BBox> {
+    let (dw, dh) = (dst_dims.0.max(1) as f32, dst_dims.1.max(1) as f32);
+    let sx = if src_dims.0 == dst_dims.0 { 1.0 } else { dw / src_dims.0.max(1) as f32 };
+    let sy = if src_dims.1 == dst_dims.1 { 1.0 } else { dh / src_dims.1.max(1) as f32 };
+    let mut added = Vec::new();
+    for &b in src_boxes {
+        if num_classes > 0 && (b.class as usize) >= num_classes {
+            continue;
+        }
+        let Some((x1, y1, x2, y2)) = clamp_box_coords((b.x1 * sx, b.y1 * sy), (b.x2 * sx, b.y2 * sy), dw, dh)
+        else {
+            continue;
+        };
+        let cand = BBox { class: b.class, x1, y1, x2, y2 };
+        if !existing.iter().chain(&added).any(|&e| boxes_near_duplicate(e, cand)) {
+            added.push(cand);
+        }
+    }
+    added
+}
 
 impl FoloApp {
     pub(super) fn label_image_by_id(&self, job_id: &str, image_id: &str) -> Option<&LabelImage> {
@@ -13,25 +90,22 @@ impl FoloApp {
     }
 
     pub(super) fn clear_box_selection(&mut self) {
-        self.label.selected_box = None;
-        self.label.hover_box = None;
+        (self.label.selected_box, self.label.hover_box) = (None, None);
     }
 
-    pub(super) fn clear_selection_and_notify(&mut self, cx: &mut Context<Self>) {
+    fn clear_selection_and_notify(&mut self, cx: &mut Context<Self>) {
         self.clear_box_selection();
         self.label.review_error = None;
         cx.notify();
     }
 
-    pub(super) fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Context<Self>) {
+    fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Context<Self>) {
         let revision = self.label.editor.draft_revision();
         self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision });
-        self.label.hover_box = None;
-        self.label.review_error = None;
+        (self.label.hover_box, self.label.review_error) = (None, None);
         cx.notify();
     }
 
-    /// Guards an edit against `mutating` and agent-locked (`Labeling`) images, syncing the editor.
     pub(super) fn prepare_editable_image(
         &mut self,
         job_id: &str,
@@ -51,8 +125,7 @@ impl FoloApp {
         Some(im)
     }
 
-    /// Validates that `selected_box` still matches `(job_id, image_id)` and current draft revision.
-    pub(super) fn prepare_selected_box(
+    fn prepare_selected_box(
         &mut self,
         job_id: &str,
         image_id: &str,
@@ -81,8 +154,7 @@ impl FoloApp {
         Some((sel, im))
     }
 
-    /// Records `switch` and returns `true` when unsaved edits block immediate navigation/filtering.
-    pub(super) fn guard_dirty_switch(&mut self, switch: PendingImageSwitch, cx: &mut Context<Self>) -> bool {
+    fn guard_dirty_switch(&mut self, switch: PendingImageSwitch, cx: &mut Context<Self>) -> bool {
         if self.label.editor.is_dirty() {
             self.label.editor.pending_switch = Some(switch);
             cx.notify();
@@ -94,19 +166,17 @@ impl FoloApp {
     /// True when the open `Route::LabelJob` has an unsaved box draft whose image is still loaded.
     pub(crate) fn label_route_has_renderable_dirty_draft(&self) -> bool {
         let crate::app::Route::LabelJob(job_id) = &self.route else { return false };
-        if !self.label_on()
-            || self.label.removed.contains(job_id)
-            || self.label_job_by_id(job_id).is_none()
-            || !self.label.editor.is_dirty()
-            || self.label.editor.job_id.as_deref() != Some(job_id.as_str())
-        {
-            return false;
-        }
-        self.label
-            .editor
-            .image_id
-            .as_deref()
-            .is_some_and(|img_id| self.label_image_by_id(job_id, img_id).is_some())
+        self.label_on()
+            && !self.label.removed.contains(job_id)
+            && self.label_job_by_id(job_id).is_some()
+            && self.label.editor.is_dirty()
+            && self.label.editor.job_id.as_deref() == Some(job_id.as_str())
+            && self
+                .label
+                .editor
+                .image_id
+                .as_deref()
+                .is_some_and(|id| self.label_image_by_id(job_id, id).is_some())
     }
 
     /// Ensures `self.label.editor` is bound to `(job_id, image_id)` and returns the server snapshot.
@@ -117,8 +187,7 @@ impl FoloApp {
         Some(im)
     }
 
-    /// Resolves the active image id in `job_id`'s review workspace (keeping a dirty image active).
-    pub(super) fn active_label_image_id(&self, job_id: &str) -> Option<String> {
+    fn active_label_image_id(&self, job_id: &str) -> Option<String> {
         if let Some(dirty_id) = self.dirty_editor_image_id(job_id) {
             return Some(dirty_id.to_string());
         }
@@ -145,16 +214,16 @@ impl FoloApp {
         match (key, shift) {
             ("z" | "Z", false) => self.undo_label_edit(job_id, &active_id, cx),
             ("z" | "Z", true) | ("y" | "Y", false) => self.redo_label_edit(job_id, &active_id, cx),
-            ("s" | "S", false) => {
-                if self.label.editor.is_dirty_for(job_id, &active_id) {
-                    self.save_label_edits(job_id, &active_id, false, cx);
-                }
+            ("s" | "S", false) if self.label.editor.is_dirty_for(job_id, &active_id) => {
+                self.save_label_edits(job_id, &active_id, false, cx)
             }
-            ("d" | "D", false) => {
-                if self.label.selected_box.as_ref().is_some_and(|s| s.image_id == active_id) {
-                    self.duplicate_selected_label_box(job_id, &active_id, cx);
-                }
+            ("s" | "S", false) => {}
+            ("d" | "D", false)
+                if self.label.selected_box.as_ref().is_some_and(|s| s.image_id == active_id) =>
+            {
+                self.duplicate_selected_label_box(job_id, &active_id, cx)
             }
+            ("d" | "D", false) => {}
             _ => return false,
         }
         true
@@ -172,7 +241,7 @@ impl FoloApp {
         }
         if matches!(key, "u" | "U") {
             let has_images =
-                self.label.images.get(job_id).and_then(|l| l.ready()).is_some_and(|list| !list.is_empty());
+                self.label.images.get(job_id).and_then(|l| l.ready()).is_some_and(|l| !l.is_empty());
             if has_images {
                 self.request_jump_next_unlabeled(job_id, cx);
             }
@@ -206,19 +275,16 @@ impl FoloApp {
             "l" | "L" => self.label.show_labels = !self.label.show_labels,
             "+" | "=" => {
                 (self.label.zoom, self.label.pan) =
-                    crate::viz::zoom_step(self.label.zoom, self.label.pan, 1.4);
+                    crate::viz::zoom_step(self.label.zoom, self.label.pan, 1.4)
             }
             "-" => {
                 (self.label.zoom, self.label.pan) =
-                    crate::viz::zoom_step(self.label.zoom, self.label.pan, 1.0 / 1.4);
+                    crate::viz::zoom_step(self.label.zoom, self.label.pan, 1.0 / 1.4)
             }
-            "0" => {
-                self.label.zoom = 1.0;
-                self.label.pan = (0., 0.);
-            }
+            "0" => (self.label.zoom, self.label.pan) = (1.0, (0., 0.)),
             k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => {
                 let d = (k.as_bytes()[0] - b'0') as usize;
-                if d >= 1 && d <= n_classes {
+                if (1..=n_classes).contains(&d) {
                     self.set_label_draw_class(job_id, &active_id, (d - 1) as u32, cx);
                 } else {
                     return false;
@@ -231,26 +297,23 @@ impl FoloApp {
 
     /// Guards image selection when unsaved box edits exist, prompting Save / Discard / Stay.
     pub fn request_select_label_image(&mut self, image_id: String, cx: &mut Context<Self>) {
-        if self.label.selected_image.as_deref() == Some(image_id.as_str())
-            || self.guard_dirty_switch(PendingImageSwitch::SelectImage(image_id.clone()), cx)
+        if self.label.selected_image.as_deref() != Some(image_id.as_str())
+            && !self.guard_dirty_switch(PendingImageSwitch::SelectImage(image_id.clone()), cx)
         {
-            return;
+            self.select_label_image(image_id, cx);
         }
-        self.select_label_image(image_id, cx);
     }
 
     /// Guards stepping to prev/next image when unsaved box edits exist.
     pub fn request_step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Context<Self>) {
         let shown = self.current_filtered_label_images(job_id);
-        let cur_in_shown =
-            self.label.selected_image.as_deref().is_some_and(|sel| shown.iter().any(|im| im.id == sel));
-        if shown.is_empty()
-            || (shown.len() == 1 && cur_in_shown)
-            || self.guard_dirty_switch(PendingImageSwitch::Step(delta), cx)
+        let cur_in = self.label.selected_image.as_deref().is_some_and(|s| shown.iter().any(|im| im.id == s));
+        if !shown.is_empty()
+            && !(shown.len() == 1 && cur_in)
+            && !self.guard_dirty_switch(PendingImageSwitch::Step(delta), cx)
         {
-            return;
+            self.step_label_image(job_id, delta, cx);
         }
-        self.step_label_image(job_id, delta, cx);
     }
 
     /// Guards status filter changes when unsaved box edits exist.
@@ -260,26 +323,24 @@ impl FoloApp {
         filter: LabelImageFilter,
         cx: &mut Context<Self>,
     ) {
-        if self.label.img_filter == filter
-            || self.guard_dirty_switch(PendingImageSwitch::SetFilter(filter), cx)
+        if self.label.img_filter != filter
+            && !self.guard_dirty_switch(PendingImageSwitch::SetFilter(filter), cx)
         {
-            return;
+            self.label.img_filter = filter;
+            self.reconcile_selected_label_image(job_id);
+            cx.notify();
         }
-        self.label.img_filter = filter;
-        self.reconcile_selected_label_image(job_id);
-        cx.notify();
     }
 
     /// Guards class filter changes when unsaved box edits exist.
     pub fn request_label_class_filter(&mut self, job_id: &str, class: Option<u32>, cx: &mut Context<Self>) {
-        if self.label.class_filter == class
-            || self.guard_dirty_switch(PendingImageSwitch::SetClassFilter(class), cx)
+        if self.label.class_filter != class
+            && !self.guard_dirty_switch(PendingImageSwitch::SetClassFilter(class), cx)
         {
-            return;
+            self.label.class_filter = class;
+            self.reconcile_selected_label_image(job_id);
+            cx.notify();
         }
-        self.label.class_filter = class;
-        self.reconcile_selected_label_image(job_id);
-        cx.notify();
     }
 
     /// Resolves a pending image/filter/route switch: either saves edits first or discards them and continues.
@@ -290,8 +351,7 @@ impl FoloApp {
         let Some(switch) = self.label.editor.pending_switch.take() else { return };
         if save_first {
             if let Some(active_id) = self.label.editor.image_id.clone() {
-                self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx);
-                return;
+                return self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx);
             }
         } else {
             self.label.editor.discard();
@@ -315,14 +375,12 @@ impl FoloApp {
             PendingImageSwitch::SetFilter(f) => {
                 self.label.img_filter = f;
                 self.reconcile_selected_label_image(job_id);
-                cx.notify();
-                return;
+                return cx.notify();
             }
             PendingImageSwitch::SetClassFilter(c) => {
                 self.label.class_filter = c;
                 self.reconcile_selected_label_image(job_id);
-                cx.notify();
-                return;
+                return cx.notify();
             }
             PendingImageSwitch::Navigate(r) => PendingRouteNav::Navigate(r),
             PendingImageSwitch::Back => PendingRouteNav::Back,
@@ -359,9 +417,12 @@ impl FoloApp {
         } else {
             self.label.editor.expect_rev.clone()
         });
-        let boxes = self.label.editor.draft.clone();
-        let next_after = if advance { self.next_image_after(job_id, image_id) } else { None };
-        let req = UpdateLabelImage { boxes: Some(boxes), reviewed: Some(advance || im.reviewed), expect };
+        let next_after = advance.then(|| self.next_image_after(job_id, image_id)).flatten();
+        let req = UpdateLabelImage {
+            boxes: Some(self.label.editor.draft.clone()),
+            reviewed: Some(advance || im.reviewed),
+            expect,
+        };
         self.send_label_image_update(job_id, image_id, req, next_after, then_switch, false, cx);
     }
 
@@ -402,11 +463,9 @@ impl FoloApp {
     }
 
     fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Context<Self>) {
-        if self.prepare_editable_image(job_id, image_id, cx).is_none() {
-            return;
-        }
-        let changed = if undo { self.label.editor.undo() } else { self.label.editor.redo() };
-        if changed {
+        if self.prepare_editable_image(job_id, image_id, cx).is_some()
+            && if undo { self.label.editor.undo() } else { self.label.editor.redo() }
+        {
             self.clear_selection_and_notify(cx);
         }
     }
@@ -423,10 +482,10 @@ impl FoloApp {
 
     /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
     pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
-        if self.label.mutating || self.ensure_label_editor_synced(job_id, image_id).is_none() {
-            return;
-        }
-        if self.label.editor.discard() {
+        if !self.label.mutating
+            && self.ensure_label_editor_synced(job_id, image_id).is_some()
+            && self.label.editor.discard()
+        {
             self.clear_selection_and_notify(cx);
         }
     }
@@ -461,7 +520,7 @@ impl FoloApp {
     }
 
     fn finish_stage_gesture(&mut self, is_draw: bool, cx: &mut Context<Self>) {
-        let cancel = |ed: &mut super::editor::LabelEditor| {
+        let cancel = |ed: &mut LabelEditor| {
             if is_draw {
                 ed.cancel_draw();
             } else {
@@ -471,14 +530,12 @@ impl FoloApp {
         let (Some(job_id), Some(image_id)) =
             (self.label.editor.job_id.clone(), self.label.editor.image_id.clone())
         else {
-            cancel(&mut self.label.editor);
-            return;
+            return cancel(&mut self.label.editor);
         };
         let Some((w, h, locked)) = self.label_image_by_id(&job_id, &image_id).map(|im| {
             (im.width.max(1) as f32, im.height.max(1) as f32, im.status == LabelImageStatus::Labeling)
         }) else {
-            cancel(&mut self.label.editor);
-            return;
+            return cancel(&mut self.label.editor);
         };
         let was_moved = if is_draw {
             self.label.editor.drawing.as_ref().is_some_and(|d| d.moved)
@@ -491,8 +548,7 @@ impl FoloApp {
                 self.label.review_error =
                     Some(ApiError::new("label_job_active", "The agent is labeling this image right now."));
             }
-            cx.notify();
-            return;
+            return cx.notify();
         }
         let committed = if is_draw {
             self.label.editor.finish_draw(w, h)
@@ -536,5 +592,221 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         self.update_stage_gesture(pos, true, cx);
+    }
+
+    /// Jumps to the next unlabeled (`Pending` or `Failed`) image in `job_id`'s sequence (`U`).
+    pub fn request_jump_next_unlabeled(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        if self.label.mutating {
+            return;
+        }
+        let Some(all) =
+            self.label.images.get(job_id).and_then(|l| l.ready()).filter(|a| !a.is_empty()).cloned()
+        else {
+            return;
+        };
+        let active_id = self.active_label_image_id(job_id);
+        if let Some(target_id) = next_unlabeled_image_id(&all, active_id.as_deref()) {
+            let clear_filters =
+                !self.current_filtered_label_images(job_id).iter().any(|im| im.id == target_id);
+            if !self.guard_dirty_switch(
+                PendingImageSwitch::JumpToImage { image_id: target_id.clone(), clear_filters },
+                cx,
+            ) {
+                self.jump_to_label_image(job_id, target_id, clear_filters, cx);
+            }
+            return;
+        }
+        if let Some(cur) = active_id.as_deref().and_then(|cid| all.iter().find(|im| im.id == cid))
+            && is_unlabeled_image(cur)
+        {
+            self.toast(
+                Tone::Info,
+                "Already on the only unlabeled image",
+                Some(format!("{} is the last remaining unlabeled image.", cur.file).into()),
+                cx,
+            );
+        } else if all.iter().any(|im| im.status == LabelImageStatus::Labeling) {
+            self.toast(
+                Tone::Info,
+                "No pending images",
+                Some("Remaining images are currently being labeled by the agent.".into()),
+                cx,
+            );
+        } else {
+            self.toast(
+                Tone::Success,
+                "All images are labeled",
+                Some(
+                    format!("All {} in this job have labels.", counted(all.len() as u64, "image", "images"))
+                        .into(),
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn jump_to_label_image(
+        &mut self,
+        job_id: &str,
+        image_id: String,
+        clear_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_filters {
+            (self.label.img_filter, self.label.class_filter) = (LabelImageFilter::All, None);
+        }
+        let target_file = self.label_image_by_id(job_id, &image_id).map(|im| im.file.clone());
+        self.select_label_image(image_id, cx);
+        if clear_filters && let Some(file) = target_file {
+            self.toast(
+                Tone::Info,
+                "Switched filter to All",
+                Some(format!("Jumped to unlabeled image {file}.").into()),
+                cx,
+            );
+        }
+    }
+
+    /// Duplicates the currently selected box on `image_id` with smart edge-aware offset (`Ctrl+D`).
+    pub fn duplicate_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+        let Some((sel, im)) = self.prepare_selected_box(job_id, image_id, "duplicating", cx) else { return };
+        let (w, h) = (im.width.max(1) as f32, im.height.max(1) as f32);
+        if let Some(new_idx) = self.label.editor.duplicate_box(sel.index, w, h) {
+            self.select_draft_box(image_id, new_idx, cx);
+        }
+    }
+
+    /// Copies boxes from the nearest preceding labeled image onto `image_id` (`P`).
+    pub fn copy_prev_frame_label_boxes(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+        let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
+        let Some(all) = self.label.images.get(job_id).and_then(|l| l.ready()).cloned() else { return };
+        let Some(cur_idx) = all.iter().position(|i| i.id == image_id) else { return };
+        if cur_idx == 0 {
+            return self.toast(
+                Tone::Info,
+                "No previous frame",
+                Some("This is the first image in the job sequence.".into()),
+                cx,
+            );
+        }
+        let Some(prev) = previous_labeled_frame(&all, image_id) else {
+            return self.toast(
+                Tone::Info,
+                "No previous labeled boxes",
+                Some("No earlier labeled image in this sequence has boxes to copy.".into()),
+                cx,
+            );
+        };
+        let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
+        let added = copy_scaled_boxes(
+            &prev.boxes,
+            (prev.width, prev.height),
+            (im.width, im.height),
+            &self.label.editor.draft,
+            n_classes,
+        );
+        if added.is_empty() {
+            let (title, body) = if self.label.editor.draft.is_empty() {
+                (
+                    "No compatible boxes to copy",
+                    format!(
+                        "Boxes from {} were too small after scaling or outside this job's classes.",
+                        prev.file
+                    ),
+                )
+            } else {
+                ("Boxes already present", format!("All boxes from {} are already on this image.", prev.file))
+            };
+            return self.toast(Tone::Info, title, Some(body.into()), cx);
+        }
+        let count = self.label.editor.add_boxes_atomic(added);
+        if count > 0 {
+            let new_idx = self.label.editor.draft.len() - 1;
+            let detail = if (prev.width, prev.height) != (im.width, im.height) {
+                format!("From {} ({}×{} → {}×{})", prev.file, prev.width, prev.height, im.width, im.height)
+            } else {
+                format!("From {}", prev.file)
+            };
+            self.select_draft_box(image_id, new_idx, cx);
+            self.toast(
+                Tone::Success,
+                format!("Copied {}", counted(count as u64, "box", "boxes")),
+                Some(detail.into()),
+                cx,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
+        BBox { class, x1, y1, x2, y2 }
+    }
+
+    fn img(id: &str, status: LabelImageStatus, w: u32, h: u32, boxes: Vec<BBox>) -> LabelImage {
+        LabelImage {
+            id: id.into(),
+            file: format!("{id}.jpg"),
+            width: w,
+            height: h,
+            status,
+            boxes,
+            source: (status == LabelImageStatus::Labeled).then_some(LabelSource::Agent),
+            error: None,
+            reviewed: false,
+        }
+    }
+
+    #[test]
+    fn sequence_duplicate_scale_and_navigation_helpers() {
+        assert_eq!(
+            duplicate_box_coords(bb(1, 100.0, 80.0, 200.0, 160.0), 640.0, 480.0),
+            Some(bb(1, 112.0, 92.0, 212.0, 172.0))
+        );
+        let dup_corner = duplicate_box_coords(bb(2, 535.0, 395.0, 635.0, 475.0), 640.0, 480.0).unwrap();
+        assert_eq!(dup_corner, bb(2, 523.0, 383.0, 623.0, 463.0));
+        assert!(
+            dup_corner.x1 >= 0.0 && dup_corner.x2 <= 640.0 && dup_corner.y1 >= 0.0 && dup_corner.y2 <= 480.0
+        );
+        let full = bb(0, 0.0, 0.0, 640.0, 480.0);
+        assert_eq!(duplicate_box_coords(full, 640.0, 480.0), Some(full));
+        assert_eq!(duplicate_box_coords(bb(0, f32::NAN, 0.0, 50.0, 50.0), 640.0, 480.0), None);
+        assert_eq!(duplicate_box_coords(bb(0, 10.0, 10.0, 12.0, 50.0), 640.0, 480.0), None);
+
+        let src = vec![
+            bb(0, 64.0, 48.0, 320.0, 240.0),
+            bb(1, 10.0, 10.0, 16.0, 16.0),
+            bb(5, 100.0, 100.0, 200.0, 200.0),
+            bb(0, 64.0, 48.0, 320.0, 240.0),
+        ];
+        assert_eq!(
+            copy_scaled_boxes(&src, (640, 480), (1280, 960), &[], 2),
+            vec![bb(0, 128.0, 96.0, 640.0, 480.0), bb(1, 20.0, 20.0, 32.0, 32.0)]
+        );
+        let down = copy_scaled_boxes(&src, (640, 480), (320, 240), &[], 2);
+        assert_eq!(down, vec![bb(0, 32.0, 24.0, 160.0, 120.0)]);
+        assert!(copy_scaled_boxes(&src, (640, 480), (320, 240), &down, 2).is_empty());
+
+        let b0 = bb(0, 10.0, 10.0, 80.0, 80.0);
+        let list = vec![
+            img("i0", LabelImageStatus::Pending, 640, 480, vec![]),
+            img("i1", LabelImageStatus::Labeled, 640, 480, vec![b0]),
+            img("i2", LabelImageStatus::Labeled, 640, 480, vec![]),
+            img("i3", LabelImageStatus::Failed, 640, 480, vec![]),
+            img("i4", LabelImageStatus::Pending, 640, 480, vec![]),
+        ];
+        for (cur, want) in [(Some("i1"), Some("i3")), (Some("i3"), Some("i4")), (Some("i4"), Some("i0"))] {
+            assert_eq!(next_unlabeled_image_id(&list, cur).as_deref(), want);
+        }
+        for (cur, want) in [("i3", Some("i1")), ("i0", None), ("i1", None)] {
+            assert_eq!(previous_labeled_frame(&list, cur).map(|im| im.id.as_str()), want);
+        }
+        assert_eq!(
+            next_unlabeled_image_id(&[img("a", LabelImageStatus::Labeled, 640, 480, vec![b0])], Some("a")),
+            None
+        );
     }
 }

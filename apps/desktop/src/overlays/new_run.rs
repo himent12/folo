@@ -1,7 +1,5 @@
-//! The New run dialog: name and dataset, where it trains (`new_run_compute`), the model, the
-//! schedule and the Advanced group (`advanced`). Its footer and frame are `new_run_footer`'s.
-
-mod advanced;
+//! The New run dialog: name, dataset, compute, model, schedule, and the collapsed Advanced group.
+//! Its compute rows, footer, and frame are in `new_run_footer`.
 
 use std::rc::Rc;
 
@@ -10,29 +8,24 @@ use folo_ui::Focusable;
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::{ARCHS, BATCHES, FoloApp, IMGSZ, act, device_label, gpu_index};
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 
-use super::{error_note, field_label, hstack, muted_box, two_col, vstack};
+use super::{error_note, field_label, help_wrap, hstack, muted_box, two_col, vstack};
 
-pub(super) const OPT_LABELS: [&str; 4] = ["Auto", "SGD", "AdamW", "MuSGD"];
+const OPT_LABELS: [&str; 4] = ["Auto", "SGD", "AdamW", "MuSGD"];
 
-pub(super) fn nr_field(
-    t: &Theme,
-    name: &'static str,
-    control: AnyElement,
-    help: Option<SharedString>,
-) -> Div {
+fn nr_field(t: &Theme, name: &'static str, control: AnyElement, help: Option<SharedString>) -> Div {
     vstack(8.).w_full().min_w_0().child(field_label(t, name)).child(control).when_some(help, |d, h| {
         d.child(text(ty::SM, t.text_tertiary).w_full().min_w_0().tnum().whitespace_normal().child(h))
     })
 }
 
-pub(super) fn nr_typed(
+fn nr_typed(
     t: &Theme,
     name: &'static str,
     field_el: AnyElement,
@@ -62,7 +55,7 @@ impl FoloApp {
         self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
     }
 
-    pub(super) fn nr_number_box(
+    fn nr_number_box(
         &self,
         t: &Theme,
         input: folo_ui::Entity<crate::input::TextInput>,
@@ -101,6 +94,231 @@ impl FoloApp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn nr_switch_row(
+        &mut self,
+        t: &Theme,
+        key: &'static str,
+        label_id: &'static str,
+        title: &'static str,
+        desc: Div,
+        on: bool,
+        disabled: bool,
+        toggle: fn(&mut crate::app::NewRunForm),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let switch = if disabled {
+            self.switch_disabled(key, cx).into_any_element()
+        } else {
+            self.switch(
+                key,
+                on,
+                window,
+                cx,
+                act(move |this, _, cx| {
+                    if let Some(f) = this.new_run.as_mut() {
+                        toggle(f);
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+        };
+        hstack(16.)
+            .w(folo_ui::relative(0.5))
+            .pr(px(8.))
+            .justify_between()
+            .child(
+                vstack(2.)
+                    .id(label_id)
+                    .when(!disabled, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(f) = this.new_run.as_mut() {
+                                toggle(f);
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .child(field_label(t, title))
+                    .child(desc),
+            )
+            .child(switch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nr_advanced_section(
+        &mut self,
+        t: Theme,
+        short: bool,
+        ds: Option<&crate::api::Dataset>,
+        model_arch: crate::arch::ModelArch,
+        amp_why: Option<String>,
+        is_cloud: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let f = self.new_run.as_ref().unwrap();
+        let (e2e, opt, opt_unknown, lr0, lr_input, lr_bad, amp) = (
+            f.e2e,
+            f.optimizer,
+            f.optimizer_unknown,
+            f.lr0,
+            f.lr_input.clone(),
+            f.lr_invalid && f.optimizer != 0,
+            f.amp,
+        );
+        let (epochs, batch_val, from_scratch) = (f.epochs, f.batch_value(), f.weights.is_none());
+        let (mosaic, mixup, fliplr, scale) = (f.mosaic, f.mixup, f.fliplr, f.scale);
+        let auto_pick = ds.filter(|_| opt == 0).map(|d| {
+            let a = folo_nn::optim::auto_optimizer(
+                d.splits.train as usize,
+                batch_val as usize,
+                64,
+                epochs.round().max(1.) as usize,
+                d.classes.len(),
+            );
+            let kind = match a.kind {
+                folo_nn::optim::OptimKind::Sgd => "SGD",
+                folo_nn::optim::OptimKind::AdamW => "AdamW",
+                folo_nn::optim::OptimKind::MuSgd => "MuSGD",
+            };
+            let lr =
+                if model_arch.is_v2() && from_scratch { folo_nn::optim::AUTO_V2_SCRATCH_LR0 } else { a.lr0 };
+            (kind, crate::ui::fmt_lr(lr))
+        });
+        let opt_seg = self
+            .segmented_fill(
+                "nr-opt",
+                &OPT_LABELS,
+                if opt_unknown { OPT_LABELS.len() } else { opt },
+                window,
+                cx,
+                Rc::new(|this, i, _, _| _ = this.new_run.as_mut().map(|f| f.pick_optimizer(i))),
+            )
+            .into_any_element();
+        let lr_control = if opt == 0 {
+            vstack(8.)
+                .child(field_label(&t, "Initial learning rate"))
+                .child(muted_box(
+                    &t,
+                    crate::theme::size::CONTROL_MD,
+                    8.,
+                    crate::ui::sci(
+                        ty::SM,
+                        t.text_tertiary,
+                        auto_pick
+                            .as_ref()
+                            .map_or_else(|| "Auto".to_string(), |(_, lr)| format!("Auto · {lr}")),
+                    ),
+                ))
+                .into_any_element()
+        } else {
+            let lr_box = self.nr_number_box(&t, lr_input, lr_bad, window, cx);
+            let lr_slider = self
+                .slider("nr-lr0", lr0, 0.001f32.min(lr0), 0.05f32.max(lr0), 0.001, window, cx)
+                .into_any_element();
+            nr_typed(
+                &t,
+                "Initial learning rate",
+                lr_box,
+                lr_slider,
+                lr_bad.then_some("Enter a number above 0 and below 10, e.g. 0.01 or 1e-3"),
+            )
+            .into_any_element()
+        };
+        let mut aug_row = |key, name, val, max, text_val: String| {
+            let ctl = self.slider(key, val, 0., max, 0.05, window, cx).into_any_element();
+            hstack(10.)
+                .child(div().w(px(100.)).flex_none().child(field_label(&t, name)))
+                .child(div().flex_1().min_w_0().child(ctl))
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(text(ty::SM, t.text_primary).tnum().child(text_val)),
+                )
+        };
+        let (mosaic_row, mixup_row, flip_row, scale_row) = (
+            aug_row("nr-mosaic", "Mosaic", mosaic, 1., crate::ui::fmt_aug(mosaic)),
+            aug_row("nr-mixup", "Mixup", mixup, 0.5, crate::ui::fmt_aug(mixup)),
+            aug_row("nr-fliplr", "Horizontal flip", fliplr, 1., crate::ui::fmt_aug(fliplr)),
+            aug_row("nr-scale", "Scale jitter", scale, 0.9, crate::ui::fmt_scale(scale)),
+        );
+        let e2e_row = self.nr_switch_row(
+            &t,
+            "nr-e2e",
+            "nr-e2e-label",
+            "End-to-end (no NMS)",
+            help_wrap(&t, "Predicts boxes directly, with no NMS step"),
+            e2e,
+            false,
+            |f| f.e2e = !f.e2e,
+            window,
+            cx,
+        );
+        let amp_off = amp_why.is_some();
+        let amp_desc = match amp_why {
+            Some(why) => help_wrap(&t, why),
+            None if is_cloud => help_wrap(&t, "Checked on the instance when it boots."),
+            None if self.store.capabilities.is_some() => help_wrap(
+                &t,
+                "f16 on this server's tensor cores: about 40% less GPU memory at 640 px. Not faster.",
+            ),
+            None => rich(
+                &t,
+                ty::SM,
+                t.text_tertiary,
+                "Trains in f16 on tensor cores; needs `folo serve --tensor-cores`",
+            )
+            .text_left(),
+        };
+        let amp_row = self.nr_switch_row(
+            &t,
+            "nr-amp",
+            "nr-amp-label",
+            "Mixed precision",
+            amp_desc,
+            amp && !amp_off,
+            amp_off,
+            |f| f.amp = !f.amp,
+            window,
+            cx,
+        );
+        let opt_help: SharedString = match (opt, &auto_pick) {
+            _ if opt_unknown => "Unknown optimizer (from a newer FOLO): pick one".into(),
+            (0, Some((kind, _))) => format!("Auto: {kind} for this run, at its own learning rate").into(),
+            (0, None) => "Auto: MuSGD for every run, at its own learning rate".into(),
+            (1, _) => "SGD with Nesterov momentum 0.937".into(),
+            (2, _) => "AdamW with weight decay".into(),
+            _ => "MuSGD: SGD plus a Muon update on conv weights".into(),
+        };
+        vstack(if short { 8. } else { 14. })
+            .ml(px(6.))
+            .pl(px(18.))
+            .border_l_1()
+            .border_color(t.line_subtle)
+            .child(e2e_row)
+            .child(two_col(
+                nr_field(&t, "Optimizer", opt_seg, Some(opt_help)),
+                vstack(8.).child(lr_control).when(!short && !lr_bad, |d| {
+                    d.child(text(ty::SM, t.text_tertiary).child(if opt == 0 {
+                        "Set by Auto; pick SGD or AdamW to choose your own"
+                    } else {
+                        "3-epoch warmup, then linear decay to 1%"
+                    }))
+                }),
+            ))
+            .child(amp_row)
+            .child(text(ty::BASE, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Augmentation"))
+            .child(two_col(mosaic_row, mixup_row))
+            .child(two_col(flip_row, scale_row))
+    }
+
     pub(super) fn new_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         self.sync_compute(cx);
@@ -133,9 +351,9 @@ impl FoloApp {
         let (epochs_bad, lr_bad, close_bad) = (f.epochs_invalid, f.lr_invalid && opt != 0, f.close_invalid);
         let (error, note) = (f.error.clone(), f.note.clone());
         let adv_summary = {
-            let mut changed: Vec<String> = Vec::new();
+            let mut changed = Vec::new();
             if f.e2e {
-                changed.push("end-to-end".into());
+                changed.push("end-to-end".to_string());
             }
             if opt_unknown {
                 changed.push("unknown optimizer".into());
@@ -207,8 +425,10 @@ impl FoloApp {
             window,
             cx,
             Rc::new(|this, i, _, cx| {
-                let fam = if i == 1 { crate::arch::ArchFamily::Folo2 } else { crate::arch::ArchFamily::Folo };
-                this.nr_set_arch_family(fam, cx);
+                this.nr_set_arch_family(
+                    if i == 1 { crate::arch::ArchFamily::Folo2 } else { crate::arch::ArchFamily::Folo },
+                    cx,
+                );
             }),
         );
         let arch_seg = vstack(6.)
@@ -238,12 +458,10 @@ impl FoloApp {
         let size_seg = self.nr_preset_seg("nr-imgsz", &IMGSZ, imgsz_val, custom_imgsz, window, cx, |f| {
             (&mut f.imgsz, &mut f.custom_imgsz)
         });
-        let device_gone = self.nr_device_gone(cx);
-        let no_gpu = self.nr_no_gpu().map(SharedString::from);
-        let has_custom_dev = custom_device.is_some();
-        let custom_lbl = custom_device.as_deref().map(device_label);
-        let mut dev_labels = vec!["Auto", "GPU 0"];
-        let mut dev_off = vec![None, no_gpu];
+        let (device_gone, no_gpu) = (self.nr_device_gone(cx), self.nr_no_gpu().map(SharedString::from));
+        let (has_custom_dev, custom_lbl) =
+            (custom_device.is_some(), custom_device.as_deref().map(device_label));
+        let (mut dev_labels, mut dev_off) = (vec!["Auto", "GPU 0"], vec![None, no_gpu]);
         if let Some(lbl) = custom_lbl.as_deref() {
             dev_labels.push(lbl);
             dev_off.push(device_gone.clone().map(SharedString::from));
@@ -280,7 +498,6 @@ impl FoloApp {
             .slider("nr-close", close_mosaic, 0., 30f32.max(close_mosaic), 1., window, cx)
             .into_any_element();
         let short = window.viewport_size().height < px(700.);
-        let selected_gpu_idx = gpu_index(&device_val);
         let gpu_name = self.nr_selected_gpu(&device_val).map(|g| crate::ui::short_gpu(&g.name));
         let section = |title: &'static str| {
             div()
@@ -290,33 +507,31 @@ impl FoloApp {
                 .border_color(t.line_subtle)
                 .child(text(ty::MD, t.text_primary).font_weight(FontWeight::SEMIBOLD).child(title))
         };
-        let epochs_box = self.nr_number_box(&t, epochs_input, epochs_bad, window, cx);
-        let close_box = self.nr_number_box(&t, close_input, close_bad, window, cx);
-        let device_help_text: SharedString = match (device_val.as_str(), selected_gpu_idx, &gpu_name) {
+        let (epochs_box, close_box) = (
+            self.nr_number_box(&t, epochs_input, epochs_bad, window, cx),
+            self.nr_number_box(&t, close_input, close_bad, window, cx),
+        );
+        let device_help_text: SharedString = match (device_val.as_str(), gpu_index(&device_val), &gpu_name) {
             ("auto", _, Some(g)) => format!("{g} when available, else CPU").into(),
             ("auto", _, None) => "GPU when available, else CPU".into(),
             ("cpu", _, _) => "Trains on the CPU (much slower)".into(),
             (_, Some(idx), Some(g)) if device_gone.is_none() => format!("GPU {idx}: {g}").into(),
             (d, _, _) => device_label(d).into(),
         };
-        let mut help_field = |name: &'static str,
-                              help_key: &'static str,
-                              tip: &'static str,
-                              long_help: SharedString,
-                              control: AnyElement|
-         -> AnyElement {
-            if short {
-                let h = self.help_icon(help_key, tip, window, cx);
-                vstack(8.)
-                    .w_full()
-                    .min_w_0()
-                    .child(hstack(4.).h(px(16.)).child(field_label(&t, name)).child(h))
-                    .child(control)
-                    .into_any_element()
-            } else {
-                nr_field(&t, name, control, Some(long_help)).into_any_element()
-            }
-        };
+        let mut help_field =
+            |name, help_key, tip, long_help: SharedString, control: AnyElement| -> AnyElement {
+                if short {
+                    let h = self.help_icon(help_key, tip, window, cx);
+                    vstack(8.)
+                        .w_full()
+                        .min_w_0()
+                        .child(hstack(4.).h(px(16.)).child(field_label(&t, name)).child(h))
+                        .child(control)
+                        .into_any_element()
+                } else {
+                    nr_field(&t, name, control, Some(long_help)).into_any_element()
+                }
+            };
         let size_col = help_field(
             "Image size",
             "nr-help-size",
