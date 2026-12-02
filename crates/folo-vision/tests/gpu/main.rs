@@ -106,13 +106,18 @@ fn train_step_matches_cpu() {
     gm.to_device(dev).unwrap();
     let (gl, gg) = run(&gm, &on_dev(&x, dev));
     assert!((cl - gl).abs() <= 1e-3 * cl.abs(), "loss {gl} vs {cl}");
-    for ((c, g), (n, _)) in cg.iter().zip(&gg).zip(cpu.named_parameters()) {
+    let params = cpu.named_parameters();
+    assert_eq!((cg.len(), gg.len()), (params.len(), params.len()));
+    for ((c, g), (n, _)) in cg.iter().zip(&gg).zip(params) {
         assert_eq!(g.device(), dev);
         let scale = c.abs().unwrap().max_all().unwrap().item::<f32>().unwrap().max(1e-3);
         close_tensor(g, c, 5e-3 * scale, 5e-3, &format!("grad {n}"));
     }
-    for ((n, c), (_, g)) in cpu.named_buffers().iter().zip(gm.named_buffers()) {
-        close_tensor(&g, c, 1e-4, 1e-4, n);
+    let (cb, gb) = (cpu.named_buffers(), gm.named_buffers());
+    assert_eq!(cb.len(), gb.len());
+    for ((n, c), (gn, g)) in cb.iter().zip(&gb) {
+        assert_eq!(n, gn);
+        close_tensor(g, c, 1e-4, 1e-4, n);
     }
 }
 

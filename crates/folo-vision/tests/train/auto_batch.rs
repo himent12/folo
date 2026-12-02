@@ -1,7 +1,7 @@
 //! Deterministic analytic/mock tests and hardware-guarded live GPU tests for GPU auto-batch probing.
 
 use crate::common::{
-    base_auto_batch_req, cpu_tiny_train_cfg, gpu_dev, mem_budget, shapes_cfg, synth_train_data,
+    base_auto_batch_req, cpu_tiny_train_cfg, gpu_dev, gpu_lock, mem_budget, shapes_cfg, synth_train_data,
 };
 use crate::resume;
 use folo_core::Device;
@@ -317,6 +317,7 @@ fn cpu_probe_returns_none_and_trainer_runs_and_resumes_cleanly() {
 
 #[test]
 fn gpu_probe_and_trainer_auto_batch_end_to_end() {
+    let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let req =
         req_with("folo-n", |r| (r.imgsz, r.num_classes, r.requested_batch, r.nominal_batch) = (128, 2, 4, 8));

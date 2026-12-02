@@ -1,7 +1,7 @@
 //! End-to-end integration tests for SAHI tiled inference and Test-Time Augmentation (`Predictor`).
 
 use crate::common::{
-    assert_dets_close, assert_in_bounds, assert_sorted_scores, det, fused_v1, gpu_dev, pcfg,
+    assert_dets_close, assert_in_bounds, assert_sorted_scores, det, fused_v1, gpu_dev, gpu_lock, pcfg,
     rect_pattern_image, v1_pred,
 };
 use crate::{assert_timing_sum, q8_v1_pred};
@@ -221,6 +221,7 @@ fn batched_sahi_uniform_mixed_timing_and_gpu_parity() {
         }
     }
 
+    let _lock = gpu_lock();
     if let Some(dev) = gpu_dev() {
         let mut m_gpu = m.fused_eval_clone().unwrap();
         m_gpu.to_device(dev).unwrap();
@@ -497,6 +498,7 @@ fn batch_file_options_and_error_paths() {
 
 #[test]
 fn gpu_multiscale_tta_zero_reupload_matches_independent_scales() {
+    let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (img1, mut img2) = (rect_pattern_image(128, 96), rect_pattern_image(128, 96));
     img2.fill_rect(24, 18, 72, 62, [70, 195, 240]);

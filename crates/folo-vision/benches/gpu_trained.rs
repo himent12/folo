@@ -9,13 +9,13 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use common::{
-    env, env_list, env_opt, gpu_calls, gpu_init, gpu_latency, gpu_prec_ready, load_images, parse_precisions,
-    pct_ref, range_summary, resize_all,
+    env, env_list, env_opt, gpu_calls, gpu_init, gpu_latency, load_images, parse_precisions, pct_ref,
+    range_summary, resize_all,
 };
 use folo_core::Device;
 use folo_data::Image;
 use folo_vision::nms::NmsConfig;
-use folo_vision::predict::{Precision, PredictConfig, Predictor};
+use folo_vision::predict::{Precision, PredictConfig, Predictor, f16_unavailable};
 
 fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image], iters: usize) {
     let rounds: usize = env("FOLO_BENCH_ROUNDS", 6);
@@ -96,7 +96,14 @@ fn main() {
     for scale in env_list("FOLO_BENCH_SCALES", "n,s") {
         let path = weights.replace("{scale}", &scale);
         for (p, prec, on) in parse_precisions("f32,f16,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &scale, prec, on, "") {
+            if prec == Precision::F16
+                && let Some(why) = f16_unavailable(dev)
+            {
+                println!("folo-{scale} {p}: skipped ({why})");
+                continue;
+            }
+            if on && !ctx.caps().coop_f16 {
+                println!("folo-{scale} {p}: skipped ({})", ctx.tensor_cores_status());
                 continue;
             }
             ctx.set_tensor_cores(on);

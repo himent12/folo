@@ -5,16 +5,28 @@
 
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use common::{env, env_list, load_images, median, ms};
+use common::{env, env_list, median, ms};
 use folo_core::Device;
+use folo_data::Image;
 use folo_vision::model::{FoloModel, HeadMode};
 use folo_vision::predict::{PredictConfig, Predictor};
 
+fn images(dir: &Path, n: usize) -> Vec<Image> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("FOLO_BENCH_IMAGES is a folder")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| matches!(x.to_str(), Some("jpg" | "jpeg" | "png"))))
+        .collect();
+    files.sort();
+    files.iter().take(n).map(|p| folo_data::read_image(p).expect("image")).collect()
+}
+
 fn main() {
     let (Some(weights), Some(dir)) =
-        (std::env::var_os("FOLO_BENCH_WEIGHTS"), std::env::var("FOLO_BENCH_IMAGES").ok())
+        (std::env::var_os("FOLO_BENCH_WEIGHTS"), std::env::var_os("FOLO_BENCH_IMAGES"))
     else {
         println!(
             "set FOLO_BENCH_WEIGHTS (an o2o .folo) and FOLO_BENCH_IMAGES (a folder of images); skipping"
@@ -22,7 +34,7 @@ fn main() {
         return;
     };
     let imgsz: u32 = env("FOLO_BENCH_IMGSZ", 640);
-    let imgs = load_images(&dir, 16);
+    let imgs = images(&PathBuf::from(dir), 16);
     assert_eq!(imgs.len(), 16, "FOLO_BENCH_IMAGES needs at least 16 images");
     for dev in env_list("FOLO_BENCH_DEVICE", "cpu,gpu") {
         let device = match dev.as_str() {

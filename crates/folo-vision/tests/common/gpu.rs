@@ -88,6 +88,9 @@ pub fn gpu_with_tc(poison: bool) -> Option<(Device, GpuContext, MutexGuard<'stat
     if poison {
         folo_gpu::poison_uninit(true);
     }
+    if ctx.caps().coop_f16 {
+        ctx.set_tensor_cores(true);
+    }
     Some((dev, ctx, guard))
 }
 

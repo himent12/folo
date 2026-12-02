@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::common::{
-    assert_close_scale, cpu_tiny_train_cfg, f32s, gpu_dev, on_dev, save_v1_weights, shapes_cfg,
+    assert_close_scale, cpu_tiny_train_cfg, f32s, gpu_dev, gpu_lock, on_dev, save_v1_weights, shapes_cfg,
     synth_train_data,
 };
 use crate::resume;
@@ -241,6 +241,7 @@ fn eps_free_fixes_tiny_metric_attenuation_and_defaults_unchanged() {
 
 #[test]
 fn gpu_parity_p1_p2_p3() {
+    let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
 
     // P1: MAL + Scale-Adaptive NWD-IoU + Eps-Free TAL.
@@ -371,17 +372,20 @@ fn composite_fractional_mal_and_p3_validation_and_resume_regressions() {
     let anchors = make_anchors(32, 32, &[8, 16, 32], 0.5);
     let empty = [ImageTargets::default()];
     let cfg_frac = LossConfig { mal_gamma: 0.5, ..LossConfig::default() };
-    let mut devices = vec![Device::Cpu];
-    devices.extend(gpu_dev());
-    for dev in devices {
-        let bx = on_dev(&Tensor::zeros([1, 64, anchors.len()]), dev).requires_grad_();
-        let cl = on_dev(&Tensor::full([1, 3, anchors.len()], -120.0), dev).requires_grad_();
-        let out = detection_loss_host(&bx, &cl, &anchors, &empty, &cfg_frac).unwrap();
-        assert!(
-            out.total_value.is_finite()
-                && f32s(out.total.backward().unwrap().get(&cl).unwrap()).iter().all(|v| v.is_finite()),
-            "{dev}"
-        );
+    {
+        let _lock = gpu_lock();
+        let mut devices = vec![Device::Cpu];
+        devices.extend(gpu_dev());
+        for dev in devices {
+            let bx = on_dev(&Tensor::zeros([1, 64, anchors.len()]), dev).requires_grad_();
+            let cl = on_dev(&Tensor::full([1, 3, anchors.len()], -120.0), dev).requires_grad_();
+            let out = detection_loss_host(&bx, &cl, &anchors, &empty, &cfg_frac).unwrap();
+            assert!(
+                out.total_value.is_finite()
+                    && f32s(out.total.backward().unwrap().get(&cl).unwrap()).iter().all(|v| v.is_finite()),
+                "{dev}"
+            );
+        }
     }
 
     let make_data = |classes: &[&str]| {
@@ -531,6 +535,7 @@ fn gpu_distill_safety_and_topk65_fallback_regressions() {
     run_nf("cpu");
 
     // GPU regressions.
+    let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (sb_g, sc_g) = (on_dev(&bx, dev).requires_grad_(), on_dev(&cl, dev).requires_grad_());
     let (tb_g, tc_g, bx_g) = (on_dev(&tb_bad, dev), on_dev(&cl, dev), on_dev(&bx, dev));

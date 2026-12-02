@@ -30,7 +30,8 @@ use folo_vision::train::{
 use folo_vision::{PredictConfig, Predictor, Xyxy};
 
 pub use gpu::{
-    assert_ckpts_eq, ckpt_tensors, close_slice, close_tensor, det_bits, f32s, gpu_dev, log_messages, on_dev,
+    assert_ckpts_eq, ckpt_tensors, close_slice, close_tensor, det_bits, f32s, gpu_dev, gpu_lock,
+    log_messages, on_dev,
 };
 
 /// SplitMix64: small, fast, deterministic.
@@ -496,16 +497,20 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     save_checkpoint(path, &meta, &parts).unwrap();
 }
 
-pub fn run_and_assert_resume_bit_exact(
+pub fn run_and_assert_resume_bit_exact_with(
     cfg: TrainConfig,
     data: &TrainData,
     dir_a: &Path,
     dir_b: &Path,
     tag: &str,
+    check_initial: impl FnOnce(&Trainer),
+    check_resumed: impl FnOnce(&Trainer),
 ) -> (EventLog, EventLog) {
     let epochs = cfg.epochs;
     let (opts_a, log_a) = train_opts(Some(dir_a));
-    let sa = Trainer::new(cfg.clone(), data.clone(), opts_a).unwrap().run().unwrap();
+    let mut a = Trainer::new(cfg.clone(), data.clone(), opts_a).unwrap();
+    check_initial(&a);
+    let sa = a.run().unwrap();
     assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, epochs), "{tag}: continuous");
     let (mut opts_b1, _) = train_opts(Some(dir_b));
     opts_b1.after_epoch = Some(Box::new(StopAfter(1)));
@@ -513,11 +518,22 @@ pub fn run_and_assert_resume_bit_exact(
     assert_eq!((sb1.status, sb1.epochs_completed), (RunStatus::Stopped, 1), "{tag}: stop after 1");
     let ckpt = dir_b.join("weights/last.folo");
     let (opts_b2, log_b2) = train_opts(Some(dir_b));
-    let sb2 =
-        Trainer::resume(&ckpt, data.clone(), opts_b2, ResumeOverrides::default()).unwrap().run().unwrap();
+    let mut b2 = Trainer::resume(&ckpt, data.clone(), opts_b2, ResumeOverrides::default()).unwrap();
+    check_resumed(&b2);
+    let sb2 = b2.run().unwrap();
     assert_eq!((sb2.status, sb2.epochs_completed), (RunStatus::Completed, epochs), "{tag}: resumed");
     assert_ckpts_eq(&dir_a.join("weights/last.folo"), &ckpt, tag);
     (log_a, log_b2)
+}
+
+pub fn run_and_assert_resume_bit_exact(
+    cfg: TrainConfig,
+    data: &TrainData,
+    dir_a: &Path,
+    dir_b: &Path,
+    tag: &str,
+) -> (EventLog, EventLog) {
+    run_and_assert_resume_bit_exact_with(cfg, data, dir_a, dir_b, tag, |_| {}, |_| {})
 }
 
 pub fn mem_budget(vram: Option<u64>, max_buf: u64, storage: u64) -> MemoryBudget {

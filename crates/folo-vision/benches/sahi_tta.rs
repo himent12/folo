@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, synth_image, time_ms};
+use common::{build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, synth_image, time_ms_last};
 use folo_core::Device;
 use folo_data::Image;
 use folo_gpu::GpuContext;
@@ -38,15 +38,17 @@ fn bench_predictor(
             s.median, s.min, t.preprocess_ms, t.inference_ms, t.postprocess_ms
         );
     };
-    let (s, p) = time_ms(2, iters, || pred.predict_tiled(img_hd, &tile).expect("tiled"));
+    let (s, p) = time_ms_last(2, iters, || pred.predict_tiled(img_hd, &tile).expect("tiled"));
     report("sahi 1x1920x1080 (full)", false, s, p.timing);
-    let (s, ps) = time_ms(2, iters, || pred.predict_batch_tiled(batch_sq, &tile).expect("batch tiled sq"));
+    let (s, ps) =
+        time_ms_last(2, iters, || pred.predict_batch_tiled(batch_sq, &tile).expect("batch tiled sq"));
     report("sahi 4x1280x1280 (full)", true, s, ps[0].timing);
-    let (s, ps) = time_ms(2, iters, || pred.predict_batch_tiled(batch_sq, &tile_nf).expect("batch tiled nf"));
+    let (s, ps) =
+        time_ms_last(2, iters, || pred.predict_batch_tiled(batch_sq, &tile_nf).expect("batch tiled nf"));
     report("sahi 4x1280x1280 (tiles)", true, s, ps[0].timing);
-    let (s, p) = time_ms(2, iters, || pred.predict_tta(img_hd, &tta).expect("tta"));
+    let (s, p) = time_ms_last(2, iters, || pred.predict_tta(img_hd, &tta).expect("tta"));
     report("tta  1x1920x1080 (3s+hf)", false, s, p.timing);
-    let (s, ps) = time_ms(2, iters, || pred.predict_batch_tta(batch_hd, &tta).expect("batch tta"));
+    let (s, ps) = time_ms_last(2, iters, || pred.predict_batch_tta(batch_hd, &tta).expect("batch tta"));
     report("tta  4x1920x1080 (3s+hf)", true, s, ps[0].timing);
 }
 

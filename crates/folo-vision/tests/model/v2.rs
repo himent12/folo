@@ -233,7 +233,8 @@ fn iou_head_alignment_mal_bias_and_v1_stem_fallback() {
 
 #[test]
 fn cpu_gpu_forward_and_backward_parity() {
-    let Ok(gpu) = folo_gpu::init() else { return };
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu_dev() else { return };
     let cfg = v2_cfg("n", 5).with_head(HeadMode::O2o).with_iou_head(true);
     let (mut m_cpu, mut m_gpu) = (v2_model(cfg.clone(), Some(31)), v2_model(cfg.clone(), Some(31)));
     for m in [&m_cpu, &m_gpu] {
@@ -476,7 +477,8 @@ fn hypercontext_and_fullpad_f16_stability_and_f32_scene_pooling() {
             && f32s(&p_ref).iter().all(|v| v.is_finite())
     );
 
-    if let Ok(gpu) = folo_gpu::init()
+    let _lock = gpu_lock();
+    if let Some(gpu) = gpu_dev()
         && folo_core::backend::computes_f16(gpu)
     {
         let mut hc_amp = HyperContext::new(16, 8, &mut Init::new(&mut CoreRng::seed(2027)));

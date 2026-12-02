@@ -327,7 +327,7 @@ fn auto_batch_folo2_param_count_and_plan_parity_across_all_scales() {
 
 #[test]
 fn folo2_gpu_amp_train_and_f16_predict_smoke() {
-    folo_gpu::request_tensor_cores();
+    let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (ds_cfg, dir) = (shapes(4, 2), TestDir::new("folo2-gpu-smoke"));
     let cfg = TrainConfig {
@@ -418,23 +418,23 @@ fn folo2_default_recipe_train_and_bit_exact_resume() {
         augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
         ..TrainConfig::for_arch("folo2-n")
     };
-    let check = Trainer::new(cfg.clone(), data.clone(), train_opts(None).0).unwrap();
-    assert_eq!(
-        (check.optimizer().kind, check.optimizer().lr0),
-        (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
+    let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
+        cfg,
+        &data,
+        &dir_a,
+        &dir_b,
+        "folo2 default recipe",
+        |a| {
+            assert_eq!(
+                (a.optimizer().kind, a.optimizer().lr0),
+                (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
+            );
+        },
+        |b2| assert_eq!(b2.optimizer().lr0, folo_nn::optim::AUTO_V2_SCRATCH_LR0),
     );
-    drop(check);
-    let (log_a, log_b2) = run_and_assert_resume_bit_exact(cfg, &data, &dir_a, &dir_b, "folo2 default recipe");
-    let b2 = Trainer::resume(
-        dir_b.join("weights/last.folo"),
-        data,
-        train_opts(None).0,
-        ResumeOverrides::default(),
-    )
-    .unwrap();
     assert_eq!(
-        (b2.optimizer().lr0, epochs_of(&log_a)[1].train_loss.total.to_bits()),
-        (folo_nn::optim::AUTO_V2_SCRATCH_LR0, epochs_of(&log_b2)[0].train_loss.total.to_bits())
+        epochs_of(&log_a)[1].train_loss.total.to_bits(),
+        epochs_of(&log_b2)[0].train_loss.total.to_bits()
     );
 }
 

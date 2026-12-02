@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,13 @@ pub fn env_opt<T: FromStr>(name: &str) -> Option<T> {
 
 pub fn env_str(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+pub fn env_strict<T: FromStr>(name: &str, default: &str) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    env_str(name, default).parse().expect(name)
 }
 
 pub fn env_list(name: &str, default: &str) -> Vec<String> {
@@ -137,7 +144,21 @@ pub fn range_summary(v: &[f64]) -> String {
     format!("{:.3} ({lo:.3}-{hi:.3})", pct_ref(v, 0.5))
 }
 
-pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
+pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> Stats {
+    for _ in 0..warm {
+        black_box(f());
+    }
+    let mut times: Vec<f64> = (0..iters)
+        .map(|_| {
+            let t0 = Instant::now();
+            black_box(f());
+            ms(t0.elapsed())
+        })
+        .collect();
+    stats_f64(&mut times)
+}
+
+pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
     for _ in 0..warm {
         black_box(f());
     }
@@ -153,12 +174,12 @@ pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats
 }
 
 pub fn bench_med_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) {
-    let (s, _) = time_ms(1, iters, f);
+    let s = time_ms(1, iters, f);
     println!("{name:<52} median {:>9.3} ms   min {:>9.3} ms   ({iters} iters)", s.median, s.min);
 }
 
 pub fn bench_med_p90_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) {
-    let (s, _) = time_ms(3, iters, f);
+    let s = time_ms(3, iters, f);
     println!(
         "{name:<44} median {:>8.2} ms   p90 {:>8.2} ms   min {:>8.2} ms   ({iters} iters)",
         s.median, s.p90, s.min
@@ -205,6 +226,20 @@ pub fn gpu_prec_ready(
     }
     if tc && !ctx.caps().coop_f16 {
         println!("{prefix}folo-{scale} f16 on tensor cores: skipped ({})", ctx.tensor_cores_status());
+        return false;
+    }
+    true
+}
+
+pub fn gpu_prec_ready_skip(dev: Device, ctx: &GpuContext, prec: Precision, tc: bool) -> bool {
+    if tc && !ctx.caps().coop_f16 {
+        println!("skipping {prec} on tensor cores: {}", ctx.tensor_cores_status());
+        return false;
+    }
+    if prec == Precision::F16
+        && let Some(why) = f16_unavailable(dev)
+    {
+        println!("skipping f16: {why}");
         return false;
     }
     true
@@ -280,16 +315,12 @@ pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
     Image::from_raw(w, h, data).expect("image")
 }
 
-pub fn list_image_paths(dir: &str, cap: usize) -> Vec<PathBuf> {
+pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("FOLO_BENCH_IMAGES")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.extension().is_some_and(|e| {
-                e.eq_ignore_ascii_case("jpg")
-                    || e.eq_ignore_ascii_case("jpeg")
-                    || e.eq_ignore_ascii_case("png")
-            })
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("png"))
         })
         .collect();
     paths.sort();
@@ -297,7 +328,7 @@ pub fn list_image_paths(dir: &str, cap: usize) -> Vec<PathBuf> {
     paths
 }
 
-pub fn load_images(dir: &str, cap: usize) -> Vec<Image> {
+pub fn load_images(dir: impl AsRef<Path>, cap: usize) -> Vec<Image> {
     list_image_paths(dir, cap).iter().map(|p| folo_data::read_image(p).expect("image")).collect()
 }
 
