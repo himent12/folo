@@ -56,8 +56,11 @@ pub fn bytes_fingerprint(bytes: &[u8]) -> u64 {
 pub enum BatchQaFilter {
     #[default]
     All,
+    /// Completed fresh images with at least one detection above the active confidence/class filter.
     WithDetections,
+    /// Completed fresh images with zero detections above the active confidence/class filter.
     Empty,
+    /// Completed fresh images containing at least one detection of `class_id` above `conf`.
     ByClass(u32),
 }
 
@@ -67,6 +70,7 @@ pub struct BatchQaCounts {
     pub all: usize,
     pub with_detections: usize,
     pub empty: usize,
+    /// `(class_id, class_name, matching_image_count)` sorted by `matching_image_count DESC, class_id ASC`.
     pub by_class: Vec<(u32, String, usize)>,
 }
 
@@ -81,10 +85,12 @@ pub struct BatchItemResult {
     pub target: Option<crate::local::Target>,
     pub floor: f32,
     pub per_class_conf: BTreeMap<u32, f32>,
+    /// Content hash of file bytes used for inference (`None` for server dataset images).
     pub content_hash: Option<u64>,
 }
 
 impl BatchItemResult {
+    /// True when this cached result is valid for the current Playground parameters.
     pub fn matches_current(
         &self,
         model_id: &str,
@@ -131,13 +137,19 @@ pub struct BatchSummary {
 /// Playground multi-image / folder batch state owned by `FoloApp`.
 #[derive(Default)]
 pub struct PlayBatchState {
+    /// Monotonic id identifying the currently loaded batch; bumped on install and clear.
     pub batch_id: u64,
     pub items: Vec<PlayBatchItem>,
     pub active: usize,
+    /// Active QA filter (`All` / `With detections` / `Empty` / `By class`) on the filmstrip and CSV.
     pub qa_filter: BatchQaFilter,
+    /// True while sequential `Run All` is actively running.
     pub running: bool,
+    /// Generation counter bumped on start, cancel, clear, or parameter/route/backend change.
     pub run_gen: u64,
+    /// Generation counter for async folder scan / multi-file / demo-batch intake.
     pub load_gen: u64,
+    /// Dedicated local-inference ticket line for batch runs (bumped on cancel).
     pub line: Arc<AtomicU64>,
 }
 
@@ -183,10 +195,12 @@ pub fn disambiguate_file_labels(paths: &[PathBuf]) -> Vec<SharedString> {
 }
 
 impl PlayBatchState {
+    /// Batch filmstrip activates only when 2 or more images are loaded.
     pub fn is_active(&self) -> bool {
         self.items.len() >= 2
     }
 
+    /// Cancels an active sequential Run All and resets any `Running` item back to `Pending`.
     pub fn cancel(&mut self) -> bool {
         let was_running = std::mem::replace(&mut self.running, false);
         self.run_gen += 1;
@@ -199,6 +213,7 @@ impl PlayBatchState {
         was_running
     }
 
+    /// Clears the entire batch list and cancels any in-flight scan or Run All.
     pub fn clear(&mut self) {
         self.cancel();
         (self.batch_id, self.load_gen, self.active, self.qa_filter) =
@@ -206,12 +221,14 @@ impl PlayBatchState {
         self.items.clear();
     }
 
+    /// Marks all completed/failed items back to `Pending` when model, device, or NMS IoU changes.
     pub fn invalidate_results(&mut self) {
         for item in &mut self.items {
             item.status = BatchItemStatus::Pending;
         }
     }
 
+    /// Marks any completed item whose recorded NMS IoU differs from `iou` back to `Pending`.
     pub fn invalidate_mismatched_iou(&mut self, iou: f32) {
         let bits = iou.to_bits();
         for item in &mut self.items {
@@ -221,6 +238,7 @@ impl PlayBatchState {
         }
     }
 
+    /// Marks any completed item whose fetched confidence floor or per-class map no longer matches.
     pub fn invalidate_for_thresholds(&mut self, conf: f32, per_class: &BTreeMap<u32, f32>) {
         for item in &mut self.items {
             if matches!(&item.status, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class))
@@ -230,6 +248,7 @@ impl PlayBatchState {
         }
     }
 
+    /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
     pub fn effective_class(&self, play_class: Option<u32>) -> Option<u32> {
         match self.qa_filter {
             BatchQaFilter::ByClass(cid) => Some(cid),
@@ -237,6 +256,7 @@ impl PlayBatchState {
         }
     }
 
+    /// Returns the fresh `BatchItemResult` for item `idx` if it matches current Playground params.
     #[allow(clippy::too_many_arguments)]
     pub fn fresh_result(
         &self,
@@ -258,6 +278,7 @@ impl PlayBatchState {
         }
     }
 
+    /// Computes live done/failed/running/detection counts filtered at `(conf, per_class, class_filter)`.
     #[allow(clippy::too_many_arguments)]
     pub fn summary(
         &self,
@@ -289,6 +310,7 @@ impl PlayBatchState {
         s
     }
 
+    /// True when batch item `idx` matches `filter` under the current Playground settings.
     #[allow(clippy::too_many_arguments)]
     pub fn item_matches_qa(
         &self,
@@ -320,6 +342,7 @@ impl PlayBatchState {
         }
     }
 
+    /// Indices into `self.items` matching `self.qa_filter` under the current Playground settings.
     #[allow(clippy::too_many_arguments)]
     pub fn filtered_indices(
         &self,
@@ -348,6 +371,8 @@ impl PlayBatchState {
             .collect()
     }
 
+    /// Computes live match counts for `All`, `With detections`, `Empty`, and each detected class
+    /// across fresh completed batch items.
     #[allow(clippy::too_many_arguments)]
     pub fn qa_counts(
         &self,
@@ -390,6 +415,7 @@ impl PlayBatchState {
         counts
     }
 
+    /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
     pub fn next_filtered_index(&self, filtered: &[usize], delta: i32) -> Option<usize> {
         if filtered.is_empty() {
             return None;
@@ -406,12 +432,17 @@ impl PlayBatchState {
     }
 }
 
+/// Computes how many compact 124 px batch tiles (with 6 px gaps) fit inside `stage_w` cleanly.
 pub fn batch_filmstrip_max_tiles(stage_w: f32) -> usize {
     ((((stage_w - 24.).max(0.) + 6.) / 130.).floor() as usize).clamp(2, 10)
 }
+
+/// Short display filename for a batch tile (strips optional `"dataset / "` prefix).
 pub fn batch_tile_label(name: &str) -> &str {
     name.rsplit_once(" / ").map_or(name, |(_, f)| f)
 }
+
+/// Labels for the Playground batch run and export buttons; Compare A/B explicitly names Model A.
 pub(crate) fn batch_action_labels(
     compare_on: bool,
     all_fresh: bool,
@@ -463,6 +494,8 @@ impl FoloApp {
         )
     }
 
+    /// Updates the Single-mode class filter (or clears both `play_class` and any active
+    /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
     pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Context<Self>) {
         self.play_class = class;
         if matches!(self.play_batch.qa_filter, BatchQaFilter::ByClass(_)) {
@@ -474,6 +507,7 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// Returns the currently filtered Playground batch indices under `play_batch.qa_filter`.
     pub(crate) fn play_batch_filtered_indices(&self) -> Vec<usize> {
         self.play_batch.filtered_indices(
             self.play_model.as_deref(),

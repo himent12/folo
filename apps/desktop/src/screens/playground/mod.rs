@@ -505,8 +505,17 @@ impl FoloApp {
                     base
                 };
                 let dims = format!("{:.0}×{:.0}", (b.x2 - b.x1).max(0.0), (b.y2 - b.y1).max(0.0));
-                let el = hover_bg(t, el.flex_none().h(px(28.)).px(px(8.)).flex().items_center().gap(px(8.)))
+                let el = el
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::SM))
                     .when(hot, |d| d.bg(t.bg_active).child(select_bar(t)))
+                    .hover(|s| s.bg(t.bg_hover))
+                    .active(|s| s.bg(t.bg_active))
                     .on_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, w, cx| {
                         let m = &ev.keystroke.modifiers;
                         if m.control || m.alt || m.platform {

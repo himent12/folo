@@ -12,6 +12,7 @@ use crate::ui::{counted, plural, push_csv_safe_text};
 
 type BatchExportRows<'a> = (&'a str, &'a str, bool, Vec<(String, &'a BatchItemResult, Vec<&'a ScoredBox>)>);
 
+/// One completed image entry included in a Playground batch export.
 pub struct BatchImageExport<'a> {
     pub filename: &'a str,
     pub width: u32,
@@ -20,10 +21,12 @@ pub struct BatchImageExport<'a> {
     pub boxes: &'a [&'a ScoredBox],
 }
 
+/// Suggested filename for a Playground batch export (`.json` or `.csv`).
 pub fn batch_export_filename(model_name: &str, count: usize, ext: &str) -> String {
     format!("playground-batch-{count}-{}.{ext}", slugify(model_name, 48, "model"))
 }
 
+/// Suggested filename for a Playground Batch Summary CSV export.
 pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String {
     batch_export_filename(model_name, count, "csv").replacen(
         "playground-batch-",
@@ -32,6 +35,7 @@ pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String {
     )
 }
 
+/// Formats completed Playground batch predictions as pretty-printed JSON.
 #[allow(clippy::too_many_arguments)]
 pub fn batch_detections_json(
     model: &str,
@@ -99,6 +103,7 @@ pub fn batch_detections_json(
     })?)
 }
 
+/// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
 pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
     let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height\n");
     let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -119,6 +124,7 @@ pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
     out
 }
 
+/// One per-image row in the Playground Batch Summary CSV export.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchSummaryRow {
     pub filename: String,
@@ -148,6 +154,7 @@ impl BatchSummaryRow {
     }
 }
 
+/// Formats per-image Playground batch summary rows as RFC 4180 CSV (CRLF record separators).
 pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
     let mut out = String::from(
         "filename,status,detection_count,classes,top_confidence,total_ms,width,height,error\r\n",
@@ -173,6 +180,7 @@ pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
 }
 
 impl FoloApp {
+    /// True when at least one fresh completed batch image is ready for Batch JSON / Batch CSV export.
     pub(crate) fn has_play_batch_export(&self) -> bool {
         self.play_batch.is_active() && {
             let e2e = self.play_e2e();
@@ -233,6 +241,7 @@ impl FoloApp {
         ))
     }
 
+    /// Builds the Batch JSON payload, suggested filename, and summary string from fresh batch results.
     pub(crate) fn build_play_batch_export_json(&self) -> Option<anyhow::Result<(String, String, String)>> {
         let (res, fname, summary) =
             self.with_batch_entries("json", |model_name, model_id, e2e, entries| {
@@ -250,10 +259,12 @@ impl FoloApp {
         Some(res.map(|s| (s, fname, summary)))
     }
 
+    /// Builds the Batch CSV payload, suggested filename, and summary string from fresh batch results.
     pub(crate) fn build_play_batch_export_csv(&self) -> Option<(String, String, String)> {
         self.with_batch_entries("csv", |_, _, _, entries| batch_detections_csv(entries))
     }
 
+    /// Builds the per-image Batch Summary CSV payload respecting the active Batch QA filter.
     pub(crate) fn build_play_batch_summary_csv(&self) -> Option<(String, String, String)> {
         if !self.play_batch.is_active() {
             return None;

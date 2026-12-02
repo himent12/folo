@@ -140,9 +140,10 @@ pub fn render_annotated_compare_png(
         .all(|s| text_out.measure(s, title_px, text_scale, true).0 <= avail_w as f32);
     let title_lh = text_out.line_height(title_px, text_scale);
     let head_h = if fits_one {
-        (28 * scale).max(title_lh + 12 * scale)
+        28u32.saturating_mul(scale).max(title_lh.saturating_add(12u32.saturating_mul(scale)))
     } else {
-        (46 * scale).max(title_lh + text_out.line_height(meta_px, text_scale) + 16 * scale)
+        let lines = title_lh.saturating_add(text_out.line_height(meta_px, text_scale));
+        46u32.saturating_mul(scale).max(lines.saturating_add(16u32.saturating_mul(scale)))
     };
 
     let (total_w, total_h) = (pane_w.saturating_mul(2).saturating_add(gap), h.saturating_add(head_h));

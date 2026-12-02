@@ -365,7 +365,13 @@ impl FoloApp {
                     .child(
                         text(ty::BASE, t.text_primary).med().child(failed_title(r.failed_epoch(), r.epochs)),
                     )
-                    .child(mono_sm(t.danger_text, msg))
+                    .child(
+                        div()
+                            .font_family(crate::theme::MONO)
+                            .text_size(px(ty::SM.size))
+                            .text_color(t.danger_text)
+                            .child(msg),
+                    )
                     .child(text(ty::SM, t.text_secondary).child(hint)),
             )
             .into_any_element()
