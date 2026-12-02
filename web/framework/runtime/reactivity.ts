@@ -104,12 +104,11 @@ function bumpSlot(slot: KeySlot | undefined): void {
   else bump(slot);
 }
 
-function trackKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K, read: () => unknown): void {
-  const existing = keys.get(k);
-  if (existing !== undefined) {
-    (existing instanceof Set ? existing.values().next().value! : existing).get();
-    return;
-  }
+function slotSignal(slot: KeySlot): Signal<number> {
+  return slot instanceof Set ? slot.values().next().value! : slot;
+}
+
+function keySignal<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K, read: () => unknown): Signal<number> {
   let stamp = version.peek();
   let snap = read();
   const unchanged = () => {
@@ -144,7 +143,7 @@ function trackKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K, read:
     },
     unchanged,
   );
-  s.get();
+  return s;
 }
 
 function notifyKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K): void {
@@ -165,7 +164,11 @@ export class ReactiveMap<K, V> extends Map<K, V> {
     super();
     if (entries) for (const [k, v] of entries) super.set(k, v);
   }
-  #track(k: K): void { trackKey(this.#keys, this.#version, k, () => (super.has(k) ? super.get(k) : MISSING)); }
+  #track(k: K): void {
+    const existing = this.#keys.get(k);
+    if (existing !== undefined) slotSignal(existing).get();
+    else keySignal(this.#keys, this.#version, k, () => (super.has(k) ? super.get(k) : MISSING)).get();
+  }
   override get(k: K): V | undefined { if (isTracking()) this.#track(k); return super.get(k); }
   override has(k: K): boolean { if (isTracking()) this.#track(k); return super.has(k); }
   override set(k: K, v: V): this {
@@ -197,7 +200,11 @@ export class ReactiveSet<T> extends Set<T> {
     if (values) for (const v of values) super.add(v);
   }
   override has(v: T): boolean {
-    if (isTracking()) trackKey(this.#keys, this.#version, v, () => super.has(v));
+    if (isTracking()) {
+      const existing = this.#keys.get(v);
+      if (existing !== undefined) slotSignal(existing).get();
+      else keySignal(this.#keys, this.#version, v, () => super.has(v)).get();
+    }
     return super.has(v);
   }
   override add(v: T): this {

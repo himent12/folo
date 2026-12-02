@@ -123,6 +123,44 @@ describe('templates, text runs & insert', () => {
     expect(div.lastElementChild?.className).toBe('after');
   });
 
+  it('checks focus at most once across combined swap and rotation reorders', () => {
+    const list = signal([0, 1, 2, 3, 4, 5]);
+    const r = env.mount(() => (
+      <section>
+        <button id="outside">outside</button>
+        <ul><For each={list.get()}>{(n) => <li><input value={String(n())} /></li>}</For></ul>
+      </section>
+    ));
+    const outside = r.container.querySelector<HTMLButtonElement>('#outside')!;
+    const ul = r.container.querySelector('ul')!;
+    const init = [...ul.querySelectorAll('li')];
+    const parentSpy = env.spyOn(ul, 'contains');
+    const rowSpies = init.map((li) => env.spyOn(li, 'contains'));
+
+    outside.focus();
+    list.set([5, 4, 1, 2, 3, 0]); flush();
+    expectSameNodes([...ul.querySelectorAll('li')], [init[5]!, init[4]!, init[1]!, init[2]!, init[3]!, init[0]!]);
+    expect(parentSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(outside);
+    for (const s of rowSpies) expect(s).not.toHaveBeenCalled();
+
+    list.set([0, 1, 2, 3, 4, 5]); flush();
+    parentSpy.mockClear();
+    for (const s of rowSpies) s.mockClear();
+    outside.focus();
+    list.set([5, 2, 3, 4, 1, 0]); flush();
+    expectSameNodes([...ul.querySelectorAll('li')], [init[5]!, init[2]!, init[3]!, init[4]!, init[1]!, init[0]!]);
+    expect(parentSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(outside);
+    for (const s of rowSpies) expect(s).not.toHaveBeenCalled();
+
+    list.set([0, 1, 2, 3, 4, 5]); flush();
+    const innerInput = init[4]!.querySelector('input')!;
+    innerInput.focus();
+    list.set([5, 4, 1, 2, 3, 0]); flush();
+    expect(document.activeElement).toBe(innerInput);
+  });
+
   it('renders text runs as one node, splits on non-text parts, preserves shared deps, snippets, and fragment runs', () => {
     const a = signal(1), b = signal(60);
     const r1 = env.mount(() => <p>Epoch {a.get()}/{b.get()}</p>);

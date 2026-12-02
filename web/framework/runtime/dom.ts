@@ -336,13 +336,15 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
   }
   if (aLen === n && n >= 3) {
     if (a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent && matchesNodes(a, aStart, b, bStart + 1, n - 1)) {
-      move(parent, b[bStart]!, a[aStart]!, active ?? findFocused(parent));
+      if (active === undefined) active = findFocused(parent);
+      move(parent, b[bStart]!, a[aStart]!, active);
       return;
     }
     if (a[aStart] === b[bEnd - 1]) {
       const ref = bEnd < b.length ? b[bEnd]! : after;
       if ((ref === null || ref.parentNode === parent) && matchesNodes(a, aStart + 1, b, bStart, n - 1)) {
-        move(parent, b[bEnd - 1]!, ref, active ?? findFocused(parent));
+        if (active === undefined) active = findFocused(parent);
+        move(parent, b[bEnd - 1]!, ref, active);
         return;
       }
     }

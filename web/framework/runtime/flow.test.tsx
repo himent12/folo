@@ -81,6 +81,14 @@ describe('Show, Switch, Key, Dynamic & conditionals', () => {
     rDyn.unmount(); expect(elRef.peek()).toBeUndefined();
     env.mount(() => <Dynamic component="span" ref={(el: Element) => cbSeen.push(el.tagName)}>hi</Dynamic>);
     flush(); expect(cbSeen).toEqual(['SPAN']);
+    let refReads = 0, getterEl: Element | undefined;
+    const rDynGetter = env.mount(() => Dynamic({
+      component: 'span',
+      get ref() { refReads++; return (el: Element) => { getterEl = el; }; },
+      children: 'once',
+    }));
+    flush();
+    expect([refReads, getterEl]).toEqual([1, rDynGetter.container.querySelector('span')]);
 
     // Direct reactive fallbacks & throwing fallback recovery.
     const ok = signal(false), mode = signal<'a' | 'none'>('none'), msg = signal('loading'), alt = signal(false);
@@ -422,9 +430,11 @@ describe('Index, deep() arrays, single-node outros & Portal', () => {
     l2.set([f1]); flush(); expect(disposed).toEqual([1]);
     l2.set([]); flush(); expect([disposed, text(p)]).toEqual([[1, 0], 'empty']);
 
-    const l3 = signal<string[]>(), reader = Index({ get each() { return l3.get(); }, fallback: 'empty', children: (item) => item }) as () => unknown[];
+    const l3 = signal<string[] | undefined>([]), reader = Index({ get each() { return l3.get(); }, fallback: 'empty', children: (item) => item }) as () => unknown[];
     const seen = env.watch(() => reader()), emptyArr = reader();
     expect(seen[0]).toBe(emptyArr);
+    l3.set([]); flush(); expect(reader()).toBe(emptyArr); expect(seen).toHaveLength(1);
+    l3.set(undefined); flush(); expect(reader()).toBe(emptyArr); expect(seen).toHaveLength(1);
     l3.set([]); flush(); expect(reader()).toBe(emptyArr); expect(seen).toHaveLength(1);
     l3.set(['a', 'b']); flush(); const twoArr = reader(); expect(twoArr).not.toBe(emptyArr); expect(seen).toHaveLength(2);
     l3.set(['x', 'y']); flush(); expect(reader()).toBe(twoArr); expect(seen).toHaveLength(2);

@@ -37,7 +37,12 @@ export function useRuntimeTest() {
   afterEach(resetSubcase);
 
   const subcase = <T>(fn: () => T): T => {
-    try { return fn(); } finally { resetSubcase(); }
+    let result!: T, bodyErr: unknown, hasBodyErr = false, teardownErr: unknown, hasTeardownErr = false;
+    try { result = fn(); } catch (e) { hasBodyErr = true; bodyErr = e; }
+    try { resetSubcase(); } catch (e) { hasTeardownErr = true; teardownErr = e; }
+    if (hasBodyErr) throw hasTeardownErr ? new AggregateError([bodyErr, teardownErr], 'subcase body and teardown both threw') : bodyErr;
+    if (hasTeardownErr) throw teardownErr;
+    return result;
   };
 
   const defer = (fn: () => void): (() => void) => {
