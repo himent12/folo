@@ -96,6 +96,7 @@ fn held_open(_: &io::Error, _: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(windows)]
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 

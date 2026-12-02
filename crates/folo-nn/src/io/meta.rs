@@ -532,7 +532,17 @@ mod tests {
         .unwrap();
         m.created = Some("2026-11-21T00:00:00Z".into());
         m.version = Some("0.0.1".into());
-        for k in CHECKPOINT_KEYS {
+        let expected_dropped = [
+            "folo.train",
+            "folo.optim",
+            "folo.sched",
+            "folo.ema",
+            "folo.rng",
+            "folo.epoch",
+            "folo.best",
+            "folo.amp",
+        ];
+        for k in expected_dropped {
             m.extra.insert(k.into(), "1".into());
         }
         m.extra.extend([("folo.nonfinite_streak".into(), "2".into()), ("folo.custom".into(), "keep".into())]);
@@ -544,6 +554,8 @@ mod tests {
         );
         assert_eq!(w.extra.get("folo.nonfinite_streak").map(String::as_str), Some("2"));
         assert_eq!(w.extra.get("folo.custom").map(String::as_str), Some("keep"));
-        assert!(CHECKPOINT_KEYS.iter().all(|&k| !w.extra.contains_key(k)));
+        for k in expected_dropped {
+            assert!(!w.extra.contains_key(k), "checkpoint key `{k}` leaked into weights metadata");
+        }
     }
 }
