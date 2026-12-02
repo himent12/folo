@@ -417,16 +417,25 @@ mod tests {
         for i in 0..=ImageCache::BUDGET {
             assert!(c.begin(&k(i)));
         }
-        let old = c.attempt(&k(0)).expect("loading");
         c.finish(k(ImageCache::BUDGET), None);
-        assert!(c.get(&k(0)).is_none() && c.attempt(&k(0)).is_none());
+        assert!(c.get(&k(0)).is_none());
         c.finish(k(0), None);
         assert!(c.get(&k(0)).is_none() && c.slots.len() == ImageCache::BUDGET);
         put(&mut c, k(ImageCache::BUDGET + 1), None);
         assert!(c.get(&k(1)).is_none() && c.get(&k(2)).is_some() && c.slots.len() == ImageCache::BUDGET);
+
+        let mut c = ImageCache::default();
+        assert!(c.begin(&k(0)));
+        let old = c.attempt(&k(0)).expect("loading");
+        for i in 1..=ImageCache::BUDGET {
+            put(&mut c, k(i), None);
+        }
+        assert!(c.get(&k(0)).is_none() && c.attempt(&k(0)).is_none());
         assert!(c.begin(&k(0)) && old != c.attempt(&k(0)).expect("loading again"));
         c.finish(k(0), Some(render(1, 1)));
-        assert_eq!(c.attempt(&k(0)), None);
+        assert_eq!((c.attempt(&k(0)), c.loading.len()), (None, 0));
+        assert!(c.begin(&k(ImageCache::BUDGET + 1)));
+        assert_eq!(c.loading.len(), 1);
         assert!(c.clear().len() == 1 && c.loading.is_empty());
 
         let mut bc = ImageCache::with_byte_budget(900);
@@ -504,9 +513,10 @@ mod tests {
         put(&mut c, thumb("j"), Some(render(1, 1)));
         assert!(c.failed(&t));
         c.finish(f.clone(), Some(render(1, 1)));
-        assert!(c.get(&t).is_none() && matches!(c.get(&f), Some(ImgSlot::Ready(_))));
+        assert!(c.get(&t).is_none());
         put(&mut c, t.clone(), None);
         assert_eq!(c.retry_delay(&t).unwrap().0.as_secs(), 2);
+        assert!(matches!(c.get(&f), Some(ImgSlot::Ready(_))));
     }
 
     #[test]

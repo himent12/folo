@@ -639,6 +639,7 @@ mod tests {
         let mut p = ThemePrefs::default();
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "dark", "light"));
         p.pick(Mode::Light, "paper");
+        assert_eq!((p.mode, p.light.as_str()), (ModePref::Light, "paper"));
         p.pick(Mode::Dark, "midnight");
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "midnight", "paper"));
         p.mode = ModePref::System;

@@ -358,7 +358,9 @@ mod tests {
         assert_eq!((f.ticks, f.decimals), (vec![0., 0.2, 0.4, 0.6, 0.8], 1));
         assert_eq!(unit_domain(0.081, 170.).ticks, vec![0., 0.02, 0.04, 0.06, 0.08]);
         assert_eq!(unit_domain(0.803, 122.).ticks, vec![0., 0.4, 0.8]);
-        for max in [0.004, 0.0099, 0.037, 0.081, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.803, 0.88, 0.97, 1.] {
+        for max in
+            [0.004, 0.0099, 0.01, 0.037, 0.081, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.803, 0.88, 0.97, 1.]
+        {
             let wide = unit_domain(max, 360.);
             assert!((MIN_TICKS..=MAX_TICKS).contains(&wide.ticks.len()), "{max}: {:?}", wide.ticks);
             let top = *wide.ticks.last().unwrap();

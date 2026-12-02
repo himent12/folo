@@ -146,21 +146,19 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
     press(&mut app, window, "space");
     assert_eq!(drive(&mut app, window, |this, _, _| this.menu_open), Some("play-model"));
     press(&mut app, window, "escape");
-    for dismiss_key in ["escape", "tab"] {
-        press(&mut app, window, "enter");
-        assert!(drive(&mut app, window, |this, _, _| this.menu_trigger.get().is_some()));
-        press(&mut app, window, dismiss_key);
-        drive(&mut app, window, |this, _, _| {
-            assert!(this.menu_open.is_none() && this.menu_trigger.get().is_none(), "{dismiss_key}")
-        });
-    }
+    assert!(drive(&mut app, window, |this, _, _| this.menu_open.is_none()));
 
+    focus_and_frame(&mut app, window, "play-picker-toggle");
+    let picker_before = drive(&mut app, window, |this, _, _| this.play_picker_open);
+    press(&mut app, window, "enter");
+    assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), !picker_before);
+
+    let (mut app, window) = open_keyed();
+    nav(&mut app, window, Route::Playground);
     focus_and_frame(&mut app, window, "play-picker-toggle");
     let picker_before = drive(&mut app, window, |this, _, _| this.play_picker_open);
     press(&mut app, window, "alt-enter");
     assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), picker_before);
-    press(&mut app, window, "enter");
-    assert_eq!(drive(&mut app, window, |this, _, _| this.play_picker_open), !picker_before);
 
     focus_and_frame(&mut app, window, "play-conf");
     let conf_before = drive(&mut app, window, |this, _, _| this.play_conf);
@@ -171,6 +169,18 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
     drive(&mut app, window, |this, _, _| {
         assert_eq!((this.play_conf, this.route.clone()), (conf_before, Route::Overview))
     });
+
+    let (mut app, window) = open_keyed();
+    nav(&mut app, window, Route::Playground);
+    focus_and_frame(&mut app, window, "play-model");
+    for dismiss_key in ["escape", "tab"] {
+        press(&mut app, window, "enter");
+        assert!(drive(&mut app, window, |this, _, _| this.menu_trigger.get().is_some()));
+        press(&mut app, window, dismiss_key);
+        drive(&mut app, window, |this, _, _| {
+            assert!(this.menu_open.is_none() && this.menu_trigger.get().is_none(), "{dismiss_key}")
+        });
+    }
 
     nav(&mut app, window, Route::Model("does-not-exist".into()));
     drive(&mut app, window, |this, w, cx| this.focus_key("model-all", w, cx));

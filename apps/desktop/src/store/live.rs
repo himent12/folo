@@ -532,7 +532,6 @@ mod tests {
         store.reset_for_resume(&rid);
         runs[0].status = RunStatus::Stopped;
         runs[0].steps_per_epoch = 0;
-        let stale_runs = runs.clone();
         store.runs = Load::Ready(runs);
         store.sync_resumed();
         assert!(!store.resumed.contains(&rid));
@@ -554,6 +553,12 @@ mod tests {
         store.install_run_data(&rid, Ok(RunData::new(RunMetrics { steps: vec![], epochs: vec![] }, 0)));
         assert_eq!(store.run_data[&rid].ready().unwrap().spe, 25);
 
+        let (_, mut store) = mock_store(4200);
+        let mut runs = store.api.runs().unwrap();
+        runs[0].steps_per_epoch = 0;
+        let rid = runs[0].id.clone();
+        let stale_runs = runs.clone();
+        store.runs = Load::Ready(runs);
         store.run_data.insert(rid.clone(), Load::Loading);
         store.apply(&rid, RunEvent::Step(mk_step(5, 1, 25, 4)));
         store.apply(&rid, RunEvent::Status(StatusEvent::new(RunStatus::Completed, None).with_length(4, 25)));
