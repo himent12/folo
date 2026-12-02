@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use folo_api::{CloudField, CloudOffer, CloudProvider};
+use folo_api::{CloudOffer, CloudProvider};
 
 use super::offers::{Cloud, parse_offer};
 use super::{
@@ -12,7 +12,7 @@ use super::{
 use crate::bootstrap;
 use crate::{
     Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_BASE_URL_FIELD,
-    WORKER_PORT,
+    WORKER_PORT, cloud_field,
 };
 
 impl Provider for RunPod {
@@ -20,31 +20,27 @@ impl Provider for RunPod {
         CloudProvider {
             id: "runpod".into(),
             name: "RunPod".into(),
-            about: "Rents an on-demand GPU pod on RunPod for each run and terminates it when the run ends.".into(),
+            about: "Rents an on-demand GPU pod on RunPod for each run and terminates it when the run ends."
+                .into(),
             docs_url: Some("https://www.runpod.io/console/user/settings".into()),
             fields: vec![
-                CloudField {
-                    key: API_KEY.into(),
-                    label: "API key".into(),
-                    secret: true,
-                    required: true,
-                    placeholder: Some("rpa_…".into()),
-                    help: Some(
-                        "RunPod console → Settings → API Keys; the key needs read and write access to pods.".into(),
-                    ),
-                },
-                CloudField {
-                    key: WORKER_BASE_URL_FIELD.into(),
-                    label: "Worker download URL".into(),
-                    secret: false,
-                    required: false,
-                    placeholder: Some("https://example.com/folo".into()),
-                    help: Some(
-                        "Where instances download FOLO from (install.sh and the release archive) when not the \
-                         public release of this version: a mirror, or your own build."
-                            .into(),
-                    ),
-                },
+                cloud_field(
+                    API_KEY,
+                    "API key",
+                    true,
+                    true,
+                    Some("rpa_…"),
+                    "RunPod console → Settings → API Keys; the key needs read and write access to pods.",
+                ),
+                cloud_field(
+                    WORKER_BASE_URL_FIELD,
+                    "Worker download URL",
+                    false,
+                    false,
+                    Some("https://example.com/folo"),
+                    "Where instances download FOLO from (install.sh and the release archive) when not the public \
+                     release of this version: a mirror, or your own build.",
+                ),
             ],
             provisions: true,
             self_terminates: true,
@@ -53,30 +49,22 @@ impl Provider for RunPod {
 
     fn check(&self, values: &Values) -> Result<Account> {
         let key = api_key(values)?;
-        // Validate any explicit connection field AND the resolved worker download base URL (which may come from
-        // `FOLO_CLOUD_WORKER_BASE_URL`) before probing so malformed or credential-bearing URLs are never requested
-        // or echoed into the persisted account note.
         if let Some(url) = values.get(WORKER_BASE_URL_FIELD) {
             bootstrap::check_base_url(url)?;
         }
         let base_url = crate::worker_base_url(values, env!("CARGO_PKG_VERSION"));
         bootstrap::check_base_url(&base_url)?;
-        // Listing pods needs what FOLO needs: a key that works and may see pods.
         let reply = self.api.get(&format!("{}/pods?limit=1", self.rest), key)?;
         if !reply.is_success() {
             return Err(self.failure(&reply));
         }
-        // Best effort: a working key is a working connection, also when GraphQL does not answer.
         let mut account = self.account(key).unwrap_or_default();
-        // A connection whose instances cannot install FOLO works, and every run on it would fail: say so here.
         account.note = self.download_problem(&base_url).map(|p| sentence(&p));
         Ok(account)
     }
 
     fn offers(&self, values: &Values) -> Result<Vec<CloudOffer>> {
         let key = api_key(values)?;
-        // Fetch Secure and Community GPU catalogs concurrently; fall back to inline execution if thread creation
-        // fails, and preserve Secure-first error precedence and deterministic sorting.
         let (secure, community) = std::thread::scope(|s| {
             let community = std::thread::Builder::new()
                 .name("folo-runpod-catalog".into())
@@ -84,10 +72,7 @@ impl Provider for RunPod {
                 .ok();
             let secure = self.catalog(key, Cloud::Secure);
             let community = match community {
-                Some(handle) => match handle.join() {
-                    Ok(res) => res,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                },
+                Some(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
                 None => self.catalog(key, Cloud::Community),
             };
             (secure, community)
@@ -124,7 +109,6 @@ impl Provider for RunPod {
             lifetime_s: spec.lifetime_s,
             terminate: SELF_TERMINATE,
         })?;
-        // Before anything is rented: a pod that cannot download FOLO only costs money until it gives up.
         if let Some(problem) = self.download_problem(&spec.worker_base_url) {
             return Err(Error::new(ErrorKind::NoWorker, problem));
         }
@@ -141,21 +125,18 @@ impl Provider for RunPod {
             entrypoint: ["/bin/bash", "-c"],
             cmd: [&script],
         };
-        // The worker's token is in the request too, and both transport errors and refusals must scrub it.
         let reply = self.api.post_with_secrets(&format!("{}/pods", self.rest), key, &body, &[&spec.token])?;
         match reply.status {
             200..=299 => {
                 let pod: Pod = reply.json()?;
-                // The provider's reference, used as it came.
                 check_pod_id(&pod.id).map_err(|_| {
                     Error::new(ErrorKind::Unavailable, "RunPod created a pod but did not answer with its id")
                 })?;
                 Ok(pod.id)
             }
-            // An account that may not use this GPU's pool, or a key scoped away from it: RunPod's text says which.
             403 => Err(Error::new(
                 ErrorKind::Refused,
-                match Problem::of(&reply).text() {
+                match Problem::of(&reply).text {
                     Some(detail) => format!("RunPod refused the pod: {detail}"),
                     None => "RunPod refused the pod".into(),
                 },
@@ -169,7 +150,6 @@ impl Provider for RunPod {
         let key = api_key(values)?;
         check_pod_id(provider_ref)?;
         let reply = self.api.get(&self.pod_url(provider_ref), key)?;
-        // What a deleted pod answers is not documented: `404` and `TERMINATED` both mean gone.
         if reply.status == 404 {
             return Ok(InstanceState::Gone);
         }
@@ -184,7 +164,6 @@ impl Provider for RunPod {
             }),
             "EXITED" | "ERROR" => Ok(InstanceState::Stopped),
             "TERMINATED" => Ok(InstanceState::Gone),
-            // Neither `Starting` (it may never start) nor `Gone` (it may be billed): the caller asks again.
             other => Err(Error::new(
                 ErrorKind::Unavailable,
                 format!(
@@ -197,21 +176,15 @@ impl Provider for RunPod {
 
     fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
         let key = api_key(values)?;
-        // The API has no filter by name: list every pod and look.
-        let mut ids = Vec::new();
-        let mut seen_ids = HashSet::new();
-        let mut seen_cursors = HashSet::new();
-        let mut cursor: Option<String> = None;
+        let (mut ids, mut seen_ids, mut seen_cursors, mut cursor) =
+            (Vec::new(), HashSet::new(), HashSet::new(), None);
         for _ in 0..MAX_PAGES {
             let page = self.pods(key, cursor.as_deref())?;
             for p in page.pods {
                 if p.name == name && p.status != "TERMINATED" {
-                    if check_pod_id(&p.id).is_err() {
-                        return Err(Error::new(
-                            ErrorKind::Unavailable,
-                            "RunPod listed a live pod with an invalid id",
-                        ));
-                    }
+                    check_pod_id(&p.id).map_err(|_| {
+                        Error::new(ErrorKind::Unavailable, "RunPod listed a live pod with an invalid id")
+                    })?;
                     if seen_ids.insert(p.id.clone()) {
                         ids.push(p.id);
                     }
@@ -242,31 +215,24 @@ impl Provider for RunPod {
     }
 }
 
-/// `message` as a sentence of its own: a capital first, a full stop last.
 fn sentence(message: &str) -> String {
     let mut chars = message.chars();
     let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
     format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }
 
-/// The connection's API key, which must look like one (it goes into a header).
 fn api_key(values: &Values) -> Result<&str> {
     let key = values.require(API_KEY)?;
-    if key.bytes().all(|b| b.is_ascii_graphic()) {
-        Ok(key)
-    } else {
-        Err(Error::new(
+    key.bytes().all(|b| b.is_ascii_graphic()).then_some(key).ok_or_else(|| {
+        Error::new(
             ErrorKind::Invalid,
             "`api_key` is not a RunPod API key: it contains spaces or control characters",
-        ))
-    }
+        )
+    })
 }
 
-/// A pod id goes into URLs and a host name: letters, digits, `-` and `_` only.
 fn check_pod_id(id: &str) -> Result<()> {
-    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        Ok(())
-    } else {
-        Err(Error::new(ErrorKind::Invalid, format!("`{id}` is not a RunPod pod id")))
-    }
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .then_some(())
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, format!("`{id}` is not a RunPod pod id")))
 }

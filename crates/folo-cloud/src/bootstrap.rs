@@ -1,34 +1,19 @@
 //! The script a provisioned instance runs to become a worker (docs/CLOUD.md, `runpod` → Worker).
 //!
 //! A provider starts a stock Linux image (Ubuntu 22.04 with bash and apt) with [`script`] as its command and the
-//! worker's token in the environment variable `FOLO_TOKEN`. The script, in order:
-//! 1. arms the deadline watchdog: after the run's lifetime plus [`GRACE_S`] the instance terminates itself, whatever
-//!    the rest of the script is doing (nothing later can disarm it);
-//! 2. installs what the image lacks (`ca-certificates`, `curl`, the Vulkan loader);
-//! 3. makes sure the Vulkan loader has a manifest for the NVIDIA driver (FOLO's GPU backend is wgpu on Vulkan);
-//! 4. installs `folo` with the release's `install.sh`, which verifies the archive's SHA-256;
-//! 5. checks that `folo` finds the GPU, and when it does not, points the Vulkan loader at the driver's EGL library
-//!    instead of its GLX one. The manifest the NVIDIA runtime mounts names the GLX library, which gives Vulkan no
-//!    device in a container without an X server (seen on RunPod, driver 595: the loader cannot get
-//!    `vkCreateInstance` from it, with or without the X client libraries installed); the EGL library is the same
-//!    driver's headless entry;
-//! 6. prints `folo doctor` (the adapters, in the instance's log) and runs `folo serve` in the foreground.
-//!
-//! However the script ends (a failed step, `folo serve` exiting or crashing), the instance terminates itself after
-//! a short pause, so a broken worker does not idle at GPU prices. The token is never part of the script.
+//! worker's token in `FOLO_TOKEN`. In order, the script arms the deadline watchdog, installs `ca-certificates` /
+//! `curl` / `libvulkan1`, ensures an NVIDIA Vulkan ICD manifest exists, installs `folo` via `install.sh` (which
+//! verifies SHA-256), falls back to the NVIDIA EGL Vulkan library when the GLX manifest yields no GPU in a headless
+//! container, prints `folo doctor`, and runs `folo serve` in the foreground. Any exit triggers self-termination.
 
 use crate::{Error, ErrorKind, Result};
 
 /// Seconds an instance outlives its run's lifetime before it terminates itself: the control plane stops the run
 /// at the deadline and collects its checkpoint in that time.
 pub const GRACE_S: u64 = 600;
-
-/// Seconds the script keeps trying to terminate the instance once it is time (5 tries, 30 s apart). After that it
-/// gives up: an instance that cannot reach its provider's API stays until something else terminates it.
+/// Seconds the script keeps trying to terminate the instance once it is time (5 tries, 30 s apart).
 pub const TERMINATE_TRIES_S: u64 = 150;
-
-/// Seconds the script waits after it ended before the instance terminates itself, so the end of its log can still
-/// be read in the provider's console.
+/// Seconds the script waits after ending before self-terminating, so the end of its log can be read.
 const EXIT_PAUSE_S: u32 = 60;
 
 /// What a worker's script is made of.
@@ -41,16 +26,13 @@ pub struct Spec<'a> {
     pub port: u16,
     /// The instance terminates itself this many seconds (plus [`GRACE_S`]) after the script starts.
     pub lifetime_s: u64,
-    /// The provider's shell commands that terminate this instance from inside it: the body of a shell function
-    /// that succeeds once the provider accepted the termination. Written by the provider, not interpolated from
-    /// user input.
+    /// The provider's shell commands that terminate this instance from inside it (body of a shell function).
     pub terminate: &'a str,
 }
 
 /// Checks that `url` can be where a worker downloads FOLO from: `http://` or `https://`, a host (no embedded
 /// credentials, query, or fragment), and no spaces or control characters ([`ErrorKind::Invalid`] otherwise,
-/// naming the [`crate::WORKER_BASE_URL_FIELD`] field). Quotes and `$` in the path are fine: [`script`] quotes
-/// the URL.
+/// naming [`crate::WORKER_BASE_URL_FIELD`]). Quotes and `$` in the path are fine: [`script`] quotes the URL.
 pub fn check_base_url(url: &str) -> Result<()> {
     let invalid =
         |why: &str| Error::new(ErrorKind::Invalid, format!("`{}` {why}", crate::WORKER_BASE_URL_FIELD));
@@ -61,7 +43,7 @@ pub fn check_base_url(url: &str) -> Result<()> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or_else(|| invalid("must start with https:// or http://"))?;
-    if rest.contains('?') || rest.contains('#') {
+    if rest.contains(['?', '#']) {
         return Err(invalid("must not have a query or a fragment"));
     }
     let authority = rest.split('/').next().unwrap_or_default();
@@ -78,22 +60,16 @@ pub fn check_base_url(url: &str) -> Result<()> {
             s => Some(s.strip_prefix(':').ok_or_else(|| invalid("has an invalid host or port"))?),
         };
         (h, port)
-    } else if let Some((h, p)) = authority.split_once(':') {
-        (h, Some(p))
     } else {
-        (authority, None)
+        authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)))
     };
     if host.is_empty() || host.contains(['[', ']']) {
         return Err(invalid("has no host"));
     }
-    if let Some(p) = port {
-        let valid_port = (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse::<u16>().ok())
-            .flatten()
-            .is_some_and(|n| n > 0);
-        if !valid_port {
-            return Err(invalid("has an invalid port"));
-        }
+    if let Some(p) = port
+        && !(!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0))
+    {
+        return Err(invalid("has an invalid port"));
     }
     Ok(())
 }
@@ -240,7 +216,6 @@ mod tests {
         Spec { base_url, port: 7878, lifetime_s: 3600, terminate: TERMINATE }
     }
 
-    /// Byte offset of `needle` in `text`, which must contain it.
     fn at(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap_or_else(|| panic!("`{needle}` is missing from:\n{text}"))
     }
@@ -248,7 +223,7 @@ mod tests {
     #[test]
     fn stages_run_in_order_with_the_watchdog_first() {
         let s = script(&spec("https://github.com/himent12/folo/releases/download/v0.1.0/")).unwrap();
-        assert!(s.starts_with("#!/bin/bash\n"), "{s}");
+        assert!(s.starts_with("#!/bin/bash\n") && s.trim_end().ends_with("--tensor-cores"), "{s}");
         let stages = [
             "set -euo pipefail",
             "BASE='https://github.com/himent12/folo/releases/download/v0.1.0'\n",
@@ -267,28 +242,24 @@ mod tests {
         ];
         let offsets: Vec<usize> = stages.iter().map(|n| at(&s, n)).collect();
         assert!(offsets.windows(2).all(|w| w[0] < w[1]), "stages out of order: {offsets:?}");
-        // Before the watchdog only definitions and assignments run: no command that can fail.
         let before = &s[..at(&s, "( sleep 4200")];
-        for risky in ["apt-get update", "curl -fsSL", "mktemp", "cd "] {
-            assert!(!before.contains(risky), "`{risky}` runs before the watchdog");
-        }
-        // `folo serve` is the last command and runs in the foreground (the EXIT trap waits for it).
-        assert!(s.trim_end().ends_with("--tensor-cores"), "{s}");
+        assert!(["apt-get update", "curl -fsSL", "mktemp", "cd "].iter().all(|r| !before.contains(r)));
     }
 
     #[test]
     fn the_script_holds_no_secret_and_reads_the_token_from_the_environment() {
         let s = script(&spec("https://example.com/folo")).unwrap();
-        assert!(s.contains("${FOLO_TOKEN:-}"));
-        assert!(!s.contains("--token"), "the token must not be on folo serve's command line");
+        assert!(s.contains("${FOLO_TOKEN:-}") && !s.contains("--token"));
     }
 
     #[test]
     fn a_hostile_url_stays_one_quoted_word() {
         let hostile = "https://evil.example/'$(touch${IFS}/tmp/pwned)'`id`";
         let s = script(&spec(hostile)).unwrap();
-        let line = s.lines().find(|l| l.starts_with("BASE=")).unwrap();
-        assert_eq!(line, r#"BASE='https://evil.example/'\''$(touch${IFS}/tmp/pwned)'\''`id`'"#);
+        assert_eq!(
+            s.lines().find(|l| l.starts_with("BASE=")).unwrap(),
+            r#"BASE='https://evil.example/'\''$(touch${IFS}/tmp/pwned)'\''`id`'"#
+        );
         assert_eq!(quote("a'b"), r#"'a'\''b'"#);
     }
 
@@ -326,34 +297,24 @@ mod tests {
     #[test]
     fn the_gpu_check_falls_back_to_the_egl_driver() {
         let s = script(&spec("https://example.com/folo")).unwrap();
-        // The probe reads folo's own answer (no pipe into grep: with pipefail, grep closing early fails it).
-        assert!(s.contains(r#"doctor="$(folo doctor --json 2>/dev/null || true)""#), "{s}");
-        assert!(s.contains(r#"*'"vendor":4318'*) return 0"#), "{s}");
-        // Both spellings of the loader's variable, set only for the fallback and dropped when it does not help.
-        let fallback = &s[at(
-            &s,
-            "EOF_EGL
-  #",
-        )..at(&s, "# 6. The worker.")];
+        assert!(s.contains(r#"doctor="$(folo doctor --json 2>/dev/null || true)""#));
+        assert!(s.contains(r#"*'"vendor":4318'*) return 0"#));
+        assert!(s.contains(r#""library_path": "libEGL_nvidia.so.0""#));
+        let fallback = &s[at(&s, "EOF_EGL\n  #")..at(&s, "# 6. The worker.")];
         for line in [
             "export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json",
             "export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json",
             "unset VK_DRIVER_FILES VK_ICD_FILENAMES",
         ] {
-            assert!(
-                fallback.contains(line),
-                "`{line}` is missing from:
-{fallback}"
-            );
+            assert!(fallback.contains(line), "`{line}` missing from:\n{fallback}");
         }
-        assert!(s.contains(r#""library_path": "libEGL_nvidia.so.0""#), "{s}");
     }
 
     #[test]
     fn the_time_it_keeps_trying_to_terminate_is_the_constant() {
         let s = script(&spec("https://example.com/folo")).unwrap();
         let tries = &s[at(&s, "terminate_instance() {")..at(&s, "# 1. The deadline watchdog")];
-        assert!(tries.contains("for attempt in 1 2 3 4 5; do") && tries.contains("sleep 30"), "{tries}");
+        assert!(tries.contains("for attempt in 1 2 3 4 5; do") && tries.contains("sleep 30"));
         assert_eq!(TERMINATE_TRIES_S, 5 * 30);
     }
 
@@ -366,14 +327,9 @@ mod tests {
     #[test]
     fn bash_parses_the_script() {
         let s = script(&spec("https://example.com/it's")).unwrap();
-        match bash_syntax(&s) {
-            None => eprintln!("skipped: no bash on PATH"),
-            Some(r) => {
-                assert_eq!(r, Ok(()), "{s}");
-                // The check does look: a script cut inside the driver check's `if` fails it.
-                let cut = &s[..at(&s, "elif ldconfig")];
-                assert!(bash_syntax(cut).is_some_and(|r| r.is_err()));
-            }
+        if let Some(r) = bash_syntax(&s) {
+            assert_eq!(r, Ok(()), "{s}");
+            assert!(bash_syntax(&s[..at(&s, "elif ldconfig")]).is_some_and(|r| r.is_err()));
         }
     }
 }

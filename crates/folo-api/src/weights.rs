@@ -21,87 +21,29 @@ pub struct Published {
     pub about: &'static str,
 }
 
+macro_rules! published_pairs {
+    ($($name:literal @ $release:literal => $about:literal;)*) => {
+        &[$(
+            Published { name: $name, release: $release, asset: concat!($name, ".folo"), about: $about },
+            Published {
+                name: concat!($name, "-f16"),
+                release: $release,
+                asset: concat!($name, "-f16.folo"),
+                about: concat!($name, " fused and cast to f16 (folo export): inference only"),
+            },
+        )*]
+    };
+}
+
 /// Every published weights file.
-pub const PUBLISHED: &[Published] = &[
-    Published {
-        name: "folo-n-coco",
-        release: "weights-v1",
-        asset: "folo-n-coco.folo",
-        about: "folo-n trained from scratch on COCO train2017 at 640 px (EMA weights, f32, unfused: fine-tune or \
-                predict); examples/coco",
-    },
-    Published {
-        name: "folo-n-coco-f16",
-        release: "weights-v1",
-        asset: "folo-n-coco-f16.folo",
-        about: "folo-n-coco fused and cast to f16 (folo export): inference only",
-    },
-    Published {
-        name: "folo-n-coco-v2",
-        release: "weights-v2",
-        asset: "folo-n-coco-v2.folo",
-        about: "folo-n from scratch on COCO train2017, interim: epoch 62 of a paused 300-epoch run, val2017 AP 0.317 \
-                (EMA weights, f32, unfused: fine-tune or predict); examples/coco",
-    },
-    Published {
-        name: "folo-n-coco-v2-f16",
-        release: "weights-v2",
-        asset: "folo-n-coco-v2-f16.folo",
-        about: "folo-n-coco-v2 fused and cast to f16 (folo export): inference only",
-    },
-    Published {
-        name: "folo-s-coco",
-        release: "weights-v3",
-        asset: "folo-s-coco.folo",
-        about: "folo-s trained from scratch on COCO train2017 at 640 px, 56 epochs, val2017 AP 0.416 (EMA weights, \
-                f32, unfused: fine-tune or predict); examples/coco",
-    },
-    Published {
-        name: "folo-s-coco-f16",
-        release: "weights-v3",
-        asset: "folo-s-coco-f16.folo",
-        about: "folo-s-coco fused and cast to f16 (folo export): inference only",
-    },
-    Published {
-        name: "folo-n-coco-v3",
-        release: "weights-v4",
-        asset: "folo-n-coco-v3.folo",
-        about: "folo-n from scratch on COCO train2017: folo-n-coco-v2 annealed for 16 more epochs (78 in all), \
-                val2017 AP 0.340 (EMA weights, f32, unfused: fine-tune or predict); examples/coco",
-    },
-    Published {
-        name: "folo-n-coco-v3-f16",
-        release: "weights-v4",
-        asset: "folo-n-coco-v3-f16.folo",
-        about: "folo-n-coco-v3 fused and cast to f16 (folo export): inference only",
-    },
-    Published {
-        name: "folo-n-coco-v4",
-        release: "weights-v5",
-        asset: "folo-n-coco-v4.folo",
-        about: "folo-n from scratch on COCO train2017, 64 epochs, the second half distilled from folo-s-coco, \
-                val2017 AP 0.356 (EMA weights, f32, unfused: fine-tune or predict); examples/coco",
-    },
-    Published {
-        name: "folo-n-coco-v4-f16",
-        release: "weights-v5",
-        asset: "folo-n-coco-v4-f16.folo",
-        about: "folo-n-coco-v4 fused and cast to f16 (folo export): inference only",
-    },
-    Published {
-        name: "folo-n-coco-v5",
-        release: "weights-v6",
-        asset: "folo-n-coco-v5.folo",
-        about: "folo-n-coco-v4 continued for 64 epochs on COCO train2017 with the folo-s-coco teacher, \
-                val2017 AP 0.370 (EMA weights, f32, unfused: fine-tune or predict); examples/coco",
-    },
-    Published {
-        name: "folo-n-coco-v5-f16",
-        release: "weights-v6",
-        asset: "folo-n-coco-v5-f16.folo",
-        about: "folo-n-coco-v5 fused and cast to f16 (folo export): inference only",
-    },
-];
+pub const PUBLISHED: &[Published] = published_pairs! {
+    "folo-n-coco" @ "weights-v1" => "folo-n trained from scratch on COCO train2017 at 640 px (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-n-coco-v2" @ "weights-v2" => "folo-n from scratch on COCO train2017, interim: epoch 62 of a paused 300-epoch run, val2017 AP 0.317 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-s-coco" @ "weights-v3" => "folo-s trained from scratch on COCO train2017 at 640 px, 56 epochs, val2017 AP 0.416 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-n-coco-v3" @ "weights-v4" => "folo-n from scratch on COCO train2017: folo-n-coco-v2 annealed for 16 more epochs (78 in all), val2017 AP 0.340 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-n-coco-v4" @ "weights-v5" => "folo-n from scratch on COCO train2017, 64 epochs, the second half distilled from folo-s-coco, val2017 AP 0.356 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+    "folo-n-coco-v5" @ "weights-v6" => "folo-n-coco-v4 continued for 64 epochs on COCO train2017 with the folo-s-coco teacher, val2017 AP 0.370 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
+};
 
 /// The published weights called `name`.
 pub fn find(name: &str) -> Option<&'static Published> {
@@ -139,43 +81,25 @@ mod tests {
     fn names_are_unique_and_cached_by_asset() {
         for (i, a) in PUBLISHED.iter().enumerate() {
             assert!(a.asset.ends_with(".folo"));
-            // Usable as model ids: no dots (derived files are `<id>.<hash>.<variant>`), no path separators.
             assert!(a.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{}", a.name);
             assert!(!a.name.starts_with("m_"), "model ids of runs and files start with m_");
             assert!(PUBLISHED[i + 1..].iter().all(|b| b.name != a.name && b.asset != a.asset));
         }
-        assert_eq!(find("folo-n-coco").map(|p| p.asset), Some("folo-n-coco.folo"));
+        for (name, release, asset) in [
+            ("folo-n-coco", "weights-v1", "folo-n-coco.folo"),
+            ("folo-n-coco-v2", "weights-v2", "folo-n-coco-v2.folo"),
+            ("folo-s-coco", "weights-v3", "folo-s-coco.folo"),
+            ("folo-s-coco-f16", "weights-v3", "folo-s-coco-f16.folo"),
+            ("folo-n-coco-v3", "weights-v4", "folo-n-coco-v3.folo"),
+            ("folo-n-coco-v3-f16", "weights-v4", "folo-n-coco-v3-f16.folo"),
+            ("folo-n-coco-v4", "weights-v5", "folo-n-coco-v4.folo"),
+            ("folo-n-coco-v4-f16", "weights-v5", "folo-n-coco-v4-f16.folo"),
+            ("folo-n-coco-v5", "weights-v6", "folo-n-coco-v5.folo"),
+            ("folo-n-coco-v5-f16", "weights-v6", "folo-n-coco-v5-f16.folo"),
+        ] {
+            assert_eq!(find(name).map(|p| (p.release, p.asset)), Some((release, asset)));
+        }
         assert!(names().contains("folo-n-coco-f16"));
-        assert_eq!(find("folo-n-coco-v2").map(|p| p.release), Some("weights-v2"));
-        assert_eq!(
-            find("folo-s-coco").map(|p| (p.release, p.asset)),
-            Some(("weights-v3", "folo-s-coco.folo"))
-        );
-        assert_eq!(find("folo-s-coco-f16").map(|p| p.asset), Some("folo-s-coco-f16.folo"));
-        assert_eq!(
-            find("folo-n-coco-v3").map(|p| (p.release, p.asset)),
-            Some(("weights-v4", "folo-n-coco-v3.folo"))
-        );
-        assert_eq!(
-            find("folo-n-coco-v3-f16").map(|p| (p.release, p.asset)),
-            Some(("weights-v4", "folo-n-coco-v3-f16.folo"))
-        );
-        assert_eq!(
-            find("folo-n-coco-v4").map(|p| (p.release, p.asset)),
-            Some(("weights-v5", "folo-n-coco-v4.folo"))
-        );
-        assert_eq!(
-            find("folo-n-coco-v4-f16").map(|p| (p.release, p.asset)),
-            Some(("weights-v5", "folo-n-coco-v4-f16.folo"))
-        );
-        assert_eq!(
-            find("folo-n-coco-v5").map(|p| (p.release, p.asset)),
-            Some(("weights-v6", "folo-n-coco-v5.folo"))
-        );
-        assert_eq!(
-            find("folo-n-coco-v5-f16").map(|p| (p.release, p.asset)),
-            Some(("weights-v6", "folo-n-coco-v5-f16.folo"))
-        );
         assert!(names().ends_with("folo-n-coco-v4, folo-n-coco-v4-f16, folo-n-coco-v5, folo-n-coco-v5-f16"));
     }
 }
