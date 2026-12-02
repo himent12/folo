@@ -710,21 +710,19 @@ fn robustness_edge_cases_duplicate_runs_weights_and_non_finite() {
 
 #[test]
 fn score_and_localization_axis_sanitize_non_finite_values() {
-    for (mean_iou, want) in [
-        (None, 0.0),
-        (Some(f32::NAN), 0.0),
-        (Some(f32::INFINITY), 0.0),
-        (Some(0.4), 0.0),
-        (Some(0.75), 0.5),
-        (Some(1.2), 1.0),
-    ] {
-        let got = localization_axis(&BenchLocalization {
+    let loc = |mean_iou: Option<f32>| {
+        localization_axis(&BenchLocalization {
             mean_iou,
             matches: usize::from(mean_iou.is_some()) as u64,
             histogram: vec![],
-        });
-        assert!(close(got, want), "mean_iou={mean_iou:?}: got {got}, want {want}");
+        })
+    };
+    for (mean_iou, want) in
+        [(None, 0.0), (Some(f32::NAN), 0.0), (Some(f32::INFINITY), 0.0), (Some(0.4), 0.0), (Some(1.2), 1.0)]
+    {
+        assert_eq!(loc(mean_iou), want, "mean_iou={mean_iou:?}");
     }
+    assert!(close(loc(Some(0.75)), 0.5));
 
     let mut e = evaluate(&three_images(), 1, true, 0);
     e.accuracy.map50_95 = f32::NAN;

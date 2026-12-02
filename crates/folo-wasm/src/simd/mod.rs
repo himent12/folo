@@ -105,8 +105,13 @@ pub(crate) fn rgba_to_rgb(rgba: &[u8], out: &mut [u8]) {
     }
 }
 
-/// [`letterbox_rgba_planar_f32_with_scratch`] reusing `scratch` across repeated frames (zero per-frame heap
-/// allocations for vertical blend and box-prefilter work buffers once warmed up).
+/// Direct RGBA→planar-`f32` letterbox (bit-exact with `folo_data::Letterbox::apply_planar_f32`), reusing
+/// `scratch` across repeated frames (zero per-frame heap allocations for vertical blend and box-prefilter work
+/// buffers once warmed up).
+///
+/// # Panics
+/// If `lb.orig != [width, height]`, `rgba.len() != width * height * 4`, `dst.len() != 3 * out_w * out_h`, or the
+/// letterbox window lies outside `lb.out`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
     rgba: &[u8],

@@ -8,7 +8,7 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::nms::NmsConfig;
 use folo_vision::tta::DEFAULT_TTA_SCALES;
 use folo_vision::{PredictConfig, TileConfig, TileMergeMetric, TtaConfig};
-use serde::de;
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
@@ -57,28 +57,50 @@ pub(crate) fn parse_class_id_key(key: &str) -> Option<u32> {
     key.parse::<u32>().ok()
 }
 
-/// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, validates canonical `u32` keys,
-/// and validates finite `[0, 1]` values in `f64` before narrowing to `f32`.
+/// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, and validates every entry's
+/// canonical `u32` key and finite `[0, 1]` `f64` value as it is read (before insertion into the `BTreeMap`, so
+/// duplicate keys cannot hide an earlier invalid value) before narrowing to `f32`.
 fn deserialize_per_class_conf<'de, D>(deserializer: D) -> Result<Option<BTreeMap<u32, f32>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let Some(raw) = Option::<BTreeMap<String, f64>>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let mut map = BTreeMap::new();
-    for (k, v) in raw {
-        let id = parse_class_id_key(&k).ok_or_else(|| {
-            de::Error::custom(format!("perClassConf key `{k}` must be a non-negative integer class ID"))
-        })?;
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            return Err(de::Error::custom(format!(
-                "perClassConf[{k}] must be finite and in [0, 1], got {v}"
-            )));
+    struct PerClassConfMap(BTreeMap<u32, f32>);
+
+    impl<'de> Deserialize<'de> for PerClassConfMap {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MapVisitor;
+
+            impl<'de> Visitor<'de> for MapVisitor {
+                type Value = PerClassConfMap;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an object mapping non-negative integer class IDs to thresholds in [0, 1]")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                    let mut map = BTreeMap::new();
+                    while let Some((k, v)) = access.next_entry::<String, f64>()? {
+                        let id = parse_class_id_key(&k).ok_or_else(|| {
+                            de::Error::custom(format!(
+                                "perClassConf key `{k}` must be a non-negative integer class ID"
+                            ))
+                        })?;
+                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                            return Err(de::Error::custom(format!(
+                                "perClassConf[{k}] must be finite and in [0, 1], got {v}"
+                            )));
+                        }
+                        map.insert(id, v as f32);
+                    }
+                    Ok(PerClassConfMap(map))
+                }
+            }
+
+            deserializer.deserialize_map(MapVisitor)
         }
-        map.insert(id, v as f32);
     }
-    Ok(Some(map))
+
+    Ok(Option::<PerClassConfMap>::deserialize(deserializer)?.map(|m| m.0))
 }
 
 /// Converts a [`PredictConfig`] plus optional per-class thresholds and inclusive-threshold toggle into a

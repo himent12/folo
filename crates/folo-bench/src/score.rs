@@ -154,12 +154,15 @@ fn clean_detections_above(
     if num_classes == 0 || dets.is_empty() || min_score.is_nan() {
         return Vec::new();
     }
-    dets.iter()
-        .filter_map(|d| {
-            let score = valid_det_score(d, num_classes, scored)?;
-            (score >= min_score).then_some(BenchDetection { score, ..*d })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(dets.len());
+    for d in dets {
+        if let Some(score) = valid_det_score(d, num_classes, scored)
+            && score >= min_score
+        {
+            out.push(BenchDetection { score, ..*d });
+        }
+    }
+    out
 }
 
 fn to_detection(d: &BenchDetection) -> Detection {
@@ -177,25 +180,25 @@ fn clean_truths(truths: &[BBox], num_classes: usize) -> Vec<Truth> {
     if num_classes == 0 || truths.is_empty() {
         return Vec::new();
     }
-    truths
-        .iter()
-        .filter(|b| valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes)
-        .map(|b| Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class })
-        .collect()
+    let mut out = Vec::with_capacity(truths.len());
+    for b in truths {
+        if valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes {
+            out.push(Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class });
+        }
+    }
+    out
 }
 
 fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     if num_classes == 0 {
         return Prepared { truths: Vec::new(), dets: Vec::new() };
     }
-    let dets = s
-        .detections
-        .iter()
-        .filter_map(|d| {
-            let score = valid_det_score(d, num_classes, scored)?;
-            Some(Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score, class: d.class })
-        })
-        .collect();
+    let mut dets = Vec::with_capacity(s.detections.len());
+    for d in &s.detections {
+        if let Some(score) = valid_det_score(d, num_classes, scored) {
+            dets.push(Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score, class: d.class });
+        }
+    }
     Prepared { truths: clean_truths(&s.truths, num_classes), dets }
 }
 

@@ -117,7 +117,7 @@ pub(crate) fn make_predictor(
     opts: &DetectOptions,
 ) -> Predictor {
     let file = ModelFile::from_bytes(bytes).unwrap();
-    let mut m = if int8 {
+    let m = if int8 {
         VisionDetector::from_file_int8(&file).unwrap()
     } else {
         let (mut m, _) = VisionDetector::from_file(&file, Purpose::Inference).unwrap();
@@ -127,7 +127,6 @@ pub(crate) fn make_predictor(
         }
         m
     };
-    let _ = &mut m;
     let cfg = PredictConfig {
         imgsz,
         conf: opts.conf,
