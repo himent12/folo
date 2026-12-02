@@ -23,23 +23,23 @@ import { mainNav, settingsNav } from '../nav';
 import type { PageCommand } from '../pageCommands';
 import { sidebar } from '../sidebarState';
 import { themeCommands } from '../themeCommands';
-import { SETTINGS_SECTIONS, type Item } from './types';
+import type { Item } from './scoring';
 
 const ACTIVE: RunStatus[] = ['running', 'stopping', 'queued'];
+const SETTINGS_SECTIONS: { id: string; label: string; match: string[] }[] = [
+  { id: 'connection', label: 'Connection', match: ['Server URL', 'Server address', 'folo serve'] },
+  { id: 'cloud', label: 'Cloud', match: ['Cloud compute', 'Connect a cloud', 'RunPod', 'Rented GPU'] },
+  { id: 'appearance', label: 'Appearance', match: ['Theme', 'Dark theme', 'Light theme'] },
+  { id: 'units', label: 'Units', match: ['Memory units', 'GiB', 'GB'] },
+  { id: 'shortcuts', label: 'Keyboard shortcuts', match: ['Single-key shortcuts'] },
+  { id: 'system', label: 'System', match: ['GPU', 'Device', 'Driver', 'Throughput'] },
+  { id: 'about', label: 'About', match: ['Version'] },
+];
 
 export interface PaletteItemSources {
-  pageCommands: readonly PageCommand[];
-  runs: readonly Run[];
-  datasets: readonly Dataset[];
-  models: readonly Model[];
-  benches: readonly Bench[];
-  benchesOk: boolean;
-  labelJobs: readonly LabelJob[];
-  loops: readonly BenchLoop[];
-  cloud: boolean;
-  lacksLabel: boolean;
-  touchOnly: boolean;
-  onshortcuts: () => void;
+  pageCommands: readonly PageCommand[]; runs: readonly Run[]; datasets: readonly Dataset[]; models: readonly Model[];
+  benches: readonly Bench[]; benchesOk: boolean; labelJobs: readonly LabelJob[]; loops: readonly BenchLoop[];
+  cloud: boolean; lacksLabel: boolean; touchOnly: boolean; onshortcuts: () => void;
 }
 
 /** Builds the complete list of rankable palette items from current shell & entity state. */
@@ -53,15 +53,13 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
     }
     router.go(`${basePath}?new=1`);
   };
-
   const runById = new Map(src.runs.map((x) => [x.id, x]));
   const dsById = new Map(src.datasets.map((x) => [x.id, x]));
   const benchName = new Map(src.benches.map((x) => [x.id, x.name]));
 
-  const page: Item[] = src.pageCommands.map((c) => ({ id: `page-${c.id}`, group: 'This page', label: c.label, match: c.match, keys: c.keys, icon: c.icon, run: c.run }));
-  const nav: Item[] = [...mainNav, settingsNav].map((n) => ({ id: `nav-${n.id}`, group: 'Go to', label: n.label, keys: n.keys, icon: n.icon, run: go(n.path) }));
-
-  const actions: Item[] = [
+  return [
+    ...src.pageCommands.map((c): Item => ({ id: `page-${c.id}`, group: 'This page', label: c.label, match: c.match, keys: c.keys, icon: c.icon, run: c.run })),
+    ...[...mainNav, settingsNav].map((n): Item => ({ id: `nav-${n.id}`, group: 'Go to', label: n.label, keys: n.keys, icon: n.icon, run: go(n.path) })),
     { id: 'new-run', group: 'Actions', label: 'New training run', keys: 'N', icon: Plus, run: go('/runs/new') },
     { id: 'compare', group: 'Actions', label: 'Compare runs', icon: GitCompare, run: go('/runs/compare') },
     { id: 'label', group: 'Actions', label: 'Label images', match: ['Labeling jobs', 'Claude Code', 'Codex', 'Antigravity'], icon: Tags, run: go('/datasets/label') },
@@ -73,61 +71,54 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
       { id: 'sidebar', group: 'Actions', label: sidebar.collapsed ? 'Expand sidebar' : 'Collapse sidebar', keys: '[', icon: PanelLeft, run: () => sidebar.toggle() },
       { id: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', keys: '?', icon: Keyboard, run: () => src.onshortcuts() },
     ]),
-  ];
-
-  const settings: Item[] = SETTINGS_SECTIONS.filter((x) => !(src.touchOnly && x.id === 'shortcuts') && (x.id !== 'cloud' || src.cloud)).map((x) => ({
-    id: `settings-${x.id}`, group: 'Settings', label: x.label, match: x.match, scoped: true, icon: SettingsIcon,
-    run: () => {
-      const path = `/settings?section=${x.id}`;
-      if (router.route.name === 'settings' && router.location.name === 'settings' && router.route.query.get('section') === x.id) {
-        if (location.hash !== `#${path}`) router.go(path, { replace: true });
-        return void window.dispatchEvent(new CustomEvent('folo:settings-section', { detail: x.id }));
-      }
-      router.go(path);
-    },
-  }));
-
-  const onEntity: Item[] = [
-    ...src.datasets.map((x) => ({
+    ...SETTINGS_SECTIONS.filter((x) => !(src.touchOnly && x.id === 'shortcuts') && (x.id !== 'cloud' || src.cloud)).map((x): Item => ({
+      id: `settings-${x.id}`, group: 'Settings', label: x.label, match: x.match, scoped: true, icon: SettingsIcon,
+      run: () => {
+        const path = `/settings?section=${x.id}`;
+        if (router.route.name === 'settings' && router.location.name === 'settings' && router.route.query.get('section') === x.id) {
+          if (location.hash !== `#${path}`) router.go(path, { replace: true });
+          return void window.dispatchEvent(new CustomEvent('folo:settings-section', { detail: x.id }));
+        }
+        router.go(path);
+      },
+    })),
+    ...src.datasets.map((x): Item => ({
       id: `act-train-${x.id}`, group: 'Actions', label: `New run on ${x.name}`, hint: 'Train a detector on this dataset', describes: true,
       match: [x.name, `Train ${x.name}`], scoped: true, icon: Plus, run: go(`/runs/new?dataset=${encodeURIComponent(x.id)}`),
     })),
-    ...src.models.map((x) => ({
+    ...src.models.map((x): Item => ({
       id: `act-try-${x.id}`, group: 'Actions', label: `Open ${x.name} in Playground`, hint: 'Run it on an image', describes: true,
       match: [x.name, `Playground ${x.name}`, `Try ${x.name}`], scoped: true, icon: ScanSearch, run: go(`/playground?model=${encodeURIComponent(x.id)}`),
     })),
+    ...src.runs.map((x): Item => ({
+      id: `run-${x.id}`, entityId: x.id, group: 'Runs', label: x.name,
+      hint: [failureCause(x) ? 'Failed, out of GPU memory' : statusWord(x), { ident: x.config.arch }, `epoch ${x.epoch}/${x.epochs}`],
+      icon: Activity, status: x.status, scoped: !ACTIVE.includes(x.status), run: go(`/runs/${x.id}`),
+    })),
+    ...src.datasets.map((x): Item => ({
+      id: `ds-${x.id}`, entityId: x.id, group: 'Datasets', label: x.name,
+      hint: [count(x.classes.length, 'class'), count(x.splits.train + x.splits.val + x.splits.test, 'image')],
+      icon: Images, scoped: true, run: go(`/datasets/${x.id}`),
+    })),
+    ...src.models.map((x): Item => ({
+      id: `model-${x.id}`, entityId: x.id, group: 'Models', label: x.name,
+      hint: [{ ident: x.arch }, x.metrics ? scoreText(x.metrics.map50_95, scoreContext(x, runById, dsById)) : 'not scored'],
+      icon: Box, scoped: true, run: go(`/models/${x.id}`),
+    })),
+    ...src.benches.map((x): Item => ({
+      id: `bench-${x.id}`, entityId: x.id, group: 'Benchmarks', label: x.name,
+      hint: [count(x.images, 'image'), count(x.entries, 'entry', 'entries'), ...(x.best ? [`best ${x.best.score.toFixed(1)}`] : [])],
+      icon: Target, scoped: true, run: go(`/benchmarks/${x.id}`),
+    })),
+    ...src.labelJobs.map((x): Item => ({
+      id: `label-${x.id}`, entityId: x.id, group: 'Labeling jobs', label: x.name, match: x.classes,
+      hint: [x.status === 'idle' ? `${x.counts.labeled.toLocaleString('en-US')} of ${count(x.counts.images, 'image')} labeled` : 'Labeling', count(x.classes.length, 'class')],
+      icon: Tags, scoped: true, run: go(`/datasets/label/${x.id}`),
+    })),
+    ...src.loops.map((x): Item => ({
+      id: `loop-${x.id}`, entityId: x.id, group: 'Loops', label: x.name,
+      hint: [`${x.status.charAt(0).toUpperCase()}${x.status.slice(1)}`, `on ${benchName.get(x.bench_id) ?? 'a benchmark'}`],
+      icon: Repeat, scoped: true, run: go(`/benchmarks/${x.bench_id}/loops/${x.id}`),
+    })),
   ];
-
-  const runs: Item[] = src.runs.map((x) => ({
-    id: `run-${x.id}`, entityId: x.id, group: 'Runs', label: x.name,
-    hint: [failureCause(x) ? 'Failed, out of GPU memory' : statusWord(x), { ident: x.config.arch }, `epoch ${x.epoch}/${x.epochs}`],
-    icon: Activity, status: x.status, scoped: !ACTIVE.includes(x.status), run: go(`/runs/${x.id}`),
-  }));
-  const datasets: Item[] = src.datasets.map((x) => ({
-    id: `ds-${x.id}`, entityId: x.id, group: 'Datasets', label: x.name,
-    hint: [count(x.classes.length, 'class'), count(x.splits.train + x.splits.val + x.splits.test, 'image')],
-    icon: Images, scoped: true, run: go(`/datasets/${x.id}`),
-  }));
-  const models: Item[] = src.models.map((x) => ({
-    id: `model-${x.id}`, entityId: x.id, group: 'Models', label: x.name,
-    hint: [{ ident: x.arch }, x.metrics ? scoreText(x.metrics.map50_95, scoreContext(x, runById, dsById)) : 'not scored'],
-    icon: Box, scoped: true, run: go(`/models/${x.id}`),
-  }));
-  const benches: Item[] = src.benches.map((x) => ({
-    id: `bench-${x.id}`, entityId: x.id, group: 'Benchmarks', label: x.name,
-    hint: [count(x.images, 'image'), count(x.entries, 'entry', 'entries'), ...(x.best ? [`best ${x.best.score.toFixed(1)}`] : [])],
-    icon: Target, scoped: true, run: go(`/benchmarks/${x.id}`),
-  }));
-  const jobs: Item[] = src.labelJobs.map((x) => ({
-    id: `label-${x.id}`, entityId: x.id, group: 'Labeling jobs', label: x.name, match: x.classes,
-    hint: [x.status === 'idle' ? `${x.counts.labeled.toLocaleString('en-US')} of ${count(x.counts.images, 'image')} labeled` : 'Labeling', count(x.classes.length, 'class')],
-    icon: Tags, scoped: true, run: go(`/datasets/label/${x.id}`),
-  }));
-  const loops: Item[] = src.loops.map((x) => ({
-    id: `loop-${x.id}`, entityId: x.id, group: 'Loops', label: x.name,
-    hint: [`${x.status.charAt(0).toUpperCase()}${x.status.slice(1)}`, `on ${benchName.get(x.bench_id) ?? 'a benchmark'}`],
-    icon: Repeat, scoped: true, run: go(`/benchmarks/${x.bench_id}/loops/${x.id}`),
-  }));
-
-  return [...page, ...nav, ...actions, ...settings, ...onEntity, ...runs, ...datasets, ...models, ...benches, ...jobs, ...loops];
 }

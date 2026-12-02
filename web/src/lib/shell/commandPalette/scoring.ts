@@ -1,46 +1,42 @@
 // Query matching, cached keystroke scoring, highlight slicing, and O(N) grouping for the command palette.
-import type { Item, PaletteGroup } from './types';
+import type { RunStatus } from '$lib/api/types';
+import type { IconType } from '$lib/ui/types';
 
+export interface Item {
+  id: string;
+  group: string;
+  label: string;
+  hint?: string | (string | { ident: string })[];
+  describes?: boolean;
+  keys?: string;
+  icon: IconType;
+  match?: string[];
+  entityId?: string;
+  scoped?: boolean;
+  origin?: string;
+  status?: RunStatus;
+  run: () => void;
+}
+export interface PaletteGroup { group: string; items: { item: Item; n: number }[] }
 export interface WordToken { at: number; w: string }
 export interface PreparedText { lower: string; words: WordToken[] }
-export interface PreparedQuery {
-  readonly norm: string;
-  readonly idNorm: string;
-  readonly words: readonly string[];
-  readonly hasSpace: boolean;
-}
-export interface Rankable {
-  group: string;
-  label: string;
-  match?: string[];
-  scoped?: boolean;
-  entityId?: string;
-}
+export interface PreparedQuery { readonly norm: string; readonly idNorm: string; readonly words: readonly string[]; readonly hasSpace: boolean }
+export interface Rankable { group: string; label: string; match?: string[]; scoped?: boolean; entityId?: string }
 
 interface PreparedItem {
-  label: string;
-  group: string;
-  entityId: string | undefined;
-  match: readonly string[] | undefined;
-  labelText: PreparedText;
-  groupLabelText: PreparedText;
-  matchTexts: PreparedText[];
-  entityIdLower: string | undefined;
+  label: string; group: string; entityId: string | undefined; match: readonly string[] | undefined;
+  labelText: PreparedText; groupLabelText: PreparedText; matchTexts: PreparedText[]; entityIdLower: string | undefined;
 }
 
 const WORD_RE = /[^\s\-_/.()]+/g;
 const itemCache = new WeakMap<Rankable, PreparedItem>();
-let lastQueryRaw: string | undefined;
-let lastQueryPrepared: PreparedQuery | undefined;
+let lastQueryRaw: string | undefined, lastQueryPrepared: PreparedQuery | undefined;
 
 /** Normalizes a query once per keystroke using a single-entry cache. */
 export function prepareQuery(query: string): PreparedQuery {
   if (query === lastQueryRaw && lastQueryPrepared) return lastQueryPrepared;
-  const idNorm = query.trim().toLowerCase();
-  const norm = idNorm ? idNorm.replace(/\s+/g, ' ') : '';
-  const hasSpace = norm.includes(' ');
-  const prepared: PreparedQuery = { norm, idNorm, words: norm ? (hasSpace ? norm.split(' ') : [norm]) : [], hasSpace };
-  return ((lastQueryRaw = query), (lastQueryPrepared = prepared));
+  const idNorm = query.trim().toLowerCase(), norm = idNorm ? idNorm.replace(/\s+/g, ' ') : '', hasSpace = norm.includes(' ');
+  return ((lastQueryRaw = query), (lastQueryPrepared = { norm, idNorm, words: norm ? (hasSpace ? norm.split(' ') : [norm]) : [], hasSpace }));
 }
 
 /** Lowercases and tokenizes `text` into word spans between whitespace and name separators. */
@@ -51,30 +47,49 @@ export function prepareText(text: string): PreparedText {
   return { lower, words };
 }
 
-const sameMatch = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
+const sameMatch = (a?: readonly string[], b?: readonly string[]) =>
   a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
 
 function prepareItem(item: Rankable): PreparedItem {
   const cached = itemCache.get(item);
   if (cached && cached.label === item.label && cached.group === item.group && cached.entityId === item.entityId && sameMatch(cached.match, item.match)) return cached;
   const prepared: PreparedItem = {
-    label: item.label, group: item.group, entityId: item.entityId,
-    match: item.match ? [...item.match] : undefined,
-    labelText: prepareText(item.label),
-    groupLabelText: prepareText(`${item.group} ${item.label}`),
-    matchTexts: item.match ? item.match.map(prepareText) : [],
-    entityIdLower: item.entityId?.toLowerCase(),
+    label: item.label, group: item.group, entityId: item.entityId, match: item.match ? [...item.match] : undefined,
+    labelText: prepareText(item.label), groupLabelText: prepareText(`${item.group} ${item.label}`),
+    matchTexts: item.match ? item.match.map(prepareText) : [], entityIdLower: item.entityId?.toLowerCase(),
   };
   itemCache.set(item, prepared);
   return prepared;
 }
 
-function wordStartAt(t: string, q: string, tw: readonly WordToken[]): number {
+const wordStartAt = (t: string, q: string, tw: readonly WordToken[]) => {
   for (let i = 0; i < tw.length; i++) if (t.startsWith(q, tw[i]!.at)) return tw[i]!.at;
   return -1;
+};
+
+function matchWords(words: readonly string[], tw: readonly WordToken[], spans?: [number, number][]): boolean {
+  let j = 0;
+  for (let wi = 0; wi < words.length; wi++) {
+    const w = words[wi]!;
+    while (j < tw.length && !tw[j]!.w.startsWith(w)) j++;
+    if (j === tw.length) return false;
+    spans?.push([tw[j]!.at, tw[j]!.at + w.length]);
+    j++;
+  }
+  return true;
 }
 
-/** Zero-allocation hot-path scorer: exact, prefix, word start, ordered word prefixes, substring, or word initials. */
+function matchInitials(q: string, tw: readonly WordToken[], spans?: [number, number][]): boolean {
+  let j = 0;
+  for (const ch of q) {
+    while (j < tw.length && tw[j]!.w[0] !== ch) j++;
+    if (j === tw.length) return false;
+    spans?.push([tw[j]!.at, tw[j]!.at + 1]);
+    j++;
+  }
+  return true;
+}
+
 function scorePrepared(pq: PreparedQuery, pt: PreparedText): number {
   const q = pq.norm;
   if (!q) return 0;
@@ -83,26 +98,10 @@ function scorePrepared(pq: PreparedQuery, pt: PreparedText): number {
   const atWord = wordStartAt(t, q, tw);
   if (atWord === 0) return 1600 - extra;
   if (atWord > 0) return 1400 - atWord * 2 - extra;
-  if (pq.words.length > 1) {
-    let j = 0, matched = 0;
-    for (let wi = 0; wi < pq.words.length; wi++) {
-      while (j < tw.length && !tw[j]!.w.startsWith(pq.words[wi]!)) j++;
-      if (j === tw.length) break;
-      matched++; j++;
-    }
-    if (matched === pq.words.length) return 1100 - extra;
-  }
+  if (pq.words.length > 1 && matchWords(pq.words, tw)) return 1100 - extra;
   const mid = t.indexOf(q);
   if (mid >= 0) return 800 - mid * 2 - extra;
-  if (!pq.hasSpace && q.length >= 2 && q.length <= tw.length) {
-    let j = 0;
-    for (const ch of q) {
-      while (j < tw.length && tw[j]!.w[0] !== ch) j++;
-      if (j === tw.length) return -1;
-      j++;
-    }
-    return 500 - extra;
-  }
+  if (!pq.hasSpace && q.length >= 2 && q.length <= tw.length && matchInitials(q, tw)) return 500 - extra;
   return -1;
 }
 
@@ -115,28 +114,13 @@ function matchSpans(pq: PreparedQuery, pt: PreparedText): [number, number][] {
   if (atWord >= 0) return [[atWord, atWord + q.length]];
   if (pq.words.length > 1) {
     const spans: [number, number][] = [];
-    let j = 0;
-    for (let wi = 0; wi < pq.words.length; wi++) {
-      const w = pq.words[wi]!;
-      while (j < tw.length && !tw[j]!.w.startsWith(w)) j++;
-      if (j === tw.length) break;
-      spans.push([tw[j]!.at, tw[j]!.at + w.length]);
-      j++;
-    }
-    if (spans.length === pq.words.length) return spans;
+    if (matchWords(pq.words, tw, spans)) return spans;
   }
   const mid = t.indexOf(q);
   if (mid >= 0) return [[mid, mid + q.length]];
   if (!pq.hasSpace && q.length >= 2 && q.length <= tw.length) {
     const spans: [number, number][] = [];
-    let j = 0;
-    for (const ch of q) {
-      while (j < tw.length && tw[j]!.w[0] !== ch) j++;
-      if (j === tw.length) return [];
-      spans.push([tw[j]!.at, tw[j]!.at + 1]);
-      j++;
-    }
-    return spans;
+    if (matchInitials(q, tw, spans)) return spans;
   }
   return [];
 }
@@ -160,15 +144,11 @@ function sliceHighlight(text: string, spans: [number, number][]): { s: string; m
   return out;
 }
 
-const highlightPrepared = (query: string, text: string, pt: () => PreparedText) => {
-  if (!text) return [];
-  const pq = prepareQuery(query);
-  return pq.norm ? sliceHighlight(text, matchSpans(pq, pt())) : [{ s: text, m: false }];
-};
+const highlightPrepared = (query: string, text: string, pt: () => PreparedText) =>
+  !text ? [] : prepareQuery(query).norm ? sliceHighlight(text, matchSpans(prepareQuery(query), pt())) : [{ s: text, m: false }];
 
 /** Splits `text` into plain/matched highlight segments for `query`. */
 export const highlight = (query: string, text: string) => highlightPrepared(query, text, () => prepareText(text));
-
 /** Highlights a rankable item's label using its cached `PreparedText`. */
 export const highlightItem = (query: string, item: Rankable) => highlightPrepared(query, item.label, () => prepareItem(item).labelText);
 
@@ -189,10 +169,7 @@ export function rank<T extends Rankable>(items: T[], query: string, limit = 40):
     const grp = scorePrepared(pq, p.groupLabelText);
     if (grp >= 0 && grp - 20 > best) best = grp - 20;
     const penalty = item.scoped ? 10 : 0;
-    for (const mt of p.matchTexts) {
-      const ms = scorePrepared(pq, mt);
-      if (ms >= 0 && ms - penalty > best) best = ms - penalty;
-    }
+    for (const mt of p.matchTexts) { const ms = scorePrepared(pq, mt); if (ms >= 0 && ms - penalty > best) best = ms - penalty; }
     if (p.entityIdLower !== undefined) best = Math.max(best, idScorePrepared(pq.idNorm, p.entityIdLower));
     if (best >= 0) scored.push({ i: item, s: best });
   }

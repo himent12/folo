@@ -1,4 +1,4 @@
-/** Active training run row pinned above Settings in the sidebar (expanded row or collapsed rail tile). */
+// Active training run row pinned above Settings in the sidebar (expanded row or collapsed rail tile).
 import { computed, css, effect, signal } from 'fw';
 import { asOf, etaText, Now } from '$lib/api/freshness';
 import { streamedRun } from '$lib/api/live';
@@ -16,7 +16,6 @@ export default function SidebarLive(props: { collapsed: boolean }) {
   const progress = computed(() => { const l = live.get(); return l ? runProgress(l) : 0; });
   const since = computed(() => (streamed.get() ? null : watched.since));
   const now = new Now(() => since.get() !== null);
-
   const said = signal('');
   let seen: string | null | undefined;
   effect(() => {
@@ -26,37 +25,18 @@ export default function SidebarLive(props: { collapsed: boolean }) {
     seen = id;
   });
 
-  const run = () => live.get();
-  const held = () => since.get() !== null;
+  const run = () => live.get(), held = () => since.get() !== null;
   const percent = () => `${Math.floor(progress.get() * 100 + 1e-9)}%`;
   const left = (r: Run) => (etaSettled(r) ? `${held() && r.eta_s !== null ? '~' : ''}${etaText(r.eta_s, null, now.current)}` : ETA_PENDING);
   const facts = () => { const r = run(); return r ? `${r.name} · epoch ${r.epoch} of ${r.epochs} · ${left(r)}` : ''; };
-  const name = () => {
-    const r = run();
-    if (!r) return '';
-    return held() ? `${r.name}, last known ${asOf(since.get() as number, now.current)}: epoch ${r.epoch} of ${r.epochs}` : `Live run ${facts()}`;
-  };
+  const name = () => { const r = run(); return !r ? '' : held() ? `${r.name}, last known ${asOf(since.get() as number, now.current)}: epoch ${r.epoch} of ${r.epochs}` : `Live run ${facts()}`; };
 
   return (
     <>
       <p class="sr-only" aria-live="polite">{said.get()}</p>
       {live.get() ? (
-        <a
-          href={href(`/runs/${run()?.id ?? ''}`)}
-          class="live-run"
-          class:rail={props.collapsed}
-          class:held={held()}
-          aria-label={name()}
-          use:tooltip={{ text: held() ? `Last known · ${asOf(since.get() as number, now.current)} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}
-        >
-          {props.collapsed ? (
-            <span class="pct num">{percent()}</span>
-          ) : (
-            <span class="line">
-              <span class="name truncate">{run()?.name ?? ''}</span>
-              <span class="pct num">{percent()}</span>
-            </span>
-          )}
+        <a href={href(`/runs/${run()?.id ?? ''}`)} class="live-run" class:rail={props.collapsed} class:held={held()} aria-label={name()} use:tooltip={{ text: held() ? `Last known · ${asOf(since.get() as number, now.current)} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}>
+          {props.collapsed ? <span class="pct num">{percent()}</span> : <span class="line"><span class="name truncate">{run()?.name ?? ''}</span><span class="pct num">{percent()}</span></span>}
           <Progress value={progress.get()} size="xs" tone={held() ? 'neutral' : 'accent'} />
         </a>
       ) : null}
@@ -70,10 +50,7 @@ css`
   .line { display: flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .name { flex: 1; min-width: 0; color: var(--text-primary); }
   .pct { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .live-run.rail {
-    align-items: center; width: var(--control-xl); height: var(--control-xl); margin: 0 auto; padding: 0;
-    gap: var(--space-1); background: var(--bg-raised); border: 1px solid var(--line-subtle); border-radius: var(--radius-lg);
-  }
+  .live-run.rail { align-items: center; width: var(--control-xl); height: var(--control-xl); margin: 0 auto; padding: 0; gap: var(--space-1); background: var(--bg-raised); border: 1px solid var(--line-subtle); border-radius: var(--radius-lg); }
   .live-run.rail:hover { border-color: var(--line-default); }
   .rail :global(.track) { width: var(--space-6); }
 `;

@@ -1,11 +1,14 @@
 // Builds the `folo train` CLI command for a TrainConfig (inverse of `crates/folo-cli/src/train/config.rs`, verified by
 // `crates/folo-cli/tests/studio_cli.rs` via `trainCli.fixtures.json`).
-
 import type { Model, TrainConfig } from '$lib/api/types';
 import { DEFAULT_MAX_PREEMPT_RETRIES, validPreemptRetries } from '$lib/cloud';
 
 /** Where the run's weights come from in the command: a file (or published name) the CLI opens, or a placeholder. */
 export type WeightsRef = { kind: 'path'; value: string } | { kind: 'placeholder'; value: string; file: string };
+export interface TrainCommand { argv: string[]; parts: string[]; line: string; placeholder: string | null; }
+
+/** The server's path of a model's file (`Model.path`, missing from older servers). */
+export const modelPath = (model: Model | undefined): string | null => model?.path || null;
 
 /** Resolves `--weights` for local CLI runs: published id, server `Model.path`, or `<path to file.folo>` placeholder. */
 export function weightsRef(id: string, model: Model | undefined): WeightsRef {
@@ -16,22 +19,9 @@ export function weightsRef(id: string, model: Model | undefined): WeightsRef {
   return { kind: 'placeholder', value: `<path to ${file}>`, file };
 }
 
-/** The server's path of a model's file (`Model.path`, missing from older servers). */
-export const modelPath = (model: Model | undefined): string | null => model?.path || null;
-
 type Value = string | number | readonly number[] | boolean | null | undefined;
-
-interface Flag {
-  flag: string;
-  get: (c: TrainConfig, ctx: Context) => Value;
-  default?: string;
-  always?: boolean;
-}
-
-interface Context {
-  data: string;
-  weights: WeightsRef | null;
-}
+interface Context { data: string; weights: WeightsRef | null; }
+interface Flag { flag: string; get: (c: TrainConfig, ctx: Context) => Value; default?: string; always?: boolean; }
 
 /** `folo train`'s flags in the order the command lists them. */
 export const FLAGS: readonly Flag[] = [
@@ -63,22 +53,9 @@ export const FLAGS: readonly Flag[] = [
 
 /** The shell the command is written for ("In PowerShell:"). */
 export const SHELL = 'PowerShell';
-
 /** PowerShell-safe word quoting: bare when plain (except `--%`), else single-quoted with ASCII & typographic quotes doubled. */
 export const quote = (word: string): string =>
   /^[\w%+=:./\\-]+$/.test(word) && word !== '--%' ? word : `'${word.replace(/['‘’‚‛]/g, '$&$&')}'`;
-
-export interface TrainCommand {
-  /** The arguments after `folo`, as the CLI receives them. */
-  argv: string[];
-  /** One segment per flag, quoted (`folo train`, `--data D:/x`, …). */
-  parts: string[];
-  /** The command line. */
-  line: string;
-  /** The weights file named by placeholder (not runnable as-is), else null. */
-  placeholder: string | null;
-}
-
 /** CLI override flag enabling the GPU VRAM-budget auto-batch prober (`TrainConfig.auto_batch`). */
 export const AUTO_BATCH_FLAG = '--set auto_batch=true';
 
@@ -87,16 +64,13 @@ const SINGLE_QUOTE = /['‘’‚‛]/;
 /** Splits a PowerShell CLI command line into top-level flag segments, ignoring ` --` inside single-quoted strings. */
 export function splitCliFlags(line: string): string[] {
   const parts: string[] = [];
-  let start = 0;
-  let inQuote = false;
+  let start = 0, inQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (SINGLE_QUOTE.test(ch)) {
       if (inQuote && i + 1 < line.length && SINGLE_QUOTE.test(line[i + 1]!)) i++;
       else inQuote = !inQuote;
-      continue;
-    }
-    if (!inQuote && ch === ' ' && line.startsWith('--', i + 1)) {
+    } else if (!inQuote && ch === ' ' && line.startsWith('--', i + 1)) {
       parts.push(line.slice(start, i));
       start = i + 1;
     }
@@ -107,10 +81,7 @@ export function splitCliFlags(line: string): string[] {
 
 /** Appends `--set auto_batch=true` to a structured CLI preview (`parts` and `line`) without mutating inputs. */
 export function withAutoBatch(parts: readonly string[], line: string): { parts: string[]; line: string } {
-  const has = parts.some((p) => {
-    const t = p.trim();
-    return t === AUTO_BATCH_FLAG || t === '--set=auto_batch=true';
-  });
+  const has = parts.some((p) => { const t = p.trim(); return t === AUTO_BATCH_FLAG || t === '--set=auto_batch=true'; });
   return has ? { parts: [...parts], line } : { parts: [...parts, AUTO_BATCH_FLAG], line: `${line} ${AUTO_BATCH_FLAG}` };
 }
 
@@ -120,20 +91,15 @@ function normalizeServerUrl(raw: string): string | null {
   try {
     const parsed = new URL(trimmed);
     return /^https?:$/i.test(parsed.protocol) ? parsed.toString().replace(/\/+$/, '') : null;
-  } catch {
-    return trimmed;
-  }
+  } catch { return trimmed; }
 }
 
 /** Resolves `--server` URL for CLI handoffs: explicit `configuredUrl`, else `origin` in live mode, else null. */
 export function cliServerUrl(configuredUrl: string, mode: string, origin = typeof location !== 'undefined' ? location.origin : ''): string | null {
-  const explicit = normalizeServerUrl(configuredUrl);
-  if (explicit) return explicit;
-  return mode === 'live' && /^https?:\/\//i.test(origin) ? normalizeServerUrl(origin) : null;
+  return normalizeServerUrl(configuredUrl) ?? (mode === 'live' && /^https?:\/\//i.test(origin) ? normalizeServerUrl(origin) : null);
 }
 
 function pushFlag(argv: string[], parts: string[], flag: string, words: string[], raw = false) {
-  // Attach values starting with `-` as `--flag=value` so clap never reads them as flags.
   if (words.length === 1 && words[0]?.startsWith('-')) {
     const joined = `${flag}=${words[0]}`;
     argv.push(joined);
@@ -154,16 +120,11 @@ export function trainCommand(
   const isCloud = !!config.compute?.connection_id;
   const weights: WeightsRef | null = config.weights ? (isCloud ? { kind: 'path', value: config.weights } : weightsRef(config.weights, model)) : null;
   const ctx: Context = { data, weights };
-  const argv = ['train'];
-  const parts = ['folo train'];
+  const argv = ['train'], parts = ['folo train'];
   for (const f of FLAGS) {
     const v = f.get(config, ctx);
     if (v === null || v === undefined || v === false) continue;
-    if (v === true) {
-      argv.push(f.flag);
-      parts.push(f.flag);
-      continue;
-    }
+    if (v === true) { argv.push(f.flag); parts.push(f.flag); continue; }
     const words = Array.isArray(v) ? v.map(String) : [String(v)];
     if (!f.always && words.join(' ') === f.default) continue;
     pushFlag(argv, parts, f.flag, words, f.flag === '--weights' && weights?.kind === 'placeholder');
@@ -172,10 +133,7 @@ export function trainCommand(
   if (isCloud && validPreemptRetries(retries) && retries !== DEFAULT_MAX_PREEMPT_RETRIES) pushFlag(argv, parts, '--max-preempt-retries', [String(retries)]);
   const server = opts?.serverUrl?.trim();
   if (isCloud && server) pushFlag(argv, parts, '--server', [server]);
-  if (opts?.autoBatch && !isCloud) {
-    argv.push('--set', 'auto_batch=true');
-    parts.push(AUTO_BATCH_FLAG);
-  }
+  if (opts?.autoBatch && !isCloud) { argv.push('--set', 'auto_batch=true'); parts.push(AUTO_BATCH_FLAG); }
   return { argv, parts, line: parts.join(' '), placeholder: weights?.kind === 'placeholder' ? weights.file : null };
 }
 

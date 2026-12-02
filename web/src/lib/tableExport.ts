@@ -1,5 +1,4 @@
-// Client-side CSV and JSON table export helpers: RFC-4180 CSV quoting, OWASP spreadsheet formula neutralization,
-// safe slug filenames, and Blob downloads with tracked `URL.revokeObjectURL` cleanup and error toast fallback.
+// Client-side CSV and JSON table export helpers: RFC-4180 CSV quoting, OWASP formula neutralization, safe filenames, and Blob downloads.
 import { toast } from '$lib/ui/toast';
 
 export type CsvCell = string | number | boolean | null | undefined;
@@ -28,44 +27,29 @@ export function toJson(data: unknown): string {
 }
 
 /** Normalises an arbitrary title into a clean, cross-platform lowercase filename. */
-export function safeFilename(base: string, ext: 'csv' | 'json'): string {
-  const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/g, '');
-  return `${slug || 'export'}.${ext}`;
-}
+export const safeFilename = (base: string, ext: 'csv' | 'json'): string =>
+  `${base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/g, '') || 'export'}.${ext}`;
 
 const pendingRevokes = new Set<{ timer: ReturnType<typeof setTimeout>; url: string }>();
-
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('pagehide', () => revokePendingBlobUrls());
-}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => revokePendingBlobUrls());
 
 /** Schedules `URL.revokeObjectURL(url)` after `delayMs` and tracks the timer for clean teardown. */
 export function scheduleBlobRevoke(url: string, delayMs = 1000): void {
-  const entry = {
-    url,
-    timer: setTimeout(() => {
-      pendingRevokes.delete(entry);
-      URL.revokeObjectURL(url);
-    }, delayMs),
-  };
+  const entry = { url, timer: setTimeout(() => { pendingRevokes.delete(entry); URL.revokeObjectURL(url); }, delayMs) };
   pendingRevokes.add(entry);
 }
 
 /** Immediately revokes all pending download object URLs and clears their timers. */
 export function revokePendingBlobUrls(): void {
-  for (const entry of pendingRevokes) {
-    clearTimeout(entry.timer);
-    URL.revokeObjectURL(entry.url);
-  }
+  for (const entry of pendingRevokes) { clearTimeout(entry.timer); URL.revokeObjectURL(entry.url); }
   pendingRevokes.clear();
 }
 
 /** Count of currently pending blob-URL revoke timers (used by tests to assert zero timer leaks). */
 export const pendingBlobRevokeCount = (): number => pendingRevokes.size;
 
-const reportError = (err: unknown, fallback: string, title: string, toastKey?: string) => {
+const reportError = (err: unknown, fallback: string, title: string, toastKey?: string) =>
   toast.error(err instanceof Error ? err : new Error(fallback), title, toastKey ? { key: toastKey } : undefined);
-};
 
 /** Triggers a browser download for a Blob and schedules safe object-URL revocation. */
 export function downloadBlob(blob: Blob, filename: string, toastKey?: string, errorTitle = 'Download failed'): boolean {
@@ -73,9 +57,7 @@ export function downloadBlob(blob: Blob, filename: string, toastKey?: string, er
   let a: HTMLAnchorElement | undefined;
   try {
     url = URL.createObjectURL(blob);
-    a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
+    a = Object.assign(document.createElement('a'), { href: url, download: filename });
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
@@ -100,12 +82,6 @@ export const exportTableCsv = (filenameBase: string, headers: readonly string[],
 
 /** Exports serializable data as a downloaded pretty-printed JSON file. */
 export function exportTableJson(filenameBase: string, data: unknown, toastKey?: string): boolean {
-  let content: string;
-  try {
-    content = toJson(data);
-  } catch (err) {
-    reportError(err, 'Could not serialize export data.', 'Download failed', toastKey);
-    return false;
-  }
-  return downloadText(content, safeFilename(filenameBase, 'json'), 'application/json;charset=utf-8', toastKey);
+  try { return downloadText(toJson(data), safeFilename(filenameBase, 'json'), 'application/json;charset=utf-8', toastKey); }
+  catch (err) { reportError(err, 'Could not serialize export data.', 'Download failed', toastKey); return false; }
 }

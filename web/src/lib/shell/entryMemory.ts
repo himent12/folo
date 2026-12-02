@@ -2,40 +2,22 @@
 import { hub } from '$lib/api/index';
 import { parse, router, type EntryChange } from '$lib/router';
 
-const KEY = 'folo.entries';
-const SETTLE_MS = 400;
+const KEY = 'folo.entries', SETTLE_MS = 400;
 const INPUT_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
-
-/** Max time (ms) scroll restoration waits after a screen displays for page height to grow before settling. */
 export const RESTORE_MS = 3000;
 
 type Kept = { y?: number; state?: Record<string, unknown>; server?: string };
-
-let kept = new Map<number, Kept>();
-let restoring: { until: number; frame: number } | null = null;
-let returned: number | null = null;
+let kept = new Map<number, Kept>(), restoring: { until: number; frame: number } | null = null, returned: number | null = null;
 let shownPath = (): string | null => router.route.path;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isEntry = (e: unknown): e is [number, Kept] =>
   Array.isArray(e) && e.length === 2 && Number.isSafeInteger(e[0]) && isObject(e[1]) &&
   (e[1].y === undefined || Number.isFinite(e[1].y)) && (e[1].state === undefined || isObject(e[1].state));
-
-function load() {
-  try {
-    const raw = sessionStorage.getItem(KEY);
-    const list: unknown = raw ? JSON.parse(raw) : [];
-    kept = new Map(Array.isArray(list) ? list.filter(isEntry) : []);
-  } catch { kept = new Map(); }
-}
-
-const persist = () => { try { sessionStorage.setItem(KEY, JSON.stringify([...kept])); } catch { /* storage unavailable */ } };
+const persist = () => { try { sessionStorage.setItem(KEY, JSON.stringify([...kept])); } catch { /* unavailable */ } };
 const entry = (pos: number): Kept => kept.get(pos) ?? (kept.set(pos, {}), kept.get(pos)!);
 
-/** True when the current history entry was reached via Back/Forward/reload with a saved scroll position. */
 export const returnedToPosition = () => returned !== null && returned === router.entry;
-
-/** True while a history traversal is actively restoring scroll position. */
 export const restoringScroll = () => restoring !== null;
 
 function stopRestoring(save = true) {
@@ -48,8 +30,7 @@ function stopRestoring(save = true) {
 function restore(y: number, path: string) {
   stopRestoring();
   if (y <= 0) return void window.scrollTo(0, 0);
-  const r = { until: 0, frame: 0 };
-  restoring = r;
+  const r = (restoring = { until: 0, frame: 0 });
   let height = -1, steady = 0;
   const step = () => {
     if (restoring !== r) return;
@@ -79,7 +60,8 @@ function onEntry(e: EntryChange) {
 
 /** Installs per-history-entry scroll recording and restoration; returns a cleanup callback. */
 export function installEntryMemory(shown: () => string | null = () => router.route.path): () => void {
-  load();
+  try { const list: unknown = JSON.parse(sessionStorage.getItem(KEY) || '[]'); kept = new Map(Array.isArray(list) ? list.filter(isEntry) : []); }
+  catch { kept = new Map(); }
   shownPath = shown;
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   const onScroll = () => { if (!restoring) entry(router.entry).y = window.scrollY; };
@@ -94,8 +76,7 @@ export function installEntryMemory(shown: () => string | null = () => router.rou
   returned = y ? router.entry : null;
   if (y) restore(y, router.location.path);
   return () => {
-    stopRestoring();
-    offEntry();
+    stopRestoring(); offEntry();
     window.removeEventListener('scroll', onScroll);
     for (const ev of INPUT_EVENTS) window.removeEventListener(ev, onInput, { capture: true });
     document.removeEventListener('visibilitychange', onHide);
@@ -106,10 +87,7 @@ export function installEntryMemory(shown: () => string | null = () => router.rou
 /** Scoped per-history-entry value tied to the active server (`hub.server`). */
 export function entryState<T>(key: string): { get(): T | undefined; set(v: T | undefined): void } {
   return {
-    get: () => {
-      const k = kept.get(router.entry);
-      return k?.server === hub.server ? (k.state?.[key] as T | undefined) : undefined;
-    },
+    get: () => { const k = kept.get(router.entry); return k?.server === hub.server ? (k.state?.[key] as T | undefined) : undefined; },
     set: (v) => {
       const k = entry(router.entry);
       if (k.server !== hub.server) ((k.server = hub.server), (k.state = undefined));

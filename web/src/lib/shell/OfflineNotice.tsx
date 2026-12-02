@@ -1,4 +1,4 @@
-/** Top-bar status pill for offline/refused server or slow/failed demo data loads, with Retry/Reload/Settings actions. */
+// Top-bar status pill for offline/refused server or slow/failed demo data loads, with Retry/Reload/Settings actions.
 import TriangleAlert from '$icons/triangle-alert';
 import WifiOff from '$icons/wifi-off';
 import { computed, css, effect, onCleanup, signal } from 'fw';
@@ -6,8 +6,7 @@ import { hub } from '$lib/api/index';
 import { href, router } from '$lib/router';
 
 export default function OfflineNotice() {
-  const retrying = signal(false);
-  const lastRefused = signal<string | null>(null);
+  const retrying = signal(false), lastRefused = signal<string | null>(null);
   const onSettings = computed(() => router.route.name === 'settings');
   const demoErr = computed(() => hub.demoError !== null);
   const demoSlow = computed(() => !demoErr.get() && hub.demoSlow);
@@ -34,13 +33,12 @@ export default function OfflineNotice() {
     if (retrying.peek()) return;
     lastRefused.set(hub.refused);
     retrying.set(true);
-    try { await hub.connect(); } catch { /* hub.connect handles connection errors internally */ }
+    try { await hub.connect(); } catch { /* handled by hub.connect */ }
     finally {
       if (!alive) return;
       const hadFocus = !!retryBtn && document.activeElement === retryBtn;
       const fallback = hadFocus ? focusFallback() : null;
-      retrying.set(false);
-      lastRefused.set(null);
+      retrying.set(false); lastRefused.set(null);
       if (hadFocus && !hub.offline) fallback?.focus();
     }
   }
@@ -50,52 +48,20 @@ export default function OfflineNotice() {
       <div class="notice" class:idle={!visible.get()} class:bad={demoErr.get()}>
         <span class="msg" role="status">
           {visible.get() ? (
-            demoErr.get() ? (
-              <>
-                <TriangleAlert size={14} strokeWidth={2} aria-hidden="true" />
-                <span class="long">Demo data failed to load.</span>
-                <span class="short">Demo failed</span>
-              </>
-            ) : demoSlow.get() ? (
-              <>
-                <TriangleAlert size={14} strokeWidth={2} aria-hidden="true" />
-                <span class="long">Demo data is taking a while to load.</span>
-                <span class="short">Loading demo…</span>
-              </>
-            ) : (
-              <>
-                <WifiOff size={14} strokeWidth={2} aria-hidden="true" />
-                <span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span>
-                <span class="short">{refused.get() ? 'Not connected' : 'Offline'}</span>
-              </>
-            )
+            demoErr.get()
+              ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data failed to load.</span><span class="short">Demo failed</span></>
+              : demoSlow.get()
+                ? <><TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /><span class="long">Demo data is taking a while to load.</span><span class="short">Loading demo…</span></>
+                : <><WifiOff size={14} strokeWidth={2} aria-hidden="true" /><span class="long">{refused.get() ? `${refused.get()} Retrying…` : "Can't reach folo serve. Retrying…"}</span><span class="short">{refused.get() ? 'Not connected' : 'Offline'}</span></>
           ) : null}
         </span>
         {visible.get() ? (
           <span class="actions">
             {demoReload.get() ? (
-              <button
-                ref={(el) => (reloadBtn = el)}
-                type="button"
-                class="action"
-                onfocus={() => (reloadFocused = true)}
-                onblur={() => (reloadFocused = false)}
-                onclick={() => location.reload()}
-              >
-                Reload
-              </button>
+              <button ref={(el) => (reloadBtn = el)} type="button" class="action" onfocus={() => (reloadFocused = true)} onblur={() => (reloadFocused = false)} onclick={() => location.reload()}>Reload</button>
             ) : (
               <>
-                <button
-                  ref={(el) => (retryBtn = el)}
-                  type="button"
-                  class="action"
-                  aria-disabled={retrying.get() || undefined}
-                  aria-busy={retrying.get() || undefined}
-                  onclick={() => void retry()}
-                >
-                  {retrying.get() ? 'Retrying…' : 'Retry'}
-                </button>
+                <button ref={(el) => (retryBtn = el)} type="button" class="action" aria-disabled={retrying.get() || undefined} aria-busy={retrying.get() || undefined} onclick={() => void retry()}>{retrying.get() ? 'Retrying…' : 'Retry'}</button>
                 {!onSettings.get() ? <a class="action settings-link" href={href('/settings?section=connection')}>Settings</a> : null}
               </>
             )}
@@ -108,11 +74,7 @@ export default function OfflineNotice() {
 
 css`
   .slot { display: flex; min-width: 0; flex-shrink: 1; }
-  .notice {
-    display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; height: var(--control-sm);
-    padding: 0 var(--space-1-5) 0 var(--space-3); border-radius: var(--radius-full); background: var(--bg-overlay);
-    border: 1px solid var(--line-strong); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap;
-  }
+  .notice { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; height: var(--control-sm); padding: 0 var(--space-1-5) 0 var(--space-3); border-radius: var(--radius-full); background: var(--bg-overlay); border: 1px solid var(--line-strong); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap; }
   .notice.idle { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
   .msg { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .msg :global(svg) { flex-shrink: 0; color: var(--warning-text); }
@@ -120,11 +82,7 @@ css`
   .long, .short { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .short { display: none; }
   .actions { display: inline-flex; align-items: center; gap: var(--space-1); flex-shrink: 0; padding-left: var(--space-2); border-left: 1px solid var(--line-subtle); }
-  .action {
-    position: relative; display: inline-flex; align-items: center; height: var(--control-xs); padding: 0 var(--space-1-5);
-    border-radius: var(--radius-full); color: var(--text-primary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap;
-    transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-  }
+  .action { position: relative; display: inline-flex; align-items: center; height: var(--control-xs); padding: 0 var(--space-1-5); border-radius: var(--radius-full); color: var(--text-primary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   @media (hover: hover) {
     .action:hover:not([aria-disabled='true']) { background: var(--bg-hover); }
     a.action:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
@@ -141,8 +99,7 @@ css`
     .notice:not(.idle) { gap: var(--space-1-5); padding: 0 var(--space-1-5) 0 var(--space-2); }
     .msg { gap: var(--space-1-5); }
     .actions { padding-left: var(--space-1-5); }
-    .settings-link { display: none; }
-    .long { display: none; }
+    .settings-link, .long { display: none; }
     .short { display: inline; }
   }
 `;

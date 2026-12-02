@@ -1,5 +1,4 @@
 // User preferences, persisted to localStorage, and the custom themes installed in this browser (`folo.themes`).
-
 import { computed, signal, type Signal } from 'fw';
 import type { LabelAgentId } from './api/types';
 import { defaultThemeId, importThemes, readStoredThemes, themeCatalog, type CustomThemeFile, type ImportResult, type Mode, type ParsedFile, type Theme } from './design/themes';
@@ -10,30 +9,16 @@ export type LossSmoothingPref = '0' | '0.6' | '0.9' | '0.98';
 export type LossScalePref = 'lin' | 'log';
 
 interface Prefs {
-  theme: ThemePref;
-  darkTheme: string;
-  lightTheme: string;
-  serverUrl: string;
-  units: Units;
-  sidebarCollapsed: boolean;
-  labelAgent: LabelAgentId | null;
-  lossSmoothing: LossSmoothingPref;
-  lossScale: LossScalePref;
+  theme: ThemePref; darkTheme: string; lightTheme: string; serverUrl: string; units: Units;
+  sidebarCollapsed: boolean; labelAgent: LabelAgentId | null; lossSmoothing: LossSmoothingPref; lossScale: LossScalePref;
 }
 
 const KEY = 'folo.prefs';
 /** The installed custom themes: an array of checked theme files (design/THEMES.md, Custom themes). */
 export const THEMES_KEY = 'folo.themes';
 const defaults: Prefs = {
-  theme: 'dark',
-  darkTheme: 'dark',
-  lightTheme: 'light',
-  serverUrl: '',
-  units: 'binary',
-  sidebarCollapsed: false,
-  labelAgent: null,
-  lossSmoothing: '0.98',
-  lossScale: 'log',
+  theme: 'dark', darkTheme: 'dark', lightTheme: 'light', serverUrl: '', units: 'binary',
+  sidebarCollapsed: false, labelAgent: null, lossSmoothing: '0.98', lossScale: 'log',
 };
 const SYNC_KEYS = ['theme', 'darkTheme', 'lightTheme', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
 const isThemeId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 80;
@@ -71,9 +56,7 @@ function stored(): Prefs | null {
     const p = sanitize(parsed);
     if (isThemePref(theme)) p.theme = theme;
     return p;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function storedThemes(): CustomThemeFile[] | null {
@@ -89,8 +72,7 @@ function applyChange(themes: readonly CustomThemeFile[], change: ThemesChange): 
   const out = [...themes];
   for (const t of change.put) {
     const at = out.findIndex((x) => x.id === t.id);
-    if (at >= 0) out[at] = t;
-    else out.push(t);
+    if (at >= 0) out[at] = t; else out.push(t);
   }
   return out;
 }
@@ -101,10 +83,7 @@ export class PrefsStore {
   #rest: Prefs;
   #dirty = new Set<keyof Prefs>();
   #systemDark = signal(true);
-  #resolved = computed<'dark' | 'light'>(() => {
-    const t = this.#p.theme.get();
-    return t === 'system' ? (this.#systemDark.get() ? 'dark' : 'light') : t;
-  });
+  #resolved = computed<'dark' | 'light'>(() => { const t = this.#p.theme.get(); return t === 'system' ? (this.#systemDark.get() ? 'dark' : 'light') : t; });
   #customThemes = signal<CustomThemeFile[]>([]);
   #themesKnown: CustomThemeFile[] = [];
   #themesPending: ThemesChange[] = [];
@@ -140,14 +119,12 @@ export class PrefsStore {
   /** The stored theme id of each mode (may name no theme now: `slotTheme` says what shows). */
   get darkTheme() { return this.#p.darkTheme.get(); }
   get lightTheme() { return this.#p.lightTheme.get(); }
-
   /** The theme a mode shows: its stored choice, or the mode's default when that names no theme of the mode. */
   slotTheme(mode: Mode): Theme {
     const { byId } = this.#catalog.get();
     const t = byId.get(this.#p[mode === 'dark' ? 'darkTheme' : 'lightTheme'].get());
     return t && t.mode === mode ? t : byId.get(defaultThemeId(mode))!;
   }
-
   /** The themes of a mode: built-ins in order, then custom ones by name. */
   themesFor(mode: Mode): readonly Theme[] { return this.#catalog.get()[mode]; }
   /** True while a change to the custom themes is not saved (storage refused/full): lasts for this tab. */
@@ -175,9 +152,7 @@ export class PrefsStore {
   }
 
   /** Removes custom theme `id`; a mode using it falls back to its default while keeping the stored id. */
-  removeTheme(id: string) {
-    this.#changeThemes({ remove: id });
-  }
+  removeTheme(id: string) { this.#changeThemes({ remove: id }); }
 
   #current(): CustomThemeFile[] {
     const cur = storedThemes();
@@ -194,15 +169,10 @@ export class PrefsStore {
       this.#themesKnown = themes;
       this.#themesPending = [];
       this.#themesUnsaved.set(false);
-    } catch {
-      this.#themesUnsaved.set(true);
-    }
+    } catch { this.#themesUnsaved.set(true); }
   }
 
-  #set<K extends keyof Prefs>(key: K, v: Prefs[K]) {
-    this.#p[key].set(v);
-    this.#save(key);
-  }
+  #set<K extends keyof Prefs>(key: K, v: Prefs[K]) { this.#p[key].set(v); this.#save(key); }
 
   get theme() { return this.#p.theme.get(); }
   set theme(v: ThemePref) { this.#set('theme', v); }
@@ -220,9 +190,7 @@ export class PrefsStore {
   set lossScale(v: LossScalePref) { this.#set('lossScale', v); }
 
   /** Cycle dark → light → system. */
-  cycleTheme() {
-    this.theme = this.theme === 'dark' ? 'light' : this.theme === 'light' ? 'system' : 'dark';
-  }
+  cycleTheme() { this.theme = this.theme === 'dark' ? 'light' : this.theme === 'light' ? 'system' : 'dark'; }
 
   /** Merges dirty local changes over current storage so concurrent tabs never clobber each other (shell F2). */
   #save<K extends keyof Prefs>(key: K) {
@@ -234,9 +202,7 @@ export class PrefsStore {
       localStorage.setItem(KEY, JSON.stringify(out));
       localStorage.setItem('folo.theme', this.#rest.theme);
       this.#dirty.clear();
-    } catch {
-      /* storage may be unavailable (private mode); preferences last for the session */
-    }
+    } catch { /* storage unavailable: preferences last for the session */ }
   }
 }
 
