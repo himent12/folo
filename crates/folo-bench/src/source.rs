@@ -238,19 +238,17 @@ mod tests {
     #[test]
     fn generated_source_validates_bounds_and_classes() {
         let base = GeneratedSourceSpec::default();
-        assert!(GeneratedSourceSpec { images: 0, ..base.clone() }.to_synthetic_config().is_err());
-        assert!(
-            GeneratedSourceSpec { images: MAX_IMAGES + 1, ..base.clone() }.to_synthetic_config().is_err()
-        );
-        assert!(GeneratedSourceSpec { imgsz: 16, ..base.clone() }.to_synthetic_config().is_err());
-        assert!(GeneratedSourceSpec { imgsz: MAX_IMGSZ + 1, ..base.clone() }.to_synthetic_config().is_err());
-        assert!(GeneratedSourceSpec { seed: MAX_SEED + 1, ..base.clone() }.to_synthetic_config().is_err());
-        assert!(GeneratedSourceSpec { classes: vec![], ..base.clone() }.to_synthetic_config().is_err());
-        assert!(
-            GeneratedSourceSpec { classes: vec!["circle".into(), "circle".into()], ..base.clone() }
-                .to_synthetic_config()
-                .is_err()
-        );
+        for bad in [
+            GeneratedSourceSpec { images: 0, ..base.clone() },
+            GeneratedSourceSpec { images: MAX_IMAGES + 1, ..base.clone() },
+            GeneratedSourceSpec { imgsz: 16, ..base.clone() },
+            GeneratedSourceSpec { imgsz: MAX_IMGSZ + 1, ..base.clone() },
+            GeneratedSourceSpec { seed: MAX_SEED + 1, ..base.clone() },
+            GeneratedSourceSpec { classes: vec![], ..base.clone() },
+            GeneratedSourceSpec { classes: vec!["circle".into(), "circle".into()], ..base },
+        ] {
+            assert!(bad.to_synthetic_config().is_err(), "{bad:?}");
+        }
         // Custom non-shape class names map cleanly via `folo_data::synthetic::shapes_for`.
         let custom = GeneratedSourceSpec {
             images: 2,

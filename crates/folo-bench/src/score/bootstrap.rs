@@ -16,7 +16,7 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::metrics::{NUM_IOU_THRESHOLDS, NUM_RECALL_POINTS, iou_thresholds, recall_points};
 use rayon::prelude::*;
 
-use super::{BOOTSTRAP_RESAMPLES, BOOTSTRAP_STREAM, Prepared, percentile};
+use super::{BOOTSTRAP_RESAMPLES, BOOTSTRAP_STREAM, Prepared, iou_with_areas, percentile};
 use crate::pixels::mix;
 
 /// COCO `maxDets` per image and class, matching [`folo_vision::EvalConfig::default`].
@@ -51,22 +51,18 @@ enum TieFreeDets {
     Wide(Vec<TieFreeDet>),
 }
 
-/// Precomputed per-class data for bootstrap resampling.
-enum ClassData {
-    /// Every score tie in this class has identical `tp` bits: globally pre-sorted by descending score,
-    /// so each resample runs a weighted linear scan without sorting.
-    TieFree { gt_entries: Vec<(u32, u64)>, dets: TieFreeDets },
+/// Per-class detection layout for bootstrap resampling.
+enum ClassDets {
+    /// Every score tie in this class has identical `tp` bits: globally pre-sorted by descending score.
+    TieFree(TieFreeDets),
     /// Score ties exist with differing `tp` bits: per-image CSR slices preserve exact draw-order stability.
-    WithTies {
-        gt_entries: Vec<(u32, u64)>,
-        /// For image `i`, its pre-matched detections (already in descending score / input order) live at
-        /// `img_dets[img_offsets[i]..img_offsets[i + 1]]`.
-        img_offsets: Vec<u32>,
-        img_dets: Vec<(f32, u16)>,
-        /// True when every detection in this class shares the exact same score (e.g. unscored `1.0`),
-        /// so gathering in draw order is already stably sorted.
-        all_same_score: bool,
-    },
+    WithTies { img_offsets: Vec<u32>, img_dets: Vec<(f32, u16)>, all_same_score: bool },
+}
+
+/// Precomputed per-class data for bootstrap resampling.
+struct ClassData {
+    gt_entries: Vec<(u32, u64)>,
+    dets: ClassDets,
 }
 
 /// Per-image matching output produced once in parallel before resampling.
@@ -86,22 +82,6 @@ struct PreScratch {
     ious: Vec<f64>,
     tp_bits: Vec<u16>,
     gt_matched: Vec<bool>,
-}
-
-/// IoU in `f64` with precomputed areas, bit-identical to `folo_vision::metrics::iou_f64`.
-#[inline]
-fn iou_f64_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
-    let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64);
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let h = (a.y2 as f64).min(b.y2 as f64) - (a.y1 as f64).max(b.y1 as f64);
-    if h <= 0.0 {
-        return 0.0;
-    }
-    let inter = w * h;
-    let union = a_area + b_area - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
 }
 
 #[inline]
@@ -164,7 +144,7 @@ fn precompute_image(p: &Prepared, thresholds: &[f64; NUM_IOU_THRESHOLDS], sc: &m
                 let pb = &preds[p_idx as usize].bbox;
                 let pa = box_area_clamped(pb);
                 for (lg, &g_idx) in sc.gt_order[gi..g_end].iter().enumerate() {
-                    sc.ious.push(iou_f64_with_areas(pb, pa, &truths[g_idx as usize].bbox, sc.gt_areas[lg]));
+                    sc.ious.push(iou_with_areas(pb, pa, &truths[g_idx as usize].bbox, sc.gt_areas[lg]));
                 }
             }
             for (t, &thr) in thresholds.iter().enumerate() {
@@ -332,11 +312,11 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
             let tie_free = raw_dets
                 .windows(2)
                 .all(|w| w[0].score.to_bits() != w[1].score.to_bits() || w[0].tp == w[1].tp);
-            if tie_free {
+            let dets = if tie_free {
                 // Trailing false positives after the last true positive never affect any TP's cumulative weight.
                 let keep = raw_dets.iter().rposition(|d| d.tp != 0).map_or(0, |i| i + 1);
                 raw_dets.truncate(keep);
-                let dets = if n <= COMPACT_MAX_IMAGES {
+                ClassDets::TieFree(if n <= COMPACT_MAX_IMAGES {
                     TieFreeDets::Compact(
                         raw_dets
                             .into_iter()
@@ -347,8 +327,7 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
                     TieFreeDets::Wide(
                         raw_dets.into_iter().map(|d| TieFreeDet { img: d.img, tp: d.tp }).collect(),
                     )
-                };
-                ClassData::TieFree { gt_entries, dets }
+                })
             } else {
                 let all_same_score = raw_dets
                     .first()
@@ -370,10 +349,20 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
                     cur_img += 1;
                     img_offsets[cur_img] = img_dets.len() as u32;
                 }
-                ClassData::WithTies { gt_entries, img_offsets, img_dets, all_same_score }
-            }
+                ClassDets::WithTies { img_offsets, img_dets, all_same_score }
+            };
+            ClassData { gt_entries, dets }
         })
         .collect()
+}
+
+#[inline(always)]
+fn push_active(active: &mut Vec<(u16, u64, u64)>, cum_w: &mut u64, any_tp: &mut u16, tp: u16, w: u64) {
+    *cum_w += w;
+    if tp != 0 && w != 0 {
+        *any_tp |= tp;
+        active.push((tp, w, *cum_w));
+    }
 }
 
 /// mAP@0.5:0.95's 95% interval around `measured`: [`BOOTSTRAP_RESAMPLES`] resamples of the images with
@@ -388,7 +377,7 @@ pub(super) fn bootstrap(images: &[Prepared], num_classes: usize, seed: u64, meas
         return [0.0; 2];
     }
     let classes = build_class_data(images, num_classes);
-    let needs_draws = classes.iter().any(|c| matches!(c, ClassData::WithTies { .. }));
+    let needs_draws = classes.iter().any(|c| matches!(c.dets, ClassDets::WithTies { .. }));
     let recall_pts = recall_points();
 
     let mut maps: Vec<f32> = (0..BOOTSTRAP_RESAMPLES)
@@ -400,104 +389,75 @@ pub(super) fn bootstrap(images: &[Prepared], num_classes: usize, seed: u64, meas
                 s.mult.fill(0);
                 if needs_draws {
                     s.draws.clear();
-                    for _ in 0..n {
-                        let idx = rng.below(n as u64) as usize;
+                }
+                for _ in 0..n {
+                    let idx = rng.below(n as u64) as usize;
+                    if needs_draws {
                         s.draws.push(idx as u32);
-                        s.mult[idx] += 1;
                     }
-                } else {
-                    for _ in 0..n {
-                        let idx = rng.below(n as u64) as usize;
-                        s.mult[idx] += 1;
-                    }
+                    s.mult[idx] += 1;
                 }
 
                 let mut ap_sum = 0.0f64;
                 let mut n_eval = 0usize;
                 for cls in &classes {
-                    match cls {
-                        ClassData::TieFree { gt_entries, dets } => {
-                            let mut n_gt = 0u64;
-                            for &(img, cnt) in gt_entries {
-                                n_gt += cnt * s.mult[img as usize] as u64;
+                    let n_gt: u64 =
+                        cls.gt_entries.iter().map(|&(img, cnt)| cnt * s.mult[img as usize] as u64).sum();
+                    if n_gt == 0 {
+                        continue;
+                    }
+                    n_eval += 1;
+                    s.active.clear();
+                    let (mut cum_w, mut any_tp) = (0u64, 0u16);
+                    match &cls.dets {
+                        ClassDets::TieFree(TieFreeDets::Compact(packed)) => {
+                            for &entry in packed {
+                                let w = s.mult[(entry >> NUM_IOU_THRESHOLDS) as usize] as u64;
+                                push_active(
+                                    &mut s.active,
+                                    &mut cum_w,
+                                    &mut any_tp,
+                                    (entry & TP_MASK) as u16,
+                                    w,
+                                );
                             }
-                            if n_gt == 0 {
-                                continue;
-                            }
-                            n_eval += 1;
-                            s.active.clear();
-                            let mut cum_w = 0u64;
-                            let mut any_tp = 0u16;
-                            match dets {
-                                TieFreeDets::Compact(packed) => {
-                                    for &entry in packed {
-                                        let w = s.mult[(entry >> NUM_IOU_THRESHOLDS) as usize] as u64;
-                                        cum_w += w;
-                                        let tp = (entry & TP_MASK) as u16;
-                                        if tp != 0 && w != 0 {
-                                            any_tp |= tp;
-                                            s.active.push((tp, w, cum_w));
-                                        }
-                                    }
-                                }
-                                TieFreeDets::Wide(wide) => {
-                                    for d in wide {
-                                        let w = s.mult[d.img as usize] as u64;
-                                        cum_w += w;
-                                        if d.tp != 0 && w != 0 {
-                                            any_tp |= d.tp;
-                                            s.active.push((d.tp, w, cum_w));
-                                        }
-                                    }
-                                }
-                            }
-                            ap_sum += ap_sparse(&s.active, any_tp, n_gt, &recall_pts, &mut s.rc, &mut s.pr);
                         }
-                        ClassData::WithTies { gt_entries, img_offsets, img_dets, all_same_score } => {
-                            let mut n_gt = 0u64;
-                            for &(img, cnt) in gt_entries {
-                                n_gt += cnt * s.mult[img as usize] as u64;
+                        ClassDets::TieFree(TieFreeDets::Wide(wide)) => {
+                            for d in wide {
+                                let w = s.mult[d.img as usize] as u64;
+                                push_active(&mut s.active, &mut cum_w, &mut any_tp, d.tp, w);
                             }
-                            if n_gt == 0 {
-                                continue;
-                            }
-                            n_eval += 1;
-                            s.active.clear();
-                            let mut cum_w = 0u64;
-                            let mut any_tp = 0u16;
+                        }
+                        ClassDets::WithTies { img_offsets, img_dets, all_same_score } => {
                             if *all_same_score {
                                 for &img in &s.draws {
-                                    let lo = img_offsets[img as usize] as usize;
-                                    let hi = img_offsets[img as usize + 1] as usize;
+                                    let (lo, hi) = (
+                                        img_offsets[img as usize] as usize,
+                                        img_offsets[img as usize + 1] as usize,
+                                    );
                                     for &(_, tp) in &img_dets[lo..hi] {
-                                        cum_w += 1;
-                                        if tp != 0 {
-                                            any_tp |= tp;
-                                            s.active.push((tp, 1, cum_w));
-                                        }
+                                        push_active(&mut s.active, &mut cum_w, &mut any_tp, tp, 1);
                                     }
                                 }
                             } else {
                                 s.tied.clear();
                                 for &img in &s.draws {
-                                    let lo = img_offsets[img as usize] as usize;
-                                    let hi = img_offsets[img as usize + 1] as usize;
+                                    let (lo, hi) = (
+                                        img_offsets[img as usize] as usize,
+                                        img_offsets[img as usize + 1] as usize,
+                                    );
                                     if lo < hi {
                                         s.tied.extend_from_slice(&img_dets[lo..hi]);
                                     }
                                 }
                                 s.tied.sort_by(|a, b| b.0.total_cmp(&a.0));
                                 for &(_, tp) in &s.tied {
-                                    cum_w += 1;
-                                    if tp != 0 {
-                                        any_tp |= tp;
-                                        s.active.push((tp, 1, cum_w));
-                                    }
+                                    push_active(&mut s.active, &mut cum_w, &mut any_tp, tp, 1);
                                 }
                             }
-                            ap_sum += ap_sparse(&s.active, any_tp, n_gt, &recall_pts, &mut s.rc, &mut s.pr);
                         }
                     }
+                    ap_sum += ap_sparse(&s.active, any_tp, n_gt, &recall_pts, &mut s.rc, &mut s.pr);
                 }
                 if n_eval == 0 { 0.0 } else { (ap_sum / n_eval as f64) as f32 }
             },

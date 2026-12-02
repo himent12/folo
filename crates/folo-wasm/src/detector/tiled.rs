@@ -11,14 +11,24 @@
 //! - when the image fits in a single tile, degrades straight to single-pass inference with zero slicing overhead.
 
 use folo_data::Image;
-use folo_vision::Timing;
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
-use folo_vision::tile::{TileConfig, compute_tiles, crop_tile, merge_tiled_detections};
+use folo_vision::tile::{TileConfig, TileRect, compute_tiles, crop_tile, merge_tiled_detections};
 
 use crate::simd::crop_rgba_tile;
 
-use super::{DetectResult, Detector, Instant, PooledRgb, TileDetectOptions, err, ms, validate_rgba};
+use super::{
+    DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TileDetectOptions, TimingAcc, err, ms,
+    validate_rgba,
+};
+
+fn shift_detections(dets: Vec<Detection>, tile: TileRect, out: &mut Vec<Detection>) {
+    let (ox, oy) = (tile.x as f32, tile.y as f32);
+    out.extend(dets.into_iter().map(|d| Detection {
+        bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
+        ..d
+    }));
+}
 
 /// Maximum number of tiles allowed in one browser [`Detector::detect_tiled`] call (64×64 grid). Checked in `O(1)`
 /// before allocating the tile grid so adversarial `tileSize` / `overlap` combinations reject cleanly instead of
@@ -83,16 +93,14 @@ impl Detector {
             return self.detect_single_with_cfg(rgba, width, height, &cfg, &nms, t0).await;
         }
 
-        let mut pre_ms = 0.0f64;
-        let mut inf_ms = 0.0f64;
-        let mut post_ms = 0.0f64;
+        let mut timing = TimingAcc::default();
         let mut all_dets: Vec<Detection> = Vec::new();
 
         if let Some(ctx) = &self.gpu {
             let t_rgb = Instant::now();
             let pooled = PooledRgb::new(self, rgba, width, height)?;
             let full_img = pooled.image();
-            pre_ms += ms(t_rgb);
+            timing.pre += ms(t_rgb);
 
             for chunk in tiles.chunks(tile_cfg.tile_batch) {
                 let t_crop = Instant::now();
@@ -101,86 +109,60 @@ impl Detector {
                     .map(|&r| crop_tile(full_img, r))
                     .collect::<folo_vision::Result<_>>()
                     .map_err(err)?;
-                pre_ms += ms(t_crop);
+                timing.pre += ms(t_crop);
 
-                let (batch_dets, timing) = self.detect_gpu_batch(ctx, &crops, &cfg, &nms).await?;
-                pre_ms += timing.preprocess_ms;
-                inf_ms += timing.inference_ms;
-                post_ms += timing.postprocess_ms;
+                let (batch_dets, t) = self.detect_gpu_batch(ctx, &crops, &cfg, &nms).await?;
+                timing.add(t);
 
                 let t_shift = Instant::now();
-                for (dets, tile) in batch_dets.into_iter().zip(chunk) {
-                    let (ox, oy) = (tile.x as f32, tile.y as f32);
-                    all_dets.extend(dets.into_iter().map(|d| Detection {
-                        bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
-                        ..d
-                    }));
+                for (dets, &tile) in batch_dets.into_iter().zip(chunk) {
+                    shift_detections(dets, tile, &mut all_dets);
                 }
-                post_ms += ms(t_shift);
+                timing.post += ms(t_shift);
             }
 
             if tile_cfg.full_image {
-                let (mut full_dets, timing) =
+                let (mut full_dets, t) =
                     self.detect_gpu_batch(ctx, std::slice::from_ref(full_img), &cfg, &nms).await?;
-                pre_ms += timing.preprocess_ms;
-                inf_ms += timing.inference_ms;
-                post_ms += timing.postprocess_ms;
+                timing.add(t);
                 all_dets.extend(full_dets.pop().expect("one image in, one out"));
             }
         } else {
             // Direct CPU RGBA path: reuse a single tile RGBA scratch buffer across all tiles (no full RGB copy).
-            let mut tile_rgba = std::mem::take(&mut self.scratch.borrow_mut().rgba_work);
-            let run = (|| -> Result<(), String> {
-                for &tile in &tiles {
-                    let t_tile = Instant::now();
-                    crop_rgba_tile(rgba, width, height, tile, &mut tile_rgba);
-                    let (dets, timing) = self.detect_cpu_raw(
-                        &tile_rgba,
-                        tile.width,
-                        tile.height,
-                        cfg.imgsz,
-                        cfg.rect,
-                        &nms,
-                        t_tile,
-                    )?;
-                    pre_ms += timing.preprocess_ms;
-                    inf_ms += timing.inference_ms;
-                    post_ms += timing.postprocess_ms;
-
-                    let t_shift = Instant::now();
-                    let (ox, oy) = (tile.x as f32, tile.y as f32);
-                    all_dets.extend(dets.into_iter().map(|d| Detection {
-                        bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
-                        ..d
-                    }));
-                    post_ms += ms(t_shift);
-                }
-                Ok(())
-            })();
-            {
-                let mut scratch = self.scratch.borrow_mut();
-                if tile_rgba.capacity() > scratch.rgba_work.capacity() {
-                    scratch.rgba_work = tile_rgba;
-                }
+            let mut tile_rgba = PooledRgbaWork::take(self);
+            for &tile in &tiles {
+                let t_tile = Instant::now();
+                crop_rgba_tile(rgba, width, height, tile, &mut tile_rgba.buf);
+                let (dets, t) = self.detect_cpu_raw(
+                    &tile_rgba.buf,
+                    tile.width,
+                    tile.height,
+                    cfg.imgsz,
+                    cfg.rect,
+                    &nms,
+                    t_tile,
+                )?;
+                timing.add(t);
+                let t_shift = Instant::now();
+                shift_detections(dets, tile, &mut all_dets);
+                timing.post += ms(t_shift);
             }
-            run?;
+            drop(tile_rgba);
 
             if tile_cfg.full_image {
                 let t_full = Instant::now();
-                let (dets, timing) =
+                let (dets, t) =
                     self.detect_cpu_raw(rgba, width, height, cfg.imgsz, cfg.rect, &nms, t_full)?;
-                pre_ms += timing.preprocess_ms;
-                inf_ms += timing.inference_ms;
-                post_ms += timing.postprocess_ms;
+                timing.add(t);
                 all_dets.extend(dets);
             }
         }
 
         let t_merge = Instant::now();
         let detections = merge_tiled_detections(all_dets, width, height, &tile_cfg).map_err(err)?;
-        post_ms += ms(t_merge);
+        timing.post += ms(t_merge);
 
-        Ok(self.build_result(width, height, detections, Timing::new(pre_ms, inf_ms, post_ms)))
+        Ok(self.build_result(width, height, detections, timing.finish()))
     }
 }
 

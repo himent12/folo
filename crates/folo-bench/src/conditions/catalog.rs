@@ -25,22 +25,85 @@ impl Condition {
         Condition::Occlusion,
     ];
 
+    /// `(id, name, group, description)` for each condition in one place.
+    const fn meta(self) -> (&'static str, &'static str, BenchConditionGroup, &'static str) {
+        use BenchConditionGroup as G;
+        match self {
+            Condition::LowLight => (
+                "low_light",
+                "Low light",
+                G::Light,
+                "Darkens the scene as a short exposure does and adds the sensor noise that comes with it: dusk, indoors, night.",
+            ),
+            Condition::Overexposure => (
+                "overexposure",
+                "Overexposure",
+                G::Light,
+                "Brightens the scene as a long exposure does, clipping highlights to white: glare, a bright sky, a flash too close.",
+            ),
+            Condition::LowContrast => (
+                "low_contrast",
+                "Low contrast",
+                G::Light,
+                "Pulls every pixel toward the image's mean grey: flat light, an overcast day, a washed-out screen.",
+            ),
+            Condition::Defocus => {
+                ("defocus", "Defocus", G::Blur, "Blurs the image as a lens out of focus does.")
+            }
+            Condition::MotionBlur => (
+                "motion_blur",
+                "Motion blur",
+                G::Blur,
+                "Smears the image along one direction, as a moving camera or subject does during the exposure.",
+            ),
+            Condition::SensorNoise => (
+                "sensor_noise",
+                "Sensor noise",
+                G::Noise,
+                "Adds grain to every pixel and channel, as a small or hot sensor does.",
+            ),
+            Condition::Haze => (
+                "haze",
+                "Haze",
+                G::Medium,
+                "Scatters light: blends the scene toward a bright veil and softens detail, as fog, smoke or murky water do.",
+            ),
+            Condition::ColorCast => (
+                "color_cast",
+                "Colour cast",
+                G::Medium,
+                "Absorbs red and tints the scene blue-green, as water does with depth (or tinted light).",
+            ),
+            Condition::Jpeg => (
+                "jpeg",
+                "JPEG compression",
+                G::Digital,
+                "Re-encodes the image as a low-quality JPEG, with the blocks and smeared colour of strong compression.",
+            ),
+            Condition::LowResolution => (
+                "low_resolution",
+                "Low resolution",
+                G::Digital,
+                "Downscales the image and scales it back up, so fine detail is lost: a cheap camera, a digital zoom.",
+            ),
+            Condition::Distance => (
+                "distance",
+                "Distance",
+                G::Geometry,
+                "Shrinks the whole scene onto a canvas of the same size, so every object is smaller, as if seen from farther away; the true boxes move with it.",
+            ),
+            Condition::Occlusion => (
+                "occlusion",
+                "Occlusion",
+                G::Geometry,
+                "Covers part of every object with a flat patch, as something in front of it would; the true boxes stay.",
+            ),
+        }
+    }
+
     /// The stable id, e.g. `low_light` ([`folo_api::BenchCondition::id`]).
     pub fn id(self) -> &'static str {
-        match self {
-            Condition::LowLight => "low_light",
-            Condition::Overexposure => "overexposure",
-            Condition::LowContrast => "low_contrast",
-            Condition::Defocus => "defocus",
-            Condition::MotionBlur => "motion_blur",
-            Condition::SensorNoise => "sensor_noise",
-            Condition::Haze => "haze",
-            Condition::ColorCast => "color_cast",
-            Condition::Jpeg => "jpeg",
-            Condition::LowResolution => "low_resolution",
-            Condition::Distance => "distance",
-            Condition::Occlusion => "occlusion",
-        }
+        self.meta().0
     }
 
     /// The condition with this id (exact, case-sensitive); `None` for anything else.
@@ -50,78 +113,17 @@ impl Condition {
 
     /// The display name, e.g. `Low light`.
     pub fn name(self) -> &'static str {
-        match self {
-            Condition::LowLight => "Low light",
-            Condition::Overexposure => "Overexposure",
-            Condition::LowContrast => "Low contrast",
-            Condition::Defocus => "Defocus",
-            Condition::MotionBlur => "Motion blur",
-            Condition::SensorNoise => "Sensor noise",
-            Condition::Haze => "Haze",
-            Condition::ColorCast => "Colour cast",
-            Condition::Jpeg => "JPEG compression",
-            Condition::LowResolution => "Low resolution",
-            Condition::Distance => "Distance",
-            Condition::Occlusion => "Occlusion",
-        }
+        self.meta().1
     }
 
     /// What kind of trouble it is.
     pub fn group(self) -> BenchConditionGroup {
-        use BenchConditionGroup as G;
-        match self {
-            Condition::LowLight | Condition::Overexposure | Condition::LowContrast => G::Light,
-            Condition::Defocus | Condition::MotionBlur => G::Blur,
-            Condition::SensorNoise => G::Noise,
-            Condition::Haze | Condition::ColorCast => G::Medium,
-            Condition::Jpeg | Condition::LowResolution => G::Digital,
-            Condition::Distance | Condition::Occlusion => G::Geometry,
-        }
+        self.meta().2
     }
 
     /// What it does to an image and what it stands for, in a sentence, for users.
     pub fn description(self) -> &'static str {
-        match self {
-            Condition::LowLight => {
-                "Darkens the scene as a short exposure does and adds the sensor noise that comes with it: dusk, \
-                 indoors, night."
-            }
-            Condition::Overexposure => {
-                "Brightens the scene as a long exposure does, clipping highlights to white: glare, a bright sky, a \
-                 flash too close."
-            }
-            Condition::LowContrast => {
-                "Pulls every pixel toward the image's mean grey: flat light, an overcast day, a washed-out screen."
-            }
-            Condition::Defocus => "Blurs the image as a lens out of focus does.",
-            Condition::MotionBlur => {
-                "Smears the image along one direction, as a moving camera or subject does during the exposure."
-            }
-            Condition::SensorNoise => "Adds grain to every pixel and channel, as a small or hot sensor does.",
-            Condition::Haze => {
-                "Scatters light: blends the scene toward a bright veil and softens detail, as fog, smoke or murky \
-                 water do."
-            }
-            Condition::ColorCast => {
-                "Absorbs red and tints the scene blue-green, as water does with depth (or tinted light)."
-            }
-            Condition::Jpeg => {
-                "Re-encodes the image as a low-quality JPEG, with the blocks and smeared colour of strong \
-                 compression."
-            }
-            Condition::LowResolution => {
-                "Downscales the image and scales it back up, so fine detail is lost: a cheap camera, a digital \
-                 zoom."
-            }
-            Condition::Distance => {
-                "Shrinks the whole scene onto a canvas of the same size, so every object is smaller, as if seen \
-                 from farther away; the true boxes move with it."
-            }
-            Condition::Occlusion => {
-                "Covers part of every object with a flat patch, as something in front of it would; the true boxes \
-                 stay."
-            }
-        }
+        self.meta().3
     }
 
     /// The condition as the catalog lists it.

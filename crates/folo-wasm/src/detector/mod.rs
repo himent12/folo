@@ -77,18 +77,18 @@ pub(crate) enum BatchError {
 impl BatchError {
     fn into_string(self) -> String {
         match self {
-            BatchError::Oom(s) | BatchError::Other(s) => s,
+            Self::Oom(s) | Self::Other(s) => s,
         }
     }
 
     fn from_vision(e: folo_vision::Error) -> Self {
         let is_oom = e.is_gpu_out_of_memory()
             || matches!(&e, folo_vision::Error::Core(ce) | folo_vision::Error::Nn(folo_nn::Error::Core(ce)) if is_core_gpu_oom(ce));
-        if is_oom { BatchError::Oom(e.to_string()) } else { BatchError::Other(e.to_string()) }
+        if is_oom { Self::Oom(e.to_string()) } else { Self::Other(e.to_string()) }
     }
 
     fn from_core(e: folo_core::Error) -> Self {
-        if is_core_gpu_oom(&e) { BatchError::Oom(e.to_string()) } else { BatchError::Other(e.to_string()) }
+        if is_core_gpu_oom(&e) { Self::Oom(e.to_string()) } else { Self::Other(e.to_string()) }
     }
 }
 
@@ -96,13 +96,9 @@ impl BatchError {
 pub struct Detector {
     // Only `set_config` needs `&mut`; no borrow is held across an await, so concurrent `detect` calls are fine.
     predictor: RefCell<Predictor>,
-    /// Immutable baseline config from `load` so concurrent `detect` / `detect_tta` calls never observe transient
-    /// `imgsz` changes from another in-flight call.
     base_cfg: PredictConfig,
     anchors: RefCell<Option<CachedAnchors>>,
-    /// Reusable synchronous scratch buffers (never borrowed across `.await`).
     pub(crate) scratch: RefCell<RgbaScratch>,
-    /// Reusable RGBA input buffer for JS→WASM pixel copies across repeated frames.
     rgba_pool: RefCell<Vec<u8>>,
     backend: Backend,
     gpu: Option<GpuContext>,
@@ -119,15 +115,56 @@ pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// The fused eval-mode detector (`folo-*` or `folo2-*`) of `file` on the CPU (fusing never needs a device
-/// readback this way).
+/// Accumulates preprocess, inference, and postprocess milliseconds across batches/views/tiles.
+#[derive(Default)]
+pub(crate) struct TimingAcc {
+    pub(crate) pre: f64,
+    pub(crate) inf: f64,
+    pub(crate) post: f64,
+}
+
+impl TimingAcc {
+    pub(crate) fn add(&mut self, t: Timing) {
+        self.pre += t.preprocess_ms;
+        self.inf += t.inference_ms;
+        self.post += t.postprocess_ms;
+    }
+
+    pub(crate) fn finish(self) -> Timing {
+        Timing::new(self.pre, self.inf, self.post)
+    }
+}
+
+pub(crate) fn keep_larger(slot: &mut Vec<u8>, buf: Vec<u8>) {
+    if buf.capacity() > slot.capacity() {
+        *slot = buf;
+    }
+}
+
+/// RAII guard borrowing `Detector.scratch.rgba_work` and returning the larger buffer on drop.
+pub(crate) struct PooledRgbaWork<'a> {
+    detector: &'a Detector,
+    pub(crate) buf: Vec<u8>,
+}
+
+impl<'a> PooledRgbaWork<'a> {
+    pub(crate) fn take(detector: &'a Detector) -> Self {
+        Self { detector, buf: std::mem::take(&mut detector.scratch.borrow_mut().rgba_work) }
+    }
+}
+
+impl Drop for PooledRgbaWork<'_> {
+    fn drop(&mut self) {
+        keep_larger(&mut self.detector.scratch.borrow_mut().rgba_work, std::mem::take(&mut self.buf));
+    }
+}
+
 fn cpu_model(file: &ModelFile) -> Result<VisionDetector, String> {
     let (mut model, _) = VisionDetector::from_file(file, Purpose::Inference).map_err(err)?;
     model.fuse().map_err(err)?;
     Ok(model)
 }
 
-/// Validate that `imgsz` is a valid stride-32 inference size (`32..=8192`).
 fn validate_imgsz(imgsz: u32) -> Result<(), String> {
     if imgsz == 0 || !imgsz.is_multiple_of(32) || imgsz > 8192 {
         return Err(format!("imgsz must be a multiple of 32 in 32..=8192, got {imgsz}"));
@@ -135,13 +172,11 @@ fn validate_imgsz(imgsz: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate per-call detection thresholds (`conf`, `iou`, `max_det`).
 pub(crate) fn validate_detect_params(conf: f32, iou: f32, max_det: usize) -> Result<(), String> {
-    if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
-        return Err(format!("conf must be finite and in 0..=1, got {conf}"));
-    }
-    if !iou.is_finite() || !(0.0..=1.0).contains(&iou) {
-        return Err(format!("iou must be finite and in 0..=1, got {iou}"));
+    for (name, v) in [("conf", conf), ("iou", iou)] {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(format!("{name} must be finite and in 0..=1, got {v}"));
+        }
     }
     if max_det == 0 {
         return Err("max_det must be at least 1".into());
@@ -149,8 +184,7 @@ pub(crate) fn validate_detect_params(conf: f32, iou: f32, max_det: usize) -> Res
     Ok(())
 }
 
-/// RAII guard returning a borrowed RGB staging buffer to `Detector`'s scratch pool on drop (even across `.await`
-/// or early `?` returns), keeping the larger allocation if concurrent calls finish out of order.
+/// RAII guard returning a borrowed RGB staging buffer to `Detector`'s scratch pool on drop.
 pub(crate) struct PooledRgb<'a> {
     detector: &'a Detector,
     img: Option<Image>,
@@ -169,8 +203,6 @@ impl<'a> PooledRgb<'a> {
         self.img.as_ref().expect("PooledRgb image present until drop")
     }
 
-    /// Take ownership of the pooled `Image` (caller is responsible for returning `img.data` via
-    /// [`Detector::return_rgb_buffer`]).
     pub(crate) fn into_image(mut self) -> Image {
         self.img.take().expect("PooledRgb image present until taken")
     }
@@ -221,56 +253,54 @@ impl Detector {
         let (predictor, precision_fallback) = match opts.precision {
             Some(Precision::Int8) => {
                 let model = VisionDetector::from_file_int8(&file).map_err(err)?;
-                let predictor = Predictor::from_detector(model, cfg.clone()).map_err(err)?;
-                (predictor, None)
+                (Predictor::from_detector(model, cfg.clone()).map_err(err)?, None)
             }
             None if has_quant => match VisionDetector::from_file_int8(&file) {
-                Ok(model) => {
-                    let predictor = Predictor::from_detector(model, cfg.clone()).map_err(err)?;
-                    (predictor, None)
-                }
-                Err(e) => {
-                    let predictor = Predictor::from_detector_with_precision(
+                Ok(model) => (Predictor::from_detector(model, cfg.clone()).map_err(err)?, None),
+                Err(e) => (
+                    Predictor::from_detector_with_precision(
                         cpu_model(&file)?,
                         cfg.clone(),
                         VisionPrecision::F32,
                     )
-                    .map_err(err)?;
-                    (predictor, Some(format!("int8 calibration unavailable ({e}); running in f32")))
-                }
+                    .map_err(err)?,
+                    Some(format!("int8 calibration unavailable ({e}); running in f32")),
+                ),
             },
-            Some(Precision::F16) => {
-                let predictor = Predictor::from_detector_with_precision(
-                    cpu_model(&file)?,
-                    cfg.clone(),
-                    VisionPrecision::F16,
+            p => {
+                let vp = if p == Some(Precision::F16) { VisionPrecision::F16 } else { VisionPrecision::F32 };
+                (
+                    Predictor::from_detector_with_precision(cpu_model(&file)?, cfg.clone(), vp)
+                        .map_err(err)?,
+                    None,
                 )
-                .map_err(err)?;
-                (predictor, None)
-            }
-            Some(Precision::F32) | None => {
-                let predictor = Predictor::from_detector_with_precision(
-                    cpu_model(&file)?,
-                    cfg.clone(),
-                    VisionPrecision::F32,
-                )
-                .map_err(err)?;
-                (predictor, None)
             }
         };
 
-        Ok(Detector {
+        Ok(Self::from_parts(predictor, cfg, Backend::Cpu, None, model_id, fallback, precision_fallback))
+    }
+
+    fn from_parts(
+        predictor: Predictor,
+        base_cfg: PredictConfig,
+        backend: Backend,
+        gpu: Option<GpuContext>,
+        model_id: String,
+        fallback: Option<String>,
+        precision_fallback: Option<String>,
+    ) -> Self {
+        Detector {
             predictor: RefCell::new(predictor),
-            base_cfg: cfg,
+            base_cfg,
             anchors: RefCell::new(None),
             scratch: RefCell::new(RgbaScratch::default()),
             rgba_pool: RefCell::new(Vec::new()),
-            backend: Backend::Cpu,
-            gpu: None,
+            backend,
+            gpu,
             model_id,
             fallback,
             precision_fallback,
-        })
+        }
     }
 
     async fn load_gpu(
@@ -286,18 +316,15 @@ impl Detector {
         model.to_device(device).map_err(err)?;
         let predictor =
             Predictor::from_detector_with_precision(model, cfg.clone(), precision).map_err(err)?;
-        let d = Detector {
-            predictor: RefCell::new(predictor),
-            base_cfg: cfg.clone(),
-            anchors: RefCell::new(None),
-            scratch: RefCell::new(RgbaScratch::default()),
-            rgba_pool: RefCell::new(Vec::new()),
-            backend: Backend::Webgpu,
-            gpu: Some(ctx),
-            model_id: model_id.to_string(),
-            fallback: None,
+        let d = Self::from_parts(
+            predictor,
+            cfg.clone(),
+            Backend::Webgpu,
+            Some(ctx),
+            model_id.to_string(),
+            None,
             precision_fallback,
-        };
+        );
         // One pass on a small gray image, letterboxed to the configured size like any input, compiles the
         // kernels a real call needs (so the first `detect` is fast) and surfaces shader or device errors now,
         // so `auto` can still fall back to the CPU.
@@ -317,18 +344,12 @@ impl Detector {
 
     /// Return a previously taken RGBA byte buffer to the pool, retaining the larger backing capacity.
     pub(crate) fn return_rgba_buffer(&self, buf: Vec<u8>) {
-        let mut slot = self.rgba_pool.borrow_mut();
-        if buf.capacity() > slot.capacity() {
-            *slot = buf;
-        }
+        keep_larger(&mut self.rgba_pool.borrow_mut(), buf);
     }
 
     /// Return a previously taken RGB staging buffer to the scratch pool, retaining the larger backing capacity.
     pub(crate) fn return_rgb_buffer(&self, buf: Vec<u8>) {
-        let mut scratch = self.scratch.borrow_mut();
-        if buf.capacity() > scratch.rgb.capacity() {
-            scratch.rgb = buf;
-        }
+        keep_larger(&mut self.scratch.borrow_mut().rgb, buf);
     }
 
     /// The backend in use.
@@ -511,24 +532,23 @@ impl Detector {
 
         let p = self.predictor.borrow();
         let det = p.detector();
-        let (raw_dets, inf, post) = if let Some(model) = det.as_v1()
-            && model.candidates_first_applies(Device::Cpu, nms)
+        macro_rules! run_cands {
+            ($model:expr) => {{
+                let t1 = Instant::now();
+                let cands = $model.predict_candidates(&input, nms).map_err(err)?;
+                let inf = ms(t1);
+                let t2 = Instant::now();
+                ($model.finish_candidates(&cands[0], nms), inf, ms(t2))
+            }};
+        }
+        let (raw_dets, inf, post) = if let Some(m) = det.as_v1()
+            && m.candidates_first_applies(Device::Cpu, nms)
         {
-            let t1 = Instant::now();
-            let cands = model.predict_candidates(&input, nms).map_err(err)?;
-            let inf = ms(t1);
-            let t2 = Instant::now();
-            let dets = model.finish_candidates(&cands[0], nms);
-            (dets, inf, ms(t2))
-        } else if let Some(model) = det.as_v2()
-            && model.candidates_first_applies(Device::Cpu, nms)
+            run_cands!(m)
+        } else if let Some(m) = det.as_v2()
+            && m.candidates_first_applies(Device::Cpu, nms)
         {
-            let t1 = Instant::now();
-            let cands = model.predict_candidates(&input, nms).map_err(err)?;
-            let inf = ms(t1);
-            let t2 = Instant::now();
-            let dets = model.finish_candidates(&cands[0], nms);
-            (dets, inf, ms(t2))
+            run_cands!(m)
         } else {
             let t1 = Instant::now();
             let out = {
@@ -592,20 +612,17 @@ impl Detector {
         };
 
         // Prefer device-side candidate extraction when no `iou_raw` score-fusion branch is active (~28 KiB/img
-        // instead of ~2.8 MiB/img for the dense head). Models with FOLO v2 `iou_head` decode on device and
-        // download both `dec` and `iou_raw` asynchronously before applying `fuse_cls_iou_scores`.
-        let gpu_cands = if det_out.iou_raw.is_none() {
-            self.try_gpu_candidates(ctx, &det_out.head, canvas, nms)?
-        } else {
-            None
+        // instead of ~2.8 MiB/img for the dense head).
+        let gpu_cands = match det_out.iou_raw {
+            None => self.try_gpu_candidates(ctx, &det_out.head, canvas, nms)?,
+            Some(_) => None,
         };
         let (dets, inf, t2) = match gpu_cands {
             Some((cands_tensor, mode, b, a)) => {
                 drop(det_out);
                 let records = download_candidate_records_batch(ctx, &cands_tensor, b, a).await?;
-                let inf = ms(t1);
-                let t2 = Instant::now();
-                let raw_dets: Vec<Vec<Detection>> = records
+                let (inf, t2) = (ms(t1), Instant::now());
+                let raw_dets = records
                     .into_iter()
                     .map(|r| {
                         let cands = candidates_of_records(&r);
@@ -615,16 +632,14 @@ impl Detector {
                         }
                     })
                     .collect();
-                let p = self.predictor.borrow();
-                (p.finish_detections(&batch, raw_dets), inf, t2)
+                (self.predictor.borrow().finish_detections(&batch, raw_dets), inf, t2)
             }
             None => {
-                let nc = det_out.head.num_classes;
-                let b = det_out.head.batch();
-                let a = det_out.head.num_anchors();
+                let (nc, b, a) = (det_out.head.num_classes, det_out.head.batch(), det_out.head.num_anchors());
                 let dec = det_out.head.decoded_on_device().map_err(|e| BatchError::from_vision(e.into()))?;
-                let iou_f32 = match det_out.iou_raw {
-                    Some(iou) => {
+                let iou_f32 = det_out
+                    .iou_raw
+                    .map(|iou| -> Result<Tensor, BatchError> {
                         if iou.dims() != [b, 1, a] {
                             return Err(BatchError::Other(format!(
                                 "iou_raw {:?} does not match [{b}, 1, {a}]",
@@ -632,15 +647,13 @@ impl Detector {
                             )));
                         }
                         let _g = no_grad();
-                        let t = if iou.dtype() == DType::F32 {
-                            iou
+                        if iou.dtype() == DType::F32 {
+                            Ok(iou)
                         } else {
-                            iou.to_dtype(DType::F32).map_err(BatchError::from_core)?
-                        };
-                        Some(t)
-                    }
-                    None => None,
-                };
+                            iou.to_dtype(DType::F32).map_err(BatchError::from_core)
+                        }
+                    })
+                    .transpose()?;
                 drop(det_out.head);
                 let (host, iou_host) = match iou_f32 {
                     Some(iou) => {
@@ -648,13 +661,11 @@ impl Detector {
                             .await
                             .map_err(BatchError::from_core)?;
                         let iou_host = both.pop().expect("iou_raw download");
-                        let host = both.pop().expect("decoded head download");
-                        (host, Some(iou_host))
+                        (both.pop().expect("decoded head download"), Some(iou_host))
                     }
                     None => (folo_gpu::download_async(ctx, &dec).await.map_err(BatchError::from_core)?, None),
                 };
-                let inf = ms(t1);
-                let t2 = Instant::now();
+                let (inf, t2) = (ms(t1), Instant::now());
                 let all = host.to_vec::<f32>().map_err(BatchError::from_core)?;
                 let mut decoded = HeadOutput::split_decoded(&all, a, nc);
                 if let Some(iou_host) = iou_host {
@@ -673,18 +684,15 @@ impl Detector {
                 }
                 let p = self.predictor.borrow();
                 let mode = p.detector().head_mode();
-                let raw_dets: Vec<Vec<Detection>> =
+                let raw_dets =
                     decoded.into_iter().map(|(b, sc)| postprocess(&b, &sc, nc, nms, mode)).collect();
                 (p.finish_detections(&batch, raw_dets), inf, t2)
             }
         };
 
-        let post = ms(t2);
-        Ok((dets, Timing::new(pre, inf, post)))
+        Ok((dets, Timing::new(pre, inf, ms(t2))))
     }
 
-    /// Encodes device-side candidate extraction (`Tensor::detect_candidates`) if supported, reusing a cached
-    /// `[3, A]` anchors tensor for repeated frames of the same canvas size.
     fn try_gpu_candidates(
         &self,
         _ctx: &GpuContext,
@@ -695,42 +703,35 @@ impl Detector {
         let _g = no_grad();
         let (b, a, nc, rm) = (out.batch(), out.num_anchors(), out.num_classes, out.reg_max);
         if b == 0
-            || out.box_raw.dims() != [b, 4 * rm, a]
-            || out.cls_raw.dims() != [b, nc, a]
             || a == 0
             || nc == 0
+            || out.box_raw.dims() != [b, 4 * rm, a]
+            || out.cls_raw.dims() != [b, nc, a]
         {
             return Ok(None);
         }
-        let dev = out.box_raw.device();
-        let anchors = self.gpu_anchors(out, canvas, dev)?;
+        let anchors = self.gpu_anchors(out, canvas, out.box_raw.device())?;
         let params = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(out.mode) };
-        let Some(cands) = Tensor::detect_candidates(&out.box_raw, &out.cls_raw, &anchors, &params)
-            .map_err(BatchError::from_core)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((cands, out.mode, b, a)))
+        let cands = Tensor::detect_candidates(&out.box_raw, &out.cls_raw, &anchors, &params)
+            .map_err(BatchError::from_core)?;
+        Ok(cands.map(|c| (c, out.mode, b, a)))
     }
 
-    /// Returns a cached `[3, A]` device anchors tensor for `canvas`, uploading it once per canvas shape.
     fn gpu_anchors(&self, out: &HeadOutput, canvas: [usize; 2], dev: Device) -> Result<Tensor, BatchError> {
         let a = out.num_anchors();
-        if let Some(cached) = self.anchors.borrow().as_ref()
-            && cached.canvas == canvas
-            && cached.num_anchors == a
-            && cached.tensor.device() == dev
+        if let Some(c) = self.anchors.borrow().as_ref()
+            && c.canvas == canvas
+            && c.num_anchors == a
+            && c.tensor.device() == dev
         {
-            return Ok(cached.tensor.clone());
+            return Ok(c.tensor.clone());
         }
         let mut v = Vec::with_capacity(3 * a);
         v.extend(out.anchors.points.iter().map(|p| p[0]));
         v.extend(out.anchors.points.iter().map(|p| p[1]));
         v.extend_from_slice(&out.anchors.strides);
-        let tensor = Tensor::from_vec(v, [3, a])
-            .map_err(BatchError::from_core)?
-            .to_device(dev)
-            .map_err(BatchError::from_core)?;
+        let tensor =
+            Tensor::from_vec(v, [3, a]).and_then(|t| t.to_device(dev)).map_err(BatchError::from_core)?;
         *self.anchors.borrow_mut() = Some(CachedAnchors { canvas, num_anchors: a, tensor: tensor.clone() });
         Ok(tensor)
     }
@@ -748,14 +749,12 @@ where
 {
     let mut pending: VecDeque<&'a [T]> = VecDeque::from([items]);
     let mut all = Vec::with_capacity(items.len());
-    let (mut pre, mut inf, mut post) = (0.0f64, 0.0f64, 0.0f64);
+    let mut timing = TimingAcc::default();
     while let Some(chunk) = pending.pop_front() {
         match run_chunk(chunk).await {
             Ok((out, t)) => {
                 all.extend(out);
-                pre += t.preprocess_ms;
-                inf += t.inference_ms;
-                post += t.postprocess_ms;
+                timing.add(t);
             }
             Err(BatchError::Oom(_)) if chunk.len() > 1 => {
                 let mid = chunk.len() / 2;
@@ -765,28 +764,21 @@ where
             Err(e) => return Err(e.into_string()),
         }
     }
-    Ok((all, Timing::new(pre, inf, post)))
+    Ok((all, timing.finish()))
 }
 
-/// Whether a `folo_core::Error` from `wgpu` indicates an out-of-memory or device buffer-limit failure
-/// (`GpuError::Limit` / `HeadroomBlocker` / WebGPU OOM) suitable for chunk halving.
 fn is_core_gpu_oom(e: &folo_core::Error) -> bool {
-    let folo_core::Error::Backend { backend: "wgpu", msg } = e else {
-        return false;
-    };
-    is_wgpu_oom_or_limit_msg(msg)
-}
-
-fn is_wgpu_oom_or_limit_msg(msg: &str) -> bool {
-    if msg.contains("exceeds max_storage_buffer_binding_size")
-        || msg.contains("exceeds max_buffer_size")
-        || msg.contains("exceeds estimated remaining VRAM")
-        || msg.contains("bytes exceeds the device limit")
-    {
-        return true;
+    let folo_core::Error::Backend { backend: "wgpu", msg } = e else { return false };
+    const PATTERNS: [&str; 4] = [
+        "exceeds max_storage_buffer_binding_size",
+        "exceeds max_buffer_size",
+        "exceeds estimated remaining VRAM",
+        "bytes exceeds the device limit",
+    ];
+    PATTERNS.iter().any(|p| msg.contains(p)) || {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("out of memory") || lower.contains("outofmemory")
     }
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("out of memory") || lower.contains("outofmemory")
 }
 
 /// Downloads the compacted `[B, 1 + 7 * A]` candidate buffer asynchronously: one readback of the counts plus up
@@ -803,8 +795,7 @@ async fn download_candidate_records_batch(
     let head_view = cands.narrow(1, 0, stride).map_err(BatchError::from_core)?;
     let head = folo_gpu::download_async(ctx, &head_view)
         .await
-        .map_err(BatchError::from_core)?
-        .to_vec::<u32>()
+        .and_then(|t| t.to_vec::<u32>())
         .map_err(BatchError::from_core)?;
     if head.len() != b * stride {
         return Err(BatchError::Other(format!(
@@ -814,8 +805,7 @@ async fn download_candidate_records_batch(
         )));
     }
     let mut records: Vec<Option<Vec<u32>>> = Vec::with_capacity(b);
-    let mut overflow_indices: Vec<usize> = Vec::new();
-    let mut overflow_views: Vec<Tensor> = Vec::new();
+    let (mut overflow_indices, mut overflow_views) = (Vec::new(), Vec::new());
     for (i, row) in head.chunks_exact(stride).enumerate() {
         let n = row[0] as usize;
         if n > a {
@@ -824,11 +814,8 @@ async fn download_candidate_records_batch(
         if n <= cap {
             records.push(Some(row[1..1 + W * n].to_vec()));
         } else {
-            let full_view = cands
-                .narrow(0, i, 1)
-                .map_err(BatchError::from_core)?
-                .narrow(1, 1, W * n)
-                .map_err(BatchError::from_core)?;
+            let full_view =
+                cands.narrow(0, i, 1).and_then(|t| t.narrow(1, 1, W * n)).map_err(BatchError::from_core)?;
             overflow_indices.push(i);
             overflow_views.push(full_view);
             records.push(None);
@@ -844,7 +831,6 @@ async fn download_candidate_records_batch(
     Ok(records.into_iter().map(|r| r.expect("populated record row")).collect())
 }
 
-/// Parses `DETECT_RECORD_WORDS`-word device candidate records and sorts by anchor (NMS tie-break order).
 fn candidates_of_records(r: &[u32]) -> Vec<Candidate> {
     let mut c: Vec<Candidate> = r
         .as_chunks::<DETECT_RECORD_WORDS>()

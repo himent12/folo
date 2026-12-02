@@ -11,13 +11,19 @@
 //!   [`folo_vision::tta::merge_tta_detections`].
 
 use folo_data::Image;
-use folo_vision::Timing;
 use folo_vision::nms::Detection;
 use folo_vision::tta::{merge_tta_detections, unflip_xyxy_h};
 
 use crate::simd::flip_rgba_h;
 
-use super::{DetectResult, Detector, Instant, PooledRgb, TtaDetectOptions, err, ms, validate_rgba};
+use super::{
+    DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAcc, TtaDetectOptions, err, ms,
+    validate_rgba,
+};
+
+fn extend_unflipped(dets: Vec<Detection>, width: u32, out: &mut Vec<Detection>) {
+    out.extend(dets.into_iter().map(|d| Detection { bbox: unflip_xyxy_h(d.bbox, width), ..d }));
+}
 
 /// Owns the WebGPU TTA view slice (`[orig]` or `[orig, flipped]`) without cloning `orig`, returning `orig`'s RGB
 /// buffer to `Detector`'s scratch pool on drop.
@@ -79,94 +85,65 @@ impl Detector {
             return self.detect_single_with_cfg(rgba, width, height, &single_cfg, &nms, t0).await;
         }
 
-        let mut pre_ms = 0.0f64;
-        let mut inf_ms = 0.0f64;
-        let mut post_ms = 0.0f64;
+        let mut timing = TimingAcc::default();
         let mut all_dets: Vec<Detection> = Vec::new();
 
         if let Some(ctx) = &self.gpu {
             let t_rgb = Instant::now();
             let pooled = PooledRgb::new(self, rgba, width, height)?;
             let views = PooledTtaViews::new(pooled, self, tta_cfg.hflip);
-            pre_ms += ms(t_rgb);
+            timing.pre += ms(t_rgb);
 
             for &imgsz in &imgszs {
                 let scale_cfg = self.predict_config(opts.conf, opts.iou, opts.max_det, imgsz)?;
-                let (mut preds, timing) =
-                    self.detect_gpu_batch(ctx, views.as_slice(), &scale_cfg, &nms).await?;
-                pre_ms += timing.preprocess_ms;
-                inf_ms += timing.inference_ms;
-                post_ms += timing.postprocess_ms;
+                let (mut preds, t) = self.detect_gpu_batch(ctx, views.as_slice(), &scale_cfg, &nms).await?;
+                timing.add(t);
 
                 let t_collect = Instant::now();
                 if tta_cfg.hflip {
                     let flip_dets = preds.pop().expect("two views in, two out");
                     let orig_dets = preds.pop().expect("two views in, two out");
                     all_dets.extend(orig_dets);
-                    all_dets.extend(
-                        flip_dets.into_iter().map(|d| Detection { bbox: unflip_xyxy_h(d.bbox, width), ..d }),
-                    );
+                    extend_unflipped(flip_dets, width, &mut all_dets);
                 } else {
                     all_dets.extend(preds.pop().expect("one view in, one out"));
                 }
-                post_ms += ms(t_collect);
+                timing.post += ms(t_collect);
             }
         } else {
             // Direct CPU RGBA path: reuse `scratch.rgba_work` for the horizontally flipped RGBA image.
-            let mut flipped_rgba = if tta_cfg.hflip {
+            let flipped_rgba = tta_cfg.hflip.then(|| {
                 let t_flip = Instant::now();
-                let mut buf = std::mem::take(&mut self.scratch.borrow_mut().rgba_work);
-                flip_rgba_h(rgba, width, height, &mut buf);
-                pre_ms += ms(t_flip);
-                Some(buf)
-            } else {
-                None
-            };
+                let mut work = PooledRgbaWork::take(self);
+                flip_rgba_h(rgba, width, height, &mut work.buf);
+                timing.pre += ms(t_flip);
+                work
+            });
 
-            let run = (|| -> Result<(), String> {
-                for &imgsz in &imgszs {
-                    let t_orig = Instant::now();
-                    let (orig_dets, timing) =
-                        self.detect_cpu_raw(rgba, width, height, imgsz, cfg.rect, &nms, t_orig)?;
-                    pre_ms += timing.preprocess_ms;
-                    inf_ms += timing.inference_ms;
-                    post_ms += timing.postprocess_ms;
-                    all_dets.extend(orig_dets);
+            for &imgsz in &imgszs {
+                let t_orig = Instant::now();
+                let (orig_dets, t) =
+                    self.detect_cpu_raw(rgba, width, height, imgsz, cfg.rect, &nms, t_orig)?;
+                timing.add(t);
+                all_dets.extend(orig_dets);
 
-                    if let Some(fl) = flipped_rgba.as_deref() {
-                        let t_fl = Instant::now();
-                        let (flip_dets, timing) =
-                            self.detect_cpu_raw(fl, width, height, imgsz, cfg.rect, &nms, t_fl)?;
-                        pre_ms += timing.preprocess_ms;
-                        inf_ms += timing.inference_ms;
-                        post_ms += timing.postprocess_ms;
-
-                        let t_unflip = Instant::now();
-                        all_dets.extend(
-                            flip_dets
-                                .into_iter()
-                                .map(|d| Detection { bbox: unflip_xyxy_h(d.bbox, width), ..d }),
-                        );
-                        post_ms += ms(t_unflip);
-                    }
-                }
-                Ok(())
-            })();
-
-            if let Some(buf) = flipped_rgba.take() {
-                let mut scratch = self.scratch.borrow_mut();
-                if buf.capacity() > scratch.rgba_work.capacity() {
-                    scratch.rgba_work = buf;
+                if let Some(fl) = &flipped_rgba {
+                    let t_fl = Instant::now();
+                    let (flip_dets, t) =
+                        self.detect_cpu_raw(&fl.buf, width, height, imgsz, cfg.rect, &nms, t_fl)?;
+                    timing.add(t);
+                    let t_unflip = Instant::now();
+                    extend_unflipped(flip_dets, width, &mut all_dets);
+                    timing.post += ms(t_unflip);
                 }
             }
-            run?;
         }
 
         let t_merge = Instant::now();
         let detections =
             merge_tta_detections(all_dets, width, height, &tta_cfg, cfg.iou, cfg.max_det).map_err(err)?;
-        post_ms += ms(t_merge);
+        timing.post += ms(t_merge);
 
-        Ok(self.build_result(width, height, detections, Timing::new(pre_ms, inf_ms, post_ms)))
+        Ok(self.build_result(width, height, detections, timing.finish()))
     }
 }

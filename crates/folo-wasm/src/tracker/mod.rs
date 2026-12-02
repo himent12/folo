@@ -337,13 +337,12 @@ impl Tracker {
     }
 
     fn class_name(&self, class_id: u32) -> String {
-        if let Some(name) = self.configured_classes.get(class_id as usize).filter(|s| !s.is_empty()) {
-            return name.clone();
-        }
-        if let Some(name) = self.seen_names.get(&class_id) {
-            return name.clone();
-        }
-        format!("class{class_id}")
+        self.configured_classes
+            .get(class_id as usize)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.seen_names.get(&class_id))
+            .cloned()
+            .unwrap_or_else(|| format!("class{class_id}"))
     }
 }
 
