@@ -6,7 +6,6 @@ use std::fmt;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// Upper bound on the loopback check.
 pub const DEADLINE: Duration = Duration::from_millis(100);
 
 /// Blocking loopback TCP socket established by [`check`], reused by the health probe.
@@ -37,7 +36,6 @@ impl ureq::unversioned::transport::ShutdownHandle for ConnectedStream {
     }
 }
 
-/// Outcome of [`check`].
 #[derive(Debug)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum Found {
@@ -50,19 +48,16 @@ impl Found {
     pub fn is_nothing(&self) -> bool {
         matches!(self, Found::Nothing)
     }
-
     #[cfg(all(test, windows))]
     pub fn is_listener(&self) -> bool {
         matches!(self, Found::Listener(_))
     }
-
     #[cfg(test)]
     pub fn is_unsure(&self) -> bool {
         matches!(self, Found::Unsure)
     }
 }
 
-/// Probe loopback addresses of `url` directly within [`DEADLINE`] (Windows only; `Unsure` elsewhere).
 pub fn check(url: &str) -> Found {
     check_within(url, DEADLINE)
 }
@@ -120,7 +115,6 @@ fn connect_all(addrs: &[SocketAddr], deadline: Instant, now: &dyn Fn() -> Instan
     wait(wsa, states, deadline, now)
 }
 
-/// Switches a connected Winsock socket to blocking mode; `wsa` precedes `s` so the socket closes first.
 #[cfg(windows)]
 fn into_connected(wsa: win::Wsa, s: win::Socket) -> Option<ConnectedStream> {
     use std::os::windows::io::FromRawSocket;
@@ -132,8 +126,7 @@ fn into_connected(wsa: win::Wsa, s: win::Socket) -> Option<ConnectedStream> {
         return None;
     }
     // SAFETY: live blocking TCP socket transferred to TcpStream (dropped before `_wsa`).
-    let stream = unsafe { TcpStream::from_raw_socket(s.into_raw() as u64) };
-    Some(ConnectedStream { stream, _wsa: wsa })
+    Some(ConnectedStream { stream: unsafe { TcpStream::from_raw_socket(s.into_raw() as u64) }, _wsa: wsa })
 }
 
 #[cfg(windows)]
@@ -141,7 +134,6 @@ fn find_pending(states: &mut [AddrState], raw: usize) -> Option<&mut AddrState> 
     states.iter_mut().find(|st| matches!(st, AddrState::Pending(s) if s.0 == raw))
 }
 
-/// Wait on non-blocking connections in resolver order; `wsa` precedes `states` so sockets drop first.
 #[cfg(windows)]
 fn wait(wsa: win::Wsa, mut states: Vec<AddrState>, deadline: Instant, now: &dyn Fn() -> Instant) -> Found {
     use windows_sys::Win32::Networking::WinSock::{
@@ -174,8 +166,7 @@ fn wait(wsa: win::Wsa, mut states: Vec<AddrState>, deadline: Instant, now: &dyn 
                 count += 1;
             }
         }
-        connected.fd_count = count as u32;
-        failed.fd_count = count as u32;
+        (connected.fd_count, failed.fd_count) = (count as u32, count as u32);
         let micros = left.as_micros().max(1);
         let tv = TIMEVAL { tv_sec: (micros / 1_000_000) as i32, tv_usec: (micros % 1_000_000) as i32 };
         // SAFETY: sets contain only our live sockets and outlive `select`; first arg is ignored on Winsock.
@@ -219,7 +210,6 @@ fn connect_all(_addrs: &[SocketAddr], _deadline: Instant, _now: &dyn Fn() -> Ins
 mod win {
     use std::net::SocketAddr;
     use std::time::Instant;
-
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_TCP, SIO_TCP_INITIAL_RTO, SOCK_STREAM, SOCKADDR,
         SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, TCP_INITIAL_RTO_PARAMETERS, WSACleanup, WSADATA,
@@ -228,31 +218,26 @@ mod win {
     };
 
     pub struct Wsa(());
-
     impl Wsa {
         pub fn start() -> Option<Wsa> {
-            Wsa::start_version(0x0202)
+            Self::start_version(0x0202)
         }
-
         pub fn start_version(version: u16) -> Option<Wsa> {
             // SAFETY: `data` is a writable WSADATA; guard is only constructed on success.
             let ok = unsafe {
                 let mut data: WSADATA = std::mem::zeroed();
                 WSAStartup(version, &mut data) == 0
             };
-            if ok { Some(Wsa(())) } else { None }
+            ok.then(|| Wsa(()))
         }
     }
-
     impl Drop for Wsa {
         fn drop(&mut self) {
-            // SAFETY: matches successful `WSAStartup` in `start_version`.
             unsafe { WSACleanup() };
         }
     }
 
     pub struct Socket(pub SOCKET);
-
     impl Socket {
         pub fn into_raw(self) -> SOCKET {
             let s = self.0;
@@ -260,10 +245,8 @@ mod win {
             s
         }
     }
-
     impl Drop for Socket {
         fn drop(&mut self) {
-            // SAFETY: owned socket, closed only here.
             unsafe { closesocket(self.0) };
         }
     }
@@ -273,29 +256,23 @@ mod win {
         v6: SOCKADDR_IN6,
         pub family: u16,
     }
-
     impl Addr {
         pub fn new(addr: &SocketAddr) -> Addr {
             let mut a = Addr { v4: SOCKADDR_IN::default(), v6: SOCKADDR_IN6::default(), family: 0 };
             match addr {
                 SocketAddr::V4(v4) => {
-                    a.family = AF_INET;
-                    a.v4.sin_family = AF_INET;
-                    a.v4.sin_port = v4.port().to_be();
+                    (a.family, a.v4.sin_family, a.v4.sin_port) = (AF_INET, AF_INET, v4.port().to_be());
                     a.v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
                 }
                 SocketAddr::V6(v6) => {
-                    a.family = AF_INET6;
-                    a.v6.sin6_family = AF_INET6;
-                    a.v6.sin6_port = v6.port().to_be();
-                    a.v6.sin6_flowinfo = v6.flowinfo();
+                    (a.family, a.v6.sin6_family, a.v6.sin6_port, a.v6.sin6_flowinfo) =
+                        (AF_INET6, AF_INET6, v6.port().to_be(), v6.flowinfo());
                     a.v6.sin6_addr.u.Byte = v6.ip().octets();
                     a.v6.Anonymous.sin6_scope_id = v6.scope_id();
                 }
             }
             a
         }
-
         pub fn raw(&self) -> (*const SOCKADDR, i32) {
             if self.family == AF_INET {
                 ((&self.v4 as *const SOCKADDR_IN).cast(), size_of::<SOCKADDR_IN>() as i32)
@@ -306,7 +283,6 @@ mod win {
     }
 
     pub fn tcp_socket(addr: &Addr) -> Option<Socket> {
-        // SAFETY: plain socket call; `if`, not `then_some`, so INVALID_SOCKET is never dropped via closesocket.
         let s = unsafe { socket(i32::from(addr.family), SOCK_STREAM, IPPROTO_TCP) };
         if s == INVALID_SOCKET { None } else { Some(Socket(s)) }
     }
@@ -319,10 +295,7 @@ mod win {
     }
 
     #[cfg(test)]
-    thread_local! {
-        static CONNECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
+    thread_local! { static CONNECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     #[cfg(test)]
     pub fn connects() -> usize {
         CONNECTS.with(std::cell::Cell::get)
@@ -332,8 +305,7 @@ mod win {
         let addr = Addr::new(addr);
         let Some(s) = tcp_socket(&addr) else { return Started::Other };
         let params = TCP_INITIAL_RTO_PARAMETERS { Rtt: u16::MAX, MaxSynRetransmissions: 0xFE };
-        let (mut returned, mut non_blocking) = (0u32, 1u32);
-        let (name, len) = addr.raw();
+        let (mut returned, mut non_blocking, (name, len)) = (0u32, 1u32, addr.raw());
         // SAFETY: `s`, `params`, `returned`, `non_blocking`, and `addr` outlive the calls.
         unsafe {
             let set = WSAIoctl(
@@ -366,24 +338,21 @@ mod win {
 
 #[cfg(all(test, windows))]
 pub(super) mod ports {
-    use std::net::SocketAddr;
-
     use super::win;
+    use std::net::SocketAddr;
 
     pub fn listener(backlog: i32) -> std::net::TcpListener {
         use std::os::windows::io::FromRawSocket;
         use windows_sys::Win32::Networking::WinSock::{bind, listen};
-        let wsa = win::Wsa::start().expect("Winsock starts");
-        let a = win::Addr::new(&"127.0.0.1:0".parse().unwrap());
+        let (wsa, a) =
+            (win::Wsa::start().expect("Winsock starts"), win::Addr::new(&"127.0.0.1:0".parse().unwrap()));
         let socket = win::tcp_socket(&a).expect("a socket");
         let (name, len) = a.raw();
-        // SAFETY: live socket and address outliving the calls.
         unsafe {
             assert_eq!(bind(socket.0, name, len), 0);
             assert_eq!(listen(socket.0, backlog), 0);
         }
         std::mem::forget(wsa);
-        // SAFETY: live listening socket handed to TcpListener.
         unsafe { std::net::TcpListener::from_raw_socket(socket.into_raw() as u64) }
     }
 
@@ -395,17 +364,13 @@ pub(super) mod ports {
 
     pub fn closed_port(addr: SocketAddr) -> Option<ClosedPort> {
         use windows_sys::Win32::Networking::WinSock::{SOCKADDR_STORAGE, SOCKET_ERROR, bind, getsockname};
-        let wsa = win::Wsa::start()?;
-        let a = win::Addr::new(&addr);
+        let (wsa, a) = (win::Wsa::start()?, win::Addr::new(&addr));
         let socket = win::tcp_socket(&a)?;
         let (name, len) = a.raw();
-        // SAFETY: live socket and address outliving the call.
         if unsafe { bind(socket.0, name, len) } == SOCKET_ERROR {
             return None;
         }
-        let mut storage = SOCKADDR_STORAGE::default();
-        let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
-        // SAFETY: live socket and writable storage; port sits right after family in both IPv4/IPv6.
+        let (mut storage, mut len) = (SOCKADDR_STORAGE::default(), size_of::<SOCKADDR_STORAGE>() as i32);
         let port = unsafe {
             assert_eq!(getsockname(socket.0, (&mut storage as *mut SOCKADDR_STORAGE).cast(), &mut len), 0);
             u16::from_be((&storage as *const SOCKADDR_STORAGE).cast::<u16>().add(1).read_unaligned())
@@ -416,9 +381,8 @@ pub(super) mod ports {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
-
     use super::*;
+    use std::net::TcpListener;
 
     #[cfg(windows)]
     const TEST_LIMIT: Duration = Duration::from_secs(1);
@@ -469,8 +433,7 @@ mod tests {
     fn a_connection_unanswered_at_the_deadline_is_not_refused() {
         use std::os::windows::io::IntoRawSocket;
         let (_closed, addr) = closed_v4();
-        let wsa = win::Wsa::start().unwrap();
-        let mut pending = Vec::new();
+        let (wsa, mut pending) = (win::Wsa::start().unwrap(), Vec::new());
         match win::start_connect(&addr, Instant::now() + TEST_LIMIT, &Instant::now) {
             win::Started::Pending(s) => pending.push(AddrState::Pending(s)),
             win::Started::Refused => {}
@@ -487,16 +450,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn nothing_is_tried_after_the_deadline() {
-        let (closed, addr) = closed_v4();
-        let (_other, addr2) = closed_v4();
+        let ((closed, addr), (_other, addr2)) = (closed_v4(), closed_v4());
         assert!(connect_all(&[addr], Instant::now(), &Instant::now).is_unsure());
         assert!(check_within(&format!("http://127.0.0.1:{}", closed.port), Duration::ZERO).is_unsure());
         assert!(connect_all(&[addr, addr2], Instant::now() + TEST_LIMIT, &Instant::now).is_nothing());
-
         let (start, deadline, before) = (Instant::now(), Instant::now() + TEST_LIMIT, win::connects());
         let clock = || if win::connects() > before { deadline } else { start };
-        assert!(connect_all(&[addr, addr2], deadline, &clock).is_unsure());
-        assert_eq!(win::connects() - before, 1);
+        assert!(connect_all(&[addr, addr2], deadline, &clock).is_unsure() && win::connects() - before == 1);
         assert!(wait(win::Wsa::start().unwrap(), Vec::new(), deadline, &|| deadline).is_unsure());
         assert!(wait(win::Wsa::start().unwrap(), Vec::new(), deadline, &|| start).is_nothing());
     }
@@ -534,7 +494,6 @@ mod tests {
         let mut addr = win::Addr::new(&"127.0.0.1:1".parse().unwrap());
         addr.family = 0x7A7A;
         assert!(win::tcp_socket(&addr).is_none());
-        // SAFETY: reads this thread's last Winsock error.
         assert_eq!(unsafe { WSAGetLastError() }, WSAEAFNOSUPPORT);
     }
 

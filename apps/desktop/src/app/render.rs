@@ -1,20 +1,34 @@
-//! Root view rendering: title bar, sidebar, page, overlays, key-hint strip, and window key/drop handlers.
+//! Root view rendering, page framing, pointer drag tracking, theme/appearance, and window close.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    Context, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
-    px,
+    AnyElement, App, Context, DispatchPhase, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, WindowAppearance, canvas, div, point, px,
 };
 
-use crate::theme::{Theme, theme, ty};
+use crate::theme::{Catalog, Mode, ModePref, Theme, alpha, size as tsize, theme, ty};
 use crate::ui::*;
 
-use super::focus::REVEAL;
+use super::navigation::REVEAL;
 use super::{
     Back, Dismiss, FocusNext, FocusPrev, FoloApp, Forward, GoBenchmarks, GoDatasets, GoLabeling, GoModels,
     GoOverview, GoPlayground, GoRuns, GoSettings, NewRunAction, NextRegion, OpenImage, OpenPalette,
     PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
 };
+
+/// Whether an OS appearance is dark.
+pub fn is_dark(a: WindowAppearance) -> bool {
+    matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
+}
+
+/// Registers `window`'s OS appearance listener so System mode follows live OS theme changes.
+pub fn follow_system_appearance(window: &mut Window, this: WeakEntity<FoloApp>, cx: &App) {
+    window.on_appearance_changed(cx, move |window, cx| {
+        let dark = is_dark(window.appearance());
+        this.update(cx, |app, cx| app.system_appearance_changed(dark, cx)).ok();
+    });
+}
 
 impl FoloApp {
     /// True when the connection-lost strip should show below the title bar.
@@ -27,6 +41,346 @@ impl FoloApp {
         if window.viewport_size().width >= px(1120.) {
             self.sidebar_collapsed = !self.sidebar_collapsed;
             cx.notify();
+        }
+    }
+
+    pub fn gutter(&self) -> f32 {
+        if self.narrow { 16. } else { 24. }
+    }
+
+    pub fn sidebar_compact(&self, window: &Window) -> bool {
+        self.sidebar_collapsed || window.viewport_size().width < px(1120.)
+    }
+
+    pub fn content_width(&self, window: &Window) -> f32 {
+        let vw = f32::from(window.viewport_size().width);
+        let side = if self.sidebar_compact(window) { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR };
+        (vw - side).min(crate::theme::layout::DESKTOP_CONTENT_MAX) - 2. * self.gutter()
+    }
+
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.route.clone() {
+            Route::Overview => self.overview(window, cx),
+            Route::Datasets => self.datasets(window, cx),
+            Route::Dataset(id) => self.dataset(&id, window, cx),
+            Route::Runs => self.runs(window, cx),
+            Route::Run(id) => self.run_view(&id, window, cx),
+            Route::RunCompare => self.run_compare_view(window, cx),
+            Route::Models => self.models(window, cx),
+            Route::Model(id) => self.model_view(&id, window, cx),
+            Route::ModelCompare => self.model_compare_view(window, cx),
+            Route::Benches => self.benches(window, cx),
+            Route::Bench(id) => self.bench_view(&id, window, cx),
+            Route::BenchEntry(b, e) => self.bench_entry_view(&b, &e, window, cx),
+            Route::BenchCompare(id) => self.bench_compare_view(&id, window, cx),
+            Route::Playground => self.playground(window, cx),
+            Route::LabelJobs => self.label_jobs_screen(window, cx),
+            Route::LabelJob(id) => self.label_job_view(&id, window, cx),
+            Route::Settings => self.settings(window, cx),
+        }
+    }
+
+    pub fn page_frame(
+        &self,
+        t: &Theme,
+        header: impl IntoElement,
+        body: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id("page")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page_scroll)
+                    .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                        if window.default_prevented() && this.close_menus() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .max_w(px(crate::theme::layout::DESKTOP_CONTENT_MAX))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            .px(px(self.gutter()))
+                            .pt(px(20.))
+                            .pb(px(32.))
+                            .child(header)
+                            .child(body),
+                    )
+                    .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0))),
+            )
+            .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx))
+            .into_any_element()
+    }
+
+    /// Captures move and left-button-up events across the window (even above `.occlude()` overlays).
+    pub(crate) fn drag_tracker(cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let (move_view, up_view) = (view.clone(), view.clone());
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = move_view.update(cx, |this: &mut Self, cx| this.on_drag_move(ev, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        let _ = up_view.update(cx, |this: &mut Self, cx| this.on_drag_end(ev, window, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .into_any_element()
+    }
+
+    fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.drag.take() {
+            if d.id == "play-iou" {
+                self.on_play_iou_changed(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pointer_moved {
+            self.pointer_moved = true;
+            cx.notify();
+        }
+        let left_down = ev.pressed_button == Some(MouseButton::Left);
+        if self.scroll_drag.is_some() {
+            if !left_down {
+                self.scroll_drag = None;
+                return cx.notify();
+            }
+            if let Some((handle, y0, off0)) = self.scroll_drag.as_ref()
+                && let Some(g) = ThumbGeo::of(handle)
+            {
+                let to = (*off0 + (ev.position.y - *y0) * (g.max / (g.h - g.thumb).max(px(1.))))
+                    .clamp(px(0.), g.max);
+                handle.set_offset(point(handle.offset().x, -to));
+                cx.notify();
+            }
+            return;
+        }
+        if self.label.editor.transforming.is_some() {
+            if left_down {
+                self.update_label_box_transform(ev.position, cx);
+            } else {
+                self.finish_label_box_transform(cx);
+            }
+            return;
+        }
+        if self.label.editor.drawing.is_some() {
+            if left_down {
+                self.update_label_box_draw(ev.position, cx);
+            } else {
+                self.finish_label_box_draw(cx);
+            }
+            return;
+        }
+        let Some(id) = self.drag.as_ref().map(|d| d.id) else { return };
+        if !left_down {
+            return self.finish_slider_drag(cx);
+        }
+        let Some(b) = self.slider_bounds.borrow().get(id).copied().filter(|b| b.size.width > px(0.)) else {
+            return;
+        };
+        self.set_slider(id, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx);
+    }
+
+    fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_drag.take().is_some()
+            | self.play_drag.take().is_some()
+            | self.inspector.as_mut().is_some_and(|i| i.drag_from.take().is_some())
+        {
+            cx.notify();
+        }
+        if self.label.editor.transforming.is_some() {
+            self.update_label_box_transform(ev.position, cx);
+            self.finish_label_box_transform(cx);
+        }
+        if self.label.editor.drawing.is_some() {
+            self.update_label_box_draw(ev.position, cx);
+            self.finish_label_box_draw(cx);
+        }
+        self.finish_slider_drag(cx);
+    }
+
+    pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        let t = self.themes.resolve(&self.theme_prefs, self.system_dark);
+        self.mode = t.mode;
+        cx.set_global(t);
+        cx.refresh_windows();
+    }
+
+    pub fn set_mode(&mut self, mode: ModePref, cx: &mut Context<Self>) {
+        self.theme_prefs.mode = mode;
+        self.apply_theme(cx);
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_prefs.toggle(self.system_dark);
+        self.apply_theme(cx);
+    }
+
+    pub fn pick_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(mode) = self.themes.get(id).map(|e| e.mode) {
+            self.theme_prefs.pick(mode, id);
+            self.apply_theme(cx);
+        }
+    }
+
+    pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.system_dark, dark) != dark && self.theme_prefs.mode == ModePref::System
+        {
+            self.apply_theme(cx);
+        }
+    }
+
+    pub fn reload_themes(&mut self, cx: &mut Context<Self>) {
+        if self.themes_loading {
+            return;
+        }
+        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::catalog::custom_folder);
+        self.themes_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let catalog = cx.background_executor().spawn(async move { Catalog::load(&folder) }).await;
+            this.update(cx, |this, cx| {
+                this.themes = catalog;
+                this.themes_loading = false;
+                this.apply_theme(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_frame_appearance(&mut self, window: &Window) {
+        if self.frame_mode != Some(self.mode) {
+            self.frame_mode = Some(self.mode);
+            window.set_frame_appearance(Some(match self.mode {
+                Mode::Dark => WindowAppearance::Dark,
+                Mode::Light => WindowAppearance::Light,
+            }));
+        }
+    }
+
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirm_close.is_some() || self.close_checking {
+            return false;
+        }
+        if self.label_route_has_renderable_dirty_draft() {
+            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::CloseWindow);
+            cx.notify();
+            return false;
+        }
+        let Some(url) = self.server_proc.as_mut().and_then(|p| p.running().then(|| p.url.clone())) else {
+            self.save_window_state(window, cx);
+            return true;
+        };
+        self.close_checking = true;
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let stops =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::api::http::runs_now(&url).map(|r| crate::overlays::closing_stops(&r))
+                    })
+                    .await;
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.close_checking = false;
+                        if this.should_close_with(stops, window, cx) {
+                            window.remove_window();
+                        }
+                    })
+                })
+                .ok();
+        })
+        .detach();
+        false
+    }
+
+    pub(crate) fn should_close_with(
+        &mut self,
+        stops: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if stops.as_ref().is_some_and(|s| s.is_empty()) {
+            self.save_window_state(window, cx);
+            return true;
+        }
+        if self.confirm_close.is_none() {
+            self.close_menus();
+            (self.palette, self.confirm_stop, self.confirm_delete) = (None, None, None);
+            (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate) = (None, None, None);
+            self.new_run_draft =
+                self.new_run.take().and_then(|f| self.keep_draft(f)).or(self.new_run_draft.take());
+            self.synth = None;
+            self.take_inspector(cx);
+            self.overlay_return = None;
+            self.confirm_close = Some(stops.unwrap_or_default());
+            window.focus(&self.fh("close-cancel", cx));
+            cx.notify();
+        }
+        false
+    }
+
+    pub fn keep_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_close = None;
+        window.focus(&self.root_focus);
+        cx.notify();
+    }
+
+    pub fn close_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_window_state(window, cx);
+        window.remove_window();
+    }
+
+    pub fn save_window_state(&self, window: &Window, cx: &App) {
+        use crate::window_state::{Placement, State, WindowMode};
+        let Some(path) = &self.state_path else { return };
+        let (b, mode) = match window.window_bounds() {
+            folo_ui::WindowBounds::Windowed(b) => (b, WindowMode::Windowed),
+            folo_ui::WindowBounds::Maximized(b) => (b, WindowMode::Maximized),
+            folo_ui::WindowBounds::Fullscreen(b) => (b, WindowMode::Fullscreen),
+        };
+        let mut state = State {
+            window: Some(Placement {
+                x: b.origin.x.into(),
+                y: b.origin.y.into(),
+                width: b.size.width.into(),
+                height: b.size.height.into(),
+                mode: crate::window_state::closing_mode(mode, self.shown_mode),
+                display: window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string()),
+            }),
+            theme: None,
+            dark_theme: None,
+            light_theme: None,
+            spawn_server: Some(self.spawn_server),
+            server_url: self.saved_server_url.as_deref().and_then(super::connection::persistable_server_url),
+            reduce_motion: (self.reduce_motion != os_prefers_reduced_motion()).then_some(self.reduce_motion),
+            sidebar_collapsed: Some(self.sidebar_collapsed),
+        };
+        state.set_theme_prefs(&self.theme_prefs);
+        if let Err(e) = crate::window_state::save(path, &state) {
+            eprintln!("folo-desktop: couldn't remember the window in {}: {e}", path.display());
         }
     }
 
@@ -103,7 +457,7 @@ impl FoloApp {
                 if max > px(0.) {
                     let page = (s.bounds().size.height - px(32.)).max(px(32.));
                     let to = if key == "pageup" { y - page } else { y + page };
-                    s.set_offset(folo_ui::point(s.offset().x, -to.clamp(px(0.), max)));
+                    s.set_offset(point(s.offset().x, -to.clamp(px(0.), max)));
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -199,8 +553,7 @@ impl FoloApp {
         }
         if self.scroll_end_pending > 0 {
             self.scroll_end_pending -= 1;
-            let max = self.page_scroll.max_offset().height;
-            self.page_scroll.set_offset(folo_ui::point(px(0.), -max));
+            self.page_scroll.set_offset(point(px(0.), -self.page_scroll.max_offset().height));
             window.request_animation_frame();
         }
         if self.reveal_pending > 0 {
@@ -265,7 +618,7 @@ impl Render for FoloApp {
             if self.menu_trigger_clipped_out()
                 || (self.menu_trigger.get().is_some()
                     && self.reveal_pending == 0
-                    && !super::focus::reveal_pending()
+                    && !super::navigation::reveal_pending()
                     && self.menu_typeahead.scroll_moved(self.menu_scroll_offset()))
             {
                 self.close_menus();
@@ -279,7 +632,7 @@ impl Render for FoloApp {
         let lost = self.lost_banner_shown().then(|| lost_banner(&t, self.reached));
         let verify_focus = self.verify_focus.take().map(|expected| {
             let root = self.root_focus.clone();
-            folo_ui::canvas(
+            canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
                     if expected.is_focused(window) && !window.is_focus_mounted(&expected) {
@@ -289,7 +642,7 @@ impl Render for FoloApp {
             )
             .absolute()
         });
-        div()
+        let root = div()
             .id("root")
             .key_context("FoloApp")
             .track_focus(&self.root_focus)
@@ -299,100 +652,98 @@ impl Render for FoloApp {
             .text_size(px(ty::BASE.size))
             .line_height(px(ty::BASE.line))
             .text_color(t.text_primary)
-            .bg(t.bg_app)
-            .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
-            .on_action(cx.listener(|this, _: &NewRunAction, w, cx| {
-                this.run_without_modal(w, cx, |this, w, cx| this.open_new_run(None, w, cx));
-            }))
-            .on_action(cx.listener(|this, _: &GoOverview, w, cx| this.nav_shortcut(Route::Overview, w, cx)))
-            .on_action(cx.listener(|this, _: &GoDatasets, w, cx| this.nav_shortcut(Route::Datasets, w, cx)))
-            .on_action(cx.listener(|this, _: &GoRuns, w, cx| this.nav_shortcut(Route::Runs, w, cx)))
-            .on_action(cx.listener(|this, _: &GoModels, w, cx| this.nav_shortcut(Route::Models, w, cx)))
-            .on_action(cx.listener(|this, _: &GoBenchmarks, w, cx| this.nav_shortcut(Route::Benches, w, cx)))
-            .on_action(
-                cx.listener(|this, _: &GoPlayground, w, cx| this.nav_shortcut(Route::Playground, w, cx)),
+            .bg(t.bg_app);
+        macro_rules! on_nav {
+            ($el:expr, $($act:ty => $route:expr),* $(,)?) => {
+                $el $(.on_action(cx.listener(|this, _: &$act, w, cx| this.nav_shortcut($route, w, cx))))*
+            };
+        }
+        on_nav!(root,
+            GoOverview => Route::Overview, GoDatasets => Route::Datasets, GoRuns => Route::Runs,
+            GoModels => Route::Models, GoBenchmarks => Route::Benches, GoPlayground => Route::Playground,
+            GoLabeling => Route::LabelJobs, GoSettings => Route::Settings,
+        )
+        .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
+        .on_action(cx.listener(|this, _: &NewRunAction, w, cx| {
+            this.run_without_modal(w, cx, |t, w, cx| t.open_new_run(None, w, cx))
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
+        .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| {
+            this.run_unblocked(w, cx, |t, w, cx| t.toggle_sidebar(w, cx))
+        }))
+        .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
+        .on_action(cx.listener(|this, _: &Back, w, cx| this.run_unblocked(w, cx, Self::back)))
+        .on_action(cx.listener(|this, _: &Forward, w, cx| this.run_unblocked(w, cx, Self::forward)))
+        .on_action(cx.listener(|this, _: &OpenImage, w, cx| this.run_without_modal(w, cx, Self::pick_image)))
+        .on_action(cx.listener(|this, _: &Submit, w, cx| this.handle_submit(w, cx)))
+        .on_action(cx.listener(|this, _: &FocusNext, w, cx| this.focus_step(true, w, cx)))
+        .on_action(cx.listener(|this, _: &FocusPrev, w, cx| this.focus_step(false, w, cx)))
+        .on_action(cx.listener(|this, _: &NextRegion, w, cx| this.cycle_region(true, w, cx)))
+        .on_action(cx.listener(|this, _: &PrevRegion, w, cx| this.cycle_region(false, w, cx)))
+        .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+        .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
+            this.pointer_moved = false;
+            if matches!(
+                ev.keystroke.key.as_str(),
+                "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
+            ) && !this.kb
+            {
+                this.kb = true;
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(Self::handle_root_key_down))
+        .capture_any_mouse_down(self.leave_kb(cx))
+        .on_drop(cx.listener(|this, paths: &folo_ui::ExternalPaths, w, cx| {
+            this.play_drop_hover = false;
+            if this.modal_open() {
+                return this.toast(
+                    Tone::Info,
+                    "Close the dialog first",
+                    Some("Then drop the image again.".into()),
+                    cx,
+                );
+            }
+            if let Some(why) = this.open_image_blocked() {
+                return this.toast(Tone::Neutral, "Can't open an image yet", Some(why.into()), cx);
+            }
+            if !paths.paths().is_empty() {
+                let req = this.open_request();
+                this.open_play_paths(paths.paths().to_vec(), req, w, cx);
+            }
+        }))
+        .child(Self::press_tracker(cx))
+        .child(Self::drag_tracker(cx))
+        .children(verify_focus)
+        .child(sidebar)
+        .child(
+            div().flex_1().min_w_0().h_full().flex().flex_col().child(titlebar).children(lost).child(
+                div()
+                    .id("page-region")
+                    .track_focus(&self.fh("page-region", cx).tab_stop(false))
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(page)
+                    .when_some(key_hint, |d, h| {
+                        d.child(key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0())
+                    }),
+            ),
+        )
+        .children(overlays)
+        .when(!window.is_maximized() && !window.is_fullscreen(), |d| {
+            d.child(
+                div()
+                    .id("resize-top")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(crate::theme::layout::DESKTOP_RESIZE_EDGE))
+                    .occlude()
+                    .capture_any_mouse_down(self.leave_kb(cx)),
             )
-            .on_action(cx.listener(|this, _: &GoLabeling, w, cx| this.nav_shortcut(Route::LabelJobs, w, cx)))
-            .on_action(cx.listener(|this, _: &GoSettings, w, cx| this.nav_shortcut(Route::Settings, w, cx)))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| {
-                this.run_unblocked(w, cx, |this, w, cx| this.toggle_sidebar(w, cx));
-            }))
-            .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
-            .on_action(cx.listener(|this, _: &Back, w, cx| this.run_unblocked(w, cx, Self::back)))
-            .on_action(cx.listener(|this, _: &Forward, w, cx| this.run_unblocked(w, cx, Self::forward)))
-            .on_action(cx.listener(|this, _: &OpenImage, w, cx| {
-                this.run_without_modal(w, cx, Self::pick_image);
-            }))
-            .on_action(cx.listener(|this, _: &Submit, w, cx| this.handle_submit(w, cx)))
-            .on_action(cx.listener(|this, _: &FocusNext, w, cx| this.focus_step(true, w, cx)))
-            .on_action(cx.listener(|this, _: &FocusPrev, w, cx| this.focus_step(false, w, cx)))
-            .on_action(cx.listener(|this, _: &NextRegion, w, cx| this.cycle_region(true, w, cx)))
-            .on_action(cx.listener(|this, _: &PrevRegion, w, cx| this.cycle_region(false, w, cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
-            .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
-                this.pointer_moved = false;
-                if matches!(
-                    ev.keystroke.key.as_str(),
-                    "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
-                ) && !this.kb
-                {
-                    this.kb = true;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(Self::handle_root_key_down))
-            .capture_any_mouse_down(self.leave_kb(cx))
-            .on_drop(cx.listener(|this, paths: &folo_ui::ExternalPaths, w, cx| {
-                this.play_drop_hover = false;
-                if this.modal_open() {
-                    return this.toast(
-                        Tone::Info,
-                        "Close the dialog first",
-                        Some("Then drop the image again.".into()),
-                        cx,
-                    );
-                }
-                if let Some(why) = this.open_image_blocked() {
-                    return this.toast(Tone::Neutral, "Can't open an image yet", Some(why.into()), cx);
-                }
-                if !paths.paths().is_empty() {
-                    let req = this.open_request();
-                    this.open_play_paths(paths.paths().to_vec(), req, w, cx);
-                }
-            }))
-            .child(Self::press_tracker(cx))
-            .child(Self::drag_tracker(cx))
-            .children(verify_focus)
-            .child(sidebar)
-            .child(
-                div().flex_1().min_w_0().h_full().flex().flex_col().child(titlebar).children(lost).child(
-                    div()
-                        .id("page-region")
-                        .track_focus(&self.fh("page-region", cx).tab_stop(false))
-                        .flex_1()
-                        .min_h_0()
-                        .relative()
-                        .child(page)
-                        .when_some(key_hint, |d, h| {
-                            d.child(key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0())
-                        }),
-                ),
-            )
-            .children(overlays)
-            .when(!window.is_maximized() && !window.is_fullscreen(), |d| {
-                d.child(
-                    div()
-                        .id("resize-top")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(crate::theme::layout::DESKTOP_RESIZE_EDGE))
-                        .occlude()
-                        .capture_any_mouse_down(self.leave_kb(cx)),
-                )
-            })
+        })
     }
 }
 
@@ -429,7 +780,7 @@ fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
     .justify_center()
     .bg(t.warning_muted)
     .border_b_1()
-    .border_color(crate::theme::alpha(t.warning_solid, 0.35))
+    .border_color(alpha(t.warning_solid, 0.35))
 }
 
 pub(super) fn lost_text(reached: bool) -> &'static str {

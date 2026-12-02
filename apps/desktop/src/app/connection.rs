@@ -1,5 +1,4 @@
-//! The data source: switching between the built-in demo and folo serve, and connecting to (or
-//! starting) a server.
+//! The data source: switching between demo and folo serve, connecting/spawning, and reconnect recovery.
 
 use std::sync::Arc;
 
@@ -101,14 +100,10 @@ impl FoloApp {
     /// Swaps the data source; everything reloads from the new backend.
     pub fn set_backend(&mut self, api: Arc<dyn Backend>, mode: ServerMode, cx: &mut Context<Self>) {
         self.backend_gen += 1;
-        self.throughput = Load::Idle;
-        self.bench_busy = false;
-        self.bench_note = None;
-        self.nr_estimate = None;
-        self.nr_estimate_last = None;
+        (self.throughput, self.bench_busy, self.bench_note) = (Load::Idle, false, None);
+        (self.nr_estimate, self.nr_estimate_last, self.new_run_draft, self.new_run_last) =
+            (None, None, None, None);
         self.nr_estimate_gen += 1;
-        self.new_run_draft = None;
-        self.new_run_last = None;
         self.deleted.clear();
         crate::local::forget_all();
         if !api.local_inference() {
@@ -132,21 +127,20 @@ impl FoloApp {
         self.issue_reads.clear();
         self.play_loading = None;
         self.play_open_seq += 1;
-        *self.ds_filter_cache.borrow_mut() = None;
-        *self.ds_split_counts.borrow_mut() = None;
-        self.ds_class = None;
-        self.ds_empty_of = None;
-        self.ds_format_filter = None;
+        (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None);
+        (
+            self.ds_class,
+            self.ds_empty_of,
+            self.ds_format_filter,
+            self.ds_img_dataset,
+            self.ds_scroll_anchor,
+        ) = (None, None, None, None, None);
         self.ds_img_query.clear();
         self.ds_img_sort = crate::screens::datasets::ImageSort::Default;
-        self.ds_img_dataset = None;
-        self.ds_scroll_anchor = None;
         self.reset_run_filters(super::RunFilter::All, cx);
-        self.models_family_filter = None;
-        self.models_arch_filter = None;
+        (self.models_family_filter, self.models_arch_filter, self.class_table_sort) = (None, None, None);
         self.model_compare.ids.clear();
         self.model_classes_expanded.clear();
-        self.class_table_sort = None;
         self.exporting.clear();
         self.forward_history.clear();
         self.menu_typeahead.clear();
@@ -168,23 +162,21 @@ impl FoloApp {
         self.store.image_queue.clear();
         textures.extend(self.play_image.take().map(|p| p.image));
         drop_textures(textures, cx);
-        self.connecting = None;
-        self.hold_loading = false;
-        self.local_url = None;
-        self.connected_url = None;
-        self.start_error = None;
-        self.reached = false;
+        (
+            self.connecting,
+            self.hold_loading,
+            self.local_url,
+            self.connected_url,
+            self.start_error,
+            self.reached,
+        ) = (None, false, None, None, None, false);
         self.store.gpu_util.clear();
         self.store.last_gpu_count = None;
-        self.play_pred = Load::Idle;
-        self.play_pred_pending = false;
+        (self.play_pred, self.play_pred_pending, self.play_boxes, self.play_labels) =
+            (Load::Idle, false, true, true);
         self.clear_play_hover();
-        self.play_model = None;
-        self.play_model_run = None;
-        self.play_model_gone = None;
-        self.play_boxes = true;
-        self.play_labels = true;
-        self.play_class = None;
+        (self.play_model, self.play_model_run, self.play_model_gone, self.play_class) =
+            (None, None, None, None);
         self.play_thresholds.reset_for_backend();
         self.play_fetched_per_class.clear();
         self.play_thresh_import_seq += 1;
@@ -251,14 +243,13 @@ impl FoloApp {
         forget_unreachable(&mut s.run_data);
         forget_unreachable(&mut s.samples);
         s.samples_refresh_error.retain(|id, e| {
-            if e.code == "server_unreachable" {
-                if matches!(s.samples.get(id), Some(Load::Ready(_))) {
-                    s.samples_stale.insert(id.clone());
-                }
-                false
-            } else {
-                true
+            if e.code != "server_unreachable" {
+                return true;
             }
+            if matches!(s.samples.get(id), Some(Load::Ready(_))) {
+                s.samples_stale.insert(id.clone());
+            }
+            false
         });
         forget_unreachable(&mut s.logs);
         reset_if_unreachable(&mut self.throughput);
@@ -266,7 +257,7 @@ impl FoloApp {
         reset_if_unreachable(&mut self.cloud.connections);
         reset_if_unreachable(&mut self.cloud.instances);
         forget_unreachable(&mut self.cloud.offers);
-        let refresh_cloud_instances =
+        let refresh_cloud =
             std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some();
         let b = &mut self.bench;
         forget_unreachable(&mut b.entries);
@@ -290,7 +281,7 @@ impl FoloApp {
         forget_unreachable(&mut l.logs);
         reset_if_unreachable(&mut l.jobs);
         reset_if_unreachable(&mut l.agents);
-        if refresh_cloud_instances && self.cloud_on() {
+        if refresh_cloud && self.cloud_on() {
             self.refresh_instances(cx);
         }
         if self.cloud_on() && self.new_run.as_ref().and_then(|f| f.run_on.as_ref()).is_some() {
@@ -494,8 +485,7 @@ impl FoloApp {
     }
 
     pub(super) fn recovered(&mut self) {
-        self.recover_tries = 0;
-        self.recover_wait = 0;
+        (self.recover_tries, self.recover_wait) = (0, 0);
     }
 
     pub fn connect_server(&mut self, cx: &mut Context<Self>) {
@@ -528,27 +518,9 @@ impl FoloApp {
 }
 
 #[cfg(test)]
-mod url_persist_tests {
-    use super::persistable_server_url;
-
-    #[test]
-    fn persistable_server_url_rejects_credentials_and_bad_addresses() {
-        assert_eq!(persistable_server_url(" http://10.0.0.5:7878 "), Some("http://10.0.0.5:7878".into()));
-        assert_eq!(
-            persistable_server_url("https://folo.internal/api"),
-            Some("https://folo.internal/api".into())
-        );
-        for bad in
-            ["https://user:secret@host:7878", "http://token@127.0.0.1:7878", "http://127.0.0.1:99999", "   "]
-        {
-            assert_eq!(persistable_server_url(bad), None, "{bad}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod reconnect_recovery_tests {
+mod tests {
     use super::super::tests::{drive, open};
+    use super::persistable_server_url;
     use crate::api::{ApiError, BenchEntryImagePage};
     use crate::bench::{EntryImages, ImageSort};
     use crate::cloud::{Confirm, ConnectError, ConnectForm};
@@ -581,6 +553,20 @@ mod reconnect_recovery_tests {
 
     fn mk_entry(page: Load<BenchEntryImagePage>, more_error: Option<ApiError>, seq: u64) -> EntryImages {
         EntryImages { sort: ImageSort::Worst, page, more: false, more_error, seq }
+    }
+
+    #[test]
+    fn persistable_server_url_rejects_credentials_and_bad_addresses() {
+        assert_eq!(persistable_server_url(" http://10.0.0.5:7878 "), Some("http://10.0.0.5:7878".into()));
+        assert_eq!(
+            persistable_server_url("https://folo.internal/api"),
+            Some("https://folo.internal/api".into())
+        );
+        for bad in
+            ["https://user:secret@host:7878", "http://token@127.0.0.1:7878", "http://127.0.0.1:99999", "   "]
+        {
+            assert_eq!(persistable_server_url(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -633,7 +619,6 @@ mod reconnect_recovery_tests {
                 this.bench.entry_images.get(&("b1".into(), "e_more".into())).unwrap().more_error.is_none()
             );
         });
-
         drive(&mut app, window, |this, _, cx| {
             this.cloud.instances = Load::Ready(Vec::new());
             this.cloud.instances_failed = true;
@@ -667,8 +652,7 @@ mod reconnect_recovery_tests {
             this.reconnected(cx);
         });
         drive(&mut app, window, |this, _, _| {
-            let d = this.cloud.disconnect.as_ref().unwrap();
-            let c = this.cloud.connect.as_ref().unwrap();
+            let (d, c) = (this.cloud.disconnect.as_ref().unwrap(), this.cloud.connect.as_ref().unwrap());
             assert!(!d.busy && d.error.is_none() && !c.submitting && c.error.is_none());
         });
     }

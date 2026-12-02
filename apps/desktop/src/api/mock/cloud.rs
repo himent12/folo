@@ -1,11 +1,16 @@
-//! The demo cloud: simulated cloud run lifecycle, RunPod connection/offers, and compute validation.
+//! Simulated cloud lifecycle, RunPod providers/offers, compute validation, and live run event streams.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
 
 use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
-use super::training::Clock;
-use super::{MOCK_NOW, MockBackend, STEP_DT, ensure, err, log_line};
+use super::training::{Clock, Curve, epoch_line, log_cloud_end, log_cloud_end_at};
+use super::{MOCK_NOW, MockBackend, STEP_DT, ensure, err, find_run, log_line};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ended {
@@ -107,8 +112,13 @@ impl CloudSim {
         if let Some(done) = self.trained_by(t) {
             return if t < done + COLLECT_S {
                 let total_bytes = 80 << 20;
-                let done_bytes = (total_bytes as f64 * (t - done) / COLLECT_S) as u64;
-                (CloudPhase::Collecting, Some(TransferProgress { done_bytes, total_bytes }))
+                (
+                    CloudPhase::Collecting,
+                    Some(TransferProgress {
+                        done_bytes: (total_bytes as f64 * (t - done) / COLLECT_S) as u64,
+                        total_bytes,
+                    }),
+                )
             } else {
                 (CloudPhase::Releasing, None)
             };
@@ -133,11 +143,9 @@ impl CloudSim {
     fn lifetime(&self) -> f64 {
         if self.stuck() { self.elapsed() } else { self.released_at().unwrap_or(self.elapsed()) }
     }
-
     fn cost(&self, secs: f64) -> Option<f64> {
         self.base.offer.price_per_hour.map(|p| p * secs / 3600.)
     }
-
     fn deadline_at(&self, t: f64) -> Option<String> {
         (t >= self.pre[0]).then(|| self.at(self.base.max_hours as f64 * 3600.))
     }
@@ -281,7 +289,6 @@ pub(super) fn launch_state(
     }
 }
 
-/// The providers as `folo serve` lists them: `info()` of `folo-cloud`'s RunPod and remote server, word for word.
 pub(super) fn cloud_providers() -> Vec<CloudProvider> {
     let field = |k: &str, l: &str, secret, required, ph: Option<&str>, help: &str| CloudField {
         key: k.into(),
@@ -317,8 +324,7 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
                 field("url", "Server URL", false, true, Some("https://gpu-box.example.com:7878"),
                     "The address of its `folo serve`; use https:// (a TLS proxy or a tunnel) across networks you \
                      do not control."),
-                field("token", "Token", true, false, None,
-                    "Its `--token` (or FOLO_TOKEN); empty when it runs without one."),
+                field("token", "Token", true, false, None, "Its `--token` (or FOLO_TOKEN); empty when it runs without one."),
             ],
             provisions: false,
             self_terminates: false,
@@ -414,6 +420,41 @@ pub(super) fn no_instance(id: &str) -> ApiError {
         .with_hint("Settings › Cloud lists the instances.")
 }
 
+fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) {
+    let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe)));
+}
+
+fn emit_steps(
+    tx: &Sender<RunEvent>,
+    curve: &Curve,
+    spe: u64,
+    epochs: u32,
+    sent: &mut u64,
+    target: u64,
+    mut log_time: impl FnMut(u64, u32) -> Option<String>,
+) -> bool {
+    while *sent < target {
+        *sent += 1;
+        if tx.send(RunEvent::Step(curve.step(*sent))).is_err() {
+            return false;
+        }
+        if (*sent).is_multiple_of(spe) {
+            let e = (*sent / spe) as u32;
+            let ep = curve.epoch(e);
+            let msg = epoch_line(e, epochs, &ep);
+            if tx.send(RunEvent::Epoch(ep)).is_err() {
+                return false;
+            }
+            if let Some(t) = log_time(*sent, e)
+                && tx.send(RunEvent::Log(log_line(t, LogLevel::Info, msg))).is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl MockBackend {
     /// Marks the active training cloud run as having recovered from a spot preemption.
     pub fn cloud_preempted(self) -> Self {
@@ -459,5 +500,263 @@ impl MockBackend {
                 .with_hint("Offers change: pick one from the list again.")
         })?;
         Ok((conn, offer))
+    }
+
+    pub(super) fn events_for(&self, id: &str) -> ApiResult<Subscription> {
+        self.check()?;
+        let (tx, rx) = channel();
+        let (sub, cancel) = Subscription::new(rx);
+        let (live, curve, spe, epochs, snap, log_mark, cloud) = {
+            let runs = self.runs.lock().unwrap();
+            let f = find_run(&runs, id)?;
+            (
+                f.live,
+                f.curve.clone(),
+                f.run.steps_per_epoch,
+                f.run.epochs,
+                Self::snapshot(f),
+                f.logs.len(),
+                f.cloud.is_some(),
+            )
+        };
+        send_status(&tx, snap.status, epochs, spe);
+        if cloud && !self.frozen {
+            self.stream_cloud(id, snap, curve, log_mark, tx, cancel);
+            return Ok(sub);
+        }
+        let Some((base, at)) = live else { return Ok(sub) };
+        let (total, start_secs, runs, run_id) =
+            (epochs as u64 * spe, self.sim_now(), self.runs.clone(), id.to_string());
+        let mut sent = (base + (at.elapsed().as_secs_f64() / STEP_DT) as u64).min(total);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (target, stop) = {
+                    let runs = runs.lock().unwrap();
+                    match runs.iter().find(|f| f.run.id == run_id) {
+                        None => (sent, Some(Vec::new())),
+                        Some(f) if f.live.is_none() => (
+                            f.step.min(total),
+                            Some(f.logs.get(log_mark..).map(<[LogLine]>::to_vec).unwrap_or_default()),
+                        ),
+                        Some(f) => (Self::current_step(f), None),
+                    }
+                };
+                if let Some(lines) = stop {
+                    let _ = emit_steps(&tx, &curve, spe, epochs, &mut sent, target, |_, _| None);
+                    for l in lines {
+                        let _ = tx.send(RunEvent::Log(l));
+                    }
+                    send_status(&tx, RunStatus::Stopped, epochs, spe);
+                    return;
+                }
+                if !emit_steps(&tx, &curve, spe, epochs, &mut sent, target, |_, _| {
+                    Some(time::format(start_secs + at.elapsed().as_secs() as i64))
+                }) {
+                    return;
+                }
+                if sent >= total {
+                    send_status(&tx, RunStatus::Completed, epochs, spe);
+                    return;
+                }
+            }
+        });
+        Ok(sub)
+    }
+
+    fn stream_cloud(
+        &self,
+        id: &str,
+        first: Run,
+        curve: Curve,
+        log_mark: usize,
+        tx: Sender<RunEvent>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let (runs, run_id, clock) = (self.runs.clone(), id.to_string(), self.clock);
+        std::thread::spawn(move || {
+            let (spe, epochs) = (first.steps_per_epoch, first.epochs);
+            let (mut sent, mut status, mut logs) = (first.step, first.status, log_mark);
+            let (mut cloud, mut cloud_at) = (first.cloud, Instant::now());
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (now, sim_snap, pending_logs) = {
+                    let mut runs = runs.lock().unwrap();
+                    let Some(f) = runs.iter_mut().find(|f| f.run.id == run_id) else { return };
+                    log_cloud_end(f);
+                    let now = Self::snapshot(f);
+                    let sim_snap = f.cloud.clone();
+                    logs = logs.max(sim_snap.as_ref().map_or(0, |s| s.read.0));
+                    let pending_logs: Vec<LogLine> = f.logs.iter().skip(logs).cloned().collect();
+                    logs = logs.max(f.logs.len());
+                    (now, sim_snap, pending_logs)
+                };
+                let _ = emit_steps(&tx, &curve, spe, epochs, &mut sent, now.step, |st, e| {
+                    sim_snap.as_ref().is_none_or(|s| e > s.read.1).then(|| {
+                        sim_snap
+                            .as_ref()
+                            .map_or_else(|| time::format(clock.now() as i64), |s| s.at(s.step_at(st)))
+                    })
+                });
+                for l in pending_logs {
+                    let _ = tx.send(RunEvent::Log(l));
+                }
+                let phase_changed = now.cloud.as_ref().map(|c| c.phase) != cloud.as_ref().map(|c| c.phase);
+                if now.cloud != cloud && (phase_changed || cloud_at.elapsed() >= Duration::from_secs(1)) {
+                    cloud.clone_from(&now.cloud);
+                    cloud_at = Instant::now();
+                    if let Some(c) = cloud.clone()
+                        && tx.send(RunEvent::Cloud(Box::new(c))).is_err()
+                    {
+                        return;
+                    }
+                }
+                if now.status != status {
+                    status = now.status;
+                    let ev = StatusEvent::new(status, now.error.clone())
+                        .with_length(epochs, spe)
+                        .with_error_code(now.error_code.clone());
+                    let _ = tx.send(RunEvent::Status(ev));
+                }
+                if !status.is_active() && cloud.as_ref().is_some_and(|c| c.phase == CloudPhase::Released) {
+                    return;
+                }
+            }
+        });
+    }
+
+    pub(super) fn connect_cloud_impl(&self, req: &ConnectCloud) -> ApiResult<CloudConnection> {
+        self.check()?;
+        let provider = cloud_providers().into_iter().find(|p| p.id == req.provider).ok_or_else(|| {
+            err("provider_not_found", format!("No cloud provider {}", req.provider))
+                .with_hint("GET /api/cloud/providers lists them.")
+        })?;
+        let val = |k: &str| req.values.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+        if let Some(f) = provider.fields.iter().find(|f| f.required && val(&f.key).is_none()) {
+            return Err(err("invalid_body", format!("{} is missing", f.label)));
+        }
+        if provider.fields.iter().any(|f| f.secret && val(&f.key).is_some_and(|v| v.contains("bad"))) {
+            return Err(err("cloud_auth_failed", format!("{} rejected these credentials", provider.name))
+                .with_hint("Check that the key is current and allowed to manage pods."));
+        }
+        let now = time::format(self.sim_now());
+        let url = val("url").map(str::to_string);
+        let mut conns = self.connections.lock().unwrap();
+        let base = if req.name.trim().is_empty() { provider.name.clone() } else { req.name.trim().into() };
+        let name = (1..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") })
+            .find(|n| !conns.iter().any(|c| &c.name == n))
+            .unwrap_or(base);
+        let conn = CloudConnection {
+            id: format!("cc_{:04x}", hash(&format!("{name}{}", conns.len())) & 0xFFFF),
+            provider: provider.id.clone(),
+            name,
+            created: now.clone(),
+            status: CloudConnectionStatus::Ok,
+            account: Some(match &url {
+                Some(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
+                None => "you@example.com".into(),
+            }),
+            balance_usd: provider.provisions.then_some(42.17),
+            error: None,
+            note: url.as_deref().filter(|u| unencrypted(u)).map(|_| {
+                "Unencrypted http://: the token and the data cross the network in the clear. Use https:// (a TLS proxy or a tunnel).".into()
+            }),
+            checked: Some(now),
+            values: provider.fields.iter().filter_map(|f| val(&f.key).map(|v| (f.key.clone(), if f.secret { secret_hint(v) } else { v.into() }))).collect(),
+        };
+        conns.push(conn.clone());
+        Ok(conn)
+    }
+
+    pub(super) fn check_cloud_impl(&self, id: &str) -> ApiResult<CloudConnection> {
+        self.check()?;
+        let mut conns = self.connections.lock().unwrap();
+        let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| no_connection(id))?;
+        c.checked = Some(time::format(self.sim_now()));
+        Ok(c.clone())
+    }
+
+    pub(super) fn disconnect_cloud_impl(&self, id: &str) -> ApiResult<()> {
+        self.check()?;
+        let name = self.connection(id)?.name;
+        let in_use = self.runs.lock().unwrap().iter().any(|f| {
+            f.cloud.as_ref().is_some_and(|s| s.base.connection_id == id)
+                && (Self::snapshot(f).status.is_active()
+                    || f.cloud
+                        .as_ref()
+                        .and_then(|s| s.instance(&f.run.id))
+                        .is_some_and(|i| i.status.is_alive()))
+        });
+        if in_use {
+            return Err(err("connection_in_use", format!("{name} has a live instance or an active run"))
+                .with_hint("Terminate its instances in Settings › Cloud, or wait for its runs to end."));
+        }
+        self.connections.lock().unwrap().retain(|c| c.id != id);
+        Ok(())
+    }
+
+    pub(super) fn cloud_offers_impl(&self, connection: &str) -> ApiResult<CloudOfferList> {
+        self.check()?;
+        Ok(CloudOfferList {
+            offers: offers_of(&self.connection(connection)?)?,
+            fetched: time::format(self.sim_now()),
+        })
+    }
+
+    pub(super) fn cloud_instances_impl(&self) -> ApiResult<Vec<CloudInstance>> {
+        self.check()?;
+        Self::take_fault(&self.faults.fail_instances)?;
+        self.list_or_empty("instances", || {
+            let week_ago = time::format(self.sim_now() - 7 * 86_400);
+            let mut list: Vec<CloudInstance> = self
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f.cloud.as_ref().map(|s| (s, &f.run.id)))
+                .flat_map(|(s, id)| s.instance(id).into_iter().chain(s.prior_instances(id)))
+                .filter(|i| i.ended.as_ref().is_none_or(|e| *e >= week_ago))
+                .collect();
+            list.sort_by(|a, b| {
+                b.status.is_alive().cmp(&a.status.is_alive()).then(b.created.cmp(&a.created))
+            });
+            list
+        })
+    }
+
+    pub(super) fn terminate_instance_impl(&self, id: &str) -> ApiResult<CloudInstance> {
+        self.check()?;
+        let mut runs = self.runs.lock().unwrap();
+        let f = runs
+            .iter_mut()
+            .find(|f| f.cloud.as_ref().is_some_and(|s| s.base.instance_id.as_deref() == Some(id)))
+            .ok_or_else(|| no_instance(id))?;
+        let run_id = f.run.id.clone();
+        if let Some(sim) =
+            f.cloud.as_mut().filter(|s| s.instance(&run_id).is_some_and(|i| i.status.is_alive()))
+        {
+            let now = sim.elapsed();
+            sim.release_error = None;
+            if sim.released_by(now).is_none() {
+                log_cloud_end_at(f, now);
+                let sim = f.cloud.as_mut().unwrap();
+                sim.ended = Some((sim.ended.map_or(now, |(e, _)| e.min(now)), Ended::InstanceLost));
+                sim.lost_at = Some(now);
+                let t = sim.at(now);
+                f.logs.push(log_line(
+                    t,
+                    LogLevel::Error,
+                    format!("cloud: instance {id} was terminated by hand"),
+                ));
+            }
+        }
+        f.cloud.as_ref().and_then(|s| s.instance(&run_id)).ok_or_else(|| no_instance(id))
     }
 }

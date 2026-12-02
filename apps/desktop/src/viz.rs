@@ -79,8 +79,7 @@ pub fn image_rect(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (
     let Some(s) = fit_scale(bw, bh, w, h, fit, zoom) else {
         return Bounds::new(b.origin, size(px(0.), px(0.)));
     };
-    let (dw, dh) = (w * s, h * s);
-    let pan = clamp_pan(b, w, h, fit, zoom, pan);
+    let ((dw, dh), pan) = ((w * s, h * s), clamp_pan(b, w, h, fit, zoom, pan));
     Bounds::new(
         point(
             px(f32::from(b.left()) + (bw - dw) / 2. + pan.0),
@@ -161,9 +160,8 @@ impl ChipCtx<'_> {
             return None;
         }
         let compact = self.bounds.size.width < px(480.);
-        let strict = compact && !self.reveal;
-        let fs = if compact { 10. } else { ty::XS.size };
-        let color = self.t.class(b.class);
+        let (strict, fs, color) =
+            (compact && !self.reveal, if compact { 10. } else { ty::XS.size }, self.t.class(b.class));
         let (chip_bg, ink) = if b.highlight {
             (self.t.accent_solid, self.t.accent_on)
         } else if b.dim {
@@ -188,8 +186,10 @@ impl ChipCtx<'_> {
             let r = run(&text, wt, ink);
             w.text_system().shape_line(text, px(fs), &[r], None)
         };
-        let mut name_line = shape(window, name.clone(), FontWeight::MEDIUM);
-        let score_line = shape(window, score.clone().into(), FontWeight::NORMAL);
+        let (mut name_line, score_line) = (
+            shape(window, name.clone(), FontWeight::MEDIUM),
+            shape(window, score.clone().into(), FontWeight::NORMAL),
+        );
         if !score.is_empty()
             && !name.is_empty()
             && name_line.width + px(5.) + score_line.width + px(10.) > self.clip.size.width - px(4.)
@@ -345,8 +345,8 @@ pub fn paint_image_with_boxes(
             let mut chips: Vec<Option<Chip>> = order.iter().map(|_| None).collect();
 
             if labels {
-                let (mut placed, mut one_done) = (Vec::new(), false);
-                let mut seq: Vec<usize> = (0..order.len()).collect();
+                let (mut placed, mut one_done, mut seq) =
+                    (Vec::new(), false, (0..order.len()).collect::<Vec<_>>());
                 let area = |b: &DrawBox| (b.x2 - b.x1) * (b.y2 - b.y1);
                 seq.sort_by(|&x, &y| {
                     let (a, b) = (order[x], order[y]);
@@ -378,8 +378,7 @@ pub fn paint_image_with_boxes(
                 }
             }
 
-            let halo = rgba(tokens::CLASS_HALO);
-            let group = |b: &DrawBox| (b.highlight, b.dim);
+            let (halo, group) = (rgba(tokens::CLASS_HALO), |b: &DrawBox| (b.highlight, b.dim));
             for (i, &b) in order.iter().enumerate() {
                 if i > 0 && group(order[i - 1]) != group(b) {
                     for c in chips[..i].iter_mut().filter_map(Option::take) {
@@ -445,11 +444,17 @@ pub fn zoom_about(
     }
     let (fx, fy) = (f32::from(cursor.x - rect.left()) / rw, f32::from(cursor.y - rect.top()) / rh);
     let fresh = image_rect(bounds, w, h, Fit::Contain, new_zoom, (0., 0.));
-    let next = (
-        f32::from(cursor.x) - fx * f32::from(fresh.size.width) - f32::from(fresh.left()),
-        f32::from(cursor.y) - fy * f32::from(fresh.size.height) - f32::from(fresh.top()),
-    );
-    clamp_pan(bounds, w, h, Fit::Contain, new_zoom, next)
+    clamp_pan(
+        bounds,
+        w,
+        h,
+        Fit::Contain,
+        new_zoom,
+        (
+            f32::from(cursor.x) - fx * f32::from(fresh.size.width) - f32::from(fresh.left()),
+            f32::from(cursor.y) - fy * f32::from(fresh.size.height) - f32::from(fresh.top()),
+        ),
+    )
 }
 
 pub fn to_image(
@@ -485,20 +490,25 @@ mod tests {
 
     #[test]
     fn zoom_step_holds_still_at_the_cap() {
-        assert_eq!(zoom_step(2.0, (10., -4.), 2.0), (4.0, (20., -8.)));
-        assert_eq!(zoom_step(12.0, (30., 6.), 1.4), (12.0, (30., 6.)));
+        assert_eq!(
+            (zoom_step(2.0, (10., -4.), 2.0), zoom_step(12.0, (30., 6.), 1.4), zoom_step(1.2, (5., 5.), 0.5)),
+            ((4.0, (20., -8.)), (12.0, (30., 6.)), (1.0, (0., 0.)))
+        );
         let (z, p) = zoom_step(10.0, (10., 0.), 1.4);
         assert!(z == 12.0 && (p.0 - 12.0).abs() < 1e-4);
-        assert_eq!(zoom_step(1.2, (5., 5.), 0.5), (1.0, (0., 0.)));
     }
 
     #[test]
     fn contain_letterboxes_and_cover_crops() {
         let b = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(100.)));
-        let c = image_rect(b, 100., 100., Fit::Contain, 1.0, (0., 0.));
-        assert_eq!((f32::from(c.size.width), f32::from(c.left())), (100., 50.));
-        let v = image_rect(b, 100., 100., Fit::Cover, 1.0, (0., 0.));
-        assert_eq!((f32::from(v.size.width), f32::from(v.top())), (200., -50.));
+        let (c, v) = (
+            image_rect(b, 100., 100., Fit::Contain, 1.0, (0., 0.)),
+            image_rect(b, 100., 100., Fit::Cover, 1.0, (0., 0.)),
+        );
+        assert_eq!(
+            (f32::from(c.size.width), f32::from(c.left()), f32::from(v.size.width), f32::from(v.top())),
+            (100., 50., 200., -50.)
+        );
     }
 
     #[test]
@@ -518,8 +528,8 @@ mod tests {
 
     #[test]
     fn zoom_keeps_the_cursor_point() {
-        let b = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.)));
-        let cursor = point(px(130.), px(90.));
+        let (b, cursor) =
+            (Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.))), point(px(130.), px(90.)));
         let before = to_image(b, (640., 480.), Fit::Contain, 1.0, (0., 0.), cursor);
         let pan = zoom_about(b, (640., 480.), 1.0, (0., 0.), cursor, 3.0);
         let after = to_image(b, (640., 480.), Fit::Contain, 3.0, pan, cursor);
@@ -621,7 +631,7 @@ mod tests {
                                 true,
                                 true,
                                 0.,
-                            );
+                            )
                         },
                     )
                     .size_full(),

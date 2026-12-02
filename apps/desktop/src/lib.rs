@@ -4,7 +4,6 @@
 
 mod api;
 mod app;
-mod arch;
 mod bench;
 mod charts;
 mod cloud;
@@ -16,11 +15,13 @@ mod overlays;
 mod scenario;
 mod screens;
 mod store;
-mod synth;
 mod theme;
 mod ui;
 mod viz;
 mod window_state;
+
+pub(crate) use local::arch;
+pub(crate) use scenario::synth;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -90,17 +91,6 @@ Options:
   -V, --version         Print the version and exit
 ";
 
-fn info_text<S: AsRef<str>>(args: &[S]) -> Option<String> {
-    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_ref()));
-    if has(&["-h", "--help"]) {
-        Some(USAGE.to_string())
-    } else if has(&["-V", "--version"]) {
-        Some(format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION")))
-    } else {
-        None
-    }
-}
-
 const VALUE_FLAGS: &[&str] = &[
     "--server",
     "--open",
@@ -115,6 +105,17 @@ const VALUE_FLAGS: &[&str] = &[
     "--bench-frames",
 ];
 const BARE_FLAGS: &[&str] = &["--mock", "--list-scenarios", "-h", "--help", "-V", "--version"];
+
+fn info_text<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_ref()));
+    if has(&["-h", "--help"]) {
+        Some(USAGE.to_string())
+    } else if has(&["-V", "--version"]) {
+        Some(format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION")))
+    } else {
+        None
+    }
+}
 
 fn parse_window_dim(flag: &str, raw: &str, enforce_max: bool) -> Result<f32, String> {
     const MAX_DIM: f32 = 16384.0;
@@ -132,8 +133,8 @@ fn parse_window_dim(flag: &str, raw: &str, enforce_max: bool) -> Result<f32, Str
 
 /// Validate CLI arguments once, returning `(warnings, headless_errors)`.
 fn check_args<S: AsRef<str>>(args: &[S], themes: Option<&Catalog>) -> (Vec<String>, Vec<String>) {
-    let has_shot = args.iter().any(|a| a.as_ref() == "--shot");
-    let has_bench = args.iter().any(|a| a.as_ref() == "--bench-frames");
+    let (has_shot, has_bench) =
+        (args.iter().any(|a| a.as_ref() == "--shot"), args.iter().any(|a| a.as_ref() == "--bench-frames"));
     let is_headless = has_shot || has_bench;
     let (mut warnings, mut headless) = (Vec::new(), Vec::new());
     if has_shot && has_bench {
@@ -183,16 +184,6 @@ fn check_args<S: AsRef<str>>(args: &[S], themes: Option<&Catalog>) -> (Vec<Strin
     (warnings, headless)
 }
 
-#[cfg(test)]
-fn arg_warnings<S: AsRef<str>>(args: &[S], themes: &Catalog) -> Vec<String> {
-    check_args(args, Some(themes)).0
-}
-
-#[cfg(test)]
-fn headless_arg_errors<S: AsRef<str>>(args: &[S]) -> Vec<String> {
-    check_args(args, None).1
-}
-
 fn launch_prefs(cli: Option<&str>, saved: &window_state::State, themes: &Catalog) -> ThemePrefs {
     let mut prefs = saved.theme_prefs();
     if let Some(arg) = cli {
@@ -212,8 +203,7 @@ fn arg_value<'a, S: AsRef<str>>(args: &'a [S], name: &str) -> Option<&'a str> {
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(text) = info_text(&args) {
-        print!("{text}");
-        return;
+        return print!("{text}");
     }
     if args.iter().any(|a| a == "--list-scenarios") {
         for s in scenario::ALL {
@@ -227,10 +217,8 @@ pub fn run() {
         eprintln!("folo-desktop: {warning}");
     }
     if !headless_errors.is_empty() {
-        for err in &headless_errors {
-            if !warnings.contains(err) {
-                eprintln!("folo-desktop: {err}");
-            }
+        for err in headless_errors.iter().filter(|e| !warnings.contains(e)) {
+            eprintln!("folo-desktop: {err}");
         }
         std::process::exit(2);
     }
@@ -241,14 +229,16 @@ pub fn run() {
     let height_arg =
         arg_value(&args, "--height").and_then(|h| parse_window_dim("--height", h, !is_headless).ok());
     let (width, height) = (width_arg.unwrap_or(1280.0), height_arg.unwrap_or(800.0));
-    let remember = window_state::remembers(scenario.is_some(), width_arg.is_some() || height_arg.is_some());
-    let state_path = remember.then(window_state::path);
+    let state_path = window_state::remembers(scenario.is_some(), width_arg.is_some() || height_arg.is_some())
+        .then(window_state::path);
     let saved = state_path.as_deref().map(window_state::load).unwrap_or_default();
     let mut prefs = launch_prefs(arg_value(&args, "--theme"), &saved, &themes);
     let spec = scenario.as_deref().map(scenario::Spec::parse);
-    let server = arg_value(&args, "--server").map(str::to_string);
-    let open = arg_value(&args, "--open").map(str::to_string);
-    let use_mock = args.iter().any(|a| a == "--mock");
+    let (server, open, use_mock) = (
+        arg_value(&args, "--server").map(str::to_string),
+        arg_value(&args, "--open").map(str::to_string),
+        args.iter().any(|a| a == "--mock"),
+    );
     let default_url =
         launch_server_url(std::env::var("FOLO_SERVER").ok().as_deref(), saved.server_url.as_deref());
 
@@ -263,8 +253,7 @@ pub fn run() {
         app::bind_keys(cx);
         input::bind_keys(cx);
 
-        let frozen = spec.is_some();
-        let use_demo = frozen || use_mock;
+        let (frozen, use_demo) = (spec.is_some(), spec.is_some() || use_mock);
         let auto = !use_demo && server.is_none();
         let connect_url = server.clone().unwrap_or(default_url.clone());
         let api: Arc<dyn api::Backend> = if use_demo {
@@ -318,14 +307,14 @@ pub fn run() {
                 |window, cx| {
                     cx.new(|cx| {
                         let mut app = app::FoloApp::new(api, frozen, window, cx);
-                        app.state_path = state_path.clone();
-                        app.server_mode = server_mode;
-                        app.themes = themes.clone();
-                        app.theme_prefs = prefs.clone();
+                        (app.state_path, app.server_mode, app.themes, app.theme_prefs) =
+                            (state_path.clone(), server_mode, themes.clone(), prefs.clone());
                         app.apply_theme(cx);
-                        app.spawn_server = spawn_server;
-                        app.saved_server_url = saved.server_url.clone();
-                        app.sidebar_collapsed = saved.sidebar_collapsed.unwrap_or(false);
+                        (app.spawn_server, app.saved_server_url, app.sidebar_collapsed) = (
+                            spawn_server,
+                            saved.server_url.clone(),
+                            saved.sidebar_collapsed.unwrap_or(false),
+                        );
                         if let Some(calm) = saved.reduce_motion {
                             app.reduce_motion = calm;
                             crate::ui::set_reduce_motion(calm);
@@ -335,8 +324,12 @@ pub fn run() {
                             scenario::apply(&mut app, s, window, cx);
                         }
                         if auto {
-                            let spawn = should_auto_spawn(spawn_server, &connect_url);
-                            app.autoconnect(connect_url.clone(), spawn, app::Reason::Launch, cx);
+                            app.autoconnect(
+                                connect_url.clone(),
+                                should_auto_spawn(spawn_server, &connect_url),
+                                app::Reason::Launch,
+                                cx,
+                            );
                         } else if server_mode == app::ServerMode::Local {
                             app.connected_url = Some(connect_url.clone());
                         }
@@ -376,15 +369,20 @@ fn restored_bounds(p: window_state::Placement, cx: &App) -> (WindowBounds, Optio
         .display
         .as_deref()
         .and_then(|uuid| displays.iter().position(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid)));
-    let saved = Rect { x: p.x, y: p.y, width: p.width, height: p.height };
-    let (i, r) = window_state::place(saved, &rects, primary, remembered, theme::size::TOPBAR);
+    let (i, r) = window_state::place(
+        Rect { x: p.x, y: p.y, width: p.width, height: p.height },
+        &rects,
+        primary,
+        remembered,
+        theme::size::TOPBAR,
+    );
     let bounds = Bounds::new(point(px(r.x), px(r.y)), size(px(r.width), px(r.height)));
-    let window_bounds = match p.mode {
+    let wb = match p.mode {
         WindowMode::Windowed => WindowBounds::Windowed(bounds),
         WindowMode::Maximized => WindowBounds::Maximized(bounds),
         WindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
     };
-    (window_bounds, displays.get(i).map(|d| d.id()))
+    (wb, displays.get(i).map(|d| d.id()))
 }
 
 fn launch_server_url(env_server: Option<&str>, saved: Option<&str>) -> String {
@@ -427,6 +425,14 @@ mod source_tests {
 mod tests {
     use super::*;
 
+    fn arg_warnings<S: AsRef<str>>(args: &[S], themes: &Catalog) -> Vec<String> {
+        check_args(args, Some(themes)).0
+    }
+
+    fn headless_arg_errors<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+        check_args(args, None).1
+    }
+
     #[test]
     fn launch_server_url_prefers_env_then_saved_then_default() {
         assert_eq!(
@@ -434,11 +440,15 @@ mod tests {
             "http://env:7878"
         );
         assert_eq!(launch_server_url(Some("   "), Some("http://saved:7878")), "http://saved:7878");
-        assert!(should_auto_spawn(true, "http://127.0.0.1:7878"));
-        assert!(should_auto_spawn(true, "http://localhost:7878"));
-        assert!(!should_auto_spawn(false, "http://127.0.0.1:7878"));
-        assert!(!should_auto_spawn(true, "http://10.0.0.5:7878"));
-        assert!(!should_auto_spawn(true, "http://127.0.0.1:99999"));
+        assert!(
+            should_auto_spawn(true, "http://127.0.0.1:7878")
+                && should_auto_spawn(true, "http://localhost:7878")
+        );
+        assert!(
+            !should_auto_spawn(false, "http://127.0.0.1:7878")
+                && !should_auto_spawn(true, "http://10.0.0.5:7878")
+                && !should_auto_spawn(true, "http://127.0.0.1:99999")
+        );
         assert_eq!(launch_server_url(None, Some(" http://saved:7878 ")), "http://saved:7878");
         assert_eq!(launch_server_url(None, Some("")), "http://127.0.0.1:7878");
         assert_eq!(launch_server_url(None, None), "http://127.0.0.1:7878");
@@ -532,8 +542,10 @@ mod tests {
             assert!(one(&["--mock", "--height", bad]).contains("--height"), "{bad}");
             assert!(parse_window_dim("--width", bad, true).is_err(), "{bad}");
         }
-        assert_eq!(parse_window_dim("--width", "1280", true), Ok(1280.0));
-        assert_eq!(parse_window_dim("--height", "620", true), Ok(620.0));
+        assert_eq!(
+            (parse_window_dim("--width", "1280", true), parse_window_dim("--height", "620", true)),
+            (Ok(1280.0), Ok(620.0))
+        );
         assert!(
             warns(&["--scenario", "overview", "--shot", "a.png", "--width", "20000", "--scale", "0.5"])
                 .is_empty()

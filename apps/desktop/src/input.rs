@@ -78,11 +78,9 @@ const BULLET: char = '•';
 fn mask(s: &str) -> String {
     std::iter::repeat_n(BULLET, s.chars().count()).collect()
 }
-
 fn masked_offset(s: &str, offset: usize) -> usize {
-    s.get(..offset).map_or(s.chars().count(), |head| head.chars().count()) * BULLET.len_utf8()
+    s.get(..offset).map_or(s.chars().count(), |h| h.chars().count()) * BULLET.len_utf8()
 }
-
 fn unmasked_offset(s: &str, offset: usize) -> usize {
     s.char_indices().nth(offset / BULLET.len_utf8()).map_or(s.len(), |(i, _)| i)
 }
@@ -110,34 +108,28 @@ impl TextInput {
         self.masked = true;
         self
     }
-
     pub fn text(&self) -> SharedString {
         self.content.clone()
     }
-
     #[cfg(test)]
     pub(crate) fn last_bounds(&self) -> Option<Bounds<Pixels>> {
         self.last_bounds
     }
-
     #[cfg(test)]
     pub(crate) fn selection(&self) -> Range<usize> {
         self.selected_range.clone()
     }
-
     fn shown(&self, offset: usize) -> usize {
         if self.masked { masked_offset(&self.content, offset) } else { offset }
     }
-
     fn unshown(&self, offset: usize) -> usize {
         if self.masked { unmasked_offset(&self.content, offset) } else { offset }
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
-        self.selected_range = 0..self.content.len();
-        self.selection_reversed = false;
-        self.marked_range = None;
+        (self.selected_range, self.selection_reversed, self.marked_range) =
+            (0..self.content.len(), false, None);
         self.changed(cx);
     }
 
@@ -188,8 +180,7 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        self.selected_range = offset..offset;
-        self.selection_reversed = false;
+        (self.selected_range, self.selection_reversed) = (offset..offset, false);
         cx.notify();
     }
 
@@ -198,13 +189,10 @@ impl TextInput {
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.content.is_empty() {
-            return 0;
-        }
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else {
             return 0;
         };
-        if position.y < bounds.top() {
+        if self.content.is_empty() || position.y < bounds.top() {
             return 0;
         }
         if position.y > bounds.bottom() {
@@ -215,9 +203,9 @@ impl TextInput {
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         if self.selection_reversed {
-            self.selected_range.start = offset
+            self.selected_range.start = offset;
         } else {
-            self.selected_range.end = offset
+            self.selected_range.end = offset;
         }
         if self.selected_range.end < self.selected_range.start {
             self.selection_reversed = !self.selection_reversed;
@@ -263,7 +251,6 @@ impl TextInput {
     fn prev_char(&self) -> usize {
         self.content[..self.cursor_offset()].char_indices().next_back().map_or(0, |(i, _)| i)
     }
-
     fn next_char(&self, offset: usize) -> usize {
         self.content[offset..].chars().next().map_or(self.content.len(), |c| offset + c.len_utf8())
     }
@@ -322,7 +309,7 @@ impl EntityInputHandler for TextInput {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked_range.as_ref().map(|range| self.range_to_utf16(range))
+        self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
@@ -342,9 +329,7 @@ impl EntityInputHandler for TextInput {
         }
         self.splice(&range, &clean);
         let caret = range.start + clean.len();
-        self.selected_range = caret..caret;
-        self.selection_reversed = false;
-        self.marked_range = None;
+        (self.selected_range, self.selection_reversed, self.marked_range) = (caret..caret, false, None);
         self.changed(cx);
     }
 
@@ -378,8 +363,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        let range = self.range_from_utf16(&range_utf16);
+        let (last_layout, range) = (self.last_layout.as_ref()?, self.range_from_utf16(&range_utf16));
         let x = |o: usize| bounds.left() + last_layout.x_for_index(self.shown(o)) - self.scroll_x;
         let (x1, x2) = (x(range.start), x(range.end));
         Some(Bounds::from_corners(point(x1.min(x2), bounds.top()), point(x1.max(x2), bounds.bottom())))
@@ -395,13 +379,13 @@ impl EntityInputHandler for TextInput {
         if self.content.is_empty() {
             return Some(0);
         }
-        let utf8 = self.unshown(self.last_layout.as_ref()?.index_for_x(line_point.x + self.scroll_x)?);
-        Some(self.offset_to_utf16(utf8))
+        Some(self.offset_to_utf16(
+            self.unshown(self.last_layout.as_ref()?.index_for_x(line_point.x + self.scroll_x)?),
+        ))
     }
 }
 
 struct TextElement(Entity<TextInput>);
-
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
@@ -447,8 +431,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        (style.size.width, style.size.height) = (relative(1.).into(), window.line_height().into());
         (window.request_layout(style, [], cx), ())
     }
 
@@ -557,9 +540,8 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.0.read(cx).focus_handle.clone();
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.0.clone()), cx);
-        let line = prepaint.line.take().unwrap();
-        let scroll_x = prepaint.scroll_x;
-        let selection = std::mem::take(&mut prepaint.selection);
+        let (line, scroll_x, selection) =
+            (prepaint.line.take().unwrap(), prepaint.scroll_x, std::mem::take(&mut prepaint.selection));
         let cursor = focus_handle.is_focused(window).then(|| prepaint.cursor.take()).flatten();
         window.with_content_mask(Some(folo_ui::ContentMask { bounds }), |window| {
             for quad in selection {
@@ -577,9 +559,7 @@ impl Element for TextElement {
             }
         });
         self.0.update(cx, |input, _| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-            input.scroll_x = scroll_x;
+            (input.last_layout, input.last_bounds, input.scroll_x) = (Some(line), Some(bounds), scroll_x)
         });
     }
 }
@@ -640,8 +620,7 @@ fn one_line(s: &str) -> String {
 }
 
 fn one_line_utf16_to_utf8(raw: &str, offset: usize) -> usize {
-    let (mut raw_utf16, mut clean_utf8) = (0, 0);
-    let mut chars = raw.chars().peekable();
+    let (mut raw_utf16, mut clean_utf8, mut chars) = (0, 0, raw.chars().peekable());
     while let Some(ch) = chars.next() {
         if raw_utf16 >= offset {
             break;
@@ -677,14 +656,16 @@ fn utf16_to_utf8(s: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask, masked_offset, one_line, unmasked_offset, utf16_to_utf8};
+    use super::{follow_caret, mask, masked_offset, one_line, unmasked_offset, utf16_to_utf8};
 
     #[test]
     fn pasted_text_becomes_one_line_without_control_characters() {
         assert_eq!(one_line("http://127.0.0.1:18101\r\n"), "http://127.0.0.1:18101 ");
         assert_eq!(one_line("a\r\nb\nc\rd\te"), "a b c d e");
-        assert_eq!(one_line("x\u{0}\u{7f}\u{1b}y"), "xy");
-        assert_eq!(one_line("名前 🐟"), "名前 🐟");
+        assert_eq!(
+            (one_line("x\u{0}\u{7f}\u{1b}y").as_str(), one_line("名前 🐟").as_str()),
+            ("xy", "名前 🐟")
+        );
     }
 
     #[test]
@@ -704,7 +685,6 @@ mod tests {
 
     #[test]
     fn caret_stays_in_view() {
-        use super::follow_caret;
         use folo_ui::px;
         assert_eq!(follow_caret(px(0.), px(300.), px(300.), px(200.), px(8.)), px(108.));
         assert_eq!(follow_caret(px(108.), px(0.), px(300.), px(200.), px(8.)), px(0.));
@@ -719,7 +699,6 @@ mod tests {
             (0, 2, 5, s.len())
         );
         let start = 2 + utf16_to_utf8("中", 1);
-        assert!("ab中".is_char_boundary(start) && start == 5);
-        assert_eq!(utf16_to_utf8("😀x", 2), 4);
+        assert!("ab中".is_char_boundary(start) && start == 5 && utf16_to_utf8("😀x", 2) == 4);
     }
 }

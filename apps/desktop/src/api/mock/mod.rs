@@ -2,40 +2,238 @@
 
 mod backend;
 mod cloud;
-mod datasets;
-mod events;
-mod fixtures;
-mod hold;
 #[cfg(test)]
-pub use hold::Held;
-mod predictions;
-mod throughput;
+mod tests;
 mod training;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+use crate::arch::ModelArch;
+use crate::synth::{Scene, hash};
 
 use super::time;
 use super::*;
-use cloud::Ended;
-pub(super) use datasets::DatasetFixture;
-use training::{Clock, RunFixture, initial_logs};
+use cloud::{
+    A100_OFFER, COLLECT_S, CloudSim, Ended, L40S_OFFER, RELEASE_S, RTX4090_OFFER, RUNPOD_CONNECTION,
+    launch_state, runpod_connection, runpod_offers,
+};
+use training::{Clock, Curve, RunFixture, initial_logs, mock_measured, resolve};
 
 /// The fixtures' "now": 2026-11-08T07:30:00Z.
 pub const MOCK_NOW: i64 = 1_794_123_000;
-
 /// Seconds per training step of a live mock run.
 const STEP_DT: f64 = 0.12;
+const LIVE_ID: &str = "run_a19f";
+const CLOUD_SYNCING_ID: &str = "run_c1d0";
+const CLOUD_TRAINING_ID: &str = "run_c2e1";
+const GPU_NAME: &str = "NVIDIA GeForce RTX 4080 SUPER";
+const GPU_DEVICE: &str = "NVIDIA GeForce RTX 4080 SUPER (vulkan)";
+const CPU_DEVICE: &str = "AMD Ryzen 9 7950X (32 threads)";
+const CPU_NAME: &str = "AMD Ryzen 9 7950X";
+const REF_GPU: &str = GPU_NAME;
+const REF_CPU: &str = "Intel Core i7-14700KF";
+const REF_NOTE: &str =
+    "FOLO's measurement on its reference machine (docs/BENCHMARKS.md), scaled by compute to this size";
 
 type PixelCache = Mutex<HashMap<(String, String, u32), Arc<Vec<u8>>>>;
+
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+pub(in crate::api) use ensure;
+
+fn err(code: &str, msg: impl Into<String>) -> ApiError {
+    ApiError::new(code, msg)
+}
+
+fn log_line(t: String, level: LogLevel, message: impl Into<String>) -> LogLine {
+    LogLine { t, level, message: message.into() }
+}
+
+fn find_run<'a>(runs: &'a [RunFixture], id: &str) -> ApiResult<&'a RunFixture> {
+    runs.iter().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
+}
+
+fn find_run_mut<'a>(runs: &'a mut [RunFixture], id: &str) -> ApiResult<&'a mut RunFixture> {
+    runs.iter_mut().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
+}
+
+fn unreachable_err() -> ApiError {
+    err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878")
+}
+
+/// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
+pub(super) fn thumb_size(mut w: u32, mut h: u32, thumb: Option<u32>) -> (u32, u32, f32) {
+    let mut scale = 1.0f32;
+    if let Some(t) = thumb {
+        let s = t as f32 / w.max(h) as f32;
+        if s < 1.0 {
+            scale = s;
+            w = ((w as f32 * s).round() as u32).max(1);
+            h = ((h as f32 * s).round() as u32).max(1);
+        }
+    }
+    (w, h, scale)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Armed,
+    Held,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Released,
+}
+
+struct Gate {
+    stage: Mutex<Stage>,
+    moved: Condvar,
+}
+
+/// The test's hand on a held call ([`MockBackend::hold`]). Dropping it releases the call.
+#[cfg(test)]
+pub struct Held(Arc<Gate>);
+
+#[cfg(test)]
+impl Held {
+    /// Blocks until the call was made and its answer is waiting.
+    pub fn wait_held(&self) {
+        let stage = self.0.stage.lock().unwrap();
+        let (stage, timeout) = self
+            .0
+            .moved
+            .wait_timeout_while(stage, std::time::Duration::from_secs(10), |s| *s == Stage::Armed)
+            .unwrap();
+        assert!(!timeout.timed_out() || *stage != Stage::Armed, "the held call was never made");
+    }
+
+    /// Whether the call's answer is still waiting.
+    pub fn is_held(&self) -> bool {
+        *self.0.stage.lock().unwrap() == Stage::Held
+    }
+
+    /// Lets the answer go.
+    pub fn release(&self) {
+        *self.0.stage.lock().unwrap() = Stage::Released;
+        self.0.moved.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::api) struct DatasetFixture {
+    pub(in crate::api) ds: Dataset,
+    pub(in crate::api) seed: u64,
+    pub(in crate::api) max_objects: u32,
+    pub(in crate::api) small: bool,
+    pub(in crate::api) images: Vec<ImageInfo>,
+}
+
+fn hist_bin(edges: &[f64], value: f64) -> usize {
+    edges.windows(2).position(|w| value >= w[0] && value < w[1]).unwrap_or(edges.len() - 2)
+}
+
+impl DatasetFixture {
+    fn new(
+        (id, name, path, format): (&str, &str, &str, &str),
+        classes: &[&str],
+        splits: (u32, u32, u32),
+        (max_objects, small): (u32, bool),
+        sizes: &'static [(u32, u32)],
+        created: i64,
+    ) -> Self {
+        let seed = hash(id);
+        let total = splits.0 + splits.1 + splits.2;
+        let images: Vec<ImageInfo> = (0..total)
+            .map(|i| {
+                let split = if i < splits.0 {
+                    Split::Train
+                } else if i < splits.0 + splits.1 {
+                    Split::Val
+                } else {
+                    Split::Test
+                };
+                let (w, h) = sizes[(i as usize * 7 + 3) % sizes.len()];
+                let scene = Scene::generate(
+                    seed ^ (i as u64).wrapping_mul(0x9E37),
+                    classes.len() as u32,
+                    max_objects,
+                    small,
+                );
+                ImageInfo {
+                    id: format!("img_{:05}", i + 1),
+                    file: format!("images/{}/img_{:05}.jpg", split.label(), i + 1),
+                    split,
+                    width: w,
+                    height: h,
+                    boxes: scene.boxes(w, h),
+                }
+            })
+            .collect();
+        let mut class_counts = vec![0u64; classes.len()];
+        let size_edges = vec![0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0];
+        let mut size_counts = vec![0u64; size_edges.len() - 1];
+        let per_edges = vec![0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        let mut per_counts = vec![0u64; per_edges.len() - 1];
+        let (mut boxes, mut empty) = (0u64, 0u64);
+        for im in &images {
+            boxes += im.boxes.len() as u64;
+            empty += u64::from(im.boxes.is_empty());
+            per_counts[hist_bin(&per_edges, im.boxes.len() as f64)] += 1;
+            for b in &im.boxes {
+                class_counts[b.class as usize] += 1;
+                let area = (((b.x2 - b.x1) * (b.y2 - b.y1)) as f64 / (im.width * im.height) as f64).sqrt();
+                size_counts[hist_bin(&size_edges, area)] += 1;
+            }
+        }
+        let ds = Dataset {
+            id: id.into(),
+            name: name.into(),
+            path: path.into(),
+            format: if format == "coco" { DatasetFormat::Coco } else { DatasetFormat::Yolo },
+            classes: classes.iter().map(|c| (*c).to_string()).collect(),
+            created: time::format(created),
+            splits: Splits { train: splits.0 as u64, val: splits.1 as u64, test: splits.2 as u64 },
+            stats: Some(DatasetStats {
+                boxes,
+                empty_images: empty,
+                broken_labels: if small { 3 } else { 0 },
+                class_counts,
+                box_size_hist: Histogram { edges: size_edges, counts: size_counts },
+                boxes_per_image_hist: Histogram { edges: per_edges, counts: per_counts },
+            }),
+            revision: None,
+        };
+        Self { ds, seed, max_objects, small, images }
+    }
+
+    pub(super) fn scene(&self, index: u32) -> Scene {
+        Scene::generate(
+            self.seed ^ (index as u64).wrapping_mul(0x9E37),
+            self.ds.classes.len() as u32,
+            self.max_objects,
+            self.small,
+        )
+    }
+}
 
 /// Fault injection, holds, and inspection state used by tests.
 #[derive(Default)]
 struct Faults {
     removed: Mutex<HashSet<String>>,
-    holds: Mutex<Vec<(&'static str, Arc<hold::Gate>)>>,
+    holds: Mutex<Vec<(&'static str, Arc<Gate>)>>,
     fail_images_from: Mutex<Option<(u32, ApiError, bool)>>,
     image_lists: Mutex<Vec<(String, ImageQuery)>>,
     system_calls: AtomicUsize,
@@ -67,59 +265,81 @@ pub struct MockBackend {
     clock: Clock,
 }
 
-const LIVE_ID: &str = "run_a19f";
-const CLOUD_SYNCING_ID: &str = "run_c1d0";
-const CLOUD_TRAINING_ID: &str = "run_c2e1";
-const GPU_NAME: &str = "NVIDIA GeForce RTX 4080 SUPER";
-const GPU_DEVICE: &str = "NVIDIA GeForce RTX 4080 SUPER (vulkan)";
-const CPU_DEVICE: &str = "AMD Ryzen 9 7950X (32 threads)";
-const CPU_NAME: &str = "AMD Ryzen 9 7950X";
-const REF_GPU: &str = GPU_NAME;
-const REF_CPU: &str = "Intel Core i7-14700KF";
-const REF_NOTE: &str =
-    "FOLO's measurement on its reference machine (docs/BENCHMARKS.md), scaled by compute to this size";
+type RunRow = (&'static str, &'static str, usize, Arch, (u32, u32, u32), RunStatus, u64, u64, f64, f32, f32);
 
-/// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
-pub(super) fn thumb_size(mut w: u32, mut h: u32, thumb: Option<u32>) -> (u32, u32, f32) {
-    let mut scale = 1.0f32;
-    if let Some(t) = thumb {
-        let s = t as f32 / w.max(h) as f32;
-        if s < 1.0 {
-            scale = s;
-            w = ((w as f32 * s).round() as u32).max(1);
-            h = ((h as f32 * s).round() as u32).max(1);
-        }
+struct RunSpec {
+    id: &'static str,
+    config: TrainConfig,
+    status: RunStatus,
+    step: u64,
+    spe: u64,
+    hrs: f64,
+    map_max: f32,
+    ips: f32,
+    model: Option<&'static str>,
+    error: Option<&'static str>,
+}
+
+impl RunSpec {
+    fn new(
+        ds: &[DatasetFixture],
+        (id, n, d, arch, (ep, b, sz), status, step, spe, hrs, map_max, ips): RunRow,
+    ) -> Self {
+        let config = TrainConfig {
+            name: n.into(),
+            dataset_id: ds[d].ds.id.clone(),
+            arch,
+            epochs: ep,
+            batch: b,
+            imgsz: sz,
+            device: "gpu:0".into(),
+            optimizer: Optimizer::Auto,
+            lr0: 0.01,
+            weights: None,
+            augment: Augment::default(),
+            seed: 0,
+            amp: false,
+            head: Default::default(),
+            compute: None,
+        };
+        Self { id, config, status, step, spe, hrs, map_max, ips, model: None, error: None }
     }
-    (w, h, scale)
+    fn model(mut self, id: &'static str) -> Self {
+        self.model = Some(id);
+        self
+    }
+    fn error(mut self, msg: &'static str) -> Self {
+        self.error = Some(msg);
+        self
+    }
+    fn cpu(mut self) -> Self {
+        self.config.device = "cpu".into();
+        self
+    }
+    fn o2o_amp(mut self) -> Self {
+        (self.config.head, self.config.amp) = (Head::O2o, true);
+        self
+    }
+    fn cloud(mut self, offer: &str, max_hours: f32) -> Self {
+        self.config.device = "auto".into();
+        self.config.compute = Some(Compute {
+            connection_id: RUNPOD_CONNECTION.into(),
+            offer_id: offer.into(),
+            max_hours,
+            disk_gb: None,
+        });
+        self
+    }
 }
 
-macro_rules! ensure {
-    ($cond:expr, $err:expr) => {
-        if !($cond) {
-            return Err($err);
-        }
-    };
-}
-pub(in crate::api) use ensure;
-
-fn err(code: &str, msg: impl Into<String>) -> ApiError {
-    ApiError::new(code, msg)
-}
-
-fn log_line(t: String, level: LogLevel, message: impl Into<String>) -> LogLine {
-    LogLine { t, level, message: message.into() }
-}
-
-fn find_run<'a>(runs: &'a [RunFixture], id: &str) -> ApiResult<&'a RunFixture> {
-    runs.iter().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
-}
-
-fn find_run_mut<'a>(runs: &'a mut [RunFixture], id: &str) -> ApiResult<&'a mut RunFixture> {
-    runs.iter_mut().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
-}
-
-fn unreachable_err() -> ApiError {
-    err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878")
+fn model_hw(id: &str, arch: Arch, sz: u32) -> (u64, f64, u64) {
+    match (id, arch, sz) {
+        ("m_7c12", _, _) => (1_980_992, 3.5, 4_000_000),
+        ("m_31ab", _, _) => (2_630_000, 6.6, 2_700_000),
+        (_, Arch::S, _) => (9_420_000, 21.5, 18_900_000),
+        (_, _, 320) => (2_630_000, 1.7, 5_400_000),
+        _ => (2_630_000, 6.6, 5_400_000),
+    }
 }
 
 impl MockBackend {
@@ -127,26 +347,254 @@ impl MockBackend {
     pub fn new(live_step: u32, frozen: bool) -> Self {
         Self::build(live_step, frozen, false)
     }
-
     /// The demo with two cloud runs under way: one uploading its dataset, one training.
     pub fn with_cloud_runs(live_step: u32, frozen: bool) -> Self {
         Self::build(live_step, frozen, true)
     }
-
     #[allow(dead_code)]
     pub fn without_bench(mut self) -> Self {
         self.benches = Arc::new(super::mock_bench::MockBench::disabled(self.frozen, self.started));
         self
     }
-
     pub fn failing(mut self) -> Self {
         self.fail = true;
         self
     }
-
     pub fn empty(mut self) -> Self {
         self.empty = true;
         self
+    }
+
+    fn build(live_step: u32, frozen: bool, cloud_runs: bool) -> Self {
+        const C3: &[&str] = &["circle", "square", "triangle"];
+        const C5: &[&str] = &["circle", "square", "triangle", "star", "hexagon"];
+        let h = |hours: f64| MOCK_NOW - (hours * 3600.0) as i64;
+        let datasets: Vec<DatasetFixture> = [
+            ("ds_8f2c", "shapes", "yolo", C3, (800, 200, 0), 6, false, &[(640, 640)][..], 70.0),
+            (
+                "ds_3b91",
+                "shapes-hard",
+                "coco",
+                C5,
+                (3200, 800, 400),
+                12,
+                true,
+                &[(640, 480), (800, 600), (480, 640), (640, 640)],
+                30.0,
+            ),
+            ("ds_c07a", "shapes-mini", "yolo", C3, (240, 60, 0), 4, false, &[(320, 320)], 4.0),
+            (
+                "ds_5e21",
+                "shapes-crowded",
+                "yolo",
+                C5,
+                (1600, 400, 200),
+                24,
+                false,
+                &[(640, 640), (800, 600)],
+                200.0,
+            ),
+            ("ds_a3d0", "shapes-tiny", "yolo", C3, (1200, 300, 0), 10, true, &[(512, 512)], 120.0),
+        ]
+        .into_iter()
+        .map(|(id, n, fmt, cls, sp, mo, sm, sz, hrs)| {
+            DatasetFixture::new((id, n, &format!("D:/data/{n}"), fmt), cls, sp, (mo, sm), sz, h(hrs))
+        })
+        .collect();
+
+        use Arch as A;
+        let mut models: Vec<Model> = [
+            ("m_44c0", "shapes-hard-s-best", A::S, 640, 1, 6.5, "run_52e8", [0.874, 0.624, 0.861, 0.792]),
+            ("m_31aa", "shapes-n-best", A::N, 640, 0, 52.0, "run_7d1e", [0.952, 0.781, 0.928, 0.903]),
+            ("m_31ab", "shapes-n-f16", A::N, 640, 0, 51.5, "run_7d1e", [0.951, 0.780, 0.927, 0.903]),
+            ("m_90d2", "shapes-mini-n-last", A::N, 320, 2, 3.2, "run_1a2b", [0.803, 0.544, 0.817, 0.716]),
+            ("m_7c11", "shapes-crowded-s-best", A::S, 640, 3, 128., "run_c9f1", [0.801, 0.553, 0.790, 0.742]),
+            ("m_7c12", "shapes-tiny-n-best", A::N, 512, 4, 98.0, "run_d204", [0.661, 0.402, 0.712, 0.584]),
+        ]
+        .into_iter()
+        .map(|(id, name, arch, imgsz, ds, hrs, run, m)| {
+            let (params, flops_g, bytes) = model_hw(id, arch, imgsz);
+            let metrics = ModelMetrics {
+                map50: m[0],
+                map50_95: m[1],
+                precision: m[2],
+                recall: m[3],
+                best_f1_conf: Some(((0.42 - 0.18 * m[1]) * 100.).round() / 100.),
+            };
+            Model {
+                id: id.into(),
+                name: name.into(),
+                arch,
+                imgsz,
+                classes: datasets[ds].ds.classes.clone(),
+                params,
+                flops_g,
+                bytes,
+                created: time::format(h(hrs)),
+                run_id: Some(run.into()),
+                metrics: Some(metrics),
+                head: Head::O2m,
+                trained_with: None,
+                precision: Some(folo_api::ModelPrecision::F32),
+                fused: Some(false),
+                source: Some(ModelSource::Run),
+                about: None,
+                path: None,
+            }
+        })
+        .collect();
+        models[0].head = Head::O2o;
+        models[0].trained_with = Some(folo_api::TrainedWith { amp: true, imgsz: 640, epochs: 120 });
+        models[2].precision = Some(folo_api::ModelPrecision::F16);
+        models[2].fused = Some(true);
+
+        use RunStatus as S;
+        let (run, q, done, fail, stop) = (S::Running, S::Queued, S::Completed, S::Failed, S::Stopped);
+        let (r, ls) = (|row: RunRow| RunSpec::new(&datasets, row), live_step as u64);
+        let oom = "GPU out of memory: tried to allocate 2.1 GiB with 0.6 GiB free (batch 64, imgsz 1024)";
+        let mut specs = vec![
+            r((LIVE_ID, "shapes-hard-m", 1, A::M, (100, 32, 640), run, ls, 100, 0.25, 0.71, 268.)),
+            r(("run_b7e2", "shapes-mini-s", 2, A::S, (60, 16, 320), q, 0, 19, 0.1, 0.6, 900.)),
+            r(("run_52e8", "shapes-hard-s", 1, A::S, (120, 32, 640), done, 12_000, 100, 9., 0.612, 412.))
+                .o2o_amp()
+                .model("m_44c0"),
+            r(("run_e4f0", "shapes-hard-l", 1, A::L, (100, 64, 1024), fail, 112, 50, 10.5, 0.7, 96.))
+                .error(oom),
+            r(("run_1a2b", "shapes-mini-n", 2, A::N, (100, 16, 320), stop, 555, 15, 4., 0.58, 140.))
+                .cpu()
+                .model("m_90d2"),
+            r(("run_7d1e", "shapes-n", 0, A::N, (100, 16, 640), done, 5000, 50, 55., 0.781, 610.))
+                .model("m_31aa"),
+            r(("run_c9f1", "shapes-crowded-s", 3, A::S, (80, 32, 640), done, 4000, 50, 131., 0.553, 398.))
+                .cloud(A100_OFFER, 12.)
+                .model("m_7c11"),
+            r(("run_d204", "shapes-tiny-n", 4, A::N, (60, 32, 512), done, 2280, 38, 101., 0.402, 720.))
+                .model("m_7c12"),
+            r(("run_0b5e", "shapes-crowded-m", 3, A::M, (120, 32, 800), stop, 1150, 50, 30., 0.6, 241.)),
+        ];
+        if cloud_runs {
+            let c1 =
+                r((CLOUD_SYNCING_ID, "shapes-crowded-l", 3, A::L, (120, 32, 800), q, 0, 50, 0.1, 0.62, 120.))
+                    .cloud(L40S_OFFER, 24.);
+            let c2 = r((
+                CLOUD_TRAINING_ID,
+                "shapes-hard-l-2",
+                1,
+                A::L,
+                (100, 32, 1024),
+                run,
+                4400,
+                100,
+                2.4,
+                0.7,
+                96.,
+            ))
+            .cloud(RTX4090_OFFER, 12.);
+            specs.splice(2..2, [c1, c2]);
+        }
+
+        let (now, offers, gib) = (Instant::now(), runpod_offers(), 1u64 << 30);
+        let clock = Clock { frozen, started: now };
+        let runs: Vec<RunFixture> = specs
+            .into_iter()
+            .map(|s| {
+                let run_arch = if s.id == "run_d204" {
+                    ModelArch::v2(s.config.arch)
+                } else {
+                    ModelArch::v1(s.config.arch)
+                };
+                let ds = datasets.iter().find(|d| d.ds.id == s.config.dataset_id);
+                let nc = ds.map_or(5, |d| d.ds.classes.len());
+                let resolved = resolve(&s.config, run_arch, s.spe * s.config.batch as u64, nc);
+                let curve = Curve::new(
+                    hash(s.id),
+                    &s.config,
+                    s.spe,
+                    resolved.lr0 as f32,
+                    s.map_max,
+                    s.ips,
+                    ds.map_or(3, |d| d.ds.classes.len() as u32),
+                );
+                let (created, total) = (h(s.hrs), s.config.epochs as u64 * s.spe);
+                let run_secs = (s.step as f64 * (s.config.batch as f64 / s.ips as f64)) as i64;
+                let rds = ds.map(|d| RunDataset { name: d.ds.name.clone(), classes: d.ds.classes.clone() });
+                let mut f = RunFixture::new(
+                    s.id.into(),
+                    s.config,
+                    s.status,
+                    time::format(created),
+                    s.spe,
+                    curve,
+                    rds,
+                );
+                f.step = s.step.min(total);
+                f.run.step = s.step;
+                f.run.started = (s.status != S::Queued).then(|| time::format(created + 5));
+                f.run.finished = matches!(s.status, S::Completed | S::Stopped | S::Failed)
+                    .then(|| time::format(created + 5 + run_secs + s.step as i64 / s.spe as i64 * 3));
+                f.run.model_id = s.model.map(Into::into);
+                f.run.error = s.error.map(Into::into);
+                f.run.error_code = s.error.map(|_| "training_failed".into());
+                f.run.resolved = (s.status != S::Queued).then_some(resolved);
+                if let Some(compute) = f.run.config.compute.clone()
+                    && let Some(offer) = offers.iter().find(|o| o.id == compute.offer_id).cloned()
+                {
+                    let base = launch_state(&f.run.id, &compute, "runpod", offer, true);
+                    let mut sim = CloudSim::new(base, clock, created as f64, total);
+                    match f.run.id.as_str() {
+                        CLOUD_SYNCING_ID => (sim.pre, sim.upload_bytes) = ([40., 150., 680.], gib * 24 / 5),
+                        CLOUD_TRAINING_ID => {
+                            (sim.pre, sim.upload_bytes) = ([45., 230., 290.], gib * 21 / 10);
+                            sim.anchor = ((MOCK_NOW - created) as f64, f.step);
+                        }
+                        _ => {
+                            let ts =
+                                |t: &Option<String>| t.as_deref().and_then(time::parse).unwrap_or(created);
+                            let trained =
+                                (ts(&f.run.finished) - ts(&f.run.started)) as f64 - COLLECT_S - RELEASE_S;
+                            (sim.pre, sim.upload_bytes) = ([45., 240., 360.], gib * 13 / 10);
+                            sim.step_dt = trained / total as f64;
+                        }
+                    }
+                    if sim.anchor.1 == 0 {
+                        sim.anchor.0 = sim.train_at();
+                    }
+                    f.cloud = Some(sim);
+                } else {
+                    f.live = (s.status == S::Running && !frozen).then_some((s.step, now));
+                    f.run.queue_position = (s.status == S::Queued).then_some(1);
+                }
+                f.logs = initial_logs(&f, run_arch, created);
+                f
+            })
+            .collect();
+
+        for model in &mut models {
+            if let Some(f) = runs.iter().find(|f| Some(&*f.run.id) == model.run_id.as_deref())
+                && let (Some(best), Some(metrics)) = (Self::snapshot(f).best, model.metrics.as_mut())
+            {
+                metrics.best_f1_conf = f.curve.epoch(best.epoch).val.best_f1_conf;
+            }
+        }
+        let fixture_runs = runs.iter().map(|f| f.run.id.clone()).collect();
+        Self {
+            datasets,
+            models,
+            fixture_runs,
+            measured: Mutex::new(mock_measured()),
+            runs: Arc::new(Mutex::new(runs)),
+            frozen,
+            started: now,
+            image_cache: Mutex::new(HashMap::new()),
+            fail: false,
+            empty: false,
+            connections: Mutex::new(vec![runpod_connection()]),
+            benches: Arc::new(crate::api::mock_bench::MockBench::new(frozen, now)),
+            faults: Faults::default(),
+            run_archs: Mutex::new(HashMap::from([("run_d204".into(), "folo2-n".into())])),
+            model_archs: Mutex::new(HashMap::from([("m_7c12".into(), "folo2-n".into())])),
+            clock,
+        }
     }
 
     /// A server whose cloud was never used: no connection, no cloud run, no instance.
@@ -161,7 +609,7 @@ impl MockBackend {
             f.run.device = GPU_DEVICE.into();
             f.logs = initial_logs(
                 f,
-                crate::arch::ModelArch::v1(f.run.config.arch),
+                ModelArch::v1(f.run.config.arch),
                 time::parse(&f.run.created).unwrap_or(MOCK_NOW),
             );
         }
@@ -183,10 +631,7 @@ impl MockBackend {
         if let Some(c) = self.connections.lock().unwrap().first_mut() {
             c.status = CloudConnectionStatus::Error;
             c.balance_usd = None;
-            c.error = Some(
-                "RunPod rejected the API key (401 Unauthorized): it was revoked or lost write access to pods."
-                    .into(),
-            );
+            c.error = Some("RunPod rejected the API key (401 Unauthorized): it was revoked or lost write access to pods.".into());
             c.checked = Some(time::format(MOCK_NOW - 4 * 60));
         }
         self.with_active_cloud(|f| {
@@ -202,6 +647,20 @@ impl MockBackend {
             let sim = f.cloud.as_mut().unwrap();
             sim.silent_since = Some(sim.elapsed() - 180.);
         })
+    }
+
+    fn hold_point(&self, call: &str) {
+        let gate = {
+            let mut holds = self.faults.holds.lock().unwrap();
+            let Some(at) = holds.iter().position(|(c, _)| *c == call) else { return };
+            holds.remove(at).1
+        };
+        let mut stage = gate.stage.lock().unwrap();
+        if *stage == Stage::Armed {
+            *stage = Stage::Held;
+            gate.moved.notify_all();
+        }
+        let _released = gate.moved.wait_while(stage, |s| *s == Stage::Held).unwrap();
     }
 
     fn check(&self) -> ApiResult<()> {
@@ -302,6 +761,11 @@ impl MockBackend {
 
 #[cfg(test)]
 impl MockBackend {
+    pub fn hold(&self, call: &'static str) -> Held {
+        let gate = Arc::new(Gate { stage: Mutex::new(Stage::Armed), moved: Condvar::new() });
+        self.faults.holds.lock().unwrap().push((call, gate.clone()));
+        Held(gate)
+    }
     fn dataset_mut(&mut self, id: &str) -> &mut DatasetFixture {
         self.datasets.iter_mut().find(|d| d.ds.id == id).expect("a demo dataset")
     }
@@ -389,498 +853,5 @@ impl MockBackend {
     }
     pub fn restore(&self, id: &str) {
         self.faults.removed.lock().unwrap().remove(id);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::cloud::{COLLECT_S, CloudSim, RELEASE_S, RTX4090_OFFER, RUNPOD_CONNECTION, cloud_providers};
-    use super::training::resolve;
-    use super::*;
-
-    fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R {
-        let mut runs = m.runs.lock().unwrap();
-        f(runs.iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap())
-    }
-
-    fn log_lines(m: &MockBackend, id: &str) -> Vec<String> {
-        m.logs(id).unwrap().lines.into_iter().map(|l| l.message).collect()
-    }
-
-    fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
-        let mut c = MockBackend::new(0, true).run("run_7d1e").unwrap().config;
-        (c.name, c.device) = ("cloudy".into(), "auto".into());
-        c.compute = Some(Compute {
-            connection_id: RUNPOD_CONNECTION.into(),
-            offer_id: offer.into(),
-            max_hours,
-            disk_gb: None,
-        });
-        c
-    }
-
-    fn new_cloud_run(m: &MockBackend) -> Run {
-        m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap()
-    }
-
-    fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) {
-        let (mut steps, mut saw_ckpt) = (Vec::new(), false);
-        loop {
-            match rx.recv_timeout(Duration::from_secs(5)).expect("stream ends with a status") {
-                RunEvent::Step(s) => steps.push(s.step),
-                RunEvent::Log(l) => saw_ckpt |= l.message.contains("checkpoint"),
-                RunEvent::Status(s) if s.status == RunStatus::Stopped => return (steps, saw_ckpt),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn resolves_as_the_trainer_does() {
-        let base = MockBackend::new(0, true).run("run_7d1e").unwrap().config;
-        let cfg = |batch, epochs| TrainConfig {
-            name: "r".into(),
-            dataset_id: "ds".into(),
-            arch: Arch::N,
-            epochs,
-            batch,
-            imgsz: 640,
-            device: "auto".into(),
-            optimizer: Optimizer::Auto,
-            lr0: 0.01,
-            ..base.clone()
-        };
-        let v1 = crate::arch::ModelArch::v1(Arch::N);
-        for (epochs, expected) in [(30, 39), (10, 39), (1, 0)] {
-            assert_eq!(resolve(&cfg(16, epochs), v1, 800, 3).warmup_iters, expected);
-        }
-        let s = resolve(&cfg(16, 100), v1, 3200, 3);
-        assert_eq!(
-            (s.optimizer, s.lr0, s.momentum, s.warmup_bias_lr, s.betas),
-            (ResolvedOptimizer::Musgd, 0.01, 0.937, 0.1, None)
-        );
-        assert_eq!(resolve(&cfg(32, 527), v1, 1200, 3).optimizer, ResolvedOptimizer::Musgd);
-    }
-
-    #[test]
-    fn frozen_mock_is_deterministic() {
-        let (a, b) = (MockBackend::new(4200, true), MockBackend::new(4200, true));
-        assert_eq!(a.runs().unwrap(), b.runs().unwrap());
-        assert_eq!(a.metrics(LIVE_ID).unwrap(), b.metrics(LIVE_ID).unwrap());
-        let live = a.run(LIVE_ID).unwrap();
-        assert_eq!((live.status, live.epoch), (RunStatus::Running, 42));
-        assert_eq!(a.metrics(LIVE_ID).unwrap().epochs.len(), 42);
-    }
-
-    #[test]
-    fn every_epoch_and_eval_says_its_operating_point_and_source() {
-        let m = MockBackend::new(4200, true);
-        for r in m.runs().unwrap() {
-            for e in m.metrics(&r.id).unwrap().epochs {
-                let c = e.val.best_f1_conf.unwrap_or_else(|| panic!("{} ep {}", r.id, e.epoch));
-                assert!((0.001..1.0).contains(&c) && (c * 1000.0 - (c * 1000.0).round()).abs() < 1e-3, "{c}");
-            }
-        }
-        for model in m.models().unwrap() {
-            let ev = m.model_eval(&model.id).unwrap();
-            assert_eq!(ev.best_f1_conf, model.metrics.unwrap().best_f1_conf, "{}", model.id);
-            assert!(ev.best_f1_conf.is_some(), "{}", model.id);
-            let run = m.run(model.run_id.as_deref().unwrap()).unwrap();
-            if let Some(best) = run.best {
-                let best_ep =
-                    m.metrics(&run.id).unwrap().epochs.into_iter().find(|e| e.epoch == best.epoch).unwrap();
-                assert_eq!(ev.best_f1_conf, best_ep.val.best_f1_conf, "{}", model.id);
-            }
-            let ds = m.fixture(&run.config.dataset_id).unwrap();
-            assert_eq!(
-                (ev.dataset_id.as_deref(), ev.dataset_name.as_deref()),
-                (Some(&*run.config.dataset_id), Some(&*ds.ds.name))
-            );
-            assert_eq!(
-                (ev.split, ev.split_fallback.as_ref(), ev.images as u64),
-                (Some(Split::Val), None, ds.ds.splits.val)
-            );
-            assert_eq!((ev.confusion_conf, ev.confusion_iou), (Some(0.25), Some(0.45)));
-        }
-    }
-
-    #[test]
-    fn learning_curves_improve() {
-        let metrics = MockBackend::new(0, true).metrics("run_7d1e").unwrap();
-        let (first, last) = (&metrics.epochs[0], metrics.epochs.last().unwrap());
-        assert!(
-            last.val.map50_95 > first.val.map50_95 + 0.3 && last.train_loss.total < first.train_loss.total
-        );
-        assert!(metrics.epochs.iter().all(|e| e.val.map50 >= e.val.map50_95));
-    }
-
-    #[test]
-    fn image_pages_and_filters() {
-        let m = MockBackend::new(0, true);
-        let q = |split, class, limit| ImageQuery { split, class, limit, offset: 0 };
-        let all = m.images("ds_8f2c", &q(None, None, 10)).unwrap();
-        assert_eq!((all.total, all.images.len()), (1000, 10));
-        assert_eq!(m.images("ds_8f2c", &q(Some(Split::Val), None, 500)).unwrap().total, 200);
-        assert!(
-            m.images("ds_8f2c", &q(None, Some(1), 5))
-                .unwrap()
-                .images
-                .iter()
-                .all(|im| im.boxes.iter().any(|b| b.class == 1))
-        );
-        match m.image("ds_8f2c", "img_00003", Some(128)).unwrap() {
-            ImageData::Rgba { width, height, pixels } => {
-                assert_eq!((width, height, pixels.len()), (128, 128, 128 * 128 * 4))
-            }
-            ImageData::Encoded(_) => panic!("mock returns raw pixels"),
-        }
-        assert!(m.image("ds_8f2c", "img_99999", None).is_err());
-    }
-
-    #[test]
-    fn stats_match_images() {
-        let ds = MockBackend::new(0, true).dataset("ds_3b91").unwrap();
-        let stats = ds.stats.unwrap();
-        assert_eq!(stats.class_counts.iter().sum::<u64>(), stats.boxes);
-        assert_eq!(stats.boxes_per_image_hist.counts.iter().sum::<u64>(), ds.splits.total());
-    }
-
-    #[test]
-    fn stop_and_errors() {
-        let m = MockBackend::new(4200, true);
-        assert_eq!(m.stop_run(LIVE_ID).unwrap().status, RunStatus::Stopped);
-        assert!(m.stop_run(LIVE_ID).is_err());
-        assert!(MockBackend::new(0, true).failing().runs().is_err());
-        assert!(MockBackend::new(0, true).empty().datasets().unwrap().is_empty());
-    }
-
-    #[test]
-    fn stopping_flushes_the_stream() {
-        let m = MockBackend::new(500, false);
-        let rx = m.events(LIVE_ID).unwrap();
-        let mut last_step = 0;
-        while last_step == 0 {
-            if let RunEvent::Step(s) = rx.recv_timeout(Duration::from_secs(5)).expect("a live step") {
-                last_step = s.step;
-            }
-        }
-        let stopped = m.stop_run(LIVE_ID).unwrap();
-        let (steps, saw_log) = drain_until_stopped(&rx);
-        assert_eq!(steps.last().copied().unwrap_or(last_step), stopped.step);
-        assert!(saw_log);
-    }
-
-    #[test]
-    fn no_close_mosaic_still_learns() {
-        let mut c = MockBackend::new(0, true).runs.lock().unwrap()[0].curve.clone();
-        c.close_mosaic = 0;
-        let (early, late) = (c.quality(1), c.quality(c.epochs));
-        assert!(early.is_finite() && late.is_finite() && late > early + 0.3, "{early} -> {late}");
-    }
-
-    #[test]
-    fn immediate_stop_flushes_exactly_to_the_stop_point() {
-        let m = MockBackend::new(500, false);
-        let rx = m.events(LIVE_ID).unwrap();
-        let stopped = m.stop_run(LIVE_ID).unwrap();
-        let (steps, _) = drain_until_stopped(&rx);
-        assert!(steps.iter().all(|&s| s <= stopped.step) && steps.windows(2).all(|w| w[1] == w[0] + 1));
-        if let Some(&last) = steps.last() {
-            assert_eq!(last, stopped.step);
-        }
-    }
-
-    #[test]
-    fn the_demo_lists_the_real_providers() {
-        let real: Vec<CloudProvider> = folo_cloud::providers().iter().map(|p| p.info()).collect();
-        assert_eq!(cloud_providers(), real);
-    }
-
-    #[test]
-    fn the_default_demo_has_one_released_cloud_run() {
-        let m = MockBackend::new(0, true);
-        let runs = m.runs().unwrap();
-        let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "run_a19f", "run_b7e2", "run_52e8", "run_e4f0", "run_1a2b", "run_7d1e", "run_c9f1",
-                "run_d204", "run_0b5e"
-            ]
-        );
-        assert_eq!(
-            (
-                runs.iter().filter(|r| r.status.is_active()).count(),
-                runs.iter().filter(|r| r.cloud.is_some()).count()
-            ),
-            (2, 1)
-        );
-        let rel = m.run("run_c9f1").unwrap();
-        let c = rel.cloud.as_ref().unwrap();
-        assert_eq!((rel.status, c.phase), (RunStatus::Completed, CloudPhase::Released));
-        assert!(rel.model_id.is_some() && rel.device.contains("A100"));
-        let ts = |t: &Option<String>| t.as_deref().and_then(time::parse).unwrap();
-        assert_eq!(ts(&rel.finished) - ts(&rel.started), 561);
-        assert!((0.5..0.6).contains(&c.cost_usd.unwrap()), "{:?}", c.cost_usd);
-        let inst = m.cloud_instances().unwrap();
-        assert_eq!(
-            (inst.len(), inst[0].status, inst[0].run_id.as_deref()),
-            (1, CloudInstanceStatus::Terminated, Some("run_c9f1"))
-        );
-        assert_eq!(m.cloud_connections().unwrap().len(), 1);
-        assert!(m.system().unwrap().features.iter().any(|f| f == folo_api::FEATURE_CLOUD));
-        let log = log_lines(&m, "run_c9f1");
-        let at = |s: &str| log.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s}: {log:#?}"));
-        let last = log.iter().rposition(|l| l.starts_with("epoch ")).unwrap();
-        assert!(log[last].starts_with(&format!("epoch {}/", rel.epochs)));
-        assert!(
-            at("training on the instance") < at("copying its weights") && last < at("copying its weights")
-        );
-        assert!(at("copying its weights") < at("terminating the instance"));
-        let again = log_lines(&m, "run_c9f1");
-        for end in ["copying its weights", "terminating the instance"] {
-            assert_eq!(again.iter().filter(|l| l.contains(end)).count(), 1, "{end}");
-        }
-    }
-
-    #[test]
-    fn a_cloud_runs_end_lines_follow_its_instance() {
-        for (remote, read_first) in [(true, false), (false, false), (false, true)] {
-            let m = MockBackend::new(0, true);
-            let run = new_cloud_run(&m);
-            let instance = edit_sim(&m, &run.id, |s| {
-                (s.pre, s.anchor) = ([0.; 3], (0., s.total));
-                s.t0 -= if remote { COLLECT_S + 1. } else { COLLECT_S / 2. };
-                if remote {
-                    s.base.instance_id = None;
-                }
-                s.base.instance_id.clone()
-            });
-            if read_first {
-                log_lines(&m, &run.id);
-            }
-            if let Some(id) = &instance {
-                m.terminate_instance(id).unwrap();
-            }
-            let lines = log_lines(&m, &run.id);
-            let at = |s: &str| lines.iter().position(|l| l.contains(s));
-            assert!(at("copying its weights").is_some() && at("terminating the instance").is_none());
-            if !remote {
-                assert!(at("copying its weights") < at("terminated by hand"));
-            }
-        }
-    }
-
-    #[test]
-    fn terminating_a_stopped_runs_instance_keeps_its_stop() {
-        let m = MockBackend::new(0, true);
-        let run = new_cloud_run(&m);
-        let (instance, stop) = edit_sim(&m, &run.id, |s| {
-            (s.pre, s.t0) = ([0.; 3], s.t0 - 30.);
-            let stop = s.elapsed();
-            (s.ended, s.t0) = (Some((stop, Ended::Stopped)), s.t0 - 0.5);
-            (s.base.instance_id.clone().unwrap(), stop)
-        });
-        m.terminate_instance(&instance).unwrap();
-        assert_eq!(edit_sim(&m, &run.id, |s| s.ended), Some((stop, Ended::InstanceLost)));
-        let i = m.cloud_instances().unwrap().into_iter().find(|i| i.id == instance).unwrap();
-        assert_eq!(
-            (i.status, i.ended),
-            (CloudInstanceStatus::Terminated, Some(edit_sim(&m, &run.id, |s| s.at(stop + 0.5))))
-        );
-    }
-
-    #[test]
-    fn a_cloud_runs_log_read_as_it_ends_shows_each_line_once() {
-        use crate::store::{Load, Store};
-        let m = MockBackend::new(0, false);
-        let run = new_cloud_run(&m);
-        let spe = run.steps_per_epoch;
-        edit_sim(&m, &run.id, |s| (s.pre, s.anchor) = ([0.; 3], (s.elapsed(), s.total - spe)));
-        let rx = m.events(&run.id).unwrap();
-        edit_sim(&m, &run.id, |s| s.t0 -= spe as f64 * s.step_dt + COLLECT_S + RELEASE_S + 1.);
-        let mut store = Store::new(Arc::new(MockBackend::new(0, true)));
-        store.logs.insert(run.id.clone(), Load::Loading);
-        let history = m.logs(&run.id);
-        while let Ok(ev) = rx.try_recv() {
-            store.apply(&run.id, ev);
-        }
-        store.install_logs(&run.id, history);
-        loop {
-            match rx.recv_timeout(Duration::from_secs(60)) {
-                Ok(ev) => store.apply(&run.id, ev),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(e) => panic!("the stream did not end: {e}"),
-            }
-        }
-        let log: Vec<&str> =
-            store.logs[&run.id].ready().unwrap().lines.iter().map(|l| l.message.as_str()).collect();
-        let at = |s: &str| {
-            let found: Vec<usize> = (0..log.len()).filter(|&i| log[i].contains(s)).collect();
-            assert_eq!(found.len(), 1, "{s}: {log:#?}");
-            found[0]
-        };
-        assert!(at(&format!("epoch {}/", run.epochs)) < at("copying its weights"));
-        assert!(at("copying its weights") < at("terminating the instance"));
-    }
-
-    #[test]
-    fn cloud_runs_upload_and_train() {
-        let m = MockBackend::with_cloud_runs(0, true);
-        let s = m.run("run_c1d0").unwrap();
-        let sc = s.cloud.as_ref().unwrap();
-        let p = sc.progress.unwrap();
-        assert_eq!((s.status, sc.phase, s.queue_position), (RunStatus::Queued, CloudPhase::Syncing, None));
-        assert!(
-            (0.2..0.3).contains(&(p.done_bytes as f64 / p.total_bytes as f64))
-                && s.device.is_empty()
-                && s.started.is_none()
-        );
-        let t = m.run("run_c2e1").unwrap();
-        let tc = t.cloud.as_ref().unwrap();
-        assert_eq!((t.status, tc.phase, t.step), (RunStatus::Running, CloudPhase::Training, 4400));
-        assert!(
-            (tc.cost_usd.unwrap() - 0.69 * 2.4).abs() < 0.01
-                && t.device.contains("RTX 4090")
-                && tc.deadline.is_some()
-                && tc.synced.is_some()
-        );
-        let inst = m.cloud_instances().unwrap();
-        assert_eq!(inst.iter().map(|i| i.status.is_alive()).collect::<Vec<_>>(), [true, true, false]);
-        assert_eq!(inst[2].status, CloudInstanceStatus::Terminated);
-        let e = m.estimate_run(&cloud_cfg(RTX4090_OFFER, 12.)).unwrap();
-        let cost = e.cost.unwrap();
-        assert_eq!((e.device.as_str(), e.source), ("cloud", ThroughputSource::Reference));
-        assert!(
-            (cost.max_usd - 8.28).abs() < 1e-9
-                && cost.est_usd_low < cost.est_usd
-                && cost.est_usd < cost.est_usd_high
-        );
-        assert!(m.estimate_run(&m.run("run_7d1e").unwrap().config).unwrap().cost.is_none());
-    }
-
-    #[test]
-    fn cloud_requests_are_checked_as_the_server_checks_them() {
-        let m = MockBackend::new(0, true);
-        let mut on_gpu = cloud_cfg(RTX4090_OFFER, 12.);
-        on_gpu.device = "gpu:0".into();
-        for (cfg, code, substr) in [
-            (cloud_cfg("NVIDIA GeForce RTX 4090@community", 12.), "cloud_refused", ""),
-            (cloud_cfg(RTX4090_OFFER, 1000.), "invalid_config", "max_hours"),
-            (on_gpu, "invalid_config", ""),
-            (cloud_cfg("nope", 12.), "offer_not_found", ""),
-        ] {
-            let e = m.create_run(cfg).unwrap_err();
-            assert!(e.code == code && e.message.contains(substr), "{e:?}");
-        }
-        let run = new_cloud_run(&m);
-        assert_eq!(
-            (run.status, run.cloud.map(|c| c.phase)),
-            (RunStatus::Queued, Some(CloudPhase::Provisioning))
-        );
-        let req = |key: &str| ConnectCloud {
-            provider: "runpod".into(),
-            name: String::new(),
-            values: [("api_key".into(), key.into())].into(),
-        };
-        assert_eq!(m.connect_cloud(&req("rpa_bad_9")).unwrap_err().code, "cloud_auth_failed");
-        let missing = m.connect_cloud(&req("")).unwrap_err();
-        assert!(missing.code == "invalid_body" && missing.message.contains("API key"));
-        let c = m.connect_cloud(&req("rpa_SECRETa1b2")).unwrap();
-        assert_eq!((c.name.as_str(), c.values["api_key"].as_str()), ("RunPod 2", "••••a1b2"));
-        assert!(!format!("{c:?}").contains("SECRET"));
-        assert_eq!(m.disconnect_cloud(RUNPOD_CONNECTION).unwrap_err().code, "connection_in_use");
-        m.disconnect_cloud(&c.id).unwrap();
-        assert_eq!(m.check_cloud(&c.id).unwrap_err().code, "connection_not_found");
-    }
-
-    #[test]
-    fn terminating_an_instance_fails_its_run() {
-        let m = MockBackend::with_cloud_runs(0, true);
-        let id = m.run("run_c2e1").unwrap().cloud.unwrap().instance_id.unwrap();
-        assert_eq!(m.terminate_instance(&id).unwrap().status, CloudInstanceStatus::Terminated);
-        let run = m.run("run_c2e1").unwrap();
-        assert_eq!((run.status, run.error_code.as_deref()), (RunStatus::Failed, Some("cloud_instance_lost")));
-        assert_eq!(m.terminate_instance("ci_nope").unwrap_err().code, "instance_not_found");
-    }
-
-    #[test]
-    fn cloud_variants() {
-        let none = MockBackend::with_cloud_runs(0, true).without_cloud();
-        assert!(none.cloud_connections().unwrap().is_empty() && none.cloud_instances().unwrap().is_empty());
-        let runs = none.runs().unwrap();
-        assert!(runs.iter().all(|r| r.cloud.is_none() && r.config.compute.is_none()));
-        assert_eq!(runs.len(), MockBackend::new(0, true).runs().unwrap().len());
-        let trouble = MockBackend::with_cloud_runs(0, true).cloud_trouble();
-        let conn = &trouble.cloud_connections().unwrap()[0];
-        assert!(conn.status == CloudConnectionStatus::Error && conn.error.is_some());
-        assert_eq!(trouble.cloud_offers(&conn.id, false).unwrap_err().code, "cloud_auth_failed");
-        let stuck = trouble.cloud_instances().unwrap().into_iter().find(|i| i.error.is_some()).unwrap();
-        assert_eq!(stuck.status, CloudInstanceStatus::Terminating);
-        let run = trouble.run(stuck.run_id.as_deref().unwrap()).unwrap();
-        assert_eq!((run.status, run.cloud.unwrap().phase), (RunStatus::Stopped, CloudPhase::Released));
-    }
-
-    #[test]
-    fn a_cloud_run_streams_its_phases() {
-        let m = MockBackend::new(0, false);
-        let mut config = cloud_cfg(RTX4090_OFFER, 12.);
-        config.epochs = 1;
-        let run = m.create_run(config).unwrap();
-        edit_sim(&m, &run.id, |s| s.pre = [1e6, 0., 1e6]);
-        let rx = m.events(&run.id).unwrap();
-        edit_sim(&m, &run.id, |s| (s.pre, s.anchor) = ([0., 0., 1e6], (s.train_at(), 0)));
-        let (mut phases, mut statuses, mut uploads) = (Vec::new(), Vec::new(), 0);
-        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
-            match ev {
-                RunEvent::Cloud(c) => {
-                    uploads += usize::from(c.phase == CloudPhase::Syncing && c.progress.is_some());
-                    if phases.last() != Some(&c.phase) {
-                        phases.push(c.phase);
-                        match c.phase {
-                            CloudPhase::Syncing => edit_sim(&m, &run.id, |s| {
-                                (s.pre[2], s.step_dt) = (s.elapsed(), 1e6);
-                                s.anchor = (s.train_at(), 0);
-                            }),
-                            CloudPhase::Training => edit_sim(&m, &run.id, |s| {
-                                (s.step_dt, s.anchor, s.t0) =
-                                    (1e-6, (s.elapsed(), 0), s.t0 - COLLECT_S - RELEASE_S - 1.);
-                            }),
-                            _ => {}
-                        }
-                    }
-                }
-                RunEvent::Status(s) => statuses.push(s.status),
-                _ => {}
-            }
-        }
-        assert!(phases.windows(2).all(|w| w[0] < w[1]), "{phases:?}");
-        assert!(
-            phases.contains(&CloudPhase::Training)
-                && phases.last() == Some(&CloudPhase::Released)
-                && uploads > 0
-        );
-        assert_eq!(
-            (statuses.first(), statuses.last()),
-            (Some(&RunStatus::Queued), Some(&RunStatus::Completed))
-        );
-        assert!(statuses.contains(&RunStatus::Running));
-    }
-
-    #[test]
-    fn predictions_respect_threshold() {
-        let req = PredictRequest {
-            model_id: "m_31aa".into(),
-            input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: "img_00810".into() },
-            conf: 0.5,
-            iou: 0.7,
-            max_det: 300,
-            per_class_conf: None,
-            conf_inclusive: false,
-        };
-        let p = MockBackend::new(0, true).predict(&req).unwrap();
-        assert!(p.boxes.iter().all(|b| b.score >= 0.5) && p.timing.total_ms > p.timing.inference_ms);
     }
 }

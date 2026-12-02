@@ -13,7 +13,6 @@ use crate::input::TextInput;
 use crate::store::Load;
 use crate::ui::Tone;
 
-/// Cloud state held by the app, reset when switching data sources.
 #[derive(Default)]
 pub struct CloudState {
     pub providers: Load<Vec<CloudProvider>>,
@@ -214,10 +213,12 @@ impl FoloApp {
                 }
                 match r {
                     Ok(list) => {
-                        this.cloud.instances = Load::Ready(list);
-                        this.cloud.instances_shown = seq;
-                        this.cloud.asked_for = covered.into_iter().collect();
-                        this.cloud.instances_failed = false;
+                        (
+                            this.cloud.instances,
+                            this.cloud.instances_shown,
+                            this.cloud.asked_for,
+                            this.cloud.instances_failed,
+                        ) = (Load::Ready(list), seq, covered.into_iter().collect(), false);
                     }
                     Err(e) => {
                         this.cloud.instances_failed = true;
@@ -273,10 +274,10 @@ impl FoloApp {
 
     pub fn released_instance_unverified(&self, c: &RunCloud) -> bool {
         let Some(id) = released_id(c) else { return false };
-        match self.cloud.instances.ready() {
-            Some(list) => !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id),
-            None => true,
-        }
+        self.cloud
+            .instances
+            .ready()
+            .is_none_or(|list| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id))
     }
 
     pub fn released_instance_unknown(&self, c: &RunCloud) -> bool {
@@ -311,8 +312,7 @@ impl FoloApp {
             .ready()
             .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
         {
-            self.compute_falls_back("Its cloud connection is gone or not working");
-            return;
+            return self.compute_falls_back("Its cloud connection is gone or not working");
         }
         self.ensure_offers(&conn, false, cx);
         let offers = self.cloud.offers.get(&conn).and_then(|l| l.ready()).map(|l| l.offers.clone());
@@ -327,10 +327,7 @@ impl FoloApp {
                 |id: &str| offers.iter().any(|o| o.id == id && o.availability != CloudAvailability::None);
             match f.want_offer.take() {
                 Some(want) if startable(&want) => f.offer = Some(want),
-                Some(_) => {
-                    self.compute_falls_back("Its GPU isn't offered right now");
-                    return;
-                }
+                Some(_) => return self.compute_falls_back("Its GPU isn't offered right now"),
                 None => {}
             }
             if f.offer.as_deref().is_none_or(|id| !offers.iter().any(|o| o.id == id)) {
@@ -464,8 +461,7 @@ impl FoloApp {
         if let Some(i) = provider.fields.iter().zip(&values).position(|(f, v)| f.required && v.is_empty()) {
             form.error = Some(ConnectError::Field(i, format!("{} is required.", provider.fields[i].label)));
             window.focus(&form.fields[i].read(cx).focus_handle(cx));
-            cx.notify();
-            return;
+            return cx.notify();
         }
         let req = ConnectCloud {
             provider: provider.id.clone(),
@@ -495,19 +491,15 @@ impl FoloApp {
                 };
                 match r {
                     Ok(c) => {
-                        this.cloud.connect = None;
-                        this.restore_pending = true;
+                        (this.cloud.connect, this.restore_pending) = (None, true);
                         this.toast(Tone::Success, format!("Connected {}", c.name), None, cx);
                         if let Some(list) = this.cloud.connections.ready_mut() {
-                            list.push(c)
+                            list.push(c);
                         } else {
-                            this.load_connections(cx)
+                            this.load_connections(cx);
                         }
                     }
-                    Err(e) => {
-                        form.submitting = false;
-                        form.error = Some(connect_error(&provider, e));
-                    }
+                    Err(e) => (form.submitting, form.error) = (false, Some(connect_error(&provider, e))),
                 }
             },
         );
@@ -536,9 +528,8 @@ impl FoloApp {
     ) {
         let Some(c) = slot(&mut self.cloud).as_mut().filter(|c| !c.busy) else { return };
         (c.busy, c.error) = (true, None);
-        let id = c.id.clone();
+        let (id, call_id) = (c.id.clone(), c.id.clone());
         cx.notify();
-        let call_id = id.clone();
         self.fetch(
             cx,
             move |api| call(api, &call_id),
@@ -661,17 +652,19 @@ pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase
     CloudPhase::ALL
         .iter()
         .map(|&p| {
-            let s = match ended {
-                _ if unconfirmed && p == CloudPhase::Releasing => PhaseState::Now,
-                _ if unconfirmed && p == CloudPhase::Released => PhaseState::Next,
-                None => PhaseState::Done,
-                _ if p >= CloudPhase::Releasing => PhaseState::Done,
-                Some(e) if p < e => PhaseState::Done,
-                _ if collected && p == CloudPhase::Collecting => PhaseState::Done,
-                Some(e) if p == e => end_state,
-                _ => PhaseState::Skipped,
-            };
-            (p, s)
+            (
+                p,
+                match ended {
+                    _ if unconfirmed && p == CloudPhase::Releasing => PhaseState::Now,
+                    _ if unconfirmed && p == CloudPhase::Released => PhaseState::Next,
+                    None => PhaseState::Done,
+                    _ if p >= CloudPhase::Releasing => PhaseState::Done,
+                    Some(e) if p < e => PhaseState::Done,
+                    _ if collected && p == CloudPhase::Collecting => PhaseState::Done,
+                    Some(e) if p == e => end_state,
+                    _ => PhaseState::Skipped,
+                },
+            )
         })
         .collect()
 }
@@ -753,8 +746,11 @@ mod tests {
             (pick(None), pick(Some(20 << 30)), pick(Some(40 << 30)), pick(Some(200 << 30))),
             (Some("a4000"), Some("3090"), Some("a100"), Some("a100"))
         );
-        let own = [offer("own", 16, None, A::Unknown), offer("4090", 24, Some(0.69), A::High)];
-        assert_eq!(pick_offer(&own, None).map(|o| o.id.as_str()), Some("own"));
+        assert_eq!(
+            pick_offer(&[offer("own", 16, None, A::Unknown), offer("4090", 24, Some(0.69), A::High)], None)
+                .map(|o| o.id.as_str()),
+            Some("own")
+        );
         assert!(pick_offer(&[offer("x", 24, Some(1.), A::None)], None).is_none());
     }
 
@@ -806,9 +802,11 @@ mod tests {
             (c.connection_id.as_str(), c.offer_id.as_str(), c.max_hours, c.disk_gb),
             ("cc_1", "o_1", 8., None)
         );
-        assert!(form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none());
-        assert!(form_compute(true, None, Some("o_1"), 8.).is_none());
-        assert!(form_compute(true, Some("cc_1"), None, 8.).is_none());
+        assert!(
+            form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none()
+                && form_compute(true, None, Some("o_1"), 8.).is_none()
+                && form_compute(true, Some("cc_1"), None, 8.).is_none()
+        );
     }
 
     #[test]

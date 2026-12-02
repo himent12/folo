@@ -44,26 +44,21 @@ fn push_log(logs: &mut HashMap<String, Vec<LogLine>>, id: &str, now: i64, messag
     logs.entry(id.into()).or_default().push(LogLine { t: time::format(now), level: LogLevel::Info, message });
 }
 
-fn recount(images: &[MockLabelImage]) -> LabelCounts {
-    let mut c = LabelCounts { images: images.len() as u64, ..Default::default() };
-    for m in images {
-        match m.image.status {
-            LabelImageStatus::Pending | LabelImageStatus::Labeling => c.pending += 1,
-            LabelImageStatus::Labeled => {
-                c.labeled += 1;
-                c.boxes += m.image.boxes.len() as u64;
-            }
-            LabelImageStatus::Failed => c.failed += 1,
-        }
-    }
-    c
-}
-
 fn sync_counts(d: &mut MockBenchData, job_id: &str) {
     if let Some(imgs) = d.label_images.get(job_id) {
-        let counts = recount(imgs);
+        let mut c = LabelCounts { images: imgs.len() as u64, ..Default::default() };
+        for m in imgs {
+            match m.image.status {
+                LabelImageStatus::Pending | LabelImageStatus::Labeling => c.pending += 1,
+                LabelImageStatus::Labeled => {
+                    c.labeled += 1;
+                    c.boxes += m.image.boxes.len() as u64;
+                }
+                LabelImageStatus::Failed => c.failed += 1,
+            }
+        }
         if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.counts = counts;
+            job.counts = c;
         }
     }
 }
@@ -374,12 +369,16 @@ impl MockBench {
             job.usage.add(&usage);
             (job.run, job.status) = (Some(run), LabelJobStatus::Idle);
             let snap = job.clone();
-            let msg = format!(
-                "{}/{}: labeled {n} images",
-                req.agent.as_str(),
-                model.as_deref().unwrap_or("default")
+            push_log(
+                &mut d.label_logs,
+                id,
+                now,
+                format!(
+                    "{}/{}: labeled {n} images",
+                    req.agent.as_str(),
+                    model.as_deref().unwrap_or("default")
+                ),
             );
-            push_log(&mut d.label_logs, id, now, msg);
             Ok(snap)
         })
     }

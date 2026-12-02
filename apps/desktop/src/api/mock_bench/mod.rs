@@ -1,26 +1,24 @@
 //! Deterministic in-process Vision Benchmarks fixtures behind [`super::mock::MockBackend`].
 
-mod benches;
 mod entries;
-mod images;
 pub(super) mod label;
-mod live;
-mod loops;
 mod scoring;
-mod seed;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::mock::{DatasetFixture, MOCK_NOW};
-use super::*;
-use crate::synth::Scene;
+use folo_bench::Condition;
 
-use live::advance;
-use seed::seed_data;
+use super::mock::{DatasetFixture, MOCK_NOW, ensure, thumb_size};
+use super::{time, *};
+use crate::synth::{Rng, Scene, hash};
+
+use entries::advance;
+use scoring::seed_data;
 
 pub(super) type BenchCtx<'a> = (&'a [DatasetFixture], &'a [Model]);
+type VariantCache = HashMap<(String, String, String, u8, u32), (u32, u32, Arc<Vec<u8>>)>;
 
 #[derive(Clone)]
 struct BenchImgSource {
@@ -91,8 +89,6 @@ struct BenchFixture {
     loop_live: HashMap<String, f64>,
 }
 
-type VariantCache = HashMap<(String, String, String, u8, u32), (u32, u32, Arc<Vec<u8>>)>;
-
 pub(super) struct MockBench {
     pub enabled: bool,
     frozen: bool,
@@ -109,55 +105,6 @@ struct MockBenchData {
     label_images: HashMap<String, Vec<label::MockLabelImage>>,
     label_img_seq: HashMap<String, u64>,
     label_logs: HashMap<String, Vec<LogLine>>,
-}
-
-impl MockBench {
-    pub fn new(frozen: bool, started: Instant) -> Self {
-        Self {
-            enabled: true,
-            frozen,
-            started,
-            state: Mutex::new(None),
-            variant_cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn disabled(frozen: bool, started: Instant) -> Self {
-        Self { enabled: false, ..Self::new(frozen, started) }
-    }
-
-    fn elapsed(&self) -> f64 {
-        if self.frozen { 0.0 } else { self.started.elapsed().as_secs_f64() }
-    }
-
-    fn sim_now(&self) -> i64 {
-        if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 }
-    }
-
-    fn with<T>(
-        &self,
-        ctx: BenchCtx<'_>,
-        f: impl FnOnce(&mut MockBenchData, f64, i64) -> ApiResult<T>,
-    ) -> ApiResult<T> {
-        if !self.enabled {
-            return Err(super::no_bench());
-        }
-        let mut guard = self.state.lock().unwrap();
-        let data = guard.get_or_insert_with(|| seed_data(ctx.0, ctx.1));
-        let (dt, now) = (self.elapsed(), self.sim_now());
-        advance(data, dt, now);
-        f(data, dt, now)
-    }
-
-    pub fn catalog(&self) -> ApiResult<BenchCatalog> {
-        if !self.enabled { Err(super::no_bench()) } else { Ok(folo_bench::catalog()) }
-    }
-    pub fn agents(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelAgent>> {
-        self.with(ctx, |d, _, _| Ok(d.agents.clone()))
-    }
-    pub fn jobs(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelJob>> {
-        self.with(ctx, |d, _, _| Ok(d.jobs.clone()))
-    }
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -289,176 +236,507 @@ fn snapshot_bench(b: &BenchFixture) -> Bench {
     Bench { entries: b.entries.len() as u64, best, active, ..b.bench.clone() }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
+fn plan_passes(plan: &BenchPlan) -> usize {
+    plan.conditions.iter().map(|c| c.severities.len()).sum()
+}
 
-    use crate::api::mock::MockBackend;
-    use crate::api::*;
+fn fingerprint_of(seed: u64, classes: &[String], images: usize, plan: &BenchPlan) -> String {
+    fingerprint_of_source(seed, classes, images, None, plan)
+}
 
-    fn model_entry(model_id: &str) -> StartBenchEntry {
-        StartBenchEntry {
-            contestant: BenchContestantSpec::Model { model_id: model_id.into() },
-            name: None,
-            max_images: None,
-            conditions: None,
+fn fingerprint_of_source(
+    seed: u64,
+    classes: &[String],
+    images: usize,
+    source_tag: Option<&str>,
+    plan: &BenchPlan,
+) -> String {
+    let mut h1 = hash(&format!("v{}:{seed}:{images}:{}", folo_bench::ENGINE_VERSION, classes.join(",")));
+    if let Some(tag) = source_tag {
+        h1 = (h1 ^ hash(&format!("src:{tag}"))).rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    for c in &plan.conditions {
+        h1 = (h1 ^ hash(&format!("{}:{:?}:{:.3}", c.condition, c.severities, c.weight)))
+            .rotate_left(13)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let h2 = hash(&format!("fp2:{h1:016x}:{}", plan.conditions.len()));
+    let h3 = hash(&format!("fp3:{h2:016x}:{seed}"));
+    let h4 = hash(&format!("fp4:{h3:016x}:{images}"));
+    format!("{h1:016x}{h2:016x}{h3:016x}{h4:016x}")
+}
+
+fn propose_plan(bench: &Bench, req: &DesignBench) -> BenchPlan {
+    let desc = format!("{} {}", bench.description, req.note).to_lowercase();
+    let murky = ["water", "pond", "haze", "fog"].iter().any(|k| desc.contains(k));
+    let night = ["night", "dusk", "dark", "light"].iter().any(|k| desc.contains(k));
+    let conditions = [
+        (
+            "low_light",
+            &[2, 3, 4, 5][..],
+            if night { 2.5 } else { 1.5 },
+            "Dim shifts and shadows raise shot noise and hide low-contrast edges.",
+        ),
+        ("haze", &[1, 3, 5], if murky { 3.0 } else { 1.5 }, "Scattering lowers contrast across the frame."),
+        ("motion_blur", &[1, 3, 4], 2.0, "Moving parts smear during longer exposures."),
+        ("defocus", &[1, 3], 1.0, "Objects step slightly out of the focal plane."),
+        ("occlusion", &[1, 2, 3, 4], 2.5, "Clutter and overlapping objects hide part of the target."),
+        ("distance", &[1, 3, 4], 2.0, "Objects seen farther from the camera shrink in pixel area."),
+        ("sensor_noise", &[2, 4], 1.0, "High-ISO sensor grain at low illumination."),
+    ]
+    .into_iter()
+    .map(|(c, sevs, weight, why)| BenchPlanCondition {
+        condition: c.into(),
+        severities: sevs.to_vec(),
+        weight,
+        why: Some(why.into()),
+    })
+    .collect();
+    let def_model = match req.agent {
+        LabelAgentId::Claude => "sonnet",
+        LabelAgentId::Codex => "o3",
+        LabelAgentId::Antigravity => "gemini-4-neon",
+    };
+    BenchPlan {
+        conditions,
+        rationale: Some(format!(
+            "Tailored for {}: weighs low-light grain, partial occlusion, motion smear and scale loss over compression artifacts.",
+            bench.name
+        )),
+        designed_by: Some(BenchDesigner {
+            agent: req.agent,
+            model: req.model.clone().or_else(|| Some(def_model.into())),
+        }),
+    }
+}
+
+fn validate_bench_text<'a>(name: &'a str, desc: &str) -> ApiResult<&'a str> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control),
+        bad("Benchmark name must be 1 to 100 printable characters.")
+    );
+    ensure!(desc.chars().count() <= 4000, bad("Description must be at most 4,000 characters."));
+    Ok(name)
+}
+
+fn resolve_bench_plan(plan: &Option<BenchPlan>) -> ApiResult<BenchPlan> {
+    match plan {
+        Some(p) => folo_bench::check_plan(p).map_err(bad),
+        None => Ok(folo_bench::default_plan()),
+    }
+}
+
+fn scale_boxes(boxes: &[BBox], k: f32, ox: f32, oy: f32) -> Vec<BBox> {
+    boxes
+        .iter()
+        .map(|b| BBox {
+            class: b.class,
+            x1: ox + b.x1 * k,
+            y1: oy + b.y1 * k,
+            x2: ox + b.x2 * k,
+            y2: oy + b.y2 * k,
+        })
+        .collect()
+}
+
+fn distance_boxes(boxes: &[BBox], w: u32, h: u32, severity: u8) -> Vec<BBox> {
+    const SCALES: [f32; 5] = [0.8, 0.65, 0.5, 0.375, 0.25];
+    let k = SCALES[(severity.saturating_sub(1) as usize).min(4)];
+    scale_boxes(boxes, k, w as f32 * (1.0 - k) * 0.5, h as f32 * (1.0 - k) * 0.5)
+}
+
+fn parse_cond_query(q: Option<(&str, u8)>) -> ApiResult<Option<(Condition, u8)>> {
+    let Some((c, s)) = q.filter(|(c, _)| !c.is_empty()) else { return Ok(None) };
+    let cond =
+        Condition::parse(c).ok_or_else(|| err("invalid_query", format!("Unknown condition `{c}`.")))?;
+    ensure!(
+        (1..=BENCH_SEVERITIES).contains(&s),
+        err("invalid_query", format!("Severity {s} must be 1..={BENCH_SEVERITIES}."))
+    );
+    Ok(Some((cond, s)))
+}
+
+fn sample_source(pool: &[BenchImgSource], seed: u64, max_images: usize) -> Vec<BenchImgSource> {
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    let mut rng = Rng::new(seed ^ 0x5A17_BEEF);
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below((i + 1) as u32) as usize);
+    }
+    order
+        .into_iter()
+        .take(max_images)
+        .enumerate()
+        .map(|(idx, src_idx)| {
+            let mut im = pool[src_idx].clone();
+            im.id = (idx + 1).to_string();
+            im
+        })
+        .collect()
+}
+
+fn resolve_source(
+    source: &BenchSource,
+    datasets: &[DatasetFixture],
+    jobs: &[LabelJob],
+    default_split: Split,
+) -> ApiResult<(BenchSource, String, Vec<String>, Vec<BenchImgSource>)> {
+    match source {
+        BenchSource::Dataset { dataset_id, split } => {
+            let sp = split.unwrap_or(default_split);
+            let f = datasets
+                .iter()
+                .find(|d| d.ds.id == *dataset_id)
+                .ok_or_else(|| err("dataset_not_found", format!("No dataset {dataset_id}")))?;
+            let pool = f
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(_, im)| im.split == sp)
+                .map(|(i, im)| BenchImgSource {
+                    id: im.id.clone(),
+                    file: im.file.rsplit('/').next().unwrap_or(&im.file).into(),
+                    width: im.width,
+                    height: im.height,
+                    boxes: im.boxes.clone(),
+                    seed: f.seed ^ (i as u64).wrapping_mul(0x9E37),
+                    classes: f.ds.classes.len() as u32,
+                    max_objects: f.max_objects,
+                    small: f.small,
+                })
+                .collect();
+            Ok((
+                BenchSource::Dataset { dataset_id: f.ds.id.clone(), split: Some(sp) },
+                f.ds.name.clone(),
+                f.ds.classes.clone(),
+                pool,
+            ))
+        }
+        BenchSource::LabelJob { job_id } => {
+            let job = find_job(jobs, job_id)?;
+            let (seed, classes) = (hash(&job.id), job.classes.len() as u32);
+            let pool = (0..job.counts.labeled)
+                .map(|i| {
+                    let s = seed ^ i.wrapping_mul(0x9E37);
+                    BenchImgSource {
+                        id: (i + 1).to_string(),
+                        file: format!("frame_{:04}.jpg", i + 1),
+                        width: 640,
+                        height: 480,
+                        boxes: Scene::generate(s, classes, 8, false).boxes(640, 480),
+                        seed: s,
+                        classes,
+                        max_objects: 8,
+                        small: false,
+                    }
+                })
+                .collect();
+            Ok((
+                BenchSource::LabelJob { job_id: job.id.clone() },
+                job.name.clone(),
+                job.classes.clone(),
+                pool,
+            ))
         }
     }
+}
 
-    fn design_req(agent: LabelAgentId) -> DesignBench {
-        DesignBench { agent, model: None, effort: None, note: String::new() }
-    }
-
-    #[test]
-    fn demo_lists_three_benchmarks_and_ranks_finished_entries_first() {
-        let m = MockBackend::new(0, true);
-        let list = m.benches().unwrap();
-        let ids: Vec<&str> = list.iter().map(|b| b.id.as_str()).collect();
-        assert!(["bn_3c90", "bn_5e12", "bn_7a04"].iter().all(|id| ids.contains(id)), "{ids:?}");
-        let entries = m.bench_entries("bn_3c90").unwrap();
-        let first_open = entries.iter().position(|e| e.status != BenchEntryStatus::Done).unwrap();
-        assert!(entries[first_open..].iter().all(|e| e.status != BenchEntryStatus::Done));
-        let complete: Vec<f32> = entries
-            .iter()
-            .filter(|e| e.status == BenchEntryStatus::Done && !e.score.as_ref().unwrap().partial)
-            .map(|e| e.score.as_ref().unwrap().total)
-            .collect();
-        assert!(complete.windows(2).all(|w| w[0] >= w[1]), "{complete:?}");
-        let off = MockBackend::new(0, true).without_bench();
-        assert_eq!(off.benches().unwrap_err().code, "not_supported");
-        assert!(!off.system().unwrap().features.iter().any(|f| f == FEATURE_VISION_BENCH));
-    }
-
-    #[test]
-    fn a_plan_changes_only_until_an_entry_runs_and_a_refusal_changes_nothing() {
-        let m = MockBackend::new(0, true);
-        let design = m.design_bench("bn_7a04", &design_req(LabelAgentId::Claude)).unwrap();
-        assert!(!design.plan.conditions.is_empty());
-        let before = m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();
-        let upd = |name, plan| UpdateBench { name, description: None, plan: Some(plan) };
-        let after = m.update_bench("bn_7a04", &upd(None, design.plan.clone())).unwrap();
-        assert_eq!(after.plan.conditions.len(), design.plan.conditions.len());
-        assert_ne!(after.fingerprint, before.fingerprint);
-        m.start_bench_entry("bn_7a04", &model_entry(&m.models().unwrap()[0].id)).unwrap();
-        assert_eq!(
-            m.update_bench("bn_7a04", &upd(Some("renamed".into()), before.plan)).unwrap_err().code,
-            "bench_frozen"
-        );
-        assert_eq!(m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap().name, before.name);
-    }
-
-    #[test]
-    fn antigravity_agent_is_seeded_and_runs_in_mock_bench() {
-        let m = MockBackend::new(0, true);
-        let agents = m.label_agents().unwrap();
-        let agy = agents.iter().find(|a| a.id == LabelAgentId::Antigravity).expect("antigravity fixture");
-        assert!(agy.available && !agy.fast && agy.default_effort == LabelEffort::Low);
-        assert!(agy.models.iter().any(|model| model.id == "gemini-4-neon"));
-        let design = m.design_bench("bn_7a04", &design_req(LabelAgentId::Antigravity)).unwrap();
-        let by = design.plan.designed_by.unwrap();
-        assert_eq!(
-            (by.agent, by.model.as_deref(), design.usage.cost_usd),
-            (LabelAgentId::Antigravity, Some("gemini-4-neon"), None)
-        );
-        let req = StartBenchEntry {
-            contestant: BenchContestantSpec::Agent {
-                agent: LabelAgentId::Antigravity,
-                model: Some("gemini-4-neon".into()),
-                effort: None,
-            },
-            name: None,
-            max_images: Some(16),
-            conditions: Some(false),
-        };
-        let entry = m.start_bench_entry("bn_7a04", &req).unwrap();
-        assert_eq!(
-            entry.contestant,
-            BenchContestant::Agent {
-                agent: LabelAgentId::Antigravity,
-                model: Some("gemini-4-neon".into()),
-                effort: LabelEffort::Low
-            }
-        );
-        let usage = entry.usage.unwrap();
-        assert_eq!((usage.calls, usage.cost_usd), (2, None));
-    }
-
-    #[test]
-    fn external_boxes_with_reversed_corners_or_no_number_are_refused_not_scored() {
-        let m = MockBackend::new(0, true);
-        let images = m.bench_images("bn_7a04", 0, 1000, None).unwrap().images;
-        let upload = |x1: f32, x2: f32| StartBenchEntry {
-            contestant: BenchContestantSpec::External {
-                scored: false,
-                open: false,
-                predictions: images
-                    .iter()
-                    .map(|im| BenchPrediction {
-                        image: im.id.clone(),
-                        condition: None,
-                        severity: None,
-                        boxes: vec![BenchDetection { class: 0, score: 1.0, x1, y1: 10.0, x2, y2: 40.0 }],
-                    })
-                    .collect(),
-            },
-            name: Some("external".into()),
-            max_images: None,
-            conditions: None,
-        };
-        for (x1, x2, substr) in [(50.0, 10.0, "is less than"), (10.0, f32::INFINITY, "not a finite number")] {
-            let e = m.start_bench_entry("bn_7a04", &upload(x1, x2)).unwrap_err();
-            assert!(e.code == "invalid_body" && e.message.contains(substr), "{e:?}");
+fn make_bench_fixture(
+    (id, name, description, created): (String, String, String, String),
+    (source, source_name, classes, images): (BenchSource, String, Vec<String>, Vec<BenchImgSource>),
+    (plan, seed, source_tag): (BenchPlan, u64, Option<&str>),
+) -> BenchFixture {
+    let mut class_boxes = vec![0u64; classes.len()];
+    for b in images.iter().flat_map(|im| &im.boxes) {
+        if let Some(slot) = class_boxes.get_mut(b.class as usize) {
+            *slot += 1;
         }
-        assert!(m.bench_entries("bn_7a04").unwrap().iter().all(|e| e.name != "external"));
-        m.start_bench_entry("bn_7a04", &upload(10.0, 10.0)).unwrap();
+    }
+    let fingerprint = fingerprint_of_source(seed, &classes, images.len(), source_tag, &plan);
+    let bench = Bench {
+        id,
+        name,
+        description,
+        classes,
+        created,
+        source,
+        source_name,
+        images: images.len() as u64,
+        boxes: class_boxes.iter().sum(),
+        class_boxes,
+        plan,
+        seed,
+        fingerprint,
+        entries: 0,
+        best: None,
+        active: false,
+    };
+    BenchFixture { bench, images, entries: Vec::new(), loops: Vec::new(), loop_live: HashMap::new() }
+}
+
+impl MockBench {
+    pub fn new(frozen: bool, started: Instant) -> Self {
+        Self {
+            enabled: true,
+            frozen,
+            started,
+            state: Mutex::new(None),
+            variant_cache: Mutex::new(HashMap::new()),
+        }
+    }
+    pub fn disabled(frozen: bool, started: Instant) -> Self {
+        Self { enabled: false, ..Self::new(frozen, started) }
+    }
+    fn elapsed(&self) -> f64 {
+        if self.frozen { 0.0 } else { self.started.elapsed().as_secs_f64() }
+    }
+    fn sim_now(&self) -> i64 {
+        if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 }
     }
 
-    #[test]
-    fn entry_images_come_worst_first_and_conditions_keep_the_size() {
-        let m = MockBackend::new(0, true);
-        let page = m.bench_entry_images("bn_3c90", "be_3c01", "worst", 0, 24).unwrap();
-        assert_eq!(page.images.len(), 24);
-        let bad: Vec<u32> = page.images.iter().map(|i| i.missed + i.wrong).collect();
-        assert!(bad.windows(2).all(|w| w[0] >= w[1]), "{bad:?}");
-        assert_eq!(
-            m.bench_entry_images("bn_3c90", "be_3c01", "best", 0, 24).unwrap_err().code,
-            "invalid_query"
-        );
-        let first = m.bench_images("bn_3c90", 0, 1, None).unwrap().images.remove(0);
-        let px = |c| match m.bench_image("bn_3c90", &first.id, c, Some(160)).unwrap() {
-            ImageData::Rgba { width, height, pixels } => (width, height, pixels),
-            ImageData::Encoded(_) => panic!("the mock renders pixels"),
+    fn with<T>(
+        &self,
+        ctx: BenchCtx<'_>,
+        f: impl FnOnce(&mut MockBenchData, f64, i64) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        if !self.enabled {
+            return Err(super::no_bench());
+        }
+        let mut guard = self.state.lock().unwrap();
+        let data = guard.get_or_insert_with(|| seed_data(ctx.0, ctx.1));
+        let (dt, now) = (self.elapsed(), self.sim_now());
+        advance(data, dt, now);
+        f(data, dt, now)
+    }
+
+    pub fn catalog(&self) -> ApiResult<BenchCatalog> {
+        if !self.enabled { Err(super::no_bench()) } else { Ok(folo_bench::catalog()) }
+    }
+    pub fn agents(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelAgent>> {
+        self.with(ctx, |d, _, _| Ok(d.agents.clone()))
+    }
+    pub fn jobs(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelJob>> {
+        self.with(ctx, |d, _, _| Ok(d.jobs.clone()))
+    }
+
+    pub fn list(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<Bench>> {
+        self.with(ctx, |d, _, _| {
+            let mut out: Vec<Bench> = d.benches.iter().map(snapshot_bench).collect();
+            out.sort_by(|a, b| b.created.cmp(&a.created));
+            Ok(out)
+        })
+    }
+
+    pub fn get(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
+        self.with(ctx, |d, _, _| Ok(snapshot_bench(find_bench(&d.benches, id)?)))
+    }
+
+    pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
+        let name = validate_bench_text(&req.name, &req.description)?;
+        let max_images = req.max_images.unwrap_or(500);
+        ensure!((1..=5000).contains(&max_images), bad("max_images must be between 1 and 5,000."));
+        let plan = resolve_bench_plan(&req.plan)?;
+        self.with(ctx, |d, _, now| {
+            let (source, sname, classes, pool) = resolve_source(&req.source, ctx.0, &d.jobs, Split::Val)?;
+            ensure!(!pool.is_empty(), err("invalid_dataset", "The chosen source has no images."));
+            let sampled = sample_source(&pool, req.seed, max_images as usize);
+            d.seq += 1;
+            let id = format!("bn_{:012x}", hash(&format!("bn-{}-{name}", d.seq)) & 0xFFFF_FFFF_FFFF);
+            let fx = make_bench_fixture(
+                (id, name.into(), req.description.trim().into(), time::format(now)),
+                (source, sname, classes, sampled),
+                (plan, req.seed, None),
+            );
+            let out = fx.bench.clone();
+            d.benches.insert(0, fx);
+            Ok(out)
+        })
+    }
+
+    pub fn create_generated(&self, req: &CreateGeneratedBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
+        let name = validate_bench_text(&req.name, &req.description)?;
+        let spec = folo_bench::GeneratedSourceSpec {
+            images: req.source.images,
+            classes: req.source.classes.clone(),
+            imgsz: req.source.imgsz,
+            seed: req.source.seed,
+            vary_aspect: req.source.vary_aspect,
         };
-        let (plain, hazy) = (px(None), px(Some(("haze", 3))));
-        assert_eq!((plain.0, plain.1), (hazy.0, hazy.1));
-        assert_ne!(plain.2, hazy.2);
-    }
-
-    #[test]
-    fn entry_images_page_by_offset_past_the_first_hundred() {
-        let m = MockBackend::new(0, true);
-        let all = m.bench_entry_images("bn_3c90", "be_3c01", "order", 0, 1000).unwrap();
-        assert!(all.total > 100 && all.images.len() as u64 == all.total);
-        let page = m.bench_entry_images("bn_3c90", "be_3c01", "order", 120, 24).unwrap();
-        assert_eq!(page.images[0].image.id, all.images[120].image.id);
-    }
-
-    #[test]
-    fn the_stream_sends_what_changes_after_it_opens() {
-        let m = MockBackend::new(0, false);
-        let entry = m.start_bench_entry("bn_7a04", &model_entry(&m.models().unwrap()[0].id)).unwrap();
-        let sub = m.bench_events("bn_7a04").unwrap();
-        assert!(matches!(sub.recv_timeout(Duration::from_secs(3)).unwrap(), BenchEvent::Bench(_)));
-        m.stop_bench_entry("bn_7a04", &entry.id).unwrap();
-        let next = || sub.recv_timeout(Duration::from_secs(3)).ok();
-        let stopped = std::iter::from_fn(next)
-            .find_map(|ev| match ev {
-                BenchEvent::Entry(e) if e.id == entry.id && !e.status.is_active() => Some(e),
-                _ => None,
+        let classes = spec.to_synthetic_config().map_err(bad)?.class_names().to_vec();
+        let plan = resolve_bench_plan(&req.plan)?;
+        let (nc, sname) = (classes.len() as u32, spec.display_name());
+        const ASPECTS: [(u32, u32); 5] = [(1, 1), (4, 3), (3, 4), (16, 9), (3, 2)];
+        let imgs: Vec<BenchImgSource> = (0..spec.images)
+            .map(|i| {
+                let (w, h) = if spec.vary_aspect {
+                    let (aw, ah) = ASPECTS[(i as usize) % ASPECTS.len()];
+                    if aw >= ah {
+                        (spec.imgsz, ((spec.imgsz * ah) / aw).max(32))
+                    } else {
+                        (((spec.imgsz * aw) / ah).max(32), spec.imgsz)
+                    }
+                } else {
+                    (spec.imgsz, spec.imgsz)
+                };
+                let s = spec.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64).wrapping_mul(0x517C_C1B7);
+                let small = i % 20 == 0;
+                BenchImgSource {
+                    id: (i + 1).to_string(),
+                    file: format!("{i:06}.jpg"),
+                    width: w,
+                    height: h,
+                    boxes: Scene::generate(s, nc, 6, small).boxes(w, h),
+                    seed: s,
+                    classes: nc,
+                    max_objects: 6,
+                    small,
+                }
             })
-            .expect("the stop is streamed");
-        assert_eq!(stopped.status, BenchEntryStatus::Stopped);
-        m.delete_bench_entry("bn_7a04", &entry.id).unwrap();
-        assert!(std::iter::from_fn(next).any(|ev| matches!(ev, BenchEvent::Removed(r) if r.id == entry.id)));
+            .collect();
+        self.with(ctx, |d, _, now| {
+            d.seq += 1;
+            let id = format!("bn_{:012x}", hash(&format!("bn-gen-{}-{name}", d.seq)) & 0xFFFF_FFFF_FFFF);
+            let src = BenchSource::Dataset { dataset_id: GENERATED_BENCH_SOURCE_ID.into(), split: None };
+            let fx = make_bench_fixture(
+                (id, name.into(), req.description.trim().into(), time::format(now)),
+                (src, sname.clone(), classes, imgs),
+                (plan, spec.seed, Some(&sname)),
+            );
+            let out = fx.bench.clone();
+            d.benches.insert(0, fx);
+            Ok(out)
+        })
+    }
+
+    pub fn update(&self, id: &str, req: &UpdateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
+        self.with(ctx, |d, _, _| {
+            let b = find_bench_mut(&mut d.benches, id)?;
+            let plan = match &req.plan {
+                Some(plan) => {
+                    ensure!(
+                        !b.entries.iter().any(|e| e.entry.status == BenchEntryStatus::Done || e.entry.status.is_active()),
+                        err("bench_frozen", "The plan is fixed once an entry has finished or is running.")
+                            .with_hint("Delete the finished entries and stop active ones, or make a new benchmark.")
+                    );
+                    Some(folo_bench::check_plan(plan).map_err(bad)?)
+                }
+                None => None,
+            };
+            ensure!(!req.name.as_ref().is_some_and(|n| n.trim().is_empty() || n.trim().len() > 100), bad("Name must be 1 to 100 characters."));
+            ensure!(!req.description.as_ref().is_some_and(|d| d.len() > 4000), bad("Description must be at most 4,000 characters."));
+            if let Some(name) = &req.name { b.bench.name = name.trim().into(); }
+            if let Some(desc) = &req.description { b.bench.description = desc.trim().into(); }
+            if let Some(checked) = plan {
+                let tag = matches!(&b.bench.source, BenchSource::Dataset { dataset_id, split: None } if dataset_id == GENERATED_BENCH_SOURCE_ID)
+                    .then_some(b.bench.source_name.as_str());
+                b.bench.fingerprint = fingerprint_of_source(b.bench.seed, &b.bench.classes, b.images.len(), tag, &checked);
+                b.bench.plan = checked;
+            }
+            Ok(snapshot_bench(b))
+        })
+    }
+
+    pub fn delete(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
+        self.with(ctx, |d, _, _| {
+            ensure!(
+                !snapshot_bench(find_bench(&d.benches, id)?).active,
+                err("bench_active", "Stop running entries and loops before deleting this benchmark.")
+            );
+            d.benches.retain(|x| x.bench.id != id);
+            Ok(())
+        })
+    }
+
+    pub fn design(&self, id: &str, req: &DesignBench, ctx: BenchCtx<'_>) -> ApiResult<BenchDesign> {
+        self.with(ctx, |d, _, _| {
+            let plan = propose_plan(&find_bench(&d.benches, id)?.bench, req);
+            let usage = LabelUsage {
+                calls: 1,
+                input_tokens: 1_840,
+                cached_input_tokens: 0,
+                output_tokens: 420,
+                cost_usd: (req.agent == LabelAgentId::Claude).then_some(0.0018),
+            };
+            Ok(BenchDesign { plan, usage })
+        })
+    }
+
+    pub fn images(
+        &self,
+        id: &str,
+        offset: u32,
+        limit: u32,
+        condition: Option<(&str, u8)>,
+        ctx: BenchCtx<'_>,
+    ) -> ApiResult<BenchImagePage> {
+        let parsed = parse_cond_query(condition)?;
+        self.with(ctx, |d, _, _| {
+            let b = find_bench(&d.benches, id)?;
+            let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize;
+            let images = b
+                .images
+                .iter()
+                .skip(offset as usize)
+                .take(lim)
+                .map(|im| {
+                    let boxes = match parsed {
+                        Some((Condition::Distance, sev)) => {
+                            distance_boxes(&im.boxes, im.width, im.height, sev)
+                        }
+                        _ => im.boxes.clone(),
+                    };
+                    im.to_bench_image(boxes)
+                })
+                .collect();
+            Ok(BenchImagePage { total: b.images.len() as u64, images })
+        })
+    }
+
+    pub fn image_pixels(
+        &self,
+        id: &str,
+        image_id: &str,
+        condition: Option<(&str, u8)>,
+        thumb: Option<u32>,
+        ctx: BenchCtx<'_>,
+    ) -> ApiResult<ImageData> {
+        let parsed = parse_cond_query(condition)?;
+        let (bench_seed, src) = self.with(ctx, |d, _, _| {
+            let b = find_bench(&d.benches, id)?;
+            let im = b
+                .images
+                .iter()
+                .find(|i| i.id == image_id)
+                .cloned()
+                .ok_or_else(|| err("image_not_found", format!("No image {image_id}")))?;
+            Ok((b.bench.seed, im))
+        })?;
+        let (w, h, scale) = thumb_size(src.width, src.height, thumb);
+        let cond_key = parsed.map_or((String::new(), 0), |(c, s)| (c.id().into(), s));
+        let key = (id.into(), image_id.into(), cond_key.0, cond_key.1, w);
+        if let Some((cw, ch, px)) = self.variant_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(ImageData::Rgba { width: cw, height: ch, pixels: px.to_vec() });
+        }
+        let rgba = src.scene().render(w, h);
+        let pixels = match parsed {
+            None => rgba,
+            Some((cond, sev)) => {
+                let rgb_raw: Vec<u8> =
+                    rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                let rgb = image::RgbImage::from_raw(w, h, rgb_raw)
+                    .ok_or_else(|| err("decode_failed", "Invalid scene dimensions"))?;
+                let scaled_boxes = scale_boxes(&src.boxes, scale, 0.0, 0.0);
+                let vseed = folo_bench::conditions::variant_seed(bench_seed, &src.id, cond, sev);
+                let (out_rgb, _) = folo_bench::conditions::apply(cond, sev, &rgb, &scaled_boxes, vseed)
+                    .map_err(|e| err("invalid_query", e.to_string()))?;
+                out_rgb.as_raw().as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+            }
+        };
+        let mut cache = self.variant_cache.lock().unwrap();
+        if cache.len() > 400 {
+            cache.clear();
+        }
+        cache.insert(key, (w, h, Arc::new(pixels.clone())));
+        Ok(ImageData::Rgba { width: w, height: h, pixels })
     }
 }
