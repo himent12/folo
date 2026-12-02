@@ -33,8 +33,8 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | `src/export/` | `onnx/`: `mod.rs` (`export`, `export_with_axes`, `export_v2`, `export_v2_with_axes`, `export_detector`, `export_detector_with_axes`, `export_file`, `export_file_with_axes`, `OnnxOptions`, `DynamicAxes`, the op table), `graph.rs`, `blocks.rs`, `v2.rs` (`FoloV2Model` export), `decode.rs`, `proto.rs` (protobuf encoder) |
 | `src/precompile.rs` | GPU pipeline precompile for a run's kernels |
 | `src/error.rs` | `Error`: the trainer's, the validator's and the predictor's |
-| `tests/` | Integration tests, listed below; `common/` (helpers, also used by benches), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
-| `benches/` | Benchmarks, listed below |
+| `tests/` | Four domain integration test binaries (`model/`, `train/`, `detect/`, `gpu/`), listed below; `common/` (shared test helpers), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
+| `benches/` | Benchmarks, listed below, sharing `benches/common/mod.rs` |
 | `examples/candidate_dump.rs` | Dumps a model's pre-NMS candidates on a COCO split, for `bench/fusion/` |
 
 ## From MODEL.md to the code
@@ -66,7 +66,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | §9.3 NMS, §9.4 Box fusion | `src/nms/` (`mod.rs`, `kernel.rs`, `topk.rs`), `src/fusion/mod.rs` |
 | §9.5 Candidate-first evaluation | `src/model/lazy.rs`, `src/model/lazy_gpu.rs`, `src/model/v2/lazy.rs`, `src/model/v2/lazy_gpu.rs` |
 | §9.6 int8 inference | `src/model/quant/`, `FoloModel::set_int8`, `FoloV2Model::set_int8`; folo-core `src/cpu/q8/` |
-| §10 Verification plan | `tests/model.rs` (§10.1, §10.2), `tests/assign_cases.rs` and `tests/loss_cases.rs` (§10.3), `tests/train/` (§10.4) |
+| §10 Verification plan | `tests/model/` (`v1.rs`, `v2.rs`, §10.1, §10.2), `tests/train/assign_loss.rs` (§10.3), `tests/train/` (§10.4) |
 
 ## Start here
 
@@ -81,12 +81,12 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 
 | To do this | Touch these files |
 |---|---|
-| Change a block or a layer table | `src/model/blocks.rs` or `src/model/mod.rs`; the same change in `src/export/onnx/blocks.rs`; `tests/model.rs` (when names change, re-bless `tests/golden/folo-n-names.txt` with `FOLO_BLESS=1 cargo test -p folo-vision --test model golden_names`); the parameter count in the `src/model/mod.rs` doctest; MODEL.md §2, §4, §5 |
+| Change a block or a layer table | `src/model/blocks.rs` or `src/model/mod.rs`; the same change in `src/export/onnx/blocks.rs`; `tests/model/` (when names change, re-bless `tests/golden/folo-n-names.txt` with `FOLO_BLESS=1 cargo test -p folo-vision --test model golden_names`); the parameter count in the `src/model/mod.rs` doctest; MODEL.md §2, §4, §5 |
 | Add a training recipe key | The field and its default in `TrainConfig` (`src/train/config/mod.rs`); where it acts (`setup.rs`, `epoch.rs` or `run.rs`); `tests/train/`; MODEL.md §8.1. To set it over the API: `TrainConfig` in `crates/folo-api/src/runs.rs`, `TrainConfig::from_api`, and API.md |
-| Change a loss term | `src/loss/terms/`; on a GPU, folo-gpu's `src/detect.rs`, `src/kernels/detect.rs` and the shaders `det_bce_fwd.wgsl`, `det_bce_bwd.wgsl`, `det_box.wgsl` and `detect_common.wgsl` behind `src/loss/device.rs`; `tests/loss_cases.rs` and `tests/gpu_loss/`; MODEL.md §7.4 |
-| Change the post-process | `src/nms/` (`mod.rs`, `kernel.rs`, `topk.rs`) or `src/fusion/mod.rs`; `tests/nms_reference.rs`, `tests/fusion_reference.rs`, `tests/elc_postproc.rs`, and `tests/lazy_head.rs` / `tests/gpu_lazy_head.rs` (candidate-first must equal the dense path); MODEL.md §9.3, §9.4 |
-| Change a metric | `src/metrics.rs` or `src/cocoeval.rs`; `tests/metrics_known.rs`, `tests/coco_parity.rs`, `tests/coco_full.rs`; METRICS.md |
-| Change the ONNX export | `src/export/onnx/graph.rs` (layer helpers), `blocks.rs` (v1), `v2.rs` (FOLO v2-Iso) or `decode.rs`; the unit tests and the op table in `src/export/onnx/mod.rs`; `tests/onnx_export.rs`; CLI.md (`folo export`) |
+| Change a loss term | `src/loss/terms/`; on a GPU, folo-gpu's `src/detect.rs`, `src/kernels/detect.rs` and the shaders `det_bce_fwd.wgsl`, `det_bce_bwd.wgsl`, `det_box.wgsl` and `detect_common.wgsl` behind `src/loss/device.rs`; `tests/train/assign_loss.rs` and `tests/gpu/` (`loss.rs`, `loss_math.rs`); MODEL.md §7.4 |
+| Change the post-process | `src/nms/` (`mod.rs`, `kernel.rs`, `topk.rs`) or `src/fusion/mod.rs`; `tests/detect/` (`nms_fusion.rs`, `elc.rs`, `track_thresholds.rs`) and `tests/gpu/lazy_head.rs` (candidate-first must equal the dense path); MODEL.md §9.3, §9.4 |
+| Change a metric | `src/metrics.rs` or `src/cocoeval.rs`; `tests/detect/metrics_coco.rs` and `tests/detect/track_thresholds.rs`; METRICS.md |
+| Change the ONNX export | `src/export/onnx/graph.rs` (layer helpers), `blocks.rs` (v1), `v2.rs` (FOLO v2-Iso) or `decode.rs`; the unit tests and the op table in `src/export/onnx/mod.rs`; `tests/model/onnx.rs`; CLI.md (`folo export`) |
 
 ## Tests and benchmarks
 
@@ -97,30 +97,19 @@ cargo test -p folo-vision --test train       # one integration test binary
 
 | Test | Covers |
 |---|---|
-| `model.rs`, `model_v2.rs`, `folo2_e2e.rs`, `onnx_export.rs` | Blocks and the whole model (MODEL.md §10.1, §10.2), the golden tensor names, FOLO v2-Iso blocks/head/fusion/GPU parity, end-to-end `folo2-*` trainer/EMA/resume/export/transfer/`iou_head`/`auto_batch`/diagnostics/`Predictor` (SAHI + TTA + GPU) parity, and ONNX export for independent `DynamicAxes` (`batch` / `hw`) and `FoloV2Model` (with `onnxruntime` parity when available) |
-| `assign_cases.rs`, `loss_cases.rs`, `wave7_train_algos.rs` | The assigner and the loss on hand-checked cases, against an `f64` reference, gradient checks, and Wave-7 MAL / NWD-IoU / CWD / Floor Gauge / BCKD parity |
-| `o2o.rs` | The one-to-one head: assignment, dual loss, `.folo` round trips, the top-k post-process |
-| `nms_reference.rs`, `fusion_reference.rs`, `elc_postproc.rs` | NMS against a naive reference; DFL fusion against `bench/fusion/post.py`; ELC, DFL-consensus, and DFL-repulse post-processing |
-| `metrics_known.rs`, `coco_parity.rs`, `coco_full.rs` | The evaluator against hand-computed answers and against pycocotools |
-| `lazy_head.rs` | Candidate-first prediction on the CPU, bit for bit against the dense path |
-| `int8.rs`, `int8_v2.rs` | int8 inference for `folo-*` and `folo2-*`: the executor against the fake-quant reference (including `SPD(2×2)` + `Conv3×3` `u8` stems, `WsQARepConv3x3`, `FoloBlock` `mid_tap`, `HyperContext` fused C4 output, fused `FullPadGate` dequantisation, fused L1 3-stage `SPPF` pooling, consumer-aware `QOut::F32`, `upsample2_for`/`SPPF` single-quantize shortcuts, shared-input `materialize_f32` paired bottlenecks, and lazy `f32_convs` subgraphs), `ScratchPool` activation reuse across layers/calls and concurrent forwards, folded-SQNR sensitivity-aware selective-`f32` calibration (`analyze_sensitivity*`, `select_f32_convs*`, `calibrate_sample*`), fused L1-tiled CPU attention parity, bias/activation/weight repacking, thread-count bit-determinism, `.folo` `open_int8` save/load round-trips, `Predictor` candidate-first parity, and `Validator` end-to-end execution |
-| `train/` (`main.rs`, `ema.rs`), `auto_batch.rs` | The trainer on tiny synthetic sets: learning, checkpoints, bit-exact resume, legacy & `PC-PEMA` EMA contracts/resumes, the predictor on trained weights, and GPU auto-batch VRAM-budget probing/clamping (`auto_batch_plan`, `probe_batch_size`, `Trainer` wiring) |
-| `distill.rs` | Distillation in the trainer (`folo-*`, `folo2-*`, and cross-family): a run without a teacher pinned to its pre-distillation weights, determinism, `iou_head` + `bckd_gamma`/`gt_verify`, resume with the teacher, incompatible teachers |
-| `harden_pipelines.rs` | End-to-end hardening across M4 training resume, ONNX export (sizes/`o2o`/`f16`/quantized), zero-GT & single-class sets, extreme image aspect ratios, corrupted `.folo` files, and post-processing stability |
-| `tiled_predict.rs` | SAHI tiled inference (`Predictor::predict_tiled`, `predict_batch_tiled`, `predict_file_tiled`): single-tile parity, `tile_batch` invariance across `f32`/`int8`/`o2o`, IoS/IoU merging, and `Vote`/`Sebf` fusion |
-| `tta_predict.rs` | Test-Time Augmentation (`Predictor::predict_tta`, `predict_batch_tta`, `predict_file_tta`, `PredictOptions`): single-view parity, scale-order invariance, horizontal-flip equivariance, `f32`/`int8`/`o2o` coverage, `Vote`/`Sebf`/`None` fusion, and `tta + tile` conflict validation |
-| `track_and_eval.rs` | ByteTrack multi-object tracking (`Predictor::predict_sequence` parity across `f32`/`int8`/`o2o`, persistent IDs, wall-time accounting) and `Evaluator` per-image error diagnosis (`ImageDiagnostics`, `worst_images`, parallel `merge` parity, `coco_compatible`, serde round-trip) |
-| `eval_thresholds_and_v2_parity.rs` | Global & per-class F1-optimal confidence threshold calibration (`Evaluator`, `ValResult`, `Predictor::with_calibrated_thresholds`), `per_class_conf` across NMS/Soft-NMS/Matrix-NMS/ELC/`o2o`/candidate-first, and complete `folo2` (`f32`/`int8`/`o2m`/`o2o`/`iou_head`) SAHI/TTA/ByteTrack parity |
-| `gpu.rs`, `gpu_f16.rs`, `gpu_tensor_cores.rs`, `gpu_in_place.rs`, `gpu_plan.rs`, `gpu_lazy_head.rs`, `gpu_v2_parity.rs`, `gpu_loss/` (`main.rs`, `new_math.rs`, `math_winners.rs`), `gpu_train.rs`, `gpu_amp.rs`, `gpu_distill.rs` | The same on the GPU against the CPU: forward, f16, tensor cores, forward plans, candidate-first & fused `dfl_stats`, `folo2` GPU candidate-first / `ForwardPlans` / `Predictor` / distillation parity, the loss (including `S-AEIoU`, `CRPS-DFL`, and GPU-fused `VFL`/`QFL` parity), training, mixed precision, distillation (and its fused kernel against the tensor path) |
+| `model/` (`main.rs`, `v1.rs`, `v2.rs`, `v2_e2e.rs`, `onnx.rs`, `o2o.rs`) | Blocks and the whole model (MODEL.md §10.1, §10.2), the golden tensor names, FOLO v2-Iso blocks/head/fusion/GPU parity, end-to-end `folo2-*` trainer/EMA/resume/export/transfer/`iou_head`/`auto_batch`/diagnostics/`Predictor` (SAHI + TTA + GPU) parity, the one-to-one head (`o2o` assignment, dual loss, `.folo` round trips, top-k), and ONNX export for independent `DynamicAxes` (`batch` / `hw`) and `FoloV2Model` (with `onnxruntime` parity when available) |
+| `train/` (`main.rs`, `auto_batch.rs`, `distill.rs`, `assign_loss.rs`, `wave7.rs`, `harden.rs`) | The trainer on tiny synthetic sets (learning, checkpoints, bit-exact resume, legacy & `PC-PEMA` EMA contracts/resumes, trained predictor), GPU auto-batch VRAM-budget probing/clamping (`auto_batch_plan`, `probe_batch_size`, `Trainer` wiring), distillation (`folo-*`, `folo2-*`, cross-family, `iou_head` + `bckd_gamma`/`gt_verify`), the assigner & loss on hand-checked cases / `f64` reference / gradient checks, Wave-7 MAL / NWD-IoU / CWD / Floor Gauge / BCKD parity, and end-to-end pipeline hardening (M4 resume, ONNX sizes/`o2o`/`f16`, zero-GT, extreme aspect ratios, corrupted `.folo` files) |
+| `detect/` (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `tile_tta.rs`, `track_thresholds.rs`) | int8 inference for `folo-*` and `folo2-*` (executor vs fake-quant, `ScratchPool`, sensitivity-aware selective-`f32` calibration, fused L1-tiled CPU attention, `.folo` `open_int8`, thread-count determinism), candidate-first CPU head parity, NMS vs naive reference, DFL fusion vs `bench/fusion/post.py`, ELC / DFL-consensus / DFL-repulse, evaluator hand-computed & pycocotools `COCOeval` parity, SAHI tiled inference & TTA (`predict_tiled`, `predict_tta`, `PredictOptions`), ByteTrack (`predict_sequence`), per-image error diagnosis (`ImageDiagnostics`), global & per-class F1 confidence threshold calibration (`per_class_conf`), and complete `folo2` inference parity |
+| `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`, `train_amp.rs`, `distill.rs`) | GPU parity against the CPU: forward, f16, tensor cores, in-place concats, recorded `ForwardPlans`, candidate-first & fused `dfl_stats`, `folo2` GPU candidate-first / `ForwardPlans` / `Predictor` / distillation parity, the GPU assigner and loss (including `S-AEIoU`, `CRPS-DFL`, and GPU-fused `VFL`/`QFL` parity), GPU training, mixed-precision AMP, and GPU distillation (including its fused kernel against the tensor path) |
 
-The `gpu*.rs` tests need a hardware GPU adapter and skip with a note without one (`FOLO_GPU_TEST_SOFTWARE=1` runs
-most of them on a software adapter); `gpu_f16.rs` also skips without f16 compute, and `gpu_tensor_cores.rs` and the
-GPU tests of `gpu_amp.rs` without tensor cores. Two tests are `#[ignore]`d:
+The `gpu` integration binary (`tests/gpu/`) needs a hardware GPU adapter and skips with a note without one
+(`FOLO_GPU_TEST_SOFTWARE=1` runs most of them on a software adapter); f16 tests also skip without f16 compute, and
+tensor-core / AMP GPU tests without tensor cores. Two tests are `#[ignore]`d:
 
 - `tests/train/main.rs` `overfit_eight_images`: the MODEL.md §10.4 overfit run, minutes on a desktop CPU:
   `cargo test --release -p folo-vision --test train -- --ignored overfit`.
-- `gpu.rs` `letterbox_on_device_splits_a_batch_above_the_buffer_limit`: uploads more than the device's buffer limit
-  (about 2 GiB).
+- `tests/gpu/main.rs` `letterbox_on_device_splits_a_batch_above_the_buffer_limit`: uploads more than the device's
+  buffer limit (about 2 GiB).
 
 Benchmarks (`cargo bench -p folo-vision --bench <name>`; each file's header lists its environment variables).
 A change to a hot path reports numbers measured against the build before it; CONTRIBUTING.md names `gpu`, `cpu_e2e`

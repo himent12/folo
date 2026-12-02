@@ -1,9 +1,12 @@
-//! Trainer tests (docs/MODEL.md §10.4) on tiny synthetic sets: a micro run that learns, checkpoint round trips,
-//! bit-exact resume, the schedule numbers, the non-finite guard, and the predictor on trained weights.
+//! Trainer, EMA, auto-batch, distillation, assigner, detection loss, Wave 7, and pipeline hardening tests.
 
+mod assign_loss;
+mod auto_batch;
 #[path = "../common/mod.rs"]
 mod common;
-mod ema;
+mod distill;
+mod harden;
+mod wave7;
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -11,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use common::{
     EventLog, StopAfter, assert_ckpts_eq, assert_in_bounds, assert_sorted_scores, ckpt_tensors, epochs_of,
-    f32s, log_messages, micro_train_cfg, patch_safetensors_meta, pcfg, shapes_cfg, synth_train_data,
-    train_opts,
+    f32s, log_messages, micro_train_cfg, patch_safetensors_meta, pcfg, run_and_assert_resume_bit_exact,
+    shapes_cfg, synth_train_data, train_opts,
 };
 use folo_api::{LogLevel, RunEvent, RunStatus};
 use folo_core::no_grad;
@@ -27,17 +30,20 @@ use folo_vision::{Predictor, TrainConfig, TrainData, TrainOptions, Trainer};
 
 type ParamWatch = Arc<Mutex<Option<(folo_core::Tensor, Vec<f32>)>>>;
 
-fn shapes(train: usize, val: usize, imgsz: u32) -> SyntheticConfig {
+pub(crate) fn shapes(train: usize, val: usize, imgsz: u32) -> SyntheticConfig {
     shapes_cfg(train, val, imgsz, 3, &["circle", "square"])
 }
-fn data(cfg: &SyntheticConfig) -> TrainData {
+pub(crate) fn data(cfg: &SyntheticConfig) -> TrainData {
     synth_train_data(cfg)
 }
-fn micro_config(epochs: u32) -> TrainConfig {
+pub(crate) fn micro_config(epochs: u32) -> TrainConfig {
     micro_train_cfg(epochs)
 }
-fn run_dir(name: &str) -> TestDir {
+pub(crate) fn run_dir(name: &str) -> TestDir {
     TestDir::new(&format!("train-{name}"))
+}
+pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
+    Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
 }
 
 fn resume_config() -> TrainConfig {
@@ -61,6 +67,14 @@ fn stop_after_first_epoch() -> TrainOptions {
         })),
         ..opts
     }
+}
+
+fn step_events(log: &EventLog) -> Vec<folo_api::Step> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| if let RunEvent::Step(s) = e { Some(*s) } else { None })
+        .collect()
 }
 
 fn nonfinite_warns(log: &EventLog) -> usize {
@@ -98,11 +112,18 @@ fn nonfinite_opts(w: ParamWatch, stop_after_epoch: bool, poison_on_step1: bool) 
     (opts, log)
 }
 
+fn start_weights(dir: &str) -> TestFile {
+    let start = TestFile::new(dir, "start.folo");
+    Trainer::new(micro_config(1), data(&shapes(2, 1, 64)), train_opts(None).0)
+        .unwrap()
+        .save_checkpoint(&start)
+        .unwrap();
+    start
+}
+
 #[test]
 fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
-    let ds = shapes(9, 2, 64);
-    let (dir_a, dir_b) = (run_dir("a"), run_dir("b"));
-
+    let (ds, dir_a, dir_b) = (shapes(9, 2, 64), run_dir("a"), run_dir("b"));
     let (opts, log_a) = train_opts(Some(&dir_a));
     let mut a = Trainer::new(resume_config(), data(&ds), opts).unwrap();
     let c = a.schedule().contract();
@@ -113,8 +134,7 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
     let events = log_a.lock().unwrap().clone();
     assert!(matches!(events.first(), Some(RunEvent::Status(s)) if s.status == RunStatus::Running));
     assert!(matches!(events.last(), Some(RunEvent::Status(s)) if s.status == RunStatus::Completed));
-    let steps: Vec<_> =
-        events.iter().filter_map(|e| if let RunEvent::Step(s) = e { Some(s) } else { None }).collect();
+    let steps = step_events(&log_a);
     assert_eq!(steps.iter().map(|s| s.step).collect::<Vec<_>>(), (1..=10).collect::<Vec<u64>>());
     assert!(
         steps.iter().all(|s| s.loss.total.is_finite()
@@ -128,8 +148,9 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
         epochs.len() == 2 && epochs.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite())
     );
 
-    let cfg: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir_a.join("config.json")).unwrap()).unwrap();
+    let read_json =
+        |p| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
+    let cfg = read_json(dir_a.join("config.json"));
     assert_eq!(
         (&cfg["optimizer"]["type"], &cfg["accumulate"]),
         (&serde_json::json!("adamw"), &serde_json::json!(2))
@@ -146,10 +167,7 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
         ),
         (10, 2)
     );
-    let samples: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir_a.join("samples/epoch_002.json")).unwrap())
-            .unwrap();
-    assert_eq!(samples["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(read_json(dir_a.join("samples/epoch_002.json"))["samples"].as_array().unwrap().len(), 2);
 
     let last = dir_a.join("weights/last.folo");
     let file = ModelFile::open(&last).unwrap();
@@ -161,7 +179,9 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
     );
     assert!(dir_a.join("weights/best.folo").is_file() && file.metadata().metrics.is_some());
     let (loaded, _) = FoloModel::from_file(&file, folo_nn::io::Purpose::Inference).unwrap();
-    for (t1, t2) in loaded.named_tensors().iter().zip(a.ema_model().unwrap().named_tensors()) {
+    let (lt, et) = (loaded.named_tensors(), a.ema_model().unwrap().named_tensors());
+    assert_eq!(lt.len(), et.len());
+    for (t1, t2) in lt.iter().zip(&et) {
         assert_eq!((&t1.name, f32s(&t1.tensor)), (&t2.name, f32s(&t2.tensor)));
     }
 
@@ -170,8 +190,7 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
     let sb1 = Trainer::new(resume_config(), data(&ds), opts).unwrap().run().unwrap();
     assert_eq!((sb1.status, sb1.epochs_completed), (RunStatus::Stopped, 1));
     let (opts, log_b2) = train_opts(Some(&dir_b));
-    let mut b = Trainer::resume(dir_b.join("weights/last.folo"), data(&ds), opts, ResumeOverrides::default())
-        .unwrap();
+    let mut b = resume(dir_b.join("weights/last.folo"), data(&ds), opts);
     assert_eq!((b.epochs_completed(), b.schedule().step()), (1, 3));
     let sb2 = b.run().unwrap();
     assert_eq!((sb2.status, sb2.epochs_completed), (RunStatus::Completed, 2));
@@ -201,13 +220,15 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
 
 #[test]
 fn schedule_numbers_match_the_spec() {
+    use folo_nn::optim::OptimKind;
     let img = folo_data::Image::new(64, 64, [0; 3]);
     let samples = (0..800).map(|_| folo_data::Sample { image: img.clone(), boxes: vec![] }).collect();
     let classes: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
     let ds = Arc::new(InMemoryDataset { samples, classes: classes.clone(), split: Split::Train });
     let cfg = TrainConfig { epochs: 30, batch: 16, imgsz: 64, workers: 0, ..TrainConfig::default() };
     let td = TrainData { train: ds.clone(), val: ds, classes };
-    let t = Trainer::new(cfg.clone(), td.clone(), TrainOptions::default()).unwrap();
+    let mk = |c| Trainer::new(c, td.clone(), TrainOptions::default()).unwrap();
+    let t = mk(cfg.clone());
     let c = t.schedule().contract();
     assert_eq!(
         (
@@ -219,16 +240,14 @@ fn schedule_numbers_match_the_spec() {
         ),
         (50, 4, 13, 390, 39)
     );
-    let floored =
-        Trainer::new(TrainConfig { warmup_floor: 100, ..cfg.clone() }, td.clone(), TrainOptions::default())
-            .unwrap();
+    let floored = mk(TrainConfig { warmup_floor: 100, ..cfg.clone() });
     assert!(
         floored.schedule().contract().warmup_iters == 100
             && t.warnings().is_empty()
             && t.config().augment.close_mosaic_epochs(30) == 10
     );
 
-    let short = Trainer::new(TrainConfig { epochs: 10, ..cfg }, td, TrainOptions::default()).unwrap();
+    let short = mk(TrainConfig { epochs: 10, ..cfg });
     assert_eq!(
         (
             short.schedule().total_iters(),
@@ -243,20 +262,14 @@ fn schedule_numbers_match_the_spec() {
             && short.warnings()[0].contains("16 epochs")
     );
     let o = t.optimizer();
-    assert_eq!(
-        (o.kind, o.lr0, o.momentum, o.warmup_bias_lr),
-        (folo_nn::optim::OptimKind::MuSgd, 0.01, 0.937, 0.1)
-    );
+    assert_eq!((o.kind, o.lr0, o.momentum, o.warmup_bias_lr), (OptimKind::MuSgd, 0.01, 0.937, 0.1));
 
     let r =
         TrainConfig { epochs: 30, batch: 16, auto_rule: 3, ..Default::default() }.resolve_optimizer(2000, 4);
-    assert_eq!((r.kind, r.lr0), (folo_nn::optim::OptimKind::AdamW, 0.00125));
+    assert_eq!((r.kind, r.lr0), (OptimKind::AdamW, 0.00125));
     let long = TrainConfig { epochs: 300, ..Default::default() };
-    assert_eq!(long.resolve_optimizer(118_287, 80).kind, folo_nn::optim::OptimKind::MuSgd);
-    assert_eq!(
-        TrainConfig { auto_rule: 2, ..long }.resolve_optimizer(118_287, 80).kind,
-        folo_nn::optim::OptimKind::Sgd
-    );
+    assert_eq!(long.resolve_optimizer(118_287, 80).kind, OptimKind::MuSgd);
+    assert_eq!(TrainConfig { auto_rule: 2, ..long }.resolve_optimizer(118_287, 80).kind, OptimKind::Sgd);
 }
 
 #[test]
@@ -269,7 +282,8 @@ fn non_finite_batches_are_skipped_then_fail_the_run() {
         let _g = no_grad();
         t.model().backbone.stem.conv.weight.fill_assign(f32::NAN).unwrap();
     }
-    let before: Vec<_> = t.model().named_buffers().iter().map(|(_, b)| f32s(b)).collect();
+    let bufs = |t: &Trainer| t.model().named_buffers().iter().map(|(_, b)| f32s(b)).collect::<Vec<_>>();
+    let before = bufs(&t);
     assert_eq!(t.run().unwrap_err().code(), "training_failed");
     assert_eq!((t.nonfinite_streak(), t.schedule().step()), (folo_vision::train::MAX_NONFINITE_BATCHES, 0));
     assert_eq!(t.run().unwrap_err().code(), "invalid_config");
@@ -277,8 +291,7 @@ fn non_finite_batches_are_skipped_then_fail_the_run() {
         t.save_checkpoint(TestFile::new("train-never", "never.folo")).unwrap_err().code(),
         "invalid_config"
     );
-    assert!(RunningStats::all_finite(t.model()).unwrap());
-    assert_eq!(before, t.model().named_buffers().iter().map(|(_, b)| f32s(b)).collect::<Vec<_>>());
+    assert!(RunningStats::all_finite(t.model()).unwrap() && before == bufs(&t));
     assert_eq!(nonfinite_warns(&log), folo_vision::train::MAX_NONFINITE_BATCHES);
     let events = log.lock().unwrap();
     assert!(!events.iter().any(|e| matches!(e, RunEvent::Step(_))));
@@ -387,12 +400,7 @@ fn overfit_eight_images() {
         .unwrap()
         .run()
         .unwrap();
-    let steps: Vec<f32> = log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|e| if let RunEvent::Step(s) = e { Some(s.loss.total) } else { None })
-        .collect();
+    let steps: Vec<f32> = step_events(&log).into_iter().map(|s| s.loss.total).collect();
     let last = epochs_of(&log).last().unwrap().clone();
     assert!(s.epochs_completed == 300 && steps[steps.len() - 1] < 0.25 * steps[0] && last.val.map50 > 0.95);
 }
@@ -413,16 +421,10 @@ fn non_finite_batch_recovers_and_resumes() {
         let s = t.run().unwrap();
         (t, s, log)
     };
-
     let (a, sa, log_a) = run(false);
     assert_eq!((sa.status, sa.epochs_completed, a.schedule().step()), (RunStatus::Completed, 2, 3));
     assert!(RunningStats::all_finite(a.model()).unwrap());
-    let steps: Vec<u64> = log_a
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|e| if let RunEvent::Step(s) = e { Some(s.step) } else { None })
-        .collect();
+    let steps: Vec<u64> = step_events(&log_a).into_iter().map(|s| s.step).collect();
     assert_eq!((steps, nonfinite_warns(&log_a)), (vec![2, 3, 4], 1));
     let last_a = root.join("a.folo");
     a.save_checkpoint(&last_a).unwrap();
@@ -440,8 +442,7 @@ fn non_finite_batch_recovers_and_resumes() {
             .code(),
         "invalid_dataset"
     );
-    let mut r =
-        Trainer::resume(&ckpt, data(&ds), TrainOptions::default(), ResumeOverrides::default()).unwrap();
+    let mut r = resume(&ckpt, data(&ds), TrainOptions::default());
     r.run().unwrap();
     r.save_checkpoint(&resumed).unwrap();
     assert_ckpts_eq(&last_a, &resumed, "nan recovery resume");
@@ -449,8 +450,7 @@ fn non_finite_batch_recovers_and_resumes() {
 
 #[test]
 fn nonfinite_streak_crosses_a_checkpoint() {
-    let ds = shapes(8, 2, 64);
-    let w: ParamWatch = Arc::default();
+    let (ds, w) = (shapes(8, 2, 64), ParamWatch::default());
     let (opts, log) = nonfinite_opts(w.clone(), false, true);
     let mut t = Trainer::new(TrainConfig { nbs: 4, ..micro_config(1) }, data(&ds), opts).unwrap();
     let weight = t.model().backbone.stem.conv.weight.clone();
@@ -468,7 +468,7 @@ fn nonfinite_streak_crosses_a_checkpoint() {
             .map(String::as_str),
         Some("1")
     );
-    let r = Trainer::resume(&ckpt, data(&ds), TrainOptions::default(), ResumeOverrides::default()).unwrap();
+    let r = resume(&ckpt, data(&ds), TrainOptions::default());
     assert!(r.nonfinite_streak() == 1 && nonfinite_warns(&log) > 0);
 }
 
@@ -482,14 +482,14 @@ fn resuming_an_early_stopped_run_trains_no_further() {
     let ckpt = TestFile::new("train-patience", "last.folo");
     t.save_checkpoint(&ckpt).unwrap();
     let (opts, log) = train_opts(None);
-    let mut r = Trainer::resume(&ckpt, data(&ds), opts, ResumeOverrides::default()).unwrap();
+    let mut r = resume(&ckpt, data(&ds), opts);
     let step = r.schedule().step();
     let s = r.run().unwrap();
     assert_eq!(
         (s.status, s.epochs_completed, s.early_stopped, r.schedule().step()),
         (RunStatus::Completed, 1, true, step)
     );
-    assert!(!log.lock().unwrap().iter().any(|e| matches!(e, RunEvent::Step(_))));
+    assert!(step_events(&log).is_empty());
 }
 
 #[test]
@@ -502,10 +502,7 @@ fn resume_preserves_unknown_metadata() {
     patch_safetensors_meta(&last, &tagged, |m| {
         m.insert("folo.dataset_hash".into(), "abc123".into());
     });
-    Trainer::resume(&tagged, data(&ds), TrainOptions::default(), ResumeOverrides::default())
-        .unwrap()
-        .save_checkpoint(&again)
-        .unwrap();
+    resume(&tagged, data(&ds), TrainOptions::default()).save_checkpoint(&again).unwrap();
     assert_eq!(
         ModelFile::open(&again).unwrap().metadata().extra.get("folo.dataset_hash").map(String::as_str),
         Some("abc123")
@@ -555,7 +552,7 @@ fn musgd_runs_train_checkpoint_and_resume_with_either_head() {
         assert_eq!((s1.status, s1.epochs_completed), (RunStatus::Stopped, 1));
         b.save_checkpoint(&ckpt).unwrap();
         let (opts, log_b) = train_opts(None);
-        let mut r = Trainer::resume(&ckpt, data(&ds), opts, ResumeOverrides::default()).unwrap();
+        let mut r = resume(&ckpt, data(&ds), opts);
         assert_eq!(
             (r.model().has_o2o(), r.optimizer().kind),
             (head == HeadMode::O2o, folo_nn::optim::OptimKind::MuSgd)
@@ -598,13 +595,12 @@ fn o2o_attached_epochs_switch_at_the_boundary() {
     let mut t = Trainer::new(cfg, data(&ds), stop_after_first_epoch()).unwrap();
     assert!(t.run().unwrap().epochs_completed == 1 && !t.model().head.o2o_detach);
     t.save_checkpoint(&ckpt).unwrap();
-    let mut t =
-        Trainer::resume(&ckpt, data(&ds), stop_after_first_epoch(), ResumeOverrides::default()).unwrap();
+    let mut t = resume(&ckpt, data(&ds), stop_after_first_epoch());
     assert!(
         t.model().head.o2o_detach && t.run().unwrap().epochs_completed == 2 && !t.model().head.o2o_detach
     );
     t.save_checkpoint(&ckpt).unwrap();
-    let mut t = Trainer::resume(&ckpt, data(&ds), train_opts(None).0, ResumeOverrides::default()).unwrap();
+    let mut t = resume(&ckpt, data(&ds), train_opts(None).0);
     assert!(t.run().unwrap().epochs_completed == 3 && t.model().head.o2o_detach);
 }
 
@@ -653,12 +649,11 @@ fn auto_musgd_weights_follow_transfer_and_survive_resume() {
     let cfg = TrainConfig { optimizer: OptimizerChoice::Auto, transfer: true, ..micro_config(2) };
     let check_ckpt = |t: &Trainer, name: &str, expect_transfer: bool, want_w: Option<MuSgdWeights>| {
         assert_eq!(t.config().transfer, expect_transfer);
-        let p = dir.join(name);
+        let (p, p2) = (dir.join(name), dir.join(format!("{name}.2")));
         t.save_checkpoint(&p).unwrap();
         assert_eq!(saved(&p), want_w);
-        let r = Trainer::resume(&p, data(&ds), train_opts(None).0, ResumeOverrides::default()).unwrap();
+        let r = resume(&p, data(&ds), train_opts(None).0);
         assert_eq!(r.config().transfer, expect_transfer);
-        let p2 = dir.join(format!("{name}.2"));
         r.save_checkpoint(&p2).unwrap();
         assert_eq!(saved(&p2), want_w);
         p
@@ -669,9 +664,113 @@ fn auto_musgd_weights_follow_transfer_and_survive_resume() {
         (OptimKind::MuSgd, AUTO_MUSGD_SCRATCH_WEIGHTS)
     );
     let start = check_ckpt(&scratch, "start.folo", false, Some(AUTO_MUSGD_SCRATCH_WEIGHTS));
-
     let opts = TrainOptions { weights: Some(start), ..train_opts(None).0 };
     let tuned = Trainer::new(TrainConfig { transfer: false, ..cfg }, data(&ds), opts).unwrap();
     assert_eq!(tuned.optimizer().musgd, MuSgdWeights::default());
     check_ckpt(&tuned, "tuned.folo", true, None);
+}
+
+#[test]
+fn fine_tune_ema_window_follows_the_run_length() {
+    let (start, ckpt) = (start_weights("train-ema-window"), TestFile::new("train-ema-window", "c.folo"));
+    let saved = |t: &Trainer| -> (u64, u64) {
+        t.save_checkpoint(&ckpt).unwrap();
+        let c = ModelFile::open(&ckpt).unwrap().checkpoint().unwrap().ema.unwrap();
+        (c.decay.to_bits(), c.tau.to_bits())
+    };
+    let build = |epochs: u32, weights: bool| {
+        let opts =
+            TrainOptions { weights: weights.then(|| start.path().to_path_buf()), ..train_opts(None).0 };
+        Trainer::new(TrainConfig { epochs, nbs: 4, ..micro_config(1) }, data(&shapes(16, 1, 64)), opts)
+            .unwrap()
+    };
+    let bits = |(d, t): (f64, f64)| (d.to_bits(), t.to_bits());
+    let default = bits((folo_nn::EMA_DECAY, folo_nn::EMA_TAU));
+    let short = build(100, true);
+    assert_eq!((short.schedule().total_iters(), saved(&short)), (400, bits((0.99, 20.0))));
+    let r = short.resolved_train();
+    assert_eq!((r.ema_decay, r.ema_tau), (Some(0.99), Some(20.0)));
+    let coco = build(10_000, true);
+    assert_eq!((coco.schedule().total_iters(), saved(&coco)), (40_000, default));
+    assert_eq!(saved(&build(100, false)), default);
+}
+
+#[test]
+fn a_resumed_fine_tune_continues_its_ema() {
+    let (start, ds) = (start_weights("train-ema-resume"), shapes(4, 1, 64));
+    let cfg =
+        TrainConfig { batch: 2, nbs: 2, ema_run_fraction: 4.0, device: "cpu".into(), ..micro_config(2) };
+    let opts =
+        |dir: &Path| TrainOptions { weights: Some(start.path().to_path_buf()), ..train_opts(Some(dir)).0 };
+    let (dir_a, dir_b) = (run_dir("ema-a"), run_dir("ema-b"));
+    assert_eq!(
+        Trainer::new(cfg.clone(), data(&ds), opts(&dir_a)).unwrap().run().unwrap().status,
+        RunStatus::Completed
+    );
+    let sum = Trainer::new(
+        cfg,
+        data(&ds),
+        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..opts(&dir_b) },
+    )
+    .unwrap()
+    .run()
+    .unwrap();
+    assert_eq!((sum.status, sum.epochs_completed), (RunStatus::Stopped, 1));
+
+    // Strip `ema_run_fraction` from `folo.train` and confirm resume still reports the stored EMA pair.
+    let knob = dir_b.join("knob.folo");
+    patch_safetensors_meta(&dir_b.join("weights/last.folo"), &knob, |map| {
+        let mut train: serde_json::Value = serde_json::from_str(&map["folo.train"]).unwrap();
+        train.as_object_mut().unwrap().remove("ema_run_fraction");
+        map.insert("folo.train".into(), train.to_string());
+    });
+    let k = resume(&knob, data(&ds), train_opts(None).0);
+    assert_eq!((k.resolved_train().ema_decay, k.resolved_train().ema_tau), (Some(0.9375), Some(3.2)));
+    drop(k);
+
+    let (last_a, last_b) = (dir_a.join("weights/last.folo"), dir_b.join("weights/last.folo"));
+    assert_eq!(
+        resume(&last_b, data(&ds), train_opts(Some(&dir_b)).0).run().unwrap().status,
+        RunStatus::Completed
+    );
+    let c = ModelFile::open(&last_a).unwrap().checkpoint().unwrap().ema.unwrap();
+    assert_eq!((c.decay, c.tau), (0.9375, 3.2));
+    assert!(ckpt_tensors(&last_a).iter().any(|(n, _)| n.starts_with("ema.")));
+    assert_ckpts_eq(&last_a, &last_b, "ema resume");
+    assert_eq!(ModelFile::open(&last_b).unwrap().checkpoint().unwrap().ema.unwrap(), c);
+}
+
+#[test]
+fn pc_pema_resumes_bit_exactly() {
+    let ds = shapes(4, 1, 64);
+    let cfg = TrainConfig {
+        batch: 2,
+        nbs: 2,
+        ema_mode: folo_nn::EmaMode::Power,
+        device: "cpu".into(),
+        ..micro_config(2)
+    };
+    let (dir_a, dir_b) = (run_dir("pema-a"), run_dir("pema-b"));
+    let (log_a, _) =
+        run_and_assert_resume_bit_exact(cfg.clone(), &data(&ds), &dir_a, &dir_b, "pc-pema resume");
+    assert!(log_messages(&log_a).iter().any(|m| m.contains("EMA PC-PEMA")));
+
+    let tr = Trainer::new(cfg.clone(), data(&ds), train_opts(None).0).unwrap();
+    let api_res = cfg.resolved_train(4, 1);
+    assert_eq!(
+        (tr.resolved_train().ema_decay, tr.resolved_train().ema_tau, api_res.ema_decay, api_res.ema_tau),
+        (None, None, None, None)
+    );
+    let mut cfg_json =
+        serde_json::json!({ "resolved": api_res, "train": serde_json::to_value(&cfg).unwrap() });
+    let back = folo_vision::train::ResolvedOptim::from_run_config(&cfg_json).unwrap();
+    assert_eq!((back.ema_decay, back.ema_tau), (None, None));
+    cfg_json["resolved"].as_object_mut().unwrap().retain(|k, _| !k.starts_with("ema_"));
+    let back2 = folo_vision::train::ResolvedOptim::from_run_config(&cfg_json).unwrap();
+    assert_eq!((back2.ema_decay, back2.ema_tau), (None, None));
+
+    let (last_a, last_b) = (dir_a.join("weights/last.folo"), dir_b.join("weights/last.folo"));
+    let ca = ModelFile::open(&last_a).unwrap().checkpoint().unwrap().ema.unwrap();
+    assert!(ca.power.is_some());
+    assert_eq!(ModelFile::open(&last_b).unwrap().checkpoint().unwrap().ema.unwrap(), ca);
 }

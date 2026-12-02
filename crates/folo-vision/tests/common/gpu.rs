@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use folo_api::{RunEvent, RunStatus};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-use folo_data::{AugmentConfig, Image, Split};
+use folo_data::Image;
 use folo_gpu::GpuContext;
 use folo_nn::io::ModelFile;
 use folo_nn::{GradScaler, Module};
@@ -17,7 +16,7 @@ use folo_test_support::TestFile;
 use folo_vision::model::{FoloModel, ModelConfig};
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::predict::{PredictConfig, Predictor, f16_unavailable};
-use folo_vision::train::{OptimizerChoice, ResumeOverrides};
+use folo_vision::train::ResumeOverrides;
 use folo_vision::{Precision, TrainConfig, TrainData, TrainOptions, Trainer};
 
 pub fn gpu_lock() -> MutexGuard<'static, ()> {
@@ -26,6 +25,7 @@ pub fn gpu_lock() -> MutexGuard<'static, ()> {
 }
 
 fn shared_ctx() -> Option<GpuContext> {
+    folo_gpu::request_tensor_cores();
     match GpuContext::shared() {
         Ok(c) => Some(c),
         Err(e) => {
@@ -36,11 +36,13 @@ fn shared_ctx() -> Option<GpuContext> {
 }
 
 pub fn gpu() -> Option<(Device, GpuContext)> {
+    folo_gpu::poison_uninit(false);
     let ctx = shared_ctx()?;
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
         return None;
     }
+    ctx.set_tensor_cores(false);
     Some((folo_gpu::init().ok()?, ctx))
 }
 
@@ -66,7 +68,7 @@ pub fn gpu_f16() -> Option<Device> {
 
 pub fn gpu_tc_only() -> Option<(Device, GpuContext, MutexGuard<'static, ()>)> {
     let guard = gpu_lock();
-    folo_gpu::request_tensor_cores();
+    folo_gpu::poison_uninit(false);
     let ctx = shared_ctx()?;
     if !ctx.caps().coop_f16 {
         let why = folo_gpu::kernels::coop::adapter_unavailable_reason(ctx.adapter());
@@ -82,11 +84,13 @@ pub fn gpu_tc_only() -> Option<(Device, GpuContext, MutexGuard<'static, ()>)> {
 
 pub fn gpu_with_tc(poison: bool) -> Option<(Device, GpuContext, MutexGuard<'static, ()>)> {
     let guard = gpu_lock();
-    folo_gpu::request_tensor_cores();
+    let (dev, ctx) = gpu()?;
     if poison {
         folo_gpu::poison_uninit(true);
     }
-    let (dev, ctx) = gpu()?;
+    if ctx.caps().coop_f16 {
+        ctx.set_tensor_cores(true);
+    }
     Some((dev, ctx, guard))
 }
 
@@ -220,6 +224,7 @@ pub fn assert_decode_gap(
         ctx.set_tensor_cores(true);
     }
     let (mut ds, mut db) = (0f32, 0f32);
+    assert_eq!(want.images.len(), got.images.len(), "{what}: batch len");
     for (w, g) in want.images.iter().zip(&got.images) {
         assert_eq!((w.scores.len(), w.boxes.len()), (g.scores.len(), g.boxes.len()));
         for (p, q) in w.scores.iter().zip(&g.scores) {
@@ -270,39 +275,13 @@ pub fn assert_f16_predictor_matches_f32(
 }
 
 pub fn synth_data(images: usize, val: usize, imgsz: u32, seed: u64, max_obj: usize) -> TrainData {
-    let cfg = SyntheticConfig {
-        images,
-        classes: vec!["circle".into(), "square".into()],
-        imgsz,
-        seed,
-        min_objects: 1,
-        max_objects: max_obj,
-        empty_fraction: 0.0,
-        small_fraction: 0.0,
-        vary_aspect: false,
-        val_fraction: val as f32 / images as f32,
-        ..SyntheticConfig::default()
-    };
-    let split = |s| Arc::new(SyntheticDataset::new(cfg.clone(), s).unwrap());
-    TrainData { train: split(Split::Train), val: split(Split::Val), classes: cfg.classes }
+    let mut cfg = super::shapes_cfg(images - val, val, imgsz, seed, &["circle", "square"]);
+    cfg.max_objects = max_obj;
+    super::synth_train_data(&cfg)
 }
 
 pub fn gpu_train_cfg(epochs: u32, batch: usize, nbs: usize, amp: bool) -> TrainConfig {
-    TrainConfig {
-        epochs,
-        batch,
-        nbs,
-        imgsz: 128,
-        optimizer: OptimizerChoice::Adamw,
-        lr0: 0.002,
-        momentum: 0.9,
-        warmup_epochs: 0.0,
-        workers: 2,
-        augment: AugmentConfig::none(),
-        device: "gpu:0".into(),
-        amp,
-        ..TrainConfig::default()
-    }
+    TrainConfig { batch, nbs, imgsz: 128, device: "gpu:0".into(), amp, ..super::micro_train_cfg(epochs) }
 }
 
 pub fn stopping_opts(stop_after: Option<u32>, log: Option<Arc<Mutex<Vec<RunEvent>>>>) -> TrainOptions {

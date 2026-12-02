@@ -1,29 +1,20 @@
 //! End-to-end prediction with the one-to-one head (top-k, no NMS) against the one-to-many head with NMS on the same
-//! trained `head = "o2o"` model (docs/MODEL.md §6.6), the numbers in docs/BENCHMARKS.md's NMS-free section. Run with
-//! `FOLO_BENCH_WEIGHTS=<o2o .folo> FOLO_BENCH_IMAGES=<folder of images> cargo bench -p folo-vision --bench head`
-//! (`FOLO_BENCH_DEVICE=cpu,gpu` the devices, default both where available; `FOLO_BENCH_IMGSZ` the letterbox size,
-//! default 640; `RAYON_NUM_THREADS` the CPU pool).
-//!
-//! Trained weights matter here: an untrained head scores nothing above `conf`, so NMS would look free. The
-//! predictor runs `predict` (batch 1, `rect`) and `predict_batch` (batch 16, square) on decoded `u8` images at
-//! the predict defaults (`conf 0.25`, `iou 0.7`, `max_det 300`); the two heads alternate run by run, so a load
-//! change on the shared machine hits both. Reported: the median wall time per call and the median of the
-//! predictor's own `postprocess_ms` (decode, readback, NMS or top-k, rescale), per image.
+//! trained `head = "o2o"` model (docs/MODEL.md §6.6). Run with
+//! `FOLO_BENCH_WEIGHTS=<o2o .folo> FOLO_BENCH_IMAGES=<folder> cargo bench -p folo-vision --bench head`
+//! (`FOLO_BENCH_DEVICE=cpu,gpu`, `FOLO_BENCH_IMGSZ=640`).
 
-use std::path::PathBuf;
+mod common;
+
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use common::{env, env_list, median, ms};
 use folo_core::Device;
 use folo_data::Image;
 use folo_vision::model::{FoloModel, HeadMode};
 use folo_vision::predict::{PredictConfig, Predictor};
 
-fn median(v: &mut [f64]) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-fn images(dir: &PathBuf, n: usize) -> Vec<Image> {
+fn images(dir: &Path, n: usize) -> Vec<Image> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("FOLO_BENCH_IMAGES is a folder")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -42,12 +33,11 @@ fn main() {
         );
         return;
     };
-    let imgsz: u32 = std::env::var("FOLO_BENCH_IMGSZ").ok().and_then(|s| s.parse().ok()).unwrap_or(640);
-    let devices = std::env::var("FOLO_BENCH_DEVICE").unwrap_or_else(|_| "cpu,gpu".into());
-    let imgs = images(&dir.into(), 16);
+    let imgsz: u32 = env("FOLO_BENCH_IMGSZ", 640);
+    let imgs = images(&PathBuf::from(dir), 16);
     assert_eq!(imgs.len(), 16, "FOLO_BENCH_IMAGES needs at least 16 images");
-    for dev in devices.split(',') {
-        let device = match dev.trim() {
+    for dev in env_list("FOLO_BENCH_DEVICE", "cpu,gpu") {
+        let device = match dev.as_str() {
             "cpu" => Device::Cpu,
             "gpu" => match folo_gpu::init() {
                 Ok(d) => d,
@@ -60,14 +50,16 @@ fn main() {
         };
         let model = FoloModel::open_on(&weights, device).expect("weights");
         assert!(model.has_o2o(), "FOLO_BENCH_WEIGHTS must be an o2o model (folo train --head o2o)");
-        let threads = rayon::current_num_threads();
-        println!("{device} ({threads} rayon threads), imgsz {imgsz}, {} classes", model.num_classes());
+        println!(
+            "{device} ({} rayon threads), imgsz {imgsz}, {} classes",
+            rayon::current_num_threads(),
+            model.num_classes()
+        );
         let cfg = PredictConfig { imgsz, ..PredictConfig::default() };
         let mut pred = Predictor::new(model, cfg.clone()).expect("predictor");
         for (batch, iters) in [(1usize, 60usize), (16, 12)] {
-            let mut wall = [Vec::new(), Vec::new()];
-            let mut post = [Vec::new(), Vec::new()];
-            let mut boxes = [0usize; 2];
+            let (mut wall, mut post, mut boxes) =
+                ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()], [0usize; 2]);
             for it in 0..iters + 3 {
                 for (k, head) in [HeadMode::O2o, HeadMode::O2m].into_iter().enumerate() {
                     pred.set_config(PredictConfig { head: Some(head), ..cfg.clone() }).expect("config");
@@ -77,18 +69,16 @@ fn main() {
                     } else {
                         pred.predict_batch(&imgs).expect("predict")
                     };
-                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    let dt = ms(t.elapsed());
                     if it >= 3 {
-                        wall[k].push(ms);
+                        wall[k].push(dt);
                         post[k].push(out.iter().map(|p| p.timing.postprocess_ms).sum::<f64>() / batch as f64);
                         boxes[k] += out.iter().map(|p| p.detections.len()).sum::<usize>();
                     }
                 }
             }
             for (k, name) in ["o2o (top-k, no NMS)", "o2m + NMS"].into_iter().enumerate() {
-                let n = wall[k].len();
-                let w = median(&mut wall[k]);
-                let p = median(&mut post[k]);
+                let (n, w, p) = (wall[k].len(), median(&mut wall[k]), median(&mut post[k]));
                 let per_img = boxes[k] as f64 / (n * batch) as f64;
                 println!(
                     "  b{batch:<2} {name:<20} median {w:>8.2} ms/call ({:>6.1} img/s)  postprocess {p:>6.3} ms/img  \
