@@ -8,8 +8,7 @@ use folo_ui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
-use super::focus::has_cmd_mods;
-use super::tooltip::tip;
+use super::{has_cmd_mods, tip};
 use crate::app::{FoloApp, focus_ring};
 use crate::theme::{radius, size as tsize, theme, ty};
 use crate::ui::ui_ext::LayoutExt;
@@ -257,21 +256,22 @@ impl FoloApp {
         let (off, usable) = resolve_disabled(n, disabled);
         let (first, last) = (usable.first().copied().unwrap_or(0), usable.last().copied().unwrap_or(0));
         let initial_hl = if selected < n && off[selected].is_none() { selected } else { first };
-        let step_usable = usable.clone();
-        let step = move |i: usize, down: bool| {
-            let next = if down {
-                step_usable.iter().find(|&&u| u > i)
+        let nav_usable = move |i: usize, delta: isize| {
+            if delta == 1 {
+                usable.iter().find(|&&u| u > i).copied().unwrap_or(i)
+            } else if delta == -1 {
+                usable.iter().rev().find(|&&u| u < i).copied().unwrap_or(i)
+            } else if usable.is_empty() {
+                i
             } else {
-                step_usable.iter().rev().find(|&&u| u < i)
-            };
-            next.copied().unwrap_or(i)
-        };
-        let page_step = move |i: usize, down: bool| {
-            if usable.is_empty() {
-                return i;
+                let pos = usable.binary_search(&i).unwrap_or_else(|p| p.min(usable.len() - 1));
+                let target = if delta > 0 {
+                    (pos + delta as usize).min(usable.len() - 1)
+                } else {
+                    pos.saturating_sub((-delta) as usize)
+                };
+                usable[target]
             }
-            let pos = usable.binary_search(&i).unwrap_or_else(|p| p.min(usable.len() - 1));
-            usable[if down { (pos + 8).min(usable.len() - 1) } else { pos.saturating_sub(8) }]
         };
         let hl = if open { self.menu_hl.min(n.saturating_sub(1)) } else { selected };
         let menu_scroll = self.menu_scroll.clone();
@@ -347,10 +347,10 @@ impl FoloApp {
                         this.set_select_menu(Some(key), initial_hl);
                         None
                     }
-                    "down" => Some(step(cur, true)),
-                    "up" => Some(step(cur, false)),
-                    "pagedown" if is_open => Some(page_step(cur, true)),
-                    "pageup" if is_open => Some(page_step(cur, false)),
+                    "down" => Some(nav_usable(cur, 1)),
+                    "up" => Some(nav_usable(cur, -1)),
+                    "pagedown" if is_open => Some(nav_usable(cur, 8)),
+                    "pageup" if is_open => Some(nav_usable(cur, -8)),
                     "home" if is_open => Some(first),
                     "end" if is_open => Some(last),
                     "escape" if is_open => (this.close_menus(), None).1,

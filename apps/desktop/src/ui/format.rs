@@ -1,13 +1,12 @@
-//! Text and number formatting: queue places, confidences, paths, counts, sizes, rates, devices and CSV.
+//! Text, number, and cloud formatting: queues, confidences, paths, counts, sizes, rates, devices, CSV, and offers.
 
 use std::cmp::Ordering;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{Div, Hsla, ParentElement, Styled, div, px};
 
-use super::cloud::fmt_transfer;
-use super::text::{StyledExt, text};
-use crate::api::{GpuInfo, Model, Run, RunExt};
+use super::elements::{StyledExt, text};
+use crate::api::{CloudOffer, CloudPhase, GpuInfo, Label, Model, Run, RunCloud, RunExt, TransferProgress};
 use crate::theme::{TypeStep, ty};
 
 pub fn queue_text(position: Option<u32>) -> String {
@@ -68,7 +67,7 @@ pub fn waiting_text(r: &Run) -> String {
     }
 }
 
-pub fn with_article(name: &str) -> String {
+fn with_article(name: &str) -> String {
     let an = name.chars().next().is_some_and(|c| "AEFHILMNORSXaeiou".contains(c));
     format!("{} {name}", if an { "an" } else { "a" })
 }
@@ -234,7 +233,7 @@ fn score_decimals(top: f32) -> usize {
     if top > 0. { ((-(top as f64).log10() - 1e-6).ceil() + 1.).clamp(3., 5.) as usize } else { 3 }
 }
 
-pub fn push_csv_field(out: &mut String, field: &str) {
+fn push_csv_field(out: &mut String, field: &str) {
     if field.contains([',', '"', '\n', '\r']) {
         out.push('"');
         out.push_str(&field.replace('"', "\"\""));
@@ -300,25 +299,123 @@ pub fn operating_conf(conf: Option<f32>, precision: f32, recall: f32) -> Option<
     conf.filter(|_| precision > 0. || recall > 0.)
 }
 
-#[cfg(test)]
-mod path_tests {
-    use super::display_path;
+/// Hourly price (`"$0.69/h"`, or `"—"` when unbilled).
+pub fn fmt_price(per_hour: Option<f64>) -> String {
+    per_hour.map_or_else(|| "—".to_string(), |p| format!("${p:.2}/h"))
+}
 
-    #[test]
-    fn urls_keep_slashes() {
-        assert_eq!(display_path("mock://traffic-cams"), "mock://traffic-cams");
-        if cfg!(windows) {
-            assert_eq!(display_path("D:/data/shapes"), r"D:\data\shapes");
-        }
+/// Dollar amount (`"$0.42"`, `"<$0.01"` under a cent, whole dollars from `$100`).
+pub fn fmt_cost(usd: f64) -> String {
+    let usd = usd.max(0.);
+    if usd > 0. && usd < 0.01 {
+        "<$0.01".to_string()
+    } else if usd >= 100. {
+        format!("${}", int(usd.round() as u64))
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// Cost range (`"$0.12–$0.93"`, collapsed when equal).
+pub fn fmt_cost_range(lo: f64, hi: f64) -> String {
+    let (lo, hi) = (fmt_cost(lo.min(hi)), fmt_cost(lo.max(hi)));
+    if lo == hi { lo } else { format!("{lo}–{hi}") }
+}
+
+/// Hours without trailing zeros (`"12"`, `"0.5"`, `"0.25"`).
+pub fn hours_value(h: f32) -> String {
+    format!("{h:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Hours with unit (`"12 h"`, `"0.5 h"`).
+pub fn fmt_hours(h: f32) -> String {
+    format!("{} h", hours_value(h))
+}
+
+fn format_offer(o: &CloudOffer, include_price: bool) -> String {
+    let gpu = if o.gpu_count > 1 { format!("{}× {}", o.gpu_count, o.gpu) } else { o.gpu.clone() };
+    let mut parts = vec![gpu];
+    if include_price {
+        parts.push(fmt_price(o.price_per_hour));
+    }
+    if o.vram_bytes > 0 {
+        let (v, u) = bytes(o.vram_bytes);
+        parts.push(format!("{v} {u}"));
+    }
+    parts.extend(o.detail.clone());
+    parts.join(" · ")
+}
+
+/// One-line offer description (`"RTX 4090 · 24.0 GiB · Secure Cloud"`).
+pub fn offer_line(o: &CloudOffer) -> String {
+    format_offer(o, false)
+}
+
+/// Closed-select offer summary with price right after GPU so narrow fields never clip the price.
+pub fn offer_summary(o: &CloudOffer) -> String {
+    format_offer(o, true)
+}
+
+/// Transfer progress (`"1.1 of 4.5 GiB"` or `"300.0 MiB"` when total is unknown).
+pub fn fmt_transfer(p: &TransferProgress) -> String {
+    let (done, done_u) = bytes(p.done_bytes);
+    if p.total_bytes == 0 {
+        return format!("{done} {done_u}");
+    }
+    let (total, total_u) = bytes(p.total_bytes);
+    if done_u == total_u {
+        format!("{done} of {total} {total_u}")
+    } else {
+        format!("{done} {done_u} of {total} {total_u}")
+    }
+}
+
+/// Fraction of a transfer completed when `total_bytes > 0`.
+pub fn transfer_frac(p: &TransferProgress) -> Option<f32> {
+    (p.total_bytes > 0).then(|| (p.done_bytes as f64 / p.total_bytes as f64).clamp(0., 1.) as f32)
+}
+
+fn phase_text(c: &RunCloud) -> String {
+    match c.progress.as_ref().and_then(transfer_frac) {
+        Some(f) => format!("{} · {:.0}%", c.phase.label(), f * 100.),
+        None => c.phase.label().to_string(),
+    }
+}
+
+/// Sentence-case title while a cloud run is starting up.
+pub fn cloud_wait_title(c: &RunCloud, provider: &str) -> String {
+    match c.phase {
+        CloudPhase::Provisioning => format!("Provisioning {} at {provider}", with_article(&c.offer.gpu)),
+        CloudPhase::Booting => "Booting the instance".to_string(),
+        _ => phase_text(c),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{Backend, CloudAvailability, RunStatus};
+    use crate::ui::{StatusKind, Tone, status_label};
+
+    fn offer(gpu: &str, vram: u64, detail: Option<&str>) -> CloudOffer {
+        CloudOffer {
+            id: "o".into(),
+            gpu: gpu.into(),
+            gpu_count: 1,
+            vram_bytes: vram,
+            price_per_hour: Some(0.69),
+            region: None,
+            detail: detail.map(Into::into),
+            availability: CloudAvailability::High,
+        }
+    }
 
     #[test]
-    fn a_runs_ema_reads_as_its_window_in_steps() {
+    fn numeric_rate_score_and_label_formatting() {
+        assert_eq!(display_path("mock://traffic-cams"), "mock://traffic-cams");
+        if cfg!(windows) {
+            assert_eq!(display_path("D:/data/shapes"), r"D:\data\shapes");
+        }
         for (d, want) in [
             (Some(0.9999), Some("window 10000 steps")),
             (Some(0.9975), Some("window 400 steps")),
@@ -329,10 +426,6 @@ mod tests {
         ] {
             assert_eq!(fmt_ema_window(d).as_deref(), want);
         }
-    }
-
-    #[test]
-    fn a_split_label_counts_one_image_in_the_singular() {
         for (n, want) in [
             (Some(1), "shapes · val · 1 image"),
             (Some(1200), "shapes · val · 1,200 images"),
@@ -341,17 +434,9 @@ mod tests {
         ] {
             assert_eq!(split_label("shapes", "val", n), want);
         }
-    }
-
-    #[test]
-    fn confidences_keep_a_meaningful_third_decimal() {
         for (c, want) in [(0.31, "0.31"), (0.314, "0.314"), (0.024, "0.024"), (0.35, "0.35")] {
             assert_eq!(fmt_conf(c), want);
         }
-    }
-
-    #[test]
-    fn a_score_above_zero_never_reads_as_zero() {
         for (v, want) in [
             (0.000_068, "0.00007"),
             (0.000_39, "0.00039"),
@@ -364,10 +449,6 @@ mod tests {
         ] {
             assert_eq!(fmt_score(v), want);
         }
-    }
-
-    #[test]
-    fn a_legend_score_takes_the_decimals_of_its_axis_top() {
         for (top, d) in [
             (1., 3),
             (0.5, 3),
@@ -394,23 +475,6 @@ mod tests {
         ] {
             assert_eq!(fmt_score_on(v, top), want);
         }
-    }
-
-    #[test]
-    fn a_gpu_is_named_by_what_is_known() {
-        let g = GpuInfo {
-            ordinal: 0,
-            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
-            backend: crate::api::GpuBackend::Vulkan,
-            memory_bytes: 16 << 30,
-            util: None,
-        };
-        assert_eq!(gpu_label(&g), "RTX 4080 SUPER · 16.0 GiB VRAM");
-        assert_eq!(gpu_label(&GpuInfo { memory_bytes: 0, ..g }), "RTX 4080 SUPER");
-    }
-
-    #[test]
-    fn learning_rates_read_as_studio_writes_them() {
         for (v, want) in [
             (1.43e-5, "1.43×10⁻⁵"),
             (0.0067, "6.70×10⁻³"),
@@ -420,10 +484,26 @@ mod tests {
         ] {
             assert_eq!(lr_sci(v), want);
         }
-    }
-
-    #[test]
-    fn counts_scores_and_operating_points_read_right() {
+        for (v, want) in [
+            (0.01, "0.01"),
+            (0.0125, "0.0125"),
+            (0.001111, "1.11×10⁻³"),
+            (0.001, "1.00×10⁻³"),
+            (1e-7, "1.00×10⁻⁷"),
+            (0.01_f32 as f64, "0.01"),
+            (0.001111_f32 as f64, "1.11×10⁻³"),
+        ] {
+            assert_eq!(fmt_lr(v), want);
+        }
+        let g = GpuInfo {
+            ordinal: 0,
+            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+            backend: crate::api::GpuBackend::Vulkan,
+            memory_bytes: 16 << 30,
+            util: None,
+        };
+        assert_eq!(gpu_label(&g), "RTX 4080 SUPER · 16.0 GiB VRAM");
+        assert_eq!(gpu_label(&GpuInfo { memory_bytes: 0, ..g }), "RTX 4080 SUPER");
         assert_eq!(
             (counted(1, "box", "boxes"), counted(1200, "box", "boxes"), counted(0, "result", "results")),
             ("1 box".into(), "1,200 boxes".into(), "0 results".into())
@@ -440,10 +520,6 @@ mod tests {
             (operating_conf(Some(1.0), 0., 0.), operating_conf(Some(0.31), 0.5, 0.)),
             (None, Some(0.31))
         );
-    }
-
-    #[test]
-    fn a_queued_run_says_what_it_waits_for() {
         for (pos, ahead, want) in [
             (Some(1), None, "Starts as soon as the device is free."),
             (
@@ -457,10 +533,6 @@ mod tests {
         ] {
             assert_eq!(queue_wait_text(pos, ahead), want);
         }
-    }
-
-    #[test]
-    fn queue_places_read_as_ordinals() {
         for (p, want) in [
             (Some(1), "Next to start"),
             (Some(2), "2nd in queue"),
@@ -471,16 +543,8 @@ mod tests {
         ] {
             assert_eq!(queue_text(p), want);
         }
-    }
-
-    #[test]
-    fn overflow_is_by_width() {
         assert!(!may_overflow("hexagon", 12., 70.) && !may_overflow("triangle", 12., 70.));
         assert!(may_overflow("WWWWWWWW", 12., 70.) && may_overflow("construction vehicle", 12., 70.));
-    }
-
-    #[test]
-    fn formats() {
         assert_eq!((int(4210), int(999), int(1_000_000)), ("4,210".into(), "999".into(), "1,000,000".into()));
         assert_eq!(
             (bytes(5_400_000), bytes(17_171_480_576)),
@@ -488,24 +552,105 @@ mod tests {
         );
         assert_eq!(count_si(2_630_000), ("2.63".into(), "M"));
     }
-}
-
-#[cfg(test)]
-mod format_tests {
-    use super::fmt_lr;
 
     #[test]
-    fn rates_read_one_way() {
+    fn cloud_money_offers_transfers_and_phases() {
+        assert_eq!(
+            (fmt_price(Some(0.69)), fmt_price(Some(2.5)), fmt_price(None)),
+            ("$0.69/h".into(), "$2.50/h".into(), "—".into())
+        );
         for (v, want) in [
-            (0.01, "0.01"),
-            (0.0125, "0.0125"),
-            (0.001111, "1.11×10⁻³"),
-            (0.001, "1.00×10⁻³"),
-            (1e-7, "1.00×10⁻⁷"),
-            (0.01_f32 as f64, "0.01"),
-            (0.001111_f32 as f64, "1.11×10⁻³"),
+            (0.42, "$0.42"),
+            (0.0, "$0.00"),
+            (0.004, "<$0.01"),
+            (99.994, "$99.99"),
+            (1280.4, "$1,280"),
+            (-1.0, "$0.00"),
         ] {
-            assert_eq!(fmt_lr(v), want);
+            assert_eq!(fmt_cost(v), want);
         }
+        assert_eq!(
+            (fmt_cost_range(0.12, 0.93), fmt_cost_range(0.93, 0.12), fmt_cost_range(0.001, 0.004)),
+            ("$0.12–$0.93".into(), "$0.12–$0.93".into(), "<$0.01".into())
+        );
+        assert_eq!(
+            (fmt_hours(12.0), fmt_hours(0.5), fmt_hours(0.25), hours_value(720.0)),
+            ("12 h".into(), "0.5 h".into(), "0.25 h".into(), "720".into())
+        );
+        assert_eq!(
+            offer_summary(&offer("RTX A4000", 16 << 30, Some("Community Cloud"))),
+            "RTX A4000 · $0.69/h · 16.0 GiB · Community Cloud"
+        );
+        assert_eq!(offer_summary(&offer("RTX 4090", 0, None)), "RTX 4090 · $0.69/h");
+        assert_eq!(
+            offer_line(&offer("RTX 4090", 25_769_803_776, Some("Secure Cloud"))),
+            "RTX 4090 · 24.0 GiB · Secure Cloud"
+        );
+        assert_eq!(offer_line(&offer("RTX 4080 SUPER", 0, None)), "RTX 4080 SUPER");
+        assert_eq!(offer_line(&CloudOffer { gpu_count: 2, ..offer("A100", 0, None) }), "2× A100");
+        assert_eq!(
+            (with_article("RTX 4090"), with_article("H100 SXM"), with_article("T4")),
+            ("an RTX 4090".into(), "an H100 SXM".into(), "a T4".into())
+        );
+
+        let gib = 1u64 << 30;
+        assert_eq!(
+            fmt_transfer(&TransferProgress { done_bytes: gib + gib / 5, total_bytes: 4 * gib + gib * 4 / 5 }),
+            "1.2 of 4.8 GiB"
+        );
+        assert_eq!(
+            fmt_transfer(&TransferProgress { done_bytes: 300 << 20, total_bytes: 2 * gib }),
+            "300.0 MiB of 2.0 GiB"
+        );
+        assert_eq!(fmt_transfer(&TransferProgress { done_bytes: 300 << 20, total_bytes: 0 }), "300.0 MiB");
+        let mut c = RunCloud {
+            connection_id: "cc".into(),
+            provider: "runpod".into(),
+            offer: offer("RTX 4090", 0, None),
+            instance_id: None,
+            phase: CloudPhase::Provisioning,
+            progress: None,
+            max_hours: 12.,
+            deadline: None,
+            cost_usd: None,
+            synced: None,
+            ended_in: None,
+            unanswered_since: None,
+        };
+        assert_eq!(cloud_wait_title(&c, "RunPod"), "Provisioning an RTX 4090 at RunPod");
+        c.phase = CloudPhase::Booting;
+        assert_eq!(cloud_wait_title(&c, "RunPod"), "Booting the instance");
+        c.phase = CloudPhase::Syncing;
+        c.progress = Some(TransferProgress { done_bytes: 1, total_bytes: 4 });
+        assert_eq!(cloud_wait_title(&c, "RunPod"), "Uploading data · 25%");
+        c.progress = Some(TransferProgress { done_bytes: 1, total_bytes: 0 });
+        assert_eq!(phase_text(&c), "Uploading data");
+
+        let api = crate::api::mock::MockBackend::with_cloud_runs(0, true);
+        let mut r = api.run("run_c1d0").unwrap();
+        assert_eq!(
+            (r.status, status_label(&r), waiting_text(&r).as_str()),
+            (RunStatus::Queued, "Uploading data", "1.2 of 4.8 GiB")
+        );
+        let phase = |r: &mut Run, p: CloudPhase| {
+            if let Some(c) = r.cloud.as_mut() {
+                c.phase = p;
+                c.progress = None;
+            }
+        };
+        phase(&mut r, CloudPhase::Provisioning);
+        assert_eq!((status_label(&r), waiting_text(&r).as_str()), ("Provisioning", "–"));
+        phase(&mut r, CloudPhase::Booting);
+        assert_eq!((status_label(&r), StatusKind::of_run(r.status).tone()), ("Booting", Tone::Neutral));
+        for p in [CloudPhase::Training, CloudPhase::Unknown] {
+            phase(&mut r, p);
+            assert_eq!((status_label(&r), waiting_text(&r).as_str()), ("Queued", "Waiting to start"));
+        }
+        phase(&mut r, CloudPhase::Syncing);
+        r.status = RunStatus::Stopping;
+        assert_eq!(status_label(&r), "Stopping");
+        let local = api.run("run_b7e2").unwrap();
+        assert_eq!((status_label(&local), waiting_text(&local).as_str()), ("Queued", "Next to start"));
+        assert_eq!(status_label(&api.run("run_c9f1").unwrap()), "Completed");
     }
 }
