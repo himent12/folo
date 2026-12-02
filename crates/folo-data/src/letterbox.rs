@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 /// The grey FOLO (and YOLO) pads with.
 pub const PAD_VALUE: u8 = 114;
 
+#[inline]
+fn fill_3<T: Copy>(r: &mut [T], g: &mut [T], b: &mut [T], val: T) {
+    r.fill(val);
+    g.fill(val);
+    b.fill(val);
+}
+
 /// How [`letterbox`] fits an image into the target.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LetterboxOptions {
@@ -134,6 +141,68 @@ impl Letterbox {
         out
     }
 
+    #[inline(always)]
+    fn apply_planar_channels<'a, T: Copy + Send + Sync>(
+        &self,
+        img: &'a Image,
+        pad: T,
+        r: &mut [T],
+        g: &mut [T],
+        b: &mut [T],
+        row_fn: impl Fn(&RowResizer<'a>, usize, &mut [T], &mut [T], &mut [T], &mut crate::resize::RowScratch)
+        + Sync,
+    ) {
+        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
+        let [ow, oh] = self.out.map(|v| v as usize);
+        let plane = ow * oh;
+        if plane == 0 {
+            return;
+        }
+        let (left, top, rw, rh) = self.checked_window();
+        let rows = RowResizer::new(img, rw as u32, rh as u32);
+        let (right, top_off, bot_off) = (left + rw, top * ow, (top + rh) * ow);
+        if top_off > 0 {
+            fill_3(&mut r[..top_off], &mut g[..top_off], &mut b[..top_off], pad);
+        }
+        if bot_off < plane {
+            fill_3(&mut r[bot_off..], &mut g[bot_off..], &mut b[bot_off..], pad);
+        }
+        let (ra, ga, ba) = (&mut r[top_off..bot_off], &mut g[top_off..bot_off], &mut b[top_off..bot_off]);
+        let band = |y0: usize, r: &mut [T], g: &mut [T], b: &mut [T]| {
+            let mut scratch = rows.band_scratch();
+            for (i, ((r, g), b)) in
+                r.chunks_exact_mut(ow).zip(g.chunks_exact_mut(ow)).zip(b.chunks_exact_mut(ow)).enumerate()
+            {
+                if left > 0 {
+                    fill_3(&mut r[..left], &mut g[..left], &mut b[..left], pad);
+                }
+                if right < ow {
+                    fill_3(&mut r[right..], &mut g[right..], &mut b[right..], pad);
+                }
+                row_fn(
+                    &rows,
+                    y0 + i,
+                    &mut r[left..right],
+                    &mut g[left..right],
+                    &mut b[left..right],
+                    &mut scratch,
+                );
+            }
+        };
+        let bpp = 3 * size_of::<T>();
+        let band_rows = (64 * 1024 / (bpp * ow)).max(1);
+        if crate::par::is_serial() || bpp * ra.len() < 64 * 1024 {
+            band(0, ra, ga, ba);
+        } else {
+            let n = band_rows * ow;
+            ra.par_chunks_mut(n)
+                .zip(ga.par_chunks_mut(n))
+                .zip(ba.par_chunks_mut(n))
+                .enumerate()
+                .for_each(|(t, ((r, g), b))| band(t * band_rows, r, g, b));
+        }
+    }
+
     /// [`Letterbox::apply`] straight into planar `f32` (the network input of one image), with no intermediate
     /// image: `dst` is `[3, out_h, out_w]` (R, G, B planes), and every byte `v` of the letterboxed RGB canvas,
     /// padding included, is written as `v as f32 * scale`. Bit for bit the planes of `apply(img, pad_value)`
@@ -152,185 +221,28 @@ impl Letterbox {
             "planar letterbox: dst holds {} floats, not 3 x {ow} x {oh}",
             dst.len()
         );
-        if plane == 0 {
-            return;
-        }
-        let (left, top, rw, rh) = self.checked_window();
-        let pad = pad_value as f32 * scale;
-        let rows = RowResizer::new(img, rw as u32, rh as u32);
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
-        let right = left + rw;
-        if top > 0 {
-            let top_len = top * ow;
-            r[..top_len].fill(pad);
-            g[..top_len].fill(pad);
-            b[..top_len].fill(pad);
-        }
-        let bot_off = (top + rh) * ow;
-        if bot_off < plane {
-            r[bot_off..].fill(pad);
-            g[bot_off..].fill(pad);
-            b[bot_off..].fill(pad);
-        }
-        let top_off = top * ow;
-        let (ra, ga, ba) = (&mut r[top_off..bot_off], &mut g[top_off..bot_off], &mut b[top_off..bot_off]);
-        let band = |y0: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
-            let mut scratch = rows.band_scratch();
-            for (i, ((r, g), b)) in
-                r.chunks_exact_mut(ow).zip(g.chunks_exact_mut(ow)).zip(b.chunks_exact_mut(ow)).enumerate()
-            {
-                if left > 0 {
-                    r[..left].fill(pad);
-                    g[..left].fill(pad);
-                    b[..left].fill(pad);
-                }
-                if right < ow {
-                    r[right..].fill(pad);
-                    g[right..].fill(pad);
-                    b[right..].fill(pad);
-                }
-                rows.row_planar_f32_scale(
-                    y0 + i,
-                    scale,
-                    &mut r[left..right],
-                    &mut g[left..right],
-                    &mut b[left..right],
-                    &mut scratch,
-                );
-            }
-        };
-        let band_rows = (64 * 1024 / (12 * ow)).max(1);
-        if crate::par::is_serial() || 12 * ra.len() < 64 * 1024 {
-            band(0, ra, ga, ba);
-        } else {
-            let n = band_rows * ow;
-            ra.par_chunks_mut(n)
-                .zip(ga.par_chunks_mut(n))
-                .zip(ba.par_chunks_mut(n))
-                .enumerate()
-                .for_each(|(t, ((r, g), b))| band(t * band_rows, r, g, b));
-        }
+        self.apply_planar_channels(img, pad_value as f32 * scale, r, g, b, |rows, y, r, g, b, s| {
+            rows.row_planar_f32_scale(y, scale, r, g, b, s);
+        });
     }
 
     /// [`Letterbox::apply`] straight into a [`PlanarDst`] (`u8` or `f32 / 255.0`), with no intermediate HWC image.
     pub(crate) fn apply_planar_dst(&self, img: &Image, pad_value: u8, dst: &mut PlanarDst<'_>) {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
-        let [ow, oh] = self.out.map(|v| v as usize);
-        let plane = ow * oh;
-        if plane == 0 {
-            return;
-        }
-        let (left, top, rw, rh) = self.checked_window();
-        let rows = RowResizer::new(img, rw as u32, rh as u32);
-        let right = left + rw;
-        let top_off = top * ow;
-        let bot_off = (top + rh) * ow;
         match dst {
             PlanarDst::U8 { r, g, b } => {
-                if top_off > 0 {
-                    r[..top_off].fill(pad_value);
-                    g[..top_off].fill(pad_value);
-                    b[..top_off].fill(pad_value);
-                }
-                if bot_off < plane {
-                    r[bot_off..].fill(pad_value);
-                    g[bot_off..].fill(pad_value);
-                    b[bot_off..].fill(pad_value);
-                }
-                let (ra, ga, ba) =
-                    (&mut r[top_off..bot_off], &mut g[top_off..bot_off], &mut b[top_off..bot_off]);
-                let band = |y0: usize, r: &mut [u8], g: &mut [u8], b: &mut [u8]| {
-                    let mut scratch = rows.band_scratch();
-                    for (i, ((r, g), b)) in r
-                        .chunks_exact_mut(ow)
-                        .zip(g.chunks_exact_mut(ow))
-                        .zip(b.chunks_exact_mut(ow))
-                        .enumerate()
-                    {
-                        if left > 0 {
-                            r[..left].fill(pad_value);
-                            g[..left].fill(pad_value);
-                            b[..left].fill(pad_value);
-                        }
-                        if right < ow {
-                            r[right..].fill(pad_value);
-                            g[right..].fill(pad_value);
-                            b[right..].fill(pad_value);
-                        }
-                        rows.row_planar_u8(
-                            y0 + i,
-                            &mut r[left..right],
-                            &mut g[left..right],
-                            &mut b[left..right],
-                            &mut scratch,
-                        );
-                    }
-                };
-                let band_rows = (64 * 1024 / (3 * ow)).max(1);
-                if crate::par::is_serial() || 3 * ra.len() < 64 * 1024 {
-                    band(0, ra, ga, ba);
-                } else {
-                    let n = band_rows * ow;
-                    ra.par_chunks_mut(n)
-                        .zip(ga.par_chunks_mut(n))
-                        .zip(ba.par_chunks_mut(n))
-                        .enumerate()
-                        .for_each(|(t, ((r, g), b))| band(t * band_rows, r, g, b));
-                }
+                self.apply_planar_channels(img, pad_value, r, g, b, RowResizer::row_planar_u8);
             }
             PlanarDst::F32Div255 { r, g, b } => {
-                let pad = pad_value as f32 / 255.0;
-                if top_off > 0 {
-                    r[..top_off].fill(pad);
-                    g[..top_off].fill(pad);
-                    b[..top_off].fill(pad);
-                }
-                if bot_off < plane {
-                    r[bot_off..].fill(pad);
-                    g[bot_off..].fill(pad);
-                    b[bot_off..].fill(pad);
-                }
-                let (ra, ga, ba) =
-                    (&mut r[top_off..bot_off], &mut g[top_off..bot_off], &mut b[top_off..bot_off]);
-                let band = |y0: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
-                    let mut scratch = rows.band_scratch();
-                    for (i, ((r, g), b)) in r
-                        .chunks_exact_mut(ow)
-                        .zip(g.chunks_exact_mut(ow))
-                        .zip(b.chunks_exact_mut(ow))
-                        .enumerate()
-                    {
-                        if left > 0 {
-                            r[..left].fill(pad);
-                            g[..left].fill(pad);
-                            b[..left].fill(pad);
-                        }
-                        if right < ow {
-                            r[right..].fill(pad);
-                            g[right..].fill(pad);
-                            b[right..].fill(pad);
-                        }
-                        rows.row_planar_f32_div255(
-                            y0 + i,
-                            &mut r[left..right],
-                            &mut g[left..right],
-                            &mut b[left..right],
-                            &mut scratch,
-                        );
-                    }
-                };
-                let band_rows = (64 * 1024 / (12 * ow)).max(1);
-                if crate::par::is_serial() || 12 * ra.len() < 64 * 1024 {
-                    band(0, ra, ga, ba);
-                } else {
-                    let n = band_rows * ow;
-                    ra.par_chunks_mut(n)
-                        .zip(ga.par_chunks_mut(n))
-                        .zip(ba.par_chunks_mut(n))
-                        .enumerate()
-                        .for_each(|(t, ((r, g), b))| band(t * band_rows, r, g, b));
-                }
+                self.apply_planar_channels(
+                    img,
+                    pad_value as f32 / 255.0,
+                    r,
+                    g,
+                    b,
+                    RowResizer::row_planar_f32_div255,
+                );
             }
         }
     }
@@ -475,31 +387,37 @@ mod tests {
         v
     }
 
+    fn pattern_img(w: u32, h: u32) -> Image {
+        let mut img = Image::new(w, h, [0, 0, 0]);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(2654435761) >> 7) as u8;
+        }
+        img
+    }
+
     #[test]
     fn planar_f32_is_bit_exact_with_apply() {
         let rect = LetterboxOptions { stride: Some(32), ..Default::default() };
         let corner = LetterboxOptions { center: false, ..Default::default() };
         let no_up = LetterboxOptions { scale_up: false, ..Default::default() };
-        let cases: [(u32, u32, u32, &LetterboxOptions); 9] = [
+        let def = LetterboxOptions::default();
+        for (w, h, s, opts) in [
             (640, 640, 640, &rect),
             (1280, 720, 640, &rect),
-            (1280, 720, 640, &LetterboxOptions::default()),
+            (1280, 720, 640, &def),
             (333, 999, 640, &rect),
             (100, 50, 640, &no_up),
             (3000, 1700, 640, &rect),
             (2001, 4099, 320, &corner),
-            (7, 3, 64, &LetterboxOptions::default()),
+            (7, 3, 64, &def),
             (1, 1, 32, &rect),
-        ];
-        for (w, h, s, opts) in cases {
-            let mut img = Image::new(w, h, [0, 0, 0]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(2654435761) >> 7) as u8;
-            }
+        ] {
+            let img = pattern_img(w, h);
             let lb = Letterbox::compute(w, h, s, s, opts);
             let want = planar_reference(&lb, &img, PAD_VALUE, 1.0 / 255.0);
             let mut got = vec![f32::NAN; want.len()];
             lb.apply_planar_f32(&img, PAD_VALUE, 1.0 / 255.0, &mut got);
+            assert_eq!(got.len(), want.len());
             assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} -> {lb:?}");
             let mut serial = vec![f32::NAN; want.len()];
             crate::par::serial(|| lb.apply_planar_f32(&img, 7, 0.5, &mut serial));
@@ -512,20 +430,17 @@ mod tests {
         let rect = LetterboxOptions { stride: Some(32), ..Default::default() };
         let corner = LetterboxOptions { center: false, ..Default::default() };
         let no_up = LetterboxOptions { scale_up: false, ..Default::default() };
-        let cases: [(u32, u32, u32, &LetterboxOptions); 7] = [
+        let def = LetterboxOptions::default();
+        for (w, h, s, opts) in [
             (640, 640, 640, &rect),
             (1280, 720, 640, &rect),
-            (1280, 720, 640, &LetterboxOptions::default()),
+            (1280, 720, 640, &def),
             (333, 999, 640, &rect),
             (100, 50, 640, &no_up),
             (7, 3, 64, &corner),
             (1, 1, 32, &rect),
-        ];
-        for (w, h, s, opts) in cases {
-            let mut img = Image::new(w, h, [0, 0, 0]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(2654435761) >> 7) as u8;
-            }
+        ] {
+            let img = pattern_img(w, h);
             let lb = Letterbox::compute(w, h, s, s, opts);
             let canvas = lb.apply(&img, PAD_VALUE);
             let want: Vec<u32> = canvas

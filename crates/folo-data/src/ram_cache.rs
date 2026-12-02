@@ -378,8 +378,6 @@ mod tests {
         assert_eq!(POOL.load(Ordering::SeqCst), 0);
     }
 
-    /// The tightest limit of the process's cgroup and its ancestors, found through the mounts: v2, v1 with memory
-    /// alone or co-mounted with cpu, a mounted subtree (mount root not `/`); unlimited levels skipped.
     #[test]
     fn cgroup_limits_of_the_cgroup_and_its_ancestors() {
         let root = folo_test_support::TestDir::new("data-cgroup");
@@ -392,40 +390,48 @@ mod tests {
         let mount = |root_in: &str, point: &str, fs: &str, opts: &str| {
             format!("30 23 0:26 {root_in} {} rw,nosuid shared:4 - {fs} cgroup {opts}\n", at(point))
         };
-        // v2 at "v2": the scope is unlimited, its slice allows 1000 - (900 - 300 inactive) = 400.
         let v2 = mount("/", "v2", "cgroup2", "rw,nsdelegate");
-        write("v2/user.slice/run.scope", "memory.max", "max\n");
-        write("v2/user.slice/run.scope", "memory.current", "10\n");
-        write("v2/user.slice", "memory.max", "1000\n");
-        write("v2/user.slice", "memory.current", "900\n");
-        write("v2/user.slice", "memory.stat", "active_file 5\ninactive_file 300\n");
+        for (rel, f, v) in [
+            ("v2/user.slice/run.scope", "memory.max", "max\n"),
+            ("v2/user.slice/run.scope", "memory.current", "10\n"),
+            ("v2/user.slice", "memory.max", "1000\n"),
+            ("v2/user.slice", "memory.current", "900\n"),
+            ("v2/user.slice", "memory.stat", "active_file 5\ninactive_file 300\n"),
+        ] {
+            write(rel, f, v);
+        }
         assert_eq!(cgroup_free("0::/user.slice/run.scope\n", &v2), Some(400));
-        // A tighter scope wins.
         write("v2/user.slice/run.scope", "memory.max", "50\n");
         assert_eq!(cgroup_free("0::/user.slice/run.scope\n", &v2), Some(40));
-        // No mount, no limit; a cgroup line without a mount of its kind is skipped.
         assert_eq!(cgroup_free("0::/user.slice/run.scope\n", ""), None);
         assert_eq!(cgroup_free("4:memory:/user.slice\n", &v2), None);
-        // v1 memory co-mounted with cpu at "cpu,memory", no `memory` link; "no limit" is a huge number.
+
         let v1 = mount("/", "cpu,memory", "cgroup", "rw,cpu,memory");
-        write("cpu,memory/docker/abc", "memory.limit_in_bytes", "2000\n");
-        write("cpu,memory/docker/abc", "memory.usage_in_bytes", "500\n");
-        write("cpu,memory/docker", "memory.limit_in_bytes", "9223372036854771712\n");
-        write("cpu,memory/docker", "memory.usage_in_bytes", "1\n");
+        for (rel, f, v) in [
+            ("cpu,memory/docker/abc", "memory.limit_in_bytes", "2000\n"),
+            ("cpu,memory/docker/abc", "memory.usage_in_bytes", "500\n"),
+            ("cpu,memory/docker", "memory.limit_in_bytes", "9223372036854771712\n"),
+            ("cpu,memory/docker", "memory.usage_in_bytes", "1\n"),
+        ] {
+            write(rel, f, v);
+        }
         assert_eq!(cgroup_free("12:cpu,memory:/docker/abc\n", &v1), Some(1500));
-        // Hybrid: both hierarchies count, the tightest wins.
         assert_eq!(
-            cgroup_free("12:cpu,memory:/docker/abc\n0::/user.slice/run.scope\n", &(v1.clone() + &v2)),
+            cgroup_free("12:cpu,memory:/docker/abc\n0::/user.slice/run.scope\n", &(v1 + &v2)),
             Some(40)
         );
-        // A subtree mounted with root /tenant at "sub": /tenant/job is "sub/job", and the mount point bounds the walk.
+
         let sub = mount("/tenant", "sub dir", "cgroup2", "rw");
-        write("sub dir/job", "memory.max", "300\n");
-        write("sub dir/job", "memory.current", "100\n");
-        write("sub dir", "memory.max", "5000\n");
-        write("sub dir", "memory.current", "0\n");
+        for (rel, f, v) in [
+            ("sub dir/job", "memory.max", "300\n"),
+            ("sub dir/job", "memory.current", "100\n"),
+            ("sub dir", "memory.max", "5000\n"),
+            ("sub dir", "memory.current", "0\n"),
+        ] {
+            write(rel, f, v);
+        }
         assert_eq!(cgroup_free("0::/tenant/job\n", &sub), Some(200));
-        assert_eq!(cgroup_free("0::/elsewhere/job\n", &sub), None, "outside the mounted subtree");
+        assert_eq!(cgroup_free("0::/elsewhere/job\n", &sub), None);
         assert_eq!(cgroup_free("", &sub), None);
     }
 

@@ -155,20 +155,13 @@ impl BatchBufPool {
         }
     }
 
-    fn take_u8(&self, total_elems: usize) -> Vec<u8> {
-        Self::take_vec(&self.u8s, total_elems)
-    }
-
-    fn take_f32(&self, total_elems: usize) -> Vec<f32> {
-        Self::take_vec(&self.f32s, total_elems)
-    }
-
-    fn put_u8(&self, v: Vec<u8>) {
-        Self::put_vec(&self.u8s, v);
-    }
-
-    fn put_f32(&self, v: Vec<f32>) {
-        Self::put_vec(&self.f32s, v);
+    fn put_vecs(&self, f32s: Vec<f32>, u8s: Vec<u8>) {
+        if !u8s.is_empty() {
+            Self::put_vec(&self.u8s, u8s);
+        }
+        if !f32s.is_empty() {
+            Self::put_vec(&self.f32s, f32s);
+        }
     }
 }
 
@@ -183,22 +176,21 @@ impl BatchRecycler {
     /// Returns a consumed `u8` batch image buffer to the loader's pool.
     pub fn recycle_u8(&self, v: Vec<u8>) {
         if !v.is_empty() {
-            self.pool.put_u8(v);
+            BatchBufPool::put_vec(&self.pool.u8s, v);
         }
     }
 
     /// Returns a consumed `f32` batch image buffer to the loader's pool.
     pub fn recycle_f32(&self, v: Vec<f32>) {
         if !v.is_empty() {
-            self.pool.put_f32(v);
+            BatchBufPool::put_vec(&self.pool.f32s, v);
         }
     }
 
     /// Releases `batch.images` and `batch.images_u8` into the loader's pool while keeping `shape`, `targets`,
     /// and `meta`.
     pub fn recycle_batch(&self, batch: &mut Batch) {
-        self.recycle_u8(std::mem::take(&mut batch.images_u8));
-        self.recycle_f32(std::mem::take(&mut batch.images));
+        self.pool.put_vecs(std::mem::take(&mut batch.images), std::mem::take(&mut batch.images_u8));
     }
 }
 
@@ -427,42 +419,72 @@ impl DataLoader {
     }
 }
 
+struct RawVecParts<T> {
+    ptr: *mut T,
+    len: usize,
+    cap: usize,
+}
+
+impl<T> Clone for RawVecParts<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for RawVecParts<T> {}
+
+impl<T> RawVecParts<T> {
+    fn from_vec(v: Vec<T>) -> Self {
+        let mut v = ManuallyDrop::new(v);
+        Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
+    }
+
+    /// SAFETY: `self` must come from a live `Vec<T>` and not be used or dropped again.
+    unsafe fn into_vec(self) -> Vec<T> {
+        unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
+    }
+
+    /// SAFETY: caller guarantees exclusive access to `start..start + len`.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slot_mut(&self, start: usize, len: usize) -> &mut [T] {
+        let end = start.checked_add(len).expect("slot end overflow");
+        assert!(end <= self.len, "batch slot {start}..{end} exceeds {}", self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
+    }
+}
+
 /// Owning raw allocation for a batch's planar image buffer (`Vec<u8>` or `Vec<f32>`), split by raw pointer
-/// provenance so worker threads can write strictly disjoint image slots with zero overlapping `&mut Vec` references
-/// and zero collator copy.
+/// provenance so worker threads write strictly disjoint image slots with zero collator copy.
 enum RawBatchBuf {
-    U8 { ptr: *mut u8, len: usize, cap: usize },
-    F32 { ptr: *mut f32, len: usize, cap: usize },
+    U8(RawVecParts<u8>),
+    F32(RawVecParts<f32>),
 }
 
 impl RawBatchBuf {
     fn new(total_elems: usize, u8_images: bool, pool: &BatchBufPool) -> Self {
         if u8_images {
-            let mut v = ManuallyDrop::new(pool.take_u8(total_elems));
-            RawBatchBuf::U8 { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
+            RawBatchBuf::U8(RawVecParts::from_vec(BatchBufPool::take_vec(&pool.u8s, total_elems)))
         } else {
-            let mut v = ManuallyDrop::new(pool.take_f32(total_elems));
-            RawBatchBuf::F32 { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
+            RawBatchBuf::F32(RawVecParts::from_vec(BatchBufPool::take_vec(&pool.f32s, total_elems)))
         }
+    }
+
+    fn empty() -> Self {
+        RawBatchBuf::U8(RawVecParts { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 })
     }
 
     fn into_vecs(self) -> (Vec<f32>, Vec<u8>) {
         let this = ManuallyDrop::new(self);
         match *this {
-            // SAFETY: `(ptr, len, cap)` came from a live `Vec` of the matching type and `this` will not run `Drop`.
-            RawBatchBuf::U8 { ptr, len, cap } => (Vec::new(), unsafe { Vec::from_raw_parts(ptr, len, cap) }),
-            RawBatchBuf::F32 { ptr, len, cap } => (unsafe { Vec::from_raw_parts(ptr, len, cap) }, Vec::new()),
+            // SAFETY: `p` came from a live `Vec` of the matching type and `this` will not run `Drop`.
+            RawBatchBuf::U8(p) => (Vec::new(), unsafe { p.into_vec() }),
+            RawBatchBuf::F32(p) => (unsafe { p.into_vec() }, Vec::new()),
         }
     }
 }
 
 impl Drop for RawBatchBuf {
     fn drop(&mut self) {
-        match *self {
-            // SAFETY: reconstructs the exact `Vec` disassembled in `RawBatchBuf::new` once no `Slot` remains.
-            RawBatchBuf::U8 { ptr, len, cap } => drop(unsafe { Vec::from_raw_parts(ptr, len, cap) }),
-            RawBatchBuf::F32 { ptr, len, cap } => drop(unsafe { Vec::from_raw_parts(ptr, len, cap) }),
-        }
+        drop(std::mem::replace(self, Self::empty()).into_vecs());
     }
 }
 
@@ -474,28 +496,15 @@ struct BatchAlloc {
 }
 
 impl BatchAlloc {
-    fn into_vecs(self) -> (Vec<f32>, Vec<u8>, Arc<BatchBufPool>) {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is `ManuallyDrop`, so reading `buf` and `pool` out moves them once without double drop.
-        let buf = unsafe { std::ptr::read(&this.buf) };
-        let pool = unsafe { std::ptr::read(&this.pool) };
-        let (images, images_u8) = buf.into_vecs();
-        (images, images_u8, pool)
+    fn into_vecs(mut self) -> (Vec<f32>, Vec<u8>) {
+        std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs()
     }
 }
 
 impl Drop for BatchAlloc {
     fn drop(&mut self) {
-        // Return abandoned in-flight allocations (e.g. failed batch or early drop) to the pool.
-        let empty = RawBatchBuf::U8 { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 };
-        let buf = std::mem::replace(&mut self.buf, empty);
-        let (f32s, u8s) = buf.into_vecs();
-        if !u8s.is_empty() {
-            self.pool.put_u8(u8s);
-        }
-        if !f32s.is_empty() {
-            self.pool.put_f32(f32s);
-        }
+        let (f32s, u8s) = std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs();
+        self.pool.put_vecs(f32s, u8s);
     }
 }
 
@@ -514,24 +523,11 @@ struct Slot {
 impl Slot {
     fn planar_dst(&mut self) -> PlanarDst<'_> {
         let start = self.slot_idx.checked_mul(self.alloc.slot_elems).expect("slot offset overflow");
-        let len = self.alloc.slot_elems;
-        let end = start.checked_add(len).expect("slot end overflow");
-        let plane = self.alloc.plane;
-        match self.alloc.buf {
-            RawBatchBuf::U8 { ptr, len: total, .. } => {
-                assert!(end <= total, "batch u8 slot {start}..{end} exceeds {total}");
-                // SAFETY: `start..end` is bounds-checked and exclusively owned by this `Slot` (`&mut self` prevents
-                // self-aliasing).
-                PlanarDst::from_u8(unsafe { std::slice::from_raw_parts_mut(ptr.add(start), len) }, plane)
-            }
-            RawBatchBuf::F32 { ptr, len: total, .. } => {
-                assert!(end <= total, "batch f32 slot {start}..{end} exceeds {total}");
-                // SAFETY: as above.
-                PlanarDst::from_f32_div255(
-                    unsafe { std::slice::from_raw_parts_mut(ptr.add(start), len) },
-                    plane,
-                )
-            }
+        let (len, plane) = (self.alloc.slot_elems, self.alloc.plane);
+        match &self.alloc.buf {
+            // SAFETY: `slot_idx` is unique to this `Slot` and `&mut self` prevents self-aliasing.
+            RawBatchBuf::U8(p) => PlanarDst::from_u8(unsafe { p.slot_mut(start, len) }, plane),
+            RawBatchBuf::F32(p) => PlanarDst::from_f32_div255(unsafe { p.slot_mut(start, len) }, plane),
         }
     }
 }
@@ -721,28 +717,15 @@ fn spawn(
                     for b in 0..num_batches {
                         let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
                         let need = hi - lo;
-                        let mut ready = 0usize;
-                        for p in lo..hi {
-                            if pending[p & ring_mask].is_some() {
-                                ready += 1;
-                            }
-                        }
+                        let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
                         while ready < need {
-                            match sample_rx.recv() {
-                                Ok((p, sample)) => {
-                                    debug_assert!(
-                                        p >= lo && p < lo.saturating_add(window),
-                                        "sample position {p} outside active window {lo}..{}",
-                                        lo.saturating_add(window)
-                                    );
-                                    let slot = &mut pending[p & ring_mask];
-                                    debug_assert!(slot.is_none(), "duplicate sample position {p}");
-                                    *slot = Some(sample);
-                                    if p >= lo && p < hi {
-                                        ready += 1;
-                                    }
-                                }
-                                Err(_) => return, // workers stopped
+                            let Ok((p, sample)) = sample_rx.recv() else { return };
+                            debug_assert!(p >= lo && p < lo.saturating_add(window));
+                            let slot = &mut pending[p & ring_mask];
+                            debug_assert!(slot.is_none(), "duplicate sample position {p}");
+                            *slot = Some(sample);
+                            if p >= lo && p < hi {
+                                ready += 1;
                             }
                         }
                         // Drain every slot in `lo..hi` unconditionally before advancing the gate so no `Slot`
@@ -753,9 +736,7 @@ fn spawn(
                             match pending[p & ring_mask].take().expect("batch slot ready") {
                                 Ok(item) => batch_buf.push(item),
                                 Err(e) => {
-                                    if first_err.is_none() {
-                                        first_err = Some(e);
-                                    }
+                                    first_err.get_or_insert(e);
                                 }
                             }
                         }
@@ -779,6 +760,23 @@ fn spawn(
     Inner::Threads { rx: Some(batch_rx), gate, threads }
 }
 
+fn push_sample_meta(
+    targets: &mut Vec<[f32; 6]>,
+    meta: &mut Vec<ImageMeta>,
+    batch_idx: usize,
+    m: &ProducedMeta,
+) {
+    for b in &m.boxes {
+        targets.push([batch_idx as f32, b.class as f32, b.cx, b.cy, b.w, b.h]);
+    }
+    meta.push(ImageMeta {
+        index: m.index,
+        orig_size: m.orig_size,
+        ratio: m.letterbox.ratio,
+        pad: m.letterbox.pad,
+    });
+}
+
 /// Assembles a [`Batch`] from completed [`DoneSample`]s without copying pixel data.
 fn finish_batch(items: &mut Vec<DoneSample>, s: usize) -> Batch {
     let n = items.len();
@@ -787,20 +785,12 @@ fn finish_batch(items: &mut Vec<DoneSample>, s: usize) -> Batch {
     let mut meta = Vec::with_capacity(n);
     let mut last_alloc: Option<Arc<BatchAlloc>> = None;
     for (k, item) in items.drain(..).enumerate() {
-        for b in &item.meta.boxes {
-            targets.push([k as f32, b.class as f32, b.cx, b.cy, b.w, b.h]);
-        }
-        meta.push(ImageMeta {
-            index: item.meta.index,
-            orig_size: item.meta.orig_size,
-            ratio: item.meta.letterbox.ratio,
-            pad: item.meta.letterbox.pad,
-        });
+        push_sample_meta(&mut targets, &mut meta, k, &item.meta);
         last_alloc = Some(item.slot.alloc);
     }
     let alloc = Arc::into_inner(last_alloc.expect("non-empty batch"))
         .expect("all batch slots finished before finish_batch");
-    let (images, images_u8, _pool) = alloc.into_vecs();
+    let (images, images_u8) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * s * s);
     Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }
 }
@@ -851,10 +841,11 @@ impl Iterator for EpochIter {
                 let plane = s * s;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
                 let n = hi - lo;
-                let mut images =
-                    if shared.cfg.u8_images { Vec::new() } else { shared.batch_pool.take_f32(n * 3 * plane) };
-                let mut images_u8 =
-                    if shared.cfg.u8_images { shared.batch_pool.take_u8(n * 3 * plane) } else { Vec::new() };
+                let (mut images, mut images_u8) = if shared.cfg.u8_images {
+                    (Vec::new(), BatchBufPool::take_vec(&shared.batch_pool.u8s, n * 3 * plane))
+                } else {
+                    (BatchBufPool::take_vec(&shared.batch_pool.f32s, n * 3 * plane), Vec::new())
+                };
                 let mut targets = Vec::new();
                 let mut meta = Vec::with_capacity(n);
                 let mut err = None;
@@ -865,32 +856,14 @@ impl Iterator for EpochIter {
                         PlanarDst::from_f32_div255(&mut images[k * 3 * plane..(k + 1) * 3 * plane], plane)
                     };
                     match shared.produce_into(transform, *epoch, p, order[p], &mut dst) {
-                        Ok(m) => {
-                            for b in &m.boxes {
-                                targets.push([k as f32, b.class as f32, b.cx, b.cy, b.w, b.h]);
-                            }
-                            meta.push(ImageMeta {
-                                index: m.index,
-                                orig_size: m.orig_size,
-                                ratio: m.letterbox.ratio,
-                                pad: m.letterbox.pad,
-                            });
-                        }
-                        Err(e) => {
-                            if err.is_none() {
-                                err = Some(e);
-                            }
-                        }
+                        Ok(m) => push_sample_meta(&mut targets, &mut meta, k, &m),
+                        Err(e) if err.is_none() => err = Some(e),
+                        Err(_) => {}
                     }
                 }
                 match err {
                     Some(e) => {
-                        if !images_u8.is_empty() {
-                            shared.batch_pool.put_u8(images_u8);
-                        }
-                        if !images.is_empty() {
-                            shared.batch_pool.put_f32(images);
-                        }
+                        shared.batch_pool.put_vecs(images, images_u8);
                         Err(e)
                     }
                     None => Ok(Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }),

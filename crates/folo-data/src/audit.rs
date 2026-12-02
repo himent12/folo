@@ -197,11 +197,9 @@ impl AuditReport {
     /// True if any exact duplicate group or perceptual near-duplicate component includes both `train` and `val`
     /// (for perceptual groups, membership is transitive across the connected component).
     pub fn has_train_val_leakage(&self) -> bool {
-        self.split_leakage.iter().any(|l| l.splits.contains(&Split::Train) && l.splits.contains(&Split::Val))
-            || self
-                .near_duplicate_leakage
-                .iter()
-                .any(|l| l.splits.contains(&Split::Train) && l.splits.contains(&Split::Val))
+        let has_tv = |s: &[Split]| s.contains(&Split::Train) && s.contains(&Split::Val);
+        self.split_leakage.iter().any(|l| has_tv(&l.splits))
+            || self.near_duplicate_leakage.iter().any(|l| has_tv(&l.splits))
     }
 
     /// True when no exact duplicates, no perceptual near-duplicates, no split leakage, and no unreadable images
@@ -211,6 +209,11 @@ impl AuditReport {
             && self.near_duplicate_groups.is_empty()
             && self.unreadable.is_empty()
     }
+}
+
+#[inline]
+fn rgb_luma(px: &[u8; 3]) -> u64 {
+    77 * px[0] as u64 + 150 * px[1] as u64 + 29 * px[2] as u64
 }
 
 /// Computes the 64-bit horizontal gradient difference hash (`dHash`) of an RGB [`Image`].
@@ -229,19 +232,12 @@ pub fn dhash_image(image: &Image) -> u64 {
         return 0;
     }
     crate::simd::assert_image_data(image);
-    let w = image.width as usize;
-    let h = image.height as usize;
+    let (w, h) = (image.width as usize, image.height as usize);
     let mut hash = 0u64;
 
     if w >= 9 && h >= 8 {
-        let mut x_edges = [0usize; 10];
-        for (gx, edge) in x_edges.iter_mut().enumerate() {
-            *edge = (gx * w) / 9;
-        }
-        let mut y_edges = [0usize; 9];
-        for (gy, edge) in y_edges.iter_mut().enumerate() {
-            *edge = (gy * h) / 8;
-        }
+        let x_edges: [usize; 10] = std::array::from_fn(|g| g * w / 9);
+        let y_edges: [usize; 9] = std::array::from_fn(|g| g * h / 8);
         let stride = w * 3;
         for gy in 0..8 {
             let mut sums = [0u64; 9];
@@ -249,19 +245,15 @@ pub fn dhash_image(image: &Image) -> u64 {
                 let row = &image.data[y * stride..(y + 1) * stride];
                 for gx in 0..9 {
                     let slice = &row[x_edges[gx] * 3..x_edges[gx + 1] * 3];
-                    let mut acc = 0u64;
-                    for px in slice.as_chunks::<3>().0 {
-                        acc += 77 * px[0] as u64 + 150 * px[1] as u64 + 29 * px[2] as u64;
-                    }
-                    sums[gx] += acc;
+                    sums[gx] += slice.as_chunks::<3>().0.iter().map(rgb_luma).sum::<u64>();
                 }
             }
             for gx in 0..8 {
-                let w_left = (x_edges[gx + 1] - x_edges[gx]) as u64;
-                let w_right = (x_edges[gx + 2] - x_edges[gx + 1]) as u64;
+                let w_left = (x_edges[gx + 1] - x_edges[gx]) as u128;
+                let w_right = (x_edges[gx + 2] - x_edges[gx + 1]) as u128;
                 // All cells in row `gy` share the same height, so comparing `sums[gx] / w_left > sums[gx+1] / w_right`
                 // is exact via cross-multiplication with no division rounding bias.
-                if (sums[gx] as u128) * (w_right as u128) > (sums[gx + 1] as u128) * (w_left as u128) {
+                if (sums[gx] as u128) * w_right > (sums[gx + 1] as u128) * w_left {
                     hash |= 1u64 << (gy * 8 + gx);
                 }
             }
@@ -270,12 +262,11 @@ pub fn dhash_image(image: &Image) -> u64 {
     }
 
     let small = crate::par::serial(|| crate::resize::resize(image, 9, 8));
-    let mut luma = [0u32; 9 * 8];
+    let mut luma = [0u64; 9 * 8];
     for (dst, px) in luma.iter_mut().zip(small.data.as_chunks::<3>().0) {
-        *dst = 77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32;
+        *dst = rgb_luma(px);
     }
-    for y in 0..8 {
-        let row = &luma[y * 9..(y + 1) * 9];
+    for (y, row) in luma.as_chunks::<9>().0.iter().enumerate() {
         for x in 0..8 {
             if row[x] > row[x + 1] {
                 hash |= 1u64 << (y * 8 + x);
@@ -349,68 +340,55 @@ pub(crate) fn scan_dataset_images(dataset: &LoadedDataset, perceptual: bool) -> 
         .collect();
 
     if perceptual {
-        // Cache successful `DecodedDhash` by exact `(digest, len)` so byte-identical copies reuse a previously
-        // decoded hash without re-decoding (simultaneous first misses may decode independently; decode errors
-        // are never cached so every unreadable file keeps its own path in the error message).
-        let decoded_cache: std::sync::Mutex<HashMap<(u128, u64), DecodedDhash>> =
+        // Cache successful `DecodedDhash` by `(digest, len)` so byte-identical copies skip re-decoding;
+        // decode errors are never cached so each unreadable file keeps its own path in the error message.
+        let cache: std::sync::Mutex<HashMap<(u128, u64), DecodedDhash>> =
             std::sync::Mutex::new(HashMap::new());
-        let scanned: Vec<std::result::Result<ScannedContent, String>> = entries
-            .par_iter()
-            .map(|(_, _, path)| {
-                crate::guard::check(path).map_err(|e| e.to_string())?;
-                let raw = std::fs::read(path).map_err(|e| e.to_string())?;
-                let digest = hash128(&raw);
-                let bytes = raw.len() as u64;
-                let cached = decoded_cache.lock().ok().and_then(|m| m.get(&(digest, bytes)).copied());
-                let decoded = match cached {
-                    Some(v) => Ok(v),
-                    None => {
-                        let res = crate::par::serial(|| {
-                            crate::image::decode_with_path(&raw, path)
-                                .map(|img| DecodedDhash {
-                                    dhash: dhash_image(&img),
-                                    size: (img.width, img.height),
-                                })
-                                .map_err(|e| e.to_string())
-                        });
-                        if let Ok(v) = res
-                            && let Ok(mut m) = decoded_cache.lock()
-                        {
-                            m.insert((digest, bytes), v);
-                        }
-                        res
-                    }
-                };
-                Ok(ScannedContent { digest, bytes, perceptual: Some(decoded) })
-            })
-            .collect();
         entries
-            .into_iter()
-            .zip(scanned)
-            .map(|((split, index, path), content)| ScannedImage {
-                split,
-                index,
-                path: path.to_path_buf(),
-                content,
+            .par_iter()
+            .map(|&(split, index, path)| {
+                let content = crate::guard::check(path)
+                    .and_then(|_| std::fs::read(path))
+                    .map_err(|e| e.to_string())
+                    .map(|raw| {
+                        let key = (hash128(&raw), raw.len() as u64);
+                        let cached = cache.lock().ok().and_then(|m| m.get(&key).copied());
+                        let decoded = match cached {
+                            Some(v) => Ok(v),
+                            None => {
+                                let res = crate::par::serial(|| {
+                                    crate::image::decode_with_path(&raw, path)
+                                        .map(|img| DecodedDhash {
+                                            dhash: dhash_image(&img),
+                                            size: (img.width, img.height),
+                                        })
+                                        .map_err(|e| e.to_string())
+                                });
+                                if let Ok(v) = res
+                                    && let Ok(mut m) = cache.lock()
+                                {
+                                    m.insert(key, v);
+                                }
+                                res
+                            }
+                        };
+                        ScannedContent { digest: key.0, bytes: key.1, perceptual: Some(decoded) }
+                    });
+                ScannedImage { split, index, path: path.to_path_buf(), content }
             })
             .collect()
     } else {
-        let hashed: Vec<std::result::Result<(u128, u64), String>> = entries
+        entries
             .par_iter()
             .map_init(
                 || vec![0u8; 64 * 1024],
-                |buf, (_, _, path)| hash128_file_with_buf(path, buf).map_err(|e| e.to_string()),
+                |buf, &(split, index, path)| {
+                    let content = hash128_file_with_buf(path, buf)
+                        .map(|(digest, bytes)| ScannedContent { digest, bytes, perceptual: None })
+                        .map_err(|e| e.to_string());
+                    ScannedImage { split, index, path: path.to_path_buf(), content }
+                },
             )
-            .collect();
-        entries
-            .into_iter()
-            .zip(hashed)
-            .map(|((split, index, path), res)| ScannedImage {
-                split,
-                index,
-                path: path.to_path_buf(),
-                content: res.map(|(digest, bytes)| ScannedContent { digest, bytes, perceptual: None }),
-            })
             .collect()
     }
 }
@@ -418,15 +396,13 @@ pub(crate) fn scan_dataset_images(dataset: &LoadedDataset, perceptual: bool) -> 
 /// Audits an opened [`LoadedDataset`] with configurable options (exact byte hashing plus optional 64-bit
 /// `dHash` perceptual near-duplicate and cross-split leakage detection).
 pub fn audit_dataset_with(dataset: &LoadedDataset, opts: &AuditOptions) -> AuditReport {
-    let scanned = scan_dataset_images(dataset, opts.perceptual);
-
     let mut unreadable = Vec::new();
-    let mut group_order: Vec<(u128, u64)> = Vec::new();
+    let mut group_order = Vec::new();
     let mut groups: HashMap<(u128, u64), Vec<AuditImageRef>> = HashMap::new();
-    let mut perceptual_entries: Vec<PerceptualEntry> = Vec::new();
+    let mut perceptual_entries = Vec::new();
 
-    for item in scanned {
-        match item.content {
+    for ScannedImage { split, index, path, content } in scan_dataset_images(dataset, opts.perceptual) {
+        let err = match content {
             Ok(ScannedContent { digest, bytes, perceptual }) => {
                 let key = (digest, bytes);
                 groups
@@ -435,37 +411,20 @@ pub fn audit_dataset_with(dataset: &LoadedDataset, opts: &AuditOptions) -> Audit
                         group_order.push(key);
                         Vec::new()
                     })
-                    .push(AuditImageRef { split: item.split, index: item.index, path: item.path.clone() });
-                if let Some(decoded) = perceptual {
-                    match decoded {
-                        Ok(DecodedDhash { dhash, .. }) => {
-                            perceptual_entries.push(PerceptualEntry {
-                                split: item.split,
-                                index: item.index,
-                                path: item.path,
-                                byte_key: key,
-                                dhash,
-                            });
-                        }
-                        Err(message) => {
-                            unreadable.push(UnreadableImage {
-                                split: item.split,
-                                index: item.index,
-                                path: item.path,
-                                message,
-                            });
-                        }
+                    .push(AuditImageRef { split, index, path: path.clone() });
+                match perceptual {
+                    Some(Ok(DecodedDhash { dhash, .. })) => {
+                        perceptual_entries.push(PerceptualEntry { split, index, path, byte_key: key, dhash });
+                        None
                     }
+                    Some(Err(message)) => Some((path, message)),
+                    None => None,
                 }
             }
-            Err(message) => {
-                unreadable.push(UnreadableImage {
-                    split: item.split,
-                    index: item.index,
-                    path: item.path,
-                    message,
-                });
-            }
+            Err(message) => Some((path, message)),
+        };
+        if let Some((path, message)) = err {
+            unreadable.push(UnreadableImage { split, index, path, message });
         }
     }
 
@@ -522,14 +481,11 @@ struct PerceptualEntry {
 }
 
 fn distinct_splits_of(splits: impl Iterator<Item = Split>) -> Vec<Split> {
-    let mut distinct: Vec<Split> = Vec::new();
-    for s in splits {
-        if !distinct.contains(&s) {
-            distinct.push(s);
-        }
+    let mut present = [false; 3];
+    for split in splits {
+        present[split as usize] = true;
     }
-    distinct.sort();
-    distinct
+    Split::ALL.into_iter().filter(|&s| present[s as usize]).collect()
 }
 
 /// Disjoint-set union over `0..n`.
@@ -601,19 +557,13 @@ pub(crate) fn connect_hashes(hashes: &[u64], threshold: u32, dsu: &mut Dsu) {
     for b in 0..num_bands {
         buckets.clear();
         let bit_start = (b * 64) / num_bands;
-        let bit_end = ((b + 1) * 64) / num_bands;
-        let bit_len = bit_end - bit_start;
+        let bit_len = ((b + 1) * 64) / num_bands - bit_start;
         let mask = (1u64 << bit_len) - 1;
         for (idx, &h) in hashes.iter().enumerate() {
-            let key = (h >> bit_start) & mask;
-            buckets.entry(key).or_default().push(idx);
+            buckets.entry((h >> bit_start) & mask).or_default().push(idx);
         }
-        for idxs in buckets.values() {
-            if idxs.len() < 2 {
-                continue;
-            }
-            for i in 0..idxs.len() {
-                let u = idxs[i];
+        for idxs in buckets.values().filter(|v| v.len() >= 2) {
+            for (i, &u) in idxs.iter().enumerate() {
                 let hu = hashes[u];
                 for &v in &idxs[i + 1..] {
                     if hamming_distance(hu, hashes[v]) <= threshold {
@@ -625,6 +575,20 @@ pub(crate) fn connect_hashes(hashes: &[u64], threshold: u32, dsu: &mut Dsu) {
     }
 }
 
+fn row_max_hamming(ha: u64, rest: &[u64]) -> u32 {
+    let mut best = 0u32;
+    for &hb in rest {
+        let d = hamming_distance(ha, hb);
+        if d > best {
+            best = d;
+            if best == 64 {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// Computes the exact maximum pairwise Hamming distance across a slice of distinct 64-bit hashes, stopping early
 /// once the theoretical upper bound `64` is reached.
 pub(crate) fn exact_max_hamming(hashes: &[u64]) -> u32 {
@@ -634,35 +598,17 @@ pub(crate) fn exact_max_hamming(hashes: &[u64]) -> u32 {
     if hashes.len() <= 1024 {
         let mut best = 0u32;
         for (i, &ha) in hashes.iter().enumerate() {
-            for &hb in &hashes[i + 1..] {
-                let d = hamming_distance(ha, hb);
-                if d > best {
-                    best = d;
-                    if best == 64 {
-                        return 64;
-                    }
-                }
+            best = best.max(row_max_hamming(ha, &hashes[i + 1..]));
+            if best == 64 {
+                return 64;
             }
         }
         return best;
     }
     (0..hashes.len())
         .into_par_iter()
-        .map(|i| {
-            let ha = hashes[i];
-            let mut local = 0u32;
-            for &hb in &hashes[i + 1..] {
-                let d = hamming_distance(ha, hb);
-                if d > local {
-                    local = d;
-                    if local == 64 {
-                        break;
-                    }
-                }
-            }
-            local
-        })
-        .reduce(|| 0u32, u32::max)
+        .map(|i| row_max_hamming(hashes[i], &hashes[i + 1..]))
+        .reduce(|| 0, u32::max)
 }
 
 /// Clusters `entries` by `dHash` within `threshold` Hamming distance, excluding groups whose members are all
@@ -692,47 +638,30 @@ fn cluster_perceptual(
     let mut dsu = Dsu::new(unique_hashes.len());
     connect_hashes(&unique_hashes, threshold, &mut dsu);
 
-    // Gather connected components in deterministic first-entry order.
+    // Gather connected components and sort deterministically by earliest entry index.
     let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
-    let mut comp_entries: Vec<Vec<usize>> = Vec::new();
-    let mut comp_hashes: Vec<Vec<u64>> = Vec::new();
+    let mut comps: Vec<(Vec<usize>, Vec<u64>)> = Vec::new();
     for (node, members) in node_entries.into_iter().enumerate() {
-        let root = dsu.find(node);
-        let comp = *root_to_comp.entry(root).or_insert_with(|| {
-            let id = comp_entries.len();
-            comp_entries.push(Vec::new());
-            comp_hashes.push(Vec::new());
-            id
+        let comp = *root_to_comp.entry(dsu.find(node)).or_insert_with(|| {
+            comps.push((Vec::new(), Vec::new()));
+            comps.len() - 1
         });
-        comp_entries[comp].extend(members);
-        comp_hashes[comp].push(unique_hashes[node]);
+        comps[comp].0.extend(members);
+        comps[comp].1.push(unique_hashes[node]);
     }
+    comps.retain(|(m, _)| m.len() >= 2);
+    for (m, _) in &mut comps {
+        m.sort_unstable();
+    }
+    comps.sort_by_key(|(m, _)| m[0]);
 
-    // Sort components deterministically by their earliest entry index.
-    let mut ordered: Vec<(Vec<usize>, Vec<u64>)> = comp_entries
-        .into_iter()
-        .zip(comp_hashes)
-        .filter(|(m, _)| m.len() >= 2)
-        .map(|(mut m, h)| {
-            m.sort_unstable();
-            (m, h)
-        })
-        .collect();
-    ordered.sort_by_key(|(m, _)| m[0]);
-
-    let mut near_groups = Vec::new();
-    let mut near_leakage = Vec::new();
-
-    for (member_idxs, hashes) in ordered {
-        // Skip clusters where every image has the exact same file bytes (already in exact duplicate_groups).
+    let (mut near_groups, mut near_leakage) = (Vec::new(), Vec::new());
+    for (member_idxs, hashes) in comps {
         let first_byte_key = entries[member_idxs[0]].byte_key;
         if member_idxs.iter().all(|&i| entries[i].byte_key == first_byte_key) {
             continue;
         }
-
-        // Exact maximum pairwise Hamming distance across distinct hashes in the component.
         let max_distance = exact_max_hamming(&hashes);
-
         let rep_dhash = format!("{:016x}", entries[member_idxs[0]].dhash);
         let images: Vec<PerceptualImageRef> = member_idxs
             .iter()
@@ -746,20 +675,17 @@ fn cluster_perceptual(
                 }
             })
             .collect();
-
-        let distinct_splits = distinct_splits_of(images.iter().map(|i| i.split));
-        if distinct_splits.len() >= 2 {
+        let splits = distinct_splits_of(images.iter().map(|i| i.split));
+        if splits.len() >= 2 {
             near_leakage.push(NearDuplicateLeakage {
                 dhash: rep_dhash.clone(),
                 max_distance,
-                splits: distinct_splits,
+                splits,
                 images: images.clone(),
             });
         }
-
         near_groups.push(NearDuplicateGroup { dhash: rep_dhash, max_distance, images });
     }
-
     (near_groups, near_leakage)
 }
 

@@ -307,8 +307,12 @@ fn orphan_labels(scan: &yolo::YoloScan) -> Vec<CheckIssue> {
     out
 }
 
-fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
-    let ds = open_with(path, &OpenOptions { format: Format::Coco, verify_images: false })?;
+fn check_loaded(
+    path: &Path,
+    format: Format,
+    run: impl for<'a> FnOnce(&[(Split, &'a crate::ImageEntry)], &mut Vec<CheckIssue>) -> Vec<ImageCheck>,
+) -> Result<CheckReport> {
+    let ds = open_with(path, &OpenOptions { format, verify_images: false })?;
     let mut issues: Vec<CheckIssue> = ds.report.issues.iter().map(from_load_issue).collect();
     let mut splits = [0usize; 3];
     let mut images = Vec::new();
@@ -317,97 +321,96 @@ fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         splits[s as usize] = entries.len();
         images.extend(entries.iter().map(|e| (s, e)));
     }
-    let results: Vec<ImageCheck> = images
-        .par_iter()
-        .map(|(_, e)| {
-            let mut c = read_image_file(&e.image, opts);
-            // Without image verification the loader keeps the JSON's size; boxes were normalised with it.
-            if let (Some(declared), Some(actual)) = (e.size, c.size)
-                && declared != actual
-            {
-                c.issues.push(CheckIssue::new(
-                    CheckKind::Other,
-                    &e.image,
-                    None,
-                    format!(
-                        "JSON says {}x{} but the image is {}x{}",
-                        declared.0, declared.1, actual.0, actual.1
-                    ),
-                    Some(format!("set width {} and height {} in the JSON", actual.0, actual.1)),
-                ));
-            }
-            if e.boxes.is_empty() && c.hash.is_some() {
-                c.issues.push(CheckIssue::new(
-                    CheckKind::EmptyImage,
-                    &e.image,
-                    None,
-                    "no annotations (background image)".into(),
-                    None,
-                ));
-            }
-            c
-        })
-        .collect();
-    merge(&mut issues, images.iter().map(|(s, e)| (*s, e.image.as_path())), results, &ds.root);
-    Ok(CheckReport { format: Format::Coco, root: ds.root, classes: ds.classes, splits, issues })
+    let checks = run(&images, &mut issues);
+    merge(&mut issues, images.iter().map(|(s, e)| (*s, e.image.as_path())), checks, &ds.root);
+    Ok(CheckReport { format, root: ds.root, classes: ds.classes, splits, issues })
+}
+
+fn check_loaded_image<'a>(
+    e: &'a crate::ImageEntry,
+    opts: &CheckOptions,
+    on_mismatch: impl FnOnce(&'a crate::ImageEntry, (u32, u32), (u32, u32), &mut Vec<CheckIssue>) -> Option<usize>,
+) -> ImageCheck {
+    let mut c = read_image_file(&e.image, opts);
+    let mut effective_boxes = e.boxes.len();
+    if let (Some(declared), Some(actual)) = (e.size, c.size)
+        && declared != actual
+        && let Some(n) = on_mismatch(e, declared, actual, &mut c.issues)
+    {
+        effective_boxes = n;
+    }
+    if effective_boxes == 0 && c.hash.is_some() {
+        c.issues.push(CheckIssue::new(
+            CheckKind::EmptyImage,
+            &e.image,
+            None,
+            "no annotations (background image)".into(),
+            None,
+        ));
+    }
+    c
+}
+
+fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
+    check_loaded(path, Format::Coco, |images, _| {
+        images
+            .par_iter()
+            .map(|(_, e)| {
+                check_loaded_image(e, opts, |e, declared, actual, out| {
+                    out.push(CheckIssue::new(
+                        CheckKind::Other,
+                        &e.image,
+                        None,
+                        format!(
+                            "JSON says {}x{} but the image is {}x{}",
+                            declared.0, declared.1, actual.0, actual.1
+                        ),
+                        Some(format!("set width {} and height {} in the JSON", actual.0, actual.1)),
+                    ));
+                    None
+                })
+            })
+            .collect()
+    })
 }
 
 fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
-    let ds = open_with(path, &OpenOptions { format: Format::Voc, verify_images: false })?;
-    let mut issues: Vec<CheckIssue> = ds.report.issues.iter().map(from_load_issue).collect();
-    let mut splits = [0usize; 3];
-    let mut images = Vec::new();
-    for s in Split::ALL {
-        let entries = ds.split(s).entries();
-        splits[s as usize] = entries.len();
-        images.extend(entries.iter().map(|e| (s, e)));
-    }
-    let mut stale_label_warnings: HashSet<PathBuf> = HashSet::new();
-    let results: Vec<(ImageCheck, Option<PathBuf>)> = images
-        .par_iter()
-        .map(|(_, e)| {
-            let mut c = read_image_file(&e.image, opts);
-            let mut reconciled_label = None;
-            let mut effective_boxes = e.boxes.len();
-            if let (Some(declared), Some(actual)) = (e.size, c.size)
-                && declared != actual
-            {
-                c.issues.push(CheckIssue::new(
-                    CheckKind::Other,
-                    &e.image,
-                    None,
-                    format!(
-                        "XML says {}x{} but the image is {}x{}",
-                        declared.0, declared.1, actual.0, actual.1
-                    ),
-                    Some(format!(
-                        "set <width>{}</width> and <height>{}</height> in the XML",
-                        actual.0, actual.1
-                    )),
-                ));
-                // Re-evaluate boxes against the actual image dimensions so zero-size drops and empty-image
-                // diagnostics match what `open(..., verify_images: true)` produces.
-                if let Some(xml_path) = e.label.as_deref()
-                    && let Ok(ann) = crate::dataset::voc::read_and_parse_xml(xml_path)
-                {
-                    reconciled_label = Some(xml_path.to_path_buf());
+    check_loaded(path, Format::Voc, |images, issues| {
+        let stale: std::sync::Mutex<HashSet<&Path>> = std::sync::Mutex::new(HashSet::new());
+        let checks: Vec<ImageCheck> = images
+            .par_iter()
+            .map(|(_, e)| {
+                check_loaded_image(e, opts, |e, declared, actual, out| {
+                    out.push(CheckIssue::new(
+                        CheckKind::Other,
+                        &e.image,
+                        None,
+                        format!(
+                            "XML says {}x{} but the image is {}x{}",
+                            declared.0, declared.1, actual.0, actual.1
+                        ),
+                        Some(format!(
+                            "set <width>{}</width> and <height>{}</height> in the XML",
+                            actual.0, actual.1
+                        )),
+                    ));
+                    // Re-evaluate boxes against actual dimensions so zero-size drops and empty-image
+                    // diagnostics match `open(..., verify_images: true)`.
+                    let xml_path = e.label.as_deref()?;
+                    let ann = crate::dataset::voc::read_and_parse_xml(xml_path).ok()?;
                     let (fw, fh) = (actual.0 as f32, actual.1 as f32);
-                    let mut kept = 0usize;
-                    let mut dropped = 0usize;
+                    let (mut kept, mut dropped) = (0usize, 0usize);
                     for obj in ann.objects {
                         let [x1, y1, x2, y2] =
                             crate::dataset::voc::voc_box_to_xyxy(obj.bbox, crate::VocCoordMode::default());
-                        let clamped =
-                            [x1.clamp(0.0, fw), y1.clamp(0.0, fh), x2.clamp(0.0, fw), y2.clamp(0.0, fh)];
-                        if clamped[2] - clamped[0] <= 0.0 || clamped[3] - clamped[1] <= 0.0 {
+                        if x2.clamp(0.0, fw) <= x1.clamp(0.0, fw) || y2.clamp(0.0, fh) <= y1.clamp(0.0, fh) {
                             dropped += 1;
                         } else {
                             kept += 1;
                         }
                     }
-                    effective_boxes = kept;
                     if dropped > 0 {
-                        c.issues.push(CheckIssue::new(
+                        out.push(CheckIssue::new(
                             CheckKind::ZeroSizeBox,
                             xml_path,
                             None,
@@ -415,32 +418,17 @@ fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
                             Some("remove the degenerate annotation".into()),
                         ));
                     }
-                }
-            }
-            if effective_boxes == 0 && c.hash.is_some() {
-                c.issues.push(CheckIssue::new(
-                    CheckKind::EmptyImage,
-                    &e.image,
-                    None,
-                    "no annotations (background image)".into(),
-                    None,
-                ));
-            }
-            (c, reconciled_label)
-        })
-        .collect();
-    let mut checks = Vec::with_capacity(results.len());
-    for (c, reconciled) in results {
-        if let Some(p) = reconciled {
-            stale_label_warnings.insert(p);
+                    stale.lock().unwrap_or_else(|p| p.into_inner()).insert(xml_path);
+                    Some(kept)
+                })
+            })
+            .collect();
+        let stale = stale.into_inner().unwrap_or_else(|p| p.into_inner());
+        if !stale.is_empty() {
+            issues.retain(|i| !(i.kind == CheckKind::ZeroSizeBox && stale.contains(i.file.as_path())));
         }
-        checks.push(c);
-    }
-    if !stale_label_warnings.is_empty() {
-        issues.retain(|i| !(i.kind == CheckKind::ZeroSizeBox && stale_label_warnings.contains(&i.file)));
-    }
-    merge(&mut issues, images.iter().map(|(s, e)| (*s, e.image.as_path())), checks, &ds.root);
-    Ok(CheckReport { format: Format::Voc, root: ds.root, classes: ds.classes, splits, issues })
+        checks
+    })
 }
 
 /// Appends per-image issues in order and flags images whose bytes repeat an earlier image's (named relative to
@@ -467,36 +455,33 @@ fn merge<'a>(
                     let rel_first = crate::paths::relative_to(first, root);
                     let rel_this = crate::paths::relative_to(path, root);
                     let shared = path_counts.get(&crate::paths::normalize(path)).copied().unwrap_or(0) > 1;
-                    let (message, fix) = if first_split != split && shared {
-                        (
+                    let (message, fix) = match (first_split != split, shared) {
+                        (true, true) => (
                             format!(
                                 "split leakage ({split} shares a file with another entry; same bytes as {rel_first})"
                             ),
                             format!(
                                 "remove {rel_this} from the {split} split list so it belongs to only one split"
                             ),
-                        )
-                    } else if first_split != split {
-                        (
+                        ),
+                        (true, false) => (
                             format!(
                                 "split leakage ({split} duplicates {first_split}): same bytes as {rel_first}"
                             ),
                             format!(
                                 "remove this {split} copy (and its label file) to prevent {first_split}/{split} leakage; keep {rel_first}"
                             ),
-                        )
-                    } else if shared {
-                        (
+                        ),
+                        (false, true) => (
                             format!(
                                 "duplicate entry in {split}: shares the same file as an earlier entry ({rel_this})"
                             ),
                             format!("remove the duplicate {rel_this} entry from the {split} split list"),
-                        )
-                    } else {
-                        (
+                        ),
+                        (false, false) => (
                             format!("same bytes as {rel_first}"),
                             format!("remove this copy (and its label file); keep {rel_first}"),
-                        )
+                        ),
                     };
                     issues.push(CheckIssue::new(CheckKind::DuplicateImage, path, None, message, Some(fix)));
                 }
@@ -586,45 +571,36 @@ fn read_image_file(image: &Path, opts: &CheckOptions) -> ImageCheck {
 
 /// Every problem in one YOLO label file. A missing or box-less file is an [`CheckKind::EmptyImage`] of `image`.
 fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIssue> {
-    let mut out = Vec::new();
+    let broken = |msg: String| {
+        vec![CheckIssue::new(
+            CheckKind::BrokenLabel,
+            label,
+            None,
+            msg,
+            Some("rewrite or delete the label file".into()),
+        )]
+    };
     let bytes = match crate::guard::check(label).and_then(|_| std::fs::read(label)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            out.push(CheckIssue::new(
+            return vec![CheckIssue::new(
                 CheckKind::EmptyImage,
                 image,
                 None,
                 "no label file (background image)".into(),
                 None,
-            ));
-            return out;
+            )];
         }
-        Err(e) => {
-            out.push(CheckIssue::new(
-                CheckKind::BrokenLabel,
-                label,
-                None,
-                format!("cannot read: {e}"),
-                Some("rewrite or delete the label file".into()),
-            ));
-            return out;
-        }
+        Err(e) => return broken(format!("cannot read: {e}")),
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        out.push(CheckIssue::new(
-            CheckKind::BrokenLabel,
-            label,
-            None,
-            "label file is not UTF-8 text".into(),
-            Some("rewrite or delete the label file".into()),
-        ));
-        return out;
+        return broken("label file is not UTF-8 text".into());
     };
     let (lint, boxes) = lint_labels(text, nc);
-    out.extend(
-        lint.into_iter()
-            .map(|(kind, line, message, fix)| CheckIssue::new(kind, label, Some(line), message, Some(fix))),
-    );
+    let mut out: Vec<CheckIssue> = lint
+        .into_iter()
+        .map(|(kind, line, message, fix)| CheckIssue::new(kind, label, Some(line), message, Some(fix)))
+        .collect();
     if boxes == 0 && out.is_empty() {
         out.push(CheckIssue::new(
             CheckKind::EmptyImage,
