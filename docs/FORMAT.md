@@ -59,7 +59,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
 | `folo.kind` | yes | `"weights"` (inference / transfer) or `"checkpoint"` (resumable training state) |
 | `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"`. Informational; `folo.config` is authoritative |
-| `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` (never `"folo"` or `"folo2"`) and an integer `"spec" >= 1`, plus any task-specific configuration fields |
+| `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
 | `folo.classes` | detect | JSON array of class names, where the index is the class id. Omitted and forbidden on non-detection files |
 | `folo.imgsz` | detect | training image size, e.g. `"640"`. Omitted and forbidden on non-detection files |
 | `folo.fused` | no | `"true"` if Conv+BN are fused (an inference-only tensor set) |
@@ -94,9 +94,8 @@ A `weights` file contains only the model namespace. A `checkpoint` contains the 
 weights), a complete `ema.` set when EMA is enabled, and `optim.` / `sched.`.
 
 ### EMA
-The EMA tracks parameters and the floating BatchNorm buffers (`running_mean`, `running_var`), as Ultralytics does.
-Coverage must be complete: a checkpoint with a partial `ema.` set is invalid. Inference and export use the EMA state
-when present. Resuming training restores the live model from the model namespace and the EMA from `ema.`
+The EMA tracks parameters and the floating buffers (such as BatchNorm `running_mean` and `running_var`), as Ultralytics does; non-floating buffers (such as `U32` / `I64` index buffers on custom-task models) stay in the model namespace only.
+Coverage of the floating model tensors must be complete: a checkpoint with a partial `ema.` set is invalid. Inference and export use the EMA state when present (carrying any non-floating buffers from the model namespace). Resuming training restores the live model from the model namespace and the EMA from `ema.`
 separately.
 
 ### Optimizer contract (`folo.optim`)
@@ -183,9 +182,11 @@ object and the optimizer groups, the LR and momentum of every group at any itera
 ## Export (`folo export`)
 Take the EMA state (or the model namespace), fuse Conv+BN in **F32**, then optionally convert every floating tensor to
 `F16`. Write a `weights` file with `folo.fused = "true"` and `folo.dtype` set accordingly. No `ema.`, `optim.` or
-`sched.` tensors. Unfused export (`--format weights`, or `export_tensors_any` / `FoloFile::export` with `fuse = false`
-for models without BatchNorm) converts the same source weights (EMA or model namespace) to the requested floating dtype
-(`F32` or `F16`) without fusing (`folo.fused` preserved from the source metadata, i.e. unset for unfused files). Every
+`sched.` tensors. Unfused export writes the same source weights (EMA or model namespace) without fusing (`folo.fused`
+preserved from the source metadata, i.e. unset for unfused files): `folo export --format weights` always writes `F32`,
+while the Rust `export_tensors_any` / `FoloFile::export` APIs with `fuse = false` support both `F32` and `F16` (for
+models without BatchNorm; passing `fuse = true` on an unfused custom-task model requires at least one
+`<prefix>.conv.weight` + `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair). Every
 weights export drops the checkpoint-only metadata keys listed above (`folo.train`, `folo.optim`, `folo.sched`,
 `folo.ema`, `folo.rng`, `folo.epoch`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
 `folo.*` keys, and stamps `folo.version` with the exporter's version.

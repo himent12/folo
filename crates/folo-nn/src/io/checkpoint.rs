@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
 use super::file::{FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose};
@@ -236,12 +236,19 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
             None
         }
         (true, true) => {
+            // ModelEma tracks every floating model tensor (parameters and floating buffers);
+            // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only.
+            let tracked: BTreeSet<&str> = model
+                .iter()
+                .copied()
+                .filter(|n| file.info(n).is_some_and(|i| i.dtype.to_core().is_some_and(DType::is_float)))
+                .collect();
             let (missing, extra): (Vec<_>, Vec<_>) =
-                (model.difference(&ema_names).collect(), ema_names.difference(&model).collect());
+                (tracked.difference(&ema_names).collect(), ema_names.difference(&tracked).collect());
             ensure_err!(
                 missing.is_empty() && extra.is_empty(),
                 Metadata,
-                "the ema. set must cover the model exactly; missing {missing:?}, unexpected {extra:?}"
+                "the ema. set must cover the model's floating tensors exactly; missing {missing:?}, unexpected {extra:?}"
             );
             for n in &ema_names {
                 let (a, b) = (file.info(n).expect("model"), file.info(&format!("ema.{n}")).expect("ema"));
@@ -306,6 +313,9 @@ pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> 
         p.schedule.step()
     );
     let model = p.model.named_tensors();
+    for t in &model {
+        super::file::validate_model_tensor_name(&t.name)?;
+    }
     let params: BTreeSet<&str> =
         model.iter().filter(|t| t.kind == crate::TensorKind::Parameter).map(|t| t.name.as_str()).collect();
     let grouped: BTreeSet<&str> =
@@ -434,9 +444,10 @@ impl FoloFile {
 
         if let (Some(ema), Some(contract)) = (ema, c.ema) {
             let t = self
-                .source_names(super::file::Source::Ema)
+                .names(Namespace::Ema)
                 .into_iter()
-                .map(|(m, f)| Ok((m, self.tensor(f)?)))
+                .filter(|n| !n.starts_with("ema.__"))
+                .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
                 .collect::<Result<HashMap<_, _>>>()?;
             ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)?;
         }

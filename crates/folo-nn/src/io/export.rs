@@ -98,6 +98,7 @@ fn weights_contents_any(meta: &FileMetadata, model: &dyn Module) -> Result<FileC
         model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     let mut seen = None;
     for (n, t) in &tensors {
+        super::file::validate_model_tensor_name(n)?;
         let d = match t.dtype() {
             DType::F32 => FloatDType::F32,
             DType::F16 => FloatDType::F16,
@@ -181,7 +182,24 @@ fn export_contents_any(
     fuse: bool,
 ) -> Result<FileContents> {
     meta.validate()?;
-    let tensors = if fuse && !meta.fused() { fuse_bn_tensors(tensors, bn_eps_for(meta)?)? } else { tensors };
+    for (n, _) in &tensors {
+        super::file::validate_model_tensor_name(n)?;
+    }
+    let tensors = if fuse && !meta.fused() {
+        let before_len = tensors.len();
+        let fused = fuse_bn_tensors(tensors, bn_eps_for(meta)?)?;
+        if matches!(meta, FileMetadata::Custom(_)) && fused.len() == before_len {
+            return Err(Error::Invalid(
+                "fuse = true on a custom-task model requires at least one `<prefix>.conv.weight` + \
+                 `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair; pass fuse = false for \
+                 models without BatchNorm"
+                    .into(),
+            ));
+        }
+        fused
+    } else {
+        tensors
+    };
     let tensors = tensors
         .into_iter()
         .map(|(n, t)| {

@@ -1,7 +1,7 @@
 //! [`FoloFile`] and [`ModelFile`]: opened `.folo` files, their namespaces, and the loading rules of
 //! docs/FORMAT.md.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use folo_core::{DType, Tensor, no_grad};
@@ -51,7 +51,7 @@ pub enum Purpose {
     Training,
 }
 
-/// Options for [`ModelFile::load`].
+/// Options for [`ModelFile::load`] and [`FoloFile::load`].
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
     /// Strict (default) vs partial (transfer) loading.
@@ -143,7 +143,7 @@ pub struct Skipped {
     pub reason: SkipReason,
 }
 
-/// Report returned by [`ModelFile::load`].
+/// Report returned by [`ModelFile::load`] and [`FoloFile::load`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadReport {
     /// Source namespace read.
@@ -181,22 +181,34 @@ pub struct FoloFile {
     checkpoint: Option<CheckpointMeta>,
 }
 
+pub(crate) fn validate_model_tensor_name(name: &str) -> Result<()> {
+    ensure_err!(
+        Namespace::of(name) == Namespace::Model && !name.is_empty() && !name.split('.').any(str::is_empty),
+        Invalid,
+        "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, or `__`)"
+    );
+    Ok(())
+}
+
 impl FoloFile {
     /// Open `path`, memory-mapping it (falling back to reading into memory).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_inner(path.as_ref(), false)
+    }
+
+    fn open_inner(path: &Path, detect_only: bool) -> Result<Self> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
         // SAFETY: read-only private mapping; FOLO writers replace atomically via rename.
         let bytes = match unsafe { memmap2::Mmap::map(&f) } {
             Ok(m) => Bytes::Mapped(m),
             Err(_) => Bytes::Owned(std::fs::read(path).map_err(|e| Error::io(path, e))?),
         };
-        Self::from_parts(bytes, None)
+        Self::from_parts(bytes, None, detect_only)
     }
 
     /// Parse an in-memory file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::from_parts(Bytes::Owned(bytes), None)
+        Self::from_parts(Bytes::Owned(bytes), None, false)
     }
 
     /// Import a plain safetensors file with caller-supplied `weights` metadata.
@@ -207,14 +219,22 @@ impl FoloFile {
             Metadata,
             "import produces a weights file; folo.kind must be `weights`"
         );
-        Self::from_parts(Bytes::Owned(bytes), Some(meta))
+        Self::from_parts(Bytes::Owned(bytes), Some(meta), false)
     }
 
-    fn from_parts(bytes: Bytes, imported: Option<FileMetadata>) -> Result<Self> {
+    fn from_parts(bytes: Bytes, imported: Option<FileMetadata>, detect_only: bool) -> Result<Self> {
         let container = Container::parse(&bytes)?;
         let meta = match imported {
             Some(m) => m,
-            None => FileMetadata::from_map(container.metadata.as_ref().unwrap_or(&BTreeMap::new()))?,
+            None => {
+                let empty = BTreeMap::new();
+                let raw = container.metadata.as_ref().unwrap_or(&empty);
+                if detect_only {
+                    FileMetadata::Detect(Metadata::from_map(raw)?)
+                } else {
+                    FileMetadata::from_map(raw)?
+                }
+            }
         };
         let (mut warnings, mut non_model) = (Vec::new(), Vec::new());
         let mut index = HashMap::with_capacity(container.tensors.len());
@@ -349,12 +369,25 @@ impl FoloFile {
     pub(crate) fn source_names(&self, source: Source) -> Vec<(String, &str)> {
         let mut out: Vec<(String, &str)> = match source {
             Source::Model => self.names(Namespace::Model).into_iter().map(|n| (n.to_string(), n)).collect(),
-            Source::Ema => self
-                .names(Namespace::Ema)
-                .into_iter()
-                .filter(|n| !n.starts_with("ema.__"))
-                .map(|n| (n["ema.".len()..].to_string(), n))
-                .collect(),
+            Source::Ema => {
+                let mut ema_entries: Vec<(String, &str)> = self
+                    .names(Namespace::Ema)
+                    .into_iter()
+                    .filter(|n| !n.starts_with("ema.__"))
+                    .map(|n| (n["ema.".len()..].to_string(), n))
+                    .collect();
+                let covered: HashSet<String> = ema_entries.iter().map(|(m, _)| m.clone()).collect();
+                // Non-floating buffers (e.g. U32/I64 index buffers) are not tracked by ModelEma;
+                // carry them from the live model namespace for inference and export.
+                for n in self.names(Namespace::Model) {
+                    if !covered.contains(n)
+                        && self.info(n).is_some_and(|i| !i.dtype.to_core().is_some_and(DType::is_float))
+                    {
+                        ema_entries.push((n.to_string(), n));
+                    }
+                }
+                ema_entries
+            }
         };
         out.sort();
         out
@@ -461,12 +494,12 @@ impl ModelFile {
     ///
     /// Rejects non-detection `.folo` files (`folo.task != "detect"`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        FoloFile::open(path)?.into_model_file()
+        FoloFile::open_inner(path.as_ref(), true)?.into_model_file()
     }
 
     /// Parse an in-memory detection `.folo` file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        FoloFile::from_bytes(bytes)?.into_model_file()
+        FoloFile::from_parts(Bytes::Owned(bytes), None, true)?.into_model_file()
     }
 
     /// Import a plain safetensors file with caller-supplied detection `weights` metadata.

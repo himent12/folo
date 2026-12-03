@@ -39,7 +39,7 @@ impl TaskKind {
 
     /// True if this task is object detection (`"detect"`).
     pub fn is_detect(&self) -> bool {
-        matches!(self, Self::Detect)
+        self.as_str() == "detect"
     }
 
     /// Parse and validate a `folo.task` string (`[a-z][a-z0-9_-]*`).
@@ -83,11 +83,14 @@ pub(crate) fn is_valid_task_name(s: &str) -> bool {
 fn extract_family_spec(config: &Value) -> Result<(String, u32)> {
     let obj =
         config.as_object().ok_or_else(|| Error::Metadata("folo.config must be a JSON object".into()))?;
-    let family = obj
-        .get("family")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| Error::Metadata("folo.config.family must be a non-empty string".into()))?;
+    let family =
+        obj.get("family").and_then(Value::as_str).filter(|s| !s.is_empty() && s.trim() == *s).ok_or_else(
+            || {
+                Error::Metadata(
+                    "folo.config.family must be a non-empty string without surrounding whitespace".into(),
+                )
+            },
+        )?;
     ensure_err!(
         !matches!(family, "folo" | "folo2"),
         Metadata,
@@ -178,6 +181,13 @@ impl CustomMetadata {
     pub fn validate(&self) -> Result<()> {
         let parsed = TaskKind::parse(self.task.as_str())?;
         ensure_err!(!parsed.is_detect(), Metadata, "non-detection metadata cannot use folo.task `detect`");
+        ensure_err!(
+            self.task == parsed,
+            Metadata,
+            "non-canonical TaskKind `{:?}` for `{}`; use `TaskKind::{parsed:?}`",
+            self.task,
+            parsed.as_str()
+        );
         ensure_err!(!self.arch.trim().is_empty(), Metadata, "folo.arch must not be empty");
         let (cfg_family, cfg_spec) = extract_family_spec(&self.config)?;
         ensure_err!(

@@ -460,3 +460,231 @@ fn world_checkpoint_save_bit_exact_resume_and_ema_export() {
     let back = CustomMetadata::from_map(&custom.to_map()).unwrap();
     assert_eq!(back, custom);
 }
+
+struct WorldWithIntBuf {
+    enc: Conv2d,
+    indices: Tensor,
+}
+
+impl WorldWithIntBuf {
+    fn new(seed: u64) -> Self {
+        let mut rng = Rng::seed(seed);
+        let enc = Conv2d::new(Conv2dConfig::new(3, 4, 3).bias(true), &mut rng);
+        let indices = Tensor::from_vec(vec![0u32, 3, 1, 2], [4]).unwrap();
+        Self { enc, indices }
+    }
+}
+
+impl Module for WorldWithIntBuf {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("enc", &self.enc);
+    }
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, folo_nn::TensorKind)) {
+        f("indices", &self.indices, folo_nn::TensorKind::Buffer);
+    }
+}
+
+struct ReservedPrefixMod {
+    bad: Conv2d,
+}
+
+impl Module for ReservedPrefixMod {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("ema", &self.bad);
+    }
+}
+
+#[test]
+fn world_ema_checkpoint_handles_non_floating_buffers() {
+    let dir = TestDir::new("nn-world-intbuf");
+    let path = dir.join("ckpt-intbuf.folo");
+    let src = WorldWithIntBuf::new(5);
+    let mut ema = ModelEma::new(WorldWithIntBuf::new(6), &src).unwrap();
+    let groups =
+        vec![ParamGroup::new("all", src.named_parameters()).lr(1e-2).momentum(0.9).weight_decay(0.0)];
+    let mut opt = AdamW::new(groups).unwrap();
+    let mut acc = GradAccumulator::new(&src.parameters());
+    let mut sched = LrSchedule::new(DecayKind::Linear, 2, 2, 0.1, 0.0, 0.0, 0.9).unwrap();
+    let mut rng_state = RngState { seed: 5, streams: BTreeMap::from([("main".into(), Rng::seed(5))]) };
+
+    let x = Tensor::randn([1, 3, 4, 4], 0.0, 1.0, rng_state.streams.get_mut("main").unwrap());
+    let g = src.enc.forward(&x).unwrap().square().unwrap().mean_all().unwrap().backward().unwrap();
+    acc.add(&g).unwrap();
+    opt.step(&acc).unwrap();
+    ema.update(&src).unwrap();
+    sched.advance();
+
+    let train_cfg = serde_json::json!({ "epochs": 2, "task": "world" });
+    let fm = FileMetadata::from(world_meta(FileKind::Checkpoint));
+    let parts = CheckpointParts {
+        model: &src,
+        ema: Some(&ema),
+        optimizer: &opt,
+        schedule: &sched,
+        rng: &rng_state,
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &train_cfg,
+    };
+    save_checkpoint_any(&path, &fm, &parts).unwrap();
+
+    // Open, load for inference (EMA weights + live U32 buffer), export, and resume.
+    let file = FoloFile::open(&path).unwrap();
+    let infer_dst = WorldWithIntBuf::new(99);
+    let rep = file.load(&infer_dst, &LoadOptions::strict(Purpose::Inference)).unwrap();
+    assert_eq!(rep.source, Source::Ema);
+    assert!(rep.missing.is_empty() && rep.skipped.is_empty());
+    assert_eq!(infer_dst.indices.to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+    assert_eq!(bits(&infer_dst.enc.weight), bits(&ema.module().enc.weight));
+
+    let exp_path = dir.join("exp-intbuf.folo");
+    file.export(&exp_path, FloatDType::F16, false).unwrap();
+    let exp = FoloFile::open(&exp_path).unwrap();
+    assert_eq!(exp.tensor("indices").unwrap().to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+
+    let resume_dst = WorldWithIntBuf::new(100);
+    let mut resume_ema = ModelEma::new(WorldWithIntBuf::new(101), &resume_dst).unwrap();
+    let r_groups =
+        vec![ParamGroup::new("all", resume_dst.named_parameters()).lr(1e-2).momentum(0.9).weight_decay(0.0)];
+    let mut resume_opt = AdamW::new(r_groups).unwrap();
+    let resumed = file.resume(&resume_dst, &mut resume_opt, Some(&mut resume_ema)).unwrap();
+    assert!(resumed.report.missing.is_empty());
+    assert_eq!(resume_dst.indices.to_vec::<u32>().unwrap(), vec![0, 3, 1, 2]);
+}
+
+#[test]
+fn custom_writers_reject_reserved_prefixes_and_unfused_fake_fusion() {
+    let dir = TestDir::new("nn-world-guards");
+    let fm = FileMetadata::from(world_meta(FileKind::Weights));
+
+    // Model emitting reserved `ema.*` prefix must be rejected before writing.
+    let bad =
+        ReservedPrefixMod { bad: Conv2d::new(Conv2dConfig::new(3, 4, 1).bias(true), &mut Rng::seed(1)) };
+    let bad_path = dir.join("bad.folo");
+    assert!(matches!(save_weights_any(&bad_path, &fm, &bad), Err(Error::Invalid(_))));
+    assert!(!bad_path.exists());
+
+    // Custom model without Conv+BN cannot stamp `folo.fused = "true"` with `fuse = true`.
+    let plain = world_net(4, &mut Rng::seed(2));
+    let fake_fused = dir.join("fake-fused.folo");
+    assert!(matches!(
+        export_module_any(&fake_fused, &fm, &plain, FloatDType::F32, true),
+        Err(Error::Invalid(_))
+    ));
+    assert!(!fake_fused.exists());
+
+    // Custom model WITH ConvBnAct fuses cleanly with `fuse = true` and honors `folo.config.bn_eps`.
+    let bn_model = net(3, &mut Rng::seed(3));
+    let mut cfg = serde_json::json!({ "family": "folo-world", "spec": 1, "bn_eps": 1e-4 });
+    let cm = CustomMetadata::new(TaskKind::World, FileKind::Weights, "world-bn", cfg.clone()).unwrap();
+    let fused_path = dir.join("world-fused.folo");
+    export_module_any(&fused_path, &FileMetadata::from(cm), &bn_model, FloatDType::F32, true).unwrap();
+    let fused_file = FoloFile::open(&fused_path).unwrap();
+    assert!(fused_file.file_metadata().fused());
+    assert!(matches!(
+        fused_file.load(&bn_model, &LoadOptions::strict(Purpose::Training)),
+        Err(Error::Load(_))
+    ));
+    // Re-exporting an already-fused file with `fuse = false` preserves `folo.fused = "true"`.
+    let fused_f16 = dir.join("world-fused-f16.folo");
+    fused_file.export(&fused_f16, FloatDType::F16, false).unwrap();
+    assert!(FoloFile::open(&fused_f16).unwrap().file_metadata().fused());
+
+    // Invalid `bn_eps` values are rejected on fused custom export.
+    for bad_eps in [serde_json::json!(0.0), serde_json::json!(-1e-3), serde_json::json!("bad")] {
+        cfg["bn_eps"] = bad_eps;
+        let bad_cm =
+            CustomMetadata::new(TaskKind::World, FileKind::Weights, "world-bn", cfg.clone()).unwrap();
+        assert!(matches!(
+            export_module_any(
+                dir.join("bad-eps.folo"),
+                &FileMetadata::from(bad_cm),
+                &bn_model,
+                FloatDType::F32,
+                true
+            ),
+            Err(Error::Metadata(_))
+        ));
+    }
+
+    // Partial load with classes on custom task is also rejected.
+    let w_path = dir.join("w.folo");
+    save_weights_any(&w_path, &fm, &plain).unwrap();
+    let wf = FoloFile::open(&w_path).unwrap();
+    assert!(matches!(
+        wf.load(&plain, &LoadOptions::partial(Purpose::Inference).with_classes(classes(3))),
+        Err(Error::Load(_))
+    ));
+}
+
+#[test]
+fn canonical_task_fail_fast_model_file_and_pinned_v1_detect_headers() {
+    // TaskKind::Other("detect") reports is_detect() == true; CustomMetadata::validate rejects non-canonical Other("world").
+    assert!(TaskKind::Other("detect".into()).is_detect());
+    let mut non_canon = world_meta(FileKind::Weights);
+    non_canon.task = TaskKind::Other("world".into());
+    assert!(matches!(non_canon.validate(), Err(Error::Metadata(_))));
+
+    // Surrounding whitespace in family rejected; mutated metrics/forbidden extras rejected by validate().
+    assert!(matches!(
+        CustomMetadata::new(
+            TaskKind::World,
+            FileKind::Weights,
+            "arch",
+            serde_json::json!({ "family": " folo ", "spec": 1 }),
+        ),
+        Err(Error::Metadata(_))
+    ));
+    let mut bad_metrics = world_meta(FileKind::Weights);
+    bad_metrics.metrics = Some(serde_json::json!([1, 2]));
+    assert!(matches!(bad_metrics.validate(), Err(Error::Metadata(_))));
+    let mut bad_extra = world_meta(FileKind::Weights);
+    bad_extra.extra.insert("folo.classes".into(), "[\"a\"]".into());
+    assert!(matches!(bad_extra.validate(), Err(Error::Metadata(_))));
+
+    // ModelFile::from_bytes fails fast on `folo.task = "world"` even when the custom config is broken.
+    let mut malformed_world = Vec::new();
+    let bad_meta = BTreeMap::from([
+        ("folo.format".into(), "1".into()),
+        ("folo.task".into(), "world".into()),
+        ("folo.kind".into(), "weights".into()),
+    ]);
+    let w = Tensor::zeros([1]);
+    safetensors::write(&mut malformed_world, Some(&bad_meta), &[("w".into(), w)]).unwrap();
+    let err = ModelFile::from_bytes(malformed_world).err().unwrap().to_string();
+    assert!(err.contains("world") && err.contains("FoloFile"), "expected fail-fast task error, got: {err}");
+
+    // Pin exact v1 detection metadata keys & config JSON for both `folo` (v1) and `folo2` (v2).
+    for (cfg, expected_arch, expected_cfg) in [
+        (
+            ModelConfig::new("n", 3).unwrap(),
+            "folo-n",
+            r#"{"family":"folo","spec":1,"scale":"n","depth":0.5,"width":0.25,"max_channels":1024,"num_classes":3,"in_channels":3,"strides":[8,16,32],"reg_max":16,"head":"o2m","bn_eps":0.001,"bn_momentum":0.03}"#,
+        ),
+        (
+            ModelConfig::new_v2("n", 3).unwrap(),
+            "folo2-n",
+            r#"{"family":"folo2","spec":3,"scale":"n","depth":1.0,"width":0.25,"max_channels":768,"num_classes":3,"in_channels":3,"strides":[8,16,32],"reg_max":16,"head":"o2m","bn_eps":0.001,"bn_momentum":0.03,"iou_head":false,"spd_stem":true,"plus":false,"fullpad":true,"mal_bias_prior":false}"#,
+        ),
+    ] {
+        let mut md = Metadata::new(FileKind::Weights, cfg, classes(3), 64).unwrap();
+        md.version = Some("0.1.0".into());
+        let map = md.to_map();
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "folo.arch",
+                "folo.classes",
+                "folo.config",
+                "folo.dtype",
+                "folo.format",
+                "folo.imgsz",
+                "folo.kind",
+                "folo.version"
+            ]
+        );
+        assert_eq!(map["folo.arch"], expected_arch);
+        assert_eq!(map["folo.config"], expected_cfg);
+    }
+}
