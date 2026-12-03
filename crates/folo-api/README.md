@@ -8,7 +8,7 @@ it by path). Field names and enum spellings are the wire format.
 
 ## Where things are
 
-Every module but `codes`, `json` and `weights` is private and re-exported at the crate root (`folo_api::Run`).
+Every module but `codes`, `json`, `weights` and `world` is private and re-exported at the crate root (`folo_api::Run`; `world` types are available both at `folo_api::world::*` and at the crate root).
 
 | Path | What it holds | docs/API.md section |
 |---|---|---|
@@ -22,12 +22,13 @@ Every module but `codes`, `json` and `weights` is private and re-exported at the
 | `src/throughput.rs` | The throughput table, benchmark probes and run estimates | Throughput and estimates |
 | `src/label.rs` | Labeling jobs, their images, agents and events | Agent labeling |
 | `src/bench/` | Benchmarks (`benchmarks.rs`), `catalog.rs`, `entries.rs`, `results.rs`, `loops.rs`, `events.rs` | Vision benchmarks |
+| `src/world/` | World models (`mod.rs`, `datasets.rs`, `runs.rs`, `events.rs`, `models.rs`, `sessions.rs`): environments, episode datasets, world training runs, `WorldEvent` SSE, evaluation/export, interactive sessions and rollouts, `FEATURE_WORLD_MODELS` / `FEATURE_WORLD_WASM` | World models |
 | `src/cloud.rs` | Providers, connections, offers, instances, a run's `compute` and `cloud`, upload sessions | Cloud compute, Uploads |
 | `src/errors.rs` | `ErrorBody` and `ApiError`: the JSON error body of non-2xx responses (except bodyless RFC 9110 conditional/range statuses `304`, `412`, `416`) | Errors |
 | `src/codes.rs` | `CODES` and `Code::find`: every error code with its HTTP status, CLI exit code and meaning | Errors |
 | `src/json.rs` | JSON presentation helpers of the CLI's `--json` records and the MCP results; `cli_command`, a command with paths FOLO prints for the user to paste: it pastes into PowerShell, cmd or a POSIX shell when no path holds `"`, `$`, `` ` ``, `%`, `!`, `\`, a typographic double quote or a control character; for a path that does, it shows the path and leaves the quoting to the person; `quote_path`, the same rule for one path already written (a server's path, verbatim) | |
 | `src/weights.rs` | The published weights `folo weights pull` downloads, their cache folder, `home_dir` | |
-| `src/tests.rs`, `src/bench/tests.rs` | Unit tests of defaults, round trips and compatibility | |
+| `src/tests.rs`, `src/bench/tests.rs`, `src/world/tests.rs` | Unit tests of defaults, round trips and compatibility | |
 
 ## Start here
 
@@ -72,8 +73,8 @@ folo-mcp.
 
 ## Tests and benchmarks
 
-- `cargo test -p folo-api`: the unit tests in `src/tests.rs` and `src/bench/tests.rs`.
-- `cargo test -p folo-api --features schema`: also `schema_leaves_unknown_out`, which needs the feature.
+- `cargo test -p folo-api`: the unit tests in `src/tests.rs`, `src/bench/tests.rs` and `src/world/tests.rs`.
+- `cargo test -p folo-api --features schema`: also `schema_leaves_unknown_out` and `world_schemas_generate_and_leave_unknown_out`, which need the feature.
 
 No GPU needed, nothing is `#[ignore]`d, and the crate has no benchmarks.
 

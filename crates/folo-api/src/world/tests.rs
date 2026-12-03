@@ -1,0 +1,496 @@
+//! Unit tests for `folo_api::world`: serde round-trips for every type, `WorldEvent::from_sse`,
+//! `WorldArch::Unknown` forward-compat, error-code invariants and JSON Schema generation.
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+
+use super::*;
+use crate::{LogLevel, LogLine, ModelPrecision, Optimizer, RunStatus, Split, Splits, StatusEvent, codes};
+
+fn round_trip<T>(value: &T) -> T
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let text = serde_json::to_string(value).unwrap();
+    let back: T = serde_json::from_str(&text).unwrap();
+    assert_eq!(&back, value, "round-trip mismatch for {text}");
+    back
+}
+
+fn discrete_space() -> WorldActionSpace {
+    WorldActionSpace::Discrete { names: vec!["noop".into(), "up".into(), "down".into()] }
+}
+
+fn continuous_space() -> WorldActionSpace {
+    WorldActionSpace::Continuous {
+        dim: 2,
+        names: vec!["steer".into(), "throttle".into()],
+        low: vec![-1.0, 0.0],
+        high: vec![1.0, 1.0],
+    }
+}
+
+#[test]
+fn feature_constants_and_world_arch_forward_compat() {
+    assert_eq!(FEATURE_WORLD_MODELS, "world_models");
+    assert_eq!(FEATURE_WORLD_WASM, "world_wasm");
+
+    assert_eq!(WorldArch::ALL, [WorldArch::FoloWorldN, WorldArch::FoloWorldS, WorldArch::FoloWorldM]);
+    for arch in WorldArch::ALL {
+        let s = arch.as_str();
+        assert_eq!(WorldArch::parse(s), Some(arch));
+        assert_eq!(serde_json::to_value(arch).unwrap(), json!(s));
+        assert_eq!(serde_json::from_value::<WorldArch>(json!(s)).unwrap(), arch);
+    }
+    assert_eq!(WorldArch::parse("folo-world-xl"), None);
+    let unknown: WorldArch = serde_json::from_value(json!("folo-world-xl")).unwrap();
+    assert_eq!(unknown, WorldArch::Unknown);
+    assert_eq!(unknown.as_str(), "unknown");
+
+    let cfg: WorldTrainConfig =
+        serde_json::from_value(json!({"dataset_id": "wds_1", "arch": "folo-world-xl"})).unwrap();
+    assert_eq!(cfg.arch, WorldArch::Unknown);
+}
+
+#[test]
+fn envs_and_action_types_round_trip() {
+    round_trip(&discrete_space());
+    round_trip(&continuous_space());
+
+    let act_d = WorldAction::Discrete(2);
+    assert_eq!(serde_json::to_string(&act_d).unwrap(), "2");
+    round_trip(&act_d);
+
+    let act_c = WorldAction::Continuous(vec![0.25, -0.5]);
+    assert_eq!(serde_json::to_string(&act_c).unwrap(), "[0.25,-0.5]");
+    round_trip(&act_c);
+
+    assert!(serde_json::from_str::<WorldAction>("-1").is_err());
+    assert!(serde_json::from_str::<WorldAction>(r#""up""#).is_err());
+
+    let envs = WorldEnvList {
+        envs: vec![
+            WorldEnvInfo {
+                id: "pong".into(),
+                name: "Pong".into(),
+                description: "2D paddle-and-ball environment.".into(),
+                default_resolution: 64,
+                fps: 30.0,
+                action_space: discrete_space(),
+                default_steps: 120,
+            },
+            WorldEnvInfo {
+                id: "orbit".into(),
+                name: "Orbit".into(),
+                description: "Continuous 2D thruster control.".into(),
+                default_resolution: 64,
+                fps: 20.0,
+                action_space: continuous_space(),
+                default_steps: 100,
+            },
+        ],
+    };
+    round_trip(&envs);
+}
+
+#[test]
+fn dataset_types_round_trip_and_defaults() {
+    for f in WorldDatasetFormat::ALL {
+        assert_eq!(WorldDatasetFormat::parse(f.as_str()), Some(f));
+        round_trip(&f);
+    }
+
+    let reg: RegisterWorldDataset = serde_json::from_str(r#"{"path":"/data/pong"}"#).unwrap();
+    assert_eq!((reg.name.as_deref(), reg.format), (None, WorldDatasetFormat::Auto));
+    round_trip(&reg);
+
+    let synth: SyntheticWorldDataset = serde_json::from_str(r#"{"name":"pong-100","env":"pong"}"#).unwrap();
+    assert_eq!((synth.episodes, synth.steps, synth.resolution, synth.seed), (100, 64, 64, 0));
+    assert!((synth.val_fraction - 0.2).abs() < 1e-6);
+    round_trip(&synth);
+
+    let stats = WorldDatasetStats {
+        episodes: 100,
+        frames: 6400,
+        min_episode_len: 64,
+        max_episode_len: 64,
+        mean_episode_len: 64.0,
+        action_counts: vec![2100, 2150, 2150],
+        bytes: 4_194_304,
+    };
+    let ds = WorldDataset {
+        id: "wds_1a2b".into(),
+        name: "pong-100".into(),
+        path: "/data/pong-100".into(),
+        format: WorldDatasetFormat::Packed,
+        env: Some("pong".into()),
+        resolution: 64,
+        fps: 30.0,
+        action_space: discrete_space(),
+        episodes: 100,
+        frames: 6400,
+        splits: Splits { train: 80, val: 20, test: 0 },
+        has_rewards: true,
+        has_dones: true,
+        created: "2026-12-01T00:00:00Z".into(),
+        stats: Some(stats),
+    };
+    round_trip(&WorldDatasetList { datasets: vec![ds] });
+
+    let page = WorldEpisodePage {
+        total: 1,
+        episodes: vec![WorldEpisodeSummary {
+            id: "ep_0001".into(),
+            split: Split::Train,
+            frames: 64,
+            total_reward: Some(3.0),
+            terminated: true,
+            thumb_url: Some("/api/world/datasets/wds_1a2b/episodes/ep_0001/frames/0".into()),
+        }],
+    };
+    round_trip(&page);
+
+    let detail = WorldEpisodeDetail {
+        id: "ep_0001".into(),
+        dataset_id: "wds_1a2b".into(),
+        split: Split::Train,
+        frames: 3,
+        resolution: 64,
+        actions: vec![WorldAction::Discrete(1), WorldAction::Discrete(2)],
+        rewards: Some(vec![0.0, 1.0]),
+        dones: Some(vec![false, true]),
+        frame_urls: vec![
+            "/api/world/datasets/wds_1a2b/episodes/ep_0001/frames/0".into(),
+            "/api/world/datasets/wds_1a2b/episodes/ep_0001/frames/1".into(),
+            "/api/world/datasets/wds_1a2b/episodes/ep_0001/frames/2".into(),
+        ],
+    };
+    round_trip(&detail);
+}
+
+#[test]
+fn run_types_round_trip_and_defaults() {
+    for s in WorldOdeSolver::ALL {
+        assert_eq!(WorldOdeSolver::parse(s.as_str()), Some(s));
+        round_trip(&s);
+    }
+
+    let cfg: WorldTrainConfig = serde_json::from_str(r#"{"dataset_id":"wds_1"}"#).unwrap();
+    assert_eq!(
+        (
+            cfg.arch,
+            cfg.epochs,
+            cfg.batch,
+            cfg.imgsz,
+            cfg.context_frames,
+            cfg.rollout_horizon,
+            cfg.denoise_steps,
+            cfg.solver,
+        ),
+        (WorldArch::FoloWorldN, 50, 16, 64, 4, 8, 4, WorldOdeSolver::Euler)
+    );
+    assert_eq!(
+        (cfg.optimizer, cfg.device.as_str(), cfg.amp, cfg.seed, cfg.predict_reward, cfg.predict_done),
+        (Optimizer::Auto, "auto", false, 0, false, false)
+    );
+    assert!((cfg.lr0 - 3e-4).abs() < 1e-7);
+    round_trip(&cfg);
+
+    let run = WorldRun {
+        id: "wrun_7d1e".into(),
+        name: "pong-n".into(),
+        status: RunStatus::Running,
+        config: cfg,
+        created: "2026-12-01T00:00:00Z".into(),
+        started: Some("2026-12-01T00:00:05Z".into()),
+        finished: None,
+        epoch: 3,
+        epochs: 50,
+        step: 150,
+        steps_per_epoch: 50,
+        eta_s: Some(120.5),
+        best: Some(WorldBestEpoch { epoch: 2, val_psnr_1step: 29.4, val_ssim_1step: 0.91, acs_acc: 0.94 }),
+        device: "gpu:0".into(),
+        model_id: Some("wm_31aa".into()),
+        error: None,
+        error_code: None,
+        queue_position: None,
+        dataset_name: Some("pong-100".into()),
+    };
+    round_trip(&WorldRunList { runs: vec![run] });
+}
+
+#[test]
+fn events_metrics_and_sse_round_trip() {
+    let loss = WorldLoss { flow: 0.12, reward: 0.01, done: 0.02, total: 0.15 };
+    let step = WorldStep {
+        epoch: 1,
+        step: 10,
+        lr: 3e-4,
+        loss,
+        samples_per_s: 256.0,
+        eta_s: 42.0,
+        steps_per_epoch: 50,
+        epochs: 50,
+    };
+    let horizon = WorldHorizonMetric { horizon: 8, psnr: 24.1, ssim: 0.84, mse: 0.0039, delta_l1: 0.04 };
+    let epoch = WorldEpoch {
+        epoch: 1,
+        train_loss: loss,
+        val_psnr_1step: 28.5,
+        val_ssim_1step: 0.90,
+        copy_last_delta_psnr: 3.2,
+        acs_acc: 0.92,
+        acs_div: 0.08,
+        rollout: vec![horizon],
+        duration_s: 14.3,
+    };
+    let sample = WorldSample {
+        epoch: 1,
+        sample_id: "ws_1".into(),
+        episode_id: "ep_0001".into(),
+        start_frame: 4,
+        horizon: 8,
+        psnr_per_step: vec![29.0, 27.5, 26.2],
+        filmstrip_url: "/api/world/runs/wrun_7d1e/samples/ws_1.png".into(),
+    };
+    round_trip(&WorldRunMetrics { steps: vec![step], epochs: vec![epoch.clone()] });
+    round_trip(&WorldRunSamples { epoch: 1, samples: vec![sample.clone()] });
+
+    let events = [
+        (WorldEvent::Status(StatusEvent::new(RunStatus::Running, None).with_length(50, 50)), "status"),
+        (WorldEvent::Step(step), "step"),
+        (WorldEvent::Epoch(epoch), "epoch"),
+        (WorldEvent::Sample(sample), "sample"),
+        (
+            WorldEvent::Log(LogLine {
+                t: "2026-12-01T00:00:06Z".into(),
+                level: LogLevel::Info,
+                message: "epoch 1 complete".into(),
+            }),
+            "log",
+        ),
+    ];
+    for (ev, expected_name) in events {
+        assert_eq!(ev.name(), expected_name);
+        let decoded = WorldEvent::from_sse(ev.name(), &ev.data_json()).unwrap().unwrap();
+        assert_eq!(decoded, ev);
+    }
+    assert!(WorldEvent::from_sse("future_event", "{}").is_none());
+    assert!(WorldEvent::from_sse("step", "{").unwrap().is_err());
+}
+
+#[test]
+fn model_and_export_types_round_trip() {
+    for f in WorldExportFormat::ALL {
+        assert_eq!(WorldExportFormat::parse(f.as_str()), Some(f));
+        round_trip(&f);
+    }
+
+    let eval_req: WorldEvalRequest = serde_json::from_str("{}").unwrap();
+    assert_eq!(eval_req, WorldEvalRequest::default());
+    round_trip(&eval_req);
+
+    let report = WorldEvalReport {
+        psnr_1step: 30.2,
+        ssim_1step: 0.93,
+        copy_last_delta_psnr: 4.1,
+        acs_acc: 0.96,
+        acs_div: 0.09,
+        rollout: vec![
+            WorldHorizonMetric { horizon: 1, psnr: 30.2, ssim: 0.93, mse: 0.00095, delta_l1: 0.03 },
+            WorldHorizonMetric { horizon: 8, psnr: 25.0, ssim: 0.85, mse: 0.0031, delta_l1: 0.05 },
+        ],
+        step_ms: 8.5,
+        fps: 117.6,
+        reward_mae: Some(0.04),
+        done_f1: Some(0.95),
+    };
+    round_trip(&report);
+
+    let model = WorldModel {
+        id: "wm_31aa".into(),
+        name: "pong-n".into(),
+        arch: WorldArch::FoloWorldN,
+        imgsz: 64,
+        context_frames: 4,
+        denoise_steps: 4,
+        solver: WorldOdeSolver::Midpoint,
+        action_space: discrete_space(),
+        predict_reward: true,
+        predict_done: true,
+        params: 3_200_000,
+        bytes: 6_500_000,
+        created: "2026-12-01T00:05:00Z".into(),
+        run_id: Some("wrun_7d1e".into()),
+        dataset_id: Some("wds_1a2b".into()),
+        eval: Some(report),
+        precision: Some(ModelPrecision::F16),
+        path: Some("/data/world/models/wm_31aa.folo".into()),
+    };
+    round_trip(&WorldModelList { models: vec![model] });
+
+    let spec: WorldExportSpec = serde_json::from_str("{}").unwrap();
+    assert_eq!(spec, WorldExportSpec { format: WorldExportFormat::FoloF16, dynamic: false });
+    round_trip(&spec);
+    round_trip(&WorldExportResult {
+        path: "/data/world/exports/pong-n.onnx".into(),
+        bytes: 12_345,
+        format: WorldExportFormat::Onnx,
+    });
+}
+
+#[test]
+fn session_types_round_trip_and_defaults() {
+    for f in WorldStepFormat::ALL {
+        assert_eq!(WorldStepFormat::parse(f.as_str()), Some(f));
+        round_trip(&f);
+    }
+
+    let inits = [
+        WorldSessionInit::EnvSeed { env: "pong".into(), seed: 42 },
+        WorldSessionInit::DatasetFrame {
+            dataset_id: "wds_1a2b".into(),
+            episode_id: "ep_0001".into(),
+            frame: 4,
+        },
+        WorldSessionInit::FrameBase64 { png_base64: "iVBORw0KGgo=".into() },
+    ];
+    for init in &inits {
+        round_trip(init);
+    }
+
+    let create: CreateWorldSession =
+        serde_json::from_value(json!({"model_id": "wm_31aa", "init": {"kind": "env_seed", "env": "pong"}}))
+            .unwrap();
+    assert_eq!(create.format, WorldStepFormat::Url);
+    assert_eq!(create.seed, 0);
+    round_trip(&create);
+
+    let frame = WorldStepFrame {
+        index: 0,
+        width: 64,
+        height: 64,
+        url: Some("/api/world/sessions/ws_9b1c/frames/0".into()),
+        png_base64: None,
+    };
+    let session = WorldSession {
+        id: "ws_9b1c".into(),
+        model_id: "wm_31aa".into(),
+        arch: WorldArch::FoloWorldN,
+        resolution: 64,
+        action_space: discrete_space(),
+        denoise_steps: 4,
+        solver: WorldOdeSolver::Heun,
+        step: 0,
+        created: "2026-12-01T00:10:00Z".into(),
+        frame: frame.clone(),
+    };
+    round_trip(&session);
+
+    let step_req: WorldStepRequest = serde_json::from_str(r#"{"action":1}"#).unwrap();
+    assert_eq!((step_req.steps, step_req.format), (1, WorldStepFormat::Url));
+    round_trip(&step_req);
+
+    round_trip(&WorldStepResponse {
+        session_id: "ws_9b1c".into(),
+        step: 1,
+        frame: WorldStepFrame { index: 1, ..frame.clone() },
+        reward: Some(0.5),
+        done: Some(false),
+        latency_ms: 9.2,
+    });
+
+    let reset: WorldResetRequest = serde_json::from_str("{}").unwrap();
+    assert_eq!(reset, WorldResetRequest::default());
+    round_trip(&reset);
+
+    let rollout_req = WorldRolloutRequest {
+        branches: vec![
+            vec![WorldAction::Discrete(1), WorldAction::Discrete(1)],
+            vec![WorldAction::Discrete(2), WorldAction::Discrete(2)],
+        ],
+        denoise_steps: Some(4),
+        solver: Some(WorldOdeSolver::Euler),
+        seed: Some(7),
+        format: WorldStepFormat::Base64,
+    };
+    round_trip(&rollout_req);
+
+    let rollout_resp = WorldRolloutResponse {
+        session_id: "ws_9b1c".into(),
+        start_step: 1,
+        branches: vec![WorldRolloutBranch {
+            index: 0,
+            frames: vec![WorldStepFrame {
+                index: 2,
+                width: 64,
+                height: 64,
+                url: None,
+                png_base64: Some("iVBORw0KGgo=".into()),
+            }],
+            rewards: Some(vec![0.0]),
+            dones: Some(vec![false]),
+        }],
+        latency_ms: 18.4,
+    };
+    round_trip(&rollout_resp);
+}
+
+#[test]
+fn world_error_codes_match_invariants() {
+    let expected = [
+        ("invalid_action", 400, 2),
+        ("world_env_not_found", 404, 3),
+        ("world_dataset_not_found", 404, 3),
+        ("world_episode_not_found", 404, 3),
+        ("world_run_not_found", 404, 3),
+        ("world_model_not_found", 404, 3),
+        ("world_session_not_found", 404, 3),
+        ("world_run_active", 409, 1),
+        ("world_run_not_active", 409, 1),
+        ("world_session_limit", 409, 1),
+    ];
+    for (code, status, exit) in expected {
+        let entry = codes::find(code).unwrap_or_else(|| panic!("missing error code `{code}`"));
+        assert_eq!((entry.status, entry.exit), (status, exit), "{code}");
+        assert_eq!(codes::exit_code(code), exit, "{code}");
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn world_schemas_generate_and_leave_unknown_out() {
+    let arch_schema = serde_json::to_value(schemars::schema_for!(WorldArch)).unwrap().to_string();
+    assert!(arch_schema.contains("folo-world-n") && !arch_schema.contains("unknown"), "{arch_schema}");
+
+    let _ = [
+        serde_json::to_value(schemars::schema_for!(WorldEnvList)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldActionSpace)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldAction)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldDataset)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldDatasetList)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(RegisterWorldDataset)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(SyntheticWorldDataset)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldEpisodePage)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldEpisodeDetail)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldTrainConfig)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRun)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRunList)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRunMetrics)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRunSamples)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldModel)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldModelList)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldEvalRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldEvalReport)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldExportSpec)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldExportResult)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(CreateWorldSession)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldSession)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldStepRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldStepResponse)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldResetRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRolloutRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WorldRolloutResponse)).unwrap(),
+    ];
+}
