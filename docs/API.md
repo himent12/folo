@@ -1443,10 +1443,10 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 **Shared primitives**
 - `WorldArch`: `"folo-world-n"`, `"folo-world-s"`, `"folo-world-m"` (unknown values from newer servers decode as
   `Unknown` on clients and are refused with `400 invalid_config` where a run would train with them).
-- `WorldActionSpace`: `{ "kind": "discrete", "names": [...] }` or `{ "kind": "continuous", "dim", "names"?, "low": [...], "high": [...] }`.
-- `WorldAction`: untagged on the wire — a non-negative integer (`2`) for discrete action spaces, or an array of
-  floats (`[0.5, -0.25]`) for continuous action spaces. Mismatched actions answer `400 invalid_action`.
-- `WorldOdeSolver`: `"euler"` (default), `"midpoint"`, or `"heun"`.
+- `WorldActionSpace`: `{ "kind": "discrete", "names": [...] }` or `{ "kind": "continuous", "dim", "names"?, "low": [...], "high": [...] }` (unknown future kinds decode to `Unknown` on clients instead of failing list responses).
+- `WorldAction`: untagged on the wire — a non-negative `u32` integer (`0..=4294967295`, including exact integral JSON numbers like `2.0` / `2e0`) for discrete action spaces, or an array of finite `f32` floats (`[0.5, -0.25]`) for continuous action spaces. Out-of-range / non-finite / mismatched actions answer `400 invalid_body` or `400 invalid_action`.
+- `WorldOdeSolver`: `"euler"` (default), `"midpoint"`, or `"heun"` (unknown future solvers decode to `Unknown` in responses and are refused with `400 invalid_config` in requests).
+- **PSNR wire policy:** Every PSNR field (`psnr`, `val_psnr_1step`, `psnr_1step`, `copy_last_delta_psnr`, and entries of `psnr_per_step`) is either a finite `f32` in dB or `null` when undefined/infinite (for example an exact zero-MSE prediction, or a static validation clip where the copy-last baseline has zero MSE). Producers collapse any non-finite value to `null` so SSE and JSON decoders never fail.
 
 **Environments**
 - `GET /api/world/envs` → `WorldEnvList` (`{ "envs": [WorldEnvInfo] }`): built-in simulation environments
@@ -1455,6 +1455,8 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 
 **Datasets**
 - `GET /api/world/datasets` → `WorldDatasetList` (`{ "datasets": [WorldDataset] }`, oldest first, without `stats`).
+  `WorldDataset.splits` (`WorldSplits`) reports episode counts per split (`train`, `val`, `test`); unknown future
+  `format` strings decode to `Unknown` on clients.
 - `POST /api/world/datasets` body `RegisterWorldDataset` (`{ "name"?, "path", "format"?: "auto|packed|frames" }`)
   → `201 WorldDataset` with `stats`.
 - `POST /api/world/datasets/synthetic` body `SyntheticWorldDataset` (`{ "name", "env", "episodes"?: 100, "steps"?: 64, "resolution"?: 64, "val_fraction"?: 0.2, "seed"?: 0 }`)
@@ -1464,6 +1466,7 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 - `GET /api/world/datasets/{id}/episodes?split=&offset=0&limit=100` → `WorldEpisodePage` (`{ "total", "episodes": [WorldEpisodeSummary] }`).
 - `GET /api/world/datasets/{id}/episodes/{episode_id}` → `WorldEpisodeDetail` (`actions`, optional `rewards` /
   `dones`, `frame_urls`); `404 world_episode_not_found`.
+- `GET /api/world/datasets/{id}/episodes/{episode_id}/frames/{i}` → PNG/JPEG bytes of frame `i` (`404 world_episode_not_found`).
 
 **Training runs**
 - `GET /api/world/runs` → `WorldRunList` (`{ "runs": [WorldRun] }`, newest first).
@@ -1475,12 +1478,14 @@ to detection wire types). Servers implementing these endpoints advertise `world_
   `WorldEpoch` reports `val_psnr_1step`, `val_ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, and
   per-horizon `rollout: [WorldHorizonMetric]` (`horizon`, `psnr`, `ssim`, `mse`, `delta_l1`).
 - `GET /api/world/runs/{id}/samples` → `WorldRunSamples` (`{ "epoch", "samples": [WorldSample] }`).
+- `GET /api/world/runs/{id}/samples/{sample_id}.png` → rendered PNG rollout filmstrip (`WorldSample.filmstrip_url`).
 - `GET /api/world/runs/{id}/events` (SSE): streams `WorldEvent` frames with `event:` in
   `status` (`StatusEvent`), `step` (`WorldStep`), `epoch` (`WorldEpoch`), `sample` (`WorldSample`), and `log`
   (`LogLine`). Clients skip unknown event names.
 
 **Models**
-- `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first).
+- `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first). Unknown `precision`
+  strings decode as `null` (matching `Model.precision`).
 - `GET /api/world/models/{id}` → `WorldModel`; `404 world_model_not_found`.
 - `POST /api/world/models/{id}/eval` body `WorldEvalRequest` (`{ "dataset_id"?, "split"?, "episodes"?, "rollout_horizon"?, "denoise_steps"?, "solver"?, "seed"?: 0 }`)
   → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
@@ -1500,6 +1505,7 @@ to detection wire types). Servers implementing these endpoints advertise `world_
   → `WorldSession`.
 - `POST /api/world/sessions/{id}/rollout` body `WorldRolloutRequest` (`{ "branches": [[WorldAction]], "denoise_steps"?, "solver"?, "seed"?, "format"?: "url|base64|none" }`)
   → `WorldRolloutResponse` (`session_id`, `start_step`, `branches`: `[WorldRolloutBranch]`, `latency_ms`).
+- `GET /api/world/sessions/{id}/frames/{index}` → PNG bytes of frame `index` (`WorldStepFrame.url`).
 - `DELETE /api/world/sessions/{id}` → `204`.
 
 ## Uploads

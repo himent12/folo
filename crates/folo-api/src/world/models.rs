@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{deserialize_finite_opt_f32, serialize_finite_opt_f32};
 use crate::{ModelPrecision, Split, WorldActionSpace, WorldArch, WorldHorizonMetric, WorldOdeSolver};
 
 api_enums! {
@@ -46,8 +47,9 @@ api_structs! {
             "Dataset id the model was trained on, if known.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub eval: Option<WorldEvalReport> =>
             "Latest evaluation report for these weights, if known.",
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub precision: Option<ModelPrecision> =>
-            "Stored weight dtype (`f16` or `f32`); absent when unknown.",
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::models::lenient_precision")]
+        pub precision: Option<ModelPrecision> =>
+            "Stored weight dtype (`f16` or `f32`); absent when unknown (unknown strings decode as `null`).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub path: Option<String> =>
             "Weights file path on the server's machine (`/` separators); absent in mock mode.",
     }
@@ -69,10 +71,12 @@ api_structs! {
     }
     /// Evaluation report of a [`WorldModel`].
     WorldEvalReport {
-        pub psnr_1step: f32 => "1-step PSNR (dB).",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub psnr_1step: Option<f32> => "1-step PSNR (dB), or `null` when MSE is zero / non-finite.",
         pub ssim_1step: f32 => "1-step SSIM.",
-        pub copy_last_delta_psnr: f32 =>
-            "PSNR gain (dB) over copying the last context frame.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub copy_last_delta_psnr: Option<f32> =>
+            "PSNR gain (dB) over copying the last context frame, or `null` when either MSE is zero / non-finite (e.g. a static clip).",
         pub acs_acc: f32 => "Action-conditioning sensitivity accuracy.",
         pub acs_div: f32 => "Action-conditioning sensitivity divergence (mean L1 pixel diff).",
         #[serde(default)] pub rollout: Vec<WorldHorizonMetric> =>

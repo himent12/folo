@@ -5,7 +5,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::*;
-use crate::{LogLevel, LogLine, ModelPrecision, Optimizer, RunStatus, Split, Splits, StatusEvent, codes};
+use crate::{LogLevel, LogLine, ModelPrecision, Optimizer, RunStatus, Split, StatusEvent, codes};
 
 fn round_trip<T>(value: &T) -> T
 where
@@ -46,6 +46,7 @@ fn feature_constants_and_world_arch_forward_compat() {
     let unknown: WorldArch = serde_json::from_value(json!("folo-world-xl")).unwrap();
     assert_eq!(unknown, WorldArch::Unknown);
     assert_eq!(unknown.as_str(), "unknown");
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
 
     let cfg: WorldTrainConfig =
         serde_json::from_value(json!({"dataset_id": "wds_1", "arch": "folo-world-xl"})).unwrap();
@@ -57,16 +58,34 @@ fn envs_and_action_types_round_trip() {
     round_trip(&discrete_space());
     round_trip(&continuous_space());
 
+    // Continuous action space omitting optional `names`.
+    let no_names: WorldActionSpace =
+        serde_json::from_str(r#"{"kind":"continuous","dim":1,"low":[-1.0],"high":[1.0]}"#).unwrap();
+    assert_eq!(
+        no_names,
+        WorldActionSpace::Continuous { dim: 1, names: vec![], low: vec![-1.0], high: vec![1.0] }
+    );
+
     let act_d = WorldAction::Discrete(2);
     assert_eq!(serde_json::to_string(&act_d).unwrap(), "2");
     round_trip(&act_d);
 
+    // Integral JSON number spellings and u32 bounds accepted; out-of-range/non-integral rejected.
+    assert_eq!(serde_json::from_str::<WorldAction>("0").unwrap(), WorldAction::Discrete(0));
+    assert_eq!(serde_json::from_str::<WorldAction>("2.0").unwrap(), WorldAction::Discrete(2));
+    assert_eq!(serde_json::from_str::<WorldAction>("2e0").unwrap(), WorldAction::Discrete(2));
+    assert_eq!(serde_json::from_str::<WorldAction>("4294967295").unwrap(), WorldAction::Discrete(u32::MAX));
+    assert!(serde_json::from_str::<WorldAction>("4294967296").is_err());
+    assert!(serde_json::from_str::<WorldAction>("2.5").is_err());
+    assert!(serde_json::from_str::<WorldAction>("-1").is_err());
+    assert!(serde_json::from_str::<WorldAction>(r#""up""#).is_err());
+
     let act_c = WorldAction::Continuous(vec![0.25, -0.5]);
     assert_eq!(serde_json::to_string(&act_c).unwrap(), "[0.25,-0.5]");
     round_trip(&act_c);
-
-    assert!(serde_json::from_str::<WorldAction>("-1").is_err());
-    assert!(serde_json::from_str::<WorldAction>(r#""up""#).is_err());
+    // Reject values that overflow f32 to ±inf.
+    assert!(serde_json::from_str::<WorldAction>("[1e39]").is_err());
+    assert!(serde_json::from_str::<WorldAction>("[-1e39]").is_err());
 
     let envs = WorldEnvList {
         envs: vec![
@@ -129,7 +148,7 @@ fn dataset_types_round_trip_and_defaults() {
         action_space: discrete_space(),
         episodes: 100,
         frames: 6400,
-        splits: Splits { train: 80, val: 20, test: 0 },
+        splits: WorldSplits { train: 80, val: 20, test: 0 },
         has_rewards: true,
         has_dones: true,
         created: "2026-12-01T00:00:00Z".into(),
@@ -209,7 +228,12 @@ fn run_types_round_trip_and_defaults() {
         step: 150,
         steps_per_epoch: 50,
         eta_s: Some(120.5),
-        best: Some(WorldBestEpoch { epoch: 2, val_psnr_1step: 29.4, val_ssim_1step: 0.91, acs_acc: 0.94 }),
+        best: Some(WorldBestEpoch {
+            epoch: 2,
+            val_psnr_1step: Some(29.4),
+            val_ssim_1step: 0.91,
+            acs_acc: 0.94,
+        }),
         device: "gpu:0".into(),
         model_id: Some("wm_31aa".into()),
         error: None,
@@ -233,13 +257,14 @@ fn events_metrics_and_sse_round_trip() {
         steps_per_epoch: 50,
         epochs: 50,
     };
-    let horizon = WorldHorizonMetric { horizon: 8, psnr: 24.1, ssim: 0.84, mse: 0.0039, delta_l1: 0.04 };
+    let horizon =
+        WorldHorizonMetric { horizon: 8, psnr: Some(24.1), ssim: 0.84, mse: 0.0039, delta_l1: 0.04 };
     let epoch = WorldEpoch {
         epoch: 1,
         train_loss: loss,
-        val_psnr_1step: 28.5,
+        val_psnr_1step: Some(28.5),
         val_ssim_1step: 0.90,
-        copy_last_delta_psnr: 3.2,
+        copy_last_delta_psnr: Some(3.2),
         acs_acc: 0.92,
         acs_div: 0.08,
         rollout: vec![horizon],
@@ -251,7 +276,7 @@ fn events_metrics_and_sse_round_trip() {
         episode_id: "ep_0001".into(),
         start_frame: 4,
         horizon: 8,
-        psnr_per_step: vec![29.0, 27.5, 26.2],
+        psnr_per_step: vec![Some(29.0), Some(27.5), None],
         filmstrip_url: "/api/world/runs/wrun_7d1e/samples/ws_1.png".into(),
     };
     round_trip(&WorldRunMetrics { steps: vec![step], epochs: vec![epoch.clone()] });
@@ -292,14 +317,14 @@ fn model_and_export_types_round_trip() {
     round_trip(&eval_req);
 
     let report = WorldEvalReport {
-        psnr_1step: 30.2,
+        psnr_1step: Some(30.2),
         ssim_1step: 0.93,
-        copy_last_delta_psnr: 4.1,
+        copy_last_delta_psnr: Some(4.1),
         acs_acc: 0.96,
         acs_div: 0.09,
         rollout: vec![
-            WorldHorizonMetric { horizon: 1, psnr: 30.2, ssim: 0.93, mse: 0.00095, delta_l1: 0.03 },
-            WorldHorizonMetric { horizon: 8, psnr: 25.0, ssim: 0.85, mse: 0.0031, delta_l1: 0.05 },
+            WorldHorizonMetric { horizon: 1, psnr: Some(30.2), ssim: 0.93, mse: 0.00095, delta_l1: 0.03 },
+            WorldHorizonMetric { horizon: 8, psnr: Some(25.0), ssim: 0.85, mse: 0.0031, delta_l1: 0.05 },
         ],
         step_ms: 8.5,
         fps: 117.6,
@@ -458,11 +483,175 @@ fn world_error_codes_match_invariants() {
     }
 }
 
+#[test]
+fn static_clip_zero_mse_and_non_finite_psnr_round_trip() {
+    let loss = WorldLoss { flow: 0.0, reward: 0.0, done: 0.0, total: 0.0 };
+    let epoch = WorldEpoch {
+        epoch: 1,
+        train_loss: loss,
+        val_psnr_1step: Some(f32::INFINITY),
+        val_ssim_1step: 1.0,
+        copy_last_delta_psnr: Some(f32::NEG_INFINITY),
+        acs_acc: 0.5,
+        acs_div: 0.0,
+        rollout: vec![WorldHorizonMetric {
+            horizon: 1,
+            psnr: Some(f32::NAN),
+            ssim: 1.0,
+            mse: 0.0,
+            delta_l1: 0.0,
+        }],
+        duration_s: 1.2,
+    };
+    let ev = WorldEvent::Epoch(epoch);
+    let json_text = ev.data_json();
+    let decoded = WorldEvent::from_sse(ev.name(), &json_text).unwrap().unwrap();
+    let WorldEvent::Epoch(back) = decoded else { panic!("expected Epoch") };
+    assert_eq!(back.val_psnr_1step, None);
+    assert_eq!(back.copy_last_delta_psnr, None);
+    assert_eq!(back.rollout[0].psnr, None);
+
+    let sample = WorldSample {
+        epoch: 1,
+        sample_id: "ws_static".into(),
+        episode_id: "ep_0".into(),
+        start_frame: 0,
+        horizon: 2,
+        psnr_per_step: vec![Some(f32::INFINITY), Some(31.5)],
+        filmstrip_url: "/api/world/runs/wrun_1/samples/ws_static.png".into(),
+    };
+    let sev = WorldEvent::Sample(sample);
+    let WorldEvent::Sample(sback) = WorldEvent::from_sse(sev.name(), &sev.data_json()).unwrap().unwrap()
+    else {
+        panic!("expected Sample");
+    };
+    assert_eq!(sback.psnr_per_step, vec![None, Some(31.5)]);
+
+    let report = WorldEvalReport {
+        psnr_1step: Some(f32::INFINITY),
+        ssim_1step: 1.0,
+        copy_last_delta_psnr: Some(f32::NEG_INFINITY),
+        acs_acc: 0.5,
+        acs_div: 0.0,
+        rollout: vec![WorldHorizonMetric {
+            horizon: 1,
+            psnr: Some(f32::INFINITY),
+            ssim: 1.0,
+            mse: 0.0,
+            delta_l1: 0.0,
+        }],
+        step_ms: 4.0,
+        fps: 250.0,
+        reward_mae: None,
+        done_f1: None,
+    };
+    let rep_json = serde_json::to_string(&report).unwrap();
+    let rep_back: WorldEvalReport = serde_json::from_str(&rep_json).unwrap();
+    assert_eq!(rep_back.psnr_1step, None);
+    assert_eq!(rep_back.copy_last_delta_psnr, None);
+    assert_eq!(rep_back.rollout[0].psnr, None);
+}
+
+#[test]
+fn forward_compat_unknown_variants_and_minimal_defaults() {
+    let models: WorldModelList = serde_json::from_value(json!({
+        "models": [{
+            "id": "wm_future",
+            "name": "future-model",
+            "arch": "folo-world-xxl",
+            "imgsz": 128,
+            "context_frames": 4,
+            "denoise_steps": 4,
+            "solver": "rk4",
+            "action_space": {"kind": "hybrid", "extra": [1, 2]},
+            "params": 1000,
+            "bytes": 2000,
+            "created": "2026-12-01T00:00:00Z",
+            "run_id": null,
+            "precision": "bf16"
+        }]
+    }))
+    .unwrap();
+    let m = &models.models[0];
+    assert_eq!(m.arch, WorldArch::Unknown);
+    assert_eq!(m.solver, WorldOdeSolver::Unknown);
+    assert_eq!(m.action_space, WorldActionSpace::Unknown);
+    assert_eq!(m.precision, None);
+    assert!(!m.predict_reward && !m.predict_done);
+
+    let datasets: WorldDatasetList = serde_json::from_value(json!({
+        "datasets": [{
+            "id": "wds_future",
+            "name": "future-ds",
+            "path": "/data/future",
+            "format": "shards",
+            "resolution": 64,
+            "action_space": {"kind": "hybrid"},
+            "episodes": 10,
+            "frames": 640,
+            "splits": {"train": 8, "val": 2, "test": 0},
+            "created": "2026-12-01T00:00:00Z"
+        }]
+    }))
+    .unwrap();
+    let d = &datasets.datasets[0];
+    assert_eq!(d.format, WorldDatasetFormat::Unknown);
+    assert_eq!(d.action_space, WorldActionSpace::Unknown);
+    assert_eq!(d.fps, 0.0);
+    assert!(!d.has_rewards && !d.has_dones);
+
+    let df_init: WorldSessionInit =
+        serde_json::from_str(r#"{"kind":"dataset_frame","dataset_id":"wds_1","episode_id":"ep_0"}"#).unwrap();
+    assert_eq!(
+        df_init,
+        WorldSessionInit::DatasetFrame { dataset_id: "wds_1".into(), episode_id: "ep_0".into(), frame: 0 }
+    );
+
+    let step: WorldStep = serde_json::from_value(json!({
+        "epoch": 1,
+        "step": 1,
+        "lr": 1e-4,
+        "loss": {"flow": 0.5, "total": 0.5},
+        "samples_per_s": 100.0,
+        "eta_s": 10.0
+    }))
+    .unwrap();
+    assert_eq!((step.loss.reward, step.loss.done, step.steps_per_epoch, step.epochs), (0.0, 0.0, 0, 0));
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn world_schemas_generate_and_leave_unknown_out() {
-    let arch_schema = serde_json::to_value(schemars::schema_for!(WorldArch)).unwrap().to_string();
-    assert!(arch_schema.contains("folo-world-n") && !arch_schema.contains("unknown"), "{arch_schema}");
+    for (name, schema) in [
+        ("WorldArch", serde_json::to_value(schemars::schema_for!(WorldArch)).unwrap().to_string()),
+        ("WorldOdeSolver", serde_json::to_value(schemars::schema_for!(WorldOdeSolver)).unwrap().to_string()),
+        (
+            "WorldDatasetFormat",
+            serde_json::to_value(schemars::schema_for!(WorldDatasetFormat)).unwrap().to_string(),
+        ),
+        (
+            "WorldActionSpace",
+            serde_json::to_value(schemars::schema_for!(WorldActionSpace)).unwrap().to_string(),
+        ),
+        (
+            "WorldTrainConfig",
+            serde_json::to_value(schemars::schema_for!(WorldTrainConfig)).unwrap().to_string(),
+        ),
+    ] {
+        assert!(
+            !schema.to_ascii_lowercase().contains("\"unknown\""),
+            "{name} schema leaked unknown variant: {schema}"
+        );
+    }
+
+    let action_schema = serde_json::to_value(schemars::schema_for!(WorldAction)).unwrap().to_string();
+    assert!(action_schema.contains("4294967295"), "WorldAction schema missing u32 maximum: {action_schema}");
+
+    let splits_schema = serde_json::to_value(schemars::schema_for!(WorldSplits)).unwrap().to_string();
+    assert!(
+        splits_schema.contains("Training episodes") && !splits_schema.contains("Training images"),
+        "WorldSplits schema should describe episodes, not images: {splits_schema}"
+    );
 
     let _ = [
         serde_json::to_value(schemars::schema_for!(WorldEnvList)).unwrap(),

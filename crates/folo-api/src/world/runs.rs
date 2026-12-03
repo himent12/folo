@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{deserialize_finite_opt_f32, serialize_finite_opt_f32};
 use crate::{Optimizer, RunStatus, WorldArch};
 
 defaults! {
@@ -24,6 +25,8 @@ api_enums! {
         #[default] Euler => "First-order explicit Euler integrator.",
         Midpoint => "Second-order explicit midpoint integrator.",
         Heun => "Second-order Heun predictor-corrector integrator.",
+        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+            "An ODE solver this build does not know (from a newer server or client): decodes instead of failing the whole list, and is refused in requests (`invalid_config`). Never sent; not in the schema.",
     }
 }
 
@@ -31,6 +34,8 @@ enum_str!(WorldOdeSolver [ALL, parse] {
     Euler => "euler",
     Midpoint => "midpoint",
     Heun => "heun",
+} extra {
+    Unknown => "unknown",
 });
 
 api_structs! {
@@ -71,7 +76,8 @@ api_structs! {
     [Copy]
     WorldBestEpoch {
         pub epoch: u32 => "Epoch number, 1-based.",
-        pub val_psnr_1step: f32 => "1-step validation PSNR (dB).",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub val_psnr_1step: Option<f32> => "1-step validation PSNR (dB), or `null` when MSE is zero / non-finite.",
         #[serde(default)] pub val_ssim_1step: f32 => "1-step validation SSIM.",
         #[serde(default)] pub acs_acc: f32 => "Action-conditioning sensitivity accuracy at this epoch.",
     }

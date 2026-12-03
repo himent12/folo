@@ -4,6 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    deserialize_finite_opt_f32, deserialize_finite_opt_f32_vec, serialize_finite_opt_f32,
+    serialize_finite_opt_f32_vec,
+};
 use crate::{LogLine, StatusEvent};
 
 api_structs! {
@@ -33,7 +37,8 @@ api_structs! {
     [Copy]
     WorldHorizonMetric {
         pub horizon: u32 => "Autoregressive rollout step, 1-based (e.g. 1, 4, 8, 16).",
-        pub psnr: f32 => "Peak signal-to-noise ratio (dB).",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub psnr: Option<f32> => "Peak signal-to-noise ratio (dB), or `null` when MSE is zero / non-finite.",
         pub ssim: f32 => "Structural similarity index.",
         pub mse: f32 => "Mean squared error in `[0, 1]` pixel space.",
         pub delta_l1: f32 => "Mean L1 pixel delta against the previous frame.",
@@ -42,10 +47,12 @@ api_structs! {
     WorldEpoch {
         pub epoch: u32 => "Epoch number, 1-based.",
         pub train_loss: WorldLoss => "Mean training loss over the epoch.",
-        pub val_psnr_1step: f32 => "1-step validation PSNR (dB).",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub val_psnr_1step: Option<f32> => "1-step validation PSNR (dB), or `null` when MSE is zero / non-finite.",
         pub val_ssim_1step: f32 => "1-step validation SSIM.",
-        pub copy_last_delta_psnr: f32 =>
-            "PSNR gain (dB) over copying the last context frame (positive beats copy-last).",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32", deserialize_with = "deserialize_finite_opt_f32")]
+        pub copy_last_delta_psnr: Option<f32> =>
+            "PSNR gain (dB) over copying the last context frame (positive beats copy-last), or `null` when either MSE is zero / non-finite (e.g. a static clip).",
         pub acs_acc: f32 =>
             "Action-conditioning sensitivity accuracy: fraction of probes where the true action yields lower error than a counterfactual action.",
         pub acs_div: f32 =>
@@ -61,7 +68,9 @@ api_structs! {
         pub episode_id: String => "Source validation episode id.",
         pub start_frame: u32 => "0-based starting frame index within the episode.",
         pub horizon: u32 => "Number of rolled-out future frames.",
-        #[serde(default)] pub psnr_per_step: Vec<f32> => "Per-step PSNR (dB) across the rollout horizon.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f32_vec", deserialize_with = "deserialize_finite_opt_f32_vec")]
+        pub psnr_per_step: Vec<Option<f32>> =>
+            "Per-step PSNR (dB) across the rollout horizon (`null` entries denote exact zero-MSE / non-finite steps).",
         pub filmstrip_url: String =>
             "Relative URL to the rendered ground-truth vs prediction filmstrip image.",
     }

@@ -30,6 +30,7 @@ pub const FEATURE_WORLD_WASM: &str = "world_wasm";
 
 api_enums! {
     /// World model architecture scale.
+    #[serde(rename_all = "lowercase")]
     [Default, Hash]
     WorldArch {
         #[default] #[serde(rename = "folo-world-n")] FoloWorldN => "Nano world model.",
@@ -47,6 +48,57 @@ enum_str!(WorldArch [ALL, parse] {
 } extra {
     Unknown => "unknown",
 });
+
+/// Serialize an optional metric float, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
+pub(crate) fn serialize_finite_opt_f32<S: serde::Serializer>(
+    value: &Option<f32>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match value.filter(|v| v.is_finite()) {
+        Some(v) => s.serialize_f32(v),
+        None => s.serialize_none(),
+    }
+}
+
+/// Deserialize an optional metric float, turning `null` or out-of-range non-finite numbers into `None`.
+pub(crate) fn deserialize_finite_opt_f32<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<f32>, D::Error> {
+    let v = Option::<f64>::deserialize(d)?;
+    Ok(v.and_then(|x| {
+        let f = x as f32;
+        f.is_finite().then_some(f)
+    }))
+}
+
+/// Serialize a vector of optional metric floats, collapsing non-finite entries to `null`.
+pub(crate) fn serialize_finite_opt_f32_vec<S: serde::Serializer>(
+    values: &[Option<f32>],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(values.len()))?;
+    for v in values {
+        seq.serialize_element(&v.filter(|x| x.is_finite()))?;
+    }
+    seq.end()
+}
+
+/// Deserialize a vector of optional metric floats, turning `null` or non-finite entries into `None`.
+pub(crate) fn deserialize_finite_opt_f32_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<Option<f32>>, D::Error> {
+    let vs = Vec::<Option<f64>>::deserialize(d)?;
+    Ok(vs
+        .into_iter()
+        .map(|v| {
+            v.and_then(|x| {
+                let f = x as f32;
+                f.is_finite().then_some(f)
+            })
+        })
+        .collect())
+}
 
 /// Action space of a world environment, dataset or model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,20 +122,112 @@ pub enum WorldActionSpace {
         /// Upper bound per axis (length `dim`).
         high: Vec<f32>,
     },
+    /// An action-space kind this build does not know (from a newer server): decodes instead of failing the
+    /// whole response list. Never sent; not in the schema.
+    #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    Unknown,
 }
 
 /// One action applied to a world environment or model.
 ///
-/// Serialized untagged on the wire: a non-negative integer (`2`) for discrete actions, or a JSON array of
-/// floats (`[0.5, -0.25]`) for continuous actions.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(untagged)]
+/// Serialized untagged on the wire: a non-negative `u32` integer (`2`) for discrete actions, or a JSON array of
+/// finite `f32` floats (`[0.5, -0.25]`) for continuous actions.
+#[derive(Clone, Debug, PartialEq)]
 pub enum WorldAction {
     /// 0-based discrete action index.
     Discrete(u32),
-    /// Continuous action vector.
+    /// Continuous action vector (finite `f32` values).
     Continuous(Vec<f32>),
+}
+
+impl Serialize for WorldAction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Discrete(i) => serializer.serialize_u32(*i),
+            Self::Continuous(vs) => vs.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorldAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WorldActionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for WorldActionVisitor {
+            type Value = WorldAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative u32 discrete action index or an array of finite f32 values")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u32::try_from(v)
+                    .map(WorldAction::Discrete)
+                    .map_err(|_| E::custom(format!("discrete action {v} exceeds u32::MAX")))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u32::try_from(v)
+                    .map(WorldAction::Discrete)
+                    .map_err(|_| E::custom(format!("discrete action {v} must be in 0..={}", u32::MAX)))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() && v.fract() == 0.0 && (0.0..=(u32::MAX as f64)).contains(&v) {
+                    Ok(WorldAction::Discrete(v as u32))
+                } else {
+                    Err(E::custom(format!("discrete action {v} must be an integer in 0..={}", u32::MAX)))
+                }
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(v) = seq.next_element::<f64>()? {
+                    let f = v as f32;
+                    if !v.is_finite() || !f.is_finite() {
+                        return Err(serde::de::Error::custom(format!(
+                            "continuous action element {v} is not a finite f32"
+                        )));
+                    }
+                    out.push(f);
+                }
+                Ok(WorldAction::Continuous(out))
+            }
+        }
+
+        deserializer.deserialize_any(WorldActionVisitor)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for WorldAction {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("WorldAction")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "One action applied to a world environment or model: a 0-based u32 discrete action index or an array of finite f32 continuous values.",
+            "anyOf": [
+                {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "maximum": 4294967295u64,
+                    "description": "0-based discrete action index."
+                },
+                {
+                    "type": "array",
+                    "items": {
+                        "type": "number",
+                        "format": "float"
+                    },
+                    "description": "Continuous action vector (finite f32 values)."
+                }
+            ]
+        })
+    }
 }
 
 api_structs! {

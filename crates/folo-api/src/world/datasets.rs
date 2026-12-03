@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Split, Splits, WorldAction, WorldActionSpace};
+use crate::{Split, WorldAction, WorldActionSpace};
 
 defaults! {
     fn default_world_episodes() -> u32 = 100;
@@ -20,6 +20,8 @@ api_enums! {
         #[default] Auto => "Detect from the folder contents (requests only).",
         Packed => "Packed binary episode archive.",
         Frames => "Per-episode folders of image frames plus action and metadata JSON.",
+        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+            "A format this build does not know (from a newer server or client): decodes instead of failing the whole list, and is refused in requests (`unknown_format`). Never sent; not in the schema.",
     }
 }
 
@@ -27,9 +29,18 @@ enum_str!(WorldDatasetFormat [ALL, parse] {
     Auto => "auto",
     Packed => "packed",
     Frames => "frames",
+} extra {
+    Unknown => "unknown",
 });
 
 api_structs! {
+    /// Episode counts per split of a [`WorldDataset`].
+    [Copy, Default, Eq]
+    WorldSplits {
+        pub train: u64 => "Training episodes.",
+        pub val: u64 => "Validation episodes.",
+        pub test: u64 => "Test episodes.",
+    }
     /// `GET /api/world/datasets`.
     WorldDatasetList {
         pub datasets: Vec<WorldDataset> => "Registered world datasets, oldest first.",
@@ -47,7 +58,7 @@ api_structs! {
         pub action_space: WorldActionSpace => "Action space of the episodes.",
         pub episodes: u64 => "Total episodes across all splits.",
         pub frames: u64 => "Total frames across all episodes.",
-        pub splits: Splits => "Episode counts per split (train / val / test).",
+        pub splits: WorldSplits => "Episode counts per split (train / val / test).",
         #[serde(default)] pub has_rewards: bool => "True when episodes carry per-step scalar rewards.",
         #[serde(default)] pub has_dones: bool => "True when episodes carry per-step terminal flags.",
         pub created: String => "RFC 3339 registration time.",
