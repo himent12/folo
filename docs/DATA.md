@@ -371,6 +371,26 @@ boxes of 48 images, and `tests/synthetic.rs` the files of a small written datase
 next unclaimed shape (at most 8 classes).
 `cargo run --release -p folo-data --example synth_sheet -- sheet.png 0 --boxes` renders a contact sheet.
 
+## World episode datasets (`folo_data::world`)
+
+`crates/folo-data/src/world/` adds a self-contained episode data pipeline for world models with zero internal crate dependencies (and full `wasm32-unknown-unknown` support).
+
+### Manifest & storage layouts
+A world dataset directory holds a `world.yaml` manifest (`format_version: 1`, `storage: packed | frames`, `codec: raw_rgb24 | png | jpeg`, `fps`, `resolution`, `action_space`, `has_rewards`, `has_dones`, `splits`) and is opened with `world::open_world(path)` (honouring `guard::check` and refusing `.folo-unfinished` directories with `DataError::Unfinished`):
+- **Packed `.fep` v1 shards (`shards/<split>-XXXX.fep`)**: 64-byte 8-aligned little-endian header (`magic = "FOLOEP01"`, flags, codec, action dim, nominal resolution & FPS, episode count, trailing `EpisodeIndex` offset, and 64-bit FNV-1a payload digest), 8-aligned episode payload blocks (`N >= 2` frames, `N - 1` transitions, optional rewards, dones, and UTF-8 JSON metadata), and a trailing 32-byte-per-episode index table for O(1) open and O(1) random frame access. Native builds memory-map shards with an owned `Arc<[u8]>` fallback (also used on `wasm32`).
+- **Loose `frames` layout (`episodes/<split>/<ep>/frames/*.png|jpg` + `steps.jsonl` + optional `meta.json`)**: enforces `N >= 2` frames and `N - 1` JSONL transition rows; convert to `.fep` with `world::pack_frames_to_fep`, re-split at the episode level with `world::split_world_dataset`, or stream as a deterministic ustar tar archive with `world::pack_world` / `world::packed_world_len`.
+
+### Deterministic `SequenceLoader`
+`world::SequenceLoader` yields contiguous `SequenceBatch`es (`frames` or `frames_u8` in `[B, T, 3, H, W]` where `T = context_len + rollout_len`, `actions_discrete` or `actions_continuous`, `rewards`, `dones`, `frame_mask`, `step_mask`, and `meta: Vec<WindowMeta>`):
+- Windows **never cross episode boundaries**. `StartPadding::{RepeatFirst, Zero, None}` controls start-of-episode context padding, `WindowSampling::{AllWindows, UniformEpisodes}` controls episode weighting, and `FrameNormalize::{ZeroToOne, NegOneToOne}` selects float scaling.
+- `SequenceAugmentConfig` applies temporally consistent per-window HSV jitter and optional horizontal flips with explicit action remapping (`FlipActionMap::{Discrete, ContinuousNegate}`).
+- Output is **bit-identical across all worker counts** (`workers = 0, 1, 2, 4, ...`) via `(seed, epoch, pos)` RNG derivation and an O(1) power-of-two ring-buffer collator. `RawRgb24` frames matching `size` take a zero-copy path straight through `simd::planar`. `CacheMode::Ram` caches resized per-episode RGB24 buffers under the process-wide 80% `RAM_CACHE_SHARE` reservation.
+
+### Synthetic world environments, policies, checker, stats & IEEE metrics
+- **Environments (`world::create_env`)**: `arena` (controllable cyan player disc with thrust chevron, 2–4 elastic bouncing shapes, 1–2 collectible golden stars, static obstacles, HUD score bar; 9-way discrete or 2D continuous), `breakout` (cyan paddle, swept circle-vs-AABB white-gold ball, persistent 4×6 colour-coded brick grid; 3-way discrete or 1D continuous), and `drive` (winding closed track on grass, rotated red-orange car, sequential cyan checkpoint gates, patrolling yellow hazard; 2D continuous default or 5-way discrete). Static backgrounds are cached on `reset(seed)` and `clone_box()` supports exact counterfactual action branching.
+- **Policies & generator**: `ScriptedPolicy` (`PolicyKind::{Random { sticky_prob }, Expert, Mixed}`) and parallel `world::write_world_synth` (protected by `unfinished::claim`).
+- **Validation, stats & IEEE metrics**: `world::check_world` detects unfinished markers, corrupt/truncated shards, digest mismatches, bad frames, out-of-range actions, non-finite rewards, duplicate IDs, cross-split leakage, and degenerate actions; `LoadedWorldDataset::stats()` reports per-split counts, episode-length histograms, discrete normalized entropy, and continuous action/reward/done summaries. `world::{mse, l1, psnr, ssim, motion_delta_l1, motion_delta_error, track_entities_by_color}` and all synthetic environments/policies use **zero platform `libm`** (only IEEE basic ops plus `synthetic::math::{sin_cos, exp2, ln}`) so results are bit-identical across OS, CPU, and build profiles.
+
 ## Benchmark
 `cargo bench -p folo-data --bench pipeline [-- --images N]` writes a synthetic 640 px JPEG dataset and reports stage
 timings and loader images/s with 1, `min(8, cores)` and `cores` workers (override with `--workers A,B,...`).

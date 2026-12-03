@@ -821,6 +821,7 @@ dependencies = [
  "crossbeam-channel",
  "folo-test-support",
  "image",
+ "memmap2",
  "rayon",
  "serde",
  "serde_json",

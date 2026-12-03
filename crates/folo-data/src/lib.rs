@@ -81,6 +81,7 @@ mod stats;
 pub mod synthetic;
 pub mod unfinished;
 pub mod warp;
+pub mod world;
 
 pub use audit::{
     AuditImageRef, AuditOptions, AuditReport, DEFAULT_DHASH_THRESHOLD, DuplicateGroup, NearDuplicateGroup,

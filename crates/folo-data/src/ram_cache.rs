@@ -34,10 +34,10 @@ pub(crate) type Entry = Arc<(Sample, [u32; 2])>;
 /// two loaders created before either fills are not both admitted against the same free memory. A cache that has
 /// filled counts twice (in its reservation and in the memory it took): a further cache is refused rather than
 /// risked.
-static RESERVED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes reserved in a pool ([`RESERVED`]), given back on drop.
-struct Reservation {
+pub(crate) struct Reservation {
     pool: &'static AtomicU64,
     bytes: u64,
 }
@@ -45,7 +45,7 @@ struct Reservation {
 impl Reservation {
     /// Reserves `need` bytes of `pool` if they fit, with what is reserved already, in [`RAM_CACHE_SHARE`] of
     /// `free`; else the bytes reserved already.
-    fn take(pool: &'static AtomicU64, need: u64, free: u64) -> std::result::Result<Self, u64> {
+    pub(crate) fn take(pool: &'static AtomicU64, need: u64, free: u64) -> std::result::Result<Self, u64> {
         let cap = (RAM_CACHE_SHARE * free as f64) as u64;
         let mut reserved = pool.load(Ordering::SeqCst);
         loop {
@@ -97,7 +97,7 @@ pub fn ram_cache_bytes(ds: &dyn Dataset, imgsz: u32) -> u64 {
 
 /// Memory this process can still take, in bytes: what the system has available, and on Linux no more than the
 /// tightest memory limit of its cgroups ([`cgroup_free`]: a container, a systemd scope, any ancestor).
-fn available_memory() -> u64 {
+pub(crate) fn available_memory() -> u64 {
     let host = host_available();
     #[cfg(target_os = "linux")]
     let host =
@@ -272,7 +272,7 @@ fn stat_value(stat: &str, key: &str) -> Option<u64> {
     stat.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
-fn gib(b: u64) -> String {
+pub(crate) fn gib(b: u64) -> String {
     format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
 }
 

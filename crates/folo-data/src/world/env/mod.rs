@@ -1,0 +1,124 @@
+//! Deterministic, IEEE-exact (zero-`libm`) synthetic world environments: `arena`, `breakout`, and `drive`.
+
+pub mod arena;
+pub mod breakout;
+pub mod drive;
+
+use crate::error::{DataError, Result};
+use crate::image::Image;
+use crate::synthetic::raster::Canvas;
+use crate::world::types::{Action, ActionSpace, StepInfo, StepOut};
+use serde::{Deserialize, Serialize};
+
+/// Supported built-in synthetic world environment names.
+pub const ENV_NAMES: [&str; 3] = ["arena", "breakout", "drive"];
+
+/// Shared configuration for built-in synthetic world environments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvConfig {
+    /// Output frame `[width, height]` in pixels (minimum `32x32`).
+    pub resolution: [u32; 2],
+    /// Nominal frames per second.
+    pub fps: f32,
+    /// Maximum steps per episode before [`crate::world::types::DoneFlag::Truncated`].
+    pub max_steps: u32,
+    /// Override continuous (`Some(true)`) vs discrete (`Some(false)`) action space; `None` uses the env's default.
+    pub continuous: Option<bool>,
+}
+
+impl Default for EnvConfig {
+    fn default() -> Self {
+        EnvConfig { resolution: [128, 128], fps: 15.0, max_steps: 128, continuous: None }
+    }
+}
+
+impl EnvConfig {
+    /// Validates the environment config.
+    pub fn validate(&self) -> Result<()> {
+        if self.resolution[0] < 32 || self.resolution[1] < 32 {
+            return Err(DataError::Config(format!(
+                "environment resolution must be at least 32x32, got {:?}",
+                self.resolution
+            )));
+        }
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return Err(DataError::Config(format!("environment fps must be positive, got {}", self.fps)));
+        }
+        if self.max_steps == 0 {
+            return Err(DataError::Config("environment max_steps must be at least 1".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Interactive deterministic synthetic world environment supporting exact counterfactual branching via [`clone_box`].
+pub trait Environment: Send {
+    /// Canonical environment name (`"arena"`, `"breakout"`, `"drive"`).
+    fn name(&self) -> &'static str;
+
+    /// Frame `[width, height]` in pixels.
+    fn resolution(&self) -> [u32; 2];
+
+    /// Nominal simulation framerate in frames per second.
+    fn fps(&self) -> f32;
+
+    /// Action space accepted by [`step`].
+    fn action_space(&self) -> ActionSpace;
+
+    /// Resets the environment to a deterministic initial state for `seed` and returns the initial observation.
+    fn reset(&mut self, seed: u64) -> StepOut;
+
+    /// Advances the simulation by one step using `action` and returns the new frame, reward, done flag, and state info.
+    fn step(&mut self, action: &Action) -> StepOut;
+
+    /// Renders the current state to an RGB [`Image`].
+    fn render(&self) -> Image;
+
+    /// Returns the current [`StepInfo`] without re-rendering pixels.
+    fn state_info(&self) -> StepInfo;
+
+    /// Deep-clones the complete environment state (including internal RNG and cached background) for counterfactual branching.
+    fn clone_box(&self) -> Box<dyn Environment>;
+}
+
+/// Instantiates a built-in synthetic environment by name (`"arena"`, `"breakout"`, or `"drive"`).
+pub fn create_env(name: &str, cfg: EnvConfig) -> Result<Box<dyn Environment>> {
+    cfg.validate()?;
+    match name.to_ascii_lowercase().as_str() {
+        "arena" => Ok(Box::new(arena::ArenaEnv::new(cfg))),
+        "breakout" => Ok(Box::new(breakout::BreakoutEnv::new(cfg))),
+        "drive" => Ok(Box::new(drive::DriveEnv::new(cfg))),
+        _ => Err(DataError::Config(format!(
+            "unknown world environment {name:?}; available: {}",
+            ENV_NAMES.join(", ")
+        ))),
+    }
+}
+
+/// Shared helper: fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` on a [`Canvas`] in normalized `[0, 1]` RGB.
+pub(crate) fn fill_canvas_rect(
+    canvas: &mut Canvas,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    rgb: [f32; 3],
+) {
+    let x0 = x0.min(canvas.w);
+    let x1 = x1.min(canvas.w);
+    let y0 = y0.min(canvas.h);
+    let y1 = y1.min(canvas.h);
+    for y in y0..y1 {
+        let row = &mut canvas.px[y * canvas.w + x0..y * canvas.w + x1];
+        for px in row {
+            *px = rgb;
+        }
+    }
+}
+
+/// Converts an `[u8; 3]` RGB colour to `[f32; 3]` in `[0, 1]`.
+#[inline]
+pub(crate) fn rgb_f32(c: [u8; 3]) -> [f32; 3] {
+    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+}

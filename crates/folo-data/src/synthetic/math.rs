@@ -58,6 +58,54 @@ pub(crate) fn exp2(x: f32) -> f32 {
     (sum * f64::from_bits(((1023 + k as i64) as u64) << 52)) as f32
 }
 
+/// `ln(2)` split into high (33 significant bits) and low parts so `k * LN2_HI` is exact for all `|k| <= 1074`.
+const LN2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
+const LN2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
+
+/// Natural logarithm `ln(x)` using IEEE basic operations only (`+ - * /` and bit extraction, zero `libm`).
+/// Accurate to better than `1e-12` (within ~1-2 ULPs across the entire positive finite `f64` domain) and
+/// bit-identical across OS, CPU, and build profiles.
+pub(crate) fn ln(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    if x == 1.0 {
+        return 0.0;
+    }
+    let mut v = x;
+    let mut exp: i32 = 0;
+    // Normalize subnormals by scaling by 2^54.
+    if v < f64::from_bits(0x0010_0000_0000_0000) {
+        v *= f64::from_bits(0x4350_0000_0000_0000);
+        exp -= 54;
+    }
+    let bits = v.to_bits();
+    exp += ((bits >> 52) & 0x7FF) as i32 - 1023;
+    let mut m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
+    // Reduce m to [sqrt(2)/2, sqrt(2)] so |u| = |(m-1)/(m+1)| <= 3 - 2*sqrt(2) ≈ 0.171573.
+    if m >= std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let mut term = u;
+    let mut sum = u;
+    for i in 1..=12 {
+        term *= u2;
+        sum += term / (2 * i + 1) as f64;
+    }
+    let ln_m = 2.0 * sum;
+    let k = exp as f64;
+    k * LN2_HI + (ln_m + k * LN2_LO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +139,50 @@ mod tests {
         for i in 0..=3000 {
             let x = i as f32 / 1000.0;
             assert!(ulps(exp2(x), (x as f64).exp2()) <= 1, "{x}");
+        }
+    }
+
+    #[test]
+    fn natural_log_is_accurate_and_handles_edge_cases() {
+        assert_eq!(ln(1.0), 0.0);
+        assert_eq!(ln(0.0), f64::NEG_INFINITY);
+        assert_eq!(ln(-0.0), f64::NEG_INFINITY);
+        assert_eq!(ln(f64::INFINITY), f64::INFINITY);
+        assert!(ln(-1.0).is_nan());
+        assert!(ln(f64::NAN).is_nan());
+
+        let samples: [f64; 18] = [
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE * 1e-10, // subnormal
+            1e-300,
+            1e-12,
+            1e-6,
+            0.001,
+            0.5,
+            std::f64::consts::FRAC_1_SQRT_2,
+            0.9999999,
+            1.0000001,
+            std::f64::consts::SQRT_2,
+            2.0,
+            std::f64::consts::E,
+            10.0,
+            255.0 * 255.0,
+            1e12,
+            1e300,
+            f64::MAX,
+        ];
+        for &x in &samples {
+            let got = ln(x);
+            let want = x.ln();
+            let err = (got - want).abs();
+            let scale = want.abs().max(1.0);
+            assert!(err / scale < 1e-12, "ln({x}): got={got} want={want} rel_err={}", err / scale);
+        }
+        for i in 1..=2000 {
+            let x = i as f64 * 0.005;
+            let got = ln(x);
+            let want = x.ln();
+            assert!((got - want).abs() < 1e-12, "ln({x}): got={got} want={want}");
         }
     }
 }

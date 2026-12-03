@@ -1,0 +1,269 @@
+use folo_data::world::{
+    ActionSpace, DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode,
+    InMemoryWorldDataset, ResizeMode, SequenceAugmentConfig, SequenceBatch, SequenceLoader,
+    SequenceLoaderConfig, StartPadding, WindowSampling,
+};
+use folo_data::{CacheMode, Image, Split};
+use std::sync::Arc;
+
+/// Builds a multi-episode dataset where episode `e` frame `t` has unique constant RGB `[e*40+10, t*20+5, 180-e*30]`
+/// and distinct left/right stripe so horizontal flips and episode boundaries are unambiguously verifiable.
+fn make_dataset(lengths: &[usize]) -> Arc<InMemoryWorldDataset> {
+    let mut episodes = Vec::with_capacity(lengths.len());
+    for (e, &n) in lengths.iter().enumerate() {
+        let mut frames = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut img = Image::new(24, 16, [(e * 40 + 10) as u8, (t * 20 + 5) as u8, (200 - e * 30) as u8]);
+            // Distinct left stripe so horizontal flips change pixel x=0 vs x=23.
+            img.fill_rect(0, 0, 6, 16, [250, (t * 15) as u8, (e * 50) as u8]);
+            frames.push(img);
+        }
+        let actions_discrete: Vec<u32> = (0..n - 1).map(|t| ((e + t) % 3) as u32).collect();
+        let rewards: Vec<f32> = (0..n - 1).map(|t| (e as f32) * 10.0 + t as f32).collect();
+        let dones: Vec<DoneFlag> =
+            (0..n - 1).map(|t| if t + 2 == n { DoneFlag::Terminated } else { DoneFlag::Running }).collect();
+        episodes.push(InMemoryEpisode {
+            id: format!("ep-{e:02}"),
+            frames,
+            transitions: EpisodeTransitions {
+                actions_discrete,
+                actions_continuous: Vec::new(),
+                rewards: Some(rewards),
+                dones: Some(dones),
+            },
+            meta_json: None,
+        });
+    }
+    Arc::new(InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] },
+        fps: 15.0,
+        resolution: [24, 16],
+        has_rewards: true,
+        has_dones: true,
+        episodes,
+    })
+}
+
+fn collect_epoch(loader: &SequenceLoader, epoch: u32) -> Vec<SequenceBatch> {
+    loader.epoch(epoch).map(|b| b.unwrap()).collect()
+}
+
+fn assert_batches_bit_exact(a: &[SequenceBatch], b: &[SequenceBatch], ctx: &str) {
+    assert_eq!(a.len(), b.len(), "{ctx}: batch count");
+    for (bi, (ba, bb)) in a.iter().zip(b.iter()).enumerate() {
+        assert_eq!(ba.shape, bb.shape, "{ctx} batch {bi} shape");
+        assert_eq!(ba.frames_u8, bb.frames_u8, "{ctx} batch {bi} frames_u8");
+        assert_eq!(ba.frames.len(), bb.frames.len(), "{ctx} batch {bi} frames len");
+        assert!(
+            ba.frames.iter().zip(&bb.frames).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{ctx} batch {bi} f32 bit mismatch"
+        );
+        assert_eq!(ba.actions_discrete, bb.actions_discrete, "{ctx} batch {bi} discrete actions");
+        assert_eq!(ba.actions_continuous, bb.actions_continuous, "{ctx} batch {bi} continuous actions");
+        assert_eq!(ba.rewards, bb.rewards, "{ctx} batch {bi} rewards");
+        assert_eq!(ba.dones, bb.dones, "{ctx} batch {bi} dones");
+        assert_eq!(ba.frame_mask, bb.frame_mask, "{ctx} batch {bi} frame_mask");
+        assert_eq!(ba.step_mask, bb.step_mask, "{ctx} batch {bi} step_mask");
+        assert_eq!(ba.meta, bb.meta, "{ctx} batch {bi} meta");
+    }
+}
+
+#[test]
+fn deterministic_bit_exact_across_worker_counts() {
+    let ds = make_dataset(&[8, 6, 10, 7]);
+    let aug = SequenceAugmentConfig {
+        hsv: [0.05, 0.3, 0.3],
+        flip_lr: 0.5,
+        flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 2, 1] }),
+    };
+    for (u8_frames, normalize) in [
+        (false, FrameNormalize::ZeroToOne),
+        (false, FrameNormalize::NegOneToOne),
+        (true, FrameNormalize::ZeroToOne),
+    ] {
+        let base_cfg = SequenceLoaderConfig {
+            batch_size: 4,
+            context_len: 3,
+            rollout_len: 2,
+            frame_stride: 1,
+            size: [24, 16],
+            resize_mode: ResizeMode::Stretch,
+            start_padding: StartPadding::RepeatFirst,
+            sampling: WindowSampling::AllWindows,
+            augment: Some(aug.clone()),
+            u8_frames,
+            normalize,
+            workers: 0,
+            shuffle: true,
+            drop_last: false,
+            seed: 12345,
+            prefetch_batches: 2,
+            cache: CacheMode::None,
+        };
+        let ref_loader = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
+        let ref_batches = collect_epoch(&ref_loader, 2);
+        assert!(!ref_batches.is_empty());
+
+        for workers in [1usize, 2, 4] {
+            let cfg = SequenceLoaderConfig { workers, ..base_cfg.clone() };
+            let loader = SequenceLoader::new(ds.clone(), cfg).unwrap();
+            let got = collect_epoch(&loader, 2);
+            assert_batches_bit_exact(
+                &ref_batches,
+                &got,
+                &format!("u8={u8_frames} norm={normalize:?} workers={workers}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn start_padding_modes_and_masks() {
+    let ds = make_dataset(&[6]);
+    let t_len = 5usize; // C=3, K=2
+    let plane = 24 * 16;
+
+    // 1. StartPadding::None -> only unpadded windows (c_last in 2..=3 => 2 windows).
+    let cfg_none = SequenceLoaderConfig {
+        batch_size: 8,
+        context_len: 3,
+        rollout_len: 2,
+        size: [24, 16],
+        start_padding: StartPadding::None,
+        shuffle: false,
+        workers: 0,
+        ..Default::default()
+    };
+    let loader_none = SequenceLoader::new(ds.clone(), cfg_none).unwrap();
+    assert_eq!(loader_none.windows_per_epoch(), 2);
+    let b_none = collect_epoch(&loader_none, 0).pop().unwrap();
+    assert!(b_none.frame_mask.iter().all(|&m| m == 1));
+    assert!(b_none.step_mask.iter().all(|&m| m == 1));
+    assert_eq!(b_none.meta[0].padded_prefix, 0);
+    assert_eq!(b_none.meta[0].start_frame, 0);
+
+    // 2. StartPadding::RepeatFirst -> c_last in 0..=3 => 4 windows; window 0 has 2 padded slots matching frame 0.
+    let cfg_rep = SequenceLoaderConfig {
+        batch_size: 8,
+        context_len: 3,
+        rollout_len: 2,
+        size: [24, 16],
+        start_padding: StartPadding::RepeatFirst,
+        u8_frames: true,
+        shuffle: false,
+        workers: 0,
+        ..Default::default()
+    };
+    let loader_rep = SequenceLoader::new(ds.clone(), cfg_rep).unwrap();
+    assert_eq!(loader_rep.windows_per_epoch(), 4);
+    let b_rep = collect_epoch(&loader_rep, 0).pop().unwrap();
+    assert_eq!(&b_rep.frame_mask[0..t_len], &[0, 0, 1, 1, 1]);
+    assert_eq!(&b_rep.step_mask[0..t_len - 1], &[0, 0, 1, 1]);
+    assert_eq!(b_rep.meta[0].padded_prefix, 2);
+    let f0_slice = &b_rep.frames_u8[2 * 3 * plane..3 * 3 * plane];
+    assert_eq!(&b_rep.frames_u8[0..3 * plane], f0_slice);
+    assert_eq!(&b_rep.frames_u8[3 * plane..2 * 3 * plane], f0_slice);
+
+    // 3. StartPadding::Zero -> padded prefix slots are strictly zeroed even with NegOneToOne!
+    let cfg_zero = SequenceLoaderConfig {
+        batch_size: 8,
+        context_len: 3,
+        rollout_len: 2,
+        size: [24, 16],
+        start_padding: StartPadding::Zero,
+        normalize: FrameNormalize::NegOneToOne,
+        shuffle: false,
+        workers: 0,
+        ..Default::default()
+    };
+    let loader_zero = SequenceLoader::new(ds.clone(), cfg_zero).unwrap();
+    let b_zero = collect_epoch(&loader_zero, 0).pop().unwrap();
+    assert_eq!(&b_zero.frame_mask[0..t_len], &[0, 0, 1, 1, 1]);
+    assert!(b_zero.frames[0..2 * 3 * plane].iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn never_crosses_episode_boundaries() {
+    let ds = make_dataset(&[5, 5, 5]);
+    let cfg = SequenceLoaderConfig {
+        batch_size: 4,
+        context_len: 2,
+        rollout_len: 2,
+        size: [24, 16],
+        start_padding: StartPadding::None,
+        u8_frames: true,
+        shuffle: false,
+        workers: 2,
+        ..Default::default()
+    };
+    let loader = SequenceLoader::new(ds.clone(), cfg).unwrap();
+    // Each 5-frame episode has 2 unpadded 4-frame windows => 6 total.
+    assert_eq!(loader.windows_per_epoch(), 6);
+    let plane = 24 * 16;
+    for batch in loader.epoch(0) {
+        let batch = batch.unwrap();
+        for (bi, m) in batch.meta.iter().enumerate() {
+            let expected_r = (m.episode_index * 40 + 10) as u8;
+            for k in 0..4 {
+                let off = (bi * 4 + k) * 3 * plane;
+                // Pixel at x=12, y=8 is outside the left stripe and encodes episode index in R channel.
+                let px_r = batch.frames_u8[off + 8 * 24 + 12];
+                assert_eq!(px_r, expected_r, "window leaked pixels from another episode");
+            }
+            for s in 0..3 {
+                let r = batch.rewards[bi * 3 + s];
+                let expected_base = (m.episode_index as f32) * 10.0;
+                assert!(
+                    r >= expected_base && r < expected_base + 5.0,
+                    "reward {r} leaked across episode boundary for ep {}",
+                    m.episode_index
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ram_cache_parity_and_early_drop_cleanup() {
+    let ds = make_dataset(&[9, 7, 11, 8]);
+    let base_cfg = SequenceLoaderConfig {
+        batch_size: 3,
+        context_len: 2,
+        rollout_len: 2,
+        size: [16, 16], // triggers resize so RamCache exercises resizing path
+        resize_mode: ResizeMode::Letterbox,
+        start_padding: StartPadding::RepeatFirst,
+        sampling: WindowSampling::UniformEpisodes,
+        workers: 2,
+        shuffle: true,
+        seed: 99,
+        cache: CacheMode::None,
+        ..Default::default()
+    };
+    let uncached = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
+    let cached =
+        SequenceLoader::new(ds.clone(), SequenceLoaderConfig { cache: CacheMode::Ram, ..base_cfg }).unwrap();
+    assert_eq!(cached.windows_per_epoch(), 4);
+    let a = collect_epoch(&uncached, 1);
+    let b = collect_epoch(&cached, 1);
+    assert_batches_bit_exact(&a, &b, "RamCache vs None");
+
+    // Early drop of a multi-worker iterator must stop and join all threads cleanly.
+    let big_cfg = SequenceLoaderConfig {
+        batch_size: 1,
+        context_len: 2,
+        rollout_len: 2,
+        size: [24, 16],
+        workers: 4,
+        prefetch_batches: 2,
+        ..Default::default()
+    };
+    let big = SequenceLoader::new(ds, big_cfg).unwrap();
+    for _ in 0..3 {
+        let mut it = big.epoch(0);
+        let first = it.next().unwrap().unwrap();
+        assert_eq!(first.len(), 1);
+        drop(it);
+    }
+}

@@ -1,0 +1,53 @@
+//! World-model data pipeline: packed `.fep` episode format, deterministic [`SequenceLoader`], IEEE-exact synthetic
+//! world environments (`arena`, `breakout`, `drive`), scripted policies, integrity checker, dataset statistics,
+//! episode-level splitting, tar packing, and IEEE-exact video & tracking metrics.
+
+pub mod augment;
+pub mod check;
+pub mod dataset;
+pub mod env;
+pub mod loader;
+pub mod manifest;
+pub mod metrics;
+pub mod pack;
+pub mod policy;
+pub mod ram_cache;
+pub mod shard;
+pub mod split;
+pub mod stats;
+pub mod synth;
+pub mod types;
+
+pub use augment::{FlipActionMap, ResizeMode, SequenceAugmentConfig, resize_frame};
+pub use check::{WorldCheckIssue, WorldCheckKind, WorldCheckOptions, WorldCheckReport, check_world};
+pub use dataset::{
+    EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset, WorldDataset,
+    WorldSplitDataset, open_world,
+};
+pub use env::{ENV_NAMES, EnvConfig, Environment, create_env};
+pub use loader::{
+    FrameNormalize, SequenceBatch, SequenceEpochIter, SequenceLoader, SequenceLoaderConfig, StartPadding,
+    WindowSampling,
+};
+pub use manifest::{
+    FrameCodec, WORLD_FORMAT_VERSION, WORLD_MANIFEST_FILE, WorldLocation, WorldManifest, WorldSplits,
+    WorldStorage, is_world_dataset, locate_world,
+};
+pub use metrics::{
+    EntityTrack, l1, mean_tracking_error, motion_delta_error, motion_delta_l1, mse, psnr, ssim,
+    track_entities_by_color, visibility_recall,
+};
+pub use pack::{pack_frames_to_fep, pack_world, packed_world_len};
+pub use policy::{Policy, PolicyKind, ScriptedPolicy, expert_action};
+pub use ram_cache::{WorldRamCache, world_ram_cache_bytes};
+pub use shard::{
+    EpisodeIndexEntry, EpisodeWrite, FEP_HEADER_SIZE, FEP_INDEX_ENTRY_SIZE, FEP_MAGIC, FEP_VERSION,
+    FepHeader, FepShard, FepWriter, ParsedEpisodeBlock, decode_frame_bytes, encode_frame,
+};
+pub use split::{WorldSplitConfig, WorldSplitIndices, split_episode_indices, split_world_dataset};
+pub use stats::{
+    ActionStats, ContinuousDimStats, DoneStats, EPISODE_LEN_EDGES, RewardStats, WorldDatasetStats,
+    WorldSplitStats, compute_split_stats, compute_world_stats, normalized_discrete_entropy,
+};
+pub use synth::{WorldSynthConfig, WrittenWorldDataset, write_world_synth};
+pub use types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, WindowMeta, event};
