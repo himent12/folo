@@ -1,4 +1,5 @@
-//! Layer normalisation ([`Tensor::layer_norm`]) and RMS normalisation ([`Tensor::rms_norm`]) over the last dim.
+//! Layer normalisation ([`Tensor::layer_norm`]), RMS normalisation ([`Tensor::rms_norm`]), and
+//! group normalisation ([`Tensor::group_norm`]).
 
 use smallvec::SmallVec;
 
@@ -44,6 +45,68 @@ impl Tensor {
     /// RMS normalisation over the last dimension `d`: `(x / sqrt(mean(x^2) + eps)) * weight`.
     pub fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> Result<Tensor> {
         self.norm_impl(weight, None, eps, false)
+    }
+
+    /// Group normalisation over an NCHW `[N, C, H, W]` tensor, normalising each group of `C / num_groups`
+    /// channels over `(C / num_groups, H, W)` and applying optional per-channel `weight` and `bias` (`[C]`).
+    pub fn group_norm(
+        &self,
+        num_groups: usize,
+        weight: Option<&Tensor>,
+        bias: Option<&Tensor>,
+        eps: f32,
+    ) -> Result<Tensor> {
+        let op = "group_norm";
+        self.check_float(op)?;
+        if self.rank() != 4 {
+            return Err(Error::invalid_shape(op, self.shape(), "expected NCHW (rank 4)"));
+        }
+        let d = self.dims();
+        let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
+        if num_groups == 0 {
+            return Err(Error::invalid_arg(op, "num_groups must be positive"));
+        }
+        if c == 0 {
+            return Err(Error::invalid_shape(op, self.shape(), "channel dimension must be non-zero"));
+        }
+        if !c.is_multiple_of(num_groups) {
+            return Err(Error::invalid_arg(
+                op,
+                format!("channels {c} must be divisible by num_groups {num_groups}"),
+            ));
+        }
+        if h == 0 || w == 0 {
+            return Err(Error::invalid_shape(op, self.shape(), "spatial dimensions must be non-zero"));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
+        }
+        for param in [weight, bias].into_iter().flatten() {
+            self.check_same_device(param, op)?;
+            if !(self.dtype() == DType::F16 && param.dtype() == DType::F32) {
+                param.check_float_like(self, op)?;
+            }
+            if param.dims() != [c] {
+                return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[c]), rhs: param.shape().clone() });
+            }
+        }
+        if self.dtype() == DType::F16 {
+            let x32 = self.to_dtype(DType::F32)?;
+            let w32 = weight.map(|t| t.to_dtype(DType::F32)).transpose()?;
+            let b32 = bias.map(|t| t.to_dtype(DType::F32)).transpose()?;
+            return x32.group_norm(num_groups, w32.as_ref(), b32.as_ref(), eps)?.to_dtype(DType::F16);
+        }
+        let group_size = (c / num_groups) * h * w;
+        let y =
+            self.reshape([n * num_groups, group_size])?.layer_norm(None, None, eps)?.reshape([n, c, h, w])?;
+        let y = match weight {
+            Some(wt) => y.mul(&wt.reshape([1, c, 1, 1])?)?,
+            None => y,
+        };
+        match bias {
+            Some(bt) => y.add(&bt.reshape([1, c, 1, 1])?),
+            None => Ok(y),
+        }
     }
 
     fn norm_impl(

@@ -120,6 +120,7 @@ pub(super) fn conv_act(act: Option<UnaryOp>) -> Option<GpuUnary> {
         Some(UnaryOp::Relu) => GpuUnary::Relu,
         Some(UnaryOp::Sigmoid) => GpuUnary::Sigmoid,
         Some(UnaryOp::Tanh) => GpuUnary::Tanh,
+        Some(UnaryOp::Gelu) => GpuUnary::Gelu,
         Some(UnaryOp::Hardswish) => GpuUnary::Hardswish,
         Some(UnaryOp::LeakyRelu(a)) => GpuUnary::LeakyRelu(a),
         Some(_) => return None,

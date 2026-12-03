@@ -39,6 +39,7 @@ forward_ops! {
         erf => UnaryOp::Erf, "Error function.";
         sigmoid => UnaryOp::Sigmoid, "`1 / (1 + e^-x)`.";
         silu => UnaryOp::Silu, "`x * sigmoid(x)`.";
+        gelu => UnaryOp::Gelu, "Gaussian error linear unit (tanh approximation).";
         relu => UnaryOp::Relu, "`max(x, 0)`.";
         hardswish => UnaryOp::Hardswish, "`x * relu6(x + 3) / 6`.";
         softplus => UnaryOp::Softplus, "`ln(1 + e^x)`, stable for large `|x|`.";

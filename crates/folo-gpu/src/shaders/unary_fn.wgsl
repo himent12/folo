@@ -22,8 +22,12 @@ fn unary4(op: u32, x: vec4<f32>, a: f32) -> vec4<f32> {
         case 9u: { return max(x, zero); }
         case 10u: { return tanh_safe(x); }
         case 11u: {
-            let inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
-            return 0.5 * x * (one + tanh_safe(inner));
+            let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0));
+            let inner = 0.7978845608028654 * (xc + 0.044715 * xc * xc * xc);
+            let raw = 0.5 * xc * (one + tanh_safe(inner));
+            let sat = select(zero, x, x >= zero);
+            let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+            return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, is_nan);
         }
         case 12u: { return select(x * a, x, x >= zero); }
         case 13u: { return x * clamp(x + 3.0, zero, vec4<f32>(6.0)) / 6.0; }

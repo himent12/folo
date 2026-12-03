@@ -34,12 +34,17 @@ pub(super) const LN1P_C2: f32 = 2.000_965_5e-1;
 pub(super) const LN1P_C3: f32 = 1.402_164e-1;
 pub(super) const LN1P_C4: f32 = 1.389_356_6e-1;
 
-/// Generate division-free non-FMA `ln`, `tanh`, `tanh_deriv`, and `softplus` for any backend op macro.
+pub(super) const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6;
+pub(super) const GELU_COEF: f32 = 0.044_715;
+pub(super) const GELU_COEF_3: f32 = 0.134_145;
+pub(super) const GELU_SAT_LIMIT: f32 = 10.0;
+
+/// Generate division-free non-FMA `ln`, `tanh`, `tanh_deriv`, `softplus`, `gelu`, and `gelu_deriv` for any backend op macro.
 macro_rules! define_log_tanh {
     (
         $v:ident, [$(#[$meta:meta])*],
         $exp_clamped:ident, $exp_neg_abs:ident, $recip_1_plus:ident,
-        $ln:ident, $tanh:ident, $tanh_deriv:ident, $softplus:ident
+        $ln:ident, $tanh:ident, $tanh_deriv:ident, $softplus:ident, $gelu:ident, $gelu_deriv:ident
     ) => {
         $(#[$meta])*
         pub(crate) fn $ln(x: $v!(ty)) -> $v!(ty) {
@@ -110,6 +115,41 @@ macro_rules! define_log_tanh {
             let ln1p_e = $v!(add u, $v!(mul u, $v!(mul z2, p)));
             $v!(select $v!(is_nan x), x, $v!(add $v!(max_b x, $v!(splat 0.0)), ln1p_e))
         }
+
+        $(#[$meta])*
+        pub(crate) fn $gelu(x: $v!(ty)) -> $v!(ty) {
+            use crate::cpu::elementwise::simd_log_tanh::*;
+            let (zero, half, one, lim) =
+                ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
+            let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
+            let x2 = $v!(mul xc, xc);
+            let x3 = $v!(mul x2, xc);
+            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), x3)));
+            let t = $tanh(u);
+            let raw = $v!(mul $v!(mul half, xc), $v!(add one, t));
+            let sat = $v!(select $v!(ge x, zero), x, zero);
+            let res = $v!(select $v!(ge $v!(abs x), lim), sat, raw);
+            $v!(select $v!(is_nan x), x, res)
+        }
+
+        $(#[$meta])*
+        pub(crate) fn $gelu_deriv(x: $v!(ty)) -> $v!(ty) {
+            use crate::cpu::elementwise::simd_log_tanh::*;
+            let (zero, half, one, lim) =
+                ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
+            let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
+            let x2 = $v!(mul xc, xc);
+            let x3 = $v!(mul x2, xc);
+            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), x3)));
+            let t = $tanh(u);
+            let sech2 = $tanh_deriv(u);
+            let du =
+                $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add one, $v!(mul $v!(splat GELU_COEF_3), x2)));
+            let raw = $v!(mul half, $v!(add $v!(add one, t), $v!(mul $v!(mul xc, sech2), du)));
+            let sat = $v!(select $v!(ge x, zero), one, zero);
+            let res = $v!(select $v!(ge $v!(abs x), lim), sat, raw);
+            $v!(select $v!(is_nan x), x, res)
+        }
     };
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -118,7 +158,7 @@ pub(super) use define_log_tanh;
 define_log_tanh!(
     scalar_v, [#[inline(always)]],
     exp_clamped_scalar, exp_neg_abs_scalar, recip_1_plus_scalar,
-    ln_scalar, tanh_scalar, tanh_deriv_scalar, softplus_scalar
+    ln_scalar, tanh_scalar, tanh_deriv_scalar, softplus_scalar, gelu_scalar, gelu_deriv_scalar
 );
 
 #[inline(always)]
@@ -130,14 +170,16 @@ pub(crate) fn log_bwd_scalar(x: f32, g: f32) -> f32 {
 define_log_tanh!(
     avx2_v, [#[target_feature(enable = "avx2")] #[inline]],
     exp_clamped8, exp_neg_abs8, recip_1_plus8,
-    ln8, tanh8, tanh_deriv8, softplus8
+    ln8, tanh8, tanh_deriv8, softplus8, gelu8, gelu_deriv8
 );
 
 define_unary_slice!(ln_slice, ln8, ln_scalar);
 define_unary_slice!(tanh_slice, tanh8, tanh_scalar);
 define_unary_slice!(softplus_slice, softplus8, softplus_scalar);
+define_unary_slice!(gelu_slice, gelu8, gelu_scalar);
 
 define_bwd_slice!(tanh_bwd_slice, tanh_bwd_broadcast_g, tanh_deriv8, tanh_deriv_scalar);
+define_bwd_slice!(gelu_bwd_slice, gelu_bwd_broadcast_g, gelu_deriv8, gelu_deriv_scalar);
 define_bwd_slice!(
     @raw log_bwd_slice, log_bwd_broadcast_g,
     |vx, vg| std::arch::x86_64::_mm256_div_ps(vg, vx),
@@ -146,3 +188,4 @@ define_bwd_slice!(
 );
 
 define_bias_inplace!(tanh_bias_inplace, has_avx2, "avx2", tanh8, tanh_scalar);
+define_bias_inplace!(gelu_bias_inplace, has_avx2, "avx2", gelu8, gelu_scalar);

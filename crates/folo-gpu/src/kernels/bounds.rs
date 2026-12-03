@@ -69,6 +69,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
+        "philox_rng" => spec.get_u32("MODE", 0) <= 1,
         _ => true,
     }
 }
@@ -185,6 +186,8 @@ mod tests {
             ("optim", sp!(MODE = 2, FLAG = true, NESTEROV = false, VEC4 = true)),
             ("unscale_check", sp!(VEC4 = true, sg)),
             ("muon_s8", sp!()),
+            ("philox_rng", sp!(MODE = 0)),
+            ("philox_rng", sp!(MODE = 1, f16)),
             ("unary", sp!(OP = 40)),
         ];
         let bad = [
@@ -259,6 +262,7 @@ mod tests {
             ("tal_topk", sp!(K = 65)),
             ("tal_targets", sp!(K = 10, K2 = 65536)),
             ("det_box", sp!(R = 33)),
+            ("philox_rng", sp!(MODE = 2)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {

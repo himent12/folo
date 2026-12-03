@@ -2,6 +2,7 @@
 
 mod convert;
 mod encode;
+mod extra;
 mod norm;
 mod ops;
 mod plan;

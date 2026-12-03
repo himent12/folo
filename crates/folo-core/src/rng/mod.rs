@@ -1,4 +1,7 @@
-//! Seeded, reproducible random numbers (xoshiro256++ seeded via SplitMix64).
+//! Seeded, reproducible random numbers (xoshiro256++ seeded via SplitMix64) and counter-based
+//! deterministic Philox-4x32-10 generation ([`philox`]).
+
+pub mod philox;
 
 /// A xoshiro256++ generator (not cryptographically secure).
 #[derive(Debug, Clone, PartialEq, Eq)]

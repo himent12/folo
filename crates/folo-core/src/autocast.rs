@@ -34,6 +34,12 @@ pub fn autocast_dtype() -> Option<DType> {
     AUTOCAST.with(Cell::get)
 }
 
+/// Run `f` with the active autocast dtype set to `dtype` on this thread.
+pub fn with_autocast<R>(dtype: Option<DType>, f: impl FnOnce() -> R) -> R {
+    let _g = autocast_as(dtype);
+    f()
+}
+
 impl Drop for AutocastGuard {
     fn drop(&mut self) {
         AUTOCAST.with(|a| a.set(self.prev));

@@ -480,6 +480,7 @@ pub(crate) fn bias_act_inplace(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) {
         Some(UnaryOp::Relu) => go(v, bias, |x| max_num(x, 0.0)),
         Some(UnaryOp::Sigmoid) => simd::sigmoid_bias_inplace(v, bias),
         Some(UnaryOp::Tanh) => simd_log_tanh::tanh_bias_inplace(v, bias),
+        Some(UnaryOp::Gelu) => simd_log_tanh::gelu_bias_inplace(v, bias),
         Some(UnaryOp::LeakyRelu(a)) => go(v, bias, |x| if x > 0.0 { x } else { a * x }),
         Some(UnaryOp::Hardswish) => go(v, bias, hardswish_scalar),
         Some(op) => {
@@ -546,6 +547,7 @@ pub(crate) fn unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Vec<f32> {
         Erf => map1(x, lx, erf),
         Sigmoid => map1_with(x, lx, simd::sigmoid_slice, simd::sigmoid_scalar),
         Silu => map1_with(x, lx, simd::silu_slice, simd::silu_scalar),
+        Gelu => map1_with(x, lx, simd_log_tanh::gelu_slice, simd_log_tanh::gelu_scalar),
         Relu => map1(x, lx, |v| max_num(v, 0.0)),
         LeakyRelu(a) => map1(x, lx, move |v| if v > 0.0 { v } else { a * v }),
         Hardswish => map1(x, lx, hardswish_scalar),
@@ -629,6 +631,11 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
         }),
         Sigmoid => bwd_s!(simd::sigmoid_bwd_slice, simd::sigmoid_bwd_broadcast_g, simd::sigmoid_deriv_scalar),
         Silu => bwd_s!(simd::silu_bwd_slice, simd::silu_bwd_broadcast_g, simd::silu_deriv_scalar),
+        Gelu => bwd_s!(
+            simd_log_tanh::gelu_bwd_slice,
+            simd_log_tanh::gelu_bwd_broadcast_g,
+            simd_log_tanh::gelu_deriv_scalar
+        ),
         Relu => map2(x, lx, g, lg, |x, g| if x > 0.0 { g } else { 0.0 }),
         LeakyRelu(a) => map2(x, lx, g, lg, move |x, g| if x > 0.0 { g } else { a * g }),
         Hardswish => map2(x, lx, g, lg, hardswish_bwd_scalar),

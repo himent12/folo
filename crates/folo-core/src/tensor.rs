@@ -192,6 +192,66 @@ impl Tensor {
         Self::make(Storage::Cpu(CpuStorage::F32(v)), shape)
     }
 
+    /// Deterministic Philox-4x32-10 uniform samples in `[lo, hi)` of `dtype` (`F32` or `F16`) on `device`.
+    pub fn rand_uniform_on(
+        shape: impl Into<Shape>,
+        lo: f32,
+        hi: f32,
+        dtype: DType,
+        device: Device,
+        rng: &mut Rng,
+    ) -> Result<Tensor> {
+        let op = "rand_uniform_on";
+        if !dtype.is_float() {
+            return Err(Error::UnsupportedDType { op, dtype });
+        }
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return Err(Error::invalid_arg(op, format!("bad range [{lo}, {hi})")));
+        }
+        let shape = shape.into();
+        let b = backend::backend(device)?;
+        let (key, offset) = (rng.next_u64(), rng.next_u64());
+        let s = match b.rand_uniform_philox(device, dtype, shape.numel(), lo, hi, key, offset) {
+            Ok(s) => s,
+            Err(Error::NotSupported { .. }) => {
+                let cpu = crate::rng::philox::cpu_rand_uniform(dtype, shape.numel(), lo, hi, key, offset)?;
+                b.upload(device, cpu.as_cpu(op)?)?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self::make(s, shape))
+    }
+
+    /// Deterministic Philox-4x32-10 normal samples `(mean, std)` of `dtype` (`F32` or `F16`) on `device`.
+    pub fn randn_on(
+        shape: impl Into<Shape>,
+        mean: f32,
+        std: f32,
+        dtype: DType,
+        device: Device,
+        rng: &mut Rng,
+    ) -> Result<Tensor> {
+        let op = "randn_on";
+        if !dtype.is_float() {
+            return Err(Error::UnsupportedDType { op, dtype });
+        }
+        if !mean.is_finite() || !std.is_finite() || std < 0.0 {
+            return Err(Error::invalid_arg(op, format!("bad normal params mean={mean}, std={std}")));
+        }
+        let shape = shape.into();
+        let b = backend::backend(device)?;
+        let (key, offset) = (rng.next_u64(), rng.next_u64());
+        let s = match b.rand_normal_philox(device, dtype, shape.numel(), mean, std, key, offset) {
+            Ok(s) => s,
+            Err(Error::NotSupported { .. }) => {
+                let cpu = crate::rng::philox::cpu_rand_normal(dtype, shape.numel(), mean, std, key, offset)?;
+                b.upload(device, cpu.as_cpu(op)?)?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self::make(s, shape))
+    }
+
     inline_getters! {
         "Identity used by [`Grads`]." pub fn id(&self) -> TensorId { self.0.id }
         "Logical shape." pub fn shape(&self) -> &Shape { self.0.layout.shape() }

@@ -531,3 +531,46 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     assert!(matches!(x32.layer_norm(Some(&wa), None, 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
     assert!(matches!(x32.rms_norm(Some(&wa), 1e-5), Err(folo_core::Error::DTypeMismatch { .. })));
 }
+
+#[test]
+fn group_norm_and_pixel_shuffle_match_cpu() {
+    let dev = dev!();
+    for &(n, c, h, w, g, seed) in
+        &[(2usize, 8usize, 4usize, 4usize, 4usize, 900u64), (2, 6, 3, 5, 3, 905), (1, 12, 4, 6, 1, 910)]
+    {
+        let x = randn(&[n, c, h, w], seed);
+        let wt = randn(&[c], seed + 1).add_scalar(1.0).unwrap();
+        let bi = randn(&[c], seed + 2);
+        check(dev, &[x.clone(), wt.clone(), bi.clone()], 2e-4, 2e-4, &format!("gn {c} g={g}"), |v| {
+            v[0].group_norm(g, Some(&v[1]), Some(&v[2]), 1e-5)
+        });
+        check_one(dev, &x, 2e-4, 2e-4, &format!("gn none {c} g={g}"), |t| t.group_norm(g, None, None, 1e-5));
+    }
+    let ps = randn(&[2, 12, 3, 4], 920);
+    check_one(dev, &ps, 0.0, 0.0, "pixel_shuffle", |t| t.pixel_shuffle(2));
+    check_one(dev, &randn(&[2, 3, 6, 4], 921), 0.0, 0.0, "pixel_unshuffle", |t| t.pixel_unshuffle(2));
+
+    if folo_core::backend::computes_f16(dev) {
+        let lift =
+            |t: &Tensor, dt: DType| t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let x_q = f16_round(&randn(&[2, 8, 4, 4], 930));
+        let (w_f32, b_f32) = (randn(&[8], 931).add_scalar(1.0).unwrap(), randn(&[8], 932));
+        let (x16, w32, b32) = (lift(&x_q, DType::F16), lift(&w_f32, DType::F32), lift(&b_f32, DType::F32));
+        let (x32, wr, br) = (lift(&x_q, DType::F32), lift(&w_f32, DType::F32), lift(&b_f32, DType::F32));
+        let (y16, y32) = (
+            x16.group_norm(4, Some(&w32), Some(&b32), 1e-5).unwrap(),
+            x32.group_norm(4, Some(&wr), Some(&br), 1e-5).unwrap(),
+        );
+        assert_eq!(y16.dtype(), DType::F16);
+        assert_close_t(&y16.to_dtype(DType::F32).unwrap(), &y32, 3e-3, 3e-3, "gn mixed f16 y");
+        let gu = f16_round(&randn(&[2, 8, 4, 4], 933)).to_device(dev).unwrap();
+        let (g16, g32) =
+            (y16.backward_with(&gu.to_dtype(DType::F16).unwrap()).unwrap(), y32.backward_with(&gu).unwrap());
+        assert_eq!(
+            (g16.get(&x16).unwrap().dtype(), g16.get(&w32).unwrap().dtype(), g16.get(&b32).unwrap().dtype(),),
+            (DType::F16, DType::F32, DType::F32)
+        );
+        assert_close_t(g16.get(&w32).unwrap(), g32.get(&wr).unwrap(), 1e-2, 5e-3, "gn mixed f16 dw");
+        assert_close_t(g16.get(&b32).unwrap(), g32.get(&br).unwrap(), 1e-2, 5e-3, "gn mixed f16 db");
+    }
+}

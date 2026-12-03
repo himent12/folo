@@ -87,6 +87,7 @@ fn unary_code(op: UnaryOp) -> Result<(u32, f32, f32)> {
         Ceil => (27, 0.0, 0.0),
         Round => (28, 0.0, 0.0),
         Sign => (29, 0.0, 0.0),
+        Gelu => (30, 0.0, 0.0),
         _ => return Err(GpuError::Unsupported("unary op")),
     })
 }
@@ -217,6 +218,15 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
             26 => (0, "return floor(x);"),
             27 => (0, "return ceil(x);"),
             28 => (H_SGN | H_ROUND, "return roundv(x);"),
+            29 => (H_SGN, "return sgn(x);"),
+            30 => (
+                H_ISNAN | H_TANH,
+                "let xc = clamp(x, V(-10.0), V(10.0));\n    \
+                 let u = V(0.7978845608028654) * (xc + V(0.044715) * xc * xc * xc);\n    \
+                 let raw = V(0.5) * xc * (V(1.0) + tanhv(u));\n    \
+                 let sat = select(V(0.0), x, x >= V(0.0));\n    \
+                 return select(select(raw, sat, abs(x) >= V(10.0)), x, isnanv(x));",
+            ),
             _ => (H_SGN, "return sgn(x);"),
         },
         2 => match op {
@@ -249,6 +259,21 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
             23 => (0, "return g / V(a);"),
             24 => (0, "return select(V(0.0), g, x >= V(a));"),
             25 => (0, "return select(V(0.0), g, x <= V(a));"),
+            30 => (
+                H_ISNAN | H_TANH,
+                "let xc = clamp(x, V(-10.0), V(10.0));\n    \
+                 let x2 = xc * xc;\n    \
+                 let u = V(0.7978845608028654) * (xc + V(0.044715) * x2 * xc);\n    \
+                 let t = tanhv(u);\n    \
+                 let e = exp(max(V(-2.0) * abs(u), V(-104.0)));\n    \
+                 let r = V(1.0) / (V(1.0) + e);\n    \
+                 let sech2 = min(V(4.0) * e * r * r, V(1.0));\n    \
+                 let du = V(0.7978845608028654) * (V(1.0) + V(0.134145) * x2);\n    \
+                 let raw = V(0.5) * (V(1.0) + t + xc * sech2 * du);\n    \
+                 let sat = select(V(0.0), V(1.0), x >= V(0.0));\n    \
+                 let d = select(select(raw, sat, abs(x) >= V(10.0)), x, isnanv(x));\n    \
+                 return g * d;",
+            ),
             _ => (0, "return V(0.0);"),
         },
         3 => match op {

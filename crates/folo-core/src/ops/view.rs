@@ -149,6 +149,69 @@ impl Tensor {
         }))
     }
 
+    /// Rearrange elements in an NCHW tensor of shape `[N, C * r * r, H, W]` to `[N, C, H * r, W * r]`.
+    pub fn pixel_shuffle(&self, upscale_factor: usize) -> Result<Tensor> {
+        let op = "pixel_shuffle";
+        if self.rank() != 4 {
+            return Err(Error::invalid_shape(op, self.shape(), "expected NCHW (rank 4)"));
+        }
+        if upscale_factor == 0 {
+            return Err(Error::invalid_arg(op, "upscale_factor must be positive"));
+        }
+        if upscale_factor == 1 {
+            return Ok(self.clone());
+        }
+        let d = self.dims();
+        let (n, c_in, h, w) = (d[0], d[1], d[2], d[3]);
+        let r2 = upscale_factor
+            .checked_mul(upscale_factor)
+            .ok_or_else(|| Error::invalid_arg(op, "upscale_factor^2 overflow"))?;
+        if !c_in.is_multiple_of(r2) {
+            return Err(Error::invalid_arg(
+                op,
+                format!("channels {c_in} must be divisible by upscale_factor^2 ({r2})"),
+            ));
+        }
+        let c = c_in / r2;
+        let oh =
+            h.checked_mul(upscale_factor).ok_or_else(|| Error::invalid_arg(op, "output height overflow"))?;
+        let ow =
+            w.checked_mul(upscale_factor).ok_or_else(|| Error::invalid_arg(op, "output width overflow"))?;
+        self.reshape([n, c, upscale_factor, upscale_factor, h, w])?
+            .permute([0, 1, 4, 2, 5, 3])?
+            .reshape([n, c, oh, ow])
+    }
+
+    /// Rearrange elements in an NCHW tensor of shape `[N, C, H * r, W * r]` to `[N, C * r * r, H, W]`.
+    pub fn pixel_unshuffle(&self, downscale_factor: usize) -> Result<Tensor> {
+        let op = "pixel_unshuffle";
+        if self.rank() != 4 {
+            return Err(Error::invalid_shape(op, self.shape(), "expected NCHW (rank 4)"));
+        }
+        if downscale_factor == 0 {
+            return Err(Error::invalid_arg(op, "downscale_factor must be positive"));
+        }
+        if downscale_factor == 1 {
+            return Ok(self.clone());
+        }
+        let d = self.dims();
+        let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
+        if !h.is_multiple_of(downscale_factor) || !w.is_multiple_of(downscale_factor) {
+            return Err(Error::invalid_arg(
+                op,
+                format!("spatial size {h}x{w} must be divisible by downscale_factor {downscale_factor}"),
+            ));
+        }
+        let r2 = downscale_factor
+            .checked_mul(downscale_factor)
+            .ok_or_else(|| Error::invalid_arg(op, "downscale_factor^2 overflow"))?;
+        let oc = c.checked_mul(r2).ok_or_else(|| Error::invalid_arg(op, "output channels overflow"))?;
+        let (oh, ow) = (h / downscale_factor, w / downscale_factor);
+        self.reshape([n, c, oh, downscale_factor, ow, downscale_factor])?
+            .permute([0, 1, 3, 5, 2, 4])?
+            .reshape([n, oc, oh, ow])
+    }
+
     pub(crate) fn with_broadcast<R>(
         &self,
         other: &Tensor,

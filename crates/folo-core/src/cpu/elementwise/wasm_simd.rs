@@ -96,7 +96,7 @@ define_exp_silu!(
 define_log_tanh!(
     wasm_v, [#[inline(always)]],
     exp_clamped4, exp_neg_abs4, recip_1_plus4,
-    ln4, tanh4, tanh_deriv4, softplus4
+    ln4, tanh4, tanh_deriv4, softplus4, gelu4, gelu_deriv4
 );
 
 // ---------------------------------------------------------------------------
@@ -249,15 +249,17 @@ macro_rules! wasm_exports {
 wasm_exports!(
     unary:
         exp_slice => exp4, sigmoid_slice => sigmoid4, silu_slice => silu4,
-        ln_slice => ln4, tanh_slice => tanh4, softplus_slice => softplus4;
+        ln_slice => ln4, tanh_slice => tanh4, softplus_slice => softplus4, gelu_slice => gelu4;
     bwd:
         exp_bwd_slice, exp_bwd_broadcast_g => exp4,
         sigmoid_bwd_slice, sigmoid_bwd_broadcast_g => sigmoid_deriv4,
         silu_bwd_slice, silu_bwd_broadcast_g => silu_deriv4,
         softplus_bwd_slice, softplus_bwd_broadcast_g => sigmoid4,
-        tanh_bwd_slice, tanh_bwd_broadcast_g => tanh_deriv4;
+        tanh_bwd_slice, tanh_bwd_broadcast_g => tanh_deriv4,
+        gelu_bwd_slice, gelu_bwd_broadcast_g => gelu_deriv4;
     bias:
-        silu_bias_inplace => silu4, sigmoid_bias_inplace => sigmoid4, tanh_bias_inplace => tanh4,
+        silu_bias_inplace => silu4, sigmoid_bias_inplace => sigmoid4,
+        tanh_bias_inplace => tanh4, gelu_bias_inplace => gelu4,
 );
 
 pub(super) fn log_bwd_slice(x: &[f32], g: &[f32], out: &mut [f32]) {

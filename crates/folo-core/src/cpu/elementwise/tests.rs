@@ -96,6 +96,7 @@ fn silu_and_sigmoid_bias_do_not_depend_on_segment_boundaries() {
         (UnaryOp::Silu, simd::silu_epilogue_scalar as fn(f32) -> f32),
         (UnaryOp::Sigmoid, simd::sigmoid_scalar),
         (UnaryOp::Tanh, simd_log_tanh::tanh_scalar),
+        (UnaryOp::Gelu, simd_log_tanh::gelu_scalar),
     ] {
         check_bias_segments(&xs, Some(op), 0.25, 20, |x| scalar(x + 0.25));
     }
@@ -333,7 +334,15 @@ fn vectorized_ops_match_across_strided_and_broadcast_layouts() {
     let (x_contig, g_contig) = (copy_strided(&x_data, &l_unit), copy_strided(&g_data, &l_unit));
     let (x_row_contig, g_row_contig) = (copy_strided(&x_data, &l_row_bc), copy_strided(&g_data, &l_row_bc));
 
-    let ops = [UnaryOp::Exp, UnaryOp::Log, UnaryOp::Tanh, UnaryOp::Sigmoid, UnaryOp::Silu, UnaryOp::Softplus];
+    let ops = [
+        UnaryOp::Exp,
+        UnaryOp::Log,
+        UnaryOp::Tanh,
+        UnaryOp::Sigmoid,
+        UnaryOp::Silu,
+        UnaryOp::Gelu,
+        UnaryOp::Softplus,
+    ];
     for op in ops {
         let ref_y = unary(op, &x_contig, &l_c);
         assert_bits_eq(&unary(op, &x_data, &l_unit), &ref_y, &format!("unary {op:?} unit"));
@@ -562,6 +571,76 @@ fn log_tanh_softplus_simd_accuracy_and_edges() {
         (simd_log_tanh::softplus_scalar(f32::INFINITY), simd_log_tanh::softplus_scalar(f32::NEG_INFINITY)),
         (f32::INFINITY, 0.0)
     );
+
+    let (mut y_ge, mut b_ge, mut b_ge_bc) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    simd_log_tanh::gelu_slice(&xs, &mut y_ge);
+    simd_log_tanh::gelu_bwd_slice(&xs, &gs, &mut b_ge);
+    simd_log_tanh::gelu_bwd_broadcast_g(&xs, 1.25, &mut b_ge_bc);
+    let k64 = (2.0f64 / std::f64::consts::PI).sqrt();
+    for i in 0..n {
+        let (x, g) = (xs[i], gs[i]);
+        assert_eq!(y_ge[i].to_bits(), simd_log_tanh::gelu_scalar(x).to_bits(), "gelu bits at {x}");
+        assert_same_val(b_ge[i], g * simd_log_tanh::gelu_deriv_scalar(x), "gelu_bwd");
+        assert_same_val(b_ge_bc[i], 1.25 * simd_log_tanh::gelu_deriv_scalar(x), "gelu_bwd_bc");
+        if x.is_nan() {
+            assert_eq!(y_ge[i].to_bits(), x.to_bits());
+            assert!(b_ge[i].is_nan());
+            continue;
+        }
+        let x64 = x as f64;
+        let want_ge = if x64.abs() >= 10.0 {
+            if x64 >= 0.0 { x64 } else { 0.0 }
+        } else {
+            0.5 * x64 * (1.0 + (k64 * (x64 + 0.044_715 * x64 * x64 * x64)).tanh())
+        };
+        if want_ge.is_infinite() {
+            assert_eq!(y_ge[i], f32::INFINITY);
+        } else {
+            assert!(
+                (y_ge[i] as f64 - want_ge).abs() <= 2e-6 * want_ge.abs() + 2e-6,
+                "gelu({x}) = {}, want {want_ge}",
+                y_ge[i]
+            );
+        }
+        if g.is_finite() {
+            let want_d = if x64.abs() >= 10.0 {
+                if x64 >= 0.0 { 1.0 } else { 0.0 }
+            } else {
+                let u = k64 * (x64 + 0.044_715 * x64 * x64 * x64);
+                let t = u.tanh();
+                let sech2 = 1.0 - t * t;
+                let du = k64 * (1.0 + 3.0 * 0.044_715 * x64 * x64);
+                0.5 * (1.0 + t + x64 * sech2 * du)
+            };
+            let want_gb = g as f64 * want_d;
+            assert!(
+                (b_ge[i] as f64 - want_gb).abs() <= 4e-6 * (g as f64).abs().max(1.0),
+                "gelu_bwd({x}, {g}) = {}, want {want_gb}",
+                b_ge[i]
+            );
+        }
+    }
+    assert_eq!(simd_log_tanh::gelu_scalar(0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(simd_log_tanh::gelu_scalar(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(
+        (
+            simd_log_tanh::gelu_scalar(20.0),
+            simd_log_tanh::gelu_scalar(-20.0),
+            simd_log_tanh::gelu_scalar(f32::INFINITY),
+            simd_log_tanh::gelu_scalar(f32::NEG_INFINITY),
+        ),
+        (20.0, 0.0, f32::INFINITY, 0.0)
+    );
+    assert_eq!(
+        (
+            simd_log_tanh::gelu_deriv_scalar(20.0),
+            simd_log_tanh::gelu_deriv_scalar(-20.0),
+            simd_log_tanh::gelu_deriv_scalar(f32::INFINITY),
+            simd_log_tanh::gelu_deriv_scalar(f32::NEG_INFINITY),
+        ),
+        (1.0, 0.0, 1.0, 0.0)
+    );
+    assert!(simd_log_tanh::gelu_deriv_scalar(f32::NAN).is_nan());
 }
 
 #[test]

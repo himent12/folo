@@ -22,8 +22,8 @@ pub fn is_grad_enabled() -> bool {
     GRAD_ENABLED.with(Cell::get)
 }
 
-/// RAII guard returned by [`no_grad`]; restores the previous grad mode when dropped (per-thread, `!Send`).
-#[must_use = "grad recording is disabled only while the guard is alive"]
+/// RAII guard returned by [`no_grad`] or [`enable_grad`]; restores the previous grad mode when dropped (per-thread, `!Send`).
+#[must_use = "grad mode is changed only while the guard is alive"]
 pub struct NoGradGuard {
     prev: bool,
     _not_send: PhantomData<*const ()>,
@@ -41,6 +41,11 @@ pub fn no_grad() -> NoGradGuard {
     grad_mode(false)
 }
 
+/// Enable graph recording on this thread until the returned guard is dropped.
+pub fn enable_grad() -> NoGradGuard {
+    grad_mode(true)
+}
+
 pub(crate) fn grad_mode(enabled: bool) -> NoGradGuard {
     NoGradGuard { prev: GRAD_ENABLED.with(|g| g.replace(enabled)), _not_send: PhantomData }
 }
@@ -48,6 +53,12 @@ pub(crate) fn grad_mode(enabled: bool) -> NoGradGuard {
 /// Run `f` with grad recording disabled.
 pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
+    f()
+}
+
+/// Run `f` with grad recording enabled.
+pub fn with_grad<R>(f: impl FnOnce() -> R) -> R {
+    let _g = enable_grad();
     f()
 }
 
