@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::task::TaskKind;
 use super::{ensure_err, parse_json, to_json};
 use crate::{Error, Result};
 
@@ -13,6 +14,49 @@ pub const FORMAT_VERSION: &str = "1";
 /// Keys only checkpoints carry. Dropped when metadata is reused for a weights file.
 pub(crate) const CHECKPOINT_KEYS: [&str; 8] =
     ["folo.train", "folo.optim", "folo.sched", "folo.ema", "folo.rng", "folo.epoch", "folo.best", "folo.amp"];
+
+pub(super) fn parse_format(extra: &mut BTreeMap<String, String>) -> Result<()> {
+    let format = extra.remove("folo.format").ok_or_else(|| {
+        Error::Metadata(
+            "no `folo.format`: this is a plain safetensors file; load it with ModelFile::import \
+             (`folo import --config <json> --classes <json>`), supplying the config and class names"
+                .into(),
+        )
+    })?;
+    ensure_err!(
+        format.split('.').next() == Some(FORMAT_VERSION),
+        Metadata,
+        "folo.format `{format}` is not supported (this reader reads version {FORMAT_VERSION})"
+    );
+    Ok(())
+}
+
+pub(super) fn parse_kind(extra: &mut BTreeMap<String, String>) -> Result<FileKind> {
+    let raw = extra
+        .remove("folo.kind")
+        .ok_or_else(|| Error::Metadata("missing required key `folo.kind`".into()))?;
+    match raw.as_str() {
+        "weights" => Ok(FileKind::Weights),
+        "checkpoint" => Ok(FileKind::Checkpoint),
+        k => Err(Error::Metadata(format!("unknown folo.kind `{k}`"))),
+    }
+}
+
+pub(super) fn parse_fused(extra: &mut BTreeMap<String, String>) -> Result<bool> {
+    match extra.remove("folo.fused").as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(v) => Err(Error::Metadata(format!("folo.fused must be \"true\" or \"false\", got `{v}`"))),
+    }
+}
+
+pub(super) fn parse_dtype(extra: &mut BTreeMap<String, String>) -> Result<FloatDType> {
+    match extra.remove("folo.dtype").as_deref() {
+        None | Some("F32") => Ok(FloatDType::F32),
+        Some("F16") => Ok(FloatDType::F16),
+        Some(v) => Err(Error::Metadata(format!("folo.dtype must be F32 or F16, got `{v}`"))),
+    }
+}
 
 /// `folo.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,7 +394,7 @@ impl Metadata {
         Ok(m)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.config.validate()?;
         ensure_err!(
             self.config.num_classes == self.classes.len(),
@@ -360,49 +404,40 @@ impl Metadata {
             self.classes.len()
         );
         ensure_err!(self.imgsz > 0, Metadata, "folo.imgsz must be positive");
+        if let Some(task) = self.extra.get("folo.task") {
+            let parsed = TaskKind::parse(task)?;
+            ensure_err!(
+                parsed.is_detect(),
+                Metadata,
+                "folo.task is `{task}`, not a detection model; use CustomMetadata / FoloFile instead"
+            );
+        }
         Ok(())
     }
 
     /// Parse and validate a `__metadata__` map.
     pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self> {
         let mut extra = map.clone();
-        let format = extra.remove("folo.format").ok_or_else(|| {
-            Error::Metadata(
-                "no `folo.format`: this is a plain safetensors file; load it with ModelFile::import \
-                 (`folo import --config <json> --classes <json>`), supplying the config and class names"
-                    .into(),
-            )
-        })?;
-        ensure_err!(
-            format.split('.').next() == Some(FORMAT_VERSION),
-            Metadata,
-            "folo.format `{format}` is not supported (this reader reads version {FORMAT_VERSION})"
-        );
+        parse_format(&mut extra)?;
+        if let Some(raw_task) = extra.remove("folo.task") {
+            let task = TaskKind::parse(&raw_task)?;
+            ensure_err!(
+                task.is_detect(),
+                Metadata,
+                "folo.task is `{task}`, not a detection model; open it with FoloFile instead of ModelFile"
+            );
+        }
+        let kind = parse_kind(&mut extra)?;
         let mut req =
             |k: &str| extra.remove(k).ok_or_else(|| Error::Metadata(format!("missing required key `{k}`")));
-        let kind = match req("folo.kind")?.as_str() {
-            "weights" => FileKind::Weights,
-            "checkpoint" => FileKind::Checkpoint,
-            k => return Err(Error::Metadata(format!("unknown folo.kind `{k}`"))),
-        };
         let arch = req("folo.arch")?;
         let config = parse_json("folo.config", &req("folo.config")?)?;
         let classes = parse_json("folo.classes", &req("folo.classes")?)?;
         let imgsz = req("folo.imgsz")?
             .parse()
             .map_err(|_| Error::Metadata("folo.imgsz is not a positive integer".into()))?;
-        let fused = match extra.remove("folo.fused").as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(v) => {
-                return Err(Error::Metadata(format!("folo.fused must be \"true\" or \"false\", got `{v}`")));
-            }
-        };
-        let dtype = match extra.remove("folo.dtype").as_deref() {
-            None | Some("F32") => FloatDType::F32,
-            Some("F16") => FloatDType::F16,
-            Some(v) => return Err(Error::Metadata(format!("folo.dtype must be F32 or F16, got `{v}`"))),
-        };
+        let fused = parse_fused(&mut extra)?;
+        let dtype = parse_dtype(&mut extra)?;
         let metrics = extra.remove("folo.metrics").map(|s| parse_json("folo.metrics", &s)).transpose()?;
         let (created, version) = (extra.remove("folo.created"), extra.remove("folo.version"));
         let m = Self { kind, arch, config, classes, imgsz, fused, dtype, metrics, created, version, extra };
@@ -413,6 +448,7 @@ impl Metadata {
     /// The `__metadata__` map to write.
     pub fn to_map(&self) -> BTreeMap<String, String> {
         let mut m = self.extra.clone();
+        m.remove("folo.task");
         m.extend([
             ("folo.format".into(), FORMAT_VERSION.into()),
             ("folo.kind".into(), self.kind.as_str().into()),

@@ -3,6 +3,7 @@
 mod checkpoint;
 mod format;
 mod musgd_resume;
+mod world_format;
 
 use std::collections::BTreeMap;
 use std::path::Path;

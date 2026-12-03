@@ -1,4 +1,5 @@
-//! [`ModelFile`]: an opened `.folo` file, its namespaces, and the loading rules of docs/FORMAT.md.
+//! [`FoloFile`] and [`ModelFile`]: opened `.folo` files, their namespaces, and the loading rules of
+//! docs/FORMAT.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -9,6 +10,7 @@ use super::checkpoint::{self, CheckpointMeta};
 use super::ensure_err;
 use super::meta::{FileKind, Metadata};
 use super::safetensors::{Container, FileDType, TensorInfo, decode};
+use super::task::{CustomMetadata, FileMetadata, TaskKind};
 use crate::module::Module;
 use crate::{Error, Result};
 
@@ -169,17 +171,17 @@ impl std::ops::Deref for Bytes {
     }
 }
 
-/// An opened, validated `.folo` file (tensors decoded on demand; drop before replacing on Windows).
-pub struct ModelFile {
+/// An opened, validated `.folo` file for any task (tensors decoded on demand; drop before replacing on Windows).
+pub struct FoloFile {
     bytes: Bytes,
     container: Container,
-    meta: Metadata,
+    meta: FileMetadata,
     index: HashMap<String, usize>,
     warnings: Vec<String>,
     checkpoint: Option<CheckpointMeta>,
 }
 
-impl ModelFile {
+impl FoloFile {
     /// Open `path`, memory-mapping it (falling back to reading into memory).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -198,20 +200,21 @@ impl ModelFile {
     }
 
     /// Import a plain safetensors file with caller-supplied `weights` metadata.
-    pub fn import(bytes: Vec<u8>, meta: Metadata) -> Result<Self> {
+    pub fn import(bytes: Vec<u8>, meta: FileMetadata) -> Result<Self> {
+        meta.validate()?;
         ensure_err!(
-            meta.kind == FileKind::Weights,
+            meta.kind() == FileKind::Weights,
             Metadata,
             "import produces a weights file; folo.kind must be `weights`"
         );
         Self::from_parts(Bytes::Owned(bytes), Some(meta))
     }
 
-    fn from_parts(bytes: Bytes, imported: Option<Metadata>) -> Result<Self> {
+    fn from_parts(bytes: Bytes, imported: Option<FileMetadata>) -> Result<Self> {
         let container = Container::parse(&bytes)?;
         let meta = match imported {
             Some(m) => m,
-            None => Metadata::from_map(container.metadata.as_ref().unwrap_or(&BTreeMap::new()))?,
+            None => FileMetadata::from_map(container.metadata.as_ref().unwrap_or(&BTreeMap::new()))?,
         };
         let (mut warnings, mut non_model) = (Vec::new(), Vec::new());
         let mut index = HashMap::with_capacity(container.tensors.len());
@@ -227,17 +230,17 @@ impl ModelFile {
                     );
                     ensure_err!(
                         !t.dtype.to_core().is_some_and(DType::is_float)
-                            || t.dtype.to_core() == Some(meta.dtype.core()),
+                            || t.dtype.to_core() == Some(meta.dtype().core()),
                         Metadata,
                         "tensor `{}` is {}, but folo.dtype is {}",
                         t.name,
                         t.dtype.as_str(),
-                        meta.dtype.as_str()
+                        meta.dtype().as_str()
                     );
                 }
                 Namespace::Ema | Namespace::Optim | Namespace::Sched => {
                     ensure_err!(t.name.contains('.'), Metadata, "invalid tensor name `{}`", t.name);
-                    if meta.kind == FileKind::Weights {
+                    if meta.kind() == FileKind::Weights {
                         non_model.push(t.name.as_str());
                     }
                 }
@@ -251,15 +254,41 @@ impl ModelFile {
             non_model.join(", ")
         );
         let mut file = Self { bytes, container, meta, index, warnings, checkpoint: None };
-        if file.meta.kind == FileKind::Checkpoint {
+        if file.meta.kind() == FileKind::Checkpoint {
             file.checkpoint = Some(checkpoint::validate(&file)?);
         }
         Ok(file)
     }
 
-    /// The metadata.
-    pub fn metadata(&self) -> &Metadata {
+    /// Task-agnostic metadata (`Detect` or `Custom`).
+    pub fn file_metadata(&self) -> &FileMetadata {
         &self.meta
+    }
+
+    /// The file's task (`TaskKind::Detect` for detection models).
+    pub fn task(&self) -> TaskKind {
+        self.meta.task()
+    }
+
+    /// Detection metadata, if this is a detection file.
+    pub fn as_detect_metadata(&self) -> Option<&Metadata> {
+        self.meta.as_detect()
+    }
+
+    /// Custom task metadata, if this is a non-detection file.
+    pub fn as_custom_metadata(&self) -> Option<&CustomMetadata> {
+        self.meta.as_custom()
+    }
+
+    /// Convert into a detection [`ModelFile`], rejecting non-detection files with `Error::Metadata`.
+    pub fn into_model_file(self) -> Result<ModelFile> {
+        match &self.meta {
+            FileMetadata::Detect(_) => Ok(ModelFile(self)),
+            FileMetadata::Custom(c) => Err(Error::Metadata(format!(
+                "folo.task is `{}`, not a detection model; open it with FoloFile instead of ModelFile",
+                c.task
+            ))),
+        }
     }
 
     /// Parsed checkpoint contracts (`None` for a weights file).
@@ -334,7 +363,7 @@ impl ModelFile {
     /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.
     pub fn load(&self, model: &dyn Module, opts: &LoadOptions) -> Result<LoadReport> {
         ensure_err!(
-            !(self.meta.fused && opts.purpose == Purpose::Training),
+            !(self.meta.fused() && opts.purpose == Purpose::Training),
             Load,
             "this file has fused Conv+BN weights (folo.fused = \"true\"), which can only be loaded for \
              inference; load an unfused weights file or a checkpoint to train"
@@ -343,15 +372,29 @@ impl ModelFile {
             if opts.purpose == Purpose::Inference && self.has_ema() { Source::Ema } else { Source::Model };
         let file_names = self.source_names(source);
         let by_name: HashMap<&str, &str> = file_names.iter().map(|(m, f)| (m.as_str(), *f)).collect();
-        let classes_differ = opts.classes.as_ref().is_some_and(|c| *c != self.meta.classes);
-        ensure_err!(
-            !(opts.strict && classes_differ),
-            Load,
-            "the file's classes {:?} differ from the model's {:?}; use partial loading (strict: false) to \
-             transfer the other weights",
-            self.meta.classes,
-            opts.classes.as_ref().expect("checked")
-        );
+        let classes_differ = match &self.meta {
+            FileMetadata::Detect(m) => {
+                let differ = opts.classes.as_ref().is_some_and(|c| *c != m.classes);
+                ensure_err!(
+                    !(opts.strict && differ),
+                    Load,
+                    "the file's classes {:?} differ from the model's {:?}; use partial loading (strict: false) to \
+                     transfer the other weights",
+                    m.classes,
+                    opts.classes.as_ref().expect("checked")
+                );
+                differ
+            }
+            FileMetadata::Custom(c) => {
+                ensure_err!(
+                    opts.classes.is_none(),
+                    Load,
+                    "class-list checking is only valid for detection files, but this file has folo.task = `{}`",
+                    c.task
+                );
+                false
+            }
+        };
 
         let targets = model.named_tensors();
         let (mut model_names, mut plan, mut skipped, mut absent, mut problems) =
@@ -407,6 +450,83 @@ impl ModelFile {
         let missing =
             targets.iter().filter(|t| !done.contains(t.name.as_str())).map(|t| t.name.clone()).collect();
         Ok(LoadReport { source, loaded, skipped, missing })
+    }
+}
+
+/// An opened, validated detection `.folo` file (tensors decoded on demand; drop before replacing on Windows).
+pub struct ModelFile(pub(super) FoloFile);
+
+impl ModelFile {
+    /// Open `path`, memory-mapping it (falling back to reading into memory).
+    ///
+    /// Rejects non-detection `.folo` files (`folo.task != "detect"`).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        FoloFile::open(path)?.into_model_file()
+    }
+
+    /// Parse an in-memory detection `.folo` file.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        FoloFile::from_bytes(bytes)?.into_model_file()
+    }
+
+    /// Import a plain safetensors file with caller-supplied detection `weights` metadata.
+    pub fn import(bytes: Vec<u8>, meta: Metadata) -> Result<Self> {
+        FoloFile::import(bytes, FileMetadata::Detect(meta))?.into_model_file()
+    }
+
+    /// Borrow the underlying task-agnostic [`FoloFile`].
+    pub fn as_folo_file(&self) -> &FoloFile {
+        &self.0
+    }
+
+    /// Unwrap into the underlying [`FoloFile`].
+    pub fn into_folo_file(self) -> FoloFile {
+        self.0
+    }
+
+    /// The detection metadata.
+    pub fn metadata(&self) -> &Metadata {
+        self.0.as_detect_metadata().expect("ModelFile always wraps Detect metadata")
+    }
+
+    /// Parsed checkpoint contracts (`None` for a weights file).
+    pub fn checkpoint(&self) -> Option<&CheckpointMeta> {
+        self.0.checkpoint()
+    }
+
+    /// Warnings from opening (ignored reserved tensors).
+    pub fn warnings(&self) -> &[String] {
+        self.0.warnings()
+    }
+
+    /// Every tensor entry, in header order.
+    pub fn tensor_infos(&self) -> &[TensorInfo] {
+        self.0.tensor_infos()
+    }
+
+    /// Entry of `name`.
+    pub fn info(&self, name: &str) -> Option<&TensorInfo> {
+        self.0.info(name)
+    }
+
+    /// Full names in namespace `ns`, sorted.
+    pub fn names(&self, ns: Namespace) -> Vec<&str> {
+        self.0.names(ns)
+    }
+
+    /// True if the file has `ema.*` model tensors.
+    pub fn has_ema(&self) -> bool {
+        self.0.has_ema()
+    }
+
+    /// Decode a tensor (CPU).
+    pub fn tensor(&self, name: &str) -> Result<Tensor> {
+        self.0.tensor(name)
+    }
+
+    /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.
+    pub fn load(&self, model: &dyn Module, opts: &LoadOptions) -> Result<LoadReport> {
+        self.0.load(model, opts)
     }
 }
 

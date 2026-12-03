@@ -7,9 +7,10 @@ use std::path::Path;
 use folo_core::{DType, Tensor};
 
 use super::checkpoint::FileContents;
-use super::file::{LoadOptions, ModelFile, Purpose, Source};
+use super::file::{FoloFile, LoadOptions, ModelFile, Purpose, Source};
 use super::meta::{FileKind, FloatDType, Metadata};
 use super::safetensors;
+use super::task::FileMetadata;
 use crate::module::Module;
 use crate::{Error, Result, fuse_conv_bn};
 
@@ -70,17 +71,29 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
 
 /// Write a weights file: `meta` (kind forced to `weights`, checkpoint keys dropped) and every tensor of `model`.
 pub fn save_weights(path: impl AsRef<Path>, meta: &Metadata, model: &dyn Module) -> Result<()> {
-    let (m, tensors) = weights_contents(meta, model)?;
+    save_weights_any(path, &FileMetadata::Detect(meta.clone()), model)
+}
+
+/// Write a weights file for any task: `meta` (kind forced to `weights`, checkpoint keys dropped) and every
+/// tensor of `model`.
+pub fn save_weights_any(path: impl AsRef<Path>, meta: &FileMetadata, model: &dyn Module) -> Result<()> {
+    let (m, tensors) = weights_contents_any(meta, model)?;
     safetensors::write_file(path.as_ref(), Some(&m), &tensors)
 }
 
 /// [`save_weights`] to a writer.
 pub fn write_weights(w: &mut dyn Write, meta: &Metadata, model: &dyn Module) -> Result<()> {
-    let (m, tensors) = weights_contents(meta, model)?;
+    write_weights_any(w, &FileMetadata::Detect(meta.clone()), model)
+}
+
+/// [`save_weights_any`] to a writer.
+pub fn write_weights_any(w: &mut dyn Write, meta: &FileMetadata, model: &dyn Module) -> Result<()> {
+    let (m, tensors) = weights_contents_any(meta, model)?;
     safetensors::write(w, Some(&m), &tensors)
 }
 
-fn weights_contents(meta: &Metadata, model: &dyn Module) -> Result<FileContents> {
+fn weights_contents_any(meta: &FileMetadata, model: &dyn Module) -> Result<FileContents> {
+    meta.validate()?;
     let tensors: Vec<(String, Tensor)> =
         model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     let mut seen = None;
@@ -96,7 +109,7 @@ fn weights_contents(meta: &Metadata, model: &dyn Module) -> Result<FileContents>
         seen = Some(d);
     }
     let mut m = meta.for_weights();
-    m.dtype = seen.unwrap_or(FloatDType::F32);
+    m.set_dtype(seen.unwrap_or(FloatDType::F32));
     Ok((m.to_map(), tensors))
 }
 
@@ -107,7 +120,22 @@ pub fn export_tensors(
     tensors: Vec<(String, Tensor)>,
     dtype: FloatDType,
 ) -> Result<()> {
-    let (m, tensors) = export_contents(meta, tensors, dtype)?;
+    export_tensors_any(path, &FileMetadata::Detect(meta.clone()), tensors, dtype, true)
+}
+
+/// Export a named tensor set for any task: optionally fuse Conv+BN in `F32` (when `fuse` is `true` and the
+/// file is not already fused), cast floats to `dtype`, and write a `weights` file.
+///
+/// When `fuse` is `false`, `folo.fused` is preserved from `meta` (so models without BatchNorm export
+/// `F16`/`F32` weights without falsely stamping `folo.fused = "true"`).
+pub fn export_tensors_any(
+    path: impl AsRef<Path>,
+    meta: &FileMetadata,
+    tensors: Vec<(String, Tensor)>,
+    dtype: FloatDType,
+    fuse: bool,
+) -> Result<()> {
+    let (m, tensors) = export_contents_any(meta, tensors, dtype, fuse)?;
     safetensors::write_file(path.as_ref(), Some(&m), &tensors)
 }
 
@@ -118,16 +146,42 @@ pub fn write_export(
     tensors: Vec<(String, Tensor)>,
     dtype: FloatDType,
 ) -> Result<()> {
-    let (m, tensors) = export_contents(meta, tensors, dtype)?;
+    write_export_any(w, &FileMetadata::Detect(meta.clone()), tensors, dtype, true)
+}
+
+/// [`export_tensors_any`] to a writer.
+pub fn write_export_any(
+    w: &mut dyn Write,
+    meta: &FileMetadata,
+    tensors: Vec<(String, Tensor)>,
+    dtype: FloatDType,
+    fuse: bool,
+) -> Result<()> {
+    let (m, tensors) = export_contents_any(meta, tensors, dtype, fuse)?;
     safetensors::write(w, Some(&m), &tensors)
 }
 
-fn export_contents(
-    meta: &Metadata,
+fn bn_eps_for(meta: &FileMetadata) -> Result<f64> {
+    match meta {
+        FileMetadata::Detect(m) => Ok(m.config.bn_eps),
+        FileMetadata::Custom(c) => match c.config.get("bn_eps") {
+            None => Ok(crate::BN_EPS),
+            Some(v) => v
+                .as_f64()
+                .filter(|&eps| eps > 0.0 && eps.is_finite())
+                .ok_or_else(|| Error::Metadata("folo.config.bn_eps must be a positive finite number".into())),
+        },
+    }
+}
+
+fn export_contents_any(
+    meta: &FileMetadata,
     tensors: Vec<(String, Tensor)>,
     dtype: FloatDType,
+    fuse: bool,
 ) -> Result<FileContents> {
-    let tensors = if meta.fused { tensors } else { fuse_bn_tensors(tensors, meta.config.bn_eps)? };
+    meta.validate()?;
+    let tensors = if fuse && !meta.fused() { fuse_bn_tensors(tensors, bn_eps_for(meta)?)? } else { tensors };
     let tensors = tensors
         .into_iter()
         .map(|(n, t)| {
@@ -136,9 +190,11 @@ fn export_contents(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut m = meta.for_weights();
-    m.kind = FileKind::Weights;
-    m.fused = true;
-    m.dtype = dtype;
+    m.set_kind(FileKind::Weights);
+    if fuse {
+        m.set_fused(true);
+    }
+    m.set_dtype(dtype);
     Ok((m.to_map(), tensors))
 }
 
@@ -149,11 +205,22 @@ pub fn export_module(
     model: &dyn Module,
     dtype: FloatDType,
 ) -> Result<()> {
-    let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    export_tensors(path, meta, tensors, dtype)
+    export_module_any(path, &FileMetadata::Detect(meta.clone()), model, dtype, true)
 }
 
-impl ModelFile {
+/// Export a module's current weights for any task (see [`export_tensors_any`]).
+pub fn export_module_any(
+    path: impl AsRef<Path>,
+    meta: &FileMetadata,
+    model: &dyn Module,
+    dtype: FloatDType,
+    fuse: bool,
+) -> Result<()> {
+    let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+    export_tensors_any(path, meta, tensors, dtype, fuse)
+}
+
+impl FoloFile {
     /// Tensors for inference/export: EMA set if present (prefix stripped), else model namespace, as `F32`, sorted.
     pub fn inference_tensors(&self) -> Result<Vec<(String, Tensor)>> {
         let source = if self.has_ema() { Source::Ema } else { Source::Model };
@@ -166,18 +233,41 @@ impl ModelFile {
             .collect()
     }
 
+    /// Export inference weights (EMA if present, else model namespace): optionally fuse Conv+BN in `F32`,
+    /// cast floating tensors to `dtype`, and write a `weights` file to `path`.
+    pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType, fuse: bool) -> Result<()> {
+        export_tensors_any(path, self.file_metadata(), self.inference_tensors()?, dtype, fuse)
+    }
+
+    /// [`FoloFile::export`] to a writer.
+    pub fn export_to(&self, w: &mut dyn Write, dtype: FloatDType, fuse: bool) -> Result<()> {
+        write_export_any(w, self.file_metadata(), self.inference_tensors()?, dtype, fuse)
+    }
+
+    /// [`FoloFile::load`] with strict inference options.
+    pub fn load_for_inference(&self, model: &dyn Module) -> Result<super::file::LoadReport> {
+        self.load(model, &LoadOptions::strict(Purpose::Inference))
+    }
+}
+
+impl ModelFile {
+    /// Tensors for inference/export: EMA set if present (prefix stripped), else model namespace, as `F32`, sorted.
+    pub fn inference_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        self.0.inference_tensors()
+    }
+
     /// `folo export`: fuse Conv+BN in `F32`, optionally cast to `F16`, and write a fused `weights` file to `path`.
     pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        export_tensors(path, self.metadata(), self.inference_tensors()?, dtype)
+        self.0.export(path, dtype, true)
     }
 
     /// [`ModelFile::export`] to a writer.
     pub fn export_to(&self, w: &mut dyn Write, dtype: FloatDType) -> Result<()> {
-        write_export(w, self.metadata(), self.inference_tensors()?, dtype)
+        self.0.export_to(w, dtype, true)
     }
 
     /// [`ModelFile::load`] with strict inference options.
     pub fn load_for_inference(&self, model: &dyn Module) -> Result<super::file::LoadReport> {
-        self.load(model, &LoadOptions::strict(Purpose::Inference))
+        self.0.load_for_inference(model)
     }
 }
