@@ -2,6 +2,9 @@
 //! O(1) counterfactual state branching ([`RolloutState`]), and [`folo_gpu::ForwardPlans::run_many`]
 //! command-list replay for zero-upload GPU stepping.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
@@ -82,6 +85,7 @@ pub struct RolloutEngine<W: WorldModel> {
     sample_cfg: SampleConfig,
     state: RolloutState,
     plans: ForwardPlans,
+    slot_masks: HashMap<[u64; 7], u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -98,8 +102,25 @@ impl<W: WorldModel> RolloutEngine<W> {
         let device = model.device();
         let dtype = model.weight_dtype();
         let cfg = model.config();
+        let codec = model.codec();
+        let c_z = codec.latent_channels();
+        let ds = codec.spatial_downsample();
+        if c_z == 0 || ds == 0 {
+            return Err(WorldError::Invalid(format!(
+                "RolloutEngine::new: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
+            )));
+        }
         let [w, h] = cfg.image_size;
-        let context = Tensor::zeros_with([1, cfg.context_channels(), h as usize, w as usize], dtype, device)?;
+        if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
+            return Err(WorldError::Invalid(format!(
+                "RolloutEngine::new: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
+            )));
+        }
+        let context = Tensor::zeros_with(
+            [1, c_z * cfg.context_len, (h as usize) / ds, (w as usize) / ds],
+            dtype,
+            device,
+        )?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
         let discrete_actions = build_discrete_action_cache(&cfg.action, device)?;
 
@@ -108,6 +129,7 @@ impl<W: WorldModel> RolloutEngine<W> {
             sample_cfg,
             state: RolloutState { context, step: 0, seed, rng_counter: 0 },
             plans: ForwardPlans::new(),
+            slot_masks: HashMap::new(),
             externals,
             discrete_actions,
             device,
@@ -152,27 +174,52 @@ impl<W: WorldModel> RolloutEngine<W> {
         self.plans.refusal()
     }
 
-    /// Reset the context window from RGB [`Image`]s (oldest to newest) and optionally reseed sampling noise.
+    /// Reset the context window from RGB [`Image`]s (oldest to newest), encoding them through
+    /// [`WorldModel::codec`], and optionally reseed sampling noise.
     pub fn reset_frames(&mut self, frames: &[Image], seed: Option<u64>) -> Result<()> {
         let cfg = self.model.config();
-        let ctx = images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
+        let codec = self.model.codec();
+        let c_z = codec.latent_channels();
+        let ds = codec.spatial_downsample();
+        let ctx_rgb =
+            images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
+        let ctx = if c_z == 3 && ds == 1 {
+            // Fast path for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
+            ctx_rgb
+        } else {
+            let [w, h] = cfg.image_size;
+            let pixels_01 = ctx_rgb
+                .reshape([cfg.context_len, 3, h as usize, w as usize])?
+                .add_scalar(1.0)?
+                .mul_scalar(0.5)?;
+            let latents = codec.encode(&pixels_01)?;
+            let (_, lc, lh, lw) = latents.dims4()?;
+            if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
+                return Err(WorldError::Invalid(format!(
+                    "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
+                    latents.dims(),
+                    cfg.context_len,
+                    (h as usize) / ds,
+                    (w as usize) / ds
+                )));
+            }
+            latents.reshape([1, c_z * cfg.context_len, lh, lw])?
+        };
         self.reset_tensor(ctx, seed)
     }
 
-    /// Reset the context window directly from a `[1, 3 * L, H, W]` tensor in `[-1.0, 1.0]`.
+    /// Reset the context window directly from a `[1, C_z * L, H_z, W_z]` latent tensor.
     pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        let cfg = self.model.config();
+        let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
         let (b, c, h, w) = context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
-                "RolloutEngine::reset_tensor: expected [1, {}, H, W], got {:?}",
-                cfg.context_channels(),
+                "RolloutEngine::reset_tensor: expected [1, {expected_c}, H, W], got {:?}",
                 context.dims()
             ))
         })?;
-        if b != 1 || c != cfg.context_channels() {
+        if b != 1 || c != expected_c {
             return Err(WorldError::Invalid(format!(
-                "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {}, _, _]",
-                cfg.context_channels()
+                "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"
             )));
         }
         let mut ctx = context.contiguous()?;
@@ -194,17 +241,16 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Restore a previously snapshotted [`RolloutState`].
     pub fn restore_state(&mut self, state: RolloutState) -> Result<()> {
-        let cfg = self.model.config();
+        let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
         let (b, c, _, _) = state.context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
                 "RolloutEngine::restore_state: invalid context shape {:?}",
                 state.context.dims()
             ))
         })?;
-        if b != 1 || c != cfg.context_channels() {
+        if b != 1 || c != expected_c {
             return Err(WorldError::Invalid(format!(
-                "RolloutEngine::restore_state: context channels {c} != expected {}",
-                cfg.context_channels()
+                "RolloutEngine::restore_state: context channels {c} != expected {expected_c}"
             )));
         }
         if state.context.device() != self.device || state.context.dtype() != self.dtype {
@@ -232,9 +278,14 @@ impl<W: WorldModel> RolloutEngine<W> {
         let _ng = no_grad();
         with_autocast(false, || -> Result<RolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
+            let codec = self.model.codec();
+            let c_z = codec.latent_channels();
+            let ds = codec.spatial_downsample();
+            let is_pixel_identity = c_z == 3 && ds == 1;
+
             let mut step_rng =
                 Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
-            let z0 = Tensor::randn_on([1, 3, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?;
+            let z0 = Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?;
             let action_tensor = self.prepare_action_tensor(action)?;
 
             let model_cfg = self.model.config();
@@ -257,6 +308,11 @@ impl<W: WorldModel> RolloutEngine<W> {
                 }
             };
 
+            const SLOT_NEXT_CTX: u8 = 1 << 0;
+            const SLOT_REWARD: u8 = 1 << 1;
+            const SLOT_DONE: u8 = 1 << 2;
+            let recorded_mask = Cell::new(None::<u8>);
+
             let model = &self.model;
             let outs = self.plans.run_many::<WorldError>(
                 &plan_key,
@@ -264,29 +320,57 @@ impl<W: WorldModel> RolloutEngine<W> {
                 &list_ext,
                 |ins| {
                     let sampled = sample_next_frame_from_noise(model, ins[0], ins[2], ins[1], cfg)?;
+                    let mut mask = 0u8;
                     let mut out = Vec::with_capacity(4);
-                    out.push(sampled.frame.clone());
+                    let rgb_frame = if is_pixel_identity {
+                        sampled.frame.clone()
+                    } else {
+                        model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                    };
+                    out.push(rgb_frame);
                     if context_len > 1 {
-                        let tail = ins[0].narrow(1, 3, 3 * (context_len - 1))?;
+                        let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
                         let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
                         out.push(next_ctx);
+                        mask |= SLOT_NEXT_CTX;
+                    } else if !is_pixel_identity {
+                        out.push(sampled.frame);
+                        mask |= SLOT_NEXT_CTX;
                     }
                     if let Some(r) = sampled.reward {
                         out.push(r);
+                        mask |= SLOT_REWARD;
                     }
                     if let Some(d) = sampled.done_logits {
                         out.push(d);
+                        mask |= SLOT_DONE;
                     }
+                    recorded_mask.set(Some(mask));
                     Ok(out)
                 },
             )?;
 
+            let slot_mask = match recorded_mask.get() {
+                Some(m) => {
+                    self.slot_masks.insert(plan_key, m);
+                    m
+                }
+                None => self.slot_masks.get(&plan_key).copied().ok_or_else(|| {
+                    WorldError::Invalid(
+                        "RolloutEngine: missing cached output slot mask for replayed plan".into(),
+                    )
+                })?,
+            };
+
             let mut iter = outs.into_iter();
             let frame = iter.next().expect("frame output");
-            let next_context =
-                if context_len > 1 { iter.next().expect("shifted context output") } else { frame.clone() };
-            let reward_tensor = if has_rd { iter.next() } else { None };
-            let done_logits = if has_rd { iter.next() } else { None };
+            let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
+                iter.next().expect("shifted context output")
+            } else {
+                frame.clone()
+            };
+            let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
+            let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
 
             self.state.context = next_context;
             self.state.step += 1;

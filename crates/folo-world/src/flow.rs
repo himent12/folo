@@ -275,16 +275,19 @@ fn apply_cfg_dropout(
             Ok(if device.is_cpu() { out } else { out.to_device(device)? })
         }
         WorldActionConfig::Continuous { dim } => {
-            let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            let mask = to_device_f32(&keep, [batch, 1], device)?;
-            let mask = if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
             if action.dims() != [batch, dim] {
                 return Err(WorldError::Invalid(format!(
                     "continuous action shape {:?} != [{batch}, {dim}]",
                     action.dims()
                 )));
             }
-            Ok(action.mul(&mask)?)
+            let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
+            let flag = to_device_f32(&keep, [batch, 1], device)?;
+            let flag = if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
+            // Zero out dropped action coordinates AND append the explicit conditioning flag (`1.0` kept,
+            // `0.0` dropped) so a genuine zero action remains distinct from unconditional CFG.
+            let masked = action.mul(&flag)?;
+            Ok(Tensor::cat(&[masked, flag], 1)?)
         }
     }
 }

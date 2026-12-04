@@ -9,7 +9,7 @@ Complete, reproducible runs of FOLO with the commands that produced them, and on
 | [`coco/`](coco/README.md) | folo-n and folo-s trained from scratch on COCO 2017: data, training, evaluation (cross-checked with pycocotools) and how the published weights (`folo-n-coco*`, `folo-s-coco`) were made | COCO 2017 (~26 GB extracted, plus ~20 GB if keeping ZIPs), a local or cloud GPU ([docs/CLOUD.md](../docs/CLOUD.md); `--amp` recipes require GPU tensor cores), and Python with `pycocotools` for the optional cross-check; 50–128 epochs for `folo-n` (0.314 → 0.370 val2017 AP) or 56 epochs for `folo-s` (0.416 val2017 AP, ~9.5 h on an RTX PRO 4000 Blackwell) |
 | [`bench_external.py`](bench_external.py) | runs any model on a FOLO vision benchmark and submits it as an external entry over the HTTP API (chunks passes into ≤ 32 MiB parts before the JSON wrapper — the server accepts up to 64 MiB — and ≤ 1,000 boxes/image); fill in its `predict` function ([docs/BENCH.md, Who can run](../docs/BENCH.md#who-can-run)) | Python 3.9+ standard library + your model's runtime, and a running `folo serve` with a benchmark (`bn_*`); runtime scales with your detector and benchmark pass count |
 
-The two READMEs are pages of the docs site as well ([site/README.md](../site/README.md)). `bench_external.py` needs only the Python
+The three READMEs are pages of the docs site as well ([site/README.md](../site/README.md)). `bench_external.py` needs only the Python
 standard library plus whatever the model needs:
 
 ```sh

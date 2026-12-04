@@ -189,7 +189,7 @@ impl FlowWorldModel {
 
         let out_norm = GroupNorm::new(groups.min(ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
-        // Zero-initialise output projection so initial predicted velocity is identically zero.
+        // Zero-initialise output projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
         let out_conv = Conv2d::from_tensors(
             Conv2dConfig::new(ch[0], 3, 3).padding(1),
             Tensor::zeros([3, ch[0], 3, 3]).requires_grad_(),
@@ -221,7 +221,8 @@ impl FlowWorldModel {
         self.config.grad_checkpoint = on;
     }
 
-    /// Clone weights and architecture into a new independent [`FlowWorldModel`] (useful for EMA).
+    /// Create a new independent [`FlowWorldModel`] with the same config, device, and dtype as `self`,
+    /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
         let dev = self.device();

@@ -25,13 +25,16 @@ pub enum ActionEncoder {
         /// Number of valid discrete actions (null token index).
         num_actions: usize,
     },
-    /// Continuous action MLP `Linear(dim, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`.
+    /// Continuous action MLP `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`.
+    ///
+    /// The extra trailing feature is a conditioning-present flag (`1.0` for real actions, `0.0` for
+    /// classifier-free guidance null conditioning), keeping genuine zero actions distinct from dropped CFG.
     Continuous {
-        /// First linear projection.
+        /// First linear projection (`dim + 1 -> cond_dim`).
         fc1: Linear,
-        /// Second linear projection.
+        /// Second linear projection (`cond_dim -> cond_dim`).
         fc2: Linear,
-        /// Expected continuous action dimension.
+        /// Expected continuous action dimension (without the trailing CFG flag).
         dim: usize,
     },
 }
@@ -49,7 +52,7 @@ impl ActionEncoder {
                 Self::Discrete { emb, num_actions }
             }
             WorldActionConfig::Continuous { dim } => {
-                let fc1 = Linear::new(dim, cond_dim, true, rng);
+                let fc1 = Linear::new(dim + 1, cond_dim, true, rng);
                 let fc2 = Linear::new(cond_dim, cond_dim, true, rng);
                 Self::Continuous { fc1, fc2, dim }
             }
@@ -57,6 +60,9 @@ impl ActionEncoder {
     }
 
     /// Encode `action` into `[B, cond_dim]`.
+    ///
+    /// For continuous action spaces, accepts either `[B, dim]` (implicitly conditioned, appending a `1.0`
+    /// flag on-device) or `[B, dim + 1]` (explicit `[action, cond_flag]` for CFG dropout/unconditional eval).
     pub fn forward(&self, action: &Tensor, batch: usize) -> Result<Tensor> {
         match self {
             Self::Discrete { emb, num_actions } => {
@@ -80,17 +86,26 @@ impl ActionEncoder {
             Self::Continuous { fc1, fc2, dim } => {
                 let (b, d) = action.dims2().map_err(|_| {
                     WorldError::Invalid(format!(
-                        "continuous action must have shape [{batch}, {dim}], got {:?}",
+                        "continuous action must have shape [{batch}, {dim}] or [{batch}, {}], got {:?}",
+                        dim + 1,
                         action.dims()
                     ))
                 })?;
-                if b != batch || d != *dim {
+                if b != batch || (d != *dim && d != *dim + 1) {
                     return Err(WorldError::Invalid(format!(
-                        "continuous action shape [{b}, {d}] does not match expected [{batch}, {dim}]"
+                        "continuous action shape [{b}, {d}] does not match expected [{batch}, {dim}] or [{batch}, {}]",
+                        dim + 1
                     )));
                 }
-                let a = match_dtype(action, fc1.weight.dtype())?;
-                let h = fc1.forward(&a)?.gelu()?;
+                let dt = fc1.weight.dtype();
+                let a = match_dtype(action, dt)?;
+                let a_with_flag = if d == *dim {
+                    let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
+                    Tensor::cat(&[a, flag], 1)?
+                } else {
+                    a
+                };
+                let h = fc1.forward(&a_with_flag)?.gelu()?;
                 Ok(fc2.forward(&h)?)
             }
         }

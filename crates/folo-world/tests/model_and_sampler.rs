@@ -269,3 +269,75 @@ fn ode_solvers_cfg_and_rollout_fork_determinism() {
     let s1_alt = engine.step(&Action::Discrete(3)).unwrap();
     assert_ne!(bits(&s1.frame), bits(&s1_alt.frame), "different action must change rollout frame");
 }
+
+#[test]
+fn continuous_cfg_distinguishes_zero_action_and_rollout_preserves_done_only_slot() {
+    let mut rng = Rng::seed(301);
+    let cfg =
+        WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, WorldActionConfig::Continuous { dim: 2 });
+    let model = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
+    {
+        let _g = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.starts_with("out_conv.") || name.contains("film.proj.") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+            }
+        }
+    }
+
+    // Real zero continuous action `[0.0, 0.0]` must differ from unconditional CFG null `[0.0, 0.0, 0.0]`.
+    let _g = no_grad();
+    let x = Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng);
+    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 1.0, &mut rng);
+    let t = Tensor::from_slice(&[0.5f32], [1]).unwrap();
+    let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let zero_real = Tensor::zeros([1, 2]);
+    let null_uncond = Tensor::zeros([1, 3]);
+    let v_real = model.predict_velocity(&x, &ctx, &t, &tau, &zero_real).unwrap().velocity;
+    let v_null = model.predict_velocity(&x, &ctx, &t, &tau, &null_uncond).unwrap().velocity;
+    assert_ne!(
+        bits(&v_real),
+        bits(&v_null),
+        "genuine zero continuous action must remain distinct from CFG null conditioning"
+    );
+
+    // Custom WorldModel returning ONLY `done_logits` (no `reward`) must populate `done_logits` and leave
+    // `reward_tensor == None` rather than placing done logits in the reward slot.
+    struct DoneOnlyModel {
+        cfg: WorldModelConfig,
+    }
+    impl Module for DoneOnlyModel {}
+    impl WorldModel for DoneOnlyModel {
+        fn config(&self) -> &WorldModelConfig {
+            &self.cfg
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            _context: &Tensor,
+            _t: &Tensor,
+            _tau: &Tensor,
+            _action: &Tensor,
+        ) -> folo_world::Result<folo_world::VelocityOutput> {
+            let done_logits = Tensor::from_slice(&[-1.0f32, 2.5], [1, 2])?;
+            Ok(folo_world::VelocityOutput {
+                velocity: Tensor::zeros_like(x_t)?,
+                reward: None,
+                done_logits: Some(done_logits),
+            })
+        }
+    }
+    let done_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_reward_done(true);
+    let mut engine =
+        RolloutEngine::new(DoneOnlyModel { cfg: done_cfg }, SampleConfig::new(OdeSolver::Euler, 1), 7)
+            .unwrap();
+    let step = engine.step(&Action::Discrete(0)).unwrap();
+    assert!(step.reward().unwrap().is_none(), "done-only model must leave reward slot None");
+    assert_eq!(step.done().unwrap(), Some(folo_data::world::DoneFlag::Terminated));
+}

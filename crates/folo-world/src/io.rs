@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
-use crate::model::FlowWorldModel;
+use crate::model::{FlowWorldModel, WorldModel};
 use crate::sampler::OdeSolver;
 
 /// Canonical `folo.config.family` string for FOLO world models.
@@ -85,6 +85,13 @@ impl WorldWeightsMeta {
         self.model.validate()?;
         if let Some(ref space) = self.action_space {
             space.validate()?;
+            let space_cfg = crate::config::WorldActionConfig::from_action_space(space)?;
+            if space_cfg != self.model.action {
+                return Err(WorldError::Invalid(format!(
+                    "WorldWeightsMeta action_space ({space_cfg:?}) does not match model.action ({:?})",
+                    self.model.action
+                )));
+            }
         }
         Ok(())
     }
@@ -102,12 +109,25 @@ impl WorldWeightsMeta {
     }
 }
 
+fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> Result<()> {
+    meta.validate()?;
+    if meta.model != *model.config() {
+        return Err(WorldError::Invalid(format!(
+            "WorldWeightsMeta model config {:?} does not match actual model config {:?}",
+            meta.model,
+            model.config()
+        )));
+    }
+    Ok(())
+}
+
 /// Serialise `model` and `meta` into an in-memory `.folo` (`TaskKind::World`) byte buffer (`wasm32`-safe).
 pub fn write_world_weights_to_bytes(
     model: &FlowWorldModel,
     meta: &WorldWeightsMeta,
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
+    check_meta_matches_model(model, meta)?;
     let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
     let fm = FileMetadata::from(cm);
     let mut buf = Vec::new();
@@ -153,7 +173,7 @@ mod native {
     use folo_nn::optim::Optimizer;
     use folo_nn::{EmaState, LrSchedule};
 
-    use super::{WorldWeightsMeta, load_from_opened_file};
+    use super::{WorldWeightsMeta, check_meta_matches_model, load_from_opened_file};
     use crate::error::{Result, WorldError};
     use crate::model::{FlowWorldModel, WorldModel};
 
@@ -164,6 +184,7 @@ mod native {
         meta: &WorldWeightsMeta,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
+        check_meta_matches_model(model, meta)?;
         let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
         save_weights_any(path, &FileMetadata::from(cm), model)?;
         Ok(())
@@ -185,6 +206,7 @@ mod native {
         meta: &WorldWeightsMeta,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
+        check_meta_matches_model(model, meta)?;
         let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
         export_module_any(path, &FileMetadata::from(cm), model, FloatDType::F16, false)?;
         Ok(())
@@ -218,6 +240,7 @@ mod native {
 
     /// Write a full resumable world-model checkpoint (`folo.kind = "checkpoint"`, `folo.task = "world"`).
     pub fn save_world_checkpoint(path: impl AsRef<Path>, parts: &WorldCheckpointParts<'_>) -> Result<()> {
+        check_meta_matches_model(parts.model, parts.meta)?;
         let mut cm = parts.meta.to_custom_metadata(FileKind::Checkpoint, parts.metrics.clone())?;
         if let Some(scaler) = parts.scaler {
             cm.extra.insert("folo.amp".into(), scaler.to_json());

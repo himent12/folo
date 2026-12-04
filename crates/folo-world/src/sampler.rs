@@ -139,7 +139,7 @@ pub struct SampleOutput {
 }
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
-/// Gaussian noise `z0` (`[B, 3, H, W]`).
+/// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`).
 ///
 /// Performs **zero host-to-device uploads**: timestep scalars `t_k`, context noise `tau`, and optional CFG
 /// null actions are filled purely via device kernels (`Tensor::full_with` / `Tensor::zeros_with`), making
@@ -152,21 +152,25 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
     cfg: &SampleConfig,
 ) -> Result<SampleOutput> {
     cfg.validate()?;
+    let c_z = model.codec().latent_channels();
+    let expected_ctx_c = c_z * model.config().context_len;
     let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
-        WorldError::Invalid(format!("sample_next_frame: z0 must be [B, 3, H, W], got {:?}", z0.dims()))
+        WorldError::Invalid(format!("sample_next_frame: z0 must be [B, {c_z}, H, W], got {:?}", z0.dims()))
     })?;
-    if cz != 3 {
-        return Err(WorldError::Invalid(format!("sample_next_frame: z0 must have 3 channels, got {cz}")));
+    if cz != c_z {
+        return Err(WorldError::Invalid(format!(
+            "sample_next_frame: z0 must have {c_z} latent channels, got {cz}"
+        )));
     }
-    let (bc, _, hc, wc) = context.dims4().map_err(|_| {
+    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(
-            "sample_next_frame: context must be [B, 3*L, H, W], got {:?}",
+            "sample_next_frame: context must be [B, {expected_ctx_c}, H, W], got {:?}",
             context.dims()
         ))
     })?;
-    if (bc, hc, wc) != (b, hz, wz) {
+    if (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz) {
         return Err(WorldError::Invalid(format!(
-            "sample_next_frame: z0 [{b}, 3, {hz}, {wz}] incompatible with context [{bc}, _, {hc}, {wc}]"
+            "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
         )));
     }
 
@@ -280,13 +284,15 @@ pub fn sample_next_frame<W: WorldModel + ?Sized>(
     cfg: &SampleConfig,
     rng: &mut Rng,
 ) -> Result<SampleOutput> {
+    let c_z = model.codec().latent_channels();
     let (b, _, h, w) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(
-            "sample_next_frame: context must be [B, 3*L, H, W], got {:?}",
+            "sample_next_frame: context must be [B, {}*L, H, W], got {:?}",
+            c_z,
             context.dims()
         ))
     })?;
-    let z0 = Tensor::randn_on([b, 3, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?;
+    let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, context.dtype(), context.device(), rng)?;
     sample_next_frame_from_noise(model, context, action, &z0, cfg)
 }
 
@@ -301,11 +307,17 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     null_action: Option<&Tensor>,
     cfg_scale: f32,
 ) -> Result<VelocityOutput> {
-    let cond = model.predict_velocity(x, context, t, tau, action)?;
+    let mut cond = model.predict_velocity(x, context, t, tau, action)?;
+    if cond.velocity.dtype() != x.dtype() {
+        cond.velocity = cond.velocity.to_dtype(x.dtype())?;
+    }
     let Some(null_act) = null_action else {
         return Ok(cond);
     };
-    let uncond = model.predict_velocity(x, context, t, tau, null_act)?;
+    let mut uncond = model.predict_velocity(x, context, t, tau, null_act)?;
+    if uncond.velocity.dtype() != x.dtype() {
+        uncond.velocity = uncond.velocity.to_dtype(x.dtype())?;
+    }
     let guided = uncond.velocity.add(&cond.velocity.sub(&uncond.velocity)?.mul_scalar(cfg_scale)?)?;
     Ok(VelocityOutput { velocity: guided, reward: cond.reward, done_logits: cond.done_logits })
 }
@@ -315,6 +327,7 @@ fn make_null_action(cfg: &WorldActionConfig, batch: usize, dtype: DType, device:
         WorldActionConfig::Discrete { num_actions } => {
             Tensor::full_with([batch], num_actions as f64, DType::U32, device)?
         }
-        WorldActionConfig::Continuous { dim } => Tensor::zeros_with([batch, dim], dtype, device)?,
+        // Trailing column is `cond_flag = 0.0`, keeping dropped CFG distinct from real zero actions.
+        WorldActionConfig::Continuous { dim } => Tensor::zeros_with([batch, dim + 1], dtype, device)?,
     })
 }

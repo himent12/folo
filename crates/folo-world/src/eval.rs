@@ -3,9 +3,9 @@
 
 use folo_api::{WorldEvalReport, WorldHorizonMetric};
 use folo_data::world::{
-    Action, ActionSpace, DoneFlag, EnvConfig, Policy, PolicyKind, ScriptedPolicy, WorldDataset, create_env,
-    l1, mean_tracking_error, motion_delta_error, motion_delta_l1, mse, psnr, ssim, track_entities_by_color,
-    visibility_recall,
+    Action, ActionSpace, DoneFlag, EnvConfig, Policy, PolicyKind, ResizeMode, ScriptedPolicy, WorldDataset,
+    create_env, l1, mean_tracking_error, motion_delta_error, motion_delta_l1, mse, psnr, resize_frame, ssim,
+    track_entities_by_color, visibility_recall,
 };
 use folo_data::{Image, Rng, mix_seed};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
 use crate::sampler::SampleConfig;
+
+/// Finite upper cap (dB) applied to exact-match PSNR (matching `folo_bench::world::MAX_PSNR_DB`).
+pub const MAX_EVAL_PSNR_DB: f64 = 100.0;
 
 /// Configuration for [`WorldEvaluator`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,9 +121,13 @@ impl WorldEvaluator {
             let mut ctx_frames = Vec::with_capacity(ctx_len);
             ctx_frames.push(init.frame);
             let mut cur_info = init.info;
+            let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
             for _ in 0..ctx_len.saturating_sub(1) {
                 let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
                 let out = env.step(&a);
+                if matches!(out.done, DoneFlag::Terminated) {
+                    prefix_terminated = true;
+                }
                 ctx_frames.push(out.frame);
                 cur_info = out.info;
             }
@@ -129,6 +136,7 @@ impl WorldEvaluator {
 
             let mut pred_prev = ctx_last.clone();
             let mut gt_prev = ctx_last.clone();
+            let mut gt_already_terminated = prefix_terminated;
             for step_i in 0..h_steps {
                 let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
                 let gt = env.step(&a);
@@ -140,7 +148,10 @@ impl WorldEvaluator {
                 timer.record(t0);
 
                 acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
-                reward_acc.record(pred.reward()?, gt.reward, pred.done()?, gt.done);
+                reward_acc.record(pred.reward()?, gt.reward, pred.done()?, gt.done, gt_already_terminated);
+                if matches!(gt.done, DoneFlag::Terminated) {
+                    gt_already_terminated = true;
+                }
 
                 if !gt.info.entities.is_empty() {
                     let tracks = track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
@@ -171,6 +182,11 @@ impl WorldEvaluator {
     }
 
     /// Evaluate `engine` against held-out episodes in a [`WorldDataset`].
+    ///
+    /// Frames whose native dataset resolution differs from `engine.model().config().image_size` are resized
+    /// with [`ResizeMode::default`] (matching `SequenceLoader`). Because a static dataset has ground truth
+    /// only for the logged trajectory, dataset counterfactual probing is 1-step (`counterfactual_horizon` is
+    /// used for multi-step counterfactual rollouts in [`Self::evaluate_env`]).
     pub fn evaluate_dataset<W: WorldModel>(
         engine: &mut RolloutEngine<W>,
         ds: &dyn WorldDataset,
@@ -181,6 +197,7 @@ impl WorldEvaluator {
             return Err(WorldError::Invalid("cannot evaluate on an empty WorldDataset".into()));
         }
         let ctx_len = engine.model().config().context_len;
+        let target_size = engine.model().config().image_size;
         let h_steps = cfg.horizon;
         let space = ds.action_space();
 
@@ -203,7 +220,7 @@ impl WorldEvaluator {
             let trans = ds.get_transitions(ep)?;
             let mut ctx_frames = Vec::with_capacity(ctx_len);
             for k in 0..ctx_len {
-                ctx_frames.push(ds.get_frame(ep, k)?);
+                ctx_frames.push(fit_frame(ds.get_frame(ep, k)?, target_size));
             }
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
             engine.reset_frames(&ctx_frames, Some(mix_seed(&[cfg.seed, ep as u64])))?;
@@ -214,11 +231,14 @@ impl WorldEvaluator {
             let mut first_gt = None;
             let mut first_pred = None;
             let mut first_act = None;
+            let mut gt_already_terminated = trans.dones.as_ref().is_some_and(|d| {
+                d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated))
+            });
 
             for step_i in 0..h_steps {
                 let t_idx = ctx_len - 1 + step_i;
                 let a = extract_action(&trans, space, t_idx);
-                let gt_frame = ds.get_frame(ep, ctx_len + step_i)?;
+                let gt_frame = fit_frame(ds.get_frame(ep, ctx_len + step_i)?, target_size);
 
                 let t0 = timer.mark();
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
@@ -240,7 +260,11 @@ impl WorldEvaluator {
                         gt_r,
                         ds.has_dones().then(|| pred.done()).transpose()?.flatten(),
                         gt_d,
+                        gt_already_terminated,
                     );
+                    if matches!(gt_d, DoneFlag::Terminated) {
+                        gt_already_terminated = true;
+                    }
                 }
 
                 pred_prev = pred_img;
@@ -412,16 +436,27 @@ fn extract_action(trans: &folo_data::world::EpisodeTransitions, space: &ActionSp
     }
 }
 
+fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+    if [img.width, img.height] == target_size {
+        img
+    } else {
+        resize_frame(&img, target_size, ResizeMode::default())
+    }
+}
+
+fn finite_psnr(a: &Image, b: &Image) -> Result<f64> {
+    let raw = psnr(a, b)?;
+    Ok(if raw.is_finite() { raw.clamp(0.0, MAX_EVAL_PSNR_DB) } else { MAX_EVAL_PSNR_DB })
+}
+
 struct HorizonAccum {
     counts: Vec<u64>,
     psnr_sum: Vec<f64>,
-    psnr_finite: Vec<u64>,
     ssim_sum: Vec<f64>,
     mse_sum: Vec<f64>,
     delta_l1_sum: Vec<f64>,
     motion_err_sum: Vec<f64>,
     cl_delta_sum: Vec<f64>,
-    cl_delta_n: Vec<u64>,
 }
 
 impl HorizonAccum {
@@ -429,13 +464,11 @@ impl HorizonAccum {
         Self {
             counts: vec![0; horizon],
             psnr_sum: vec![0.0; horizon],
-            psnr_finite: vec![0; horizon],
             ssim_sum: vec![0.0; horizon],
             mse_sum: vec![0.0; horizon],
             delta_l1_sum: vec![0.0; horizon],
             motion_err_sum: vec![0.0; horizon],
             cl_delta_sum: vec![0.0; horizon],
-            cl_delta_n: vec![0; horizon],
         }
     }
 
@@ -449,21 +482,15 @@ impl HorizonAccum {
         gt: &Image,
     ) -> Result<()> {
         let m = mse(pred, gt)?;
-        let p = psnr(pred, gt)?;
+        let p = finite_psnr(pred, gt)?;
         let s = if m == 0.0 { 1.0 } else { ssim(pred, gt)? };
         let dl1 = motion_delta_l1(pred_prev, pred)?;
         let merr = motion_delta_error(pred_prev, pred, gt_prev, gt)?;
-        let cl_p = psnr(ctx_last, gt)?;
+        let cl_p = finite_psnr(ctx_last, gt)?;
 
         self.counts[h] += 1;
-        if p.is_finite() {
-            self.psnr_sum[h] += p;
-            self.psnr_finite[h] += 1;
-        }
-        if p.is_finite() && cl_p.is_finite() {
-            self.cl_delta_sum[h] += p - cl_p;
-            self.cl_delta_n[h] += 1;
-        }
+        self.psnr_sum[h] += p;
+        self.cl_delta_sum[h] += p - cl_p;
         self.ssim_sum[h] += s;
         self.mse_sum[h] += m;
         self.delta_l1_sum[h] += dl1;
@@ -490,8 +517,7 @@ impl HorizonAccum {
         let mut rollout = Vec::with_capacity(self.counts.len());
         for h in 0..self.counts.len() {
             let n = self.counts[h].max(1) as f64;
-            let psnr_h =
-                (self.psnr_finite[h] > 0).then(|| (self.psnr_sum[h] / self.psnr_finite[h] as f64) as f32);
+            let psnr_h = (self.counts[h] > 0).then(|| (self.psnr_sum[h] / n) as f32);
             rollout.push(WorldHorizonMetric {
                 horizon: (h + 1) as u32,
                 psnr: psnr_h,
@@ -502,9 +528,9 @@ impl HorizonAccum {
         }
         let psnr_1step = rollout.first().and_then(|m| m.psnr);
         let ssim_1step = rollout.first().map_or(0.0, |m| m.ssim);
-        let cl_n: u64 = self.cl_delta_n.iter().sum();
+        let total_n: u64 = self.counts.iter().sum();
         let copy_last_delta_psnr =
-            (cl_n > 0).then(|| (self.cl_delta_sum.iter().sum::<f64>() / cl_n as f64) as f32);
+            (total_n > 0).then(|| (self.cl_delta_sum.iter().sum::<f64>() / total_n as f64) as f32);
 
         WorldEvalReport {
             psnr_1step,
@@ -532,12 +558,21 @@ struct RewardDoneAccum {
 }
 
 impl RewardDoneAccum {
-    fn record(&mut self, pred_r: Option<f32>, gt_r: f32, pred_d: Option<DoneFlag>, gt_d: DoneFlag) {
+    fn record(
+        &mut self,
+        pred_r: Option<f32>,
+        gt_r: f32,
+        pred_d: Option<DoneFlag>,
+        gt_d: DoneFlag,
+        gt_already_terminated: bool,
+    ) {
         if let Some(pr) = pred_r {
             self.reward_n += 1;
             self.reward_abs_sum += (pr as f64 - gt_r as f64).abs();
         }
-        if let Some(pd) = pred_d {
+        if let Some(pd) = pred_d
+            && !gt_already_terminated
+        {
             self.done_n += 1;
             match (matches!(gt_d, DoneFlag::Terminated), matches!(pd, DoneFlag::Terminated)) {
                 (true, true) => self.done_tp += 1,
@@ -557,7 +592,7 @@ impl RewardDoneAccum {
             return None;
         }
         let denom = 2 * self.done_tp + self.done_fp + self.done_fn;
-        Some(if denom > 0 { (2 * self.done_tp) as f32 / (denom as f32) } else { 1.0 })
+        (denom > 0).then(|| (2 * self.done_tp) as f32 / (denom as f32))
     }
 }
 

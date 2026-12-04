@@ -40,15 +40,15 @@ table in [The crates](#the-crates) lists them all).
      │   └──► folo-bench
      │            │                folo-wasm        folo-desktop (apps/desktop/, on folo-ui)
      ▼            ▼                    │                 │
- folo-vision ◄────┴────────────────────┴─────────────────┘
-     │
-     ├──► folo-data
-     ├──► folo-nn ───┐
-     └──► folo-gpu ──┴──► folo-core
+ folo-vision ◄────┴────────────────────┴─────────────────┘    folo-world (sibling to folo-vision)
+     │                                                             │
+     ├──► folo-data ◄──────────────────────────────────────────────┤
+     ├──► folo-nn ───┐ ◄───────────────────────────────────────────┤
+     └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-wasm and folo-desktop; folo-wasm and folo-desktop also use folo-nn, folo-gpu,
- folo-data and folo-core. folo-test-support is a dev-dependency only.
+ folo-bench, folo-vision, folo-world, folo-wasm and folo-desktop; folo-wasm and folo-desktop also use folo-nn,
+ folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
 ```
 
 The running processes. `┄` lines are not cargo dependencies: they are HTTP, SSE, stdio or spawned processes.

@@ -24,7 +24,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/io.rs` | `WORLD_FORMAT_SPEC`, `WorldWeightsMeta`, `wasm32`-safe `load_world_weights_from_bytes`, plus native save/load/F16 export and resumable checkpoints |
 | `src/train/` | Native-only (`#[cfg(not(target_arch = "wasm32"))]`) `WorldTrainConfig`, `WorldOptimizerChoice`, `WorldTrainer` (WSD + `PC-PEMA` + AMP/`GradScaler` + `WorldEvent` + stop flag) |
 | `src/eval.rs` | `WorldEvalConfig`, `WorldEvalResult`, `WorldEvaluator` (built-in environments and held-out `WorldDataset`s) |
-| `tests/model_and_sampler.rs` | Config validation, all 4 scale shapes & param counts, zero-init velocity, gradient flow, `grad_checkpoint` parity, codec, symlog, ODE solvers, CFG, and rollout fork determinism |
+| `tests/model_and_sampler.rs` | Config validation, all 4 scale shapes & param counts, zero-init residual output, gradient flow, `grad_checkpoint` parity, codec, symlog, ODE solvers, CFG (discrete & continuous), and rollout fork/slot determinism |
 | `tests/io_and_resume.rs` | `.folo` (`TaskKind::World`) save/load/from-bytes/F16 export and bit-exact `WorldTrainer` checkpoint resume (`AdamW` & `MuSgd`) |
 | `tests/convergence.rs` | Deterministic CPU CI convergence gate (< 5 s) on `arena` 32×32 evaluated through `folo_bench::world::evaluate_world_entry` |
 | `tests/gpu.rs` | GPU vs CPU forward/backward & rollout parity, AMP training step, and `ForwardPlans::run_many` multi-step ODE replay |

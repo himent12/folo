@@ -1,9 +1,9 @@
 //! End-to-end `folo-world` walkthrough on the built-in deterministic `arena` environment:
 //! 1. Synthesises train and validation episodes in memory via `folo_data::world::create_env("arena")`.
-//! 2. Trains a [`FlowWorldModel`] with [`WorldTrainer`] (Rectified Flow + WSD + PC-PEMA).
-//! 3. Saves `.folo` (`TaskKind::World`) weights and reloads them into a [`RolloutEngine`].
-//! 4. Evaluates 1-step & multi-step rollout quality, copy-last delta PSNR, and counterfactual ACS
-//!    using [`WorldEvaluator`] and [`folo_bench::world::evaluate_world_entry`].
+//! 2. Trains a [`FlowWorldModel`] with [`WorldTrainer`] (Rectified Flow + WSD schedule).
+//! 3. Moves the trained model into a [`RolloutEngine`] and evaluates 1-step & multi-step rollout quality,
+//!    copy-last delta PSNR, and counterfactual ACS using [`WorldEvaluator`] and
+//!    [`folo_bench::world::evaluate_world_entry`].
 //!
 //! Run from the repository root:
 //! ```sh
@@ -207,9 +207,9 @@ fn main() {
     println!("2. Training {scale} on {device:?} for {epochs} epochs...");
     let mut trainer = WorldTrainer::new(train_cfg, train_ds, Some(val_ds))
         .expect("create trainer")
-        .with_event_callback(|ev| {
+        .with_event_callback(move |ev| {
             if let WorldEvent::Epoch(ep) = ev
-                && (ep.epoch == 1 || ep.epoch.is_multiple_of(5) || ep.epoch == 14)
+                && (ep.epoch == 1 || ep.epoch.is_multiple_of(5) || ep.epoch == epochs)
             {
                 println!(
                     "   epoch {:3}: flow={:.4} reward={:.4} done={:.4} ({:.2}s)",
@@ -275,7 +275,7 @@ fn main() {
     let report = evaluate_world_entry("arena", &bench_cfg, &mut adapter).expect("evaluate_world_entry");
     println!(
         "   folo-bench (arena): mean_psnr={:.2} dB (copy_last {:.2} dB, delta {:+.2} dB), \
-         acs_acc={:?}, acs_div={:.4}, entity_presence_f1={:.3}",
+         acs_acc={:?}, acs_div={:.4}, presence_accuracy={:.3}",
         report.horizon.mean_psnr,
         report.horizon.mean_copy_last_psnr,
         report.horizon.mean_copy_last_delta_psnr,

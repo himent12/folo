@@ -62,10 +62,13 @@ pub struct WorldTrainer {
     scaler: Option<GradScaler>,
     objective: FlowObjective,
     loader: SequenceLoader,
+    train_has_rewards: bool,
+    train_has_dones: bool,
     val_ds: Option<Arc<dyn WorldDataset>>,
     rng: RngState,
     start_epoch: u32,
     best: BestState,
+    best_from_val: bool,
     stop: Option<Arc<AtomicBool>>,
     on_event: Option<EventCallback>,
 }
@@ -79,6 +82,8 @@ impl WorldTrainer {
     ) -> Result<Self> {
         cfg.validate()?;
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
+        let train_has_rewards = train_ds.has_rewards();
+        let train_has_dones = train_ds.has_dones();
         let loader = build_sequence_loader(train_ds.clone(), &cfg)?;
         let batches_per_epoch = loader.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(cfg.grad_accum_steps) as u64;
@@ -127,16 +132,25 @@ impl WorldTrainer {
             scaler,
             objective,
             loader,
+            train_has_rewards,
+            train_has_dones,
             val_ds,
             rng,
             start_epoch: 0,
             best: BestState::default(),
+            best_from_val: false,
             stop: None,
             on_event: None,
         })
     }
 
     /// Resume training bit-exactly from a saved `.folo` world checkpoint.
+    ///
+    /// Trajectory-defining settings (`model` architecture/action/size, `flow`, `optimizer`, `batch_size`,
+    /// `grad_accum_steps`, `lr0`, `lrf`, `weight_decay`, `warmup_iters`, `wsd_*`, `grad_clip`, `use_ema`,
+    /// `ema_power`, `amp`, `seed`) must match the saved checkpoint; runtime/output overrides (`epochs`,
+    /// `device`, `save_dir`, `eval_every`, `eval_episodes`, `eval_horizon`, `sample`, `loader_workers`,
+    /// `model.grad_checkpoint`) are permitted.
     pub fn resume(
         ckpt_path: impl AsRef<Path>,
         cfg: WorldTrainConfig,
@@ -150,14 +164,37 @@ impl WorldTrainer {
         };
         let resumed =
             resume_world_checkpoint(ckpt_path, &trainer.model, trainer.optimizer.as_mut(), ema_ref)?;
+
+        let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
+            .map_err(|e| WorldError::Invalid(format!("checkpoint folo.train config is invalid: {e}")))?;
+        validate_resume_config_compat(&saved_cfg, &trainer.cfg)?;
+
+        match (trainer.cfg.amp, resumed.scaler) {
+            (true, Some(sc)) => trainer.scaler = Some(sc),
+            (true, None) => {
+                return Err(WorldError::Invalid(
+                    "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(WorldError::Invalid(
+                    "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
+                ));
+            }
+            (false, None) => trainer.scaler = None,
+        }
+        if !resumed.resumed.rng.streams.contains_key("flow") {
+            return Err(WorldError::Invalid("checkpoint folo.rng is missing required `flow` stream".into()));
+        }
+
         trainer.meta = resumed.meta;
         trainer.schedule = resumed.resumed.schedule;
         trainer.rng = resumed.resumed.rng;
         trainer.start_epoch = resumed.resumed.epoch as u32;
         trainer.best = resumed.resumed.best;
-        if let Some(sc) = resumed.scaler {
-            trainer.scaler = Some(sc);
-        }
+        trainer.best_from_val = trainer.val_ds.is_some()
+            && trainer.cfg.eval_every > 0
+            && trainer.best.fitness.is_some_and(|v| v >= 0.0);
         trainer.model.train();
         Ok(trainer)
     }
@@ -250,8 +287,9 @@ impl WorldTrainer {
 
     /// Run one full training micro-batch + optimizer step directly (useful for tests & custom loops).
     pub fn step_batch(&mut self, batch: &SequenceBatch) -> Result<WorldLoss> {
-        let loss = self.forward_backward_microbatch(batch, 1.0)?;
-        self.apply_optimizer_step()?;
+        let n = batch.len().max(1);
+        let (loss, finite) = self.forward_backward_microbatch(batch, n as f32)?;
+        self.apply_optimizer_step(n, finite)?;
         Ok(loss)
     }
 
@@ -282,8 +320,16 @@ impl WorldTrainer {
             let mut sum_rew = 0.0f64;
             let mut sum_done = 0.0f64;
             let mut sum_total = 0.0f64;
-            let mut batch_count = 0u64;
+            let mut epoch_samples = 0u64;
+
             let mut accum_in_window = 0usize;
+            let mut window_samples = 0usize;
+            let mut window_flow = 0.0f64;
+            let mut window_rew = 0.0f64;
+            let mut window_done = 0.0f64;
+            let mut window_total = 0.0f64;
+            let mut window_finite = true;
+            let mut window_t0 = Instant::now();
 
             let iter = self.loader.epoch(epoch);
             for (batch_idx, batch_res) in iter.enumerate() {
@@ -292,44 +338,68 @@ impl WorldTrainer {
                     break;
                 }
                 let batch = batch_res?;
-                let remaining = batches_per_epoch.saturating_sub(batch_idx);
-                let window_len = if accum_in_window == 0 {
-                    remaining.min(self.cfg.grad_accum_steps).max(1)
-                } else {
-                    self.cfg.grad_accum_steps.min(accum_in_window + remaining).max(1)
-                };
-                let scale = 1.0 / (window_len as f32);
-                let step_t0 = Instant::now();
-                let bl = self.forward_backward_microbatch(&batch, scale)?;
-                sum_flow += bl.flow as f64;
-                sum_rew += bl.reward as f64;
-                sum_done += bl.done as f64;
-                sum_total += bl.total as f64;
-                batch_count += 1;
+                let b_n = batch.len();
+                if b_n == 0 {
+                    continue;
+                }
+                if accum_in_window == 0 {
+                    window_t0 = Instant::now();
+                }
+                // Weight each microbatch by its sample count so short tail batches never overweight the window.
+                let (bl, mb_finite) = self.forward_backward_microbatch(&batch, b_n as f32)?;
+                let w = b_n as f64;
+                sum_flow += bl.flow as f64 * w;
+                sum_rew += bl.reward as f64 * w;
+                sum_done += bl.done as f64 * w;
+                sum_total += bl.total as f64 * w;
+                epoch_samples += b_n as u64;
+
+                window_flow += bl.flow as f64 * w;
+                window_rew += bl.reward as f64 * w;
+                window_done += bl.done as f64 * w;
+                window_total += bl.total as f64 * w;
+                window_samples += b_n;
+                window_finite &= mb_finite;
                 accum_in_window += 1;
 
                 let is_last_batch = batch_idx + 1 == batches_per_epoch;
                 if accum_in_window >= self.cfg.grad_accum_steps || is_last_batch {
-                    self.apply_optimizer_step()?;
+                    let stepped = self.apply_optimizer_step(window_samples, window_finite)?;
+                    let win_n = window_samples.max(1) as f64;
+                    let win_loss = WorldLoss {
+                        flow: (window_flow / win_n) as f32,
+                        reward: (window_rew / win_n) as f32,
+                        done: (window_done / win_n) as f32,
+                        total: (window_total / win_n) as f32,
+                    };
+                    let elapsed_s = window_t0.elapsed().as_secs_f64().max(1e-6);
+
                     accum_in_window = 0;
+                    window_samples = 0;
+                    window_flow = 0.0;
+                    window_rew = 0.0;
+                    window_done = 0.0;
+                    window_total = 0.0;
+                    window_finite = true;
 
-                    let step = self.optimizer.step_count();
-                    let elapsed_s = step_t0.elapsed().as_secs_f64().max(1e-6);
-                    let samples_per_s = (batch.len() as f64 / elapsed_s) as f32;
-                    let rem_steps = total_steps.saturating_sub(step);
-                    let eta_s = rem_steps as f64 * elapsed_s;
-                    let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
+                    if stepped {
+                        let step = self.optimizer.step_count();
+                        let samples_per_s = (win_n / elapsed_s) as f32;
+                        let rem_steps = total_steps.saturating_sub(step);
+                        let eta_s = rem_steps as f64 * elapsed_s;
+                        let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
 
-                    self.emit(WorldEvent::Step(WorldStep {
-                        epoch: epoch + 1,
-                        step,
-                        lr,
-                        loss: bl,
-                        samples_per_s,
-                        eta_s,
-                        steps_per_epoch,
-                        epochs: total_epochs,
-                    }));
+                        self.emit(WorldEvent::Step(WorldStep {
+                            epoch: epoch + 1,
+                            step,
+                            lr,
+                            loss: win_loss,
+                            samples_per_s,
+                            eta_s,
+                            steps_per_epoch,
+                            epochs: total_epochs,
+                        }));
+                    }
                 }
             }
 
@@ -338,7 +408,7 @@ impl WorldTrainer {
                 break;
             }
 
-            let denom = batch_count.max(1) as f64;
+            let denom = epoch_samples.max(1) as f64;
             final_loss = WorldLoss {
                 flow: (sum_flow / denom) as f32,
                 reward: (sum_rew / denom) as f32,
@@ -360,14 +430,23 @@ impl WorldTrainer {
                 (None, 0.0, None, 0.0, 0.0, Vec::new())
             };
 
-            // Track best epoch (higher 1-step PSNR if available, otherwise lower train loss).
-            let fitness = match val_psnr {
-                Some(p) if p.is_finite() => p as f64,
-                _ => -(final_loss.total as f64),
+            // Track best epoch (higher finite 1-step PSNR if validation ran, otherwise lower finite train loss).
+            // Validation PSNR is capped at `MAX_EVAL_PSNR_DB` (100 dB) so exact matches rank highest.
+            let (fitness, from_val) = match val_psnr {
+                Some(p) if p.is_finite() => (p as f64, true),
+                _ => (-(final_loss.total as f64), false),
             };
-            let is_best = self.best.fitness.is_none_or(|prev| fitness > prev);
+            let is_best = fitness.is_finite()
+                && if from_val && !self.best_from_val {
+                    true
+                } else if !from_val && self.best_from_val {
+                    false
+                } else {
+                    self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
+                };
             if is_best {
                 self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
+                self.best_from_val = from_val;
             }
 
             if let Some(ref dir) = self.cfg.save_dir {
@@ -392,7 +471,7 @@ impl WorldTrainer {
         }
 
         let (best_epoch, best_val_psnr) = if self.best.epoch > 0 {
-            let bp = self.best.fitness.filter(|&v| v > 0.0).map(|v| v as f32);
+            let bp = self.best_from_val.then(|| self.best.fitness.map(|v| v as f32)).flatten();
             (Some(self.best.epoch as u32), bp)
         } else {
             (None, None)
@@ -412,9 +491,19 @@ impl WorldTrainer {
         &mut self,
         batch: &SequenceBatch,
         loss_scale_factor: f32,
-    ) -> Result<WorldLoss> {
-        let (x1, ctx, act, rew, done) = unpack_batch(batch, &self.cfg.model, self.cfg.device)?;
-        let flow_rng = self.rng.streams.get_mut("flow").expect("flow RNG stream present");
+    ) -> Result<(WorldLoss, bool)> {
+        let (x1, ctx, act, rew, done) = unpack_batch(
+            batch,
+            &self.cfg.model,
+            self.train_has_rewards,
+            self.train_has_dones,
+            self.cfg.device,
+        )?;
+        let flow_rng = self
+            .rng
+            .streams
+            .get_mut("flow")
+            .ok_or_else(|| WorldError::Invalid("missing `flow` RNG stream".into()))?;
 
         let fl = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
@@ -428,6 +517,11 @@ impl WorldTrainer {
                 flow_rng,
             )?
         };
+        let loss = WorldLoss { flow: fl.velocity, reward: fl.reward, done: fl.done, total: fl.total_value };
+
+        if !fl.total_value.is_finite() {
+            return Ok((loss, false));
+        }
 
         let mut scaled = if (loss_scale_factor - 1.0).abs() > 1e-7 {
             fl.total.mul_scalar(loss_scale_factor)?
@@ -440,20 +534,19 @@ impl WorldTrainer {
         let grads = scaled.backward()?;
         self.acc.add(&grads)?;
 
-        Ok(WorldLoss { flow: fl.velocity, reward: fl.reward, done: fl.done, total: fl.total_value })
+        Ok((loss, true))
     }
 
-    fn apply_optimizer_step(&mut self) -> Result<()> {
+    fn apply_optimizer_step(&mut self, window_samples: usize, window_finite: bool) -> Result<bool> {
         let clip = self.cfg.grad_clip as f64;
+        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
         let finite = if let Some(ref mut sc) = self.scaler {
-            let ok = self.acc.unscale_clip(sc.inv_scale(), clip)?;
+            let ok = window_finite && self.acc.unscale_clip(sc.inv_scale() * inv_samples, clip)?;
             sc.update(!ok);
             ok
         } else {
-            if clip > 0.0 {
-                self.acc.clip_grad_norm(clip)?;
-            }
-            true
+            // Gate F32 updates on the exact same gradient finiteness check as AMP (with scale = 1.0).
+            window_finite && self.acc.unscale_clip(inv_samples, clip)?
         };
 
         if finite {
@@ -466,7 +559,7 @@ impl WorldTrainer {
             self.schedule.advance();
         }
         self.acc.zero();
-        Ok(())
+        Ok(finite)
     }
 
     fn run_validation(&self) -> Result<crate::eval::WorldEvalResult> {
@@ -540,11 +633,68 @@ fn validate_dataset_action_compat(
     Ok(())
 }
 
+fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
+    let mut saved_model = saved.model.clone();
+    let mut cur_model = cur.model.clone();
+    saved_model.grad_checkpoint = false;
+    cur_model.grad_checkpoint = false;
+    if saved_model != cur_model {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: model config {:?} does not match saved checkpoint {:?}",
+            cur.model, saved.model
+        )));
+    }
+    if saved.seed != cur.seed {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: seed {} does not match saved checkpoint seed {}",
+            cur.seed, saved.seed
+        )));
+    }
+    if saved.batch_size != cur.batch_size || saved.grad_accum_steps != cur.grad_accum_steps {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: batch_size/grad_accum_steps ({}/{}) does not match saved checkpoint ({}/{})",
+            cur.batch_size, cur.grad_accum_steps, saved.batch_size, saved.grad_accum_steps
+        )));
+    }
+    if saved.amp != cur.amp {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: amp={} does not match saved checkpoint amp={}",
+            cur.amp, saved.amp
+        )));
+    }
+    if saved.optimizer != cur.optimizer
+        || saved.lr0 != cur.lr0
+        || saved.lrf != cur.lrf
+        || saved.weight_decay != cur.weight_decay
+        || saved.warmup_iters != cur.warmup_iters
+        || saved.wsd_decay_fraction != cur.wsd_decay_fraction
+        || saved.wsd_tail != cur.wsd_tail
+        || saved.grad_clip != cur.grad_clip
+    {
+        return Err(WorldError::Invalid(
+            "cannot resume: optimizer, LR schedule, or grad_clip does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
+        return Err(WorldError::Invalid(
+            "cannot resume: EMA configuration does not match saved checkpoint".into(),
+        ));
+    }
+    if saved.flow != cur.flow {
+        return Err(WorldError::Invalid(
+            "cannot resume: FlowObjectiveConfig does not match saved checkpoint".into(),
+        ));
+    }
+    Ok(())
+}
+
 type UnpackedBatch = (Tensor, Tensor, Tensor, Option<Tensor>, Option<Tensor>);
 
 fn unpack_batch(
     batch: &SequenceBatch,
     cfg: &crate::config::WorldModelConfig,
+    has_rewards: bool,
+    has_dones: bool,
     device: Device,
 ) -> Result<UnpackedBatch> {
     let [b, t, c, h, w] = batch.shape;
@@ -593,16 +743,23 @@ fn unpack_batch(
         }
     };
 
-    let (mut rew, mut done) = if cfg.predict_reward_done {
+    let mut rew = if cfg.predict_reward_done && has_rewards {
         let mut r = Vec::with_capacity(b);
-        let mut d = Vec::with_capacity(b);
         for bi in 0..b {
             r.push(batch.rewards[bi * steps + act_step]);
+        }
+        Some(Tensor::from_vec(r, [b])?)
+    } else {
+        None
+    };
+    let mut done = if cfg.predict_reward_done && has_dones {
+        let mut d = Vec::with_capacity(b);
+        for bi in 0..b {
             d.push(u8::from(batch.dones[bi * steps + act_step] == 1));
         }
-        (Some(Tensor::from_vec(r, [b])?), Some(Tensor::from_vec(d, [b])?))
+        Some(Tensor::from_vec(d, [b])?)
     } else {
-        (None, None)
+        None
     };
 
     if !device.is_cpu() {

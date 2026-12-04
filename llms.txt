@@ -67,9 +67,9 @@ Fastest path for an agent:
   (`TrainConfig.compute`, `folo cloud`, MCP `cloud_*`). It has the lifecycle of a cloud run, how instances are
   never left behind, the providers, and `folo serve --token`
 - [Architecture](docs/ARCHITECTURE.md): the map of the repository. It covers the crates (folo-core, folo-gpu,
-  folo-nn, folo-data, folo-vision, folo-api, folo-bench, folo-client, folo-cloud, folo-server, folo-mcp, folo-cli,
-  folo-wasm, folo-test-support), how they fit together, the main flows, and a "Where do I change ...?" table from a
-  change to the files it touches
+  folo-nn, folo-data, folo-vision, folo-world, folo-api, folo-bench, folo-client, folo-cloud, folo-server, folo-mcp,
+  folo-cli, folo-wasm, folo-test-support), how they fit together, the main flows, and a "Where do I change ...?" table
+  from a change to the files it touches
 - [Server internals](docs/SERVER.md): how folo-server is built: the router, the Store and the services behind the API
 - [Detector spec](docs/MODEL.md): the normative spec of folo-n/s/m/l/x. It covers the blocks, the head, the loss
   (CIoU/R-PIoU/NWD-IoU, BCE/MAL, DFL/OT-DFL), the task-aligned assigner, the training recipe (MuSGD with Polar-FOLO /
