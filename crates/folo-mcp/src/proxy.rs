@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use folo_api::{
     CloudConnection, CloudConnectionList, CloudInstance, CloudInstanceList, CloudOfferList, CloudProvider,
     CloudProviderList, ConnectCloud, Dataset, DatasetList, ExportResult, ExportSpec,
-    FEATURE_EXPORT_ONNX_SWITCHES, GpuInfo, Health, ImagePage, IssuePage, Model, ModelEval, ModelList,
-    PredictRequest, PredictResponse, QueueAction, QueueRequest, RegisterDataset, Run, RunEstimate, RunList,
-    RunLogs, RunMetrics, RunSamples, SyntheticDataset, SystemInfo, SystemResponse, ThroughputTable,
-    TrainConfig, ValReport, ValRequest,
+    FEATURE_EXPORT_ONNX_SWITCHES, FEATURE_WORLD_MODELS, GpuInfo, Health, ImagePage, IssuePage, Model,
+    ModelEval, ModelList, PredictRequest, PredictResponse, QueueAction, QueueRequest, RegisterDataset, Run,
+    RunEstimate, RunList, RunLogs, RunMetrics, RunSamples, SyntheticDataset, SystemInfo, SystemResponse,
+    ThroughputTable, TrainConfig, ValReport, ValRequest,
 };
 use folo_client::{Client, encode};
 use folo_server::store::{
@@ -30,7 +30,9 @@ use serde_json::{Value, json};
 use crate::errors::{Error, not_implemented};
 
 #[path = "proxy_wire.rs"]
-mod wire;
+pub(super) mod wire;
+#[path = "proxy_world.rs"]
+mod world;
 use wire::{multipart, static_content_type};
 
 const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run `folo mcp` without --server";
@@ -118,18 +120,18 @@ pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
     if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) }
 }
 
-fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
+pub(super) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
     check_segment(kind, id)?;
     Ok(format!("{prefix}/{}{suffix}", encode(id)))
 }
 
-fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
+pub(super) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
     if let Some(v) = val {
         let _ = write!(path, "&{key}={v}");
     }
 }
 
-fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> {
+pub(super) fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty())
 }
 
@@ -731,6 +733,18 @@ impl Store for HttpStore {
 
     fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList, Error> {
         self.get(&seg("connection", "/cloud/connections", id, &format!("/offers?refresh={refresh}"))?)
+    }
+
+    fn worlds(&self) -> Result<&dyn folo_server::world::WorldStore, Error> {
+        if !self.has_feature(FEATURE_WORLD_MODELS)? {
+            return Err(Error::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                format!("the folo serve at {} does not support world models", self.base()),
+            )
+            .hint("update folo serve to a build that advertises `world_models` in /api/health"));
+        }
+        Ok(self)
     }
 }
 

@@ -72,6 +72,12 @@ pub enum FoloUri {
     Doc(String),
     Throughput,
     Estimate(String, Vec<(String, String)>),
+    WorldEnvs,
+    WorldDatasets,
+    WorldRuns,
+    WorldRun(String),
+    WorldModels,
+    WorldSessionFrame(String, String),
 }
 
 fn decode(s: &str) -> Option<String> {
@@ -144,6 +150,12 @@ impl FoloUri {
                 is_valid_doc_name(&name).then_some(FoloUri::Doc(name))?
             }
             ["system", "throughput"] => FoloUri::Throughput,
+            ["world", "envs"] => FoloUri::WorldEnvs,
+            ["world", "datasets"] => FoloUri::WorldDatasets,
+            ["world", "runs"] => FoloUri::WorldRuns,
+            ["world", "runs", id] => FoloUri::WorldRun(decode(id)?),
+            ["world", "models"] => FoloUri::WorldModels,
+            ["world", "sessions", id, "frame", key] => FoloUri::WorldSessionFrame(decode(id)?, decode(key)?),
             _ => return None,
         })
     }
@@ -182,6 +194,14 @@ impl fmt::Display for FoloUri {
                     write!(f, "{}{k}={}", if i == 0 { '?' } else { '&' }, encode(v))?;
                 }
                 Ok(())
+            }
+            FoloUri::WorldEnvs => write!(f, "folo://world/envs"),
+            FoloUri::WorldDatasets => write!(f, "folo://world/datasets"),
+            FoloUri::WorldRuns => write!(f, "folo://world/runs"),
+            FoloUri::WorldRun(id) => write!(f, "folo://world/runs/{}", encode(id)),
+            FoloUri::WorldModels => write!(f, "folo://world/models"),
+            FoloUri::WorldSessionFrame(id, key) => {
+                write!(f, "folo://world/sessions/{}/frame/{}", encode(id), encode(key))
             }
         }
     }
@@ -246,6 +266,25 @@ pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resour
         "throughput",
         "measured training and inference speed on this server, with docs/BENCHMARKS.md reference rows",
     ));
+    if let Ok(worlds) = store.worlds() {
+        out.push(json_res(
+            FoloUri::WorldEnvs,
+            "world envs",
+            "built-in world simulation environments (arena, breakout, drive)",
+        ));
+        out.push(json_res(FoloUri::WorldDatasets, "world datasets", "registered world episode datasets"));
+        out.push(json_res(FoloUri::WorldRuns, "world runs", "world model training runs"));
+        out.push(json_res(FoloUri::WorldModels, "world models", "trained world models"));
+        if let Ok(runs) = worlds.list_runs() {
+            for r in runs {
+                out.push(json_res(
+                    FoloUri::WorldRun(r.id.clone()),
+                    format!("world run {}", r.name),
+                    format!("{}: world run status and metrics", r.id),
+                ));
+            }
+        }
+    }
     for (name, text) in DOCS {
         out.push(
             Resource::new(FoloUri::Doc((*name).to_string()).to_string(), format!("docs/{name}.md"))
@@ -305,6 +344,27 @@ pub fn templates() -> Vec<ResourceTemplate> {
             "application/json",
         ),
         ("folo://docs/{name}", "docs", docs_desc.as_str(), "text/markdown"),
+        (
+            "folo://world/envs",
+            "world envs",
+            "Built-in simulation environments (arena, breakout, drive) and their action spaces.",
+            "application/json",
+        ),
+        ("folo://world/datasets", "world datasets", "Registered world episode datasets.", "application/json"),
+        ("folo://world/runs", "world runs", "World model training runs.", "application/json"),
+        (
+            "folo://world/runs/{id}",
+            "world run",
+            "{ run, metrics }: one world training run with its step and epoch history.",
+            "application/json",
+        ),
+        ("folo://world/models", "world models", "Trained world models.", "application/json"),
+        (
+            "folo://world/sessions/{id}/frame/{key}",
+            "world session frame",
+            "Cached PNG frame produced by an interactive world session (open, step, reset, or rollout).",
+            "image/png",
+        ),
     ]
     .into_iter()
     .map(|(uri, name, desc, mime)| ResourceTemplate::new(uri, name).with_description(desc).with_mime_type(mime))
@@ -362,6 +422,12 @@ mod tests {
                 "ds 1".into(),
                 vec![("arch".into(), "folo-s".into()), ("amp".into(), "true".into())],
             ),
+            FoloUri::WorldEnvs,
+            FoloUri::WorldDatasets,
+            FoloUri::WorldRuns,
+            FoloUri::WorldRun("wrun_1".into()),
+            FoloUri::WorldModels,
+            FoloUri::WorldSessionFrame("ws_1".into(), "3".into()),
         ] {
             assert_eq!(FoloUri::parse(&u.to_string()), Some(u));
         }

@@ -51,6 +51,8 @@ pub struct Inner {
     pub(crate) paths: PathPolicy,
     pub(crate) confinement: Confinement,
     pub(crate) created_runs: Mutex<Vec<String>>,
+    pub(crate) created_world_runs: Mutex<Vec<String>>,
+    pub(crate) created_world_sessions: Mutex<Vec<String>>,
     pub(crate) batches: Mutex<BatchCache>,
     revisions: Mutex<HashMap<String, (u64, u64)>>,
     pub(crate) legacy_subs: Mutex<HashMap<String, AbortHandle>>,
@@ -236,6 +238,8 @@ impl FoloMcp {
                 opts,
                 paths,
                 created_runs: Mutex::new(Vec::new()),
+                created_world_runs: Mutex::new(Vec::new()),
+                created_world_sessions: Mutex::new(Vec::new()),
                 batches: Mutex::new(BatchCache::new()),
                 revisions: Mutex::new(HashMap::new()),
                 legacy_subs: Mutex::new(HashMap::new()),
@@ -243,7 +247,7 @@ impl FoloMcp {
         }
     }
 
-    /// Stops active runs started by this session and aborts any legacy subscriptions.
+    /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
         if !ids.is_empty() {
@@ -255,6 +259,43 @@ impl FoloMcp {
                             match s.stop_run(&id) {
                                 Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
                                 Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let world_runs =
+            std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
+        let world_sessions =
+            std::mem::take(&mut *self.inner.created_world_sessions.lock().unwrap_or_else(|e| e.into_inner()));
+        if !world_runs.is_empty() || !world_sessions.is_empty() {
+            let _ = self
+                .inner
+                .blocking(move |s| {
+                    if let Ok(w) = s.worlds() {
+                        for id in world_runs {
+                            if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
+                                match w.stop_run(&id) {
+                                    Ok(_) => {
+                                        tracing::info!(world_run = %id, "stopped world run on disconnect")
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(world_run = %id, "could not stop world run: {e}")
+                                    }
+                                }
+                            }
+                        }
+                        for id in world_sessions {
+                            match w.delete_session(&id) {
+                                Ok(()) => {
+                                    tracing::info!(world_session = %id, "closed world session on disconnect")
+                                }
+                                Err(e) if e.body.code == "world_session_not_found" => {}
+                                Err(e) => {
+                                    tracing::warn!(world_session = %id, "could not close world session: {e}")
+                                }
                             }
                         }
                     }
@@ -570,6 +611,52 @@ impl ServerHandler for FoloMcp {
                 ResourceContents::text(text, uri).with_mime_type("text/markdown")
             }
             FoloUri::Throughput => self.read_json(uri, None, |s| s.throughput()).await?,
+            FoloUri::WorldEnvs => {
+                self.read_json(uri, None, |s| Ok(folo_api::WorldEnvList { envs: s.worlds()?.list_envs()? }))
+                    .await?
+            }
+            FoloUri::WorldDatasets => {
+                let confine = self.inner.confinement.active() && self.inner.proxy.is_none();
+                let paths = self.inner.paths.clone();
+                self.read_json(uri, None, move |s| {
+                    let datasets = s
+                        .worlds()?
+                        .list_datasets()?
+                        .into_iter()
+                        .filter(|d| {
+                            !confine
+                                || d.path.starts_with("mock://")
+                                || paths.check_existing_inside(std::path::Path::new(&d.path)).is_ok()
+                        })
+                        .collect();
+                    Ok(folo_api::WorldDatasetList { datasets })
+                })
+                .await?
+            }
+            FoloUri::WorldRuns => {
+                self.read_json(uri, None, |s| Ok(folo_api::WorldRunList { runs: s.worlds()?.list_runs()? }))
+                    .await?
+            }
+            FoloUri::WorldRun(id) => {
+                self.read_json(uri, Some(NotFoundTarget::WorldRun(id.clone())), move |s| {
+                    let w = s.worlds()?;
+                    let run = w.get_run(&id)?;
+                    let metrics = w.run_metrics(&id)?;
+                    Ok(json!({ "run": run, "metrics": metrics }))
+                })
+                .await?
+            }
+            FoloUri::WorldModels => {
+                self.read_json(uri, None, |s| {
+                    Ok(folo_api::WorldModelList { models: s.worlds()?.list_models()? })
+                })
+                .await?
+            }
+            FoloUri::WorldSessionFrame(id, key) => {
+                let img =
+                    self.read_blocking(&uri, None, move |s| s.worlds()?.session_frame(&id, &key)).await?;
+                blob_resource(uri, &img.bytes, img.content_type)
+            }
         };
         Ok(ReadResourceResult::new(vec![contents]).into())
     }

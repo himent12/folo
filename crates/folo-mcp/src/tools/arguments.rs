@@ -7,34 +7,53 @@ use serde_json::Value;
 use super::results::{MAX_NAME_CHARS, short};
 use crate::errors::{Error, invalid_arguments};
 
-/// Resolves a schema through `$ref` and `anyOf`/`oneOf`/`allOf` branches until `direct` matches.
-fn resolve_schema<'a>(
-    s: &'a JsonObject,
-    root: &'a JsonObject,
-    direct: fn(&'a JsonObject, &'a JsonObject) -> Option<&'a JsonObject>,
-) -> Option<&'a JsonObject> {
-    if let Some(found) = direct(s, root) {
-        return Some(found);
+/// Resolves `s` to the object schema matching `v` (handling `$ref`, nullable `anyOf`, and tagged `oneOf` unions).
+fn object_schema_for<'a>(s: &'a JsonObject, root: &'a JsonObject, v: &JsonObject) -> Option<&'a JsonObject> {
+    if s.contains_key("properties") {
+        return Some(s);
     }
     if let Some(name) = s.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
         let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
-        return resolve_schema(defs.get(name)?.as_object()?, root, direct);
+        return object_schema_for(defs.get(name)?.as_object()?, root, v);
+    }
+    for k in ["anyOf", "oneOf", "allOf"] {
+        let Some(branches) = s.get(k).and_then(Value::as_array) else { continue };
+        let objs: Vec<&JsonObject> = branches
+            .iter()
+            .filter_map(|b| b.as_object().and_then(|o| object_schema_for(o, root, v)))
+            .collect();
+        if objs.len() == 1 {
+            return Some(objs[0]);
+        }
+        if objs.len() > 1 {
+            return objs.into_iter().find(|o| {
+                o.get("properties").and_then(Value::as_object).is_some_and(|props| {
+                    props.iter().any(|(pk, pv)| pv.get("const").is_some_and(|c| v.get(pk) == Some(c)))
+                })
+            });
+        }
+    }
+    None
+}
+
+/// The object schema for items of an array schema `s` matching `v`.
+fn array_item_schema_for<'a>(
+    s: &'a JsonObject,
+    root: &'a JsonObject,
+    v: &JsonObject,
+) -> Option<&'a JsonObject> {
+    if let Some(items) = s.get("items").and_then(Value::as_object) {
+        return object_schema_for(items, root, v);
+    }
+    if let Some(name) = s.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
+        let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
+        return array_item_schema_for(defs.get(name)?.as_object()?, root, v);
     }
     ["anyOf", "oneOf", "allOf"]
         .iter()
         .filter_map(|k| s.get(*k)?.as_array())
         .flatten()
-        .find_map(|b| resolve_schema(b.as_object()?, root, direct))
-}
-
-/// The object schema `s` stands for (directly, via `$ref`, or inside `anyOf`/`oneOf`/`allOf`).
-fn object_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
-    resolve_schema(s, root, |o, _| o.contains_key("properties").then_some(o))
-}
-
-/// The object schema for items of an array schema `s`.
-fn array_item_schema<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
-    resolve_schema(s, root, |o, r| object_schema(o.get("items")?.as_object()?, r))
+        .find_map(|b| array_item_schema_for(b.as_object()?, root, v))
 }
 
 /// Common wrong names for tool arguments, and what they are called here.
@@ -225,14 +244,16 @@ pub(super) fn unknown_argument(tool: &str, schema: &JsonObject, args: &JsonObjec
             match props.get(k) {
                 None => return Some((path, props.keys().cloned().collect())),
                 Some(Value::Object(ps)) => {
-                    if let (Value::Object(inner), Some(os)) = (val, object_schema(ps, root))
+                    if let Value::Object(inner) = val
+                        && let Some(os) = object_schema_for(ps, root, inner)
                         && let Some(found) = walk(&path, os, root, inner)
                     {
                         return Some(found);
                     }
-                    if let (Value::Array(items), Some(item_os)) = (val, array_item_schema(ps, root)) {
+                    if let Value::Array(items) = val {
                         for (idx, item) in items.iter().enumerate() {
                             if let Value::Object(inner) = item
+                                && let Some(item_os) = array_item_schema_for(ps, root, inner)
                                 && let Some(found) = walk(&format!("{path}[{idx}]"), item_os, root, inner)
                             {
                                 return Some(found);

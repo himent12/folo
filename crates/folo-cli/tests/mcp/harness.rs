@@ -21,8 +21,9 @@ pub(super) const NEW: &str = "2026-07-28";
 pub(super) const OLD: &str = "2025-11-25";
 
 const EXIT_DEADLINE: Duration = Duration::from_secs(300);
-const TOTAL_BYTES: usize = 116 * 1024;
+const TOTAL_BYTES: usize = 132 * 1024;
 const BENCH_BYTES: usize = 13 * 1024;
+const WORLD_BYTES: usize = 19 * 1024;
 
 pub(super) struct Client {
     child: ChildGuard,
@@ -218,9 +219,12 @@ impl Client {
                 .map(|t| serde_json::to_vec(t).unwrap().len())
                 .sum()
         };
-        let (bytes, label, bench) =
-            (serde_json::to_vec(tools).unwrap().len(), share("label"), share("bench"));
-        assert!(bytes < TOTAL_BYTES && label < 14 * 1024 && bench < BENCH_BYTES, "{bytes}/{label}/{bench}");
+        let (bytes, label, bench, world) =
+            (serde_json::to_vec(tools).unwrap().len(), share("label"), share("bench"), share("world"));
+        assert!(
+            bytes < TOTAL_BYTES && label < 14 * 1024 && bench < BENCH_BYTES && world < WORLD_BYTES,
+            "{bytes}/{label}/{bench}/{world}"
+        );
         self.schemas.clear();
         for t in tools {
             assert!(vs(&t["description"]).len() > 20 && t["inputSchema"]["additionalProperties"] == false);
@@ -272,7 +276,7 @@ pub(super) fn tmp_dir(name: &str) -> TestDir {
     TestDir::new(&format!("mcp-test-{name}"))
 }
 
-pub(super) const ALL_TOOLS: [&str; 45] = [
+pub(super) const ALL_TOOLS: [&str; 54] = [
     "folo_info",
     "list_datasets",
     "get_dataset",
@@ -318,6 +322,15 @@ pub(super) const ALL_TOOLS: [&str; 45] = [
     "bench_entry",
     "stop_bench_entry",
     "compare_bench_entries",
+    "world_synth",
+    "world_datasets",
+    "world_train",
+    "world_runs",
+    "world_eval",
+    "world_models",
+    "world_session_open",
+    "world_step",
+    "world_rollout",
 ];
 
 pub(super) fn yolo_files(dir: &Path) {

@@ -19,7 +19,7 @@ Desktop, and first-class agent tooling.
 - **Production inference built in.** Run f32, GPU f16/tensor-core, or CPU INT8 inference with SAHI tiling, TTA,
   ByteTrack multi-object tracking, calibrated per-class thresholds, and 5-axis vision benchmarks.
 - **Built for agents.** CLI commands support `--json` with stable exit codes, `folo describe --json` dumps the full
-  schema, and `folo mcp` gives Claude Code, Codex, Antigravity, or any MCP client 45 tools.
+  schema, and `folo mcp` gives Claude Code, Codex, Antigravity, or any MCP client 54 tools.
 
 > **Status: early (v0.1).** Trains and runs on CPU and GPU with published COCO weights (`folo weights pull folo-s-coco`
 > / `folo-n-coco-v5`). Faster than Ultralytics YOLO26 on every measured row; COCO accuracy is not yet level, and
@@ -171,9 +171,9 @@ Lives in its own cargo workspace so engine builds stay fast ([apps/desktop/READM
 
 ## Use FOLO from an agent
 
-**MCP.** `folo mcp` speaks [Model Context Protocol](https://modelcontextprotocol.io) over stdio with **45 tools**
+**MCP.** `folo mcp` speaks [Model Context Protocol](https://modelcontextprotocol.io) over stdio with **54 tools**
 covering datasets, curation/dedup, agent labeling, local & cloud training, evaluation, tiled/TTA inference with
-calibrated thresholds, export, and vision benchmarks — plus `folo://` resources and prompts.
+calibrated thresholds, export, vision benchmarks, and interactive world models (including counterfactual MPC lookahead) — plus `folo://` resources and prompts.
 
 ```sh
 claude mcp add folo -- folo mcp   # Claude Code
@@ -203,7 +203,7 @@ and augmentation — is written from scratch in Rust; commodity crates handle IO
  FOLO Studio (web/)   FOLO Desktop (apps/desktop/)     the apps: HTTP + SSE to folo-server (docs/API.md)
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
  folo-cli      the `folo` binary: train, val, predict, export, quantize, bench, label, serve, mcp, cloud, ...
- folo-mcp      `folo mcp`: 45-tool MCP server over stdio (embedded or proxying `folo serve`)
+ folo-mcp      `folo mcp`: 54-tool MCP server over stdio (embedded or proxying `folo serve`)
  folo-server   axum HTTP + SSE: datasets, runs queue, models, labeling, cloud runs, benchmarks; serves Studio
  folo-bench    vision benchmarks       folo-cloud    RunPod, remote servers   folo-wasm    WebGPU / Wasm build
  folo-client   blocking HTTP client with chunked resumable transfers
@@ -244,7 +244,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (including **"Where do I change
   AP with `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`).
 - YOLO/COCO/VOC curation & conversion, pycocotools-exact `val` with error diagnostics & per-class threshold calibration,
   SAHI/TTA/ByteTrack `predict`, and `.folo` / ONNX export.
-- FOLO Studio (`folo serve`), FOLO Desktop, `folo mcp` (45 tools), in-browser WebGPU/Wasm, agent labeling, cloud GPU
+- FOLO Studio (`folo serve`), FOLO Desktop, `folo mcp` (54 tools), in-browser WebGPU/Wasm, agent labeling, cloud GPU
   training (v1 models, with RunPod spot auto-resume), vision benchmarks, and release tooling ([CHANGELOG.md](CHANGELOG.md)).
 
 **Not yet:**
@@ -271,7 +271,7 @@ Browse by task in [docs/README.md](docs/README.md), try the examples ([shapes](e
 | [BENCH](docs/BENCH.md) | Vision benchmarks from your own images: conditions, 5-axis scoring, loops |
 | [CLOUD](docs/CLOUD.md) | Training on rented GPUs (RunPod) or remote FOLO servers with spot auto-resume |
 | [AGENT_COOKBOOK](docs/AGENT_COOKBOOK.md) | Recipes for agents as MCP tool calls and `--json` commands |
-| [MCP](docs/MCP.md) | The `folo mcp` contract: 45 tools, resources, prompts, errors |
+| [MCP](docs/MCP.md) | The `folo mcp` contract: 54 tools, resources, prompts, errors |
 | [API](docs/API.md) | The HTTP + SSE API behind Studio and Desktop |
 | [SERVER](docs/SERVER.md) | Inside `folo-server`: router, Store, and background services |
 | [BENCHMARKS](docs/BENCHMARKS.md) | FOLO vs Ultralytics on one machine: method, numbers, accuracy |
